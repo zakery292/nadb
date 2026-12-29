@@ -1,0 +1,36 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "the commit that adds this receipt",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T09:06Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, d DATETIME(3))"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, '2024-01-01 10:11:12.678'), (2, '2024-01-03 01:01:01.999')"
+  ],
+  [
+   "A",
+   "SELECT id, -d v FROM t ORDER BY id"
+  ],
+  [
+   "A",
+   "SELECT id, 0 - d v FROM t ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 2 row(s)",
+  "1, -20240101101112.678 / 2, -20240103010101.999",
+  "1, -20240101101112.678 / 2, -20240103010101.999"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 2 row(s)",
+  "1, -20240101101112.68 / 2, -20240103010102",
+  "1, -20240101101112.678 / 2, -20240103010101.999"
+ ]
+}

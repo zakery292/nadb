@@ -558,7 +558,7 @@ pub(crate) fn rescale(v: i128, from: u8, to: u8) -> i128 {
 /// A DOUBLE as MySQL writes it into a text: with an exponent when it is large
 /// or its digits begin far behind the point (measured on 8.0.45; the text of
 /// a negative one may be shorter. MySQL also cuts its 17th digit: not here).
-fn double_text(v: f64) -> String {
+pub fn double_text(v: f64) -> String {
     let short = format!("{:e}", v.abs());
     let Some((digits, exp)) = short.split_once('e').and_then(|(m, e)| Some((m.len() - usize::from(m.contains('.')), e.parse::<i32>().ok()? + 1))) else { return format!("{}", v) };
     let plain = match exp {
@@ -566,7 +566,8 @@ fn double_text(v: f64) -> String {
         16 => digits == 17,
         e => (1..=15).contains(&e),
     };
-    if plain { format!("{}", v) } else { format!("{:e}", v) }
+    // (Of two texts as near, ....2 and ....3 for ....25, MySQL takes the even.)
+    if plain && exp == 16 { format!("{:.1}", v) } else if plain { format!("{}", v) } else { format!("{:e}", v) }
 }
 
 impl Value {

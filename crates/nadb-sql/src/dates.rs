@@ -795,7 +795,31 @@ pub fn cast_time(v: &Value, fsp: u8) -> Value {
 pub const TIME_US: &str = "as time";
 pub const TIME_BACK: &str = "time text";
 pub const TIME_NUM: &str = "time number";
+/// The same where only an integer will do: rounded to a second first, as a
+/// time is (10:11:59.6 is 101200, not 101160).
+pub const TIME_WHOLE: &str = "time whole";
 pub const TIME_TODAY: &str = "time today";
+
+/// The integer a date or time is: yyyymmdd, yyyymmddhhmmss or hhmmss. None:
+/// it is none of them.
+pub fn whole(t: &str) -> Option<i64> {
+    let clock = |s: i64| s / 3600 * 10_000 + s / 60 % 60 * 100 + s % 60;
+    if t.as_bytes().get(4) == Some(&b'-') {
+        let mut x = Dt::parse_all(t)?.0;
+        if x.t % 1_000_000 >= 500_000 {
+            // (A date with a day of 0 has no next second.)
+            x = x.days().and_then(|d| Dt::at(d * DAY + x.t + 500_000, true, 0)).unwrap_or(x);
+        }
+        let day = x.y * 10_000 + x.m * 100 + x.d;
+        return Some(if x.timed { day * 1_000_000 + clock(x.t / 1_000_000) } else { day });
+    }
+    let (us, _) = time_of(&Value::Text(t.into()))?;
+    Some(clock((us.abs() + 500_000) / 1_000_000) * us.signum())
+}
+
+/// Around a date made of a text ('2024-01-01' + INTERVAL 1.5 SECOND): six
+/// digits after the second, or none if they are all 0, as in MySQL.
+pub const SIX: &str = "six digits";
 
 /// The zero date, before all others.
 pub fn zero_date(fsp: Option<u8>) -> String {
@@ -907,6 +931,15 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
                 if fsp == 0 { Value::Int(n) } else { frac(i128::from(n), i128::from(t % 1_000_000)) }
             })))
         }
+        SIX => {
+            let t = text(0).map(|t| match t.split_once('.') {
+                Some((s, f)) if f.bytes().all(|c| c == b'0') => s.into(),
+                Some((s, f)) => format!("{}.{:0<6}", s, f),
+                None => t,
+            });
+            return Some(Ok(txt(t)));
+        }
+        TIME_WHOLE => return Some(Ok(int(text(0).and_then(|t| whole(&t))))),
         TIME_TODAY => {
             let day = Dt::parse(&Value::Text(now.to_string())).and_then(|d| d.days());
             return Some(Ok(txt(time_of(arg(0)).and_then(|(t, fsp)| Dt::at(day? * DAY + t, true, fsp)).map(|d| d.text()))));
@@ -947,7 +980,9 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         return Some(Err(format!("Incorrect parameter count in the call to native function '{}'", name.to_uppercase())));
     }
     let r = match name {
-        "date" => txt(dt().filter(|x| x.days().is_some()).map(|x| x.date())),
+        // (0000-00-00 and 2024-02-00 are dates unless sql_mode says no; a
+        // column's always: query::dates_in.)
+        "date" => txt(dt().filter(|x| x.days().is_some() || crate::rare::zero_dates()).map(|x| x.date())),
         "time" => txt(time_of(arg(0)).map(|(t, f)| time_text(t, f))),
         "year" | "month" | "day" | "quarter" | "hour" | "minute" | "second" | "microsecond" => int(part(name, arg(0))),
         "dayofmonth" => int(part("day", arg(0))),
@@ -956,7 +991,6 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         "dayofyear" => int(dt().and_then(|x| x.day_of_year())),
         "dayname" => txt(dt().and_then(|x| Some(crate::rare::words(rare.locale)[25 + x.weekday()? as usize].to_string()))),
         "monthname" => txt(dt().and_then(|x| Some(crate::rare::words(rare.locale)[usize::try_from(x.m).ok().filter(|m| (1..=12).contains(m))?].to_string()))),
-        "week" | "yearweek" if a.len() == 2 && arg(1).is_null() => Value::Null,
         "week" if a.len() == 1 => int(dt().and_then(|x| week(&x, rare.week.into(), false)).map(|w| w.0)),
         "week" => int(dt().and_then(|x| week(&x, arg(1).as_i128().unwrap_or(0) as i64, false)).map(|w| w.0)),
         "weekofyear" => int(dt().and_then(|x| week(&x, 3, false)).map(|w| w.0)),
@@ -965,17 +999,17 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         "to_seconds" => int(dt().and_then(|x| Some(day_number(&x)? * 86_400 + x.t / 1_000_000))),
         "time_format" => txt(time_of(arg(0)).zip(text(1)).filter(|(_, f)| !f.is_empty()).and_then(|((t, _), f)| time_format(t, &f))),
         "to_days" => int(dt().and_then(|x| day_number(&x))),
-        "from_days" if arg(0).as_f64().is_some_and(|n| n.round() <= 365.0) => Value::Text("0000-00-00".into()),
+        "from_days" if arg(0).as_f64().is_some_and(|n| n.round() <= 365.0 || n.round() >= 3_652_500.0) => Value::Text("0000-00-00".into()),
         "from_days" => txt(arg(0).as_f64().and_then(|n| Dt::at((n.round() as i64 - EPOCH).checked_mul(DAY)?, false, 0)).map(|x| x.date())),
         "makedate" => txt((|| {
             let (y, n) = (arg(0).as_f64()?.round() as i64, arg(1).as_f64()?.round() as i64);
-            let y = if y < 70 { 2000 + y } else if y < 100 { 1900 + y } else { y };
+            let y = if y < 0 { return None } else if y < 70 { 2000 + y } else if y < 100 { 1900 + y } else { y };
             (n > 0 && (0..=9999).contains(&y)).then(|| Dt::at(days_of(y, 1, 1).checked_add(n - 1)?.checked_mul(DAY)?, false, 0))?.map(|x| x.date())
         })()),
         "maketime" => txt((|| {
             let (h, m) = (arg(0).as_f64()?.round() as i64, arg(1).as_f64()?.round() as i64);
             let (s, f) = time_of(&Value::Text(format!("0:0:{}", text(2)?)))?;
-            ((0..60).contains(&m) && arg(2).as_f64()? >= 0.0).then(|| time_text(((h.abs().min(900) * 60 + m) * 60_000_000 + s).min(MAX_TIME) * if h < 0 { -1 } else { 1 }, f))
+            ((0..60).contains(&m) && (0.0..60.0).contains(&arg(2).as_f64()?)).then(|| time_text(((h.abs().min(900) * 60 + m) * 60_000_000 + s).min(MAX_TIME) * if h < 0 { -1 } else { 1 }, f))
         })()),
         "datediff" => int(dt().and_then(|x| Some(x.days()? - Dt::parse(arg(1))?.days()?))),
         "timediff" | "addtime" | "subtime" => {
@@ -1034,7 +1068,7 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
             txt(now.get(11..if f == 0 { 19 } else { 20 + f }).map(String::from))
         }
         "timestamp" => match a.len() {
-            1 => txt(dt().filter(|x| x.days().is_some()).map(|x| Dt { timed: true, ..x }.text())),
+            1 => txt(dt().filter(|x| x.days().is_some() || crate::rare::zero_dates()).map(|x| Dt { timed: true, ..x }.text())),
             // (Not a time: one with a date.)
             _ if text(1).is_some_and(|t| t.len() > 10 && t.as_bytes()[4] == b'-') => Value::Null,
             _ => txt(dt().zip(time_of(arg(1))).and_then(|(x, (t, f))| Dt::at(x.micros()? + t, true, arg(2).as_i128().map_or(x.fsp.max(f), |d| d as usize))).map(|x| x.text())),

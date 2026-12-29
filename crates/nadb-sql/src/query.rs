@@ -1414,6 +1414,7 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             (crate::dates::TIME_BACK, [_, d]) => Some(Kind::Time { fsp: digits(Some(d)) }),
             ("curtime" | "current_time" | "utc_time", a) => Some(Kind::Time { fsp: digits(a.first()) }),
             ("timediff", [x, y, ..]) => Some(Kind::Time { fsp: part(x).max(part(y)) }),
+            ("maketime", [_, _, s]) => of(&Expr::Func("time".into(), vec![s.clone()])),
             ("time" | "sec_to_time" | "maketime", a) => Some(Kind::Time {
                 fsp: a.iter().map(|x| match (of(x), x) {
                     (Some(Kind::Time { fsp } | Kind::DateTime { fsp }), _) => fsp,
@@ -1452,7 +1453,11 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             ("from_unixtime", [x]) => Some(Kind::DateTime {
                 fsp: match x {
                     Expr::Lit(Lit::Num(n)) if !n.contains(['e', 'E']) => n.split_once('.').map_or(0, |(_, f)| f.len().min(6) as u8),
-                    _ => 0,
+                    Expr::Func(n, a) if n == crate::dates::TIME_NUM => digits(a.get(1)),
+                    x => match of(x) {
+                        Some(Kind::Time { fsp } | Kind::DateTime { fsp }) => fsp,
+                        _ => 0,
+                    },
                 },
             }),
             ("date_add" | "date_sub" | "adddate" | "subdate", [x, iv, rest @ ..]) => {
@@ -1584,11 +1589,29 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
         Some(if signs.contains(&Some(64)) && signs.contains(&None) { dec(0) } else { INT })
     };
     // In arithmetic a text is a float, and a date or time the number of its digits.
-    let moment = |e: &Expr| match date_kind(e, sources)? {
-        Kind::Date | Kind::DateTime { fsp: 0 } | Kind::Time { fsp: 0 } => Some(INT),
-        Kind::DateTime { fsp } | Kind::Time { fsp } => Some(dec(fsp)),
-        _ => None,
-    };
+    fn moment(e: &Expr, sources: &Sources) -> Option<Kind> {
+        let of = |x: &Expr| num_kind(x, sources).or_else(|| moment(x, sources));
+        let each: Vec<&Expr> = match e {
+            Expr::Func(n, a) if n == "nullif" => return moment(a.first()?, sources).map(|_| FLOAT),
+            Expr::Func(n, a) if n == "if" => a.iter().skip(1).collect(),
+            Expr::Case { arms, otherwise, .. } => arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect(),
+            e => {
+                return match date_kind(e, sources)? {
+                    Kind::Date | Kind::DateTime { fsp: 0 } | Kind::Time { fsp: 0 } => Some(INT),
+                    Kind::DateTime { fsp } | Kind::Time { fsp } => Some(Kind::Dec { precision: 65, scale: fsp, unsigned: false }),
+                    _ => None,
+                }
+            }
+        };
+        let ks = each.into_iter().filter(|e| !matches!(e, Expr::Lit(Lit::Null))).map(of).collect::<Option<Vec<_>>>()?;
+        ks.into_iter().reduce(|a, b| match (a, b) {
+            (Kind::Dec { scale: x, .. }, Kind::Dec { scale: y, .. }) => Kind::Dec { precision: 65, scale: x.max(y), unsigned: false },
+            (FLOAT, _) | (_, FLOAT) => FLOAT,
+            (d @ Kind::Dec { .. }, _) | (_, d @ Kind::Dec { .. }) => d,
+            (a, _) => a,
+        })
+    }
+    let moment = |e: &Expr| moment(e, sources);
     let part = |e: &Expr| match e {
         Expr::Lit(Lit::Str(_)) => Some(FLOAT),
         e if crate::binfn::is_hex(e) => Some(INT),
@@ -2093,6 +2116,8 @@ fn typed(e: &Expr, sources: &Sources, condition: bool) -> Result<Expr, String> {
     }
     let e = if json { as_conditions(e, true, sources) } else if condition { by_number(e, sources) } else { e.clone() };
     let e = bits_of(e, sources)?;
+    // (WHERE tm: a condition is a number that is not 0.)
+    let e = if condition { moment_number(e, sources, crate::dates::TIME_NUM) } else { e };
     Ok(texts_compared(&as_dates(&as_numbers(&as_json(&as_members(&e, sources), sources), sources), sources)?, sources))
 }
 
@@ -2239,6 +2264,55 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
     dates_in(e, sources).map(subkinds::bare)
 }
 
+fn number_of(e: Expr, k: &Kind, how: &str) -> Expr {
+    let digits = if let Kind::DateTime { fsp } | Kind::Time { fsp } = k { Some(Expr::Lit(Lit::Num(fsp.to_string()))) } else { None };
+    Expr::Func(how.into(), std::iter::once(e).chain(digits).collect())
+}
+
+/// The same of what is a date or time as a whole, for CAST and the windows:
+/// there MySQL has made it a value of its type before.
+pub(crate) fn number_of_moment(e: Expr, sources: &Sources, how: &str) -> Expr {
+    match date_kind(&e, sources) {
+        Some(k) => number_of(e, &k, how),
+        None => e,
+    }
+}
+
+/// A date or time as the number `how` (TIME_NUM, TIME_WHOLE) makes of it. (Of
+/// an IF or CASE each branch by its own type, as MySQL: IF(a, d, dt) + 0 is
+/// 20240101 for the DATE, though as a text it has a time.)
+pub(crate) fn moment_number(e: Expr, sources: &Sources, how: &str) -> Expr {
+    let on = |x: Expr| moment_number(x, sources, how);
+    let e = match e {
+        // (As dates_in left a branch: a DATE made a DATETIME.)
+        Expr::Func(n, mut a) if n == crate::dates::FIT && a.first().is_some_and(|x| date_kind(x, sources).is_some()) => a.swap_remove(0),
+        e => e,
+    };
+    // (NULLIF(d, x) is a text, and as a number that of d.)
+    let kind = match &e {
+        Expr::Func(n, _) if n == "if" => None,
+        Expr::Case { .. } => None,
+        Expr::Func(n, a) if n == "nullif" => a.first().and_then(|x| date_kind(x, sources)),
+        e => date_kind(e, sources),
+    };
+    // (MySQL takes that of a subquery for a DECIMAL, which rounds as such.)
+    let how = if matches!(&e, Expr::Func(n, _) if n == subkinds::OF_QUERY) { crate::dates::TIME_NUM } else { how };
+    match (kind, e) {
+        (Some(k), e) => {
+            let double = matches!(&e, Expr::Func(n, _) if n == "nullif");
+            let x = number_of(e, &k, how);
+            if double { Expr::Cast { e: Box::new(x), ty: "double".into() } } else { x }
+        }
+        (_, Expr::Func(n, mut a)) if n == "if" && a.len() == 3 => {
+            let rest = a.split_off(1);
+            a.extend(rest.into_iter().map(on));
+            Expr::Func(n, a)
+        }
+        (_, Expr::Case { operand, arms, otherwise }) => Expr::Case { operand, arms: arms.into_iter().map(|(w, v)| (w, on(v))).collect(), otherwise: otherwise.map(|x| Box::new(on(*x))) },
+        (_, e) => e,
+    }
+}
+
 fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
     let kind = |e: &Expr| date_kind(e, sources).filter(|k| !matches!(k, Kind::Time { .. }));
     // `strict`: a text that is no date is an error (=, <, ...); elsewhere,
@@ -2300,11 +2374,9 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
     let is_time = |e: &Expr| matches!(date_kind(e, sources), Some(Kind::Time { .. }));
     // (With the type's fractional digits: DATETIME(3) + 0 has three, as
     // MySQL; it had six.)
-    let number = |e: Expr| match date_kind(&e, sources) {
-        Some(Kind::DateTime { fsp } | Kind::Time { fsp }) => Expr::Func(crate::dates::TIME_NUM.into(), vec![e, Expr::Lit(Lit::Num(fsp.to_string()))]),
-        Some(_) => Expr::Func(crate::dates::TIME_NUM.into(), vec![e]),
-        None => e,
-    };
+    let number = |e: Expr| moment_number(e, sources, crate::dates::TIME_NUM);
+    // Where an integer is wanted.
+    let whole = |e: Expr| moment_number(e, sources, crate::dates::TIME_WHOLE);
     // Where only a number will do: a date as above, X'41' as 65.
     let plain = |e: Expr| if crate::binfn::is_hex(&e) { Expr::Binary("+".into(), Box::new(e), Box::new(Expr::Lit(Lit::Num("0".into())))) } else { number(e) };
     Ok(match e {
@@ -2316,6 +2388,9 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                 "<" | "<=" | ">" | ">=" => (a, b) = pair(false, a, b)?,
                 // In sums a date is the number yyyymmdd, a time hhmmss.
                 "+" | "-" | "*" | "/" | "%" | "div" | "mod" => (a, b) = (number(a), number(b)),
+                "|" | "&" | "^" | "<<" | ">>" => (a, b) = (whole(a), whole(b)),
+                // (Is it 0? The text 00:05:00 begins with one.)
+                "and" | "or" | "xor" => (a, b) = (number(a), number(b)),
                 _ => {}
             }
             Expr::Binary(o.clone(), Box::new(a), Box::new(b))
@@ -2393,7 +2468,7 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
             let mut args = all(args)?;
             // A DATE has the time 0:00 (a text "2026-03-01" would not).
             if matches!(n.as_str(), "hour" | "minute" | "second" | "microsecond" | "time" | "time_to_sec" | "extract") {
-                let moved = |x: &Expr| matches!(x, Expr::Func(n, _) if matches!(n.as_str(), "date_add" | "date_sub" | "adddate" | "subdate" | "timestampadd"));
+                let moved = |x: &Expr| matches!(x, Expr::Func(n, _) if matches!(n.as_str(), crate::dates::SIX | "date_add" | "date_sub" | "adddate" | "subdate" | "timestampadd"));
                 if let Some(x) = args.last_mut().filter(|x| kind(x) == Some(Kind::Date) || kind(x).is_none() && moved(x)) {
                     *x = fit(x.clone(), &Kind::DateTime { fsp: 0 })?;
                 }
@@ -2436,7 +2511,7 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                 match x {
                     Expr::Col(..) => true,
                     Expr::Func(n, a) if n == crate::dates::FIT => a.first().is_some_and(keeps_day),
-                    Expr::Func(n, _) => matches!(n.as_str(), "date_add" | "date_sub" | "adddate" | "subdate" | "timestampadd" | "str_to_date" | "addtime" | "subtime" | "convert_tz"),
+                    Expr::Func(n, _) => matches!(n.as_str(), crate::dates::SIX | "date_add" | "date_sub" | "adddate" | "subdate" | "timestampadd" | "str_to_date" | "addtime" | "subtime" | "convert_tz"),
                     _ => false,
                 }
             }
@@ -2460,6 +2535,14 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                     let from = usize::from(n == "if");
                     let rest = args.split_off(from);
                     args.extend(rest.into_iter().map(|x| fit(x, &k)).collect::<Result<Vec<_>, _>>()?);
+                }
+            }
+            // (Of a date it is a date, 0000-00-00 too.)
+            if let ("date" | "timestamp", [x]) = (n.as_str(), args.as_slice()) {
+                match date_kind(x, sources) {
+                    Some(Kind::Date | Kind::DateTime { .. }) if n == "date" => return Ok(Expr::Cast { e: Box::new(x.clone()), ty: "date".into() }),
+                    Some(Kind::DateTime { .. }) => return Ok(x.clone()),
+                    _ => {}
                 }
             }
             // The first, last or largest time is not that of the texts.
@@ -2490,22 +2573,50 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                         }
                     }
                 }
-                "sum" | "avg" => {
+                "sum" | "avg" | "std" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp" => {
                     if let Some(x) = args.pop() {
                         args.push(plain(x));
                     }
                 }
+                // (These make a DOUBLE of it: ROUND of 100000.5 is 100000.)
+                "round" | "floor" | "ceil" | "ceiling" | "truncate" if fraction(args.first(), sources) => {
+                    let x = Box::new(number(std::mem::replace(&mut args[0], Expr::Star)));
+                    args[0] = Expr::Cast { e: x, ty: "double".into() };
+                }
+                // (FIELD(d, 20240101): with a number in it, all are numbers.)
+                "field" if args.iter().any(|x| date_kind(x, sources).is_none() && num_kind(x, sources).is_some()) => args = args.into_iter().map(number).collect(),
                 "abs" | "round" | "floor" | "ceil" | "ceiling" | "truncate" | "mod" | "pow" | "power" | "exp" | "sqrt" | "ln" | "log" | "log2" | "log10" | "sign" | "sec_to_time" => args = args.into_iter().map(plain).collect(),
-                _ => {}
+                "if" if args.len() == 3 => args[0] = number(std::mem::replace(&mut args[0], Expr::Star)),
+                _ => {
+                    // (INTERVAL tm SECOND; that of DAY_HOUR is a text.)
+                    let added = match args.get(2) {
+                        _ if !matches!(n.as_str(), "date_add" | "date_sub" | "adddate" | "subdate") => None,
+                        Some(Expr::Lit(Lit::Str(u))) if u.contains('_') => None,
+                        Some(Expr::Lit(Lit::Str(u))) => Some(u != "second"),
+                        _ => Some(true),
+                    };
+                    args = args.into_iter().enumerate().map(|(i, x)| match if i == 1 && added.is_some() { added } else { crate::funcs::number_wanted(n, i) } {
+                        Some(true) => whole(x),
+                        Some(false) => number(x),
+                        None => x,
+                    }).collect();
+                    if added.is_some() && date_kind(e, sources).is_none() || n == "timestampadd" && date_kind(e, sources).is_none() {
+                        return Ok(Expr::Func(crate::dates::SIX.into(), vec![Expr::Func(n.clone(), args)]));
+                    }
+                }
             }
             Expr::Func(n.clone(), args)
         }
         Expr::Unary(o, a) => {
             let a = go(a)?;
-            Expr::Unary(o, Box::new(if *o == "-" { number(a) } else { a }))
+            Expr::Unary(o, Box::new(match *o {
+                "-" | "not" => number(a),
+                "~" => whole(a),
+                _ => a,
+            }))
         }
         Expr::Like { e, pat, not } => Expr::Like { e: bx(e)?, pat: bx(pat)?, not: *not },
-        Expr::Is { e, what, not } => Expr::Is { e: bx(e)?, what: what.clone(), not: *not },
+        Expr::Is { e, what, not } => Expr::Is { e: if let Lit::Bool(_) = what { Box::new(number(go(e)?)) } else { bx(e)? }, what: what.clone(), not: *not },
         Expr::Case { operand, arms, otherwise } => {
             let k = kind(e);
             // CASE tm WHEN '9:30': all as times (tm IN has the rule).
@@ -2521,7 +2632,7 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
             }
             // CASE d WHEN '2026-3-1': compared as dates too.
             let on = operand.as_ref().and_then(|o| kind(o));
-            let when = |x: &Expr| go(x).and_then(|x| if let Some(k) = &on { fit(x, k) } else { Ok(x) });
+            let when = |x: &Expr| go(x).and_then(|x| if let Some(k) = &on { fit(x, k) } else if operand.is_none() { Ok(number(x)) } else { Ok(x) });
             let one = |x: &Expr| go(x).and_then(|x| if let Some(k) = &k { fit(x, k) } else { Ok(x) });
             Expr::Case {
                 operand: operand.as_ref().map(|o| bx(o)).transpose()?,
@@ -2530,11 +2641,31 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
             }
         }
         Expr::Cast { e, ty } => {
-            let numeric = matches!(crate::eval::cast_kind(ty), Some(Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. }));
-            Expr::Cast { e: if numeric { Box::new(plain(go(e)?)) } else { bx(e)? }, ty: ty.clone() }
+            let k = crate::eval::cast_kind(ty);
+            let numeric = matches!(k, Some(Kind::Dec { .. } | Kind::Float { .. }));
+            // (MySQL reads NULLIF(d, x) and IF(a, d, 5) as texts here, for
+            // an integer only: 2024. Of dates alone each has its own number.)
+            let as_int = |x: Expr| if crate::binfn::is_hex(&x) { plain(x) } else if branches_are_moments(&x, sources) { moment_number(x, sources, crate::dates::TIME_WHOLE) } else { x };
+            Expr::Cast { e: if let Some(Kind::Int { .. }) = k { Box::new(as_int(go(e)?)) } else if numeric { Box::new(plain(go(e)?)) } else { bx(e)? }, ty: ty.clone() }
         }
         other => other.clone(),
     })
+}
+
+/// Is it a date or time, on each branch of an IF or CASE?
+fn branches_are_moments(e: &Expr, sources: &Sources) -> bool {
+    let all = |x: &[&Expr]| x.iter().all(|x| matches!(x, Expr::Lit(Lit::Null)) || branches_are_moments(x, sources));
+    match e {
+        Expr::Func(n, _) if n == "nullif" => false,
+        Expr::Func(n, a) if n == "if" && a.len() == 3 => all(&[&a[1], &a[2]]),
+        Expr::Case { arms, otherwise, .. } => all(&arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect::<Vec<_>>()),
+        e => date_kind(e, sources).is_some(),
+    }
+}
+
+/// Is it a date or time with digits after the second?
+fn fraction(e: Option<&Expr>, sources: &Sources) -> bool {
+    matches!(e.and_then(|e| date_kind(e, sources)), Some(Kind::Time { fsp } | Kind::DateTime { fsp }) if fsp > 0)
 }
 
 /// A constant as a TIME(fsp) column stores it; None for what is no time (the
@@ -10640,6 +10771,35 @@ mod tests {
         assert_eq!(rs.rows.iter().map(|r| r[2].to_text().unwrap()).collect::<Vec<_>>(), vec!["PRIMARY", "ue", "ka"]);
         let Stmt::Show(sh) = crate::parse_script("SHOW CREATE TABLE users").unwrap().remove(0).stmt else { panic!() };
         assert!(show_stmt(&sh, &cat, &db, &sess()).unwrap().rows[0][1].to_text().unwrap().starts_with("CREATE TABLE"));
+    }
+
+    /// Where a number is wanted a date is yyyymmdd and a time hhmmss, not the
+    /// digits its text begins with. (All values from MySQL 8.0.45.)
+    #[test]
+    fn dates_where_numbers_are_wanted() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, tm TIME, t3 TIME(3), d DATE, d3 DATETIME(3))").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,'10:00:00','10:00:00.500','2024-01-01','2024-01-01 10:11:12.678'),(2,'00:05:00','-00:00:59.600','2024-01-02','2024-01-31 23:59:59.500'),(3,'11:00:01','11:59:59.999','2024-01-04','2024-01-04 00:00:00')").unwrap();
+        for (sql, want) in [
+            ("SELECT ROUND(STDDEV(tm), 3), ROUND(VAR_SAMP(d), 3) FROM t", "49430.916,2.333"),
+            ("SELECT BIT_AND(tm), BIT_OR(d), BIT_XOR(t3) FROM t", "160,20240111,18446744073709530621"),
+            ("SELECT SUM(tm) OVER (ORDER BY id) a, BIT_OR(d) OVER (ORDER BY id) b FROM t", "100000,20240101 / 100500,20240103 / 210501,20240111"),
+            // A TIME(3) is rounded as a time: -00:00:59.6 is -100, not -60.
+            ("SELECT t3 | 0, ~d, d3 & 255, tm << 1, BIT_COUNT(d) FROM t ORDER BY id", "100001,18446744073689311514,57,200000,14 / 18446744073709551516,18446744073689311513,64,1000,14 / 120000,18446744073689311511,0,220002,13"),
+            ("SELECT CAST(t3 AS SIGNED), CAST(d3 AS SIGNED) FROM t ORDER BY id", "100001,20240101101113 / -100,20240201000000 / 120000,20240104000000"),
+            // 00:05:00 is 500, which is not 0.
+            ("SELECT id FROM t WHERE tm ORDER BY id", "1 / 2 / 3"),
+            ("SELECT IF(tm, 1, 0), tm AND 1, NOT tm, tm IS TRUE FROM t WHERE id = 2", "1,1,0,1"),
+            ("SELECT id FROM t GROUP BY id HAVING MAX(tm) ORDER BY id", "1 / 2 / 3"),
+            ("SELECT ROUND(SIN(d), 6), FORMAT(t3, 1), LEFT('abc', tm), HEX(CHAR(tm)), INTERVAL(tm, 5, 1000) FROM t WHERE id = 1", "0.697397,100,000.5,abc,0186A0,2"),
+            ("SELECT (SELECT MAX(tm) FROM t) + 0, (SELECT MIN(d) FROM t) | 0", "110001,20240101"),
+            ("SELECT IF(id = 1, tm, 5) + 0 FROM t ORDER BY id", "100000 / 5 / 5"),
+            ("SELECT FIELD(d, 1, 20240102) FROM t ORDER BY id", "0 / 2 / 0"),
+            ("SELECT ROUND(t3) FROM t ORDER BY id", "100000 / -60 / 115960"),
+        ] {
+            let got: Vec<String> = q(&db, sql).iter().map(|r| r.join(",")).collect();
+            assert_eq!(got.join(" / "), want, "{}", sql);
+        }
     }
 
     /// ROADMAP M3.4: the math, string and hash functions and the variance

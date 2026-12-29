@@ -1,0 +1,36 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "the commit that adds this receipt",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T08:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, y YEAR)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, 0), (2, 1999)"
+  ],
+  [
+   "A",
+   "SELECT y FROM t ORDER BY id"
+  ],
+  [
+   "A",
+   "SELECT CONCAT(y, 'x'), LENGTH(y), CAST(y AS CHAR) FROM t ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 2 row(s)",
+  "0 / 1999",
+  "0x, 1, 0 / 1999x, 4, 1999"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 2 row(s)",
+  "0 / 1999",
+  "0000x, 4, 0000 / 1999x, 4, 1999"
+ ]
+}

@@ -1,0 +1,48 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "the commit that adds this receipt",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T08:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, d DATE, tm TIME)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, '2024-01-01', '10:00:00'), (2, '2024-01-02', '00:05:00'), (3, '2023-01-01', '00:00:01')"
+  ],
+  [
+   "A",
+   "SELECT GREATEST(d, 5), LEAST(d, 5) FROM t ORDER BY id"
+  ],
+  [
+   "A",
+   "SELECT LAST_DAY(tm) = LAST_DAY(CURDATE()) a, CAST(tm AS YEAR) = YEAR(CURDATE()) b FROM t ORDER BY id"
+  ],
+  [
+   "A",
+   "SELECT id, AVG(IF(id = 1, d, 6)) OVER () a FROM t"
+  ],
+  [
+   "A",
+   "SELECT AVG(IF(id = 1, d, 6)) a FROM t"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 3 row(s)",
+  "5, 2024-01-01 / 5, 2024-01-02 / 5, 2023-01-01",
+  "null, 0 / null, 0 / null, 0",
+  "1, 678.6666666666666 / 2, 678.6666666666666 / 3, 678.6666666666666",
+  "6746704.333333333"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 3 row(s)",
+  "2024-01-01, 2024-01-01 / 2024-01-02, 2024-01-02 / 2023-01-01, 2023-01-01",
+  "1, 1 / 1, 1 / 1, 1",
+  "1, 678.6667 / 2, 678.6667 / 3, 678.6667",
+  "6746704.3333"
+ ]
+}

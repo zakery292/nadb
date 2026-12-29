@@ -339,6 +339,30 @@ pub fn unsigned(name: &str) -> bool {
     matches!(name, "inet_aton" | "uuid_short" | "last_insert_id" | SAME_ID | "crc32" | "bit_and" | "bit_or" | "bit_xor")
 }
 
+/// Is argument `i` of a function a number: Some(true) for an integer,
+/// Some(false) for any, None for another thing? (For a date written there:
+/// MySQL takes the number it is, not the digits its text begins with.)
+pub(crate) fn number_wanted(name: &str, i: usize) -> Option<bool> {
+    let whole = match name {
+        "bit_and" | "bit_or" | "bit_xor" | "bit_count" | "from_days" | "inet_ntoa" | "make_set" | "elt" | "space" | "rand" | "benchmark" => i == 0,
+        "char" => true,
+        "left" | "right" | "repeat" | "lpad" | "rpad" | "week" | "yearweek" | "format" => i == 1,
+        "substr" | "substring" | "mid" | "insert" => i == 1 || i == 2,
+        "locate" | "substring_index" => i == 2,
+        "export_set" => i == 0 || i == 4,
+        "makedate" | "period_add" | "period_diff" => true,
+        "maketime" => i < 2,
+        _ => false,
+    };
+    let any = match name {
+        "sin" | "cos" | "tan" | "cot" | "asin" | "acos" | "atan" | "atan2" | "degrees" | "radians" | "from_unixtime" | "sleep" | "format" => i < 2,
+        "maketime" => i == 2,
+        "interval" => true,
+        _ => false,
+    };
+    if whole { Some(true) } else { any.then_some(false) }
+}
+
 /// A value where MySQL wants an integer (val_int), as its 64 bits: of a
 /// text the digits it begins with, of bytes the number they are.
 pub fn bits(v: &Value) -> Option<u64> {

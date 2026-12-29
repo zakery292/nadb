@@ -469,7 +469,8 @@ impl Plan {
             "ntile" => Vec::new(),
             "nth_value" => args[..1].to_vec(),
             "lag" | "lead" => args.iter().enumerate().filter(|(i, _)| *i != 1).map(|(_, e)| e.clone()).collect(),
-            "sum" | "avg" | "std" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp" => args.iter().map(|e| if members_of(e, sources).is_some() { by_number(e, sources) } else { e.clone() }).collect(),
+            "sum" | "avg" | "std" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp" => args.iter().map(|e| if members_of(e, sources).is_some() { by_number(e, sources) } else { crate::query::number_of_moment(e.clone(), sources, crate::dates::TIME_NUM) }).collect(),
+            "bit_and" | "bit_or" | "bit_xor" => args.iter().map(|e| crate::query::number_of_moment(e.clone(), sources, crate::dates::TIME_WHOLE)).collect(),
             _ => args.iter().filter(|e| !matches!(e, Expr::Star)).cloned().collect(),
         };
         let at: Vec<usize> = taken.iter().map(|e| inner.at(e)).collect();

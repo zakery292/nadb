@@ -5296,6 +5296,7 @@ fn value_json(v: &nadb_sql::value::Value, kind: &nadb_sql::value::Kind) -> Strin
         // 1e-300 is more digits than a number read back may have (it was 0).
         Value::Float(f) if f.is_finite() && *f != 0.0 && !(1e-15..1e15).contains(&f.abs()) => match kind {
             Kind::Float { single: true, .. } => format!("{:e}", *f as f32),
+            _ if f.abs() > 1.0 => nadb_sql::value::double_text(*f),
             _ => format!("{:e}", f),
         },
         Value::Float(f) if f.is_finite() && matches!(kind, Kind::Float { single: true, .. }) => format!("{}", *f as f32),

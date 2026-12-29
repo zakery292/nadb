@@ -96,7 +96,25 @@ impl Marks<'_> {
                 let [x, lo, hi] = self.compared([x, lo, hi], rows);
                 Expr::Between { e: Box::new(x), lo: Box::new(lo), hi: Box::new(hi), not: *not }
             }
+            // (Where a number is wanted: (SELECT tm ...) + 0.)
+            Expr::Binary(o, a, b) => Expr::Binary(o.clone(), Box::new(self.dated(a, rows)), Box::new(self.dated(b, rows))),
+            Expr::Unary(o, a) => Expr::Unary(o, Box::new(self.dated(a, rows))),
+            Expr::Func(n, a) if summed(n) || (0..a.len()).any(|i| crate::funcs::number_wanted(n, i).is_some()) => Expr::Func(n.clone(), a.iter().map(|x| self.dated(x, rows)).collect()),
             _ => e,
+        }
+    }
+
+    /// A subquery that gives a date or time, marked with its type.
+    fn dated(&self, x: &Expr, rows: &Rows) -> Expr {
+        let ty = self.told_type(x, rows).filter(|t| t != TEXT && t != NUMBER && t != WRITTEN);
+        with_type(x.clone(), ty)
+    }
+
+    fn told_type(&self, x: &Expr, rows: &Rows) -> Option<String> {
+        let Expr::Subquery(q) = x else { return None };
+        match place(q) {
+            Some((id, c)) => rows.iter().rev().find(|r| r.0 == id).and_then(|r| r.1.get(c).cloned().flatten()),
+            None => self.types(q).into_iter().next().flatten(),
         }
     }
 
@@ -109,13 +127,7 @@ impl Marks<'_> {
         let all: Vec<&Expr> = all.collect();
         let types: Vec<Option<String>> = all
             .iter()
-            .map(|x| match x {
-                Expr::Subquery(q) => match place(q) {
-                    Some((id, c)) => rows.iter().rev().find(|r| r.0 == id).and_then(|r| r.1.get(c).cloned().flatten()),
-                    None => self.types(q).into_iter().next().flatten(),
-                },
-                _ => None,
-            })
+            .map(|x| self.told_type(x, rows))
             .collect();
         let column = all.iter().any(|x| matches!(x, Expr::Col(..)));
         let types: Vec<_> = types.into_iter().map(|t| if t.as_deref() == Some(WRITTEN) { (!column).then(|| TEXT.into()) } else { t }).collect();
@@ -179,6 +191,11 @@ impl Marks<'_> {
         let (s, c) = locate(self.sources, q.as_deref(), n)?;
         type_name(&Column { kind: Some(self.sources[s].def.columns[c].kind.clone()), ..Column::computed(String::new()) })
     }
+}
+
+/// Functions of numbers that `number_wanted` does not name.
+fn summed(n: &str) -> bool {
+    matches!(n, "sum" | "avg" | "std" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp" | "abs" | "round" | "floor" | "ceil" | "ceiling" | "truncate" | "mod" | "pow" | "power" | "exp" | "sqrt" | "ln" | "log" | "log2" | "log10" | "sign" | "sec_to_time")
 }
 
 fn with_type(x: Expr, ty: Option<String>) -> Expr {

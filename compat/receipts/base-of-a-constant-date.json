@@ -1,0 +1,42 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "the commit that adds this receipt",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T08:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1), (2)"
+  ],
+  [
+   "A",
+   "SELECT OCT(DATE '2024-05-06') v FROM t WHERE id = 1"
+  ],
+  [
+   "A",
+   "SELECT MAX(v) FROM (SELECT id, OCT(DATE '2024-05-06') v FROM t LIMIT 9) q"
+  ],
+  [
+   "A",
+   "SELECT MAX(v) FROM (SELECT id, OCT(DATE '2024-05-06') v FROM t WHERE id = 2 LIMIT 9) q"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 2 row(s)",
+  "3750",
+  "3750",
+  "3750"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 2 row(s)",
+  "3750",
+  "7246",
+  "3750"
+ ]
+}
