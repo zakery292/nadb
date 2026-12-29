@@ -80,6 +80,12 @@ struct Recovery {
 /// A nonce is the node's start (random) above these bits, a count in them.
 const NONCE_BITS: u32 = 24;
 
+/// Is this probe of a node that crashed and does not vote yet? (Else it only
+/// makes itself known.)
+pub fn still_recovers(nonce: u64) -> bool {
+    nonce & ((1 << NONCE_BITS) - 1) != 0
+}
+
 #[derive(Clone, Debug)]
 struct Pending {
     req: RequestId,
@@ -129,6 +135,9 @@ pub struct Node {
     together: BTreeMap<NodeId, u64>,
     /// This start of ours, as the upper bits of its nonces.
     start: u64,
+    /// It votes again because a majority had crashed, not because enough of
+    /// those that had not told it what they know.
+    went_on: bool,
     /// After recovering via probes: never vote for a log older than this.
     vote_bar: (Term, Index),
 
@@ -264,6 +273,7 @@ impl Node {
                 target: None,
             }),
             together: BTreeMap::new(),
+            went_on: false,
             start: 0,
             vote_bar: (0, 0),
             election_due: 0,
@@ -310,6 +320,11 @@ impl Node {
     }
     pub fn is_recovering(&self) -> bool {
         self.recovery.is_some()
+    }
+    /// It crashed with a majority of the group, and goes on with the logs on
+    /// the disks: what was confirmed from memory only may be gone.
+    pub fn went_on(&self) -> bool {
+        self.went_on
     }
     /// Whether a stop that writes everything to disk loses nothing. (Not
     /// while catching up: the bar for its votes is in memory only.)
@@ -610,6 +625,7 @@ impl Node {
         // now that all had time to answer: one that is up knows more.)
         let too = |r: &Recovery| r.replies.iter().filter(|(p, (r, _, _))| *r && self.together.contains_key(p)).count();
         if self.recovery.as_ref().is_some_and(|r| 1 + too(r) >= self.majority()) {
+            self.went_on = true;
             self.recovered();
             return;
         }

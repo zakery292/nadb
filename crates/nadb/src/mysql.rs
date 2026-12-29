@@ -1576,14 +1576,14 @@ impl Drop for Open {
 
 const FULL: (u16, &str) = (1040, "Too many connections");
 /// (1053 is MySQL's for a server that is going down: a client or a proxy
-/// goes to another one.)
+/// goes to another one. The reason, once it is known: waiting.rs.)
 const ALONE: (u16, &str) = (1053, "This node has had no Peacekeeper with a majority for some seconds; try another node");
 
 /// When this node last led or heard from the one that does.
 pub static LED: Led = Led(std::sync::atomic::AtomicU64::new(0));
 /// Longer than an election takes: until then a new client waits, as those
 /// that are connected do.
-const ALONE_AFTER: Duration = Duration::from_secs(3);
+pub const ALONE_AFTER: Duration = Duration::from_secs(3);
 
 pub struct Led(std::sync::atomic::AtomicU64);
 
@@ -1661,7 +1661,8 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
     LED.now();
     for s in l.incoming().flatten() {
         if LED.alone() {
-            refuse(&s, ALONE);
+            let why = crate::waiting::now();
+            refuse(&s, (ALONE.0, if why.is_empty() { ALONE.1 } else { &why }));
             continue;
         }
         if OPEN.load(Ordering::Acquire) >= most {

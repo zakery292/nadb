@@ -32,8 +32,9 @@ reads everything, passwords for the console included (docs/06, part 6).
   A node that got a copy does not vote and cannot lead for 30 s after its start; a new cluster waits for nothing.
 - **When two of three nodes fail at once and one of them has lost its files, the cluster waits and gives no answer,**
   also after all three run again. A write may have been confirmed by just those two, and no node can know. Nothing is
-  thrown away: keep the directory of every node, and start each one with its own files if they are still there. There is
-  no command yet to go on with what is left, and `nadb status` does not say the reason (docs/02, part 5).
+  thrown away: keep the directory of every node, and start each one with its own files if they are still there. `nadb
+  status`, the log and the error to a client say which node crashed and which one is missing. There is no command yet
+  to go on with what is left (docs/02, part 5).
 - **Do not put a node's directory back from a copy.** Not from a backup of the files and not by
   returning a virtual machine to a snapshot: the node has then forgotten what it confirmed, and nothing
   in the directory shows it. Two leaders in one term or lost writes can follow. Start the node with an

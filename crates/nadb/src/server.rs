@@ -388,6 +388,9 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut wrote_at = Instant::now();
     let mut tick_deferred = false;
     let mut heard: BTreeMap<NodeId, Instant> = BTreeMap::new();
+    // Who asked as one that crashed (waiting.rs).
+    let mut crashed: BTreeMap<NodeId, Instant> = BTreeMap::new();
+    let (mut told, mut went_on) = (crate::waiting::Told::default(), false);
     // SQL statements proposed and not yet confirmed (req, reply when confirmed,
     // reply channel), oldest first; and their batches, kept until applied so
     // the next INSERT's duplicate checks see them (pipelining, doc 08 §4b).
@@ -653,6 +656,9 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::Peer { from, link, .. }) if links_now.get(&from) != Some(&link) => {}
             Some(Ev::Peer { from, msg, at, .. }) => {
                 heard.insert(from, Instant::now());
+                if matches!(msg, Message::RecoveryProbe { nonce, .. } if nadb_core::still_recovers(nonce)) {
+                    crashed.insert(from, Instant::now());
+                }
                 crate::room::heard(from);
                 let waited = at.elapsed();
                 if waited >= Duration::from_millis(100) && last_wait_note.elapsed() >= Duration::from_secs(1) {
@@ -2237,6 +2243,19 @@ pub fn serve(opts: ServeOpts) -> ! {
             let led = node.is_leader() || node.leader_hint().and_then(|l| heard.get(&l)).is_some_and(|t| t.elapsed() < Duration::from_secs(1));
             if led {
                 crate::mysql::LED.now();
+                told.led();
+            } else if crate::mysql::LED.quiet() >= crate::mysql::ALONE_AFTER {
+                let new = |m: &BTreeMap<NodeId, Instant>| m.iter().filter(|(_, t)| t.elapsed() < Duration::from_secs(2)).map(|(i, _)| *i).collect::<Vec<_>>();
+                let mut down = new(&crashed);
+                if node.is_recovering() {
+                    down.push(node.id());
+                    down.sort_unstable();
+                }
+                told.waits(&crate::waiting::Seen { me: node.id(), members: &members, heard: new(&heard), crashed: down });
+            }
+            if !went_on && node.went_on() {
+                went_on = true;
+                crate::waiting::went_on();
             }
             crate::accounts::set_in_step(node.kind() == NodeKind::Data && led && (node.is_leader() || apply_q.is_empty()));
         }
@@ -3754,13 +3773,14 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"votes_in_ms\":{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
+        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
         n.id(),
         if n.kind() == NodeKind::Data { "data" } else { "witness" },
         role_name(n),
         n.term(),
         // (After a start: no vote until the promise from before it has run.)
         n.start_wait_left() / 1000,
+        crate::waiting::json(),
         // (Leases that ended while it led: each closed the lock holders.)
         LOCK_LAPSES.load(Ordering::Relaxed),
         n.leader_hint().map(|l| l.to_string()).unwrap_or("null".into()),

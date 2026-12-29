@@ -105,6 +105,7 @@ mod dumpset;
 mod check_beside;
 mod check_page;
 mod uservars;
+mod waiting;
 mod rebuild;
 mod refusal;
 mod zones;
@@ -654,8 +655,16 @@ fn status(c: &[Member]) {
     println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}", "node", "kind", "role", "term", "buffer", "on-disk", "commit", "applied", "tables", "address");
     let mut leader_last = None;
     let rows = glance(c, GLANCE);
-    for (_, r) in &rows {
+    let mut notes: Vec<String> = Vec::new();
+    for (m, r) in &rows {
         if let Ok(r) = r {
+            if let Some(w) = field(r, "waits").filter(|w| !w.is_empty() && !notes.iter().any(|n| n == w)) {
+                notes.push(w.to_string());
+            }
+            if let Some(at) = field(r, "went_on").and_then(|v| v.parse::<u64>().ok()).filter(|at| *at > 0) {
+                let ago = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()).saturating_sub(at);
+                notes.push(format!("Node {}, {} min ago: {}.", m.id, ago / 60, waiting::LOST));
+            }
             if field(r, "role") == Some("peacekeeper") {
                 leader_last = field(r, "last").and_then(|v| v.parse::<u64>().ok());
             }
@@ -678,6 +687,9 @@ fn status(c: &[Member]) {
             }
             Err(e) => println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}  ({})", m.id, if m.kind == nadb_core::NodeKind::Data { "data" } else { "witness" }, "DOWN", "-", "-", "-", "-", "-", "-", m.client_addr(), e),
         }
+    }
+    for said in notes {
+        println!("\n{said}");
     }
 }
 
