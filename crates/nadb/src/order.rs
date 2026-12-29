@@ -35,12 +35,15 @@ pub fn claim(dir: &Path) -> Result<(), String> {
 /// Is there a store with our order? One with another is refused. Reads only.
 pub fn ours(dir: &Path) -> Result<bool, String> {
     let mut known = false;
-    // (A copy of a state may be about to take the store's place.)
-    for d in [&dir.join("store"), &crate::snapshot::incoming_dir(dir), &dir.join("store.old")] {
-        match order_of(d).map_err(|e| format!("{}: {}", d.display(), e))? {
-            Some(OURS) => known = true,
-            Some(other) => return Err(refusal(other)),
-            None => {}
+    // (A copy of a state may be about to take the store's place. A damaged
+    // one says nothing here; start.rs finds that out if it is needed.)
+    for (d, copy) in [("store", false), ("store.incoming", true), ("store.old", true)] {
+        let d = dir.join(d);
+        match order_of(&d) {
+            Ok(Some(OURS)) => known = true,
+            Ok(Some(other)) => return Err(refusal(other)),
+            Err(e) if !copy => return Err(format!("{}: {}", d.display(), e)),
+            _ => {}
         }
     }
     Ok(known)

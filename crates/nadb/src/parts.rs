@@ -17,7 +17,7 @@ use nadb_core::{Index, NodeId, NodeKind};
 use nadb_store::disk::{self, File};
 
 use crate::codec::fnv64;
-use crate::{snapshot, wal};
+use crate::wal;
 
 pub const NODE: &str = "node";
 
@@ -71,9 +71,9 @@ pub fn parts(dir: &Path) -> io::Result<Option<Parts>> {
         return Ok(None);
     }
     let marked = there(NODE)? || wal::vote_says_whole(dir)?;
-    // (An install that was cut off between its two renames: `settle` ends it.)
+    // (With a copy beside it, start.rs says which store it is to be, if any.)
+    let moving = there("store.incoming")? || there("store.old")?;
     let base = wal::load_base(dir)?;
-    let moving = !there("store")? && base.is_some() && snapshot::read_marker(dir) == base;
     let mut gone: Vec<String> = Vec::new();
     for f in parts {
         let need = marked || ["hardstate", "wal", "store"].contains(&f);
@@ -89,7 +89,7 @@ pub fn parts(dir: &Path) -> io::Result<Option<Parts>> {
             gone.push(format!("wal/ from entry {first} on"));
         }
     }
-    if there("store")? {
+    if there("store")? && !moving {
         if !store.join("MANIFEST").try_exists()? {
             gone.push("store/MANIFEST".into());
         } else {

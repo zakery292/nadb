@@ -106,6 +106,7 @@ pub fn complete(dir: &Path, me: NodeId, kind: NodeKind, base: (Index, Term), spe
     wal::save_hard_state(dir, &HardState { term: spent, voted_for: Some(me) })?;
     if kind == NodeKind::Data {
         snapshot::swap(dir)?;
+        snapshot::settled(dir, false)?;
     }
     disk::sync_dir(dir)?;
     fill(dir, me, kind)
@@ -151,9 +152,7 @@ pub fn prepare(dir: &Path, me: &Member, cluster: &[Member], new_cluster: bool) -
             Some(m) => eprintln!("nadb: told that this is a new cluster, but node {} has a log already: getting a copy from the others", m.id),
         }
     }
-    if others.is_empty() {
-        return Err(format!("{} is empty, and there is no other node to ask. For a new cluster start it once with --new-cluster", dir.display()));
-    }
+    crate::start::may_be_empty(dir, others.len(), new_cluster)?;
     begin(dir).map_err(err)?;
     crate::order::claim(dir)?;
     eprintln!("nadb: {} has no data of this node: it does not vote and confirms nothing until it has a copy from the others. (If this is a NEW cluster, start every node once with --new-cluster. Never do that to a node that has lost its files.)", dir.display());

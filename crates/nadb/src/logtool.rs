@@ -10,7 +10,7 @@ use nadb_store::disk;
 use crate::cluster::Member;
 use crate::{field, parts, request_wait, wal};
 
-const RUNNING: &str = "running.lock";
+pub const RUNNING: &str = "running.lock";
 
 /// Held as long as a node or this tool works on `dir`.
 pub fn alone(dir: &Path) -> Result<std::fs::File, String> {
@@ -31,6 +31,12 @@ pub fn show(dir: &Path) -> Result<String, String> {
     let mut out = String::new();
     if !gone.is_empty() {
         out += &format!("MISSING     {} (the node does not start; what follows is only what the rest says)\n", gone.join(", "));
+    }
+    for d in ["store", "store.incoming", "store.old"].iter().filter(|d| **d != "store" && dir.join(d).exists() || **d == "store" && !gone.iter().any(|g| g.starts_with("store"))) {
+        let is = nadb_store::check(&dir.join(d), crate::order::OURS, false).map_or_else(|e| format!("not whole: {e}"), |c| format!("rows up to entry {c}"));
+        if *d != "store" || !is.starts_with("rows") {
+            out += &format!("{d:<11} {is}\n");
+        }
     }
     out += &format!("log base    {} (term {})\nlast entry  {} (term {})\nsynced to   {}\n", l.base.0, l.base.1, l.last.0, l.last.1, l.synced.max(l.last.0));
     match l.damage {
@@ -67,7 +73,11 @@ pub fn cut(dir: &Path, range: &str) -> Result<String, String> {
     let _one = alone(dir)?;
     // (A log that is gone can be given up; without the rest there is no node.)
     let gone = parts::parts(dir).map_err(err)?.map_or(Vec::new(), |p| p.gone);
-    let rest: Vec<String> = gone.into_iter().filter(|g| !g.starts_with("wal")).collect();
+    let mut rest: Vec<String> = gone.into_iter().filter(|g| !g.starts_with("wal")).collect();
+    let good = |d: &str| nadb_store::check(&dir.join(d), crate::order::OURS, false).is_ok();
+    if rest.is_empty() && !["store", "store.incoming", "store.old"].into_iter().any(good) {
+        rest.push("a store that can be opened".into());
+    }
     if !rest.is_empty() {
         return Err(format!("{}: {} missing: giving up entries does not mend that. Nothing was changed", dir.display(), rest.join(", ")));
     }

@@ -191,7 +191,7 @@ pub(crate) fn damaged(what: String) -> io::Error {
 }
 
 /// What is in a log's files. Reading them changes nothing.
-struct Found {
+pub struct Found {
     base: (Index, Term),
     segs: Vec<Segment>,
     entries: Vec<Entry>,
@@ -272,6 +272,14 @@ impl Found {
         Ok(Found { base, segs, entries, bad, torn, remove, mark, marks, cuts, synced })
     }
 
+    pub fn base(&self) -> (Index, Term) {
+        self.base
+    }
+
+    pub fn last(&self) -> (Index, Term) {
+        self.entries.last().map_or(self.base, |e| (e.index, e.term))
+    }
+
     /// Is all of it there that was synced?
     fn whole(&self, dir: &Path) -> io::Result<()> {
         let last = self.base.0 + self.entries.len() as Index;
@@ -291,6 +299,14 @@ impl Found {
         }
         Ok(())
     }
+}
+
+/// The log of a node about to start; an error if any of it is damaged.
+/// Changes nothing.
+pub fn read(dir: &Path) -> io::Result<Found> {
+    let found = Found::read(dir, load_base(dir)?.unwrap_or((0, 0)))?;
+    found.whole(dir)?;
+    Ok(found)
 }
 
 /// What a stopped node's log holds, for `nadb log`. Changes nothing.
@@ -361,14 +377,17 @@ impl Wal {
             disk::sync_dir(&wdir)?;
             disk::sync_dir(dir)?;
         }
-        let base = load_base(dir)?.unwrap_or((0, 0));
+        Self::open_read(dir, seg_limit, read(dir)?)
+    }
+
+    /// Go on with the log that `read` found, and nothing changed since.
+    pub fn open_read(dir: &Path, seg_limit: u64, found: Found) -> io::Result<(Wal, (Index, Term), Vec<Entry>)> {
+        let wdir = dir.join("wal");
         sync_if_there(&base_path(dir))?;
         // (Its name too, before a segment below it goes: after a kill in the
         // middle of its first save and then a power cut there was neither.)
         disk::sync_dir(dir)?;
-        let found = Found::read(dir, base)?;
-        found.whole(dir)?;
-        let Found { mut segs, mut entries, bad, torn, remove, cuts, .. } = found;
+        let Found { base, mut segs, mut entries, bad, torn, remove, cuts, .. } = found;
         let last = base.0 + entries.len() as Index;
         if let Some((path, at, lost)) = &bad {
             eprintln!("nadb: the log ends at entry {}: what is after it ({}, byte {at}) had not been synced yet; cut off", lost - 1, path.display());

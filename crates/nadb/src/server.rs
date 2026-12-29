@@ -172,10 +172,22 @@ pub fn serve(opts: ServeOpts) -> ! {
     let client_addr: BTreeMap<NodeId, String> = opts.cluster.iter().map(|m| (m.id, m.client_addr())).collect();
 
     disk::create_dir_all(&opts.dir).and_then(|_| disk::sync_parent(&opts.dir)).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
+    // Whatever can keep this node from starting is looked at before anything
+    // is written there.
+    let look = || crate::start::look(&opts.dir, me.id, me.kind).unwrap_or_else(|e| die(&e.to_string()));
+    if !opts.dir.join(crate::logtool::RUNNING).exists() {
+        look(); // (or it would get this file)
+    }
     let _one = crate::logtool::alone(&opts.dir).unwrap_or_else(|e| die(&e));
-    // Before anything else is read or written there.
-    crate::order::ours(&opts.dir).unwrap_or_else(|e| die(&format!("{}: {}", opts.dir.display(), e)));
-    crate::rebuild::needs_copy(&opts.dir, me.id, me.kind).unwrap_or_else(|e| die(&e.to_string()));
+    let seen = look();
+    if seen.is_none() {
+        crate::start::may_be_empty(&opts.dir, opts.cluster.len() - 1, opts.new_cluster).unwrap_or_else(|e| die(&e));
+    }
+    for (what, addr) in [("peer port", Some(format!("{ip}:{}", me.peer_port))), ("client port", Some(format!("{ip}:{}", me.client_port))), ("http", opts.http.clone()), ("the MySQL port", opts.mysql.clone())] {
+        if let Some(Err(e)) = addr.as_deref().map(TcpListener::bind) {
+            die(&format!("bind {what} {}: {e}", addr.unwrap_or_default()));
+        }
+    }
     if crate::tls::mode() == crate::tls::Mode::Off {
         eprintln!("nadb: --tls off: everything is sent in the clear");
     } else {
@@ -188,19 +200,13 @@ pub fn serve(opts: ServeOpts) -> ! {
     }
     crate::rebuild::prepare(&opts.dir, &me, &opts.cluster, opts.new_cluster).unwrap_or_else(|e| die(&e));
     crate::room::watch(me.id, &opts.dir, opts.min_free, opts.cluster.iter().filter(|m| m.id != me.id).map(|m| (m.id, m.client_addr())).collect());
-    let hard = wal::load_hard_state(&opts.dir).unwrap_or_else(|e| die(&format!("hard state: {}", e)));
-    let (wal, base, log) = Wal::open(&opts.dir).unwrap_or_else(|e| die(&format!("log: {}", e)));
-    crate::snapshot::settle(&opts.dir, base).unwrap_or_else(|e| die(&format!("snapshot: {}", e)));
+    let seen = seen.or_else(look).unwrap_or_else(|| die(&format!("{} was filled and is empty", opts.dir.display())));
+    let (hard, wal, base, log) = crate::start::open(&opts.dir, me.id, me.kind, wal::SEGMENT_BYTES, seen).unwrap_or_else(|e| die(&format!("{}: {}", opts.dir.display(), e)));
     let start = Instant::now();
     let now = || start.elapsed().as_micros() as u64;
     let seed = random_seed();
     let config = Config { election_timeout: opts.election_ms * 1000, heartbeat: (opts.election_ms * 1000 / 5).min(100_000), ..Config::default() };
     let last = log.last().map_or(base, |e| (e.index, e.term));
-    wal::check_vote(&opts.dir, &hard, last).unwrap_or_else(|e| die(&format!("hard state: {}", e)));
-    let Some(hard) = hard else {
-        die(&format!("{} has data of a node, but no file hardstate (whom it voted for). Nothing was changed, and this node does not start: keep the directory as it is (docs/02-write-path.md, 5)", opts.dir.display()));
-    };
-    crate::parts::seal(&opts.dir, me.id, me.kind).unwrap_or_else(|e| die(&format!("{}: {}", opts.dir.display(), e)));
     let fresh = hard == HardState::default() && log.is_empty() && base.0 == 0;
     let clean = wal::take_clean(&opts.dir, last).unwrap_or_else(|e| die(&format!("the mark of the last stop: {}", e))) && !fresh;
     let mut node = if fresh {
@@ -613,6 +619,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 crate::snapshot::swap(&opts.dir).unwrap_or_else(|e| die(&format!("snapshot swap: {}", e)));
                 store = Store::open(&opts.dir.join("store"), crate::order::options()).unwrap_or_else(|e| die(&format!("store after snapshot: {}", e)));
                 assert_eq!(store.checkpoint(), index, "installed store is not at the snapshot");
+                crate::snapshot::settled(&opts.dir, false).unwrap_or_else(|e| die(&format!("after a snapshot: {}", e)));
                 catalog = None;
                 forget_catalog(&shared_catalog);
                 crate::accounts::changed();

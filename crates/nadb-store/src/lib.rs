@@ -119,6 +119,86 @@ pub fn missing_tables(dir: &Path) -> io::Result<Vec<String>> {
     Ok(gone)
 }
 
+/// What a MANIFEST says, its tables open.
+struct Manifest {
+    checkpoint: Version,
+    horizon: Version,
+    next_file: u64,
+    l0: Vec<Arc<Table>>,
+    levels: Vec<Vec<Arc<Table>>>,
+}
+
+/// None: there is no MANIFEST. Reads only.
+fn read_manifest(dir: &Path, order: u32) -> io::Result<Option<Manifest>> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "MANIFEST is corrupt");
+    let b = match fs::read(dir.join("MANIFEST")) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let w: Vec<u64> = b.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect();
+    if w.first() == Some(&OLD_MANIFEST_MAGIC) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "store is in format 1 (before leveled compaction): wipe this node's data and restore or catch up again"));
+    }
+    if w.first() == Some(&UNNUMBERED_MANIFEST_MAGIC) || w.first() == Some(&MANIFEST_MAGIC) && w.get(1).is_some_and(|o| *o != u64::from(order)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("its keys are in another order (not number {})", order)));
+    }
+    if w.first() != Some(&MANIFEST_MAGIC) {
+        return Err(unknown_format("MANIFEST", w.first().copied(), MANIFEST_MAGIC));
+    }
+    // magic, order, checkpoint, horizon, next_file, nlevels, then per level: n, ids; then the checksum.
+    if b.len() % 8 != 0 || w.len() < 7 || fnv64(&b[..b.len() - 8]) != *w.last().unwrap() {
+        return Err(bad());
+    }
+    let nlevels = w[5] as usize;
+    if nlevels == 0 || nlevels > MAX_LEVELS {
+        return Err(bad());
+    }
+    let mut m = Manifest { checkpoint: w[2], horizon: w[3], next_file: w[4], l0: Vec::new(), levels: Vec::new() };
+    let mut p = 6;
+    for lv in 0..nlevels {
+        let n = *w.get(p).ok_or_else(bad)? as usize;
+        let ids = w.get(p + 1..p + 1 + n).ok_or_else(bad)?;
+        p += 1 + n;
+        let mut tables = Vec::with_capacity(n);
+        for &id in ids {
+            tables.push(Arc::new(open_table(dir, id)?));
+        }
+        if lv == 0 {
+            m.l0 = tables;
+        } else {
+            if tables.windows(2).any(|t| t[0].last_key >= t[1].first_key) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("MANIFEST: level {} tables overlap", lv)));
+            }
+            m.levels.push(tables);
+        }
+    }
+    if p != w.len() - 1 {
+        return Err(bad());
+    }
+    Ok(Some(m))
+}
+
+/// Can the store at `dir` be opened, and up to where does it hold every
+/// write? Changes nothing. `full`: every block is read as well.
+pub fn check(dir: &Path, order: u32, full: bool) -> io::Result<Version> {
+    let no = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+    if !dir.join("MANIFEST").try_exists()? {
+        return Err(no("MANIFEST missing".into()));
+    }
+    let gone = missing_tables(dir)?;
+    if !gone.is_empty() {
+        return Err(no(format!("{} missing", gone.join(", "))));
+    }
+    let m = read_manifest(dir, order)?.ok_or_else(|| no("MANIFEST missing".into()))?;
+    if full {
+        for t in m.l0.iter().chain(m.levels.iter().flatten()) {
+            t.check().map_err(|e| no(format!("{}: {e}", table_path(dir, t.id).file_name().unwrap_or_default().to_string_lossy())))?;
+        }
+    }
+    Ok(m.checkpoint)
+}
+
 impl Default for Options {
     fn default() -> Self {
         Options { mem_limit: 8 << 20, max_tables: 4, history: 100_000, table_size: 32 << 20, level_base: 128 << 20, order: 1 }
@@ -1289,58 +1369,16 @@ impl Store {
             written: 0,
             gaps: Default::default(),
         };
-        let mut named = Vec::new();
-        let bad = || io::Error::new(io::ErrorKind::InvalidData, "MANIFEST is corrupt");
-        match fs::read(dir.join("MANIFEST")) {
-            Ok(b) => {
-                let w: Vec<u64> = b.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect();
-                if w.first() == Some(&OLD_MANIFEST_MAGIC) {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "store is in format 1 (before leveled compaction): wipe this node's data and restore or catch up again"));
-                }
-                if w.first() == Some(&UNNUMBERED_MANIFEST_MAGIC) || w.first() == Some(&MANIFEST_MAGIC) && w.get(1).is_some_and(|o| *o != u64::from(s.opts.order)) {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("its keys are in another order (not number {})", s.opts.order)));
-                }
-                if w.first() != Some(&MANIFEST_MAGIC) {
-                    return Err(unknown_format("MANIFEST", w.first().copied(), MANIFEST_MAGIC));
-                }
-                // magic, order, checkpoint, horizon, next_file, nlevels, then per level: n, ids; then the checksum.
-                if b.len() % 8 != 0 || w.len() < 7 || w[0] != MANIFEST_MAGIC || fnv64(&b[..b.len() - 8]) != *w.last().unwrap() {
-                    return Err(bad());
-                }
-                s.checkpoint = w[2];
-                s.horizon = w[3];
-                s.next_file.store(w[4], AtOrd::SeqCst);
-                let nlevels = w[5] as usize;
-                if nlevels == 0 || nlevels > MAX_LEVELS {
-                    return Err(bad());
-                }
-                let mut p = 6;
-                for lv in 0..nlevels {
-                    let n = *w.get(p).ok_or_else(bad)? as usize;
-                    let ids = w.get(p + 1..p + 1 + n).ok_or_else(bad)?;
-                    p += 1 + n;
-                    let mut tables = Vec::with_capacity(n);
-                    for &id in ids {
-                        named.push(id);
-                        tables.push(Arc::new(open_table(dir, id)?));
-                    }
-                    if lv == 0 {
-                        s.l0 = tables;
-                    } else {
-                        if tables.windows(2).any(|t| t[0].last_key >= t[1].first_key) {
-                            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("MANIFEST: level {} tables overlap", lv)));
-                        }
-                        s.levels.push(tables);
-                    }
-                }
-                if p != w.len() - 1 {
-                    return Err(bad());
-                }
+        match read_manifest(dir, s.opts.order)? {
+            Some(m) => {
+                (s.checkpoint, s.horizon, s.l0) = (m.checkpoint, m.horizon, m.l0);
+                s.next_file.store(m.next_file, AtOrd::SeqCst);
+                s.levels = m.levels;
             }
             // (New: it says at once what order its keys are in.)
-            Err(e) if e.kind() == io::ErrorKind::NotFound => s.write_manifest()?,
-            Err(e) => return Err(e),
+            None => s.write_manifest()?,
         }
+        let named: Vec<u64> = s.l0.iter().chain(s.levels.iter().flatten()).map(|t| t.id).collect();
         // Anything not named by the manifest is a leftover from a crash.
         for ent in fs::read_dir(dir)? {
             let name = ent?.file_name().to_string_lossy().into_owned();

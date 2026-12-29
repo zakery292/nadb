@@ -15,7 +15,7 @@ use nadb_power::{any_fault, read_image, seeds, test_dir, write_image, Disk, Imag
 use nadb_store::{Done, Job, Options, Store};
 
 use crate::parts::{self, Dir};
-use crate::snapshot;
+use crate::{snapshot, start};
 use crate::wal::{self, Wal};
 
 // ---------------------------------------------------------------- the log
@@ -406,17 +406,11 @@ impl Group {
                 // (Cut off in this before it said a word: once more.)
                 crate::rebuild::found(&m.dir, i as NodeId, m.kind)?;
             }
-            if crate::rebuild::needs_copy(&m.dir, i as NodeId, m.kind)? {
-                return Err(std::io::Error::other("its directory is taken for an empty one"));
-            }
-            let hard = wal::load_hard_state(&m.dir)?;
-            let (wal, base, log) = Wal::open_with(&m.dir, seg)?;
-            wal::check_vote(&m.dir, &hard, log.last().map_or(base, |e| (e.index, e.term)))?;
-            snapshot::settle(&m.dir, base)?;
-            let node = if hard == Some(HardState::default()) && log.is_empty() && base.0 == 0 {
+            let (hard, wal, base, log) = open(&m.dir, i as NodeId, m.kind, seg)?;
+            let node = if hard == HardState::default() && log.is_empty() && base.0 == 0 {
                 Node::new(i as NodeId, members, cfg, now, seed)
             } else {
-                Node::restore(i as NodeId, members, cfg, now, seed, hard.unwrap_or_default(), base, log)
+                Node::restore(i as NodeId, members, cfg, now, seed, hard, base, log)
             };
             let store = Store::open(&m.dir.join("store"), opts)?;
             if m.kind == NodeKind::Data && store.checkpoint() < base.0 {
@@ -613,12 +607,12 @@ impl Group {
                             return Ok(());
                         }
                         snapshot::swap(&dir).map_err(io)?;
-                        swapped(&dir);
                         let opts = self.opts.clone();
                         self.installs += 1;
                         let up = self.up(i);
                         up.store = Store::open(&dir.join("store"), opts).map_err(io)?;
                         assert_eq!(up.store.checkpoint(), index, "installed store is not at the snapshot");
+                        snapshot::settled(&dir, true).map_err(io)?;
                         up.install = None;
                         then = Some(Input::SnapshotInstalled { index, term });
                     }
@@ -900,6 +894,12 @@ fn swapped(dir: &Path) {
     }
 }
 
+/// As `serve` opens a directory that is not empty.
+fn open(dir: &Path, id: NodeId, kind: NodeKind, seg: u64) -> std::io::Result<(HardState, Wal, (Index, Term), Vec<Entry>)> {
+    let seen = start::look(dir, id, kind)?.ok_or_else(|| std::io::Error::other("its directory is taken for an empty one"))?;
+    start::open(dir, id, kind, seg, seen)
+}
+
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
 fn rows(s: &Store) -> Rows {
@@ -941,7 +941,7 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
     if seed % 3 > 0 {
         w.install_base((at, 2)).unwrap();
         snapshot::swap(dir).unwrap();
-        swapped(dir);
+        snapshot::settled(dir, true).unwrap();
     } else {
         // Not needed any more: the log had it all, up to the same entry.
         snapshot::drop_copy(dir).unwrap();
@@ -960,13 +960,19 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
     for n in start..=done {
         for _ in 0..4 {
             write_image(dir, &disk.cut(&mut rng));
-            match parts::look(dir, 0, NodeKind::Data) {
-                Ok(Dir::Whole) => {}
-                other => return Err(format!("cut at {n} of {done}: its files are {other:?}")),
+            // (Now and then this start is cut off as well.)
+            if rng.below(3) == 0 {
+                let mut then = Disk::new(&read_image(dir));
+                let r = Recorder::start(dir);
+                open(dir, 0, NodeKind::Data, 1000).map_err(|e| format!("cut at {n} of {done}: {e}"))?;
+                let ops = r.stop();
+                ops[..rng.below(ops.len() as u64 + 1) as usize].iter().for_each(|op| then.apply(op));
+                write_image(dir, &then.cut(&mut rng));
             }
-            let (_, base, es) = Wal::open_with(dir, 1000).map_err(|e| format!("cut at {n} of {done}: log: {e}"))?;
-            snapshot::settle(dir, base).map_err(|e| format!("cut at {n} of {done}: {e}"))?;
-            swapped(dir);
+            let (_, _, base, es) = open(dir, 0, NodeKind::Data, 1000).map_err(|e| format!("cut at {n} of {done}: {e}"))?;
+            if parts::look(dir, 0, NodeKind::Data).ok() != Some(Dir::Whole) {
+                return Err(format!("cut at {n} of {done}: its files are not whole"));
+            }
             let s = Store::open(&dir.join("store"), opts.clone()).map_err(|e| format!("cut at {n} of {done}: store: {e}"))?;
             if nadb_store::order_of(&dir.join("store")).ok().flatten() != Some(opts.order) {
                 return Err(format!("cut at {n} of {done}: the store lost the number of its order"));
@@ -976,6 +982,9 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
                 return Err(format!("cut at {n} of {done}: the store's checkpoint {c} is behind the log base {}", base.0));
             }
             let last = base.0 + es.len() as Index;
+            if last < mine {
+                return Err(format!("cut at {n} of {done}: the log ends at {last}, and it had confirmed up to {mine}"));
+            }
             let whole = (c == old && base.0 < at && olds.contains(&rows(&s))) || news.iter().any(|(i, x)| *i == c && *x == rows(&s));
             if seed % 3 > 0 && c == at && base.0 < at {
                 return Err(format!("cut at {n} of {done}: the copy at {at} is in place, but the log base is {}", base.0));
@@ -1045,13 +1054,10 @@ fn rebuild_seed(seed: u64, dir: &Path) -> Res {
             if !matches!(parts::look(dir, 1, kind), Ok(Dir::Whole)) {
                 return Err(bad("its files are not whole".into()));
             }
-            let hard = wal::load_hard_state(dir).map_err(|e| bad(e.to_string()))?;
-            if hard != Some(HardState { term: 7, voted_for: Some(1) }) {
+            let (hard, _, base, es) = open(dir, 1, kind, 1000).map_err(|e| bad(e.to_string()))?;
+            if hard != (HardState { term: 7, voted_for: Some(1) }) {
                 return Err(bad(format!("its vote is {hard:?}")));
             }
-            let (_, base, es) = Wal::open_with(dir, 1000).map_err(|e| bad(e.to_string()))?;
-            snapshot::settle(dir, base).map_err(|e| bad(e.to_string()))?;
-            swapped(dir);
             let s = Store::open(&dir.join("store"), crate::order::options()).map_err(|e| bad(e.to_string()))?;
             if base != (at, 2) || !es.is_empty() || kind == NodeKind::Data && (s.checkpoint() != at || rows(&s) != whole) {
                 return Err(bad(format!("base {base:?}, {} entries, store at {}", es.len(), s.checkpoint())));

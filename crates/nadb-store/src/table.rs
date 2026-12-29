@@ -645,6 +645,18 @@ impl Table {
         self.first_key.as_slice() <= hi && self.last_key.as_slice() >= lo
     }
 
+    /// Read all of it: is every block as it was written, and every record there?
+    pub(super) fn check(&self) -> io::Result<()> {
+        let mut n = 0;
+        for i in 0..self.index.len() {
+            n += Page::new(self.block_data(i)?)?.len() as u64;
+        }
+        if n != self.count {
+            return Err(corrupt("table has another number of records than its footer says"));
+        }
+        Ok(())
+    }
+
     /// Read up to `want` blocks from block `i` on, as they are on disk, in
     /// one go; gives how many.
     fn read_blocks(&self, i: usize, want: usize, buf: &mut Vec<u8>) -> io::Result<usize> {

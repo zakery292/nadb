@@ -79,6 +79,7 @@ mod rowsec;
 mod tokens;
 mod auth;
 mod snapshot;
+mod start;
 mod sysinfo;
 mod wal;
 mod warnings;
