@@ -1,56 +1,56 @@
-RULES 3
+RULES 4
 d = '2024-05-00'	E|E|E|E|E|E|E	=	-
 d < '2024-05-00'	E|E|E|E|E|E|E	=	-
 d >= '2024-05-00'	E|E|E|E|E|E|E	=	-
 d <=> '2024-05-00'	E|E|E|E|E|E|E	=	-
 '2024-05-00' > d	E|E|E|E|E|E|E	=	-
-d IN ('2024-05-00', '')	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
+d IN ('2024-05-00', '')	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
 NULLIF(d, '2024-05-00')	E|E|E|E|E|E|E	=	-
 LEAST(d, '2024-05-00')	'2024-01-01'|'2024-01-02'|NULL|'2023-05-06'|'0000-00-00'|'0000-00-00'|'2024-02-29'	'2024-01-01'|'2024-01-02'|NULL|'2023-05-06'|E|E|'2024-02-29'	-
 CASE d WHEN '2024-05-00' THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'1'|'1'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
-d BETWEEN '2024-05-00' AND '2024-02-31'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
-d BETWEEN '2024-05-00' AND '0'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
-d BETWEEN '2024-05-00' AND 99999999	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
-NOT (d BETWEEN 'x' AND '2024-05-00')	'1'|'1'|NULL|'1'|'0'|'0'|'1'	E|E|E|E|E|E|E	yyyyEEy
+d BETWEEN '2024-05-00' AND '2024-02-31'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
+d BETWEEN '2024-05-00' AND '0'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
+d BETWEEN '2024-05-00' AND 99999999	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
+NOT (d BETWEEN 'x' AND '2024-05-00')	'1'|'1'|NULL|'1'|'0'|'0'|'1'	E|E|NULL|E|E|E|E	yyyyEEy
 d = '2024-02-31'	E|E|E|E|E|E|E	=	-
 d < '2024-02-31'	E|E|E|E|E|E|E	=	-
 d >= '2024-02-31'	E|E|E|E|E|E|E	=	-
 d <=> '2024-02-31'	E|E|E|E|E|E|E	=	-
 '2024-02-31' > d	E|E|E|E|E|E|E	=	-
-d IN ('2024-02-31', '0')	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
+d IN ('2024-02-31', '0')	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
 NULLIF(d, '2024-02-31')	E|E|E|E|E|E|E	=	-
 LEAST(d, '2024-02-31')	'2024-01-01'|'2024-01-02'|NULL|'2023-05-06'|'0000-00-00'|'0000-00-00'|'2024-02-29'	'2024-01-01'|'2024-01-02'|NULL|'2023-05-06'|E|E|'2024-02-29'	-
 CASE d WHEN '2024-02-31' THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'1'|'1'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
-d BETWEEN '2024-02-31' AND 'x'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
-d BETWEEN '2024-02-31' AND 0	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
-d BETWEEN '2024-02-31' AND 20240101	'1'|'0'|NULL|'1'|'1'|'1'|'0'	E|E|E|E|E|E|E	yEyyyyE
-NOT (d BETWEEN '' AND '2024-02-31')	'1'|'1'|NULL|'1'|'0'|'0'|'1'	E|E|E|E|E|E|E	yyyyEEy
+d BETWEEN '2024-02-31' AND 'x'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
+d BETWEEN '2024-02-31' AND 0	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
+d BETWEEN '2024-02-31' AND 20240101	'1'|'0'|NULL|'1'|'1'|'1'|'0'	'1'|'0'|NULL|'1'|E|E|'0'	yEyyyyE
+NOT (d BETWEEN '' AND '2024-02-31')	'1'|'1'|NULL|'1'|'0'|'0'|'1'	E|E|NULL|E|E|E|E	yyyyEEy
 d = 'x'	E|E|E|E|E|E|E	=	-
 d < 'x'	E|E|E|E|E|E|E	=	-
 d >= 'x'	E|E|E|E|E|E|E	=	-
 d <=> 'x'	E|E|E|E|E|E|E	=	-
 'x' > d	E|E|E|E|E|E|E	=	-
-d IN ('x', 0)	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
+d IN ('x', 0)	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
 NULLIF(d, 'x')	E|E|E|E|E|E|E	=	-
 LEAST(d, 'x')	'2024-01-01'|'2024-01-02'|NULL|'2023-05-06'|'0000-00-00'|'0000-00-00'|'2024-02-29'	'2024-01-01'|'2024-01-02'|NULL|'2023-05-06'|E|E|'2024-02-29'	-
 CASE d WHEN 'x' THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'1'|'1'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
-d BETWEEN 'x' AND ''	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
-d BETWEEN 'x' AND 20240231	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
-d BETWEEN 'x' AND 20240101101112	'1'|'0'|NULL|'1'|'1'|'1'|'0'	E|E|E|E|E|E|E	yEyyyyE
-NOT (d BETWEEN '0' AND 'x')	'1'|'1'|NULL|'1'|'0'|'0'|'1'	E|E|E|E|E|E|E	yyyyEEy
+d BETWEEN 'x' AND ''	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
+d BETWEEN 'x' AND 20240231	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
+d BETWEEN 'x' AND 20240101101112	'1'|'0'|NULL|'1'|'1'|'1'|'0'	'1'|'0'|NULL|'1'|E|E|'0'	yEyyyyE
+NOT (d BETWEEN '0' AND 'x')	'1'|'1'|NULL|'1'|'0'|'0'|'1'	E|E|NULL|E|E|E|E	yyyyEEy
 d = ''	E|E|E|E|E|E|E	=	-
 d < ''	E|E|E|E|E|E|E	=	-
 d >= ''	E|E|E|E|E|E|E	=	-
 d <=> ''	E|E|E|E|E|E|E	=	-
 '' > d	E|E|E|E|E|E|E	=	-
-d IN ('', 20240231)	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
+d IN ('', 20240231)	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
 NULLIF(d, '')	E|E|E|E|E|E|E	=	-
 LEAST(d, '')	''|''|NULL|''|''|''|''	''|''|NULL|''|E|E|''	-
 CASE d WHEN '' THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'1'|'1'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
-d BETWEEN '' AND '0'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
-d BETWEEN '' AND 99999999	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
-d BETWEEN '' AND TRUE	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
-NOT (d BETWEEN 0 AND '')	'1'|'1'|NULL|'1'|'0'|'0'|'1'	E|E|E|E|E|E|E	yyyyEEy
+d BETWEEN '' AND '0'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
+d BETWEEN '' AND 99999999	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
+d BETWEEN '' AND TRUE	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
+NOT (d BETWEEN 0 AND '')	'1'|'1'|NULL|'1'|'0'|'0'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyEEy
 d = '0'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	-
 d < '0'	'0'|'0'|NULL|'0'|'0'|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	-
 d >= '0'	'1'|'1'|NULL|'1'|'1'|'1'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	-
@@ -244,7 +244,7 @@ LEAST(d, tm)	'00:05:00'|'10:00:00'|NULL|'-01:00:00'|'0000-00-00'|'00:00:05'|'00:
 CASE d WHEN tm THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'1'|'1'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
 d BETWEEN tm AND d	'1'|'1'|NULL|'1'|'1'|'1'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 d BETWEEN tm AND m	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
-d BETWEEN tm AND '2024-05-00'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
+d BETWEEN tm AND '2024-05-00'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
 NOT (d BETWEEN s AND tm)	'1'|'1'|NULL|'1'|'0'|'0'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyEEy
 d = d	'1'|'1'|NULL|'1'|'1'|'1'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 d < d	'0'|'0'|NULL|'0'|'0'|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEEE
@@ -257,7 +257,7 @@ LEAST(d, d)	'2024-01-01'|'2024-01-02'|NULL|'2023-05-06'|'0000-00-00'|'0000-00-00
 CASE d WHEN d THEN 1 ELSE 2 END	'1'|'1'|'2'|'1'|'1'|'1'|'1'	'1'|'1'|'2'|'1'|E|E|'1'	-
 d BETWEEN d AND s	'0'|'1'|NULL|'0'|'1'|'1'|'0'	E|'1'|NULL|E|E|E|E	EyyEyyE
 d BETWEEN d AND CONCAT('x', '')	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
-d BETWEEN d AND '2024-02-31'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
+d BETWEEN d AND '2024-02-31'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
 NOT (d BETWEEN i AND d)	'0'|'0'|NULL|'1'|'0'|'0'|'0'	'0'|'0'|NULL|'1'|E|E|'0'	EEyyEEE
 d = s	'0'|'1'|NULL|'0'|'1'|'1'|'0'	'0'|'1'|NULL|'0'|E|E|'0'	EyyEyyE
 d < s	'0'|'0'|NULL|'0'|'0'|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEEE
@@ -282,20 +282,20 @@ NULLIF(d, i)	'2024-01-01'|'2024-01-02'|NULL|'2023-05-06'|NULL|NULL|'2024-02-29'	
 LEAST(d, i)	'2024-01-01'|'0'|NULL|'2023-05-06'|'-5'|'0000-00-00'|'1'	'2024-01-01'|'0'|NULL|'2023-05-06'|E|E|'1'	-
 CASE d WHEN i THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'1'|'1'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
 d BETWEEN i AND m	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
-d BETWEEN i AND '2024-05-00'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
-d BETWEEN i AND ''	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
+d BETWEEN i AND '2024-05-00'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
+d BETWEEN i AND ''	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
 NOT (d BETWEEN CONCAT('x', '') AND i)	'1'|'1'|NULL|'0'|'0'|'0'|'1'	'1'|'1'|NULL|'0'|E|E|'1'	yyyEEEy
 d = m	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
 d < m	'0'|'0'|NULL|'0'|'0'|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEEE
 d >= m	'1'|'1'|NULL|'1'|'1'|'1'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 d <=> m	'0'|'0'|'1'|'0'|'1'|'1'|'0'	'0'|'0'|'1'|'0'|E|E|'0'	EEyEyyE
 m > d	'0'|'0'|NULL|'0'|'0'|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEEE
-d IN (m, '2024-05-00')	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
+d IN (m, '2024-05-00')	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
 NULLIF(d, m)	'2024-01-01'|'2024-01-02'|NULL|'2023-05-06'|NULL|NULL|'2024-02-29'	'2024-01-01'|'2024-01-02'|NULL|'2023-05-06'|E|E|'2024-02-29'	-
 LEAST(d, m)	'2024-01-01'|'0.00'|NULL|'-3.25'|'0.00'|'0000-00-00'|'1.00'	'2024-01-01'|'0.00'|NULL|'-3.25'|E|E|'1.00'	-
 CASE d WHEN m THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'1'|'1'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
 d BETWEEN m AND CONCAT('x', '')	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
-d BETWEEN m AND '2024-02-31'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
+d BETWEEN m AND '2024-02-31'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
 d BETWEEN m AND '0'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
 NOT (d BETWEEN TIME '10:00:00' AND m)	'1'|'1'|NULL|'1'|'0'|'0'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyEEy
 d = CONCAT('x', '')	E|E|E|E|E|E|E	=	EEEEEEE
@@ -303,79 +303,79 @@ d < CONCAT('x', '')	E|E|E|E|E|E|E	=	EEEEEEE
 d >= CONCAT('x', '')	E|E|E|E|E|E|E	=	EEEEEEE
 d <=> CONCAT('x', '')	E|E|E|E|E|E|E	=	EEEEEEE
 CONCAT('x', '') > d	E|E|E|E|E|E|E	=	EEEEEEE
-d IN (CONCAT('x', ''), '2024-02-31')	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
+d IN (CONCAT('x', ''), '2024-02-31')	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
 NULLIF(d, CONCAT('x', ''))	E|E|E|E|E|E|E	=	-
 LEAST(d, CONCAT('x', ''))	'2024-01-01'|'2024-01-02'|NULL|'2023-05-06'|'0000-00-00'|'0000-00-00'|'2024-02-29'	'2024-01-01'|'2024-01-02'|NULL|'2023-05-06'|E|E|'2024-02-29'	-
 CASE d WHEN CONCAT('x', '') THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'1'|'1'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
 d BETWEEN CONCAT('x', '') AND TIME '10:00:00'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
-d BETWEEN CONCAT('x', '') AND 'x'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
+d BETWEEN CONCAT('x', '') AND 'x'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
 d BETWEEN CONCAT('x', '') AND 0	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
-NOT (d BETWEEN '2024-05-00' AND CONCAT('x', ''))	'1'|'1'|NULL|'1'|'0'|'0'|'1'	E|E|E|E|E|E|E	yyyyEEy
+NOT (d BETWEEN '2024-05-00' AND CONCAT('x', ''))	'1'|'1'|NULL|'1'|'0'|'0'|'1'	E|E|NULL|E|E|E|E	yyyyEEy
 d = TIME '10:00:00'	'0'|'0'|NULL|'0'|'0'|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEEE
 d < TIME '10:00:00'	'1'|'1'|NULL|'1'|'1'|'1'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 d >= TIME '10:00:00'	'0'|'0'|NULL|'0'|'0'|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEEE
 d <=> TIME '10:00:00'	'0'|'0'|'0'|'0'|'0'|'0'|'0'	'0'|'0'|'0'|'0'|E|E|'0'	EEEEEEE
 TIME '10:00:00' > d	'1'|'1'|NULL|'1'|'1'|'1'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
-d IN (TIME '10:00:00', 'x')	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
+d IN (TIME '10:00:00', 'x')	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
 NULLIF(d, TIME '10:00:00')	E|E|E|E|E|E|E	=	-
 LEAST(d, TIME '10:00:00')	'10:00:00'|'10:00:00'|NULL|'10:00:00'|'0000-00-00'|'0000-00-00'|'10:00:00'	'10:00:00'|'10:00:00'|NULL|'10:00:00'|E|E|'10:00:00'	-
 CASE d WHEN TIME '10:00:00' THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'1'|'1'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
-d BETWEEN TIME '10:00:00' AND '2024-05-00'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
-d BETWEEN TIME '10:00:00' AND ''	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
+d BETWEEN TIME '10:00:00' AND '2024-05-00'	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
+d BETWEEN TIME '10:00:00' AND ''	'0'|'0'|NULL|'0'|'1'|'1'|'0'	E|E|NULL|E|E|E|E	EEyEyyE
 d BETWEEN TIME '10:00:00' AND 20240231	'0'|'0'|NULL|'0'|'1'|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
-NOT (d BETWEEN '2024-02-31' AND TIME '10:00:00')	'1'|'1'|NULL|'1'|'0'|'0'|'1'	E|E|E|E|E|E|E	yyyyEEy
+NOT (d BETWEEN '2024-02-31' AND TIME '10:00:00')	'1'|'1'|NULL|'1'|'0'|'0'|'1'	E|E|NULL|E|E|E|E	yyyyEEy
 d3 = '2024-05-00'	E|E|E|E|E|E|E	=	-
 d3 < '2024-05-00'	E|E|E|E|E|E|E	=	-
 d3 >= '2024-05-00'	E|E|E|E|E|E|E	=	-
 d3 <=> '2024-05-00'	E|E|E|E|E|E|E	=	-
 '2024-05-00' > d3	E|E|E|E|E|E|E	=	-
-d3 IN ('2024-05-00', '')	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
+d3 IN ('2024-05-00', '')	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
 NULLIF(d3, '2024-05-00')	E|E|E|E|E|E|E	=	-
 LEAST(d3, '2024-05-00')	'2024-01-01 10:11:12.600'|'2024-01-01 00:00:00.000'|NULL|'2024-01-01 10:00:00.000'|'2024-05-00'|NULL|'2001-03-02 10:00:00.000'	'2024-01-01 10:11:12.600'|'2024-01-01 00:00:00.000'|NULL|'2024-01-01 10:00:00.000'|E|E|'2001-03-02 10:00:00.000'	-
 CASE d3 WHEN '2024-05-00' THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
-d3 BETWEEN '2024-05-00' AND '2024-02-31'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
-d3 BETWEEN '2024-05-00' AND '0'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
-d3 BETWEEN '2024-05-00' AND 99999999	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
-NOT (d3 BETWEEN 'x' AND '2024-05-00')	'1'|'1'|NULL|'1'|'1'|NULL|'1'	E|E|E|E|E|E|E	yyyyyyy
+d3 BETWEEN '2024-05-00' AND '2024-02-31'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
+d3 BETWEEN '2024-05-00' AND '0'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
+d3 BETWEEN '2024-05-00' AND 99999999	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
+NOT (d3 BETWEEN 'x' AND '2024-05-00')	'1'|'1'|NULL|'1'|'1'|NULL|'1'	E|E|NULL|E|E|E|E	yyyyyyy
 d3 = '2024-02-31'	E|E|E|E|E|E|E	=	-
 d3 < '2024-02-31'	E|E|E|E|E|E|E	=	-
 d3 >= '2024-02-31'	E|E|E|E|E|E|E	=	-
 d3 <=> '2024-02-31'	E|E|E|E|E|E|E	=	-
 '2024-02-31' > d3	E|E|E|E|E|E|E	=	-
-d3 IN ('2024-02-31', '0')	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
+d3 IN ('2024-02-31', '0')	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
 NULLIF(d3, '2024-02-31')	E|E|E|E|E|E|E	=	-
 LEAST(d3, '2024-02-31')	'2024-01-01 10:11:12.600'|'2024-01-01 00:00:00.000'|NULL|'2024-01-01 10:00:00.000'|'2024-02-31'|NULL|'2001-03-02 10:00:00.000'	'2024-01-01 10:11:12.600'|'2024-01-01 00:00:00.000'|NULL|'2024-01-01 10:00:00.000'|E|E|'2001-03-02 10:00:00.000'	-
 CASE d3 WHEN '2024-02-31' THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
-d3 BETWEEN '2024-02-31' AND 'x'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
-d3 BETWEEN '2024-02-31' AND 0	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
-d3 BETWEEN '2024-02-31' AND 20240101	'0'|'1'|NULL|'0'|'0'|NULL|'1'	E|E|E|E|E|E|E	EyyEEyy
-NOT (d3 BETWEEN '' AND '2024-02-31')	'1'|'1'|NULL|'1'|'1'|NULL|'1'	E|E|E|E|E|E|E	yyyyyyy
+d3 BETWEEN '2024-02-31' AND 'x'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
+d3 BETWEEN '2024-02-31' AND 0	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
+d3 BETWEEN '2024-02-31' AND 20240101	'0'|'1'|NULL|'0'|'0'|NULL|'1'	'0'|'1'|NULL|'0'|E|E|'1'	EyyEEyy
+NOT (d3 BETWEEN '' AND '2024-02-31')	'1'|'1'|NULL|'1'|'1'|NULL|'1'	E|E|NULL|E|E|E|E	yyyyyyy
 d3 = 'x'	E|E|E|E|E|E|E	=	-
 d3 < 'x'	E|E|E|E|E|E|E	=	-
 d3 >= 'x'	E|E|E|E|E|E|E	=	-
 d3 <=> 'x'	E|E|E|E|E|E|E	=	-
 'x' > d3	E|E|E|E|E|E|E	=	-
-d3 IN ('x', 0)	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
+d3 IN ('x', 0)	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
 NULLIF(d3, 'x')	E|E|E|E|E|E|E	=	-
 LEAST(d3, 'x')	'2024-01-01 10:11:12.600'|'2024-01-01 00:00:00.000'|NULL|'2024-01-01 10:00:00.000'|'2024-05-13 00:00:00.000'|NULL|'2001-03-02 10:00:00.000'	'2024-01-01 10:11:12.600'|'2024-01-01 00:00:00.000'|NULL|'2024-01-01 10:00:00.000'|E|E|'2001-03-02 10:00:00.000'	-
 CASE d3 WHEN 'x' THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
-d3 BETWEEN 'x' AND ''	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
-d3 BETWEEN 'x' AND 20240231	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
-d3 BETWEEN 'x' AND 20240101101112	'0'|'1'|NULL|'1'|'0'|NULL|'1'	E|E|E|E|E|E|E	EyyyEyy
-NOT (d3 BETWEEN '0' AND 'x')	'1'|'1'|NULL|'1'|'1'|NULL|'1'	E|E|E|E|E|E|E	yyyyyyy
+d3 BETWEEN 'x' AND ''	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
+d3 BETWEEN 'x' AND 20240231	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
+d3 BETWEEN 'x' AND 20240101101112	'0'|'1'|NULL|'1'|'0'|NULL|'1'	'0'|'1'|NULL|'1'|E|E|'1'	EyyyEyy
+NOT (d3 BETWEEN '0' AND 'x')	'1'|'1'|NULL|'1'|'1'|NULL|'1'	E|E|NULL|E|E|E|E	yyyyyyy
 d3 = ''	E|E|E|E|E|E|E	=	-
 d3 < ''	E|E|E|E|E|E|E	=	-
 d3 >= ''	E|E|E|E|E|E|E	=	-
 d3 <=> ''	E|E|E|E|E|E|E	=	-
 '' > d3	E|E|E|E|E|E|E	=	-
-d3 IN ('', 20240231)	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
+d3 IN ('', 20240231)	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
 NULLIF(d3, '')	E|E|E|E|E|E|E	=	-
 LEAST(d3, '')	''|''|NULL|''|''|NULL|''	''|''|NULL|''|E|E|''	-
 CASE d3 WHEN '' THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
-d3 BETWEEN '' AND '0'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
-d3 BETWEEN '' AND 99999999	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
-d3 BETWEEN '' AND TRUE	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
-NOT (d3 BETWEEN 0 AND '')	'1'|'1'|NULL|'1'|'1'|NULL|'1'	E|E|E|E|E|E|E	yyyyyyy
+d3 BETWEEN '' AND '0'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
+d3 BETWEEN '' AND 99999999	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
+d3 BETWEEN '' AND TRUE	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
+NOT (d3 BETWEEN 0 AND '')	'1'|'1'|NULL|'1'|'1'|NULL|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 d3 = '0'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	-
 d3 < '0'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	-
 d3 >= '0'	'1'|'1'|NULL|'1'|'1'|NULL|'1'	'1'|'1'|NULL|'1'|E|E|'1'	-
@@ -569,7 +569,7 @@ LEAST(d3, tm)	'00:05:00'|'10:00:00'|NULL|'-01:00:00'|'2024-05-13 00:00:00.000'|N
 CASE d3 WHEN tm THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
 d3 BETWEEN tm AND d	'0'|'1'|NULL|'0'|'0'|NULL|'1'	'0'|'1'|NULL|'0'|E|E|'1'	EyyEEyy
 d3 BETWEEN tm AND m	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
-d3 BETWEEN tm AND '2024-05-00'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
+d3 BETWEEN tm AND '2024-05-00'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
 NOT (d3 BETWEEN s AND tm)	'1'|'1'|NULL|'1'|'1'|NULL|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 d3 = d	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
 d3 < d	'0'|'1'|NULL|'0'|'0'|NULL|'1'	'0'|'1'|NULL|'0'|E|E|'1'	EyyEEyy
@@ -582,7 +582,7 @@ LEAST(d3, d)	'2024-01-01 00:00:00.000'|'2024-01-01 00:00:00.000'|NULL|'2023-05-0
 CASE d3 WHEN d THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
 d3 BETWEEN d AND s	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|'0'|NULL|E|E|E|E	EEyEEyE
 d3 BETWEEN d AND CONCAT('x', '')	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
-d3 BETWEEN d AND '2024-02-31'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
+d3 BETWEEN d AND '2024-02-31'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
 NOT (d3 BETWEEN i AND d)	'1'|'0'|NULL|'1'|'1'|NULL|'0'	'1'|'0'|NULL|'1'|E|E|'0'	yEyyyyE
 d3 = s	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
 d3 < s	'0'|'1'|NULL|'0'|'0'|NULL|'0'	'0'|'1'|NULL|'0'|E|E|'0'	EyyEEyE
@@ -607,20 +607,20 @@ NULLIF(d3, i)	'2024-01-01 10:11:12.600'|'2024-01-01 00:00:00.000'|NULL|'2024-01-
 LEAST(d3, i)	'2024-01-01 10:11:12.600'|'0'|NULL|'2024-01-01 10:00:00.000'|'-5'|NULL|'1'	'2024-01-01 10:11:12.600'|'0'|NULL|'2024-01-01 10:00:00.000'|E|E|'1'	-
 CASE d3 WHEN i THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
 d3 BETWEEN i AND m	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
-d3 BETWEEN i AND '2024-05-00'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
-d3 BETWEEN i AND ''	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
+d3 BETWEEN i AND '2024-05-00'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
+d3 BETWEEN i AND ''	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
 NOT (d3 BETWEEN CONCAT('x', '') AND i)	'1'|'1'|NULL|'1'|'1'|NULL|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 d3 = m	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
 d3 < m	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
 d3 >= m	'1'|'1'|NULL|'1'|'1'|NULL|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 d3 <=> m	'0'|'0'|'1'|'0'|'0'|'0'|'0'	'0'|'0'|'1'|'0'|E|E|'0'	EEyEEEE
 m > d3	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
-d3 IN (m, '2024-05-00')	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
+d3 IN (m, '2024-05-00')	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
 NULLIF(d3, m)	'2024-01-01 10:11:12.600'|'2024-01-01 00:00:00.000'|NULL|'2024-01-01 10:00:00.000'|'2024-05-13 00:00:00.000'|NULL|'2001-03-02 10:00:00.000'	'2024-01-01 10:11:12.600'|'2024-01-01 00:00:00.000'|NULL|'2024-01-01 10:00:00.000'|E|E|'2001-03-02 10:00:00.000'	-
 LEAST(d3, m)	'2024-01-01 10:11:12.600'|'0.00'|NULL|'-3.25'|'0.00'|NULL|'1.00'	'2024-01-01 10:11:12.600'|'0.00'|NULL|'-3.25'|E|E|'1.00'	-
 CASE d3 WHEN m THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
 d3 BETWEEN m AND CONCAT('x', '')	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
-d3 BETWEEN m AND '2024-02-31'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
+d3 BETWEEN m AND '2024-02-31'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
 d3 BETWEEN m AND '0'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
 NOT (d3 BETWEEN TIME '10:00:00' AND m)	'1'|'1'|NULL|'1'|'1'|NULL|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 d3 = CONCAT('x', '')	E|E|E|E|E|E|E	=	EEEEEEE
@@ -628,79 +628,79 @@ d3 < CONCAT('x', '')	E|E|E|E|E|E|E	=	EEEEEEE
 d3 >= CONCAT('x', '')	E|E|E|E|E|E|E	=	EEEEEEE
 d3 <=> CONCAT('x', '')	E|E|E|E|E|E|E	=	EEEEEEE
 CONCAT('x', '') > d3	E|E|E|E|E|E|E	=	EEEEEEE
-d3 IN (CONCAT('x', ''), '2024-02-31')	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
+d3 IN (CONCAT('x', ''), '2024-02-31')	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
 NULLIF(d3, CONCAT('x', ''))	E|E|E|E|E|E|E	=	-
 LEAST(d3, CONCAT('x', ''))	'2024-01-01 10:11:12.600'|'2024-01-01 00:00:00.000'|NULL|'2024-01-01 10:00:00.000'|'2024-05-13 00:00:00.000'|NULL|'2001-03-02 10:00:00.000'	'2024-01-01 10:11:12.600'|'2024-01-01 00:00:00.000'|NULL|'2024-01-01 10:00:00.000'|E|E|'2001-03-02 10:00:00.000'	-
 CASE d3 WHEN CONCAT('x', '') THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
 d3 BETWEEN CONCAT('x', '') AND TIME '10:00:00'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
-d3 BETWEEN CONCAT('x', '') AND 'x'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
+d3 BETWEEN CONCAT('x', '') AND 'x'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
 d3 BETWEEN CONCAT('x', '') AND 0	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
-NOT (d3 BETWEEN '2024-05-00' AND CONCAT('x', ''))	'1'|'1'|NULL|'1'|'1'|NULL|'1'	E|E|E|E|E|E|E	yyyyyyy
+NOT (d3 BETWEEN '2024-05-00' AND CONCAT('x', ''))	'1'|'1'|NULL|'1'|'1'|NULL|'1'	E|E|NULL|E|E|E|E	yyyyyyy
 d3 = TIME '10:00:00'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
 d3 < TIME '10:00:00'	'1'|'1'|NULL|'1'|'1'|NULL|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 d3 >= TIME '10:00:00'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
 d3 <=> TIME '10:00:00'	'0'|'0'|'0'|'0'|'0'|'0'|'0'	'0'|'0'|'0'|'0'|E|E|'0'	EEEEEEE
 TIME '10:00:00' > d3	'1'|'1'|NULL|'1'|'1'|NULL|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
-d3 IN (TIME '10:00:00', 'x')	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
+d3 IN (TIME '10:00:00', 'x')	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
 NULLIF(d3, TIME '10:00:00')	E|E|E|E|E|E|E	=	-
 LEAST(d3, TIME '10:00:00')	'10:00:00'|'10:00:00'|NULL|'10:00:00'|'10:00:00'|NULL|'10:00:00'	'10:00:00'|'10:00:00'|NULL|'10:00:00'|E|E|'10:00:00'	-
 CASE d3 WHEN TIME '10:00:00' THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
-d3 BETWEEN TIME '10:00:00' AND '2024-05-00'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
-d3 BETWEEN TIME '10:00:00' AND ''	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|E|E|E|E|E	EEyEEyE
+d3 BETWEEN TIME '10:00:00' AND '2024-05-00'	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
+d3 BETWEEN TIME '10:00:00' AND ''	'0'|'0'|NULL|'0'|'0'|NULL|'0'	E|E|NULL|E|E|E|E	EEyEEyE
 d3 BETWEEN TIME '10:00:00' AND 20240231	'0'|'0'|NULL|'0'|'0'|NULL|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEEyE
-NOT (d3 BETWEEN '2024-02-31' AND TIME '10:00:00')	'1'|'1'|NULL|'1'|'1'|NULL|'1'	E|E|E|E|E|E|E	yyyyyyy
+NOT (d3 BETWEEN '2024-02-31' AND TIME '10:00:00')	'1'|'1'|NULL|'1'|'1'|NULL|'1'	E|E|NULL|E|E|E|E	yyyyyyy
 ts = '2024-05-00'	E|E|E|E|E|E|E	=	-
 ts < '2024-05-00'	E|E|E|E|E|E|E	=	-
 ts >= '2024-05-00'	E|E|E|E|E|E|E	=	-
 ts <=> '2024-05-00'	E|E|E|E|E|E|E	=	-
 '2024-05-00' > ts	E|E|E|E|E|E|E	=	-
-ts IN ('2024-05-00', '')	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
+ts IN ('2024-05-00', '')	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
 NULLIF(ts, '2024-05-00')	E|E|E|E|E|E|E	=	-
 LEAST(ts, '2024-05-00')	'2024-01-01 10:11:12'|'2024-05-00'|NULL|'2024-02-29 00:00:00'|NULL|'2001-03-02 00:00:00'|'2024-03-01 00:00:00'	'2024-01-01 10:11:12'|'2024-05-00'|NULL|'2024-02-29 00:00:00'|E|E|'2024-03-01 00:00:00'	-
 CASE ts WHEN '2024-05-00' THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
-ts BETWEEN '2024-05-00' AND '2024-02-31'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
-ts BETWEEN '2024-05-00' AND '0'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
-ts BETWEEN '2024-05-00' AND 99999999	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
-NOT (ts BETWEEN 'x' AND '2024-05-00')	'1'|'1'|NULL|'1'|NULL|'1'|'1'	E|E|E|E|E|E|E	yyyyyyy
+ts BETWEEN '2024-05-00' AND '2024-02-31'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
+ts BETWEEN '2024-05-00' AND '0'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
+ts BETWEEN '2024-05-00' AND 99999999	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
+NOT (ts BETWEEN 'x' AND '2024-05-00')	'1'|'1'|NULL|'1'|NULL|'1'|'1'	E|E|NULL|E|E|E|E	yyyyyyy
 ts = '2024-02-31'	E|E|E|E|E|E|E	=	-
 ts < '2024-02-31'	E|E|E|E|E|E|E	=	-
 ts >= '2024-02-31'	E|E|E|E|E|E|E	=	-
 ts <=> '2024-02-31'	E|E|E|E|E|E|E	=	-
 '2024-02-31' > ts	E|E|E|E|E|E|E	=	-
-ts IN ('2024-02-31', '0')	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
+ts IN ('2024-02-31', '0')	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
 NULLIF(ts, '2024-02-31')	E|E|E|E|E|E|E	=	-
 LEAST(ts, '2024-02-31')	'2024-01-01 10:11:12'|'2024-02-31'|NULL|'2024-02-29 00:00:00'|NULL|'2001-03-02 00:00:00'|'2024-02-31'	'2024-01-01 10:11:12'|'2024-02-31'|NULL|'2024-02-29 00:00:00'|E|E|'2024-02-31'	-
 CASE ts WHEN '2024-02-31' THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
-ts BETWEEN '2024-02-31' AND 'x'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
-ts BETWEEN '2024-02-31' AND 0	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
-ts BETWEEN '2024-02-31' AND 20240101	'0'|'0'|NULL|'0'|NULL|'1'|'0'	E|E|E|E|E|E|E	EEyEyyE
-NOT (ts BETWEEN '' AND '2024-02-31')	'1'|'1'|NULL|'1'|NULL|'1'|'1'	E|E|E|E|E|E|E	yyyyyyy
+ts BETWEEN '2024-02-31' AND 'x'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
+ts BETWEEN '2024-02-31' AND 0	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
+ts BETWEEN '2024-02-31' AND 20240101	'0'|'0'|NULL|'0'|NULL|'1'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
+NOT (ts BETWEEN '' AND '2024-02-31')	'1'|'1'|NULL|'1'|NULL|'1'|'1'	E|E|NULL|E|E|E|E	yyyyyyy
 ts = 'x'	E|E|E|E|E|E|E	=	-
 ts < 'x'	E|E|E|E|E|E|E	=	-
 ts >= 'x'	E|E|E|E|E|E|E	=	-
 ts <=> 'x'	E|E|E|E|E|E|E	=	-
 'x' > ts	E|E|E|E|E|E|E	=	-
-ts IN ('x', 0)	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
+ts IN ('x', 0)	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
 NULLIF(ts, 'x')	E|E|E|E|E|E|E	=	-
 LEAST(ts, 'x')	'2024-01-01 10:11:12'|'2024-05-13 00:00:00'|NULL|'2024-02-29 00:00:00'|NULL|'2001-03-02 00:00:00'|'2024-03-01 00:00:00'	'2024-01-01 10:11:12'|'2024-05-13 00:00:00'|NULL|'2024-02-29 00:00:00'|E|E|'2024-03-01 00:00:00'	-
 CASE ts WHEN 'x' THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
-ts BETWEEN 'x' AND ''	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
-ts BETWEEN 'x' AND 20240231	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
-ts BETWEEN 'x' AND 20240101101112	'1'|'0'|NULL|'0'|NULL|'1'|'0'	E|E|E|E|E|E|E	yEyEyyE
-NOT (ts BETWEEN '0' AND 'x')	'1'|'1'|NULL|'1'|NULL|'1'|'1'	E|E|E|E|E|E|E	yyyyyyy
+ts BETWEEN 'x' AND ''	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
+ts BETWEEN 'x' AND 20240231	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
+ts BETWEEN 'x' AND 20240101101112	'1'|'0'|NULL|'0'|NULL|'1'|'0'	'1'|'0'|NULL|'0'|E|E|'0'	yEyEyyE
+NOT (ts BETWEEN '0' AND 'x')	'1'|'1'|NULL|'1'|NULL|'1'|'1'	E|E|NULL|E|E|E|E	yyyyyyy
 ts = ''	E|E|E|E|E|E|E	=	-
 ts < ''	E|E|E|E|E|E|E	=	-
 ts >= ''	E|E|E|E|E|E|E	=	-
 ts <=> ''	E|E|E|E|E|E|E	=	-
 '' > ts	E|E|E|E|E|E|E	=	-
-ts IN ('', 20240231)	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
+ts IN ('', 20240231)	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
 NULLIF(ts, '')	E|E|E|E|E|E|E	=	-
 LEAST(ts, '')	''|''|NULL|''|NULL|''|''	''|''|NULL|''|E|E|''	-
 CASE ts WHEN '' THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
-ts BETWEEN '' AND '0'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
-ts BETWEEN '' AND 99999999	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
-ts BETWEEN '' AND TRUE	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
-NOT (ts BETWEEN 0 AND '')	'1'|'1'|NULL|'1'|NULL|'1'|'1'	E|E|E|E|E|E|E	yyyyyyy
+ts BETWEEN '' AND '0'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
+ts BETWEEN '' AND 99999999	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
+ts BETWEEN '' AND TRUE	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
+NOT (ts BETWEEN 0 AND '')	'1'|'1'|NULL|'1'|NULL|'1'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 ts = '0'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	-
 ts < '0'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	-
 ts >= '0'	'1'|'1'|NULL|'1'|NULL|'1'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	-
@@ -894,7 +894,7 @@ LEAST(ts, tm)	'00:05:00'|'10:00:00'|NULL|'-01:00:00'|NULL|'00:00:05'|'00:00:00'	
 CASE ts WHEN tm THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
 ts BETWEEN tm AND d	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
 ts BETWEEN tm AND m	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
-ts BETWEEN tm AND '2024-05-00'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
+ts BETWEEN tm AND '2024-05-00'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
 NOT (ts BETWEEN s AND tm)	'1'|'1'|NULL|'1'|NULL|'1'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 ts = d	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
 ts < d	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
@@ -907,7 +907,7 @@ LEAST(ts, d)	'2024-01-01 00:00:00'|'2024-01-02 00:00:00'|NULL|'2023-05-06 00:00:
 CASE ts WHEN d THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
 ts BETWEEN d AND s	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|'0'|NULL|E|E|E|E	EEyEyEE
 ts BETWEEN d AND CONCAT('x', '')	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
-ts BETWEEN d AND '2024-02-31'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
+ts BETWEEN d AND '2024-02-31'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
 NOT (ts BETWEEN i AND d)	'1'|'1'|NULL|'1'|NULL|'1'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 ts = s	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
 ts < s	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
@@ -932,20 +932,20 @@ NULLIF(ts, i)	'2024-01-01 10:11:12'|'2024-05-13 00:00:00'|NULL|'2024-02-29 00:00
 LEAST(ts, i)	'2024-01-01 10:11:12'|'0'|NULL|'2024-02-29 00:00:00'|NULL|'2001-03-02 00:00:00'|'1'	'2024-01-01 10:11:12'|'0'|NULL|'2024-02-29 00:00:00'|E|E|'1'	-
 CASE ts WHEN i THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
 ts BETWEEN i AND m	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
-ts BETWEEN i AND '2024-05-00'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
-ts BETWEEN i AND ''	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
+ts BETWEEN i AND '2024-05-00'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
+ts BETWEEN i AND ''	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
 NOT (ts BETWEEN CONCAT('x', '') AND i)	'1'|'1'|NULL|'1'|NULL|'1'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 ts = m	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
 ts < m	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
 ts >= m	'1'|'1'|NULL|'1'|NULL|'1'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 ts <=> m	'0'|'0'|'1'|'0'|'0'|'0'|'0'	'0'|'0'|'1'|'0'|E|E|'0'	EEyEEEE
 m > ts	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
-ts IN (m, '2024-05-00')	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
+ts IN (m, '2024-05-00')	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
 NULLIF(ts, m)	'2024-01-01 10:11:12'|'2024-05-13 00:00:00'|NULL|'2024-02-29 00:00:00'|NULL|'2001-03-02 00:00:00'|'2024-03-01 00:00:00'	'2024-01-01 10:11:12'|'2024-05-13 00:00:00'|NULL|'2024-02-29 00:00:00'|E|E|'2024-03-01 00:00:00'	-
 LEAST(ts, m)	'2024-01-01 10:11:12'|'0.00'|NULL|'-3.25'|NULL|'2001-03-02 00:00:00'|'1.00'	'2024-01-01 10:11:12'|'0.00'|NULL|'-3.25'|E|E|'1.00'	-
 CASE ts WHEN m THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
 ts BETWEEN m AND CONCAT('x', '')	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
-ts BETWEEN m AND '2024-02-31'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
+ts BETWEEN m AND '2024-02-31'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
 ts BETWEEN m AND '0'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
 NOT (ts BETWEEN TIME '10:00:00' AND m)	'1'|'1'|NULL|'1'|NULL|'1'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 ts = CONCAT('x', '')	E|E|E|E|E|E|E	=	EEEEEEE
@@ -953,27 +953,27 @@ ts < CONCAT('x', '')	E|E|E|E|E|E|E	=	EEEEEEE
 ts >= CONCAT('x', '')	E|E|E|E|E|E|E	=	EEEEEEE
 ts <=> CONCAT('x', '')	E|E|E|E|E|E|E	=	EEEEEEE
 CONCAT('x', '') > ts	E|E|E|E|E|E|E	=	EEEEEEE
-ts IN (CONCAT('x', ''), '2024-02-31')	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
+ts IN (CONCAT('x', ''), '2024-02-31')	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
 NULLIF(ts, CONCAT('x', ''))	E|E|E|E|E|E|E	=	-
 LEAST(ts, CONCAT('x', ''))	'2024-01-01 10:11:12'|'2024-05-13 00:00:00'|NULL|'2024-02-29 00:00:00'|NULL|'2001-03-02 00:00:00'|'2024-03-01 00:00:00'	'2024-01-01 10:11:12'|'2024-05-13 00:00:00'|NULL|'2024-02-29 00:00:00'|E|E|'2024-03-01 00:00:00'	-
 CASE ts WHEN CONCAT('x', '') THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
 ts BETWEEN CONCAT('x', '') AND TIME '10:00:00'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
-ts BETWEEN CONCAT('x', '') AND 'x'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
+ts BETWEEN CONCAT('x', '') AND 'x'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
 ts BETWEEN CONCAT('x', '') AND 0	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
-NOT (ts BETWEEN '2024-05-00' AND CONCAT('x', ''))	'1'|'1'|NULL|'1'|NULL|'1'|'1'	E|E|E|E|E|E|E	yyyyyyy
+NOT (ts BETWEEN '2024-05-00' AND CONCAT('x', ''))	'1'|'1'|NULL|'1'|NULL|'1'|'1'	E|E|NULL|E|E|E|E	yyyyyyy
 ts = TIME '10:00:00'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
 ts < TIME '10:00:00'	'1'|'1'|NULL|'1'|NULL|'1'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
 ts >= TIME '10:00:00'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
 ts <=> TIME '10:00:00'	'0'|'0'|'0'|'0'|'0'|'0'|'0'	'0'|'0'|'0'|'0'|E|E|'0'	EEEEEEE
 TIME '10:00:00' > ts	'1'|'1'|NULL|'1'|NULL|'1'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyyyy
-ts IN (TIME '10:00:00', 'x')	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
+ts IN (TIME '10:00:00', 'x')	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
 NULLIF(ts, TIME '10:00:00')	E|E|E|E|E|E|E	=	-
 LEAST(ts, TIME '10:00:00')	'10:00:00'|'10:00:00'|NULL|'10:00:00'|NULL|'10:00:00'|'10:00:00'	'10:00:00'|'10:00:00'|NULL|'10:00:00'|E|E|'10:00:00'	-
 CASE ts WHEN TIME '10:00:00' THEN 1 ELSE 2 END	'2'|'2'|'2'|'2'|'2'|'2'|'2'	'2'|'2'|'2'|'2'|E|E|'2'	-
-ts BETWEEN TIME '10:00:00' AND '2024-05-00'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
-ts BETWEEN TIME '10:00:00' AND ''	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|E|E|E|E|E	EEyEyEE
+ts BETWEEN TIME '10:00:00' AND '2024-05-00'	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
+ts BETWEEN TIME '10:00:00' AND ''	'0'|'0'|NULL|'0'|NULL|'0'|'0'	E|E|NULL|E|E|E|E	EEyEyEE
 ts BETWEEN TIME '10:00:00' AND 20240231	'0'|'0'|NULL|'0'|NULL|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyEE
-NOT (ts BETWEEN '2024-02-31' AND TIME '10:00:00')	'1'|'1'|NULL|'1'|NULL|'1'|'1'	E|E|E|E|E|E|E	yyyyyyy
+NOT (ts BETWEEN '2024-02-31' AND TIME '10:00:00')	'1'|'1'|NULL|'1'|NULL|'1'|'1'	E|E|NULL|E|E|E|E	yyyyyyy
 DATE(d3) = '2024-05-00'	E|E|E|E|E|E|E	=	-
 DATE(d3) < '2024-05-00'	E|E|E|E|E|E|E	=	-
 DATE(d3) >= '2024-05-00'	E|E|E|E|E|E|E	=	-

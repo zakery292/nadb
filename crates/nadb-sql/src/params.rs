@@ -708,7 +708,10 @@ impl Infer<'_> {
                 }
                 // With a numeric operand a later text is still compared as
                 // a number, even if an earlier value was a timestamp.
-                let place = if known.iter().any(|(_, t)| matches!(t, Ty::Int | Ty::Dec | Ty::Double)) { At::Compare } else { At::Range };
+                // Only two known columns can establish the range context.
+                // Parameters inside a function take their type there.
+                let columns = known.iter().filter(|(i, _)| matches!(es[*i], Expr::Col(..))).count();
+                let place = if columns == 2 && known.iter().all(|(_, t)| matches!(t, Ty::Text | Ty::Date | Ty::DateTime | Ty::Time)) { At::Range } else { At::Compare };
                 let x = self.together(&at.map(|i| es[i]), Ty::Text, place, of);
                 let x = at.map(|i| bx(x[i].clone()));
                 let [e, lo, hi] = x;
@@ -943,6 +946,8 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
             match (params[i].at, params[i].ty) {
                 // (Then a text that is no number is one from there on, also
                 // where the column was a number before.)
+                // A partial day fits DATE even if it does not fit DATETIME.
+                (At::Range, Ty::Date | Ty::DateTime) if again && partial_day(v) => *ty = Ty::Date,
                 (At::Range, Ty::Date | Ty::DateTime) if again && no_moment(*ty, sent[i], v) => *ty = Ty::Text,
                 (At::Compare | At::Range, _) if again && matches!(*ty, Ty::Int | Ty::Dec | Ty::Double) && !matches!(leading_number(v), (Some(_), false)) => *ty = Ty::Text,
                 (At::Start | At::Apart, Ty::Time) => {

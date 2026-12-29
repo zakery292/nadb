@@ -2125,7 +2125,7 @@ pub(crate) fn generated_value<'a>(e: &'a Expr, t: &TableDef) -> Result<std::borr
         Expr::Col(_, n) => t.column(n).is_some_and(|c| matches!(t.columns[c].kind, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. })),
         x => crate::binfn::is_hex(x) || date_kind(x, &none).is_some(),
     });
-    Ok(if any { std::borrow::Cow::Owned(as_dates(e, &one_source(&Arc::new(t.clone())))?) } else { std::borrow::Cow::Borrowed(e) })
+    Ok(if any { std::borrow::Cow::Owned(dates_in(e, &one_source(&Arc::new(t.clone())), true).map(subkinds::bare)?) } else { std::borrow::Cow::Borrowed(e) })
 }
 
 /// The value of generated column `c` of `t` in a row with the values
@@ -2348,7 +2348,7 @@ fn compared_with(x: &Expr, e: String) -> String {
 /// date's own text ('2026-1-5', '2026-01-05T10:00', 20260105), so that an
 /// index still serves it; anything else is converted row by row.
 fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
-    dates_in(e, sources).map(subkinds::bare)
+    dates_in(e, sources, false).map(subkinds::bare)
 }
 
 fn number_of(e: Expr, k: &Kind, how: &str) -> Expr {
@@ -2400,7 +2400,7 @@ pub(crate) fn moment_number(e: Expr, sources: &Sources, how: &str) -> Expr {
     }
 }
 
-fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
+fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String> {
     let kind = |e: &Expr| date_kind(e, sources).filter(|k| !matches!(k, Kind::Time { .. }));
     // `strict`: a text that is no date is an error (=, <, ...); elsewhere,
     // and as a number, it is the zero date.
@@ -2436,8 +2436,19 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
             }
         }
     };
+    // A generated value evaluates its range and IN operands only as
+    // needed. An invalid constant after a match or beside a NULL probe
+    // must not reject the INSERT while the expression is being prepared.
+    let bound = |x: Expr, k: &Kind, strict: bool| {
+        let check = strict && matches!(x, Expr::Lit(Lit::Str(_)));
+        if generated && check && fit_as(x.clone(), k, true).is_err() {
+            let fsp = match k { Kind::DateTime { fsp } => Lit::Num(fsp.to_string()), _ => Lit::Null };
+            return Ok(Expr::Func(crate::dates::FIT.into(), vec![x, Expr::Lit(fsp), Expr::Lit(Lit::Str(crate::dates::STRICT.into()))]));
+        }
+        fit_as(x, k, check)
+    };
     let fit = |e: Expr, k: &Kind| fit_as(e, k, false);
-    let go = |e: &Expr| dates_in(e, sources);
+    let go = |e: &Expr| dates_in(e, sources, generated);
     let all = |es: &[Expr]| es.iter().map(go).collect::<Result<Vec<_>, _>>();
     let bx = |e: &Expr| go(e).map(Box::new);
     // The two sides of a comparison (`eq`: = <=> <>).
@@ -2535,11 +2546,9 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                 }
             } else if let Some(k) = kind(&e) {
                 // (Of one text to the same it is =, as in MySQL.)
-                let strict = !*not && lo == hi || matches!(e, Expr::Col(..)) && STRICT_WRITE.get();
-                let go = |x: Expr| {
-                    let text = matches!(x, Expr::Lit(Lit::Str(_)));
-                    fit_as(x, &k, strict && text).map_err(|m| compared_with(&e, m))
-                };
+                let numeric = generated && [&lo, &hi].iter().any(|x| kind(x).is_none() && num_kind(x, sources).is_some());
+                let strict = !*not && lo == hi || !numeric && matches!(e, Expr::Col(..)) && STRICT_WRITE.get();
+                let go = |x: Expr| bound(x, &k, strict).map_err(|m| compared_with(&e, m));
                 (lo, hi) = (go(lo)?, go(hi)?);
             } else if let (Some(k), Some(_)) = (kind(&lo), kind(&hi)) {
                 (e, hi) = (fit(e, &k)?, fit(hi, &k)?);
@@ -2589,10 +2598,7 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                     }
                 }
                 let strict = matches!(e, Expr::Col(..)) && STRICT_WRITE.get();
-                list = list.into_iter().map(|x| {
-                    let text = matches!(x, Expr::Lit(Lit::Str(_)));
-                    fit_as(x, &k, strict && text).map_err(|m| compared_with(&e, m))
-                }).collect::<Result<_, _>>()?;
+                list = list.into_iter().map(|x| bound(x, &k, strict).map_err(|m| compared_with(&e, m))).collect::<Result<_, _>>()?;
             }
             Expr::In { e: Box::new(e), list, not: *not }
         }
@@ -9270,6 +9276,19 @@ mod tests {
         assert_eq!(db.q("SELECT id FROM r WHERE 20240101 BETWEEN d AND NULLIF(d,k)"), "1");
         assert_eq!(db.q("SELECT id FROM r WHERE NULLIF(d,k) IN (dt, 20240505)"), "2");
         assert_eq!(db.ok("DELETE FROM r WHERE NULLIF(d,k) IN (5,dt)").affected, 0);
+    }
+
+    #[test]
+    fn a_stored_comparison_validates_only_the_dates_it_uses() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE, g INT AS (d IN (20240101, 'x')) STORED, KEY ((CAST((d BETWEEN '' AND '2024-02-01') AS SIGNED))))");
+        db.ok("INSERT INTO r(id,d) VALUES (1,NULL)");
+        assert_eq!(db.q("SELECT g FROM r"), "NULL");
+        db.ok("CREATE TABLE u(id INT PRIMARY KEY, d DATE, g INT AS (d IN (20240101, 'x')) STORED)");
+        db.ok("INSERT INTO u(id,d) VALUES (1,'2024-01-01')");
+        assert_eq!(db.q("SELECT g FROM u"), "1");
+        assert!(!db.err("INSERT INTO u(id,d) VALUES (2,'2024-01-02')").is_empty());
+        assert_eq!(db.q("SELECT id FROM u ORDER BY id"), "1");
     }
 
     #[test]

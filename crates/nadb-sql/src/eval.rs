@@ -1088,6 +1088,10 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             // A text column read as a moment, or as a number alongside the
             // digits of a date. The known endpoint can rule out the row.
             let text_range = |missing: &Expr| {
+                // The typed NULL of NULLIF is not a missing text bound.
+                if matches!(missing, Expr::Func(n, a) if n == crate::dates::FIT && matches!(a.first(), Some(Expr::Func(f, _)) if f == "nullif")) {
+                    return false;
+                }
                 let operands = [e.as_ref(), lo.as_ref(), hi.as_ref()];
                 let has = |name: &str| operands.iter().any(|x| matches!(x, Expr::Func(n, _) if n == name));
                 let converted = matches!(missing, Expr::Func(n, _) if matches!(n.as_str(), crate::dates::TIME_NUM | READ_AS_DOUBLE));
