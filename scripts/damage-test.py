@@ -208,7 +208,7 @@ for level in ("instant", "default"):
         # Who is behind, and how it went down. In step: nobody is, all are killed at once.
         for shape, behind, other in (("DDD", 2, "killed"), ("DDD", 2, "stopped"), ("DDW", 1, "killed"), ("DDW", 1, "stopped"), ("DDW", 2, "in step")):
             cases.append(Case(shape, level, how, behind, other))
-failed = count = 0
+failed = count = missed = 0
 for n, c in enumerate(cases):
     if not all(w in c.name.replace(",", "").split() for w in sys.argv[1:]):
         continue
@@ -223,8 +223,9 @@ for n, c in enumerate(cases):
         shutil.rmtree(c.dir, ignore_errors=True)
     if c.how == "known-miss" and "DID NOT GET THAT FAR" not in bad:
         print(f"{'miss' if bad else 'ok  '} {c.name}: {'; '.join(saw)}", flush=True)
+        count, missed = count - 1, missed + bool(bad)
         continue
     failed += bool(bad)
     print(f"{'FAIL' if bad else 'ok  '} {c.name}: {', '.join(dict.fromkeys(bad)) + '; ' if bad else ''}{'; '.join(saw)}", flush=True)
-print(f"{count - failed} of {count} cases are good")
+print(f"{count - failed} of {count} cases are good" + ", and the known miss is one" * missed)
 sys.exit(1 if failed else 0)

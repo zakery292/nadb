@@ -61,30 +61,13 @@ try "log: segments go before the base is written" nadb power_cut_log $W "       
 try "log: an install writes the base before it empties the log" nadb power_cut_log $W "        self.truncate(self.base.0 + 1)?;
         self.set_base(base)" "        self.set_base(base)?;
         self.truncate(self.base.0 + 1)"
-try "log: the base is not synced" nadb power_cut_log $W "    f.write_all_at(&b, (counter % 2) * SLOT)?;
-    f.sync_data()
-}
-
-/// A killed" "    f.write_all_at(&b, (counter % 2) * SLOT)
-}
-
-/// A killed"
-try "vote: not synced" nadb power_cut_log $W "    f.write_all_at(&b, (counter % 2) * SLOT)?;
-    f.sync_data()
-}
-
-#[cfg(test)]" "    f.write_all_at(&b, (counter % 2) * SLOT)
-}
-
-#[cfg(test)]"
-try "vote: the first file is renamed before its sync" nadb power_cut_log $W "let tmp = dir.join(\"hardstate.tmp\");
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&whole)?;
-            f.sync_all()?;" "let tmp = dir.join(\"hardstate.tmp\");
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&whole)?;"
+try "two slots: a save is not synced" nadb power_cut_log $W "* SLOT)?;
+        return f.sync_data();" "* SLOT)?;
+        return Ok(());"
+try "two slots: the first file is renamed before its sync" nadb power_cut_log $W "    f.write_all(&whole)?;
+    f.sync_all()?;
+    disk::rename(&tmp, path)?;" "    f.write_all(&whole)?;
+    disk::rename(&tmp, path)?;"
 try "vote: a start does not sync what it read" nadb power_cut_log $W "        sync_if_there(&hard_state_path(dir))?;
 " ""
 try "log: an error of a sync is ignored" nadb disk_errors_log $W "        self.file.get_ref().sync_data()?;
@@ -130,20 +113,11 @@ try "snapshot: the marker goes before the swap is synced" nadb power_cut_install
 try "snapshot: any marked copy is taken" nadb power_cut_install $S "Some(m) if m == base => {" "Some(m) if m.0 > 0 => {"
 # An empty directory.
 B2=crates/nadb/src/rebuild.rs
-try "rebuild: it is called whole before the store is there" nadb power_cut_rebuild $B2 "    if kind == NodeKind::Data {
-        snapshot::swap(dir)?;
-    }
-    disk::sync_dir(dir)?;
-    drop_file(dir, NOTE)" "    drop_file(dir, NOTE)?;
-    if kind == NodeKind::Data {
-        snapshot::swap(dir)?;
-    }
-    disk::sync_dir(dir)"
-try "rebuild: the note is not synced" nadb power_cut_rebuild $B2 "        f.sync_all()?;
-        disk::sync_dir(dir)?;
-    }
-    clear(dir)" "    }
-    clear(dir)"
+try "rebuild: it is called whole before its files are there" nadb power_cut_rebuild $B2 "    wal::save_base(dir, base)?;
+" "    drop_file(dir, NOTE)?;
+    wal::save_base(dir, base)?;
+"
+try "rebuild: the vote is free in the term it was told of" nadb power_cut_rebuild $B2 "voted_for: Some(me) }" "voted_for: None }"
 # Whole nodes.
 try "nodes: the store runs ahead of what a majority has" nadb power_cut_all_nodes $L "if *applied > durable)" "if *applied == 0 && durable == 0)"
 try "nodes: jobs go on while the store is swapped" nadb power_cut_all_nodes $T "matches!(up.install, Some(Install::Committing))" "false"

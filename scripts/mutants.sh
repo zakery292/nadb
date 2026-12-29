@@ -20,9 +20,9 @@ try "witness gets unflushed entries" "            self.flushed
 try "instant ignores disk" "count(&flushed, i, false) >= maj && count(&flushed, i, true) >= 1" "count(&received, i, false) >= maj" --mode chaos
 try "vote ignores log freshness" "
             && self.up_to_date(last_term, last_index)" ""
-try "recovering node may vote (3d)" "self.recovery.is_none()
+try "recovering node may vote (3d)" "(self.recovery.is_none() || self.kind == NodeKind::Witness)
             && self.up_to_date" "self.up_to_date" --topology 3d
-try "recovering node may vote (4d1w)" "self.recovery.is_none()
+try "recovering node may vote (4d1w)" "(self.recovery.is_none() || self.kind == NodeKind::Witness)
             && self.up_to_date" "self.up_to_date" --topology 4d1w
 try "recovering node may stand for election" "                } else if self.kind == NodeKind::Data && self.now >= self.election_due {" "                }
                 if self.kind == NodeKind::Data && self.now >= self.election_due {"
