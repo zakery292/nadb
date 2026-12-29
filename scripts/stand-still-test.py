@@ -7,6 +7,10 @@ back, does the cluster go on, with every confirmed write?
   WAYOUT=1 scripts/stand-still-test.py   it stands still for 60 s, also after a
                                          clean stop and start of the healthy
                                          nodes, and goes on after kill -9 of them
+  GOON=1 WHO=followed scripts/stand-still-test.py
+                                         it stands still, `nadb go-on` says what
+                                         can be lost, a wrong or an old code does
+                                         nothing, and the right one gets it going
 
 NADB_BIN, PORT (the first of 15, default 19000), NODES (a letter for each, D or
 W, default DDD; with four the healthy ones are enough, so no WAYOUT), LEVEL (default, instant), WHO (led, followed: was the healthy
@@ -21,6 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 E = os.environ.get
 BIN = os.path.abspath(E("NADB_BIN", HERE + "/../target/release/nadb"))
 P, NODES, LEVEL, WHO, WAYOUT = int(E("PORT", "19000")), E("NODES", "DDD"), E("LEVEL", "default"), E("WHO", "led"), E("WAYOUT") == "1"
+GOON = E("GOON") == "1"
 N = len(NODES)
 ALL, DATA = range(N), [i for i in range(N) if NODES[i] == "D"]
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("NADB_", "MYSQL_"))} | {"NADB_CLUSTER": ",".join(f"{i}={NODES[i]}@127.0.0.1:{P + i}:{P + N + i}" for i in ALL)}
@@ -94,6 +99,40 @@ def check(what, good):
     print("ok  " if good else "BAD ", what, flush=True)
 
 
+def go_on(*more):
+    r = subprocess.run([BIN, "go-on", *more], env=ENV, capture_output=True, text=True)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def with_a_person():
+    """`nadb go-on` as a person uses it, and as nobody should."""
+    code, said = go_on()
+    print(said, flush=True)
+    words = said.split()
+    if code or "--code" not in words:
+        check("nadb go-on says how to go on", False)
+        return None
+    give, key = words[words.index("--give-up-node") + 1], words[words.index("--code") + 1]
+    check("it gives up those without files", sorted(give.split(",")) == sorted(map(str, lost)))
+    check("not with a wrong code", go_on("--give-up-node", give, "--code", "0000-0000-00")[0] != 0)
+    check("not another node", go_on("--give-up-node", str(crashed), "--code", key)[0] != 0)
+    end(signal.SIGKILL, crashed)
+    check("not one that a majority would need", go_on()[0] != 0)
+    start(crashed)
+    time.sleep(6)
+    code, said = go_on("--give-up-node", give, "--code", key)
+    check(f"not with the code from before a restart: {said}", code != 0)
+    check("and it still stands still", not writes())
+    key = go_on()[1].split()
+    key = key[key.index("--code") + 1]
+    code, said = go_on("--give-up-node", give, "--code", key)
+    print(said, flush=True)
+    check("with the right code", code == 0)
+    t = until(writes, 30)
+    check("every node says so in its status", until(lambda: "somebody gave a node up" in status(), 10) is not None)
+    return t
+
+
 def after(what, t, most):
     return f"{what}: " + (f"it stands still for {most} s" if t is None else f"it goes on after {t:.1f} s")
 
@@ -124,7 +163,11 @@ try:
         shutil.rmtree(f"{ROOT}/{i}")
     start(crashed, *lost)
     t = until(writes, 60)
-    if WAYOUT:
+    if GOON:
+        check(after("all are back", t, 60), t is None)
+        t = with_a_person()
+        check(after("a person gave them up", t, 30), t is not None)
+    elif WAYOUT:
         check(after("all are back", t, 60), t is None)
         end(signal.SIGTERM, *healthy)
         start(*healthy)

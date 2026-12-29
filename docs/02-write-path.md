@@ -109,6 +109,18 @@ What it costs: after a power cut with one node gone for good (or a crash of both
 
 Together with the vote above: that one adds no new way to lose a write, since its Peacekeeper has all that was confirmed up to its own election and after it. Going on after the 10 s can lose `default` writes that were on the silent node, or in the memory of those that crashed; `instant` ones not, as long as at most f disks are lost (one of three): one of the majority has it on disk, and the longest log leads.
 
+### When a person gives a node up: `nadb go-on`
+
+Some states wait for a node that never comes back with its files. Example with three data nodes: one crashed and is back, one is healthy but did not lead before the crash, one has lost its files. The healthy one lacks nothing it could know of, but that cannot be shown, so nobody leads. Only a person knows that the files are gone.
+
+- **`nadb go-on` alone only looks.** It shows what every node says of its log, says what can be lost, and that starting the missing node with its files loses nothing. At the end stands the command to go on, with a code.
+- **The code is made from this state:** the members, the nodes that answer, and for each its start (a number made up anew each time), term, last entry and whether it crashed. Every node that answers checks its own part, and that it hears none of the nodes to be given up and had no Peacekeeper for 3 s. If one says no, nothing is done. So a code from yesterday, or one in a script, does nothing.
+- **What a node then does** (`Input::GoOn`): one that recovers stops waiting and votes, with the best log among the nodes that answer as its bar. Nobody with a shorter log can lead. This is in memory; if the node crashes again before anybody leads, it waits again.
+- **It needs a majority that answers with files.** With fewer it says so and does nothing: the others have forgotten their votes too, and could elect an empty node.
+- **It does not give up what a witness knows of.** If a witness has a later entry than every data node that answers, that entry was confirmed or may have been, and only a silent node can have its rows. For that there is `nadb log cut`.
+- **What can be lost:** writes confirmed at `default` or `fast` which only the crashed node had in memory and the one given up. Not `instant` ones: a majority has those on disk, so one of the nodes that answer is among them.
+- **Every node says so in `nadb status`** until somebody has seen it (`nadb status --seen`), as after a crash of a majority.
+
 ## 6. Still to design
 
 - Membership changes (adding and removing nodes with joint consensus or one-at-a-time)

@@ -39,7 +39,7 @@ pub struct Seen<'a> {
     pub crashed: Vec<NodeId>,
 }
 
-fn nodes(v: &[NodeId]) -> String {
+pub fn nodes(v: &[NodeId]) -> String {
     let l: Vec<String> = v.iter().map(|i| i.to_string()).collect();
     let (last, first) = l.split_last().map_or((String::new(), &[][..]), |(a, b)| (a.clone(), b));
     let first = if first.is_empty() { String::new() } else { format!("{} and ", first.join(", ")) };
@@ -88,7 +88,7 @@ pub fn now() -> String {
     WHY.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
-pub const LOST: &str = "a majority of the nodes had crashed, and the cluster went on with what was on their disks: writes confirmed at `default` or `fast` in the last moment before may be missing, those at `instant` are not";
+pub const LOST: &str = "a majority of the nodes had crashed, or somebody gave a node up (nadb go-on), and the cluster went on with what was on the disks it had: writes confirmed at `default` or `fast` in the last moment before may be missing, those at `instant` are not";
 
 fn kept() -> MutexGuard<'static, WentOn> {
     WENT_ON.lock().unwrap_or_else(|p| p.into_inner())
