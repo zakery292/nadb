@@ -11,13 +11,14 @@ holds it. The differences from MySQL with their proof are in [`receipts`](../com
 
 ## Open: the cluster
 
-- **A data node needs much more memory than its cache, and the system can kill it at its limit.** Once the block cache is full and
-  old blocks make way for new ones, nadb takes about 1.6 times what it counts for the cache. Seen in 0.1.0 in a test with a real application:
-  4 GB of memory, `--cache-mb 2048` (nadb allows up to three quarters without a word), and the leading node was killed three times in
-  25 minutes; MySQL did the same work in 2.3 GB. The other node took over each time, statements on their way got an error; every row
-  we could check that had been confirmed was still there. **Until it is repaired leave `--cache-mb` at its default (a quarter of the
-  memory)**: with 1024 of 4096 the same kind of load made with our own rows stayed at 1.98 GB. `nadb_resident_bytes` in `/metrics` shows it.
-  When readers replace blocks, the allocator can keep hundreds of MiB in free buffers.
+- **In 0.1.0 a data node needs much more memory than its cache, and the system can kill it at its limit.** Once the block cache is
+  full and old blocks make way for new ones, 0.1.0 takes about 1.6 times what it counts for the cache. Seen in a test with a real
+  application: 4 GB of memory, `--cache-mb 2048` (nadb allows up to three quarters without a word), and the leading node was killed
+  three times in 25 minutes; MySQL did the same work in 2.3 GB. The other node took over each time, statements on their way got an
+  error; every row we could check that had been confirmed was still there. **With 0.1.0 leave `--cache-mb` at its default (a quarter
+  of the memory).** In development the buffers are used again and the cache shrinks before the limit: with 768 MiB, where 0.1.0
+  was killed, it ran 15 minutes and 11 million replaced blocks. After such a moment the cache stays small until the restart. A jump
+  in memory faster than the check (four times a second) can still reach the limit. `nadb_resident_bytes` in `/metrics` shows the use.
   Reproduce on a disposable node with `scripts/cache-memory-test.js`.
 - **In 0.1.0 a long SELECT can end with error 1053 after 120 seconds** even with every node healthy. The server stops
   waiting for the first answer on either data node's port. Its message about a possible lack of a majority is misleading.
