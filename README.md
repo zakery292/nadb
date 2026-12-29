@@ -44,6 +44,11 @@ reads everything, passwords for the console included (docs/06, part 6).
   other one. `v` was INT and is now text; `WHERE v = ?` with `007` also finds, updates and deletes
   the row with `7`. Found on 28 December 2026, the fix is being tested. (The same through a view
   is fixed.)
+- **`ALTER TABLE t DROP COLUMN a, ADD COLUMN a ...` in one statement loses the keys on `a`,** a `UNIQUE`
+  one too, and duplicates are stored from then on. MySQL keeps them. Look with `SHOW KEYS` after such a change.
+- **`TIME IN (SELECT text ...)` can find, and delete, rows that are not equal.** It compares as times, MySQL as texts.
+- **30 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
+  beside MySQL's own answers. That list is as long as what we have asked so far, not as what there is.
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
   without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. In work; see
