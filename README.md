@@ -57,6 +57,12 @@ reads everything, passwords for the console included (docs/06, part 6).
   and never while a node is down. Otherwise nothing can be read until the others are upgraded. On its first start with
   this version a node does not vote for 30 s; go on when `nadb status` shows that it votes. `nadb install` refuses
   another order. While versions are mixed, change no tables and rely on no `GET_LOCK` ([docs/13](docs/13-setup.md)).
+- **The read lease has a gap: in a rare moment an old answer is still possible.** A node that has just asked whether it may
+  stand for election can hear the old Peacekeeper again, promise it not to elect another, and then go on with the election
+  all the same when the answer comes. The old one, cut off again in that moment, may answer one more read from its old
+  state, for half an election timeout at most. Found on 29 December 2026 by reading the code, not seen in any test or on
+  running servers; no setting avoids it. Lowering `--election-ms` node by node opens a second, longer one: stop all
+  nodes for that. Both are being repaired.
 - **At `--durability instant` a `SELECT` can show a write that a power cut then takes back.** It sees a write as soon
   as two data nodes have it in memory, some milliseconds before it is on their disks and its writer is told. If all
   nodes lose power in that moment, the row can be gone although somebody has read it. Writes that were confirmed are
@@ -97,10 +103,12 @@ reads everything, passwords for the console included (docs/06, part 6).
   how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
 - **Versions older than this one can delete too much with `TIME IN (SELECT text ...)`:** they compare as times, MySQL
   as texts, and so find rows that are not equal. Fixed.
-- **A `BETWEEN` with a date that has a zero as its month or day takes too many rows, in a `DELETE` too.** With
-  `sql_mode` without `NO_ZERO_IN_DATE`, `DELETE ... WHERE v BETWEEN '2024-00-31' AND '2024-05-13'` deleted all of five
-  rows, MySQL three: nadb reads such a bound as `0000-00-00`. `v = '2024-00-31'` is refused with 1525, also where
-  MySQL finds the row. Found 29 December 2026, being fixed.
+- **Versions older than this one take too many rows with a `BETWEEN` whose lower bound is no date of the calendar, in a
+  `DELETE` too.** Without `NO_ZERO_IN_DATE` in the `sql_mode`, `DELETE ... WHERE v BETWEEN '2024-00-31' AND '2024-05-13'`
+  deleted all of five rows, MySQL three: nadb read such a bound as `0000-00-00`. A `SELECT` did so with `'2024-02-31'`
+  in every mode. The same with a number that is no date, in every mode: `DELETE ... WHERE v > 20240231` or
+  `v > 99999999` on a `DATE` emptied the table. And `TIME BETWEEN '-01:00:00' AND 'x'`, compared as texts. Fixed.
+  `v = '2024-00-31'` was refused with 1525 there and finds the row now.
 - **`ALTER VIEW` in versions older than this one can let people read what they have no right to.** It forgot
   `SQL SECURITY INVOKER` and the `DEFINER` of the view: from then on everyone who may read the view read with the
   rights of whoever altered it. Fixed: it keeps both, as in MySQL. The upgrade does not repair a view that was altered
@@ -118,6 +126,9 @@ reads everything, passwords for the console included (docs/06, part 6).
   type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
   9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
   into their own type were equal in 310 of 312. All numbers: [compat/receipts/matrix.md](compat/receipts/matrix.md).
+- **`nadb restore` takes the row security off a table that it makes again.** The file drops the table, and its policies go
+  with it: the new one is open to everyone who has a grant on it, and the report does not say so. Set the policies again
+  before you let accounts in. Found 29 December 2026; it is going to refuse such a table.
 - **`nadb restore` can leave you without the old table.** A file drops a table and makes it again; if the new one is
   refused only because of a foreign key to a table that is not there, the old one is gone already. The import ends with an
   error and names the table (NOT CREATED). MySQL's client does the same. Load into an empty database, or keep a backup.
