@@ -52,6 +52,8 @@ reads everything, passwords for the console included (docs/06, part 6).
   is no number. With `<>` and `NOT IN` it takes too few rows. Until it is repaired give both the same type: `IFNULL(name, '0')`
   or `COALESCE(name, CAST(i AS CHAR))` are right. With a parameter, `IF(g = 1, ?, i)`, it happens after a change of the table;
   without one such an `IF` finds too little with `LIKE` and `REGEXP`. Found 29 December 2026, being fixed.
+- **With more than three nodes, never let two be without their files at the same time.** Each waits to hear all the others first, so
+  neither gets a copy. The others go on with every confirmed row, but with five nodes they stop at the next failure. We know no way out yet.
 - **If a background thread of the store fails, the node does not notice.** Should the thread that writes tables to disk, merges
   files or writes the list of files end by an error inside it, the node goes on without a word: it confirms writes, which are in its log, and
   after some time a write can hang. We have not seen such an error; we made one on purpose. A node that hangs so must be killed
@@ -64,12 +66,13 @@ reads everything, passwords for the console included (docs/06, part 6).
   one has lost its files, one has crashed and is back, one is healthy. The healthy one needs the vote of the second, the second
   waits for two healthy nodes, and the first waits for a Peacekeeper to copy from. Nothing is lost and no wrong answer is given,
   but nothing is answered either. Seen in the simulator (2 of 100 runs with crashes, power cuts and wiped disks together).
-  The way out, tried with three nodes, where one lost its files while another was down: if those files still exist, start that
+  The way out, only for a cluster that stands still. Tried with three nodes, five, and four with a witness, not needed with four data
+  nodes and harmful there. One node lost its files while another was down: if those files still exist, start that
   node with them and do nothing else. If they are gone, start it with an empty directory. Be sure that this node had really stopped: `nadb status` says `DOWN` also of
   one that runs and is only slow or cut off, and if it still has its files, the `kill -9` below can lose confirmed `default` writes
   that only it has. Leave the node that `nadb status` calls
   `recovering` running. Check that the `follower` shows the same number under `buffer` and `on-disk`, stop that one with `kill -9` (a
-  normal stop does not help) and start it again. In 6 of 6 tries the cluster went on within 2 s with every confirmed row.
+  normal stop does not help) and start it again. In 10 of 10 tries the cluster went on within 2 s with every confirmed row.
   Confirmed `instant` writes are then all there; `default` writes of the last moment before the first crash can be missing if the
   `follower` was cut off or behind at that time.
 - **Versions before 0.1.0 can lose confirmed writes: please upgrade,** in the order below. (1) With damaged or
