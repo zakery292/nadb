@@ -61,7 +61,9 @@ reads everything, passwords for the console included (docs/06, part 6).
   waits for two healthy nodes, and the first waits for a Peacekeeper to copy from. Nothing is lost and no wrong answer is given,
   but nothing is answered either. Seen in the simulator (2 of 100 runs with crashes, power cuts and wiped disks together).
   The way out, tried with three nodes, where one lost its files while another was down: if those files still exist, start that
-  node with them and do nothing else. If they are gone, start it with an empty directory and leave the node that `nadb status` calls
+  node with them and do nothing else. If they are gone, start it with an empty directory. Be sure that this node had really stopped: `nadb status` says `DOWN` also of
+  one that runs and is only slow or cut off, and if it still has its files, the `kill -9` below can lose confirmed `default` writes
+  that only it has. Leave the node that `nadb status` calls
   `recovering` running. Check that the `follower` shows the same number under `buffer` and `on-disk`, stop that one with `kill -9` (a
   normal stop does not help) and start it again. In 6 of 6 tries the cluster went on within 2 s with every confirmed row.
   Confirmed `instant` writes are then all there; `default` writes of the last moment before the first crash can be missing if the
