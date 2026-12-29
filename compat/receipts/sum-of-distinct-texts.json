@@ -1,0 +1,54 @@
+{
+ "claim": "same",
+ "nadb_built_from": "the commit that adds this receipt",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T09:09Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, g INT, s VARCHAR(20))"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, 1, '2'), (2, 1, '2.0'), (3, 1, '2x'), (4, 2, '2024-01-01'), (5, 2, '2024-05-06')"
+  ],
+  [
+   "A",
+   "SELECT g, SUM(DISTINCT s), AVG(DISTINCT s), COUNT(DISTINCT s) FROM t GROUP BY g ORDER BY g"
+  ],
+  [
+   "A",
+   "SELECT SUM(CAST(s AS BINARY)) v FROM t WHERE id = 3"
+  ],
+  [
+   "A",
+   "CREATE TABLE u (v VARBINARY(9))"
+  ],
+  [
+   "A",
+   "INSERT INTO u VALUES ('a')"
+  ],
+  [
+   "A",
+   "SELECT SUM(v) v FROM u"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 5 row(s)",
+  "1, 2, 2, 3 / 2, 2024, 2024, 2",
+  "2",
+  "ok",
+  "ok, 1 row(s)",
+  "0"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 5 row(s)",
+  "1, 2, 2, 3 / 2, 2024, 2024, 2",
+  "2",
+  "ok",
+  "ok, 1 row(s)",
+  "0"
+ ]
+}

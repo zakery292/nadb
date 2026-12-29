@@ -363,6 +363,16 @@ pub(crate) fn number_wanted(name: &str, i: usize) -> Option<bool> {
     if whole { Some(true) } else { any.then_some(false) }
 }
 
+/// Is argument `i` an integer that the function itself does not read from a
+/// text? (BIT_COUNT, CHAR and the like do.)
+pub(crate) fn is_count(name: &str, i: usize) -> bool {
+    match name {
+        "round" | "truncate" => i == 1,
+        "left" | "right" | "repeat" | "lpad" | "rpad" | "week" | "yearweek" | "format" | "substr" | "substring" | "mid" | "insert" | "locate" | "substring_index" | "makedate" | "maketime" | "from_days" | "space" => number_wanted(name, i) == Some(true),
+        _ => false,
+    }
+}
+
 /// A value where MySQL wants an integer (val_int), as its 64 bits: of a
 /// text the digits it begins with, of bytes the number they are.
 pub fn bits(v: &Value) -> Option<u64> {

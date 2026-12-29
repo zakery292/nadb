@@ -39,6 +39,9 @@ module.exports = {
       () => `SELECT ${sum(small)} v, ${about(sum(x))} w FROM dq`,
       () => `SELECT g, ${sum(small)} v, ${bit()} w FROM dq GROUP BY g${r.pick(['', ' WITH ROLLUP'])}`,
       () => `SELECT ${bit()} v, SUM(${bits()}) w FROM dq`,
+      // (A VARCHAR with the same looks stays 2024, and LEFT(s, '12x') is 12.)
+      () => `SELECT g, SUM(DISTINCT CONCAT(${col})) v, COUNT(DISTINCT CONCAT(${col})) n FROM dq GROUP BY g ORDER BY g`,
+      () => `SELECT id, ${r.pick(["LEFT('abcdefghijkl', @)", "SUBSTR('abcdefghijkl', @)", "REPEAT('a', @)", "INSERT('abcdef', 2, @, 'x')", "SUBSTRING_INDEX('a.b.c', '.', @)", 'MAKEDATE(2024, @)', 'FROM_DAYS(@)', "WEEK('2024-01-01', @)"]).replace('@', `RIGHT(${col}, ${1 + r.below(9)})`)} v FROM dq ORDER BY id`,
       () => `SELECT id, ${r.pick(['SUM', 'AVG'])}(${x}) ${over} v, ${bit()} ${over} w, ${sum(small)} ${over} z FROM dq ORDER BY id`,
       () => `SELECT id FROM dq WHERE ${r.pick([x, `NOT ${x}`, `${x} AND id > 3`, `${x} OR id = 5`, bits()])} ORDER BY id`,
       () => `SELECT g FROM dq GROUP BY g HAVING ${r.pick([`MAX(${x})`, bit(), about(sum(x))])} ORDER BY g`,

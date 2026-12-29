@@ -1695,7 +1695,7 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             (n, _) if crate::funcs::kind(n).is_some() => crate::funcs::kind(n).map(|k| if matches!(k, Kind::Int { .. }) { INT } else { k }),
             ("name_const", [_, x]) => of(x),
             ("count", _) => Some(INT),
-            ("sum" | "avg", a) => Some(match part(a.last()?)? {
+            ("sum" | "avg", a) => Some(match a.last().and_then(|x| if reads_text(x, sources) { Some(FLOAT) } else { part(x) })? {
                 k if k == FLOAT => FLOAT,
                 k => dec(scale(&k) + if n == "avg" { crate::rare::div() } else { 0 }),
             }),
@@ -1745,6 +1745,23 @@ fn or_text(e: &Expr, sources: &Sources) -> bool {
         Expr::Func(n, a) if matches!(n.as_str(), "coalesce" | "ifnull") => any(&mut a.iter()),
         Expr::Func(n, a) if n == "if" => any(&mut a.iter().skip(1)),
         Expr::Case { arms, otherwise, .. } => any(&mut arms.iter().map(|(_, v)| v).chain(otherwise.as_deref())),
+        _ => false,
+    }
+}
+
+/// Is it, in any row, a text or bytes (no date)? SUM and AVG of it are DOUBLEs.
+fn reads_text(e: &Expr, sources: &Sources) -> bool {
+    let e = about::column(e);
+    let of = |e: &Expr| reads_text(e, sources);
+    match e {
+        Expr::Lit(Lit::Str(_)) => true,
+        Expr::Col(q, n) if !n.starts_with('@') => locate(sources, q.as_deref(), n).is_some_and(|(s, c)| matches!(sources[s].def.columns[c].kind, Kind::Text { .. } | Kind::Bytes { .. })),
+        Expr::Func(n, a) if n == "if" => a.iter().skip(1).any(of),
+        Expr::Func(n, a) if matches!(n.as_str(), "ifnull" | "coalesce" | "min" | "max" | "any_value") => a.iter().any(of),
+        Expr::Func(n, a) if n == "nullif" => a.first().is_some_and(of),
+        Expr::Func(n, _) => !matches!(n.as_str(), "greatest" | "least") && crate::eval::OF_ARGS.contains(&n.as_str()) || n == "hex" || crate::funcs::bytes_kind(n).is_some(),
+        Expr::Case { arms, otherwise, .. } => arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).any(of),
+        Expr::Cast { ty, .. } => matches!(crate::eval::cast_kind(ty), None | Some(Kind::Bytes { .. })) && !ty.starts_with(about::VARIABLE),
         _ => false,
     }
 }
@@ -7297,12 +7314,22 @@ impl AggState {
         }
         let any_null = vals.iter().any(|v| v.is_null());
         let modes: Vec<_> = args.iter().filter(|a| !matches!(a, Expr::Star)).map(|a| crate::eval::expr_mode(a, ctx)).collect();
+        let sums = matches!(self, AggState::Sum { .. });
         // A DISTINCT key that is kept is charged (review of 2ec0891:
         // COUNT(DISTINCT CONCAT(a.v, b.v)) kept 16 MiB keys uncharged).
         // None: met before; Some(key): first met (no key without DISTINCT).
         let first_seen = |set: &mut Option<std::collections::HashSet<String>>| -> Result<Option<Option<String>>, String> {
             let Some(s) = set.as_mut() else { return Ok(Some(None)) };
-            let k = distinct_key_in(&vals, &modes);
+            let k = match (sums, vals.first()) {
+                // (SUM(DISTINCT s) of '2' and '2.0': the same number. 0 and -0 are
+                // two, as in MySQL.)
+                (true, Some(v @ (Value::Text(_) | Value::Bytes(_)))) => {
+                    let f = crate::eval::as_float(v).unwrap_or(0.0);
+                    let low = f == 0.0 && v.to_text().is_some_and(|t| t.trim_start().starts_with("-0"));
+                    distinct_key_in(&[Value::UInt(if low { -0.0 } else { f }.to_bits())], &[])
+                }
+                _ => distinct_key_in(&vals, &modes),
+            };
             let n = k.len();
             if !s.insert(k.clone()) {
                 return Ok(None);
@@ -7626,6 +7653,11 @@ fn add_to(acc: &mut Option<Value>, float: &mut Option<crate::fsum::FSum>, n: &mu
     let v = match v {
         Value::Text(t) => {
             text = Value::Float(crate::eval::leading_number(t).as_f64().unwrap_or(0.0));
+            &text
+        }
+        // (SUM of a VARBINARY 'a' alone was 'a'.)
+        Value::Bytes(_) => {
+            text = Value::Float(crate::eval::as_float(v).unwrap_or(0.0));
             &text
         }
         Value::Json(_) => {
@@ -10796,6 +10828,43 @@ mod tests {
             ("SELECT IF(id = 1, tm, 5) + 0 FROM t ORDER BY id", "100000 / 5 / 5"),
             ("SELECT FIELD(d, 1, 20240102) FROM t ORDER BY id", "0 / 2 / 0"),
             ("SELECT ROUND(t3) FROM t ORDER BY id", "100000 / -60 / 115960"),
+        ] {
+            let got: Vec<String> = q(&db, sql).iter().map(|r| r.join(",")).collect();
+            assert_eq!(got.join(" / "), want, "{}", sql);
+        }
+    }
+
+    /// LEFT(s, '2x') and the like read 0 from the text. (All from MySQL 8.0.45.)
+    #[test]
+    fn an_integer_read_from_a_text() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20))").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,'2x'),(2,' 1.9'),(3,'x'),(4,'-1e3'),(5,NULL)").unwrap();
+        for (sql, want) in [
+            ("SELECT LEFT('abc',s), RIGHT('abc',s), SUBSTR('abc',s), SUBSTR('abc',1,s), INSERT('abcd',1,s,'x') FROM t ORDER BY id", "ab,bc,bc,ab,xcd / a,c,abc,a,xbcd / ,,,,xabcd / ,,c,,x / NULL,NULL,NULL,NULL,NULL"),
+            ("SELECT LPAD('ab',s,'.'), RPAD('ab',s,'.'), REPEAT('a',s), LENGTH(SPACE(s)), LOCATE('c','abcabc',s), SUBSTRING_INDEX('a.b.c','.',s) FROM t ORDER BY id", "ab,ab,aa,2,3,a.b / a,a,a,1,3,a / ,,,0,0, / NULL,NULL,,0,0,c / NULL,NULL,NULL,NULL,NULL,NULL"),
+            ("SELECT WEEK('2023-01-01',s), YEARWEEK('2023-01-01',s), MAKEDATE(2024,s), MAKEDATE(s,1), MAKETIME(s,1,1), FROM_DAYS(s) FROM t ORDER BY id", "1,202301,2024-01-02,2002-01-01,02:01:01,0000-00-00 / 0,202252,2024-01-01,2001-01-01,01:01:01,0000-00-00 / 1,202301,NULL,2000-01-01,00:01:01,0000-00-00 / 52,202252,NULL,NULL,-01:01:01,0000-00-00 / 1,202301,NULL,NULL,NULL,NULL"),
+            ("SELECT LEFT(FROM_UNIXTIME(CONCAT(id, ' s')), 19), MAKETIME(1, 1, CONCAT(id * 20, 'x')) IS NULL FROM t WHERE id < 4 ORDER BY id", "1970-01-01 00:00:01,0 / 1970-01-01 00:00:02,0 / 1970-01-01 00:00:03,1"),
+            ("SELECT CONV(' ',10,8), CONV('',10,8), BIN('')", "0,NULL,NULL"),
+            ("SELECT OCT(9.5), BIN(9.6), OCT(9.6e0), BIN(-1.5), OCT(18446744073709551616), OCT(1e20), BIN('9.6'), OCT(-0.5), OCT('x'), OCT(TRUE)", "11,1001,11,1111111111111111111111111111111111111111111111111111111111111111,1777777777777777777777,1,1001,0,0,1"),
+            ("SELECT LEFT('abc',2.5e0), LEFT('abcd',3.5e0), LEFT('abc',2.5), FROM_DAYS('738000x')", "ab,abcd,abc,2020-07-29"),
+        ] {
+            let got: Vec<String> = q(&db, sql).iter().map(|r| r.join(",")).collect();
+            assert_eq!(got.join(" / "), want, "{}", sql);
+        }
+    }
+
+    /// SUM(DISTINCT s) of texts that are one number. (All from MySQL 8.0.45.)
+    #[test]
+    fn a_sum_of_distinct_texts() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, g INT, s VARCHAR(20), b VARBINARY(9))").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,1,'2','2'),(2,1,'2.0','2.0'),(3,1,'2x','2x'),(4,2,'x','x'),(5,2,'0','0'),(6,2,'-0','-0'),(7,2,'5','5'),(8,2,NULL,NULL),(9,3,'2024-01-01','a'),(10,3,'2024-05-06','b')").unwrap();
+        for (sql, want) in [
+            ("SELECT SUM(b), SUM(IF(id = 2, s, b)), SUM(DISTINCT b) FROM t WHERE id IN (2, 9)", "2,2,2"),
+            ("SELECT SUM(b), AVG(b) FROM t WHERE id = 9", "0,0"),
+            ("SELECT SUM(DISTINCT s), AVG(DISTINCT s), COUNT(DISTINCT s), SUM(DISTINCT b) FROM t", "2031,406.2,9,7"),
+            ("SELECT g, SUM(DISTINCT s), SUM(DISTINCT b), AVG(DISTINCT b) FROM t GROUP BY g ORDER BY g", "1,2,2,2 / 2,5,5,1.6666666666666667 / 3,2024,0,0"),
         ] {
             let got: Vec<String> = q(&db, sql).iter().map(|r| r.join(",")).collect();
             assert_eq!(got.join(" / "), want, "{}", sql);

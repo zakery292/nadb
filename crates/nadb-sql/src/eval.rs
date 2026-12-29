@@ -1492,7 +1492,23 @@ pub(crate) fn cast(v: Value, ty: &str) -> Result<Value, String> {
     })
 }
 
-fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
+fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
+    // (LEFT(s, '2x'): 2, as MySQL reads an integer from a text.)
+    for (_, v) in a.iter_mut().enumerate().filter(|(i, v)| matches!(v, Value::Text(_)) && crate::funcs::is_count(name, *i)) {
+        if let Some(t) = crate::warn::not_a_number(v, true) {
+            ctx.more.warn(1292, format!("Truncated incorrect INTEGER value: '{}'", t));
+        }
+        *v = Value::Int(crate::funcs::bits(v).unwrap_or(0) as i64);
+    }
+    let any = match name {
+        "from_unixtime" => a.first_mut(),
+        "maketime" => a.get_mut(2),
+        _ => None,
+    };
+    if let Some((t, v)) = any.and_then(|v| Some((crate::warn::not_a_number(v, false)?, v))) {
+        ctx.more.warn(1292, format!("Truncated incorrect DECIMAL value: '{}'", t));
+        *v = leading_number(&v.to_text().unwrap_or_default());
+    }
     if let Some(r) = crate::dates::func(name, &a, &ctx.now, &ctx.more.rare).or_else(|| crate::jsonfn::func(name, &a)).or_else(|| crate::funcs::func(name, &a, ctx)) {
         return r;
     }
@@ -1755,7 +1771,8 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
                     None => ctx.more.warn(1649, format!("Unknown locale: '{}'", name.as_deref().unwrap_or("NULL"))),
                 }
             }
-            match (arg(0), arg(1).as_i128()) {
+            // (An `int` in MySQL: 4294967298 is 2.)
+            match (arg(0), arg(1).as_i128().map(|d| d.clamp(i64::MIN.into(), i64::MAX.into()) as i32)) {
                 (Value::Null, _) | (_, None) => Value::Null,
                 (x, Some(d)) => Value::Text(format_number(&x, d.clamp(0, 30) as u8, way)),
             }
@@ -1776,11 +1793,9 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             let to = if name == "bin" { 2 } else { 8 };
             match arg(0) {
                 Value::Null => Value::Null,
-                v => {
-                    // The integer part of the number, as MySQL: BIN(5.7) = '101'.
-                    let n = v.as_i128().or_else(|| as_float(&v).map(|f| f.trunc() as i128)).unwrap_or(0);
-                    Value::Text(to_base(n as i64 as u64, to))
-                }
+                Value::Bytes(b) => Value::Text(to_base(leading_number(&String::from_utf8_lossy(&b)).as_i128().unwrap_or(0) as i64 as u64, to)),
+                // (The digits of the number, as in CONV: BIN(5.7) = '101'.)
+                v => conv(&v.to_text().unwrap_or_default(), 10, to.into()).map_or(Value::Null, Value::Text),
             }
         }
         other => return Err(format!("function {}() is not supported yet", other)),
@@ -1887,6 +1902,8 @@ fn string_func(name: &str, a: &[Value]) -> Result<Value, String> {
         match a.get(i) {
             Some(Value::Int(n)) => *n,
             Some(Value::UInt(n)) => (*n).min(i64::MAX as u64) as i64,
+            // (Half to even, as MySQL rounds a DOUBLE.)
+            Some(Value::Float(f)) => f.round_ties_even() as i64,
             Some(v) => v.as_f64().map(|f| f.round() as i64).unwrap_or(0),
             None => 0,
         }
@@ -2183,7 +2200,8 @@ fn to_base(mut n: u64, base: u32) -> String {
 /// MySQL; parsing stops at the first character that is not a digit of the base.
 fn conv(n: &str, from: i128, to: i128) -> Option<String> {
     let (fb, tb) = (from.unsigned_abs(), to.unsigned_abs());
-    if !(2..=36).contains(&fb) || !(2..=36).contains(&tb) {
+    // (CONV('', 10, 8) is NULL too, of ' ' it is 0.)
+    if n.is_empty() || !(2..=36).contains(&fb) || !(2..=36).contains(&tb) {
         return None;
     }
     // As MySQL's strtoull / strtoll (review of 23ef1b7): a sign either
