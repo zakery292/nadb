@@ -60,6 +60,8 @@ pub struct SimConfig {
     pub spent: bool,
     /// Play the scenario `Copy` again and again (three data nodes or more).
     pub copies: bool,
+    /// Play the scenario `late_begin` again and again.
+    pub late: bool,
     /// Some take-overs of a copy are cut off between the emptied log and the
     /// new base. True: the next start drops the copy, as it did until 29
     /// December 2026; false: it finishes the take-over.
@@ -86,6 +88,7 @@ impl SimConfig {
             wipes: false,
             spent: false,
             copies: false,
+            late: false,
             cut: None,
         }
     }
@@ -141,6 +144,8 @@ enum Event {
     Engine { node: NodeId, inc: u64 },
     /// The next step of `Copy`.
     Copy,
+    /// The next step of `late_begin`.
+    Late,
     Restart { node: NodeId },
     /// A node without files asks the others for a state.
     Rebuild { node: NodeId },
@@ -184,6 +189,7 @@ impl Event {
             Event::Installed { node, .. } => 1 << 20 | *node as u64,
             Event::Engine { node, .. } => 2 << 20 | *node as u64,
             Event::Copy => 3 << 20,
+            Event::Late => 4 << 20,
             Event::SnapshotDone { node, .. } => 14 + 16 * *node as u64,
             Event::PromiseCrash { node } => 15 + 16 * *node as u64,
         }
@@ -316,6 +322,10 @@ pub struct Sim {
     fig8: Option<Fig8>,
     spent: Option<Spent>,
     copy: Option<Copy>,
+    /// Links that are slow now, and by how much.
+    late: BTreeMap<(NodeId, NodeId), Micros>,
+    /// The Peacekeeper that stands still meanwhile, and until when at most.
+    still: Option<(NodeId, Micros)>,
     /// Last node state written to the timeline, to record changes only.
     last_snap: Vec<String>,
     /// Per tick, the chance (ppm) a node is asked to compact its log.
@@ -408,6 +418,8 @@ impl Sim {
             fig8: None,
             spent: None,
             copy: None,
+            late: BTreeMap::new(),
+            still: None,
             last_snap: Vec::new(),
             acked_by_term: BTreeMap::new(),
             restart_rng: SmallRng::new(cfg_seed ^ 0x7368_6f72_7421),
@@ -629,6 +641,7 @@ impl Sim {
                 }
             }
             Event::Copy => self.copy_step(),
+            Event::Late => self.late_step(),
             Event::Restart { node } => self.restart(node),
             Event::PromiseCrash { node } => {
                 if self.alive(node) {
@@ -843,6 +856,11 @@ impl Sim {
             } else {
                 self.rng.between(100, 600)
             };
+            if let (Message::PreVote { .. }, Some((l, until))) = (&msg, self.still) {
+                let more = if self.rng.chance(700_000) { 0 } else { self.rng.between(0, 20_000) };
+                self.still = Some((l, until.min(self.now + more)));
+            }
+            let lat = lat + self.late.get(&(from, to)).copied().unwrap_or(0);
             self.trace_msg(from, to, &msg, Some(self.now + lat));
             self.schedule(self.now + lat, Event::Deliver { from, to, msg: msg.clone() });
         }
@@ -1179,6 +1197,44 @@ impl Sim {
         }
     }
 
+    /// The Peacekeeper stands still until another one asks for a pre-vote, or
+    /// some time longer, and half of the links are slow: they lose nothing,
+    /// and keep the order. So it is back, and heard by some, while pre-votes
+    /// and votes asked for in its absence, and the answers, are still on
+    /// their way (docs/16-read-lease.md, 16.2).
+    fn late_begin(&mut self) -> bool {
+        let Some(l) = self.current_leader().filter(|_| self.blocked.is_empty() && self.impaired_count() == 0) else { return false };
+        let et = self.nodes[l as usize].et;
+        self.still = Some((l, self.now + 4 * et));
+        let n = self.nodes.len() as NodeId;
+        for (from, to) in (0..n).flat_map(|a| (0..n).map(move |b| (a, b))).filter(|(a, b)| a != b) {
+            if self.rng.chance(500_000) {
+                let most = et >> self.rng.below(5);
+                let by = self.rng.between(1_000, most);
+                self.late.insert((from, to), by);
+            }
+        }
+        self.log(|| format!("SCENARIO late: leader {l} stands still, slow links {:?}", self.late));
+        self.late_step();
+        true
+    }
+
+    fn late_step(&mut self) {
+        match self.still {
+            Some((l, until)) if self.now < until => {
+                self.nodes[l as usize].stalled_until = self.now + 1_500;
+                self.schedule(self.now + 1_000, Event::Late);
+            }
+            Some((l, _)) => {
+                self.log(|| format!("LATE: node {l} runs again"));
+                self.still = None;
+                let at = self.now + 2 * self.nodes[l as usize].et;
+                self.schedule(at, Event::Late);
+            }
+            None => self.late.clear(),
+        }
+    }
+
     fn copy_begin(&mut self) -> bool {
         let Some(a) = self.current_leader().filter(|_| self.blocked.is_empty() && self.impaired_count() == 0) else { return false };
         let others: Vec<NodeId> = self.data_nodes().into_iter().filter(|i| *i != a).collect();
@@ -1350,7 +1406,7 @@ impl Sim {
     }
 
     fn inject_fault(&mut self) {
-        if self.fig8.is_some() || self.spent.is_some() || self.copy.is_some() {
+        if self.fig8.is_some() || self.spent.is_some() || self.copy.is_some() || !self.late.is_empty() {
             return; // let the scenario play out undisturbed
         }
         // The promise scenario: the Peacekeeper cut off from the other data
@@ -1375,7 +1431,7 @@ impl Sim {
                 }
             }
         }
-        if self.cfg.spent && self.spent_begin() || self.cfg.copies && self.copy_begin() {
+        if self.cfg.spent && self.spent_begin() || self.cfg.copies && self.copy_begin() || self.cfg.late && self.late_begin() {
             return;
         }
         if self.rng.chance(100_000) {
@@ -1502,6 +1558,8 @@ impl Sim {
         self.fig8 = None;
         self.spent = None;
         self.copy = None;
+        self.late.clear();
+        self.still = None;
         self.blocked.clear();
         self.drop_ppm = 0;
         self.dup_ppm = 0;

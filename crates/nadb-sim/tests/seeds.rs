@@ -77,6 +77,23 @@ fn a_copy_while_the_peacekeeper_changes() {
     assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
 }
 
+/// The Peacekeeper stands still and is back while votes asked for in its
+/// absence are on their way: no old answer under its lease (until 29 December
+/// 2026: 3 of the 60 seeds and 2 of the 80 failed).
+#[test]
+fn a_peacekeeper_is_back_while_votes_are_on_their_way() {
+    let mut failed = Vec::new();
+    for (topo, seeds) in [("3d", 60), ("2d1w", 80)] {
+        for s in 1..=seeds {
+            let r = run_seed(SimConfig { late: true, ..SimConfig::new(s, Mode::SingleFault, parse_topology(topo).unwrap()) });
+            if !r.ok() {
+                failed.push((topo, s, r.violations[0].clone()));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
+}
+
 /// A node without files that had voted in a term nobody on its side knows of:
 /// two leaders in one term, if it got a state and its vote back there.
 #[test]
