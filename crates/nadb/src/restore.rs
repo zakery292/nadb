@@ -264,7 +264,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
                 }
                 // (There is none of them to drop.)
                 let gone = matches!(shape.verb.as_str(), "DROP TRIGGER" | "DROP PROCEDURE" | "DROP FUNCTION" | "DROP EVENT");
-                if gone || harmless(w, &text) {
+                if gone || harmless(w, bare(&text)) {
                     *skipped.entry(w.clone()).or_default() += 1;
                 } else {
                     stats.unsupported.push(format!("{} is not supported by restore: {}", w, excerpt(&text)));
@@ -445,8 +445,8 @@ fn names_set(text: &str) -> Option<Option<String>> {
     (word(0) == "set" && word(1) == "names").then(|| Some(word(2)).filter(|cs| !matches!(cs.as_str(), "utf8mb4" | "utf8mb3" | "utf8" | "ascii" | "binary" | "default" | "")))
 }
 
-/// The start of a statement, without the comments before it.
-fn excerpt(text: &str) -> String {
+/// A statement without the comments before it.
+fn bare(text: &str) -> &str {
     let mut t = text.trim();
     loop {
         t = match t {
@@ -456,7 +456,12 @@ fn excerpt(text: &str) -> String {
         }
         .trim_start();
     }
-    t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect()
+    t
+}
+
+/// The start of a statement, to tell which it is.
+fn excerpt(text: &str) -> String {
+    bare(text).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect()
 }
 
 fn detail(r: &str) -> String {
@@ -1290,7 +1295,7 @@ fn utc_text(secs: u64) -> String {
 
 #[cfg(test)]
 mod dump_tests {
-    use super::{excerpt, left, names_set, shape_of};
+    use super::{bare, excerpt, harmless, left, names_set, shape_of};
 
     #[test]
     fn what_nadb_has_not_is_told_by_its_name() {
@@ -1300,6 +1305,8 @@ mod dump_tests {
         assert_eq!(of("/*!50106 CREATE*/ /*!50117 DEFINER=`root`@`%`*/ /*!50106 EVENT `ev` ON SCHEDULE EVERY 1 DAY DO DELETE FROM t */").unwrap(), "event ev");
         assert_eq!(of("CREATE TABLE t (a INT)"), None);
         assert_eq!(excerpt("--\n-- Of routines\n--\n/* x */ SELECT\n 1"), "SELECT 1");
+        let database = "--\n-- Current Database: `a`\n--\n\nCREATE DATABASE /*!32312 IF NOT EXISTS*/ `a` /*!40100 DEFAULT CHARACTER SET utf8mb4 */";
+        assert!(harmless("CREATE", bare(database)) && !harmless("CREATE", bare("-- a\nCREATE USER x")));
         assert_eq!(names_set("/*!50503 SET NAMES latin1 */"), Some(Some("latin1".into())));
         assert_eq!(names_set("SET NAMES 'utf8mb4'"), Some(None));
         assert_eq!(names_set("SET @a = 1"), None);
