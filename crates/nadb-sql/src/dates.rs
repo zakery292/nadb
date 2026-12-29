@@ -861,7 +861,7 @@ pub const RANGE_TEXT: &str = "text in a range";
 pub(crate) fn packed_clock(s: &str) -> Option<(i64, String)> {
     let t = Dt::parse_all(s)?.0.t;
     let seconds = t / 1_000_000;
-    let hms = (seconds / 3600 << 12) | (seconds / 60 % 60 << 6) | (seconds % 60);
+    let hms = ((seconds / 3600) << 12) | ((seconds / 60 % 60) << 6) | (seconds % 60);
     Some(((hms << 24) + t % 1_000_000, time_text(t, 6)))
 }
 

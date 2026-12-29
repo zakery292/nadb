@@ -3473,6 +3473,20 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
+    fn nullif_compares_clock_microseconds_before_returning_the_packed_value() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE clocks (id INT PRIMARY KEY, h TIME(6))").unwrap();
+        run(&db, "INSERT INTO clocks VALUES (1,'00:00:00'),(2,'10:11:12'),(3,'10:11:12.012345'),(4,NULL)").unwrap();
+        let got = rows(&db, "SELECT NULLIF(TIMESTAMP'2024-05-06 10:11:12.012345',h), NULLIF(DATE'2024-05-06',h) FROM clocks ORDER BY id");
+        assert_eq!(got, [
+            ["699207266361", "NULL"],
+            ["699207266361", "0"],
+            ["NULL", "0"],
+            ["699207266361", "0"],
+        ]);
+    }
+
+    #[test]
     fn unstable_bit_date_case_cannot_choose_rows() {
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY, g INT, b BIT(8))").unwrap();
