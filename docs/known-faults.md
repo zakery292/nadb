@@ -46,8 +46,9 @@ holds it. The differences from MySQL with their proof are in [`receipts`](../com
   Confirmed `instant` writes are then all there; `default` writes of the last moment before the first crash can be missing if the
   `follower` was cut off or behind at that time.
 - **Under many faults at once writes stop.** With fewer than two healthy nodes nadb refuses rather
-  than guesses. In our Jepsen runs of 0.1.0 that lasted up to 93 seconds; after a majority was back it took
-  up to 37 seconds until the first write.
+  than guesses. In our Jepsen runs of 0.1.0 that lasted up to 93 seconds. In that run the test had killed the only
+  node with the newest rows and left it down for 92 of them; the other data node lacked confirmed rows, so it must not take over. The first
+  write came 1.4 seconds after the node was started again.
 - **A node started within moments of a `kill -9` can refuse to start:** `a node is running with ...`. The old process has not let go of its
   files yet. New in 0.1.0; seen once in our Jepsen runs, two nodes stayed down. As a service it is started again after 2 seconds; with a
   script of your own, wait until the old process is gone, or try again. In the development version, `nadb serve` logs the wait once
