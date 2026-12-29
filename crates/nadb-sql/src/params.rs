@@ -1230,6 +1230,14 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
                 Ty::Dec if at == At::Value && p.ty == Ty::Text => lit,
                 Ty::Int if p.unsigned => format!("CAST({} AS UNSIGNED)", lit),
                 Ty::Int => format!("CAST({} AS SIGNED)", lit),
+                // Keep the conversion (and its warning), but do not
+                // invent fractional digits. A text UNION distinguishes
+                // 0 from 0.00 and must see 2.50 for a bound '2.50x'.
+                Ty::Dec if at == At::Branch => {
+                    let digits = plain_decimal(n.unwrap_or("0"));
+                    let scale = digits.trim_end_matches(')').split_once('.').map_or(0, |(_, f)| f.len().min(30));
+                    format!("CAST({} AS DECIMAL(65,{}))", lit, scale)
+                }
                 Ty::Dec => format!("CAST({} AS DECIMAL(65,30))", lit),
                 _ => format!("CAST({} AS DOUBLE)", lit),
             };
