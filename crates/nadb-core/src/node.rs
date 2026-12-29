@@ -1567,7 +1567,8 @@ impl Node {
     fn on_recovery_resp(&mut self, from: NodeId, nonce: u64, recovering: bool, lt: Term, li: Index) {
         let f = (self.members.len() - 1) / 2;
         let Some(rec) = self.recovery.as_mut() else { return };
-        if nonce >> NONCE_BITS != rec.nonce >> NONCE_BITS {
+        // An older round must not lower or clear a position we already heard.
+        if nonce != rec.nonce {
             return;
         }
         // (It has crashed since: what it had in memory then may be nowhere.)
@@ -1575,9 +1576,6 @@ impl Node {
             rec.known.remove(&from);
         } else {
             rec.known.insert(from, (lt, li));
-        }
-        if nonce != rec.nonce {
-            return;
         }
         rec.replies.insert(from, (recovering, lt, li));
         let healthy = rec.replies.values().filter(|(r, _, _)| !r).count();

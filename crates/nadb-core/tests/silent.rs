@@ -89,3 +89,31 @@ fn never_without_it_if_so_wished() {
     let (on, stands) = goes_on_with(cfg, &|t| (t > 40_000).then_some((true, 1)), &|_| true);
     assert!((40_000..41_000).contains(&on.unwrap()) && stands, "{on:?}");
 }
+
+#[test]
+fn a_late_reply_cannot_lower_the_voting_bar() {
+    let members = (0..3).map(|i| (i, NodeKind::Data)).collect();
+    let log = vec![Entry::new(1, 1, vec![]), Entry::new(1, 2, vec![])];
+    let cfg = Config::default();
+    let round = cfg.election_timeout;
+    let mut n = Node::restore(1, members, cfg, 0, 7, HardState { term: 1, voted_for: None }, (0, 0), log);
+    let probe = |n: &mut Node, now| n.step(now, Input::Tick).into_iter().find_map(|o| match o {
+        Output::Send { to: 2, msg: Message::RecoveryProbe { nonce, .. } } => Some(nonce),
+        _ => None,
+    }).unwrap();
+    let reply = |from, nonce, last_index| Input::Receive {
+        from, msg: Message::RecoveryResp { term: 1, nonce, recovering: from == 0, last_index, last_term: 1 },
+    };
+    let old = probe(&mut n, 1);
+    let current = probe(&mut n, round + 1);
+    n.step(round + 2, reply(2, current, 20));
+    n.step(round + 3, reply(2, old, 1));
+    // Only node 0 answers the next round. The bar now depends on what
+    // node 1 remembers of node 2, not on the current round's answers.
+    let next = probe(&mut n, 2 * round + 1);
+    n.step(2 * round + 2, Input::Receive { from: 0, msg: Message::RecoveryProbe { term: 1, nonce: 9 << 24 | 1 } });
+    n.step(2 * round + 3, reply(0, next, 1));
+    n.step(3 * round + 1, Input::Tick);
+    assert!(n.went_on());
+    assert!(n.below_vote_bar(), "late index 1 erased index 20");
+}
