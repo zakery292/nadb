@@ -13,6 +13,8 @@
 //!   --again (chaos): again and again, one node crashes and others lose their
 //!     files while the Peacekeeper stays up, or is cut off and another leads
 //!   --mixed-versions: each start is of this version or of the one before `led`
+//!   --doubles: messages are doubled on a full link too, as until 29 December
+//!     2026 (a storm of the simulator's own making in some seeds)
 //!   nadb-sim --seed 42 --fault-ms 3000 --trace run.jsonl   (timeline for viewer/index.html)
 //!   read lease: --clock-skew 20 (clocks at 0.8 and 1.2), --short-restarts,
 //!   --mixed-timeouts (each node its own election timeout),
@@ -61,6 +63,7 @@ fn main() {
     let late = flag("--late");
     let plant_no_flush = flag("--plant-no-flush");
     let (again, mixed_versions) = (flag("--again"), flag("--mixed-versions"));
+    let doubles = flag("--doubles");
     let cut = get("--cut").map(|c| c == "drop");
     let mk = move |seed: u64, verbose: bool| {
         let mut c = SimConfig::new(seed, mode, topology.clone());
@@ -78,6 +81,7 @@ fn main() {
         c.spent = spent;
         c.copies = copies;
         c.late = late;
+        c.doubles = doubles;
         c.cut = cut;
         c.plant_no_flush = plant_no_flush;
         c.again = again;

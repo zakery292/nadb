@@ -251,6 +251,29 @@ they need of it: the nodes, the key and `tls`.
 
 ## 6. Making a release
 
+First `scripts/not-worse.sh OLD NEW MYSQL_PORT`, with the program of the newest release and the one to be released:
+no release on anything but exit code 0, or with what it names written into `docs/known-faults.md` and accepted.
+With `OUT` set, give a directory that does not exist yet under an existing parent, without symbolic links.
+Each run keeps its log and both programs there. Without `OUT` it makes a temporary directory and prints its name.
+
+A missing or empty list supplied with `LIST`, a broken connection, a busy server or a prepared
+statement limit makes the check exit 2. A supplied list must have at least one expression in
+each partition. Use `PARTS=1` for a single expression. Each partition reports the number of cases
+measured. A MySQL refusal to create the table counts as a table refusal. MySQL receives every case. The final line shows how often each version differs from
+MySQL per mode and form, even when both versions give the same wrong value. DELETE counts
+distinguish extra deletions, missed deletions, refusals, and execution where MySQL refuses.
+A different set of remaining rows counts as extra deletions if any expected row is missing. Each prepared SQL text keeps its connection through both modes.
+
+For `NULLIF` of a TIME the check repeats pairs of values across the table change, including
+an out-of-range number followed by a timestamp. A kept DELETE fails the check for any newly deleted row that the old version and MySQL keep. It also fails
+when the old version matches MySQL and the new one differs, including a refusal or too few deletions.
+To apply the 0.1.0 exceptions after review, set `VALUE_ORDER_ALLOW=0.1.0` explicitly.
+Only the 19 strict-mode refusals in [the list](../compat/value-order-0.1.0.json) qualify. Each needs the
+same expression, input history, table change, remaining rows and error 1292. The check prints the reason
+and every match and counts them in both `newWorse` and `allowed`. Extra deletions always fail.
+
+(The numbers of a run belong to the program it names by its SHA-256, not to a later build.)
+
 Set `version` in `Cargo.toml`, commit, tag that commit `v` and the version, and push the
 tag. `.github/workflows/release.yml` tests and builds on GitHub's own machines, x86_64
 and aarch64 each on its own kind, on Ubuntu 22.04 for its older glibc. It puts the

@@ -206,8 +206,8 @@ pub fn serve(opts: ServeOpts) -> ! {
         look();
     }
     disk::create_dir_all(&opts.dir).and_then(|_| disk::sync_parent(&opts.dir)).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
-    // (Another one that runs here keeps its file.)
-    let _one = crate::logtool::alone(&opts.dir).unwrap_or_else(|e| die(&e));
+    // A killed node may still be closing its files when its replacement starts.
+    let _one = crate::logtool::alone(&opts.dir, Duration::from_secs(10)).unwrap_or_else(|e| die(&e));
     let seen = look();
     for (what, addr) in [("peer port", Some(format!("{ip}:{}", me.peer_port))), ("client port", Some(format!("{ip}:{}", me.client_port))), ("http", opts.http.clone()), ("the MySQL port", opts.mysql.clone())] {
         if let Some(Err(e)) = addr.as_deref().map(TcpListener::bind) {
@@ -476,9 +476,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             None => Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e))),
                         };
                         let accounts = b.touches_accounts();
-                        if b.moves_tables() {
-                            tables_at = entry.index;
-                        }
+                        let moved = b.moved_tables();
                         if b.touches_catalog() {
                             if b.only_accounts() {
                                 accounts_changed = true;
@@ -486,6 +484,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 catalog = None;
                             }
                             forget_catalog(&shared_catalog);
+                        }
+                        // (After the catalog has another number: `Typed::look`.)
+                        if !moved.is_empty() {
+                            crate::mysql::typed::moved(moved, entry.index);
+                            tables_at = entry.index;
                         }
                         for (k, v) in b.changes {
                             store.write(k, entry.index, v);
@@ -731,6 +734,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 crate::snapshot::settled(&opts.dir, false).unwrap_or_else(|e| die(&format!("after a snapshot: {}", e)));
                 catalog = None;
                 forget_catalog(&shared_catalog);
+                crate::mysql::typed::moved_all(index);
                 APPLIED.store(index, Ordering::Release);
                 crate::accounts::changed();
                 install = None;
@@ -2366,6 +2370,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     fail_deferred(&mut deferred);
                     catalog = None;
                     forget_catalog(&shared_catalog);
+                    crate::mysql::typed::moved_all(to);
                     crate::accounts::changed();
                     APPLIED.store(to, Ordering::Release);
                 }
@@ -3126,6 +3131,11 @@ impl Home {
         (!crate::overlay::CATALOG_AHEAD.load(Ordering::Acquire) && APPLIED.load(Ordering::Acquire) >= DEFINED.load(Ordering::Acquire)).then_some(n)
     }
 
+    /// Is that still the last catalog?
+    pub(crate) fn still(&self, number: u64) -> bool {
+        self.shared.lock().unwrap_or_else(|p| p.into_inner()).0 == number
+    }
+
     /// The log entry up to which this node has everything. Read before
     /// `catalog_number`: that catalog is not older.
     pub(crate) fn applied(&self) -> u64 {
@@ -3352,6 +3362,7 @@ impl Asker {
                             *(match w { "user" => &mut who.user, "host" => &mut who.host, _ => &mut who.from }) = String::from_utf8_lossy(&b).into_owned();
                         }
                         _ if t == "ro" => who.read_only = true,
+                        _ if t == "nodb" => who.no_database = true,
                         _ if t == "safe" => who.safe_updates = true,
                         _ if t == "lax" => who.lax = true,
                         _ => who.manual_commit |= t == "manual",

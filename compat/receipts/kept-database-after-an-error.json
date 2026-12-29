@@ -1,0 +1,148 @@
+{
+ "claim": "same",
+ "nadb_built_from": "the commit that adds this receipt",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T06:39Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, v INT)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, 7)"
+  ],
+  [
+   "A",
+   "DROP DATABASE IF EXISTS {db}_two"
+  ],
+  [
+   "A",
+   "CREATE DATABASE {db}_two"
+  ],
+  [
+   "A",
+   "CREATE TABLE {db}_two.t (id INT PRIMARY KEY, v INT)"
+  ],
+  [
+   "A",
+   "INSERT INTO {db}_two.t VALUES (1, 9)"
+  ],
+  [
+   "A",
+   "prepare s",
+   "UPDATE t SET v = v + 100 WHERE id = 1"
+  ],
+  [
+   "A",
+   "prepare w",
+   "UPDATE t SET v = v + ? WHERE id = 1"
+  ],
+  [
+   "A",
+   "PREPARE p FROM 'UPDATE t SET v = v + 100 WHERE id = 1'"
+  ],
+  [
+   "A",
+   "USE {db}_two"
+  ],
+  [
+   "A",
+   "DROP TABLE {db}.t"
+  ],
+  [
+   "A",
+   "execute s",
+   []
+  ],
+  [
+   "A",
+   "execute w",
+   [
+    100
+   ]
+  ],
+  [
+   "A",
+   "EXECUTE p"
+  ],
+  [
+   "A",
+   "CREATE TABLE {db}.t (id INT PRIMARY KEY, v INT)"
+  ],
+  [
+   "A",
+   "INSERT INTO {db}.t VALUES (1, 11)"
+  ],
+  [
+   "A",
+   "execute s",
+   []
+  ],
+  [
+   "A",
+   "execute w",
+   [
+    100
+   ]
+  ],
+  [
+   "A",
+   "EXECUTE p"
+  ],
+  [
+   "A",
+   "SELECT v, (SELECT v FROM {db}_two.t) other FROM {db}.t"
+  ],
+  [
+   "A",
+   "DROP DATABASE {db}_two"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 1 row(s)",
+  "ok",
+  "ok, 1 row(s)",
+  "ok",
+  "ok, 1 row(s)",
+  "ok",
+  "ok",
+  "ok",
+  "ok",
+  "ok",
+  "ERROR 1146: Table 'nadb_receipt.t' doesn't exist",
+  "ERROR 1146: Table 'nadb_receipt.t' doesn't exist",
+  "ERROR 1146: Table 'nadb_receipt.t' doesn't exist",
+  "ok",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "311, 9",
+  "ok, 1 row(s)"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 1 row(s)",
+  "ok",
+  "ok, 1 row(s)",
+  "ok",
+  "ok, 1 row(s)",
+  "ok",
+  "ok",
+  "ok",
+  "ok",
+  "ok",
+  "ERROR 1146: Table 'nadb_receipt.t' doesn't exist",
+  "ERROR 1146: Table 'nadb_receipt.t' doesn't exist",
+  "ERROR 1146: Table 'nadb_receipt.t' doesn't exist",
+  "ok",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "311, 9",
+  "ok, 1 row(s)"
+ ]
+}

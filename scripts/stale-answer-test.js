@@ -109,15 +109,22 @@ async function run([name, onNew, first, onOld, old]) {
     const t0 = Date.now();
     nodes[0].kill('SIGSTOP');
     cut(0, 1); cut(0, 2);
-    let w = null, wrote = null;
+    let w = null, wrote = null; const tried = [];
     while (wrote == null && Date.now() - t0 < 20000) {
       try {
         w = w || await within(connect(1), 3000);
-        const [r] = await within(w.query(onNew), 2000);
+        const [r] = await within(w.query(onNew), 2000); tried.push([Date.now() - t0, JSON.stringify(Array.isArray(r) ? r : r.affectedRows)]);
         if (r.affectedRows >= 1 || (Array.isArray(r) && r[0]?.g === 1) || /^(CREATE|ALTER)/.test(onNew)) wrote = Date.now() - t0;
-      } catch { if (w) w.end().catch(() => {}); w = null; await wait(50); }
+      } catch (e) { tried.push([Date.now() - t0, String(e.code || e.message).slice(0, 60)]); if (w) w.end().catch(() => {}); w = null; await wait(50); }
     }
-    if (wrote == null) return [false, `${name}: node 1 confirmed nothing in 20 s`];
+    if (wrote == null) {
+      // (Seen once in some hundred runs and not explained: so it says what it saw.)
+      const short = []; for (const [at, what] of tried) { const l = short[short.length - 1]; if (l && l.what === what) { l.times++; l.last = at; } else short.push({ first: at, what, times: 1, last: at }); }
+      console.log('      asked of node 1 (ms):', JSON.stringify(short).slice(0, 1500));
+      const st = await new Promise((r) => execFile(bin, ['status'], { env: { ...process.env, NADB_CLUSTER: [0, 1, 2].map((i) => `${i}=${kind(i)}@127.0.0.1:${peerPort(i)}:${clientPort(i)}`).join(',') }, timeout: 15000 }, (e, o, x) => r(`${o}${x}`)));
+      console.log(`${st}\n${fs.readFileSync(`${dir}/1.log`, 'utf8').trim().split('\n').slice(-8).join('\n')}`.replace(/^/gm, '      '));
+      return [false, `${name}: node 1 confirmed nothing in 20 s`];
+    }
     const late = within(typeof onOld === 'function' ? onOld(k, { dir }).then((r) => [r]) : k.query(onOld), +(process.env.ANSWER_MS || 15000)).then(([r]) => r, (e) => ({ errno: e.errno, code: e.code, message: e.message }));
     await wait(20);
     nodes[0].kill('SIGCONT');

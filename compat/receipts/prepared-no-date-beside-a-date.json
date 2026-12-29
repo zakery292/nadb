@@ -1,0 +1,53 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 1533ac9 (same program code as c2d20f1)",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T07:44Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, d DATE)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, '2024-05-05'), (2, NULL)"
+  ],
+  [
+   "A",
+   "SET sql_mode = ''"
+  ],
+  [
+   "A",
+   "prepare find",
+   "SELECT id, d > ? x, d = ? y FROM t ORDER BY id"
+  ],
+  [
+   "B",
+   "ALTER TABLE t ADD COLUMN z INT"
+  ],
+  [
+   "A",
+   "execute find",
+   [
+    "b-7",
+    "b-7"
+   ]
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 2 row(s)",
+  "ok",
+  "ok",
+  "ok",
+  "1, null, null / 2, null, null"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 2 row(s)",
+  "ok",
+  "ok",
+  "ok",
+  "1, 1, 0 / 2, null, null"
+ ]
+}

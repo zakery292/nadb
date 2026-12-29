@@ -1,0 +1,58 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 27d5355",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T09:39Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(12))"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, '2024-05-11'), (2, '2024')"
+  ],
+  [
+   "A",
+   "prepare p",
+   "SELECT id FROM t WHERE v = ? ORDER BY id"
+  ],
+  [
+   "A",
+   "execute p",
+   [
+    2024
+   ]
+  ],
+  [
+   "A",
+   "execute p",
+   [
+    "2024-05-11T00:00:00.000Z"
+   ]
+  ],
+  [
+   "A",
+   "execute p",
+   [
+    "2024-05-11"
+   ]
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 2 row(s)",
+  "ok",
+  "1 / 2",
+  "(no rows)",
+  "1 / 2"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 2 row(s)",
+  "ok",
+  "1 / 2",
+  "1",
+  "1"
+ ]
+}

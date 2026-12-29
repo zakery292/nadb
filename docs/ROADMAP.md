@@ -34,7 +34,7 @@ environment before H is complete. Speed (P) is good enough for S and goes on bes
 | ✅ B4 | SQL: joins (also in brackets), subqueries, derived tables, UNION, grouping, foreign keys, collations, dates | 08, 10 |
 | ✅ B4a | Texts are stored in MySQL's order and with its equality for every accepted collation, so ORDER BY, ranges, LIKE 'x%', UNIQUE and joins on texts use the index; the order has a number, and data of another number is refused | 08 |
 | ✅ B4b | Writes without STRICT, as in MySQL (a dump turns it off) | 10 |
-| ✅ B4c | Restarts: a witness and a cleanly stopped node vote at once; a crashed data node waits only for one that may know more. Late replies from earlier rounds cannot lower the log position required for a vote | 02 |
+| ✅ B4c | Restarts: a witness and a cleanly stopped node vote at once; a crashed data node waits only for one that may know more. Late replies from earlier rounds cannot lower the log position required for a vote. Before opening the files, `serve` allows up to 10 s for a killed process to release the directory lock (`scripts/lock-wait-test.py`) | 02 |
 | ✅ B5 | MySQL protocol, prepared statements, transactions (MySQL's REPEATABLE READ unless one asks for another level; SERIALIZABLE checks all that was read), `ALTER TABLE` (main forms) | 10 |
 | ✅ B6 | Accounts, password login and table grants on the MySQL port | 06, 10 |
 | ✅ B7 | Scans, filters and grouping on several threads within a CPU budget; memory budgets; a node outlives a shortage of threads | 08 |
@@ -88,6 +88,7 @@ by counting what the reference application's code uses.
 | ✅ M4.2 | `compat/check.js` also measures 767 features next to MySQL: 620 the same, 10 different, 117 refused, 3 never, 17 that are not or cannot be asked (doc 10) |
 | ✅ M4.3 | The application's migrations run from an empty database: seven services, about 1,080 statements, the same 161 tables with the same row counts as on MySQL 8.0; a second run changes nothing. It needed `SHOW COLUMNS`/`SHOW INDEX` to apply `LIKE` and `WHERE` (they were ignored, so migrations skipped their changes), `CREATE INDEX`, `DROP INDEX`, `PREPARE`/`EXECUTE`, `SET @v = (SELECT ...)`, `CHAR(n) BINARY` |
 | ✅ M4.4 | A schema describes itself as on MySQL: the 161 tables of M4.3 give the same `information_schema` columns, indexes and keys, 0 of 3,307 rows different; `SHOW CREATE TABLE` in MySQL's words, or as it was written where that would not make the same table |
+| ✅ M4.5 | Before a release, `scripts/not-worse.sh` compares two programs against MySQL in a fresh directory. It checks every case with MySQL, keeps each parameter history together and prints both versions’ totals by form and DELETE outcome. An incomplete run exits 2. A new refusal or too few deletions where the old program agreed fails the check unless explicitly listed and enabled (doc 13) |
 
 **M5. What programs use of the rest of MySQL**
 
@@ -123,6 +124,7 @@ What is missing is here or under Known gaps in docs/10; the list itself grows wi
 | ✅ M6.1 | `nadb check` (doc 12): runs a dump, migrations and a query log on a nadb of its own and says of each statement whether it runs, runs with less effect, must change (file, line, reason, what to do instead) or is not known. "Not known" never counts as a pass, there is no single percentage, settings nadb ignores are named, nothing leaves the machine. `--page`: drop the files on a page on this machine and see what must change; `--html`: the report as one file to pass on; `--source`: SQL written as text in an application's source (what an ORM makes is only in a query log) |
 | ✅ M6.2 | `nadb check --beside` (doc 12): the same on an empty MySQL; rows, order, types, error numbers and rows changed compared for each statement, and every table whole. Two connections at the same moment (locks, retries) are not tried |
 | ⬜ M6.3 | Sequelize's own MySQL tests against nadb, then those of Prisma, Django, Laravel, Hibernate |
+| ⬜ M6.4 | Only after the known differences in comparisons are repaired (before that it would hide them from the tests): a setting under which an unclear comparison (a year with a text, a date with `'abc'`) is refused with an error that says how to write it, first for DELETE and UPDATE. `nadb check` names the statements it concerns. MySQL's behaviour stays available |
 
 **Sequelize and other ORMs** use their normal MySQL dialect: nothing to
 install, no fork, no dialect of our own (Sequelize 6 takes none, 7 only on

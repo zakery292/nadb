@@ -332,8 +332,10 @@ for c in (["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key",
     subprocess.run(["openssl", *c], cwd=DIR, check=True, capture_output=True)
 kill(1); start(1, [A], ["--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/own.key"]); up(A)
 ok("a certificate from an authority", sql("SELECT 1", password="root-pw", node=1, tls=strict(f"{DIR}/ca.pem"))[0])
-refused("one with another's key", "KeyMismatch", "--key-file", A, "--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/ca.key")
-os.chmod(f"{DIR}/own.key", 0o644); refused("a key others can read", "chmod 600", "--key-file", A, "--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/own.key")
+# (On ports of its own: node 0 runs, and its ports in use would be the reason.)
+alone = env | {"NADB_CLUSTER": f"0=D@127.0.0.1:{P + 60}:{P + 61}"}
+refused("one with another's key", "KeyMismatch", "--key-file", A, "--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/ca.key", e=alone)
+os.chmod(f"{DIR}/own.key", 0o644); refused("a key others can read", "chmod 600", "--key-file", A, "--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/own.key", e=alone)
 kill(1); TLS = "on"; start(1, [A]); up(A)
 
 step("600 half-open connections on each of the four ports of the Peacekeeper, for 12 s, under load")

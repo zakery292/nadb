@@ -1,0 +1,42 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "the commit that adds this receipt",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T02:58Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(12), KEY v (v(1))) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci"
+  ],
+  [
+   "A",
+   "INSERT INTO t (id, v) VALUES (1, 'ß'), (2, 'ss'), (3, 'a')"
+  ],
+  [
+   "A",
+   "SELECT 'ß' <= 'ss' COLLATE utf8mb4_0900_ai_ci"
+  ],
+  [
+   "A",
+   "SELECT id FROM t FORCE INDEX (v) WHERE v <= 'ss' ORDER BY id"
+  ],
+  [
+   "A",
+   "SELECT id FROM t IGNORE INDEX (v) WHERE v <= 'ss' ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 3 row(s)",
+  "1",
+  "1 / 2 / 3",
+  "1 / 2 / 3"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 3 row(s)",
+  "1",
+  "2 / 3",
+  "1 / 2 / 3"
+ ]
+}

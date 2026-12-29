@@ -16,137 +16,40 @@ reads everything, passwords for the console included (docs/06, part 6).
 
 ## Known faults
 
-- **Damage to the last write, together with a power cut, is not seen.** A node that finds its log
-  damaged (a flipped bit, a piece missing or in the wrong place) refuses to start, so that it cannot
-  help to go on without confirmed writes. One case looks like a write that was simply cut short: the
-  power goes, and the disk has lost or damaged something from the last moment before, although it
-  had said that it was safe. If other nodes are down or damaged as well then, confirmed writes can
-  be lost (docs/02, part 5).
-- **Two data nodes and a witness can lose confirmed writes to one broken disk.** The witness keeps
-  no rows. While one data node is down or behind, new writes are on the other one only. If that disk
-  breaks then, nobody has them, and the cluster stops. Three data nodes do not have this gap.
-  In every setup, keep backups.
-- **A new cluster has to be called new.** A node that starts with an empty directory cannot know
-  whether it lost its data. It waits for a copy from the others and does not vote before. Every node
-  of a new cluster is therefore started once with `--new-cluster` (`nadb setup` and `nadb try` do it).
-  A node that got a copy does not vote and cannot lead for 30 s after its start; a new cluster waits for nothing.
-- **When two of three nodes fail at once and one of them has lost its files, the cluster waits and gives no answer,**
-  also after all three run again. A write may have been confirmed by just those two, and no node can know. Nothing is
-  thrown away: keep the directory of every node, and start each one with its own files if they are still there. `nadb
-  status`, the log and the error to a client say which node crashed and which one is missing. There is no command yet
-  to go on with what is left (docs/02, part 5).
-- **Do not put a node's directory back from a copy.** Not from a backup of the files and not by
-  returning a virtual machine to a snapshot: the node has then forgotten what it confirmed, and nothing
-  in the directory shows it. Two leaders in one term or lost writes can follow. Start the node with an
-  empty directory instead; it gets a copy from the others. One file put back is noticed, except an older
-  `hardstate` that lacks only votes from the last 100 ms before a power cut (docs/02, part 5).
-- **Versions before this one can lose confirmed writes: please upgrade,** in the order below. (1) With damaged or
-  missing files a node started all the same, as if it had never had what was in them; with another node down or behind,
-  confirmed writes were gone without an error (played with real servers: 20 confirmed rows, 3 of 3 runs). It refuses now. (2) When the leading node changed while another node
-  copied the whole state, and the new leading node then failed as well, a confirmed write could be lost (3 of 3 clusters whose copy was slowed down on purpose). (3) With three
-  data nodes, one of them lost and another in need of a whole copy, a new leading node could refuse to send it. Nothing
-  was confirmed for some time (between 4 and 74 s in three tests on real servers; 1 to 2 s now), and no write was lost by it. Found in our tests, not reported from a running cluster.
-- **Versions without the read lease (before 29 December 2026, 05:45 UTC) can answer with old data: please upgrade, in the order below.** When the leading node
-  (the Peacekeeper) was frozen or cut off and woke up after another node had taken over, it could still answer from
-  its old state, `SELECT ... FOR UPDATE`, "0 rows changed" and "duplicate entry" included. Confirmed writes were not
-  lost by it. Side by side on one busy machine, a frozen Peacekeeper and 12 reads waiting for it: the version before
-  gave old answers in 22 of 60 clusters, this one in 0 of 60, with all 720 reads answered. A node now answers only
-  while a majority has promised it not to elect another. That rests on clocks: no node's clock may run twice as
-  fast as another's, and **a virtual machine that is paused or moved while its clock stands still is not covered**: stop
-  the node first. How it works, what it does not cover and how to repeat each test: [docs/16](docs/16-read-lease.md).
-  Not yet run on this version: our full Jepsen set.
-- **Upgrade in this order: the witness, then the data node that does not lead, the Peacekeeper last,** one at a time,
-  and never while a node is down. Otherwise nothing can be read until the others are upgraded. On its first start with
-  this version a node does not vote for 30 s; go on when `nadb status` shows that it votes. `nadb install` refuses
-  another order. While versions are mixed, change no tables and rely on no `GET_LOCK` ([docs/13](docs/13-setup.md)).
-- **The read lease of the versions before this one had a gap: in a rare moment an old answer was still possible.** A node
-  that had just asked whether it may stand for election could hear the old Peacekeeper again, promise it not to elect
-  another, and go on with the election all the same when the answer came. The old one, cut off again in that moment, could
-  answer from its old state for half an election timeout at most. Found on 29 December 2026 by reading the code and then
-  shown in a test of the protocol, at default settings; not seen on running servers. A node started again with less than
-  half the `--election-ms` could do so for longer. Fixed: a node that has promised gives no vote, itself included.
-- **At `--durability instant` a `SELECT` can show a write that a power cut then takes back.** It sees a write as soon
-  as two data nodes have it in memory, some milliseconds before it is on their disks and its writer is told. If all
-  nodes lose power in that moment, the row can be gone although somebody has read it. Writes that were confirmed are
-  not lost by this. MySQL does the same without its binary log, and not with it, which is its default. Found on 29 December 2026.
-- **A named lock (`GET_LOCK`) ends when its Peacekeeper is cut off,** and the connection that held it is closed. Before
-  this version two clients could hold it for a moment. What a client does outside the database after it lost its
-  connection is not stopped by that, as with MySQL.
-- **The console's table view shows the node it is open on.** On a node that follows it can be a
-  moment behind, without any fault. Queries through MySQL are not affected. Part of R9.
-- **Versions before this one can have run pieces of a dump that `nadb restore` loaded.** Of stored procedures, functions, events
-  and some triggers, pieces of the body ran as statements: an `INSERT` put its row in, a `DROP TABLE` took a table away. A plain
-  `mysqldump` was enough if a trigger had a `/* comment */` in its body. Whole tables with a text in a `CHECK`, a generated
-  column or an expression default were left out (NOT CREATED in the report). `SET sql_mode` in a file was passed over: with
-  `NO_BACKSLASH_ESCAPES` a text with a backslash was stored changed, and called identical; what `mysqldump` writes by itself
-  is not hit by that. Fixed, but not in what is loaded already: if you loaded such a dump, load it again into an empty cluster.
-- **A prepared statement after `USE` runs in the new database.** MySQL keeps the one it was
-  prepared in. Only a program that changes its database and goes on with statements prepared
-  before is hit, but its writes go to the wrong tables. The fix is written and being tested.
-- **Change no tables while the nodes run different versions.** A following node older than 29 December 2026 types a
-  prepared statement by the columns before the change: `v = ?` with `007` also finds, updates and deletes the row with `7`.
-- **A `DELETE` with a text that is no number or no date can delete rows where MySQL deletes none.** Two cases, both open:
-  `DELETE FROM t WHERE IF(g = 1, 'b-7', i) = 0`, with `i` a number, takes the text as 0 and deletes; MySQL in strict mode,
-  its default, refuses the statement (1292). And without strict mode a prepared `DELETE FROM t WHERE d <=> ?`, with `d` a
-  date and a text that is no date, deletes the rows where `d` is NULL; MySQL deletes none. Found 29 December 2026.
-- **A change of any table can make a prepared statement write or delete other rows.** If some table is made, altered or
-  dropped between its prepare and its run, also one it does not name, a parameter inside `COALESCE`, `IF` or `LEAST` is
-  taken as it was sent and not in the type MySQL gives it. `DELETE ... WHERE COALESCE(d, ?) = '2024-05-06'` given
-  `2024-5-6` deleted nothing, MySQL 4 rows; `DELETE ... WHERE IF(g = 1, ?, i) = 0` given `b-7` deleted 4 rows, MySQL
-  refuses it. A parameter compared with a column directly (`s = ?`, `i < ?`, `s IN (?, ?)`) was right in our tests,
-  and so was every one with no change of a table in between. Until the fix is out, change no tables while programs with
-  prepared statements run. Found 29 December 2026; the fix is written and being tested.
-- **After a change of a column's type, a prepared statement can write other rows.** One that was prepared before
-  through a view and failed in between, because the column was gone for a moment (error 1356), can run on another node by the old type:
-  `DELETE ... WHERE v <> ?` with `'007'` also deleted the row with `7`. Shown only for a view, and only in this
-  order. The fix is written and being checked.
-- **Versions before 29 December 2026 lost the keys on `a` in `ALTER TABLE t DROP COLUMN a, ADD COLUMN a ...`,** a
-  `UNIQUE` one too, and duplicates were stored from then on. Fixed, but a lost key does not come back by itself:
-  how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
-- **Versions older than this one can delete too much with `TIME IN (SELECT text ...)`:** they compare as times, MySQL
-  as texts, and so find rows that are not equal. Fixed.
-- **Versions older than this one take too many rows with a `BETWEEN` whose lower bound is no date of the calendar, in a
-  `DELETE` too.** Without `NO_ZERO_IN_DATE` in the `sql_mode`, `DELETE ... WHERE v BETWEEN '2024-00-31' AND '2024-05-13'`
-  deleted all of five rows, MySQL three: nadb read such a bound as `0000-00-00`. A `SELECT` did so with `'2024-02-31'`
-  in every mode. The same with a number that is no date, in every mode: `DELETE ... WHERE v > 20240231` or
-  `v > 99999999` on a `DATE` emptied the table. And `TIME BETWEEN '-01:00:00' AND 'x'`, compared as texts. Fixed.
-  `v = '2024-00-31'` was refused with 1525 there and finds the row now.
-- **`ALTER VIEW` in versions older than this one can let people read what they have no right to.** It forgot
-  `SQL SECURITY INVOKER` and the `DEFINER` of the view: from then on everyone who may read the view read with the
-  rights of whoever altered it. Fixed: it keeps both, as in MySQL. The upgrade does not repair a view that was altered
-  before, for nadb no longer knows what it said. Look at every such view with `SHOW CREATE VIEW`, and say it anew where
-  it is wrong: `ALTER DEFINER = ... SQL SECURITY INVOKER VIEW v AS SELECT ...`.
-- **Make your views again after an upgrade from a version older than this one** (29 December 2026, 02:50 UTC), at least those with a
-  subquery of their own, and those whose `GROUP BY`, `ORDER BY` or `HAVING` names something that is a column and a
-  title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere
-  else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
-  table was meant.
-- **Versions older than this one took a table with the same name twice,** `CREATE TABLE t (a INT, a INT)`, and lost
-  the value of the second column: `1, 2` was stored as `1, 1`. Now refused with 1060, as in MySQL. A table made that way
-  still opens; make it again.
-- **Turning one type into another can store a wrong value.** Of 45,570 such writes and `ALTER`s in strict mode, every
-  type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
-  9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
-  into their own type were equal in 310 of 312. All numbers: [compat/receipts/matrix.md](compat/receipts/matrix.md).
-- **`nadb restore` takes the row security off a table that it makes again.** The file drops the table, and its policies go
-  with it: the new one is open to everyone who has a grant on it, and the report does not say so. Set the policies again
-  before you let accounts in. Found 29 December 2026; it is going to refuse such a table.
-- **`nadb restore` can leave you without the old table.** A file drops a table and makes it again; if the new one is
-  refused only because of a foreign key to a table that is not there, the old one is gone already. The import ends with an
-  error and names the table (NOT CREATED). MySQL's client does the same. Load into an empty database, or keep a backup.
-- **"Identical" in the report of `nadb restore` means: nadb holds the rows of the file as nadb read it.** The MySQL server is
-  not asked. Compare some rows of your own before you rely on it.
-- **32 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
-  beside MySQL's own answers. That list is as long as what we have asked so far, not as what there is.
-- **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
-  and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
-  without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. In work; see
-  `compat/receipts`.
-- **Under many faults at once writes stop.** With fewer than two healthy nodes nadb refuses rather
-  than guesses. In our Jepsen runs that lasted up to 70 seconds.
+**Fixed in 0.1.0**, so upgrade from anything older: confirmed writes could be lost when a node's files were damaged or gone; a former leader
+could answer with old data; prepared statements could write other rows after a table was changed; `nadb restore` could run pieces of a dump.
 
-Jepsen's tests are run by us; this is not a review by the Jepsen company. The records will be
-attached to each release.
+**Still open, the ones to know before you try it:**
+
+- A `DELETE` or `UPDATE` that compares a date or a number with a text that is neither can take **more rows than in MySQL**.
+- `BETWEEN` and `IN` of a date with a time of day, a number or `NULL` often answer differently, also with valid values: about 3 in 10 of
+  the difficult conditions we tried. Compare dates with dates, written as `'2024-01-31'`.
+- `IFNULL`, `COALESCE`, `IF`, `CASE` and `NULLIF` of values of different kinds can take the wrong rows, in a `DELETE` too.
+- At `default`, two crashes within moments can cost the last confirmed writes. In the runs that showed it all `instant` writes were kept.
+- After several failures at once the cluster can stand still although nothing is lost. In the development version,
+  `nadb status`, the log and client errors identify the crashed and missing nodes. Keep every node’s files for recovery.
+- If `nadb restore` ends early, the old table can be gone. Restore into an empty database.
+
+**The whole list, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md)** (26 open entries, one of them
+standing for 40 differences from MySQL, each with its proof). Read it before you rely on anything here. In every setup, keep backups.
+
+## Trying to break it
+
+Please do. A fault that you can show helps more than praise.
+
+- **Which version:** the newest release, and name it (`nadb --version`). For `main` name the commit.
+- **How to run it:** `nadb try` for a look. For faults of the cluster use three nodes with files of their own ("Running" below),
+  so that you can kill, stop, cut off or empty one. `scripts/local-cluster.sh` starts three on one machine.
+- **What counts most:** a confirmed write that is gone; an old answer after a new one; rows too many or too few, above all in an
+  `UPDATE` or `DELETE`; somebody who reads or writes what they have no right to; a node that takes damaged files for good ones.
+  Then: standing still when it should go on, a crash, another answer than MySQL 8.0.
+- **What it promises:** `default` survives one failure, `instant` a power cut of all nodes, `fast` nothing (docs/02). With several
+  failures at once say which level you wrote with.
+- **What is known** is in "Known faults" above and, with proof on both servers, in [compat/receipts](compat/receipts/README.md).
+  Something worse than what we say there is new: tell us.
+- **Our own tests may be wrong too.** Planting a fault in the code and showing that no test sees it is a finding.
+- **How to report:** an issue on GitHub with the version, the statements or steps, what you expected and what came. If it lets somebody in,
+  please do not write the steps in public first: open an issue that says only that you have one.
 
 ## Install
 
@@ -270,7 +173,11 @@ scans at the same index before and after.
 - Core: election, replication, the three durability levels, the witness (receives only entries already flushed on the Peacekeeper), and amnesia-safe recovery (a data node that crashed does not vote until it has caught up, or until f+1 healthy peers have set its voting bar; a witness and a node that was stopped cleanly vote at once).
 - Simulator: random faults plus targeted scenarios (cut off the Peacekeeper; amnesia: a follower lags, another crashes with memory-only acks, the Peacekeeper is cut off; and Raft figure 8). Protocol knobs (batch size, timeouts) vary per seed.
 - **32,000 seeds pass** with log compaction and snapshots on (6,000 single-fault + 2,000 chaos for each of 2d1w/3d/4d1w/2d) on a dedicated simulation box.
-- **Mutation check: every planted bug is caught.** At 100 seeds 7 of 9 are caught; the two 4d1w ones are rare (1–2 per 1,000 seeds, before and after pre-vote) — a known weak spot of the scenarios.
+- **Planted bugs: not all are caught.** The nine written by hand (`scripts/mutants.sh`) are, two of them only in 1–2 of 1,000 seeds.
+  Of 40 put in at random places of the core, the answer path and the log on 29 December 2026, 27 mattered: the tests of the
+  crates and the simulator caught 20 and missed 7. One of the seven would have lost a confirmed write when the Peacekeeper
+  changes. They were planted, they are not in nadb; the missing tests are being written. This says how much our tests see, and it
+  was measured without the tests on real servers.
 - Bugs found by the simulator, all fixed: duplicated refusals caused unbounded resends; Peacekeeper–witness empty-Append ping-pong; a checker false positive (a cut-off old Peacekeeper may still ack `fast` writes, which its level allows to be lost).
 - Log compaction and snapshot transfer (doc 07 §6): segmented log with a durable base; a wiped follower copies the Peacekeeper's state (2.1 GB in 3 minutes across machines, no elections) and catches up.
 - Since then: pre-vote, flow control, a stall fault in the simulator, the storage engine (doc 07), SQL tables and the reference application restore (doc 08: 113 of 113 dev tables restored on three machines, Peacekeeper killed mid-load without loss).

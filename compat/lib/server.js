@@ -28,11 +28,23 @@ class Server {
 
   /** Run one statement; `params` makes it a prepared one. Never throws. */
   async ask(sql, params) {
+    return this.answered(() => (params ? this.conn.execute({ sql, rowsAsArray: true }, params) : this.conn.query({ sql, rowsAsArray: true })));
+  }
+
+  /** Run what `conn.prepare` gave. (`ask` leaves it to the driver whether it
+   *  prepares again.) */
+  async run(statement, params) {
+    // (Its rows come by name.)
+    const listed = ([r, fields]) => [Array.isArray(r) ? r.map((x) => fields.map((f) => x[f.name])) : r, fields];
+    return this.answered(() => statement.execute(params).then(listed));
+  }
+
+  async answered(start) {
     if (!this.conn) { try { await this.open(); } catch (e) { return { error: 'no answer', message: `cannot connect: ${e.code || e.message}` }; } }
     let timer;
     const late = new Promise((_, no) => { timer = setTimeout(() => no(Object.assign(new Error(`no answer in ${TIMEOUT_MS / 1000} s`), { fatal: true })), TIMEOUT_MS); });
     try {
-      const work = params ? this.conn.execute({ sql, rowsAsArray: true }, params) : this.conn.query({ sql, rowsAsArray: true });
+      const work = start();
       work.catch(() => {});
       return answer(await Promise.race([work, late]));
     } catch (e) {

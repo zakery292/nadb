@@ -1,0 +1,36 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 1533ac9 (same program code as c2d20f1)",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T07:44Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, g INT, i INT)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, 1, 7), (2, 2, 8)"
+  ],
+  [
+   "A",
+   "DELETE FROM t WHERE IF(g = 1, 'b-7', i) = 0"
+  ],
+  [
+   "A",
+   "SELECT id FROM t ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 2 row(s)",
+  "ok, 1 row(s)",
+  "2"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 2 row(s)",
+  "ERROR 1292: Truncated incorrect DOUBLE value: 'b-7'",
+  "1 / 2"
+ ]
+}

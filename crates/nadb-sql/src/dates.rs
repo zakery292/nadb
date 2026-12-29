@@ -158,18 +158,6 @@ impl Dt {
         }
         Some((x, rest.trim_ascii().is_empty()))
     }
-    /// As a date column's own text, see `fit`.
-    fn fitted(self, fsp: Option<u8>) -> String {
-        let mut digits = 6;
-        while digits > 0 && self.t % 10i64.pow(7 - digits as u32) == 0 {
-            digits -= 1;
-        }
-        match fsp {
-            None if self.t == 0 => self.date(),
-            None => Dt { timed: true, fsp: digits, ..self }.text(),
-            Some(f) => Dt { timed: true, fsp: digits.max(f as usize), ..self }.text(),
-        }
-    }
     /// Days since 1970, None for a date with a zero part.
     fn days(&self) -> Option<i64> {
         (self.m > 0 && self.d > 0).then(|| days_of(self.y, self.m, self.d))
@@ -653,66 +641,22 @@ fn add(x: Dt, (months, us, fsp): (i64, i64, usize), timed: bool, sign: i64) -> O
 
 /// A value as a date column's own text, to be compared with one: a DATE has
 /// its midnight dropped, a DATETIME(fsp) gets a time and `fsp` digits (more
-/// only where they say something). None = no date: also one with a month or
-/// day 0, where the sql_mode has NO_ZERO_IN_DATE.
+/// only where they say something). None = no date.
 pub fn fit(v: &Value, fsp: Option<u8>) -> Option<String> {
-    fit_with(v, fsp, crate::rare::zeros() & crate::session::ZERO_IN_DATE != 0)
-}
-
-/// The same for the value of a date column, which is what it is.
-pub fn fit_stored(v: &Value, fsp: Option<u8>) -> Option<String> {
-    fit_with(v, fsp, true)
-}
-
-/// A date that is not in the calendar, 2024-02-31, as the lower bound of a
-/// range: it stands where its digits do. (The zero date in its place would
-/// let every row before it in.) None: not written as a date.
-pub fn low(t: &str, fsp: Option<u8>) -> Option<String> {
-    let b = t.as_bytes();
-    if b.len() < 10 || !b[..10].iter().enumerate().all(|(i, c)| if matches!(i, 4 | 7) { *c == b'-' } else { c.is_ascii_digit() }) {
-        return None;
-    }
-    let two = |i: usize| i64::from(b[i] - b'0') * 10 + i64::from(b[i + 1] - b'0');
-    let (y, m, d) = (two(0) * 100 + two(2), two(5), two(8));
-    let time = Dt::parse_all(&format!("2000-01-01{}", &t[10..]))?.0;
-    (m <= 12 && d <= 31).then(|| Dt { y, m, d, ..time }.fitted(fsp))
-}
-
-/// A number that MySQL reads as a date though the calendar has no such day:
-/// 20240231, and 101 with its year added, 2000-01-01. Compared with a DATE it
-/// stands where its digits do, and a strict write takes it.
-pub fn loose_number(t: &str) -> Option<String> {
-    let n: i64 = t.parse().ok()?;
-    let n = match n {
-        101..=691_231 => n + 20_000_000,
-        700_101..=991_231 => n + 19_000_000,
-        10_000_101..=99_991_231 => n,
-        _ => return None,
-    };
-    let (m, d) = (n / 100 % 100, n % 100);
-    ((1..=12).contains(&m) && (1..=31).contains(&d)).then(|| format!("{:04}-{:02}-{:02}", n / 10_000, m, d))
-}
-
-/// A number that is no date, 20240231, where a date column is compared with
-/// it: its digits as a date's, which order as the numbers do. Above every
-/// date: 9999-99-99, a text no column holds.
-pub fn number_as_date(t: &str) -> String {
-    let n = t.parse::<f64>().unwrap_or(0.0).max(0.0);
-    if n >= 1e14 {
-        return "9999-99-99".into();
-    }
-    let n = n as i64;
-    let (day, time) = if n < 100_000_000 { (n, None) } else { (n / 1_000_000, Some(n % 1_000_000)) };
-    let day = format!("{:04}-{:02}-{:02}", day / 10_000, day / 100 % 100, day % 100);
-    time.map_or(day.clone(), |t| format!("{} {:02}:{:02}:{:02}", day, t / 10_000, t / 100 % 100, t % 100))
-}
-
-fn fit_with(v: &Value, fsp: Option<u8>, zero_part: bool) -> Option<String> {
-    // (The number 0 is the zero date, the text '0' is no date.)
-    if matches!(v.to_text().as_deref(), Some("0000-00-00" | "0000-00-00 00:00:00")) || !matches!(v, Value::Text(_)) && v.to_text().as_deref() == Some("0") {
+    if matches!(v.to_text().as_deref(), Some("0" | "0000-00-00" | "0000-00-00 00:00:00")) {
         return Some(Dt { y: 0, m: 0, d: 0, t: 0, timed: fsp.is_some(), fsp: fsp.unwrap_or(0) as usize }.text());
     }
-    Dt::parse(v).filter(|x| x.days().is_some() || zero_part && (x.y, x.m, x.d) != (0, 0, 0)).map(|x| x.fitted(fsp))
+    let x = Dt::parse(v)?;
+    x.days()?;
+    let mut digits = 6;
+    while digits > 0 && x.t % 10i64.pow(7 - digits as u32) == 0 {
+        digits -= 1;
+    }
+    Some(match fsp {
+        None if x.t == 0 => x.date(),
+        None => Dt { timed: true, fsp: digits, ..x }.text(),
+        Some(f) => Dt { timed: true, fsp: digits.max(f as usize), ..x }.text(),
+    })
 }
 
 /// Microseconds to `fsp` digits of a second, half away from zero.
@@ -882,8 +826,6 @@ pub const FIT: &str = "as date";
 pub const DAY_ONLY: &str = "day";
 pub const DAY_OR_NULL: &str = "day or null";
 pub const STRICT: &str = "strict";
-/// ... or: its first is a date already, of a column or a function.
-pub const STORED: &str = "stored";
 
 /// Has a number the shape of a date (MySQL takes 20260231 here, not 5)?
 pub fn like_a_date(n: &str) -> bool {
@@ -979,7 +921,7 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         let fsp = arg(1).as_i128().map(|f| f as u8);
         let how = if let Value::Text(t) = arg(2) { t.as_str() } else { "" };
         let zero = !arg(0).is_null() && (!arg(2).is_null() && how != DAY_OR_NULL || !matches!(arg(0), Value::Text(_)));
-        let mut d = if how == STORED { fit_stored(arg(0), fsp) } else { fit(arg(0), fsp) };
+        let mut d = fit(arg(0), fsp);
         if let (true, None, Value::Text(t)) = (how == STRICT, &d, arg(0)) {
             return Some(Err(format!("Incorrect {} value: '{}'", if fsp.is_some() { "DATETIME" } else { "DATE" }, t)));
         }

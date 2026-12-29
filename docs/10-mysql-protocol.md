@@ -47,7 +47,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | The insert id | Two values, as in MySQL (`compat/parts/insertids.js` asks for both after every kind of write). `LAST_INSERT_ID()`: the first id made for a row that was then inserted, not for one that updated another row or that IGNORE left out; without one it stays. The packet (a driver's `insertId`): the same id; without one what `LAST_INSERT_ID(n)` said; else, if any row changed, the id the last row of the statement has. Ids are set aside for a statement as InnoDB does it (`autoinc.rs`), so rows get the same ids and leave the same gaps |
 | `GROUPING`, `ANY_VALUE` | `GROUPING` in SELECT, HAVING and ORDER BY of a `WITH ROLLUP`; `ANY_VALUE` gives the first row's |
 | Dates | `DATE`, `TIME`, `TIMESTAMP`, the parts (`YEAR` ... `MICROSECOND`, `EXTRACT`), `DAYOFWEEK`, `WEEKDAY`, `DAYOFYEAR`, `WEEK`/`YEARWEEK` (all modes), `DAYNAME`, `MONTHNAME`, `LAST_DAY`, `DATE_ADD`/`DATE_SUB` and `+`/`- INTERVAL` (all units), `TIMESTAMPADD`, `TIMESTAMPDIFF`, `DATEDIFF`, `TIMEDIFF`, `ADDTIME`, `DATE_FORMAT`, `STR_TO_DATE`, `UNIX_TIMESTAMP`, `FROM_UNIXTIME`, `CONVERT_TZ` (offsets, and names once the zones are loaded: see "Named time zones"; NULL until then, as MySQL without its zone tables), `MAKEDATE`, `MAKETIME`, `TO_DAYS`, `FROM_DAYS`, `TO_SECONDS`, `SEC_TO_TIME`, `TIME_TO_SEC`, `TIME_FORMAT`, `GET_FORMAT`, `PERIOD_ADD`, `PERIOD_DIFF`. Their columns are typed DATE, TIME or DATETIME, so drivers give dates |
-| Comparing dates | What is compared with a date column is read as a date: `'2026-1-5'`, `'2026-01-05T10:00'`, `20260105`. An index still serves it. A text that is no date is refused (1525) by `=`, `<`, `IN` of one, `BETWEEN` a text and the same text, as in MySQL; so is `'0000-00-00'` with NO_ZERO_DATE. In a longer list it is the zero date, as in MySQL. As the bound of a `BETWEEN` a date that is not in the calendar, `'2024-02-31'`, stands where its digits do (MySQL does so by a key and takes the zero date without one), and so do the numbers `20240231` and, beside a DATE, `99999999`; any other text there is the zero date. A strict UPDATE or DELETE fails with what is no date (1292). A date with a month or day 0 is one where the `sql_mode` has no NO_ZERO_IN_DATE. The time zone is UTC |
+| Comparing dates | What is compared with a date column is read as a date: `'2026-1-5'`, `'2026-01-05T10:00'`, `20260105`. An index still serves it. A text that is no date is refused (1525) by `=`, `<`, `IN` of one, `BETWEEN` a text and the same text, as in MySQL; so is `'0000-00-00'` with NO_ZERO_DATE. In a longer list or another range it fits nothing, but a strict UPDATE or DELETE fails with it (1292). The time zone is UTC |
 | `TIME` columns | Compared and sorted as times (`'9:30'`, negative, 100 hours and more); with a number as hhmmss; with a date as today at that time; with a text column as texts, `tm IN (SELECT s ...)` too. In a list of more than one, `tm IN (s, '10:0')`, and in `CASE tm WHEN`, each is read as a time, with a date in the list all as dates. `tm BETWEEN` with a bound that is no time or a column, and a UNION of different precisions differ from MySQL |
 | Storing dates | Every form MySQL reads (`'2026/1/5'`, `20260105`, an offset); what a column cannot hold of a second rounds; a text that is no date or time is refused (1292). `'2026-00-00'` is kept, for old dumps |
 | Writing through views | As MySQL: UPDATE, DELETE and INSERT through a view of one table (or of a view of one), the view's columns its table's, its WHERE added; an UPDATE through a view of a join changes one of its tables (1393), never a DELETE (1395) or an INSERT without columns (1394). Not through a view with DISTINCT, GROUP BY, an aggregate, a window, LIMIT, UNION, a derived table, ALGORITHM=TEMPTABLE or a subquery of its own tables (1288, 1471); a column that is an expression is 1348. `WITH [CASCADED / LOCAL] CHECK OPTION` keeps every row written inside the view (1369), LOCAL its own WHERE, CASCADED those of the views under it too; on a view no row can be written through 1368. The write takes its right on what is under the view, for the definer (SQL SECURITY INVOKER: for who asks), 1356 without it. Not yet: CHECK OPTION on a view of a join, a view of a join of views, `INSERT ... AS alias` through a view. `SHOW CREATE VIEW` gives the SELECT as written |
@@ -692,7 +692,20 @@ it is the default: nadb would forget it.
   `TIME_TRUNCATE_FRACTIONAL`, `ALLOW_INVALID_DATES`.
   (Who adds `NO_BACKSLASH_ESCAPES`: the `AS '...'` after a value, and the values
   themselves, are written with backslashes, `quote` in `mysql.rs`.)
-  A prepared statement is read once, with the sql_mode of its prepare.
+  A prepared statement keeps of its prepare, as in MySQL: how sql_mode reads it, the
+  database (`DATABASE()` too) and the collation of its texts and parameters; it takes
+  the rest, as the time zone and the strict modes, from the session it runs in. This is
+  set once, at the prepare (`kept.rs`), and nothing changes it later: neither an error
+  nor a table that was dropped and made again. That no database was chosen is kept
+  too: such a statement never takes a later one. What a prepared `SET` changes
+  in the session stays changed.
+- **Refused at the prepare**, as in MySQL: a statement that cannot be read (1064), one
+  that needs a database when none is chosen (1046), and one that reads or writes a table
+  that is not there (1146). If this node does not have the table, the Peacekeeper is
+  asked first. An account without a right to the table hears of that at the execute,
+  whether it is there or not. An unknown column (1054) and a wrong value in a `SET` are
+  still found at the execute only. (Without a prepare, a name without a database is
+  one of the database `main` when none is chosen; MySQL says 1046.)
 - **time_zone**: an offset from -13:59 to +14:00, `SYSTEM` or `UTC` (nadb's own
   time is UTC), or the name of a loaded zone (see "Named time zones"); another
   is 1298, as in a MySQL without zone tables. `NOW()`
@@ -749,6 +762,28 @@ a VARCHAR, a number changes nothing: the next text is one.) So `price * ?` given
 '2' answers a DOUBLE both times, as in MySQL. `EXECUTE ... USING` does
 the same with user variables, and a parameter may count the rows of `LIMIT`,
 `ROWS ? PRECEDING`, `NTILE` and `LAG`.
+
+**A kept statement keeps the types of its prepare when the table changes**, as in
+MySQL. Prepared beside an INT, `v = ?` with the text '007' still finds both '7'
+and '007', and an UPDATE or DELETE writes both, after `ALTER TABLE ... MODIFY v
+VARCHAR(16)`, and also when the table was dropped and made again or another
+was renamed into its place, on the table itself and through views. Prepare the
+statement again after such a change and it finds only '007'. The same for a DATE,
+DATETIME or TIME column that is made a VARCHAR or a number: `d <> ?` given '2024-5-6' still
+means that day (a TIME becomes the text '01:02:03.000000', as in MySQL). The other way round
+it is not the same: prepared beside a VARCHAR that is a DATETIME or a TIME now, MySQL does not find
+the row for 20240506 or '9:05:00', nadb does. Four things
+move the type on, there and here: a number given beside a VARCHAR
+counts from the next change of the table on; a NULL in the first execution
+after a change gives the parameter the type the column has by then; a value that cannot be
+read as the date the parameter was (`COALESCE(d, ?)` given 'b-7') goes in as it is
+sent, while '2024-5-6' and 20240506 stay dates; and an
+execution that was refused (no such table or column) lets go of it. (`FLUSH TABLES` counts
+as a change in MySQL, not here.) Only the types
+move: the statement means the same database as at its prepare. The
+part `kept` of `compat/compare.js` compares kept statements over random
+changes, the part `presets` what a prepared statement keeps of the session and
+what it leaves there; receipts: `compat/receipts/kept-*.md`.
 
 The types are worked out at the prepare, on the node that the client is
 connected to, from its own copy of the tables. That copy can be a moment
@@ -1177,8 +1212,13 @@ Other than MySQL:
 `PREPARE name FROM 'text' | @v`, `EXECUTE name [USING @a, ...]` and
 `DEALLOCATE | DROP PREPARE name` are kept per connection (`named_stmt` in
 `mysql.rs`) and count towards the same limits as a driver's prepared
-statements. The text is read at PREPARE (1064 there, as MySQL) and runs as
+statements. The text is read at PREPARE (`Conn::prepare`, the same for a driver's) and runs as
 if it had been sent, with every check. PREPARE inside PREPARE: 1295.
+What MySQL prepares in neither way is refused for a driver as well (1295 at the
+prepare): `USE`, `BEGIN`, `START TRANSACTION`, savepoints, `LOCK` and `UNLOCK TABLES`,
+`ALTER VIEW`, `CREATE ROLE`, `CHECK TABLE`, `LOAD DATA`, `SHOW WARNINGS` and more; the
+whole list is asked on both by `compat/parts/unprepared.js`. A program
+sends them as plain text, as to MySQL.
 
 `SET @v = (SELECT ...)` reads its tables as any SELECT, with the account's
 grants. `CREATE [UNIQUE] INDEX` and `DROP INDEX` run as the ALTER TABLE they

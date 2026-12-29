@@ -41,10 +41,11 @@ impl Batch {
         self.changes.range(cat.clone()..prefix_end(&cat)).any(|(k, _)| !matches!(k.get(cat.len()), Some(b'A' | b'G' | b'L')))
     }
 
-    /// Does it make, change or drop a table or a view (not one connection's
-    /// temporary ones)?
-    pub fn moves_tables(&self) -> bool {
-        [catalog_table_key(""), crate::views::view_key("")].iter().any(|k| self.changes.range(k.clone()..prefix_end(k)).next().is_some())
+    /// The tables and views that it makes, changes or drops (not one
+    /// connection's temporary ones).
+    pub fn moved_tables(&self) -> Vec<String> {
+        let of = |k: Vec<u8>| self.changes.range(k.clone()..prefix_end(&k)).map(|(x, _)| String::from_utf8_lossy(&x[k.len()..]).into_owned()).collect::<Vec<_>>();
+        [of(catalog_table_key("")), of(crate::views::view_key(""))].concat()
     }
 
     /// Of the catalog, does it change accounts and grants only?
@@ -158,6 +159,8 @@ pub struct Outcome {
 pub struct Session {
     /// Database that unqualified table names belong to.
     pub database: String,
+    /// The client chose none (`database` is one of the server's then).
+    pub no_database: bool,
     /// LAST_INSERT_ID() of this connection.
     pub last_insert_id: u64,
     /// ROW_COUNT() and FOUND_ROWS() of this connection's last statement.
@@ -442,7 +445,7 @@ impl Drop for StrictWrite {
 
 /// d = 'x' is another error in a write (1292) than in a query (1525).
 fn compared_in_write(e: String) -> String {
-    let now = [("Incorrect DATE value: '", "date"), ("Incorrect DATETIME value: '", "datetime"), ("Incorrect TIME value: '", "time")];
+    let now = [("Incorrect DATE value: '", "date"), ("Incorrect DATETIME value: '", "datetime")];
     let column = crate::query::COMPARED.with(|c| c.borrow_mut().take()).map_or(String::new(), |c| format!(" for column '{}'", c));
     match now.iter().find_map(|(was, is)| e.strip_prefix(was).map(|t| format!("Incorrect {} value: '{}{} at row 1", is, t, column))) {
         Some(e) => e,

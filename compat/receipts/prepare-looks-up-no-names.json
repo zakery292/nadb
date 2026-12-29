@@ -1,8 +1,8 @@
 {
  "claim": "differs",
- "nadb_built_from": "commit 8947f3b",
+ "nadb_built_from": "the commit that adds this receipt",
  "mysql_version": "8.0.45",
- "made": "2026-12-29T01:04Z",
+ "made": "2026-12-29T04:47Z",
  "steps": [
   [
    "A",
@@ -19,8 +19,8 @@
   ]
  ],
  "nadb": [
-  "ok",
   "ERROR 1146: Table 'nadb_receipt.nowhere' doesn't exist",
+  "ERROR 1243: Unknown prepared statement handler (p) given to EXECUTE",
   "ok"
  ],
  "mysql": [
