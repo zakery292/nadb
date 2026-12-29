@@ -3,7 +3,7 @@
 //!   nadb try    [--dir DIR] [--port N]       a cluster of three on this machine, to look at (Ctrl-C or nadb try --stop ends it)
 //!   nadb setup  [--plan FILE] [--yes | --check | --undo] [--user NAME] [--password-file FILE] [--json]   a cluster on machines that ssh reaches: asks, looks, shows the plan, does it (docs/13-setup.md)
 //!   nadb setup  --web [PORT] [--plan FILE] [--user NAME]   the same as a page in a browser on this machine
-//!   nadb install --id N --config FILE [--key-file FILE] [--dry-run | --check] [--json]   this machine as node N: a systemd service (docs/13-setup.md)
+//!   nadb install --id N --config FILE [--new-cluster] [--key-file FILE] [--dry-run | --check] [--json]   this machine as node N: a systemd service (--new-cluster: there is no data yet on any node; docs/13-setup.md)
 //!   nadb uninstall [--data] [--dry-run]      the service away again; with --data its data too
 //!   nadb serve  --id N --dir PATH --cluster SPEC
 //!   nadb status [--cluster SPEC]
@@ -23,6 +23,9 @@
 //!   nadb check FILE.sql|FOLDER... [--queries LOG] [--beside mysql://USER@HOST:PORT]   can a MySQL database move? (runs it on a nadb of its own)
 //!   nadb zones [--from DIR]                  named time zones: this machine's /usr/share/zoneinfo into the cluster
 //!   nadb check --page [PORT]                 the same on a page in your browser
+//!   nadb log --dir DIR                       what is in a stopped node's log, and is it whole
+//!   nadb log compare                         how far every node's log goes, and who has the rows
+//!   nadb log cut --dir DIR --drop FROM..TO   a stopped node gives up entries that nobody has any more (docs/02-write-path.md, 5)
 //!   nadb wait   --config FILE [--secs N] [--write]   until all nodes answer and one leads
 //!   nadb account new --user NAME --password-stdin --config FILE   the first account, on a node's own machine
 //!   nadb key new FILE                        a new cluster key
@@ -53,6 +56,7 @@ mod link;
 mod links;
 mod tls;
 mod login;
+mod logtool;
 mod server;
 mod direct;
 mod ansi;
@@ -75,8 +79,10 @@ mod room;
 mod rowsec;
 mod rules;
 mod tokens;
+mod kept;
 mod auth;
 mod snapshot;
+mod start;
 mod sysinfo;
 mod wal;
 mod warnings;
@@ -85,6 +91,7 @@ mod power_tests;
 mod limits;
 mod locks;
 mod order;
+mod parts;
 mod equal_rows;
 mod overlay;
 mod rowlocks;
@@ -100,6 +107,7 @@ mod dumpset;
 mod check_beside;
 mod check_page;
 mod uservars;
+mod rebuild;
 mod refusal;
 mod zones;
 #[cfg(feature = "alloc-trace")]
@@ -147,8 +155,8 @@ fn real_main() {
     let valued = |a: &str| VALUED.contains(&a) || a == "--undo" && args[0] == "uninstall";
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
-    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--into-existing", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write"];
-    const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--web"];
+    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write", "--new-cluster", "--into-existing"];
+    const VALUED: &[&str] = &["--drop", "--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--web"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -159,13 +167,14 @@ fn real_main() {
             Some("zones") => &["--config", "--cluster", "--key-file", "--tls", "--from"],
             Some("bench") => &["--config", "--cluster", "--key-file", "--tls", "--n", "--conc", "--level", "--size", "--verify"],
             Some("try") => &["--dir", "--port", "--stop"],
-            Some("install") => &["--id", "--config", "--key-file", "--key-stdin", "--dry-run", "--check", "--json", "--run", "--finish"],
+            Some("install") => &["--new-cluster", "--id", "--config", "--key-file", "--key-stdin", "--dry-run", "--check", "--json", "--run", "--finish"],
             Some("setup") => &["--plan", "--yes", "--check", "--undo", "--user", "--password-file", "--json", "--web"],
             Some("reach") => &["--config", "--cluster", "--key-file", "--tls", "--id", "--run", "--listen", "--json"],
+            Some("log") => &["--config", "--cluster", "--key-file", "--tls", "--dir", "--drop"],
             Some("wait") => &["--config", "--cluster", "--key-file", "--tls", "--secs", "--write", "--json"],
             Some("account") => &["--config", "--user", "--password-stdin", "--json"],
             Some("uninstall") => &["--data", "--undo", "--yes", "--dry-run", "--json"],
-            Some("serve") => &["--config", "--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--http", "--ui", "--mysql"],
+            Some("serve") => &["--new-cluster", "--config", "--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
         };
         let mut i = 1;
@@ -250,7 +259,7 @@ fn real_main() {
             if let Some(mb) = get("--cache-mb") {
                 nadb_store::cache::global().set_capacity(cache_bytes(&mb, limits::memory()).unwrap_or_else(|e| die(&e)));
             }
-            server::serve(server::ServeOpts { id, min_free: min_free(get("--min-free-mb")).unwrap_or_else(|e| die(&e)), dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")).unwrap_or_else(|e| die(&e)), durability: durability(get("--durability")).unwrap_or_else(|e| die(&e)), http: get("--http"), insecure_lan: flag("--insecure-lan"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
+            server::serve(server::ServeOpts { id, min_free: min_free(get("--min-free-mb")).unwrap_or_else(|e| die(&e)), dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")).unwrap_or_else(|e| die(&e)), durability: durability(get("--durability")).unwrap_or_else(|e| die(&e)), http: get("--http"), insecure_lan: flag("--insecure-lan"), new_cluster: flag("--new-cluster"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
         }
         Some("try") => {
             if !positional.is_empty() {
@@ -303,7 +312,7 @@ fn real_main() {
                 die("--key-file given twice");
             }
             let done = if cmd == "install" {
-                install::install(&install::Ask { id: get("--id"), file: get("--config"), key_file: get("--key-file"), key_stdin: flag("--key-stdin"), dry: flag("--dry-run"), check: flag("--check"), run: get("--run"), finish: flag("--finish") })
+                install::install(&install::Ask { id: get("--id"), file: get("--config"), key_file: get("--key-file"), key_stdin: flag("--key-stdin"), dry: flag("--dry-run"), check: flag("--check"), run: get("--run"), finish: flag("--finish"), new_cluster: flag("--new-cluster") })
             } else {
                 install::uninstall(flag("--data"), get("--undo").as_deref(), flag("--dry-run"), flag("--yes"))
             };
@@ -318,6 +327,16 @@ fn real_main() {
             _ => die("usage: nadb key new FILE"),
         },
         Some("status") => status(&cluster()),
+        Some("log") => {
+            let dir = || std::path::PathBuf::from(get("--dir").unwrap_or_else(|| die("--dir DIR: the data folder of a stopped node")));
+            let said = match (positional.iter().map(|p| p.as_str()).collect::<Vec<_>>()[..].first(), get("--drop")) {
+                (None, None) => logtool::show(&dir()),
+                (Some(&"cut"), Some(range)) => logtool::cut(&dir(), &range),
+                (Some(&"compare"), None) => Ok(logtool::compare(&cluster())),
+                _ => Err("usage: nadb log --dir DIR | nadb log compare | nadb log cut --dir DIR --drop FROM..TO".into()),
+            };
+            println!("{}", said.unwrap_or_else(|e| die(&e)));
+        }
         Some("top") => top::run(cluster(), flag("--once")),
         Some("put") => {
             let (k, v) = match positional.as_slice() {
@@ -1114,7 +1133,9 @@ impl SqlConn {
             return Err(ans);
         }
         let number = |of: &str, name: &str| field(of, name).and_then(|n| n.parse().ok());
-        number(&ans, "tables_at").or_else(|| number(&request_wait(&self.at, "STATUS", Duration::from_secs(2)).ok()?, "commit")).ok_or_else(String::new)
+        // (Within the statement's one limit.)
+        let left = look::until().map_or(look::limit(), |u| u.saturating_duration_since(std::time::Instant::now())).clamp(Duration::from_millis(50), Duration::from_secs(2));
+        number(&ans, "tables_at").or_else(|| number(&request_wait(&self.at, "STATUS", left).ok()?, "commit")).ok_or_else(String::new)
     }
 
     /// The same for a statement that only reads. It may go over a link that
@@ -1187,6 +1208,9 @@ impl SqlConn {
             (None, Some(t)) => (t, full),
             (None, None) => (now, full),
         };
+        // (A look that ran out before this one began, in a long part of the
+        // statement on this node, still gets one try: a tenth of the limit.)
+        let (since, limit) = if since + limit < now + full / 10 { (now, full / 10) } else { (since, limit) };
         self.until = Some(since + limit);
         self.quiet_limit = limit;
         let r = self.ask_within(since, limit, send);
@@ -1222,7 +1246,8 @@ impl SqlConn {
             if self.conn.is_none() && self.here.is_none() {
                 self.connect(None, attempt > 0);
                 if self.conn.is_none() && self.here.is_none() {
-                    std::thread::sleep(Duration::from_millis(250));
+                    // (Not past the limit: it is looked at next.)
+                    std::thread::sleep(Duration::from_millis(250).min(limit.saturating_sub(since.elapsed())));
                     continue;
                 }
             }
@@ -1242,7 +1267,7 @@ impl SqlConn {
                     let hint = field(&r, "leader").filter(|l| *l != "null").map(String::from);
                     self.reset();
                     if attempt > 0 {
-                        std::thread::sleep(Duration::from_millis(150));
+                        std::thread::sleep(Duration::from_millis(150).min(limit.saturating_sub(since.elapsed())));
                     }
                     self.connect(hint, true);
                 }

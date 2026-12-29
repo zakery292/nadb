@@ -8,12 +8,12 @@ pub mod checker;
 pub mod disk;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use checker::{Checker, Mode, Stats};
 use disk::SimDisk;
 use nadb_core::{
-    Config, Durability, Entry, Index, Input, Message, Micros, Node, NodeId, NodeKind, Output, RejectReason,
+    Config, Durability, Entry, HardState, Index, Input, Message, Micros, Node, NodeId, NodeKind, Output, RejectReason,
     SmallRng, Term,
 };
 
@@ -54,6 +54,20 @@ pub struct SimConfig {
     pub plant_promise_now: bool,
     /// Every node its own election timeout.
     pub mixed_timeouts: bool,
+    /// Some crashed nodes come back with an empty disk.
+    pub wipes: bool,
+    /// Play the scenario `Spent` again and again (five members or more).
+    pub spent: bool,
+    /// Play the scenario `Copy` again and again (three data nodes or more).
+    pub copies: bool,
+    /// Play the scenario `late_begin` again and again.
+    pub late: bool,
+    /// Double messages on a full link too (see `DOUBLED`): can be a storm.
+    pub doubles: bool,
+    /// Some take-overs of a copy are cut off between the emptied log and the
+    /// new base. True: the next start drops the copy, as it did until 29
+    /// December 2026; false: it finishes the take-over.
+    pub cut: Option<bool>,
 }
 
 impl SimConfig {
@@ -73,6 +87,12 @@ impl SimConfig {
             lose_promise: false,
             plant_promise_now: false,
             mixed_timeouts: false,
+            wipes: false,
+            spent: false,
+            copies: false,
+            late: false,
+            doubles: false,
+            cut: None,
         }
     }
 }
@@ -121,7 +141,17 @@ enum Event {
     FlushDone { node: NodeId, inc: u64, seq: u64, mark: usize },
     /// A snapshot fetch from `from` finishes (or fails) on `node`.
     SnapshotDone { node: NodeId, inc: u64, from: NodeId, index: Index, term: Term },
+    /// The new log base of a copy is on the disk.
+    Installed { node: NodeId, inc: u64 },
+    /// A store that is behind its log takes in some more.
+    Engine { node: NodeId, inc: u64 },
+    /// The next step of `Copy`.
+    Copy,
+    /// The next step of `late_begin`.
+    Late,
     Restart { node: NodeId },
+    /// A node without files asks the others for a state.
+    Rebuild { node: NodeId },
     ClientGo { client: usize },
     ClientTimeout { client: usize, req: u64 },
     Fault,
@@ -133,6 +163,8 @@ enum Event {
     Fig8Heal,
     Fig8Cut,
     Fig8End,
+    /// The next step of `Spent`.
+    Spent,
     Heal,
     /// The promise scenario (--lose-promise): crash the voter, back at once
     /// without its promise file and with a quarter of its election timeout.
@@ -146,6 +178,7 @@ impl Event {
             Event::Deliver { to, .. } => 2 + 16 * *to as u64,
             Event::FlushDone { node, .. } => 3 + 16 * *node as u64,
             Event::Restart { node } => 4 + 16 * *node as u64,
+            Event::Rebuild { node } => 15 + 16 * *node as u64,
             Event::ClientGo { client } => 5 + 16 * *client as u64,
             Event::ClientTimeout { client, .. } => 6 + 16 * *client as u64,
             Event::Fault => 7,
@@ -154,7 +187,12 @@ impl Event {
             Event::Fig8Heal => 11,
             Event::Fig8Cut => 12,
             Event::Fig8End => 13,
+            Event::Spent => 14,
             Event::Heal => 8,
+            Event::Installed { node, .. } => 1 << 20 | *node as u64,
+            Event::Engine { node, .. } => 2 << 20 | *node as u64,
+            Event::Copy => 3 << 20,
+            Event::Late => 4 << 20,
             Event::SnapshotDone { node, .. } => 14 + 16 * *node as u64,
             Event::PromiseCrash { node } => 15 + 16 * *node as u64,
         }
@@ -186,6 +224,46 @@ struct SimNode {
     et: u64,
     /// Its next start finds no promise file and runs a quarter of `et`.
     lose_next: bool,
+    /// Committed, and not in the store yet, which is slow until then.
+    apply_q: VecDeque<Entry>,
+    slow_store_until: Micros,
+    /// The copy that is on its way (`copies` only), and is then taken over.
+    copy: Option<(Index, Term, Vec<(Term, u64)>)>,
+    installing: bool,
+    /// It lost its files and has no new ones yet: this start of it, and the
+    /// terms it was told since.
+    wiped: Option<(u64, BTreeMap<NodeId, Term>)>,
+}
+
+/// A forgotten vote in a later term than the Peacekeeper knows of
+/// (docs/02 §5, "with more than three"): the group is cut in two, the side
+/// without the Peacekeeper elects another one, a member that voted for it
+/// loses its files and starts on the Peacekeeper's side. If it got a state and
+/// its vote there, that side could elect a second leader in the later term.
+/// (What stops it is the entry a majority without it has to confirm: some of
+/// those who voted in the later term would have to be among them.)
+#[derive(Clone)]
+struct Spent {
+    /// The first leader; MAX: it was stopped by now.
+    l: NodeId,
+    term: Term,
+    other: Vec<NodeId>,
+    x: Option<NodeId>,
+    /// When the next step is.
+    due: Micros,
+}
+
+/// The Peacekeeper changes while a node copies its state (docs/07, "Snapshot
+/// transfer"). Follower B is cut off, the Peacekeeper A drops the start of its
+/// log, B comes back and has to copy A's state. Then A is cut off, and C, whose
+/// log goes back further, leads and sends B the entries. B's store is slow, so
+/// B confirms entries past the copy before its store has got there. Now the
+/// copy is whole, C is lost, and A and B go on.
+#[derive(Clone, Copy)]
+struct Copy {
+    a: NodeId,
+    b: NodeId,
+    step: u8,
 }
 
 /// Raft paper figure 8: an old-term entry copied to a majority by a later
@@ -213,6 +291,13 @@ const TICK: Micros = 1_000;
 const DRAIN: Micros = 30_000_000;
 /// A healthy run uses well under 1M events; far more means a message storm.
 const MAX_EVENTS: u64 = 3_000_000;
+/// A link with this many messages on their way doubles none. (Doubling 30 % of
+/// the Appends and of their answers makes each round of them 1.7 times as
+/// many, whatever the nodes do. Past this, only they can make more.)
+const DOUBLED: usize = 64;
+/// The most on one link when all is written and sent (measured, both ways of
+/// a link together: 29 in 180 runs).
+const AT_REST: usize = 50;
 /// Caps memory: a storm fills the queue long before it burns the event budget.
 const MAX_QUEUE: usize = 100_000;
 const CLIENT_TIMEOUT: Micros = 500_000;
@@ -245,6 +330,14 @@ pub struct Sim {
     trace: u64,
     timeline: Option<RefCell<Vec<String>>>,
     fig8: Option<Fig8>,
+    spent: Option<Spent>,
+    copy: Option<Copy>,
+    /// How many messages are on their way, by link.
+    flying: BTreeMap<(NodeId, NodeId), usize>,
+    /// Links that are slow now, and by how much.
+    late: BTreeMap<(NodeId, NodeId), Micros>,
+    /// The Peacekeeper that stands still meanwhile, and until when at most.
+    still: Option<(NodeId, Micros)>,
     /// Last node state written to the timeline, to record changes only.
     last_snap: Vec<String>,
     /// Per tick, the chance (ppm) a node is asked to compact its log.
@@ -288,6 +381,11 @@ impl Sim {
                 fetching: false,
                 rate_ppm: 1_000_000,
                 lose_next: false,
+                apply_q: VecDeque::new(),
+                slow_store_until: 0,
+                copy: None,
+                installing: false,
+                wiped: None,
             })
             .collect();
         let clients = (0..cfg.clients).map(|_| Client { busy: None, guess: None, counter: 0 }).collect();
@@ -330,6 +428,11 @@ impl Sim {
             trace: 0xcbf2_9ce4_8422_2325,
             timeline: None,
             fig8: None,
+            spent: None,
+            copy: None,
+            flying: BTreeMap::new(),
+            late: BTreeMap::new(),
+            still: None,
             last_snap: Vec::new(),
             acked_by_term: BTreeMap::new(),
             restart_rng: SmallRng::new(cfg_seed ^ 0x7368_6f72_7421),
@@ -503,15 +606,19 @@ impl Sim {
             Event::Tick { node, inc } => {
                 if self.alive(node) && self.nodes[node as usize].inc == inc {
                     self.step(node, Input::Tick);
-                    if self.compact_ppm > 0 && self.rng.chance(self.compact_ppm) && self.alive(node) {
+                    if self.compact_ppm > 0 && self.copy.is_none() && self.rng.chance(self.compact_ppm) && self.alive(node) {
                         let n = self.nodes[node as usize].node.as_ref().unwrap();
-                        let upto = n.applied_index().max(n.commit_index()).saturating_sub(self.rng.below(4));
+                        let mut upto = n.applied_index().max(n.commit_index()).saturating_sub(self.rng.below(4));
+                        if n.kind() == NodeKind::Data {
+                            upto = upto.min(self.nodes[node as usize].applied.len() as Index);
+                        }
                         self.step(node, Input::Compact { upto });
                     }
                     self.schedule(self.now + TICK, Event::Tick { node, inc });
                 }
             }
             Event::Deliver { from, to, msg } => {
+                *self.flying.get_mut(&(from, to)).expect("it was sent") -= 1;
                 if self.alive(to) && !self.blocked.contains(&(from, to)) {
                     self.step(to, Input::Receive { from, msg });
                 }
@@ -531,6 +638,24 @@ impl Sim {
                     self.finish_fetch(node, from, index, term);
                 }
             }
+            Event::Installed { node, inc } => {
+                if self.alive(node) && self.nodes[node as usize].inc == inc {
+                    self.installed(node);
+                }
+            }
+            Event::Engine { node, inc } => {
+                if self.alive(node) && self.nodes[node as usize].inc == inc {
+                    let slow = self.now < self.nodes[node as usize].slow_store_until;
+                    let some = 1 + self.rng.below(if slow { 4 } else { 400 }) as usize;
+                    self.apply_some(node, some);
+                    if !self.nodes[node as usize].apply_q.is_empty() {
+                        let at = self.now + self.rng.between(1_000, 20_000);
+                        self.schedule(at, Event::Engine { node, inc });
+                    }
+                }
+            }
+            Event::Copy => self.copy_step(),
+            Event::Late => self.late_step(),
             Event::Restart { node } => self.restart(node),
             Event::PromiseCrash { node } => {
                 if self.alive(node) {
@@ -539,6 +664,7 @@ impl Sim {
                     self.schedule(self.now + 1_000, Event::Restart { node });
                 }
             }
+            Event::Rebuild { node } => self.rebuild(node),
             Event::ClientGo { client } => self.client_go(client),
             Event::ClientTimeout { client, req } => {
                 if self.clients[client].busy.as_ref().map(|b| b.0) == Some(req) {
@@ -605,6 +731,7 @@ impl Sim {
                     None => {}
                 }
             }
+            Event::Spent => self.spent_step(),
             Event::Heal => self.heal(),
         }
     }
@@ -641,6 +768,7 @@ impl Sim {
                         self.checker.fail(self.now, msg);
                     }
                 }
+                self.spent_on_leader(id, t);
             }
         }
     }
@@ -651,7 +779,15 @@ impl Sim {
                 Output::Send { to, msg } => self.net_send(id, to, msg),
                 Output::SaveHardState(h) => self.nodes[id as usize].disk.hard = h,
                 Output::SavePromise(us) => self.nodes[id as usize].disk.promise = us,
-                Output::AppendLog { entries } => self.nodes[id as usize].disk.append(&entries),
+                Output::AppendLog { entries } => {
+                    let last = self.nodes[id as usize].disk.last();
+                    if entries.first().is_some_and(|e| e.index > last + 1) {
+                        self.log(|| format!("node {} stops: log append with a gap, entry {} after {}", id, entries[0].index, last));
+                        self.crash_with(id, false, false);
+                        return;
+                    }
+                    self.nodes[id as usize].disk.append(&entries)
+                }
                 Output::TruncateLog { from } => self.nodes[id as usize].disk.truncate(from),
                 Output::Flush { seq } => {
                     let n = &self.nodes[id as usize];
@@ -670,15 +806,20 @@ impl Sim {
                 Output::Ack { req, index, level, degraded } => self.on_ack(id, req, index, level, degraded),
                 Output::Reject { req, reason } => self.on_reject(req, reason),
                 Output::Apply { entry } => {
+                    let now = self.now;
                     let n = &mut self.nodes[id as usize];
-                    if entry.index as usize != n.applied.len() + 1 {
-                        let msg = format!("node {} applied index {} after {}", id, entry.index, n.applied.len());
-                        self.checker.fail(self.now, msg);
+                    // (A Peacekeeper applies all of it before it serves.)
+                    let slow = !n.node.as_ref().is_some_and(|x| x.is_leader()) && (now < n.slow_store_until || !n.apply_q.is_empty());
+                    let (first, inc) = (n.apply_q.is_empty(), n.inc);
+                    n.apply_q.push_back(entry);
+                    if !slow {
+                        self.apply_some(id, usize::MAX);
+                    } else if first {
+                        self.schedule(now + 1_000, Event::Engine { node: id, inc });
                     }
-                    self.nodes[id as usize].applied.push((entry.term, entry.checksum));
-                    self.checker.on_apply(self.now, id, &entry);
                 }
                 Output::Rollback { to } => {
+                    self.nodes[id as usize].apply_q.retain(|e| e.index <= to);
                     self.nodes[id as usize].applied.truncate(to as usize);
                     self.checker.on_rollback(self.now, id, to);
                 }
@@ -702,7 +843,14 @@ impl Sim {
                     }
                     self.nodes[id as usize].fetching = true;
                     let inc = self.nodes[id as usize].inc;
-                    let lat = self.rng.between(1_000, 80_000);
+                    let mut lat = self.rng.between(1_000, 80_000);
+                    if self.cfg.copies {
+                        // As the server: what the sender has now goes on its way.
+                        let src = &self.nodes[from as usize];
+                        let at = src.node.as_ref().map_or(0, |n| n.durable_index().min(src.applied.len() as Index));
+                        self.nodes[id as usize].copy = (at >= index).then(|| (at, src.applied[at as usize - 1].0, src.applied[..at as usize].to_vec()));
+                        lat = self.copy_begins(id, from).unwrap_or(lat);
+                    }
                     self.schedule(self.now + lat, Event::SnapshotDone { node: id, inc, from, index, term });
                 }
             }
@@ -715,13 +863,20 @@ impl Sim {
             self.trace_msg(from, to, &msg, None);
             return;
         }
-        let copies = if self.rng.chance(self.dup_ppm) { 2 } else { 1 };
+        let flying = self.flying.entry((from, to)).or_insert(0);
+        let copies = if self.rng.chance(self.dup_ppm) && (*flying < DOUBLED || self.cfg.doubles) { 2 } else { 1 };
+        *flying += copies;
         for _ in 0..copies {
             let lat = if self.rng.chance(20_000) {
                 self.rng.between(5_000, 50_000) // occasional slow packet: reordering
             } else {
                 self.rng.between(100, 600)
             };
+            if let (Message::PreVote { .. }, Some((l, until))) = (&msg, self.still) {
+                let more = if self.rng.chance(700_000) { 0 } else { self.rng.between(0, 20_000) };
+                self.still = Some((l, until.min(self.now + more)));
+            }
+            let lat = lat + self.late.get(&(from, to)).copied().unwrap_or(0);
             self.trace_msg(from, to, &msg, Some(self.now + lat));
             self.schedule(self.now + lat, Event::Deliver { from, to, msg: msg.clone() });
         }
@@ -848,9 +1003,13 @@ impl Sim {
 
     fn crash(&mut self, id: NodeId) {
         let clean = self.rng.chance(200_000);
+        self.crash_with(id, clean, false);
+    }
+
+    fn crash_with(&mut self, id: NodeId, clean: bool, wipe: bool) {
         let n = &mut self.nodes[id as usize];
         let Some(node) = n.node.take() else { return };
-        n.clean = clean && node.may_stop_clean();
+        n.clean = clean && node.may_stop_clean() && !n.installing && n.apply_q.is_empty();
         if n.clean {
             let all = n.disk.flush_mark();
             n.disk.complete_flush(all);
@@ -859,7 +1018,17 @@ impl Sim {
         n.inc += 1;
         n.stalled_until = 0;
         n.fetching = false;
+        n.apply_q.clear();
+        n.slow_store_until = 0;
+        if !n.installing {
+            n.copy = None;
+        }
         let lost = n.disk.crash(&mut self.rng).lost;
+        if wipe || self.cfg.wipes && !clean && self.rng.chance(400_000) {
+            n.disk = SimDisk::default();
+            n.wiped = Some((0, BTreeMap::new()));
+            self.log(|| format!("WIPE node {}", id));
+        }
         self.checker.stats.crashes += 1;
         self.checker.stats.lost_unflushed_ops += lost as u64;
         self.log(|| format!("{} node {} (lost {} unflushed log ops)", if clean { "STOP" } else { "CRASH" }, id, lost));
@@ -874,6 +1043,18 @@ impl Sim {
         }
         let seed = self.rng.next_u64();
         let n = &mut self.nodes[id as usize];
+        if n.wiped.is_some() {
+            n.wiped = Some((seed, BTreeMap::new()));
+            self.log(|| format!("node {} starts without files", id));
+            self.schedule(self.now + 1, Event::Rebuild { node: id });
+            return;
+        }
+        if std::mem::take(&mut n.installing) {
+            let (at, term, state) = n.copy.take().expect("the copy that is taken over");
+            if self.cfg.cut != Some(true) {
+                n.disk.set_base((at, term), state, Vec::new());
+            }
+        }
         let rec = n.disk.crash(&mut self.rng); // no-op: disk is already in its crashed state
         let group_commit = self.nodes.iter().filter_map(|x| x.node.as_ref()).map(|x| x.commit_index()).max().unwrap_or(0);
         let n = &mut self.nodes[id as usize];
@@ -910,8 +1091,51 @@ impl Sim {
         }
     }
 
+    /// As the server does it (rebuild.rs): ask everybody, and take the state
+    /// of the Peacekeeper once what it logged at the first question is durable.
+    fn rebuild(&mut self, id: NodeId) {
+        let Some((start, mut terms)) = self.nodes[id as usize].wiped.clone() else { return };
+        let mut state = None;
+        for o in 0..self.nodes.len() as NodeId {
+            let shut = self.blocked.contains(&(id, o)) || self.blocked.contains(&(o, id)) || self.now < self.nodes[o as usize].stalled_until;
+            if o == id || !self.alive(o) || shut || self.rng.chance(100_000) {
+                continue;
+            }
+            self.step(o, Input::Rebuild { node: id, start });
+            let Some(n) = self.nodes[o as usize].node.as_ref() else { continue };
+            terms.insert(o, n.term());
+            let at = n.durable_index();
+            if n.rebuild_ready(id, start).is_some_and(|r| r.0) && self.nodes[o as usize].applied.len() as Index >= at {
+                state = Some((o, at, n.term_of(at).expect("the durable end is in the log"), n.term()));
+            }
+        }
+        let enough = terms.len() >= Node::rebuild_hears(self.nodes.len());
+        let spent = terms.values().copied().max().unwrap_or(0);
+        let Some((from, index, term, leads)) = state.filter(|_| enough) else {
+            self.nodes[id as usize].wiped = Some((start, terms));
+            let next = self.now + self.rng.between(5_000, 50_000);
+            self.schedule(next, Event::Rebuild { node: id });
+            return;
+        };
+        let data = self.members[id as usize].1 == NodeKind::Data;
+        let state = if data { self.nodes[from as usize].applied[..index as usize].to_vec() } else { Vec::new() };
+        if data {
+            self.checker.on_install(self.now, id, &state);
+        }
+        self.checker.stats.rebuilds += 1;
+        self.log(|| format!("node {} rebuilt from node {}: state {} (term {}), votes after term {}", id, from, index, term, spent.max(leads)));
+        let n = &mut self.nodes[id as usize];
+        n.wiped = None;
+        n.disk.hard = HardState { term: spent.max(leads), voted_for: Some(id) };
+        n.disk.set_base((index, term), state, Vec::new());
+        self.restart(id);
+    }
+
     /// Copy `from`'s engine state up to `index` into `node`, if `from` still has it.
     fn finish_fetch(&mut self, node: NodeId, from: NodeId, index: Index, term: Term) {
+        if self.cfg.copies {
+            return self.take_over(node, index);
+        }
         let src = &self.nodes[from as usize];
         let ok = src.node.is_some()
             && src.applied.len() as Index >= index
@@ -923,7 +1147,8 @@ impl Sim {
             self.step(node, Input::SnapshotFailed { index });
             return;
         }
-        if self.nodes[node as usize].applied.len() as Index >= index {
+        let own = &self.nodes[node as usize];
+        if own.applied.len() as Index >= index || own.node.as_ref().is_some_and(|n| n.term_of(index) == Some(term)) {
             // The engine got there through the log while the fetch ran: keep it.
             self.step(node, Input::SnapshotFailed { index });
             return;
@@ -934,6 +1159,155 @@ impl Sim {
         self.log(|| format!("node {} installs snapshot {} (term {}) from {}", node, index, term, from));
         self.nodes[node as usize].applied = state;
         self.step(node, Input::SnapshotInstalled { index, term });
+    }
+
+    /// As the server does it (server.rs, SnapFetched and BaseInstalled): the
+    /// log goes, then comes the new base; until then the node does nothing else.
+    fn take_over(&mut self, node: NodeId, index: Index) {
+        let me = &self.nodes[node as usize];
+        let applied = me.applied.len() as Index;
+        if !me.copy.as_ref().is_some_and(|c| me.node.as_ref().unwrap().wants_copy(c.0, c.1, applied)) {
+            self.nodes[node as usize].copy = None;
+            return self.step(node, Input::SnapshotFailed { index });
+        }
+        let lat = self.rng.between(100, 5_000);
+        let n = &mut self.nodes[node as usize];
+        n.disk.empty();
+        n.installing = true;
+        n.stalled_until = n.stalled_until.max(self.now + lat + 1);
+        let inc = n.inc;
+        if self.cfg.cut.is_some() && self.now < self.heal_at && self.rng.chance(500_000) {
+            self.log(|| format!("node {node} is cut off in the take-over of a copy"));
+            self.crash_with(node, false, false);
+        } else {
+            self.schedule(self.now + lat, Event::Installed { node, inc });
+        }
+    }
+
+    fn installed(&mut self, node: NodeId) {
+        let n = &mut self.nodes[node as usize];
+        n.installing = false;
+        let (at, term, state) = n.copy.take().expect("the copy that is taken over");
+        n.disk.set_base((at, term), state.clone(), Vec::new());
+        n.applied = state.clone();
+        self.checker.on_install(self.now, node, &state);
+        self.checker.stats.snapshots += 1;
+        self.log(|| format!("node {node} installs snapshot {at} (term {term})"));
+        self.step(node, Input::SnapshotInstalled { index: at, term });
+    }
+
+    /// The store of `id` takes in up to `most` entries of those that wait.
+    fn apply_some(&mut self, id: NodeId, most: usize) {
+        for _ in 0..most {
+            let n = &mut self.nodes[id as usize];
+            let Some(entry) = n.apply_q.pop_front() else { return };
+            let have = n.applied.len();
+            if self.cfg.copies && entry.index as usize <= have {
+                continue; // (the copy had it)
+            }
+            if entry.index as usize != have + 1 {
+                self.checker.fail(self.now, format!("node {} applied index {} after {}", id, entry.index, have));
+            }
+            n.applied.push((entry.term, entry.checksum));
+            self.checker.on_apply(self.now, id, &entry);
+        }
+    }
+
+    /// The Peacekeeper stands still until another one asks for a pre-vote, or
+    /// some time longer, and half of the links are slow: they lose nothing,
+    /// and keep the order. So it is back, and heard by some, while pre-votes
+    /// and votes asked for in its absence, and the answers, are still on
+    /// their way (docs/16-read-lease.md, 16.2).
+    fn late_begin(&mut self) -> bool {
+        let Some(l) = self.current_leader().filter(|_| self.blocked.is_empty() && self.impaired_count() == 0) else { return false };
+        let et = self.nodes[l as usize].et;
+        self.still = Some((l, self.now + 4 * et));
+        let n = self.nodes.len() as NodeId;
+        for (from, to) in (0..n).flat_map(|a| (0..n).map(move |b| (a, b))).filter(|(a, b)| a != b) {
+            if self.rng.chance(500_000) {
+                let most = et >> self.rng.below(5);
+                let by = self.rng.between(1_000, most);
+                self.late.insert((from, to), by);
+            }
+        }
+        self.log(|| format!("SCENARIO late: leader {l} stands still, slow links {:?}", self.late));
+        self.late_step();
+        true
+    }
+
+    fn late_step(&mut self) {
+        match self.still {
+            Some((l, until)) if self.now < until => {
+                self.nodes[l as usize].stalled_until = self.now + 1_500;
+                self.schedule(self.now + 1_000, Event::Late);
+            }
+            Some((l, _)) => {
+                self.log(|| format!("LATE: node {l} runs again"));
+                self.still = None;
+                let at = self.now + 2 * self.nodes[l as usize].et;
+                self.schedule(at, Event::Late);
+            }
+            None => self.late.clear(),
+        }
+    }
+
+    fn copy_begin(&mut self) -> bool {
+        let Some(a) = self.current_leader().filter(|_| self.blocked.is_empty() && self.impaired_count() == 0) else { return false };
+        let others: Vec<NodeId> = self.data_nodes().into_iter().filter(|i| *i != a).collect();
+        if others.len() < 2 {
+            return false;
+        }
+        let b = others[self.rng.below(others.len() as u64) as usize];
+        self.log(|| format!("SCENARIO copy: node {b} falls behind {a}"));
+        self.isolate(b);
+        self.copy_next(Copy { a, b, step: 1 }, 100_000, 500_000);
+        true
+    }
+
+    fn copy_next(&mut self, c: Copy, from: Micros, to: Micros) {
+        self.copy = Some(c);
+        let at = self.now + self.rng.between(from, to);
+        self.schedule(at, Event::Copy);
+    }
+
+    /// B copies A's state: A is cut off now, and the copy takes this long.
+    fn copy_begins(&mut self, id: NodeId, from: NodeId) -> Option<Micros> {
+        let c = self.copy.filter(|c| c.step == 2 && c.b == id && c.a == from)?;
+        self.isolate(from);
+        let lat = self.rng.between(150_000, 900_000);
+        if self.rng.chance(800_000) {
+            self.nodes[id as usize].slow_store_until = self.now + lat + self.rng.below(200_000);
+        }
+        self.copy_next(Copy { step: 3, ..c }, lat, lat + 60_000);
+        Some(lat)
+    }
+
+    fn copy_step(&mut self) {
+        let Some(c) = self.copy else { return };
+        match c.step {
+            1 => {
+                if self.alive(c.a) {
+                    // (Nobody else drops the start of its log meanwhile.)
+                    let upto = self.nodes[c.a as usize].applied.len() as Index;
+                    self.step(c.a, Input::Compact { upto });
+                }
+                self.blocked.clear();
+                self.copy_next(Copy { step: 2, ..c }, 300_000, 400_000);
+            }
+            3 => {
+                self.blocked.clear();
+                let lost = self.current_leader().filter(|l| *l != c.b);
+                self.log(|| format!("COPY node {} is back, and {lost:?} goes", c.a));
+                if let Some(l) = lost.filter(|_| self.cfg.mode == Mode::Chaos || self.impaired_count() == 0) {
+                    self.crash(l);
+                }
+                self.copy_next(Copy { step: 4, ..c }, 300_000, 1_000_000);
+            }
+            _ => {
+                self.copy = None;
+                self.blocked.clear();
+            }
+        }
     }
 
     fn fig8_on_leader(&mut self, id: NodeId, term: Term) {
@@ -951,6 +1325,77 @@ impl Sim {
             self.fig8 = Some(f);
             let at = self.now + self.rng.between(0, 20_000);
             self.schedule(at, Event::Fig8Cut);
+        }
+    }
+
+    /// Everybody can talk to everybody, and has for a while: cut the group in
+    /// two, the Peacekeeper with two others on one side.
+    fn spent_begin(&mut self) -> bool {
+        let data = |i: NodeId| self.members[i as usize].1 == NodeKind::Data;
+        let n = self.nodes.len() as NodeId;
+        let Some(l) = self.current_leader().filter(|_| n >= 5 && self.blocked.is_empty() && (0..n).all(|i| self.alive(i))) else { return false };
+        let rest: Vec<NodeId> = (0..n).filter(|i| *i != l).collect();
+        let from = self.rng.below(rest.len() as u64) as usize;
+        let mut other: Vec<NodeId> = (0..rest.len()).map(|k| rest[(from + k) % rest.len()]).collect();
+        let stays = other.split_off(n as usize / 2 + 1);
+        // (Somebody on each side has to be able to lead.)
+        if !other.iter().any(|i| data(*i)) || !stays.iter().any(|i| data(*i)) {
+            return false;
+        }
+        self.log(|| format!("SCENARIO spent vote: leader {l} with {stays:?}, cut off: {other:?}"));
+        for a in &other {
+            for b in stays.iter().chain([&l]) {
+                self.blocked.insert((*a, *b));
+                self.blocked.insert((*b, *a));
+            }
+        }
+        let term = self.nodes[l as usize].node.as_ref().map_or(0, |n| n.term());
+        self.spent_next(Spent { l, term, other, x: None, due: self.now + 2_000_000 });
+        true
+    }
+
+    /// The other side has a leader in a later term: one that voted for it
+    /// loses its files and wakes up on the first side.
+    fn spent_on_leader(&mut self, id: NodeId, term: Term) {
+        let Some(s) = self.spent.clone().filter(|s| s.x.is_none() && s.other.contains(&id) && term > s.term) else { return };
+        let voters: Vec<NodeId> = s.other.iter().copied().filter(|i| *i != id && self.alive(*i)).collect();
+        if voters.is_empty() {
+            return;
+        }
+        let x = voters[self.rng.below(voters.len() as u64) as usize];
+        self.blocked.retain(|(a, b)| *a != x && *b != x);
+        for o in s.other.iter().filter(|o| **o != x) {
+            self.blocked.insert((x, *o));
+            self.blocked.insert((*o, x));
+        }
+        self.crash_with(x, false, true);
+        self.log(|| format!("SPENT node {x} voted for {id} in term {term}, is empty now and hears the other side"));
+        // It has some time to get a state; then the first leader is stopped
+        // cleanly, and votes again as soon as it is back: with the empty node
+        // that side is a majority now, still in the first term.
+        let due = self.now + self.rng.between(900_000, 1_500_000);
+        self.spent_next(Spent { x: Some(x), due, ..s });
+    }
+
+    fn spent_next(&mut self, s: Spent) {
+        self.schedule(s.due, Event::Spent);
+        self.spent = Some(s);
+    }
+
+    fn spent_step(&mut self) {
+        if self.spent.as_ref().is_some_and(|s| self.now < s.due) {
+            return; // (a step that came before took its place)
+        }
+        match self.spent.take() {
+            Some(s) if s.x.is_some() && s.l != NodeId::MAX => {
+                self.crash_with(s.l, true, false);
+                self.spent_next(Spent { l: NodeId::MAX, due: self.now + 1_500_000, ..s });
+            }
+            Some(_) => {
+                self.log(|| "SPENT end: HEAL network".to_string());
+                self.blocked.clear();
+            }
+            None => {}
         }
     }
 
@@ -977,7 +1422,7 @@ impl Sim {
     }
 
     fn inject_fault(&mut self) {
-        if self.fig8.is_some() {
+        if self.fig8.is_some() || self.spent.is_some() || self.copy.is_some() || !self.late.is_empty() {
             return; // let the scenario play out undisturbed
         }
         // The promise scenario: the Peacekeeper cut off from the other data
@@ -1001,6 +1446,9 @@ impl Sim {
                     return;
                 }
             }
+        }
+        if self.cfg.spent && self.spent_begin() || self.cfg.copies && self.copy_begin() || self.cfg.late && self.late_begin() {
+            return;
         }
         if self.rng.chance(100_000) {
             if let Some(a) = self.current_leader() {
@@ -1124,11 +1572,16 @@ impl Sim {
         self.log(|| "=== HEAL: faults off, network healed, every node restarting".to_string());
         self.faults_on = false;
         self.fig8 = None;
+        self.spent = None;
+        self.copy = None;
+        self.late.clear();
+        self.still = None;
         self.blocked.clear();
         self.drop_ppm = 0;
         self.dup_ppm = 0;
         for n in &mut self.nodes {
             n.slow_disk_until = 0;
+            n.slow_store_until = 0;
             n.stalled_until = 0;
         }
         for i in 0..self.nodes.len() as NodeId {
@@ -1140,8 +1593,26 @@ impl Sim {
 
     // ----------------------------------------------------------- final checks
 
+    /// Is a node without files waiting, and nobody can lead, because a witness
+    /// knows of an entry that no data node has? It may have been confirmed by
+    /// the lost disk and the witness, so to wait is right (docs/02 §5).
+    fn nobody_has_it(&self) -> bool {
+        let end = |k| self.nodes.iter().filter_map(|n| n.node.as_ref()).filter(|n| n.kind() == k).map(|n| (n.last_term(), n.last_index())).max();
+        self.nodes.iter().any(|n| n.wiped.is_some()) && self.current_leader().is_none() && end(NodeKind::Witness) > end(NodeKind::Data)
+    }
+
     fn final_checks(&mut self) {
+        // Nobody writes any more: an Append that brings about an answer that
+        // brings about an Append for nothing would still go round.
+        if let Some((link, n)) = self.flying.iter().max_by_key(|(_, n)| **n).filter(|(_, n)| **n > AT_REST) {
+            let msg = format!("PILE-UP: {n} messages still on the link {link:?} with nothing to send");
+            self.checker.fail(self.now, msg);
+        }
         let now = self.now;
+        if self.nobody_has_it() {
+            self.checker.stats.waits += 1;
+            return;
+        }
         // Liveness: once healed, the group must confirm writes again within 3 s
         // (or 60% of a shorter heal phase).
         let window = 3_000_000.min(self.cfg.heal_time * 6 / 10);

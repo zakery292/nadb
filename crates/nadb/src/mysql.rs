@@ -15,6 +15,7 @@
 //! TLS (tls.rs) starts in the middle of the handshake, when the client asks
 //! for it, as in MySQL.
 
+use crate::kept::{Aside, Kept};
 use nadb_sql::warn::{Level, Warned, Warning};
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
@@ -28,7 +29,7 @@ use crate::tokens::Token;
 use crate::link::{Gate, Pass, Timed};
 use crate::tls::{self, Stream};
 #[path = "typed.rs"]
-mod typed;
+pub(crate) mod typed;
 use crate::SqlConn;
 
 // ---------- a small JSON reader (answers come from our own server) ----------
@@ -1361,7 +1362,7 @@ fn said_by_words(sql: &str) -> Warned {
 // ---------- connections ----------
 
 struct Prepared {
-    sql: String,
+    of: Kept,
     typed: typed::Typed,
     at: Vec<usize>,
     places: Vec<Place>,
@@ -1466,7 +1467,11 @@ struct Conn {
     stmts: HashMap<u32, Prepared>,
     next_stmt: u32,
     /// PREPARE name FROM '...', by lower-case name.
-    named: HashMap<String, (String, typed::Typed)>,
+    named: HashMap<String, (typed::Typed, Kept)>,
+    /// While a prepared statement runs: the session's own database and names.
+    aside: Option<Aside>,
+    /// The number of the last error sent; 0: none since it was cleared.
+    refused: u16,
     /// Where the parameters of the next statement were typed, and what the
     /// Peacekeeper said when a table has changed since (`typed_again`).
     typed_at: Option<u64>,
@@ -1722,9 +1727,11 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     stmts: HashMap::new(),
                     next_stmt: 1,
                     named: HashMap::new(),
+                    aside: None,
                     typed_at: None,
                     moved: None,
                     moves: 0,
+                    refused: 0,
                     process,
                     token_here: None,
                     token_tx: None,
@@ -1913,7 +1920,7 @@ impl Conn {
 
     /// PREPARE name FROM 'text' | @v, EXECUTE name [USING @a, ...] and
     /// DEALLOCATE | DROP PREPARE name. Some(text): run this. None: not one.
-    fn named_stmt(&mut self, w: &str, sql: &str) -> Result<Option<Option<String>>, (u16, &'static str, String)> {
+    fn named_stmt(&mut self, w: &str, sql: &str) -> Result<Option<Option<(String, Kept, String)>>, (u16, &'static str, String)> {
         use nadb_sql::lexer::Tok;
         let syntax = || (1064, "42000", format!("You have an error in your SQL syntax: {} name{}", if w == "DROP" { "DROP PREPARE" } else if w == "DEALLOCATE" { "DEALLOCATE PREPARE" } else { w }, match w { "PREPARE" => " FROM 'statement' | @variable", "EXECUTE" => " [USING @variable, ...]", _ => "" }));
         let toks = nadb_sql::lexer::tokenize(sql).map_err(|_| syntax())?;
@@ -1948,38 +1955,10 @@ impl Conn {
                 if t.next().is_some() {
                     return Err(syntax());
                 }
-                let text = crate::ansi::read(&text, self.set.sql_mode.as_deref()).map_err(|e| (1235, "42000", e))?.into_owned();
-                // (Kept for later EXECUTEs, it would give them its token.)
-                if !matches!(crate::rowsec::take_hint(&text), Ok((_, None))) {
-                    return Err((1295, "HY000", "PREPARE takes no NADB_TOKEN hint: give it with each EXECUTE".into()));
-                }
                 // The name is free from here on, also if the new text is refused.
                 self.named.remove(&key);
-                // Read with a value in each place, as EXECUTE will send it.
-                let at = placeholders(&text);
-                let filled = bind(&text, &at, &[], &vec!["1".to_string(); at.len()], &[]);
-                let first = filled.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase();
-                if matches!(first.as_str(), "PREPARE" | "EXECUTE" | "DEALLOCATE" | "USE" | "BEGIN" | "START" | "LOCK" | "UNLOCK") {
-                    return Err((1295, "HY000", "This command is not supported in the prepared statement protocol yet".into()));
-                }
-                let filled = match crate::uservars::plan(&filled) {
-                    Some(Err(())) => return Err((1235, "42000", crate::uservars::REFUSED.into())),
-                    Some(Ok(p)) => p.text(),
-                    None => filled,
-                };
-                match nadb_sql::parse_in(&filled, &self.db) {
-                    Ok(s) if s.len() == 1 && !matches!(&s[0].stmt, nadb_sql::ast::Stmt::Other(w) if !KNOWN.contains(&w.as_str()) && !matches!(w.as_str(), "SET" | "FLUSH")) => {}
-                    Ok(s) if s.len() == 1 => return Err((1064, "42000", format!("You have an error in your SQL syntax near '{}'", text.chars().take(60).collect::<String>()))),
-                    Ok(_) => return Err((1064, "42000", "You have an error in your SQL syntax: PREPARE takes one statement".into())),
-                    // (An account statement is read elsewhere.)
-                    Err(_) if crate::auth::parse(&filled).or_else(|| crate::auth::parse_grant(&filled)).is_some() => {}
-                    Err(e) => return Err((1064, "42000", format!("You have an error in your SQL syntax: {}", e))),
-                }
-                if self.stmts.len() + self.named.len() >= MAX_STMTS || self.prepared_bytes().0 + text.len() > MAX_STMT_TEXT {
-                    return Err((1461, "42000", format!("Can't create more than max_prepared_stmt_count statements (current value: {})", MAX_STMTS)));
-                }
-                let typed = self.typed_now(&text, &at, &places(&text, &at))?;
-                self.named.insert(key, (text, typed));
+                let (of, _, _, typed) = self.prepare(&text, true)?;
+                self.named.insert(key, (typed, of));
                 Ok(Some(None))
             }
             "EXECUTE" => {
@@ -1996,7 +1975,8 @@ impl Conn {
                     },
                     _ => return Err(syntax()),
                 }
-                let (text, typed) = self.named.get_mut(&key).ok_or_else(|| unknown("EXECUTE"))?;
+                let (typed, of) = self.named.get_mut(&key).ok_or_else(|| unknown("EXECUTE"))?;
+                let text = of.text();
                 let at = placeholders(text);
                 if at.len() != vals.len() {
                     return Err((1210, "HY000", "Incorrect arguments to EXECUTE".into()));
@@ -2005,10 +1985,10 @@ impl Conn {
                 if !at.is_empty() {
                     let sent: Vec<_> = vals.iter().map(|v| typed::sent_variable(v)).collect();
                     let lits = vals.iter().map(|v| as_sent(v)).collect();
-                    vals = kept(&places, &sent, typed.literals(text, &at, &places, &self.db, &self.temps, &sent, lits).map_err(|e| (1205, "HY000", e.to_string()))?);
+                    vals = kept(&places, &sent, typed.literals(text, &at, &places, of.db(), &self.temps, &sent, lits).map_err(|e| (1205, "HY000", e.to_string()))?);
                     self.typed_at = typed.at;
                 }
-                Ok(Some(Some(bind(text, &at, &places, &vals, &typed.titles))))
+                Ok(Some(Some((bind(text, &at, &places, &vals, &typed.titles), of.clone(), key))))
             }
             _ => {
                 if t.next().is_some() {
@@ -2017,6 +1997,112 @@ impl Conn {
                 self.named.remove(&key).map(|_| Some(None)).ok_or_else(|| unknown("DEALLOCATE PREPARE"))
             }
         }
+    }
+
+    /// A client prepares `sent`: the only place where what a statement keeps of
+    /// the session is read from it. Then where its parameters stand, and their
+    /// types. Like MySQL it refuses what could not run now, so a program
+    /// that tries again prepares it again. `named`: with PREPARE.
+    fn prepare(&mut self, sent: &str, named: bool) -> Result<(Kept, Vec<usize>, Vec<Place>, typed::Typed), (u16, &'static str, String)> {
+        let text = crate::ansi::read(sent, self.set.sql_mode.as_deref()).map_err(|e| (1235, "42000", e))?.into_owned();
+        // (Kept for later EXECUTEs, it would give them its token.)
+        let plain = match crate::rowsec::take_hint(&text) {
+            Ok((_, Some(_))) | Err(_) if named => return Err((1295, "HY000", "PREPARE takes no NADB_TOKEN hint: give it with each EXECUTE".into())),
+            Ok((t, _)) => t.into_owned(),
+            Err(_) => text.clone(),
+        };
+        // Read with a value in each place, as EXECUTE will send it.
+        let filled = |text: &str| { let at = placeholders(text); bind(text, &at, &[], &vec!["1".to_string(); at.len()], &[]) };
+        let filled = filled(&plain);
+        let first = filled.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase();
+        if crate::kept::never(&plain) {
+            return Err((1295, "HY000", "This command is not supported in the prepared statement protocol yet".into()));
+        }
+        // (Run as a query on information_schema.)
+        if self.db.is_empty() && nadb_sql::showstatus::TableStatus::of(&filled).is_some_and(|t| t.db.is_none()) {
+            return Err((1046, "3D000", "No database selected".into()));
+        }
+        let filled = match crate::uservars::plan(&filled) {
+            Some(Err(())) => return Err((1235, "42000", crate::uservars::REFUSED.into())),
+            Some(Ok(p)) => p.text(),
+            None => filled,
+        };
+        use nadb_sql::ast::Stmt;
+        let asks = match nadb_store::cpu::in_turn(filled.len() >= LARGE_TEXT, || nadb_sql::parse_in(&filled, &self.db)) {
+            // (Those of a SET and a DO are read where they run.)
+            Ok(mut s) if s.len() == 1 => match s.remove(0).stmt {
+                Stmt::Other(w) if w == "SET" => var_sets(&filled).into_iter().map(|(_, t)| format!("SELECT ({})", t)).collect(),
+                Stmt::Other(w) if w == "DO" => vec![format!("SELECT {}", filled.trim_start().get(2..).unwrap_or(""))],
+                Stmt::Other(w) if !KNOWN.contains(&w.as_str()) && !matches!(w.as_str(), "FLUSH" | "KILL" | "START" | "STOP") => return Err((1064, "42000", format!("You have an error in your SQL syntax near '{}'", text.chars().take(60).collect::<String>()))),
+                st => {
+                    self.all_there(&st)?;
+                    Vec::new()
+                }
+            },
+            Ok(s) if s.is_empty() => return Err((1065, "42000", "Query was empty".into())),
+            Ok(_) => return Err((1064, "42000", "You have an error in your SQL syntax: PREPARE takes one statement".into())),
+            // (An account statement is read elsewhere, and more of those that
+            // come with the protocol's own command.)
+            Err(_) if crate::auth::parse(&filled).or_else(|| crate::auth::parse_grant(&filled)).is_some() => Vec::new(),
+            Err(_) if !named && !matches!(first.as_str(), "SELECT" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE" | "WITH") => Vec::new(),
+            Err(e) => return Err((1064, "42000", format!("You have an error in your SQL syntax: {}", e))),
+        };
+        for q in asks {
+            if let Some(p) = nadb_sql::parse_in(&q, &self.db).ok().and_then(|mut l| l.pop()) {
+                self.all_there(&p.stmt)?;
+            }
+        }
+        if self.stmts.len() + self.named.len() >= MAX_STMTS || self.prepared_bytes().0 + text.len() > MAX_STMT_TEXT {
+            return Err((1461, "42000", format!("Can't create more than max_prepared_stmt_count statements (current value: {})", MAX_STMTS)));
+        }
+        let at = placeholders(&text);
+        let places = places(&text, &at);
+        let typed = self.typed_now(&text, &at, &places)?;
+        Ok((Kept::at_prepare(&self.db, self.set.rare.names, text), at, places, typed))
+    }
+
+    /// Are the tables there that a statement needs when it is prepared? One
+    /// that this node does not have may have been made a moment ago through
+    /// another: then the Peacekeeper is asked.
+    fn all_there(&mut self, st: &nadb_sql::ast::Stmt) -> Result<(), (u16, &'static str, String)> {
+        use nadb_sql::ast::{Show, Stmt};
+        // (SHOW CREATE says it when it runs.)
+        if self.db.is_empty() && !matches!(st, Stmt::Show(Show::CreateTable(_) | Show::CreateView(_))) && nadb_sql::placed::needs_database(st) {
+            return Err((1046, "3D000", "No database selected".into()));
+        }
+        let Some((_, home)) = crate::direct::HOME.get() else { return Ok(()) };
+        let names = nadb_sql::placed::must_be_there(st, &self.db);
+        let names: Vec<_> = names.into_iter().filter(|(d, _)| !["mysql", "sys", "performance_schema", crate::auth::SYSTEM_DB].iter().any(|s| d.eq_ignore_ascii_case(s))).map(|(d, t)| format!("{}.{}", d, t)).filter(|n| !self.temps.has(n)).collect();
+        let missing = |cat: &nadb_sql::catalog::Catalog| names.iter().find(|n| !cat.tables.contains_key(*n) && !cat.views.contains_key(*n));
+        if names.is_empty() || home.catalog().is_some_and(|(_, cat)| missing(&cat).is_none()) {
+            return Ok(());
+        }
+        let index = self.tables_at()?;
+        crate::server::DEFINED.fetch_max(index, Ordering::AcqRel);
+        let Some((_, cat)) = home.catalog() else { return Err((1205, "HY000", typed::BEHIND.into())) };
+        let Some(gone) = missing(&cat) else { return Ok(()) };
+        // (Who has no right to it is told that when it runs, as for a table
+        // that is there: never whether it is.)
+        if !self.open_login {
+            let acl = self.read_accounts(&mut Vec::new()).map_err(|e| (1105, "HY000", format!("accounts cannot be read now ({}); try again", e)))?;
+            if nadb_sql::access::check(st, &cat, &acl, &self.session(), &self.my_access(&acl)).is_err() {
+                return Ok(());
+            }
+        }
+        Err((1146, "42S02", format!("Table '{}' doesn't exist", gone)))
+    }
+
+    /// The log entry that last changed a table, by the Peacekeeper.
+    fn tables_at(&mut self) -> Result<u64, (u16, &'static str, String)> {
+        // (Nothing was to run: another try does no harm.)
+        // (Nor do its words fit: "may or may not have run" is of a statement.)
+        self.sql.tables_at().map_err(|ans| {
+            let why = match crate::field(&ans, "error") {
+                Some("no_peacekeeper") => crate::field(&ans, "detail").unwrap_or(""),
+                _ => "the Peacekeeper did not answer in time",
+            };
+            (1205, "HY000", format!("nothing was done, try again: the last change to a table is not known ({})", why))
+        })
     }
 
     /// `sql` with its calls of the lock functions (GET_LOCK ...) made, and
@@ -2275,6 +2361,7 @@ impl Conn {
 
     fn err(&mut self, code: u16, state: &str, msg: &str) {
         self.row_count = -1;
+        self.refused = code;
         let mine = (code == 1146).then(|| msg.strip_prefix("table ")?.strip_suffix(" does not exist")).flatten().map(|t| format!("Table '{}' doesn't exist", t));
         let msg = mine.as_deref().unwrap_or(msg);
         self.warned.add(Level::Error, code, msg);
@@ -2580,7 +2667,15 @@ impl Conn {
 
     fn run_as_asked(&mut self, db: &str, sql: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
         self.sql.access = self.acts_as();
+        // (`db` is one of the server's then: DATABASE() is NULL.)
+        const NONE: &str = " nodb";
+        if self.db.is_empty() {
+            self.sql.opts.push_str(NONE);
+        }
         let ans = self.sql.run_given(db, sql, given);
+        if self.sql.opts.ends_with(NONE) {
+            self.sql.opts.truncate(self.sql.opts.len() - NONE.len());
+        }
         self.sql.access.clear();
         self.closing |= self.open_login && ans.contains("\"code\":1045");
         // (Written by hand, not with CREATE USER: seen as this node's own
@@ -2798,21 +2893,16 @@ impl Conn {
                         self.err(1153, "08S01", "Got a packet bigger than 'max_allowed_packet' bytes (prepared statements on this connection)");
                     } else if let Err(e) = crate::rawtext::text(body) {
                         self.err(1300, "HY000", &e);
-                    } else if let Err(e) = crate::ansi::read(&crate::rawtext::text(body).unwrap_or_default(), self.set.sql_mode.as_deref()) {
-                        self.err(1235, "42000", &e);
                     } else {
-                    let sql = crate::rawtext::text(body).unwrap_or_default();
-                    let sql = crate::ansi::read(&sql, self.set.sql_mode.as_deref()).unwrap_or_default().into_owned();
-                    let at = placeholders(&sql);
-                    self.warned = said_by_words(&sql);
-                    let n = at.len();
-                    let places = places(&sql, &at);
-                    match self.typed_now(&sql, &at, &places) {
+                    let sent = crate::rawtext::text(body).unwrap_or_default();
+                    match self.prepare(&sent, false) {
                     Err((code, state, msg)) => self.err(code, state, &msg),
-                    Ok(typed) => {
+                    Ok((of, at, places, typed)) => {
+                    self.warned = said_by_words(of.text());
+                    let n = at.len();
                     let id = self.next_stmt;
                     self.next_stmt += 1;
-                    self.stmts.insert(id, Prepared { typed, places, sql, at, types: Vec::new(), long: HashMap::new(), too_long: false, long_lost: false });
+                    self.stmts.insert(id, Prepared { of, typed, places, at, types: Vec::new(), long: HashMap::new(), too_long: false, long_lost: false });
                     let mut r = vec![0u8];
                     r.extend_from_slice(&id.to_le_bytes());
                     r.extend_from_slice(&0u16.to_le_bytes()); // columns: sent with each execute
@@ -2859,7 +2949,7 @@ impl Conn {
                                         let sent: Vec<_> = st.types.iter().zip(&l).map(|(t, l)| typed::sent(t.0, l)).collect();
                                         while let Some(st) = self.stmts.get_mut(&id) {
                                             let l = if n == 0 { Vec::new() } else {
-                                                match st.typed.literals(&st.sql, &st.at, &st.places, &self.db, &self.temps, &sent, l.clone()) {
+                                                match st.typed.literals(st.of.text(), &st.at, &st.places, st.of.db(), &self.temps, &sent, l.clone()) {
                                                     Ok(l) => kept(&st.places, &sent, l),
                                                     Err(e) => {
                                                         self.err(1205, "HY000", e);
@@ -2868,9 +2958,15 @@ impl Conn {
                                                 }
                                             };
                                             self.typed_at = st.typed.at;
-                                            let sql = bind(&st.sql, &st.at, &st.places, &l, &st.typed.titles);
-                                            self.query(&sql, Some(()));
-                                            if !self.typed_again() {
+                                            let sql = bind(st.of.text(), &st.at, &st.places, &l, &st.typed.titles);
+                                            let of = st.of.clone();
+                                            self.refused = 0;
+                                            self.as_prepared(of, |c| c.query(&sql, Some(())));
+                                            let (again, undo) = self.ran_with();
+                                            if let (Some(unknown), Some(st)) = (undo, self.stmts.get_mut(&id)) {
+                                                st.typed.undo(unknown);
+                                            }
+                                            if !again {
                                                 break;
                                             }
                                         }
@@ -2957,7 +3053,11 @@ impl Conn {
                 Ok(s) => s,
                 Err(e) => return self.err(1235, "42000", &e),
             };
-            crate::look::begin();
+            // (The first goes on with the packet's look, which its accounts
+            // were looked at in: one limit, not one and a tenth.)
+            if k > 0 {
+                crate::look::begin();
+            }
             if !self.one(&s, binary.is_some(), more) {
                 return; // an error ends a multi-statement batch
             }
@@ -3021,9 +3121,50 @@ impl Conn {
         false
     }
 
+    /// Run a prepared statement with what it keeps of the session. Only what
+    /// is put in for it is taken out again: what the statement itself changes
+    /// in the session (`use_db`, `use_names`) goes to `aside`, and stays.
+    fn as_prepared<R>(&mut self, of: Kept, run: impl FnOnce(&mut Self) -> R) -> R {
+        // (No prepared statement runs another one.)
+        let own = Aside { db: std::mem::replace(&mut self.db, of.db().to_string()), names: std::mem::replace(&mut self.set.rare.names, of.names()) };
+        let other = own.names != of.names();
+        self.set.rare.shown = other.then_some(own.names);
+        self.aside = Some(own);
+        // (What the Peacekeeper is told of the settings.)
+        if other {
+            self.sql.opts = self.set.frame();
+        }
+        let ran = run(self);
+        self.set.rare.shown = None;
+        if let Some(own) = self.aside.take() {
+            (self.db, self.set.rare.names) = (own.db, own.names);
+        }
+        // (Anew: an INSERT may have used up SET insert_id.)
+        if other || self.set.rare.names != of.names() {
+            self.sql.opts = self.set.frame();
+        }
+        ran
+    }
+
+    /// The session's database from now on.
+    fn use_db(&mut self, db: String) {
+        match &mut self.aside {
+            Some(own) => own.db = db,
+            None => self.db = db,
+        }
+    }
+
+    /// The session's collation_connection from now on.
+    fn use_names(&mut self, names: u16) {
+        match &mut self.aside {
+            Some(own) => own.names = names,
+            None => self.set.rare.names = names,
+        }
+    }
+
     /// Bytes this connection holds in prepared statements (text and long data).
     fn prepared_bytes(&self) -> (usize, usize) {
-        let text = self.stmts.values().map(|p| p.sql.len()).chain(self.named.values().map(|t| t.0.len())).sum();
+        let text = self.stmts.values().map(|p| &p.of).chain(self.named.values().map(|t| &t.1)).map(|k| k.text().len()).sum();
         let long = self.stmts.values().flat_map(|p| p.long.values()).map(|v| v.len()).sum();
         (text, long)
     }
@@ -3108,14 +3249,17 @@ impl Conn {
     fn typed_now(&mut self, sql: &str, at: &[usize], places: &[Place]) -> Result<typed::Typed, (u16, &'static str, String)> {
         let mut typed = typed::Typed::default();
         if !at.is_empty() {
-            let index = self.sql.tables_at().map_err(|ans| {
-                let detail = crate::field(&ans, "detail").unwrap_or("the Peacekeeper did not answer");
-                // (Nothing was to run: another try does no harm.)
-                (1205, "HY000", detail.to_string())
-            })?;
+            let index = self.tables_at()?;
             typed.first(index, sql, at, places, &self.db, &self.temps).map_err(|e| (1205, "HY000", e.to_string()))?;
         }
         Ok(typed)
+    }
+
+    /// After an execution: is it sent again, and do its values leave nothing
+    /// behind (`Typed::undo`)?
+    fn ran_with(&mut self) -> (bool, Option<bool>) {
+        let (again, unknown) = (self.typed_again(), matches!(self.refused, 1054 | 1146 | 1222 | 1271 | 1356));
+        (again, (again || unknown || self.refused == 1525).then_some(unknown))
     }
 
     /// Was its statement sent back because a table changed since its
@@ -3225,9 +3369,14 @@ impl Conn {
                     self.ok(0, 0, more, "");
                     return true;
                 }
-                Ok(Some(Some(text))) => {
-                    let ok = self.one_inner(&text, binary, more);
-                    return if self.typed_again() { self.one_inner(sql, binary, more) } else { ok };
+                Ok(Some(Some((text, of, key)))) => {
+                    self.refused = 0;
+                    let ok = self.as_prepared(of, |c| c.one_inner(&text, binary, more));
+                    let (again, undo) = self.ran_with();
+                    if let (Some(unknown), Some((typed, _))) = (undo, self.named.get_mut(&key)) {
+                        typed.undo(unknown);
+                    }
+                    return if again { self.one_inner(sql, binary, more) } else { ok };
                 }
                 Err((code, state, msg)) => {
                     self.err(code, state, &msg);
@@ -3344,13 +3493,18 @@ impl Conn {
                 }
             }
         }
+        // (Prepared while no database was chosen: it never takes a later one.)
+        if self.db.is_empty() && self.aside.is_some() && matches!(&parsed, Ok(Some(st)) if nadb_sql::placed::needs_database(st)) {
+            self.err(1046, "3D000", "No database selected");
+            return false;
+        }
         match &parsed {
             Ok(Some(Stmt::Use(db))) => {
                 if let Err((code, msg)) = self.may_use(db) {
                     self.err(code, state_of(code), &msg);
                     return false;
                 }
-                self.db = db.clone();
+                self.use_db(db.clone());
                 self.ok(0, 0, more, "");
                 return true;
             }
@@ -3498,6 +3652,7 @@ impl Conn {
                         Change::SelectLimit(n) => self.set.select_limit = (n < u64::MAX).then_some(n),
                         Change::SafeUpdates(on) => self.set.safe_updates = on,
                         Change::Stamp(n) => self.set.stamp = n,
+                        Change::Rare("names", n) => self.use_names(n as u16),
                         Change::Rare(name, n) => crate::settings::set_rare(&mut self.set.rare, name, n),
                         Change::ExecMax(n) => self.set.exec_max = n,
                         Change::Notes(on) => self.set.no_notes = !on,
@@ -3569,7 +3724,7 @@ impl Conn {
                 if matches!(w, "LOCK" | "UNLOCK" | "SAVEPOINT" | "RELEASE" | "FLUSH") || (w == "ALTER" && (crate::restore::harmless(w, sql) || as_it_is(sql))) || (w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA")) {
                     // Databases exist as soon as a table names them; locks
                     // and savepoints have nothing to hold without transactions.
-                    self.ok(0, 0, more, "");
+                    self.ok((w == "CREATE").into(), 0, more, "");
                     return true;
                 }
                 let verb = crate::check::shape(&crate::check::words(sql.as_bytes())).verb;

@@ -1167,7 +1167,7 @@ fn sort_form(x: &Expr, sources: &Sources) -> Expr {
 /// Session functions and literals evaluated here (DATABASE(), USER(), ...).
 fn session_value(name: &str, args: &[Expr], s: &Session) -> Option<Value> {
     match (name, args.len()) {
-        ("database" | "schema", 0) => Some(if s.database.is_empty() { Value::Null } else { Value::Text(s.database.clone()) }),
+        ("database" | "schema", 0) => Some(if s.database.is_empty() || s.no_database { Value::Null } else { Value::Text(s.database.clone()) }),
         ("last_insert_id", 0) => Some(Value::UInt(s.last_insert_id)),
         ("connection_id", 0) => Some(Value::UInt(s.connection_id)),
         // (The account, which may be of many hosts; and who is there.)
@@ -1312,6 +1312,8 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "port" => u(3306),
         "hostname" => t("nadb"),
         "server_id" => u(1),
+        // (Known in the list of a SELECT that a node read: session::variable.)
+        "nadb_node" | "nadb_term" | "nadb_applied" => Some(Value::Null),
         "foreign_key_checks" | "unique_checks" => i(1),
         "sql_select_limit" => Some(Value::UInt(u64::MAX)),
         "warning_count" | "error_count" => Some(Value::UInt(0)),
@@ -8707,6 +8709,30 @@ mod tests {
         fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
             self.0.borrow().range(s.to_vec()..e.to_vec()).take(limit).map(|(k, v)| (k.clone(), v.clone())).collect()
         }
+    }
+
+    /// @@nadb_node, @@nadb_term and @@nadb_applied: what the node says of this
+    /// statement, and NULL wherever it says nothing or the place is another.
+    #[test]
+    fn who_served() {
+        use crate::session::Served;
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1, 7)").unwrap();
+        let ask = |sql: &str, served: Served| {
+            let stmt = crate::parse_script(sql).unwrap().remove(0).stmt;
+            let Stmt::Select(sel) = &stmt else { panic!() };
+            let rs = select_limited(sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &Session { served, ..sess() }).unwrap();
+            rs.rows.iter().map(|r| r.iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("; ")
+        };
+        let all = Served { proven: Some((1, 9)), applied: Some(1234) };
+        let q = "SELECT v, @@nadb_node, @@NADB_TERM, @@session.nadb_applied FROM t";
+        assert_eq!(ask(q, all), "7 1 9 1234");
+        assert_eq!(ask(q, Served { applied: None, ..all }), "7 1 9 NULL");
+        assert_eq!(ask(q, Served { proven: None, ..all }), "7 NULL NULL 1234");
+        assert_eq!(ask(q, Served::default()), "7 NULL NULL NULL");
+        // (Not in the list of the SELECT: not known.)
+        assert_eq!(ask("SELECT v FROM t WHERE @@nadb_node IS NULL", all), "7");
     }
 
     fn sess() -> Session {

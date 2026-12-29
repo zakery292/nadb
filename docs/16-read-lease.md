@@ -32,14 +32,26 @@ the port then asks the new Peacekeeper.
   promises: no pre-vote and no real vote for anyone else, and no higher term
   taken from a RequestVote, until r + promise. The promise is its own election
   timeout. Its clock is CLOCK_BOOTTIME.
+- A higher term heard from any other message is taken. The promise stays, as it
+  goes by time alone, and an Append of the old term is refused and gets no echo.
+- Why this is enough, for any number of voters: a lease rests on a majority
+  that is promised (the Peacekeeper is one of them: it gives no vote while it
+  leads), a new Peacekeeper needs the votes of a majority, and two majorities
+  share a voter.
 - (a) While the promise runs, a RequestVote is answered "no" in the voter's
   current term, and its term is not taken. Otherwise a pre-vote at t, an echo,
-  then the real vote would break the lease.
+  then the real vote would break the lease. The same for a request of just the
+  term the voter is in: it may have heard of that term since the promise.
+- Its own vote is a vote too: a promised voter does not stand for election,
+  whatever answers to an earlier pre-vote come in (`may_stand`, asked where
+  the vote is given). Until 29 December 2026 it did.
 - (b) After any start (clean or not), the witness included, a voter grants no
   vote or pre-vote, and takes no term from a RequestVote, until every promise
   it may have given before has run out. So a voter that promised 1000 ms and
-  restarts with `--election-ms 100` still waits 1000 ms. `nadb status` shows
-  such a node with `(votes in N s)`.
+  restarts with `--election-ms 100` still waits 1000 ms, before it stands for
+  election itself as well. This goes by time only: hearing the Peacekeeper
+  again does not end it, nor does a Release. `nadb status` shows such a node
+  with `(votes in N s)`.
 - On disk: the file `promise` in the data folder holds the longest promise
   that may still run (8 bytes and a checksum, replaced whole: written to a new
   file, synced, renamed, folder synced). It is written before the first
@@ -49,6 +61,12 @@ the port then asks the new Peacekeeper.
 - A node with data and no readable promise (the file lost or damaged, or
   written by a version before it) waits the longest promise allowed, 30 s. A
   new node with no data waits nothing.
+- The vote file (`hardstate`) says the promise as well, and is written right
+  after it. If the two differ, one of them is an older file (or the power went
+  between the two writes): 30 s too.
+- A node that lost its files and got a copy has forgotten its promise like its
+  vote: it waits 30 s, and cannot lead before that either. `--new-cluster` is not believed while another node has a
+  log ([docs/02](02-write-path.md), part 5).
 - Clean stop: once its lease is given up, the Peacekeeper sends `Release`
   (term). A voter frees itself from its promise to that term on it, so a clean
   stop costs no wait. A Release of an older term than the voter's does nothing.
@@ -182,17 +200,19 @@ rolling upgrade.
   On such hosts, give the guest a clock that keeps running, or stop the node
   before a pause.
 - **The disk keeps the promise file.** A synced write survives a crash or a
-  power cut. A data folder restored in parts (a promise file older than the
-  log, with a smaller promise) is not covered. Restore whole folders, or none.
-  A missing or damaged file is covered: the node waits the longest promise,
-  30 s.
+  power cut. A missing, damaged or older promise file is covered: the node
+  waits the longest promise, 30 s. A whole data folder put back from a copy is
+  not covered, nor is a promise file put back together with the vote file of
+  the same time: nothing in the folder shows it. Start such a node with an
+  empty folder.
 - **Membership is static,** from the cluster string. A change is a restart of
   every node, which (b) covers. The witness counts as a voter.
 
 ## 16.10 Not covered
 
 - A paused or live-moved VM whose clock stands still (16.9).
-- A data folder restored in parts (16.9).
+- A whole data folder put back from a copy, or the promise and the vote file
+  together (16.9).
 - Reads while the versions are mixed: as safe as before the lease, no more
   (16.8).
 - The COUNT and STATUS lines of the client port.

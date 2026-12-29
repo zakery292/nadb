@@ -35,7 +35,7 @@ module.exports = {
       () => `CHANGE ${col()} ${col()} ${type()}`,
       () => `MODIFY ${col()} ${type()}`,
       () => `ADD KEY k${r.below(9)} (${col()})`,
-      () => `ALTER COLUMN ${col()} SET DEFAULT ${r.below(9)}`,
+      () => `ALTER COLUMN ${col()} SET DEFAULT ${r.pick([r.below(9), r.below(9), "'x'", '99999999999', "'2024-01-02'", "'a text that is too long for it'"])}`,
     );
     const n = 1 + r.below(3);
     const id = 10 + r.below(90);

@@ -10,20 +10,25 @@
 //!
 //! The receiver loads it into `store.incoming` beside the live store, makes it
 //! durable, then writes a marker `SNAPSHOT` (at, term). Installing is then: log
-//! base := (at, term) durably (the commit point), swap the directories. On
-//! start-up `settle` finishes a swap whose base was written, or throws an
-//! unfinished copy away.
+//! base := (at, term) durably (the commit point), swap the directories, open
+//! the new store, and only then remove the one before (`settled`). The copy is
+//! read back in full before its marker is written. What a start does with an
+//! install that was cut off: start.rs.
 
-use std::fs;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nadb_core::{Index, Term};
 use nadb_store::disk::{self, File};
+use nadb_store::still::Still;
 use nadb_store::Store;
 
 use crate::codec::{fnv64, read_frame_max};
+
+/// The file in a copy that says it is whole, and of which entry. It stays
+/// until the copy was opened as the store.
+pub const MARK: &str = "SNAPSHOT";
 
 pub const PAGE_ROWS: usize = 4_096;
 /// A page closes once it holds this many bytes; a single bigger row gets a
@@ -128,10 +133,10 @@ pub fn incoming_dir(dir: &Path) -> PathBuf {
 }
 
 fn marker_path(dir: &Path) -> PathBuf {
-    incoming_dir(dir).join("SNAPSHOT")
+    incoming_dir(dir).join(MARK)
 }
 
-fn write_marker(dir: &Path, at: Index, term: Term) -> io::Result<()> {
+pub(crate) fn write_marker(dir: &Path, at: Index, term: Term) -> io::Result<()> {
     let mut b = Vec::new();
     b.extend_from_slice(&at.to_le_bytes());
     b.extend_from_slice(&term.to_le_bytes());
@@ -144,33 +149,52 @@ fn write_marker(dir: &Path, at: Index, term: Term) -> io::Result<()> {
     disk::sync_dir(&incoming_dir(dir))
 }
 
-fn read_marker(dir: &Path) -> Option<(Index, Term)> {
-    let b = fs::read(marker_path(dir)).ok()?;
+pub(crate) fn read_marker(dir: &Still) -> Option<(Index, Term)> {
+    let b = dir.sub("store.incoming").read(MARK).ok()??;
     if b.len() != 24 || fnv64(&b[..16]) != u64::from_le_bytes(b[16..24].try_into().unwrap()) {
         return None;
     }
     Some((u64::from_le_bytes(b[0..8].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap())))
 }
 
-/// Replace `store` by `store.incoming` (whose marker names `at`).
+/// Put `store.incoming` in the place of `store`, which stays as `store.old`
+/// until `settled`. The copy has been read in full (`fetch`, or start.rs);
+/// that it is all there is looked at here again, before anything moves.
 pub fn swap(dir: &Path) -> io::Result<()> {
-    let live = dir.join("store");
-    let old = dir.join("store.old");
-    let _ = disk::remove_dir_all(&old);
+    let (live, old, copy) = (dir.join("store"), dir.join("store.old"), incoming_dir(dir));
+    let marked = read_marker(&dir.into()).ok_or_else(|| io::Error::other("store.incoming has no mark"))?.0;
+    let has = nadb_store::check(&copy.as_path().into(), crate::order::OURS, false).map_err(|e| io::Error::new(e.kind(), format!("store.incoming: {e}")))?.checkpoint;
+    if has != marked {
+        return Err(io::Error::other(format!("store.incoming is marked as a copy at index {marked}, and has the rows up to {has}")));
+    }
     if live.exists() {
+        // (With a store in place and a copy to follow it, nobody goes back to it.)
+        if old.exists() {
+            disk::remove_dir_all(&old)?;
+        }
         disk::rename(&live, &old)?;
     }
-    disk::rename(&incoming_dir(dir), &live)?;
-    disk::sync_dir(dir)?;
-    // (Not before: without it the copy would be thrown away on a start.)
-    let _ = disk::remove_file(&live.join("SNAPSHOT"));
-    // Deleting a big store takes a while: not on the caller's thread.
-    // (Start-up removes what is left.)
-    if old.exists() {
-        let _ = nadb_store::threads::detached(std::thread::Builder::new().name("remove-old".into()), move || {
-            let _ = disk::remove_dir_all(&old);
-        });
+    disk::rename(&copy, &live)?;
+    disk::sync_dir(dir)
+}
+
+/// The store in place was opened: the one before may go. `wait`: at a start.
+/// Else not on the caller's thread, a big one takes a while.
+pub fn settled(dir: &Path, wait: bool) -> io::Result<()> {
+    let (mark, old) = (dir.join("store").join(MARK), dir.join("store.old"));
+    if mark.exists() {
+        disk::remove_file(&mark)?;
+        disk::sync_dir(&dir.join("store"))?;
     }
+    if !old.exists() {
+        return Ok(());
+    }
+    if wait {
+        return disk::remove_dir_all(&old);
+    }
+    let _ = nadb_store::threads::detached(std::thread::Builder::new().name("remove-old".into()), move || {
+        let _ = disk::remove_dir_all(&old);
+    });
     Ok(())
 }
 
@@ -187,25 +211,6 @@ pub fn drop_copy(dir: &Path) -> io::Result<()> {
         disk::sync_dir(&inc)?;
     }
     disk::remove_dir_all(&inc)
-}
-
-/// Start-up: finish an install whose log base was written, or drop a copy
-/// that never got that far.
-pub fn settle(dir: &Path, base: (Index, Term)) -> io::Result<()> {
-    let _ = disk::remove_dir_all(&dir.join("store.old"));
-    if !incoming_dir(dir).exists() {
-        return Ok(());
-    }
-    match read_marker(dir) {
-        Some((at, _)) if at == base.0 => {
-            eprintln!("nadb: finishing the install of a snapshot at index {}", at);
-            swap(dir)
-        }
-        _ => {
-            eprintln!("nadb: dropping an unfinished snapshot copy");
-            drop_copy(dir)
-        }
-    }
 }
 
 /// Copy the state of the node at `addr` (its client port) into
@@ -264,6 +269,11 @@ pub fn fetch(addr: &str, dir: &Path) -> io::Result<(Index, Term)> {
     }
     store.finish_load(at)?;
     drop(store);
+    // The log goes and then the store, for this one: read it as it is there.
+    let has = nadb_store::check(&inc.as_path().into(), crate::order::OURS, true)?.checkpoint;
+    if has != at {
+        return Err(bad(&format!("the copy has the rows up to {has}, and not to {at}")));
+    }
     write_marker(dir, at, term)?;
     eprintln!("nadb: copied a snapshot at index {} ({} rows) from {}", at, rows, addr);
     Ok((at, term))
@@ -272,33 +282,6 @@ pub fn fetch(addr: &str, dir: &Path) -> io::Result<(Index, Term)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn marker_and_settle() {
-        let d = std::env::temp_dir().join(format!("nadb-snapmod-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(d.join("store")).unwrap();
-        fs::write(d.join("store").join("old-file"), b"x").unwrap();
-        // An unmarked copy is dropped.
-        fs::create_dir_all(incoming_dir(&d)).unwrap();
-        settle(&d, (5, 1)).unwrap();
-        assert!(!incoming_dir(&d).exists());
-        assert!(d.join("store").join("old-file").exists());
-        // A marked copy whose base was not written is dropped too.
-        fs::create_dir_all(incoming_dir(&d)).unwrap();
-        write_marker(&d, 9, 2).unwrap();
-        settle(&d, (5, 1)).unwrap();
-        assert!(!incoming_dir(&d).exists());
-        // Marked and the base names it: the swap is finished.
-        fs::create_dir_all(incoming_dir(&d)).unwrap();
-        fs::write(incoming_dir(&d).join("new-file"), b"y").unwrap();
-        write_marker(&d, 9, 2).unwrap();
-        settle(&d, (9, 2)).unwrap();
-        assert!(d.join("store").join("new-file").exists());
-        assert!(!d.join("store").join("old-file").exists());
-        assert!(!incoming_dir(&d).exists());
-        let _ = fs::remove_dir_all(&d);
-    }
 
     #[test]
     fn page_round_trip() {

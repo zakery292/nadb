@@ -11,14 +11,19 @@
 //         Peacekeeper's proof of their version ends with their links, it
 //         reads without proof again (and says so), nothing is refused.
 //   old   old Peacekeeper, new voters: writes and reads go on.
+// If the old binary has the read lease itself (from 29 December 2026 on), its
+// voters prove the reads: then no read may be without proof, in no case.
 // In every case: no node drops a link for a message it cannot read, and
 // the writes and reads that run all the time are all answered.
 // Needs compat/node_modules (mysql2).
 const { spawn, execFileSync } = require('child_process');
+const fresh = require('./new-cluster');
 const fs = require('fs'), os = require('os'), path = require('path');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [NEW, OLD, p0 = '18800'] = process.argv.slice(2);
 const P = +p0;
+// (STATUS of a version with the lease says when the node votes.)
+const oldProves = fs.readFileSync(OLD).includes('votes_in_ms');
 const peerPort = (i) => P + i, clientPort = (i) => P + 3 + i, mysqlPort = (i) => P + 6 + i;
 const cluster = [0, 1, 2].map((i) => `${i}=${i === 2 ? 'W' : 'D'}@127.0.0.1:${peerPort(i)}:${clientPort(i)}`).join(',');
 const env = { ...process.env, NADB_CLUSTER: cluster };
@@ -38,7 +43,7 @@ async function run(name, bins, body) {
   let unpromised = -Infinity;
   const start = (i, bin) => {
     if (fs.existsSync(`${dir}/${i}`) && !fs.existsSync(`${dir}/${i}/promise`)) unpromised = Date.now();
-    nodes[i] = spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
+    nodes[i] = spawn(bin, ['serve', ...fresh(bin), '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
       { env, stdio: ['ignore', 'ignore', fs.openSync(log(i), 'a')] });
     nodes[i].bin = bin;
   };
@@ -83,6 +88,7 @@ async function run(name, bins, body) {
   })());
   try {
     // Node 0 and the witness first, so node 0 leads; then node 1.
+    await fresh.before(bins[1], `${dir}/1`, () => { start(1, bins[1]); return nodes[1]; });
     start(0, bins[0]); start(2, bins[2]);
     if (await lead(0) !== 0) throw new Error('node 0 did not lead');
     start(1, bins[1]);
@@ -110,7 +116,8 @@ const swap = async (t, i, bin) => { await t.stop(i); t.start(i, bin); await t.wa
 
 (async () => {
   await run('up', [NEW, OLD, OLD], async (t) => {
-    say(unproven(fs.readFileSync(t.log(0), 'utf8')) > 0, 'up: the new Peacekeeper with old voters says its reads have no proof');
+    if (oldProves) say(unproven(fs.readFileSync(t.log(0), 'utf8')) === 0, 'up: the old voters know the lease: no read without proof');
+    else say(unproven(fs.readFileSync(t.log(0), 'utf8')) > 0, 'up: the new Peacekeeper with old voters says its reads have no proof');
     await swap(t, 1, NEW); await swap(t, 2, NEW);
     const upgraded = Date.now();
     say(await t.lead() === 0, 'up: both voters new, no election (node 0 still leads)');
@@ -147,7 +154,8 @@ const swap = async (t, i, bin) => { await t.stop(i); t.start(i, bin); await t.wa
     await swap(t, 1, OLD); await swap(t, 2, OLD);
     await t.wait(2000);
     say(await t.lead() === 0, 'down: both voters old again, no election');
-    say(unproven(fs.readFileSync(t.log(0), 'utf8')) > 0, 'down: the Peacekeeper forgot their new version with the links and says its reads have no proof');
+    if (oldProves) say(unproven(fs.readFileSync(t.log(0), 'utf8')) === 0, 'down: the old voters know the lease: still no read without proof');
+    else say(unproven(fs.readFileSync(t.log(0), 'utf8')) > 0, 'down: the Peacekeeper forgot their new version with the links and says its reads have no proof');
   });
   await run('old', [OLD, NEW, NEW], async (t) => {
     await t.wait(4000);

@@ -2,6 +2,16 @@
 //!
 //!   nadb-sim --seeds 10000 [--start 1] [--mode single|chaos] [--topology 2d1w] [--threads 12]
 //!   nadb-sim --seed 42 --verbose [--mode chaos]
+//!   --wipes: some crashed nodes come back with an empty disk
+//!   --spent: again and again, a node loses its files that has voted in a term
+//!     nobody on its side knows of (five members or more)
+//!   --copies: again and again, the Peacekeeper changes while a node copies the
+//!     state (three data nodes or more); --cut finish|drop: some take-overs of a
+//!     copy are cut off, and the next start finishes them or drops the copy
+//!   --late: again and again, the Peacekeeper stands still and is back while
+//!     votes asked for in its absence are on their way over slow links
+//!   --doubles: messages are doubled on a full link too, as until 29 December
+//!     2026 (a storm of the simulator's own making in some seeds)
 //!   nadb-sim --seed 42 --fault-ms 3000 --trace run.jsonl   (timeline for viewer/index.html)
 //!   read lease: --clock-skew 20 (clocks at 0.8 and 1.2), --short-restarts,
 //!   --mixed-timeouts (each node its own election timeout),
@@ -35,6 +45,13 @@ fn main() {
     let clock_skew: u64 = get("--clock-skew").map(|s| s.parse().unwrap()).unwrap_or(0);
     let mixed_timeouts = flag("--mixed-timeouts");
     let (short_restarts, lose_promise, plant_promise_now) = (flag("--short-restarts"), flag("--lose-promise"), flag("--plant-promise-now"));
+    // Some crashed nodes come back with an empty disk.
+    let wipes = flag("--wipes");
+    let spent = flag("--spent");
+    let copies = flag("--copies");
+    let late = flag("--late");
+    let doubles = flag("--doubles");
+    let cut = get("--cut").map(|c| c == "drop");
     let mk = move |seed: u64, verbose: bool| {
         let mut c = SimConfig::new(seed, mode, topology.clone());
         c.fault_time = fault_ms * 1_000;
@@ -47,6 +64,12 @@ fn main() {
         c.lose_promise = lose_promise;
         c.plant_promise_now = plant_promise_now;
         c.mixed_timeouts = mixed_timeouts;
+        c.wipes = wipes;
+        c.spent = spent;
+        c.copies = copies;
+        c.late = late;
+        c.doubles = doubles;
+        c.cut = cut;
         c
     };
 
@@ -101,6 +124,8 @@ fn main() {
                 t.events += r.stats.events;
                 t.compactions += r.stats.compactions;
                 t.snapshots += r.stats.snapshots;
+                t.rebuilds += r.stats.rebuilds;
+                t.waits += r.stats.waits;
                 t.max_term = t.max_term.max(r.stats.max_term);
                 drop(t);
                 if !r.ok() {
@@ -120,9 +145,9 @@ fn main() {
         seeds, start, start + seeds - 1, mode, topo_s, t0.elapsed().as_secs_f64(), f.len()
     );
     println!(
-        "  acks fast/default/instant {}/{}/{} (degraded {}), crashes {}, unflushed ops lost {}, rollbacks {}, overwritten default/fast {}/{}, compactions {}, snapshots {}, events {}",
+        "  acks fast/default/instant {}/{}/{} (degraded {}), crashes {}, unflushed ops lost {}, rollbacks {}, overwritten default/fast {}/{}, compactions {}, snapshots {}, rebuilt {}, waiting for a person {}, events {}",
         t.acks_fast, t.acks_default, t.acks_instant, t.acks_degraded, t.crashes, t.lost_unflushed_ops,
-        t.rollbacks, t.overwritten_default, t.overwritten_fast, t.compactions, t.snapshots, t.events
+        t.rollbacks, t.overwritten_default, t.overwritten_fast, t.compactions, t.snapshots, t.rebuilds, t.waits, t.events
     );
     for (s, v) in f.iter().take(10) {
         println!("  seed {}: {}", s, v.first().cloned().unwrap_or_default());

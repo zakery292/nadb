@@ -28,7 +28,7 @@ const step = (t) => console.log(`\n== ${t}`);
 const ok = (what, good, seen = '') => { console.log(good ? '   ok:' : '   FAILED:', what, seen === '' ? '' : `(${seen})`); if (!good) fails++; };
 const run = (cmd, args, options) => { const p = spawn(cmd, args, { stdio: 'ignore', ...options }); running.push(p); return p; };
 const node = (i) => {
-  const p = run(BIN, ['serve', '--id', i, '--dir', `${DIR}/${i}`, ...(i < 2 ? ['--http', `127.0.0.1:${HTTP[i]}`, '--ui', UI] : []), ...(i === 0 ? ['--mysql', `127.0.0.1:${MYSQL}`] : [])].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${DIR}/${i}.log`, 'a')] });
+  const p = run(BIN, ['serve', '--new-cluster', '--id', i, '--dir', `${DIR}/${i}`, ...(i < 2 ? ['--http', `127.0.0.1:${HTTP[i]}`, '--ui', UI] : []), ...(i === 0 ? ['--mysql', `127.0.0.1:${MYSQL}`] : [])].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${DIR}/${i}.log`, 'a')] });
   if (spawnSync(path.join(HERE, 'running.sh'), [i, p.pid, `${DIR}/${i}.log`, P + i, P + 100 + i, ...(i < 2 ? [HTTP[i]] : []), ...(i === 0 ? [MYSQL] : [])].map(String), { stdio: 'inherit' }).status) process.exit(1);
   return p;
 };

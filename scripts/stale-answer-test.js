@@ -9,6 +9,7 @@
 // answer must not be the one its old rows give (an error is fine: it
 // cannot know). Needs compat/node_modules (mysql2).
 const { spawn, execFile } = require('child_process');
+const fresh = require('./new-cluster');
 const fs = require('fs'), os = require('os'), path = require('path'), net = require('net');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [bin, p0 = '22900', ...only] = process.argv.slice(2);
@@ -82,11 +83,12 @@ async function run([name, onNew, first, onOld, old]) {
   const cut = (a, b) => { for (const [f, t] of [[a, b], [b, a]]) { blocked[f][t] = true; for (const [c, u] of open[f][t]) { c.destroy(); u.destroy(); } } };
   const nodes = [];
   const start = (i) => {
-    nodes[i] = spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
+    nodes[i] = spawn(bin, ['serve', ...fresh(bin), '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
       { env: { ...process.env, NADB_CLUSTER: clusterOf(i) }, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] });
   };
   const connect = (n) => mysql.createConnection({ host: '127.0.0.1', port: mysqlPort(n), user: 'root', connectTimeout: 9000 });
   try {
+    await fresh.before(bin, `${dir}/1`, () => { start(1); return nodes[1]; });
     start(0); start(2);
     let k = null;
     for (let i = 0; i < 100 && !k; i++) { try { k = await connect(0); await k.query('CREATE DATABASE f'); } catch { if (k) k.end().catch(() => {}); k = null; await wait(200); } }
@@ -95,20 +97,34 @@ async function run([name, onNew, first, onOld, old]) {
     await k.query('CREATE TABLE f.s (id INT PRIMARY KEY)');
     await k.query('INSERT INTO f.t VALUES (1, 0)');
     start(1);
+    // Not frozen before node 1 has everything: without that it rightly does
+    // not lead, and the case would ask nothing (seen on a busy machine).
+    const row = async (i) => (await new Promise((r) => execFile(bin, ['status'], { env: { ...process.env, NADB_CLUSTER: [0, 1, 2].map((n) => `${n}=${kind(n)}@127.0.0.1:${peerPort(n)}:${clientPort(n)}`).join(',') }, timeout: 15000 }, (e, out) => r(String(out)))))
+      .split('\n').map((l) => l.trim().split(/\s+/)).find((l) => l[0] === String(i)) || [];
+    let has = false;
+    for (let i = 0; i < 150 && !has; i++) { const [a, b] = [await row(0), await row(1)]; has = a[2] === 'peacekeeper' && b[2] === 'follower' && +a[6] > 0 && +b[7] >= +a[6]; if (!has) await wait(200); }
+    if (!has) return [false, `${name}: node 1 had not everything after 30 s`];
     await wait(800);
     for (const q of first) await k.query(q);
     const t0 = Date.now();
     nodes[0].kill('SIGSTOP');
     cut(0, 1); cut(0, 2);
-    let w = null, wrote = null;
+    let w = null, wrote = null; const tried = [];
     while (wrote == null && Date.now() - t0 < 20000) {
       try {
         w = w || await within(connect(1), 3000);
-        const [r] = await within(w.query(onNew), 2000);
+        const [r] = await within(w.query(onNew), 2000); tried.push([Date.now() - t0, JSON.stringify(Array.isArray(r) ? r : r.affectedRows)]);
         if (r.affectedRows >= 1 || (Array.isArray(r) && r[0]?.g === 1) || /^(CREATE|ALTER)/.test(onNew)) wrote = Date.now() - t0;
-      } catch { if (w) w.end().catch(() => {}); w = null; await wait(50); }
+      } catch (e) { tried.push([Date.now() - t0, String(e.code || e.message).slice(0, 60)]); if (w) w.end().catch(() => {}); w = null; await wait(50); }
     }
-    if (wrote == null) return [false, `${name}: node 1 confirmed nothing in 20 s`];
+    if (wrote == null) {
+      // (Seen once in some hundred runs and not explained: so it says what it saw.)
+      const short = []; for (const [at, what] of tried) { const l = short[short.length - 1]; if (l && l.what === what) { l.times++; l.last = at; } else short.push({ first: at, what, times: 1, last: at }); }
+      console.log('      asked of node 1 (ms):', JSON.stringify(short).slice(0, 1500));
+      const st = await new Promise((r) => execFile(bin, ['status'], { env: { ...process.env, NADB_CLUSTER: [0, 1, 2].map((i) => `${i}=${kind(i)}@127.0.0.1:${peerPort(i)}:${clientPort(i)}`).join(',') }, timeout: 15000 }, (e, o, x) => r(`${o}${x}`)));
+      console.log(`${st}\n${fs.readFileSync(`${dir}/1.log`, 'utf8').trim().split('\n').slice(-8).join('\n')}`.replace(/^/gm, '      '));
+      return [false, `${name}: node 1 confirmed nothing in 20 s`];
+    }
     const late = within(typeof onOld === 'function' ? onOld(k, { dir }).then((r) => [r]) : k.query(onOld), +(process.env.ANSWER_MS || 15000)).then(([r]) => r, (e) => ({ errno: e.errno, code: e.code, message: e.message }));
     await wait(20);
     nodes[0].kill('SIGCONT');

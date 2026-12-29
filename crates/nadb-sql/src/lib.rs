@@ -35,6 +35,7 @@ pub mod jsonfn;
 pub mod lexer;
 pub mod load;
 pub mod parser;
+pub mod placed;
 mod names;
 pub use query::policy;
 pub mod query;

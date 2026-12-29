@@ -188,6 +188,18 @@ pub(crate) fn status(s: &Session) -> [(&'static str, String); 2] {
     [("Ssl_cipher", of(|t| &t.cipher)), ("Ssl_version", of(|t| &t.version))]
 }
 
+/// What a SELECT rests on: which node was proven to lead, in which term, and
+/// up to which entry of the log it read. A tester compares them with who led
+/// when. None where it is not known exactly: never a guess.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Served {
+    /// The node whose leadership was proven for this statement, and the term.
+    pub proven: Option<(u64, u64)>,
+    /// The entry of the log whose state it read, and nothing newer beside it
+    /// (but for what its own transaction wrote).
+    pub applied: Option<u64>,
+}
+
 /// `@@name` (without scope, or of the session) as the connection has it;
 /// None: not one of these.
 pub fn variable(name: &str, s: &Session) -> Option<Value> {
@@ -212,6 +224,9 @@ pub fn variable(name: &str, s: &Session) -> Option<Value> {
         "sql_safe_updates" => Value::Int(s.safe_updates as i64),
         "group_concat_max_len" => Value::UInt(if s.concat_max == 0 { CONCAT_MAX } else { s.concat_max }),
         "max_execution_time" => Value::UInt(s.exec_max),
+        "nadb_node" => s.served.proven.map_or(Value::Null, |p| Value::UInt(p.0)),
+        "nadb_term" => s.served.proven.map_or(Value::Null, |p| Value::UInt(p.1)),
+        "nadb_applied" => s.served.applied.map_or(Value::Null, Value::UInt),
         "timestamp" if s.stamp != 0 => Value::Float(s.stamp as f64 / 1e6),
         "time_zone" => Value::Text(if s.time_zone.is_empty() { "SYSTEM".into() } else { s.time_zone.clone() }),
         n => return crate::rare::variable(n, &s.rare),

@@ -9,6 +9,7 @@
 // the old value on a connection it had before. A second round keeps the
 // file (the control). Needs compat/node_modules (mysql2).
 const { spawn } = require('child_process');
+const fresh = require('./new-cluster');
 const fs = require('fs'), os = require('os'), path = require('path'), net = require('net');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [bin, p0 = '22700'] = process.argv.slice(2);
@@ -40,12 +41,15 @@ async function round(keepFile) {
   const cut = (a, b) => { for (const [f, t] of [[a, b], [b, a]]) { blocked[f][t] = true; for (const [c, u] of open[f][t]) { c.destroy(); u.destroy(); } } };
   const nodes = [];
   const start = (i, ms) => {
-    nodes[i] = spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, '--election-ms', ms, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
+    nodes[i] = spawn(bin, ['serve', ...fresh(bin), '--id', i, '--dir', `${dir}/${i}`, '--election-ms', ms, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
       { env: { ...process.env, NADB_CLUSTER: clusterOf(i) }, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] });
   };
   const connect = (n) => mysql.createConnection({ host: '127.0.0.1', port: mysqlPort(n), user: 'root', connectTimeout: 9000 });
   const label = keepFile ? 'file kept (control)' : 'file removed';
   try {
+    // Node 1 once before the others: it is new then. One that starts beside a
+    // cluster with a log gets a copy first, and votes after 30 s only.
+    await fresh.before(bin, `${dir}/1`, () => { start(1, 500); return nodes[1]; });
     start(0, 1000); start(2, 5000);
     let k = null;
     for (let i = 0; i < 100 && !k; i++) { try { k = await connect(0); await k.query('CREATE DATABASE f'); } catch { if (k) k.end().catch(() => {}); k = null; await wait(200); } }

@@ -9,6 +9,7 @@
 // first start with a version that keeps the promise votes after 30 s).
 // Needs compat/node_modules (mysql2).
 const { spawn, execFileSync } = require('child_process');
+const fresh = require('./new-cluster');
 const fs = require('fs'), os = require('os'), path = require('path');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [NEW, OLD, p0 = '25300'] = process.argv.slice(2);
@@ -24,7 +25,7 @@ const dir = fs.mkdtempSync(path.join(fs.existsSync('/dev/shm') ? '/dev/shm' : os
 const nodes = [], bins = [OLD, OLD, OLD];
 
 function start(i) {
-  nodes[i] = spawn(bins[i], ['serve', '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
+  nodes[i] = spawn(bins[i], ['serve', ...fresh(bins[i]), '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
     { env, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] });
 }
 async function stop(i, sig = 'SIGKILL') {

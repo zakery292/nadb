@@ -43,7 +43,7 @@ def key_file(name):
 
 TLS = "off"  # until the step that turns it on
 def start(i, keys, more=[], at="127.0.0.1"):
-    a = [BIN, "serve", "--id", str(i), "--dir", f"{DIR}/{i}"]
+    a = [BIN, "serve", "--new-cluster", "--id", str(i), "--dir", f"{DIR}/{i}"]
     for k in keys: a += ["--key-file", k]
     a += [*more, "--tls", TLS] if TLS != "on" else more
     if i < 2: a += ["--mysql", f"{at}:{MYSQL[i]}", "--http", f"{at}:{HTTP[i]}", "--ui", HERE + "/../ui"]
@@ -154,7 +154,8 @@ def other_address():
     return os.environ.get("DRILL_OTHER") or (a[0][1] if a else None)
 OTHER = other_address()
 def refused(what, words, *a, e=env):
-    r = subprocess.run([BIN, "serve", "--id", "0", "--dir", f"{DIR}/none", *a], env=e, capture_output=True, text=True, timeout=10)
+    # (A new cluster, or an empty directory would be the reason, not `what`.)
+    r = subprocess.run([BIN, "serve", "--new-cluster", "--id", "0", "--dir", f"{DIR}/none", *a], env=e, capture_output=True, text=True, timeout=10)
     ok(what, r.returncode == 1 and words in r.stderr, r.stderr.strip()[-110:])
 refused("a node on the network does not start", "--insecure-lan", e=env | {"NADB_CLUSTER": f"0=D@192.0.2.1:{P}:{P + 100}"})
 refused("nor a console or a MySQL port there", "takes a cluster key", "--http", f"0.0.0.0:{HTTP[0]}")
@@ -215,6 +216,14 @@ for name, port in (("client", CLIENT[lead]), ("peer", PEER[lead])):
     ok(f"{name} port, 8 MiB before proving anything", r == b"")
 code, out = tool("status"); ok("the command line without the key says why", "--key-file" in out, out.splitlines()[1][-120:])
 code, out = tool("sql", "SELECT 1", key=B); ok("and with a wrong one", code == 1 and "does not accept this cluster key" in out, out.strip())
+
+step("a node that says that another one has lost its files")
+for line in ("REBUILD 2 5", "rebuild  2 5"):
+    s, _ = shake(CLIENT[lead], "client", A, 1 - lead); s.sendall(line.encode() + b"\n"); r = take(s, 500)
+    ok(f"{line!r} from node {1 - lead}", b"for the node itself" in r, r[:80].decode(errors="replace"))
+kill(1 - lead); shutil.rmtree(f"{DIR}/{1 - lead}"); start(1 - lead, [A]); up(A)
+said = open(f"{DIR}/{1 - lead}.log").read()
+ok("one that has lost its own gets a copy, also if told that the cluster is new", "getting a copy from the others" in said and "has all data up to entry" in said, said.splitlines()[-1][-120:])
 
 step("reflection: in the place of a dead node, use its callers' proofs against them")
 dead = 1 - lead; kill(dead)
@@ -323,8 +332,10 @@ for c in (["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key",
     subprocess.run(["openssl", *c], cwd=DIR, check=True, capture_output=True)
 kill(1); start(1, [A], ["--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/own.key"]); up(A)
 ok("a certificate from an authority", sql("SELECT 1", password="root-pw", node=1, tls=strict(f"{DIR}/ca.pem"))[0])
-refused("one with another's key", "", "--key-file", A, "--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/ca.key")
-os.chmod(f"{DIR}/own.key", 0o644); refused("a key others can read", "chmod 600", "--key-file", A, "--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/own.key")
+# (On ports of its own: node 0 runs, and its ports in use would be the reason.)
+alone = env | {"NADB_CLUSTER": f"0=D@127.0.0.1:{P + 60}:{P + 61}"}
+refused("one with another's key", "KeyMismatch", "--key-file", A, "--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/ca.key", e=alone)
+os.chmod(f"{DIR}/own.key", 0o644); refused("a key others can read", "chmod 600", "--key-file", A, "--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/own.key", e=alone)
 kill(1); TLS = "on"; start(1, [A]); up(A)
 
 step("600 half-open connections on each of the four ports of the Peacekeeper, for 12 s, under load")
