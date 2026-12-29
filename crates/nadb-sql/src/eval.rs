@@ -1142,8 +1142,10 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             // A JSON branch widened to text can already have the
             // winning collation. In that case no OF_COLLATION wrapper
             // is needed, but the two text bounds still form one range.
+            // A JSON document also has a collation but is not a
+            // text endpoint. Its order cannot rule out a NULL bound.
             let json_range = || matches!(v, Value::Text(_)) && json_text(e)
-                && [lo, hi].iter().all(|x| expr_mode(x, ctx).is_some());
+                && [lo, hi].iter().all(|x| !json_text(x) && expr_mode(x, ctx).is_some());
             let collated = matches!(v, Value::Text(_)) && (branch_text(lo) && matches!(h, Value::Text(_)) || branch_text(hi) && matches!(l, Value::Text(_)))
                 || [e.as_ref(), lo.as_ref(), hi.as_ref()].iter().all(|x| matches!(x, Expr::Func(n, _) if n == OF_COLLATION));
             let r = match (compare_in(&v, &l, m), compare_in(&v, &h, m)) {

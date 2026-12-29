@@ -3542,6 +3542,17 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
+    fn document_endpoint_does_not_make_a_text_range() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, g INT, o INT, j JSON, s SET('x','0','abc'), a CHAR(20))").unwrap();
+        run(&db, r#"INSERT INTO t VALUES (1,1,0,'0','0','x'),(2,2,0,'"x"','x','0'),(3,1,0,'[1]','abc',NULL)"#).unwrap();
+        let test = "IF(g=1,j,s) NOT BETWEEN j AND a";
+        assert_eq!(rows(&db, &format!("SELECT {test} FROM t ORDER BY id")), [["0"], ["1"], ["NULL"]]);
+        run(&db, &format!("UPDATE t SET o=o+1 WHERE {test}")).unwrap();
+        assert_eq!(rows(&db, "SELECT o FROM t ORDER BY id"), [["0"], ["1"], ["0"]]);
+    }
+
+    #[test]
     fn nullif_time_column_sorts_as_latin1_text() {
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY, h TIME, j JSON)").unwrap();
