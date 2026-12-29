@@ -36,7 +36,7 @@ use crate::value::{row_decode, row_encode, Value};
 /// value, or an error, for the same row: `rules.txt` holds what they give,
 /// and its test fails where that changed and this did not. (No mark: 0.1.0,
 /// or older.)
-pub const RULES: u32 = 5;
+pub const RULES: u32 = 6;
 
 /// How long a table's mark is.
 pub(crate) const MARK: usize = 12;
@@ -382,6 +382,13 @@ mod tests {
             ["d3 | 0", "SUBSTR('abcdef', s)", "INSERT('abcd', 1, s, 'x')", "SUBSTRING_INDEX('a.b.c', '.', s)", "WEEK(d, s)", "MAKEDATE(2024, s)", "MAKETIME(s, 1, 1)", "CONV(e, 10, 16)", "MAKETIME(1, 1, 60)", "MAKEDATE(-1, 1)", "FROM_DAYS(4000000)", "WEEK(d, NULL)", "DATE('2024-01-01' + INTERVAL f SECOND)", "CONCAT('2024-01-01' + INTERVAL f SECOND)", "CONCAT(big)", "JSON_ARRAY_INSERT(j, '$[0].a[5]', 9)", "j->'$.a[0]'", "JSON_CONTAINS(j, '1')", "JSON_SET(j, '$.b', d)", "STR_TO_DATE(s, '%Y-%m-%d')", "TIMEDIFF(tm, '01:00:00')", "ADDTIME(d3, tm)", "PERIOD_ADD(202401, i)", "REPLACE(s, 'x', m)", "s = e", "s < BINARY 'b'", "s COLLATE utf8mb4_bin = 'ABC'", "TRUNCATE(m, i)", "i ^ b", "m - big", "TIMESTAMPDIFF(DAY, d, d3)"]
                 .map(String::from),
         );
+        all.extend([
+            "y BETWEEN CAST('7' AS JSON) AND tm",
+            "NULLIF(DATE'2024-05-06', tm) = 0",
+            "IF(id % 2, i, s) IN ('', DATE'2024-05-06')",
+            "GREATEST(d, j) BETWEEN 9.5 AND 'abc'",
+            "GREATEST(d, j) BETWEEN COALESCE(m, s, s) AND en",
+        ].map(String::from));
         all
     }
 

@@ -1,4 +1,4 @@
-RULES 5
+RULES 6
 d = '2024-05-00'	E|E|E|E|E|E|E	=	-
 d < '2024-05-00'	E|E|E|E|E|E|E	=	-
 d >= '2024-05-00'	E|E|E|E|E|E|E	=	-
@@ -5173,3 +5173,8 @@ TRUNCATE(m, i)	'9.50'|'0'|NULL|'-3.25'|'0'|'5.00'|'1.0'	'9.50'|'0'|NULL|'-3.25'|
 i ^ b	'18446744073709551608'|'0'|NULL|'20240096'|'18446744073709551612'|'12'|'0'	'18446744073709551608'|'0'|NULL|'20240096'|E|E|'0'	-
 m - big	'-1234567890123446.8'|'-5'|NULL|'-3.25'|'0'|'5'|'1'	'-1234567890123446.8'|'-5'|NULL|'-3.25'|E|E|'1'	-
 TIMESTAMPDIFF(DAY, d, d3)	'0'|'-1'|NULL|'240'|NULL|NULL|'-8398'	'0'|'-1'|NULL|'240'|E|E|'-8398'	-
+y BETWEEN CAST('7' AS JSON) AND tm	'0'|'0'|NULL|'0'|'0'|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EyyEEEE
+NULLIF(DATE'2024-05-06', tm) = 0	'0'|'0'|'0'|'0'|'0'|'0'|'0'	'0'|'0'|'0'|'0'|E|E|'0'	yyyyyyy
+IF(id % 2, i, s) IN ('', DATE'2024-05-06')	'1'|'0'|NULL|NULL|'1'|NULL|'1'	'1'|'0'|NULL|NULL|E|E|'1'	yEyyyyy
+GREATEST(d, j) BETWEEN 9.5 AND 'abc'	'0'|'0'|NULL|'0'|'0'|'0'|'0'	'0'|'0'|NULL|'0'|E|E|'0'	EEyEyyE
+GREATEST(d, j) BETWEEN COALESCE(m, s, s) AND en	'0'|'0'|NULL|'1'|'1'|'0'|'0'	'0'|'0'|NULL|'1'|E|E|'0'	EEyyEEy
