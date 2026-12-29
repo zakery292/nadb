@@ -1107,6 +1107,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("default function cannot be used with default value", 3773, "HY000"),
         ("a primary key index cannot be invisible", 3522, "HY000"),
         ("'changing the stored status'", 3106, "HY000"),
+        ("the value specified for generated column '", 3105, "HY000"),
         ("value found during parsing", 1367, "22007"),
         ("references invalid table(s) or column(s)", 1356, "HY000"),
         ("' is not view", 1347, "HY000"),

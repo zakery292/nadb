@@ -633,6 +633,10 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             }
         }
     }
+    if ctx.rows_before == 0 {
+        // (Of all rows before any goes in; `rows` may be the first of them.)
+        refuse_generated(&t, &targets, if ins.rows.is_empty() { rows } else { &ins.rows }, ins.select.is_some())?;
+    }
     if ins.subqueries {
         crate::query::upsert::check_values(&ins.rows, &t, cat, s)?;
     }
@@ -672,7 +676,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 continue;
             }
             if c.generated.is_some() {
-                continue; // computed below, as MySQL ignores supplied values only via DEFAULT
+                continue; // DEFAULT: worked out below (refuse_generated)
             }
             if matches!(expr, Expr::Func(n, a) if n == crate::eval::ENUM_ZERO && a.is_empty()) && matches!(&c.kind, Kind::Text { members: Some(m), .. } if !m.set) {
                 vals[ci] = Some(Value::Text(String::new()));
@@ -1035,6 +1039,9 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
         None if every_row_empty(ins) => Vec::new(),
         None => (0..t.shown().len()).collect(),
     };
+    if refuse_generated(t, &targets, &ins.rows, false).is_err() {
+        return Ok(None); // (The serial path says it.)
+    }
     let ai_col = t.auto_inc_column();
     let n = ins.rows.len();
     let threads = threads.clamp(1, 64).min(n.div_ceil(256)).max(1);
@@ -1097,6 +1104,24 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
         return Err(e);
     }
     Ok(Some(Prepared { table: name, rows }))
+}
+
+/// A value given to a generated column is refused, as by MySQL, also with
+/// IGNORE: it was taken and thrown away. Only DEFAULT may stand there, and
+/// nothing that a SELECT gives.
+fn refuse_generated(t: &TableDef, targets: &[usize], rows: &[Vec<Expr>], select: bool) -> Result<(), String> {
+    let made: Vec<(usize, usize)> = targets.iter().copied().enumerate().filter(|(_, c)| t.columns[*c].generated.is_some()).collect();
+    if let (Some((_, c)), true) = (made.first(), select) {
+        return Err(crate::query::not_allowed(t, *c));
+    }
+    if made.is_empty() {
+        return Ok(());
+    }
+    // (A row with another number of values is told of where it goes in.)
+    for row in rows.iter().take_while(|r| r.len() == targets.len()) {
+        made.iter().try_for_each(|(i, c)| crate::query::settable(t, *c, &row[*i]))?;
+    }
+    Ok(())
 }
 
 /// INSERT INTO t VALUES (), (): rows that give no value at all.

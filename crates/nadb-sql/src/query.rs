@@ -7655,7 +7655,6 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     let mut targets: Vec<(usize, Expr)> = Vec::new();
     for (q, c, e) in &u.sets {
         let i = t.column(c).filter(|_| q.as_deref().is_none_or(named)).ok_or_else(|| unknown_column(q.as_deref(), c, "field list"))?;
-        settable(&t, i)?;
         if !matches!(e, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) {
             let mut own = one_source(&t);
             own.list[0].binding = binding(&u.table).to_ascii_lowercase();
@@ -7665,13 +7664,17 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
         let e = subkinds::marked(e, &one_source(&t), cat, s);
         targets.push((i, for_table(&into_kind(&e, &t.columns[i].kind, &one_source(&t)), &t)?));
     }
+    // (After the names: an unknown one is told first.)
+    for ((_, _, e), (i, _)) in u.sets.iter().zip(&targets) {
+        settable(&t, *i, e)?;
+    }
     let set: Vec<usize> = targets.iter().map(|(c, _)| *c).collect();
     // (A row a CHECK refuses under IGNORE is not counted, as MySQL.)
     let mut unseen = 0;
     for (n, (old_pk, old)) in rows.into_iter().enumerate() {
         let n = n - unseen;
         let mut vals = old.clone();
-        for (ci, e) in &targets {
+        for (ci, e) in targets.iter().filter(|x| t.columns[x.0].generated.is_none()) {
             // Later assignments see earlier ones (MySQL's single-table rule).
             let look = |q: Option<&str>, n: &str| -> Option<Value> {
                 if n.starts_with("@@") {
@@ -7695,11 +7698,26 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     Ok(w.finish())
 }
 
-fn settable(t: &TableDef, ci: usize) -> Result<(), String> {
-    match t.columns[ci].generated {
-        Some(_) => Err(format!("column {} is generated and cannot be set", t.columns[ci].name)),
-        None => Ok(()),
+/// May `e` be given to column `ci`? To a generated one only DEFAULT, which
+/// leaves it as it is worked out.
+pub(crate) fn settable(t: &TableDef, ci: usize, e: &Expr) -> Result<(), String> {
+    if t.columns[ci].generated.is_none() {
+        return Ok(());
     }
+    let of = match e {
+        Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT") => return Ok(()),
+        Expr::Func(n, a) if n == about::DEFAULT => a.first(),
+        _ => return Err(not_allowed(t, ci)),
+    };
+    // (DEFAULT(c) of another column is let through; a generated one has none.)
+    match of {
+        Some(Expr::Col(_, c)) if t.column(c).is_some_and(|c| t.columns[c].generated.is_some()) => Err(format!("Field '{}' doesn't have a default value", c)),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn not_allowed(t: &TableDef, ci: usize) -> String {
+    format!("The value specified for generated column '{}' in table '{}' is not allowed.", t.columns[ci].name, t.name.rsplit('.').next().unwrap_or(&t.name))
 }
 
 /// The value `SET column = e` gives.
@@ -7939,7 +7957,7 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             updatable(&sources[si], "UPDATE")?;
             let t = &sources[si].def;
             let ci = t.column(c).ok_or_else(|| unknown_column(q, c, "field list"))?;
-            settable(t, ci)?;
+            settable(t, ci, e)?;
             let e = into_kind(&about::answered(&with_session(e, s), &sources, w.cat, ctx, s)?, &t.columns[ci].kind, &sources);
             if !matches!(&e, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) {
                 check_names(&e, &sources, "field list")?;
@@ -7993,7 +8011,7 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
                 return Ok(true);
             }
             let mut work = work.unwrap_or_else(|| row.clone());
-            for (si, ci, e) in &sets {
+            for (si, ci, e) in sets.iter().filter(|x| sources[x.0].def.columns[x.1].generated.is_none()) {
                 if found.iter().zip(&fresh).any(|(f, new)| f.si == *si && new.is_some()) {
                     let v = assigned(&sources[*si].def, *ci, e, &|q, n| lookup(&sources, &work, q, n), &mut c2, s, At { row: n, ignore: u.ignore, insert: false, single: false })?;
                     let r = work[*si].as_mut().unwrap().own();

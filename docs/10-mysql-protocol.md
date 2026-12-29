@@ -395,6 +395,10 @@ refused when the new values break it (1062).
   (1062) and changes nothing; this finds them, for a key over several columns
   with all of them in both places:
   `SELECT a, COUNT(*) FROM t WHERE a IS NOT NULL GROUP BY a HAVING COUNT(*) > 1`.
+- A value given to a generated column is refused now (3105), as in MySQL, by
+  `INSERT`, `REPLACE` and `UPDATE`, with `IGNORE` and from a `SELECT` too; only
+  `DEFAULT` may stand there. Until 29 December 2026 an `INSERT` took such a value
+  and threw it away. A program or a dump that names the column must leave it out.
 - A `VIRTUAL` generated column in the primary key is refused now (3106), as in
   MySQL. A table that has one works as before, but no other ALTER of it is
   taken, and its `CREATE TABLE` in a dump no longer loads. After the upgrade:

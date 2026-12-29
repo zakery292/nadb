@@ -280,7 +280,7 @@ impl Upsert {
                 out.push((ci, e.clone()));
                 continue;
             }
-            settable(t, ci)?;
+            settable(t, ci, e)?;
             if has_agg(e) {
                 return Err("Invalid use of group function".into());
             }
@@ -464,5 +464,41 @@ mod tests {
             assert_eq!(d.err(q), want, "{}", q);
         }
         assert_eq!(d.q("SELECT * FROM t ORDER BY id"), "1|100|0, 2|200|0");
+    }
+
+    /// MySQL's 3105: such a value was taken, and thrown away.
+    #[test]
+    fn a_value_for_a_generated_column() {
+        let d = Db::new();
+        d.ok("CREATE TABLE g (id INT PRIMARY KEY, a INT AS (id + 1) STORED, v INT AS (id * 2), b INT)");
+        d.ok("CREATE VIEW w AS SELECT * FROM g");
+        d.ok("INSERT INTO g VALUES (1, DEFAULT, DEFAULT, 5)");
+        for (sql, c) in [
+            ("INSERT INTO g (id, a) VALUES (2, 3)", "a"),
+            ("INSERT INTO g (id, a) VALUES (1, 3)", "a"),
+            ("INSERT INTO g (id, a) VALUES (2, NULL)", "a"),
+            ("INSERT INTO g (id, a) VALUES ('x', DEFAULT), (3, 4)", "a"),
+            ("INSERT INTO g VALUES (2, DEFAULT, 4, 5)", "v"),
+            ("INSERT INTO g (id, v, a) VALUES (2, 4, 3)", "v"),
+            ("INSERT IGNORE INTO g (id, a) VALUES (1, 3)", "a"),
+            ("REPLACE INTO g SET id = 1, a = 3", "a"),
+            ("INSERT INTO g (id, a) SELECT 2, 3", "a"),
+            ("INSERT INTO g SELECT * FROM g WHERE id = 7", "a"),
+            ("INSERT INTO w (id, a) VALUES (2, 3)", "a"),
+            ("INSERT INTO g (id) VALUES (1) ON DUPLICATE KEY UPDATE v = 5", "v"),
+            ("UPDATE g SET b = 1, v = 5", "v"),
+            ("UPDATE g SET a = a WHERE id = 7", "a"),
+            ("UPDATE g JOIN w x ON x.id = g.id SET g.a = 3", "a"),
+            ("CREATE TABLE h (x INT, y INT AS (x + 1)) SELECT 1 x, 2 y", "y"),
+        ] {
+            assert_eq!(d.err(sql), format!("The value specified for generated column '{}' in table '{}' is not allowed.", c, if c == "y" { "h" } else { "g" }), "{}", sql);
+        }
+        assert_eq!(d.err("UPDATE g SET a = 1, nope = 1"), "Unknown column 'nope' in 'field list'");
+        assert_eq!(d.q("SELECT * FROM g"), "1|2|2|5");
+        d.ok("UPDATE g SET a = DEFAULT, id = 4, v = DEFAULT");
+        d.ok("UPDATE g JOIN (SELECT 1 x) z SET g.a = DEFAULT, g.b = 6");
+        d.ok("INSERT INTO w VALUES (5, DEFAULT, DEFAULT, 7)");
+        d.ok("INSERT INTO g (id, b) VALUES (5, 7) ON DUPLICATE KEY UPDATE a = DEFAULT, b = 8");
+        assert_eq!(d.q("SELECT * FROM g ORDER BY id"), "4|5|8|6, 5|6|10|8");
     }
 }
