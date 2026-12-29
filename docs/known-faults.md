@@ -310,8 +310,10 @@ What the tools compared before adding whole-table reads
   had said that it was safe. If other nodes are down or damaged as well then, confirmed writes can
   be lost (docs/02, part 5).
 - **Two data nodes and a witness can lose confirmed writes to one broken disk.** The witness keeps
-  no rows. While one data node is down or behind, new writes are on the other one only. If that disk
-  breaks then, nobody has them, and the cluster stops. Three data nodes do not have this gap.
+  no rows. While one data node is down or behind, the other and the witness can confirm
+  both `default` and `instant` writes with only one data copy. If that disk breaks before the
+  other node catches up, nobody has those writes and the cluster stops. Three data nodes do
+  not have this gap.
   In every setup, keep backups.
 - **A new cluster has to be called new.** A node that starts with an empty directory cannot know
   whether it lost its data. It waits for a copy from the others and does not vote before. Every node
