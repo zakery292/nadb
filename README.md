@@ -130,7 +130,8 @@ reads everything, passwords for the console included (docs/06, part 6).
   with a bound that is no time or a number below 0: all three are compared as texts, and it takes other rows than MySQL.
 - **A write that MySQL refuses in a STRICT mode and nadb does not:** an `ENUM`, a `YEAR` or a `JSON` beside a constant
   that is none of its values, a `DATE` or `DATETIME` beside `20240513.5`: `DELETE ... WHERE v <> 20240513.5` empties a
-  table with a `DATETIME`. An empty text beside a `DECIMAL` is refused now.
+  table with a `DATETIME`. An empty text beside a `DECIMAL` is refused now. Also where MySQL runs it:
+  `v BETWEEN '' AND 3` and `v IN ('', 5)` read `''` as 0 in MySQL (it refuses `v = ''`), nadb gives 1292 and changes nothing.
 - **`ALTER VIEW` in versions before 0.1.0 can let people read what they have no right to.** It forgot
   `SQL SECURITY INVOKER` and the `DEFINER` of the view: from then on everyone who may read the view read with the
   rights of whoever altered it. Fixed: it keeps both, as in MySQL. The upgrade does not repair a view that was altered
