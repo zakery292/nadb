@@ -56,6 +56,9 @@ holds it. The differences from MySQL with their proof are in [`receipts`](../com
   normal stop does not help) and start it again. In 10 of 10 tries the cluster went on within 2 s with every confirmed row.
   Confirmed `instant` writes are then all there; `default` writes of the last moment before the first crash can be missing if the
   `follower` was cut off or behind at that time.
+  **From the next release on, not in 0.1.0:** `nadb go-on` for the case that a node will not come back with its files. It first only shows
+  what may be lost and gives a code that is good for exactly this state; see [the write path](02-write-path.md). Known limit: with five data
+  nodes of which two came back empty at the same time, those two still wait for each other.
 - **Under many faults at once writes stop.** With fewer than two healthy nodes nadb refuses rather
   than guesses. In our Jepsen runs of 0.1.0 that lasted up to 93 seconds. In that run the test had killed the only
   node with the newest rows and left it down for 92 of them; the other data node lacked confirmed rows, so it must not take over. The first
