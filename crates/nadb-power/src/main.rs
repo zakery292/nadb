@@ -101,6 +101,10 @@ impl Cluster {
             let image = disk.cut(rng);
             *disk = Disk::new(&image);
             write_image(&dir, &image);
+        } else {
+            // (The kill may have come between a change and its line in the
+            // trace: then it has not been made. Nobody was told of it yet.)
+            write_image(&dir, &disk.now());
         }
         std::fs::remove_file(&trace).map_err(|e| e.to_string())
     }
