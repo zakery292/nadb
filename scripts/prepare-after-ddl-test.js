@@ -24,6 +24,9 @@ const leader = () => { const l = execFileSync(bin, ['status'], { env }).toString
   let bad = 0, lead = null;
   const say = (ok, what) => { if (!ok) bad++; console.log(ok ? 'ok   ' : 'BAD  ', what); };
   // (The old ones first: one of them leads then.)
+  // (Node 1 starts once before them: an empty node of a later version gets no
+  // copy from old ones.)
+  if (old) await fresh.before(bin, `${dir}/1`, () => start(1));
   for (const some of old ? [[0, 2], [1]] : [[0, 1, 2]]) {
     some.forEach(start);
     for (const i of some) if (spawnSync(path.join(__dirname, 'running.sh'), [i, nodes[i].pid, `${dir}/${i}.log`, P + i, P + 3 + i, P + 6 + i].map(String), { stdio: 'inherit' }).status) throw new Error('not started');

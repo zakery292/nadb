@@ -62,6 +62,8 @@ reads everything, passwords for the console included (docs/06, part 6).
   and never while a node is down. Otherwise nothing can be read until the others are upgraded. On its first start with
   this version a node does not vote for 30 s; go on when `nadb status` shows that it votes. `nadb install` refuses
   another order. While versions are mixed, change no tables and rely on no `GET_LOCK` ([docs/13](docs/13-setup.md)).
+  Do not replace a node or empty its directory in between: nodes from before 0.1.0 cannot give a copy to one of 0.1.0. It
+  waits, the others go on; upgrade them, and it gets its copy.
 - **The read lease of the versions before 0.1.0 had a gap: in a rare moment an old answer was still possible.** A node
   that had just asked whether it may stand for election could hear the old Peacekeeper again, promise it not to elect
   another, and go on with the election all the same when the answer came. The old one, cut off again in that moment, could
