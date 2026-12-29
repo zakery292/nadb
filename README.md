@@ -34,6 +34,10 @@ reads everything, passwords for the console included (docs/06, part 6).
   "0 rows changed" and "duplicate entry". Confirmed writes are not lost by it. Seen on 28 December 2026: one read in 366 in a
   test of ours, and 19 in two Jepsen runs that freeze the Peacekeeper. A fix is being built
   (roadmap R9).
+- **At `--durability instant` a `SELECT` can show a write that a power cut then takes back.** It sees a write as soon
+  as two data nodes have it in memory, some milliseconds before it is on their disks and its writer is told. If all
+  nodes lose power in that moment, the row can be gone although somebody has read it. Writes that were confirmed are
+  not lost by this. MySQL does the same without its binary log, and not with it, which is its default. Found on 29 December 2026.
 - **A named lock (`GET_LOCK`) can have two holders for a moment,** in the same situation: the node that
   was cut off and the new one each give it to a client. Do not let one guard anything that must never
   happen twice, a migration for example, until this is fixed. Found on 29 December 2026.
