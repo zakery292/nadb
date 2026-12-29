@@ -68,6 +68,11 @@ pub struct SimConfig {
     pub cut: Option<bool>,
     /// A planted fault: the disk says that it has flushed, and has not.
     pub plant_no_flush: bool,
+    /// Play the scenario `Again` again and again (more failures at once than
+    /// `default` survives: Mode::Chaos).
+    pub again: bool,
+    /// Every start of a node is of this version, or of the one before `led`.
+    pub mixed_versions: bool,
 }
 
 impl SimConfig {
@@ -93,6 +98,8 @@ impl SimConfig {
             late: false,
             cut: None,
             plant_no_flush: false,
+            again: false,
+            mixed_versions: false,
         }
     }
 }
@@ -149,6 +156,8 @@ enum Event {
     Copy,
     /// The next step of `late_begin`.
     Late,
+    /// The next step of `Again`.
+    Again,
     Restart { node: NodeId },
     /// A node without files asks the others for a state.
     Rebuild { node: NodeId },
@@ -193,6 +202,7 @@ impl Event {
             Event::Engine { node, .. } => 2 << 20 | *node as u64,
             Event::Copy => 3 << 20,
             Event::Late => 4 << 20,
+            Event::Again => 5 << 20,
             Event::SnapshotDone { node, .. } => 14 + 16 * *node as u64,
             Event::PromiseCrash { node } => 15 + 16 * *node as u64,
         }
@@ -233,6 +243,8 @@ struct SimNode {
     /// It lost its files and has no new ones yet: this start of it, and the
     /// terms it was told since.
     wiped: Option<(u64, BTreeMap<NodeId, Term>)>,
+    /// It runs the version before `led` (`mixed_versions` only).
+    old: bool,
 }
 
 /// A forgotten vote in a later term than the Peacekeeper knows of
@@ -266,6 +278,23 @@ struct Copy {
     step: u8,
 }
 
+/// One node crashes and as many as may be lost lose their files, the
+/// Peacekeeper L stays up: the one that crashed has nobody to tell it enough,
+/// and L needs its vote. In half of the plays L is cut off first, and the
+/// others confirm writes in a later term that L knows nothing of: then the
+/// group has to wait. In half of those the crash comes right after that
+/// election, and the disk is slow: the node that is back has nothing left of
+/// the later term but its number.
+#[derive(Clone)]
+struct Again {
+    back: NodeId,
+    lost: Vec<NodeId>,
+    step: u8,
+    /// Step 0: wait for another Peacekeeper than this one, until then at most.
+    l: NodeId,
+    until: Micros,
+}
+
 /// Raft paper figure 8: an old-term entry copied to a majority by a later
 /// leader must not count as committed until an entry of that leader's own
 /// term is. The scenario: cut off leader A (it keeps appending), cut off the
@@ -284,6 +313,7 @@ struct Fig8 {
 struct Default {
     at: Micros,
     index: Index,
+    term: Term,
     checksum: u64,
     had: Vec<NodeId>,
 }
@@ -339,6 +369,10 @@ pub struct Sim {
     fig8: Option<Fig8>,
     spent: Option<Spent>,
     copy: Option<Copy>,
+    again: Option<Again>,
+    /// Candidates that got the vote of a node that recovers, by term.
+    voted_again: BTreeSet<(Term, NodeId)>,
+    version_rng: SmallRng,
     /// Links that are slow now, and by how much.
     late: BTreeMap<(NodeId, NodeId), Micros>,
     /// The Peacekeeper that stands still meanwhile, and until when at most.
@@ -391,6 +425,7 @@ impl Sim {
                 copy: None,
                 installing: false,
                 wiped: None,
+                old: false,
             })
             .collect();
         let clients = (0..cfg.clients).map(|_| Client { busy: None, guess: None, counter: 0 }).collect();
@@ -435,6 +470,9 @@ impl Sim {
             fig8: None,
             spent: None,
             copy: None,
+            again: None,
+            voted_again: BTreeSet::new(),
+            version_rng: SmallRng::new(cfg_seed ^ 0x7665_7273_696f),
             late: BTreeMap::new(),
             still: None,
             last_snap: Vec::new(),
@@ -445,6 +483,9 @@ impl Sim {
             restart_rng: SmallRng::new(cfg_seed ^ 0x7368_6f72_7421),
         };
         sim.crashed = vec![0; sim.nodes.len()];
+        for id in 0..sim.nodes.len() {
+            sim.nodes[id].old = sim.cfg.mixed_versions && sim.version_rng.below(2) == 0;
+        }
         if sim.cfg.trace {
             sim.timeline = Some(RefCell::new(Vec::new()));
             sim.last_snap = vec![String::new(); sim.nodes.len()];
@@ -625,6 +666,8 @@ impl Sim {
                     self.schedule(self.now + TICK, Event::Tick { node, inc });
                 }
             }
+            // (What an earlier start of a node sent is lost with its link.)
+            Event::Deliver { from, msg: Message::RecoveryProbe { nonce, .. }, .. } if self.cfg.mixed_versions && self.nodes[from as usize].old && nadb_core::still_recovers(nonce) && nonce & nadb_core::READS_LED != 0 => {}
             Event::Deliver { from, to, msg } => {
                 if self.alive(to) && !self.blocked.contains(&(from, to)) {
                     self.step(to, Input::Receive { from, msg });
@@ -665,6 +708,7 @@ impl Sim {
             }
             Event::Copy => self.copy_step(),
             Event::Late => self.late_step(),
+            Event::Again => self.again_step(),
             Event::Restart { node } => self.restart(node),
             Event::PromiseCrash { node } => {
                 if self.alive(node) {
@@ -765,6 +809,9 @@ impl Sim {
                 // (What it has committed counts as confirmed: a client may be told of it.)
                 let committed = n.commit_index();
                 self.checker.on_leader(self.now, id, t);
+                if self.voted_again.remove(&(t, id)) {
+                    self.leads_again(id, t);
+                }
                 self.fig8_on_leader(id, t);
                 let e = self.acked_by_term.entry(t).or_default();
                 *e = (*e).max(committed);
@@ -867,6 +914,22 @@ impl Sim {
     }
 
     fn net_send(&mut self, from: NodeId, to: NodeId, msg: Message) {
+        let me = &self.nodes[from as usize];
+        if matches!(msg, Message::Vote { granted: true, .. }) && self.members[from as usize].1 == NodeKind::Data && me.node.as_ref().is_some_and(|n| n.is_recovering()) {
+            self.checker.stats.votes_again += 1;
+            self.voted_again.insert((msg.term(), to));
+        }
+        // (The version before does not say that it reads `led`, and has none.)
+        let msg = match msg {
+            Message::RecoveryProbe { term, nonce } if me.old && nadb_core::still_recovers(nonce) => Message::RecoveryProbe { term, nonce: nonce & !nadb_core::READS_LED },
+            Message::RecoveryResp { term, nonce, recovering, last_index, last_term } if self.nodes[to as usize].old => Message::RecoveryResp { term, nonce: nonce | nadb_core::READS_LED, recovering, last_index, last_term },
+            Message::RequestVote { term, last_index, last_term, .. } if me.old => Message::RequestVote { term, last_index, last_term, led: 0 },
+            Message::PreVote { term, last_index, last_term, .. } if me.old => Message::PreVote { term, last_index, last_term, led: 0 },
+            m => m,
+        };
+        if self.nodes[to as usize].old && self.alive(to) && matches!(msg, Message::RequestVote { led: 1.., .. } | Message::PreVote { led: 1.., .. }) {
+            self.checker.fail(self.now, format!("node {to} runs the version before `led` and is sent it"));
+        }
         let blocked = self.blocked.contains(&(from, to));
         if blocked || self.rng.chance(self.drop_ppm) {
             self.trace_msg(from, to, &msg, None);
@@ -976,7 +1039,7 @@ impl Sim {
             // (An entry at or below the base of a log is settled there.)
             let has = |n: &Node| index <= n.snapshot_index() || n.entry(index).is_some_and(|x| x.checksum == e.checksum);
             let had = self.data_nodes().into_iter().filter(|d| self.nodes[*d as usize].node.as_ref().is_some_and(has)).collect();
-            self.defaults.insert(req, Default { at: self.now, index, checksum: e.checksum, had });
+            self.defaults.insert(req, Default { at: self.now, index, term: e.term, checksum: e.checksum, had });
         }
         if self.checker.strict(level) {
             if let Some(t) = self.nodes[node as usize].node.as_ref().map(|n| n.term()) {
@@ -1098,6 +1161,7 @@ impl Sim {
         let mut node = start(id, self.members.clone(), cfg, local, seed, rec.hard, rec.base, rec.log);
         node.promised_before(before, on_disk);
         n.node = Some(node);
+        n.old = self.cfg.mixed_versions && self.version_rng.below(2) == 0;
         let inc = n.inc;
         self.log(|| format!("RESTART node {}", id));
         self.snapshot(id);
@@ -1329,6 +1393,85 @@ impl Sim {
         }
     }
 
+    /// `id` leads by the vote of a node that recovers: it has every `default`
+    /// write that was confirmed in the term it led last, or after it.
+    fn leads_again(&mut self, id: NodeId, term: Term) {
+        let led = self.checker.leaders.range(..term).rev().find(|(_, l)| **l == id).map_or(0, |(t, _)| *t);
+        let n = self.nodes[id as usize].node.as_ref().expect("it leads");
+        let has = |d: &Default| d.index <= n.snapshot_index() || n.entry(d.index).is_some_and(|e| e.checksum == d.checksum);
+        let gone: Vec<String> = self.defaults.iter().filter(|(_, d)| d.term >= led && !has(d)).map(|(r, d)| format!("req {r} at index {} of term {}", d.index, d.term)).collect();
+        if let Some(first) = gone.first() {
+            self.checker.fail(self.now, format!("VOTE OF A RECOVERING NODE: node {id} leads term {term}, led term {led} before, and lacks {} confirmed writes: {first}", gone.len()));
+        }
+    }
+
+    /// Nobody leads, and a node that runs led the last term anybody had, while
+    /// enough others run to elect it.
+    fn could_go_on(&self) -> bool {
+        let up = |n: &&SimNode| n.node.is_some() && !n.old;
+        let Some((last, l)) = self.checker.leaders.last_key_value() else { return false };
+        let ready = self.nodes.get(*l as usize).filter(up).and_then(|n| n.node.as_ref()).is_some_and(|n| n.led() == *last && n.term() <= last + 1);
+        ready && self.current_leader().is_none() && self.nodes.iter().filter(up).count() > self.nodes.len() / 2
+    }
+
+    fn again_begin(&mut self) -> bool {
+        let n = self.nodes.len();
+        let Some(l) = self.current_leader().filter(|_| self.blocked.is_empty() && self.impaired_count() == 0) else { return false };
+        let data: Vec<NodeId> = self.data_nodes().into_iter().filter(|i| *i != l).collect();
+        if data.is_empty() || n < 3 {
+            return false;
+        }
+        let back = data[self.rng.below(data.len() as u64) as usize];
+        let mut lost: Vec<NodeId> = (0..n as NodeId).filter(|i| *i != l && *i != back).collect();
+        while lost.len() > (n - 1) / 2 {
+            lost.remove(self.rng.below(lost.len() as u64) as usize);
+        }
+        let cut = self.rng.below(2) == 0;
+        self.log(|| format!("SCENARIO again: leader {l}{}, node {back} is to crash, {lost:?} to lose their files", if cut { ", cut off," } else { "" }));
+        if cut {
+            self.isolate(l);
+        }
+        let early = cut && self.rng.below(2) == 0;
+        if early {
+            self.nodes[back as usize].slow_disk_until = self.now + 900_000;
+        }
+        let at = self.now + if early { 0 } else if cut { self.rng.between(400_000, 900_000) } else { self.rng.between(1_000, 50_000) };
+        self.again = Some(Again { back, lost, step: !early as u8, until: self.now + 900_000, l });
+        self.schedule(at, Event::Again);
+        true
+    }
+
+    fn again_step(&mut self) {
+        let Some(a) = self.again.clone() else { return };
+        let next = match a.step {
+            0 if self.now < a.until && self.current_leader().map_or(true, |x| x == a.l) => {
+                self.schedule(self.now + 1_000, Event::Again);
+                return;
+            }
+            0 => self.rng.between(500, 30_000),
+            1 => {
+                self.crash_with(a.back, false, false);
+                self.rng.between(1, 100_000)
+            }
+            2 => {
+                for x in &a.lost {
+                    self.crash_with(*x, false, true);
+                }
+                self.rng.between(200_000, 600_000)
+            }
+            3 => {
+                self.blocked.clear();
+                1_500_000
+            }
+            _ => {
+                self.again = None;
+                return;
+            }
+        };
+        self.again = Some(Again { step: a.step + 1, ..a });
+        self.schedule(self.now + next, Event::Again);
+    }
+
     fn fig8_on_leader(&mut self, id: NodeId, term: Term) {
         let Some(mut f) = self.fig8 else { return };
         if f.stage == 1 && id != f.a && term > f.a_term {
@@ -1441,7 +1584,7 @@ impl Sim {
     }
 
     fn inject_fault(&mut self) {
-        if self.fig8.is_some() || self.spent.is_some() || self.copy.is_some() || !self.late.is_empty() {
+        if self.fig8.is_some() || self.spent.is_some() || self.copy.is_some() || self.again.is_some() || !self.late.is_empty() {
             return; // let the scenario play out undisturbed
         }
         // The promise scenario: the Peacekeeper cut off from the other data
@@ -1466,7 +1609,7 @@ impl Sim {
                 }
             }
         }
-        if self.cfg.spent && self.spent_begin() || self.cfg.copies && self.copy_begin() || self.cfg.late && self.late_begin() {
+        if self.cfg.spent && self.spent_begin() || self.cfg.copies && self.copy_begin() || self.cfg.late && self.late_begin() || self.cfg.again && self.again_begin() {
             return;
         }
         if self.rng.chance(100_000) {
@@ -1593,6 +1736,7 @@ impl Sim {
         self.fig8 = None;
         self.spent = None;
         self.copy = None;
+        self.again = None;
         self.late.clear();
         self.still = None;
         self.blocked.clear();
@@ -1626,6 +1770,7 @@ impl Sim {
             self.checker.stats.waits += 1;
             return;
         }
+        self.checker.stats.stalls += self.could_go_on() as u64;
         // Liveness: once healed, the group must confirm writes again within 3 s
         // (or 60% of a shorter heal phase).
         let window = 3_000_000.min(self.cfg.heal_time * 6 / 10);

@@ -46,6 +46,7 @@ Rules:
 - A node that restarts replays its flushed log, then asks the Peacekeeper for everything after its last flushed position.
 - If the Peacekeeper has compacted that part of the log, it sends a snapshot. Snapshots are made of immutable segment files, so only the segments the node lacks are sent (L5: no full copy).
 - A data node that crashed may have confirmed writes it held only in memory. It does not vote until it has caught up with a Peacekeeper, or f+1 healthy nodes have told it how far they are, or a majority restarted at the same time (then the logs on disk are all there is). With one data node gone for good, a crash of the other one therefore waits for the first: only that one may know the last writes. When a majority had crashed, the nodes that go on so say it in the log and in `nadb status`, with the time: writes confirmed at `default` or `fast` in the last moment before may be missing. Every node keeps it in the file `went-on` in its directory, over restarts too, also one that came later and has it from the others, until somebody says that it was seen: `nadb status --seen`. A node that is down then hears of that when it is back.
+- One vote it gives earlier: to the node that led the term just before and has run since. See "The vote of a node that recovers" below.
 - A witness votes at once. It counts for a write only when the write is on its disk, so a restart takes nothing back.
 - A node that is stopped (SIGTERM, Ctrl-C) makes its log durable, leaves a mark and, at its next start, votes at once. The mark counts once, for exactly that log. Never put an older copy of a data directory back in the place of a running node's: it would vote without knowing what it had confirmed since. Start it empty, or restore a backup.
 - **With two data nodes and a witness a damaged disk can cost confirmed rows.** A write may be confirmed by the Peacekeeper's flushed copy and the witness, and the witness keeps no row data. If the disk with that one copy is damaged before the other data node has the write, no node can give it back. Three data nodes do not have this gap.
@@ -65,6 +66,32 @@ Rules:
 - **One killed node and one that was stopped cleanly wait for the third.** The killed one may have forgotten what it had confirmed from memory, and the other one was not there. If the third is gone for good, a person decides: killing the one that was stopped cleanly and starting it again lets the two go on with what is on their disks.
 - `scripts/restart-test.py` plays these cases with real processes, the simulator with every order and loss of messages.
 - A node whose log has entries from a dead term that never committed truncates them back to the point where its log agrees with the Peacekeeper's.
+
+### The vote of a node that recovers
+
+One node is down, another one loses its files, and the Peacekeeper loses its majority. When both are back, three rules wait for each other: the empty node needs a Peacekeeper to copy from, the Peacekeeper of before needs a vote, and the node that crashed gives none before it has caught up with a Peacekeeper. Nothing is lost, and nothing goes on.
+
+So a data node that recovers votes for one candidate: **C stands in term T+1, C led term T, and C has not started again since.** C says so in its request (`led` = T), the voter checks that it is the term just before. In that one term C asks again if an answer gets lost. After that term, or for any other candidate, all is as before.
+
+Why C has every write that was confirmed (at `instant` and `default` alike):
+
+- What was confirmed in terms before T was in C's log when it was elected in T, as for every Peacekeeper. What was confirmed in T, C confirmed itself. It has cut nothing off since: only a Peacekeeper of a later term makes a node do that, and then C would be in that later term. It did not start again, so it has forgotten nothing. `led` is in memory only for that reason.
+- What was confirmed in a term after T, C would not know of. So nobody may have led one. **If C wins T+1, nobody did:** that other one had the votes of a majority, and C has those of one, so some node X is in both. If the other one led T+1, X voted twice in one term. If it led a later term, X was in that term already and does not vote in T+1. Both rest on X remembering, and it does:
+  - X's vote and term are on its disk before the answer leaves it (`SaveHardState` is carried out, synced, before any later output). That holds for an Append of a later term just the same: a node that helped to confirm something in that term has the term on its disk.
+  - If X lost its files, it has no vote until it got a copy, and then it counts as having voted in every term up to the highest it was told of. With three members that is the term of the Peacekeeper it copied from; with more it has asked all others, the other leader among them.
+
+What could go wrong, one by one:
+
+- **The empty node led a later term with the vote of the one that recovers, confirmed something, and then lost its disk.** The voter's own vote file says so: it is in that term, or voted for another in T+1, and refuses C. The group waits, and must.
+- **Such a later Peacekeeper confirmed at `default`, from the memory of two.** The other of the two is the voter. It lost the write in its crash, not the term it was in.
+- **A read lease that still runs.** The promise is asked before any of the vote rules, and a start waits out the longest promise given before it. A lease of an earlier term ended before C was elected in T.
+- **C was cut off and its term has moved on.** Then T is not the term just before the one it stands in, and the vote is refused.
+- **Four and five members.** The argument counts majorities, not nodes. The rule changes only whose vote counts, not how many are needed.
+- **A witness.** It votes while it recovers anyway (it counts only for what is on its disk), and it cannot lead, so it is never C.
+
+Not covered, on purpose: C crashed too, or was stopped; C only followed in T; C's one try in T+1 ended with a later term somewhere. There a person decides.
+
+An older version refuses a request with a field it does not know. So the field is sent only to a node that said in its probe that it reads it, and only while that link lasts. With an older node on either side all is as before.
 
 ## 6. Still to design
 

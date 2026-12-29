@@ -10,7 +10,8 @@ try() {
   local name=$1 want=caught; shift; [ "$name" = same ] && { want=same; name=$1; shift; }
   python3 -c "import sys;p='$F';s=open(p).read();sys.exit(1) if sys.argv[1] not in s else open(p,'w').write(s.replace(sys.argv[1],sys.argv[2],1))" "$1" "$2" || { echo "NOT PLANTED, its place in the source is gone: $name"; bad=1; return; }
   if ! cargo build --release -q -p nadb-sim > $GOOD.out 2>&1; then echo "DOES NOT COMPILE, says nothing: $name"; bad=1; cp $GOOD $F; return; fi
-  local hit; hit=$(for s in $(seq 1 $N); do echo $s; done | xargs -P $J -I{} sh -c 's=$1; shift; timeout 15 ./target/release/nadb-sim --seed $s "$@" 2>/dev/null | grep -q FAILED && echo $s; true' _ {} "${@:3}" | sort -n)
+  export SAYS
+  local hit; hit=$(for s in $(seq 1 $N); do echo $s; done | xargs -P $J -I{} sh -c 's=$1; shift; timeout 15 ./target/release/nadb-sim --seed $s "$@" 2>/dev/null | grep -q "${SAYS:-FAILED}" && echo $s; true' _ {} "${@:3}" | sort -n)
   local c=$(echo -n "$hit" | grep -c .)
   if [ $want = same ]; then echo "no promise broken, $c of $N seeds: $name"; [ $c = 0 ] || bad=1
   elif [ $c = 0 ]; then echo "MISSED in $N seeds: $name"; bad=1
@@ -56,6 +57,13 @@ try "leader durable = commit (not instant)" "            self.instant_commit
 # Nodes that come back without files (docs/02 5). "Old acks count" and a kept vote need late messages: crates/nadb-core/tests/restart.rs.
 try "a node without files gets a state too early" "(self.instant_commit >= r.1, r.1)" "(true, r.1)" --wipes
 try "a node without files gets a state too early (five members)" "(self.instant_commit >= r.1, r.1)" "(true, r.1)" --spent --topology 5d
+# The vote of a node that recovers (docs/02 5). Many of these runs rightly stand still at the end, so it is looked for what they say.
+SAYS="VOTE OF A" try "it led, kept over a crash" "            led: 0,
+" "            led: if hard.voted_for == Some(id) { hard.term } else { 0 },
+" --again --mode chaos --topology 3d
+SAYS="VOTE OF A" try "it led, in whatever term" "led != 0 && led + 1 == term)" "led != 0)" --again --mode chaos --topology 3d
+# (Given though its own vote file says no: pinned by crates/nadb-core/tests/vote_again.rs. Here the candidate has heard of the later term by the
+# probe that told it to ask.)
 # Equivalent (0 expected): rebuild_hears asking for one member only, also with --spent --wipes. A majority without the node confirms the entry
 # logged for it; whoever got its forgotten vote in a later term needs one of those too, who would have to go back a term.
 # (A failed fetch keeping a newer offer pending is pinned by crates/nadb-core/tests/snapshot_retry.rs: the simulator rarely reaches it.)

@@ -10,6 +10,9 @@
 //!     copy are cut off, and the next start finishes them or drops the copy
 //!   --late: again and again, the Peacekeeper stands still and is back while
 //!     votes asked for in its absence are on their way over slow links
+//!   --again (chaos): again and again, one node crashes and others lose their
+//!     files while the Peacekeeper stays up, or is cut off and another leads
+//!   --mixed-versions: each start is of this version or of the one before `led`
 //!   nadb-sim --seed 42 --fault-ms 3000 --trace run.jsonl   (timeline for viewer/index.html)
 //!   read lease: --clock-skew 20 (clocks at 0.8 and 1.2), --short-restarts,
 //!   --mixed-timeouts (each node its own election timeout),
@@ -56,6 +59,7 @@ fn main() {
     let copies = flag("--copies");
     let late = flag("--late");
     let plant_no_flush = flag("--plant-no-flush");
+    let (again, mixed_versions) = (flag("--again"), flag("--mixed-versions"));
     let cut = get("--cut").map(|c| c == "drop");
     let mk = move |seed: u64, verbose: bool| {
         let mut c = SimConfig::new(seed, mode, topology.clone());
@@ -75,6 +79,8 @@ fn main() {
         c.late = late;
         c.cut = cut;
         c.plant_no_flush = plant_no_flush;
+        c.again = again;
+        c.mixed_versions = mixed_versions;
         c
     };
 
@@ -132,6 +138,8 @@ fn main() {
                 t.snapshots += r.stats.snapshots;
                 t.rebuilds += r.stats.rebuilds;
                 t.waits += r.stats.waits;
+                t.votes_again += r.stats.votes_again;
+                t.stalls += r.stats.stalls;
                 t.max_term = t.max_term.max(r.stats.max_term);
                 drop(t);
                 if !r.ok() {
@@ -151,9 +159,9 @@ fn main() {
         seeds, start, start + seeds - 1, mode, topo_s, t0.elapsed().as_secs_f64(), f.len()
     );
     println!(
-        "  acks fast/default/instant {}/{}/{} (degraded {}), crashes {}, unflushed ops lost {}, rollbacks {}, overwritten default/fast {}/{}, compactions {}, snapshots {}, rebuilt {}, waiting for a person {}, events {}",
+        "  acks fast/default/instant {}/{}/{} (degraded {}), crashes {}, unflushed ops lost {}, rollbacks {}, overwritten default/fast {}/{}, compactions {}, snapshots {}, rebuilt {}, waiting for a person {}, votes while recovering {}, waiting without need {}, events {}",
         t.acks_fast, t.acks_default, t.acks_instant, t.acks_degraded, t.crashes, t.lost_unflushed_ops,
-        t.rollbacks, t.overwritten_default, t.overwritten_fast, t.compactions, t.snapshots, t.rebuilds, t.waits, t.events
+        t.rollbacks, t.overwritten_default, t.overwritten_fast, t.compactions, t.snapshots, t.rebuilds, t.waits, t.votes_again, t.stalls, t.events
     );
     // (First the runs with something wrong or lost: one that only stands still
     // may have to.)

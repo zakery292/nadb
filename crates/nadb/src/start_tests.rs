@@ -362,7 +362,7 @@ fn a_rebuilt_node_waits_out_the_longest_promise() {
         wal::save_promise(&d, most).unwrap();
         let mut n = start();
         let mut asks = |at, term| {
-            let msg = nadb_core::Message::RequestVote { term, last_index: 30, last_term: 5 };
+            let msg = nadb_core::Message::RequestVote { term, last_index: 30, last_term: 5, led: 0 };
             n.step(at, nadb_core::Input::Receive { from: 2, msg }).iter().any(|o| matches!(o, nadb_core::Output::Send { msg: nadb_core::Message::Vote { granted: true, .. }, .. }))
         };
         assert!(!asks(most - 1, 6), "{kind:?}: too early");

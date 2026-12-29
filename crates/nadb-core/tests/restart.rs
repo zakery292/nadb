@@ -232,7 +232,7 @@ fn a_wiped_node_does_not_vote_twice_in_a_term() {
     let last = net.nodes[&l].last_index();
     let mut ask = |at, term| {
         let n = net.nodes.get_mut(&2).unwrap();
-        let out = n.step(at, Input::Receive { from: 1 - l, msg: Message::RequestVote { term, last_index: last + 9, last_term: t } });
+        let out = n.step(at, Input::Receive { from: 1 - l, msg: Message::RequestVote { term, last_index: last + 9, last_term: t, led: 0 } });
         out.iter().any(|o| matches!(o, Output::Send { msg: Message::Vote { granted: true, .. }, .. }))
     };
     assert!(!ask(net.now, t));

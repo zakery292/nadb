@@ -113,6 +113,33 @@ fn a_spent_vote_with_five_members() {
     assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
 }
 
+/// One node is back from a crash, another one without its files, the
+/// Peacekeeper of before was up all the time: it gets the vote of the first
+/// (until 29 December 2026 the group stood still: seeds 33 and 97, and 21 of
+/// 500 of this scenario). Not if somebody led after it, and never does it lack
+/// what was confirmed. Mixed with the version before: as before.
+#[test]
+fn the_vote_of_a_node_that_recovers() {
+    for s in [33, 97] {
+        let r = run_seed(SimConfig { copies: true, late: true, wipes: true, ..SimConfig::new(s, Mode::Chaos, parse_topology("3d").unwrap()) });
+        assert!(r.ok(), "seed {s}: {:?}", r.violations);
+    }
+    let mut failed = Vec::new();
+    for (topo, mixed_versions) in [("3d", false), ("2d1w", false), ("3d", true), ("5d", false)] {
+        let mut votes = 0;
+        for s in 1..61 {
+            let r = run_seed(SimConfig { again: true, mixed_versions, ..SimConfig::new(s, Mode::Chaos, parse_topology(topo).unwrap()) });
+            votes += r.stats.votes_again;
+            let wrong = r.violations.iter().find(|v| ["VOTE OF", "LOST Instant", "ELECTION", "STALE", "PANIC", "the version before"].iter().any(|w| v.contains(w)));
+            if let Some(v) = wrong.cloned().or((r.stats.stalls > 0).then(|| "it waits without need".into())) {
+                failed.push((topo, mixed_versions, s, v));
+            }
+        }
+        assert!(votes >= if mixed_versions { 4 } else { 20 }, "{topo}: only {votes} such votes");
+    }
+    assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
+}
+
 /// The words for a write that no store has. 78: node 1 has the `instant` ones
 /// on its disk and waits, the other two lost their disks. With a disk that only
 /// says that it has flushed they are LOST, and nothing else is said of them.

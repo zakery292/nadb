@@ -13,7 +13,7 @@ fn stale_candidate_one_entry_behind_gets_no_vote() {
         HardState { term: 1, voted_for: None }, (0, 0),
         vec![Entry::new(1, 1, vec![1]), Entry::new(1, 2, vec![2])],
     );
-    let out = n.step(1, Input::Receive { from: 0, msg: Message::RequestVote { term: 2, last_index: 1, last_term: 1 } });
+    let out = n.step(1, Input::Receive { from: 0, msg: Message::RequestVote { term: 2, last_index: 1, last_term: 1, led: 0 } });
     let vote = out.iter().find_map(|o| match o { Output::Send { msg: Message::Vote { granted, .. }, .. } => Some(*granted), _ => None });
     assert_eq!(vote, Some(false), "a candidate missing the last entry received a vote");
 }
@@ -24,7 +24,7 @@ fn recently_heard_leader_blocks_prevote() {
     n.step(0, Input::Receive { from: 0, msg: Message::Append {
         term: 1, prev_index: 0, prev_term: 0, entries: vec![], commit: 0, leader_last: 0, durable: 0, sent: None,
     } });
-    let out = n.step(1, Input::Receive { from: 2, msg: Message::PreVote { term: 2, last_index: 0, last_term: 0 } });
+    let out = n.step(1, Input::Receive { from: 2, msg: Message::PreVote { term: 2, last_index: 0, last_term: 0, led: 0 } });
     let granted = out.iter().find_map(|o| match o { Output::Send { msg: Message::PreVoteResp { granted, .. }, .. } => Some(*granted), _ => None });
     assert_eq!(granted, Some(false), "a node that just heard its leader granted a pre-vote");
 }

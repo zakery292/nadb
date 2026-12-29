@@ -18,14 +18,14 @@ fn heartbeat(n: &mut Node, now: u64, term: u64) -> Vec<Output> {
 }
 
 fn vote(n: &mut Node, now: u64, term: u64) -> Option<(u64, bool)> {
-    n.step(now, Input::Receive { from: 1, msg: Message::RequestVote { term, last_index: 99, last_term: 99 } }).into_iter().find_map(|o| match o {
+    n.step(now, Input::Receive { from: 1, msg: Message::RequestVote { term, last_index: 99, last_term: 99, led: 0 } }).into_iter().find_map(|o| match o {
         Output::Send { to: 1, msg: Message::Vote { term, granted } } => Some((term, granted)),
         _ => None,
     })
 }
 
 fn prevote(n: &mut Node, now: u64, term: u64) -> Option<bool> {
-    n.step(now, Input::Receive { from: 1, msg: Message::PreVote { term, last_index: 99, last_term: 99 } }).into_iter().find_map(|o| match o {
+    n.step(now, Input::Receive { from: 1, msg: Message::PreVote { term, last_index: 99, last_term: 99, led: 0 } }).into_iter().find_map(|o| match o {
         Output::Send { to: 1, msg: Message::PreVoteResp { granted, .. } } => Some(granted),
         _ => None,
     })

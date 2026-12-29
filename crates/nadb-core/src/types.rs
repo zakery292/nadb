@@ -102,7 +102,9 @@ pub fn mark(promise: Micros) -> u64 {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
-    RequestVote { term: Term, last_index: Index, last_term: Term },
+    /// `led`: the last term the sender led since it started, 0: none, or the
+    /// receiver did not say that it reads it (`node::READS_LED`).
+    RequestVote { term: Term, last_index: Index, last_term: Term, led: Term },
     Vote { term: Term, granted: bool },
     Append {
         term: Term,
@@ -148,7 +150,7 @@ pub enum Message {
     /// changes no one's term (Raft thesis §9.6). Refused by anyone who heard a
     /// live Peacekeeper within the election timeout, so a node coming back
     /// from a stall or a partition cannot depose a working Peacekeeper.
-    PreVote { term: Term, last_index: Index, last_term: Term },
+    PreVote { term: Term, last_index: Index, last_term: Term, led: Term },
     /// `term` echoes the PreVote's; `current` is the responder's own term.
     PreVoteResp { term: Term, granted: bool, current: Term },
     RecoveryProbe { term: Term, nonce: u64 },
