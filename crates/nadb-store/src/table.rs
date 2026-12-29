@@ -108,6 +108,12 @@ pub struct Table {
     pub last_key: Vec<u8>,
 }
 
+impl Drop for Table {
+    fn drop(&mut self) {
+        crate::cache::global().forget(self.uid, self.index.len() as u32);
+    }
+}
+
 pub fn table_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{:06}.sst", id))
 }

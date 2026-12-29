@@ -151,6 +151,23 @@ impl Cache {
         self.inserts.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// The blocks `0..blocks` of a table that is gone: nobody asks for them
+    /// again, and until the whole cache was full nothing took them out (a
+    /// table of eight rows, written all the time, filled memory for hours).
+    pub fn forget(&self, table: u64, blocks: u32) {
+        for b in 0..blocks {
+            let mut s = self.shard((table, b)).lock().unwrap();
+            let Some(e) = s.map.remove(&(table, b)) else { continue };
+            s.bytes -= e.bytes;
+            // (Their places in the clock go when half of it is such places.)
+            if s.clock.len() > 2 * s.map.len() + 16 {
+                let Shard { map, clock, .. } = &mut *s;
+                clock.retain(|k| map.contains_key(k));
+                clock.shrink_to(2 * map.len() + 16);
+            }
+        }
+    }
+
     /// Change the size; a smaller size evicts down to it at once.
     pub fn set_capacity(&self, bytes: u64) {
         self.capacity.store(bytes, Ordering::SeqCst);
@@ -218,5 +235,31 @@ mod tests {
         c.set_capacity(0);
         assert_eq!(c.bytes(), 0, "shrinking to 0 empties the cache");
         assert!(c.get(1, 0).is_none());
+    }
+
+    #[test]
+    fn a_table_that_is_gone_leaves_nothing() {
+        let c = Cache {
+            shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
+            capacity: AtomicU64::new(1 << 30),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            inserts: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+        };
+        for b in 0..50 {
+            c.insert(0, b, blk(1));
+        }
+        let stays = c.bytes();
+        for t in 1..400 {
+            for b in 0..50 {
+                c.insert(t, b, blk(1));
+            }
+            c.forget(t, 50);
+        }
+        assert_eq!(c.bytes(), stays);
+        let places: usize = c.shards.iter().map(|s| s.lock().unwrap().clock.len()).sum();
+        assert!(places <= 2 * 50 + 17 * SHARDS, "{} places in the clock for 50 blocks", places);
+        assert!((0..50).all(|b| c.get(0, b).is_some()));
     }
 }
