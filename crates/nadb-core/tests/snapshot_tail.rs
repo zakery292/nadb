@@ -36,3 +36,28 @@ fn what_was_confirmed_during_a_copy_stays() {
     n.step(100, Input::SnapshotInstalled { index: 22, term: 1 });
     assert_eq!(n.last_index(), 25, "entries it had confirmed are gone");
 }
+
+/// Of three data nodes one is down, one has to copy the state, and the third
+/// has just become Peacekeeper: it can send what it knows to be durable, or
+/// the two never confirm anything again.
+#[test]
+fn a_new_peacekeeper_can_send_its_state() {
+    let members = vec![(0, NodeKind::Data), (1, NodeKind::Data), (2, NodeKind::Data)];
+    let mut n = Node::restore_clean(0, members, Config::default(), 0, 7, HardState { term: 1, voted_for: None }, (20, 1), entries(1, 21, 30));
+    let mut now = 1;
+    n.step(now, Input::Receive { from: 2, msg: Message::Append { term: 1, prev_index: 30, prev_term: 1, entries: vec![], commit: 30, leader_last: 30, durable: 28 } });
+    while !n.is_leader() {
+        now += 1_000;
+        assert!(now < 10_000_000, "no Peacekeeper");
+        let mut todo = n.step(now, Input::Tick);
+        while let Some(o) = todo.pop() {
+            let msg = match o {
+                Output::Send { to: 1, msg: Message::PreVote { term, .. } } => Message::PreVoteResp { term, granted: true, current: 1 },
+                Output::Send { to: 1, msg: Message::RequestVote { term, .. } } => Message::Vote { term, granted: true },
+                _ => continue,
+            };
+            todo.extend(n.step(now, Input::Receive { from: 1, msg }));
+        }
+    }
+    assert_eq!(n.durable_index(), 28);
+}

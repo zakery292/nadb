@@ -82,6 +82,23 @@ impl SimDisk {
         self.epoch += 1;
     }
 
+    /// The log is emptied for a copy of the state, whose base is not written
+    /// yet. Durable at once.
+    pub fn empty(&mut self) {
+        self.ops.clear();
+        self.durable = 0;
+        self.epoch += 1;
+    }
+
+    /// The last entry of the log as written.
+    pub fn last(&self) -> Index {
+        match self.ops.last() {
+            Some(Op::Append(e)) => e.index,
+            Some(Op::Truncate(from)) => from - 1,
+            None => self.base.0,
+        }
+    }
+
     /// Power loss. Returns what a restarting node finds, and rewrites the disk
     /// to exactly that state.
     pub fn crash(&mut self, rng: &mut SmallRng) -> Recovered {

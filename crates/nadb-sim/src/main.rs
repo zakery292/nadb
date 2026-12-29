@@ -5,6 +5,9 @@
 //!   --wipes: some crashed nodes come back with an empty disk
 //!   --spent: again and again, a node loses its files that has voted in a term
 //!     nobody on its side knows of (five members or more)
+//!   --copies: again and again, the Peacekeeper changes while a node copies the
+//!     state (three data nodes or more); --cut finish|drop: some take-overs of a
+//!     copy are cut off, and the next start finishes them or drops the copy
 //!   nadb-sim --seed 42 --fault-ms 3000 --trace run.jsonl   (timeline for viewer/index.html)
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +35,8 @@ fn main() {
     // Some crashed nodes come back with an empty disk.
     let wipes = flag("--wipes");
     let spent = flag("--spent");
+    let copies = flag("--copies");
+    let cut = get("--cut").map(|c| c == "drop");
     let mk = move |seed: u64, verbose: bool| {
         let mut c = SimConfig::new(seed, mode, topology.clone());
         c.fault_time = fault_ms * 1_000;
@@ -40,6 +45,8 @@ fn main() {
         c.verbose = verbose;
         c.wipes = wipes;
         c.spent = spent;
+        c.copies = copies;
+        c.cut = cut;
         c
     };
 

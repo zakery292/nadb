@@ -42,7 +42,7 @@ fn wiped_nodes() {
     let mut failed = Vec::new();
     for topo in ["2d1w", "3d", "3d2w"] {
         let (mut rebuilt, mut waits) = (0, 0);
-        for s in 1..61 {
+        for s in 1..81 {
             let r = run_seed(SimConfig { wipes: true, ..SimConfig::new(s, Mode::SingleFault, parse_topology(topo).unwrap()) });
             rebuilt += r.stats.rebuilds;
             waits += r.stats.waits;
@@ -51,8 +51,29 @@ fn wiped_nodes() {
             }
         }
         assert!(waits <= if topo == "3d" { 0 } else { 15 }, "{topo}: {waits} runs ended waiting");
-        assert!(rebuilt > 50, "{topo}: only {rebuilt} nodes came back without files");
+        assert!(rebuilt > 60, "{topo}: only {rebuilt} nodes came back without files");
     }
+    assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
+}
+
+/// The Peacekeeper changes while a node copies the state: what the node
+/// confirmed past the copy stays (until 29 December 2026: 10 of these 60
+/// seeds failed). And cut off in the take-over, in any mode, the copy dropped
+/// at the next start or not: nothing goes that was flushed by a majority.
+#[test]
+fn a_copy_while_the_peacekeeper_changes() {
+    let mut failed = Vec::new();
+    let mut copies = 0;
+    for (mode, cut, seeds) in [(Mode::SingleFault, None, 60), (Mode::Chaos, Some(true), 30), (Mode::Chaos, Some(false), 30)] {
+        for s in 1..=seeds {
+            let r = run_seed(SimConfig { copies: true, cut, ..SimConfig::new(s, mode, parse_topology("3d").unwrap()) });
+            copies += r.stats.snapshots;
+            if !r.ok() {
+                failed.push((cut, s, r.violations[0].clone()));
+            }
+        }
+    }
+    assert!(copies > 200, "only {copies} copies were taken over");
     assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
 }
 

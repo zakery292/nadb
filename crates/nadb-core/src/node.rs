@@ -624,7 +624,10 @@ impl Node {
         self.together.clear();
         self.leader_since = self.now;
         self.heartbeat_due = self.now + self.cfg.heartbeat;
-        self.instant_commit = self.instant_commit.min(self.commit);
+        // (What it was told as a follower counts too: it sends no copy of its
+        // state past that. Without it none at all, and with everyone else
+        // down but a node that needs one, nothing was ever confirmed again.)
+        self.instant_commit = self.instant_commit.max(self.durable_known).min(self.commit);
         let next = self.last_index() + 1;
         self.peers = self
             .others()
@@ -1122,6 +1125,13 @@ impl Node {
             self.fetching = Some(index);
             self.out.push(Output::FetchSnapshot { from, index, term: last_term });
         }
+    }
+
+    /// Is a copy of the state at `at` still wanted, by a node whose store has
+    /// `applied`? Not when the log goes past it by now: it was confirmed that
+    /// far, and taking the copy over empties the log.
+    pub fn wants_copy(&self, at: Index, term: Term, applied: Index) -> bool {
+        at > applied && at > self.snap_index && self.term_at(at) != Some(term)
     }
 
     /// The state machine now holds everything up to `index` (installed by the
