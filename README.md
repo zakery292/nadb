@@ -42,8 +42,8 @@ reads everything, passwords for the console included (docs/06, part 6).
   missing files a node started all the same, as if it had never had what was in them; with another node down or behind,
   confirmed writes were gone without an error (played with real servers: 20 confirmed rows, 3 of 3 runs). It refuses now. (2) When the leading node changed while another node
   copied the whole state, and the new leading node then failed as well, a confirmed write could be lost (3 of 3 clusters whose copy was slowed down on purpose). (3) With three
-  data nodes, one of them down and one in need of a whole copy, a new leading node could refuse to send it, and nothing
-  was confirmed until the third came back. Found in our tests, not reported from a running cluster.
+  data nodes, one of them lost and another in need of a whole copy, a new leading node could refuse to send it. Nothing
+  was confirmed for about a minute (53 and 74 s in two tests on real servers; 1 s now), and no write was lost by it. Found in our tests, not reported from a running cluster.
 - **Versions without the read lease (before 29 December 2026, 05:45 UTC) can answer with old data: please upgrade, in the order below.** When the leading node
   (the Peacekeeper) was frozen or cut off and woke up after another node had taken over, it could still answer from
   its old state, `SELECT ... FOR UPDATE`, "0 rows changed" and "duplicate entry" included. Confirmed writes were not
