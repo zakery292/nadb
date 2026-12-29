@@ -4,8 +4,10 @@
 //   node compat/value-order.js OLD_PORT NEW_PORT MYSQL_PORT
 // (127.0.0.1, root without a password: throwaway servers only.) newTooMany has
 // to be 0: rows that the new version deletes, and the old one and MySQL keep.
-// Exit code: 0 none, 1 some, 2 it could not be measured.
-// EXPR='y = ?' runs one condition, WORSE=1 lists every answer that got worse.
+// newWorse also counts refusals and under-deletes where public matched MySQL.
+// Exit code: 0 no unlisted regression, 1 worse, 2 not measured.
+// VALUE_ORDER_ALLOW=0.1.0 opts in to the named refusals in value-order-0.1.0.json.
+// EXPR='y = ?' runs one condition, every regression is printed.
 const mysql = require('mysql2/promise');
 const V = { x: 'x', one: '1', neg: '-1.5', empty: '', day: '2024-01-01', bx: Buffer.from('x'), b1: Buffer.from('1'), b15: Buffer.from('1.5'), bday: Buffer.from('2024-01-01'), i1: 1, d15: 1.5, date: new Date(Date.UTC(2024, 0, 1)), nul: null, big: 9007199254740993n };
 const COLS = { y: 'INT', n: 'DECIMAL(8,2)', f: 'DOUBLE', d: 'VARCHAR(20)', a: 'DATE', m: 'TIME' };
@@ -34,14 +36,48 @@ async function one([n, port], part, of) {
     await st.close(); } }
   await q(`DROP DATABASE ${db}`); await c.end(); return out;
 }
-(async () => {
+// Match the complete history and both answers. No exception can allow a new deletion.
+function verdict([p, n, m], allow, log = console.log) {
+  const gone = r => r.startsWith('E') ? [] : [...'1234567'].filter(i => !r.includes(i));
+  const c = { cases: 0, same: 0, newTooMany: 0, publicTooMany: 0, bothTooMany: 0, newWorse: 0, newBetter: 0, allowed: 0 };
+  const worse = [], by = {};
+  for (const k of Object.keys(m)) {
+    c.cases++;
+    if (p[k] === n[k]) c.same++;
+    const expected = gone(m[k]), extra = r => gone(r).filter(i => !expected.includes(i));
+    const en = extra(n[k]), ep = extra(p[k]);
+    if (en.length && ep.length) c.bothTooMany++;
+    if (en.some(i => !ep.includes(i))) {
+      c.newTooMany++;
+      const [mode, expr, a, change, b] = k.split(' | ');
+      (by[expr + ' | ' + change] ??= []).push(`${mode} ${a}>${b} public ${p[k]} new ${n[k]} mysql ${m[k]}`);
+    }
+    if (ep.some(i => !en.includes(i))) c.publicTooMany++;
+    if (p[k] === m[k] && n[k] !== m[k]) {
+      c.newWorse++;
+      const line = `${k}: public and mysql ${m[k]}, new ${n[k]}`;
+      if (allow && n[k] === 'E1292' && allow.cases.includes(line)) {
+        c.allowed++;
+        worse.push('ALLOWED 0.1.0: ' + line);
+      } else worse.push(line);
+    }
+    if (p[k] !== m[k] && n[k] === m[k]) c.newBetter++;
+  }
+  if (!c.cases) throw new Error('nothing was measured');
+  log(JSON.stringify(c));
+  if (allow) log('VALUE_ORDER_ALLOW=0.1.0: ' + allow.reason);
+  for (const line of worse) log(line);
+  for (const [k, v] of Object.entries(by)) log(`${v.length} x ${k} | ${v.slice(0, 3).join(' ; ')}`);
+  return c.newTooMany || c.newWorse > c.allowed ? 1 : 0;
+}
+
+module.exports = { verdict };
+if (require.main === module) (async () => {
+  const list = process.env.VALUE_ORDER_ALLOW;
+  if (list && list !== '0.1.0') throw new Error('unknown VALUE_ORDER_ALLOW');
+  const allow = list && require('./value-order-0.1.0.json');
+  if (allow && !allow.reason.trim()) throw new Error('missing reason for VALUE_ORDER_ALLOW');
   const [P, N, M] = process.argv.slice(2).map((x) => ['', Number(x)]), of = 4, all = [];
   for (const s of [P, N, M]) all.push(Object.assign({}, ...await Promise.all([...Array(of).keys()].map((k) => one(s, k, of)))));
-  const [p, n, m] = all, gone = (r) => (r[0] === 'E' ? [] : [...'1234567'].filter((i) => !r.includes(i))), by = {}, worse = [], c = { cases: 0, same: 0, newTooMany: 0, publicTooMany: 0, bothTooMany: 0, newWorse: 0, newBetter: 0 };
-  for (const k of Object.keys(m)) { c.cases++; if (p[k] === n[k]) c.same++; const M_ = gone(m[k]), extra = (r) => gone(r).filter((i) => !M_.includes(i)), en = extra(n[k]), ep = extra(p[k]);
-    if (en.length && ep.length) c.bothTooMany++; if (en.some((i) => !ep.includes(i))) { c.newTooMany++; const g = k.split(' | '); (by[g[1] + ' | ' + g[3]] ??= []).push(`${g[0]} ${g[2]}>${g[4]} public ${p[k]} new ${n[k]} mysql ${m[k]}`); } if (ep.some((i) => !en.includes(i))) c.publicTooMany++;
-    if (p[k] === m[k] && n[k] !== m[k]) { c.newWorse++; worse.push(`${k}: public and mysql ${m[k]}, new ${n[k]}`); } if (p[k] !== m[k] && n[k] === m[k]) c.newBetter++; }
-  console.log(JSON.stringify(c)); if (process.env.WORSE) worse.forEach((w) => console.log(w)); for (const [k, v] of Object.entries(by)) console.log(`${v.length} x ${k} | ${v.slice(0, 3).join(' ; ')}`);
-  if (!c.cases) throw new Error('nothing was measured');
-  process.exit(c.newTooMany ? 1 : 0);
+  process.exitCode = verdict(all, allow);
 })().catch((e) => { console.error(e); process.exit(2); });

@@ -253,6 +253,16 @@ they need of it: the nodes, the key and `tls`.
 
 First `scripts/not-worse.sh OLD NEW MYSQL_PORT`, with the program of the newest release and the one to be released:
 no release on anything but exit code 0, or with what it names written into `docs/known-faults.md` and accepted.
+With `OUT` set, give a directory that does not exist yet under an existing parent, without symbolic links.
+Each run keeps its log and both programs there. Without `OUT` it makes a temporary directory and prints its name.
+
+A kept DELETE fails the check for any newly deleted row that the old version and MySQL keep. It also fails
+when the old version matches MySQL and the new one differs, including a refusal or too few deletions.
+To apply the 0.1.0 exceptions after review, set `VALUE_ORDER_ALLOW=0.1.0` explicitly.
+Only the 19 strict-mode refusals in [the list](../compat/value-order-0.1.0.json) qualify. Each needs the
+same expression, input history, table change, remaining rows and error 1292. The check prints the reason
+and every match and counts them in both `newWorse` and `allowed`. Extra deletions always fail.
+
 (The numbers of a run belong to the program it names by its SHA-256, not to a later build.)
 
 Set `version` in `Cargo.toml`, commit, tag that commit `v` and the version, and push the

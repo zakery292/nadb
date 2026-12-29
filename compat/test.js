@@ -103,3 +103,75 @@ test('a claim that the answers do not bear out is noticed', () => {
   assert.equal(theirs([[1, 1]], ['a'], ['b']), true);
   assert.equal(theirs([[1, 2]], ['a', 'a'], ['b', 'a'], 'us'), true);
 });
+
+test('the release check leaves existing directories and links alone', t => {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'not-worse-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const check = out => {
+    const result = require('child_process').spawnSync('bash',
+      [path.join(__dirname, '../scripts/not-worse.sh'), process.execPath, process.execPath, '24099'],
+      { env: { ...process.env, OUT: out }, encoding: 'utf8' });
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, /not-worse: OUT must/);
+  };
+  const out = path.join(dir, 'results'), sentinel = path.join(out, 'data-sentinel', 'keep');
+  fs.mkdirSync(path.dirname(sentinel), { recursive: true });
+  fs.writeFileSync(sentinel, 'untouched');
+  check(out);
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'untouched');
+  assert.deepEqual(fs.readdirSync(out), ['data-sentinel']);
+  const file = path.join(dir, 'outside');
+  fs.writeFileSync(file, 'keep');
+  fs.symlinkSync(file, path.join(out, 'old'));
+  check(out);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
+  const link = path.join(dir, 'link');
+  fs.symlinkSync(out, link);
+  check(link);
+  check(path.join(link, 'new-output'));
+  assert.ok(!fs.existsSync(path.join(out, 'new-output')));
+  const dangling = path.join(dir, 'dangling');
+  fs.symlinkSync(path.join(dir, 'missing'), dangling);
+  check(dangling);
+  assert.ok(!fs.existsSync(path.join(dir, 'missing')));
+});
+
+test('a kept DELETE fails for fewer rows, and allows only a named refusal with both answers', () => {
+  const { verdict } = require('./value-order');
+  const allow = require('./value-order-0.1.0.json');
+  const name = 'strict | y = ? | d15 | own | empty', lines = [];
+  const run = (key, old, next, mysql, list) =>
+    verdict([old, next, mysql].map(r => ({ [key]: r })), list, line => lines.push(line));
+  assert.equal(new Set(allow.cases).size, 19);
+  assert.equal(run(name, '234567', 'E1292', '234567'), 1);
+  assert.equal(run(name, '234567', 'E1292', '234567', allow), 0);
+  assert.ok(lines.some(line => line.includes(allow.reason)));
+  assert.ok(lines.some(line => line.startsWith('ALLOWED') && line.includes(name)));
+  assert.equal(run(name.replace('own', 'other'), '234567', 'E1292', '234567', allow), 1);
+  assert.equal(run(name, '1234567', 'E1292', '1234567', allow), 1);
+  assert.equal(run(name, '234567', 'E1293', '234567', allow), 1);
+  assert.equal(run(name, '234567', '1234567', '234567', allow), 1);
+  assert.equal(run(name, '234567', '34567', '1234567', allow), 1);
+  assert.equal(run(name, '234567', '234567', '234567'), 0);
+  assert.throws(() => verdict([{}, {}, {}]), /nothing was measured/);
+});
+
+test('value-order exits 1 when only the new program refuses', () => {
+  // Run the CLI with a stand-in driver. No socket or database is needed.
+  const result = require('child_process').spawnSync(process.execPath, ['-e', `
+    require('mysql2/promise').createConnection = async ({ port }) => ({
+      query: async () => [[{ id: 1 }]],
+      prepare: async () => ({
+        execute: async () => { if (port === 24001) throw { errno: 1292 }; },
+        close: async () => {},
+      }),
+      end: async () => {},
+    });
+    process.argv.splice(1, 0, require.resolve('./value-order'), '24000', '24001', '24002');
+    require('module').runMain();
+  `], { cwd: __dirname, env: { ...process.env, EXPR: 'y = ?', VALUE_ORDER_ALLOW: '' }, encoding: 'utf8' });
+  assert.equal(result.status, 1, result.stderr);
+  const counts = JSON.parse(result.stdout.split('\n')[0]);
+  assert.equal(counts.newTooMany, 0);
+  assert.equal(counts.newWorse, 1176);
+});
