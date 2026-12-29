@@ -867,7 +867,15 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
     let types = if kept { types } else { held.insert(now).clone() };
     (0..lits.len())
         .map(|i| {
-            literal(types[i], &params[i], sent[i], &lits[i], &vals[i])
+            // (A text by an earlier value, beside a number: read as one all the
+            // same. `? BETWEEN y AND d` given 'x' found nothing after a change.)
+            let p = &params[i];
+            let number = types[i] == Ty::Text && p.at == At::Compare && p.dated.is_none() && sent[i] == Sent::Text && matches!(p.ty, Ty::Int | Ty::Dec | Ty::Double);
+            if number {
+                let v = bare(sent[i], &lits[i]);
+                return literal(becomes(p.ty, sent[i], &v), p, sent[i], &lits[i], &v);
+            }
+            literal(types[i], p, sent[i], &lits[i], &vals[i])
         })
         .collect()
 }
@@ -1397,6 +1405,16 @@ mod tests {
         // ... but not later.
         assert_eq!(after(&[seven, a, seven])[2], after(&[seven])[0]);
         assert_ne!(after(&[seven])[0], "'007'");
+        // Where the column is a number still, it is read as one: `? BETWEEN y AND d`
+        // given 'x' after the table was made again found nothing. But a text it
+        // stays, for a column that is a text later.
+        for ty in [Ty::Int, Ty::Dec, Ty::Double] {
+            let (x, mut held) = ([(Sent::Text, "'x'")], Some(vec![ty]));
+            let once = |p: Param, held: &mut Option<Vec<Ty>>, v: (Sent, &str), again| write(&[p], held, &[v.0], &[v.1.to_string()], again).remove(0);
+            assert_eq!(once(p(ty), &mut held, x[0], true), once(p(ty), &mut Some(vec![ty]), x[0], false));
+            assert_eq!(once(p(ty), &mut held, x[0], false), once(p(ty), &mut Some(vec![ty]), x[0], false));
+            assert_eq!(once(p(Ty::Text), &mut held, seven, true), "'007'");
+        }
     }
 
     #[test]

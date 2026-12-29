@@ -114,6 +114,13 @@ reads everything, passwords for the console included (docs/06, part 6).
   `DELETE FROM t WHERE IF(g = 1, 'b-7', i) = 0`, with `i` a number, takes the text as 0 and deletes; MySQL in strict mode,
   its default, refuses the statement (1292). And without strict mode a prepared `DELETE FROM t WHERE d <=> ?`, with `d` a
   date and a text that is no date, deletes the rows where `d` is NULL; MySQL deletes none. Found 29 December 2026.
+- **`NULLIF` of a date or time beside a number or a text, and a `YEAR` beside a parameter, can delete rows where MySQL deletes
+  none.** So in every version until now, and an `UPDATE` is hit in the same way. Without strict mode a prepared `DELETE FROM t WHERE
+  NULLIF(d, ?) = 2024`, given 20240101 and then `'NaN'`, takes every row whose `d` is in 2024; MySQL takes none. In strict mode too:
+  `NULLIF(d, 0) = 2024` written out does the same, and a prepared `NULLIF(tm, ?) IS NOT NULL` given 5 also takes the row with
+  `00:00:05`. The first value a statement is given can do it, and so can a value of another kind after others (a number,
+  then a text): with `NULLIF`, and with `COALESCE`, `IFNULL`, `LEAST`, `GREATEST`, `IF` or `+` of a `YEAR` and a parameter. Until it is
+  repaired write such a condition without them (`d <> 0 AND YEAR(d) = 2024`). Found 29 December 2026, next to be repaired.
 - **What a prepared statement works out from a parameter can be stored as another text than in MySQL.** Of 3,332
   prepared statements (`COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST`, `+` of a column of each kind and a parameter) 415
   answer or store something else; in 305 of them only zeros at the end differ. `UPDATE t SET o = n + ?`, a `DECIMAL` given
