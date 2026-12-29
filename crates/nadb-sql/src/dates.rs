@@ -873,6 +873,11 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         }
     };
     match name {
+        // (With a second argument: query::time_only.)
+        TIME_US if a.len() > 1 => {
+            let dated = text(0).is_some_and(|t| t.contains('-') && Dt::parse_all(&t).is_some());
+            return Some(Ok(if arg(0).is_null() { Value::Null } else { Value::Int(time_all(arg(0)).filter(|t| t.2 && !dated).map_or(i64::MIN, |t| t.0)) }));
+        }
         TIME_US => return Some(Ok(int(time_of(arg(0)).map(|t| t.0)))),
         TIME_BACK => return Some(Ok(txt(arg(0).as_i128().map(|t| time_text(t as i64, arg(1).as_i128().unwrap_or(0) as usize))))),
         TIME_NUM => {

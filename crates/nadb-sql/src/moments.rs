@@ -20,7 +20,7 @@ fn stamp(e: &Expr, sources: &Sources) -> bool {
 
 /// A condition of WHERE or ON.
 pub(super) fn condition(e: &Expr, sources: &Sources, cat: &Catalog, s: &Session) -> Expr {
-    if named() { top(e, sources, cat, s) } else { e.clone() }
+    subkinds::marked(&if named() { top(e, sources, cat, s) } else { e.clone() }, sources, cat, s)
 }
 
 fn top(e: &Expr, sources: &Sources, cat: &Catalog, s: &Session) -> Expr {
@@ -30,12 +30,16 @@ fn top(e: &Expr, sources: &Sources, cat: &Catalog, s: &Session) -> Expr {
             let same = Expr::Func(SAME.into(), vec![(**a).clone(), (**b).clone()]);
             Expr::Binary("and".into(), Box::new(e.clone()), Box::new(same))
         }
-        _ => value(e, sources, cat, s),
+        _ => zoned(e, sources, cat, s),
     }
 }
 
 /// Any expression: only what it looks for in a subquery.
 pub(super) fn value(e: &Expr, sources: &Sources, cat: &Catalog, s: &Session) -> Expr {
+    subkinds::marked(&zoned(e, sources, cat, s), sources, cat, s)
+}
+
+fn zoned(e: &Expr, sources: &Sources, cat: &Catalog, s: &Session) -> Expr {
     if !named() || !has_subquery(e) {
         return e.clone();
     }

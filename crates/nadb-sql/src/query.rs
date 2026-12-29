@@ -38,6 +38,8 @@ mod join;
 mod lateral;
 #[path = "moments.rs"]
 mod moments;
+#[path = "subkinds.rs"]
+mod subkinds;
 #[path = "params.rs"]
 pub mod params;
 #[path = "years.rs"]
@@ -1390,6 +1392,7 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
         }),
     };
     match e {
+        Expr::Func(n, _) if n == subkinds::OF_QUERY => subkinds::told(e).filter(|k| matches!(k, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. })),
         Expr::Col(q, n) if !n.starts_with('@') => {
             let (si, ci) = locate(sources, q.as_deref(), n)?;
             Some(sources[si].def.columns[ci].kind.clone()).filter(|k| matches!(k, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. }))
@@ -1429,6 +1432,8 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             ("timestamp", [x, y]) => {
                 Some(Kind::DateTime { fsp: part(x).max(part(y)) })
             }
+            // (As dates_in left it, with its digits beside it.)
+            ("timestamp", [_, _, d, ..]) => Some(Kind::DateTime { fsp: if matches!(d, Expr::Lit(Lit::Null)) { 6 } else { digits(Some(d)) } }),
             ("timestamp", [x]) => Some(of(x).and_then(stamp).unwrap_or(Kind::DateTime {
                 fsp: match x {
                     Expr::Lit(Lit::Str(t)) => t.rsplit_once('.').map_or(0, |(_, f)| f.len().min(6) as u8),
@@ -2230,6 +2235,10 @@ fn compared_with(x: &Expr, e: String) -> String {
 /// date's own text ('2026-1-5', '2026-01-05T10:00', 20260105), so that an
 /// index still serves it; anything else is converted row by row.
 fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
+    dates_in(e, sources).map(subkinds::bare)
+}
+
+fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
     let kind = |e: &Expr| date_kind(e, sources).filter(|k| !matches!(k, Kind::Time { .. }));
     // `strict`: a text that is no date is an error (=, <, ...); elsewhere,
     // and as a number, it is the zero date.
@@ -2265,7 +2274,7 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
         }
     };
     let fit = |e: Expr, k: &Kind| fit_as(e, k, false);
-    let go = |e: &Expr| as_dates(e, sources);
+    let go = |e: &Expr| dates_in(e, sources);
     let all = |es: &[Expr]| es.iter().map(go).collect::<Result<Vec<_>, _>>();
     let bx = |e: &Expr| go(e).map(Box::new);
     // The two sides of a comparison (`eq`: = <=> <>).
@@ -2331,19 +2340,33 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
         }
         Expr::In { e, list, not } => {
             let (mut e, mut list) = (go(e)?, all(list)?);
+            let is_number = |x: &Expr| date_kind(x, sources).is_none() && num_kind(x, sources).is_some();
+            // (MySQL compares a list of texts, dates and times with a date in
+            // it as DATETIMEs, all of it.)
+            let moments_in = |list: &[Expr]| list.iter().any(|x| kind(x).is_some()) && !list.iter().any(is_number);
             if let ([x], false) = (list.as_slice(), matches!(list.as_slice(), [Expr::Subquery(_)])) {
                 let (a, b) = pair(true, e, x.clone())?;
                 (e, list) = (a, vec![b]);
-            } else if is_time(&e) {
+            } else if is_time(&e) || kind(&e).is_none() && num_kind(&e, sources).is_none() && moments_in(&list) {
                 // Constants as the column stores them, so that an index serves.
                 let fsp = if let Some(Kind::Time { fsp }) = date_kind(&e, sources) { fsp } else { 0 };
                 let stored: Option<Vec<Expr>> = list.iter().map(|x| if matches!(e, Expr::Col(..)) { time_lit(x, fsp) } else { None }).collect();
                 if let Some(l) = stored {
                     list = l;
-                } else if let Some(mut l) = as_times(std::iter::once(&e).chain(&list), sources) {
-                    e = l.remove(0);
-                    list = l;
+                } else if moments_in(&list) {
+                    // With a date in it: all as moments, a time as today's.
+                    let k = Kind::DateTime { fsp: 6 };
+                    let day = |x: Expr| if is_time(&x) { Expr::Func(crate::dates::TIME_TODAY.into(), vec![x]) } else { x };
+                    e = fit(day(e), &k)?;
+                    list = list.into_iter().map(|x| fit(day(x), &k)).collect::<Result<_, _>>()?;
+                } else {
+                    // Else each as a time, whatever its type (`tm = s`
+                    // compares texts): what is none is not equal.
+                    e = time_us(e);
+                    list = list.into_iter().map(time_only).collect();
                 }
+            } else if is_number(&e) && list.iter().any(is_time) {
+                list = list.into_iter().map(|x| if is_time(&x) { number(x) } else { x }).collect();
             } else if let Some(k) = kind(&e) {
                 // A list of numbers: a NULL makes the whole of it NULL, and one
                 // that has not the shape of a date leaves it empty, as in MySQL.
@@ -2484,15 +2507,14 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
         Expr::Is { e, what, not } => Expr::Is { e: bx(e)?, what: what.clone(), not: *not },
         Expr::Case { operand, arms, otherwise } => {
             let k = kind(e);
-            // CASE tm WHEN '9:30': all as times, or as they are.
+            // CASE tm WHEN '9:30': all as times (tm IN has the rule).
             if let Some(o) = operand.as_ref().filter(|o| is_time(o)) {
                 let whens = arms.iter().map(|(a, _)| go(a)).collect::<Result<Vec<_>, _>>()?;
                 let o = go(o)?;
-                let mut all = as_times(std::iter::once(&o).chain(&whens), sources).unwrap_or_else(|| std::iter::once(o.clone()).chain(whens.iter().cloned()).collect());
-                let o = all.remove(0);
+                let (o, all) = (time_us(o), whens.into_iter().map(time_only));
                 return Ok(Expr::Case {
                     operand: Some(Box::new(o)),
-                    arms: all.into_iter().zip(arms).map(|(w, (_, v))| Ok((w, go(v)?))).collect::<Result<_, String>>()?,
+                    arms: all.zip(arms).map(|(w, (_, v))| Ok((w, go(v)?))).collect::<Result<_, String>>()?,
                     otherwise: otherwise.as_ref().map(|o| bx(o)).transpose()?,
                 });
             }
@@ -2531,6 +2553,12 @@ fn time_us(e: Expr) -> Expr {
     Expr::Func(crate::dates::TIME_US.into(), vec![e])
 }
 
+/// The same of a text or number that is a time and no more; anything else that
+/// is not NULL is a value that no time has.
+fn time_only(e: Expr) -> Expr {
+    Expr::Func(crate::dates::TIME_US.into(), vec![e, Expr::Lit(Lit::Bool(true))])
+}
+
 /// All of them in microseconds, None if one is neither a time nor a constant
 /// that is one.
 fn as_times<'a>(all: impl Iterator<Item = &'a Expr>, sources: &Sources) -> Option<Vec<Expr>> {
@@ -2562,6 +2590,7 @@ fn time_pair(eq: bool, a: Expr, fsp: u8, b: Expr, kb: Option<Kind>, sources: &So
     }
     let number = match &b {
         Expr::Lit(Lit::Num(_)) => true,
+        b if subkinds::is_number(b) => true,
         Expr::Binary(o, ..) => matches!(o.as_str(), "+" | "-" | "*" | "/" | "%" | "div" | "mod"),
         Expr::Unary(o, _) => *o == "-",
         Expr::Col(q, n) => locate(sources, q.as_deref(), n).is_some_and(|(s, c)| matches!(sources[s].def.columns[c].kind, Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } | Kind::Year | Kind::Bit { .. })),
@@ -2571,7 +2600,7 @@ fn time_pair(eq: bool, a: Expr, fsp: u8, b: Expr, kb: Option<Kind>, sources: &So
         return Ok((Expr::Func(crate::dates::TIME_NUM.into(), vec![a]), b));
     }
     // (Only a column reads a text as a time: TIME(x) < '9:30' compares texts.)
-    if !col && matches!(b, Expr::Lit(Lit::Str(_))) {
+    if !col && subkinds::told(&a).is_none() && matches!(b, Expr::Lit(Lit::Str(_))) || subkinds::is_text(&b) {
         return Ok((a, b));
     }
     Ok(match as_times([&a, &b].into_iter(), sources) {
@@ -4961,6 +4990,60 @@ fn computed_column(e: &Expr, sources: &Sources, ctx: &Ctx, title: String) -> Col
     }
 }
 
+/// `sub` with its derived tables as tables of the catalog that goes with it,
+/// by the types of their items (not run). Some(None): it has none. None: a
+/// type that is not known here.
+fn held_tables(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx, outer: &Sources) -> Option<Option<(Catalog, Select)>> {
+    if !sub.from.iter().chain(sub.joins.iter().map(|j| &j.table)).any(|t| t.sub.is_some()) {
+        return Some(None);
+    }
+    let mut c = cat.clone();
+    let mut out = sub.clone();
+    for t in out.from.iter_mut().chain(out.joins.iter_mut().map(|j| &mut j.table)) {
+        let Some(inner) = t.sub.take() else { continue };
+        let inner = starless(&inner, &c, s, ctx, outer)?;
+        let mut columns = Vec::new();
+        for (i, it) in inner.items.iter().enumerate() {
+            let SelItem::Expr(e, alias) = it else { return None };
+            let name = t.cols.as_ref().and_then(|n| n.get(i).cloned()).or_else(|| alias.clone()).unwrap_or_else(|| match e {
+                Expr::Col(_, n) => n.clone(),
+                _ => expr_text(e),
+            });
+            let one = Select { items: vec![SelItem::Expr(e.clone(), None)], union: Vec::new(), ..inner.clone() };
+            let col = sub_column(&one, &c, s, ctx, outer)?;
+            columns.push(ColDef { stamp: false, name, kind: col.shown_kind(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
+        }
+        let name = format!("{}.{}", DERIVED_DB, t.name);
+        Arc::make_mut(&mut c.tables).insert(name.clone(), Arc::new(TableDef { id: DERIVED_BASE, name, columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None, temporary: false }));
+        t.db = Some(DERIVED_DB.to_string());
+        t.cols = None;
+    }
+    Some(Some((c, out)))
+}
+
+/// `sub` with the columns that its `*` stands for.
+fn starless(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx, outer: &Sources) -> Option<Select> {
+    if sub.items.iter().all(|i| matches!(i, SelItem::Expr(..))) {
+        return Some(sub.clone());
+    }
+    let held = held_tables(sub, cat, s, ctx, outer)?;
+    let (cat, from) = held.as_ref().map_or((cat, sub), |h| (&h.0, &h.1));
+    let sources = resolve_sources(from.from.as_ref()?, &from.joins, cat, s).ok()?;
+    let mut items = Vec::new();
+    for it in unjoined(&sub.items, &sources) {
+        match it {
+            SelItem::Wild(q) => {
+                for src in sources.iter().filter(|x| q.as_ref().is_none_or(|q| called(&x.binding, q))) {
+                    items.extend(src.def.columns.iter().filter(|c| !hidden(&c.name)).map(|c| SelItem::Expr(Expr::Col(Some(src.binding.clone()), c.name.clone()), Some(c.name.clone()))));
+                }
+            }
+            SelItem::Joined(_) => return None,
+            it => items.push(it),
+        }
+    }
+    Some(Select { items, ..sub.clone() })
+}
+
 /// The column of a scalar subquery's one item, worked out without running
 /// it (a value of the outer query it names is of no known type: as any
 /// other computed one). None: a UNION, a star, or tables not found.
@@ -4969,34 +5052,8 @@ fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx, outer: &Sourc
     if !sub.union.is_empty() {
         return None;
     }
-    // Its derived tables, by the types of their items (not run).
-    let held;
-    let (cat, sub) = if sub.from.iter().chain(sub.joins.iter().map(|j| &j.table)).any(|t| t.sub.is_some()) {
-        let mut c = cat.clone();
-        let mut out = sub.clone();
-        for t in out.from.iter_mut().chain(out.joins.iter_mut().map(|j| &mut j.table)) {
-            let Some(inner) = t.sub.take() else { continue };
-            let mut columns = Vec::new();
-            for (i, it) in inner.items.iter().enumerate() {
-                let SelItem::Expr(e, alias) = it else { return None };
-                let name = t.cols.as_ref().and_then(|n| n.get(i).cloned()).or_else(|| alias.clone()).unwrap_or_else(|| match e {
-                    Expr::Col(_, n) => n.clone(),
-                    _ => expr_text(e),
-                });
-                let one = Select { items: vec![SelItem::Expr(e.clone(), None)], union: Vec::new(), ..(*inner).clone() };
-                let col = sub_column(&one, &c, s, ctx, outer)?;
-                columns.push(ColDef { stamp: false, name, kind: col.shown_kind(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
-            }
-            let name = format!("{}.{}", DERIVED_DB, t.name);
-            Arc::make_mut(&mut c.tables).insert(name.clone(), Arc::new(TableDef { id: DERIVED_BASE, name, columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None, temporary: false }));
-            t.db = Some(DERIVED_DB.to_string());
-            t.cols = None;
-        }
-        held = (c, out);
-        (&held.0, &held.1)
-    } else {
-        (cat, sub)
-    };
+    let held = held_tables(sub, cat, s, ctx, outer)?;
+    let (cat, sub) = held.as_ref().map_or((cat, sub), |h| (&h.0, &h.1));
     let sources = match &sub.from {
         Some(f) => resolve_sources(f, &sub.joins, cat, s).ok()?,
         None => Sources { list: Vec::new(), found: Vec::new().into() },
@@ -7605,7 +7662,8 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
             check_names(e, &own, "field list")?;
         }
         let e = &about::answered(&with_session(e, s), &one_source(&t), cat, ctx, s)?;
-        targets.push((i, for_table(&into_kind(e, &t.columns[i].kind, &one_source(&t)), &t)?));
+        let e = subkinds::marked(e, &one_source(&t), cat, s);
+        targets.push((i, for_table(&into_kind(&e, &t.columns[i].kind, &one_source(&t)), &t)?));
     }
     let set: Vec<usize> = targets.iter().map(|(c, _)| *c).collect();
     // (A row a CHECK refuses under IGNORE is not counted, as MySQL.)
@@ -7886,7 +7944,7 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             if !matches!(&e, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) {
                 check_names(&e, &sources, "field list")?;
             }
-            let e = to_write(&e, &sources)?;
+            let e = to_write(&subkinds::marked(&e, &sources, w.cat, s), &sources)?;
             sets.push((si, ci, e));
         }
         sets.sort_by_key(|x| x.0);
@@ -8809,6 +8867,74 @@ mod tests {
             }
         }
         assert!(split > 200 && some > 200, "{} split, {} with rows", split, some);
+    }
+
+    /// MySQL 8.0.46's answers. `tm = s` compares texts, and so does
+    /// tm IN (SELECT s ...): it found, and deleted, what is not equal. In a
+    /// list each is read as a time: '10:0' beside a column was lost.
+    #[test]
+    fn times_in_lists_and_subqueries() {
+        let d = crate::testkit::Db::new();
+        for (t, keys) in [("q", ""), ("k", ", KEY (tm), KEY (s), KEY (i)")] {
+            d.ok(&format!("CREATE TABLE {} (id INT PRIMARY KEY, tm TIME, t3 TIME(3), dt DATETIME, d DATE, s VARCHAR(30), i INT{})", t, keys));
+            d.ok(&format!("INSERT INTO {} VALUES (1,'10:00:00','10:00:00','2024-01-01 10:00:00','2024-01-01','10:0',100000),(2,'09:30:00','09:30:00.5','2024-01-02 09:30:00','2024-01-02','09:30:00',93000),(3,'11:00:00','11:00:00','2024-01-03 11:00:00','2024-01-03','nope',11),(4,NULL,NULL,NULL,NULL,NULL,NULL),(5,'-01:02:03','-01:02:03','2024-01-05','2024-01-05','-1:2:3',-10203),(6,'00:00:00','00:00:00','2024-01-06','2024-01-06','',0),(7,'09:30:00','09:30:00','2024-01-07 09:30:00','2024-01-07','9:30',93000)", t));
+        }
+        d.ok("CREATE VIEW v AS SELECT s AS x, i AS n FROM q");
+        for (cond, want) in [
+            // A subquery's column, by its type.
+            ("tm IN (SELECT s FROM q)", "2, 7"),
+            ("tm IN (SELECT s FROM k)", "2, 7"),
+            ("tm = ANY (SELECT CONCAT(s, '') FROM q)", "2, 7"),
+            ("tm NOT IN (SELECT s FROM q WHERE id <> 4)", "1, 3, 5, 6"),
+            ("tm <> ALL (SELECT s FROM q WHERE id <> 4)", "1, 3, 5, 6"),
+            ("tm IN (SELECT s FROM q x WHERE x.id = o.id)", "2"),
+            ("tm = (SELECT s FROM q x WHERE x.id = o.id)", "2"),
+            ("(id, tm) IN (SELECT id, s FROM q)", "2"),
+            ("tm IN (SELECT * FROM (SELECT s FROM q) x)", "2, 7"),
+            ("tm IN (SELECT s FROM (SELECT * FROM q) x)", "2, 7"),
+            ("tm IN (SELECT x FROM v)", "2, 7"),
+            ("tm IN (SELECT o.s FROM q)", "2"),
+            ("tm IN (SELECT i FROM q)", "1, 2, 5, 6, 7"),
+            ("tm IN (SELECT n FROM v)", "1, 2, 5, 6, 7"),
+            ("tm IN (SELECT i FROM q UNION SELECT '9:30')", "1, 2, 5, 6, 7"),
+            ("tm IN (SELECT s FROM q UNION SELECT '9:30')", "2, 7"),
+            ("tm IN (SELECT t3 FROM q)", "1, 2, 3, 5, 6, 7"),
+            ("t3 IN (SELECT tm FROM q)", "1, 3, 5, 6, 7"),
+            ("t3 IN (SELECT CAST(tm AS CHAR) FROM q)", ""),
+            ("tm IN (SELECT dt FROM q)", ""),
+            ("tm NOT IN (SELECT dt FROM q WHERE id <> 4)", "1, 2, 3, 5, 6, 7"),
+            ("tm IN (SELECT '10:0')", "1"),
+            ("tm IN (SELECT s FROM q WHERE 1 = 0)", ""),
+            ("i IN (SELECT tm FROM q)", "1, 2, 5, 6, 7"),
+            ("i = (SELECT tm FROM q WHERE id = 1)", "1"),
+            ("s IN (SELECT tm FROM q)", "2"),
+            ("'10:0' IN (SELECT tm FROM q)", "1, 2, 3, 4, 5, 6, 7"),
+            // A list.
+            ("tm IN (s, '10:0')", "1, 2, 5, 7"),
+            ("tm IN ('10:0', s)", "1, 2, 5, 7"),
+            ("tm NOT IN (s, '10:0')", "3, 6"),
+            ("tm IN (s)", "2"),
+            ("tm IN (s, 100000)", "1, 2, 5, 7"),
+            ("tm IN (s, t3)", "1, 2, 3, 5, 6, 7"),
+            ("tm IN (i, '11:00')", "1, 2, 3, 5, 6, 7"),
+            ("tm IN (s, dt)", ""),
+            ("tm NOT IN (s, dt)", "1, 2, 3, 5, 6, 7"),
+            ("tm IN (s, 5, dt)", "1, 2, 5, 7"),
+            ("i IN (s, tm)", "1, 2, 5, 6, 7"),
+            ("'2024-1-1' IN (d, dt)", "1"),
+            ("CASE tm WHEN s THEN 1 WHEN '10:0' THEN 2 END > 0", "1, 2, 5, 7"),
+            // (MySQL finds none of these: its own tm = '10:0' OR tm = 'no' does.)
+            ("tm IN ('10:0', 'no')", "1"),
+            ("tm IN (NULL, '10:0')", "1"),
+        ] {
+            for t in ["q", "k"] {
+                assert_eq!(d.q(&format!("SELECT id FROM {} o WHERE {} ORDER BY id", t, cond)), want, "{} of {}", cond, t);
+            }
+        }
+        d.ok("UPDATE q SET i = tm IN (SELECT s FROM k)");
+        assert_eq!(d.q("SELECT id FROM q WHERE i = 1 ORDER BY id"), "2, 7");
+        d.ok("DELETE FROM k WHERE tm IN (SELECT s FROM q)");
+        assert_eq!(d.q("SELECT id FROM k ORDER BY id"), "1, 3, 4, 5, 6");
     }
 
     #[test]

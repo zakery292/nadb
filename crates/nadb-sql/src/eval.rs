@@ -927,21 +927,15 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
                 // x IN (empty) is false and NOT IN true, even for a NULL x.
                 return Ok(Value::Int(*not as i64));
             }
-            let wrapped = |r: &Vec<Value>| {
-                let x = crate::query::value_lit(&r[0]);
-                match wrap {
-                    Some((f, rest)) => Expr::Func(f.clone(), std::iter::once(x).chain(rest.iter().cloned()).collect()),
-                    None => x,
-                }
-            };
-            if got.kept && wrap.is_none_or(|(_, rest)| rest.iter().all(|x| matches!(x, Expr::Lit(_)))) {
+            let wrapped = |r: &Vec<Value>| of_row(&list[0], crate::query::value_lit(&r[0]));
+            if got.kept {
                 let m = mode_all(&[e.as_ref()], "IN", ctx)?;
                 // (The rows are this subquery's: as they are, it need not be
                 // named again, which was compared for each row outside.)
-                let what = if wrap.is_none() { &Expr::Star } else { &list[0] };
+                let what = if wrap == 0 { &Expr::Star } else { &list[0] };
                 let set = got.set(&[what], &[m], &mut |_| match wrap {
-                    None => Ok(From::Column(0)),
-                    Some(_) => got.rows.iter().map(|r| ev(&wrapped(r), ctx)).collect::<Result<_, _>>().map(From::Made),
+                    0 => Ok(From::Column(0)),
+                    _ => got.rows.iter().map(|r| ev(&wrapped(r), ctx)).collect::<Result<_, _>>().map(From::Made),
                 })?;
                 if let Some(set) = set {
                     if let Some(r) = set.has(&got.rows, &[ev(e, ctx)?]) {
@@ -1323,16 +1317,26 @@ pub const ENUM_ZERO: &str = "as enum zero";
 /// A text compared with a date or time, as it is: 1292 if it is none.
 pub const READ_AS_MOMENT: &str = "as datetime read";
 
-/// `IN (SELECT ...)`: the subquery, and the function its rows go through.
-#[allow(clippy::type_complexity)]
-fn sub_list(list: &[Expr]) -> Option<(&crate::ast::Select, Option<(&String, &[Expr])>)> {
-    match list {
-        [Expr::Subquery(s)] => Some((s, None)),
-        [Expr::Func(f, a)] if matches!(f.as_str(), crate::dates::FIT | crate::dates::TIME_US) => match a.as_slice() {
-            [Expr::Subquery(s), rest @ ..] => Some((s, Some((f, rest)))),
-            _ => None,
-        },
-        _ => None,
+/// `IN (SELECT ...)`: the subquery, and how many functions of
+/// `query::as_dates` its rows go through (FIT(TIME_TODAY(row), 6, ...)).
+fn sub_list(list: &[Expr]) -> Option<(&crate::ast::Select, usize)> {
+    let [mut x] = list.iter().collect::<Vec<_>>()[..] else { return None };
+    let mut n = 0;
+    loop {
+        match x {
+            Expr::Subquery(s) => return Some((s, n)),
+            Expr::Func(f, a) if matches!(f.as_str(), crate::dates::FIT | crate::dates::TIME_US | crate::dates::TIME_NUM | crate::dates::TIME_TODAY) => x = a.first()?,
+            _ => return None,
+        }
+        n += 1;
+    }
+}
+
+/// `e`, the functions round a subquery, round `row` instead.
+fn of_row(e: &Expr, row: Expr) -> Expr {
+    match e {
+        Expr::Func(f, a) => Expr::Func(f.clone(), std::iter::once(of_row(&a[0], row)).chain(a[1..].iter().cloned()).collect()),
+        _ => row,
     }
 }
 
