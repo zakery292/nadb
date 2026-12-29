@@ -1,8 +1,8 @@
 {
  "claim": "same",
- "nadb_built_from": "0e941af with ALTER VIEW repaired",
+ "nadb_built_from": "8288645",
  "mysql_version": "8.0.45",
- "made": "2026-12-29T06:06Z",
+ "made": "2026-12-29T07:16Z",
  "steps": [
   [
    "A",
@@ -14,7 +14,7 @@
   ],
   [
    "A",
-   "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
+   "SELECT REPLACE(DEFINER, CURRENT_USER(), 'the one logged in') AS definer, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
   ],
   [
    "A",
@@ -22,7 +22,7 @@
   ],
   [
    "A",
-   "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
+   "SELECT REPLACE(DEFINER, CURRENT_USER(), 'the one logged in') AS definer, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
   ],
   [
    "A",
@@ -30,7 +30,7 @@
   ],
   [
    "A",
-   "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
+   "SELECT REPLACE(DEFINER, CURRENT_USER(), 'the one logged in') AS definer, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
   ],
   [
    "A",
@@ -38,7 +38,7 @@
   ],
   [
    "A",
-   "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
+   "SELECT REPLACE(DEFINER, CURRENT_USER(), 'the one logged in') AS definer, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
   ],
   [
    "A",
@@ -46,7 +46,7 @@
   ],
   [
    "A",
-   "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
+   "SELECT REPLACE(DEFINER, CURRENT_USER(), 'the one logged in') AS definer, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
   ],
   [
    "A",
@@ -54,7 +54,7 @@
   ],
   [
    "A",
-   "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
+   "SELECT REPLACE(DEFINER, CURRENT_USER(), 'the one logged in') AS definer, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
   ],
   [
    "A",
@@ -62,7 +62,7 @@
   ],
   [
    "A",
-   "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
+   "SELECT REPLACE(DEFINER, CURRENT_USER(), 'the one logged in') AS definer, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
   ]
  ],
  "nadb": [
@@ -76,11 +76,11 @@
   "ok",
   "another@%, DEFINER, NONE, YES",
   "ok",
-  "root@%, DEFINER, NONE, YES",
+  "the one logged in, DEFINER, NONE, YES",
   "ok",
   "someone@%, INVOKER, CASCADED, YES",
   "ok",
-  "root@%, DEFINER, NONE, YES"
+  "the one logged in, DEFINER, NONE, YES"
  ],
  "mysql": [
   "ok",
@@ -93,10 +93,10 @@
   "ok",
   "another@%, DEFINER, NONE, YES",
   "ok",
-  "root@%, DEFINER, NONE, YES",
+  "the one logged in, DEFINER, NONE, YES",
   "ok",
   "someone@%, INVOKER, CASCADED, YES",
   "ok",
-  "root@%, DEFINER, NONE, YES"
+  "the one logged in, DEFINER, NONE, YES"
  ]
 }
