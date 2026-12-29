@@ -1129,6 +1129,8 @@ impl Sim {
         let lost = n.disk.crash(&mut self.rng).lost;
         if wipe || self.cfg.wipes && !clean && self.rng.chance(400_000) {
             n.disk = SimDisk::default();
+            // A wiped node has no applied state for the end-of-run checks.
+            n.applied.clear();
             n.wiped = Some((0, BTreeMap::new()));
             self.log(|| format!("WIPE node {}", id));
         }

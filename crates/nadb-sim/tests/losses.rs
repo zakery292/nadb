@@ -19,3 +19,14 @@ fn the_batch_counts_a_default_loss_and_exits_with_failure() {
     assert!(text.contains("1 of them wrong or lost something"), "{text}");
     assert!(text.contains("seed 1243: LOST, OVERLAP BEFORE THE CONFIRMATION"), "{text}");
 }
+
+#[test]
+fn erased_stores_cannot_keep_confirmations_alive_in_the_checker() {
+    let mut cfg = SimConfig::new(100003, Mode::Chaos, parse_topology("2d1w").unwrap());
+    cfg.again = true;
+    cfg.wipes = true;
+    let r = run_seed(cfg);
+    assert_eq!((r.stats.acks_default, r.stats.acks_instant), (87, 29));
+    assert_eq!(r.stats.gone_default, 87);
+    assert_eq!(r.violations.iter().filter(|v| v.contains("LOST Instant WRITE")).count(), 29);
+}
