@@ -11,6 +11,14 @@ holds it. The differences from MySQL with their proof are in [`receipts`](../com
 
 ## Open: the cluster
 
+- **A data node needs much more memory than its cache, and the system can kill it at its limit.** Once the block cache is full and
+  old blocks make way for new ones, nadb takes about 1.6 times what it counts for the cache. Seen in 0.1.0 in a test with a real application:
+  4 GB of memory, `--cache-mb 2048` (nadb allows up to three quarters without a word), and the leading node was killed three times in
+  25 minutes; MySQL did the same work in 2.3 GB. The other node took over each time, statements on their way got an error; every row
+  we could check that had been confirmed was still there. **Until it is repaired leave `--cache-mb` at its default (a quarter of the
+  memory)**: with 1024 of 4096 the same kind of load made with our own rows stayed at 1.98 GB. `nadb_resident_bytes` in `/metrics` shows it.
+- **A long question ends with error 1053, "no answer in time (no majority reachable?)", after about 100 seconds**, although every node
+  is well. MySQL goes on until it has the answer. Ask in smaller parts, along the primary key.
 - **A data node that fell far behind can stay behind.** If it needs a whole copy, and its `term` in `nadb status` is higher
   than that of the leading node, it gets no copy and its `applied` stands still. No write is lost and no answer is
   wrong, but this node is no second copy meanwhile. Restarting the leading node ends it; a clean restart of the node
