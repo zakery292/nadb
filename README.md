@@ -44,6 +44,10 @@ reads everything, passwords for the console included (docs/06, part 6).
   other one. `v` was INT and is now text; `WHERE v = ?` with `007` also finds, updates and deletes
   the row with `7`. Found on 28 December 2026, the fix is being tested. (The same through a view
   is fixed.)
+- **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
+  and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
+  without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. In work; see
+  `compat/receipts`.
 - **Under many faults at once writes stop.** With fewer than two healthy nodes nadb refuses rather
   than guesses. In our Jepsen runs that lasted up to 70 seconds.
 

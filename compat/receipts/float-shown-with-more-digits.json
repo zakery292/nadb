@@ -2,29 +2,49 @@
  "claim": "differs",
  "nadb_built_from": "commit dfed6df (same program code as b39b0e7)",
  "mysql_version": "8.0.45",
- "made": "2026-12-29T00:08Z",
+ "made": "2026-12-29T00:09Z",
  "steps": [
   [
    "A",
-   "CREATE TABLE t (a FLOAT)"
+   "CREATE TABLE t (id INT PRIMARY KEY, a FLOAT)"
   ],
   [
    "A",
-   "INSERT INTO t VALUES (4.134917993754883E8)"
+   "INSERT INTO t VALUES (1, 4.134917993754883E8), (2, 1234.5678)"
   ],
   [
    "A",
-   "SELECT a FROM t"
+   "SELECT a FROM t ORDER BY id"
+  ],
+  [
+   "A",
+   "prepare all",
+   "SELECT a FROM t ORDER BY id"
+  ],
+  [
+   "A",
+   "execute all",
+   []
+  ],
+  [
+   "A",
+   "SELECT a + 0e0 FROM t ORDER BY id"
   ]
  ],
  "nadb": [
   "ok",
-  "ok, 1 row(s)",
-  "413491800"
+  "ok, 2 row(s)",
+  "413491800 / 1234.5677",
+  "ok",
+  "413491808 / 1234.5677490234375",
+  "413491808 / 1234.5677490234375"
  ],
  "mysql": [
   "ok",
-  "ok, 1 row(s)",
-  "413492000"
+  "ok, 2 row(s)",
+  "413492000 / 1234.57",
+  "ok",
+  "413491808 / 1234.5677490234375",
+  "413491808 / 1234.5677490234375"
  ]
 }

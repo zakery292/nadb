@@ -4,7 +4,7 @@ MySQL writes 2024-01-01 10:11:12 as 20240101101112. nadb gives an error and chan
 
 **Claim: they differ: a fault of nadb, open.** Steps that differ: 3, 4, 5, 6.
 
-MySQL 8.0.45, nadb built from commit dfed6df (same program code as b39b0e7), 2026-12-29T00:08Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.45, nadb built from commit dfed6df (same program code as b39b0e7), 2026-12-29T00:09Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
