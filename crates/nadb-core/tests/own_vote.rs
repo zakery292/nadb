@@ -191,3 +191,14 @@ fn nor_a_term_on_disk_one_from_before_the_start() {
     assert!(matches!(ask(4_990 * MS)[..], [(2, Message::Vote { granted: false, .. })]), "voted while promised");
     assert!(matches!(ask(5_000 * MS)[..], [(2, Message::Vote { granted: true, .. })]));
 }
+
+/// A node in a later term than the Peacekeeper that offers it a copy says so,
+/// and that one asks for votes anew. (Else it was offered copies for ever.)
+#[test]
+fn the_offer_of_a_copy_from_a_term_gone_by_is_answered() {
+    let mut n = follower(NodeKind::Data);
+    let now = 1_010 * MS;
+    sends(&mut n, now, Input::Receive { from: 3, msg: Message::PreVoteResp { term: 2, granted: false, current: 2 } });
+    let out = sends(&mut n, now, Input::Receive { from: 0, msg: Message::Snapshot { term: 1, index: 50, last_term: 1 } });
+    assert!(matches!(out[..], [(0, Message::AppendResp { term: 2, success: false, echo: None, .. })]), "{out:?}");
+}

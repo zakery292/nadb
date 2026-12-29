@@ -1342,7 +1342,11 @@ impl Node {
 
     fn on_snapshot(&mut self, from: NodeId, term: Term, index: Index, last_term: Term) {
         if term < self.term {
-            return; // a stale offer; the current Peacekeeper will send its own
+            // (Said, as for an Append: a node in a later term that needs a
+            // copy would else wait for ever, offered one of a term gone by.)
+            let (t, li) = (self.term, self.last_index());
+            self.send(from, Message::AppendResp { term: t, success: false, received: li, flushed: 0, rejected: 0, echo: None });
+            return;
         }
         assert_ne!(self.role, Role::Leader, "two Peacekeepers in term {}", term);
         if self.role != Role::Follower || self.leader_hint != Some(from) {
