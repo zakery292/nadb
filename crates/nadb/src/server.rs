@@ -1508,7 +1508,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let mine = match own_catalog(&mut temps, &shared_catalog, &rd, &opts, &db) {
                         Ok(c) => c,
                         Err(e) => {
-                            let _ = reply.send(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
+                            leave(&node, now(), &mut proving, reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
                             continue;
                         }
                     };
@@ -1518,7 +1518,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let no = refused(&stmt, cat).or_else(|| opts.moved(tables_at)).or_else(|| opts.check(&stmt, cat, &cat.acl, Some(gen), &db).err().map(|d| denied(&d)))
                             .or_else(|| crate::room::refuses(&stmt).map(|text| denied(&Denied { code: 1021, text })));
                         if let Some(no) = no {
-                            let _ = reply.send(no);
+                            // (From the catalog and its accounts: rows too.)
+                            leave(&node, now(), &mut proving, reply, no);
                             continue;
                         }
                     }
@@ -3420,6 +3421,17 @@ fn client(mut stream: Stream, home: Home) {
     }
 }
 /// A console read waiting for a round to a majority (doc nadb/read-lease).
+/// An answer worked out from rows, with no entry of its own: out now while
+/// a lease holds (or the voters are of a version before it), else held in
+/// `proving` for a round from after now, in this term.
+fn leave(node: &Node, t: u64, proving: &mut Vec<Proving>, reply: crate::answer::Reply, text: String) {
+    if node.role() == Role::Leader && !matches!(node.read_proof(t), nadb_core::ReadProof::Round) {
+        let _ = reply.send(text);
+    } else {
+        proving.push(Proving { reply, text, came: t, term: node.term(), confirmed: None });
+    }
+}
+
 /// An answer of the SQL path with no entry of its own, waiting for proof
 /// of leadership from after it was worked out (`came`).
 struct Proving {
