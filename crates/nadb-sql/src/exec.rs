@@ -3487,6 +3487,31 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
+    fn nullif_invalid_clock_stops_strict_writes() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, tm TIME)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,'00:05:00'),(2,NULL),(3,'00:00:05'),(4,'00:00:00')").unwrap();
+        for x in ["'x'", "6000", "1e30", "8400000", "IF(1,'x','10:00')", "'25:61:00'", "0x05"] {
+            let sql = format!("DELETE FROM t WHERE NULLIF(tm,{x})");
+            assert!(run(&db, &sql).unwrap_err().contains("time value"), "{sql}");
+        }
+        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id"), [["1"], ["2"], ["3"], ["4"]]);
+        assert_eq!(rows(&db, "SELECT id FROM t WHERE NULLIF(tm,0x35) IS NULL ORDER BY id"), [["2"], ["3"]]);
+        run_as(&db, "DELETE FROM t WHERE NULLIF(tm,0x05)", &Session { database: "app".into(), lax: true, ..Default::default() }).unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id"), [["2"], ["4"]]);
+    }
+
+    #[test]
+    fn least_time_and_hex_has_a_numeric_truth_value() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, tm TIME)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,'00:05:00'),(2,NULL),(3,'-01:00:00'),(4,'00:00:00')").unwrap();
+        assert_eq!(rows(&db, "SELECT HEX(LEAST(tm,0x05)) FROM t ORDER BY id"), [["05"], ["NULL"], ["05"], ["05"]]);
+        run(&db, "DELETE FROM t WHERE LEAST(tm,0x05)").unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id"), [["2"], ["4"]]);
+    }
+
+    #[test]
     fn mixed_text_range_can_exclude_a_row_with_a_null_endpoint() {
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY, j JSON, y YEAR, e ENUM('0','abc'), hi VARCHAR(10))").unwrap();

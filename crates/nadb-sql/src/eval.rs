@@ -1396,6 +1396,8 @@ pub const READ_AS_DOUBLE: &str = "as double read";
 pub const ENUM_ZERO: &str = "as enum zero";
 /// A text compared with a date or time, as it is: 1292 if it is none.
 pub const READ_AS_MOMENT: &str = "as datetime read";
+/// Constant compared with a TIME column in NULLIF.
+pub const READ_AS_CLOCK: &str = "as clock read";
 
 /// `IN (SELECT ...)`: the subquery, and how many functions of
 /// `query::as_dates` its rows go through (FIT(TIME_TODAY(row), 6, ...)).
@@ -1781,6 +1783,23 @@ fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             Value::Json(t) => crate::jsonfn::as_number(&t),
             v => v,
         },
+        READ_AS_CLOCK => {
+            let v = arg(0);
+            let fsp = arg(1).as_i128().unwrap_or(0) as u8;
+            if v.is_null() || v.to_text().is_some_and(|s| s.is_empty()) {
+                Value::Null
+            } else {
+                match crate::dates::store_time(&v, fsp) {
+                    Ok(t) => Value::Text(t),
+                    Err(_) => {
+                        let shown = crate::warn::shown(&v.to_text().unwrap_or_default());
+                        let text = format!("Incorrect time value: '{}' for column '{}'", shown, arg(2).to_text().unwrap_or_default());
+                        ctx.more.warn_ahead(crate::warn::Warning { level: crate::warn::Level::Warning, code: 1292, text });
+                        Value::Null
+                    }
+                }
+            }
+        }
         READ_AS_MOMENT => {
             let v = arg(0);
             if matches!(v, Value::Text(_) | Value::Bytes(_)) && crate::dates::cast_date(&v, Some(6)).is_null() {

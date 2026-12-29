@@ -217,6 +217,15 @@ pub(super) fn one_type<'e>(e: &'e Expr, sources: &Sources) -> std::borrow::Cow<'
     if any(e) { std::borrow::Cow::Owned(rewrite(e, sources)) } else { std::borrow::Cow::Borrowed(e) }
 }
 
+fn clock_constant(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(Lit::Num(_) | Lit::Str(_)) => true,
+        Expr::Unary(op, x) if *op == "-" => clock_constant(x),
+        Expr::Func(n, a) if matches!(n.as_str(), "if" | "ifnull" | "coalesce") => a.iter().all(clock_constant),
+        _ => false,
+    }
+}
+
 fn rewrite(e: &Expr, sources: &Sources) -> Expr {
     let on = |x: &Expr| rewrite(x, sources);
     // (NULLIF compares as = does, a TIME with 5 or with TIME'0:0:5.000'.)
@@ -238,6 +247,16 @@ fn rewrite(e: &Expr, sources: &Sources) -> Expr {
                     }
                 }
             }
+            // A TIME column asks for a constant in the column's format.
+            // Invalid constants warn even if the NULLIF result is only
+            // tested for NULL. Bound TIME values already carry a cast.
+            let y = match (&x, of(&a[0], sources)) {
+                (Expr::Col(_, name), Of::Time(fsp)) if clock_constant(&y) => Expr::Func(
+                    crate::eval::READ_AS_CLOCK.into(),
+                    vec![y, Expr::Lit(Lit::Num(fsp.to_string())), Expr::Lit(Lit::Str(name.clone()))],
+                ),
+                _ => y,
+            };
             let same = Expr::Binary("=".into(), Box::new(x.clone()), Box::new(y));
             let either = |x: Expr, y: Expr| Expr::Func("if".into(), vec![same.clone(), x, y]);
             let text = Expr::Func(n.clone(), vec![x.clone(), either(x.clone(), Expr::Lit(Lit::Null))]);

@@ -2477,6 +2477,19 @@ pub(crate) fn moment_number(e: Expr, sources: &Sources, how: &str) -> Expr {
         Expr::Func(n, mut a) if n == crate::dates::FIT && a.first().is_some_and(|x| date_kind(x, sources).is_some()) => a.swap_remove(0),
         e => e,
     };
+    // In a numeric context LEAST and GREATEST compare the digits
+    // of a clock with the unsigned value of a hex literal. Their
+    // displayed result still compares the original byte strings.
+    if let Expr::Func(n, args) = &e {
+        if matches!(n.as_str(), "least" | "greatest") && args.iter().any(crate::binfn::is_hex)
+            && args.iter().any(|x| matches!(date_kind(x, sources), Some(Kind::Time { .. })))
+            && args.iter().all(|x| crate::binfn::is_hex(x) || matches!(date_kind(x, sources), Some(Kind::Time { .. })))
+        {
+            return Expr::Func(n.clone(), args.iter().map(|x| if crate::binfn::is_hex(x) {
+                Expr::Binary("+".into(), Box::new(x.clone()), Box::new(Expr::Lit(Lit::Num("0".into()))))
+            } else { on(x.clone()) }).collect());
+        }
+    }
     // (NULLIF(d, x) is a text, and as a number that of d.)
     let kind = match &e {
         Expr::Func(n, _) if n == "if" => None,
