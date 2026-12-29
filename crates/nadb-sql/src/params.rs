@@ -70,6 +70,8 @@ pub enum Asked {
     Number,
     /// Compared with a text: as a DOUBLE, also beside a YEAR.
     Double,
+    /// Numeric CASE or IF on the right of a floating-point IN probe.
+    FloatList,
     /// CONCAT, LIKE, LENGTH: the text as it was sent.
     Text,
     /// An item of a SELECT: beside a DECIMAL it is shown as sent.
@@ -695,6 +697,25 @@ impl Infer<'_> {
                     return Expr::In { e: e.clone(), list: Vec::new(), not: *not };
                 }
                 let mut x = self.together(&std::iter::once(&**e).chain(list).collect::<Vec<_>>(), Ty::Text, At::Compare, of);
+                // A floating-point probe reads every numeric branch as
+                // DOUBLE. Only direct result markers inherit this request.
+                // The arguments of a nested function have their own type.
+                if !Self::open(e) && self.ty(e, of) == Ty::Double {
+                    for item in list {
+                        let values: Vec<_> = match item {
+                            Expr::Case { arms, otherwise, .. } => arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect(),
+                            Expr::Func(n, a) if n == "if" => a.iter().skip(1).collect(),
+                            _ => continue,
+                        };
+                        if values.iter().all(|v| marked(v).is_some() || matches!(v, Expr::Lit(Lit::Null)) || num_kind(v, of).is_some()) {
+                            for i in values.into_iter().filter_map(marked) {
+                                if let Some(p) = self.out.get_mut(i).filter(|p| p.at == At::Branch && matches!(p.ty, Ty::Int | Ty::Dec | Ty::Double)) {
+                                    p.asked = Asked::FloatList;
+                                }
+                            }
+                        }
+                    }
+                }
                 let list = x.split_off(1);
                 Expr::In { e: bx(x.remove(0)), list, not: *not }
             }
@@ -1177,6 +1198,11 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
             return format!("CAST({} AS DOUBLE)", lit);
         }
         return lit.into();
+    }
+    // In this context MySQL reads a blank bound string as zero
+    // without the truncation warning of an exact-number conversion.
+    if p.asked == Asked::FloatList && sent == Sent::Text && v.bytes().all(|b| matches!(b, b' ' | 9..=13)) {
+        return "0e0".into();
     }
     // A text that is no number, or goes on after one: the statement warns of
     // it, and a write is refused.
