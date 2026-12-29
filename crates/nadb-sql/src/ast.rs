@@ -413,9 +413,11 @@ pub struct CreateView {
     /// OR REPLACE, or ALTER.
     pub replace: bool,
     pub alter: bool,
-    /// `user@host`, when it is written.
-    pub definer: Option<String>,
-    pub invoker: bool,
+    /// `user@host`, when it is written; Some(None): CURRENT_USER is. What
+    /// ALTER VIEW does not write (None, here and below) stays as it was.
+    pub definer: Option<Option<String>>,
+    /// SQL SECURITY INVOKER (true) or DEFINER.
+    pub invoker: Option<bool>,
     /// The SELECT as written, and parsed.
     pub text: String,
     pub select: Box<Select>,
@@ -423,6 +425,13 @@ pub struct CreateView {
     pub check: CheckOption,
     /// ALGORITHM=: 0 UNDEFINED, 1 MERGE, 2 TEMPTABLE (never written through).
     pub algorithm: u8,
+}
+
+impl CreateView {
+    /// The account written as its definer.
+    pub fn names(&self) -> Option<&String> {
+        self.definer.as_ref().and_then(|d| d.as_ref())
+    }
 }
 
 /// What rows a write through a view must stay within: its own WHERE

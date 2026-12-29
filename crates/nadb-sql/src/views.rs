@@ -846,8 +846,12 @@ pub fn create(cv: &CreateView, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     let q = |n: &str| format!("`{}`", n.replace('`', "``"));
     let cols: Vec<String> = rs.columns.iter().zip(&names).map(|(c, n)| format!("{} {}{}", q(n), crate::exec::ddl_type(&c.shown_kind()), if c.nullable { "" } else { " NOT NULL" })).collect();
     let shape = format!("CREATE TABLE v ({}, `\u{1}k` INT NOT NULL PRIMARY KEY)", cols.join(", "));
-    let definer = cv.definer.clone().unwrap_or_else(|| format!("{}@{}", if s.user.is_empty() { "root" } else { &s.user }, if s.host.is_empty() { "%" } else { &s.host }));
-    let v = View::new(&name, &definer, cv.invoker, cv.columns.is_some(), &cv.text, &shape, stars, cv.check, cv.algorithm)?;
+    // ALTER VIEW keeps what it does not name; CREATE OR REPLACE starts anew.
+    let kept = cat.views.get(&name).filter(|_| cv.alter);
+    let invoker = cv.invoker.or(kept.map(|v| v.invoker)).unwrap_or(false);
+    let algorithm = if cv.algorithm == 0 { kept.map_or(0, |v| v.algorithm) } else { cv.algorithm };
+    let definer = cv.names().or(kept.filter(|_| cv.definer.is_none()).map(|v| &v.definer)).cloned().unwrap_or_else(|| format!("{}@{}", if s.user.is_empty() { "root" } else { &s.user }, if s.host.is_empty() { "%" } else { &s.host }));
+    let v = View::new(&name, &definer, invoker, cv.columns.is_some(), &cv.text, &shape, stars, cv.check, algorithm)?;
     // A check on a view no row can be written through: MySQL's 1368.
     if cv.check != CheckOption::None && !updatable(&v, &without, s) {
         return Err(format!("CHECK OPTION on non-updatable view '{}'", name));

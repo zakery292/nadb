@@ -1706,13 +1706,13 @@ impl<'a> Parser<'a> {
         let mut definer = None;
         if self.eat_kw("DEFINER") {
             self.expect_sym("=")?;
-            definer = self.definer()?;
+            definer = Some(self.definer()?);
         }
-        let mut invoker = false;
+        let mut invoker = None;
         if self.eat_kw("SQL") {
             self.expect_kw("SECURITY")?;
-            invoker = self.eat_kw("INVOKER");
-            if !invoker {
+            invoker = Some(self.eat_kw("INVOKER"));
+            if invoker == Some(false) {
                 self.expect_kw("DEFINER")?;
             }
         }

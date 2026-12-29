@@ -594,8 +594,10 @@ impl<'c> Check<'c> {
                 if v.replace {
                     self.need_there("DROP", t)?;
                 }
-                // Another account's rights are not one's own to give.
-                if v.definer.as_ref().is_some_and(|d| *d != format!("{}@{}", self.a.who.0, self.a.who.1)) && !self.a.allows("CREATE USER", "*", None) {
+                // Another account's rights are not one's own to give, nor to
+                // keep: ALTER VIEW leaves the definer it does not name.
+                let kept = if v.alter && v.definer.is_none() { self.view_at(&format!("{}.{}", t.0, t.1)).map(|v| &v.definer) } else { None };
+                if v.names().or(kept).is_some_and(|d| *d != format!("{}@{}", self.a.who.0, self.a.who.1)) && !self.a.allows("CREATE USER", "*", None) {
                     return Err(global("CREATE USER"));
                 }
                 // Its tables are in its own database unless they say, and
@@ -1004,6 +1006,43 @@ mod tests {
         db.ok("DELETE FROM grants WHERE user = 'own'");
         db.s.database = "app".into();
         assert_eq!(code(&db, "SELECT * FROM v_own"), 1356);
+    }
+
+    /// A view reads with its definer's rights: to name another account
+    /// there, or to alter another's view and leave him, takes CREATE USER,
+    /// however near the name and whatever the statement.
+    #[test]
+    fn a_view_in_the_name_of_another_takes_create_user() {
+        let mine = [("ann", "app", "*", "SELECT,CREATE,DROP"), ("own", "app", "*", "SELECT")];
+        let some = [("ann", "app", "*", "SELECT,CREATE,DROP,ALTER,INSERT,UPDATE,DELETE"), ("own", "*", "*", "CREATE USER")];
+        let with = [("ann", "app", "*", "SELECT,CREATE,DROP"), ("ann", "*", "*", "CREATE USER")];
+        for (grants, other) in [(&mine[..], 1227), (&some[..], 1227), (&with[..], 0)] {
+            let db = setup(grants, &[]);
+            db.ok("CREATE DEFINER = 'ann'@'%' VIEW v AS SELECT id FROM u");
+            for start in ["CREATE {} VIEW w", "CREATE OR REPLACE {} VIEW v", "CREATE OR REPLACE {} SQL SECURITY INVOKER VIEW v", "ALTER {} VIEW v", "ALTER {} SQL SECURITY INVOKER VIEW v"] {
+                let sql = |definer: &str| format!("{} AS SELECT id FROM u", start.replace("{}", definer));
+                for own in ["", "DEFINER = 'ann'@'%'", "DEFINER = ann", "DEFINER = CURRENT_USER"] {
+                    assert_eq!(code(&db, &sql(own)), 0, "{}", sql(own));
+                }
+                for of in ["'own'@'%'", "'ann'@'localhost'", "'an'@'%'", "'anna'@'%'", "'root'@'%'", "'nobody'@'%'", "''@'%'"] {
+                    let sql = sql(&format!("DEFINER = {}", of));
+                    assert_eq!(code(&db, &sql), other, "{}", sql);
+                }
+            }
+            // The view of another: altered with his name left, taken over,
+            // or made anew in one's own.
+            for whose in ["'own'@'%'", "'ann'@'localhost'", "'nobody'@'%'"] {
+                for security in ["DEFINER", "INVOKER"] {
+                    db.ok(&format!("CREATE OR REPLACE DEFINER = {} SQL SECURITY {} VIEW v AS SELECT id FROM u", whose, security));
+                    for (start, want) in [("ALTER", other), ("ALTER SQL SECURITY INVOKER", other), ("ALTER ALGORITHM = MERGE", other), ("ALTER DEFINER = CURRENT_USER", 0), ("ALTER DEFINER = ann", 0), ("CREATE OR REPLACE", 0)] {
+                        for name in ["v", "app.v"] {
+                            let sql = format!("{} VIEW {} AS SELECT id FROM u", start, name);
+                            assert_eq!(code(&db, &sql), want, "{} of {}", sql, whose);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A write through a view: the asker's rights on the view's columns, and

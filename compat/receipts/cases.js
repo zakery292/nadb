@@ -27,6 +27,13 @@ module.exports = {
     why: 'Both sessions read the balances, work out new ones and write them. At REPEATABLE READ, the default, the second overwrites the first and money appears from nowhere (300 becomes 310). An outside review found it with our bank test.',
     docs: 'https://dev.mysql.com/doc/refman/8.0/en/innodb-consistent-read.html (the snapshot holds for SELECT, not for what UPDATE meets); FOR UPDATE: https://dev.mysql.com/doc/refman/8.0/en/innodb-locking-reads.html',
     steps: [...lost(), ['A', 'UPDATE t SET n = 90 WHERE id = 1'], ['A', 'UPDATE t SET n = 110 WHERE id = 2'], ['A', 'COMMIT'], ['B', 'UPDATE t SET n = 80 WHERE id = 1'], ['B', 'UPDATE t SET n = 120 WHERE id = 3'], ['B', 'COMMIT'], ['A', 'SELECT * FROM t ORDER BY id'], ['A', 'SELECT SUM(n) FROM t']] },
+  'alter-view-keeps-its-definer': { claim: 'same', title: 'ALTER VIEW keeps the definer, the SQL SECURITY and the ALGORITHM it does not name',
+    why: 'A view reads with the rights of its definer, or, with SQL SECURITY INVOKER, of who asks. Before the repair a plain ALTER VIEW made it one of whoever altered it, with SQL SECURITY DEFINER: after an administrator altered it, everyone who may read the view read with his rights. CREATE OR REPLACE VIEW does start anew, in both.',
+    steps: (() => {
+      const shown = "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'";
+      return all('CREATE TABLE t (id INT PRIMARY KEY, x INT)', "CREATE ALGORITHM = TEMPTABLE DEFINER = 'someone'@'%' SQL SECURITY INVOKER VIEW v AS SELECT id FROM t", shown,
+        ...['ALTER VIEW v AS SELECT x FROM t', 'ALTER SQL SECURITY DEFINER VIEW v AS SELECT x FROM t', "ALTER ALGORITHM = MERGE DEFINER = 'another'@'%' VIEW v AS SELECT id FROM t", 'ALTER DEFINER = CURRENT_USER VIEW v AS SELECT x FROM t', "CREATE OR REPLACE DEFINER = 'someone'@'%' SQL SECURITY INVOKER VIEW v AS SELECT x FROM t WITH CASCADED CHECK OPTION", 'CREATE OR REPLACE VIEW v AS SELECT x FROM t'].flatMap((x) => [x, shown]));
+    })() },
   'date-into-int-error-number': { claim: 'differs', title: 'A date set into a TINYINT: both refuse it, nadb with another error number', why: 'Both refuse and change nothing. nadb says 1265, MySQL 1264, so a program that looks at the number behaves differently.',
     steps: [['A', 'CREATE TABLE t (a INT, c DATE)'], ['A', "INSERT INTO t VALUES (2, '2024-01-01')"], ['A', 'ALTER TABLE t MODIFY a TINYINT'], ['A', 'UPDATE t SET a = c'], ['A', 'SELECT * FROM t']] },
   'date-into-bigint-refused': { claim: 'differs', title: 'A date or time set into a BIGINT, DOUBLE or DECIMAL: MySQL stores it as a number, nadb refuses', why: 'MySQL writes 2024-01-01 10:11:12 as 20240101101112. nadb gives an error and changes nothing.',

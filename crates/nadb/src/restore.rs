@@ -529,7 +529,7 @@ fn view_differs(conn: &mut SqlConn, db: &str, want: &nadb_sql::ast::CreateView) 
     });
     let Some(sql) = sql else { return Some(format!("view {} is not there: {}", want.name, detail(&ans))) };
     let same = nadb_sql::parse_script(&sql).ok().and_then(|s| s.into_iter().next()).is_some_and(|p| match p.stmt {
-        Stmt::CreateView(have) => have.select == want.select && have.columns == want.columns && have.invoker == want.invoker && (want.definer.is_none() || have.definer == want.definer),
+        Stmt::CreateView(have) => have.select == want.select && have.columns == want.columns && have.invoker.unwrap_or(false) == want.invoker.unwrap_or(false) && (want.names().is_none() || have.names() == want.names()),
         _ => false,
     });
     (!same).then(|| format!("view {} is not the one the dump defines", want.name))

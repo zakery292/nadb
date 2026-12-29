@@ -10825,6 +10825,36 @@ mod tests {
         assert!(run(&mut db, "CREATE DEFINER=CURRENT_USER() PROCEDURE p() SELECT 1 AS view").is_err());
     }
 
+    /// ALTER VIEW keeps the definer, the SQL SECURITY and the ALGORITHM it
+    /// does not name; CREATE OR REPLACE VIEW starts anew (all as MySQL 8.0).
+    #[test]
+    fn alter_view_keeps_what_it_does_not_name() {
+        for (made, was) in [("ALGORITHM=TEMPTABLE DEFINER='own'@'%' SQL SECURITY INVOKER", ["TEMPTABLE", "`own`@`%`", "INVOKER"]), ("ALGORITHM=MERGE DEFINER='own'@'10.%'", ["MERGE", "`own`@`10.%`", "DEFINER"]), ("", ["UNDEFINED", "`root`@`%`", "DEFINER"])] {
+            for (verb, said, now) in [
+                ("ALTER", "", [None, None, None]),
+                ("ALTER", "DEFINER='x'@'%'", [None, Some("`x`@`%`"), None]),
+                ("ALTER", "DEFINER=CURRENT_USER", [None, Some("`root`@`%`"), None]),
+                ("ALTER", "DEFINER=CURRENT_USER() SQL SECURITY INVOKER", [None, Some("`root`@`%`"), Some("INVOKER")]),
+                ("ALTER", "SQL SECURITY DEFINER", [None, None, Some("DEFINER")]),
+                ("ALTER", "SQL SECURITY INVOKER", [None, None, Some("INVOKER")]),
+                ("ALTER", "ALGORITHM=MERGE", [Some("MERGE"), None, None]),
+                ("ALTER", "ALGORITHM=TEMPTABLE", [Some("TEMPTABLE"), None, None]),
+                // (UNDEFINED is what it says when nothing is said.)
+                ("ALTER", "ALGORITHM=UNDEFINED", [None, None, None]),
+                ("CREATE OR REPLACE", "", [Some("UNDEFINED"), Some("`root`@`%`"), Some("DEFINER")]),
+                ("CREATE OR REPLACE", "SQL SECURITY INVOKER", [Some("UNDEFINED"), Some("`root`@`%`"), Some("INVOKER")]),
+            ] {
+                let mut db = Mem::default();
+                run(&mut db, "CREATE TABLE r (id INT PRIMARY KEY, x INT)").unwrap();
+                run(&mut db, &format!("CREATE {} VIEW v (n) AS SELECT id FROM r", made)).unwrap();
+                run(&mut db, &format!("{} {} VIEW v AS SELECT x FROM r", verb, said)).unwrap();
+                let [a, d, s] = [0, 1, 2].map(|i| now[i].unwrap_or(was[i]));
+                let shown = q(&db, "SHOW CREATE VIEW v")[0][1].clone();
+                assert!(shown.starts_with(&format!("CREATE ALGORITHM={} DEFINER={} SQL SECURITY {} VIEW `v` AS SELECT x FROM r", a, d, s)), "{} {} of {}: {}", verb, said, made, shown);
+            }
+        }
+    }
+
     #[test]
     fn a_column_in_a_view_stays_the_one_of_its_table() {
         let mut db = Mem::default();
