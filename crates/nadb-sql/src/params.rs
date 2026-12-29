@@ -67,6 +67,9 @@ pub struct Param {
     /// Of the type of what stands beside it or of a function's argument, and
     /// stays one: a number sent for a text is not what the next value is.
     pub beside: bool,
+    /// Beside a column that was of this type, a date or a time, when the
+    /// statement was prepared, and is no longer: what can be read as one stays one.
+    pub dated: Option<Ty>,
 }
 
 /// What a value was sent as.
@@ -147,7 +150,7 @@ pub fn stands_on(st: &Stmt, cat: &Catalog, s: &Session, temps: &Temps, last: imp
 /// None: they cannot be told (a table that is not there).
 pub fn infer(st: &Stmt, n: usize, cat: &Catalog, s: &Session, temps: &Temps) -> Option<Vec<Param>> {
     let none = Temps::new();
-    let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, beside: false }; n], told: vec![false; n], unsigned: false, beside: false };
+    let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, beside: false, dated: None }; n], told: vec![false; n], unsigned: false, beside: false };
     // (A view is a table of its columns here. It reads no temporary table.)
     if !cat.views.is_empty() {
         i.temps = &none;
@@ -589,7 +592,7 @@ impl Infer<'_> {
             // (Written once, read twice: `(?, 1) IN ((a, b), (c, d))` is two
             // comparisons here. The first says it.)
             if let Some(p) = self.out.get_mut(i).filter(|_| !std::mem::replace(&mut self.told[i], true)) {
-                *p = Param { ty, at, unsigned: self.unsigned && ty == Ty::Int, beside: self.beside };
+                *p = Param { ty, at, unsigned: self.unsigned && ty == Ty::Int, beside: self.beside, dated: None };
             }
             return null_of(ty);
         }
@@ -820,6 +823,10 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
             if sent[i] == Sent::Null && (again || matches!(params[i].at, At::Among | At::Branch)) {
                 *ty = params[i].ty;
             }
+            if again && params[i].dated.is_some() && no_moment(*ty, sent[i], &vals[i]) {
+                *ty = params[i].ty;
+                continue;
+            }
             if sent[i] != Sent::Text {
                 // (COALESCE(date, 8) is a text.)
                 if matches!((params[i].at, params[i].ty, sent[i]), (At::Among | At::Branch, Ty::Date | Ty::DateTime | Ty::Time, Sent::Int | Sent::Dec | Sent::Double)) {
@@ -863,6 +870,17 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
             literal(types[i], &params[i], sent[i], &lits[i], &vals[i])
         })
         .collect()
+}
+
+/// Is it none of the dates or times that `ty` holds?
+fn no_moment(ty: Ty, sent: Sent, v: &str) -> bool {
+    let v = if matches!(sent, Sent::Int | Sent::Dec | Sent::Double) { crate::value::parse_number(v).unwrap_or(Value::Null) } else { Value::Text(v.into()) };
+    match ty {
+        _ if sent == Sent::Null => false,
+        Ty::Date | Ty::DateTime => crate::dates::cast_date(&v, Some(6)) == Value::Null,
+        Ty::Time => crate::dates::cast_time(&v, 6) == Value::Null,
+        _ => false,
+    }
 }
 
 fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
@@ -945,8 +963,16 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
             _ => "TIME",
         };
         return match made {
+            // (A text and a TIME are compared as texts, with all its digits.)
+            Some(t) if p.dated.is_some() && ty == Ty::Time && p.ty == Ty::Text => format!("'{}{}'", t, if t.contains('.') { &"000000"[..(6 - (t.len() - t.find('.').unwrap_or(0) - 1).min(6))] } else { ".000000" }),
+            // (A number: 20240506, or 20240506000000 if a time was given.)
+            Some(t) if p.dated.is_some() && matches!(p.ty, Ty::Int | Ty::Dec | Ty::Double) => {
+                let day = ty == Ty::DateTime && !v.contains(':') && t.get(11..19) == Some("00:00:00");
+                digits_of(if day { &t[..10] } else if ty == Ty::Date && v.contains(':') { return format!("{}000000", digits_of(&t)) } else { &t })
+            }
+            Some(t) if p.dated.is_some() => format!("{}'{}'", word, t),
             // (Of this type by an earlier value: a text is a text here.)
-            _ if text && !temporal(p.ty) && at != At::Apart => as_text(lit),
+            _ if text && !temporal(p.ty) && at != At::Apart && p.dated.is_none() => as_text(lit),
             Some(t) if t.contains("-00") && ty != Ty::Time => format!("CAST({} AS {})", lit, type_name(ty)),
             Some(t) => format!("{}'{}'", word, t),
             // (Its type still counts.)
@@ -1357,7 +1383,7 @@ mod tests {
 
     #[test]
     fn what_a_kept_type_becomes_when_its_table_changed() {
-        let p = |ty| Param { ty, at: At::Compare, unsigned: false, beside: false };
+        let p = |ty| Param { ty, at: At::Compare, unsigned: false, beside: false, dated: None };
         // (Prepared beside an INT; the column is a VARCHAR now.)
         let after = |vals: &[(Sent, &str)]| {
             let mut held = Some(vec![Ty::Int]);
@@ -1371,6 +1397,26 @@ mod tests {
         // ... but not later.
         assert_eq!(after(&[seven, a, seven])[2], after(&[seven])[0]);
         assert_ne!(after(&[seven])[0], "'007'");
+    }
+
+    #[test]
+    fn a_kept_date_beside_a_column_of_another_type() {
+        // (Prepared beside a date or a time; the column is a `now`.)
+        let after = |was: Ty, now: Ty, v: &str| {
+            let p = Param { ty: now, at: At::Compare, unsigned: false, beside: false, dated: Some(was) };
+            write(&[p], &mut Some(vec![was]), &[if v.starts_with('\'') { Sent::Text } else { Sent::Int }], &[v.to_string()], true).remove(0)
+        };
+        for v in ["'2024-5-6'", "'20240506'", "20240506"] {
+            assert!(["DATE'2024-05-06'", "TIMESTAMP'2024-05-06 00:00:00.000000'"].contains(&&*after(Ty::Date, Ty::Text, v)), "{}", v);
+            assert_eq!(after(Ty::DateTime, Ty::Int, v), "20240506", "{}", v);
+        }
+        // A time that was given counts in the number; beside a text a TIME is a text.
+        assert_eq!(after(Ty::Date, Ty::Int, "'2024-5-6 0:00'"), "20240506000000");
+        assert_eq!(after(Ty::Time, Ty::Text, "'1:2:3'"), "'01:02:03.000000'");
+        // What is none goes in as it is sent.
+        for was in [Ty::Date, Ty::DateTime, Ty::Time] {
+            assert_eq!(after(was, Ty::Text, "'abc'"), "'abc'");
+        }
     }
 
     #[test]

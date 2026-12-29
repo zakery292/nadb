@@ -51,7 +51,9 @@ const ALL = [...rows([...SETS, ...OTHERS, ...GIVEN]).flatMap((s) => TURNS.map((t
 
 module.exports = {
   name: 'presets', about: 'what a prepared SET leaves in the session; statements prepared with no database chosen', tables: ['pre_t', 'pre_y'],
-  async run({ tally, opt, named, random }) {
+  async run({ tally, opt, named: all, random }) {
+    // (A database of its own: it drops it, and the parts that run beside it use {db}.)
+    const named = (q) => all(q.replaceAll('{db}', '{db}_own'));
     for (const [n, [[sql, vals], turn, after, before]] of ALL.entries()) for (const [w, way] of ['named', 'binary'].entries()) {
       const place = `${n}.${w}`;
       if (opt.at && opt.at.join('.') !== place) continue;
@@ -73,7 +75,7 @@ async function play(sql, vals, turn, after, before, way, at, named, opt) {
   const c = await new Server(at, opt[at], undefined).open(), out = [];
   const ask = (q, v) => c.ask(named(q), v);
   try {
-    for (const q of ['CREATE DATABASE IF NOT EXISTS {db}_pre', 'DROP VIEW IF EXISTS {db}.pre_w, {db}_pre.pre_w', 'DROP TABLE IF EXISTS {db}.pre_t, {db}_pre.pre_t, {db}.pre_y, {db}_pre.pre_y', 'CREATE TABLE {db}.pre_t (id INT PRIMARY KEY AUTO_INCREMENT, v VARCHAR(20))', "INSERT INTO {db}.pre_t VALUES (1, 'one')", 'CREATE TABLE {db}_pre.pre_t LIKE {db}.pre_t', "INSERT INTO {db}_pre.pre_t VALUES (1, 'two')",
+    for (const q of ['CREATE DATABASE IF NOT EXISTS {db}', 'CREATE DATABASE IF NOT EXISTS {db}_pre', 'DROP VIEW IF EXISTS {db}.pre_w, {db}_pre.pre_w', 'DROP TABLE IF EXISTS {db}.pre_t, {db}_pre.pre_t, {db}.pre_y, {db}_pre.pre_y', 'CREATE TABLE {db}.pre_t (id INT PRIMARY KEY AUTO_INCREMENT, v VARCHAR(20))', "INSERT INTO {db}.pre_t VALUES (1, 'one')", 'CREATE TABLE {db}_pre.pre_t LIKE {db}.pre_t', "INSERT INTO {db}_pre.pre_t VALUES (1, 'two')",
       ...(after === STATE ? ['USE {db}'] : []), 'SET sql_mode = DEFAULT, @a = 5, @b = NULL', turn[0]]) await ask(q);
     let run;
     if (way === 'named') {
@@ -94,6 +96,7 @@ async function play(sql, vals, turn, after, before, way, at, named, opt) {
   } finally {
     await ask('DROP VIEW IF EXISTS {db}.pre_w');
     await ask('DROP DATABASE IF EXISTS {db}_pre');
+    await ask('DROP DATABASE IF EXISTS {db}');
     c.close();
   }
   return out;

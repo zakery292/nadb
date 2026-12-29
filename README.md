@@ -99,17 +99,14 @@ reads everything, passwords for the console included (docs/06, part 6).
   `1.50`, puts `9.000000000000000000000000000000` into the text column `o`, MySQL `9.00`; in a number column it is
   right. The other 110 are other values, most of them with `TIME`: `WHERE IF(g = 1, ?, n) = '2024-05-06'` given
   `2024-5-6` finds a row in MySQL and none here. No change of a table is needed for it. Found 29 December 2026, next to be fixed.
-- **After a `DATE`, `DATETIME` or `TIME` column became text, a statement prepared before can write other rows.** MySQL
-  still reads the parameter as a date, nadb as plain text: `DELETE ... WHERE d <> ?` given `2024-5-6` also deleted the
-  row with `2024-05-06`, `d < ?` deleted both of two rows and MySQL none, `d = ?` found nothing. This is being
-  repaired; until then prepare such statements again after the change. Found 29 December 2026.
-- **Versions before 0.1.0 can write other rows with a prepared statement.** Three ways, all fixed. If any table
+- **Versions before 0.1.0 can write other rows with a prepared statement.** Four ways, all fixed. If any table
   was made, altered or dropped between its prepare and its run, a parameter inside `COALESCE`, `IF` or `LEAST` was taken
   as it was sent: `DELETE ... WHERE COALESCE(d, ?) = '2024-05-06'` given `2024-5-6` deleted nothing, MySQL 4 rows, and
   `DELETE ... WHERE IF(g = 1, ?, i) = 0` given `b-7` deleted 4 rows, MySQL refuses it. After `USE` it ran in the new
   database and not in the one it was prepared in. And one prepared through a view, whose column was then made a
   `VARCHAR`, gone for a moment and back, could compare texts and not numbers on a node that follows: `v <> ?` with `'007'`
-  also deleted the row with `7`. What was written so stays: look at such rows if tables changed while programs ran.
+  also deleted the row with `7`. And one prepared beside a `DATE`, `DATETIME` or `TIME` column that was then made a `VARCHAR`
+  compared texts: `DELETE ... WHERE d <> ?` given `2024-5-6` also deleted the rows of that day. What was written so stays: look at such rows if tables changed while programs ran.
 - **Versions before 29 December 2026 lost the keys on `a` in `ALTER TABLE t DROP COLUMN a, ADD COLUMN a ...`,** a
   `UNIQUE` one too, and duplicates were stored from then on. Fixed, but a lost key does not come back by itself:
   how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
