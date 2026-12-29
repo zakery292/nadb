@@ -1,8 +1,8 @@
 # Writes compared with MySQL 8.0.45 on 0.1.0
 
-Use the part, seed and round with `compare.js --repeat part/seed/round.step`.
-For oneof set `ONEOF=all`. Its numbers below omit the common step suffix
-`.1` (the table read after statement `.0`). Each id appears once even
+Use the part, seed and round with compare.js --repeat part/seed/round.step.
+For oneof set ONEOF=all. Its numbers below omit the common step suffix
+.1 (the table read after statement .0). Each id appears once even
 when more than one table differed. A second discrepancy at the same
 statement does not count as another independent fault.
 
@@ -154,11 +154,10 @@ statement does not count as another independent fault.
 
 Each line gives mode, expression, execution and all histories with
 a different result. Each applies to all three planned table changes
-(`none`, `own`, `other`). The calls precede the changes. `a>b` means
-execute first with a, then b. `before 1` and `before 2` identify which
+(none, own, other). The calls precede the changes. a>b means
+execute first with a, then b. before 1 and before 2 identify which
 call differed. The values have the names in value-order.js.
 
-```text
 loose | 'a' BETWEEN ? AND y | before 1 | date
 loose | 'a' BETWEEN y AND ? | before 1 | date
 loose | ? BETWEEN 5 AND d | before 1 | date
@@ -260,4 +259,3 @@ strict | y BETWEEN ? AND a | before 1 | empty
 strict | y BETWEEN ? AND n | before 1 | date
 strict | y BETWEEN a AND ? | before 1 | big, empty
 strict | y IN (?, 5) | before 1 | date
-```

@@ -65,7 +65,7 @@ against MySQL 8.0.45, the extra table reads found **no previously
 invisible write** in these three samples of compare.js. They did show
 the state left by 1,632 writes for which an earlier answer already differed.
 These are observations, not additional entries in the allowed list.
-[All round ids by seed](write-cases.md) include the 42 cases where
+[All round ids by seed](../compat/write-cases.txt) include the 42 cases where
 oneof got equal packets and different rows. The previous id and o check
 already found all 42, including 1234/4610, 1235/4893, 1235/17003 and
 1236/11061. A comparison between two builds can miss a fault both have.
@@ -90,7 +90,7 @@ differed from MySQL across 70 expressions. There were 144 cases of an
 extra deletion, 1,935 of too few deletions, 504 running where MySQL
 refused and 18 refusals where MySQL ran. These are calls, including
 repeated histories, not 2,601 separate causes.
-[History ids](write-cases.md#initial-executions-in-value-orderjs) identify
+[History ids](../compat/write-cases.txt) identify
 all 867 differing calls repeated for the three planned schema changes.
 
 The 26,214-expression check in both modes measured 308,556 cases
