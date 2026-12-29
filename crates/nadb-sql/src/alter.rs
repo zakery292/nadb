@@ -341,10 +341,11 @@ impl Work {
     fn fk_indexes(&mut self, before: &[(String, ForeignKey)], had: &[(String, Index)]) -> Result<(), String> {
         let all = |w: &Work, skip: Option<usize>| -> Vec<Index> { w.primary.iter().cloned().chain(w.indexes.iter().enumerate().filter(|(i, _)| Some(*i) != skip).map(|(_, (_, x))| x.clone())).collect() };
         for (n, fk) in &self.fks {
-            if all(self, None).iter().any(|ix| serves(ix, fk)) || find(before, n).is_none() {
-                continue;
-            }
-            if let Some((gone, _)) = had.iter().find(|(g, ix)| serves(ix, fk) && (if g == "PRIMARY" { self.primary.is_none() } else { find(&self.indexes, g).is_none() })) {
+            let Some(was) = find(before, n).filter(|_| !all(self, None).iter().any(|ix| serves(ix, fk))) else { continue };
+            // (Dropped, or left to a new column of the old one's name.)
+            let gone = |g: &str| if g == "PRIMARY" { self.primary.is_none() } else { find(&self.indexes, g).is_none() };
+            let served: Vec<_> = had.iter().filter(|(_, ix)| serves(ix, &before[was].1)).collect();
+            if let Some((gone, _)) = served.iter().find(|(g, _)| gone(g)).or(served.first()) {
                 return Err(format!("Cannot drop index '{}': needed in a foreign key constraint", gone));
             }
         }
@@ -374,10 +375,6 @@ impl Work {
             self.indexes.push((name, ix));
         }
         Ok(())
-    }
-
-    fn col(&self, n: &str) -> Option<usize> {
-        self.cols.iter().position(|c| c.name.eq_ignore_ascii_case(n))
     }
 
     fn sql(&self) -> String {
@@ -470,16 +467,6 @@ impl Work {
         }
     }
 
-    fn place(&mut self, c: WCol, at: Option<usize>, place: &Place) -> Result<(), String> {
-        let i = match place {
-            Place::First => 0,
-            Place::After(a) => self.col(a).ok_or_else(|| format!("Unknown column '{}' in '{}'", a, self.short))? + 1,
-            Place::Keep => at.unwrap_or(self.cols.len()),
-        };
-        self.cols.insert(i.min(self.cols.len()), c);
-        Ok(())
-    }
-
     /// `defs` added; an unnamed one gets its name in `name_checks`.
     fn add_checks(&mut self, defs: &[Check]) -> Result<(), String> {
         for c in defs {
@@ -518,92 +505,242 @@ impl Work {
         Ok(())
     }
 
-    /// A column renamed: keys and foreign keys follow; an expression that
-    /// names it (check, generated column) cannot be rewritten yet.
-    fn rename_refs(&mut self, from: &str, to: &str, exprs: &[(String, Expr)]) -> Result<(), String> {
-        self.checks_allow(from, false)?;
-        if let Some((what, _)) = exprs.iter().find(|(_, e)| mentions(e, from)) {
-            return Err(format!("renaming column '{}' named by {} is not supported yet", from, what));
-        }
-        if self.key_expr_uses(from) {
-            return Err(format!("Column '{}' has a functional index dependency and cannot be dropped or renamed.", from));
-        }
-        let fix = |ix: &mut Index| {
-            for p in &mut ix.parts {
-                if p.column.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(from)) {
-                    p.column = Some(to.to_string());
+    /// The columns once all actions on them are done. They name the columns
+    /// the table had, whatever their order, as MySQL: RENAME a TO b, RENAME b
+    /// TO a swaps two. `exprs`: what the generated columns read.
+    fn columns(&mut self, actions: &[AlterAction], exprs: &[(String, Expr)], old: &TableDef, missing: Option<(usize, String)>) -> Result<(), String> {
+        let unknown = |n: &str, short: &str| format!("Unknown column '{}' in '{}'", n, short);
+        let dropped = |n: &str| actions.iter().any(|a| matches!(a, AlterAction::DropColumn(d) if d.eq_ignore_ascii_case(n)));
+        let free = |w: &mut Work, n: &str, drop: bool, same: bool| -> Result<(), String> {
+            if exprs.iter().any(|(g, e)| !dropped(g) && mentions(e, n)) {
+                return Err(format!("Column '{}' has a generated column dependency.", n));
+            }
+            if w.key_expr_uses(n) {
+                return Err(format!("Column '{}' has a functional index dependency and cannot be dropped or renamed.", n));
+            }
+            if same { Ok(()) } else { w.checks_allow(n, drop) }
+        };
+        let mut left: Vec<&AlterAction> = actions.iter().filter(|a| matches!(a, AlterAction::Column { .. } | AlterAction::RenameColumn { .. } | AlterAction::DropColumn(_) | AlterAction::Default { .. })).collect();
+        // With the name each had (None: it is new, or stays as it is).
+        let mut new: Vec<(WCol, Option<String>)> = Vec::new();
+        let mut moved: Vec<(*const AlterAction, String)> = Vec::new();
+        for mut c in std::mem::take(&mut self.cols) {
+            let is = |n: &str| n.eq_ignore_ascii_case(&c.name);
+            if let Some(i) = left.iter().position(|a| matches!(a, AlterAction::DropColumn(n) if is(n))) {
+                left.remove(i);
+                free(self, &c.name, true, false)?;
+                continue;
+            }
+            let i = left.iter().position(|a| matches!(a, AlterAction::Column { old: Some(o), .. } if is(o)) || matches!(a, AlterAction::RenameColumn { from, .. } if is(from)));
+            match i.map(|i| left[i]) {
+                Some(AlterAction::RenameColumn { to, .. }) => {
+                    left.remove(i.expect("found"));
+                    free(self, &c.name, false, is(to))?;
+                    let was = std::mem::replace(&mut c.name, to.clone());
+                    new.push((c, Some(was)));
+                }
+                Some(a @ AlterAction::Column { def, place, .. }) => {
+                    let to = &def.columns[0];
+                    if !is(&to.name) {
+                        free(self, &c.name, false, false)?;
+                    }
+                    let to = WCol { name: to.name.clone(), src: column_src(def)?.0, origin: c.origin, auto_increment: to.auto_increment };
+                    if *place == Place::Keep {
+                        left.remove(i.expect("found"));
+                    } else {
+                        moved.push((a, c.name.clone()));
+                    }
+                    new.push((to, Some(c.name)));
+                }
+                _ => {
+                    // (A second one for it finds no column, as in MySQL.)
+                    if let Some(i) = left.iter().position(|a| matches!(a, AlterAction::Default { column, .. } if is(column))) {
+                        if let AlterAction::Default { value, .. } = left.remove(i) {
+                            c.src = set_default(&c.src, value.as_deref())?;
+                        }
+                    }
+                    new.push((c, None));
                 }
             }
-        };
-        if let Some(p) = &mut self.primary {
-            fix(p);
         }
-        for (_, ix) in &mut self.indexes {
-            fix(ix);
-        }
-        for (_, fk) in &mut self.fks {
-            for c in &mut fk.columns {
-                if c.eq_ignore_ascii_case(from) {
-                    *c = to.to_string();
+        // Those that say where they go, and the new ones, one after the other.
+        for &a in &left {
+            let (c, was, place) = match a {
+                AlterAction::Column { old: None, def, place } => {
+                    let c = &def.columns[0];
+                    (WCol { name: c.name.clone(), src: column_src(def)?.0, origin: None, auto_increment: c.auto_increment }, None, place)
                 }
+                AlterAction::Column { old: Some(o), place, .. } => {
+                    let was = moved.iter().find(|(m, _)| std::ptr::eq(*m, a)).map(|(_, n)| n);
+                    let i = new.iter().position(|(_, w)| w.is_some() && w.as_ref() == was).ok_or_else(|| unknown(o, &self.short))?;
+                    let (c, was) = new.remove(i);
+                    (c, was, place)
+                }
+                AlterAction::RenameColumn { from, .. } => return Err(unknown(from, &self.short)),
+                _ => continue,
+            };
+            let at = match place {
+                Place::First => 0,
+                Place::After(a) => new.iter().position(|(c, _)| c.name.eq_ignore_ascii_case(a)).ok_or_else(|| unknown(a, &self.short))? + 1,
+                Place::Keep => new.len(),
+            };
+            new.insert(at, (c, was));
+        }
+        if let Some(AlterAction::Default { column, .. }) = left.iter().find(|a| matches!(a, AlterAction::Default { .. })) {
+            return Err(unknown(column, &self.short));
+        }
+        if new.is_empty() {
+            return Err("You can't delete all columns with ALTER TABLE; use DROP TABLE instead".into());
+        }
+        let gone = actions.iter().enumerate().find_map(|(at, a)| match a {
+            AlterAction::DropColumn(n) if left.iter().any(|l| std::ptr::eq(*l, a)) => Some((at, cant_drop(n))),
+            _ => None,
+        });
+        if let Some((_, e)) = gone.into_iter().chain(missing).min() {
+            return Err(e);
+        }
+        for (i, (c, _)) in new.iter().enumerate() {
+            if new[..i].iter().any(|(x, _)| x.name.eq_ignore_ascii_case(&c.name)) {
+                return Err(format!("Duplicate column name '{}'", c.name));
+            }
+        }
+        // A key follows its column's name: to the column renamed, or to a new
+        // one that has the name of one dropped (the first there is, as MySQL).
+        for ix in self.primary.iter_mut().chain(self.indexes.iter_mut().map(|(_, ix)| ix)) {
+            let mut parts = Vec::with_capacity(ix.parts.len());
+            for mut p in ix.parts.drain(..) {
+                if let Some(n) = &p.column {
+                    let Some((c, was)) = new.iter().find(|(c, was)| was.as_ref().unwrap_or(&c.name).eq_ignore_ascii_case(n)) else { continue };
+                    if was.is_some() || c.origin.is_none() {
+                        p.prefix = prefix_in(old, n, p.prefix, c)?;
+                    }
+                    p.column = Some(c.name.clone());
+                }
+                parts.push(p);
+            }
+            ix.parts = parts;
+        }
+        self.primary = self.primary.take().filter(|p| !p.parts.is_empty());
+        self.indexes.retain(|(_, ix)| !ix.parts.is_empty());
+        // A foreign key only to the column it had.
+        let now = |n: &str| new.iter().find(|(c, _)| c.origin.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(n))).map(|(c, _)| c.name.clone());
+        for (name, fk) in &mut self.fks {
+            for c in &mut fk.columns {
+                *c = now(c).ok_or_else(|| format!("Cannot drop column '{}': needed in a foreign key constraint '{}'", c, name))?;
             }
             // (One that refers to the table itself.)
-            let own = fk.ref_table.eq_ignore_ascii_case(if fk.ref_table.contains('.') { &self.full } else { &self.short });
-            for c in fk.ref_columns.iter_mut().filter(|c| own && c.eq_ignore_ascii_case(from)) {
-                *c = to.to_string();
+            if fk.ref_table.eq_ignore_ascii_case(if fk.ref_table.contains('.') { &self.full } else { &self.short }) {
+                for c in &mut fk.ref_columns {
+                    *c = now(c).unwrap_or_else(|| c.clone());
+                }
             }
+        }
+        self.cols = new.into_iter().map(|(c, _)| c).collect();
+        Ok(())
+    }
+
+    /// The keys a column brings itself (PRIMARY KEY, UNIQUE behind its type).
+    fn keys_behind(&mut self, def: &CreateTable) -> Result<(), String> {
+        let n = &def.columns[0].name;
+        let (_, primary, unique) = column_src(def)?;
+        if primary && self.primary.replace(single(IndexKind::Primary, n)).is_some() {
+            return Err("Multiple primary key defined".into());
+        }
+        if unique {
+            let ix = single(IndexKind::Unique, n);
+            self.indexes.push((key_name(&ix, &self.indexes), ix));
         }
         Ok(())
     }
 
-    fn apply(&mut self, a: &AlterAction, exprs: &[(String, Expr)]) -> Result<(), String> {
+    /// The indexes and constraints that go, and the indexes that get another
+    /// name: all by the names they had.
+    /// The answer: the first one that is not there, and which action it was
+    /// (what is wrong with the columns is told before it).
+    fn drops(&mut self, actions: &[AlterAction]) -> Result<Option<(usize, String)>, String> {
+        let mut missing = None;
+        let mut renamed: Vec<(usize, &String)> = Vec::new();
+        for (at, a) in actions.iter().enumerate() {
+            match a {
+                AlterAction::DropIndex(n) if !n.eq_ignore_ascii_case("PRIMARY") => {
+                    match find(&self.indexes, n) {
+                        Some(i) => drop(self.indexes.remove(i)),
+                        None => missing = missing.or(Some((at, cant_drop(n)))),
+                    }
+                }
+                AlterAction::DropPrimary | AlterAction::DropIndex(_) => {
+                    if self.primary.take().is_none() {
+                        missing = missing.or(Some((at, cant_drop("PRIMARY"))));
+                    }
+                }
+                AlterAction::DropForeignKey(n) => {
+                    match find(&self.fks, n) {
+                        Some(i) => drop(self.fks.remove(i)),
+                        None => missing = missing.or(Some((at, cant_drop(n)))),
+                    }
+                }
+                AlterAction::DropConstraint(n) => {
+                    if let Some(i) = find(&self.fks, n) {
+                        self.fks.remove(i);
+                    } else if let Some(i) = find(&self.checks, n) {
+                        self.checks.remove(i);
+                    } else if let Some(i) = find(&self.indexes, n).filter(|i| self.indexes[*i].1.kind == IndexKind::Unique) {
+                        self.indexes.remove(i);
+                    } else {
+                        return Err(format!("Constraint '{}' does not exist.", n));
+                    }
+                }
+                AlterAction::DropCheck(n) => {
+                    let i = find(&self.checks, n).ok_or_else(|| format!("Check constraint '{}' is not found in the table.", n))?;
+                    self.checks.remove(i);
+                }
+                _ => {}
+            }
+        }
+        for a in actions {
+            if let AlterAction::RenameIndex { from, to } = a {
+                let Some(i) = find(&self.indexes, from) else {
+                    missing = missing.or(Some((actions.len(), format!("Key '{}' doesn't exist in table '{}'", from, self.short))));
+                    continue;
+                };
+                if to.eq_ignore_ascii_case("PRIMARY") {
+                    return Err(format!("Duplicate key name '{}'", to));
+                }
+                renamed.push((i, to));
+            }
+        }
+        for (i, to) in renamed {
+            if let Some(m) = self.made.iter_mut().find(|m| m.eq_ignore_ascii_case(&self.indexes[i].0)) {
+                m.clone_from(to);
+            }
+            self.indexes[i].0.clone_from(to);
+        }
+        for (i, (n, _)) in self.indexes.iter().enumerate() {
+            if find(&self.indexes[..i], n).is_some() {
+                return Err(format!("Duplicate key name '{}'", n));
+            }
+        }
+        Ok(missing)
+    }
+
+    /// All actions, in MySQL's order: what goes, the columns, what is new.
+    fn apply_all(&mut self, actions: &[AlterAction], exprs: &[(String, Expr)], old: &TableDef) -> Result<(), String> {
+        let missing = self.drops(actions)?;
+        for a in actions.iter().filter(|a| matches!(a, AlterAction::TableOption(..) | AlterAction::Convert { .. })) {
+            self.apply(a)?;
+        }
+        self.columns(actions, exprs, old, missing)?;
+        actions.iter().filter(|a| !matches!(a, AlterAction::TableOption(..) | AlterAction::Convert { .. })).try_for_each(|a| self.apply(a))
+    }
+
+    fn apply(&mut self, a: &AlterAction) -> Result<(), String> {
         match a {
-            AlterAction::Column { old, def, place } => {
-                let c = &def.columns[0];
+            AlterAction::Column { def, .. } => {
                 self.add_checks(&def.checks)?;
-                let (src, primary, unique) = strip_inline(&def.elements.first().map(|(_, s)| s.clone()).unwrap_or_default())?;
-                if primary {
-                    let same = self.primary.as_ref().is_some_and(|p| p.parts.len() == 1 && p.parts[0].column.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(old.as_deref().unwrap_or(&c.name))));
-                    if self.primary.is_some() && !same {
-                        return Err("Multiple primary key defined".into());
-                    }
-                    self.primary = Some(single(IndexKind::Primary, old.as_deref().unwrap_or(&c.name)));
-                }
-                if unique {
-                    let col = old.as_deref().unwrap_or(&c.name);
-                    let has = self.indexes.iter().any(|(_, ix)| ix.kind == IndexKind::Unique && ix.parts.len() == 1 && ix.parts[0].column.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(col)));
-                    if !has {
-                        let ix = single(IndexKind::Unique, col);
-                        let name = key_name(&single(IndexKind::Unique, &c.name), &self.indexes);
-                        self.indexes.push((name, ix));
-                    }
-                }
-                match old {
-                    None => {
-                        if self.col(&c.name).is_some() {
-                            return Err(format!("Duplicate column name '{}'", c.name));
-                        }
-                        self.place(WCol { name: c.name.clone(), src, origin: None, auto_increment: c.auto_increment }, None, place)?;
-                    }
-                    Some(o) => {
-                        let i = self.col(o).ok_or_else(|| format!("Unknown column '{}' in '{}'", o, self.short))?;
-                        if let Some(j) = self.col(&c.name) {
-                            if j != i {
-                                return Err(format!("Duplicate column name '{}'", c.name));
-                            }
-                        }
-                        let was = self.cols.remove(i);
-                        if !was.name.eq_ignore_ascii_case(&c.name) {
-                            self.rename_refs(&was.name, &c.name, exprs)?;
-                        }
-                        self.place(WCol { name: c.name.clone(), src, origin: was.origin, auto_increment: c.auto_increment }, Some(i), place)?;
-                    }
-                }
+                self.keys_behind(def)?;
             }
-            AlterAction::Default { column, value } => {
-                let i = self.col(column).ok_or_else(|| format!("Unknown column '{}' in '{}'", column, self.short))?;
-                self.cols[i].src = set_default(&self.cols[i].src, value.as_deref())?;
-            }
+            // (Done by `drops` and `columns`.)
+            AlterAction::DropColumn(_) | AlterAction::RenameColumn { .. } | AlterAction::Default { .. } | AlterAction::DropIndex(_) | AlterAction::DropPrimary | AlterAction::DropForeignKey(_) | AlterAction::DropConstraint(_) | AlterAction::DropCheck(_) | AlterAction::RenameIndex { .. } => {}
             AlterAction::Hint(None) | AlterAction::ByCopy | AlterAction::Force => {}
             AlterAction::Hint(Some(e)) => return Err(e.clone()),
             AlterAction::TableOption(k, v) => {
@@ -674,81 +811,9 @@ impl Work {
                 self.set_texts_default(&charset, &collate);
             }
             AlterAction::RenameTable(_) => return Err("RENAME TO is refnames::alter_and_rename's".into()),
-            AlterAction::RenameColumn { from, to } => {
-                let i = self.col(from).ok_or_else(|| format!("Unknown column '{}' in '{}'", from, self.short))?;
-                if self.col(to).is_some_and(|j| j != i) {
-                    return Err(format!("Duplicate column name '{}'", to));
-                }
-                self.rename_refs(&self.cols[i].name.clone(), to, exprs)?;
-                self.cols[i].name = to.clone();
-            }
-            AlterAction::DropColumn(n) => {
-                let i = self.col(n).ok_or_else(|| cant_drop(n))?;
-                self.checks_allow(n, true)?;
-                if let Some((what, _)) = exprs.iter().find(|(_, e)| mentions(e, n)) {
-                    return Err(format!("Cannot drop column '{}': it is used by {}", n, what));
-                }
-                if let Some((fk, _)) = self.fks.iter().find(|(_, f)| f.columns.iter().any(|c| c.eq_ignore_ascii_case(n))) {
-                    return Err(format!("Cannot drop column '{}': needed in a foreign key constraint '{}'", n, fk));
-                }
-                if self.key_expr_uses(n) {
-                    return Err(format!("Column '{}' has a functional index dependency and cannot be dropped or renamed.", n));
-                }
-                let used = |ix: &Index| ix.parts.iter().any(|p| p.column.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(n)));
-                if self.primary.as_ref().is_some_and(used) {
-                    return Err(format!("dropping primary key column '{}' is not supported yet: change the primary key first", n));
-                }
-                // As MySQL: the column leaves every key; a key left empty goes.
-                for (_, ix) in &mut self.indexes {
-                    ix.parts.retain(|p| !p.column.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(n)));
-                }
-                self.indexes.retain(|(_, ix)| !ix.parts.is_empty());
-                self.cols.remove(i);
-                if self.cols.is_empty() {
-                    return Err("You can't delete all columns with ALTER TABLE; use DROP TABLE instead".into());
-                }
-            }
-            AlterAction::DropIndex(n) => {
-                if n.eq_ignore_ascii_case("PRIMARY") {
-                    return self.apply(&AlterAction::DropPrimary, exprs);
-                }
-                let i = find(&self.indexes, n).ok_or_else(|| cant_drop(n))?;
-                self.indexes.remove(i);
-            }
-            AlterAction::DropForeignKey(n) => {
-                let i = find(&self.fks, n).ok_or_else(|| cant_drop(n))?;
-                self.fks.remove(i);
-            }
-            AlterAction::DropPrimary => {
-                if self.primary.take().is_none() {
-                    return Err(cant_drop("PRIMARY"));
-                }
-            }
-            AlterAction::DropConstraint(n) => {
-                if let Some(i) = find(&self.fks, n) {
-                    self.fks.remove(i);
-                } else if let Some(i) = find(&self.checks, n) {
-                    self.checks.remove(i);
-                } else if let Some(i) = find(&self.indexes, n).filter(|i| self.indexes[*i].1.kind == IndexKind::Unique) {
-                    self.indexes.remove(i);
-                } else {
-                    return Err(format!("Constraint '{}' does not exist.", n));
-                }
-            }
-            AlterAction::DropCheck(n) => {
-                let i = find(&self.checks, n).ok_or_else(|| format!("Check constraint '{}' is not found in the table.", n))?;
-                self.checks.remove(i);
-            }
             AlterAction::Enforce { check, name, enforced } => {
                 let i = find(&self.checks, name).ok_or_else(|| if *check { format!("Check constraint '{}' is not found in the table.", name) } else { format!("Constraint '{}' does not exist.", name) })?;
                 self.checks[i].1.enforced = *enforced;
-            }
-            AlterAction::RenameIndex { from, to } => {
-                let i = find(&self.indexes, from).ok_or_else(|| format!("Key '{}' doesn't exist in table '{}'", from, self.short))?;
-                if find(&self.indexes, to).is_some_and(|j| j != i) || to.eq_ignore_ascii_case("PRIMARY") {
-                    return Err(format!("Duplicate key name '{}'", to));
-                }
-                self.indexes[i].0 = to.clone();
             }
             AlterAction::ShowIndex { name, visible } => {
                 if !visible && name.eq_ignore_ascii_case("PRIMARY") && self.primary.is_some() {
@@ -792,6 +857,49 @@ impl Work {
         }
         Ok(())
     }
+}
+
+/// A column's text without its own keys, and whether it was a PRIMARY and a
+/// UNIQUE one.
+fn column_src(def: &CreateTable) -> Result<(String, bool, bool), String> {
+    strip_inline(def.elements.first().map_or("", |(_, s)| s))
+}
+
+/// The prefix of a key on `n`, a column of `old`, now that `c` is in its
+/// place: MySQL keeps the length the key had, or the whole column's.
+fn prefix_in(old: &TableDef, n: &str, prefix: Option<u32>, c: &WCol) -> Result<Option<u32>, String> {
+    let (Some(at), Some(ast)) = (old.column(n), column_ast(&c.name, &c.src)) else { return Ok(prefix) };
+    let kind = |t| Kind::from_type(t, crate::value::TextMode::default());
+    // (A text or bytes: its length, if it has one.)
+    let length = |k: &Kind| match k {
+        Kind::Text { members: None, max_chars, .. } => Some(*max_chars),
+        Kind::Bytes { max, .. } => Some(max.filter(|m| *m < 65_535).map(|m| m as u32)),
+        _ => None,
+    };
+    let to = kind(&ast.ty);
+    if c.origin.is_some() {
+        return Ok(prefix.filter(|p| length(&to).is_some_and(|l| l.is_none_or(|l| l > *p))));
+    }
+    let was = &old.columns[at];
+    let len = match &was.kind {
+        Kind::Text { members: Some(_), .. } => return Ok(None),
+        k => match (prefix, length(k)) {
+            (Some(p), _) => p,
+            (None, Some(l)) => l.unwrap_or(0),
+            (None, None) => crate::query::explain::part_len(old, &Part { col: at, prefix: None, desc: false }) - u32::from(was.nullable),
+        },
+    };
+    let fits = match length(&to) {
+        Some(None) => return Ok(Some(len)),
+        Some(Some(l)) if l > len => return Ok(Some(len)),
+        Some(Some(l)) => l == len,
+        None => {
+            let mut now = old.clone();
+            (now.columns[at].kind, now.columns[at].stamp, now.columns[at].nullable) = (to, ast.ty.base == Base::Timestamp, false);
+            crate::query::explain::part_len(&now, &Part { col: at, prefix: None, desc: false }) == len
+        }
+    };
+    if fits { Ok(None) } else { Err("Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys".into()) }
 }
 
 /// A NOT NULL column added to rows that have no value for it: MySQL's
@@ -842,7 +950,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let before_fks = w.fks.clone();
     let had: Vec<(String, Index)> = w.primary.iter().map(|p| ("PRIMARY".to_string(), p.clone())).chain(w.indexes.iter().cloned()).collect();
     // Generated columns' expressions name columns too.
-    let exprs: Vec<(String, Expr)> = ct.columns.iter().filter_map(|c| c.generated.as_ref().map(|(e, _)| (format!("generated column {}", c.name), e.clone()))).collect();
+    let exprs: Vec<(String, Expr)> = ct.columns.iter().filter_map(|c| c.generated.as_ref().map(|(e, _)| (c.name.clone(), e.clone()))).collect();
     // Does it change the checks and nothing else?
     let mut checks_only = true;
     for act in &a.actions {
@@ -852,12 +960,8 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
             AlterAction::DropCheck(_) | AlterAction::Enforce { .. } | AlterAction::ByCopy => true,
             _ => false,
         };
-        w.apply(act, &exprs).map_err(|e| match act {
-            // (What MySQL says first.)
-            AlterAction::DropColumn(n) if e.starts_with("dropping primary key") => crate::fk::needed_column(cat, &old, |c| !c.eq_ignore_ascii_case(n)).err().unwrap_or(e),
-            _ => e,
-        })?;
     }
+    w.apply_all(&a.actions, &exprs, &old)?;
     w.fk_indexes(&before_fks, &had)?;
     w.name_checks();
     let sql = w.sql();
@@ -894,16 +998,17 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     }
     let counted = || altered(if by_copy { rd.count(&prefix(old.id, 0), &prefix(old.id, 1)) as u64 } else { 0 });
 
+    // A value the column cannot hold is refused now, not at the next INSERT
+    // (MySQL's 1067).
+    for act in &a.actions {
+        let AlterAction::Default { column, value: Some(_) } = act else { continue };
+        let Some(c) = new.column(column).map(|i| &new.columns[i]) else { continue };
+        crate::exec::check_default(c)?;
+    }
+
     // Only defaults change: the rows stay as they are (as MySQL, which
     // changes no row either), so a table of any size takes it at once.
     if a.actions.iter().all(|x| matches!(x, AlterAction::Default { .. } | AlterAction::Hint(_) | AlterAction::ByCopy | AlterAction::TableOption(..))) {
-        // A value the column cannot hold is refused now, not at the next
-        // INSERT (MySQL's 1067).
-        for act in &a.actions {
-            let AlterAction::Default { column, value: Some(_) } = act else { continue };
-            let Some(c) = new.column(column).map(|i| &new.columns[i]) else { continue };
-            crate::exec::check_default(c)?;
-        }
         let mut batch = Batch::default();
         let mut v = old.id.to_be_bytes().to_vec();
         v.extend_from_slice(sql.as_bytes());
@@ -996,7 +1101,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut written: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
     for (row, (_, bytes)) in rows.into_iter().enumerate() {
-        let vals = convert(&old, &new, &from, bytes, row, ctx)?;
+        let vals = convert(&old, &new, &from, bytes, (row, by_copy), ctx)?;
         put_row(&new, &vals, &mut batch, &mut seen, None)?;
         written.push(vals);
     }
@@ -1050,7 +1155,7 @@ fn referrer_error(name: &str, child: &str, e: String) -> String {
 /// One old row under the new definition: values carried by column, new
 /// columns given their default, generated ones computed, NOT NULL and the
 /// checks asked.
-fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8], row: usize, ctx: &mut Ctx) -> Result<Vec<Value>, String> {
+fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8], (row, by_copy): (usize, bool), ctx: &mut Ctx) -> Result<Vec<Value>, String> {
     let ov = row_decode(bytes, old.columns.len())?;
     let mut vals = Vec::with_capacity(new.columns.len());
     for (j, c) in new.columns.iter().enumerate() {
@@ -1102,7 +1207,10 @@ fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8],
     }
     for (ci, c) in new.columns.iter().enumerate() {
         if !c.nullable && vals[ci].is_null() {
-            return Err(format!("Invalid use of NULL value: column '{}' has NULL in existing rows", c.name));
+            return Err(match by_copy {
+                true => format!("Data truncated for column '{}' at row {}", c.name, row + 1),
+                false => format!("Invalid use of NULL value: column '{}' has NULL in existing rows", c.name),
+            });
         }
     }
     crate::checks::check_row(new, &vals, ctx)?;
@@ -1416,7 +1524,7 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
                 let mut bytes = 0;
                 let mut stopped = None;
                 for (k, v) in &page {
-                    let vals = convert(&old, &new, &c.from, v, c.rows as usize, &mut ctx)?;
+                    let vals = convert(&old, &new, &c.from, v, (c.rows as usize, c.by_copy), &mut ctx)?;
                     put_row(&new, &vals, &mut batch, &mut seen, Some(rd))?;
                     c.rows += 1;
                     bytes += v.len();
@@ -1571,6 +1679,10 @@ pub(crate) fn decimal_args<N: TryInto<u64> + Copy>(args: &[N], of: &str) -> Resu
 /// not be INVISIBLE.
 fn hidden_key(ct: &CreateTable) -> Result<(), String> {
     let primary = ct.indexes.iter().find(|i| i.kind == IndexKind::Primary);
+    let made = |c: &Column| matches!(c.generated, Some((_, false))) && (c.inline_primary || primary.is_some_and(|i| i.parts.iter().any(|p| p.column.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(&c.name)))));
+    if ct.columns.iter().any(made) {
+        return Err("'Defining a virtual generated column as primary key' is not supported for generated columns.".into());
+    }
     if primary.is_none() && ct.columns.iter().any(|c| c.inline_primary) {
         return Ok(());
     }
@@ -1785,5 +1897,182 @@ mod like_tests {
             assert_eq!(d.err(sql), want, "{}", sql);
         }
         d.ok("CREATE TABLE y (a VARCHAR(5) CHARACTER SET latin1, b TEXT CHARACTER SET utf8 COLLATE utf8mb3_bin) DEFAULT CHARACTER SET = utf8 COLLATE = utf8_general_ci");
+    }
+}
+
+/// Columns that go, come and change names in one ALTER, and their keys.
+/// (Answers of MySQL 8.0.46.)
+#[cfg(test)]
+mod column_tests {
+    use crate::testkit::{Db, NOW};
+
+    /// The columns and keys of a table: "id a | PRIMARY(id) ua(a)".
+    fn shape(d: &Db, t: &str) -> String {
+        let cat = d.cat();
+        let t = &cat.tables[t];
+        let part = |p: &crate::catalog::Part| t.columns[p.col].name.clone() + &p.prefix.map_or(String::new(), |n| format!("({})", n)) + if p.desc { " DESC" } else { "" };
+        let list = |v: &[crate::catalog::Part]| v.iter().map(part).collect::<Vec<_>>().join(",");
+        let keys = t.indexes.iter().map(|i| format!("{}{}({})", if i.unique { "*" } else { "" }, i.name, list(&i.parts)));
+        let cols = t.shown().into_iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        format!("{} | {}", cols.join(" "), (if t.hidden_key() { None } else { Some(format!("P({})", list(&t.pk))) }).into_iter().chain(keys).collect::<Vec<_>>().join(" "))
+    }
+
+    /// An ALTER in one step, or (`pieces`) copied a row at a time.
+    fn alter(d: &Db, sql: &str, pieces: bool) -> Result<(), String> {
+        if !pieces {
+            return d.run(sql).map(|_| ());
+        }
+        let small = |n| super::TEST_CHUNK_ROWS.with(|c| c.set(n));
+        small(1);
+        let r = crate::exec::execute(&Db::stmt(sql), sql, &d.cat(), d, &mut crate::eval::Ctx::new(NOW, 42), &d.s);
+        small(0);
+        d.apply(&r?.0);
+        loop {
+            small(1);
+            let step = super::step(&d.cat(), d);
+            small(0);
+            let Some(step) = step else { return Ok(()) };
+            let (b, o) = step.outcome();
+            d.apply(&b);
+            if let Some((_, Some(e))) = o.note.as_deref().and_then(super::ended) {
+                return Err(e.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_is_left_to_the_new_column() {
+        let all = "id a b c | P(id) *ua(a) kab(b,a) kba(a,b DESC)";
+        for pieces in [false, true] {
+            for (change, want) in [
+                ("DROP COLUMN a, ADD COLUMN a INT", "id b c a | P(id) *ua(a) kab(b,a) kba(a,b DESC)"),
+                ("ADD COLUMN a INT, DROP COLUMN a", "id b c a | P(id) *ua(a) kab(b,a) kba(a,b DESC)"),
+                ("DROP COLUMN a, ADD COLUMN a INT AFTER id", all),
+                ("DROP COLUMN a, ADD COLUMN a VARCHAR(30)", "id b c a | P(id) *ua(a(4)) kab(b,a(4)) kba(a(4),b DESC)"),
+                ("DROP COLUMN a, DROP COLUMN b, ADD COLUMN a INT, ADD COLUMN b INT", "id c a b | P(id) *ua(a) kab(b,a) kba(a,b DESC)"),
+                ("DROP COLUMN a, ADD COLUMN a INT, DROP KEY ua", "id b c a | P(id) kab(b,a) kba(a,b DESC)"),
+                ("DROP COLUMN a, RENAME COLUMN b TO a", "id a c | P(id) kab(a) kba(a DESC)"),
+                ("DROP COLUMN a", "id b c | P(id) kab(b) kba(b DESC)"),
+                ("RENAME COLUMN a TO b, RENAME COLUMN b TO a", "id b a c | P(id) *ua(b) kab(a,b) kba(b,a DESC)"),
+                ("CHANGE a b INT, CHANGE b a INT", "id b a c | P(id) *ua(b) kab(a,b) kba(b,a DESC)"),
+                ("RENAME COLUMN a TO x, ADD COLUMN a INT", "id x b c a | P(id) *ua(x) kab(b,x) kba(x,b DESC)"),
+                // (The first column that has, or had, the name.)
+                ("RENAME COLUMN a TO x, ADD COLUMN a INT FIRST", "a id x b c | P(id) *ua(a) kab(b,a) kba(a,b DESC)"),
+                ("MODIFY a INT AFTER b, MODIFY b INT AFTER c", "id a c b | P(id) *ua(a) kab(b,a) kba(a,b DESC)"),
+                ("DROP COLUMN a, ADD COLUMN a INT NOT NULL", "Duplicate entry '0' for key 't.ua'"),
+                ("DROP COLUMN a, ADD COLUMN a INT DEFAULT 7", "Duplicate entry '7' for key 't.ua'"),
+                ("DROP COLUMN a, ADD COLUMN a BIGINT", "Incorrect prefix key;"),
+                ("DROP COLUMN id, ADD COLUMN id INT", "Duplicate entry '0' for key 't.PRIMARY'"),
+            ] {
+                let d = Db::new();
+                d.ok("CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, c VARCHAR(20), UNIQUE KEY ua (a), KEY kab (b, a), KEY kba (a, b DESC))");
+                d.ok("INSERT INTO t VALUES (1,1,11,'x'),(2,2,12,'y'),(3,3,13,'z')");
+                match alter(&d, &format!("ALTER TABLE t {}", change), pieces) {
+                    Ok(()) => assert_eq!(shape(&d, "app.t"), want, "{} {}", change, pieces),
+                    Err(e) => {
+                        assert!(e.starts_with(want), "{} {}: {}", change, pieces, e);
+                        assert_eq!((shape(&d, "app.t").as_str(), d.q("SELECT * FROM t WHERE a=2").as_str()), (all, "2|2|12|y"), "{}", change);
+                        continue;
+                    }
+                }
+                // A value twice is refused where the UNIQUE key is there.
+                let col = want.split("*ua(").nth(1).map(|x| &x[..1]);
+                d.ok(&format!("INSERT INTO t (id, {}) VALUES (8, 77)", col.unwrap_or("c")));
+                let twice = d.run(&format!("INSERT INTO t (id, {}) VALUES (9, 77)", col.unwrap_or("c")));
+                assert_eq!(twice.is_err(), col.is_some(), "{}", change);
+            }
+        }
+    }
+
+    #[test]
+    fn the_values_go_with_the_names() {
+        for pieces in [false, true] {
+            let d = Db::new();
+            d.ok("CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, KEY ka (a))");
+            d.ok("INSERT INTO t VALUES (1,1,11),(2,2,12)");
+            alter(&d, "ALTER TABLE t RENAME COLUMN a TO b, RENAME COLUMN b TO a", pieces).unwrap();
+            assert_eq!((d.q("SELECT id,a,b FROM t"), d.q("SELECT id FROM t WHERE b=2")), ("1|11|1, 2|12|2".into(), "2".into()));
+            alter(&d, "ALTER TABLE t DROP COLUMN b, ADD COLUMN b INT DEFAULT 5", pieces).unwrap();
+            assert_eq!((d.q("SELECT id,a,b FROM t"), d.q("SELECT id FROM t WHERE b=5"), d.q("SELECT id FROM t WHERE b=2")), ("1|11|5, 2|12|5".into(), "1, 2".into(), "".into()));
+        }
+    }
+
+    #[test]
+    fn a_primary_key_loses_its_column() {
+        for pieces in [false, true] {
+            let d = Db::new();
+            d.ok("CREATE TABLE t (a INT, b INT, c INT, PRIMARY KEY (a, b))");
+            d.ok("INSERT INTO t VALUES (1,1,1),(1,2,2),(2,1,3)");
+            assert_eq!(alter(&d, "ALTER TABLE t DROP COLUMN b", pieces).unwrap_err(), "Duplicate entry '1' for key 't.PRIMARY'");
+            d.ok("DELETE FROM t WHERE c = 2");
+            alter(&d, "ALTER TABLE t DROP COLUMN b", pieces).unwrap();
+            assert_eq!(shape(&d, "app.t"), "a c | P(a)");
+            alter(&d, "ALTER TABLE t DROP COLUMN a", pieces).unwrap();
+            assert_eq!((shape(&d, "app.t"), d.q("SELECT c FROM t ORDER BY c")), ("c | ".into(), "1, 3".into()));
+        }
+    }
+
+    /// What is wrong with them, and what depends on a column.
+    #[test]
+    fn names_are_those_there_were() {
+        let d = Db::new();
+        d.ok("CREATE TABLE p (id INT PRIMARY KEY, a INT, UNIQUE KEY ua (a))");
+        d.ok("CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, g INT AS (a + 1), w INT CHECK (w > 0), v INT, KEY ka (a), KEY kb (b), KEY kv ((v + 1)), CONSTRAINT f FOREIGN KEY (b) REFERENCES p (a))");
+        for (sql, want) in [
+            ("t ADD COLUMN x INT, RENAME COLUMN x TO y", "Unknown column 'x' in 't'"),
+            ("t ADD COLUMN x INT, MODIFY x BIGINT", "Unknown column 'x' in 't'"),
+            ("t ADD COLUMN x INT, ALTER COLUMN x SET DEFAULT 5", "Unknown column 'x' in 't'"),
+            ("t ADD COLUMN x INT, DROP COLUMN x", "Can't DROP 'x'; check that column/key exists"),
+            ("t ALTER COLUMN b SET DEFAULT 5, ALTER COLUMN b SET DEFAULT 6", "Unknown column 'b' in 't'"),
+            ("t ALTER COLUMN b SET DEFAULT 'x', ADD COLUMN z INT", "Invalid default value for 'b'"),
+            ("t MODIFY id BIGINT, MODIFY id INT", "Unknown column 'id' in 't'"),
+            ("t RENAME COLUMN id TO b", "Duplicate column name 'b'"),
+            ("t MODIFY id INT PRIMARY KEY", "Multiple primary key defined"),
+            ("t DROP COLUMN a, ADD COLUMN a INT", "Column 'a' has a generated column dependency."),
+            ("t RENAME COLUMN a TO x", "Column 'a' has a generated column dependency."),
+            ("t DROP COLUMN v, ADD COLUMN v INT", "Column 'v' has a functional index dependency and cannot be dropped or renamed."),
+            ("t RENAME COLUMN w TO x", "Check constraint 't_chk_1' uses column 'w', hence column cannot be dropped or renamed."),
+            ("t DROP COLUMN b, ADD COLUMN b INT", "Cannot drop column 'b': needed in a foreign key constraint 'f'"),
+            // The key goes to the new column, and the foreign key has none.
+            ("t RENAME COLUMN b TO x, ADD COLUMN b INT FIRST", "Cannot drop index 'kb': needed in a foreign key constraint"),
+            ("p RENAME COLUMN a TO x, ADD COLUMN a INT FIRST", "Cannot drop index 'ua': needed in a foreign key constraint"),
+            // With two faults: the columns', then what is not there, then names.
+            ("t DROP KEY nope, RENAME COLUMN nope2 TO z", "Unknown column 'nope2' in 't'"),
+            ("t DROP KEY nope, RENAME COLUMN id TO b", "Can't DROP 'nope'; check that column/key exists"),
+            ("t RENAME INDEX nope3 TO x, DROP KEY nope, DROP COLUMN nope2", "Can't DROP 'nope'; check that column/key exists"),
+            ("t ADD KEY n (id), DROP KEY n", "Can't DROP 'n'; check that column/key exists"),
+            ("t ADD KEY n (id), RENAME INDEX n TO m", "Key 'n' doesn't exist in table 't'"),
+            ("p ADD COLUMN q INT AS (a), DROP PRIMARY KEY, ADD PRIMARY KEY (q)", "'Defining a virtual generated column as primary key' is not supported for generated columns."),
+        ] {
+            assert_eq!(d.err(&format!("ALTER TABLE {}", sql)), want, "{}", sql);
+        }
+        d.ok("ALTER TABLE t DROP COLUMN w, ADD COLUMN w INT, DROP COLUMN a, DROP COLUMN g, RENAME INDEX kb TO kv, RENAME INDEX kv TO kb");
+        assert!(shape(&d, "app.t").starts_with("id b v w | P(id) kv(b) "), "{}", shape(&d, "app.t"));
+        for made in ["(id INT, a INT AS (id) PRIMARY KEY)", "(id INT, a INT AS (id), PRIMARY KEY (id, a))"] {
+            assert!(d.err(&format!("CREATE TABLE v {}", made)).starts_with("'Defining a virtual generated column as primary key'"), "{}", made);
+        }
+        // (MySQL refuses this one, 1553; the new key serves as well.)
+        d.ok("ALTER TABLE p ADD UNIQUE KEY ua2 (x), DROP KEY ua, RENAME COLUMN a TO x, ADD COLUMN a INT");
+        assert_eq!(shape(&d, "app.p"), "id x a | P(id) *ua2(x)");
+    }
+
+    /// A table of an earlier version with a VIRTUAL column in its primary
+    /// key: read as before, and one ALTER puts a STORED one in its
+    /// place.
+    #[test]
+    fn a_virtual_primary_key_of_an_earlier_version() {
+        let d = Db::new();
+        d.ok("CREATE TABLE t (id INT, a INT AS (id + 1) STORED, PRIMARY KEY (a))");
+        let key = super::catalog_table_key("app.t");
+        let v = d.data()[&key].clone();
+        let sql = String::from_utf8(v[4..].to_vec()).unwrap();
+        d.put(key, [&v[..4], sql.replace("STORED", "VIRTUAL").as_bytes()].concat());
+        assert!(matches!(d.cat().tables["app.t"].columns[1].generated, Some((_, false))));
+        d.ok("INSERT INTO t (id) VALUES (1),(2)");
+        assert_eq!(d.q("SELECT id, a FROM t WHERE a = 3"), "2|3");
+        assert!(d.err("ALTER TABLE t ADD COLUMN z INT").starts_with("'Defining a virtual generated column as primary key'"));
+        assert!(d.err("ALTER TABLE t MODIFY a INT AS (id + 1) STORED").contains("Changing the STORED status"));
+        d.ok("ALTER TABLE t DROP COLUMN a, ADD COLUMN a INT AS (id + 1) STORED AFTER id, ADD COLUMN z INT");
+        assert_eq!((shape(&d, "app.t").as_str(), d.q("SELECT * FROM t WHERE a = 3").as_str()), ("id a z | P(a)", "2|3|NULL"));
     }
 }

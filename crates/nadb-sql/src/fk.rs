@@ -168,8 +168,10 @@ pub(crate) fn still_referred(before: &Catalog, after: &Catalog, (old, new): (&Ta
         if leads(&new.pk, &l.ref_cols) || new.indexes.iter().any(|x| leads(&x.parts, &l.ref_cols)) {
             continue;
         }
+        // (Dropped, or left to a new column of the old one's name.)
         let gone = |n: &str| !new.indexes.iter().any(|x| x.name.eq_ignore_ascii_case(n));
-        let of = if leads(&old.pk, &was.ref_cols) { Some("PRIMARY") } else { old.indexes.iter().find(|x| leads(&x.parts, &was.ref_cols) && gone(&x.name)).map(|x| x.name.as_str()) };
+        let led: Vec<&str> = old.indexes.iter().filter(|x| leads(&x.parts, &was.ref_cols)).map(|x| x.name.as_str()).collect();
+        let of = if leads(&old.pk, &was.ref_cols) { Some("PRIMARY") } else { led.iter().find(|n| gone(n)).or(led.first()).copied() };
         if let Some(n) = of {
             return Err(format!("Cannot drop index '{}': needed in a foreign key constraint", n));
         }

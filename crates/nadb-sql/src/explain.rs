@@ -575,7 +575,7 @@ fn where_and_more(l: &mut Line, sources: &Sources, j: usize, here: &[&Expr], pla
 
 /// The bytes MySQL counts for a key part in key_len (nadb's own keys have no
 /// fixed length): which parts are used can be read from it.
-fn part_len(t: &TableDef, p: &Part) -> u32 {
+pub(crate) fn part_len(t: &TableDef, p: &Part) -> u32 {
     let c = &t.columns[p.col];
     let digits = |n: u32| n / 9 * 4 + [0, 1, 1, 2, 2, 3, 3, 4, 4][n as usize % 9];
     let frac = |fsp: u32| fsp.div_ceil(2);
@@ -586,7 +586,7 @@ fn part_len(t: &TableDef, p: &Part) -> u32 {
         Kind::Year => 1,
         Kind::Date => 3,
         Kind::Time { fsp } => 3 + frac(u32::from(*fsp)),
-        Kind::DateTime { fsp } => 5 + frac(u32::from(*fsp)),
+        Kind::DateTime { fsp } => 5 - u32::from(c.stamp) + frac(u32::from(*fsp)),
         Kind::Bit { bits } => u32::from(*bits).div_ceil(8),
         Kind::Text { members: Some(m), .. } if m.set => match m.len() { 0..=8 => 1, 9..=16 => 2, 17..=24 => 3, 25..=32 => 4, _ => 8 },
         Kind::Text { members: Some(m), .. } => if m.len() < 256 { 1 } else { 2 },

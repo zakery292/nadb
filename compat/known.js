@@ -171,8 +171,6 @@ module.exports = [
     reason: 'UPDATE a JOIN b that sets a column of one table from a column of the other and that column too, where several rows join one: 12, 12, 12 or 12, 13, 13 or 13, 13, 13, by the order of the tables. MySQL lets its optimizer choose and gives all three; nadb goes by the order written' },
 
   // ---------- faults of nadb, what is stored or found wrongly first ----------
-  { id: 'alter-key-of-a-column-that-comes-again', open: true, receipt: 'alter-loses-a-key', part: 'alters', kind: 'wrong', sql: /^ALTER TABLE al .*((DROP COLUMN|RENAME COLUMN|CHANGE) .*ADD |ADD KEY ).*; SHOW COLUMNS FROM al$/,
-    reason: 'DROP COLUMN a, ADD COLUMN a in one ALTER: MySQL leaves the keys of the old one to the new one; nadb drops them without a word, a UNIQUE key too, and then takes a value twice' },
   { id: 'prepared-keeps-the-database', open: true, receipt: 'prepared-keeps-the-database', part: 'modes', kind: ['wrong', 'refused', 'accepted', 'code', 'done'], sql: /^USE \S+; USE \S+_two after the prepare/,
     reason: 'after USE a prepared statement reads AND WRITES the tables of the new database, in MySQL those of the database it was prepared in (DATABASE() too)' },
   { id: 'type-without-values', open: true, receipt: 'create-table-as-types', kind: 'type', when: (d) => typesAll(d, (x) => / text, no values$/.test(x)),
@@ -215,12 +213,10 @@ module.exports = [
   { id: 'json-decimal', open: true, receipt: 'json-type-of-a-decimal', part: 'fixed-json', kind: 'wrong', sql: /JSON_TYPE\(CAST\(1\.5 AS JSON\)\)/, reason: 'JSON_TYPE says DOUBLE for a DECIMAL' },
   { id: 'json-not-there', open: true, receipt: 'json-of-bytes-refused', part: 'fixed-json', kind: 'refused', sql: /JSON_ARRAY\(0x41\)/, nadb: /^ERR (1235|1064|3144) /,
     reason: 'binary data in JSON is refused' },
-  { id: 'alter-clause-by-clause', open: true, receipt: 'alter-swap-of-two-names', part: 'alters', kind: ['code', 'accepted', 'refused'], sql: /^ALTER TABLE al /,
-    // (Never the rows: those are read back after each.)
-    when: (d) => /ERR (1054|1060|1072|1091|3959|3819|1138|1265|1061|1364|1068) /.test(d.nadb + ' ' + d.mysql),
-    reason: 'several changes with one name in two of them: MySQL looks each up in the table as it was, nadb in what the changes before it made; with two faults another one is named' },
   { id: 'two-faults-group-and-having', open: true, part: 'titles', kind: 'code', sql: / GROUP BY .* HAVING /, nadb: /^ERR 1055 /, mysql: /^ERR 1054 .* in 'having clause'/,
     reason: 'an item that is not grouped, and an unknown name in HAVING' },
+  { id: 'two-faults-in-alter', open: true, part: 'alters', kind: 'code', sql: /^ALTER TABLE al [^;]*, [^;]*$/, when: (d) => /^ERR 1054 /.test(d.nadb) && /^ERR 3959 /.test(d.mysql) || /^ERR 1061 /.test(d.nadb) && /^ERR 1072 /.test(d.mysql),
+    reason: 'an ALTER with two faults, refused by both: a CHECK that names a renamed column or a name that is not there; two keys of one name or a key on no column' },
   { id: 'two-faults-in-group', open: true, part: 'titles', kind: 'code', sql: / GROUP BY [^ ]+, /, nadb: /^ERR (1052|1054) .*group statement/, mysql: /^ERR 1056 /,
     reason: 'GROUP BY of a sum, and of a name that is unknown or ambiguous' },
   { id: 'two-faults-having-and-order', open: true, part: 'titles', kind: 'code', sql: / HAVING .* ORDER BY /, nadb: /^ERR 1052 .*order clause/, mysql: /^ERR 1054 .* in 'having clause'/,

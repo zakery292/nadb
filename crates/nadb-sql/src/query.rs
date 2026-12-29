@@ -10151,7 +10151,8 @@ mod tests {
         run(&db, "INSERT INTO solo VALUES (1)").unwrap();
         run(&db, "ALTER TABLE solo CHANGE code newcode BIGINT").unwrap();
         assert!(run(&db, "INSERT INTO solo VALUES (1)").unwrap_err().contains("Duplicate entry"));
-        assert!(run(&db, "ALTER TABLE solo MODIFY newcode BIGINT PRIMARY KEY").is_ok(), "restating the same inline key is fine");
+        // (MySQL 8.0.46 refuses a key that is there already, 1068.)
+        assert_eq!(run(&db, "ALTER TABLE solo MODIFY newcode BIGINT PRIMARY KEY").unwrap_err(), "Multiple primary key defined");
         // Review (cf94b03): quoted text keeps its spacing through a rebuild.
         run(&db, "CREATE TABLE app.spaces (id INT PRIMARY KEY, txt VARCHAR(40) DEFAULT 'hello   world' COMMENT 'keep   gaps', u INT  UNIQUE  DEFAULT 7 COMMENT 'a  b')").unwrap();
         run(&db, "ALTER TABLE spaces ADD COLUMN n INT").unwrap();

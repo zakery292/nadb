@@ -176,7 +176,8 @@ folder and nowhere else, and gets at most 80% of the machine's memory
 
 - It can be repeated: with new settings, or with a new program to upgrade. It
   restarts the node only if something changed. **One machine at a time**, the next
-  once `nadb status` shows this one as up.
+  once `nadb status` shows this one as up. What to look at after an upgrade:
+  doc 10, "ALTER TABLE", "Coming from a version before".
 - It refuses, and changes nothing, if the data folder holds something that is
   not this node's, if this machine is another node or has another key, or if a
   port is in use.

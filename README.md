@@ -48,8 +48,9 @@ reads everything, passwords for the console included (docs/06, part 6).
   before is hit, but its writes go to the wrong tables. The fix is written and being tested.
 - **Change no tables while the nodes run different versions.** A following node older than 29 December 2026 types a
   prepared statement by the columns before the change: `v = ?` with `007` also finds, updates and deletes the row with `7`.
-- **`ALTER TABLE t DROP COLUMN a, ADD COLUMN a ...` in one statement loses the keys on `a`,** a `UNIQUE`
-  one too, and duplicates are stored from then on. MySQL keeps them. Look with `SHOW KEYS` after such a change.
+- **Versions before 29 December 2026 lost the keys on `a` in `ALTER TABLE t DROP COLUMN a, ADD COLUMN a ...`,** a
+  `UNIQUE` one too, and duplicates were stored from then on. Fixed, but a lost key does not come back by itself:
+  how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
 - **`TIME IN (SELECT text ...)` can find, and delete, rows that are not equal.** It compares as times, MySQL as texts.
 - **A view whose column was renamed or dropped in the table below it is not refused inside a subquery.** The missing
   name is looked up in the statement around it, so `DELETE FROM q WHERE id IN (SELECT id FROM v WHERE a = 9)` can

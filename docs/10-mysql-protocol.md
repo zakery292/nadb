@@ -377,6 +377,35 @@ nothing about how nadb does it (`bycopy.rs`). `ALTER INDEX ... INVISIBLE`:
 the index is kept and checked, and no query reads by it (`FORCE INDEX` of it is
 1176), as in MySQL.
 
+All changes of one ALTER name the columns and keys the table **had**, in whatever
+order they are written, as in MySQL: `RENAME COLUMN a TO b, RENAME COLUMN b TO a`
+swaps two names. A key follows its columns; `DROP COLUMN a, ADD COLUMN a ...`
+leaves the keys of the old `a` to the new one, a `UNIQUE` one too, and is
+refused when the new values break it (1062).
+
+**Coming from a version before 29 December 2026:**
+
+- That ALTER dropped the keys on `a` without a word (of a key over several
+  columns only `a` went), and a `UNIQUE` one then took values twice. **A lost
+  key does not come back with the upgrade.** nadb keeps no record of it, so compare
+  each table that had such an ALTER with your schema files: `SHOW KEYS FROM t`.
+  Put it back with `ALTER TABLE t ADD UNIQUE KEY ua (a)` (first `DROP KEY` it if
+  it is there with fewer columns). With values there twice this is refused
+  (1062) and changes nothing; this finds them, for a key over several columns
+  with all of them in both places:
+  `SELECT a, COUNT(*) FROM t WHERE a IS NOT NULL GROUP BY a HAVING COUNT(*) > 1`.
+- A `VIRTUAL` generated column in the primary key is refused now (3106), as in
+  MySQL. A table that has one works as before, but no other ALTER of it is
+  taken, and its `CREATE TABLE` in a dump no longer loads. After the upgrade:
+  `ALTER TABLE t DROP COLUMN a, ADD COLUMN a INT GENERATED ALWAYS AS (...) STORED
+  AFTER id` (the primary key stays on it), or write `STORED` for `VIRTUAL` in the
+  dump. (`nadb backup restore` takes such a table: it
+  loads what was stored, not statements.)
+- The Peacekeeper works an ALTER out and sends the finished rows and keys; the
+  other nodes only write them. Nodes of both versions store the same, also
+  after a restart. As long as an old one can be the Peacekeeper it can still
+  lose a key: leave such ALTERs until every node is upgraded.
+
 What changes no row takes milliseconds whatever the size of the table: other
 names for columns and indexes, new columns at the end that may be NULL and
 have no other default, or both in one ALTER (as `RENAME COLUMN a TO a_old, ADD
@@ -1015,7 +1044,7 @@ Other than MySQL:
   `@@require_secure_transport` and the like say what the node has, and `SHOW
   STATUS LIKE 'Ssl_cipher'` what the connection has (`SHOW STATUS` holds
   `Ssl_cipher` and `Ssl_version`, nothing else).
-- `ALTER TABLE` forms not run yet (read as unsupported, 1235): renaming or dropping a column a check or generated column names; adding
+- `ALTER TABLE` forms not run yet (read as unsupported, 1235): adding
   an AUTO_INCREMENT column to a table with rows.
 - `ALTER TABLE ... DISABLE|ENABLE KEYS` (in mysqldump files) is accepted and
   does nothing.
