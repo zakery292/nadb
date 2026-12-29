@@ -4,7 +4,7 @@ The id made for a row that is then undone, and what LAST_INSERT_ID(n) said, stay
 
 **Claim: the same on both.** Steps that differ: none.
 
-MySQL 8.0.46, nadb built from commit f2c3a63, 2026-12-29T01:59Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.46, nadb built from commit eaba811, 2026-12-29T02:10Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

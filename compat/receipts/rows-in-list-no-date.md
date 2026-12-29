@@ -4,7 +4,7 @@ nadb reads (d, id) IN ((..), (..)) as d = .. AND id = .. OR ..., and = refuses t
 
 **Claim: they differ: a fault of nadb, open.** Steps that differ: 3.
 
-MySQL 8.0.46, nadb built from commit f2c3a63, 2026-12-29T01:59Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.46, nadb built from commit eaba811, 2026-12-29T02:10Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

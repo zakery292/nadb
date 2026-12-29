@@ -4,7 +4,7 @@ MySQL reads the bytes of the text as another character set and shows two letters
 
 **Claim: they differ: MySQL is wrong.** Steps that differ: 2. MySQL itself gives nadb's answer of step 2 in step 3.
 
-MySQL 8.0.46, nadb built from commit f2c3a63, 2026-12-29T02:00Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.46, nadb built from commit eaba811, 2026-12-29T02:10Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

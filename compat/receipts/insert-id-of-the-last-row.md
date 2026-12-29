@@ -4,7 +4,7 @@ When no id was made, the packet carries the id of the last row in the statement,
 
 **Claim: the same on both.** Steps that differ: none.
 
-MySQL 8.0.46, nadb built from commit f2c3a63, 2026-12-29T01:59Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.46, nadb built from commit eaba811, 2026-12-29T02:10Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
