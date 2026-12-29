@@ -29,6 +29,10 @@ reads everything, passwords for the console included (docs/06, part 6).
 - **A new cluster has to be called new.** A node that starts with an empty directory cannot know
   whether it lost its data. It waits for a copy from the others and does not vote before. Every node
   of a new cluster is therefore started once with `--new-cluster` (`nadb setup` and `nadb try` do it).
+- **When two of three nodes fail at once and one of them has lost its files, the cluster waits and gives no answer,**
+  also after all three run again. A write may have been confirmed by just those two, and no node can know. Nothing is
+  thrown away: keep the directory of every node, and start each one with its own files if they are still there. There is
+  no command yet to go on with what is left, and `nadb status` does not say the reason (docs/02, part 5).
 - **Do not put a node's directory back from a copy.** Not from a backup of the files and not by
   returning a virtual machine to a snapshot: the node has then forgotten what it confirmed, and nothing
   in the directory shows it. Two leaders in one term or lost writes can follow. Start the node with an
