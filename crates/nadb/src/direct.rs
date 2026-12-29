@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 pub static HOME: OnceLock<(String, Home)> = OnceLock::new();
 
 pub struct Direct {
+    pub stream: Option<crate::stream::Input>,
     asker: Asker,
     /// A statement was given up on: it may still run.
     left: bool,
@@ -26,7 +27,7 @@ impl Direct {
     /// Some if `addr` is this node.
     pub fn to(addr: &str) -> Option<Direct> {
         let (_, home) = HOME.get().filter(|h| h.0 == addr)?;
-        Some(Direct { asker: Asker::new(home.clone()), left: false })
+        Some(Direct { stream: None, asker: Asker::new(home.clone()), left: false })
     }
 
     /// Are the named locks of this connection gone?
@@ -57,7 +58,10 @@ impl Direct {
         let until = Instant::now() + wait;
         loop {
             match answer.recv_timeout(LOOK.min(until.saturating_duration_since(Instant::now()))) {
-                Ok(a) => return Ok(a.into_string()),
+                Ok(mut a) => {
+                    self.stream = a.stream.take();
+                    return Ok(a.into_string());
+                }
                 Err(RecvTimeoutError::Timeout) if Instant::now() < until => {
                     if client.is_some_and(|c| c.gone()) {
                         self.left = true;

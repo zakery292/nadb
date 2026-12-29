@@ -59,6 +59,7 @@ mod tls;
 mod login;
 mod logtool;
 mod server;
+mod stream;
 mod direct;
 mod ansi;
 mod settings;
@@ -917,6 +918,7 @@ mod wire_tests {
 
 /// A connection for SQL frames that follows the Peacekeeper across failovers.
 pub struct SqlConn {
+    pub stream: bool,
     members: Vec<Member>,
     conn: Option<(Stream, BufReader<Stream>)>,
     /// In place of `conn`: the Peacekeeper is this node.
@@ -1000,7 +1002,7 @@ pub const LOCKS_LOST: &str = "the Peacekeeper changed: the locks this connection
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, typed_at: None, asks: false, opts: String::new(), due: None, who: String::new(), access: String::new(), temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None, at: String::new(), again: false, seen: 0, spoilt: false, looks: LOOKS, until: None, short: None, quiet_limit: Duration::from_secs(3) }
+        SqlConn { stream: false, members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, typed_at: None, asks: false, opts: String::new(), due: None, who: String::new(), access: String::new(), temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None, at: String::new(), again: false, seen: 0, spoilt: false, looks: LOOKS, until: None, short: None, quiet_limit: Duration::from_secs(3) }
     }
 
     /// For the clients of node `me`.
@@ -1053,6 +1055,7 @@ impl SqlConn {
         };
         let mut head = format!("SQL {}{} {}{}", kind, text.len(), wire_name(db), tx);
         if let Some(d) = &mut self.here {
+            if self.stream { head.push_str(" stream:1"); }
             return d.ask(&head, text, self.given.take(), self.client.as_ref());
         }
         head.push('\n');
