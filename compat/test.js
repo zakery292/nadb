@@ -956,3 +956,18 @@ test('keyed order checks only new pair reversals across all four-ID permutations
     assert.equal(assess(data(old),data(next),data(ids),'SELECT id FROM t ORDER BY id').worse, expected);
   }
 });
+
+test('group order retains each good pair despite missing, extra or duplicate rows', async () => {
+  const sql = 'SELECT COUNT(*), MIN(id) FROM oo GROUP BY g ORDER BY 2';
+  const packet = (ids,key) => ({ ...rows(ids.map(id => [1,id])), names: key ? ['id','id'] : ['COUNT(*)','MIN(id)'] });
+  for (const [a,b,m,key] of [
+    [[2,1,3,4],[1,2,4,3],[1,2,3,4,5],false],
+    [[2,1,3,4,9],[1,2,4,3,9],[1,2,3,4],false],
+    [[2,1,3,4],[1,2,4,3],[1,2,3,4,5],true],
+    [[1,1,2,3],[1,2,1,3],[1,1,2,3,4],false],
+  ]) {
+    const args = [packet(a,key),packet(b,key),packet(m,key),sql];
+    assert.equal(require('./lib/severity').assess(...args).worse,true);
+    assert.equal((await ranked(...args)).length,1);
+  }
+});
