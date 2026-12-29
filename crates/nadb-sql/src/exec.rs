@@ -3564,6 +3564,39 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
+    fn mixed_probe_returns_a_numeric_clock_in_an_enum_list() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, n DECIMAL(8,2), y YEAR, e ENUM('x','0','abc'))").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,10,2007,'x'),(2,1,2024,'x'),(3,0,2020,'x'),(4,7,2007,NULL)").unwrap();
+        let test = "NULLIF(n,y) IN (e,TIME'10:11:12')";
+        assert_eq!(rows(&db, &format!("SELECT {test} FROM t ORDER BY id")), [["0"], ["1"], ["0"], ["NULL"]]);
+        run(&db, &format!("DELETE FROM t WHERE {test}")).unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id"), [["1"], ["3"], ["4"]]);
+    }
+
+    #[test]
+    fn mixed_probe_keeps_the_packed_clock_as_text() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, h TIME)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,'10:00:00')").unwrap();
+        let sql = "SELECT MIN(NULLIF(DATE'2024-05-06', h)), MAX(NULLIF(DATE'2024-05-06', h)) FROM t";
+        let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+        let rs = crate::query::select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).unwrap();
+        assert_eq!(rows(&db, sql), [["0", "0"]]);
+        assert!(rs.columns.iter().all(|c| matches!(c.kind, None | Some(crate::value::Kind::Text { .. }))));
+        assert!(rs.rows[0].iter().all(|v| matches!(v, Value::Text(_) | Value::Bytes(_))));
+    }
+
+    #[test]
+    fn mixed_probe_compares_a_datetime_to_a_number_widened_by_a_date() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, g INT, h TIME, d DATE)").unwrap();
+        run(&db, "INSERT INTO t VALUES (4,2,NULL,'2024-05-06'),(6,2,'00:00:07','2024-05-07')").unwrap();
+        let test = "CASE WHEN g=1 THEN h WHEN id>4 THEN h ELSE d END >= IF(g=1,DATE'2024-05-06',18446744073709551615)";
+        assert_eq!(rows(&db, &format!("SELECT {test} FROM t ORDER BY id")), [["1"], ["1"]]);
+    }
+
+    #[test]
     fn unstable_temporal_case_cannot_choose_rows() {
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY, g INT, b BIT(8))").unwrap();

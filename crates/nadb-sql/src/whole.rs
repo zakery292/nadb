@@ -227,7 +227,14 @@ fn clock_constant(e: &Expr) -> bool {
 }
 
 fn rewrite(e: &Expr, sources: &Sources) -> Expr {
+    rewrite_value(e, sources, false)
+}
+
+fn rewrite_value(e: &Expr, sources: &Sources, extremum: bool) -> Expr {
     let on = |x: &Expr| rewrite(x, sources);
+    if matches!(e, Expr::Func(n, _) if matches!(n.as_str(), "min" | "max")) {
+        return children(e, &|x| rewrite_value(x, sources, true));
+    }
     // (NULLIF compares as = does, a TIME with 5 or with TIME'0:0:5.000'.)
     if let Expr::Func(n, a) = e {
         if n == "nullif" && a.len() == 2 && matches!(of(&a[0], sources), Of::Date | Of::DateTime(_) | Of::Time(_)) {
@@ -242,7 +249,10 @@ fn rewrite(e: &Expr, sources: &Sources) -> Expr {
                         if let Some((packed, clock)) = crate::dates::packed_clock(s) {
                             let clock = Expr::Cast { e: Box::new(Expr::Lit(Lit::Str(clock))), ty: "time(6)".into() };
                             let same = Expr::Binary("=".into(), Box::new(clock), Box::new(y));
-                            return Expr::Func("if".into(), vec![same, Expr::Lit(Lit::Null), Expr::Lit(Lit::Num(packed.to_string()))]);
+                            // MIN and MAX materialize text even for midnight.
+                            // Comparisons still ask for the numeric clock.
+                            let value = if extremum { Lit::Str(packed.to_string()) } else { Lit::Num(packed.to_string()) };
+                            return Expr::Func("if".into(), vec![same, Expr::Lit(Lit::Null), Expr::Lit(value)]);
                         }
                     }
                 }

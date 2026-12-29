@@ -2546,7 +2546,8 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                         // string. An invalid day becomes the zero date.
                         let parts = a.get(1..).unwrap_or_default();
                         let number = |x: &Expr| matches!(x, Expr::Cast { ty, e } if ty == "char" && num_kind(e, sources).is_some());
-                        if !parts.iter().any(year) && !(parts.iter().any(number) && !parts.iter().any(|v| date_kind(v, sources).is_some())) {
+                        let literal = |x: &Expr| matches!(x, Expr::Cast { ty, e } if ty == "char" && matches!(**e, Expr::Lit(Lit::Num(_))));
+                        if !parts.iter().any(year) && !parts.iter().any(literal) && !(parts.iter().any(number) && !parts.iter().any(|v| date_kind(v, sources).is_some())) {
                             zero = Lit::Null;
                         }
                         as_clock = parts.iter().any(clock) && parts.iter().any(year);
@@ -3104,6 +3105,9 @@ fn time_pair(eq: bool, a: Expr, fsp: u8, b: Expr, kb: Option<Kind>, sources: &So
     let number = match &b {
         Expr::Lit(Lit::Num(_)) => true,
         Expr::Cast { ty, .. } => matches!(crate::eval::cast_kind(ty), Some(Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. })),
+        // An IN list with an ENUM is expanded into equalities. A
+        // numeric NULLIF still compares the full HHMMSS in each one.
+        Expr::Func(n, args) if n == "nullif" => args.first().is_some_and(|x| date_kind(x, sources).is_none() && num_kind(x, sources).is_some()),
         b if subkinds::is_number(b) => true,
         Expr::Binary(o, ..) => matches!(o.as_str(), "+" | "-" | "*" | "/" | "%" | "div" | "mod"),
         Expr::Unary(o, _) => *o == "-",
