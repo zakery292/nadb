@@ -165,8 +165,10 @@ impl Typed {
                 self.at = Some(now);
                 write(p, &mut self.held, sent, &lits, again)
             }
+            // (Not typed: maybe only because this node does not have the last
+            // change yet, a column that is back. So that is asked as well.)
             _ => {
-                self.at = None;
+                self.at = Some(now);
                 lits
             }
         })
