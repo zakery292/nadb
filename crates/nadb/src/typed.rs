@@ -257,7 +257,7 @@ impl Typed {
                     again = true;
                     let held = self.held.get_or_insert_with(|| p.iter().map(|p| p.ty).collect());
                     for ((new, old), held) in types.iter_mut().flatten().zip(p).zip(held) {
-                        new.dated = old.dated.or(Some(old.ty)).filter(|t| moment(*t) && moment(*held) && !moment(new.ty) && new.at == At::Compare);
+                        new.dated = old.dated.or(Some(old.ty)).filter(|t| moment(*t) && moment(*held) && !moment(new.ty) && matches!(new.at, At::Compare | At::Range));
                     }
                 } else {
                     // (Another table changed, maybe while the statement was sent.)

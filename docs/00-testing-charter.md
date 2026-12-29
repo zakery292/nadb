@@ -58,6 +58,29 @@ emptied, to be filled from the others.
 4. Test code lives beside the code it tests, and the simulator is part of the product, not an add-on.
 5. A separate build box runs the long jobs: nightly simulation, fuzzing, Jepsen-style runs, benchmarks.
 
+## INSERT checks at the server boundary
+
+A test calling `exec::execute` alone cannot establish what happens on the MySQL port.
+For `INSERT ... VALUES`, exercise the port with a small insert and again with at least
+256 literal rows. Verify which path actually ran. The server discards preparation on
+a catalog change or in a transaction. An error in preparation can also send the
+statement down the serial path. `INSERT ... SELECT` uses the statement path.
+
+| Rule | Statement through `execute` | Server chunks through `insert_rows` | Parallel `prepare_insert` and commit |
+|---|---|---|---|
+| Locking subqueries | `refuse_lock_in_write` checks the entire statement | No such check in this entry point | Checks before preparing, but the server may fall back to chunks |
+| Statement context | `begin` resets saved state and clears the comparison column separately | Fresh server context, `session` keeps state across chunks. No explicit comparison column reset | Private worker contexts. No statement-wide reset of the comparison column |
+| Strict comparisons, zero dates and division by zero | Sets strictness and session modes. Maps strict comparison errors to write errors | Sets session and digits, but omits the strict comparison guard and error mapping on direct entry | Worker sets digits and time zone, omits the strict comparison guard. Division by zero requires serial evaluation |
+| Warnings and last insert ID | Collects context warnings and ID after the statement | Server accumulates row outcomes and drains context warnings once after the last chunk | Preparation can decline rows with warnings or an unresolved auto increment. Commit resolves duplicates against live data |
+| Generated columns, CHECK and foreign keys | VALUES uses the row writer | Generates and checks each row, including foreign keys when enabled | Generates and checks rows. Falls back for checked foreign keys and ignored CHECK violations |
+| Grants and row policies | Caller checks privileges. Policy entry wraps execution, and `follow` handles schema changes | Server checks privileges before dispatch. The row writer enters policy context and checks inserted rows | Same server admission. Uses the planning catalog and checks new rows through the policy gate |
+| ALTER copying the table | Checks the finished batch | Server checks the batch before proposing it | Same server check |
+| Triggers | No SQL trigger support | Same | Same |
+
+Trace in `nadb-sql/src/exec.rs` from `execute_made`, `insert_beside`, `prepare_insert` and
+`prepare_row`. In `nadb/src/server.rs` follow `SqlOpts::check`, `prepare_on_threads`,
+the two INSERT branches in the write loop and `refuse_while_copying`.
+
 ## Power cuts and disk errors (T4, as built)
 
 `kill -9` keeps the kernel's page cache, so it says nothing about a power

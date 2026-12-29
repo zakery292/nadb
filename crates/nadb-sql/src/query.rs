@@ -2474,7 +2474,31 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
         }
         Expr::Between { e, lo, hi, not } => {
             let (mut e, mut lo, mut hi) = (go(e)?, go(lo)?, go(hi)?);
-            if is_time(&e) || is_time(&lo) && is_time(&hi) {
+            // A text column beside a DATE or DATETIME calls for a comparison
+            // of moments, even if the date is a bound. Parse each row separately.
+            let text = |x: &Expr| match x {
+                Expr::Lit(Lit::Str(_)) => true,
+                Expr::Col(..) => cell_of(x, sources).is_some_and(|(s, c)| matches!(sources[s].def.columns[c].kind, Kind::Text { members: None, .. })),
+                _ => false,
+            };
+            let operands = [&e, &lo, &hi];
+            let text_and_date = operands.iter().any(|x| matches!(x, Expr::Col(..)) && text(x)) && operands.iter().any(|x| kind(x).is_some());
+            if text_and_date && operands.iter().any(|x| kind(x).is_none() && num_kind(x, sources).is_some()) {
+                // When the third operand is numeric, compare the date's digits
+                // with the number at the start of the text.
+                let numeric = |x| if text(&x) { Expr::Func(crate::eval::READ_AS_DOUBLE.into(), vec![x]) } else { number(x) };
+                (e, lo, hi) = (numeric(e), numeric(lo), numeric(hi));
+            } else if text_and_date && operands.iter().all(|x| kind(x).is_some() || text(x) || matches!(x, Expr::Lit(Lit::Null))) {
+                let moment = |x: Expr| {
+                    if text(&x) {
+                        let how = if STRICT_WRITE.get() { Lit::Str(crate::dates::STRICT.into()) } else { Lit::Bool(true) };
+                        Ok(Expr::Func(crate::dates::FIT.into(), vec![x, Expr::Lit(Lit::Num("6".into())), Expr::Lit(how)]))
+                    } else {
+                        fit(x, &Kind::DateTime { fsp: 6 })
+                    }
+                };
+                (e, lo, hi) = (moment(e)?, moment(lo)?, moment(hi)?);
+            } else if is_time(&e) || is_time(&lo) && is_time(&hi) {
                 if let Some(all) = as_times([&e, &lo, &hi].into_iter(), sources) {
                     [e, lo, hi] = all.try_into().expect("three");
                 }

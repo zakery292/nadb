@@ -771,6 +771,14 @@ read as a whole number and a DOUBLE can keep its fraction. A parameter in
 To compare the same sequence of values on two servers, prepare once on each
 and execute the values in the same order, including any intervening DDL.
 
+In a `BETWEEN` with a text column and a `DATE` or `DATETIME`, a third text
+or date calls for comparing all three as moments, to the microsecond. A date
+alone means midnight. A numeric third operand instead compares the digits of
+the date with the number that starts the text. This applies whichever of the
+three is a parameter. A date sent after a number can change a range parameter
+back to a date. When the table changes, a text that cannot be read as the
+previous date can make the parameter a text again.
+
 **A kept statement keeps the types of its prepare when the table changes**, as in
 MySQL. Prepared beside an INT, `v = ?` with the text '007' still finds both '7'
 and '007', and an UPDATE or DELETE writes both, after `ALTER TABLE ... MODIFY v
