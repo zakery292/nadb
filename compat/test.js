@@ -440,3 +440,37 @@ test('scripted writes check the rows on an equal packet', async () => {
     }
   } finally { Object.assign(Server.prototype, save); }
 });
+
+// A predicate rule cannot prove what any other column should contain.
+const readBt = 'SELECT * FROM bt ORDER BY id';
+const bt = o => ({ names: ['id', 'h', 'o'], types: ['int', 'time', 'text'], rows: [[1, '01:02:03', o]] });
+for (const [condition, rule] of [
+  ['h IN (?, ?) -- with 10203 and 5:00', 'prepared-times-in-a-list'],
+  ['h NOT BETWEEN ? AND ? -- with null and 5:00', 'between-with-null'],
+]) {
+  test('a changed o after UPDATE is independent of ' + rule, async () => {
+    const t = new Tally({ name: 'between' }, { json: true });
+    const write = "UPDATE bt SET o='x' WHERE " + condition;
+    await t.judge(write, { done: 'ok 0' }, { done: 'ok 1' }, '0.0');
+    assert.equal(t.open[rule]?.count, 1);
+    await t.judge(write + '; ' + readBt, bt('wrong'), bt('x'), '0.1');
+    assert.equal(t.fresh.length, 1);
+    assert.equal(t.open[rule].count, 1);
+    assert.equal(t.fresh[0].read, readBt);
+    assert.equal(t.fresh[0].formerly, rule);
+  });
+}
+test('a planted post-write change cannot pass as a known fault even with --allow-open', async () => {
+  const t = new Tally({ name: 'between' }, { plant: true });
+  const sql = "UPDATE bt SET o='x' WHERE h IN (?, ?); " + readBt;
+  const r = { chance: () => true, one: (...f) => f[2](), pick: a => a[0], below: () => 2 };
+  await t.judge(sql, bt('x'), bt('x'), '0.1', r);
+  assert.equal(t.planted, 1);
+  assert.equal(t.excused.length, 0);
+  assert.equal(t.missed.length, 0);
+  // Exercise the independent exit guard even if a future rule is too wide.
+  const { exitCode } = require('./compare');
+  t.excused.push({ read: readBt, id: 'between-with-null', fault: true });
+  assert.equal(exitCode([t], true), 1);
+  assert.equal(exitCode([t], false), 1);
+});
