@@ -1,4 +1,4 @@
-//! The read lease (doc nadb/read-lease, P428): a Peacekeeper may read on
+//! The read lease (docs/16-read-lease.md, P428): a Peacekeeper may read on
 //! its own only while a majority is bound to it by echoed promises.
 
 use nadb_core::{mark, Config, Input, Message, Node, NodeKind, Output, ReadProof, Role};

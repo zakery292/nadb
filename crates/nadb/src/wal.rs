@@ -432,7 +432,7 @@ fn hard_state_path(dir: &Path) -> PathBuf {
 }
 
 /// The longest promise this node may have made to a Peacekeeper, in µs
-/// (doc nadb/read-lease): 8 bytes and their checksum, replaced whole.
+/// (docs/16-read-lease.md): 8 bytes and their checksum, replaced whole.
 pub fn save_promise(dir: &Path, us: u64) -> io::Result<()> {
     let mut b = us.to_le_bytes().to_vec();
     b.extend_from_slice(&fnv64(&b).to_le_bytes());
@@ -460,7 +460,7 @@ pub fn load_promise(dir: &Path) -> io::Result<Option<u64>> {
     Ok(Some(u64::from_le_bytes(b[..8].try_into().unwrap())))
 }
 
-/// The promise a node waits out at its start (doc nadb/read-lease, b): the
+/// The promise a node waits out at its start (docs/16-read-lease.md, b): the
 /// one on disk; none for a new node. A node with data and no readable
 /// promise may have given any (the file lost, or an election timeout
 /// longer then than now), so it waits the longest one allowed: the same

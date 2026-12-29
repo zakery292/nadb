@@ -193,7 +193,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let (wal, base, log) = Wal::open(&opts.dir).unwrap_or_else(|e| die(&format!("log: {}", e)));
     crate::snapshot::settle(&opts.dir, base).unwrap_or_else(|e| die(&format!("snapshot: {}", e)));
     // The core's clock goes on while the machine is suspended (BOOTTIME):
-    // a lease must be over when it wakes (doc nadb/read-lease, e).
+    // a lease must be over when it wakes (docs/16-read-lease.md, e).
     let start = boot_us();
     let now = || boot_us().saturating_sub(start);
     let seed = random_seed();
@@ -1138,7 +1138,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             // view while the loop goes on: past the writes that wait, seeing
             // all that anyone was told of, but not past an earlier statement
             // of their own connection.
-            // Proof of leadership for reads (doc nadb/read-lease): a round to
+            // Proof of leadership for reads (docs/16-read-lease.md): a round to
             // a majority confirms the reads that came before it began; one
             // without an answer is begun again each heartbeat, and a read
             // that waits too long is given up, never answered from here.
@@ -1944,7 +1944,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // matched, a locking read, a statement of a transaction) was
                 // worked out from rows a Peacekeeper cut off may hold old:
                 // it leaves with proof of leadership after the statement ran,
-                // as a read (P477, P482; the table in nadb/read-lease).
+                // as a read (P477, P482; the table in docs/16-read-lease.md).
                 let proven = node.role() == Role::Leader && !matches!(node.read_proof(now()), nadb_core::ReadProof::Round);
                 let worked_in = node.term();
                 let answer = |reply: &crate::answer::Reply, text: String, deferred: &mut std::collections::VecDeque<(u64, crate::answer::Reply, String)>, proving: &mut Vec<Proving>| match depends_on {
@@ -2539,7 +2539,7 @@ struct Keepalive {
     /// the quorum check (review of f1afac6).
     heard: BTreeMap<NodeId, AtomicU64>,
     /// Peers proven to know the read lease's fields, by what came over
-    /// their present link to us (doc nadb/read-lease, "Wire and old
+    /// their present link to us (docs/16-read-lease.md, "Wire and old
     /// nodes"): until then they are sent nothing older nodes refuse.
     proven_new: BTreeMap<NodeId, std::sync::atomic::AtomicBool>,
     voters: usize,
@@ -3497,7 +3497,7 @@ fn client(mut stream: Stream, home: Home) {
         let _ = spare.write_all(NO_ROOM);
     }
 }
-/// A console read waiting for a round to a majority (doc nadb/read-lease).
+/// A console read waiting for a round to a majority (docs/16-read-lease.md).
 /// An answer worked out from rows, with no entry of its own: out now while
 /// a lease holds (or the voters are of a version before it), else held in
 /// `proving` for a round from after now, in this term.
@@ -4193,7 +4193,7 @@ const TX_LOST: &str = "{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\
 pub(crate) struct SqlOpts {
     /// When it came (the core's clock), and whether a round to a majority
     /// begun after that confirmed this node as Peacekeeper (a read without
-    /// a lease, doc nadb/read-lease h).
+    /// a lease, docs/16-read-lease.md h).
     came: u64,
     /// When its turn came (nothing of its connection before it) and it
     /// waited for proof: only a round begun after that confirms it.

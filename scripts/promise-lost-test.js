@@ -1,5 +1,5 @@
 // A voter that lost its promise file must not vote before the promise it
-// gave has run out (P473; the reviewer's replay on 701d594, nadb/read-lease).
+// gave has run out (P473; the reviewer's replay on 701d594, docs/16-read-lease.md).
 //   node scripts/promise-lost-test.js BINARY [PORT]
 // Three nodes here (0, 1 data; 2 witness), the peer traffic through a
 // proxy per direction. Node 0 leads with --election-ms 1000, the witness

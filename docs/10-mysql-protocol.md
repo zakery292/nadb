@@ -183,7 +183,7 @@ reads a table, and in a part that may be skipped (`CASE`, `AND`, `OR`, `WHERE`).
 A statement that does not work takes no lock.
 
 A lock is given and kept only while the Peacekeeper is sure it leads: under
-its lease (doc nadb/read-lease). When the lease ends without a new one (a
+its lease (docs/16-read-lease.md). When the lease ends without a new one (a
 Peacekeeper cut off or paused, a change of Peacekeeper), all its locks are
 gone at that moment, and every connection that held one is closed by itself,
 also one that is idle: its client sees the connection lost (2013) at once, or
