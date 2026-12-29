@@ -72,6 +72,8 @@ attached to each release.
   `2024-5-6` finds a row in MySQL and none here. No change of a table is needed for it. These counts are from 0.1.0.
   In a kept `JSON_ARRAY(?)`, a date text after a number can give just the year as a number. In a kept
   `IF(g = 1, ?, i)` a decimal sent as text can give the right values with a DOUBLE column type instead of DECIMAL(30).
+  In a kept `TIMEDIFF(c, ?)`, with a TIME column, sending a datetime and then a time can give a
+  difference where MySQL gives NULL. A text parameter in a nested CASE can also take the wrong WHEN arm.
 - **A date or time column compared with what is no date or time can empty the table, at the default settings.** On a
   `DATE` or `DATETIME`, `DELETE FROM t WHERE d > -1`, `d <> -1`, `d <> 1.5`, `d <> TRUE` or `d > 20240231` deleted every
   row; on a `TIME`, `v < 'x'`, `v <> '25:61:00'`, `v < 8400000` or `v <> 6000` (there is no minute 60). MySQL refuses each

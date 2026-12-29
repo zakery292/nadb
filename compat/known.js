@@ -278,6 +278,11 @@ module.exports = [
   { id: 'parameter-if-after-number', open: true, part: 'params', kind: 'type', sql: /^SELECT id, IF\(g = 1, \?, i\) v FROM ya WHERE i IN \(\?, \?\) ORDER BY id   -- with \["-?\d+\.\d+"/,
     nadb: /^v double$/, mysql: /^v decimal\(30\)$/,
     reason: 'a decimal sent as text to a kept IF beside an INT can give a DOUBLE column here where MySQL reports DECIMAL(30)' },
+  { id: 'parameter-timediff-after-datetime', open: true, part: 'params', kind: 'wrong',
+    sql: /^SELECT id, TIMEDIFF\(c, \?\) v FROM ya WHERE t < \? ORDER BY id   -- with \["10:20:30\.5","\d{4}-\d\d-\d\d"\]$/,
+    // ya.c runs from 00:15 to 08:15 in steps of one hour.
+    when: d => every(d, c => c.column === 'v' && c.mysql === null && /^-(0[2-9]|10):05:30\.500000$/.test(c.nadb)),
+    reason: 'after a datetime in a kept TIMEDIFF beside a TIME, nadb can subtract a time where MySQL gives NULL' },
   { id: 'parameter-json-date-after-number', open: true, part: 'params', kind: 'wrong', sql: /^SELECT id, JSON_ARRAY\(\?\) v FROM ya .* -- with \["\d{4}-\d\d-\d\d"/,
     when: (d, sql) => {
       const date = sql.match(/ -- with \["(\d{4}-\d\d-\d\d)"/)[1];
@@ -312,6 +317,10 @@ module.exports = [
   { id: 'oneof-numeric-parameter', open: true, part: 'oneof', kind: ['wrong', 'digits'], sql: / -- with \[.*"/,
     when: oneOfResult((_, s) => oneOfNumber(s) && /SELECT (?:MIN\(|COUNT\(|id, DENSE_RANK)|GROUP BY |ORDER BY (?:IF|CASE)|JOIN op ON | IN \(/.test(s)),
     reason: 'a text parameter beside a number can be compared, grouped or displayed with a different conversion' },
+  { id: 'oneof-nested-case-parameter', open: true, part: 'oneof', kind: 'wrong',
+    sql: /SELECT id, CASE CASE WHEN .* THEN oo\.i WHEN .* THEN oo\.t ELSE \? END WHEN oo\.t THEN 1 WHEN \d+\.\d+ THEN 2 ELSE 3 END k .* -- with \["[^0-9"]+"\]/,
+    when: oneOfResult(d => every(d, c => c.nadb === '1' && c.mysql === '3')),
+    reason: 'a nonnumeric text parameter from a nested CASE can match the text zero in the first WHEN instead of taking ELSE when the next WHEN is numeric' },
   { id: 'oneof-case-when', open: true, part: 'oneof', kind: 'wrong', sql: /^\w+: SELECT id, CASE .* WHEN .* THEN 1 WHEN .* THEN 2 ELSE 3 END k /,
     nadb: /^6 rows/, mysql: /^6 rows/, when: oneOfResult((_, s) => oneOfDate(s) || / WHEN \? /.test(s)),
     reason: 'CASE x WHEN with a date or a parameter can compare each arm in a different type' },

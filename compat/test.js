@@ -72,6 +72,10 @@ test('a date or a parameter alone cannot excuse a different set of rows', () => 
   const right = ids([1, 2, 3, 4, 5, 6]);
   assert.equal(reason('oneof', order, compare(ids([2, 1, 3, 4, 5, 6]), right)).id, 'oneof-date-order');
   for (const bad of [[1, 2, 3, 4, 5], [-1, 2, 3, 4, 5, 6]]) assert.equal(reason('oneof', order, compare(ids(bad), right)), undefined);
+  const nested = 'strict: SELECT id, CASE CASE WHEN g = 1 THEN oo.i WHEN id > 4 THEN oo.t ELSE ? END WHEN oo.t THEN 1 WHEN 0.50 THEN 2 ELSE 3 END k FROM oo ORDER BY id   -- with ["x"]';
+  const branches = v => ({ rows: [1, 2, 3, 4, 5, 6].map(id => [id, id === 2 ? v : '3']), types: ['int', 'int'], names: ['id', 'k'] });
+  assert.equal(reason('oneof', nested, compare(branches('1'), branches('3'))).id, 'oneof-nested-case-parameter');
+  assert.equal(reason('oneof', nested, compare(branches('2'), branches('3'))), undefined);
   const sql = 'strict: DELETE FROM oo WHERE IFNULL(oo.t, 0) = 0';
   const accepted = (error) => compare({ done: 'ok 1 changed 0 id 0' }, { error, message: "Truncated incorrect DOUBLE value: 'x'" });
   assert.equal(reason('oneof', sql, accepted(1292)).id, 'oneof-strict-write');
@@ -83,6 +87,13 @@ test('a kept parameter difference must have the observed type or value', () => {
   const mismatch = { kind: 'type', nadb: 'v double', mysql: 'v decimal(30)' };
   assert.equal(reason('params', type, mismatch).id, 'parameter-if-after-number');
   assert.equal(reason('params', type, { ...mismatch, mysql: 'v decimal(2)' }), undefined);
+  const diff = 'SELECT id, TIMEDIFF(c, ?) v FROM ya WHERE t < ? ORDER BY id   -- with ["10:20:30.5","2024-07-11"]';
+  const clock = v => ({ rows: [[14, v]], names: ['id', 'v'], types: ['int', 'time'] });
+  const gap = clock('-02:05:30.500000');
+  assert.equal(reason('params', diff, compare(gap, clock(null))).id, 'parameter-timediff-after-datetime');
+  assert.equal(reason('params', diff, compare(clock('-02:05:31.500000'), clock(null))), undefined);
+  assert.equal(reason('params', diff, compare(gap, clock('00:00:00'))), undefined);
+  assert.equal(reason('params', diff, compare(gap, rows([]))), undefined);
   const sql = 'SELECT id, JSON_ARRAY(?) v FROM ya WHERE i = ? ORDER BY id   -- with ["2024-05-11",1]';
   const result = (value) => ({ rows: [[1, value]], names: ['id', 'v'], types: ['int', 'json'] });
   const expected = result('JSON ["base64:type15:MjAyNC0wNS0xMQ=="]');
