@@ -303,3 +303,23 @@ BEGIN;
 DELETE FROM mix_a WHERE CASE g WHEN 1 THEN e WHEN 2 THEN f END NOT IN (f, j);
 SELECT id FROM mix_a ORDER BY id;
 ROLLBACK;
+
+-- A DOUBLE probe reads blank markers of numeric CASE and IF as zero.
+-- A nonnumeric word and an exact-number probe still reject the write.
+SET sql_mode='STRICT_TRANS_TABLES';
+BEGIN;
+DELETE FROM mix_a WHERE 5e-1 IN (CASE g WHEN 1 THEN n WHEN 2 THEN ? END, i) -- with [""];
+SELECT id FROM mix_a ORDER BY id;
+ROLLBACK;
+BEGIN;
+DELETE FROM mix_a WHERE 0e0 IN (IF(g = 1, n, ?), i) -- with [" "];
+SELECT id FROM mix_a ORDER BY id;
+ROLLBACK;
+BEGIN;
+DELETE FROM mix_a WHERE 5e-1 IN (CASE g WHEN 1 THEN n WHEN 2 THEN ? END, i) -- with ["x"];
+SELECT id FROM mix_a ORDER BY id;
+ROLLBACK;
+BEGIN;
+DELETE FROM mix_a WHERE 0.5 IN (CASE g WHEN 1 THEN n WHEN 2 THEN ? END, i) -- with [""];
+SELECT id FROM mix_a ORDER BY id;
+ROLLBACK;
