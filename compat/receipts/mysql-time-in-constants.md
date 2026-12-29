@@ -4,7 +4,7 @@ One of the constants is no time, or NULL. MySQL then misses the others as well; 
 
 **Claim: they differ: MySQL is wrong.** Steps that differ: 3, 5. MySQL itself gives nadb's answer of step 3 in step 4. MySQL itself gives nadb's answer of step 5 in step 6.
 
-MySQL 8.0.46, nadb built from commit d0d24c2, 2026-12-29T02:55Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.46, nadb built from commit 33b2a00, 2026-12-29T03:16Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

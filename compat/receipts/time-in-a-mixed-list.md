@@ -4,7 +4,7 @@ In a list MySQL reads a text as a time, so that '9:30' and '10:0' are found; wit
 
 **Claim: the same on both.** Steps that differ: none.
 
-MySQL 8.0.46, nadb built from commit d0d24c2, 2026-12-29T02:55Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.46, nadb built from commit 33b2a00, 2026-12-29T03:16Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
