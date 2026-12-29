@@ -1966,7 +1966,9 @@ fn members_in(e: &Expr, sources: &Sources) -> Expr {
             Expr::Between { e: Box::new(digits(e)), lo: Box::new(digits(lo)), hi: Box::new(digits(hi)), not: *not }
         }
         // Each of a list is compared by itself.
-        Expr::In { e: x, list, not } if is_member(x, sources) && list.iter().any(is_num) || is_num(x) && list.iter().any(|v| is_member(v, sources)) => {
+        Expr::In { e: x, list, not } if is_member(x, sources) && list.iter().any(is_num)
+            && !(temporal_nullif(x) && list.iter().any(|v| whole::is_year(v, sources)))
+            || is_num(x) && list.iter().any(|v| is_member(v, sources) && members_of(v, sources).is_none()) => {
             let mut parts = list.iter().map(|v| on(&Expr::Binary("=".into(), x.clone(), Box::new(v.clone()))));
             let first = parts.next().unwrap();
             let any = parts.fold(first, |a, b| Expr::Binary("or".into(), Box::new(a), Box::new(b)));
@@ -1978,7 +1980,9 @@ fn members_in(e: &Expr, sources: &Sources) -> Expr {
         Expr::Like { e, pat, not } => Expr::Like { e: bx(e), pat: bx(pat), not: *not },
         Expr::Is { e, what, not } => Expr::Is { e: if *what == Lit::Null { bx(e) } else { Box::new(num(e)) }, what: what.clone(), not: *not },
         // (And of a CASE x WHEN y.)
-        Expr::Case { operand: Some(x), arms, otherwise } if is_member(x, sources) && arms.iter().any(|(w, _)| is_num(w)) || is_num(x) && arms.iter().any(|(w, _)| is_member(w, sources)) => Expr::Case {
+        Expr::Case { operand: Some(x), arms, otherwise } if is_member(x, sources) && arms.iter().any(|(w, _)| is_num(w))
+            && !(temporal_nullif(x) && arms.iter().any(|(w, _)| date_kind(w, sources).is_some()))
+            || is_num(x) && arms.iter().any(|(w, _)| is_member(w, sources)) => Expr::Case {
             operand: None,
             arms: arms.iter().map(|(w, v)| (on(&Expr::Binary("=".into(), x.clone(), Box::new(w.clone()))), on(v))).collect(),
             otherwise: otherwise.as_ref().map(|v| bx(v)),
@@ -1992,6 +1996,10 @@ fn members_in(e: &Expr, sources: &Sources) -> Expr {
         Expr::Cast { e, ty } if (ty.starts_with("signed") || ty.starts_with("unsigned")) && members_of(e, sources).is_none() => Expr::Cast { e: bx(e), ty: ty.clone() },
         Expr::Cast { e, ty } => Expr::Cast { e: if matches!(crate::eval::cast_kind(ty), Some(Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. })) || ty.starts_with("signed") || ty.starts_with("unsigned") { Box::new(num(e)) } else { bx(e) }, ty: ty.clone() },
         Expr::Json { e, path, unquote } => Expr::Json { e: bx(e), path: path.clone(), unquote: *unquote },
+        // NULLIF compares a numeric first argument with the member number.
+        Expr::Func(n, a) if n == "nullif" && a.len() == 2 && is_num(&a[0]) && members_of(&a[1], sources).is_some() => {
+            Expr::Func(n.clone(), vec![on(&a[0]), num(&a[1])])
+        }
         // FIND_IN_SET of a SET's value: the member's place among the SET's
         // members, as MySQL (it was the place in the value: 'y' in 'x,y'
         // was 2, MySQL 3).
@@ -2044,7 +2052,12 @@ fn json_in(e: &Expr, sources: &Sources) -> Expr {
     match e {
         Expr::Binary(o, a, b) => {
             let (a, b) = match o.as_str() {
-                "=" | "<=>" | "<>" | "!=" | "<" | "<=" | ">" | ">=" if json(a) || json(b) => (val(a), val(b)),
+                "=" | "<=>" | "<>" | "!=" | "<" | "<=" | ">" | ">=" if json(a) || json(b) => {
+                    let operand = |x: &Expr| if whole::nullif_of_year(x, sources) {
+                        Expr::Func("lpad".into(), vec![json_in(x, sources), Expr::Lit(Lit::Num("4".into())), Expr::Lit(Lit::Str("0".into()))])
+                    } else { val(x) };
+                    (operand(a), operand(b))
+                }
                 _ => (col(a), col(b)),
             };
             Expr::Binary(o.clone(), Box::new(a), Box::new(b))
@@ -2052,6 +2065,14 @@ fn json_in(e: &Expr, sources: &Sources) -> Expr {
         Expr::Unary(o, a) => Expr::Unary(o, Box::new(col(a))),
         Expr::In { e, list: l, not } if json(e) || list(&l.iter().collect::<Vec<_>>()) => Expr::In { e: Box::new(val(e)), list: l.iter().map(val).collect(), not: *not },
         Expr::In { e, list, not } => Expr::In { e: bx(e), list: list.iter().map(|x| json_in(x, sources)).collect(), not: *not },
+        Expr::Between { e, lo, hi, not } if list(&[e, lo, hi])
+            && [e, lo, hi].iter().any(|x| date_kind(x, sources).is_some())
+            && [e, lo, hi].iter().any(|x| !json(x) && num_kind(x, sources).is_some()) => {
+            // A date, a number and a document compare by number. In a
+            // strict write a document with no number is an error.
+            let numeric = |x: &Expr| Box::new(if json(x) { wrap(crate::eval::JSON_DOUBLE, col(x)) } else { col(x) });
+            Expr::Between { e: numeric(e), lo: numeric(lo), hi: numeric(hi), not: *not }
+        }
         Expr::Between { e, lo, hi, not } if list(&[e, lo, hi]) => Expr::Between { e: Box::new(val(e)), lo: Box::new(val(lo)), hi: Box::new(val(hi)), not: *not },
         Expr::Between { e, lo, hi, not } => Expr::Between { e: bx(e), lo: bx(lo), hi: bx(hi), not: *not },
         Expr::Like { e, pat, not } => Expr::Like { e: bx(e), pat: bx(pat), not: *not },
@@ -2084,7 +2105,7 @@ fn json_in(e: &Expr, sources: &Sources) -> Expr {
                 _ if value(i) => val(x),
                 "coalesce" | "ifnull" | "greatest" | "least" => one(whole, some, x),
                 "if" if i > 0 => one(whole, some, x),
-                _ if n.starts_with("json_") || n == jsonfn::MEMBER_OF => col(x),
+                _ if n.starts_with("json_") || matches!(n.as_str(), jsonfn::MEMBER_OF | crate::eval::JSON_DOUBLE) => col(x),
                 "if" | "sum" | "avg" | "min" | "max" | "any_value" | "count" | "abs" | "round" | "floor" | "ceil" | "ceiling" => col(x),
                 _ => json_in(x, sources),
             });
@@ -2408,7 +2429,7 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
         let fsp = if let Kind::DateTime { fsp } = k { Some(*fsp) } else { None };
         match &e {
             Expr::Lit(Lit::Null) => Ok(e),
-            Expr::Lit(Lit::Str(t) | Lit::Num(t)) => match crate::dates::fit(&Value::Text(t.clone()), fsp).filter(|d| !strict || crate::rare::zero_dates() || !d.starts_with("0000-00-00") || matches!(e, Expr::Lit(Lit::Num(_)))) {
+            Expr::Lit(Lit::Str(t) | Lit::Num(t)) => match crate::dates::fit(&Value::Text(t.clone()), fsp).filter(|d| !strict || crate::rare::zero_dates() && t.len() >= 6 || !d.starts_with("0000-00-00") || matches!(e, Expr::Lit(Lit::Num(_)))) {
                 Some(t) => Ok(Expr::Lit(Lit::Str(t))),
                 None if !strict || matches!(e, Expr::Lit(Lit::Num(_))) => Ok(Expr::Lit(Lit::Str(crate::dates::zero_date(fsp)))),
                 None => Err(format!("Incorrect {} value: '{}'", if fsp.is_some() { "DATETIME" } else { "DATE" }, t)),
@@ -2540,6 +2561,21 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                     Expr::Func(crate::dates::FIT.into(), vec![x, Expr::Lit(Lit::Num("6".into())), Expr::Lit(how)])
                 };
                 (e, lo, hi) = (moment(e), moment(lo), moment(hi));
+            } else if matches!(&e, Expr::Func(n, a) if n == "nullif" && a.first().is_some_and(is_time))
+                && kind(&lo).is_some() != kind(&hi).is_some()
+                && [&lo, &hi].iter().any(|x| match x {
+                    Expr::Func(n, a) if matches!(n.as_str(), "greatest" | "least") => a.iter().any(|x| reads_text(x, sources)),
+                    _ => reads_text(x, sources),
+                }) {
+                // TIME against a day and text: today at that time, and
+                // read the other endpoint as a datetime on each row.
+                let k = Kind::DateTime { fsp: 6 };
+                let end = |x: Expr| {
+                    let x = if kind(&x).is_some() { x } else { Expr::Func(crate::eval::READ_AS_MOMENT.into(), vec![x]) };
+                    fit(x, &k)
+                };
+                e = fit(Expr::Func(crate::dates::TIME_TODAY.into(), vec![e]), &k)?;
+                (lo, hi) = (end(lo)?, end(hi)?);
             } else if is_time(&e) || is_time(&lo) && is_time(&hi) {
                 if let Some(all) = as_times([&e, &lo, &hi].into_iter(), sources) {
                     [e, lo, hi] = all.try_into().expect("three");
@@ -2694,6 +2730,11 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                     }
                 }
                 "greatest" | "least" => {
+                    // With a date and a JSON argument the comparison is
+                    // temporal, but the function returns the original text.
+                    if n == "greatest" && !generated && args.iter().any(|x| matches!(x, Expr::Func(f, a) if f == jsonfn::JSON_TEXT && a.first().and_then(kind).is_some())) {
+                        return Ok(Expr::Func(crate::dates::GREATEST_DATE.into(), args));
+                    }
                     if let Some(Kind::Time { fsp }) = date_kind(&Expr::Func(n.clone(), args.clone()), sources) {
                         if let Some(l) = as_times(args.iter(), sources) {
                             return Ok(back(Expr::Func(n.clone(), l), fsp));
@@ -2770,7 +2811,13 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
             }
             // CASE d WHEN '2026-3-1': compared as dates too.
             let on = operand.as_ref().and_then(|o| kind(o));
-            let when = |x: &Expr| go(x).and_then(|x| if let Some(k) = &on { fit(x, k) } else if operand.is_none() { Ok(number(x)) } else { Ok(x) });
+            let when = |x: &Expr| go(x).and_then(|x| {
+                if let Some(k) = &on { fit(x, k) }
+                else if operand.is_none() { Ok(number(x)) }
+                else if matches!(&x, Expr::Func(n, _) if n == crate::dates::GREATEST_DATE) && operand.as_ref().is_some_and(|o| num_kind(o, sources).is_some()) {
+                    Ok(Expr::Func(crate::dates::TIME_NUM.into(), vec![x]))
+                } else { Ok(x) }
+            });
             let one = |x: &Expr| go(x).and_then(|x| if let Some(k) = &k { fit(x, k) } else { Ok(x) });
             Expr::Case {
                 operand: operand.as_ref().map(|o| bx(o)).transpose()?,
@@ -4000,8 +4047,7 @@ fn truthy(v: &Value) -> bool {
         Value::Dec(d, _) => *d != 0,
         Value::Big(n) => !n.is_zero(),
         Value::Float(f) => *f != 0.0,
-        Value::Text(_) => crate::eval::as_float(v).is_some_and(|f| f != 0.0),
-        Value::Bytes(b) => !b.is_empty(),
+        Value::Text(_) | Value::Bytes(_) => crate::eval::as_float(v).is_some_and(|f| f != 0.0),
         // (MySQL asks whether the value is JSON's 0.)
         Value::Json(_) => jsonfn::compare(v, &Value::Int(0)) != Some(std::cmp::Ordering::Equal),
     }
@@ -5256,7 +5302,7 @@ pub fn uses_subquery(sel: &Select) -> bool {
 fn computed_column(e: &Expr, sources: &Sources, ctx: &Ctx, title: String) -> Column {
     Column {
         nullable: maybe_null(e, sources),
-        kind: made_kind(e, sources),
+        kind: whole::moment(e, sources).or_else(|| made_kind(e, sources)),
         mode: crate::eval::expr_mode(e, ctx),
         sort: if matches!(e, Expr::Lit(Lit::Null)) { Sort::Null } else if date_kind(e, sources).is_none() && is_text(e, sources) { Sort::Text } else { shown_digits(e, sources).map_or(Sort::Unknown, Sort::Digits) },
         whole: matches!(num_kind(e, sources), Some(Kind::Int { .. })).then(|| unsigned_bits(e, sources).is_some()),
@@ -5748,6 +5794,21 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
         // A date next to a number: a text.
         let date = |k: &Kind| matches!(k, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. });
         let number = |k: &Kind| matches!(k, Kind::Int { .. } | Kind::Year | Kind::Dec { .. } | Kind::Float { .. });
+        // A mixed temporal expression may be marked as text. Align
+        // each value before eliminating duplicates, including a TIME
+        // that has to be put on today's date.
+        if let Some(t) = types.as_ref().filter(|t| t.iter().all(date) && t.iter().any(|k| matches!(k, Kind::DateTime { .. }))) {
+            let fsp = t.iter().filter_map(|k| match k { Kind::Time { fsp } | Kind::DateTime { fsp } => Some(*fsp), _ => None }).max().unwrap_or(0);
+            let k = Kind::DateTime { fsp };
+            for r in &mut rows {
+                if matches!(&r[i], Value::Text(v) if v.as_bytes().get(4) != Some(&b'-')) {
+                    r[i] = crate::dates::func(crate::dates::TIME_TODAY, &r[i..=i], &ctx.now, &ctx.more.rare).expect("time today")?;
+                }
+                as_united(&mut r[i], &k);
+            }
+            c.kind = Some(k);
+            continue;
+        }
         if types.as_ref().is_some_and(|t| t.iter().any(date) && t.iter().any(number)) {
             texts[i] = true;
         }
@@ -5780,6 +5841,15 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
             }
         } else if let Some(k @ Kind::Dec { scale: 0, .. }) = &c.kind {
             rows.iter_mut().for_each(|r| fit_scale(&mut r[i], k, &Expr::Star));
+        }
+        // All members of a binary string union use the same bytes for
+        // duplicate removal, including numeric and JSON members.
+        if texts[i] && kinds[i].iter().any(|k| matches!(k, Some(k) if !matches!(k, Kind::Text { members: None, .. } | Kind::Bytes { .. }))) && rows.iter().any(|row| matches!(row[i], Value::Bytes(_))) {
+            for row in &mut rows {
+                if !matches!(row[i], Value::Null | Value::Bytes(_)) {
+                    if let Some(t) = row[i].to_text() { row[i] = Value::Bytes(t.into_bytes()); }
+                }
+            }
         }
         if texts[i] {
             c.whole = None;

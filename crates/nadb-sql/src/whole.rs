@@ -69,7 +69,7 @@ fn values(e: &Expr) -> Option<Vec<&Expr>> {
     }
 }
 
-fn nullif_of_year(e: &Expr, sources: &Sources) -> bool {
+pub(super) fn nullif_of_year(e: &Expr, sources: &Sources) -> bool {
     matches!(e, Expr::Func(n, a) if n == "nullif" && a.first().is_some_and(|x| is_year(x, sources)))
 }
 
@@ -104,7 +104,9 @@ fn made(x: Expr, is: Of, to: Of) -> Expr {
     let zeros = |x: Expr, n: u32| Expr::Func("lpad".into(), vec![x, num(n), Expr::Lit(Lit::Str("0".into()))]);
     match (is, to) {
         (Of::Null | Of::Unknown | Of::Text, _) => x,
-        (Of::Bits(n), Of::Text) => cast(Expr::Func("unhex".into(), vec![zeros(Expr::Func("hex".into(), vec![x]), u32::from(n).div_ceil(8) * 2)]), "char".into()),
+        (Of::Bits(n), Of::Text) => Expr::Func("unhex".into(), vec![zeros(Expr::Func("hex".into(), vec![x]), u32::from(n).div_ceil(8) * 2)]),
+        // json_in converts JSON to its text and preserves its collation.
+        (Of::Json, Of::Text) => x,
         (Of::Year, Of::Text) => zeros(x, 4),
         (_, Of::Text) => cast(x, "char".into()),
         // (Of today, as MySQL.)
@@ -178,12 +180,58 @@ fn rewrite(e: &Expr, sources: &Sources) -> Expr {
     }
     if let (true, Expr::Func(n, a)) = (nullif_of_year(e, sources), e) {
         let x = on(&a[0]);
-        let same = Expr::Binary("=".into(), Box::new(x.clone()), Box::new(on(&a[1])));
+        let rhs = match of(&a[1], sources) {
+            Of::Date | Of::DateTime(_) => Expr::Func("year".into(), vec![on(&a[1])]),
+            _ => on(&a[1]),
+        };
+        let same = Expr::Binary("=".into(), Box::new(x.clone()), Box::new(rhs));
         return Expr::Func(n.clone(), vec![x.clone(), Expr::Func("if".into(), vec![same, x, Expr::Lit(Lit::Null)])]);
+    }
+    // BETWEEN chooses its type across all three operands. IN and
+    // simple CASE can use a different type for each comparison, e.g.
+    // numbers and JSON. Do not stringify their numeric branches here.
+    let native = |x: &Expr| if values(x).is_some() { children(x, &on) } else { on(x) };
+    let has = |x: &Expr, test: fn(Of) -> bool| values(x).is_some_and(|xs| xs.iter().any(|v| test(of(v, sources))));
+    let bits = |x: &Expr| has(x, |k| matches!(k, Of::Bits(_)));
+    if let Expr::Binary(op, a, b) = e {
+        let year_or_json = |x: &Expr| is_json(x, sources) || is_year(x, sources) || has(x, |k| k == Of::Year);
+        if matches!(op.as_str(), "=" | "<=>" | "!=" | "<>" | ">" | "<" | "<=" | ">=") && (year_or_json(a) || year_or_json(b)) {
+            return Expr::Binary(op.clone(), Box::new(native(a)), Box::new(native(b)));
+        }
+    }
+    if let Expr::Between { e, lo, hi, not } = e {
+        if ![e, lo, hi].iter().all(|x| of(x, sources) == Of::Text && !bits(x)) {
+            return Expr::Between { e: Box::new(native(e)), lo: Box::new(native(lo)), hi: Box::new(native(hi)), not: *not };
+        }
+    }
+    if let Expr::In { e, list, not } = e {
+        let several = |x: &Expr| {
+            matches!(of(x, sources), Of::Json | Of::Year | Of::Time(_))
+                || has(x, |k| matches!(k, Of::Year | Of::Time(_) | Of::Bits(_) | Of::Json))
+        };
+        if std::iter::once(e.as_ref()).chain(list).any(several) {
+            // Compare the digits of a temporal item, or the bits of
+            // a binary one, before converting it for display.
+            let item = |x: &Expr| if matches!(of(x, sources), Of::DateTime(_)) || bits(x) { native(x) } else { on(x) };
+            return Expr::In { e: Box::new(native(e)), list: list.iter().map(item).collect(), not: *not };
+        }
+    }
+    // A simple CASE with a JSON comparison needs the selected value in
+    // its native type for conversion to JSON (7 differs from "7").
+    if let Expr::Case { operand: Some(x), arms, otherwise } = e {
+        if values(x).is_some() && arms.iter().any(|(w, _)| matches!(of(w, sources), Of::Number | Of::Year | Of::Json | Of::Time(_))) {
+            return Expr::Case {
+                operand: Some(Box::new(children(x, &on))),
+                arms: arms.iter().map(|(w, v)| (on(w), on(v))).collect(),
+                otherwise: otherwise.as_ref().map(|v| Box::new(on(v))),
+            };
+        }
     }
     let Some(all) = values(e) else { return children(e, &on) };
     let to = whole(&all, sources);
     let asks = !matches!(e, Expr::Func(n, _) if n != "if");
+    let has_json = all.iter().any(|x| is_json(x, sources));
+    let binary = to == Of::Text && all.iter().any(|x| matches!(of(x, sources), Of::Bits(_)));
     let has_time = all.iter().any(|x| matches!(of(x, sources), Of::Time(_)));
     let one = |x: &Expr| {
         let (x, is) = (on(x), if nullif_of_year(x, sources) { Of::Year } else { of(x, sources) });
@@ -194,7 +242,9 @@ fn rewrite(e: &Expr, sources: &Sources) -> Expr {
             && (to == Of::Text || !has_time && matches!(to, Of::DateTime(_))) {
             return x;
         }
+        if has_json && is == Of::Year { return x; }
         let all = made(x.clone(), is, to);
+        let all = if binary && !matches!(is, Of::Bits(_) | Of::Null) { Expr::Cast { e: Box::new(all), ty: "binary".into() } } else { all };
         if asks && is != Of::Number && all != x { Expr::Func(BOTH.into(), vec![all, x]) } else { all }
     };
     match e {
@@ -206,4 +256,10 @@ fn rewrite(e: &Expr, sources: &Sources) -> Expr {
         },
         e => e.clone(),
     }
+}
+
+/// The result type used for mixed temporal members of a UNION.
+pub(super) fn moment(e: &Expr, sources: &Sources) -> Option<Kind> {
+    let all = values(e)?;
+    if let Of::DateTime(fsp) = whole(&all, sources) { Some(Kind::DateTime { fsp }) } else { None }
 }

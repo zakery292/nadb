@@ -1132,12 +1132,16 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
                 let Some(x) = typed_time(bound) else { return false };
                 typed_time(other).is_some() && (matches!(x, Expr::Case { .. }) || matches!(x, Expr::Func(n, _) if n == "if"))
             };
+            // Text operands coerced to one collation have a single
+            // ordering. A known endpoint can exclude a value even
+            // when the other endpoint is NULL.
+            let collated = [e.as_ref(), lo.as_ref(), hi.as_ref()].iter().all(|x| matches!(x, Expr::Func(n, _) if n == OF_COLLATION));
             let r = match (compare_in(&v, &l, m), compare_in(&v, &h, m)) {
                 (Some(a), Some(b)) => Some(a != Ordering::Less && b != Ordering::Greater),
                 (Some(Ordering::Less), None) if branch(hi, lo) => Some(false),
                 (None, Some(Ordering::Greater)) if branch(lo, hi) => Some(false),
-                (Some(Ordering::Less), None) if text_range(hi) => Some(false),
-                (None, Some(Ordering::Greater)) if text_range(lo) => Some(false),
+                (Some(Ordering::Less), None) if text_range(hi) || collated => Some(false),
+                (None, Some(Ordering::Greater)) if text_range(lo) || collated => Some(false),
                 _ => None,
             };
             boolv(r.map(|r| r != *not))
@@ -1293,6 +1297,20 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
         // Only what is asked for is worked out: IF(n = 0, 0, a / n) divides
         // by no zero.
         // Texts are compared under the collation of the columns among them.
+        Expr::Func(name, args) if name == crate::dates::GREATEST_DATE => {
+            let mut best = (String::new(), Value::Null);
+            for arg in args {
+                let v = ev(arg, ctx)?;
+                if v.is_null() { return Ok(Value::Null); }
+                let stamp = crate::dates::fit(&v, Some(6));
+                if crate::query::STRICT_WRITE.get() && stamp.as_ref().is_none_or(|k| k.starts_with("0000-00-00")) {
+                    return Err(format!("Incorrect DATETIME value: '{}'", v.to_text().unwrap_or_default()));
+                }
+                let key = stamp.unwrap_or_else(|| crate::dates::zero_date(Some(6)));
+                if key >= best.0 { best = (key, v); }
+            }
+            best.1
+        }
         Expr::Func(name, args) if matches!(name.as_str(), "greatest" | "least") && args.len() > 1 => {
             let mut vals = args.iter().map(|x| ev(x, ctx)).collect::<Result<Vec<_>, _>>()?;
             // (Of two collations without COLLATE: by the bytes.)
@@ -1358,6 +1376,8 @@ pub fn as_float(v: &Value) -> Option<f64> {
 /// What the query layer puts around a decimal that becomes text: the digits
 /// its type has (a quotient holds more).
 pub const SCALE: &str = "as scale";
+/// A document needed as a number by a condition.
+pub const JSON_DOUBLE: &str = "json double";
 /// A text compared with a number, as it is: 1292 if it is no number
 /// (query::texts_compared).
 pub const READ_AS_DOUBLE: &str = "as double read";
@@ -1746,6 +1766,11 @@ fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             }
             v
         }
+        JSON_DOUBLE => match arg(0) {
+            Value::Json(t) if crate::query::STRICT_WRITE.get() => crate::jsonfn::strict_number(&t).ok_or("Invalid JSON value for CAST to DOUBLE")?,
+            Value::Json(t) => crate::jsonfn::as_number(&t),
+            v => v,
+        },
         READ_AS_MOMENT => {
             let v = arg(0);
             if matches!(v, Value::Text(_) | Value::Bytes(_)) && crate::dates::cast_date(&v, Some(6)).is_null() {

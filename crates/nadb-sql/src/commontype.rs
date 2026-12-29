@@ -270,7 +270,7 @@ pub(crate) fn as_conditions(e: &Expr, at_top: bool, sources: &Sources) -> Expr {
         return Expr::Binary("<>".into(), Box::new(on(e)), Box::new(Expr::Lit(Lit::Num("0".into()))));
     }
     // One of several values, some of them JSON.
-    let number = |x: &Expr| if json(x) { Expr::Binary("+".into(), Box::new(on(x)), Box::new(Expr::Lit(Lit::Num("0".into())))) } else { on(x) };
+    let number = |x: &Expr| if json(x) { Expr::Func(crate::eval::JSON_DOUBLE.into(), vec![on(x)]) } else { on(x) };
     let asked = |x: &Expr| match x {
         _ if json(x) && !matches!(x, Expr::Func(n, _) if matches!(n.as_str(), "coalesce" | "ifnull")) => on(x),
         Expr::Func(n, a) if n == "if" && a.len() == 3 => Expr::Func(n.clone(), vec![on(&a[0]), number(&a[1]), number(&a[2])]),

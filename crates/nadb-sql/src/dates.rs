@@ -799,6 +799,7 @@ pub fn cast_time(v: &Value, fsp: u8) -> Value {
 /// the number hhmmss, and today at that time.
 pub const TIME_US: &str = "as time";
 pub const TIME_BACK: &str = "time text";
+pub const GREATEST_DATE: &str = "greatest by date";
 pub const TIME_NUM: &str = "time number";
 /// The same where only an integer will do: rounded to a second first, as a
 /// time is (10:11:59.6 is 101200, not 101160).

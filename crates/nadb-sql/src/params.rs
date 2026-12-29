@@ -764,7 +764,11 @@ impl Infer<'_> {
             if n == "nullif" && a.len() == 2 && marked(&a[0]).is_none() && marked(&a[1]).is_some() {
                 let first = self.ty(&a[0], of);
                 let place = if matches!(first, Ty::Date | Ty::DateTime | Ty::Time) { At::NullIfMoment } else { At::Compare };
-                return vec![self.settle(&a[0], want, At::Branch, of), self.stays(&a[1], first, place, of)];
+                let args = vec![self.settle(&a[0], want, At::Branch, of), self.stays(&a[1], first, place, of)];
+                if crate::query::whole::is_year(&a[0], of) {
+                    if let Some(p) = marked(&a[1]).and_then(|i| self.out.get_mut(i)) { p.year = true; }
+                }
+                return args;
             }
             let asked = std::mem::take(&mut self.asked);
             let mut out: Vec<Expr> = a[..k].iter().map(|e| settle(self, e, Ty::Int)).collect();
@@ -773,6 +777,7 @@ impl Infer<'_> {
             // (Its answer is the first one, whatever the other is.)
             if let Some(p) = marked(&a[0]).filter(|_| n == "nullif").and_then(|i| self.out.get_mut(i)) {
                 p.beside = false;
+                if matches!(p.ty, Ty::Int | Ty::Dec | Ty::Double) { p.asked = Asked::Number; }
             }
             return out;
         }
@@ -795,6 +800,7 @@ impl Infer<'_> {
             // (What the parser puts round another keeps its type.)
             ("max" | "min", _) if at == At::Value => a.iter().map(|e| self.settle(e, want, At::Among, of)).collect(),
             (window::OVER | crate::eval::SCALE | "any_value" | "max" | "min", _) => a.iter().map(|e| self.settle(e, want, at, of)).collect(),
+            ("count" | window::PART | window::ORDER | window::SPEC, _) => a.iter().map(|e| self.settle(e, None, At::Value, of)).collect(),
             ("collate", [e, rest @ ..]) => std::iter::once(self.stays(e, Ty::Text, At::Value, of)).chain(rest.iter().cloned()).collect(),
             // (These look at what the value is.)
             ("hex" | "json_quote" | "json_array" | "json_object", _) => a.iter().map(|e| self.settle(e, Some(Ty::Text), At::Among, of)).collect(),

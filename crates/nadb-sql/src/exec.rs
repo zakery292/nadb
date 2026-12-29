@@ -456,8 +456,9 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
         Stmt::CreateTable(ct) if ct.select.is_some() => crate::zone::define(None, &qualify(s, &ct.name), cat, rd, ctx, s, run),
         _ => run(rd, ctx),
     }
-    // (With IGNORE it stays the query's error, 1525, as MySQL's.)
-    .map_err(|e| if ignore { e } else { compared_in_write(e) })?;
+    // A bad constant in a date comparison is 1525 in permissive
+    // mode and with IGNORE. Only a strict write reports 1292.
+    .map_err(|e| if crate::query::STRICT_WRITE.get() { compared_in_write(e) } else { e })?;
     // A table an ALTER is copying takes no write and no other DDL until it
     // ends (the server holds them back; this is the last word). Its own
     // steps are what writes there, and a restore of a backup taken
