@@ -262,6 +262,7 @@ function gate(t, fault, list = ['d + 1']) {
     "      if (fault === 'g') row.push('value'); table.push(row);",
     "    }",
     "    if (sql.startsWith('DELETE')) left = base.filter(([id]) => id !== (port === 24001 ? 1 : 2));",
+    "    if (sql.startsWith('DELETE') && fault === 'growingDelete') left = base.slice(port === 24002 ? 1 : port === 24000 ? 2 : 3);",
     "    if (sql === 'ROLLBACK') left = null;",
     "    return [sql.startsWith('SELECT * FROM t') ? table : left || base];",
     "  };",
@@ -277,7 +278,7 @@ function gate(t, fault, list = ['d + 1']) {
     "    return [[args]];",
     "  } };",
     "};",
-    "process.argv.splice(1, 0, require.resolve('./not-worse'), '24000', '24001', '24002', process.env.FILE, ['g','k','c','d'].includes(fault) ? fault : 'p');",
+    "process.argv.splice(1, 0, require.resolve('./not-worse'), '24000', '24001', '24002', process.env.FILE, fault === 'growingDelete' ? 'd' : ['g','k','c','d'].includes(fault) ? fault : 'p');",
     "require('module').runMain();",
   ].join('\n');
   return require('child_process').spawnSync(process.execPath, ['-e', driver], {
@@ -813,4 +814,36 @@ test('a write count cannot hide a growing error in the other count', async () =>
   const packet = (n, k) => ({ done: 'ok ' + n + ' changed ' + k + ' id 0' });
   assert.equal((await ranked(packet(5, 2), packet(5, 3), packet(3, 2), 'UPDATE t SET o=1')).length, 1);
   assert.deepEqual(await ranked(packet(5, 3), packet(5, 2), packet(3, 2), 'UPDATE t SET o=1'), []);
+});
+
+test('the four-part DELETE gate fails a second lost row when both programs are wrong', t => {
+  const r = gate(t, 'growingDelete');
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stdout, /2 both wrong, but worse/);
+});
+
+test('a second missed deletion is worse and swapping missed IDs is also worse', () => {
+  const { verdict } = require('./value-order');
+  for (const newer of ['123', '13']) {
+    const log = [];
+    assert.equal(verdict([{q:'23'}, {q:newer}, {q:'3'}], null, x => log.push(x)), 1);
+    assert.equal(JSON.parse(log[0]).bothWrongWorse, 1);
+  }
+  assert.equal(verdict([{q:'123'}, {q:'23'}, {q:'3'}], null, () => {}), 0);
+});
+
+test('compact answers retain refusal severity, row keys and damaged cells', () => {
+  const { compact } = require('./lib/severity');
+  const base = [[1, 0], [2, 0], [3, 0]];
+  const check = (a,b,m,kind) => compact(a,b,m,kind,base).worse;
+  assert.ok(check('E1292', '0', '1', 's'));
+  assert.ok(check('1.0', '2.0', '1.00', 'g'));
+  assert.ok(check('left 2,3', 'left 3', 'left 1,2,3', 'd'));
+  assert.ok(check('left 2,3', 'left 1,3', 'left 1,2,3', 'd'));
+  assert.ok(check('23', '13', '3', 'd'));
+  assert.ok(check('23|[null,[[2,8],[3,0]]]', '23|[null,[[2,0],[3,9]]]', '23', 'd'));
+  assert.ok(check('rows 2,3', 'rows 3', 'rows 1,2,3', 'k'));
+  assert.ok(check('rows [[1,0],[2,1],[3,0]]', 'rows [[1,0],[2,0],[3,1]]', 'ok', 'c'));
+  assert.ok(!check('E1292', '1.00', '1.0', 's'));
+  assert.ok(!check('23', '123', '123', 'd'));
 });
