@@ -191,6 +191,28 @@ attached to each release.
 
 ## Unreleased repairs
 
+The same 26,214 difficult conditions in both modes still expose differences.
+The table counts cases where the public build (`8111376`) and the unreleased
+repair (`14b3056`) each differ from MySQL 8.0.45. The four parts of the
+comparison keep the same statement histories on all three servers. A case
+can contain several rows. Two refusals count as agreement even when their
+error numbers differ.
+
+| Form | Cases | Public differences | With repair |
+|---|---:|---:|---:|
+| SELECT | 52,428 | 15,226 | 14,790 |
+| Prepared SELECT, new statement each time | 46,416 | 17,042 | 16,701 |
+| Prepared SELECT, kept through a table change | 46,416 | 24,579 | 23,800 |
+| DELETE | 52,428 | 16,794 | 16,485 |
+| Generated column | 52,428 | 31,045 | 29,177 |
+| Expression key | 52,428 | 30,802 | 28,894 |
+| CHECK | 52,428 | 26,513 | 25,828 |
+
+Of those 16,485 DELETE differences, 3,951 removed a row MySQL kept,
+4,062 missed rows, 308 refused the statement and 8,164 ran it where MySQL
+refused it. Test the condition on a disposable copy before using it on data
+you need. The counts describe this selection of conditions only.
+
 These faults affect 0.1.0. Check rows already written or deleted. Upgrading cannot undo a write.
 
 - **The type of an unselected branch could change which rows matched.** Given `2024-5-6`,
