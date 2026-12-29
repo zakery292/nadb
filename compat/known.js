@@ -164,13 +164,13 @@ module.exports = [
   { id: 'mysql-by-clock-or-by-key', receipt: 'by-clock-or-by-key', part: ['moments', 'zones'], kind: ['wrong', 'accepted'], confirm: moments,
     reason: 'the hour that is there twice, or the one that is missing: MySQL finds other rows by a key than without one, nadb the same by both (docs/10)' },
   { id: 'joined-update-reads-own-write', receipt: 'joined-update-reads-own-write', part: 'joinwrites', kind: 'wrong',
-    sql: /^UPDATE (\w+) (INNER )?JOIN (\w+) ON [^;]* SET (?=[^;]*\b(\1\.\w+=[^;,]*\b\3\.(\w+)\b[^;]*\b\3\.\5=|\3\.\w+=[^;,]*\b\1\.(\w+)\b[^;]*\b\1\.\6=))/,
+    sql: /^UPDATE (\w+) (INNER )?JOIN (\w+) ON [^;]* SET (?=[^;]*\b(\1\.\w+=[^;,]*\b\3\.(\w+)\b[^;]*(?<![\w.])(?:\3\.)?\5=|\3\.\w+=[^;,]*\b\1\.(\w+)\b[^;]*(?<![\w.])(?:\1\.)?\6=))/,
     // (Only the values of the column set from the other table, the rows as
     // many, and MySQL's the one the other SET writes: T.c=N, or T.c=T.c+N.)
     when: (d, sql) => {
       const u = sql.split(';')[0];
       const set = [...u.matchAll(/(?:SET |, ?)\w+\.(\w+)=(?:\w+\.\w+|COALESCE\(\w+\.\w+,-?\d+\))(?=,| WHERE|$)/g)].map((m) => m[1]);
-      const writes = [...u.matchAll(/(?:SET |, ?)(\w+\.\w+)=(?:\1\+)?(-?\d+)(?=,| WHERE|$)/g)].map((m) => ({ step: m[0].includes('+'), n: Number(m[2]) }));
+      const writes = [...u.matchAll(/(?:SET |, ?)((?:\w+\.)?\w+)=(?:\1\+)?(-?\d+)(?=,| WHERE|$)/g)].map((m) => ({ step: m[0].includes('+'), n: Number(m[2]) }));
       return writes.length > 0 && every(d, (c) => set.includes(c.column) && typeof c.nadb === 'number' && typeof c.mysql === 'number' && (c.nadb > 0 || c.nadb === -1 && u.includes(',-1)')) && c.mysql > 0
         && writes.some((w) => (w.step ? c.mysql - c.nadb === w.n : c.mysql === w.n)));
     },

@@ -1,8 +1,8 @@
 {
  "claim": "differs",
- "nadb_built_from": "commit 8947f3b",
+ "nadb_built_from": "commit 4a82710",
  "mysql_version": "8.0.45",
- "made": "2026-12-29T01:04Z",
+ "made": "2026-12-29T08:01Z",
  "steps": [
   [
    "A",
@@ -55,6 +55,22 @@
   [
    "A",
    "SELECT * FROM b ORDER BY id"
+  ],
+  [
+   "A",
+   "UPDATE a SET x = 12"
+  ],
+  [
+   "A",
+   "INSERT INTO a (id, x) WITH RECURSIVE n AS (SELECT 100 i UNION ALL SELECT i + 1 FROM n WHERE i < 700) SELECT i, 12 FROM n"
+  ],
+  [
+   "A",
+   "UPDATE b JOIN a ON b.aid = a.id SET b.v = a.x, a.x = a.x + 1"
+  ],
+  [
+   "A",
+   "SELECT * FROM b ORDER BY id"
   ]
  ],
  "nadb": [
@@ -70,7 +86,11 @@
   "1, 1, 12 / 2, 1, 12 / 3, 1, 12",
   "ok, 1 row(s)",
   "ok, 4 row(s)",
-  "1, 1, 13 / 2, 1, 13 / 3, 1, 13"
+  "1, 1, 13 / 2, 1, 13 / 3, 1, 13",
+  "ok, 1 row(s)",
+  "ok, 601 row(s)",
+  "ok, 4 row(s)",
+  "1, 1, 12 / 2, 1, 12 / 3, 1, 12"
  ],
  "mysql": [
   "ok",
@@ -85,6 +105,10 @@
   "1, 1, 12 / 2, 1, 12 / 3, 1, 12",
   "ok, 1 row(s)",
   "ok, 4 row(s)",
-  "1, 1, 13 / 2, 1, 13 / 3, 1, 13"
+  "1, 1, 13 / 2, 1, 13 / 3, 1, 13",
+  "ok, 1 row(s)",
+  "ok, 601 row(s)",
+  "ok, 4 row(s)",
+  "1, 1, 12 / 2, 1, 12 / 3, 1, 12"
  ]
 }
