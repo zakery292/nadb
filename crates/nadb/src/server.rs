@@ -3109,13 +3109,18 @@ impl Home {
     pub(crate) fn catalog(&self) -> Option<(u64, Arc<Catalog>)> {
         // (On a MySQL connection, within its statement's look for a
         // Peacekeeper: a cut-off one waited 10 s here.)
+        // Tried once at least, then the clock: the look may have run out
+        // before (a long statement parsed on a loaded machine).
         let until = crate::look::until().map_or(Instant::now() + CATALOG_WAIT, |u| u.min(Instant::now() + CATALOG_WAIT));
-        while Instant::now() < until {
+        loop {
             if self.catalog_number().is_some() {
                 let g = self.shared.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(c) = &g.1 {
                     return Some((g.0, c.clone()));
                 }
+            }
+            if Instant::now() >= until {
+                break;
             }
             self.ev.try_send(Ev::Catalog).ok();
             nadb_store::cpu::blocking(|| std::thread::sleep(Duration::from_millis(2)));

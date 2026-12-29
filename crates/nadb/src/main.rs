@@ -1198,6 +1198,9 @@ impl SqlConn {
             (None, Some(t)) => (t, full),
             (None, None) => (now, full),
         };
+        // (A look that ran out before this one began, in a long part of the
+        // statement on this node, still gets one try: a tenth of the limit.)
+        let (since, limit) = if since + limit < now + full / 10 { (now, full / 10) } else { (since, limit) };
         self.until = Some(since + limit);
         self.quiet_limit = limit;
         let r = self.ask_within(since, limit, send);
@@ -1233,7 +1236,8 @@ impl SqlConn {
             if self.conn.is_none() && self.here.is_none() {
                 self.connect(None, attempt > 0);
                 if self.conn.is_none() && self.here.is_none() {
-                    std::thread::sleep(Duration::from_millis(250));
+                    // (Not past the limit: it is looked at next.)
+                    std::thread::sleep(Duration::from_millis(250).min(limit.saturating_sub(since.elapsed())));
                     continue;
                 }
             }
@@ -1253,7 +1257,7 @@ impl SqlConn {
                     let hint = field(&r, "leader").filter(|l| *l != "null").map(String::from);
                     self.reset();
                     if attempt > 0 {
-                        std::thread::sleep(Duration::from_millis(150));
+                        std::thread::sleep(Duration::from_millis(150).min(limit.saturating_sub(since.elapsed())));
                     }
                     self.connect(hint, true);
                 }
