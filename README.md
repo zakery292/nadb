@@ -43,6 +43,12 @@ reads everything, passwords for the console included (docs/06, part 6).
   happen twice, a migration for example, until this is fixed. Found on 29 December 2026.
 - **The console's table view shows the node it is open on.** On a node that follows it can be a
   moment behind, without any fault. Queries through MySQL are not affected. Part of R9.
+- **Do not load a dump with stored procedures, functions, triggers or events by `nadb restore`.** It cuts their
+  bodies at each `;` and runs pieces of them as statements: an `INSERT` in a procedure nobody called put its row
+  into a table, a `DROP TABLE` took a table away. Dump without `--routines` and `--events`, and with
+  `--skip-triggers` (mysqldump writes triggers unless told not to). If you have loaded such a dump, load it again
+  into an empty cluster. Found 29 December 2026, the fix is written and being checked. Some MySQL 8 dumps also lose
+  whole tables with a text in a `CHECK`, a generated column or a default: the report says NOT CREATED.
 - **A prepared statement after `USE` runs in the new database.** MySQL keeps the one it was
   prepared in. Only a program that changes its database and goes on with statements prepared
   before is hit, but its writes go to the wrong tables. The fix is written and being tested.
