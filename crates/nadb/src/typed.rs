@@ -48,6 +48,11 @@ pub fn moved(names: Vec<String>, index: u64) {
     last.1.extend(names.into_iter().map(|n| (n, index)));
 }
 
+/// Which tables changed is not known (a snapshot, a rollback): all may have.
+pub fn moved_all(index: u64) {
+    *LAST.lock().unwrap_or_else(|p| p.into_inner()) = (index, BTreeMap::new());
+}
+
 fn changed_at(name: &str) -> u64 {
     let last = LAST.lock().unwrap_or_else(|p| p.into_inner());
     last.1.get(name).copied().unwrap_or(last.0)
@@ -198,11 +203,6 @@ impl Typed {
         let mut again = false;
         let mut now = home.applied();
         if self.of.as_ref().is_none_or(|(n, t, d, _)| Some(*n) != home.catalog_number() || *t != own.changes || d != db) {
-            let Some((number, cat)) = home.catalog() else { return Err(BEHIND) };
-            let later = home.applied();
-            if home.catalog_number() == Some(number) {
-                now = later;
-            }
             // (Known by where it stands: never by its text, which can also be
             // the user's, P443.)
             let (mut text, mut marks, mut last) = (String::with_capacity(sql.len() + 2 * at.len()), Vec::with_capacity(at.len()), 0);
@@ -226,20 +226,42 @@ impl Typed {
                 let before = marks.partition_point(|m| *m < end);
                 (at[before - 1] + 1 + (end - marks[before - 1] - written[before - 1]), t)
             }).collect();
-            let mut types = match parsed.as_slice() {
-                [one] => infer(&one.stmt, at.len(), &cat, &s, &own.tables),
-                _ => None,
+            let mut tries = 0;
+            let (number, mut types, on) = loop {
+                let Some((number, cat)) = home.catalog() else { return Err(BEHIND) };
+                let later = home.applied();
+                if home.catalog_number() == Some(number) {
+                    now = later;
+                }
+                let types = match parsed.as_slice() {
+                    [one] => infer(&one.stmt, at.len(), &cat, &s, &own.tables),
+                    _ => None,
+                };
+                let on = parsed.first().map_or(0, |p| stands_on(&p.stmt, &cat, &s, &own.tables, changed_at));
+                // (Changed on the way: `on` may count a change that these types
+                // do not know, and the next look would not see one.)
+                if home.still(number) {
+                    break (number, types, on);
+                }
+                tries += 1;
+                if tries > 100 {
+                    return Err(BEHIND);
+                }
             };
             // (Its tables changed since: the parameters keep the types they
             // have, as in MySQL.)
-            let on = parsed.first().map_or(0, |p| stands_on(&p.stmt, &cat, &s, &own.tables, changed_at));
             let was = std::mem::replace(&mut self.on, on);
-            if let Some((_, _, _, Some(p))) = self.of.as_ref().filter(|_| was != on) {
-                again = true;
-                let held = self.held.get_or_insert_with(|| p.iter().map(|p| p.ty).collect());
+            if let Some((_, _, _, Some(p))) = self.of.as_ref() {
                 let moment = |t: Ty| matches!(t, Ty::Date | Ty::DateTime | Ty::Time);
-                for ((new, old), held) in types.iter_mut().flatten().zip(p).zip(held) {
-                    new.dated = old.dated.or(Some(old.ty)).filter(|t| moment(*t) && moment(*held) && !moment(new.ty) && new.at == At::Compare);
+                if was != on {
+                    again = true;
+                    let held = self.held.get_or_insert_with(|| p.iter().map(|p| p.ty).collect());
+                    for ((new, old), held) in types.iter_mut().flatten().zip(p).zip(held) {
+                        new.dated = old.dated.or(Some(old.ty)).filter(|t| moment(*t) && moment(*held) && !moment(new.ty) && new.at == At::Compare);
+                    }
+                } else {
+                    // (Another table changed, maybe while the statement was sent.)
+                    types.iter_mut().flatten().zip(p).for_each(|(new, old)| new.dated = old.dated);
                 }
             }
             self.of = Some((number, own.changes, db.to_string(), types));

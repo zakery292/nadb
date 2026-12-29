@@ -46,6 +46,8 @@ const leader = () => { const l = execFileSync(bin, ['status'], { env }).toString
     ['EXECUTE of a DELETE, another table made in between', 'other', (t) => `DELETE FROM ${t} WHERE COALESCE(NULLIF(v, 7), ?) = '7'`, '1 rows'],
     // (Between two executions its view is without the column: the parameter stays a number.)
     ['DELETE through a view, its column gone and back', 'back', (t) => `DELETE FROM ${t}w WHERE v <> ?`, '1 rows'],
+    // (A kept TIME beside a text is '01:02:03.000000', also after a change of another table; '1:2:3' as it was sent takes both rows.)
+    ['DELETE beside a TIME made a text, then another table made', 'time', (t) => `DELETE FROM ${t}h WHERE h <= ?`, '1 rows'],
   ];
   let k = 0;
   for (const on of old ? [1] : [1 - lead, lead]) {
@@ -64,6 +66,13 @@ const leader = () => { const l = execFileSync(bin, ['status'], { env }).toString
             const none = await s.execute(['007']).then(() => 'accepted', (e) => e.errno);
             await ddl.query(`ALTER TABLE ${t} RENAME COLUMN w TO v`);
             a = none === 1356 ? ids((await s.execute(['007']))[0]) : `${none} without the column`; await s.close();
+          } else if (how === 'time') {
+            await ddl.query(`CREATE TABLE ${t}h (id INT PRIMARY KEY, h TIME)`); await ddl.query(`INSERT INTO ${t}h VALUES (1, '01:02:03'), (2, '05:00:00')`);
+            const s = await x.prepare(q(t));
+            await ddl.query(`ALTER TABLE ${t}h MODIFY h VARCHAR(20)`);
+            await x.beginTransaction(); await s.execute(['1:2:3']); await x.rollback();
+            await ddl.query(`CREATE TABLE ${t}o (id INT)`);
+            a = ids((await s.execute(['1:2:3']))[0]); await s.close();
           } else if (how === 'other') {
             const named = name.startsWith('EXECUTE');
             const s = named ? await x.query(`PREPARE p FROM ${JSON.stringify(q(t))}`) : await x.prepare(q(t));

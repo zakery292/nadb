@@ -437,10 +437,6 @@ pub fn serve(opts: ServeOpts) -> ! {
                         };
                         let accounts = b.touches_accounts();
                         let moved = b.moved_tables();
-                        if !moved.is_empty() {
-                            crate::mysql::typed::moved(moved, entry.index);
-                            tables_at = entry.index;
-                        }
                         if b.touches_catalog() {
                             if b.only_accounts() {
                                 accounts_changed = true;
@@ -448,6 +444,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 catalog = None;
                             }
                             forget_catalog(&shared_catalog);
+                        }
+                        // (After the catalog has another number: `Typed::look`.)
+                        if !moved.is_empty() {
+                            crate::mysql::typed::moved(moved, entry.index);
+                            tables_at = entry.index;
                         }
                         for (k, v) in b.changes {
                             store.write(k, entry.index, v);
@@ -689,6 +690,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 tables_at = index;
                 catalog = None;
                 forget_catalog(&shared_catalog);
+                crate::mysql::typed::moved_all(index);
                 APPLIED.store(index, Ordering::Release);
                 crate::accounts::changed();
                 install = None;
@@ -2285,6 +2287,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     fail_deferred(&mut deferred);
                     catalog = None;
                     forget_catalog(&shared_catalog);
+                    crate::mysql::typed::moved_all(to);
                     crate::accounts::changed();
                     APPLIED.store(to, Ordering::Release);
                 }
@@ -3029,6 +3032,11 @@ impl Home {
     pub(crate) fn catalog_number(&self) -> Option<u64> {
         let n = self.shared.lock().unwrap_or_else(|p| p.into_inner()).0;
         (!crate::overlay::CATALOG_AHEAD.load(Ordering::Acquire) && APPLIED.load(Ordering::Acquire) >= DEFINED.load(Ordering::Acquire)).then_some(n)
+    }
+
+    /// Is that still the last catalog?
+    pub(crate) fn still(&self, number: u64) -> bool {
+        self.shared.lock().unwrap_or_else(|p| p.into_inner()).0 == number
     }
 
     /// The log entry up to which this node has everything. Read before
