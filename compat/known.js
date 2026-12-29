@@ -181,6 +181,10 @@ module.exports = [
   { id: 'exact-double-sum', open: true, receipt: 'sum-of-doubles', part: 'numbers', kind: 'wrong', sql: /^SELECT g, (SUM|AVG)\(/,
     when: (d) => every(d, (c) => typeof c.nadb === 'number' && typeof c.mysql === 'number' && Math.abs(c.nadb - c.mysql) <= 1e-13 * Math.max(1, Math.abs(c.nadb), Math.abs(c.mysql))),
     reason: 'SUM and AVG of DOUBLEs: nadb adds without rounding in between, MySQL one by one; mostly the last digits, but 1 and 0 for 1e16, 1, -1e16' },
+  { id: 'quotient-of-many-digits', open: true, receipt: 'quotient-of-more-than-65-digits', part: 'numbers', kind: 'wrong', sql: / \/ /,
+    // (Equal to the 9th decimal, and more than 65 digits before it ends.)
+    when: (d) => every(d, (c) => [c.nadb, c.mysql].every((v) => /^-?\d{55,}\.\d{10,}$/.test(v)) && c.nadb.replace(/(\.\d{9}).*/, '$1') === c.mysql.replace(/(\.\d{9}).*/, '$1')),
+    reason: 'a quotient with more than 65 digits: MySQL cuts it after 9 decimals and fills up with 0, nadb gives all of them' },
   { id: 'time-union-digits', open: true, receipt: 'union-of-times', part: 'fixed-times', kind: 'wrong', sql: /^SELECT tm FROM tmw UNION SELECT t3/, reason: 'UNION of TIME with other fractions of a second: nadb keeps 10:00:00 and 10:00:00.000 apart, a row too many, and CREATE TABLE AS makes a TEXT column of it' },
   { id: 'prefix-key-and-no-weight', open: true, receipt: 'prefix-key-and-no-weight', part: 'collations', kind: 'wrong', sql: /^SELECT id FROM co WHERE (\w) ?(IN |=|<|>)/,
     // (MySQL by the same key gives nadb's answer; by the table the right one.)
