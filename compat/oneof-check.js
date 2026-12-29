@@ -4,6 +4,7 @@ const { schema } = require('./lib/gate-db');
 const { random } = require('./lib/random');
 const { compare, text } = require('./lib/compare');
 const { Server } = require('./lib/server');
+const { rank, worse: isWorse } = require('./lib/severity');
 const seeds = ['1234', '1235', '1236'];
 const rounds = 21000;
 const trouble = new Set([1021, 1030, 1037, 1038, 1040, 1041, 1053, 1114, 1158, 1159, 1160, 1161, 1180, 1203, 1205, 1213, 1226, 1290, 1317, 1461, 1792, 1836, 3024, 3572]);
@@ -51,12 +52,13 @@ async function regressions(old, candidate, count, replay) {
     const a = old.get(where);
     if (!a || a.sql !== b.sql) throw new Error('different statements for ' + where);
     if (compare(a.mysql, b.mysql)) throw Error('different MySQL answers at ' + where);
-    if (!b.difference || a.difference) continue;
+    const before = rank(a), after = rank(b);
+    if (!isWorse(before, after)) continue;
     const again = await replay(where);
-    if (!again || again.sql !== b.sql || compare(again.mysql, b.mysql) || again.difference) {
+    if (!again || again.sql !== b.sql || compare(again.mysql, b.mysql) || compare(again.answer, a.answer)) {
       throw new Error('could not confirm the old answer at ' + where);
     }
-    worse.push({ where, sql: b.sql, kind: b.difference.kind,
+    worse.push({ where, sql: b.sql, kind: b.difference.kind, before, after,
       old: text(again.answer), candidate: b.difference.nadb, mysql: b.difference.mysql });
   }
   return worse;

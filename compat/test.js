@@ -738,7 +738,12 @@ test('all three release stages reject statement exhaustion', async () => {
 async function ranked(old, candidate, mysql, sql = 'SELECT v FROM t', repeat = old) {
   const { regressions } = require('./oneof-check');
   const item = answer => ({ sql, answer, mysql, difference: compare(answer, mysql) });
-  const map = answer => new Map([['0.0', item(answer)]]);
+  const map = answer => {
+    if (!sql.includes('; SELECT *')) return new Map([['0.0', item(answer)]]);
+    const packet = { done: 'ok 1 changed 1 id 0' };
+    return new Map([['0.0', { sql: sql.split(';')[0], answer: packet, mysql: packet }],
+      ['0.1', item(answer)]]);
+  };
   return regressions(map(old), map(candidate), 1, async () => item(repeat));
 }
 
@@ -787,4 +792,25 @@ test('a growing write count error and a growing extra row count are worse', asyn
   const packet = n => ({ done: 'ok ' + n + ' changed 0 id 0' });
   assert.equal((await ranked(packet(2), packet(3), packet(1), 'DELETE FROM t')).length, 1);
   assert.equal((await ranked(rows([[1],[1]]), rows([[1],[1],[1]]), rows([[1]]))).length, 1);
+});
+
+test('keyed comparisons count order separately from missing IDs', async () => {
+  const ids = list => ({ ...rows(list.map(x => [x])), names: ['id'] });
+  const mysql = ids([1,2,3,4]);
+  const [r] = await ranked(ids([2,3,4]), ids([3,2,4]), mysql);
+  assert.equal(r.before.missing, 1);
+  assert.equal(r.before.outOfOrder, 0);
+  assert.equal(r.after.missing, 1);
+  assert.equal(r.after.outOfOrder, 2);
+  const pair = list => ({ ...rows(list), names: ['id', 'id'] });
+  const joined = pair([[1,1],[1,2],[2,1]]);
+  const [j] = await ranked(pair([[1,1],[2,1]]), pair([[1,1]]), joined);
+  assert.equal(j.before.missing, 1);
+  assert.equal(j.after.missing, 2);
+});
+
+test('a write count cannot hide a growing error in the other count', async () => {
+  const packet = (n, k) => ({ done: 'ok ' + n + ' changed ' + k + ' id 0' });
+  assert.equal((await ranked(packet(5, 2), packet(5, 3), packet(3, 2), 'UPDATE t SET o=1')).length, 1);
+  assert.deepEqual(await ranked(packet(5, 3), packet(5, 2), packet(3, 2), 'UPDATE t SET o=1'), []);
 });
