@@ -4,7 +4,7 @@ Also with IGNORE, and from a SELECT, even one without rows; only DEFAULT may sta
 
 **Claim: the same on both.** Steps that differ: none.
 
-MySQL 8.0.46, nadb built from commit 33b2a00, 2026-12-29T03:16Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.46, nadb built from commit a137a91, 2026-12-29T04:44Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

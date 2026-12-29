@@ -11,6 +11,12 @@ CREATE TABLE `log` (`id` int NOT NULL, `s` varchar(20) DEFAULT (_latin1'\u{1}'),
 INSERT INTO `log` VALUES (1,'real');
 DELIMITER ;;
 /*!50003 CREATE*/ /*!50017 DEFINER=`root`@`%`*/ /*!50003 TRIGGER `trg` BEFORE INSERT ON `log` FOR EACH ROW BEGIN SET NEW.s = 'b'; END */;;
+/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`%`*/ /*!50003 TRIGGER `noted` AFTER UPDATE ON `log` FOR EACH ROW BEGIN
+  /* it's a note */
+  INSERT INTO log VALUES (98,'noted');
+  INSERT INTO log VALUES (99,'noted');
+  DROP TABLE IF EXISTS keep;
+END */;;
 DELIMITER ;
 CREATE TABLE `Parts` (`id` int NOT NULL, PRIMARY KEY (`id`))
 /*!50100 PARTITION BY HASH (`id`)
@@ -31,7 +37,8 @@ DELIMITER ;
 ";
 
 /// The body of the procedure was run: row 99 was there and counted as equal,
-/// and the table `keep` was gone.
+/// and the table `keep` was gone. So was that of a trigger, which mysqldump
+/// writes without being told to, from the end of a comment in it.
 #[test]
 fn a_dump_with_a_routine_a_trigger_and_partitions() {
     let dir = std::env::temp_dir().join(format!("nadb-restore-test-{}", std::process::id()));
@@ -59,14 +66,14 @@ fn a_dump_with_a_routine_a_trigger_and_partitions() {
         std::fs::write(&file, bytes).unwrap();
         let (ok, said) = run(&["restore", file.to_str().unwrap(), "--db", "a"]);
         assert!(!ok, "{}", said);
-        for want in ["1 procedure of the dump not loaded, nadb has none: pc", "1 trigger of the dump not loaded, nadb has none: trg (BEFORE INSERT on log)", "NOT CREATED: partitions are not supported", "1 of 3 tables restored"] {
+        for want in ["1 procedure of the dump not loaded, nadb has none: pc", "2 triggers of the dump not loaded, nadb has none: trg (BEFORE INSERT on log), noted (AFTER UPDATE on log)", "NOT CREATED: partitions are not supported", "1 of 3 tables restored"] {
             assert!(said.contains(want), "{}: {}", want, said);
         }
         assert!(said.lines().any(|l| l.starts_with("odd ") && l.contains(" NO ") && l.contains("1 failed statement")), "{}", said);
         assert!(said.lines().any(|l| l.starts_with("Parts ") && l.contains("NOT CREATED")), "{}", said);
         run(&["sql", "INSERT INTO log (id) VALUES (2)", "--db", "a"]);
         let (_, rows) = run(&["sql", "SELECT id, HEX(s) FROM log ORDER BY id", "--db", "a"]);
-        assert!(rows.contains("C3A9") && !rows.contains("99"), "{}", rows);
+        assert!(rows.contains("C3A9") && !rows.contains("98") && !rows.contains("99"), "{}", rows);
         assert!(run(&["sql", "SELECT COUNT(*) FROM keep", "--db", "a"]).1.contains("\"ok\":true"));
 
         // Characters in another set than UTF-8, and it says so.

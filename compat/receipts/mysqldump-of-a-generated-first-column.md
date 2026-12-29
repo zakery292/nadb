@@ -4,7 +4,7 @@ Without --extended-insert mysqldump 8.0.46 writes `INSERT INTO f (y) VALUES (,1)
 
 **Claim: the same on both.** Steps that differ: none.
 
-MySQL 8.0.46, nadb built from commit 2be099e, 2026-12-29T04:24Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.46, nadb built from commit a137a91, 2026-12-29T04:44Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

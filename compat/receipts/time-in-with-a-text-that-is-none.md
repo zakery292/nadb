@@ -4,7 +4,7 @@ In strict mode MySQL answers 1292 and changes nothing when the column s has a te
 
 **Claim: they differ: a fault of nadb, open.** Steps that differ: 4, 5, 6.
 
-MySQL 8.0.46, nadb built from commit 767574b, 2026-12-29T03:57Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.46, nadb built from commit a137a91, 2026-12-29T04:44Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

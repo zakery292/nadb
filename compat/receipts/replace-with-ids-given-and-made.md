@@ -4,7 +4,7 @@ MySQL sets ids aside for the statement, and a row that has to delete another one
 
 **Claim: the same on both.** Steps that differ: none.
 
-MySQL 8.0.46, nadb built from commit 767574b, 2026-12-29T03:57Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.46, nadb built from commit a137a91, 2026-12-29T04:44Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
