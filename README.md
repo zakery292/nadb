@@ -34,6 +34,9 @@ reads everything, passwords for the console included (docs/06, part 6).
   "0 rows changed" and "duplicate entry". Confirmed writes are not lost by it. Seen on 28 December 2026: one read in 366 in a
   test of ours, and 19 in two Jepsen runs that freeze the Peacekeeper. A fix is being built
   (roadmap R9).
+- **A named lock (`GET_LOCK`) can have two holders for a moment,** in the same situation: the node that
+  was cut off and the new one each give it to a client. Do not let one guard anything that must never
+  happen twice, a migration for example, until this is fixed. Found on 29 December 2026.
 - **The console's table view shows the node it is open on.** On a node that follows it can be a
   moment behind, without any fault. Queries through MySQL are not affected. Part of R9.
 - **A prepared statement after `USE` runs in the new database.** MySQL keeps the one it was
