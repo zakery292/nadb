@@ -204,3 +204,4 @@ SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=
 SELECT _utf8mb4'abc' x, CONCAT(_utf8mb4'a','b');
 SELECT * FROM (SELECT _utf8mb4'abc' x) z;
 DROP VIEW inav;
+DROP TABLE IF EXISTS ina1, ina2, ina3, ina4, ina5, ina6, ina7, inb1, inb2, inb3, inb5;
