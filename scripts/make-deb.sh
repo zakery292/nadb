@@ -31,7 +31,7 @@ mkdir -m755 "$d/DEBIAN"
   [ -z "$depends" ] || echo "$depends"
   echo "Description: Not Another Database, a replicated SQL database (experimental)"
   echo " Three machines, no single one that must not fail, and the protocol of MySQL."
-  echo " Make this machine a node with: nadb install --id N --config FILE"
+  echo " Make this machine a node with: nadb install --new-cluster --id N --config FILE (without --new-cluster if other nodes have data)"
 } > "$d/DEBIAN/control"
 cat > "$d/DEBIAN/postinst" <<'END'
 #!/bin/sh

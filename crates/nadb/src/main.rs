@@ -3,7 +3,7 @@
 //!   nadb try    [--dir DIR] [--port N]       a cluster of three on this machine, to look at (Ctrl-C or nadb try --stop ends it)
 //!   nadb setup  [--plan FILE] [--yes | --check | --undo] [--user NAME] [--password-file FILE] [--json]   a cluster on machines that ssh reaches: asks, looks, shows the plan, does it (docs/13-setup.md)
 //!   nadb setup  --web [PORT] [--plan FILE] [--user NAME]   the same as a page in a browser on this machine
-//!   nadb install --id N --config FILE [--key-file FILE] [--dry-run | --check] [--json]   this machine as node N: a systemd service (docs/13-setup.md)
+//!   nadb install --id N --config FILE [--new-cluster] [--key-file FILE] [--dry-run | --check] [--json]   this machine as node N: a systemd service (--new-cluster: there is no data yet on any node; docs/13-setup.md)
 //!   nadb uninstall [--data] [--dry-run]      the service away again; with --data its data too
 //!   nadb serve  --id N --dir PATH --cluster SPEC
 //!   nadb status [--cluster SPEC]

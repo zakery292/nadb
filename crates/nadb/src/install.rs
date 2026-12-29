@@ -646,7 +646,7 @@ pub fn install(ask: &Ask) -> Result<Said, String> {
         finish(&m, LOCK, WAIT)?;
         return Ok((String::new(), obj([("ok", true.into())])));
     }
-    let file = ask.file.as_deref().ok_or("usage: nadb install --id N --config FILE [--key-file FILE] [--dry-run | --check] (the file: docs/13-setup.md)")?;
+    let file = ask.file.as_deref().ok_or("usage: nadb install --id N --config FILE [--new-cluster] [--key-file FILE] [--dry-run | --check] (the file: docs/13-setup.md)")?;
     if ask.check {
         return Ok(look(&m, ask, file));
     }
