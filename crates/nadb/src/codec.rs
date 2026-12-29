@@ -110,6 +110,18 @@ impl<'a> Dec<'a> {
     }
 }
 
+/// A message as a node before the read lease may receive it: without the
+/// trailing fields, or nothing at all (Release). (Its decoder refuses
+/// anything it does not know and drops the link: codec.rs before P428.)
+pub fn for_old(m: Message) -> Option<Message> {
+    match m {
+        Message::Append { term, prev_index, prev_term, entries, commit, leader_last, durable, .. } => Some(Message::Append { term, prev_index, prev_term, entries, commit, leader_last, durable, sent: None }),
+        Message::AppendResp { term, success, received, flushed, rejected, .. } => Some(Message::AppendResp { term, success, received, flushed, rejected, echo: None }),
+        Message::Release { .. } => None,
+        m => Some(m),
+    }
+}
+
 pub fn encode_message(m: &Message) -> Vec<u8> {
     let mut e = Enc::new();
     match m {
@@ -119,15 +131,26 @@ pub fn encode_message(m: &Message) -> Vec<u8> {
         Message::Vote { term, granted } => {
             e.u8(2).u64(*term).u8(*granted as u8);
         }
-        Message::Append { term, prev_index, prev_term, entries, commit, leader_last, durable } => {
+        Message::Append { term, prev_index, prev_term, entries, commit, leader_last, durable, sent } => {
             e.u8(3).u64(*term).u64(*prev_index).u64(*prev_term).u64(*commit).u64(*leader_last).u64(*durable);
             e.u32(entries.len() as u32);
             for en in entries {
                 e.entry(en);
             }
+            // (Trailing: nodes before the read lease refuse it, so the link
+            // writes it only to a node proven new, `for_old`.)
+            if let Some(s) = sent {
+                e.u64(*s);
+            }
         }
-        Message::AppendResp { term, success, received, flushed, rejected } => {
+        Message::AppendResp { term, success, received, flushed, rejected, echo } => {
             e.u8(4).u64(*term).u8(*success as u8).u64(*received).u64(*flushed).u64(*rejected);
+            if let Some(s) = echo {
+                e.u64(*s);
+            }
+        }
+        Message::Release { term } => {
+            e.u8(10).u64(*term);
         }
         Message::PreVote { term, last_index, last_term } => {
             e.u8(7).u64(*term).u64(*last_index).u64(*last_term);
@@ -168,7 +191,8 @@ pub fn decode_message(buf: &[u8]) -> io::Result<Message> {
             for _ in 0..n {
                 entries.push(d.entry()?);
             }
-            Message::Append { term, prev_index, prev_term, entries, commit, leader_last, durable }
+            let sent = if d.remaining() >= 8 { Some(d.u64()?) } else { None };
+            Message::Append { term, prev_index, prev_term, entries, commit, leader_last, durable, sent }
         }
         9 => Message::Snapshot { term: d.u64()?, index: d.u64()?, last_term: d.u64()? },
         4 => Message::AppendResp {
@@ -177,7 +201,9 @@ pub fn decode_message(buf: &[u8]) -> io::Result<Message> {
             received: d.u64()?,
             flushed: d.u64()?,
             rejected: d.u64()?,
+            echo: if d.remaining() >= 8 { Some(d.u64()?) } else { None },
         },
+        10 => Message::Release { term: d.u64()? },
         5 => Message::RecoveryProbe { term: d.u64()?, nonce: d.u64()? },
         7 => Message::PreVote { term: d.u64()?, last_index: d.u64()?, last_term: d.u64()? },
         8 => Message::PreVoteResp { term: d.u64()?, granted: d.u8()? != 0, current: d.u64()? },
@@ -239,8 +265,11 @@ mod tests {
         let msgs = vec![
             Message::RequestVote { term: 1, last_index: 2, last_term: 3 },
             Message::Vote { term: 4, granted: true },
-            Message::Append { term: 5, prev_index: 6, prev_term: 2, entries: vec![e.clone(), e.metadata()], commit: 4, leader_last: 9, durable: 3 },
-            Message::AppendResp { term: 5, success: false, received: 3, flushed: 2, rejected: 6 },
+            Message::Append { term: 5, prev_index: 6, prev_term: 2, entries: vec![e.clone(), e.metadata()], commit: 4, leader_last: 9, durable: 3, sent: None },
+            Message::AppendResp { term: 5, success: false, received: 3, flushed: 2, rejected: 6, echo: None },
+            Message::AppendResp { term: 5, success: true, received: 3, flushed: 2, rejected: nadb_core::mark(300_000), echo: Some(77) },
+            Message::Release { term: 5 },
+            Message::Append { term: 5, prev_index: 6, prev_term: 2, entries: vec![e.clone()], commit: 4, leader_last: 9, durable: 3, sent: Some(123_456) },
             Message::RecoveryProbe { term: 8, nonce: 99 },
             Message::RecoveryResp { term: 8, nonce: 99, recovering: true, last_index: 10, last_term: 7 },
             Message::PreVote { term: 9, last_index: 4, last_term: 3 },
@@ -255,7 +284,7 @@ mod tests {
     #[test]
     fn corrupt_entry_is_refused() {
         let e = Entry::new(3, 7, b"hello".to_vec());
-        let mut buf = encode_message(&Message::Append { term: 5, prev_index: 6, prev_term: 2, entries: vec![e], commit: 4, leader_last: 9, durable: 3 });
+        let mut buf = encode_message(&Message::Append { term: 5, prev_index: 6, prev_term: 2, entries: vec![e], commit: 4, leader_last: 9, durable: 3, sent: None });
         let last = buf.len() - 1;
         buf[last] ^= 0xff; // flip a payload byte
         assert!(decode_message(&buf).is_err());

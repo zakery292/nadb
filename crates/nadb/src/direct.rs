@@ -34,6 +34,11 @@ impl Direct {
         self.asker.lost()
     }
 
+    /// The same, from another thread.
+    pub fn lost_check(&self) -> Box<dyn Fn() -> bool + Send> {
+        self.asker.lost_check()
+    }
+
     /// A line of the client port and the text that goes with it (`given`: the
     /// text's statement, if it was parsed already), answered.
     pub fn ask(&mut self, line: &str, text: &str, given: Option<nadb_sql::ast::Stmt>, client: Option<&Stream>) -> std::io::Result<String> {

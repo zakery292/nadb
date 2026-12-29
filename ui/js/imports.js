@@ -50,11 +50,11 @@ export function mountImports(root, cluster) {
 
   const st = { visible: false, timer: null, busy: false, data: null, error: null, at: null, source: null, open: new Set(), closed: new Set() };
 
-  async function readAll(base, table) {
+  async function readAll(node, table) {
     const rows = [];
     let after = '', columns = null;
     for (let i = 0; i < MAX_PAGES; i++) {
-      const r = await getJson(`${base}/api/rows?table=${table}&limit=${PAGE}${after ? '&after=' + after : ''}`, TIMEOUT_MS);
+      const r = await getJson(cluster.readUrl(node, `/api/rows?table=${table}&limit=${PAGE}${after ? '&after=' + after : ''}`), TIMEOUT_MS);
       if (!r.ok) return r;
       columns = r.columns;
       rows.push(...r.rows);
@@ -73,7 +73,7 @@ export function mountImports(root, cluster) {
       return;
     }
     st.busy = true;
-    const [imp, prog, drv] = await Promise.all([readAll(node.base, 'nadb_system.imports'), readAll(node.base, 'nadb_system.import_progress'), getJson(`${node.base}/compat.json`, TIMEOUT_MS)]);
+    const [imp, prog, drv] = await Promise.all([readAll(node, 'nadb_system.imports'), readAll(node, 'nadb_system.import_progress'), getJson(`${node.base}/compat.json`, TIMEOUT_MS)]);
     st.busy = false;
     try { st.drivers = cleanDrivers(drv); } catch { st.drivers = { at: '', compared_with_mysql: false, results: [], groups: Object.create(null) }; }
     if (!imp.ok && imp.error === 'no_table') { st.data = { imports: [], progress: [] }; st.error = null; }

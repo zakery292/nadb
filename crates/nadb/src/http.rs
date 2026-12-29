@@ -278,7 +278,10 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
     };
     let (tx, rx) = crate::answer::channel();
     let t0 = Instant::now();
-    if ev.send(Ev::Client { line, reply: tx, who: who.account() }).is_err() {
+    // `local=1`: this node's own state, said to be so (a follower may be
+    // behind); else the present, from the Peacekeeper only.
+    let local = q("local").as_deref() == Some("1");
+    if ev.send(Ev::Client { line, reply: tx, who: who.account(), current: !local }).is_err() {
         return w.json(503, r#"{"ok":false,"error":"node is shutting down"}"#);
     }
     // Counts run on their own thread over a frozen view: a big table may take minutes.
@@ -294,7 +297,11 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
                 _ => None,
             }
             .map_or(body, |b| b.into());
-            w.json(200, &with_ms(body.as_str(), t0.elapsed().as_millis()))
+            let body = with_ms(body.as_str(), t0.elapsed().as_millis());
+            match body.strip_prefix('{') {
+                Some(rest) if local && matches!(path, "/api/tables" | "/api/count" | "/api/rows") => w.json(200, &format!("{{\"local\":true,{}", rest)),
+                _ => w.json(200, &body),
+            }
         }
         Err(_) => w.json(504, r#"{"ok":false,"error":"timeout"}"#),
     }

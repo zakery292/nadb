@@ -28,36 +28,56 @@ reads everything, passwords for the console included (docs/06, part 6).
   Peacekeeper's disk and the witness are enough to confirm, at `default` and at `instant`. If that
   one disk is then lost or damaged, the write cannot be brought back. Three data nodes reduce
   this. In every setup, keep backups.
-- **A read can be out of date for a moment.** When the leading node (the Peacekeeper) was frozen
-  or cut off and wakes up after another node has taken over, it may still answer a read from its
-  old state. That includes `SELECT ... FOR UPDATE`,
-  "0 rows changed" and "duplicate entry". Confirmed writes are not lost by it. Seen on 28 December 2026: one read in 366 in a
-  test of ours, and 19 in two Jepsen runs that freeze the Peacekeeper. A fix is being built
-  (roadmap R9).
+- **A confirmed write can be lost when the leading node changes while another node copies the whole state,** and the
+  new leading node then fails as well, before it has sent its last writes again. Three things must meet: a node that was
+  away long enough to need a full copy, a change of the leading node during it, and a second failure right after.
+  Found 29 December 2026 in a test of the protocol, not seen on a running cluster. The fix is written and being tested.
+- **Versions without the read lease (before 29 December 2026, 05:45 UTC) can answer with old data: please upgrade, in the order below.** When the leading node
+  (the Peacekeeper) was frozen or cut off and woke up after another node had taken over, it could still answer from
+  its old state, `SELECT ... FOR UPDATE`, "0 rows changed" and "duplicate entry" included. Confirmed writes were not
+  lost by it. Side by side on one busy machine, a frozen Peacekeeper and 12 reads waiting for it: the version before
+  gave old answers in 22 of 60 clusters, this one in 0 of 60, with all 720 reads answered. A node now answers only
+  while a majority has promised it not to elect another. That rests on clocks: no node's clock may run twice as
+  fast as another's, and **a virtual machine that is paused or moved while its clock stands still is not covered**: stop
+  the node first. How it works, what it does not cover and how to repeat each test: [docs/16](docs/16-read-lease.md).
+  Not yet run on this version: our full Jepsen set.
+- **Upgrade in this order: the witness, then the data node that does not lead, the Peacekeeper last,** one at a time,
+  and never while a node is down. Otherwise nothing can be read until the others are upgraded. On its first start with
+  this version a node does not vote for 30 s; go on when `nadb status` shows that it votes. `nadb install` refuses
+  another order. While versions are mixed, change no tables and rely on no `GET_LOCK` ([docs/13](docs/13-setup.md)).
 - **At `--durability instant` a `SELECT` can show a write that a power cut then takes back.** It sees a write as soon
   as two data nodes have it in memory, some milliseconds before it is on their disks and its writer is told. If all
   nodes lose power in that moment, the row can be gone although somebody has read it. Writes that were confirmed are
   not lost by this. MySQL does the same without its binary log, and not with it, which is its default. Found on 29 December 2026.
-- **A named lock (`GET_LOCK`) can have two holders for a moment,** in the same situation: the node that
-  was cut off and the new one each give it to a client. Do not let one guard anything that must never
-  happen twice, a migration for example, until this is fixed. Found on 29 December 2026.
+- **A named lock (`GET_LOCK`) ends when its Peacekeeper is cut off,** and the connection that held it is closed. Before
+  this version two clients could hold it for a moment. What a client does outside the database after it lost its
+  connection is not stopped by that, as with MySQL.
 - **The console's table view shows the node it is open on.** On a node that follows it can be a
   moment behind, without any fault. Queries through MySQL are not affected. Part of R9.
-- **Versions older than this one ran pieces of stored procedures, functions, events and some triggers when `nadb restore`
-  loaded a dump:** an `INSERT` put its row in, a `DROP TABLE` took a table away. A plain `mysqldump` was enough if a
-  trigger had a `/* comment */` in its body. They also left out tables with a text in a `CHECK`, a generated column or an
-  expression default (NOT CREATED in the report), and did not follow the file's own `SET`s: with `sql_mode` `NO_BACKSLASH_ESCAPES`
-  a `\` in a text was stored as something else, and the report called it identical. If you loaded such a dump, load it again into an empty cluster.
+- **Versions before this one can have run pieces of a dump that `nadb restore` loaded.** Of stored procedures, functions, events
+  and some triggers, pieces of the body ran as statements: an `INSERT` put its row in, a `DROP TABLE` took a table away. A plain
+  `mysqldump` was enough if a trigger had a `/* comment */` in its body. Whole tables with a text in a `CHECK`, a generated
+  column or an expression default were left out (NOT CREATED in the report). `SET sql_mode` in a file was passed over: with
+  `NO_BACKSLASH_ESCAPES` a text with a backslash was stored changed, and called identical; what `mysqldump` writes by itself
+  is not hit by that. Fixed, but not in what is loaded already: if you loaded such a dump, load it again into an empty cluster.
 - **A prepared statement after `USE` runs in the new database.** MySQL keeps the one it was
   prepared in. Only a program that changes its database and goes on with statements prepared
   before is hit, but its writes go to the wrong tables. The fix is written and being tested.
 - **Change no tables while the nodes run different versions.** A following node older than 29 December 2026 types a
   prepared statement by the columns before the change: `v = ?` with `007` also finds, updates and deletes the row with `7`.
+- **After a change of a column's type, a prepared statement can write other rows.** One that was prepared before
+  through a view and failed in between, because the column was gone for a moment (error 1356), can run on another node by the old type:
+  `DELETE ... WHERE v <> ?` with `'007'` also deleted the row with `7`. Shown only for a view, and only in this
+  order. The fix is written and being checked.
 - **Versions before 29 December 2026 lost the keys on `a` in `ALTER TABLE t DROP COLUMN a, ADD COLUMN a ...`,** a
   `UNIQUE` one too, and duplicates were stored from then on. Fixed, but a lost key does not come back by itself:
   how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
 - **Versions older than this one can delete too much with `TIME IN (SELECT text ...)`:** they compare as times, MySQL
   as texts, and so find rows that are not equal. Fixed.
+- **`ALTER VIEW` can let people read what they have no right to.** It forgets `SQL SECURITY INVOKER` and the
+  `DEFINER` of the view: from then on everyone who may read the view reads with the rights of whoever altered it.
+  Shown: a user without a right to a table read its rows after an administrator's `ALTER VIEW`. MySQL keeps both.
+  Look at every view that was altered with `SHOW CREATE VIEW`. Found 29 December 2026, being fixed.
 - **Make your views again after an upgrade from a version older than this one** (29 December 2026, 02:50 UTC), at least those with a
   subquery of their own, and those whose `GROUP BY`, `ORDER BY` or `HAVING` names something that is a column and a
   title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere

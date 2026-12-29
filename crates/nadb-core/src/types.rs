@@ -88,6 +88,18 @@ pub struct HardState {
     pub voted_for: Option<NodeId>,
 }
 
+/// A successful AppendResp of a node that knows the read lease carries
+/// in `rejected`: bit 63 (no older version writes anything there on
+/// success: always 0), feature bits 48..63 (FEATURE_*), and in the low 48
+/// bits its promise in µs. Later features add bits, not fields.
+pub const MARK: u64 = 1 << 63;
+pub const FEATURE_LEASE: u64 = 1 << 48;
+pub const PROMISE_BITS: u64 = (1 << 48) - 1;
+
+pub fn mark(promise: Micros) -> u64 {
+    MARK | FEATURE_LEASE | promise.min(PROMISE_BITS)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     RequestVote { term: Term, last_index: Index, last_term: Term },
@@ -104,6 +116,9 @@ pub enum Message {
         /// Entries up to here are on disk on a majority (incl. a data node):
         /// they can never be rolled back, so a follower may compact them.
         durable: Index,
+        /// When the Peacekeeper sent it (its own clock, µs), to be echoed
+        /// (docs/16-read-lease.md). On the wire only to a node proven new.
+        sent: Option<Micros>,
     },
     /// The entries a follower needs were compacted away on the Peacekeeper:
     /// take its state at `index` instead (a data node fetches it; a witness,
@@ -118,9 +133,17 @@ pub enum Message {
         /// Last matching index that is on disk.
         flushed: Index,
         /// On failure: the `prev_index` of the Append that was refused, so the
-        /// Peacekeeper can ignore stale or duplicated refusals.
+        /// Peacekeeper can ignore stale or duplicated refusals. On success:
+        /// 0 from nodes before the read lease (no version reads it then), or
+        /// `MARK | features | promise` (see `mark`).
         rejected: Index,
+        /// The `sent` of the newest Append of this term taken from the
+        /// Peacekeeper; only to an Append that carried one.
+        echo: Option<Micros>,
     },
+    /// The Peacekeeper of `term` gives up its lease and frees the voters
+    /// from their promise to it (a clean stop). Only to nodes proven new.
+    Release { term: Term },
     /// "Would you vote for me in `term`?" — asked before a real election and
     /// changes no one's term (Raft thesis §9.6). Refused by anyone who heard a
     /// live Peacekeeper within the election timeout, so a node coming back
@@ -139,6 +162,7 @@ impl Message {
             | Message::Vote { term, .. }
             | Message::Append { term, .. }
             | Message::AppendResp { term, .. }
+            | Message::Release { term, .. }
             | Message::Snapshot { term, .. }
             | Message::PreVote { term, .. }
             | Message::PreVoteResp { term, .. }
@@ -153,6 +177,9 @@ pub enum Input {
     /// Time has passed; the node checks its timers.
     Tick,
     Receive { from: NodeId, msg: Message },
+    /// The link from `peer` to us ended, or a new one began: what its
+    /// answers proved of the peer's version is forgotten (docs/16-read-lease.md).
+    LinkReset { peer: NodeId },
     Write { req: RequestId, payload: Vec<u8>, level: Durability },
     /// The driver finished the flush requested by `Output::Flush { seq }`.
     FlushDone { seq: u64 },
@@ -181,6 +208,10 @@ pub enum Output {
     Send { to: NodeId, msg: Message },
     /// Must be durable before any later output is executed.
     SaveHardState(HardState),
+    /// The longest promise this node may have made to a Peacekeeper (µs),
+    /// to be read back at the next start (`Node::promised_before`). Must be
+    /// durable before any later output is executed (docs/16-read-lease.md).
+    SavePromise(Micros),
     /// Write entries to the log (volatile until a flush covers them).
     AppendLog { entries: Vec<Entry> },
     /// Remove log entries from `from` onwards.
@@ -202,6 +233,12 @@ pub enum Output {
     FetchSnapshot { from: NodeId, index: Index, term: Term },
 }
 
+/// The longest election timeout a node may have (--election-ms is refused
+/// past it), so the longest promise any node can have given: what a node
+/// that already has data waits out at a start when its promise is not on
+/// disk or cannot be read (docs/16-read-lease.md, b).
+pub const MAX_ELECTION_TIMEOUT: Micros = 30_000_000;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub election_timeout: Micros,
@@ -211,6 +248,10 @@ pub struct Config {
     pub max_batch_bytes: usize,
     /// Send no new entries to a peer while this many payload bytes are unacknowledged.
     pub max_inflight_bytes: usize,
+    /// The part of a voter's echoed promise that the lease takes, in percent.
+    /// 50 is safe while no clock runs twice as fast as another's; it is a
+    /// knob only so that the simulator can show what a larger one breaks.
+    pub lease_percent: u64,
 }
 
 impl Default for Config {
@@ -218,6 +259,6 @@ impl Default for Config {
         // 300 ms: with 150 a cluster whose CPU quota ran out (all of it
         // stood still for up to 0.3 s) changed leader five times in 20 s,
         // with 300 never; a real failover takes 1 s instead of 0.6.
-        Config { election_timeout: 300_000, heartbeat: 60_000, max_batch: 64, max_batch_bytes: 4 << 20, max_inflight_bytes: 16 << 20 }
+        Config { election_timeout: 300_000, heartbeat: 60_000, max_batch: 64, max_batch_bytes: 4 << 20, max_inflight_bytes: 16 << 20, lease_percent: 50 }
     }
 }

@@ -262,14 +262,24 @@ export class Cluster {
     return { low, total, up, why, unread, pk: pkNode ? pkNode.status : null, state, asked };
   }
 
-  /** A reachable data node to read tables from: a follower if there is one, so the Peacekeeper is spared. */
+  /**
+   * A reachable data node to read tables from: the Peacekeeper, which alone
+   * shows the present; a follower only when picked (or none leads), and then
+   * read as its own state, which may be behind (see readUrl).
+   */
   readNode(preferId) {
     const data = this.nodes.filter((n) => n.up && n.status.kind === 'data');
     if (preferId != null) {
       const p = data.find((n) => n.base === preferId);
       if (p) return p;
     }
-    return data.find((n) => n.status.role !== 'peacekeeper') || data[0] || null;
+    return data.find((n) => n.status.role === 'peacekeeper') || data[0] || null;
+  }
+
+  /** The URL of a console read on `node`: `local=1` unless it is the Peacekeeper. */
+  readUrl(node, path) {
+    if (node.status.role === 'peacekeeper') return node.base + path;
+    return node.base + path + (path.includes('?') ? '&' : '?') + 'local=1';
   }
 }
 
