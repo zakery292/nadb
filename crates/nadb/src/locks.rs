@@ -205,3 +205,51 @@ mod tests {
         assert_eq!(go("get", "a", 0, 7), Got::NotLeader);
     }
 }
+
+/// Sockets to shut once their check says so, looked at every 50 ms: the link
+/// of a connection whose named locks ended (server), the client of a MySQL
+/// connection whose link holding them is gone (port). A shut socket ends
+/// the read waiting on it, also of an idle client (P505).
+type Check = Box<dyn Fn() -> bool + Send>;
+static WATCHED: std::sync::Mutex<Vec<(std::net::TcpStream, Check)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn watch(s: std::net::TcpStream, shut_when: Check) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    WATCHED.lock().unwrap_or_else(|p| p.into_inner()).push((s, shut_when));
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("lock-watch".into()).stack_size(64 << 10).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            WATCHED.lock().unwrap_or_else(|p| p.into_inner()).retain(|(s, shut)| {
+                if shut() {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                    return false;
+                }
+                // (Ended otherwise: its peer is gone.)
+                !hung_up(s)
+            });
+        });
+    });
+}
+
+/// Has the other end closed it? (Without reading: poll for a hang-up.)
+pub fn hung_up(s: &std::net::TcpStream) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        #[repr(C)]
+        struct PollFd { fd: i32, events: i16, revents: i16 }
+        extern "C" {
+            fn poll(fds: *mut PollFd, n: u64, timeout: i32) -> i32;
+        }
+        // POLLRDHUP | POLLHUP | POLLERR
+        let mut p = PollFd { fd: s.as_raw_fd(), events: 0x2000, revents: 0 };
+        // SAFETY: one valid pollfd, no wait.
+        let n = unsafe { poll(&mut p, 1, 0) };
+        n > 0 && p.revents & (0x2000 | 0x10 | 0x8) != 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = s;
+        false
+    }
+}

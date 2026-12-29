@@ -688,6 +688,14 @@ impl Node {
         ReadProof::Round
     }
 
+    /// Voters proven to run a version before the read lease: they confirm
+    /// no read round (they never echo).
+    pub fn old_voters(&self) -> Vec<NodeId> {
+        let mut v: Vec<NodeId> = self.peers.iter().filter(|(_, p)| p.proven == Proven::Old).map(|(id, _)| *id).collect();
+        v.sort_unstable();
+        v
+    }
+
     /// Has a majority echoed an Append sent at `since` or later, in this
     /// term? (A read-index round: start one with `round`.)
     pub fn confirmed(&self, since: Micros) -> bool {

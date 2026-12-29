@@ -659,6 +659,14 @@ pub fn install(ask: &Ask) -> Result<Said, String> {
         let _ = write!(out, "Node {} ({}) of {}. This would be done; nothing was changed:\n\n{}", p.me.id, kind(&p.me), p.members.len(), told(&p.steps));
         return Ok((out, node(vec![("steps".into(), p.steps.iter().map(json_of).collect::<Vec<_>>().into())])));
     }
+    // An upgrade (a node there before, to be restarted): only in the order
+    // that keeps the cluster readable, and with every node there (docs/13).
+    if p.again && p.steps.iter().any(|s| matches!(s, Step::Run(c) if c.get(1).is_some_and(|w| w == "restart"))) {
+        crate::link::set_keys(&[KEY.into()])?;
+        crate::tls::set_mode(p.get("tls"))?;
+        let seen: Vec<Seen> = p.members.iter().map(|m| Seen { id: m.id as u64, data: m.kind == nadb_core::NodeKind::Data, status: crate::request(&m.client_addr(), "STATUS").ok() }).collect();
+        upgrade_order(p.me.id as u64, &seen).map_err(|e| format!("{}. Nothing was changed", e))?;
+    }
     m.carry_out(&p.steps)?;
     drop(one);
     let role = answers(&p)?;
@@ -673,6 +681,42 @@ pub fn install(ask: &Ask) -> Result<Said, String> {
         };
     }
     Ok((out, node(vec![("role".into(), role.into())])))
+}
+
+/// A node as an upgrade sees it: its STATUS, None if it did not answer.
+pub struct Seen {
+    pub id: u64,
+    pub data: bool,
+    pub status: Option<String>,
+}
+
+/// May node `me` be restarted with a new program now? Every node must
+/// answer and give votes; then the witness first (it echoes reads from then
+/// on), the data nodes that do not lead, the Peacekeeper last, so that a
+/// Peacekeeper of the new version never has only voters of a version before
+/// the read lease (it could prove no read). A version before the lease
+/// tells nothing of its promise in STATUS (no votes_in_ms).
+pub fn upgrade_order(me: u64, nodes: &[Seen]) -> Result<(), String> {
+    for n in nodes {
+        let Some(s) = &n.status else {
+            return Err(format!("node {} does not answer: upgrade only with every node there (docs/13)", n.id));
+        };
+        if crate::field(s, "votes_in_ms").is_some_and(|v| v != "0") {
+            return Err(format!("node {} gives no votes yet (it started a moment ago): wait until nadb status shows it without \"(votes in ...)\"", n.id));
+        }
+    }
+    let old = |n: &Seen| n.status.as_deref().is_some_and(|s| crate::field(s, "votes_in_ms").is_none());
+    let leads = |n: &Seen| n.status.as_deref().and_then(|s| crate::field(s, "role")) == Some("peacekeeper");
+    let Some(this) = nodes.iter().find(|n| n.id == me) else { return Ok(()) };
+    if let Some(w) = nodes.iter().find(|n| !n.data && old(n) && n.id != me) {
+        return Err(format!("node {} (the witness) runs a version before the read lease: upgrade it first, then the data nodes, the Peacekeeper last (docs/13)", w.id));
+    }
+    if leads(this) {
+        if let Some(o) = nodes.iter().find(|n| n.id != me && old(n)) {
+            return Err(format!("this node is the Peacekeeper, and node {} still runs a version before the read lease: upgrade the others first, this one last (docs/13)", o.id));
+        }
+    }
+    Ok(())
 }
 
 /// One install or uninstall at a time: one whose ssh was cut off still runs,
@@ -1126,6 +1170,24 @@ mod tests {
 
     fn commands(s: &[Step]) -> Vec<String> {
         s.iter().filter_map(|s| if let Step::Run(c) = s { Some(c.join(" ")) } else { None }).collect()
+    }
+
+    #[test]
+    fn an_upgrade_goes_witness_first_peacekeeper_last_and_with_all_there() {
+        let st = |role: &str, new: bool| Some(format!("{{\"ok\":true,\"role\":\"{}\"{}}}", role, if new { ",\"votes_in_ms\":0" } else { "" }));
+        let c = |a: Option<String>, b: Option<String>, w: Option<String>| vec![Seen { id: 0, data: true, status: a }, Seen { id: 1, data: true, status: b }, Seen { id: 2, data: false, status: w }];
+        let all_old = c(st("peacekeeper", false), st("follower", false), st("witness", false));
+        assert!(upgrade_order(2, &all_old).is_ok());
+        assert!(upgrade_order(1, &all_old).unwrap_err().contains("witness"));
+        assert!(upgrade_order(0, &all_old).unwrap_err().contains("witness"));
+        let w_new = c(st("peacekeeper", false), st("follower", false), st("witness", true));
+        assert!(upgrade_order(1, &w_new).is_ok());
+        assert!(upgrade_order(0, &w_new).unwrap_err().contains("Peacekeeper"));
+        let last = c(st("peacekeeper", false), st("follower", true), st("witness", true));
+        assert!(upgrade_order(0, &last).is_ok());
+        assert!(upgrade_order(0, &c(st("peacekeeper", true), None, st("witness", true))).unwrap_err().contains("node 1 does not answer"));
+        let waiting = c(st("peacekeeper", true), Some("{\"ok\":true,\"role\":\"follower\",\"votes_in_ms\":21000}".into()), st("witness", true));
+        assert!(upgrade_order(2, &waiting).unwrap_err().contains("node 1 gives no votes"));
     }
 
     #[test]

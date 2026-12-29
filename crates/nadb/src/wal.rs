@@ -339,6 +339,7 @@ impl Wal {
 
     /// Make everything written so far durable.
     pub fn sync(&mut self) -> io::Result<()> {
+        slow_disk();
         self.file.flush()?;
         self.make_room();
         for f in self.unsynced.drain(..) {
@@ -915,5 +916,15 @@ mod tests {
         assert!(!take_clean(&d, (6, 2)).unwrap());
         assert!(!take_clean(&d, (7, 2)).unwrap());
         let _ = fs::remove_dir_all(&d);
+    }
+}
+
+/// For tests only: NADB_TEST_SYNC_MS makes each sync of the log that much
+/// slower, a slow disk without root (scripts/limit-cases-test.js).
+fn slow_disk() {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| std::env::var("NADB_TEST_SYNC_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 }

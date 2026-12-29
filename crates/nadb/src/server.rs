@@ -197,6 +197,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let start = boot_us();
     let now = || boot_us().saturating_sub(start);
     let seed = random_seed();
+    crate::STATEMENT_LIMIT_MS.store(read_round_limit(opts.election_ms) / 1000, Ordering::Relaxed);
     let config = Config { election_timeout: opts.election_ms * 1000, heartbeat: (opts.election_ms * 1000 / 5).min(100_000), ..Config::default() };
     let fresh = hard.is_none() && log.is_empty() && base.0 == 0;
     let last = log.last().map_or(base, |e| (e.index, e.term));
@@ -258,10 +259,11 @@ pub fn serve(opts: ServeOpts) -> ! {
         let ids: Vec<NodeId> = members.iter().map(|m| m.0).collect();
         thread::Builder::new().name("peer-listen".into()).stack_size(SMALL_STACK).spawn({ let keep = keep.clone(); move || peer_listener(l, ev_tx, wake, ids, keep) }).unwrap();
     }
+    let lock_table: Arc<crate::locks::Locks> = Default::default();
     {
         let ev_tx = ev_tx.clone();
         let l = TcpListener::bind((ip, me.client_port)).unwrap_or_else(|e| die(&format!("bind client port {}: {}", me.client_port, e)));
-        let home = Home { ev: ev_tx, shared: shared_catalog.clone(), me: me.id, keep: keep.clone(), locks: Default::default() };
+        let home = Home { ev: ev_tx, shared: shared_catalog.clone(), me: me.id, keep: keep.clone(), locks: lock_table.clone() };
         let _ = crate::direct::HOME.set((me.client_addr(), home.clone()));
         thread::Builder::new().name("client-listen".into()).stack_size(SMALL_STACK).spawn(move || client_listener(l, home)).unwrap();
     }
@@ -397,6 +399,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut read_round: Option<(u64, u64, u64)> = None;
     // Console reads that wait for a round (Ev::Client, `current`).
     let mut console_held: Vec<Held> = Vec::new();
+    let (mut lock_term, mut lock_sure) = (0u64, false);
+    keep.lock_epoch.store(1, Ordering::Relaxed);
     let mut proving: Vec<Proving> = Vec::new();
     // The link each peer's messages come over now (Ev::Link).
     let mut links_now: BTreeMap<NodeId, u64> = BTreeMap::new();
@@ -514,11 +518,27 @@ pub fn serve(opts: ServeOpts) -> ! {
         keep.loop_ms.store(keep.since.elapsed().as_millis() as u64, Ordering::Relaxed);
         keep.leader_term.store(if node.role() == Role::Leader { node.term() } else { 0 }, Ordering::Relaxed);
         // (A deadline: one of an earlier turn is earlier, never wrong.)
-        keep.lease_until.store(match (node.role(), node.read_proof(now())) {
-            (Role::Leader, nadb_core::ReadProof::Lease { until }) => until.saturating_add(start),
-            (Role::Leader, nadb_core::ReadProof::AsBefore) => u64::MAX,
+        let proof = (node.role() == Role::Leader).then(|| node.read_proof(now()));
+        keep.lease_until.store(match proof {
+            Some(nadb_core::ReadProof::Lease { until }) => until.saturating_add(start),
             _ => 0,
         }, Ordering::Relaxed);
+        keep.as_before.store(matches!(proof, Some(nadb_core::ReadProof::AsBefore)), Ordering::Relaxed);
+        // The generation of named locks ends when this node is no longer sure
+        // it leads: the next one starts with none (P505).
+        {
+            let term_now = if node.role() == Role::Leader { node.term() } else { 0 };
+            let sure = lock_gen(&keep) != 0;
+            let lapsed = keep.lock_lapsed.swap(false, Ordering::Relaxed);
+            if term_now != lock_term || (lock_sure && !sure) || lapsed && lock_sure {
+                if lock_sure && term_now == lock_term && term_now != 0 {
+                    LOCK_LAPSES.fetch_add(1, Ordering::Relaxed);
+                }
+                keep.lock_epoch.fetch_add(1, Ordering::Relaxed);
+            }
+            (lock_term, lock_sure) = (term_now, lock_gen(&keep) != 0);
+            keep.lock_lapsed.store(false, Ordering::Relaxed);
+        }
         crate::links::leads(node.leader_hint());
         // Entries left to apply: look for events, but do not sleep.
         let wait = if apply_q.is_empty() { next_tick.saturating_sub(now()) } else { 0 };
@@ -1166,7 +1186,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let _ = p.reply.send(std::mem::take(&mut p.text));
                     } else if t.saturating_sub(p.came) > limit {
                         READS_ROUND_FAILED.fetch_add(1, Ordering::Relaxed);
-                        let _ = p.reply.send(format!("{{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no majority confirmed this node as Peacekeeper within {} ms: the statement was not answered\"}}", limit / 1000));
+                        let _ = p.reply.send(round_failed(&node, limit, "the statement was not answered"));
                     } else {
                         return true;
                     }
@@ -1191,7 +1211,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         released.push_back(Ev::Client { line: h.line, reply: h.reply, who: h.who, current: false });
                     } else {
                         READS_ROUND_FAILED.fetch_add(1, Ordering::Relaxed);
-                        let _ = h.reply.send(format!("{{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no majority confirmed this node as Peacekeeper within {} ms: the read was not answered\"}}", limit / 1000));
+                        let _ = h.reply.send(round_failed(&node, limit, "the read was not answered"));
                     }
                 } else {
                     i += 1;
@@ -1211,7 +1231,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 if is_read(&q.2) && q.5.confirmed.is_none() && now().saturating_sub(q.5.came) > limit {
                     let (_, _, _, _, reply, _) = sql_queue.remove(i).unwrap();
                     READS_ROUND_FAILED.fetch_add(1, Ordering::Relaxed);
-                    let _ = reply.send(format!("{{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no majority confirmed this node as Peacekeeper within {} ms: the read was not answered\"}}", limit / 1000));
+                    let _ = reply.send(round_failed(&node, limit, "the read was not answered"));
                 } else {
                     i += 1;
                 }
@@ -2499,6 +2519,14 @@ struct Keepalive {
     /// voters are of a version before the lease, 0 without one: a named
     /// lock is granted only before it (P505), as a read is answered.
     lease_until: AtomicU64,
+    /// Leading with voters of a version before the lease (ReadProof::AsBefore).
+    as_before: std::sync::atomic::AtomicBool,
+    /// The generation named locks are given in: one more each time this node
+    /// stops being sure it leads (a lease ends, a term changes). Locks of an
+    /// older one are gone, also if it leads again (P505).
+    lock_epoch: AtomicU64,
+    /// A lock function saw the generation end before the loop did.
+    lock_lapsed: std::sync::atomic::AtomicBool,
     /// The highest real term in any message received from a peer, set by the
     /// reader threads as messages arrive: repeats stop the moment a higher
     /// term is seen, even while the loop is still in the turn that steps
@@ -2912,12 +2940,16 @@ const NO_ROOM: &[u8] = b"{\"ok\":false,\"error\":\"busy\",\"detail\":\"the serve
 fn lock_request(rest: &str, locks: &crate::locks::Locks, conn: u64, since: &mut u64, keep: &Keepalive) -> String {
     let p: Vec<&str> = rest.split_whitespace().collect();
     let [op, name, ms, id] = p[..] else { return "{\"ok\":false,\"error\":\"syntax\"}".into() };
-    // A Peacekeeper cut off from the others still thinks it leads, and one
-    // elected beside it gives the same name to another: only under a lease
-    // (or voters of a version before it) does a lock count (P505). Without
-    // one it is not_leader, which the port tries again; a lease comes back
-    // with the next heartbeat on a sound cluster.
-    let term = || if boot_us() < keep.lease_until.load(Ordering::Relaxed) { keep.leader_term.load(Ordering::Relaxed) } else { 0 };
+    // With voters of a version before the lease there is no lease, and no
+    // round can be confirmed either (they echo nothing): no named lock is
+    // given or kept while the versions are mixed (P505; docs/10, docs/13).
+    if keep.as_before.load(Ordering::Relaxed) && keep.leader_term.load(Ordering::Relaxed) != 0 {
+        return "{\"ok\":false,\"error\":\"statement\",\"detail\":\"named locks need every voter on a version with the read lease, and some run an older one (an upgrade under way): upgrade them first\"}".into();
+    }
+    // Only in a generation this node is sure it leads in (a lease, or such
+    // rounds): a Peacekeeper cut off from the others still thinks it leads,
+    // and one elected beside it gives the same name to another (P505).
+    let term = || lock_gen(keep);
     let wait = Duration::from_millis(ms.parse::<u64>().unwrap_or(0).min(5000));
     match locks.run(op, name, wait, conn, id.parse().unwrap_or(0), *since, &term) {
         crate::locks::Got::Value(v) => {
@@ -3041,6 +3073,10 @@ pub(crate) struct Asker {
     known: Option<Known>,
     /// From a MySQL port: 1 another node's, 2 this one's.
     route: Arc<std::sync::atomic::AtomicU8>,
+    /// Its link (client port), shut when its named locks end (P505).
+    link: Option<std::net::TcpStream>,
+    /// Watched for that while it holds some: false ends the watch.
+    watched: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 pub(crate) enum Asked {
@@ -3060,12 +3096,17 @@ pub(crate) const NOT_LEADER: &str = "{\"ok\":false,\"error\":\"not_leader\",\"le
 impl Asker {
     pub(crate) fn new(home: Home) -> Asker {
         static CONNS: AtomicU64 = AtomicU64::new(1);
-        Asker { home, conn: CONNS.fetch_add(1, Ordering::Relaxed), since: 0, had_tx: false, stops: Default::default(), known: None, route: Default::default() }
+        Asker { home, conn: CONNS.fetch_add(1, Ordering::Relaxed), since: 0, had_tx: false, stops: Default::default(), known: None, route: Default::default(), link: None, watched: None }
     }
 
     /// Its named locks are gone, also if this node leads again.
     pub(crate) fn lost(&self) -> bool {
-        self.since != 0 && self.since != self.home.term()
+        self.since != 0 && self.since != lock_gen(&self.home.keep)
+    }
+
+    pub(crate) fn lost_check(&self) -> Box<dyn Fn() -> bool + Send> {
+        let (keep, since) = (self.home.keep.clone(), self.since);
+        Box::new(move || since != 0 && since != lock_gen(&keep))
     }
 
     pub(crate) fn give(&self, ev: Ev) -> bool {
@@ -3089,6 +3130,20 @@ impl Asker {
         // "SQL <bytes> <database> [tx:<id>] ..." then exactly <bytes> of statement text.
         let (ev, wait) = if let Some(rest) = l.strip_prefix("LOCK ") {
             let _ = reply.send(lock_request(rest, &self.home.locks, self.conn, &mut self.since, &self.home.keep));
+            // Holding locks: closed by itself when their generation ends,
+            // also while its client says nothing (P505).
+            if self.since != 0 && self.watched.as_ref().is_none_or(|w| !w.load(Ordering::Relaxed)) {
+                if let Some(link) = self.link.as_ref().and_then(|l| l.try_clone().ok()) {
+                    let (keep, since, on) = (self.home.keep.clone(), self.since, Arc::new(std::sync::atomic::AtomicBool::new(true)));
+                    let alive = on.clone();
+                    crate::locks::watch(link, Box::new(move || alive.load(Ordering::Relaxed) && lock_gen(&keep) != since));
+                    self.watched = Some(on);
+                }
+            } else if self.since == 0 {
+                if let Some(w) = self.watched.take() {
+                    w.store(false, Ordering::Relaxed);
+                }
+            }
             (None, Duration::from_secs(10))
         } else if let Some(key) = l.strip_prefix("STOP ") {
             // KILL, from the MySQL port the connection is on.
@@ -3276,6 +3331,7 @@ fn client(mut stream: Stream, home: Home) {
     }
     let ev = home.ev.clone();
     let mut asker = Asker::new(home);
+    asker.link = stream.sock().try_clone().ok();
     let slot = ClientSlot;
     let mut spare = stream.clone();
     let started = crate::limits::thread("client", crate::STACK, move || {
@@ -3594,13 +3650,15 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"votes_in_ms\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
+        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"votes_in_ms\":{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
         n.id(),
         if n.kind() == NodeKind::Data { "data" } else { "witness" },
         role_name(n),
         n.term(),
         // (After a start: no vote until the promise from before it has run.)
         n.start_wait_left() / 1000,
+        // (Leases that ended while it led: each closed the lock holders.)
+        LOCK_LAPSES.load(Ordering::Relaxed),
         n.leader_hint().map(|l| l.to_string()).unwrap_or("null".into()),
         n.leader_hint().and_then(|l| client_addr.get(&l)).map(|a| format!("\"{}\"", a)).unwrap_or("null".into()),
         n.last_index(),
@@ -3872,6 +3930,35 @@ fn boot_us() -> u64 {
 /// Reads answered without proof of leadership, because so many voters are
 /// of a version before the read lease that none can exist (an upgrade).
 pub static READS_UNPROVEN: AtomicU64 = AtomicU64::new(0);
+/// Times the generation of named locks ended while this node still led (a
+/// lease that ran out without a new one): each closed the lock holders.
+pub static LOCK_LAPSES: AtomicU64 = AtomicU64::new(0);
+
+/// Why a statement held for proof of leadership was not answered.
+fn round_failed(node: &Node, limit: u64, what: &str) -> String {
+    let old = node.old_voters();
+    let why = if old.is_empty() {
+        String::new()
+    } else {
+        let ids: Vec<String> = old.iter().map(|i| i.to_string()).collect();
+        format!(" (node {} runs a version before the read lease and confirms no read: upgrade it, docs/13)", ids.join(", "))
+    };
+    format!("{{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no majority confirmed this node as Peacekeeper within {} ms: {}{}\"}}", limit / 1000, what, why)
+}
+
+/// The generation named locks may be given and kept in now, 0: none (P505).
+/// Under a lease only, never from the role alone (with voters of a version
+/// before the lease there is none: no locks then).
+fn lock_gen(keep: &Keepalive) -> u64 {
+    let t = boot_us();
+    let led = keep.leader_term.load(Ordering::Relaxed) != 0;
+    if led && t < keep.lease_until.load(Ordering::Relaxed) {
+        keep.lock_epoch.load(Ordering::Relaxed)
+    } else {
+        keep.lock_lapsed.store(true, Ordering::Relaxed);
+        0
+    }
+}
 /// Reads that waited for a round to a majority, and those of them that
 /// were given up (no majority within READ_ROUND_LIMIT).
 pub static READS_ROUND: AtomicU64 = AtomicU64::new(0);

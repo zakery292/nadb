@@ -175,7 +175,13 @@ folder and nowhere else, and gets at most 80% of the machine's memory
 (caches are sized by that). To change it: `systemctl edit nadb`.
 
 - It can be repeated: with new settings, or with a new program to upgrade. It
-  restarts the node only if something changed. **One machine at a time**, the next
+  restarts the node only if something changed. **An upgrade goes in this
+  order: the witness first, then the data node that does not lead, the
+  Peacekeeper last; never while a node is down.** (A Peacekeeper of a version
+  with the read lease needs a voter of that version to prove a read: with
+  only older ones beside it, nothing can be read, and the error names the
+  older node.) `nadb install` refuses a restart out of that order, or while a
+  node does not answer or gives no votes yet, and changes nothing. **One machine at a time**, the next
   once `nadb status` shows this one as up and without `(votes in ... s)`: a node
   that starts gives no vote until every promise it may have given before has run
   out (its election timeout; 30 s, the longest allowed, when it finds no promise
@@ -186,6 +192,10 @@ folder and nowhere else, and gets at most 80% of the machine's memory
   lost in those 30 s, writes stop for up to 30 s and an election. From then on
   every node keeps its promise on disk, and a later restart waits only its own
   election timeout.
+  While the versions are mixed, run no migrations and rely on no `GET_LOCK`:
+  a new Peacekeeper with older voters refuses named locks (without a lease
+  none can be given safely, docs/10), and an older Peacekeeper gives them as
+  that version always did, which a cut can let overlap.
   What to look at after an upgrade: doc 10, "ALTER TABLE", "Coming from a
   version before".
 - It refuses, and changes nothing, if the data folder holds something that is

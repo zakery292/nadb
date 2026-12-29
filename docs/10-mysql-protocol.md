@@ -152,6 +152,14 @@ eight counters had 5,630 refusals for 1,449 done in 4 s, MySQL 4,966 for
   it again, as after a lost connection with MySQL. 1205 and 1213 say for sure
   that nothing was done. A SELECT outside of a transaction is asked again by
   the node itself.
+- With no majority, a statement looks for a Peacekeeper for one limit in
+  all, max(10 × election timeout, 3 s), 3 s with the default: then 1205
+  when it did not run (it was sent nowhere, or refused), 1053 when it may
+  have. A node that has had no Peacekeeper with a majority for 3 s answers a
+  new login with 1053 at once. Measured with both voters paused, or the
+  Peacekeeper and the witness, on connections opened before: 3.0 to 3.6 s
+  (`scripts/no-majority-test.js`). The time a statement runs once it is
+  there is not limited by this.
 - A connection does not depend on the node that led when it was opened: when
   another one takes over, its next statement goes there, and one that waits is
   answered within a second or so (`scripts/freeze-test.js`).
@@ -172,11 +180,32 @@ connection, as in MySQL: names without case, taken several times, waited for
 in a statement are made once, before it runs, so `GET_LOCK` and `RELEASE_LOCK`
 are refused (1235) wherever that could differ from MySQL: in a statement that
 reads a table, and in a part that may be skipped (`CASE`, `AND`, `OR`, `WHERE`).
-A statement that does not work takes no lock. When the Peacekeeper changes, the locks are gone: a connection that
-held one gets 1053 at its next statement and is closed, and the new
-Peacekeeper gives the lock to the next who asks (measured: 0.5 to 0.8 s after
-a kill). As with any lock that is not checked at the write itself, the old
-holder may still be at work outside the database for that moment.
+A statement that does not work takes no lock.
+
+A lock is given and kept only while the Peacekeeper is sure it leads: under
+its lease (doc nadb/read-lease). When the lease ends without a new one (a
+Peacekeeper cut off or paused, a change of Peacekeeper), all its locks are
+gone at that moment, and every connection that held one is closed by itself,
+also one that is idle: its client sees the connection lost (2013) at once, or
+1053 at its next statement. Such a connection is never moved to the new
+Peacekeeper, whatever its next statement is: an UPDATE it sends then fails
+and changes nothing. A new Peacekeeper can be elected only after the
+promises given to the old one have run out, which is after its lease: by
+the nodes' clocks the old holder and the new one do not overlap (measured
+on a cut-off Peacekeeper: the holder closed 20 to 40 ms after the moment it
+could run again; a new holder 2.2 s after the cut).
+
+What stays: a client that works outside the database while its connection
+is gone (writes files, calls another service) is not stopped by any of
+this. Its lock ended when its connection did; the work it does after that
+must check the connection first, or carry a fencing value of its own. On
+MySQL the same holds when a client loses its server.
+
+With voters of a version before the lease (a rolling upgrade under way)
+there is no lease, and no round can prove leadership either (they echo
+nothing): a new Peacekeeper refuses `GET_LOCK` and its kin then, with an error
+that says so, until every voter runs the new version; an older
+Peacekeeper gives them as that version did (docs/13).
 
 ## Accounts
 
