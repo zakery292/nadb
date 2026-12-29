@@ -25,7 +25,8 @@
 //! READABLE, if it is on a disk and no node leads who could go on without it;
 //! and a `default` one is LOST, MORE FAILURES THAN PROMISED, if every node that
 //! had it crashed since, and a majority was impaired at one time. A seed with
-//! an `instant` write of any of these words is bad.
+//! an `instant` write of any of these words is bad. A default loss
+//! labelled OVERLAP BEFORE THE CONFIRMATION also fails the seed.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -165,7 +166,7 @@ fn main() {
     );
     // (First the runs with something wrong or lost: one that only stands still
     // may have to.)
-    let only_stands = |v: &String| v.contains("LIVENESS") || v.starts_with("node ") || v.starts_with("CONVERGENCE") || v.starts_with("KEPT") || v.contains(" Default WRITE");
+    let only_stands = |v: &String| v.contains("LIVENESS") || v.starts_with("node ") || v.starts_with("CONVERGENCE") || v.starts_with("KEPT");
     let wrong = |v: &Vec<String>| v.iter().find(|v| !only_stands(v)).cloned();
     let mut worst: Vec<(u64, String)> = f.iter().filter_map(|(s, v)| Some((*s, wrong(v)?))).collect();
     if !f.is_empty() {
