@@ -158,6 +158,7 @@ is refused with a clear error, never answered wrongly.
 | ⬜ R11 | The testing charter made true before new features: coverage measured and published, fuzzing of every parser that reads the network or a file, planted faults across the SQL layer, all of it every night | 00 |
 | 🔨 R10 | A log damaged in the middle is told from a torn end: the node refuses and says so, it does not forget what it had confirmed | 02 |
 | ⬜ R5 | Full disk, slow disk and packet loss on the real cluster | 00 |
+| ⬜ R12 | The health of each node's disk is known and used: the time of its flushes, read and write errors, damaged blocks found, a regular read of all blocks, and SMART where the node may ask for it. Shown in the console and as an alarm; a node with a sick disk does not lead while a well one can, and its copy does not count as one of two while another can be had | 02 |
 
 ## G — Getting started
 
