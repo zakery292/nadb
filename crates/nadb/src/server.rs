@@ -159,6 +159,7 @@ pub const SMALL_STACK: usize = 1 << 20;
 
 pub fn serve(opts: ServeOpts) -> ! {
     crate::sysinfo::started();
+    crate::memory::watch();
     // Results being built share the memory-sized budget answers use.
     nadb_sql::query::set_result_limit(crate::answer::budget());
     eprintln!("nadb: result and answer budget {} MiB each", crate::answer::budget() >> 20);
@@ -1040,7 +1041,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // (proven: its commit is the cluster's now, as for a
                         // read; what a backup counts on, P482.)
                         let proven = node.role() == Role::Leader && !matches!(node.read_proof(now()), nadb_core::ReadProof::Round);
-                        let s = status_json(&node, &store, &client_addr, opts.http.as_deref(), &spent, &opts.dir);
+                        let s = status_json(&node, &store, &client_addr, opts.http.as_deref(), &spent, &opts.dir, tx_held(&txs));
                         let _ = reply.send(s.replacen("{\"ok\":true,", &format!("{{\"ok\":true,\"proven\":{},", proven), 1));
                     }
                     Cmd::Rebuild { id, start } => {
@@ -3785,8 +3786,10 @@ fn role_name(n: &Node) -> &'static str {
     }
 }
 
-fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, http: Option<&str>, spent: &BTreeMap<&'static str, (u128, u64)>, dir: &std::path::Path) -> String {
+fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, http: Option<&str>, spent: &BTreeMap<&'static str, (u128, u64)>, dir: &std::path::Path, transactions: usize) -> String {
     let reads = reads_json(store);
+    let first = store.durable_checkpoint().max(n.snapshot_index());
+    let log = (first..n.last_index()).filter_map(|i| n.entry(i + 1)?.payload.as_ref()).map(|p| p.len()).sum();
     let lp: Vec<String> = spent.iter().map(|(k, (us, n))| format!("\"{}\":{{\"ms\":{},\"turns\":{}}}", k, us / 1000, n)).collect();
     let peers: Vec<String> = n
         .peer_progress()
@@ -3795,7 +3798,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
+        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"memory\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
         n.id(),
         if n.kind() == NodeKind::Data { "data" } else { "witness" },
         role_name(n),
@@ -3819,6 +3822,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         st.tables,
         st.table_bytes,
         st.mem_bytes,
+        crate::memory::json(transactions, log),
         st.checkpoint,
         st.horizon,
         n.snapshot_index(),

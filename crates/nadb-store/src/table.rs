@@ -16,7 +16,7 @@ use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtOrd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::disk;
 use crate::still::Still;
@@ -470,6 +470,36 @@ pub struct Page {
     at: Vec<u32>,
 }
 
+// A reader often evicts a block allocated by a different reader. Returning
+// each buffer to its allocating arena can leave hundreds of MiB of free
+// memory there. Pass the common sizes straight to the next reader instead.
+// A block ends after the record that crossed 16 KiB. Bound the spares to
+// 32 of each size (under 7 MiB in all), even after a cache shrink.
+const SIZES: [usize; 8] = [16, 17, 18, 19, 20, 24, 32, 64];
+static SPARES: [Mutex<Vec<Vec<u8>>>; SIZES.len()] = [const { Mutex::new(Vec::new()) }; SIZES.len()];
+
+fn buffer(len: usize) -> Vec<u8> {
+    if len >= BLOCK {
+        if let Some(i) = SIZES.iter().position(|&kb| len <= kb * 1024) {
+            let spare = SPARES[i].lock().unwrap().pop();
+            return spare.unwrap_or_else(|| Vec::with_capacity(SIZES[i] * 1024));
+        }
+    }
+    Vec::new()
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        if let Some(i) = SIZES.iter().position(|&kb| self.data.capacity() == kb * 1024) {
+            let mut spare = SPARES[i].lock().unwrap();
+            if spare.len() < 32 {
+                self.data.clear();
+                spare.push(std::mem::take(&mut self.data));
+            }
+        }
+    }
+}
+
 impl Page {
     /// Every record is read once here: what is asked later is there.
     fn new(data: Vec<u8>) -> io::Result<Page> {
@@ -499,7 +529,7 @@ impl Page {
     }
 
     pub fn bytes(&self) -> usize {
-        self.data.len() + self.at.len() * 4
+        self.data.capacity() + self.at.capacity() * 4
     }
 
     pub fn len(&self) -> usize {
@@ -688,8 +718,11 @@ impl Table {
     }
 
     fn block_data(&self, i: usize) -> io::Result<Vec<u8>> {
-        let (mut buf, mut data) = (Vec::new(), Vec::new());
+        let mut buf = Vec::new();
         self.read_blocks(i, 1, &mut buf)?;
+        // Only a hint for a bounded allocation. unpack checks the block.
+        let size = buf.get(1..5).ok_or_else(|| corrupt("block header truncated"))?;
+        let mut data = buffer(u32::from_le_bytes(size.try_into().unwrap()) as usize);
         unpack(&buf, &mut data)?;
         Ok(data)
     }
@@ -976,6 +1009,12 @@ impl Iterator for LevelIter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_pays_for_the_whole_buffer() {
+        let page = Page { data: Vec::with_capacity(18 << 10), at: Vec::with_capacity(32) };
+        assert_eq!(page.bytes(), (18 << 10) + 32 * 4);
+    }
 
     #[test]
     fn a_damaged_block_is_noticed_and_old_ones_are_read() {

@@ -11,6 +11,11 @@ holds it. The differences from MySQL with their proof are in [`receipts`](../com
 
 ## Open: the cluster
 
+- **A full block cache can leave too little memory for the node to run.** In 0.1.0 the allocator can keep
+  hundreds of MiB of freed buffers when many readers replace blocks. The operating system killed both
+  data nodes in a test with a 4 GiB limit per node and a 2 GiB cache. Watch `nadb_resident_bytes` even when
+  `nadb_cache_bytes` has stopped growing. Leave more memory free by lowering `--cache-mb` before starting
+  the node. Reproduce on a disposable node with `scripts/cache-memory-test.js`.
 - **A data node that fell far behind can stay behind.** If it needs a whole copy, and its `term` in `nadb status` is higher
   than that of the leading node, it gets no copy and its `applied` stands still. No write is lost and no answer is
   wrong, but this node is no second copy meanwhile. Restarting the leading node ends it; a clean restart of the node

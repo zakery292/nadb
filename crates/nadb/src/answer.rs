@@ -14,6 +14,10 @@ use std::sync::mpsc;
 
 /// Bytes of large answers alive on this node.
 static ALIVE: AtomicUsize = AtomicUsize::new(0);
+pub fn bytes() -> usize {
+    ALIVE.load(Ordering::Acquire)
+}
+
 pub const LARGE: usize = 64 * 1024;
 /// The budget: 256 MiB, or an eighth of the memory this node may use
 /// (its cgroup limit, else physical memory) if that is less: a 768 MiB
