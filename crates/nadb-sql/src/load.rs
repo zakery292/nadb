@@ -51,7 +51,9 @@ pub fn run(l: &Load, rd: &dyn Reader) -> Result<(Batch, Outcome), String> {
     let mark = rd.get(&mark_key()).map(|v| String::from_utf8_lossy(&v).into_owned());
     match (&l.step, mark) {
         (Step::Begin, None) => {
-            if !rd.scan(&[], &LAST_KEY, 1).is_empty() {
+            // (The marks of a Peacekeeper are in every cluster.)
+            let marks = crate::rules::marks(rd).len();
+            if rd.scan(&[], &LAST_KEY, marks + 1).len() > marks {
                 return Err("this cluster is not empty (a table, or the traces of one that was dropped): a backup is restored only into a cluster with new data directories; nothing was changed".into());
             }
             batch.put(mark_key(), l.id.clone().into_bytes());
@@ -67,7 +69,12 @@ pub fn run(l: &Load, rd: &dyn Reader) -> Result<(Batch, Outcome), String> {
                 batch.put(k.clone(), v.clone());
             }
         }
-        (Step::End, Some(_)) => batch.del(mark_key()),
+        (Step::End, Some(_)) => {
+            batch.del(mark_key());
+            // Its rows were written elsewhere, by whatever version: no table
+            // of it is known to be clean.
+            crate::rules::marks(rd).into_iter().for_each(|k| batch.del(k));
+        }
     }
     Ok((batch, Outcome::default()))
 }

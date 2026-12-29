@@ -10,7 +10,7 @@ pub(crate) fn generation(e: &Expr) -> String {
     text(e).replace('\\', "\\\\").replace('\'', "\\'")
 }
 
-fn text(e: &Expr) -> String {
+pub(crate) fn text(e: &Expr) -> String {
     let list = |l: &[Expr]| l.iter().map(text).collect::<Vec<_>>().join(",");
     match e {
         Expr::Lit(Lit::Null) => "NULL".into(),

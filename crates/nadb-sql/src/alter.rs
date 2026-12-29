@@ -1083,6 +1083,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
             at: prefix(old.id, 0),
             child: String::new(),
             rows: 0,
+            clean: crate::rules::fresh(rd).filter(|_| crate::rules::stores(&new)),
         };
         let mut batch = Batch::default();
         batch.put(catalog_next_id_key(), (id + 1).to_le_bytes().to_vec());
@@ -1126,6 +1127,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let mut v = old.id.to_be_bytes().to_vec();
     v.extend_from_slice(sql.as_bytes());
     batch.put(catalog_table_key(&name), v);
+    crate::rules::begin(&new, rd, &mut batch);
     crate::refnames::put(&mut batch, &followed);
     Ok((batch, altered(if by_copy { written.len() as u64 } else { 0 })))
 }
@@ -1330,6 +1332,9 @@ struct Copying {
     /// Phase::Referrers: the table being read.
     child: String,
     rows: u64,
+    /// The mark of the new table, whose values are all worked out by the copy
+    /// (rules.rs; another version that goes on with it leaves this out).
+    clean: Option<Vec<u8>>,
 }
 
 /// The table that a batch begins to copy, and its new CREATE TABLE.
@@ -1356,6 +1361,7 @@ impl Copying {
         for f in &self.from {
             o.extend_from_slice(&f.map_or(u32::MAX, |i| i as u32).to_be_bytes());
         }
+        o.extend_from_slice(self.clean.as_deref().unwrap_or_default());
         o
     }
 
@@ -1393,6 +1399,11 @@ impl Copying {
         for _ in 0..n {
             from.push(Some(u32_(take(4)?)).filter(|&i| i != u32::MAX).map(|i| i as usize));
         }
+        let clean = match b.get(at..)? {
+            [] => None,
+            c if c.len() == crate::rules::MARK => Some(c.to_vec()),
+            _ => return None,
+        };
         let text = |v: Vec<u8>| String::from_utf8(v).ok();
         let mut parts = parts.into_iter();
         Some(Copying {
@@ -1409,17 +1420,20 @@ impl Copying {
             phase,
             fk_checks,
             by_copy,
+            clean,
         })
     }
 }
 
 #[cfg(test)]
 pub(crate) fn tests_round_trip() {
-    let c = Copying { name: "app.t".into(), old_id: 7, new_id: 9, sql: "CREATE TABLE t (id INT PRIMARY KEY)".into(), from: vec![Some(0), None, Some(3)], now: "2026-12-27 00:00:00.000000".into(), rng: 42, fk_checks: true, by_copy: true, phase: Phase::Referrers, at: vec![0, 0, 0, 9, 0, 0, 1, 0], child: "app.k".into(), rows: 12 };
+    let c = Copying { name: "app.t".into(), old_id: 7, new_id: 9, sql: "CREATE TABLE t (id INT PRIMARY KEY)".into(), from: vec![Some(0), None, Some(3)], now: "2026-12-27 00:00:00.000000".into(), rng: 42, fk_checks: true, by_copy: true, phase: Phase::Referrers, at: vec![0, 0, 0, 9, 0, 0, 1, 0], child: "app.k".into(), rows: 12, clean: Some(vec![7; crate::rules::MARK]) };
     assert_eq!(Copying::decode(&c.encode()), Some(c.clone()));
     let b = c.encode();
     for n in 0..b.len() {
-        assert_eq!(Copying::decode(&b[..n]), None, "cut at {}", n);
+        // (Without its last part it is one of a version before the marks.)
+        let older = (n + crate::rules::MARK == b.len()).then(|| Copying { clean: None, ..c.clone() });
+        assert_eq!(Copying::decode(&b[..n]), older, "cut at {}", n);
     }
 }
 
@@ -1621,6 +1635,9 @@ fn swap(c: &Copying, old: &TableDef, batch: &mut Batch, rd: &dyn Reader) -> Resu
     if let Some(n) = rd.get(&catalog_autoinc_key(old.id)) {
         batch.put(catalog_autoinc_key(c.new_id), n);
         batch.del(catalog_autoinc_key(old.id));
+    }
+    if let Some(m) = &c.clean {
+        crate::rules::put(c.new_id, m.clone(), batch);
     }
     crate::ddl::leave_rows(old.id, batch);
     batch.del(catalog_altering_key(old.id));

@@ -53,6 +53,12 @@ impl Batch {
         self.changes.range(cat.clone()..prefix_end(&cat)).all(|(k, _)| matches!(k.get(cat.len()), Some(b'A' | b'G' | b'C')))
     }
 
+    /// Of the catalog, does it change only which tables are clean (rules.rs)?
+    pub fn only_marks(&self) -> bool {
+        let cat = prefix(0, 0);
+        self.changes.range(cat.clone()..prefix_end(&cat)).all(|(k, _)| crate::rules::is_mark(k) || matches!(k.get(cat.len()), Some(b'A' | b'G')))
+    }
+
     /// Does it change accounts, roles, grants, policies or token mappings:
     /// their rows (acl::mark) or the tables they are in?
     pub fn touches_accounts(&self) -> bool {
@@ -438,7 +444,7 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
     let ignore = matches!(stmt, Stmt::Insert(ast::Insert { ignore: true, .. }) | Stmt::Update(ast::Update { ignore: true, .. }) | Stmt::Delete(ast::Delete { ignore: true, .. }));
     let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
     crate::query::COMPARED.with(|c| c.borrow_mut().take());
-    let _strict = StrictWrite(crate::query::STRICT_WRITE.replace(!ignore && crate::session::is_strict(s) && matches!(stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))));
+    let _strict = StrictWrite::set(!ignore && crate::session::is_strict(s) && matches!(stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)));
     let (mut batch, mut out) = match stmt {
         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => crate::zone::write(cat, rd, ctx, s, run),
         Stmt::AlterTable(a) => crate::zone::define(Some(&qualify(s, &a.name)), &qualify(s, &a.name), cat, rd, ctx, s, run),
@@ -461,7 +467,12 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
 }
 
 /// Puts back what STRICT_WRITE was.
-struct StrictWrite(bool);
+pub(crate) struct StrictWrite(bool);
+impl StrictWrite {
+    pub(crate) fn set(strict: bool) -> StrictWrite {
+        StrictWrite(crate::query::STRICT_WRITE.replace(strict))
+    }
+}
 impl Drop for StrictWrite {
     fn drop(&mut self) {
         crate::query::STRICT_WRITE.set(self.0);
@@ -491,6 +502,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::Truncate(n) => return crate::ddl::truncate(n, cat, rd, s),
         Stmt::Sweep => return Ok(crate::ddl::sweep(rd)),
         Stmt::AlterStep => return Ok(crate::alter::step(cat, rd).map_or((batch, Outcome::default()), crate::alter::Step::outcome)),
+        Stmt::Rules(r) => return Ok((crate::rules::run(r, cat, rd), Outcome::default())),
         Stmt::Load(l) => return crate::load::run(l, rd),
         Stmt::RenameTable(pairs) => return crate::ddl::rename(pairs, cat, s),
         Stmt::DropDatabase { name, .. } => return crate::ddl::drop_database(name, cat, s),
@@ -526,6 +538,9 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
             v.extend_from_slice(fk_sql.as_deref().unwrap_or(&crate::alter::unmarked(sql.trim())).as_bytes());
             batch.put(catalog_table_key(&name), v);
             batch.put(catalog_next_id_key(), (id + 1).to_le_bytes().to_vec());
+            if !ct.temporary {
+                crate::rules::begin(&def, rd, &mut batch);
+            }
             if let Some(start) = def.auto_increment_start {
                 batch.put(catalog_autoinc_key(id), start.saturating_sub(1).to_le_bytes().to_vec());
             }

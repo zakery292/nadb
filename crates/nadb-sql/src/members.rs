@@ -446,7 +446,7 @@ fn keyed(l: &Links, mut inner: Sources, exists: bool, cat: &Catalog, s: &Session
     // The row outside, as a table of its own.
     let like = &t.columns[0];
     let columns = l.outer.iter().enumerate().map(|(i, (_, _, kind))| ColDef { name: format!("\0{i}"), kind: kind.clone(), stamp: false, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false, ..like.clone() }).collect();
-    let def = TableDef { id: u32::MAX, name: ROW.into(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), temporary: false, checks: Vec::new(), comment: None, auto_increment_start: None };
+    let def = TableDef { id: u32::MAX, name: ROW.into(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), temporary: false, trusted: false, checks: Vec::new(), comment: None, auto_increment_start: None };
     let outside = Source { def: Arc::new(def), binding: ROW.into(), db: String::new(), short: ROW.into(), left: false, on: None, policy: None, groups: Vec::new(), outer: false, narrow: Vec::new(), using: Vec::new(), need: None };
     inner.list.insert(0, outside);
     let mut sources = Sources { list: inner.list, ..Sources::default() };

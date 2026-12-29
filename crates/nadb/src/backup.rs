@@ -409,7 +409,8 @@ fn stream(addr: &str, want: u64, mut head: impl FnMut(u64, u64) -> io::Result<()
     }
 }
 
-/// A page without the temporary tables of connections: `ids` are the tables
+/// A page without the temporary tables of connections, and without the marks
+/// of what this cluster's nodes looked through (nadb_sql::rules): `ids` are the tables
 /// seen so far (the catalog comes before all rows).
 fn without_temporary<'a>(page: &'a [u8], ids: &mut HashSet<[u8; 4]>) -> io::Result<std::borrow::Cow<'a, [u8]>> {
     let start = nadb_sql::temporary::all_prefix();
@@ -423,7 +424,7 @@ fn without_temporary<'a>(page: &'a [u8], ids: &mut HashSet<[u8; 4]>) -> io::Resu
         if entry {
             ids.extend(v.first_chunk::<4>());
         }
-        if entry || k.first_chunk::<4>().is_some_and(|id| ids.contains(id)) {
+        if entry || nadb_sql::rules::is_mark(k) || k.first_chunk::<4>().is_some_and(|id| ids.contains(id)) {
             left_out = true;
         } else {
             n += 1;

@@ -15,8 +15,9 @@ scripts/backup-drill.sh                # all of this proved, in about a minute
 One file with every key and value the cluster holds at one log index: rows,
 index entries, table definitions, views, AUTO_INCREMENT counters, accounts and
 grants, and the notes of dropped tables whose rows are not cleared yet. Not in
-it: older versions of rows (time travel starts anew), the log, and the
-cluster's own settings (members, start options).
+it: older versions of rows (time travel starts anew), the log, the
+cluster's own settings (members, start options), and which tables were found
+clean (doc 10): a restored table is looked through anew.
 
 **The file holds everything, also the accounts' password hashes.** It is made
 with mode 600 and is not encrypted: keep it where only its owner can read it,
@@ -74,9 +75,9 @@ or in another order: all refused (unit tests change every byte of a file).
 `nadb backup restore` reads the whole file first; nothing of a damaged one is
 ever written. Then:
 
-1. **Begin.** The Peacekeeper checks that the cluster is empty: no key at all, so
-   a cluster that had a table once is not empty either. Use new data
-   directories. It writes a mark into the catalog: the id of this backup.
+1. **Begin.** The Peacekeeper checks that the cluster is empty: no key at all
+   (but the mark every Peacekeeper sets, doc 10), so a cluster that had a table
+   once is not empty either. Use new data directories. It writes a mark into the catalog: the id of this backup.
 2. **Rows** go through the log in pieces of 1 MiB, eight at a time, as writes do,
    so every data node gets them, and a change of Peacekeeper is just waited out.
    A piece whose answer was lost is sent again: writing it twice changes nothing.

@@ -955,6 +955,46 @@ not look again.) To mend a table:
 - Tables tied by a foreign key on such a column: with `SET foreign_key_checks = 0`,
   each in turn.
 
+## Values of expressions of an older version
+
+A generated column, a key on an expression (`KEY ((LOWER(v)))`) and a CHECK are
+worked out once, when a row is written. Where a later version of nadb gives such
+an expression another value, as MySQL's, the rows written before keep the old
+one. A key would then miss them, a UNIQUE one lets a duplicate in, and a row may
+stand there that its CHECK refuses.
+
+nadb finds such tables by itself. Each version has a number for what its
+expressions give. A Peacekeeper that cannot tell that all rows were written under
+its own number reads through every table with such values, works them out again
+and compares. It does so beside the other work, one table at a time, with at most
+a quarter of one core and without holding any lock. The log names each table with
+the number of rows and what to do; `CHECK TABLE t` says the same at any time:
+
+- `ALTER TABLE t FORCE` works all values out again. Do it with the `sql_mode` the
+  rows were written with: a strict one can refuse what was stored without it.
+- **A UNIQUE or PRIMARY KEY over such a column may hold duplicates.** FORCE is refused
+  (1062) while it does; the message has the query that finds them.
+- A row that its CHECK refuses now: FORCE is refused, 3819, and so is an UPDATE of
+  that row. The message has the query for these too. Change or delete them first.
+
+nadb changes no row by itself.
+
+Until a table was read through and found clean, no condition is answered from its
+keys on expressions: `WHERE LOWER(v) = 'a'` works the expression out for each row.
+It is right, and slower; `EXPLAIN` shows no key. That holds on every data node, and
+again after an older version led in between, after a restore, and whenever a
+node cannot tell. It does **not** hold for a generated column named by a statement
+(`WHERE g = 229`, `SELECT g`): that shows what is stored until FORCE.
+
+- A mended table is clean at once after FORCE; after an UPDATE or DELETE of the
+  rows in question when nadb looks again, ten minutes later or more.
+- Conditions on temporary tables are never answered from a key on an expression.
+- Which `sql_mode` and `time_zone` a row was written with is not kept. A value that
+  the expression gives with or without STRICT, or for a TIMESTAMP column in any
+  time zone (steps of 15 minutes), counts as right.
+- Versions before this one have no such number and do not look, nor do they say it
+  in `CHECK TABLE`.
+
 ## Collations
 
 Texts compare, sort, group and are unique as in MySQL 8.0, for every character,

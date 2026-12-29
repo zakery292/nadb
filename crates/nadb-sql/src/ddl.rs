@@ -92,6 +92,7 @@ pub fn truncate(name: &str, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
     let mut batch = Batch::default();
     batch.put(catalog_table_key(&full), entry);
     batch.put(catalog_next_id_key(), (id + 1).to_le_bytes().to_vec());
+    crate::rules::begin(&TableDef { id, ..(**t).clone() }, rd, &mut batch);
     leave_rows(t.id, &mut batch);
     // The counter starts at 1 again, whatever the table's AUTO_INCREMENT=
     // option: measured on MySQL 8.0.45 (review of a9872a0).

@@ -39,6 +39,7 @@ mod names;
 pub use query::policy;
 pub mod query;
 pub mod rare;
+pub mod rules;
 mod refnames;
 pub mod regexpfn;
 pub mod showstatus;

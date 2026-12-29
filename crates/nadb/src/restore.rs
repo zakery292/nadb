@@ -361,7 +361,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
                 }
                 continue;
             }
-            Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. } | Stmt::Sweep | Stmt::AlterStep | Stmt::Load(_) | Stmt::EndTemporary { .. } => unreachable!("mapped to Other above"),
+            Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. } | Stmt::Sweep | Stmt::AlterStep | Stmt::Rules(_) | Stmt::Load(_) | Stmt::EndTemporary { .. } => unreachable!("mapped to Other above"),
             // (No rows of its own: created, or told as an error.)
             Stmt::CreateView(v) => {
                 // (mysqldump makes a stand-in first: the last one counts.)

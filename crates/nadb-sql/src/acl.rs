@@ -520,6 +520,7 @@ impl Access {
             unfinished: cat.unfinished.clone(),
             acl: cat.acl.clone(),
             rows: cat.rows.clone(),
+            judged: cat.judged.clone(),
         }
     }
 

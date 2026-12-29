@@ -364,6 +364,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut sql_inflight: std::collections::VecDeque<(u64, String, crate::answer::Reply)> = std::collections::VecDeque::new();
     let mut overlay = Overlay::default();
     let mut looked_for_spaces = false;
+    let mut looker = crate::rules::Looker::default();
     // The last entry a client was told of: a read sees at least that
     // (MAX: a new Peacekeeper, which must have applied all it holds).
     let mut acked = u64::MAX;
@@ -423,10 +424,18 @@ pub fn serve(opts: ServeOpts) -> ! {
     // is not before it.)
     let mut tables_at = store.applied();
     APPLIED.store(tables_at, Ordering::Release);
+    let mut terms = crate::rules::Terms::from(node.term_of(store.applied()));
     macro_rules! apply_one {
         ($entry:expr) => {{
             let entry: Entry = $entry;
             if entry.index > store.applied() {
+                // (Another Peacekeeper: by its rules rows are written now.)
+                if terms.apply(entry.term) {
+                    if let Some(c) = catalog.as_mut() {
+                        c.judged = None;
+                    }
+                    forget_catalog(&shared_catalog);
+                }
                 match entry.payload.as_deref() {
                     Some(p) if p.first() == Some(&Batch::TAG) => {
                         // An entry the leader proposed itself: its writes are
@@ -442,6 +451,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                         if b.touches_catalog() {
                             if b.only_accounts() {
                                 accounts_changed = true;
+                            } else if b.only_marks() {
+                                if let Some(c) = catalog.as_mut() {
+                                    c.judged = None;
+                                }
                             } else {
                                 catalog = None;
                             }
@@ -685,6 +698,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 store = Store::open(&opts.dir.join("store"), crate::order::options()).unwrap_or_else(|e| die(&format!("store after snapshot: {}", e)));
                 assert_eq!(store.checkpoint(), index, "installed store is not at the snapshot");
                 tables_at = index;
+                terms = crate::rules::Terms::from(Some(term));
                 catalog = None;
                 forget_catalog(&shared_catalog);
                 APPLIED.store(index, Ordering::Release);
@@ -720,7 +734,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     // (With the accounts of now: a change to them alone leaves
                     // the catalog in place, and the old rights were published
                     // as the new ones, until the next change.)
-                    renew(&mut catalog, &mut accounts_changed, &store).unwrap_or_else(|e| die(&format!("catalog: {}", e)));
+                    renew(&mut catalog, &mut accounts_changed, &store, terms.last).unwrap_or_else(|e| die(&format!("catalog: {}", e)));
                     publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
                 }
             }
@@ -884,7 +898,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     cmd @ (Cmd::Rows { .. } | Cmd::Count(_)) if who.is_some() => {
                         // (The accounts too as they are now: nobody else
                         // reads them again on a node that does not lead.)
-                        let known = renew(&mut catalog, &mut accounts_changed, &store).is_ok();
+                        let known = renew(&mut catalog, &mut accounts_changed, &store, terms.last).is_ok();
                         let at = store.applied();
                         match (catalog.as_ref().filter(|_| known), store.view(at)) {
                             _ if counting.load(std::sync::atomic::Ordering::SeqCst) >= 4 => {
@@ -1125,13 +1139,25 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             let applied = store.applied() >= acked && !overlay.touches_catalog();
             if applied {
-                renew(&mut catalog, &mut accounts_changed, &store).unwrap_or_else(|e| die(&format!("catalog: {}", e)));
+                renew(&mut catalog, &mut accounts_changed, &store, terms.last).unwrap_or_else(|e| die(&format!("catalog: {}", e)));
                 publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
                 if !looked_for_spaces {
                     looked_for_spaces = true;
                     if let (Ok(view), Some(cat)) = (store.view(store.applied()), &catalog) {
                         look_for_spaces(view, cat, opts.dir.join(SPACES_LOOKED));
                     }
+                }
+                // (Once an entry of its own term is applied: what came before
+                // it is known then.)
+                if node.role() == Role::Leader && terms.last == Some(node.term()) {
+                    if sql_queue.len() < 1024 {
+                        let next = looker.turn(catalog.as_ref().unwrap(), node.term(), terms.before, || store.view(store.applied()).ok());
+                        if let Some((stmt, reply)) = next {
+                            sql_queue.push_back(("main".into(), String::new(), stmt, None, reply, SqlOpts { conn: u64::MAX - 2, ..Default::default() }));
+                        }
+                    }
+                } else {
+                    looker.stop();
                 }
             }
             // Reads (SELECT, SHOW) run on their own threads over a frozen
@@ -1527,7 +1553,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     (None, None) => break,
                 };
-                if catalog.is_none() || accounts_changed || alone && !searching.is_empty() || !sql_may_start(&node, &store, &overlay, sql_inflight.len(), stmt, alone) {
+                if catalog.as_ref().is_none_or(|c| c.judged.is_none()) || accounts_changed || alone && !searching.is_empty() || !sql_may_start(&node, &store, &overlay, sql_inflight.len(), stmt, alone) {
                     break;
                 }
                 let base = StoreReader { store: &store, at: store.applied() };
@@ -2278,6 +2304,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     eprintln!("nadb: rolling the state back to index {} (failures beyond the durability guarantee)", to);
                     store.rollback(to).unwrap_or_else(|e| die(&format!("store rollback: {}", e)));
                     tables_at = to;
+                    terms = crate::rules::Terms::from(node.term_of(to));
                     overlay.clear();
                     DEFINED.store(0, Ordering::Release);
                     fail_deferred(&mut deferred);
@@ -5312,14 +5339,18 @@ fn value_json(v: &nadb_sql::value::Value, kind: &nadb_sql::value::Kind) -> Strin
 
 /// One page of a table's rows in primary-key order, with column metadata.
 /// The catalog, with its accounts, as of the last entry applied.
-fn renew(catalog: &mut Option<Catalog>, accounts_changed: &mut bool, store: &Store) -> Result<(), String> {
+/// (`term`: of that entry, if it is known.)
+fn renew(catalog: &mut Option<Catalog>, accounts_changed: &mut bool, store: &Store, term: Option<u64>) -> Result<(), String> {
+    let base = StoreReader { store, at: store.applied() };
     if catalog.is_none() || *accounts_changed {
-        let base = StoreReader { store, at: store.applied() };
         *catalog = Some(match catalog.take() {
             Some(c) => nadb_sql::acl::Acl::load(&base, &c).map(|a| Catalog { acl: Arc::new(a), ..c })?,
             None => Catalog::load(&base)?,
         });
         *accounts_changed = false;
+    }
+    if let Some(c) = catalog.as_mut().filter(|c| c.judged.is_none()) {
+        nadb_sql::rules::judge(c, &base, term);
     }
     Ok(())
 }

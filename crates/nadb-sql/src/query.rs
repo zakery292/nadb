@@ -2908,7 +2908,7 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
     let colof = |e: &Expr| match e {
         Expr::Col(q, n) => locate(sources, q.as_deref(), n).filter(|(s, _)| *s == si).map(|(_, c)| c),
         _ => sources[si].def.columns.iter().position(|c| {
-            c.name.starts_with(crate::catalog::HIDDEN_EXPR) && c.generated.as_ref().is_some_and(|(g, _)| same_expr(e, g, &|q, n, m| n.eq_ignore_ascii_case(m) && locate(sources, q, n).is_some_and(|(s, _)| s == si)))
+            sources[si].def.trusted && c.name.starts_with(crate::catalog::HIDDEN_EXPR) && c.generated.as_ref().is_some_and(|(g, _)| same_expr(e, g, &|q, n, m| n.eq_ignore_ascii_case(m) && locate(sources, q, n).is_some_and(|(s, _)| s == si)))
         }),
     };
     let look = |q: Option<&str>, n: &str| value_in(sources, bound, q, n);
@@ -5163,7 +5163,7 @@ fn held_tables(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx, outer: &Sour
             columns.push(ColDef { stamp: false, name, kind: col.shown_kind(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
         }
         let name = format!("{}.{}", DERIVED_DB, t.name);
-        Arc::make_mut(&mut c.tables).insert(name.clone(), Arc::new(TableDef { id: DERIVED_BASE, name, columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None, temporary: false }));
+        Arc::make_mut(&mut c.tables).insert(name.clone(), Arc::new(TableDef { id: DERIVED_BASE, name, columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None, temporary: false, trusted: false }));
         t.db = Some(DERIVED_DB.to_string());
         t.cols = None;
     }
@@ -5758,7 +5758,7 @@ impl Derived<'_> {
     fn hold<R: std::borrow::Borrow<Vec<Value>>>(&mut self, name: &str, columns: Vec<ColDef>, rows: impl Iterator<Item = R>) {
         let id = DERIVED_BASE + DERIVED_NEXT.fetch_add(1, Ordering::Relaxed) % (DERIVED_END - DERIVED_BASE);
         let name = format!("{}.{}", DERIVED_DB, name);
-        let def = TableDef { id, name: name.clone(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None, temporary: false };
+        let def = TableDef { id, name: name.clone(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None, temporary: false, trusted: false };
         for (ri, r) in rows.enumerate() {
             let mut r = std::borrow::Cow::Borrowed(r.borrow());
             for (c, col) in def.columns.iter().enumerate() {

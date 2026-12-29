@@ -332,6 +332,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
             comment: None,
             auto_increment_start: None,
             temporary: false,
+            trusted: false,
         };
         for (ri, r) in data.remove(tname).unwrap_or_default().into_iter().enumerate() {
             let mut k = prefix(id, 0);

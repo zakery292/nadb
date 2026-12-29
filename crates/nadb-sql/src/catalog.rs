@@ -221,6 +221,9 @@ pub struct TableDef {
     /// A connection's own (temporary.rs): no right, column grant or policy
     /// of a table of its name is for it.
     pub temporary: bool,
+    /// The hidden columns of its keys on expressions hold what these rules
+    /// give, in every row (rules.rs): conditions may be answered from them.
+    pub trusted: bool,
 }
 
 pub fn default_collation(charset: &str) -> String {
@@ -289,7 +292,12 @@ impl TableDef {
         let mut d = self.clone();
         d.id = 0;
         d.name = d.name.to_ascii_lowercase();
-        format!("{:016x}", crate::canon::row_hash(format!("{:?}", d).as_bytes()))
+        d.trusted = false;
+        // (That one is no part of the definition, and another version of
+        // nadb may compare.)
+        let text = format!("{:?}", d);
+        let text = text.strip_suffix(", trusted: false }").map_or(text.clone(), |t| format!("{} }}", t));
+        format!("{:016x}", crate::canon::row_hash(text.as_bytes()))
     }
 
     pub fn new(ct: &CreateTable, id: u32, full_name: &str) -> Result<TableDef, String> {
@@ -441,6 +449,7 @@ impl TableDef {
             comment: ct.option("COMMENT").map(String::from),
             auto_increment_start: ct.option("AUTO_INCREMENT").and_then(|v| v.parse().ok()),
             temporary: false,
+            trusted: false,
         };
         t.checks = crate::checks::defs(ct, &t);
         Ok(t)
@@ -659,6 +668,9 @@ pub struct Catalog {
     pub acl: Arc<crate::acl::Acl>,
     /// Of a statement whose account is under row policies (policy.rs).
     pub rows: Option<Arc<crate::policy::Rows>>,
+    /// Which tables hold what expressions give now (rules::judge); None: not
+    /// asked since the marks or the term changed.
+    pub judged: Option<crate::rules::Judged>,
 }
 
 impl Catalog {

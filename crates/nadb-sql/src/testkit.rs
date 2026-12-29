@@ -62,7 +62,9 @@ impl Db {
         self.data.borrow().clone()
     }
     pub fn cat(&self) -> Catalog {
-        Catalog::load(self).unwrap()
+        let mut cat = Catalog::load(self).unwrap();
+        cat.trust();
+        cat
     }
     /// ... with the temporary tables of a session.
     pub fn cat_of(&self, s: &Session) -> Catalog {
@@ -90,6 +92,13 @@ impl Db {
     }
     pub fn err(&self, sql: &str) -> String {
         self.run(sql).err().unwrap_or_else(|| panic!("no error: {}", sql))
+    }
+    /// CHECK TABLE: type and text of each row.
+    pub fn show_check(&self, table: &str) -> String {
+        let Stmt::Show(sh) = Db::stmt(&format!("CHECK TABLE {}", table)) else { panic!("CHECK TABLE is no SHOW") };
+        let crate::ast::Show::Upkeep(op, tables) = &sh else { panic!("{:?}", sh) };
+        let r = crate::upkeep::run(*op, tables, &self.cat(), self, &mut Ctx::new(NOW, 42), &self.s).unwrap();
+        r.rows.iter().map(|r| format!("{}|{}", r[2].to_text().unwrap(), r[3].to_text().unwrap())).collect::<Vec<_>>().join(", ")
     }
     /// A query's rows: columns joined by `|`, rows by `, `; or its error.
     pub fn q(&self, sql: &str) -> String {

@@ -63,11 +63,14 @@ pub fn run(op: Upkeep, tables: &[TableRef], cat: &Catalog, rd: &dyn Reader, ctx:
             }
             Upkeep::Repair => say("note", "The storage engine for the table doesn't support repair".into()),
             Upkeep::Check => {
-                let (wrong, old) = check(def, rd, ctx)?;
+                let (wrong, old, others) = check(def, rd, ctx)?;
                 // (How many: that counts rows a policy hides.)
                 let held = crate::query::policy::held(def, cat, s);
                 if old > 0 && !held {
                     say("warning", spaces_told(def, old));
+                }
+                if !held {
+                    others.into_iter().for_each(|w| say("warning", w));
                 }
                 if wrong.is_empty() {
                     say("status", "OK".into());
@@ -111,14 +114,18 @@ pub fn spaces_told(t: &TableDef, rows: u64) -> String {
 }
 
 /// Every row can be read and has its entry in each index; no index has more.
-fn check(t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<(Vec<String>, u64), String> {
+fn check(t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<(Vec<String>, u64, Vec<String>), String> {
     let mut old = 0;
+    let mut others = crate::rules::stores(t).then(|| crate::rules::Look::new(t));
     let (mut rows, mut bad, mut missing) = (0u64, 0u64, vec![0u64; t.indexes.len()]);
     let mut stopped = Ok(());
     rd.visit(&prefix(t.id, 0), &prefix(t.id, 1), &mut |k, v| {
         rows += 1;
         if rows % 1024 == 0 {
             stopped = ctx.more.go_on();
+        }
+        if let Some(o) = &mut others {
+            o.row(v);
         }
         match row_decode(v, t.columns.len()) {
             Err(_) => bad += 1,
@@ -147,7 +154,7 @@ fn check(t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<(Vec<String>, u64),
             out.push(format!("index '{}' has {} entries without a row", ix.name, n + missing - rows));
         }
     }
-    Ok((out, old))
+    Ok((out, old, others.map(|o| o.told()).unwrap_or_default()))
 }
 
 #[cfg(test)]

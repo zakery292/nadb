@@ -83,14 +83,19 @@ async function run(name, bins) {
       const q = await connect(i, 'x');
       if (process.env.SPOIL && i === 1) await q.query('UPDATE b SET z = 6 WHERE id = 100');
       const names = (await q.query('SHOW TABLES'))[0].map((r) => Object.values(r)[0]).sort(), all = {};
-      for (const t of names) all[t] = [(await q.query(`SELECT * FROM ${t} ORDER BY id`))[0].map((r) => JSON.stringify(r)), (await q.query(`CHECK TABLE ${t}`))[0].map((r) => r.Msg_text).join()];
+      for (const t of names) all[t] = [(await q.query(`SELECT * FROM ${t} ORDER BY id`))[0].map((r) => JSON.stringify(r)), (await q.query(`CHECK TABLE ${t}`))[0].map((r) => r.Msg_text)];
       seen.push(all);
       await q.end(); await stop(i);
     }
     const rows = Object.values(seen[0]).reduce((n, [r]) => n + r.length, 0);
     const other = Object.keys(seen[0]).flatMap((t) => seen[0][t][0].filter((r, k) => r !== seen[1][t]?.[0][k]).map((r) => `${t}: ${r}`));
     say(rows > 60 && JSON.stringify(seen[0]) === JSON.stringify(seen[1]), `${name}: ${sent} statements, ${rows} rows in ${Object.keys(seen[0]).length} tables: ${other.length} differ between the two copies${other.length ? ': ' + other.slice(0, 3).join(' / ') : ''}`);
-    say(Object.values(seen[0]).concat(Object.values(seen[1])).every(([, told]) => told === 'OK'), `${name}: CHECK TABLE of both copies: ${[...new Set(Object.values(seen[0]).concat(Object.values(seen[1])).map(([, told]) => told))].join('; ')}`);
+    // (Beside what the old version worked out otherwise, which must be told.)
+    const OTHER = /works out otherwise than the one that wrote them|may hold duplicates, and FORCE is refused|refuses rows that are there/;
+    const told = seen.flatMap((all) => Object.entries(all).map(([t, [, l]]) => [t, l]));
+    const rest = told.flatMap(([t, l]) => l.filter((m) => m !== 'OK' && !OTHER.test(m)).map((m) => `${t}: ${m}`));
+    say(!rest.length && told.every(([, l]) => l.includes('OK')), `${name}: CHECK TABLE of both copies finds no damage ${rest.join('; ')}`);
+    say(seen.every((all) => all.a[1].some((m) => OTHER.test(m))), `${name}: and tells of the old version's values: ${seen[0].a[1][0]}`);
     // (Without both answers in the tables the test shows nothing.)
     const five = seen[0].a[0].map((r) => JSON.parse(r)).filter((r) => r.tm === '00:05:00' && r.n !== 77).map((r) => r.g);
     say(five.includes(0) && five.includes(1), `${name}: IF(tm, 1, 0) of 00:05:00 is stored as ${[...new Set(five)].sort().join(' and ')}, by which version wrote the row`);

@@ -378,6 +378,8 @@ pub enum Stmt {
     /// The next piece of an ALTER TABLE that copies its table (alter::step):
     /// likewise.
     AlterStep,
+    /// Which tables hold what their expressions give now (rules.rs): likewise.
+    Rules(crate::rules::Step),
     /// A piece of a backup being restored (load.rs): never read from a text.
     Load(crate::load::Load),
     /// A statement nadb reads but does not act on yet (SET, LOCK TABLES, ...):

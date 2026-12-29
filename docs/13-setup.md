@@ -197,7 +197,8 @@ folder and nowhere else, and gets at most 80% of the machine's memory
   none can be given safely, docs/10), and an older Peacekeeper gives them as
   that version always did, which a cut can let overlap.
   What to look at after an upgrade: doc 10, "ALTER TABLE", "Coming from a
-  version before".
+  version before"; and `CHECK TABLE` of the tables with generated columns, keys
+  on expressions or CHECKs (doc 10, "Values of expressions of an older version").
 - It refuses, and changes nothing, if the data folder holds something that is
   not this node's, if this machine is another node or has another key, or if a
   port is in use.

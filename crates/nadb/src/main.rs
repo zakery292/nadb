@@ -73,6 +73,7 @@ mod hosts;
 mod install;
 mod room;
 mod rowsec;
+mod rules;
 mod tokens;
 mod auth;
 mod snapshot;

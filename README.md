@@ -50,6 +50,12 @@ reads everything, passwords for the console included (docs/06, part 6).
   and never while a node is down. Otherwise nothing can be read until the others are upgraded. On its first start with
   this version a node does not vote for 30 s; go on when `nadb status` shows that it votes. `nadb install` refuses
   another order. While versions are mixed, change no tables and rely on no `GET_LOCK` ([docs/13](docs/13-setup.md)).
+- **After an upgrade run `CHECK TABLE` on tables with generated columns, keys on expressions or CHECKs.** Where a version
+  repairs what an expression gives, rows written before keep the old value. nadb looks for them after an upgrade, names
+  them in the log and in `CHECK TABLE`, and says what to do: mostly `ALTER TABLE t FORCE`. A UNIQUE key over such a column can
+  hold duplicates; the message has the query that finds them. Until a table is found clean, conditions are not answered
+  from its keys on expressions, so such queries are slower. nadb changes no row by itself. More:
+  [doc 10](docs/10-mysql-protocol.md), "Values of expressions of an older version".
 - **At `--durability instant` a `SELECT` can show a write that a power cut then takes back.** It sees a write as soon
   as two data nodes have it in memory, some milliseconds before it is on their disks and its writer is told. If all
   nodes lose power in that moment, the row can be gone although somebody has read it. Writes that were confirmed are
