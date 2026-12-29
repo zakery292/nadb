@@ -4,7 +4,7 @@ const { schema } = require('./lib/gate-db');
 const { random } = require('./lib/random');
 const { compare, text } = require('./lib/compare');
 const { Server } = require('./lib/server');
-const { rank, worse: isWorse } = require('./lib/severity');
+const { assess } = require('./lib/severity');
 const seeds = ['1234', '1235', '1236'];
 const rounds = 21000;
 const trouble = new Set([1021, 1030, 1037, 1038, 1040, 1041, 1053, 1114, 1158, 1159, 1160, 1161, 1180, 1203, 1205, 1213, 1226, 1290, 1317, 1461, 1792, 1836, 3024, 3572]);
@@ -52,8 +52,8 @@ async function regressions(old, candidate, count, replay) {
     const a = old.get(where);
     if (!a || a.sql !== b.sql) throw new Error('different statements for ' + where);
     if (compare(a.mysql, b.mysql)) throw Error('different MySQL answers at ' + where);
-    const before = rank(a), after = rank(b);
-    if (!isWorse(before, after)) continue;
+    const { before, after, worse: regression } = assess(a.answer, b.answer, b.mysql, a.sql);
+    if (!regression) continue;
     const again = await replay(where);
     if (!again || again.sql !== b.sql || compare(again.mysql, b.mysql) || compare(again.answer, a.answer)) {
       throw new Error('could not confirm the old answer at ' + where);
@@ -131,7 +131,7 @@ async function check(ports) {
       });
       for (const r of worse) console.log('WORSE oneof/' + seed + '/' + r.where, JSON.stringify(r));
       const differences = m => [...m.values()].filter(x => x.difference).length;
-      console.log(`oneof/${seed}: ${count} rounds, ${a.size} answers, OLD differs ${differences(a)}, NEW differs ${differences(b)}, ${worse.length} replayed and worse`);
+      console.log(`oneof/${seed}: ${count} rounds, ${a.size} answers, OLD differs ${differences(a)}, NEW differs ${differences(b)}, ${worse.length} replayed and worse, ${worse.filter(r => r.before.level).length} both wrong, but worse`);
       total += worse.length;
     }
   } finally {

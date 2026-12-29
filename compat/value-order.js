@@ -30,6 +30,7 @@ function histories(e) {
   return Object.keys(T).flatMap(a => Object.keys(T).map(b => [[a, b], [a, b], T]));
 }
 const { deleted } = require('./lib/after');
+const { compact } = require('./lib/severity');
 async function one([n, port], part, of) {
   const c = await mysql.createConnection({ host: '127.0.0.1', port, user: 'root', timezone: 'Z', dateStrings: true, supportBigNumbers: true, bigNumberStrings: true, decimalNumbers: false, rowsAsArray: true }), q = async (s) => (await c.query(s))[0], db = require('./lib/gate-db').schema('ord'), out = {};
   await q(`CREATE DATABASE ${db}`); await q(`USE ${db}`);
@@ -65,9 +66,10 @@ async function one([n, port], part, of) {
 // Match the complete history and both answers. No exception can allow a new deletion.
 function verdict([p, n, m], allow, log = console.log) {
   const gone = r => r.startsWith('E') ? [] : [...'1234567'].filter(i => !r.split('|')[0].includes(i));
-  const c = { cases: 0, same: 0, bothWrong: 0, newTooMany: 0, publicTooMany: 0, bothTooMany: 0, newWorse: 0, newBetter: 0, allowed: 0 };
+  const c = { cases: 0, same: 0, bothWrong: 0, newTooMany: 0, publicTooMany: 0, bothTooMany: 0, newWorse: 0, bothWrongWorse: 0, newBetter: 0, allowed: 0 };
   const worse = [], by = {}, report = {};
   const { record, publish } = require('./absolute');
+  const altered = ROWS.map(row => [...row, null]);
   for (const k of Object.keys(m)) {
     c.cases++;
     const group = k.split(' | ')[0] + ' kept DELETE';
@@ -85,10 +87,14 @@ function verdict([p, n, m], allow, log = console.log) {
       (by[expr + ' | ' + change] ??= []).push(`${mode} ${a}>${b} public ${p[k]} new ${n[k]} mysql ${m[k]}`);
     }
     if (ep.some(i => !en.includes(i))) c.publicTooMany++;
-    if (p[k] === m[k] && n[k] !== m[k]) {
+    if (p[k] === n[k]) continue;
+    const change = compact(p[k], n[k], m[k], 'd', k.includes(' | own | ') && !k.includes(' | before ') ? altered : ROWS);
+    if (change.worse || (p[k] === m[k] && n[k] !== m[k])) {
       c.newWorse++;
-      const line = `${k}: public and mysql ${m[k]}, new ${n[k]}`;
-      if (allow && n[k] === 'E1292' && allow.cases.includes(line)) {
+      if (p[k] !== m[k]) c.bothWrongWorse++;
+      const line = p[k] === m[k] ? `${k}: public and mysql ${m[k]}, new ${n[k]}` :
+        `${k}: public ${p[k]}, mysql ${m[k]}, new ${n[k]} ${JSON.stringify(change)}`;
+      if (allow && p[k] === m[k] && n[k] === 'E1292' && allow.cases.includes(line)) {
         c.allowed++;
         worse.push('ALLOWED 0.1.0: ' + line);
       } else worse.push(line);

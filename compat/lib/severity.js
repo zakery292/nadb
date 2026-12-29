@@ -55,7 +55,7 @@ function counts(done) {
   return m && [+m[1], +(m[2] || 0), m[3]];
 }
 
-function rank({ answer: a, mysql: b, difference: d, sql }) {
+function rank({ answer: a, mysql: b, difference: d, sql, write = false }) {
   const score = { level: 0, kind: d?.kind || 'equal', wrong: 0, extra: 0, missing: 0, outOfOrder: 0, damage: [] };
   if (!d) return score;
   if (['type', 'digits', 'name'].includes(d.kind)) return { ...score, level: 1 };
@@ -75,7 +75,7 @@ function rank({ answer: a, mysql: b, difference: d, sql }) {
   } else {
     // ONEOF projects unique id, (id,id) on joins, or aggregates.
     // Its full table reads after UPDATE/DELETE have id in column zero.
-    const write = /\b(?:UPDATE|DELETE)\b[^;]*;\s*SELECT \* FROM/i.test(sql);
+    write ||= /\b(?:UPDATE|DELETE)\b[^;]*;\s*SELECT \* FROM/i.test(sql);
     const width = write ? 1 : b.names[0] !== 'id' ? 0 : b.names[1] === 'id' ? 2 : 1;
     if (width) byKey(a, b, write, width, score);
     else {
@@ -92,4 +92,62 @@ function worse(before, after) {
   return ['wrong', 'extra', 'missing', 'outOfOrder', 'affected', 'changed'].some(k => (after[k] || 0) > (before[k] || 0)) ||
     after.damage.some(x => !before.damage.includes(x));
 }
-module.exports = { rank, worse };
+
+
+// All three stages compare the same two ranks, always with the same
+// reference. A single regression is enough, even in an improved case.
+function assess(old, candidate, mysql, sql = '', write = false) {
+  const measure = answer => rank({ answer, mysql, sql, write, difference: compare(answer, mysql) });
+  const before = measure(old), after = measure(candidate);
+  return { before, after, worse: worse(before, after), better: worse(after, before) };
+}
+
+function table(rows, width) {
+  // A stored cell is checked byte for byte, including its JS type.
+  return {
+    rows: rows.map(([id, ...rest]) => [id, ...rest.map(x => JSON.stringify(x))]),
+    names: Array.from({ length: width }, (_, i) => i ? 'c' + i : 'id'),
+    types: Array(width).fill('text'),
+  };
+}
+const fail = s => ({ error: +s.match(/E(\d+)$/)[1] });
+const scalar = s => /^(?:CREATE )?E\d+$/.test(s) ? fail(s) : { rows: [[s]], names: ['v'], types: ['text'] };
+
+// The compact DELETE format saves just the surviving IDs when no
+// cells changed. On damage it saves [error, full rows] after a bar.
+function deletion(s, base) {
+  const at = s.indexOf('|');
+  if (at >= 0) {
+    const [error, rows] = JSON.parse(s.slice(at + 1));
+    return { error, rows };
+  }
+  if (/^E\d+$/.test(s)) return { error: s, rows: base };
+  const ids = s.startsWith('left ') ? s.slice(5).split(',').filter(Boolean) : [...s];
+  return { rows: ids.map(id => base.find(r => String(r[0]) === id) || [+id]) };
+}
+
+function compact(old, candidate, mysql, form, base) {
+  const values = [old, candidate, mysql];
+  if (form === 'd') {
+    const data = values.map(x => deletion(x, base));
+    const packets = data.map(x => x.error ? fail(x.error) : { done: 'ok 0 changed 0 id 0' });
+    const reply = assess(...packets);
+    const effects = assess(...data.map(x => table(x.rows, base[0].length)), '', true);
+    // A refusal and the state of the table are separate observations.
+    // Never let one repair cancel out a regression in the other.
+    return { before: { reply: reply.before, rows: effects.before }, after: { reply: reply.after, rows: effects.after },
+      worse: reply.worse || effects.worse, better: reply.better || effects.better };
+  }
+  if (form === 'k' && values.some(x => /^rows (?!\[)/.test(x))) {
+    const ids = s => s.startsWith('rows ') ? table(s.slice(5).split(',').filter(Boolean).map(id => [+id]), 1) : scalar(s);
+    return assess(...values.map(ids));
+  }
+  if (['g', 'c', 'k'].includes(form) && values.some(x => x.startsWith('rows ['))) {
+    const stored = s => s.startsWith('rows [') ? table(JSON.parse(s.slice(5)), base[0]?.length || 1) :
+      /^E\d+$/.test(s) ? fail(s) : table(base, base[0]?.length || 1);
+    return assess(...values.map(stored), '', true);
+  }
+  return assess(...values.map(scalar));
+}
+
+module.exports = { assess, compact };

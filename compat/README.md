@@ -12,8 +12,8 @@ Each of these takes a nadb and a MySQL (8.0) and measures; none guesses.
 | `node matrix.js NADB MYSQL` | Every column type with every operation, and assigned to every other type: how many answers are not equal, how many values are stored wrong. The table: [matrix](receipts/matrix.md). Seven to eight minutes on a busy machine |
 | `node particledb.js NADB MYSQL` | The single-client faults Jepsen found in another new database (ParticleDB 1.1.4), asked here |
 | `scripts/not-worse.sh OLD NEW MYSQL_PORT` | Before every release, from the top folder: is the new program worse anywhere than the public one, by MySQL's measure? Runs the three below and gives one exit code: 0 no, 1 yes, 2 not measured, which is no pass. It starts the nodes itself. Set `OUT` to a new directory in an existing parent without symbolic links, or omit it for a temporary directory |
-| `node not-worse.js OLD NEW MYSQL_PORT` | 26,214 made-up expressions (`not-worse.txt`) as a generated column, `CHECK`, key, `SELECT`, `DELETE` and prepared. Told are the answers where the old one agrees with MySQL and the new one does not. MySQL receives every case. The final line compares both programs with MySQL for each form in each mode, including shared mistakes. Kept statements run in groups of at most 800 SQL texts, each text on one connection across both modes |
-| `node value-order.js OLD_PORT NEW_PORT MYSQL_PORT` | Kept `DELETE` statements given values of 14 kinds around changes of the same table and another table, plus pairs of values replayed across a change for five expressions involving `NULLIF` of a TIME. The check fails on extra deletions and on every new difference where the old program and MySQL agree, including refusals and too few deletions. See [release checks](../docs/13-setup.md#6-making-a-release) for named exceptions |
+| `node not-worse.js OLD NEW MYSQL_PORT` | 26,214 made-up expressions (`not-worse.txt`) as a generated column, `CHECK`, key, `SELECT`, `DELETE` and prepared. Checks each answer for a regression, even when both versions differ from MySQL. MySQL receives every case. The final line compares both programs with MySQL for each form in each mode, including shared mistakes. Kept statements run in groups of at most 800 SQL texts, each text on one connection across both modes |
+| `node value-order.js OLD_PORT NEW_PORT MYSQL_PORT` | Kept `DELETE` statements given values of 14 kinds around changes of the same table and another table, plus pairs of values replayed across a change for five expressions involving `NULLIF` of a TIME. The check fails on extra deletions and on increased severity, including new refusals and newly missed deletions. See [release checks](../docs/13-setup.md#6-making-a-release) for named exceptions |
 | `node oneof-check.js OLD_PORT NEW_PORT MYSQL_PORT` | Runs all ONEOF types for seeds 1234, 1235 and 1236. Checks 21,000 rounds per seed, including the rows after each write. Replays each regression on OLD, including answers where OLD already differed. |
 | `node access.js NADB MYSQL` | Accounts, roles and grants: who may do and see what. About ten seconds |
 | `node rows.js NADB` | Row policies and signed tokens: each way a token comes, attacks on it, pools, and every form of a query, rights that change under an open transaction, and a large table against one with only the allowed rows. `--http HOST:PORT[,HOST:PORT]`: the HTTP API of these nodes too. About a minute |
@@ -34,7 +34,7 @@ A failed replay, a missing round or a lost connection means the check is incompl
 (exit 2). Use `SELF_CHECK=1` to test the release script with two
 copies of the same executable.
 
-ONEOF ranks each answer independently against MySQL, in increasing
+All three checks rank each answer independently against MySQL, in increasing
 order of severity. Agreement is level 0. Differences in type, title or
 displayed digits alone are level 1. A refusal or a different refusal
 code is level 2. Wrong results and executing what MySQL refuses are
@@ -47,7 +47,12 @@ with the longer one in order, counting gaps separately. After a write
 a newly missing or extra key or a newly wrong cell fails the check
 even when a different row was repaired. The report includes both ranks.
 This test does not distinguish two wrong values of the same cell at
-the same severity.
+the same severity. Each check counts the regressions where both
+versions differ from MySQL. For expressions this counts cases (mode,
+form and expression), for kept deletions individual executions and
+for ONEOF individual answers. CREATE is compared even when MySQL
+refuses a table. Error numbers matter to this ranking. The separate
+absolute totals below still group refusals.
 
 Use a local disposable MySQL with a distinct `GATE_PREFIX` for each
 machine or PID namespace. The default is `w_`. The prefix starts with a

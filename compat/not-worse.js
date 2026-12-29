@@ -1,5 +1,5 @@
 // Does a new version answer worse than an old one, by MySQL's measure?
-// Told are only the answers where OLD agrees with MySQL and NEW does not.
+// Compare both versions with MySQL even when both differ.
 //
 //   node compat/not-worse.js OLD NEW MYSQL [EXPRESSIONS] [FORMS] [MODES]
 //
@@ -25,10 +25,10 @@
 // An isolated database w_gate_<pid>_<nonce> on all three, dropped at the end.
 // Exit code: 0 none, 1 some, 2 it could not be measured.
 //
-// A refused row or statement is `E` and the number; one refusal is as good
-// as another (how many differ in the number alone is told). An error of a
+// A refused row or statement is `E` and the number; the rank includes the
+// number (also report how many differ only in that number). An error of a
 // server in trouble (a lock timeout, a full disk) is no answer: exit code 2.
-// Where MySQL refuses the table itself there is nothing to compare.
+// Where MySQL refuses the table itself, compare CREATE alone.
 const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process');
 const [OLD, NEW, MY, LIST, FORMS = 'gckspd', MODES = 'strict,loose'] = process.argv.slice(2);
 if (require.main === module && !MY) { console.error('not-worse.js OLD NEW MYSQL [EXPRESSIONS] [FORMS] [MODES]'); process.exit(2); }
@@ -194,6 +194,7 @@ async function withNode(what, say) {
 const fresh = what => fs.readFileSync(what).includes('--new-cluster');
 
 const { same, record, publish } = require('./absolute');
+const { compact } = require('./lib/severity');
 let EX, mysql, total = 0;
 module.exports = { parameters, groups };
 if (require.main === module) (async () => {
@@ -211,35 +212,57 @@ if (require.main === module) (async () => {
   if (!total) throw new Error('nothing was measured');
   const [a, b] = [await withNode(OLD, 'old'), await withNode(NEW, 'new')];
   for (const k of expected) if (!a[k]?.length || !b[k]?.length) throw new Error('missing answer ' + k);
-  const differ = new Set([...expected].filter(k => a[k].length !== b[k].length || a[k].some((x, i) => !same(x, b[k][i]))));
-  const number = Object.keys(a).filter(k => !differ.has(k) && a[k].some((x, i) => x !== b[k][i])).length;
+  const differ = new Set([...expected].filter(k => a[k].length !== b[k].length || a[k].some((x, i) => x !== b[k][i])));
+  const number = Object.keys(a).filter(k => differ.has(k) && a[k].length === b[k].length && a[k].every((x, i) => same(x, b[k][i]))).length;
   const m = await measure(MY, () => true, 'MySQL');
   const report = {};
   if (process.env.GATE_KEEP) fs.writeFileSync(process.env.GATE_KEEP, JSON.stringify([a, b, m]));
-  let worse = 0, better = 0, neither = 0, none = 0; const exprs = new Set(), forms = {};
+  const base = JSON.parse(fixture);
+  let bothWrongWorse = 0, worse = 0, better = 0, neither = 0, none = 0; const exprs = new Set(), forms = {};
   for (const k of expected) {
     if (!m[k]?.length) throw new Error('missing MySQL answer ' + k);
     const [mode, form] = k.split('\t');
     record(report, mode + ' ' + form, 'OLD', a[k], m[k], form === 'd');
     record(report, mode + ' ' + form, 'NEW', b[k], m[k], form === 'd');
-    if (m[k][0].startsWith('CREATE ')) { none++; continue; }
-    const n = Math.max(a[k].length, b[k].length, m[k].length), at = (l, i) => l.length === 1 && n > 1 ? l[0].replace('CREATE ', '') : l[i];
+    const noTable = m[k][0].startsWith('CREATE ');
+    if (noTable) none++;
+    const n = noTable ? 1 : Math.max(a[k].length, b[k].length, m[k].length);
+    const create = l => l[0].startsWith('CREATE ') ? l[0] : 'created';
+    const at = (l, i) => {
+      if (i < 0) return create(l);
+      if (l.length === 1 && /^(?:CREATE )?E\d+$/.test(l[0])) return l[0].replace('CREATE ', '');
+      if (l[i] === undefined) throw Error('incomplete answer ' + k);
+      return l[i];
+    };
     let bad = false, good = false, both = false;
-    for (let i = 0; i < n; i++) {
+    const hasRefusal = [a[k], b[k], m[k]].some(l => create(l) !== 'created');
+    for (let i = hasRefusal ? -1 : 0; i < (noTable ? 0 : n); i++) {
       const [x, y, z] = [at(a[k], i), at(b[k], i), at(m[k], i)];
-      if (same(x, y)) {
-        if (!same(x, z)) both = true;
+      if (x === y) {
+        if (x !== z) both = true;
         continue;
       }
-      if (same(y, z)) { good = true; continue; }
-      if (!same(x, z)) continue;
+      const stored = ['c', 'k', 'g'].includes(form) && [x, y, z].some(s => s?.startsWith('rows ['));
+      const expectedRows = stored ? base.slice(0, i + 1).flatMap((row, j) => {
+        const v = m[k][j];
+        return /^E\d+$/.test(v) ? [] : [form === 'g' ? [...row, v] : row];
+      }) : base;
+      const change = compact(x, y, z, form, expectedRows);
+      if (!change.worse && !(x === z && y !== z)) {
+        if (change.better) good = true;
+        else both = true;
+        continue;
+      }
       const [mode, f, e] = k.split('\t');
-      console.log([mode, f, e, i + 1, 'old ' + x, 'NEW ' + y, 'MySQL ' + z].join(' | '));
+      console.log([mode, f, e, i < 0 ? 'CREATE' : i + 1, 'old ' + x, 'NEW ' + y, 'MySQL ' + z, JSON.stringify(change)].join(' | '));
       bad = true; exprs.add(e); forms[f] = (forms[f] || 0) + 1;
     }
-    if (bad) worse++; else if (both) neither++; else if (good) better++; else if (differ.has(k)) neither++;
+    if (bad) {
+      worse++;
+      if (a[k].length !== m[k].length || a[k].some((x, i) => x !== m[k][i])) bothWrongWorse++;
+    } else if (both) neither++; else if (good) better++; else if (differ.has(k)) neither++;
   }
-  console.log(`${EX.length} expressions, ${Object.keys(a).length} cases, ${differ.size} differ: ${worse} worse (${exprs.size} expressions; answers by form ${JSON.stringify(forms)}), ${better} only better, ${neither} both wrong, ${none} that MySQL does not take as a table, ${number} differ only in the number of the error`);
+  console.log(`${EX.length} expressions, ${Object.keys(a).length} cases, ${differ.size} differ: ${worse} worse (${exprs.size} expressions; answers by form ${JSON.stringify(forms)}), ${better} only better, ${neither} both wrong, ${bothWrongWorse} both wrong, but worse, ${none} that MySQL does not take as a table, ${number} differ only in the number of the error`);
   console.log('Measured ' + total + ' of ' + total + ' cases, including ' + none + ' MySQL table refusals');
   publish(report);
   process.exitCode = worse ? 1 : 0;
