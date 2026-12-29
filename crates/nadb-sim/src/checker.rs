@@ -23,8 +23,36 @@ pub struct Acked {
     pub level: Durability,
 }
 
+/// One outcome per confirmed request, independent of how many replicas or
+/// diagnostics mention it. Kept but unreadable is separate from losses.
+#[derive(Default, Debug, Clone)]
+pub struct Losses {
+    pub overlap: u64,
+    pub wiped: u64,
+    pub excess: u64,
+    pub unexplained: u64,
+    pub kept: u64,
+}
+
+impl Losses {
+    pub fn total(&self) -> u64 {
+        self.overlap + self.wiped + self.excess + self.unexplained
+    }
+
+    pub fn add(&mut self, other: &Self) {
+        self.overlap += other.overlap;
+        self.wiped += other.wiped;
+        self.excess += other.excess;
+        self.unexplained += other.unexplained;
+        self.kept += other.kept;
+    }
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct Stats {
+    pub lost_fast: u64,
+    pub default_losses: Losses,
+    pub instant_losses: Losses,
     pub acks_fast: u64,
     pub acks_default: u64,
     pub acks_instant: u64,

@@ -30,3 +30,40 @@ fn erased_stores_cannot_keep_confirmations_alive_in_the_checker() {
     assert_eq!(r.stats.gone_default, 87);
     assert_eq!(r.violations.iter().filter(|v| v.contains("LOST Instant WRITE")).count(), 29);
 }
+
+fn batch(args: &[&str]) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nadb-sim"))
+        .args(["--mode", "chaos", "--seeds", "1", "--threads", "1"])
+        .args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn lost_requests_are_counted_even_when_the_example_is_a_stall() {
+    let text = batch(&["--start", "100003", "--topology", "2d1w", "--again", "--wipes"]);
+    assert!(text.contains("default lost 87 of 87 (1000.000 per 1000)"), "{text}");
+    assert!(text.contains("instant lost 29 of 29 (1000.000 per 1000)"), "{text}");
+    assert!(text.contains("wiped 29 (1000.000 per 1000)"), "{text}");
+    assert!(text.contains("fast lost "), "{text}");
+}
+
+#[test]
+fn an_overlap_is_in_the_total_even_when_the_excess_counter_is_zero() {
+    let text = batch(&["--start", "1243", "--topology", "3d"]);
+    assert!(text.contains("default lost 1 of 2585 (0.387 per 1000)"), "{text}");
+    assert!(text.contains("overlap 1 (0.387 per 1000)"), "{text}");
+    assert!(text.contains("unexplained 0 (0.000 per 1000)"), "{text}");
+}
+
+#[test]
+fn a_wait_for_a_person_cannot_skip_the_loss_check() {
+    // The last fast confirmation (request 1065, position 258) was on
+    // the erased node. The other data node stops at position 246.
+    let mut cfg = SimConfig::new(24, Mode::SingleFault, parse_topology("2d1w").unwrap());
+    cfg.wipes = true;
+    let r = run_seed(cfg);
+    assert_eq!(r.stats.waits, 1);
+    assert!(r.stats.lost_fast > 0);
+    assert!(r.stats.instant_losses.wiped >= 2);
+}
