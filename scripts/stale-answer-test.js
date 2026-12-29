@@ -55,6 +55,9 @@ const CASES = [
       return { affectedRows: undefined, index, commit, code: `backup at index ${index}, node 1 has committed ${commit}` };
     },
     (r) => r.index != null && r.commit != null && r.index < r.commit],
+  // Named locks (P505, the reviewer's replay): node 1 gives 'shared' to its
+  // client; node 0, cut off, must not give it to another.
+  ['named lock', "SELECT GET_LOCK('shared', 0) AS g", ["SELECT GET_LOCK('seed', 0)"], "SELECT GET_LOCK('shared', 0) AS g", (r) => rows(r)[0]?.g === 1],
   ['read in a transaction', 'UPDATE f.t SET v = 1 WHERE id = 1', ['BEGIN'], 'SELECT v FROM f.t WHERE id = 1', (r) => rows(r)[0]?.v === 0],
   ['empty write in a transaction', 'UPDATE f.t SET v = 1 WHERE id = 1', ['BEGIN'], 'DELETE FROM f.t WHERE v = 1', (r) => r.affectedRows === 0],
   ['locking read in a transaction', 'UPDATE f.t SET v = 1 WHERE id = 1', ['BEGIN'], 'SELECT v FROM f.t WHERE id = 1 FOR UPDATE', (r) => rows(r)[0]?.v === 0],
@@ -102,7 +105,7 @@ async function run([name, onNew, first, onOld, old]) {
       try {
         w = w || await within(connect(1), 3000);
         const [r] = await within(w.query(onNew), 2000);
-        if (r.affectedRows >= 1 || /^(CREATE|ALTER)/.test(onNew)) wrote = Date.now() - t0;
+        if (r.affectedRows >= 1 || (Array.isArray(r) && r[0]?.g === 1) || /^(CREATE|ALTER)/.test(onNew)) wrote = Date.now() - t0;
       } catch { if (w) w.end().catch(() => {}); w = null; await wait(50); }
     }
     if (wrote == null) return [false, `${name}: node 1 confirmed nothing in 20 s`];

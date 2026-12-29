@@ -513,6 +513,12 @@ pub fn serve(opts: ServeOpts) -> ! {
         what = "idle";
         keep.loop_ms.store(keep.since.elapsed().as_millis() as u64, Ordering::Relaxed);
         keep.leader_term.store(if node.role() == Role::Leader { node.term() } else { 0 }, Ordering::Relaxed);
+        // (A deadline: one of an earlier turn is earlier, never wrong.)
+        keep.lease_until.store(match (node.role(), node.read_proof(now())) {
+            (Role::Leader, nadb_core::ReadProof::Lease { until }) => until.saturating_add(start),
+            (Role::Leader, nadb_core::ReadProof::AsBefore) => u64::MAX,
+            _ => 0,
+        }, Ordering::Relaxed);
         crate::links::leads(node.leader_hint());
         // Entries left to apply: look for events, but do not sleep.
         let wait = if apply_q.is_empty() { next_tick.saturating_sub(now()) } else { 0 };
@@ -2489,6 +2495,10 @@ struct Keepalive {
     /// The term while this node is Peacekeeper, 0 otherwise (as of the start
     /// of the loop's current turn).
     leader_term: AtomicU64,
+    /// Until when (boot_us) this node's lease holds, u64::MAX while its
+    /// voters are of a version before the lease, 0 without one: a named
+    /// lock is granted only before it (P505), as a read is answered.
+    lease_until: AtomicU64,
     /// The highest real term in any message received from a peer, set by the
     /// reader threads as messages arrive: repeats stop the moment a higher
     /// term is seen, even while the loop is still in the turn that steps
@@ -2902,7 +2912,12 @@ const NO_ROOM: &[u8] = b"{\"ok\":false,\"error\":\"busy\",\"detail\":\"the serve
 fn lock_request(rest: &str, locks: &crate::locks::Locks, conn: u64, since: &mut u64, keep: &Keepalive) -> String {
     let p: Vec<&str> = rest.split_whitespace().collect();
     let [op, name, ms, id] = p[..] else { return "{\"ok\":false,\"error\":\"syntax\"}".into() };
-    let term = || keep.leader_term.load(Ordering::Relaxed);
+    // A Peacekeeper cut off from the others still thinks it leads, and one
+    // elected beside it gives the same name to another: only under a lease
+    // (or voters of a version before it) does a lock count (P505). Without
+    // one it is not_leader, which the port tries again; a lease comes back
+    // with the next heartbeat on a sound cluster.
+    let term = || if boot_us() < keep.lease_until.load(Ordering::Relaxed) { keep.leader_term.load(Ordering::Relaxed) } else { 0 };
     let wait = Duration::from_millis(ms.parse::<u64>().unwrap_or(0).min(5000));
     match locks.run(op, name, wait, conn, id.parse().unwrap_or(0), *since, &term) {
         crate::locks::Got::Value(v) => {
