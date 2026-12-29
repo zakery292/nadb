@@ -31,6 +31,15 @@ differences; `--help` shows the options.
 
 - `--seconds 120` runs longer, `--seed 7` asks other questions, `--only
   joins,dates` picks parts, `--jobs 1` is kinder to a small machine.
+- `ONEOF=nested ONEOF_ROUNDS=21000 node compare.js --only oneof --seed 1234`
+  runs a separate sweep. Repeat with 1235 and 1236. The first 20,808
+  rounds put every ordered pair of 17 column types through six functions
+  in every position of IN and BETWEEN, with and without NOT. The next
+  144 check literal ranges. The last 48 revisit the first pairs with
+  new neighbours. Each write is read back even after an error. For
+  `--repeat` keep `ONEOF=nested`. This sweep uses utf8mb4_0900_ai_ci.
+  The driver normally selects utf8mb4_general_ci and the fixed mixed
+  cases exercise both. `ONEOF=all` keeps its original round numbers.
 - A difference prints its statement and a line such as `--repeat
   numbers/7/3.41`, which makes the tables again and asks that one thing. In
   one round a seed always gives the same statements; how many rounds fit in

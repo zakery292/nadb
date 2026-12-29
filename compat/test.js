@@ -329,12 +329,18 @@ test('DELETE differences are classified by the rows lost and by refusals', () =>
 
 test('nested ranges and lists exercise every ordered pair in every position, positive and negative', () => {
   const { nested } = require('./parts/oneof');
-  const seen = new Set();
+  const seen = new Set(), literals = new Set();
   for (let n = 0; n < 21000; n++) {
     const { form, place, pair, neg, sql } = nested(random('1234', 'oneof', n), n);
     assert.match(sql, / BETWEEN | IN /);
-    seen.add([form, place, pair, neg].join('/'));
+    if (!form) literals.add(sql);
+    else {
+      assert.ok(sql.includes(form === 'case' ? 'CASE g' : form.toUpperCase() + '('));
+      seen.add([form, place, pair, neg].join('/'));
+    }
   }
+  assert.equal(literals.size, 144);
+  assert.ok(literals.has("SELECT (GREATEST(DATE'2020-01-01',CAST('[1]' AS JSON)) BETWEEN 9.5 AND 'abc') AS hit"));
   for (const a of 'tiunfdmhjbeysvrza') for (const b of 'tiunfdmhjbeysvrza')
     for (const f of ['greatest', 'least', 'coalesce', 'if', 'case', 'concat'])
       for (const slot of ['value', 'lower', 'upper', 'needle', 'first', 'last'])

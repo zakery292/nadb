@@ -278,3 +278,28 @@ BEGIN;
 DELETE FROM mix_a WHERE u IN (IFNULL(i,t), e);
 SELECT id FROM mix_a ORDER BY id;
 ROLLBACK;
+
+-- Numeric LEAST, a BIT in CONCAT, and members of mixed lists.
+SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+SELECT id FROM mix_a WHERE b IN (LEAST(i, d), e) ORDER BY id;
+SELECT id FROM mix_a WHERE f NOT IN (e, LEAST(y, t)) ORDER BY id;
+SELECT id FROM mix_a WHERE n NOT IN (CONCAT(b, i), e) ORDER BY id;
+SELECT id FROM mix_a WHERE IF(g = 1, d, e) IN (7, m) ORDER BY id;
+SELECT id FROM mix_a WHERE m NOT IN (b, IF(g = 1, e, n)) ORDER BY id;
+BEGIN;
+UPDATE mix_a SET o = o + 1 WHERE 0 NOT IN (CASE g WHEN 1 THEN t WHEN 2 THEN e END, e);
+SELECT id, o FROM mix_a ORDER BY id;
+ROLLBACK;
+BEGIN;
+UPDATE mix_a SET o = o + 1 WHERE ? NOT IN (j, CASE g WHEN 1 THEN n WHEN 2 THEN m END) -- with ["0"];
+SELECT id, o FROM mix_a ORDER BY id;
+ROLLBACK;
+BEGIN;
+UPDATE mix_a SET o = o + 1 WHERE ? NOT BETWEEN t AND CASE g WHEN 1 THEN e WHEN 2 THEN n END -- with ["2020-01-01"];
+SELECT id, o FROM mix_a ORDER BY id;
+ROLLBACK;
+SET sql_mode='';
+BEGIN;
+DELETE FROM mix_a WHERE CASE g WHEN 1 THEN e WHEN 2 THEN f END NOT IN (f, j);
+SELECT id FROM mix_a ORDER BY id;
+ROLLBACK;
