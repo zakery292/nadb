@@ -52,9 +52,11 @@ reads everything, passwords for the console included (docs/06, part 6).
   `UNIQUE` one too, and duplicates were stored from then on. Fixed, but a lost key does not come back by itself:
   how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
 - **`TIME IN (SELECT text ...)` can find, and delete, rows that are not equal.** It compares as times, MySQL as texts.
-- **Make your views again after an upgrade from a version before 29 December 2026.** A view with a subquery of its own
-  can take a name from the wrong table once the right column was renamed or dropped, and a `DELETE` through it can
-  delete other rows. Views made since keep the table they were made with.
+- **Make your views again after an upgrade from a version older than this one** (29 December 2026, 02:50 UTC), at least those with a
+  subquery of their own, and those whose `GROUP BY`, `ORDER BY` or `HAVING` names something that is a column and a
+  title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere
+  else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
+  table was meant.
 - **Turning one type into another can store a wrong value.** Of 45,570 such writes and `ALTER`s in strict mode, every
   type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
   9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
