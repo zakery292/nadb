@@ -904,3 +904,12 @@ test('all ordered subsets preserve every recovered row without charging a missin
     }
   }
 });
+
+test('a second newly wrong cell in the same SELECT row fails replay', async () => {
+  const packet = values => ({ ...rows([values]), names: ['id','v','w'] });
+  const old = packet([1,1,0]), next = packet([1,1,1]), mysql = packet([1,0,0]);
+  const sql = 'SELECT id,v,w FROM t ORDER BY id';
+  assert.equal(require('./lib/severity').assess(old, next, mysql, sql).worse, true);
+  assert.equal((await ranked(old, next, mysql, sql)).length, 1);
+  assert.deepStrictEqual(await ranked(next, old, mysql, sql), []);
+});
