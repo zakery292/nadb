@@ -1364,6 +1364,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                     }
                 }
+                // What proved it, for @@nadb_node and @@nadb_term: the round of
+                // that term, or a lease that holds now, after the view. Not
+                // known (voters of an older version): they are NULL.
+                let proven = opts.confirmed.map(|(term, _)| term).or_else(|| matches!(node.read_proof(now()), nadb_core::ReadProof::Lease { .. }).then(|| node.term())).map(|term| (node.id() as u64, term));
                 // (Published above: shared, not a copy per read.)
                 let (gen, now_cat) = match &*shared_catalog.lock().unwrap_or_else(|p| p.into_inner()) {
                     (g, c) => (*g, c.clone().unwrap_or_default()),
@@ -1457,7 +1461,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 return;
                             }
                         }
-                        let session = opts.session(&db);
+                        let mut session = opts.session(&db);
                         let vr = ViewReader(view);
                         let none = HashMap::new();
                         let tb: std::sync::Arc<Batch> = tx_batch.unwrap_or_default();
@@ -1466,6 +1470,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let log = std::cell::RefCell::new(TxLog::default());
                         let logged = tx.is_some() && level == Isolation::Serializable;
                         let moved = later.filter(|_| matches!(stmt, Stmt::Select(_)) && !tb.is_empty()).map(|l| l.lock().unwrap_or_else(|p| p.into_inner()).seen_from(&vr, &tb, &cat)).unwrap_or_default();
+                        // (REPEATABLE READ after a write of its own: its rows may be
+                        // newer than the moment it reads the others from.)
+                        session.served = nadb_sql::session::Served { proven, applied: (level != Isolation::RepeatableRead || tb.is_empty()).then_some(at) };
                         let cat = moved.catalog(cat);
                         let then = TxReader { base: &vr, batch: &moved.entries, reserved: &none, log: None };
                         let rd = TxReader { base: if moved.entries.is_empty() { &vr } else { &then }, batch: &tb, reserved: &none, log: (logged && !matches!(stmt, Stmt::Show(_))).then_some(&log) };
@@ -3109,20 +3116,30 @@ impl Home {
     pub(crate) fn catalog(&self) -> Option<(u64, Arc<Catalog>)> {
         // (On a MySQL connection, within its statement's look for a
         // Peacekeeper: a cut-off one waited 10 s here.)
-        let until = crate::look::until().map_or(Instant::now() + CATALOG_WAIT, |u| u.min(Instant::now() + CATALOG_WAIT));
-        while Instant::now() < until {
+        // Tried once at least, then the clock: the look may have run out
+        // before (a long statement parsed on a loaded machine).
+        let full = Instant::now() + CATALOG_WAIT;
+        let until = crate::look::until().map_or(full, |u| u.min(full));
+        loop {
             if self.catalog_number().is_some() {
                 let g = self.shared.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(c) = &g.1 {
                     return Some((g.0, c.clone()));
                 }
             }
+            if Instant::now() >= until {
+                break;
+            }
             self.ev.try_send(Ev::Catalog).ok();
             nadb_store::cpu::blocking(|| std::thread::sleep(Duration::from_millis(2)));
         }
         // (Not waited for at every statement: the Peacekeeper looks at the
-        // index of each, `SqlOpts::at`.)
-        DEFINED.store(0, Ordering::Release);
+        // index of each, `SqlOpts::at`.) Only once the whole wait has passed:
+        // a statement whose own look ran out says so and leaves the others'
+        // changes waited for.
+        if Instant::now() >= full {
+            DEFINED.store(0, Ordering::Release);
+        }
         None
     }
 

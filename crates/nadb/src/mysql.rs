@@ -2957,7 +2957,11 @@ impl Conn {
                 Ok(s) => s,
                 Err(e) => return self.err(1235, "42000", &e),
             };
-            crate::look::begin();
+            // (The first goes on with the packet's look, which its accounts
+            // were looked at in: one limit, not one and a tenth.)
+            if k > 0 {
+                crate::look::begin();
+            }
             if !self.one(&s, binary.is_some(), more) {
                 return; // an error ends a multi-statement batch
             }

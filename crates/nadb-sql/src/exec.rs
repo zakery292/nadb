@@ -217,6 +217,8 @@ pub struct Session {
     pub errors_kept: Option<u64>,
     /// TLS of this connection and its node (@@have_ssl, Ssl_cipher).
     pub tls: Option<std::sync::Arc<crate::session::Tls>>,
+    /// What this statement is read from (@@nadb_node and the like).
+    pub served: crate::session::Served,
 }
 
 pub fn qualify(s: &Session, name: &str) -> String {

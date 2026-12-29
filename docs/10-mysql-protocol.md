@@ -583,6 +583,24 @@ an id that is not there is 1094, so an account can find out which are.)
 - A client that goes away has the same effect: a write of its that still
   waits for a row does not happen later.
 
+## Who served a statement
+
+`SELECT v, @@nadb_node, @@nadb_term, @@nadb_applied FROM t` says of this very
+statement, whichever node the client is connected to:
+
+- `@@nadb_node`, `@@nadb_term`: the node whose leadership was proven for it, and
+  in which term (by a lease or by a round to a majority; doc 02 §3);
+- `@@nadb_applied`: the entry of the log up to which it read. In a transaction
+  under REPEATABLE READ that is the moment of its snapshot.
+
+They are for testers, who compare them with who led when. What is not known
+exactly is NULL, never a guess: all three in a SELECT without a table (the port
+answers it), a locking read, a SELECT inside a write, and anywhere but in the
+list of a SELECT; node and term while voters of a version before the lease make
+a proof impossible; the entry after a write of the transaction's own under
+REPEATABLE READ, whose rows may be newer than the snapshot around them. What a
+transaction wrote itself is in its answers and in no entry yet.
+
 ## Warnings
 
 `SHOW WARNINGS`, `SHOW ERRORS` (both with `LIMIT`), `SHOW COUNT(*) WARNINGS |

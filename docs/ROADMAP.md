@@ -157,6 +157,7 @@ is refused with a clear error, never answered wrongly.
 | ◐ R9 | A read proves that its node still leads: a lease from the voters' answers, else a round to a majority. Done and described in doc 16; what is left is the full Jepsen set on it | 16 |
 | ⬜ R11 | The testing charter made true before new features: coverage measured and published, fuzzing of every parser that reads the network or a file, planted faults across the SQL layer, all of it every night | 00 |
 | 🔨 R10 | A log damaged in the middle is told from a torn end: the node refuses and says so, it does not forget what it had confirmed | 02 |
+| ✅ R12 | A SELECT can say which node was proven to lead for it, in which term, and up to which entry it read (`@@nadb_node`, `@@nadb_term`, `@@nadb_applied`), NULL where that is not exactly known: for testers such as Jepsen (`scripts/who-served-test.js`) | 10 |
 | ⬜ R5 | Full disk, slow disk and packet loss on the real cluster | 00 |
 | ⬜ R12 | The health of each node's disk is known and used: the time of its flushes, read and write errors, damaged blocks found, a regular read of all blocks, and SMART where the node may ask for it. Shown in the console and as an alarm; a node with a sick disk does not lead while a well one can, and its copy does not count as one of two while another can be had | 02 |
 
