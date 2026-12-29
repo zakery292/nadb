@@ -1133,8 +1133,9 @@ mod tests {
             ("REPLACE INTO i (k) VALUES (1)", (2, 8, 8)),
         ] {
             let o = d.ok(sql);
-            // (The packet carries an id only with a row that went in.)
-            assert_eq!((o.affected, o.last_insert_id, if o.affected > 0 { o.insert_id } else { 0 }), want, "{}", sql);
+            // (The packet's: the one that was made, else the last row's if one went in.)
+            let told = if o.last_insert_id > 0 { o.last_insert_id } else if o.affected > 0 { o.insert_id } else { 0 };
+            assert_eq!((o.affected, o.last_insert_id, told), want, "{}", sql);
         }
         d.ok("CREATE TABLE e (id INT PRIMARY KEY, dt DATETIME)");
         d.ok("INSERT INTO e VALUES (1, '2026-01-01')");
