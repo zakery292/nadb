@@ -121,7 +121,7 @@ fn beside_another_server() {
         std::thread::sleep(std::time::Duration::from_millis(100));
         got = run();
     }
-    let again = run().0; // what it made there is gone
+    let again = run(); // what it made there is gone
     let (_, own) = check(&dir, &[("keep.sql", "CREATE TABLE k (id INT PRIMARY KEY);")], &["keep.sql"]);
     // Now it has a table of somebody's.
     let text = |s: &str| {
@@ -136,7 +136,7 @@ fn beside_another_server() {
     let _ = node.wait();
     let json = std::fs::read_to_string(dir.join("r.json")).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!((got.0, again), (0, 0), "{}", got.1);
+    assert_eq!((got.0, again.0), (0, 0), "{}\nand again:\n{}", got.1, again.1);
     assert!(got.1.contains("6 answers compared"), "{}", got.1);
     assert!(got.1.contains("2 statements refused by both") && got.1.contains("1 table compared whole, 2 rows") && got.1.contains("No difference"), "{}", got.1);
     assert!(json.contains("\"beside\":{") && !own.contains("Beside"));
