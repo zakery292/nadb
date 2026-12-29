@@ -20,6 +20,40 @@ test('the same answer is the same', () => {
   assert.equal(compare(rows([[Buffer.from('a')]]), rows([[Buffer.from('a')]])), null);
 });
 
+for (const [label, type, left, right] of [
+  ['INT +1 at one billion', 'int', 1000000000, 1000000001],
+  ['COUNT(*) +1 at one billion', 'int unsigned', 1000000000, 1000000001],
+  ['BIGINT +1 at 2^60', 'int', '1152921504606846976', '1152921504606846977'],
+  ['DECIMAL last digit', 'decimal(8)', '1000000000.12345678', '1000000000.12345679'],
+  ['numeric DECIMAL last digit', 'decimal(2)', 1000000000.01, 1000000000.02],
+  ['numeric text', 'text', '1000000000', '1000000001'],
+]) {
+  test('exact comparison catches ' + label, () => {
+    const answer = v => ({ rows: [[v]], types: [type], names: [label] });
+    assert.equal(kind(answer(left), answer(right), { tol: { abs: 10 } }), 'wrong');
+  });
+}
+
+test('tolerance belongs to the individual floating column on both sides', () => {
+  const x = rows([[1e9, 1e9]], ['double', 'int']);
+  const y = rows([[1e9 + 1, 1e9 + 1]], ['double', 'int']);
+  assert.deepEqual(compare(x, y).cells.map(c => c.column), ['c1']);
+  assert.equal(kind(rows([[1e9]], ['double']), rows([[1e9 + 1]])), 'wrong');
+  assert.equal(kind(rows([[1e9]]), rows([[1e9 + 1]], ['double'])), 'wrong');
+});
+
+test('stored doubles within tolerance are counted without failing', async () => {
+  const t = new Tally({ name: 'sample' }, {});
+  const a = rows([[1e9], [0], [1]], ['double']), b = rows([[1e9 + 1], [-0], [1]], ['double']);
+  assert.equal(await t.read('UPDATE t SET c=1', 'SELECT * FROM t', a, b, '7.2'), true);
+  assert.equal(t.fresh.length, 0);
+  assert.equal(t.closeFloats.length, 1);
+  assert.deepEqual(t.closeFloats[0].cells.map(c => c.row), [0, 1]);
+  assert.notEqual(t.closeFloats[0].cells[1].nadb, t.closeFloats[0].cells[1].mysql);
+  assert.equal(await t.judge('SELECT 1+2', a, b, '7.3'), true);
+  assert.equal(t.closeFloats.length, 1);
+});
+
 test('one altered answer is noticed, whatever was altered', () => {
   const right = rows([[1, 'a'], [2, 'b']]);
   assert.equal(kind(rows([[1, 'a'], [2, 'B']]), right), 'wrong');
