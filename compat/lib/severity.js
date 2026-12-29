@@ -48,7 +48,6 @@ function byKey(a, b, key, score) {
   matched.forEach((id, i) => {
     if (id !== ordered[i]) {
       score.outOfOrder++;
-      score.damage.push('misplaced ' + id);
     }
   });
 }
@@ -97,15 +96,19 @@ function anonymous(a, b, score) {
   return exact;
 }
 
-function rankRows(a, b, sql, write, score) {
+function rowKey(b, write) {
   const width = write ? 1 : b.names[0] !== 'id' ? 0 : b.names[1] === 'id' ? 2 : 1;
   const key = row => JSON.stringify(row.slice(0, width).map(v => v === null ? null : String(v)));
-  const keyed = width && new Set(b.rows.map(key)).size === b.rows.length;
+  return width && new Set(b.rows.map(key)).size === b.rows.length ? key : null;
+}
+
+function rankRows(a, b, sql, write, score) {
+  const key = rowKey(b, write);
   const ordered = /\bORDER\s+BY\b/i.test(sql);
   for (let i = 0; i < Math.max(a.types.length, b.types.length); i++) {
     if (a.types[i] !== b.types[i]) score.damage.push('type ' + i);
   }
-  if (keyed) byKey(a, b, key, score);
+  if (key) byKey(a, b, key, score);
   else {
     const exact = anonymous(a, b, score);
     if (!ordered && !score.wrong && !score.missing && !score.extra && a.names.length === b.names.length) {
@@ -113,15 +116,60 @@ function rankRows(a, b, sql, write, score) {
       score.level = Number(score.kind !== 'equal');
     }
   }
-  if (ordered) for (const [i, row] of b.rows.entries()) {
-    // At an absent position every cell is already missing. Filling
-    // it can never introduce a newly incorrect cell at that position.
-    const label = 'position ' + i;
-    if (!a.rows[i]) {
-      for (let col = 0; col < row.length; col++) {
-        score.damage.push('changed ' + label + '.' + col, 'wrong ' + label + '.' + col);
-      }
-    } else cells(a, a.rows[i], b, row, label, score);
+}
+
+// Longest subsequence in reference order using only occurrences available
+// in both results. Counts limit duplicates, without imposing the other
+// result's order. The release generator has small anonymous projections.
+function sharedLength(a, other, mysql) {
+  const equal = (row, side, i) => mysql.names.every((_, col) =>
+    cellDifference(side, row, mysql, mysql.rows[i], col) !== 'wrong');
+  const memo = new Map();
+  function length(i, j, available) {
+    if (i === mysql.rows.length || j === a.rows.length || !available.length) return 0;
+    const id = [i, j, ...available].join(',');
+    if (memo.has(id)) return memo.get(id);
+    let n = Math.max(length(i + 1, j, available), length(i, j + 1, available));
+    if (equal(a.rows[j], a, i)) {
+      const k = available.find(index => equal(other.rows[index], other, i));
+      if (k !== undefined) n = Math.max(n, 1 + length(i + 1, j + 1, available.filter(index => index !== k)));
+    }
+    memo.set(id, n);
+    return n;
+  }
+  return length(0, 0, [...other.rows.keys()]);
+}
+
+function protectOrder(old, candidate, mysql, sql, write, before, after) {
+  if (!mysql.rows || !old.rows || !candidate.rows || (!before.level && !after.level)) return;
+  const key = rowKey(mysql, write);
+  if (key) {
+    const positions = a => {
+      const map = new Map();
+      a.rows.forEach((r, i) => { if (!map.has(key(r))) map.set(key(r), i); });
+      return map;
+    };
+    const x = positions(old), y = positions(candidate);
+    const common = mysql.rows.map(key).filter(id => x.has(id) && y.has(id));
+    for (const [i, left] of common.entries()) for (const right of common.slice(i + 1)) {
+      const pair = 'reversed ' + left + ' ' + right;
+      if (x.get(left) > x.get(right)) before.damage.push(pair);
+      if (y.get(left) > y.get(right)) after.damage.push(pair);
+    }
+    return;
+  }
+  if (!/\bORDER\s+BY\b/i.test(sql)) return;
+  const complete = r => !r.missing && !r.extra && !r.wrong;
+  if (complete(before) && complete(after)) {
+    for (const [i, row] of mysql.rows.entries()) {
+      cells(old, old.rows[i], mysql, row, 'position ' + i, before);
+      cells(candidate, candidate.rows[i], mysql, row, 'position ' + i, after);
+    }
+  } else {
+    before.inOrder = sharedLength(old, candidate, mysql);
+    after.inOrder = sharedLength(candidate, old, mysql);
+    if (before.inOrder > after.inOrder) after.damage.push('shorter shared subsequence');
+    if (after.inOrder > before.inOrder) before.damage.push('shorter shared subsequence');
   }
 }
 
@@ -149,7 +197,6 @@ function rank({ answer: a, mysql: b, difference: d, sql, write = false }) {
   } else {
     // ONEOF projects unique id, (id,id) on joins, or aggregates.
     // Its full table reads after UPDATE/DELETE have id in column zero.
-    write ||= /\b(?:UPDATE|DELETE)\b[^;]*;\s*SELECT \* FROM/i.test(sql);
     rankRows(a, b, sql, write, score);
   }
   return score;
@@ -165,14 +212,16 @@ function worse(before, after) {
     if (!remaining.get(id)) return true;
     remaining.set(id, remaining.get(id) - 1);
   }
-  return ['wrong', 'extra', 'missing', 'outOfOrder', 'affected', 'changed'].some(k => (after[k] || 0) > (before[k] || 0));
+  return ['wrong', 'extra', 'missing', 'affected', 'changed'].some(k => (after[k] || 0) > (before[k] || 0));
 }
 
 // All three stages compare the same two ranks, always with the same
 // reference. A single regression is enough, even in an improved case.
 function assess(old, candidate, mysql, sql = '', write = false) {
+  write ||= /\b(?:UPDATE|DELETE)\b[^;]*;\s*SELECT \* FROM/i.test(sql);
   const measure = answer => rank({ answer, mysql, sql, write, difference: compare(answer, mysql) });
   const before = measure(old), after = measure(candidate);
+  protectOrder(old, candidate, mysql, sql, write, before, after);
   return { before, after, worse: worse(before, after), better: worse(after, before) };
 }
 

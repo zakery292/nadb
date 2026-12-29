@@ -944,3 +944,15 @@ test('order without keys protects shared subsequences until both multisets are c
   assert.equal(await run([1,2],[2,1,2],[1,2,2,3]),0);
   assert.equal(await run([2,1,3,4],[1,2,4,3],[1,2,3,4]),1);
 });
+
+test('keyed order checks only new pair reversals across all four-ID permutations', () => {
+  const { assess } = require('./lib/severity');
+  const data = ids => ({ ...rows(ids.map(id => [id])), names:['id'] });
+  const permutations = ids => ids.length ? ids.flatMap(id =>
+    permutations(ids.filter(k => k !== id)).map(rest => [id,...rest])) : [[]];
+  const ids = [1,2,3,4], orders = permutations(ids);
+  for (const old of orders) for (const next of orders) {
+    const expected = old.some((i,p) => old.slice(p+1).some(j => i < j && next.indexOf(i) > next.indexOf(j)));
+    assert.equal(assess(data(old),data(next),data(ids),'SELECT id FROM t ORDER BY id').worse, expected);
+  }
+});

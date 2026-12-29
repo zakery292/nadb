@@ -39,17 +39,22 @@ order of severity. Agreement is level 0. Differences in type, title or
 displayed digits alone are level 1. A refusal or a different refusal
 code is level 2. Wrong results and executing what MySQL refuses are
 level 3. A higher level fails the check. At level 3, an increase in
-any count of wrong, missing, extra or misplaced rows also fails it.
+any count of wrong, missing or extra rows also fails it.
 The checker measures errors in affected and changed counts separately.
 For a SELECT or a read after a write, a newly missing key, extra
 key or wrong cell fails the check even when another row was repaired.
 The checker matches on the ID, or both IDs for a join, and tracks
-cells by column number. Without a unique key it matches occurrences
-of complete rows and of values in each column as multisets. An
-ORDER BY also protects each correct position. A missing position
-already lacks every cell, so returning a previously missing row
-does not by itself introduce a positional error. The report includes
-both ranks and the locations of the differences.
+cells by column number. For IDs present on both versions, reversing
+a pair that was in MySQL's order fails. Restoring a row can move its
+neighbours without reversing any such pair. The misplaced-row count
+is diagnostic only.
+
+Without a unique key the checker matches occurrences of complete
+rows and values in each column as multisets. For ORDER BY it protects
+each correct position when both versions have the full multiset.
+Otherwise it checks that the longest subsequence in MySQL's order
+does not shrink among occurrences the two results have in common.
+The report includes both ranks and the locations of the differences.
 This test does not distinguish two wrong values of the same cell at
 the same severity. Each check counts the regressions where both
 versions differ from MySQL. For expressions this counts cases (mode,
