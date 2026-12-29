@@ -287,6 +287,14 @@ FK checks are on even during load (doc 04): mysqldump's
 `SET FOREIGN_KEY_CHECKS=0` is noted and refused unless the loader is told
 the input is a trusted dump, and then every FK is verified at the end.
 
+What a dump holds beside tables, views and rows is told of, by name, and the
+exit code is 1: triggers, procedures, functions and events (`DELIMITER` is
+followed, nothing inside them is run), tables with partitions, spatial types or
+full-text keys. A table's `TABLESPACE` is left out without a word: it says only
+where MySQL keeps its file. The dump must be in UTF-8, as mysqldump 8 writes it;
+one with `SET NAMES latin1` stops at the first character that is not ASCII.
+A dump of several databases goes into the one of `--db`, and that is told too.
+
 ## 8a. Content checksum (restore verification)
 
 Equal row counts do not show the data is right. `nadb restore` therefore

@@ -166,8 +166,28 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
     }
     // A verify writes nothing to the cluster, so it keeps no import record.
     let journal = if verify_only { None } else { Journal::start(&members, file, db) };
+    // What the dump has and nadb has not (triggers, routines, events): kind, names.
+    let mut left_out: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut databases = std::collections::BTreeSet::new();
+    // The character set the dump is written in, if it is not UTF-8.
+    let mut written_in: Option<String> = None;
     while let Some(stmt) = stmts.next() {
-        let text = stmt.unwrap_or_else(|e| die(&format!("reading {}: {}", file, e)));
+        let bytes = stmt.unwrap_or_else(|e| die(&format!("reading {}: {}", file, e)));
+        if let Some(cs) = written_in.as_ref().filter(|_| !bytes.is_ascii()) {
+            die(&format!("the dump is written in {} (SET NAMES), nadb reads UTF-8, and this has other characters than ASCII: {}\nWrite it again: mysqldump --default-character-set=utf8mb4. What came before this is loaded.", cs, excerpt(&String::from_utf8_lossy(&bytes))));
+        }
+        // (A value of another character set as X'...', no byte lost.)
+        let text = match crate::rawtext::text(&bytes) {
+            Ok(t) => t.into_owned(),
+            Err(e) => {
+                stats.statements += 1;
+                stats.unreadable += 1;
+                let text = String::from_utf8_lossy(&bytes);
+                not_sent(&mut tally, &shape_of(&text), &e);
+                other_errors.push(format!("unreadable statement: {} — {}", e, excerpt(&text)));
+                continue;
+            }
+        };
         // Parse here too: to count rows per table, and to skip what nadb ignores without a round trip.
         let parsed = match nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()) {
             Ok(Some(p)) => p.stmt,
@@ -175,7 +195,16 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
             Err(e) => {
                 stats.statements += 1;
                 stats.unreadable += 1;
-                other_errors.push(format!("unreadable statement: {} — {}", e, text.chars().take(80).collect::<String>()));
+                let why = crate::refusal::unread(&text, &e.to_string());
+                let shape = shape_of(&text);
+                if let Some((kind, name)) = left(&shape) {
+                    stats.unreadable -= 1;
+                    left_out.entry(kind).or_default().push(name);
+                    continue;
+                }
+                let why = why.unwrap_or_else(|| e.to_string());
+                not_sent(&mut tally, &shape, &why);
+                other_errors.push(format!("unreadable statement: {} — {}", why, excerpt(&text)));
                 continue;
             }
         };
@@ -185,7 +214,10 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
         // applied here would make the proof wrong. USE and transaction
         // markers carry no data (the target database is on the command line).
         let parsed = match parsed {
-            Stmt::Use(_) => Stmt::Other("USE".into()),
+            Stmt::Use(name) => {
+                databases.insert(name);
+                Stmt::Other("USE".into())
+            }
             Stmt::Begin => Stmt::Other("BEGIN".into()),
             Stmt::Commit => Stmt::Other("COMMIT".into()),
             Stmt::Rollback => Stmt::Other("ROLLBACK".into()),
@@ -222,11 +254,21 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
                 // Only statements known to carry no data may be passed over;
                 // anything else (UPDATE, DELETE, a real ALTER, ...) would change
                 // what MySQL holds, so skipping it breaks parity.
-                if harmless(w, &text) {
+                let shape = shape_of(&text);
+                if let Some((kind, name)) = left(&shape) {
+                    left_out.entry(kind).or_default().push(name);
+                    continue;
+                }
+                if w == "SET" {
+                    written_in = names_set(&text).unwrap_or(written_in);
+                }
+                // (There is none of them to drop.)
+                let gone = matches!(shape.verb.as_str(), "DROP TRIGGER" | "DROP PROCEDURE" | "DROP FUNCTION" | "DROP EVENT");
+                if gone || harmless(w, &text) {
                     *skipped.entry(w.clone()).or_default() += 1;
                 } else {
-                    stats.unsupported.push(format!("{} is not supported by restore: {}", w, text.trim().chars().take(80).collect::<String>()));
-                    other_errors.push(format!("statement not supported by restore, not applied: {}", text.trim().chars().take(80).collect::<String>()));
+                    stats.unsupported.push(format!("{} is not supported by restore: {}", w, excerpt(&text)));
+                    other_errors.push(format!("statement not supported by restore, not applied: {}", excerpt(&text)));
                 }
                 continue;
             }
@@ -329,6 +371,17 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
     stats.sent = sent;
     stats.load_s = secs;
     let views_wrong: Vec<String> = stats.views.values().filter_map(|v| view_differs(&mut conn, db, v)).collect();
+    if databases.len() > 1 {
+        let said = format!("the dump holds {} databases ({}), and all of it went to {}: dump them one by one", databases.len(), databases.into_iter().collect::<Vec<_>>().join(", "), db);
+        stats.unsupported.push(said.clone());
+        other_errors.insert(0, said);
+    }
+    // First, and each by its name: they are what an application misses.
+    for (kind, names) in left_out.iter().rev() {
+        let said = format!("{} {}{} of the dump not loaded, nadb has none: {}", names.len(), kind, if names.len() == 1 { "" } else { "s" }, names.join(", "));
+        stats.unsupported.push(said.clone());
+        other_errors.insert(0, said);
+    }
     stats.settle_failed = (other_errors.len() as u64).saturating_sub(stats.unreadable + stats.unsupported.len() as u64);
     other_errors.extend(views_wrong);
     let (at_parity, json) = report(&members, db, &tally, &skipped, &other_errors, verify_only, &stats);
@@ -340,6 +393,72 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
     }
 }
 
+/// A CREATE TABLE or INSERT that could not be read: told of at its table
+/// too, so that no table is missing from the list or passes without them.
+fn not_sent(tally: &mut BTreeMap<String, TableTally>, s: &crate::check::Shape, why: &str) {
+    if s.name.is_empty() || !matches!(s.verb.as_str(), "CREATE TABLE" | "INSERT" | "REPLACE") {
+        return;
+    }
+    let t = tally.entry(s.name.clone()).or_default();
+    t.errors += 1;
+    t.first_error.get_or_insert(why.into());
+    if s.verb == "CREATE TABLE" {
+        t.blocked = Some(why.into());
+        t.content.broken = Some("its CREATE TABLE is not one nadb takes".into());
+    }
+}
+
+fn shape_of(text: &str) -> crate::check::Shape {
+    use nadb_sql::lexer::Tok;
+    let Ok(toks) = nadb_sql::lexer::tokenize(text) else { return Default::default() };
+    let mut s = crate::check::shape(&toks);
+    // (Its name as it is written: shape() has it in lower case.)
+    let written = toks.iter().find_map(|t| match &t.tok {
+        Tok::Word(w) | Tok::Quoted(w) if w.to_lowercase() == s.name => Some(w.clone()),
+        _ => None,
+    });
+    s.name = written.unwrap_or(s.name);
+    s
+}
+
+/// Is it one of the things nadb does not have at all? Which, and its name.
+fn left(s: &crate::check::Shape) -> Option<(&'static str, String)> {
+    let kind = match s.verb.as_str() {
+        "CREATE TRIGGER" => "trigger",
+        "CREATE PROCEDURE" => "procedure",
+        "CREATE FUNCTION" => "function",
+        "CREATE EVENT" => "event",
+        _ => return None,
+    };
+    Some((kind, if s.on.is_empty() { s.name.clone() } else { format!("{} ({})", s.name, s.on) }))
+}
+
+/// SET NAMES: the character set the client writes in, Some(None) if nadb
+/// reads it as it is. None: it is another SET.
+fn names_set(text: &str) -> Option<Option<String>> {
+    use nadb_sql::lexer::Tok;
+    let toks = nadb_sql::lexer::tokenize(text).ok()?;
+    let word = |i: usize| match toks.get(i).map(|t| &t.tok) {
+        Some(Tok::Word(w) | Tok::Str(w)) => w.to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    (word(0) == "set" && word(1) == "names").then(|| Some(word(2)).filter(|cs| !matches!(cs.as_str(), "utf8mb4" | "utf8mb3" | "utf8" | "ascii" | "binary" | "default" | "")))
+}
+
+/// The start of a statement, without the comments before it.
+fn excerpt(text: &str) -> String {
+    let mut t = text.trim();
+    loop {
+        t = match t {
+            _ if t.starts_with("--") || t.starts_with('#') => t.split_once('\n').map_or("", |x| x.1),
+            _ if t.starts_with("/*") && !t.starts_with("/*!") => t.split_once("*/").map_or("", |x| x.1),
+            _ => break,
+        }
+        .trim_start();
+    }
+    t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect()
+}
+
 fn detail(r: &str) -> String {
     field(r, "detail").or(field(r, "error")).unwrap_or(r).to_string()
 }
@@ -347,6 +466,9 @@ fn detail(r: &str) -> String {
 fn num(json: &str, key: &str) -> u64 {
     field(json, key).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
+
+/// How many errors of no table the report prints.
+const TOLD: usize = 100;
 
 /// INSERTs in flight at once during a restore.
 const WINDOW: usize = 8;
@@ -853,8 +975,11 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
         let s: Vec<String> = skipped.iter().map(|(k, v)| format!("{} ×{}", k, v)).collect();
         println!("Dump statements not needed by nadb (session settings, locks): {}", s.join(", "));
     }
-    for e in other.iter().take(10) {
+    for e in other.iter().take(TOLD) {
         println!("other error: {}", e);
+    }
+    if other.len() > TOLD {
+        println!("... and {} more like these", other.len() - TOLD);
     }
     // Automated migrations rely on the exit code: anything short of full
     // parity is a failure (the caller exits 1).
@@ -1161,6 +1286,24 @@ fn utc_text(secs: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + (m <= 2) as i64;
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+#[cfg(test)]
+mod dump_tests {
+    use super::{excerpt, left, names_set, shape_of};
+
+    #[test]
+    fn what_nadb_has_not_is_told_by_its_name() {
+        let of = |s: &str| left(&shape_of(s)).map(|(k, n)| format!("{} {}", k, n));
+        assert_eq!(of("/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`%`*/ /*!50003 TRIGGER `trg` BEFORE INSERT ON `t` FOR EACH ROW BEGIN SET NEW.v = 1; END */").unwrap(), "trigger trg (BEFORE INSERT on t)");
+        assert_eq!(of("-- x\nCREATE DEFINER=`root`@`%` PROCEDURE `pc`(IN a INT)\nBEGIN SELECT a; END").unwrap(), "procedure pc");
+        assert_eq!(of("/*!50106 CREATE*/ /*!50117 DEFINER=`root`@`%`*/ /*!50106 EVENT `ev` ON SCHEDULE EVERY 1 DAY DO DELETE FROM t */").unwrap(), "event ev");
+        assert_eq!(of("CREATE TABLE t (a INT)"), None);
+        assert_eq!(excerpt("--\n-- Of routines\n--\n/* x */ SELECT\n 1"), "SELECT 1");
+        assert_eq!(names_set("/*!50503 SET NAMES latin1 */"), Some(Some("latin1".into())));
+        assert_eq!(names_set("SET NAMES 'utf8mb4'"), Some(None));
+        assert_eq!(names_set("SET @a = 1"), None);
+    }
 }
 
 #[cfg(test)]
