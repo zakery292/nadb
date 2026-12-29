@@ -91,7 +91,7 @@ module.exports = {
         const [a, b] = await both(one.sql, one.params), about = `${mode ? 'strict' : 'lax'}: ${asked.sql}${p ? `   -- with ${JSON.stringify(p.params)}` : ''}${i ? `; ${one.sql}` : ''}`;
         if (opt.at) opt.log(`${about}\n  -- nadb:  ${JSON.stringify(a)}\n  -- mysql: ${JSON.stringify(b)}`);
         opt.each?.(q, about, a, b);
-        const good = await tally.judge(about, a, b, `${n}.${i}`, random(opt.seed, 'oneof', n, i));
+        const good = await tally.judge(about, a, b, `${n}.${i}`, random(opt.seed, 'oneof', n, i), undefined, i && one.sql);
         if (i && !good) tally.after?.push({ where: `${n}.${i}`, sql: about, earlier });
         earlier = !good;
       }

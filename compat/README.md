@@ -54,10 +54,46 @@ differences; `--help` shows the options.
   `--allow-open` turns 3 into 0: a gate against new differences. It still
   prints each fault with its count; "0 new" does not mean "the same as MySQL".
 - `--plant` spoils about every tenth right answer (a value, a row, an error)
-  and counts what was not noticed, or would pass as allowed or as a known fault.
+  and prints the number excused by each matching rule. A missed spoil
+  or an excused spoil of a table read after a write exits with 1, even
+  with `--allow-open`. Other excused spoils are reported for review.
+- A read of the table after a write has its own verdict. The SQL label
+  includes the write for replay. No rule in `known.js` proves the exact
+  rows and values of that read. Every difference therefore appears in
+  `new` with the read in `read`. When the old combined label would have
+  hidden it, `--json` also gives the old rule in `formerly`. The
+  `excused` counts in a planted run refer only to deliberately spoiled answers.
 
 What it cannot see: a statement both refuse, a mistake both make, and whatever
 no part asks about.
+
+### Which rules can hide a row after a write?
+
+Before the separate verdict, 26 of 84 entries in `known.js` accepted
+`wrong` or `digits` for at least one part that checks a table after
+writing. The part, SQL pattern and answer shape narrow that set further.
+This is the full audit of those 26 entries. A rule in the first two groups
+was a possible exemption even when a particular sample never hit it.
+
+| Former scope | Rule ids | Risk or restriction |
+| --- | --- | --- |
+| Prepared writes in `between` | `prepared-times-in-a-list`, `between-with-null`, `prepared-text-among-numbers` | A predicate in the label could excuse a wrong value in **any** column, or a missing row. |
+| Particular cell shapes | `no-date-beside-a-date`, `prepared-decimal-as-text`, `json-last-digit`, `joined-update-reads-own-write`, `database-dropped` | The patterns constrain some values or columns. None identifies the complete set of changed rows and cells. |
+| Confirmation required | `mysql-text-by-key`, `mysql-text-by-prefix-key`, `mysql-text-by-hash`, `mysql-range-by-prefix-key`, `mysql-no-pad-index-under-pad-collate`, `mysql-year-zero-under-an-index`, `mysql-range-of-a-bin-char`, `mysql-by-clock-or-by-key`, `prefix-key-and-no-weight` | The generated write labels do not support confirming a table read with another MySQL plan. |
+| Other statements or evidence | `mysql-by-plan`, `mysql-keeps-first-outer-row-in-nested-with`, `unique-value-of-two-rows`, `mysql-1030-virtual-update`, `parameter-after-its-table-changed`, `set-read-when-it-runs`, `column-read-when-it-runs`, `settings-not-kept`, `variable-of-a-quotient` | Need an alternative plan, a specific query, a storage error, or a session setting absent from the generated table reads. |
+
+After the change **zero entries apply to a table read after a write**.
+No entry was added, removed or edited. The checker still judges the
+reply to the write itself, including the affected count, under the
+original rules. It records the historical rule for a read only for
+diagnosis. A future exception would need evidence for the exact keys,
+columns and before and after values, including unchanged cells.
+
+For other planted answers, a useful next gate would fail an excused row
+loss, value change, invented answer or refusal unless an independent
+MySQL replay demonstrates that exact alternative. A broad predicate
+pattern gives no such evidence. Keep display-only changes visible
+separately when the underlying value agrees.
 
 ## check.js
 

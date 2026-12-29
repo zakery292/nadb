@@ -80,7 +80,7 @@ async function one(round, { tally, opt, random, open }) {
         if (write(q)) {
           const look = 'SELECT * FROM ' + target(q) + ' ORDER BY id';
           const [x, y] = await both(d, look);
-          good = await tally.judge(q + '; ' + look, x, y, `${round}.${n - 1}`, random(opt.seed, 'kept', round, n, 'rows')) && good;
+          good = await tally.read(q + '; ' + look, look, x, y, `${round}.${n - 1}`, random(opt.seed, 'kept', round, n, 'rows')) && good;
         }
         if (!good) return;
       }
@@ -98,7 +98,7 @@ async function one(round, { tally, opt, random, open }) {
             let same = true;
             for (const q of ['SELECT * FROM kw ORDER BY id', 'SELECT * FROM kp ORDER BY id']) {
               const t = await both(d, q.replace('FROM ', 'FROM {db}.'));
-              if (!await tally.judge(`${told}; ${q}`, t[0], t[1], `${round}.${n++}`, random(opt.seed, 'kept', round, n))) same = false;
+              if (!await tally.read(`${told}; ${q}`, q, t[0], t[1], `${round}.${n++}`, random(opt.seed, 'kept', round, n))) same = false;
             }
             if (!same) return;
           }

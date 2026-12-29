@@ -39,16 +39,32 @@ class Tally {
     this.after = []; this.fresh = []; this.known = {}; this.open = {}; this.planted = 0; this.missed = []; this.excused = [];
   }
 
+  // Keep the write in the report for replay. Its rules cannot justify
+  // the contents of the next result set. No current rule specifies the
+  // exact rows and cells a write is allowed to change.
+  read(sql, look, a, b, where, r) {
+    return this.judge(sql, a, b, where, r, undefined, look);
+  }
+
   /** Count one pair of answers; true when they are the same. */
-  async judge(sql, a, b, where, r, again) {
+  async judge(sql, a, b, where, r, again, read) {
+    // Fail closed for older generators providing only the combined label.
+    read ||= /;\s*(SELECT \* FROM [^;]+)$/i.exec(sql)?.[1];
     const how = { tol: this.part.tol, names: this.part.names };
     this.statements++;
     let d = compare(a, b, how);
-    if (this.opt.plant && !d && r.chance(0.1)) await this.plant(sql, a, b, how, where, r);
+    if (this.opt.plant && !d && r.chance(0.1)) await this.plant(sql, a, b, how, where, r, read);
     if (!d) { if (a.error) this.refusedByBoth++; return true; }
     if (d.kind === 'wrong' && again) d.otherPlan = (await again()).some((x) => !compare(a, x, how));
-    const k = await this.confirmed(reasons(this.part.name, sql, d), sql, a, how);
     const { cells, lengths, ...found } = { part: this.part.name, where, sql, ...d };
+    if (read) {
+      // Audit the old classification without running any confirmation
+      // query from a write label, even one starting with SELECT.
+      const former = this.opt.json && reasons(this.part.name, sql, d).find(k => !k.confirm);
+      this.fresh.push({ ...found, read, ...(former && { formerly: former.id }) });
+      return false;
+    }
+    const k = await this.confirmed(reasons(this.part.name, sql, d), sql, a, how);
     if (!k) this.fresh.push(found);
     else {
       const list = k.open ? this.open : this.known;
@@ -77,13 +93,13 @@ class Tally {
 
   /** --plant: spoil nadb's answer and see that it is noticed, and not
    *  excused by a rule for known differences. */
-  async plant(sql, a, b, how, where, r) {
+  async plant(sql, a, b, how, where, r, read) {
     const [what, spoiled] = spoil(a, r);
     this.planted++;
     const d = compare(spoiled, b, how);
-    const k = d && await this.confirmed(reasons(this.part.name, sql, d), sql, spoiled, how);
+    const k = d && !read && await this.confirmed(reasons(this.part.name, sql, d), sql, spoiled, how);
     if (!d) this.missed.push({ what, where, sql, why: 'was not noticed' });
-    else if (k) this.excused.push({ what, where, sql, fault: !!k.open, why: `would pass as ${k.open ? 'the known fault' : 'allowed'}, "${k.id}"` });
+    else if (k) this.excused.push({ what, where, sql, read, id: k.id, fault: !!k.open, why: `would pass as ${k.open ? 'the known fault' : 'allowed'}, "${k.id}"` });
   }
 }
 
@@ -153,7 +169,7 @@ async function runPart(part, opt) {
         say(sql);
         const good = await tally.judge(sql, a, b, `${round}.0`, random('setup'));
         if (write(sql)) {
-          await inspect([target(sql)], both, (look, x, y) => tally.judge(`${sql}; ${look}`, x, y, `${round}.0`, random('setup', look)));
+          await inspect([target(sql)], both, (look, x, y) => tally.read(`${sql}; ${look}`, look, x, y, `${round}.0`, random('setup', look)));
         }
         if (!good) return; // no use going on without the tables
       }
@@ -166,9 +182,12 @@ async function runPart(part, opt) {
         say(q.sql, a, b);
         const shown = q.params ? `${q.sql}   -- with ${JSON.stringify(q.params)}` : q.sql;
         let good = await tally.judge(shown, a, b, `${round}.${i}`, r, plans(mysql, named(q.sql), q.params));
+        let changed = write(q.sql);
         for (const look of (good && q.after) || []) {
           const [x, y] = await both(look);
-          if (!await tally.judge(`${shown}; ${look}`, x, y, `${round}.${i}`, r)) { good = false; say(look, x, y); break; }
+          changed ||= write(look);
+          const read = (changed || /^(ALTER|CREATE|DROP)\b/i.test(q.sql)) && /^SELECT\b/i.test(look) && /\bFROM\b/i.test(look);
+          if (!await tally.judge(`${shown}; ${look}`, x, y, `${round}.${i}`, r, undefined, read && look)) { good = false; say(look, x, y); break; }
         }
         // (Last: it ends the warnings, ROW_COUNT() and FOUND_ROWS().)
         if (good && !/^\s*\(*\s*(SELECT|WITH|VALUES|TABLE|SHOW|SET)\b/i.test(q.sql)) {
@@ -182,7 +201,7 @@ async function runPart(part, opt) {
           if (!tables?.length) throw new Error('No tables for ' + shown);
           const same = await inspect(tables, both, async (look, x, y) => {
             const where = `${round}.${i}`, sql = `${shown}; ${look}`;
-            const ok = await tally.judge(sql, x, y, where, random(opt.seed, part.name, round, i, look));
+            const ok = await tally.read(sql, look, x, y, where, random(opt.seed, part.name, round, i, look));
             if (!ok) { tally.after.push({ where, sql, earlier: !good }); say(look, x, y); }
             return ok;
           });

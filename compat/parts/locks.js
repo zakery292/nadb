@@ -82,7 +82,7 @@ module.exports = {
         await tally.judge(shown, a[i], b[i], `${s}.${i}`, random(opt.seed, 'locks', s, i));
         if (a[i].table && b[i].table) {
           const { sql, answer } = a[i].table;
-          await tally.judge(shown + '; ' + sql, answer, b[i].table.answer, `${s}.${i}`, random(opt.seed, 'locks', s, i, 'rows'));
+          await tally.read(shown + '; ' + sql, sql, answer, b[i].table.answer, `${s}.${i}`, random(opt.seed, 'locks', s, i, 'rows'));
         }
       }
     }

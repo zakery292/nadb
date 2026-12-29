@@ -474,3 +474,27 @@ test('a planted post-write change cannot pass as a known fault even with --allow
   assert.equal(exitCode([t], true), 1);
   assert.equal(exitCode([t], false), 1);
 });
+
+test('an explicit table check is independent of the label and type of failure', async () => {
+  const t = new Tally({ name: 'between' }, { json: true });
+  const label = "UPDATE bt SET o='x' WHERE h IN (?, ?) -- with 5 and 6";
+  const after = 'SELECT id, o FROM bt ORDER BY id';
+  for (const a of [bt('bad'), { ...bt('x'), rows: [] }, { error: 1105, message: 'lost' }]) {
+    await t.read(label, after, a, bt('x'), '1.0');
+  }
+  assert.deepEqual(t.fresh.map(x => x.read), [after, after, after]);
+  assert.deepEqual(t.fresh.map(x => x.kind), ['wrong', 'wrong', 'refused']);
+  assert.deepEqual(t.open, {});
+});
+
+test('a planted ordinary answer reports the matching rule separately', async () => {
+  const { exitCode } = require('./compare');
+  const t = new Tally({ name: 'between' }, { plant: true });
+  const r = { chance: () => true, one: (...f) => f[0]() };
+  await t.judge('SELECT id FROM bt WHERE h IN (?, ?)', rows([[1]]), rows([[1]]), '0.0', r);
+  assert.equal(t.excused[0].id, 'prepared-times-in-a-list');
+  assert.ok(!t.excused[0].read);
+  assert.equal(exitCode([t], true), 0);
+  t.missed.push({ what: 'one cell' });
+  assert.equal(exitCode([t], true), 1);
+});

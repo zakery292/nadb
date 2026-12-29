@@ -49,7 +49,7 @@ module.exports = {
         if (opt.at) opt.log(`${sql}\n  -- nadb:  ${text(a[i])}\n  -- mysql: ${text(b[i])}`);
         await tally.judge(`${from}; ${at}${sql}`, a[i], b[i], `${s}.${i}`, random(opt.seed, 'modes', s, i));
         for (const [look, x] of a[i].tables || []) {
-          await tally.judge(`${from}; ${at}${sql}; ${look}`, x, b[i].tables.get(look), `${s}.${i}`, random(opt.seed, 'modes', s, i, look));
+          await tally.read(`${from}; ${at}${sql}; ${look}`, look, x, b[i].tables.get(look), `${s}.${i}`, random(opt.seed, 'modes', s, i, look));
         }
       }
     }

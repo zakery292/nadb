@@ -92,7 +92,7 @@ module.exports = {
           let good = await tally.judge(told.join('; '), a, b, `${round}.${i}`, random(opt.seed, 'isolation', round, i, 'plant'));
           if (write(sql)) {
             const look = 'SELECT * FROM iso ORDER BY id', [x, y] = await both(who, look);
-            good = await tally.judge(told.join('; ') + '; ' + look, x, y, `${round}.${i}`, random(opt.seed, 'isolation', round, i, 'rows')) && good;
+            good = await tally.read(told.join('; ') + '; ' + look, look, x, y, `${round}.${i}`, random(opt.seed, 'isolation', round, i, 'rows')) && good;
           }
           if (!good) break;
         }

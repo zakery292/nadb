@@ -49,7 +49,7 @@ module.exports = {
         if (!write(q)) return;
         await tally.judge(q, a, b, `${n}.2`, random(opt.seed, 'between', n, 2));
         const look = 'SELECT * FROM {db}.bt ORDER BY id', [x, y] = await both(d, look);
-        await tally.judge(q + '; ' + look, x, y, `${n}.3`, random(opt.seed, 'between', n, 3));
+        await tally.read(q + '; ' + look, look, x, y, `${n}.3`, random(opt.seed, 'between', n, 3));
       };
       for (const q of ['DROP TABLE IF EXISTS {db}.bt', MAKE, FILL]) await change(q);
       await both(c, `SET sql_mode = '${strict ? 'STRICT_TRANS_TABLES' : ''}'`);
@@ -70,7 +70,7 @@ module.exports = {
       await tally.judge(about, a[0], a[1], `${n}.0`, random(opt.seed, 'between', n, 0));
       if (!/^SELECT/.test(sql)) {
         const t = await both(d, 'SELECT * FROM {db}.bt ORDER BY id');
-        await tally.judge(`${about}; SELECT * FROM bt ORDER BY id`, t[0], t[1], `${n}.1`, random(opt.seed, 'between', n, 1));
+        await tally.read(`${about}; SELECT * FROM bt ORDER BY id`, 'SELECT * FROM bt ORDER BY id', t[0], t[1], `${n}.1`, random(opt.seed, 'between', n, 1));
       }
       if (!named) await Promise.all(of.map((s) => s.close()));
     }
