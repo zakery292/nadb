@@ -68,8 +68,7 @@ attached to each release.
   prepared statements (`COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST`, `+` of a column of each kind and a parameter) 415
   answer or store something else; in 305 of them only zeros at the end differ. `UPDATE t SET o = n + ?`, a `DECIMAL` given
   `1.50`, puts `9.000000000000000000000000000000` into the text column `o`, MySQL `9.00`; in a number column it is
-  right. The other 110 are other values, most of them with `TIME`: `WHERE IF(g = 1, ?, n) = '2024-05-06'` given
-  `2024-5-6` finds a row in MySQL and none here. No change of a table is needed for it. These counts are from 0.1.0.
+  right. The other 110 are other values, most of them with `TIME`. These counts are from 0.1.0.
   In a kept `JSON_ARRAY(?)`, a date text after a number can give just the year as a number. In a kept
   `IF(g = 1, ?, i)` a decimal sent as text can give the right values with a DOUBLE column type instead of DECIMAL(30).
   In a kept `TIMEDIFF(c, ?)`, with a TIME column, sending a datetime and then a time can give a
@@ -118,7 +117,7 @@ attached to each release.
 - **`nadb restore` can leave you without the old table.** A file drops a table and makes it again; if the new one is
   refused only because of a foreign key to a table that is not there, the old one is gone already. The import ends with an
   error and names the table (NOT CREATED). MySQL's client does the same. Load into an empty database, or keep a backup.
-- **40 faults that we know are listed with their proof** in [compat/receipts](../compat/receipts/README.md),
+- **41 faults that we know are listed with their proof** in [compat/receipts](../compat/receipts/README.md),
   beside MySQL's own answers. That list is as long as what we have asked so far, not as what there is.
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
@@ -194,6 +193,10 @@ attached to each release.
 
 These faults affect 0.1.0. Check rows already written or deleted. Upgrading cannot undo a write.
 
+- **The type of an unselected branch could change which rows matched.** Given `2024-5-6`,
+  [IF with a DECIMAL](../compat/receipts/prepared-date-text-for-a-decimal.md) now compares
+  the leading numbers of both date texts. [COALESCE with a number and a text](../compat/receipts/number-as-a-time.md)
+  yields text even for the numeric alternative, so extracting minutes from an oversized time gives 59.
 - **A prepared range with a text column and a date column could take the wrong rows.**
   In 0.1.0, `DELETE FROM t WHERE NOT (? BETWEEN name AND day)` could take too many or too few rows.
   The repair compares moments or numbers according to the third operand. The tests

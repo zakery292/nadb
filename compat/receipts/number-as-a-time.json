@@ -1,8 +1,8 @@
 {
- "claim": "differs",
- "nadb_built_from": "commit 8947f3b",
+ "claim": "same",
+ "nadb_built_from": "9fe9c59",
  "mysql_version": "8.0.45",
- "made": "2026-12-29T01:04Z",
+ "made": "2026-12-29T15:09Z",
  "steps": [
   [
    "A",
@@ -10,7 +10,7 @@
   ]
  ],
  "nadb": [
-  "null, 838"
+  "59, 838"
  ],
  "mysql": [
   "59, 838"

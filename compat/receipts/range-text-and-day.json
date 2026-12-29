@@ -1,0 +1,58 @@
+{
+ "claim": "same",
+ "nadb_built_from": "9fe9c59",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T15:07Z",
+ "steps": [
+  [
+   "A",
+   "SET sql_mode = ''"
+  ],
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), d DATE)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1,'2024-2-3','2024-02-10'),(2,'20240211','2024-02-10'),(3,NULL,'2024-02-10')"
+  ],
+  [
+   "A",
+   "SELECT id FROM t WHERE '2024-02-10' BETWEEN s AND d ORDER BY id"
+  ],
+  [
+   "A",
+   "prepare remove",
+   "DELETE FROM t WHERE NOT (? BETWEEN s AND d)"
+  ],
+  [
+   "A",
+   "execute remove",
+   [
+    "2024-02-10"
+   ]
+  ],
+  [
+   "A",
+   "SELECT id FROM t ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok",
+  "ok, 3 row(s)",
+  "1",
+  "ok",
+  "ok, 1 row(s)",
+  "1 / 3"
+ ],
+ "mysql": [
+  "ok",
+  "ok",
+  "ok, 3 row(s)",
+  "1",
+  "ok",
+  "ok, 1 row(s)",
+  "1 / 3"
+ ]
+}

@@ -233,8 +233,6 @@ module.exports = [
     // (Seen: the same but for digits, or 0 where MySQL says NULL for a text that is no date.)
     when: (d) => every(d, (c) => c.digits || (c.nadb === '0' && c.mysql === null)),
     reason: 'UNIX_TIMESTAMP over IF of a date and a text that is no date: 0, MySQL NULL; other digits after the second' },
-  { id: 'number-as-time', open: true, receipt: 'number-as-a-time', part: 'dates', kind: 'wrong', sql: /(MINUTE|SECOND|HOUR)\b.*\b\d{8}\b/, when: (d) => every(d, (c) => c.nadb === null && ['59', '838'].includes(String(c.mysql))),
-    reason: "MINUTE, SECOND or HOUR of COALESCE(number, text) too large for a time: MySQL takes the text's 838:59:59, nadb gives NULL" },
   { id: 'seconds-of-time-text', open: true, receipt: 'seconds-with-digits', part: 'dates', kind: 'digits',
     reason: 'a date and time, or UNIX_TIMESTAMP, made from a text or a text interval has 6 digits after the second in MySQL' },
   { id: 'ansi-name-in-a-title', open: true, receipt: 'titles-under-ansi-quotes', part: 'modes', kind: 'name', when: (d) => d.nadb !== d.mysql && d.nadb.replace(/`/g, '"') === d.mysql,
@@ -362,7 +360,6 @@ module.exports = [
     reason: 'after a change of its table a value that is no date is NULL beside a date, in MySQL smaller than every date' },
   { id: 'prepared-times-in-a-list', open: true, receipt: 'prepared-times-in-a-list', part: 'between', kind: 'wrong', sql: /(WHERE|\() ?h (NOT )?IN \(\?, \?\)/, reason: 'h IN (?, ?) beside a TIME finds times that MySQL does not' },
   { id: 'between-with-null', open: true, receipt: 'between-with-null', part: 'between', kind: 'wrong', sql: /[dthif] (NOT )?BETWEEN \? AND \?\)?( ORDER BY id)? -- with (null and|.* and null)/, reason: 'x NOT BETWEEN NULL AND y is always NULL; it is true where x is above y' },
-  { id: 'prepared-text-among-numbers', open: true, receipt: 'prepared-date-text-for-a-decimal', part: 'between', kind: 'wrong', sql: /(IF\(g = 1, \?, [if]\)|CASE WHEN g = 1 THEN \? ELSE [if] END) LIKE '%05-06%' -- with "2024-/, reason: 'IF(g = 1, ?, number) given a date text: MySQL leaves the text, nadb takes a number' },
   { id: 'prepared-decimal-as-text', open: true, receipt: 'prepared-decimal-stored-as-text', part: 'between', kind: ['wrong', 'type', 'digits'], sql: /COALESCE|IF|CASE|LEAST/, when: (d) => /^x decimal\(\d+\)$/.test(d.nadb) && /^x decimal\(\d+\)$/.test(d.mysql) || every(d, (c) => c.nadb != null && c.mysql != null && /\.\d*0{20,}\|?$/.test(c.nadb.length > c.mysql.length ? c.nadb : c.mysql) && parseFloat(c.nadb) === parseFloat(c.mysql)),
     reason: 'a prepared DECIMAL has 30 digits after the point, also as a text, or, after PREPARE, too few' },
   { id: 'view-text', open: true, receipt: 'view-as-it-was-written', part: 'fixed-views', kind: 'wrong', sql: /^SHOW CREATE (VIEW|TABLE) v2$/,

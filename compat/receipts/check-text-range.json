@@ -1,0 +1,48 @@
+{
+ "claim": "same",
+ "nadb_built_from": "9fe9c59",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T15:07Z",
+ "steps": [
+  [
+   "A",
+   "SET sql_mode = 'STRICT_TRANS_TABLES'"
+  ],
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, d DATE, s VARCHAR(20), CHECK (d BETWEEN s AND '2024-05-13'))"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1,'2024-01-01','x')"
+  ],
+  [
+   "A",
+   "SET sql_mode = ''"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (2,'2024-01-01','x')"
+  ],
+  [
+   "A",
+   "SELECT id FROM t ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok",
+  "ERROR 3819: Check constraint 't_chk_1' is violated.",
+  "ok",
+  "ok, 1 row(s)",
+  "2"
+ ],
+ "mysql": [
+  "ok",
+  "ok",
+  "ERROR 3819: Check constraint 't_chk_1' is violated.",
+  "ok",
+  "ok, 1 row(s)",
+  "2"
+ ]
+}

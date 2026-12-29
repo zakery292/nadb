@@ -31,7 +31,7 @@ could answer with old data; prepared statements could write other rows after a t
 - If `nadb restore` ends early, the old table can be gone. Restore into an empty database.
 
 **The whole list, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md)** (23 open entries, one of them
-standing for 40 differences from MySQL, each with its proof). Read it before you rely on anything here. In every setup, keep backups.
+standing for 41 differences from MySQL, each with its proof). Read it before you rely on anything here. In every setup, keep backups.
 
 ## Trying to break it
 
