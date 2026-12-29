@@ -331,9 +331,13 @@ What the tools compared before adding whole-table reads
   connection is not stopped by that, as with MySQL.
 - **The console's table view shows the node it is open on.** On a node that follows it can be a
   moment behind, without any fault. Queries through MySQL are not affected. Part of R9.
-- **A `SELECT` of more than 256 MiB is refused** (1105, "the result is too large for this node's memory"; one eighth of the memory limit
-  if that is less). It counts for all running queries together: nadb builds an answer before it sends it, MySQL sends it row by row.
-  **So `mysqldump` of a table larger than that fails;** take `nadb backup`, or read in pieces (`WHERE id > ... LIMIT ...`). Loading has no such limit.
+- **In 0.1.0 a `SELECT` of more than 256 MiB is refused** (1105, "the result is too large for this node's memory"; one eighth of the
+  memory limit if that is less). It counts for all running queries together, so small queries can be refused beside large ones.
+  **`mysqldump` of a table larger than that fails;** take `nadb backup`, or read in pieces (`WHERE id > ... LIMIT ...`). Loading has
+  no such limit. In development a plain read of one table is sent row by row and has no such limit, `mysqldump --quick` included.
+  Answers that must be built first (sorting without an index, `GROUP BY`, `DISTINCT`, aggregates, window functions) still have it.
+  A part of the memory, 1/32 and at most 4 MiB, is then kept for answers up to 16 KiB, so short queries go on beside large ones; the
+  large ones are refused a little earlier for it, before their first row and without waiting for room.
 - **"Identical" in the report of `nadb restore` means: nadb holds the rows of the file as nadb read it.** The MySQL server is
   not asked. Compare some rows of your own before you rely on it.
 

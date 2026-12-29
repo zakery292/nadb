@@ -146,15 +146,39 @@ impl PartialEq for Charge {
 }
 
 impl Charge {
-    /// Charge `n` more bytes, or refuse when the pool is spent.
+    /// Keep up to 4 MiB inside the pool for short results. Test the
+    /// accumulated size, not the size of the next row. A two MiB result
+    /// made of small rows must respect the same ceiling as one large row.
     pub fn add(&self, n: usize) -> Result<(), String> {
         let limit = RESULT_LIMIT.load(Ordering::Acquire);
-        let before = RESULT_LIVE.fetch_add(n, Ordering::AcqRel);
-        self.0.fetch_add(n, Ordering::AcqRel);
-        if before + n > limit {
-            return Err(format!("the result is too large for this node's memory ({} MiB for results of all running queries together); select fewer or smaller columns, or add a LIMIT", limit >> 20));
+        let reserve = (limit / 32).min(4 << 20);
+        // Waiting while holding a partial result can block every
+        // worker. Refuse before returning any buffered rows.
+        let refused = || format!("the result is too large for this node's available memory ({} MiB shared pool, {} KiB reserved for short results, waited 0 ms). Select fewer or smaller columns, or add a LIMIT", limit >> 20, reserve >> 10);
+        if n > limit { return Err(refused()); }
+        // Parallel join workers can charge the same result. Claim our
+        // place in it first, but never publish refused bytes to other
+        // queries, even while the failed statement is unwinding.
+        let held = self.0.fetch_add(n, Ordering::AcqRel);
+        let cap = if held.saturating_add(n) <= 16 << 10 { limit } else { limit - reserve };
+        if RESULT_LIVE.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            used.checked_add(n).filter(|&next| next <= cap)
+        }).is_err() {
+            self.0.fetch_sub(n, Ordering::AcqRel);
+            return Err(refused());
         }
         Ok(())
+    }
+
+    /// A top-k sort may have kept the new row in place of larger ones.
+    /// If the first charge failed, only the old rows were ever counted.
+    fn after_cut(&self, uncharged: usize, dropped: usize) -> Result<(), String> {
+        if uncharged > dropped {
+            self.add(uncharged - dropped)
+        } else {
+            self.sub(dropped - uncharged);
+            Ok(())
+        }
     }
 
     /// Take over what another holds.
@@ -6705,11 +6729,11 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             fresh += n;
             if let Some(w) = want.map(|w| w as usize).filter(|&w| !sel.order_by.is_empty() && out_rows.len() > w && (room.is_err() || fresh > 16 << 20 || out_rows.len() > w.saturating_mul(2).saturating_add(100))) {
                 out_rows.sort_by(by_order);
-                charge.sub(out_rows.drain(w..).map(|(v, k)| row_bytes(&v) + row_bytes(&k)).sum());
+                let dropped = out_rows.drain(w..).map(|(v, k)| row_bytes(&v) + row_bytes(&k)).sum();
                 fresh = 0;
                 // Out of room only if what is kept does not fit (review of
                 // 899db0f: refused two 12 MiB rows in 20 MiB for a LIMIT 1).
-                room = charge.add(0);
+                room = charge.after_cut(if room.is_err() { n } else { 0 }, dropped);
             }
             room?;
             if out_rows.len() > MAX_RESULT_ROWS {
