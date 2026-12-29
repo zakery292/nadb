@@ -22,7 +22,7 @@ fn stale_candidate_one_entry_behind_gets_no_vote() {
 fn recently_heard_leader_blocks_prevote() {
     let mut n = Node::new(1, members(), Config::default(), 0, 7);
     n.step(0, Input::Receive { from: 0, msg: Message::Append {
-        term: 1, prev_index: 0, prev_term: 0, entries: vec![], commit: 0, leader_last: 0, durable: 0,
+        term: 1, prev_index: 0, prev_term: 0, entries: vec![], commit: 0, leader_last: 0, durable: 0, sent: None,
     } });
     let out = n.step(1, Input::Receive { from: 2, msg: Message::PreVote { term: 2, last_index: 0, last_term: 0 } });
     let granted = out.iter().find_map(|o| match o { Output::Send { msg: Message::PreVoteResp { granted, .. }, .. } => Some(*granted), _ => None });
@@ -82,7 +82,7 @@ fn instant_write_waits_for_a_second_disk() {
     seen.extend(out);
     let last = n.last_index();
     let term = n.term();
-    let out = n.step(now, Input::Receive { from: 1, msg: Message::AppendResp { term, success: true, received: last, flushed: 0, rejected: 0 } });
+    let out = n.step(now, Input::Receive { from: 1, msg: Message::AppendResp { term, success: true, received: last, flushed: 0, rejected: 0, echo: None } });
     seen.extend(out);
     assert_eq!(n.commit_index(), last, "the write was not received by a majority");
     assert!(!seen.iter().any(|o| matches!(o, Output::Ack { req: 7, .. })), "Instant write was acknowledged with only one flushed disk");
