@@ -240,6 +240,9 @@ new cluster. It changes nothing once a node has data. For a service that `nadb
 install` did not make, an empty file `new-cluster` in the data folder does the
 same, once: the first start deletes it. Do neither for a node that has lost its
 data.
+`nadb setup` and `nadb try` give it by themselves. An upgrade needs it on no
+node: one that has its data is not new, and its first start adds the files that
+the older version did not have.
 
 A name that it does not know is an error that says the line. The command line
 wins over the file, and the file over `$NADB_CLUSTER`, `$NADB_KEY_FILE` and

@@ -353,6 +353,8 @@ def case(kind, tmpl, rows, lost):
                         want[i] = "runs" # (none of that name)
             continue
         want[i] = expected(had[i], gone)
+        if set(PARTS) <= set(gone) and os.path.exists(f"{d}/{i}/promise"):
+            os.remove(f"{d}/{i}/promise") # (Else it is not empty, and refused.)
         for p in gone if gone != "down" else []:
             for f in at(f"{d}/{i}", p):
                 shutil.rmtree(f) if os.path.isdir(f) else os.remove(f)

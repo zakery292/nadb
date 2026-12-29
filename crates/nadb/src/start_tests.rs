@@ -217,7 +217,11 @@ fn older_file(seed: u64, d: &Path, count: &mut BTreeMap<String, [u32; 2]>) {
                     vote.term = 1;
                     save(vote, &mut w);
                 }
-                let new: Vec<Entry> = (0..1 + rng.below(6)).map(|i| Entry::new(vote.term, log.len() as u64 + 1 + i, format!("{} {}", vote.term, rng.next_u64()).into_bytes())).collect();
+                // (Some write no row, as a new Peacekeeper's first one: when
+                // such entries go again no table changes, and only its number
+                // tells the MANIFEST that counts them from the new one.)
+                let quiet = rng.below(3) == 0;
+                let new: Vec<Entry> = (0..1 + rng.below(6)).map(|i| Entry::new(vote.term, log.len() as u64 + 1 + i, if quiet { Vec::new() } else { format!("{} {}", vote.term, rng.next_u64()).into_bytes() })).collect();
                 w.append(&new).unwrap();
                 w.sync().unwrap();
                 log.extend(new);
@@ -240,7 +244,9 @@ fn older_file(seed: u64, d: &Path, count: &mut BTreeMap<String, [u32; 2]>) {
             }
             6..8 => {
                 for e in &log[s.applied() as usize..] {
-                    s.write(key(e), e.index, Some(val(e)));
+                    if !val(e).is_empty() {
+                        s.write(key(e), e.index, Some(val(e)));
+                    }
                     s.set_applied(e.index);
                     s.run_jobs_now().unwrap();
                 }
@@ -262,7 +268,7 @@ fn older_file(seed: u64, d: &Path, count: &mut BTreeMap<String, [u32; 2]>) {
     w.sync_mark().unwrap();
     (drop(w), drop(s));
     let end = files(d);
-    let want: BTreeMap<Vec<u8>, Vec<u8>> = log.iter().map(|e| (key(e), val(e))).collect();
+    let want: BTreeMap<Vec<u8>, Vec<u8>> = log.iter().filter(|e| !val(e).is_empty()).map(|e| (key(e), val(e))).collect();
     for (path, old) in then.iter().flatten() {
         if end.get(path).is_none_or(|b| b == old) {
             continue;
@@ -299,7 +305,7 @@ fn older_file(seed: u64, d: &Path, count: &mut BTreeMap<String, [u32; 2]>) {
         assert!(es.len() == more || name == "a segment" && es[more..].iter().all(|e| e.term < vote.term), "seed {seed}: an older {name}: {} entries for {more}", es.len());
         let s = Store::open(&d.join("store"), opts.clone()).unwrap();
         let mut got: BTreeMap<Vec<u8>, Vec<u8>> = s.scan(b"", Option::None, u64::MAX, usize::MAX).unwrap_or_else(|_| panic!("too old")).into_iter().map(|(k, _, v)| (k, v)).collect();
-        got.extend(log[(s.checkpoint() as usize).min(log.len())..].iter().map(|e| (key(e), val(e))));
+        got.extend(log[(s.checkpoint() as usize).min(log.len())..].iter().filter(|e| !val(e).is_empty()).map(|e| (key(e), val(e))));
         assert!(got == want, "seed {seed}: an older {name}: other rows, store at {}, log {}..{}", s.checkpoint(), b.0, log.len());
     }
 }
