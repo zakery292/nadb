@@ -88,6 +88,9 @@ reads everything, passwords for the console included (docs/06, part 6).
   title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
+- **Versions older than this one took a table with the same name twice,** `CREATE TABLE t (a INT, a INT)`, and lost
+  the value of the second column: `1, 2` was stored as `1, 1`. Now refused with 1060, as in MySQL. A table made that way
+  still opens; make it again.
 - **Turning one type into another can store a wrong value.** Of 45,570 such writes and `ALTER`s in strict mode, every
   type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
   9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
