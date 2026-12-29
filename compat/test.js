@@ -149,3 +149,180 @@ test('a claim that the answers do not bear out is noticed', () => {
   assert.equal(theirs([[1, 1]], ['a'], ['b']), true);
   assert.equal(theirs([[1, 2]], ['a', 'a'], ['b', 'a'], 'us'), true);
 });
+
+test('the release check leaves existing directories and links alone', t => {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'not-worse-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const check = out => {
+    const result = require('child_process').spawnSync('bash',
+      [path.join(__dirname, '../scripts/not-worse.sh'), process.execPath, process.execPath, '24099'],
+      { env: { ...process.env, OUT: out }, encoding: 'utf8' });
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, /not-worse: OUT must/);
+  };
+  const out = path.join(dir, 'results'), sentinel = path.join(out, 'data-sentinel', 'keep');
+  fs.mkdirSync(path.dirname(sentinel), { recursive: true });
+  fs.writeFileSync(sentinel, 'untouched');
+  check(out);
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'untouched');
+  assert.deepEqual(fs.readdirSync(out), ['data-sentinel']);
+  const file = path.join(dir, 'outside');
+  fs.writeFileSync(file, 'keep');
+  fs.symlinkSync(file, path.join(out, 'old'));
+  check(out);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
+  const link = path.join(dir, 'link');
+  fs.symlinkSync(out, link);
+  check(link);
+  check(path.join(link, 'new-output'));
+  assert.ok(!fs.existsSync(path.join(out, 'new-output')));
+  const dangling = path.join(dir, 'dangling');
+  fs.symlinkSync(path.join(dir, 'missing'), dangling);
+  check(dangling);
+  assert.ok(!fs.existsSync(path.join(dir, 'missing')));
+});
+
+test('a kept DELETE fails for fewer rows, and allows only a named refusal with both answers', () => {
+  const { verdict } = require('./value-order');
+  const allow = require('./value-order-0.1.0.json');
+  const name = 'strict | y = ? | d15 | own | empty', lines = [];
+  const run = (key, old, next, mysql, list) =>
+    verdict([old, next, mysql].map(r => ({ [key]: r })), list, line => lines.push(line));
+  assert.equal(new Set(allow.cases).size, 19);
+  assert.equal(run(name, '234567', 'E1292', '234567'), 1);
+  assert.equal(run(name, '234567', 'E1292', '234567', allow), 0);
+  assert.ok(lines.some(line => line.includes(allow.reason)));
+  assert.ok(lines.some(line => line.startsWith('ALLOWED') && line.includes(name)));
+  assert.equal(run(name.replace('own', 'other'), '234567', 'E1292', '234567', allow), 1);
+  assert.equal(run(name, '1234567', 'E1292', '1234567', allow), 1);
+  assert.equal(run(name, '234567', 'E1293', '234567', allow), 1);
+  assert.equal(run(name, '234567', '1234567', '234567', allow), 1);
+  assert.equal(run(name, '234567', '34567', '1234567', allow), 1);
+  assert.equal(run(name, '234567', '234567', '234567'), 0);
+  assert.throws(() => verdict([{}, {}, {}]), /nothing was measured/);
+});
+
+test('value-order counts a repeated expression once and fails when only the new program refuses', () => {
+  // Run the CLI with a stand-in driver. No socket or database is needed.
+  const result = require('child_process').spawnSync(process.execPath, ['-e', `
+    require('mysql2/promise').createConnection = async ({ port }) => ({
+      query: async () => [[{ id: 1 }]],
+      prepare: async () => ({
+        execute: async () => { if (port === 24001) throw { errno: 1292 }; },
+        close: async () => {},
+      }),
+      end: async () => {},
+    });
+    process.argv.splice(1, 0, require.resolve('./value-order'), '24000', '24001', '24002');
+    require('module').runMain();
+  `], { cwd: __dirname, env: { ...process.env, EXPR: 'NOT (? BETWEEN d AND 5)', VALUE_ORDER_ALLOW: '' }, encoding: 'utf8' });
+  assert.equal(result.status, 1, result.stderr);
+  const counts = JSON.parse(result.stdout.split('\n')[0]);
+  assert.equal(counts.newTooMany, 0);
+  assert.equal(counts.newWorse, 1176);
+});
+
+test('TIME comparisons repeat both values across the change', () => {
+  const { histories } = require('./value-order');
+  const [before, after, values] = histories('NULLIF(m, ?) IS NULL').find(([a]) => a.join() === 'overflow,stamp');
+  assert.deepEqual(before, after);
+  assert.deepEqual(before.map(k => values[k]), [8400000, '2024-01-01 10:00:00']);
+});
+
+// Exercise the CLI with a stand-in connection. It refuses the 1024th
+// statement and checks that repeated executions keep their connection.
+function gate(t, fault, list = ['d + 1']) {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'comparisons-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'list');
+  if (list) fs.writeFileSync(file, list.join('\n'));
+  const driver = [
+    "const owner = new Map(), fault = process.env.FAULT;",
+    "require('mysql2/promise').createConnection = async ({port}) => {",
+    "  const seen = new Set();",
+    "  return { query: async () => [[]], end: async () => {}, execute: async ({sql}, args) => {",
+    "    const key = port + sql;",
+    "    if (owner.has(key) && owner.get(key) !== seen) throw Error('lost statement');",
+    "    owner.set(key, seen); seen.add(sql);",
+    "    if (seen.size >= 1024 || fault === 'limit') throw { errno: 1461 };",
+    "    if (fault === 'disconnect') throw Error('lost connection');",
+    "    if (fault === 'busy') throw { errno: 1105, message: 'server busy' };",
+    "    if (fault === 'refusal' && port !== 24002) throw { errno: 1292 };",
+    "    if (fault === 'sameWrong') return [[[port === 24002 ? 1 : 0]]];",
+    "    return [[args]];",
+    "  } };",
+    "};",
+    "process.argv.splice(1, 0, require.resolve('./not-worse'), '24000', '24001', '24002', process.env.FILE, 'p');",
+    "require('module').runMain();",
+  ].join('\n');
+  return require('child_process').spawnSync(process.execPath, ['-e', driver], {
+    cwd: __dirname, encoding: 'utf8', env: { ...process.env, FAULT: fault, FILE: file, GATE_FRESH: '', GATE_PART: '0/1', GATE_KEEP: '' },
+  });
+}
+
+test('the release script rejects an explicit missing or empty list before starting servers', t => {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'comparison-list-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'empty');
+  fs.writeFileSync(file, '  \n');
+  for (const LIST of ['', file, path.join(dir, 'missing')]) {
+    const r = require('child_process').spawnSync('bash',
+      [path.join(__dirname, '../scripts/not-worse.sh'), process.execPath, process.execPath, '24099'],
+      { env: { ...process.env, LIST }, encoding: 'utf8' });
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /LIST must/);
+  }
+});
+
+test('an absent or empty list cannot pass', t => {
+  for (const list of [null, [], [' ', '  ']]) {
+    const r = gate(t, '', list);
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /NOT MEASURED/);
+  }
+});
+test('kept statement groups preserve histories on both sides of a table change', t => {
+  const list = Array.from({length: 1601}, (_, i) => 'col' + i + ' + 1');
+  list.push('col0 + 2');
+  const r = gate(t, '', list);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /Measured 3204 of 3204 cases/);
+});
+test('a lost connection, busy server or statement limit is no measurement', t => {
+  for (const fault of ['disconnect', 'busy', 'limit']) {
+    const r = gate(t, fault);
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /NOT MEASURED/);
+    assert.match(r.stderr, /Measured 0 of 2/);
+  }
+});
+test('the same refusal from both versions still counts when MySQL accepts', t => {
+  const r = gate(t, 'refusal');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /2 both wrong/);
+  const lines = [];
+  require('./value-order').verdict([{q: 'E1292'}, {q: 'E1292'}, {q: '123'}], null, x => lines.push(x));
+  assert.equal(JSON.parse(lines[0]).bothWrong, 1);
+  assert.equal(JSON.parse(lines[0]).same, 0);
+});
+
+test('two equal wrong values count against MySQL on the final line', t => {
+  const r = gate(t, 'sameWrong');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /2 both wrong/);
+  const last = r.stdout.trim().split('\n').at(-1);
+  for (const mode of ['strict', 'loose']) {
+    const part = last.split(' | ').find(p => p.startsWith(mode + ' p '));
+    assert.match(part, /OLD differs from MySQL: 1 of 1 cases/);
+    assert.match(part, /NEW differs from MySQL: 1 of 1 cases/);
+  }
+});
+
+test('DELETE differences are classified by the rows lost and by refusals', () => {
+  const { record, describe } = require('./absolute'), report = {};
+  for (const side of ['OLD', 'NEW']) {
+    for (const [got, expected] of [['left 2,3','left 1,3'], ['left 1,2','left 2'], ['E1292','left 1'], ['left 1','E1292'], ['left 1','left 1']])
+      record(report, 'strict d', side, [got], [expected], true);
+  }
+  assert.match(describe(report), /NEW differs from MySQL: 4 of 5 cases .*too many 1, too few 1, refuses 1, runs where refused 1/);
+});

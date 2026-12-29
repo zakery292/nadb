@@ -10,6 +10,9 @@
 //!     copy are cut off, and the next start finishes them or drops the copy
 //!   --late: again and again, the Peacekeeper stands still and is back while
 //!     votes asked for in its absence are on their way over slow links
+//!   --again (chaos): again and again, one node crashes and others lose their
+//!     files while the Peacekeeper stays up, or is cut off and another leads
+//!   --mixed-versions: each start is of this version or of the one before `led`
 //!   --doubles: messages are doubled on a full link too, as until 29 December
 //!     2026 (a storm of the simulator's own making in some seeds)
 //!   nadb-sim --seed 42 --fault-ms 3000 --trace run.jsonl   (timeline for viewer/index.html)
@@ -17,7 +20,15 @@
 //!   --mixed-timeouts (each node its own election timeout),
 //!   --lose-promise (some restarts find no promise file), and to see what
 //!   breaks: --lease-percent 75, --plant-promise-now (without the file,
-//!   only the election timeout of now is waited)
+//!   only the election timeout of now is waited), --plant-no-flush (the disk
+//!   says that it has flushed, and has not)
+//!
+//! A confirmed write that no store has at the end is LOST; KEPT BUT NOT
+//! READABLE, if it is on a disk and no node leads who could go on without it;
+//! and a `default` one is LOST, MORE FAILURES THAN PROMISED, if every node that
+//! had it crashed since, and a majority was impaired at one time. A seed with
+//! an `instant` write of any of these words is bad. A default loss
+//! labelled OVERLAP BEFORE THE CONFIRMATION also fails the seed.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,6 +61,8 @@ fn main() {
     let spent = flag("--spent");
     let copies = flag("--copies");
     let late = flag("--late");
+    let plant_no_flush = flag("--plant-no-flush");
+    let (again, mixed_versions) = (flag("--again"), flag("--mixed-versions"));
     let doubles = flag("--doubles");
     let cut = get("--cut").map(|c| c == "drop");
     let mk = move |seed: u64, verbose: bool| {
@@ -70,6 +83,9 @@ fn main() {
         c.late = late;
         c.doubles = doubles;
         c.cut = cut;
+        c.plant_no_flush = plant_no_flush;
+        c.again = again;
+        c.mixed_versions = mixed_versions;
         c
     };
 
@@ -121,11 +137,14 @@ fn main() {
                 t.rollbacks += r.stats.rollbacks;
                 t.overwritten_default += r.stats.overwritten_default;
                 t.overwritten_fast += r.stats.overwritten_fast;
+                t.gone_default += r.stats.gone_default;
                 t.events += r.stats.events;
                 t.compactions += r.stats.compactions;
                 t.snapshots += r.stats.snapshots;
                 t.rebuilds += r.stats.rebuilds;
                 t.waits += r.stats.waits;
+                t.votes_again += r.stats.votes_again;
+                t.stalls += r.stats.stalls;
                 t.max_term = t.max_term.max(r.stats.max_term);
                 drop(t);
                 if !r.ok() {
@@ -145,15 +164,27 @@ fn main() {
         seeds, start, start + seeds - 1, mode, topo_s, t0.elapsed().as_secs_f64(), f.len()
     );
     println!(
-        "  acks fast/default/instant {}/{}/{} (degraded {}), crashes {}, unflushed ops lost {}, rollbacks {}, overwritten default/fast {}/{}, compactions {}, snapshots {}, rebuilt {}, waiting for a person {}, events {}",
+        "  acks fast/default/instant {}/{}/{} (degraded {}), crashes {}, unflushed ops lost {}, rollbacks {}, overwritten default/fast {}/{}, compactions {}, snapshots {}, rebuilt {}, waiting for a person {}, votes while recovering {}, waiting without need {}, events {}",
         t.acks_fast, t.acks_default, t.acks_instant, t.acks_degraded, t.crashes, t.lost_unflushed_ops,
-        t.rollbacks, t.overwritten_default, t.overwritten_fast, t.compactions, t.snapshots, t.rebuilds, t.waits, t.events
+        t.rollbacks, t.overwritten_default, t.overwritten_fast, t.compactions, t.snapshots, t.rebuilds, t.waits, t.votes_again, t.stalls, t.events
     );
-    for (s, v) in f.iter().take(10) {
-        println!("  seed {}: {}", s, v.first().cloned().unwrap_or_default());
-    }
+    // (First the runs with something wrong or lost: one that only stands still
+    // may have to.)
+    let only_stands = |v: &String| v.contains("LIVENESS") || v.starts_with("node ") || v.starts_with("CONVERGENCE") || v.starts_with("KEPT");
+    let wrong = |v: &Vec<String>| v.iter().find(|v| !only_stands(v)).cloned();
+    let mut worst: Vec<(u64, String)> = f.iter().filter_map(|(s, v)| Some((*s, wrong(v)?))).collect();
     if !f.is_empty() {
-        println!("replay: nadb-sim --seed {} --verbose --mode {}", f[0].0, if mode == Mode::Chaos { "chaos" } else { "single" });
+        println!("  {} of them wrong or lost something, the others only stand still", worst.len());
+        worst.extend(f.iter().filter(|(_, v)| wrong(v).is_none()).map(|(s, v)| (*s, v.first().cloned().unwrap_or_default())));
+    }
+    for (s, v) in worst.iter().take(10) {
+        println!("  seed {s}: {v}");
+    }
+    if let Some((s, _)) = worst.first() {
+        println!("replay: nadb-sim --seed {} --verbose --mode {}", s, if mode == Mode::Chaos { "chaos" } else { "single" });
+    }
+    println!("default writes gone by more failures than promised: {}", t.gone_default);
+    if !f.is_empty() {
         std::process::exit(1);
     }
 }

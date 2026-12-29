@@ -113,7 +113,10 @@ fn both_crash_and_start_one_after_the_other() {
             net.start(first, false);
             net.run(apart);
             net.start(3 - first, false);
+            // (Node 0 may be up and only not heard: they ask it for 10 s.)
             net.run(4_000);
+            assert_eq!(net.leader(), None, "{first} first, {apart} ms apart");
+            net.run(10_000);
             assert_eq!(net.leader(), Some(1), "{first} first, {apart} ms apart");
         }
     }
@@ -232,7 +235,7 @@ fn a_wiped_node_does_not_vote_twice_in_a_term() {
     let last = net.nodes[&l].last_index();
     let mut ask = |at, term| {
         let n = net.nodes.get_mut(&2).unwrap();
-        let out = n.step(at, Input::Receive { from: 1 - l, msg: Message::RequestVote { term, last_index: last + 9, last_term: t } });
+        let out = n.step(at, Input::Receive { from: 1 - l, msg: Message::RequestVote { term, last_index: last + 9, last_term: t, led: 0 } });
         out.iter().any(|o| matches!(o, Output::Send { msg: Message::Vote { granted: true, .. }, .. }))
     };
     assert!(!ask(net.now, t));

@@ -175,7 +175,7 @@ fn a_term_heard_of_does_not_end_a_promise() {
         let now = 1_010 * MS;
         sends(&mut n, now, Input::Receive { from: 3, msg: Message::PreVoteResp { term: 2, granted: false, current: 2 } });
         assert_eq!(n.term(), 2);
-        let ask = |n: &mut Node, now| sends(n, now, Input::Receive { from: 4, msg: Message::RequestVote { term: 2, last_index: 9, last_term: 1 } });
+        let ask = |n: &mut Node, now| sends(n, now, Input::Receive { from: 4, msg: Message::RequestVote { term: 2, last_index: 9, last_term: 1, led: 0 } });
         assert!(matches!(ask(&mut n, now)[..], [(4, Message::Vote { granted: false, .. })]), "{kind:?}: voted while promised");
         assert!(matches!(ask(&mut n, now + 300 * MS)[..], [(4, Message::Vote { granted: true, .. })]), "{kind:?}: no vote after it");
     }
@@ -187,7 +187,18 @@ fn nor_a_term_on_disk_one_from_before_the_start() {
     let members = (0..3).map(|i| (i, NodeKind::Data)).collect();
     let mut n = Node::restore_clean(1, members, Config::default(), 0, 9, HardState { term: 2, voted_for: None }, (0, 0), vec![]);
     n.promised_before(5_000 * MS, 5_000 * MS);
-    let mut ask = |now| sends(&mut n, now, Input::Receive { from: 2, msg: Message::RequestVote { term: 2, last_index: 9, last_term: 1 } });
+    let mut ask = |now| sends(&mut n, now, Input::Receive { from: 2, msg: Message::RequestVote { term: 2, last_index: 9, last_term: 1, led: 0 } });
     assert!(matches!(ask(4_990 * MS)[..], [(2, Message::Vote { granted: false, .. })]), "voted while promised");
     assert!(matches!(ask(5_000 * MS)[..], [(2, Message::Vote { granted: true, .. })]));
+}
+
+/// A node in a later term than the Peacekeeper that offers it a copy says so,
+/// and that one asks for votes anew. (Else it was offered copies for ever.)
+#[test]
+fn the_offer_of_a_copy_from_a_term_gone_by_is_answered() {
+    let mut n = follower(NodeKind::Data);
+    let now = 1_010 * MS;
+    sends(&mut n, now, Input::Receive { from: 3, msg: Message::PreVoteResp { term: 2, granted: false, current: 2 } });
+    let out = sends(&mut n, now, Input::Receive { from: 0, msg: Message::Snapshot { term: 1, index: 50, last_term: 1 } });
+    assert!(matches!(out[..], [(0, Message::AppendResp { term: 2, success: false, echo: None, .. })]), "{out:?}");
 }

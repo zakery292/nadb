@@ -7,6 +7,7 @@
 //!   nadb uninstall [--data] [--dry-run]      the service away again; with --data its data too
 //!   nadb serve  --id N --dir PATH --cluster SPEC
 //!   nadb status [--cluster SPEC]
+//!   nadb status --seen                       somebody has seen that the cluster went on after a majority had crashed: say it no more
 //!   nadb top [--once] [--cluster SPEC]      live dashboard (q quits)
 //!   nadb put KEY VALUE [--fast | --instant] [--cluster SPEC]
 //!   nadb get KEY [--at INDEX] [--node N] [--cluster SPEC]
@@ -107,6 +108,7 @@ mod dumpset;
 mod check_beside;
 mod check_page;
 mod uservars;
+mod waiting;
 mod rebuild;
 mod refusal;
 mod zones;
@@ -155,7 +157,7 @@ fn real_main() {
     let valued = |a: &str| VALUED.contains(&a) || a == "--undo" && args[0] == "uninstall";
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
-    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write", "--new-cluster", "--into-existing"];
+    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write", "--new-cluster", "--into-existing", "--seen"];
     const VALUED: &[&str] = &["--drop", "--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--web"];
     {
         // Options each command takes (anything else is refused: `restore
@@ -326,6 +328,23 @@ fn real_main() {
             }
             _ => die("usage: nadb key new FILE"),
         },
+        Some("status") if flag("--seen") => {
+            let mut told = 0;
+            for m in &cluster() {
+                let said = match request(&m.client_addr(), "SEEN") {
+                    Ok(r) if field(&r, "ok") == Some("true") => {
+                        told += 1;
+                        "seen".to_string()
+                    }
+                    Ok(r) => format!("not told: {}", field(&r, "error").unwrap_or("?")),
+                    Err(e) => format!("not told: {e}. Once it runs it hears of it from the others"),
+                };
+                println!("node {}: {said}", m.id);
+            }
+            if told == 0 {
+                std::process::exit(1);
+            }
+        }
         Some("status") => status(&cluster()),
         Some("log") => {
             let dir = || std::path::PathBuf::from(get("--dir").unwrap_or_else(|| die("--dir DIR: the data folder of a stopped node")));
@@ -656,8 +675,16 @@ fn status(c: &[Member]) {
     println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}", "node", "kind", "role", "term", "buffer", "on-disk", "commit", "applied", "tables", "address");
     let mut leader_last = None;
     let rows = glance(c, GLANCE);
-    for (_, r) in &rows {
+    let (mut notes, mut went_on): (Vec<String>, Vec<_>) = Default::default();
+    for (m, r) in &rows {
         if let Ok(r) = r {
+            if let Some(w) = field(r, "waits").filter(|w| !w.is_empty() && !notes.iter().any(|n| n == w)) {
+                notes.push(w.to_string());
+            }
+            let n = |k| field(r, k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            if n("went_on") > 0 {
+                went_on.push((m.id, n("went_on"), n("went_on_times").max(1)));
+            }
             if field(r, "role") == Some("peacekeeper") {
                 leader_last = field(r, "last").and_then(|v| v.parse::<u64>().ok());
             }
@@ -680,6 +707,9 @@ fn status(c: &[Member]) {
             }
             Err(e) => println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}  ({})", m.id, if m.kind == nadb_core::NodeKind::Data { "data" } else { "witness" }, "DOWN", "-", "-", "-", "-", "-", "-", m.client_addr(), e),
         }
+    }
+    for said in notes.into_iter().chain(waiting::told_by(&went_on)) {
+        println!("\n{said}");
     }
 }
 

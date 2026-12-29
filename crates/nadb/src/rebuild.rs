@@ -99,6 +99,7 @@ fn filling(dir: &Still) -> io::Result<bool> {
 /// The first node files of a new cluster, all of them.
 pub fn found(dir: &Path, id: NodeId, kind: NodeKind) -> io::Result<()> {
     begin(dir)?;
+    drop_file(dir, crate::waiting::FILE)?; // (of a cluster before)
     crate::order::claim(dir).map_err(io::Error::other)?;
     wal::save_hard_state(dir, &HardState::default())?;
     fill(dir, id, kind)

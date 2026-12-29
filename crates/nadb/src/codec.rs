@@ -125,8 +125,12 @@ pub fn for_old(m: Message) -> Option<Message> {
 pub fn encode_message(m: &Message) -> Vec<u8> {
     let mut e = Enc::new();
     match m {
-        Message::RequestVote { term, last_index, last_term } => {
+        // (`led` trails, and only if there is one: see its sender.)
+        Message::RequestVote { term, last_index, last_term, led } => {
             e.u8(1).u64(*term).u64(*last_index).u64(*last_term);
+            if *led != 0 {
+                e.u64(*led);
+            }
         }
         Message::Vote { term, granted } => {
             e.u8(2).u64(*term).u8(*granted as u8);
@@ -152,8 +156,11 @@ pub fn encode_message(m: &Message) -> Vec<u8> {
         Message::Release { term } => {
             e.u8(10).u64(*term);
         }
-        Message::PreVote { term, last_index, last_term } => {
+        Message::PreVote { term, last_index, last_term, led } => {
             e.u8(7).u64(*term).u64(*last_index).u64(*last_term);
+            if *led != 0 {
+                e.u64(*led);
+            }
         }
         Message::PreVoteResp { term, granted, current } => {
             e.u8(8).u64(*term).u8(*granted as u8).u64(*current);
@@ -174,7 +181,7 @@ pub fn encode_message(m: &Message) -> Vec<u8> {
 pub fn decode_message(buf: &[u8]) -> io::Result<Message> {
     let mut d = Dec::new(buf);
     let m = match d.u8()? {
-        1 => Message::RequestVote { term: d.u64()?, last_index: d.u64()?, last_term: d.u64()? },
+        1 => Message::RequestVote { term: d.u64()?, last_index: d.u64()?, last_term: d.u64()?, led: if d.remaining() >= 8 { d.u64()? } else { 0 } },
         2 => Message::Vote { term: d.u64()?, granted: d.u8()? != 0 },
         3 => {
             let term: Term = d.u64()?;
@@ -205,7 +212,7 @@ pub fn decode_message(buf: &[u8]) -> io::Result<Message> {
         },
         10 => Message::Release { term: d.u64()? },
         5 => Message::RecoveryProbe { term: d.u64()?, nonce: d.u64()? },
-        7 => Message::PreVote { term: d.u64()?, last_index: d.u64()?, last_term: d.u64()? },
+        7 => Message::PreVote { term: d.u64()?, last_index: d.u64()?, last_term: d.u64()?, led: if d.remaining() >= 8 { d.u64()? } else { 0 } },
         8 => Message::PreVoteResp { term: d.u64()?, granted: d.u8()? != 0, current: d.u64()? },
         6 => Message::RecoveryResp {
             term: d.u64()?,
@@ -263,7 +270,8 @@ mod tests {
     fn messages_round_trip() {
         let e = Entry::new(3, 7, b"hello".to_vec());
         let msgs = vec![
-            Message::RequestVote { term: 1, last_index: 2, last_term: 3 },
+            Message::RequestVote { term: 1, last_index: 2, last_term: 3, led: 0 },
+            Message::RequestVote { term: 9, last_index: 2, last_term: 3, led: 8 },
             Message::Vote { term: 4, granted: true },
             Message::Append { term: 5, prev_index: 6, prev_term: 2, entries: vec![e.clone(), e.metadata()], commit: 4, leader_last: 9, durable: 3, sent: None },
             Message::AppendResp { term: 5, success: false, received: 3, flushed: 2, rejected: 6, echo: None },
@@ -272,7 +280,8 @@ mod tests {
             Message::Append { term: 5, prev_index: 6, prev_term: 2, entries: vec![e.clone()], commit: 4, leader_last: 9, durable: 3, sent: Some(123_456) },
             Message::RecoveryProbe { term: 8, nonce: 99 },
             Message::RecoveryResp { term: 8, nonce: 99, recovering: true, last_index: 10, last_term: 7 },
-            Message::PreVote { term: 9, last_index: 4, last_term: 3 },
+            Message::PreVote { term: 9, last_index: 4, last_term: 3, led: 0 },
+            Message::PreVote { term: 9, last_index: 4, last_term: 3, led: 8 },
             Message::PreVoteResp { term: 9, granted: true, current: 8 },
             Message::Snapshot { term: 9, index: 40, last_term: 8 },
         ];

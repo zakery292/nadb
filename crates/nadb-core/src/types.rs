@@ -102,7 +102,9 @@ pub fn mark(promise: Micros) -> u64 {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
-    RequestVote { term: Term, last_index: Index, last_term: Term },
+    /// `led`: the last term the sender led since it started, 0: none, or the
+    /// receiver did not say that it reads it (`node::READS_LED`).
+    RequestVote { term: Term, last_index: Index, last_term: Term, led: Term },
     Vote { term: Term, granted: bool },
     Append {
         term: Term,
@@ -148,7 +150,7 @@ pub enum Message {
     /// changes no one's term (Raft thesis §9.6). Refused by anyone who heard a
     /// live Peacekeeper within the election timeout, so a node coming back
     /// from a stall or a partition cannot depose a working Peacekeeper.
-    PreVote { term: Term, last_index: Index, last_term: Term },
+    PreVote { term: Term, last_index: Index, last_term: Term, led: Term },
     /// `term` echoes the PreVote's; `current` is the responder's own term.
     PreVoteResp { term: Term, granted: bool, current: Term },
     RecoveryProbe { term: Term, nonce: u64 },
@@ -255,6 +257,10 @@ pub struct Config {
     /// 50 is safe while no clock runs twice as fast as another's; it is a
     /// knob only so that the simulator can show what a larger one breaks.
     pub lease_percent: u64,
+    /// How long nodes that crashed together ask one that is silent, before
+    /// they go on with what is on their disks (docs/02 §5). `Micros::MAX`:
+    /// never without it.
+    pub ask_silent: Micros,
 }
 
 impl Default for Config {
@@ -262,6 +268,6 @@ impl Default for Config {
         // 300 ms: with 150 a cluster whose CPU quota ran out (all of it
         // stood still for up to 0.3 s) changed leader five times in 20 s,
         // with 300 never; a real failover takes 1 s instead of 0.6.
-        Config { election_timeout: 300_000, heartbeat: 60_000, max_batch: 64, max_batch_bytes: 4 << 20, max_inflight_bytes: 16 << 20, lease_percent: 50 }
+        Config { election_timeout: 300_000, heartbeat: 60_000, max_batch: 64, max_batch_bytes: 4 << 20, max_inflight_bytes: 16 << 20, lease_percent: 50, ask_silent: 10_000_000 }
     }
 }

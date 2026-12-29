@@ -1,0 +1,24 @@
+{
+  "reason": "In 0.1.0 a kept numeric parameter after ALTER can reject empty text in strict mode (1292). The entire DELETE is refused and no extra row is deleted. Only these exact histories and answers qualify.",
+  "cases": [
+    "strict | ? BETWEEN y AND a | d15 | own | empty: public and mysql 34567, new E1292",
+    "strict | ? BETWEEN y AND n | d15 | own | empty: public and mysql 234567, new E1292",
+    "strict | NOT (? BETWEEN n AND 5) | d15 | own | empty: public and mysql 125, new E1292",
+    "strict | NOT (? BETWEEN n AND 5) | i1 | own | empty: public and mysql 125, new E1292",
+    "strict | NOT (? BETWEEN y AND 5) | d15 | own | empty: public and mysql 125, new E1292",
+    "strict | NOT (? BETWEEN y AND n) | d15 | own | empty: public and mysql 15, new E1292",
+    "strict | NOT (y BETWEEN ? AND a) | d15 | own | empty: public and mysql 134567, new E1292",
+    "strict | NOT (y BETWEEN ? AND n) | d15 | own | empty: public and mysql 134567, new E1292",
+    "strict | NOT (y BETWEEN n AND ?) | d15 | own | empty: public and mysql 125, new E1292",
+    "strict | n IN (?, 5) | d15 | own | empty: public and mysql 23457, new E1292",
+    "strict | n IN (?, 5) | i1 | own | empty: public and mysql 23457, new E1292",
+    "strict | y < ? | d15 | own | empty: public and mysql 134567, new E1292",
+    "strict | y <=> ? | d15 | own | empty: public and mysql 234567, new E1292",
+    "strict | y = ? | d15 | own | empty: public and mysql 234567, new E1292",
+    "strict | y BETWEEN ? AND a | d15 | own | empty: public and mysql 235, new E1292",
+    "strict | y BETWEEN ? AND n | d15 | own | empty: public and mysql 25, new E1292",
+    "strict | y BETWEEN a AND ? | d15 | own | empty: public and mysql 1234567, new E1292",
+    "strict | y BETWEEN n AND ? | d15 | own | empty: public and mysql 34567, new E1292",
+    "strict | y IN (?, 5) | d15 | own | empty: public and mysql 23457, new E1292"
+  ]
+}

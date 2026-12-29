@@ -206,8 +206,8 @@ pub fn serve(opts: ServeOpts) -> ! {
         look();
     }
     disk::create_dir_all(&opts.dir).and_then(|_| disk::sync_parent(&opts.dir)).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
-    // (Another one that runs here keeps its file.)
-    let _one = crate::logtool::alone(&opts.dir).unwrap_or_else(|e| die(&e));
+    // A killed node may still be closing its files when its replacement starts.
+    let _one = crate::logtool::alone(&opts.dir, Duration::from_secs(10)).unwrap_or_else(|e| die(&e));
     let seen = look();
     for (what, addr) in [("peer port", Some(format!("{ip}:{}", me.peer_port))), ("client port", Some(format!("{ip}:{}", me.client_port))), ("http", opts.http.clone()), ("the MySQL port", opts.mysql.clone())] {
         if let Some(Err(e)) = addr.as_deref().map(TcpListener::bind) {
@@ -237,6 +237,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let config = Config { election_timeout: opts.election_ms * 1000, heartbeat: (opts.election_ms * 1000 / 5).min(100_000), ..Config::default() };
     let last = log.last().map_or(base, |e| (e.index, e.term));
     let fresh = hard == HardState::default() && log.is_empty() && base.0 == 0;
+    crate::waiting::load(&opts.dir);
     let clean = wal::take_clean(&opts.dir, last).unwrap_or_else(|e| die(&format!("the mark of the last stop: {}", e))) && !fresh;
     let mut node = if fresh {
         Node::new(opts.id, members.clone(), config, now(), seed)
@@ -388,6 +389,9 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut wrote_at = Instant::now();
     let mut tick_deferred = false;
     let mut heard: BTreeMap<NodeId, Instant> = BTreeMap::new();
+    // Who asked as one that crashed (waiting.rs).
+    let mut crashed: BTreeMap<NodeId, Instant> = BTreeMap::new();
+    let (mut told, mut went_on) = (crate::waiting::Told::default(), false);
     // SQL statements proposed and not yet confirmed (req, reply when confirmed,
     // reply channel), oldest first; and their batches, kept until applied so
     // the next INSERT's duplicate checks see them (pipelining, doc 08 §4b).
@@ -669,6 +673,9 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::Peer { from, link, .. }) if links_now.get(&from) != Some(&link) => {}
             Some(Ev::Peer { from, msg, at, .. }) => {
                 heard.insert(from, Instant::now());
+                if matches!(msg, Message::RecoveryProbe { nonce, .. } if nadb_core::still_recovers(nonce)) {
+                    crashed.insert(from, Instant::now());
+                }
                 crate::room::heard(from);
                 let waited = at.elapsed();
                 if waited >= Duration::from_millis(100) && last_wait_note.elapsed() >= Duration::from_secs(1) {
@@ -2267,6 +2274,19 @@ pub fn serve(opts: ServeOpts) -> ! {
             let led = node.is_leader() || node.leader_hint().and_then(|l| heard.get(&l)).is_some_and(|t| t.elapsed() < Duration::from_secs(1));
             if led {
                 crate::mysql::LED.now();
+                told.led();
+            } else if crate::mysql::LED.quiet() >= crate::mysql::ALONE_AFTER {
+                let new = |m: &BTreeMap<NodeId, Instant>| m.iter().filter(|(_, t)| t.elapsed() < Duration::from_secs(2)).map(|(i, _)| *i).collect::<Vec<_>>();
+                let mut down = new(&crashed);
+                if node.is_recovering() {
+                    down.push(node.id());
+                    down.sort_unstable();
+                }
+                told.waits(&crate::waiting::Seen { me: node.id(), members: &members, heard: new(&heard), crashed: down });
+            }
+            if !went_on && node.went_on() {
+                went_on = true;
+                crate::waiting::went_on(&opts.dir);
             }
             crate::accounts::set_in_step(node.kind() == NodeKind::Data && led && (node.is_leader() || apply_q.is_empty()));
         }
@@ -3499,6 +3519,16 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
                 let _ = w.write_all(b"{\"ok\":false,\"error\":\"REBUILD is for the node itself\"}\n").and_then(|_| w.flush());
                 return;
             }
+            if l == "SEEN" && writer.is_none() {
+                let said = match crate::waiting::seen(&crate::waiting::DIR.get().cloned().unwrap_or_default()) {
+                    Ok(()) => "{\"ok\":true}\n".to_string(),
+                    Err(e) => format!("{{\"ok\":false,\"error\":\"{}\"}}\n", esc(&e.to_string())),
+                };
+                if w.write_all(said.as_bytes()).and_then(|_| w.flush()).is_err() {
+                    return;
+                }
+                continue;
+            }
             if l == "SNAPSHOT" && writer.is_none() {
                 // Stream our state as frames until the loop closes the channel.
                 let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
@@ -3793,13 +3823,14 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"votes_in_ms\":{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
+        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
         n.id(),
         if n.kind() == NodeKind::Data { "data" } else { "witness" },
         role_name(n),
         n.term(),
         // (After a start: no vote until the promise from before it has run.)
         n.start_wait_left() / 1000,
+        crate::waiting::json(),
         // (Leases that ended while it led: each closed the lock holders.)
         LOCK_LAPSES.load(Ordering::Relaxed),
         n.leader_hint().map(|l| l.to_string()).unwrap_or("null".into()),

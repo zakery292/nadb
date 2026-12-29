@@ -29,10 +29,13 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
   files or writes the list of files end by an error inside it, the node goes on without a word: it confirms writes, which are in its log, and
   after some time a write can hang. We have not seen such an error; we made one on purpose. A node that hangs so must be killed
   and started again. Found 29 December 2026, the repair is written: the node will stop and say why.
-- **At `default`, two crashes shortly after each other can cost the last confirmed writes, even if the third node has them on
-  its disk.** A `default` write is confirmed when two nodes hold it, and promises to survive one failure. If two of three crash
-  within moments, come back, and hear each other but not the third (a bad network just then), they go on without it, and it drops
-  what only it still had. Seen once in 2,000 runs of one set-up of the simulator. `instant` writes were all kept.
+- **When two of three nodes crash within moments of each other, the last confirmed `default` writes can be lost.**
+  The client can even hear success after both crashes. One node was already down. The second received the write in
+  memory and sent a reply, then crashed before flushing it. The reply reached the Peacekeeper after the crash.
+  If the two restart and elect a leader without the write, the third can drop its copy, even one on disk.
+  An earlier set of 2,000 simulations saw one loss with the third node cut off. All `instant` writes survived.
+  The simulator also reproduced a confirmation after both crashes. The `default` guarantee covers one failure.
+  Use `instant` to wait for a majority to flush the write to disk. See [the write path](02-write-path.md).
 - **Several failures at once can leave the database standing still, although one node has all the data.** With three data nodes:
   one has lost its files, one has crashed and is back, one is healthy. The healthy one needs the vote of the second, the second
   waits for two healthy nodes, and the first waits for a Peacekeeper to copy from. Nothing is lost and no wrong answer is given,
@@ -47,7 +50,17 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
   Confirmed `instant` writes are then all there; `default` writes of the last moment before the first crash can be missing if the
   `follower` was cut off or behind at that time.
 - **Under many faults at once writes stop.** With fewer than two healthy nodes nadb refuses rather
-  than guesses. In our Jepsen runs that lasted up to 70 seconds.
+  than guesses. In our Jepsen runs of 0.1.0 that lasted up to 93 seconds. In that run the test had killed the only
+  node with the newest rows and left it down for 92 of them; the other data node lacked confirmed rows, so it must not take over. The first
+  write came 1.4 seconds after the node was started again. In other runs the wait was up to 23
+  seconds although a restarted node with all sampled rows and the witness, or a second data node, were running and connected. A node that
+  crashed waits to hear two others, as it cannot know whether it lost what it had confirmed from memory. Five such waits, rebuilt with
+  live servers, are as long with the change that lets such a node vote for the one that led before it: in all five the third
+  node was away, and writes went on about a second after it was back and connected (8 seconds in one case, where the network was cut again). So these waits last as long as the third node is away.
+- **A node started within moments of a `kill -9` can refuse to start:** `a node is running with ...`. The old process has not let go of its
+  files yet. New in 0.1.0; seen once in our Jepsen runs, two nodes stayed down. As a service it is started again after 2 seconds; with a
+  script of your own, wait until the old process is gone, or try again. In the development version, `nadb serve` logs the wait once
+  and retries for up to 10 seconds. If the directory is still locked it refuses to start. `nadb log cut` still refuses at once.
 
 Jepsen's tests are run by us; this is not a review by the Jepsen company. The records will be
 attached to each release.

@@ -27,10 +27,11 @@ could answer with old data; prepared statements could write other rows after a t
 - In 0.1.0, mixed branches such as `IFNULL(name, 0) = 'x'` can delete rows with a NULL name. See [unreleased repairs](docs/known-faults.md#unreleased-repairs).
   Invalid dates and times in `NULLIF` and some prepared writes after a table change still need care.
 - At `default`, two crashes within moments can cost the last confirmed writes. In the runs that showed it all `instant` writes were kept.
-- After several failures at once the cluster can stand still although nothing is lost.
+- After several failures at once the cluster can stand still although nothing is lost. In the development version,
+  `nadb status`, the log and client errors identify the crashed and missing nodes. Keep every node’s files for recovery.
 - If `nadb restore` ends early, the old table can be gone. Restore into an empty database.
 
-**The whole list, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md)** (23 open entries, one of them
+**The whole list, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md)** (24 open entries, one of them
 standing for 41 differences from MySQL, each with its proof). Read it before you rely on anything here. In every setup, keep backups.
 
 ## Trying to break it

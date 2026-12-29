@@ -41,6 +41,14 @@ pub struct Stats {
     pub snapshots: u64,
     /// Nodes that came back without files and got new ones.
     pub rebuilds: u64,
+    /// `default` writes that are gone because more nodes failed than that
+    /// level survives (counted: Mode::Chaos).
+    pub gone_default: u64,
+    /// Votes given by a data node while it recovered.
+    pub votes_again: u64,
+    /// Runs that ended without a Peacekeeper though the vote of a node that
+    /// recovers would have been right (`Sim::could_go_on`).
+    pub stalls: u64,
     /// Runs that ended waiting for a person: see `Sim::nobody_has_it`.
     pub waits: u64,
 }
@@ -49,7 +57,7 @@ pub struct Checker {
     pub mode: Mode,
     pub violations: Vec<String>,
     pub stats: Stats,
-    leaders: BTreeMap<Term, NodeId>,
+    pub leaders: BTreeMap<Term, NodeId>,
     /// First applied entry seen at each index: (term, checksum).
     applied: BTreeMap<Index, (Term, u64)>,
     /// Acked writes by index.

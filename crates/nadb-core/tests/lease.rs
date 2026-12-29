@@ -125,7 +125,7 @@ fn resign_frees_the_voters_and_a_late_release_does_nothing() {
     let mut v = Node::new(2, members(), cfg(), 0, 9);
     let hb = |term| Message::Append { term, prev_index: 0, prev_term: 0, entries: vec![], commit: 0, leader_last: 0, durable: 0, sent: Some(ET) };
     drive(&mut v, ET + 1_000, Input::Receive { from: 0, msg: hb(1) });
-    let pre = |v: &mut Node, now| drive(v, now, Input::Receive { from: 1, msg: Message::PreVote { term: 2, last_index: 9, last_term: 9 } }).into_iter().any(|o| matches!(o, Output::Send { msg: Message::PreVoteResp { granted: true, .. }, .. }));
+    let pre = |v: &mut Node, now| drive(v, now, Input::Receive { from: 1, msg: Message::PreVote { term: 2, last_index: 9, last_term: 9, led: 0 } }).into_iter().any(|o| matches!(o, Output::Send { msg: Message::PreVoteResp { granted: true, .. }, .. }));
     assert!(!pre(&mut v, ET + 2_000), "promised");
     // A Release of another term does nothing.
     drive(&mut v, ET + 3_000, Input::Receive { from: 0, msg: Message::Release { term: 0 } });
