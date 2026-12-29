@@ -35,7 +35,7 @@ if (require.main === module && !MY) { console.error('not-worse.js OLD NEW MYSQL 
 /// (Lock timeout, deadlock, shutdown, no connection or memory left, disk full, read only, killed, too slow.)
 const TROUBLE = new Set([1021, 1030, 1037, 1038, 1040, 1041, 1053, 1114, 1158, 1159, 1160, 1161, 1180, 1203, 1205, 1213, 1226, 1290, 1317, 1461, 1792, 1836, 3024, 3572]);
 /// (Of its own for each run: several may ask one MySQL.)
-const DB = 'w_gate_' + process.pid + '_' + require('crypto').randomBytes(8).toString('hex');
+const DB = require('./lib/gate-db').schema('gate');
 const COLS = 'id INT PRIMARY KEY, ts TIMESTAMP NULL, d DATE, d3 DATETIME(3), tm TIME, s VARCHAR(20), m DECIMAL(9,2), i INT, y YEAR, e VARCHAR(9), f DOUBLE, big DOUBLE, j JSON';
 const NAMES = 'id,ts,d,d3,tm,s,m,i,y,e,f,big,j';
 const ROWS = [
@@ -55,10 +55,12 @@ function parameters(e) {
   const sql = e.replace(/\b(?:TIME|DATE|TIMESTAMP) '[^']*'|'(?:[^']|'')*'|\b0x[0-9a-fA-F]+\b|(?<![\w'.])\d+(?:\.\d+)?(?:e\d+)?(?![\w'.])/g, (x, at) => {
     if (/^[A-Z0]./.test(x) && !/^0?\.?\d*$/.test(x) || /\$/.test(x)) return x;           // DATE '..', 0x05, a JSON path
     if (/INTERVAL $|\((?:[^()']*, )$/.test(e.slice(0, at)) && /ROUND|FORMAT|JSON/.test(e)) return x;
-    // mysql2 binds a JS number as DOUBLE. Bind an integer outside
-    // its exact range as decimal text so neighbouring inputs stay distinct.
-    const integerText = /^\d+$/.test(x) && !Number.isSafeInteger(Number(x));
-    args.push(x[0] === "'" ? x.slice(1, -1).replace(/''/g, "'") : integerText ? x : Number(x));
+    // A DOUBLE must round-trip to the digits of a plain decimal. Keep
+    // unsafe integral magnitudes as text even when they end in .0.
+    const n = Number(x);
+    const exactText = /^\d+(?:\.\d+)?$/.test(x) && (Math.abs(n) > Number.MAX_SAFE_INTEGER ||
+      String(n) !== x.replace(/^(0+)(?=\d)/, '').replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, ''));
+    args.push(x[0] === "'" ? x.slice(1, -1).replace(/''/g, "'") : exactText ? x : n);
     return '?';
   });
   return args.length ? [sql, args] : null;
@@ -193,7 +195,7 @@ const fresh = what => fs.readFileSync(what).includes('--new-cluster');
 
 const { same, record, publish } = require('./absolute');
 let EX, mysql, total = 0;
-module.exports = { parameters };
+module.exports = { parameters, groups };
 if (require.main === module) (async () => {
   mysql = require('mysql2/promise');
   const part = process.env.GATE_PART || '0/1';

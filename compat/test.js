@@ -696,3 +696,41 @@ test('a different changed count needs the two measured MySQL join orders', async
   assert.deepEqual(await joinOrders(mysql, sql + ' WHERE wa.id=2'), []);
   await assert.rejects(joinOrders({ ask: async q => q === 'ROLLBACK' ? { error: 1 } : packet(15) }, sql), /ROLLBACK/);
 });
+
+test('release comparison includes the mixed DATE and JSON writes around ALTER', async () => {
+  const { sample, fixed } = require('./oneof-check');
+  const sql = [];
+  const answers = await sample(fixed, 'mixed', async name => ({
+    ask: async (q, p) => {
+      if (name === 'mysql') sql.push([q, p]);
+      return q.startsWith('SELECT') ? rows([[3]]) : { done: 'ok 0 changed 0 id 0' };
+    },
+    close() {},
+  }));
+  assert.ok(answers.get('0.0').sql.includes('GREATEST(d,j) BETWEEN n AND e'));
+  for (const n of [1, 2, 3, 4]) assert.match(answers.get(n + '.1').sql, /SELECT \* FROM/);
+  const kept = sql.filter(([q]) => q.includes('BETWEEN ? AND ?'));
+  assert.deepStrictEqual(kept.map(x => x[1]), [[9.5, 'abc'], [9.5, 'abc']]);
+  const alter = sql.findIndex(([q]) => q.startsWith('ALTER'));
+  assert.ok(sql.indexOf(kept[0]) < alter && alter < sql.indexOf(kept[1]));
+});
+
+test('a release replay cannot pass a missing table read or a changing reference', async () => {
+  const { regressions } = require('./oneof-check');
+  const change = { sql: 'lax: DELETE FROM t WHERE x', mysql: { done: 'ok 1' } };
+  const a = new Map([['0.0', change]]);
+  await assert.rejects(regressions(a, a, 1), /missing read/);
+  a.set('0.1', { sql: change.sql + '; SELECT * FROM t', mysql: rows([[1]]) });
+  const b = new Map(a);
+  b.set('0.0', { ...change, mysql: { done: 'ok 2' } });
+  await assert.rejects(regressions(a, b, 1), /different MySQL answers/);
+});
+
+test('all three release stages reject statement exhaustion', async () => {
+  const { sample } = require('./oneof-check');
+  const error = { error: 1461 };
+  const part = { run: async ({ tally }) => tally.judge('SELECT ?', error, error, '0.0') };
+  await assert.rejects(sample(part, '1234'), /1461/);
+  const { verdict } = require('./value-order');
+  assert.throws(() => verdict([{ q: 'E1461' }, { q: 'E1461' }, { q: 'E1461' }], null, () => {}), /1461/);
+});

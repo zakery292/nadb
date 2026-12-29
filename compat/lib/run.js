@@ -56,7 +56,7 @@ class Tally {
   }
 
   /** Count one pair of answers; true when they are the same. */
-  async judge(sql, a, b, where, r, again, read) {
+  async judge(sql, a, b, where, r, again, read, orders) {
     // Fail closed for older generators providing only the combined label.
     if (read === undefined && /(?:^|: )\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)) {
       read = /;\s*(SELECT \* FROM [^;]+)$/i.exec(sql)?.[1];
@@ -74,6 +74,7 @@ class Tally {
     if (this.opt.plant && !d && r.chance(0.1)) await this.plant(sql, a, b, how, where, r, read);
     if (!d) { if (a.error) this.refusedByBoth++; return true; }
     if (d.kind === 'wrong' && again) d.otherPlan = (await again()).some((x) => !compare(a, x, how));
+    if (orders?.length) d.orders = orders.map(x => x.done);
     const { cells, lengths, ...found } = { part: this.part.name, where, sql, ...d };
     if (read) {
       // Audit the old classification without running any confirmation
@@ -82,7 +83,7 @@ class Tally {
       this.fresh.push({ ...found, read, ...(former && { formerly: former.id }) });
       return false;
     }
-    const k = await this.confirmed(reasons(this.part.name, sql, d), sql, a, how);
+    const k = await this.confirmed(d, sql, a, how);
     if (!k) this.fresh.push(found);
     else {
       const list = k.open ? this.open : this.known;
@@ -94,8 +95,11 @@ class Tally {
   /** The first entry that holds: one with `confirm` holds only when MySQL,
    *  asked the statement `confirm` makes of it (written around the MySQL
    *  behaviour the entry names), gives nadb's answer. */
-  async confirmed(list, sql, a, how) {
-    for (const k of list) if (await this.holds(k, sql, a, how)) return k;
+  async confirmed(d, sql, a, how) {
+    // A predicate pattern cannot prove which of the six fixture rows
+    // matched or what the write count should have been.
+    if (this.part.name === 'oneof' && ['wrong', 'digits', 'accepted', 'refused'].includes(d.kind)) return undefined;
+    for (const k of reasons(this.part.name, sql, d)) if (await this.holds(k, sql, a, how)) return k;
     return undefined;
   }
 
@@ -115,7 +119,7 @@ class Tally {
     const [what, spoiled] = spoil(a, r);
     this.planted++;
     const d = compare(spoiled, b, how);
-    const k = d && !read && await this.confirmed(reasons(this.part.name, sql, d), sql, spoiled, how);
+    const k = d && !read && await this.confirmed(d, sql, spoiled, how);
     if (!d) this.missed.push({ what, where, sql, why: 'was not noticed' });
     else if (k) this.excused.push({ what, where, sql, read, id: k.id, fault: !!k.open, why: `would pass as ${k.open ? 'the known fault' : 'allowed'}, "${k.id}"` });
   }
@@ -196,10 +200,11 @@ async function runPart(part, opt) {
         const made = part.next(r, i), q = typeof made === 'string' ? { sql: made } : made;
         // A repeat of a read needs its tables only, not the reads before it.
         if (opt.at && !q.after && !write(q.sql) && i < opt.at[1]) continue;
+        const orders = await part.joinOrders?.(mysql, q.sql);
         const [a, b] = await both(q.sql, q.params);
         say(q.sql, a, b);
         const shown = q.params ? `${q.sql}   -- with ${JSON.stringify(q.params)}` : q.sql;
-        let good = await tally.judge(shown, a, b, `${round}.${i}`, r, plans(mysql, named(q.sql), q.params));
+        let good = await tally.judge(shown, a, b, `${round}.${i}`, r, plans(mysql, named(q.sql), q.params), undefined, orders);
         let changed = write(q.sql);
         for (const look of (good && q.after) || []) {
           const [x, y] = await both(look);

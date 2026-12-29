@@ -26,6 +26,7 @@ const sameButDigits = (c) => c.nadb !== null && c.mysql !== null && bare(c.nadb)
 /** null when both gave the same, else { kind, nadb, mysql } as text, with the
  *  cells that differ and the number of rows when only values do, or the lengths when those do. */
 function compare(a, b, { tol = {}, names = false, close } = {}) {
+  if (a.error === 1461 || b.error === 1461) throw Error('prepared statement limit (1461)');
   if (a.error || b.error) {
     if (a.error && b.error) return a.error === b.error && a.error !== 'no answer' ? null : diff('code', a, b);
     // (With how many columns the one that answered did: a spoiled answer

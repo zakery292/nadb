@@ -46,6 +46,10 @@ async function run(server, one) {
       try {
         let r;
         if (what === 'titles') text = (await c.query({ sql: more, rowsAsArray: true }))[1].map((f) => f.name).join(' | ');
+        else if (what === 'counts') {
+          [r] = await c.query(more);
+          text = 'matched ' + r.affectedRows + ', changed ' + r.changedRows;
+        }
         else if (what.startsWith('prepare ')) { kept[what.slice(8)] = await c.prepare(more); text = 'ok'; }
         else {
           [r] = what.startsWith('execute ') ? await kept[what.slice(8)].execute(more) : await c.query({ sql: what, rowsAsArray: true });

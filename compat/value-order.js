@@ -31,7 +31,7 @@ function histories(e) {
 }
 const { deleted } = require('./lib/after');
 async function one([n, port], part, of) {
-  const c = await mysql.createConnection({ host: '127.0.0.1', port, user: 'root', timezone: 'Z', dateStrings: true, supportBigNumbers: true, bigNumberStrings: true, decimalNumbers: false, rowsAsArray: true }), q = async (s) => (await c.query(s))[0], db = `w_ord_${process.pid}_${part}_${require('crypto').randomBytes(8).toString('hex')}`, out = {};
+  const c = await mysql.createConnection({ host: '127.0.0.1', port, user: 'root', timezone: 'Z', dateStrings: true, supportBigNumbers: true, bigNumberStrings: true, decimalNumbers: false, rowsAsArray: true }), q = async (s) => (await c.query(s))[0], db = require('./lib/gate-db').schema('ord'), out = {};
   await q(`CREATE DATABASE ${db}`); await q(`USE ${db}`);
   for (const mode of ['STRICT_TRANS_TABLES', '']) for (const [ei, e] of only.entries()) for (const [ai, [before, after, values]] of histories(e).entries()) {
     if ((ei + ai) % of !== part) continue;
