@@ -43,6 +43,12 @@ reads everything, passwords for the console included (docs/06, part 6).
   in the directory shows it. Two leaders in one term or lost writes can follow. Start the node with an
   empty directory instead; it gets a copy from the others. One file put back is noticed, except an older
   `hardstate` that lacks only votes from the last 100 ms before a power cut (docs/02, part 5).
+- **`IFNULL`, `COALESCE`, `IF` or `CASE` of a text and a number, compared with a text, can take the wrong rows, in a
+  `DELETE` too.** `DELETE FROM t WHERE IFNULL(name, 0) = 'x'` also deletes the rows where `name` is NULL, at the default settings;
+  MySQL keeps them. MySQL makes the whole expression a text, nadb compares row by row, and the number 0 equals any text that
+  is no number. With `<>` and `NOT IN` it takes too few rows. Until it is repaired give both the same type: `IFNULL(name, '0')`
+  or `COALESCE(name, CAST(i AS CHAR))` are right. With a parameter, `IF(g = 1, ?, i)`, it happens after a change of the table;
+  without one such an `IF` finds too little with `LIKE` and `REGEXP`. Found 29 December 2026, being fixed.
 - **Versions before 0.1.0 can lose confirmed writes: please upgrade,** in the order below. (1) With damaged or
   missing files a node started all the same, as if it had never had what was in them; with another node down or behind,
   confirmed writes were gone without an error (played with real servers: 20 confirmed rows, 3 of 3 runs). It refuses now. (2) When the leading node changed while another node
@@ -99,7 +105,7 @@ reads everything, passwords for the console included (docs/06, part 6).
   `1.50`, puts `9.000000000000000000000000000000` into the text column `o`, MySQL `9.00`; in a number column it is
   right. The other 110 are other values, most of them with `TIME`: `WHERE IF(g = 1, ?, n) = '2024-05-06'` given
   `2024-5-6` finds a row in MySQL and none here. No change of a table is needed for it. Found 29 December 2026, next to be fixed.
-- **Versions before 0.1.0 can write other rows with a prepared statement.** Four ways, fixed (a fifth, with `IF`, is below). If any table
+- **Versions before 0.1.0 can write other rows with a prepared statement.** Four ways, fixed (a fifth, with `IF`, is above). If any table
   was made, altered or dropped between its prepare and its run, a parameter inside `COALESCE`, `IF` or `LEAST` was taken
   as it was sent: `DELETE ... WHERE COALESCE(d, ?) = '2024-05-06'` given `2024-5-6` deleted nothing, MySQL 4 rows, and
   `DELETE ... WHERE IF(g = 1, ?, i) = 0` given `b-7` deleted 4 rows, MySQL refuses it. After `USE` it ran in the new
@@ -154,11 +160,6 @@ reads everything, passwords for the console included (docs/06, part 6).
   `d & 255`, `SIN(d)`, `STDDEV(d)`, `SUM(tm) OVER ()` and `(SELECT MAX(tm) ...) + 0` count with 2024 for `2024-01-31` or 10 for
   `10:00:00`. `d + 0`, `SUM(d)` and comparisons are right. And `SUM(DISTINCT s)` of texts counts `'2'` and `'2.0'` both. Found 29
   December 2026; repaired after 0.1.0.
-- **After a change of its own table, a prepared statement with `IF(g = 1, ?, i)` can take a row too many.** Prepared, then
-  the table altered (also only `ADD COLUMN`), then given a text that is no number: `DELETE ... WHERE IF(g = 1, ?, i) = 'b-7'`,
-  `i` an `INT`, also deleted the row with `i = 0`; so did `CASE` and `IN`. MySQL compares texts there, nadb numbers.
-  Without a change of the table such an `IF` finds too little with `LIKE` and `REGEXP`. Prepare statements again after you
-  change a table. Not repaired yet, found 29 December 2026.
 - **While tables are created, altered or dropped without a pause, a prepared statement can be refused with error 1205.**
   `this node does not have the last change to a table yet; nothing was done, try again` is meant so: nothing was written, a
   transaction stays open, send the statement again. The node waits for the last change of any table, not only of its
