@@ -86,6 +86,48 @@ for answers and groups server refusals even if the error codes differ.
 What it cannot see: a statement both refuse, a mistake both make, and whatever
 no part asks about.
 
+### Checking numeric comparisons
+
+The previous tolerance accepted `1000000000` and `1000000001` as equal in
+an INT or numeric COUNT result. It also missed a last-digit change in a
+DECIMAL presented as a JavaScript number. The driver already preserved
+the BIGINT and DECIMAL string controls. Comparing both protocols on
+0.1.0 and MySQL 8.0.45 confirmed that they returned the full digits for
+`1152921504606846976` and its successor and for adjacent DECIMAL values
+at scale eight. A separate test caught loss of the same large integers
+while constructing prepared parameters in the release check.
+
+For this audit, each pair of answers went through both the comparator
+at `6bf85b5` and its replacement. A hidden difference means the previous
+comparison returned agreement for an answer the new one flagged. No
+such IDs occurred. No answer changed difference category and there
+were no stored floating point cases with distinct bits inside tolerance.
+This counts answers. It does not count additional cells inside an answer
+that already differed.
+
+| Seed | 0.1.0 answers | Repair at `b80289a` | Hidden on either build |
+|---|---:|---:|---:|
+| 1234 | 76,191 | 77,878 | 0 |
+| 1235 | 80,702 | 142,953 | 0 |
+| 1236 | 83,507 | 73,388 | 0 |
+
+These counts include the 45 parts below. Three additional reference
+probes (`fixed-order`, `fixed-generated`, `warnings`) used aggregates
+or conversions internally but returned no qualifying value. The first
+reference run of `moments` was repeated with the time zones loaded.
+Each timed part had 12 seconds with three jobs. Different speeds give
+different sample sizes. All six comparison runs returned 1 for existing
+differences against MySQL. Only the numeric comparison rules are under
+test here.
+
+`ONEOF=all` ran 21,000 rounds per seed. The counts of reported differences
+on 0.1.0 were 4,236, 4,277 and 4,108. On the repair they were 2,713, 2,817
+and 2,708. No ID and SQL pair appeared only on the repair.
+
+```
+--only alters,datenumbers,dates,ends,fixed-views,fixed-unions,fixed-windows,fixed-json,fixed-times,fixed-counter,fixed-clock,fixed-subqueries,fixed-text,fixed-zones,fixed-values,fixed-bytes,fixed-functions,fixed-syntax,fixed-spellings,fixed-written,fixed-checks,fixed-waits,functions,groups,ignore,isolation,jointypes,json,kept,lax,linked,locks,marks,members,moments,names,nesting,numbers,oneof,params,presets,titles,unions,windows,zones
+```
+
 ### Which rules can hide a row after a write?
 
 Before the separate verdict, 26 of 84 entries in `known.js` accepted
