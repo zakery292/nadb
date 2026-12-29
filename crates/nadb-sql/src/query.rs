@@ -10834,6 +10834,14 @@ mod tests {
         }
     }
 
+    /// In JSON_ARRAY_INSERT alone $[0] is not the object itself. (MySQL 8.0.45.)
+    #[test]
+    fn json_array_insert_through_an_object() {
+        let db = Mem::default();
+        let got = q(&db, r#"SELECT JSON_ARRAY_INSERT('{"a": [1, 2]}', '$[0].a[5]', 9), JSON_ARRAY_INSERT('[{"a": [1, 2]}]', '$[0].a[5]', 9), JSON_SET('{"a": [1, 2]}', '$[0].a[5]', 9)"#);
+        assert_eq!(got[0].join(" / "), r#"{"a": [1, 2]} / [{"a": [1, 2, 9]}] / {"a": [1, 2, 9]}"#);
+    }
+
     /// LEFT(s, '2x') and the like read 0 from the text. (All from MySQL 8.0.45.)
     #[test]
     fn an_integer_read_from_a_text() {

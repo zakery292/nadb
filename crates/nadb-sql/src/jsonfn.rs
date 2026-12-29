@@ -1255,6 +1255,10 @@ fn run(f: &str, a: &[Value]) -> Result<Value, String> {
                     },
                     "json_array_insert" => {
                         let Some((Leg::Cell(c), up)) = p.split_last() else { return Err("A path expression is not a path to a cell in an array.".into()) };
+                        // (Here $[0] of an object is not the object itself.)
+                        if seek(&d, up, false).is_empty() {
+                            continue;
+                        }
                         if let Some(J::Arr(l)) = place(&mut d, up) {
                             let i = c.of(l.len()).unwrap_or(0).min(l.len());
                             l.insert(i, v);
