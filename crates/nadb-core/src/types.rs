@@ -117,7 +117,7 @@ pub enum Message {
         /// they can never be rolled back, so a follower may compact them.
         durable: Index,
         /// When the Peacekeeper sent it (its own clock, µs), to be echoed
-        /// (doc nadb/read-lease). On the wire only to a node proven new.
+        /// (docs/16-read-lease.md). On the wire only to a node proven new.
         sent: Option<Micros>,
     },
     /// The entries a follower needs were compacted away on the Peacekeeper:
@@ -178,7 +178,7 @@ pub enum Input {
     Tick,
     Receive { from: NodeId, msg: Message },
     /// The link from `peer` to us ended, or a new one began: what its
-    /// answers proved of the peer's version is forgotten (doc nadb/read-lease).
+    /// answers proved of the peer's version is forgotten (docs/16-read-lease.md).
     LinkReset { peer: NodeId },
     Write { req: RequestId, payload: Vec<u8>, level: Durability },
     /// The driver finished the flush requested by `Output::Flush { seq }`.
@@ -210,7 +210,7 @@ pub enum Output {
     SaveHardState(HardState),
     /// The longest promise this node may have made to a Peacekeeper (µs),
     /// to be read back at the next start (`Node::promised_before`). Must be
-    /// durable before any later output is executed (doc nadb/read-lease).
+    /// durable before any later output is executed (docs/16-read-lease.md).
     SavePromise(Micros),
     /// Write entries to the log (volatile until a flush covers them).
     AppendLog { entries: Vec<Entry> },
@@ -236,7 +236,7 @@ pub enum Output {
 /// The longest election timeout a node may have (--election-ms is refused
 /// past it), so the longest promise any node can have given: what a node
 /// that already has data waits out at a start when its promise is not on
-/// disk or cannot be read (doc nadb/read-lease, b).
+/// disk or cannot be read (docs/16-read-lease.md, b).
 pub const MAX_ELECTION_TIMEOUT: Micros = 30_000_000;
 
 #[derive(Clone, Debug)]

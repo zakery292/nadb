@@ -28,7 +28,7 @@ struct Peer {
     last_heard: Micros,
     /// When we last offered this peer a snapshot (at most one per heartbeat).
     snap_sent_at: Option<Micros>,
-    /// Read lease (doc nadb/read-lease): until when this voter is bound to
+    /// Read lease (docs/16-read-lease.md): until when this voter is bound to
     /// us by an echo of this term (sent + its promise / 2), the newest
     /// `sent` it echoed, and what its answers in this term prove.
     bound_until: Micros,
@@ -142,7 +142,7 @@ pub struct Node {
     /// When we last accepted an Append from a Peacekeeper.
     leader_seen: Option<Micros>,
     /// When this node started: what it promised before is not on disk, so
-    /// it promises again for a whole election timeout (doc nadb/read-lease, b).
+    /// it promises again for a whole election timeout (docs/16-read-lease.md, b).
     started: Micros,
     /// The promise read from disk at the start (0: none), and the one on
     /// disk now. A voter waits out the larger of its own and the old one.
@@ -646,7 +646,7 @@ impl Node {
         (self.started + self.cfg.election_timeout.max(self.promise_before)).saturating_sub(self.now)
     }
 
-    /// Bound by a promise to a Peacekeeper (doc nadb/read-lease): we lead,
+    /// Bound by a promise to a Peacekeeper (docs/16-read-lease.md): we lead,
     /// or took an Append within an election timeout, or started within one.
     /// Meanwhile no vote, real or pre-vote, for anyone else, and no term from
     /// a vote request: the Peacekeeper may be answering reads on that promise.
@@ -665,7 +665,7 @@ impl Node {
         self.majority().saturating_sub(1)
     }
 
-    /// What a read may rest on at `now` (doc nadb/read-lease). Only a
+    /// What a read may rest on at `now` (docs/16-read-lease.md). Only a
     /// Peacekeeper whose own no-op is committed and applied has a lease.
     pub fn read_proof(&self, now: Micros) -> ReadProof {
         if self.role != Role::Leader {

@@ -50,7 +50,7 @@ async function run(name, port, tx, idle) {
   const connect = (n) => mysql.createConnection({ host: '127.0.0.1', port: mysqlPort(n), user: 'root', connectTimeout: 9000 });
   try {
     // (Mixed: all three at once. A new Peacekeeper with only an old witness
-    // proves no read: see the note in nadb/read-lease.)
+    // proves no read: docs/16-read-lease.md, 16.8.)
     start(0); start(2);
     if (old) start(1);
     let k = null;

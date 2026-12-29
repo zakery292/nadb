@@ -1,5 +1,5 @@
 // Answers with no entry of their own from a Peacekeeper that was cut off
-// (P477, P482; the table of answers in nadb/read-lease).
+// (P477, P482; the table of answers in docs/16-read-lease.md).
 //   node scripts/stale-answer-test.js BINARY [PORT] [CASE...]
 // For each case a fresh cluster of three (0, 1 data; 2 witness, default
 // timeouts), the peer traffic through a proxy per direction. Node 0 leads

@@ -1,4 +1,4 @@
-//! The promise a voter gives its Peacekeeper (doc nadb/read-lease, P428):
+//! The promise a voter gives its Peacekeeper (docs/16-read-lease.md, P428):
 //! no vote for anyone else while it runs, also after a restart.
 
 use nadb_core::{Config, HardState, Input, Message, Node, NodeKind, Output};
