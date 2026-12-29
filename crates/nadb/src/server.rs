@@ -3037,7 +3037,9 @@ impl Home {
 
     /// ... and the catalog. None: it cannot be read now.
     pub(crate) fn catalog(&self) -> Option<(u64, Arc<Catalog>)> {
-        let until = Instant::now() + CATALOG_WAIT;
+        // (On a MySQL connection, within its statement's look for a
+        // Peacekeeper: a cut-off one waited 10 s here.)
+        let until = crate::look::until().map_or(Instant::now() + CATALOG_WAIT, |u| u.min(Instant::now() + CATALOG_WAIT));
         while Instant::now() < until {
             if self.catalog_number().is_some() {
                 let g = self.shared.lock().unwrap_or_else(|p| p.into_inner());

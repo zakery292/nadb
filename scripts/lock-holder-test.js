@@ -87,6 +87,11 @@ async function run(name, port, tx, idle) {
     }
     const got = (await a.query("SELECT GET_LOCK('job', 0) AS g"))[0][0].g;
     say(got === 1, `${name}: A has the lock (${got})`);
+    // (Through the port of the one cut off, once thawed: answered by the new
+    // Peacekeeper, which its port still reaches; only peer links are cut.
+    // A node cut off entirely: scripts/no-majority-test.js.)
+    const p = port === 0 && !tx && !idle ? await connect(0) : null;
+    if (p) await p.query('SELECT 1');
     const t0 = Date.now();
     nodes[0].kill('SIGSTOP');
     cut(0, 1); cut(0, 2);
@@ -110,6 +115,14 @@ async function run(name, port, tx, idle) {
     }
     const upd = await within(a.query('UPDATE f.t SET v = 9 WHERE id = 1'), 15000).then(([r]) => `affected ${r.affectedRows}`, (e) => `error ${e.errno || ''} ${e.code || e.message}`.trim());
     say(/^error/.test(upd), `${name}: A's next statement, UPDATE: ${upd}`);
+    if (p) {
+      for (const [what, f] of [['PREPARE', () => p.prepare('SELECT v FROM f.t WHERE id > ?')], ['SELECT', () => p.query('SELECT v FROM f.t')]]) {
+        const t1 = Date.now();
+        const r = await within(f(), 30000).then(() => 'answered', (e) => `${e.errno || e.code}`);
+        say(r === 'answered' && Date.now() - t1 <= 5000, `${name}: ${what} through the former Peacekeeper's port: ${r} after ${Date.now() - t1} ms`);
+      }
+      p.destroy();
+    }
     const v = (await b.query('SELECT v FROM f.t WHERE id = 1'))[0][0].v;
     say(v === 0, `${name}: the row is unchanged: v=${v}`);
     b.end().catch(() => {});

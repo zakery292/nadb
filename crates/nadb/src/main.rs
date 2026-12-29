@@ -499,6 +499,35 @@ pub fn find_leader(c: &[Member]) -> Option<Member> {
 /// then the client hears that it did not run.
 pub static STATEMENT_LIMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(3_000);
 
+/// The look of the statement this thread serves (a MySQL connection's):
+/// since when it has waited for a Peacekeeper without one answering. Every
+/// wait for one below the statement ends at that + STATEMENT_LIMIT_MS: the
+/// search, the retries, the accounts, the catalog. The time a statement runs
+/// on a Peacekeeper that answers is not counted (`answered` moves it on).
+pub mod look {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    thread_local!(static SINCE: Cell<Option<Instant>> = const { Cell::new(None) });
+    /// A statement begins (each of several in one COM_QUERY too).
+    pub fn begin() {
+        SINCE.with(|s| s.set(Some(Instant::now())));
+    }
+    /// A Peacekeeper answered: the look starts again from now.
+    pub fn answered() {
+        SINCE.with(|s| if s.get().is_some() { s.set(Some(Instant::now())) });
+    }
+    pub fn since() -> Option<Instant> {
+        SINCE.with(|s| s.get())
+    }
+    pub fn limit() -> Duration {
+        Duration::from_millis(super::STATEMENT_LIMIT_MS.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    /// Until when a wait for a Peacekeeper may last, None: no statement.
+    pub fn until() -> Option<Instant> {
+        since().map(|s| s + limit())
+    }
+}
+
 /// As find_leader, giving up at `until`. (A paused node still takes the
 /// connection, and answers nothing.)
 pub fn find_leader_until(c: &[Member], until: Option<std::time::Instant>) -> Option<Member> {
@@ -1141,13 +1170,23 @@ impl SqlConn {
     }
 
     fn ask(&mut self, send: impl Fn(&mut Self) -> std::io::Result<String>) -> String {
-        let limit = Duration::from_millis(STATEMENT_LIMIT_MS.load(std::sync::atomic::Ordering::Relaxed));
-        let limit = self.short.take().map_or(limit, |s| s.min(limit));
-        let since = std::time::Instant::now();
+        // (Within the statement's look: what it waited before, for its
+        // accounts or its catalog, counts.)
+        let full = look::limit();
+        let short = self.short.take();
+        let now = std::time::Instant::now();
+        let (since, limit) = match (short, look::since()) {
+            (Some(s), _) => (now, s.min(full)),
+            (None, Some(t)) => (t, full),
+            (None, None) => (now, full),
+        };
         self.until = Some(since + limit);
         self.quiet_limit = limit;
         let r = self.ask_within(since, limit, send);
         self.until = None;
+        if !matches!(field(&r, "error"), Some("no_peacekeeper" | "not_leader" | "timeout" | "connection_lost")) {
+            look::answered();
+        }
         r
     }
 

@@ -2441,7 +2441,7 @@ impl Conn {
     fn accounts(&mut self, wait: bool) -> Result<Option<Vec<Named>>, (u16, String)> {
         // (One statement's limit in all, not one per try: a login with no
         // majority waited 10 s plus a round.)
-        let until = Instant::now() + if wait { Duration::from_millis(crate::STATEMENT_LIMIT_MS.load(Ordering::Relaxed)) } else { Duration::ZERO };
+        let until = if wait { crate::look::until().unwrap_or_else(|| Instant::now() + crate::look::limit()) } else { Instant::now() };
         // Not in the connection's transaction, nor within the time its last
         // SELECT had (max_execution_time): one lost with its leader made
         // every later look fail, and COMMIT never said so (review of d7be548).
@@ -2729,6 +2729,7 @@ impl Conn {
         loop {
             let p = self.io.read()?;
             let Some((&cmd, body)) = p.split_first() else { continue };
+            crate::look::begin();
             // (Statements are asked for themselves (`one`), long data below;
             // to close one needs no account.)
             if !matches!(cmd, 0x01 | 0x03 | 0x17 | 0x18 | 0x19) && !self.still_in(false, true) {
@@ -2956,6 +2957,7 @@ impl Conn {
                 Ok(s) => s,
                 Err(e) => return self.err(1235, "42000", &e),
             };
+            crate::look::begin();
             if !self.one(&s, binary.is_some(), more) {
                 return; // an error ends a multi-statement batch
             }
