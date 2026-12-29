@@ -82,6 +82,8 @@ for answers and groups server refusals even if the error codes differ.
 
   `--allow-open` turns 3 into 0: a gate against new differences. It still
   prints each fault with its count; "0 new" does not mean "the same as MySQL".
+  The verdict on a version comes from the release comparison
+  (`scripts/not-worse.sh`), never from `compare.js --allow-open` alone.
 - `--plant` spoils about every tenth right answer (a value, a row, an error)
   and prints the number excused by each matching rule. A missed spoil
   or an excused spoil of a table read after a write exits with 1, even
