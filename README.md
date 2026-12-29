@@ -52,9 +52,6 @@ reads everything, passwords for the console included (docs/06, part 6).
   `UNIQUE` one too, and duplicates were stored from then on. Fixed, but a lost key does not come back by itself:
   how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
 - **`TIME IN (SELECT text ...)` can find, and delete, rows that are not equal.** It compares as times, MySQL as texts.
-- **A view whose column was renamed or dropped in the table below it is not refused inside a subquery.** The missing
-  name is looked up in the statement around it, so `DELETE FROM q WHERE id IN (SELECT id FROM v WHERE a = 9)` can
-  delete rows of `q` by `q`'s own column `a`. MySQL refuses with 1356. After such a change, make the view again.
 - **Turning one type into another can store a wrong value.** Of 45,570 such writes and `ALTER`s in strict mode, every
   type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
   9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight

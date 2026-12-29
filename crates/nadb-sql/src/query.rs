@@ -4478,7 +4478,7 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
 
 thread_local! {
     /// Values of rows further out that running subqueries hand to theirs.
-    static OUTER_ROWS: std::cell::RefCell<Vec<HashMap<(Option<String>, String), (Value, Option<TextMode>, Option<Kind>)>>> = std::cell::RefCell::new(Vec::new());
+    static OUTER_ROWS: std::cell::RefCell<OuterRows> = std::cell::RefCell::new(Vec::new());
 }
 
 /// The columns named in the subqueries inside `sel` (at any depth, derived
@@ -4525,6 +4525,23 @@ pub(crate) fn select_exprs(sel: &Select) -> Vec<&Expr> {
     v
 }
 
+/// While it lives no row is around what is read (`parser::CTE_CLOSED`).
+struct Alone(OuterRows);
+
+impl Alone {
+    fn new() -> Alone {
+        Alone(OUTER_ROWS.with(|o| o.take()))
+    }
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        OUTER_ROWS.with(|o| *o.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
+type OuterRows = Vec<HashMap<(Option<String>, String), (Value, Option<TextMode>, Option<Kind>)>>;
+
 /// `sel` with the outer row's columns put in its derived tables' queries
 /// (innermost first; a query with derived tables of its own is bound only
 /// in those); true if any was. Such a table is not shared with the other
@@ -4536,7 +4553,8 @@ fn bind_derived(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session, outer
     for (at, t) in b.from.iter_mut().chain(b.joins.iter_mut().map(|j| &mut j.table)).enumerate() {
         let lateral = t.lateral;
         let Some(sub) = t.sub.as_mut() else { continue };
-        let further = |q: Option<&str>, n: &str| if lateral && lateral::sibling(&tables[..at], q, n, cat, s) { None } else { outer(q, n) };
+        let closed = t.shared.is_some_and(|id| id & crate::parser::CTE_CLOSED != 0);
+        let further = |q: Option<&str>, n: &str| if closed || lateral && lateral::sibling(&tables[..at], q, n, cat, s) { None } else { outer(q, n) };
         let outer: &dyn Fn(Option<&str>, &str) -> Option<Value> = &further;
         let (mut q, mut c) = bind_derived(sub, cat, rd, s, outer, modes, ids)?;
         if let Some(own) = recursive_self(&q) {
@@ -5570,12 +5588,14 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         let block = explain::derived(t);
         let names = t.cols.take();
         let (keys, on) = runs.as_mut().map(|r| (std::mem::take(&mut r.keys), r.on.clone())).unzip();
+        let alone = t.shared.filter(|id| id & crate::parser::CTE_CLOSED != 0).map(|_| Alone::new());
         let rs = match (runs, recursive_self(&sub)) {
             (Some(r), _) => Ok(r.rs),
             (_, Some(own)) => recursive(&sub, &own, names.as_deref(), cat, rd, ctx, s),
             _ => select(&sub, cat, rd, ctx, s),
         };
         ctx.modes = saved;
+        drop(alone);
         let mut rs = rs?;
         if names.as_ref().is_some_and(|n| n.len() != rs.columns.len()) {
             return Err("In definition of view, derived table or common table expression, SELECT list and column names list have different column counts".into());
@@ -8150,6 +8170,9 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
         }
         Show::Columns { table, full } => {
             let t = table_of(table)?;
+            if let Some(e) = cat.views.get(&format!("{}.{}", table.db.as_ref().unwrap_or(&s.database), table.name)).and_then(|v| crate::views::trouble(v, cat, s)) {
+                return Err(e);
+            }
             let shown = crate::describe::columns(cat, &t).0;
             let rows = t
                 .columns
@@ -10474,6 +10497,70 @@ mod tests {
         assert!(matches!(kind("SELECT COALESCE(n, 0) FROM b"), Some(Kind::Dec { scale: 0, .. })));
         assert!(!matches!(kind("SELECT COALESCE(n, n) FROM b"), Some(Kind::Dec { .. })));
         assert!(matches!(kind("SELECT n FROM b UNION ALL SELECT CAST(0 AS SIGNED)"), Some(Kind::Dec { scale: 0, .. })));
+    }
+
+    #[test]
+    fn a_view_whose_column_is_gone_is_not_read_from_outside() {
+        let mut db = Mem::default();
+        for sql in ["CREATE TABLE p (id INT PRIMARY KEY, v INT)", "CREATE TABLE q (id INT PRIMARY KEY, v INT)", "INSERT INTO p VALUES (1, 1), (2, 2)", "INSERT INTO q VALUES (1, 5), (2, 6)",
+            "CREATE VIEW item AS SELECT id, v FROM p", "CREATE VIEW cond AS SELECT id FROM p WHERE v > 0", "CREATE VIEW deep AS SELECT x.id FROM p x WHERE EXISTS (SELECT 1 FROM q WHERE q.id = x.id AND x.v > 0)",
+            "CREATE VIEW over AS SELECT id FROM cond", "CREATE VIEW fine AS SELECT id + 1 n, COUNT(*) c FROM (SELECT id FROM p UNION SELECT id FROM q ORDER BY id) d GROUP BY n HAVING c > 0 ORDER BY n",
+            "CREATE VIEW side AS SELECT q.id, l.m FROM q JOIN LATERAL (SELECT MAX(p.id) m FROM p WHERE p.id <= q.id) l ON l.m = q.id"] {
+            run(&mut db, sql).unwrap();
+        }
+        run(&mut db, "ALTER TABLE p RENAME COLUMN v TO w").unwrap();
+        for of in ["item", "cond", "deep", "over"] {
+            for sql in [format!("SELECT * FROM {}", of), format!("SELECT id FROM q WHERE id IN (SELECT id FROM {})", of), format!("SELECT id FROM q WHERE EXISTS (SELECT 1 FROM {} i WHERE i.id = q.id)", of)] {
+                assert!(q_err(&db, &sql).contains("references invalid table"), "{}: {}", sql, q_err(&db, &sql));
+            }
+            for sql in [format!("DELETE FROM q WHERE id IN (SELECT id FROM {})", of), format!("UPDATE q SET v = 9 WHERE id IN (SELECT id FROM {})", of)] {
+                let e = run(&mut db, &sql).map(|_| ()).unwrap_err();
+                assert!(e.contains("references invalid table"), "{}: {}", sql, e);
+            }
+        }
+        for of in ["fine", "side", "q"] {
+            q(&db, &format!("SELECT * FROM {}", of));
+        }
+    }
+
+    #[test]
+    fn a_column_in_a_view_stays_the_one_of_its_table() {
+        let mut db = Mem::default();
+        for sql in ["CREATE TABLE p (id INT PRIMARY KEY, v INT)", "CREATE TABLE r (id INT PRIMARY KEY, v INT, x INT)", "INSERT INTO p VALUES (1, 1), (2, 0)", "INSERT INTO r VALUES (1, 0, 1), (2, 1, 0)",
+            "CREATE VIEW mine AS SELECT id FROM r WHERE id IN (SELECT id FROM p WHERE v > 0)", "CREATE VIEW outer_one AS SELECT id FROM r WHERE id IN (SELECT id FROM p WHERE x > 0)",
+            "CREATE VIEW called AS SELECT d.`v + 1` n, `x + 1` FROM (SELECT v + 1, x + 1 FROM r) d"] {
+            run(&mut db, sql).unwrap();
+        }
+        let all = |db: &Mem| [q(db, "SELECT * FROM mine"), q(db, "SELECT * FROM outer_one"), q(db, "SELECT * FROM called ORDER BY n")];
+        let was = all(&db);
+        assert_eq!((was[0].as_slice(), was[1].as_slice()), (&[vec!["1".to_string()]][..], &[vec!["1".to_string()]][..]));
+        // p has an x now too, and it is another one.
+        run(&mut db, "ALTER TABLE p ADD COLUMN x INT DEFAULT 1").unwrap();
+        assert_eq!(all(&db), was);
+        // p has no v any more; r's is not taken for it.
+        run(&mut db, "ALTER TABLE p RENAME COLUMN v TO w").unwrap();
+        assert!(q_err(&db, "SELECT * FROM mine").contains("references invalid table"));
+        assert_eq!(q(&db, "SHOW CREATE VIEW mine")[0][1].matches("WHERE v > 0").count(), 1);
+    }
+
+    #[test]
+    fn a_with_query_does_not_see_the_statement_after_it() {
+        let mut db = Mem::default();
+        for sql in ["CREATE TABLE p (id INT PRIMARY KEY, z INT)", "CREATE TABLE r (id INT PRIMARY KEY, v INT)", "INSERT INTO p VALUES (1, 1), (2, 2)", "INSERT INTO r VALUES (1, 1), (2, 1), (3, 2)"] {
+            run(&mut db, sql).unwrap();
+        }
+        let deep = "WITH c AS (SELECT id FROM r WHERE EXISTS (SELECT 1 FROM r x WHERE x.id = r.id AND x.v = z))";
+        for with in ["WITH c AS (SELECT id FROM r WHERE z = 1)", "WITH c AS (SELECT id FROM r WHERE p.z = 1)", deep] {
+            assert!(q_err(&db, &format!("{} SELECT id FROM p WHERE id IN (SELECT id FROM c)", with)).contains("nknown column"), "{}", with);
+            for then in ["DELETE FROM p", "UPDATE p SET z = 9"] {
+                let e = run(&mut db, &format!("{} {} WHERE id IN (SELECT id FROM c)", with, then)).map(|_| ()).unwrap_err();
+                assert!(e.contains("nknown column"), "{} {}: {}", with, then, e);
+            }
+        }
+        // One in the subquery sees the row around that.
+        assert_eq!(q(&db, "SELECT id FROM p WHERE id IN (WITH c AS (SELECT id FROM r WHERE z = 1) SELECT id FROM c)"), [["1"]]);
+        assert_eq!(q(&db, "SELECT p.id, l.m FROM p, LATERAL (WITH c AS (SELECT MAX(id) m FROM r WHERE r.v = p.z) SELECT m FROM c) l ORDER BY 1"), [["1", "2"], ["2", "3"]]);
+        assert_eq!(q(&db, "SELECT id FROM p WHERE EXISTS (WITH c AS (SELECT id FROM r WHERE r.id = p.id) SELECT * FROM c) ORDER BY id"), [["1"], ["2"]]);
     }
 
     #[test]

@@ -212,7 +212,7 @@ impl Parser<'_> {
 
     /// `l op ANY (SELECT ...)`, from the SELECT on.
     pub(super) fn quantified(&mut self, op: &str, l: Expr, all: bool) -> R<Expr> {
-        let sel = self.select()?;
+        let sel = self.subquery()?;
         self.expect_sym(")")?;
         if op == "=" && !all || op == "<>" && all {
             return self.in_subquery(l, sel, all);

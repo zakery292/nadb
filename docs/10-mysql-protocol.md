@@ -944,6 +944,16 @@ Other than MySQL:
 - A user variable holding a number has no strength beside texts: `u =
   CONCAT(@n)` is answered where MySQL says 1267. `d > @v` (all but `=`) with a
   text that is no date is 1525 (MySQL compares it as it would a column's text).
+- A view keeps for each column in it the table that had it at CREATE VIEW, as MySQL. When
+  the table or the column is gone, everything that uses the view is refused with 1356,
+  SHOW COLUMNS and DESCRIBE too, and information_schema.COLUMNS has no row for it. (MySQL
+  has 1054 where the column stands in the view's own ON.) A view made by a version before
+  this does not know its columns' tables: a name in a subquery in it is still looked up at
+  each use, so after a column is added, renamed or dropped make such a view again.
+- A `WITH` before a statement does not see that statement's tables. Still wrong: a `WITH`
+  inside a subquery, read in a subquery of that one, sees the tables between the two
+  (`... IN (WITH c AS (SELECT id FROM r WHERE z = 1) SELECT id FROM p WHERE id IN (SELECT
+  id FROM c))` takes `p.z`; MySQL: 1054).
 - A view's own constants take the collation of the connection that reads it
   (MySQL: of the one that made it).
 - What a column of a derived table, or a function nadb does not know the collation

@@ -212,7 +212,8 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
             }
             data.entry("tables").or_default().push([s("def"), s(db), s(name), s("VIEW")].into_iter().chain(std::iter::repeat_n(null.clone(), 16)).chain([s("VIEW")]).collect());
         }
-        if t.id >= BASE {
+        // (Of a view that cannot be read no column is told, as MySQL.)
+        if t.id >= BASE || view.is_some_and(|v| crate::views::trouble(v, cat, &crate::exec::Session { database: db.to_string(), ..Default::default() }).is_some()) {
             continue;
         }
         let (shown, table_collation) = crate::describe::columns(cat, t);

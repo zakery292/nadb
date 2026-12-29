@@ -68,6 +68,8 @@ pub struct Parser<'a> {
     places: u64,
     /// The WITH names in scope, innermost last.
     ctes: Vec<Cte>,
+    /// How many queries around what is read see the rows around them.
+    asked: usize,
     /// Where the statement began, and whether it says SQL_CALC_FOUND_ROWS.
     begin: usize,
     calc: bool,
@@ -108,6 +110,10 @@ pub(crate) fn next_cte_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
+
+/// In its number: the WITH stands before the whole statement, not in a
+/// subquery or after LATERAL. No row is around its query, wherever its name is read.
+pub(crate) const CTE_CLOSED: u64 = 1 << 63;
 
 /// What a recursive WITH query names itself as, inside: a held table.
 pub const CTE_SELF: &str = "\u{1}cte:";
@@ -160,7 +166,7 @@ type R<T> = Result<T, ParseError>;
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
-        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, db: None, three: false, told_db: false, own: false, ctes: Vec::new(), begin: 0, calc: false, said_id: false, params: &[], variables: &[], titles: Vec::new() })
+        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, db: None, three: false, told_db: false, own: false, ctes: Vec::new(), asked: 0, begin: 0, calc: false, said_id: false, params: &[], variables: &[], titles: Vec::new() })
     }
 
     /// Its statements are read for a session whose database is `db` ("": none).
@@ -564,7 +570,7 @@ impl<'a> Parser<'a> {
         }
         if matches!(self.peek(), Tok::Sym("(")) && self.query_in_brackets() {
             self.bump();
-            let sub = self.select()?;
+            let sub = if lateral { self.subquery()? } else { self.select()? };
             self.expect_sym(")")?;
             self.eat_kw("AS");
             let name = match self.peek() {
@@ -594,6 +600,15 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(t)
+    }
+
+    /// A query in an expression, or after LATERAL: the rows around it can be
+    /// named in it.
+    fn subquery(&mut self) -> R<Select> {
+        self.asked += 1;
+        let r = self.select();
+        self.asked -= 1;
+        r
     }
 
     fn select_paren(&mut self) -> R<Select> {
@@ -640,7 +655,7 @@ impl<'a> Parser<'a> {
                 if used && body.union.is_empty() {
                     return self.err(format!("Recursive Common Table Expression '{}' should contain a UNION", name));
                 }
-                let id = next_cte_id();
+                let id = next_cte_id() | if self.asked == 0 { CTE_CLOSED } else { 0 };
                 self.ctes.push(Cte { id, name, cols, body: Some(body), used });
                 if !self.eat_sym(",") {
                     break;
@@ -2876,7 +2891,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("IN") {
             self.expect_sym("(")?;
             if self.query_at(0) {
-                let sel = self.select()?;
+                let sel = self.subquery()?;
                 self.expect_sym(")")?;
                 return self.in_subquery(l, sel, not);
             }
@@ -3061,7 +3076,7 @@ impl<'a> Parser<'a> {
             Tok::Num(_) | Tok::Str(_) => Ok(Expr::Lit(self.literal()?)),
             Tok::Sym("(") if self.query_at(1) => {
                 self.bump();
-                let sel = self.select()?;
+                let sel = self.subquery()?;
                 self.expect_sym(")")?;
                 let e = Expr::Subquery(Box::new(sel));
                 self.rows += rows::unread(&e);
@@ -3070,7 +3085,7 @@ impl<'a> Parser<'a> {
             Tok::Word(w) if w.eq_ignore_ascii_case("EXISTS") && matches!(self.peek_at(1), Tok::Sym("(")) && self.query_at(2) => {
                 self.bump();
                 self.bump();
-                let sel = self.select()?;
+                let sel = self.subquery()?;
                 self.expect_sym(")")?;
                 Ok(Expr::Exists(Box::new(sel)))
             }

@@ -193,4 +193,9 @@ module.exports = {
     steps: all('CREATE TABLE t (id INT PRIMARY KEY, a INT)', 'CREATE VIEW v AS SELECT id, COUNT(*) c FROM t GROUP BY id', 'SELECT VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE()', 'SHOW COLUMNS FROM v') },
   'titles-under-ansi-quotes': { claim: 'differs', title: 'sql_mode ANSI_QUOTES: "a" + 1 is headed `a` + 1', why: 'A program that reads an answer by its titles, or a query around it that names the column, does not find it.',
     steps: all('CREATE TABLE t (a INT)', "SET sql_mode = 'ANSI_QUOTES'", ['A', 'titles', 'SELECT "a" + 1 FROM t'], 'SELECT COUNT(*) FROM (SELECT "a" + 1 FROM t) q WHERE `"a" + 1` = 2') },
+  'view-whose-column-is-gone': { claim: 'same', title: 'A view whose column was renamed is refused, also in a subquery of UPDATE and DELETE',
+    why: "nadb looked for the missing name in the statement around the view: the DELETE below emptied q by q's own column v. A WITH before a statement could see into it in the same way (steps 11 and 12). Now both answer the same.",
+    steps: all('CREATE TABLE p (id INT PRIMARY KEY, v INT)', 'CREATE TABLE q (id INT PRIMARY KEY, v INT)', 'INSERT INTO p VALUES (1, 1), (2, 2)', 'INSERT INTO q VALUES (1, 5), (2, 6)', 'CREATE VIEW pc AS SELECT id FROM p WHERE v > 0', 'ALTER TABLE p RENAME COLUMN v TO w',
+      'SELECT id FROM q WHERE id IN (SELECT id FROM pc)', 'UPDATE q SET v = 9 WHERE id IN (SELECT id FROM pc)', 'DELETE FROM q WHERE id IN (SELECT id FROM pc)', 'DESCRIBE pc',
+      'WITH c AS (SELECT id FROM p WHERE v = 5) UPDATE q SET v = 9 WHERE id IN (SELECT id FROM c)', 'WITH c AS (SELECT id FROM p WHERE v = 5) DELETE FROM q WHERE id IN (SELECT id FROM c)', 'SELECT * FROM q ORDER BY id') },
 };

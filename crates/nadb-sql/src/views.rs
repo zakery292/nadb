@@ -76,6 +76,15 @@ impl View {
         let db = name.split_once('.').map_or("", |x| x.0);
         let mut left = stars.iter();
         let select = unstar(&parse_select(text, db)?, &mut |_, _| left.next().cloned().ok_or_else(|| "its columns cannot be read".to_string()))?;
+        // (After the `*`: the table of each column. None: a view made before
+        // that was kept.)
+        let select = match left.next() {
+            None => select,
+            Some(homes) => {
+                let mut at = homes.iter();
+                each_column(&select, &mut |_, n| at.next().filter(|h| !h.0.is_empty() && h.1 == n).map(|h| h.0.clone()))?
+            }
+        };
         // (Its key's name is one that no text can say: lexer.rs.)
         let own = shape.rfind("`\u{1}k`").map_or(shape.to_string(), |i| format!("{}`\u{4}{}", &shape[..i], &shape[i + 2..]));
         let Some(Stmt::CreateTable(ct)) = crate::parse_script(&own).map_err(|e| e.to_string())?.into_iter().next().map(|p| p.stmt) else {
@@ -92,7 +101,9 @@ impl View {
     }
 
     /// Version, two flags, then texts by length: definer, SELECT, columns,
-    /// and for each `*` how many columns and (table, column) of each.
+    /// for each `*` how many columns and (table, column) of each, and so the
+    /// table of each column that is written (`homes`; not read by a version
+    /// before it).
     fn encode(&self) -> Vec<u8> {
         // (Version 3: and the check option, the algorithm.)
         let check = match self.check {
@@ -184,6 +195,9 @@ impl View {
                 return Err(self.broken());
             }
         }
+        if lost(&self.select, &mut Vec::new(), cat, s) {
+            return Err(self.broken());
+        }
         if cat.temporary.is_empty() {
             return Ok(self.select.clone());
         }
@@ -196,6 +210,179 @@ impl View {
             }))
         })
     }
+}
+
+/// What a query reads: each table by its name there, and its columns (None:
+/// not known here).
+type Scope = Vec<(String, Option<Vec<String>>)>;
+
+fn columns_of(t: &TableRef, cat: &Catalog, s: &Session) -> Option<Vec<String>> {
+    if let Some(sub) = &t.sub {
+        return t.cols.clone().or_else(|| sub.items.iter().all(|i| matches!(i, SelItem::Expr(..))).then(|| sub.items.iter().map(title).collect()));
+    }
+    let full = full_name(t, s);
+    let def = cat.tables.get(&crate::temporary::hidden(&full)).or_else(|| cat.tables.get(&full)).or_else(|| view_of(cat, &full).map(|v| &v.def))?;
+    Some(def.columns.iter().map(|c| c.name.clone()).collect())
+}
+
+fn is(n: &str, all: &[String]) -> bool {
+    all.iter().any(|c| c.eq_ignore_ascii_case(n))
+}
+
+/// Does a view's SELECT name a column that is gone? (Looked for where the
+/// view stands, it was found in the query around it: DELETE ... WHERE id IN
+/// (SELECT id FROM v) deleted by a column of the wrong table.) `scopes`: what
+/// each query around `q` reads.
+fn lost(q: &Select, scopes: &mut Vec<Scope>, cat: &Catalog, s: &Session) -> bool {
+    let mut mine = Scope::new();
+    for t in q.from.iter().chain(q.joins.iter().map(|j| &j.table)) {
+        if let Some(sub) = &t.sub {
+            let around = scopes.len();
+            scopes.extend(t.lateral.then(|| mine.clone()));
+            let bad = lost(sub, scopes, cat, s);
+            scopes.truncate(around);
+            if bad {
+                return true;
+            }
+        }
+        mine.push((binding(t), columns_of(t, cat, s)));
+    }
+    scopes.push(mine);
+    let titles: Vec<String> = q.items.iter().map(title).collect();
+    let items = q.items.iter().filter_map(|i| if let SelItem::Expr(e, _) = i { Some(e) } else { None });
+    let read = items.chain(q.joins.iter().flat_map(|j| j.ons())).chain(&q.filter).map(|e| (e, false));
+    // (There an item's name does as well.)
+    let after = q.group_by.iter().chain(&q.having).chain(q.order_by.iter().map(|o| &o.0)).map(|e| (e, true));
+    let bad = read.chain(after).any(|(e, named)| {
+        let (mut names, mut subs) = (Vec::new(), Vec::new());
+        walk(e, &mut |x| match x {
+            Expr::Col(t, n) if !n.starts_with('@') => names.push((t, n)),
+            Expr::Subquery(q) | Expr::Exists(q) => subs.push(q),
+            _ => {}
+        });
+        names.iter().any(|(t, n)| {
+            // (What USING compares stands for one of several tables.)
+            let of = t.as_ref().filter(|t| !t.starts_with(crate::parser::USING_LEFT));
+            !(named && t.is_none() && is(n, &titles))
+                && !scopes.iter().flatten().any(|(b, all)| of.is_none_or(|t| crate::fullname::called(b, t)) && all.as_ref().is_none_or(|all| is(n, all)))
+        }) || subs.iter().any(|q| lost(q, scopes, cat, s))
+    });
+    scopes.pop();
+    bad || q.union.iter().any(|(_, m)| lost(m, scopes, cat, s))
+}
+
+/// Writes at each column of a view's SELECT the table that has it now, as
+/// MySQL does at CREATE VIEW: in `WHERE id IN (SELECT id FROM p WHERE v > 0)`
+/// v stays p's, and is gone when p has none, whatever other table around it
+/// has a v. (What several have, or cannot be told, stays as it is written.)
+fn bind(q: &mut Select, scopes: &mut Vec<Scope>, cat: &Catalog, s: &Session) {
+    let mut mine = Scope::new();
+    for t in q.from.iter_mut().chain(q.joins.iter_mut().map(|j| &mut j.table)) {
+        let columns = columns_of(t, cat, s);
+        if let Some(sub) = &mut t.sub {
+            let around = scopes.len();
+            scopes.extend(t.lateral.then(|| mine.clone()));
+            bind(sub, scopes, cat, s);
+            scopes.truncate(around);
+        }
+        mine.push((binding(t), columns));
+    }
+    scopes.push(mine);
+    let titles: Vec<String> = q.items.iter().map(title).collect();
+    let mut one = |e: &mut Expr, named: bool| {
+        let was = e.clone();
+        *e = map_cols(e, &mut |t, n| {
+            if t.is_some() || n.starts_with('@') || named && is(n, &titles) {
+                return None;
+            }
+            let at = scopes.iter().rposition(|of| of.iter().any(|(_, all)| all.as_ref().is_none_or(|all| is(n, all))))?;
+            let mut has = scopes[at].iter().filter(|(_, all)| all.as_ref().is_none_or(|all| is(n, all)));
+            let (Some((b, Some(_))), None) = (has.next(), has.next()) else { return None };
+            let same = scopes[at..].iter().flatten().filter(|(x, _)| x.eq_ignore_ascii_case(b)).count();
+            (same == 1).then(|| Expr::Col(Some(b.clone()), n.into()))
+        });
+        *e = window::replace(e, &mut |x| {
+            let mut sub = |q: &Select| {
+                let mut q = q.clone();
+                bind(&mut q, scopes, cat, s);
+                Box::new(q)
+            };
+            match x {
+                Expr::Subquery(q) => Some(Expr::Subquery(sub(q))),
+                Expr::Exists(q) => Some(Expr::Exists(sub(q))),
+                _ => None,
+            }
+        });
+        *e != was
+    };
+    for (i, it) in q.items.iter_mut().enumerate() {
+        if let SelItem::Expr(e, name) = it {
+            // (It is called what was written.)
+            if one(e, false) && name.is_none() && !matches!(e, Expr::Col(..)) {
+                *name = Some(titles[i].clone());
+            }
+        }
+    }
+    for e in q.joins.iter_mut().flat_map(|j| j.ons_mut()).chain(q.filter.iter_mut()) {
+        one(e, false);
+    }
+    for e in q.group_by.iter_mut().chain(q.having.iter_mut()).chain(q.order_by.iter_mut().map(|o| &mut o.0)) {
+        one(e, true);
+    }
+    scopes.pop();
+    for (_, m) in q.union.iter_mut() {
+        bind(m, scopes, cat, s);
+    }
+}
+
+/// `sel` with each column in it changed by `f`, in one order always.
+fn each_column(sel: &Select, f: &mut dyn FnMut(Option<&str>, &str) -> Option<String>) -> Result<Select, String> {
+    each_select(sel, &mut |q| {
+        let titles: Vec<String> = q.items.iter().map(title).collect();
+        let mut one = |e: &mut Expr| {
+            let mut any = false;
+            *e = map_cols(e, &mut |t, n| {
+                let b = f(t, n)?;
+                any = true;
+                Some(Expr::Col(Some(b), n.into()))
+            });
+            any
+        };
+        for (i, it) in q.items.iter_mut().enumerate() {
+            if let SelItem::Expr(e, name) = it {
+                if one(e) && name.is_none() && !matches!(e, Expr::Col(..)) {
+                    *name = Some(titles[i].clone());
+                }
+            }
+        }
+        for e in q.joins.iter_mut().flat_map(|j| j.ons_mut()).chain(q.filter.iter_mut()).chain(q.group_by.iter_mut()).chain(q.having.iter_mut()).chain(q.order_by.iter_mut().map(|o| &mut o.0)) {
+            one(e);
+        }
+        Ok(())
+    })
+}
+
+/// The table of each column of `sel` ("": as it is written), and its name.
+fn homes(sel: &Select, cat: &Catalog, s: &Session) -> Result<Vec<(String, String)>, String> {
+    let (mut bound, mut out) = (sel.clone(), Vec::new());
+    bind(&mut bound, &mut Vec::new(), cat, s);
+    each_column(&bound, &mut |t, n| {
+        out.push((t.unwrap_or("").to_string(), n.to_string()));
+        None
+    })?;
+    let mut at = out.iter_mut();
+    each_column(sel, &mut |t, _| {
+        if let (Some(_), Some(home)) = (t, at.next()) {
+            home.0.clear();
+        }
+        None
+    })?;
+    Ok(out)
+}
+
+/// Why the view cannot be read, if so.
+pub fn trouble(v: &View, cat: &Catalog, s: &Session) -> Option<String> {
+    v.query(cat, s).and_then(|q| expand_at(&q, cat, s, 1)).err().map(|_| v.broken())
 }
 
 /// What an item is called.
@@ -353,7 +540,8 @@ fn expand_at(sel: &Select, cat: &Catalog, s: &Session, depth: usize) -> Result<S
         if let Some(h) = t.hints.first() {
             return Err(format!("Key '{}' doesn't exist in table '{}'", h, crate::fullname::shown(t.alias.as_deref().unwrap_or(&t.name))));
         }
-        let q = expand_at(&v.query(cat, s)?, cat, s, depth + 1)?;
+        // (The one that is named is told, not one below it.)
+        let q = expand_at(&v.query(cat, s)?, cat, s, depth + 1).map_err(|e| if e.starts_with("View '") { v.broken() } else { e })?;
         let binding = t.alias.clone().unwrap_or_else(|| t.name.clone());
         Ok(Some(TableRef { db: None, name: binding.clone(), alias: Some(binding), sub: Some(Box::new(q)), cols: Some(v.def.columns.iter().map(|c| c.name.clone()).collect()), shared: None, lateral: false, hints: Vec::new() }))
     })?;
@@ -578,6 +766,7 @@ pub fn create(cv: &CreateView, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
         stars.push(star(q, of, &without, s)?);
         Ok(stars.last().cloned().unwrap_or_default())
     })?;
+    stars.push(homes(&sel, &without, s)?);
     let mut shaped = sel.clone();
     shaped.limit = Some(0);
     shaped.offset = 0;
