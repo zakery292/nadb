@@ -804,7 +804,15 @@ impl Infer<'_> {
             let asked = std::mem::take(&mut self.asked);
             let mut out: Vec<Expr> = a[..k].iter().map(|e| settle(self, e, Ty::Int)).collect();
             self.asked = asked;
-            out.extend(self.together(&a[k..].iter().collect::<Vec<_>>(), none, at, of));
+            // A text column after a COALESCE marker contributes to
+            // its type even if the first column was numeric.
+            if n == "coalesce" && a.iter().any(|x| matches!(x, Expr::Col(..)) && self.ty(x, of) == Ty::Text) {
+                out.extend(a[k..].iter().map(|x| if marked(x).is_some() {
+                    self.stays(x, Ty::Text, At::Branch, of)
+                } else { self.settle(x, None, at, of) }));
+            } else {
+                out.extend(self.together(&a[k..].iter().collect::<Vec<_>>(), none, at, of));
+            }
             // (Its answer is the first one, whatever the other is.)
             if let Some(p) = marked(&a[0]).filter(|_| n == "nullif").and_then(|i| self.out.get_mut(i)) {
                 p.beside = false;

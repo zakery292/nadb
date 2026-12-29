@@ -856,6 +856,15 @@ fn a_day(v: &Value) -> Option<i64> {
 pub const FIT: &str = "as date";
 /// The third argument of FIT distinguishes a text bound from a stored date.
 pub const RANGE_TEXT: &str = "text in a range";
+/// Packed TIME uses six bits each for minutes and seconds and 24
+/// low bits for microseconds.
+pub(crate) fn packed_clock(s: &str) -> Option<(i64, String)> {
+    let t = Dt::parse_all(s)?.0.t;
+    let seconds = t / 1_000_000;
+    let hms = (seconds / 3600 << 12) | (seconds / 60 % 60 << 6) | (seconds % 60);
+    Some(((hms << 24) + t % 1_000_000, time_text(t, 6)))
+}
+
 pub const RANGE_MOMENT: &str = "range moment";
 /// Take the day alone (no date gives the zero date or NULL).
 pub const DAY_ONLY: &str = "day";
@@ -980,7 +989,9 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         let fsp = arg(1).as_i128().map(|f| f as u8);
         let how = if let Value::Text(t) = arg(2) { t.as_str() } else { "" };
         let zero = !arg(0).is_null() && (!arg(2).is_null() && how != DAY_OR_NULL || !matches!(arg(0), Value::Text(_)));
-        let mut d = fit(arg(0), fsp);
+        let mut d = if how == RANGE_MOMENT && text(0).as_deref() == Some("00:00:00") {
+            Some(zero_date(fsp))
+        } else { fit(arg(0), fsp) };
         if d.is_none() && (how == RANGE_MOMENT || how == RANGE_TEXT && crate::rare::zeros() & crate::session::ZERO_IN_DATE != 0) {
             // A partial day already present in a column retains its place
             // in the range, even under a stricter connection mode.

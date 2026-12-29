@@ -31,6 +31,21 @@ pub(super) fn string_arg(x: &Expr, sources: &Sources) -> Expr {
     if matches!(k, Of::Bits(_)) { made(x.clone(), k, Of::Text) } else { x.clone() }
 }
 
+pub(super) fn unstable_case(e: &Expr, sources: &Sources) -> bool {
+    let Expr::Case { arms, otherwise, .. } = about::column(e) else { return false };
+    let (mut bits, mut moment) = (false, false);
+    for v in arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()) {
+        if matches!(of(v, sources), Of::Bits(_)) {
+            bits = true;
+        } else if matches!(v, Expr::Cast { e, .. } if matches!(**e, Expr::Lit(_))) && date_kind(v, sources).is_some() {
+            moment = true;
+        } else {
+            return false;
+        }
+    }
+    bits && moment
+}
+
 pub(crate) fn is_year(e: &Expr, sources: &Sources) -> bool {
     of(e, sources) == Of::Year
 }
@@ -193,6 +208,21 @@ fn rewrite(e: &Expr, sources: &Sources) -> Expr {
     if let Expr::Func(n, a) = e {
         if n == "nullif" && a.len() == 2 && matches!(of(&a[0], sources), Of::Date | Of::DateTime(_) | Of::Time(_)) {
             let (x, y) = (on(&a[0]), on(&a[1]));
+            // With a constant day against a TIME column MySQL caches the
+            // constant as a packed clock, also returned by NULLIF.
+            if let Expr::Cast { e, ty } = &x {
+                let column = matches!(y, Expr::Col(..)) || matches!(&y, Expr::Func(f, _) if f == crate::eval::AS_COLUMN)
+                    || matches!(&y, Expr::Cast { e, .. } if matches!(**e, Expr::Lit(Lit::Null)));
+                if column && !ty.starts_with("time") && matches!(of(&a[1], sources), Of::Time(_)) {
+                    if let Expr::Lit(Lit::Str(s)) = &**e {
+                        if let Some((packed, clock)) = crate::dates::packed_clock(s) {
+                            let clock = Expr::Cast { e: Box::new(Expr::Lit(Lit::Str(clock))), ty: "time(6)".into() };
+                            let same = Expr::Binary("=".into(), Box::new(clock), Box::new(y));
+                            return Expr::Func("if".into(), vec![same, Expr::Lit(Lit::Null), Expr::Lit(Lit::Num(packed.to_string()))]);
+                        }
+                    }
+                }
+            }
             let same = Expr::Binary("=".into(), Box::new(x.clone()), Box::new(y));
             let either = |x: Expr, y: Expr| Expr::Func("if".into(), vec![same.clone(), x, y]);
             let text = Expr::Func(n.clone(), vec![x.clone(), either(x.clone(), Expr::Lit(Lit::Null))]);
@@ -219,7 +249,12 @@ fn rewrite(e: &Expr, sources: &Sources) -> Expr {
     if let Expr::Binary(op, a, b) = e {
         let year_or_json = |x: &Expr| is_json(x, sources) || is_year(x, sources) || has(x, |k| k == Of::Year);
         if matches!(op.as_str(), "=" | "<=>" | "!=" | "<>" | ">" | "<" | "<=" | ">=") && (year_or_json(a) || year_or_json(b)) {
-            return Expr::Binary(op.clone(), Box::new(native(a)), Box::new(native(b)));
+            // Beside a YEAR, widen a mixed clock and day to DATETIME
+            // before reading its digits.
+            let value = |x: &Expr| if matches!(x, Expr::Func(n, _) if n == "coalesce") && matches!(of(x, sources), Of::DateTime(_)) && has(x, |k| matches!(k, Of::Time(_))) {
+                on(x)
+            } else { native(x) };
+            return Expr::Binary(op.clone(), Box::new(value(a)), Box::new(value(b)));
         }
     }
     if let Expr::Between { e, lo, hi, not } = e {

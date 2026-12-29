@@ -1096,7 +1096,8 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
                 let has = |name: &str| operands.iter().any(|x| matches!(x, Expr::Func(n, _) if n == name));
                 let converted = matches!(missing, Expr::Func(n, _) if matches!(n.as_str(), crate::dates::TIME_NUM | READ_AS_DOUBLE));
                 operands.iter().any(|x| matches!(x, Expr::Func(n, a) if n == crate::dates::FIT && matches!(a.first(), Some(Expr::Func(m, _)) if m == READ_AS_MOMENT)))
-                    || converted && has(crate::dates::TIME_NUM) && has(READ_AS_DOUBLE)
+                    || (converted || matches!(e.as_ref(), Expr::Func(n, a) if n == crate::dates::TIME_NUM && matches!(a.first(), Some(Expr::Func(f, _)) if f == crate::dates::GREATEST_DATE)))
+                        && has(crate::dates::TIME_NUM) && has(READ_AS_DOUBLE)
             };
             let v = ev(e, ctx)?;
             if v.is_null() {
