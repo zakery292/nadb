@@ -9273,6 +9273,21 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_day_in_a_text_range_follows_the_session() {
+        let mut db = crate::testkit::Db::new();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.lax = true;
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE, s VARCHAR(20))");
+        db.ok("INSERT INTO r VALUES(1,'2024-01-02','2024-01-02'), (2,'2024-05-00','2024-05-00')");
+        let q = "SELECT id FROM r WHERE d BETWEEN s AND '2024-05-00' ORDER BY id";
+        assert_eq!(db.q(q), "1, 2");
+        db.s.modes = crate::session::mode_bits(crate::session::DEFAULT_SQL_MODE);
+        db.s.lax = false;
+        assert!(db.err("DELETE FROM r WHERE d BETWEEN s AND '2024-05-00'").contains("Incorrect datetime value"));
+        assert_eq!(db.q("SELECT id FROM r ORDER BY id"), "1, 2");
+    }
+
+    #[test]
     fn a_text_and_a_numeric_bound_use_the_digits_of_the_selected_day() {
         let db = crate::testkit::Db::new();
         db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE, dt DATETIME, s VARCHAR(20), n INT)");

@@ -868,7 +868,7 @@ pub(crate) fn packed_bound(n: &str, datetime: bool) -> Option<i64> {
     d.days()?;
     let day = (d.y * 13 + d.m) << 5 | d.d;
     let sec = if datetime { d.t / 1_000_000 } else { 0 };
-    let clock = sec / 3600 << 12 | sec / 60 % 60 << 6 | sec % 60;
+    let clock = ((sec / 3600) << 12) | ((sec / 60 % 60) << 6) | (sec % 60);
     Some((day << 17 | clock) << 24 | if datetime { d.t % 1_000_000 } else { 0 })
 }
 
