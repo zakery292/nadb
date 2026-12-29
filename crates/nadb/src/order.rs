@@ -23,23 +23,27 @@ pub fn options() -> Options {
 /// nothing changed; an empty one is marked as ours before anything is
 /// written to it. So one that has a log and no number is an old one.
 pub fn claim(dir: &Path) -> Result<(), String> {
-    let store = dir.join("store");
-    // (A copy of a state may be about to take the store's place.)
+    if ours(dir)? {
+        return Ok(());
+    }
+    if used(dir).map_err(|e| e.to_string())? {
+        return Err(refusal(NO_ORDER));
+    }
+    Store::open(&dir.join("store"), options()).map(drop).map_err(|e| format!("store: {}", e))
+}
+
+/// Is there a store with our order? One with another is refused. Reads only.
+pub fn ours(dir: &Path) -> Result<bool, String> {
     let mut known = false;
-    for d in [&store, &crate::snapshot::incoming_dir(dir), &dir.join("store.old")] {
+    // (A copy of a state may be about to take the store's place.)
+    for d in [&dir.join("store"), &crate::snapshot::incoming_dir(dir), &dir.join("store.old")] {
         match order_of(d).map_err(|e| format!("{}: {}", d.display(), e))? {
             Some(OURS) => known = true,
             Some(other) => return Err(refusal(other)),
             None => {}
         }
     }
-    if known {
-        return Ok(());
-    }
-    if used(dir).map_err(|e| e.to_string())? {
-        return Err(format!("{}. Or its store has lost its MANIFEST, or all of it: then keep the directory as it is, and do not start this node with an empty one while another node is down (docs/02-write-path.md, 5)", refusal(NO_ORDER)));
-    }
-    Store::open(&store, options()).map(drop).map_err(|e| format!("store: {}", e))
+    Ok(known)
 }
 
 fn refusal(other: u32) -> String {
@@ -49,7 +53,7 @@ fn refusal(other: u32) -> String {
 
 /// Has a node ever run here? (Without a MANIFEST: one that was stopped
 /// before its first tables were written has a log only.)
-pub fn used(dir: &Path) -> io::Result<bool> {
+fn used(dir: &Path) -> io::Result<bool> {
     if ["hardstate", "logbase", "log"].iter().any(|f| dir.join(f).exists()) {
         return Ok(true);
     }

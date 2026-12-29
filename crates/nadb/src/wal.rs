@@ -186,7 +186,7 @@ fn load_mark(dir: &Path) -> io::Result<Option<Mark>> {
 }
 
 /// Before anything was changed or said.
-fn damaged(what: String) -> io::Error {
+pub(crate) fn damaged(what: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("{what}. Nothing was changed, and this node does not start: others may rely on what it no longer has. Keep its directory as it is, and do not start it with an empty one while another node is down (docs/02-write-path.md, 5)"))
 }
 
@@ -389,13 +389,14 @@ impl Wal {
             segs.remove(0);
         }
         if segs.is_empty() || segs.last().unwrap().last() < base.0 {
-            // No segment continues the log after the base: start one there.
-            for s in segs.drain(..) {
-                disk::remove_file(&s.path)?;
-            }
+            // No segment continues the log after the base: start one there
+            // (first: at no moment is there none).
             let path = seg_path(&wdir, base.0 + 1);
             File::create(&path)?;
             disk::sync_dir(&wdir)?;
+            for s in segs.drain(..) {
+                disk::remove_file(&s.path)?;
+            }
             segs.push(Segment { first: base.0 + 1, path, offsets: Vec::new(), end: 0 });
             entries.clear();
         }
@@ -572,13 +573,15 @@ impl Wal {
             self.terms.remove(0);
         }
         if past_end {
-            // Start the active segment right after the base.
+            // Start the active segment right after the base (first: at no
+            // moment is there none).
             self.file.flush()?;
+            let path = seg_path(&self.wdir(), base.0 + 1);
+            let f = File::create(&path)?;
+            disk::sync_dir(&self.wdir())?;
             for s in self.segs.drain(..) {
                 disk::remove_file(&s.path)?;
             }
-            let path = seg_path(&self.wdir(), base.0 + 1);
-            let f = File::create(&path)?;
             self.file = BufWriter::with_capacity(1 << 20, f);
             self.segs.push(Segment { first: base.0 + 1, path, offsets: Vec::new(), end: 0 });
             self.unsynced.clear();
@@ -671,10 +674,12 @@ fn load_two(path: &Path, len: usize) -> io::Result<Slots> {
     }
 }
 
-fn save_two(path: &Path, prev: Slots, value: &[u8]) -> io::Result<()> {
+/// `tail`: goes behind the checksum, where an older version does not look.
+fn save_two(path: &Path, prev: Slots, value: &[u8], tail: &[u8]) -> io::Result<()> {
     let slot = |counter: u64| {
         let mut b = [&counter.to_le_bytes()[..], value].concat();
         b.extend_from_slice(&fnv64(&b).to_le_bytes());
+        b.extend_from_slice(tail);
         b
     };
     if let Some((c, _, true)) = prev {
@@ -709,7 +714,7 @@ pub fn load_base(dir: &Path) -> io::Result<Option<(Index, Term)>> {
 
 pub fn save_base(dir: &Path, base: (Index, Term)) -> io::Result<()> {
     let p = base_path(dir);
-    save_two(&p, load_two(&p, 16)?, &[base.0.to_le_bytes(), base.1.to_le_bytes()].concat())
+    save_two(&p, load_two(&p, 16)?, &[base.0.to_le_bytes(), base.1.to_le_bytes()].concat(), &[])
 }
 
 /// A killed process may have left a file in the kernel's memory only.
@@ -799,7 +804,32 @@ pub fn save_hard_state(dir: &Path, h: &HardState) -> io::Result<()> {
     let mut v = h.term.to_le_bytes().to_vec();
     v.push(h.voted_for.is_some() as u8);
     v.extend_from_slice(&h.voted_for.unwrap_or(0).to_le_bytes());
-    save_two(&hard_state_path(dir), load_vote(dir)?, &v)
+    let tail: &[u8] = if dir.join(crate::parts::NODE).exists() { WHOLE } else { &[] };
+    save_two(&hard_state_path(dir), load_vote(dir)?, &v, tail)
+}
+
+/// Behind the vote, once the directory has all its parts (parts.rs).
+const WHOLE: &[u8; 8] = b"allparts";
+
+/// Does the last vote written say that? False without a vote file.
+pub fn vote_says_whole(dir: &Path) -> io::Result<bool> {
+    let Some((c, _, true)) = load_vote(dir)? else { return Ok(false) };
+    let at = ((c % 2) * SLOT) as usize;
+    Ok(fs::read(hard_state_path(dir))?.get(at..).is_some_and(|b| b.get(VOTE + 16..VOTE + 24) == Some(WHOLE)))
+}
+
+/// Records as the versions before the marks wrote them.
+#[cfg(test)]
+pub fn older_records(entries: &[Entry]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for e in entries {
+        let mut enc = Enc::new();
+        enc.entry(e);
+        raw.extend_from_slice(&(enc.0.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&enc.0);
+        raw.extend_from_slice(&fnv64(&enc.0).to_le_bytes());
+    }
+    raw
 }
 
 #[cfg(test)]
@@ -1255,17 +1285,7 @@ mod tests {
     /// Records of an older version have no mark, and it left the file alone.
     #[test]
     fn a_log_of_an_older_version() {
-        let old = |entries: &[Entry]| {
-            let mut raw = Vec::new();
-            for e in entries {
-                let mut enc = Enc::new();
-                enc.entry(e);
-                raw.extend_from_slice(&(enc.0.len() as u32).to_le_bytes());
-                raw.extend_from_slice(&enc.0);
-                raw.extend_from_slice(&fnv64(&enc.0).to_le_bytes());
-            }
-            raw
-        };
+        let old = |entries: &[Entry]| older_records(entries);
         let d = tmpdir("older");
         let p = seg_path(&d.join("wal"), 1);
         let write = |b: &[u8]| {

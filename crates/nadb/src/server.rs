@@ -174,7 +174,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     disk::create_dir_all(&opts.dir).and_then(|_| disk::sync_parent(&opts.dir)).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
     let _one = crate::logtool::alone(&opts.dir).unwrap_or_else(|e| die(&e));
     // Before anything else is read or written there.
-    crate::order::claim(&opts.dir).unwrap_or_else(|e| die(&format!("{}: {}", opts.dir.display(), e)));
+    crate::order::ours(&opts.dir).unwrap_or_else(|e| die(&format!("{}: {}", opts.dir.display(), e)));
+    crate::rebuild::needs_copy(&opts.dir, me.id, me.kind).unwrap_or_else(|e| die(&e.to_string()));
     if crate::tls::mode() == crate::tls::Mode::Off {
         eprintln!("nadb: --tls off: everything is sent in the clear");
     } else {
@@ -199,6 +200,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let Some(hard) = hard else {
         die(&format!("{} has data of a node, but no file hardstate (whom it voted for). Nothing was changed, and this node does not start: keep the directory as it is (docs/02-write-path.md, 5)", opts.dir.display()));
     };
+    crate::parts::seal(&opts.dir, me.id, me.kind).unwrap_or_else(|e| die(&format!("{}: {}", opts.dir.display(), e)));
     let fresh = hard == HardState::default() && log.is_empty() && base.0 == 0;
     let clean = wal::take_clean(&opts.dir, last).unwrap_or_else(|e| die(&format!("the mark of the last stop: {}", e))) && !fresh;
     let mut node = if fresh {

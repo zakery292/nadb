@@ -144,7 +144,7 @@ fn write_marker(dir: &Path, at: Index, term: Term) -> io::Result<()> {
     disk::sync_dir(&incoming_dir(dir))
 }
 
-fn read_marker(dir: &Path) -> Option<(Index, Term)> {
+pub(crate) fn read_marker(dir: &Path) -> Option<(Index, Term)> {
     let b = fs::read(marker_path(dir)).ok()?;
     if b.len() != 24 || fnv64(&b[..16]) != u64::from_le_bytes(b[16..24].try_into().unwrap()) {
         return None;

@@ -73,6 +73,7 @@ undo it, and the same by hand with `nadb install`:
 | `ui`, `compat` | The web console; the MySQL driver checks. |
 | `scripts/seeds.sh` | Run seeds one at a time with a wall-clock cap. |
 | `scripts/power.sh`, `scripts/power-mutants.sh` | Power cuts and disk errors on the real files, and the planted bugs they must catch. |
+| `scripts/parts-test.py` | Takes parts of the directories away, from one node, two or all: a node starts with all of them, waits for a copy with none, and refuses anything between. |
 | `scripts/damage-test.py` | Damages, empties or wipes the files of one node while another one is down or behind: no confirmed write may be missing without a word. |
 | `scripts/break-in.py` | Tries to get into a cluster without its key or a login. |
 | `scripts/console-test.js` | Tries to get at the console's login with a crafted link, in a real browser. |

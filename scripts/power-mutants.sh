@@ -119,6 +119,14 @@ try "rebuild: it is called whole before its files are there" nadb power_cut_rebu
 "
 try "rebuild: the vote is free in the term it was told of" nadb power_cut_rebuild $B2 "voted_for: Some(me) }" "voted_for: None }"
 # Whole nodes.
+P=crates/nadb/src/parts.rs
+try "parts: the old log goes before the new one is there" nadb power_cut_install $W "            let f = File::create(&path)?;
+            disk::sync_dir(&self.wdir())?;" "            let f = File::create(&path)?;"
+try "parts: the vote file says it before node is synced" nadb power_cut_first_start $P "        disk::rename(&tmp, &dir.join(NODE))?;
+        disk::sync_dir(dir)?;" "        disk::rename(&tmp, &dir.join(NODE))?;"
+try "parts: a new directory counts before it is whole" nadb power_cut_first_start $B2 "    begin(dir)?;
+    crate::order::claim(dir).map_err(io::Error::other)?;" "    clear(dir)?;
+    crate::order::claim(dir).map_err(io::Error::other)?;"
 try "nodes: the store runs ahead of what a majority has" nadb power_cut_all_nodes $L "if *applied > durable)" "if *applied == 0 && durable == 0)"
 try "nodes: jobs go on while the store is swapped" nadb power_cut_all_nodes $T "matches!(up.install, Some(Install::Committing))" "false"
 try "nodes: the log is cut at a checkpoint not yet on the disk" nadb power_cut_one_node $L "    pub fn durable_checkpoint(&self) -> Version {

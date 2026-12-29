@@ -14,6 +14,7 @@ use nadb_power::{any_fault, read_image, seeds, test_dir, write_image, Disk, Imag
 
 use nadb_store::{Done, Job, Options, Store};
 
+use crate::parts::{self, Dir};
 use crate::snapshot;
 use crate::wal::{self, Wal};
 
@@ -322,6 +323,8 @@ struct Machine {
     disk: Disk,
     back_at: Micros,
     life: u64,
+    /// It has run: from now on its directory must be whole.
+    founded: bool,
 }
 
 struct Group {
@@ -374,7 +377,7 @@ impl Group {
             let d = dir.join(i.to_string());
             fs::create_dir(&d).unwrap();
             let rec = Recorder::start(&d);
-            Machine { dir: d, kind: *kind, up: None, rec, disk: Disk::new(&Image::new()), back_at: 0, life: 0 }
+            Machine { dir: d, kind: *kind, up: None, rec, disk: Disk::new(&Image::new()), back_at: 0, life: 0, founded: false }
         });
         let machines = machines.collect();
         let mut speed = [0; 5];
@@ -399,11 +402,18 @@ impl Group {
         let (cfg, opts, seg, now) = (self.cfg.clone(), self.opts.clone(), self.seg, self.now);
         let m = &mut self.machines[i];
         let r = (|| -> std::io::Result<Up> {
+            if !m.founded {
+                // (Cut off in this before it said a word: once more.)
+                crate::rebuild::found(&m.dir, i as NodeId, m.kind)?;
+            }
+            if crate::rebuild::needs_copy(&m.dir, i as NodeId, m.kind)? {
+                return Err(std::io::Error::other("its directory is taken for an empty one"));
+            }
             let hard = wal::load_hard_state(&m.dir)?;
             let (wal, base, log) = Wal::open_with(&m.dir, seg)?;
             wal::check_vote(&m.dir, &hard, log.last().map_or(base, |e| (e.index, e.term)))?;
             snapshot::settle(&m.dir, base)?;
-            let node = if hard.is_none() && log.is_empty() && base.0 == 0 {
+            let node = if hard == Some(HardState::default()) && log.is_empty() && base.0 == 0 {
                 Node::new(i as NodeId, members, cfg, now, seed)
             } else {
                 Node::restore(i as NodeId, members, cfg, now, seed, hard.unwrap_or_default(), base, log)
@@ -469,6 +479,7 @@ impl Group {
 
     fn step(&mut self, i: usize, input: Input) -> Res {
         let now = self.now;
+        self.machines[i].founded = true;
         let outs = self.up(i).node.step(now, input);
         for out in outs {
             let dir = self.machines[i].dir.clone();
@@ -913,6 +924,7 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
     let (mine, at) = (40 + seed % 7, 60 + seed % 40);
     fill(&mut other, 1..at + 1);
     let r = Recorder::start(dir);
+    crate::rebuild::found(dir, 0, NodeKind::Data).unwrap();
     wal::save_hard_state(dir, &HardState { term: 2, voted_for: None }).unwrap();
     let (mut w, _, _) = Wal::open_with(dir, 1000).unwrap();
     w.append(&(1..=mine).map(|i| Entry::new(1, i, vec![1; 50])).collect::<Vec<_>>()).unwrap();
@@ -948,6 +960,10 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
     for n in start..=done {
         for _ in 0..4 {
             write_image(dir, &disk.cut(&mut rng));
+            match parts::look(dir, 0, NodeKind::Data) {
+                Ok(Dir::Whole) => {}
+                other => return Err(format!("cut at {n} of {done}: its files are {other:?}")),
+            }
             let (_, base, es) = Wal::open_with(dir, 1000).map_err(|e| format!("cut at {n} of {done}: log: {e}"))?;
             snapshot::settle(dir, base).map_err(|e| format!("cut at {n} of {done}: {e}"))?;
             swapped(dir);
@@ -999,7 +1015,6 @@ fn rebuild_seed(seed: u64, dir: &Path) -> Res {
     let whole = rows(&other);
     let kind = if seed % 4 == 0 { NodeKind::Witness } else { NodeKind::Data };
     let r = Recorder::start(dir);
-    crate::order::claim(dir).unwrap();
     // (The second time over what the first one left.)
     for round in 0..1 + seed % 2 {
         rebuild::begin(dir).unwrap();
@@ -1020,13 +1035,16 @@ fn rebuild_seed(seed: u64, dir: &Path) -> Res {
         for _ in 0..4 {
             write_image(dir, &disk.cut(&mut rng));
             let bad = |e: String| format!("cut at {n} of {done}: {e}");
-            if rebuild::needs_copy(dir).map_err(|e| bad(e.to_string()))? {
+            if rebuild::needs_copy(dir, 1, kind).map_err(|e| bad(e.to_string()))? {
                 if n == done {
                     return Err(bad("it is not done at the end".into()));
                 }
                 continue;
             }
             filled += 1;
+            if !matches!(parts::look(dir, 1, kind), Ok(Dir::Whole)) {
+                return Err(bad("its files are not whole".into()));
+            }
             let hard = wal::load_hard_state(dir).map_err(|e| bad(e.to_string()))?;
             if hard != Some(HardState { term: 7, voted_for: Some(1) }) {
                 return Err(bad(format!("its vote is {hard:?}")));
@@ -1046,6 +1064,63 @@ fn rebuild_seed(seed: u64, dir: &Path) -> Res {
     assert!(filled > 0);
     let _ = fs::remove_dir_all(&from);
     Ok(())
+}
+
+/// The first start of this version on an older one's directory, or the first
+/// of a new cluster, cut at every change: the next start is never refused, and
+/// an older node is never taken for an empty one.
+fn seal_seed(seed: u64, dir: &Path) -> Res {
+    use crate::rebuild;
+    let mut rng = SmallRng::new(seed);
+    write_image(dir, &Image::new());
+    let kind = if seed % 4 < 2 { NodeKind::Witness } else { NodeKind::Data };
+    let older = seed % 2 == 0;
+    let log: Vec<Entry> = (1..=30).map(|i| Entry::new(1, i, vec![1; 50])).collect();
+    if older {
+        rebuild::found(dir, 1, kind).unwrap();
+        parts::as_older(dir, &HardState { term: 2, voted_for: Some(0) }, &log);
+    }
+    let first = read_image(dir);
+    let r = Recorder::start(dir);
+    if older {
+        assert_eq!(parts::look(dir, 1, kind).unwrap(), Dir::Older);
+        drop(Wal::open_with(dir, 1000).unwrap());
+        parts::seal(dir, 1, kind).unwrap();
+    } else {
+        rebuild::found(dir, 1, kind).unwrap();
+    }
+    let done = r.count();
+    let ops = r.stop();
+    let mut disk = Disk::new(&first);
+    for n in 0..=done {
+        for _ in 0..4 {
+            write_image(dir, &disk.cut(&mut rng));
+            let bad = |e: String| format!("cut at {n} of {done}: {e}");
+            let copy = rebuild::needs_copy(dir, 1, kind).map_err(|e| bad(e.to_string()))?;
+            if copy && (older || n == done) {
+                return Err(bad("taken for an empty one".into()));
+            }
+            if copy {
+                continue;
+            }
+            if n == done && parts::look(dir, 1, kind).unwrap() != Dir::Whole {
+                return Err(bad("not whole at the end".into()));
+            }
+            let (_, _, es) = Wal::open_with(dir, 1000).map_err(|e| bad(e.to_string()))?;
+            if older && (es != log || wal::load_hard_state(dir).unwrap() != Some(HardState { term: 2, voted_for: Some(0) })) {
+                return Err(bad(format!("{} entries", es.len())));
+            }
+        }
+        if n < done {
+            disk.apply(&ops[n]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn power_cut_first_start() {
+    run("seal", &[0, 0, 3], 24, seal_seed);
 }
 
 #[test]

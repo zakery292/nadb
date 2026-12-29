@@ -1,4 +1,5 @@
-//! A node whose directory is empty (docs/02-write-path.md, 5).
+//! A node whose directory is empty (docs/02-write-path.md, 5; parts.rs says
+//! when it is).
 //!
 //! It cannot know whether it is new or has lost what was there, and with it
 //! what it had confirmed and whom it had voted for. So it neither votes nor
@@ -32,23 +33,12 @@ use nadb_core::{HardState, Index, NodeId, NodeKind, Term};
 use nadb_store::disk::{self, File};
 
 use crate::cluster::Member;
+use crate::parts::{self, Dir};
 use crate::{snapshot, wal};
 
 const NOTE: &str = "incomplete";
 pub const FOUND: &str = "new-cluster";
 const TEXT: &[u8] = b"This node has no whole copy of the data yet. It gets one from the others, or starts again if it is stopped before.\n";
-
-/// Nothing of a node here? (A store that never held anything is made before
-/// this is asked: order.rs.)
-fn empty(dir: &Path) -> io::Result<bool> {
-    let store = [dir.join("store"), snapshot::incoming_dir(dir), dir.join("store.old")];
-    for s in &store {
-        if nadb_store::checkpoint_of(s)?.unwrap_or(0) > 0 {
-            return Ok(false);
-        }
-    }
-    Ok(!crate::order::used(dir)? && !["flushed", "stopped-clean"].iter().any(|f| dir.join(f).exists()))
-}
 
 fn clear(dir: &Path) -> io::Result<()> {
     snapshot::drop_copy(dir)?;
@@ -58,7 +48,7 @@ fn clear(dir: &Path) -> io::Result<()> {
             _ => {}
         }
     }
-    for f in ["stopped-clean", "log", "hardstate", "hardstate.tmp", "logbase", "logbase.tmp", "flushed", "flushed.tmp"] {
+    for f in ["stopped-clean", "log", "node", "node.tmp", "hardstate", "hardstate.tmp", "logbase", "logbase.tmp", "flushed", "flushed.tmp"] {
         match disk::remove_file(&dir.join(f)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
@@ -78,9 +68,25 @@ pub fn begin(dir: &Path) -> io::Result<()> {
     clear(dir)
 }
 
-/// Will a start get a copy (or found a cluster, if told so)?
-pub fn needs_copy(dir: &Path) -> io::Result<bool> {
-    Ok(dir.join(NOTE).exists() || empty(dir)?)
+/// Will a start get a copy (or found a cluster, if told so)? An error: it
+/// must not start at all.
+pub fn needs_copy(dir: &Path, id: NodeId, kind: NodeKind) -> io::Result<bool> {
+    Ok(dir.join(NOTE).try_exists()? || parts::look(dir, id, kind)? == Dir::Empty)
+}
+
+/// The first node files of a new cluster, all of them.
+pub fn found(dir: &Path, id: NodeId, kind: NodeKind) -> io::Result<()> {
+    begin(dir)?;
+    crate::order::claim(dir).map_err(io::Error::other)?;
+    wal::save_hard_state(dir, &HardState::default())?;
+    fill(dir, id, kind)
+}
+
+/// The rest, once vote, base and store are there; only then is it whole.
+fn fill(dir: &Path, id: NodeId, kind: NodeKind) -> io::Result<()> {
+    drop(wal::Wal::open(dir)?);
+    parts::seal(dir, id, kind)?;
+    drop_file(dir, NOTE)
 }
 
 fn drop_file(dir: &Path, name: &str) -> io::Result<()> {
@@ -102,7 +108,7 @@ pub fn complete(dir: &Path, me: NodeId, kind: NodeKind, base: (Index, Term), spe
         snapshot::swap(dir)?;
     }
     disk::sync_dir(dir)?;
-    drop_file(dir, NOTE)
+    fill(dir, me, kind)
 }
 
 /// What one member says.
@@ -127,7 +133,7 @@ fn ask(m: &Member, me: NodeId, start: u64) -> Result<Said, String> {
 pub fn prepare(dir: &Path, me: &Member, cluster: &[Member], new_cluster: bool) -> Result<(), String> {
     let err = |e: io::Error| format!("{}: {}", dir.display(), e);
     let others: Vec<&Member> = cluster.iter().filter(|m| m.id != me.id).collect();
-    if !needs_copy(dir).map_err(err)? {
+    if !needs_copy(dir, me.id, me.kind).map_err(|e| e.to_string())? {
         return drop_file(dir, FOUND).map_err(err);
     }
     if new_cluster || dir.join(FOUND).exists() {
@@ -138,11 +144,8 @@ pub fn prepare(dir: &Path, me: &Member, cluster: &[Member], new_cluster: bool) -
         };
         match others.iter().find(has) {
             None => {
-                clear(dir).map_err(err)?;
-                crate::order::claim(dir)?;
-                wal::save_hard_state(dir, &HardState::default()).map_err(err)?;
+                found(dir, me.id, me.kind).map_err(err)?;
                 eprintln!("nadb: a new cluster, as told");
-                drop_file(dir, NOTE).map_err(err)?;
                 return drop_file(dir, FOUND).map_err(err);
             }
             Some(m) => eprintln!("nadb: told that this is a new cluster, but node {} has a log already: getting a copy from the others", m.id),

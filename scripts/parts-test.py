@@ -32,7 +32,7 @@ directory is whole without `node`, `flushed` and `logbase`.
 NADB_BIN, PORT (the first of 9, default 18800), SEED, RANDOM (so many more
 subsets, default 10). Needs the mysql client.
 """
-import atexit, hashlib, os, random, shutil, signal, socket, subprocess, sys, tempfile, time
+import atexit, hashlib, os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.abspath(os.environ.get("NADB_BIN", HERE + "/../target/release/nadb"))
@@ -93,6 +93,11 @@ def tables(d):
     return sorted(f for f in os.listdir(d + "/store") if f.endswith(".sst")) if os.path.isdir(d + "/store") else []
 
 
+def log_base(d):
+    b = open(d + "/logbase", "rb").read() if os.path.exists(d + "/logbase") else b""
+    return max([struct.unpack_from("<Q", b, at + 8)[0] for at in (0, 512) if len(b) >= at + 16] + [0])
+
+
 def template(kind):
     """Directories of three killed nodes with confirmed rows."""
     d, bin = f"{ROOT}/{kind}", OLD if kind == "old" else BIN
@@ -103,10 +108,16 @@ def template(kind):
         start(d, i, bin, *new)
     write = lambda q: any(sql(i, q) == "" for i in procs if i < 2)
     assert until(30, lambda: write("CREATE DATABASE IF NOT EXISTS f; CREATE TABLE IF NOT EXISTS f.t (id INT PRIMARY KEY, v LONGTEXT)")), "no cluster"
-    for k in range(40 if big else 1):
-        assert until(20, lambda: write(f"REPLACE INTO f.t VALUES ({k}, REPEAT('{k % 10}', {1000000 if big else 10}))")), "a write was not confirmed"
+    assert until(20, lambda: write("REPLACE INTO f.t VALUES (0, REPEAT('0', 10))")), "a write was not confirmed"
     if big:
-        assert until(40, lambda: all(os.path.exists(f"{d}/{i}/logbase") for i in range(3)) and tables(d + "/0") and tables(d + "/1")), "no tables"
+        # (More than 50,000 entries: the log's start goes.)
+        many = []
+        for n in range(8):
+            with open(f"{d}/{n}.sql", "w") as f:
+                f.write("".join(f"REPLACE INTO f.t VALUES ({n * 1000 + k % 1000 + 1}, REPEAT('{k % 10}', 300));\n" for k in range(9000)))
+            many.append(subprocess.Popen(["mysql", "--no-defaults", "--ssl-mode=DISABLED", "-h127.0.0.1", f"-P{P + 6}", "-uroot"], stdin=open(f"{d}/{n}.sql")))
+        assert all(c.wait() == 0 for c in many), "writes were not confirmed"
+        assert until(40, lambda: write("REPLACE INTO f.t VALUES (0, REPEAT('0', 10))") and all(log_base(f"{d}/{i}") > 0 for i in range(3)) and tables(d + "/0") and tables(d + "/1")), "no tables"
     if kind == "stale":
         time.sleep(1)
         stop(0)
@@ -114,7 +125,7 @@ def template(kind):
     assert until(20, lambda: any('"ok":true' in line(i, "PUT instant k v") for i in procs if i < 2)), "no PUT"
     time.sleep(0.5)
     stop()
-    return d, "40\t40000000" if big else "2\t20" if kind == "stale" else "1\t10"
+    return d, "8001\t2400010" if big else "2\t20" if kind == "stale" else "1\t10"
 
 
 def at(d, part):
@@ -159,7 +170,7 @@ def case(kind, tmpl, rows, lost):
     shutil.copytree(tmpl, d)
     want, had = {}, {}
     for i in range(3):
-        had[i] = {p for p in PARTS + CERTS if at(f"{d}/{i}", p)}
+        had[i] = {p for p in PARTS + CERTS if at(f"{d}/{i}", p)} - ({"logbase"} if kind == "old" else set())
         gone = lost.get(i, [])
         want[i] = expected(had[i], gone)
         for p in gone if gone != "down" else []:

@@ -97,6 +97,28 @@ pub fn checkpoint_of(dir: &Path) -> io::Result<Option<Version>> {
     Ok(b.get(16..24).map(|c| u64::from_le_bytes(c.try_into().unwrap())))
 }
 
+/// The table files that the MANIFEST at `dir` names and that are not there.
+/// Reads only; a MANIFEST that cannot be read names none (`Store::open` says so).
+pub fn missing_tables(dir: &Path) -> io::Result<Vec<String>> {
+    let w: Vec<u64> = fs::read(dir.join("MANIFEST"))?.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut gone = Vec::new();
+    if w.first() != Some(&MANIFEST_MAGIC) || order_of(dir)?.is_none() {
+        return Ok(gone);
+    }
+    let mut p = 6;
+    for _ in 0..w.get(5).map_or(0, |n| *n.min(&(MAX_LEVELS as u64))) {
+        let n = w.get(p).map_or(0, |n| *n as usize);
+        for id in w.iter().skip(p + 1).take(n) {
+            let path = table_path(dir, *id);
+            if !path.try_exists()? {
+                gone.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+            }
+        }
+        p = p.saturating_add(1).saturating_add(n);
+    }
+    Ok(gone)
+}
+
 impl Default for Options {
     fn default() -> Self {
         Options { mem_limit: 8 << 20, max_tables: 4, history: 100_000, table_size: 32 << 20, level_base: 128 << 20, order: 1 }

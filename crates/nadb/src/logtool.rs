@@ -8,7 +8,7 @@ use nadb_core::{Index, NodeKind};
 use nadb_store::disk;
 
 use crate::cluster::Member;
-use crate::{field, request_wait, wal};
+use crate::{field, parts, request_wait, wal};
 
 const RUNNING: &str = "running.lock";
 
@@ -25,9 +25,16 @@ pub fn alone(dir: &Path) -> Result<std::fs::File, String> {
 
 /// `nadb log --dir DIR`.
 pub fn show(dir: &Path) -> Result<String, String> {
-    let l = wal::look(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
-    let mut out = format!("log base    {} (term {})\nlast entry  {} (term {})\nsynced to   {}\n", l.base.0, l.base.1, l.last.0, l.last.1, l.synced.max(l.last.0));
+    let err = |e: std::io::Error| format!("{}: {}", dir.display(), e);
+    let gone = parts::parts(dir).map_err(err)?.ok_or_else(|| format!("{} has no files of a node", dir.display()))?.gone;
+    let l = wal::look(dir).map_err(err)?;
+    let mut out = String::new();
+    if !gone.is_empty() {
+        out += &format!("MISSING     {} (the node does not start; what follows is only what the rest says)\n", gone.join(", "));
+    }
+    out += &format!("log base    {} (term {})\nlast entry  {} (term {})\nsynced to   {}\n", l.base.0, l.base.1, l.last.0, l.last.1, l.synced.max(l.last.0));
     match l.damage {
+        None if gone.iter().any(|g| g.starts_with("wal")) => out += "of the log itself nothing can be said",
         None => out += "the log is whole",
         Some(d) => {
             out += &d;
@@ -58,6 +65,12 @@ pub fn cut(dir: &Path, range: &str) -> Result<String, String> {
         }
     }
     let _one = alone(dir)?;
+    // (A log that is gone can be given up; without the rest there is no node.)
+    let gone = parts::parts(dir).map_err(err)?.map_or(Vec::new(), |p| p.gone);
+    let rest: Vec<String> = gone.into_iter().filter(|g| !g.starts_with("wal")).collect();
+    if !rest.is_empty() {
+        return Err(format!("{}: {} missing: giving up entries does not mend that. Nothing was changed", dir.display(), rest.join(", ")));
+    }
     let l = wal::look(dir).map_err(err)?;
     let end = l.synced.max(l.last.0);
     if from == 0 || from > to || to != end {
@@ -75,7 +88,7 @@ pub fn cut(dir: &Path, range: &str) -> Result<String, String> {
     let old = dir.join(format!("log-before-cut-{from}-{to}"));
     std::fs::create_dir(&old).map_err(|e| format!("{}: {}. Nothing was changed", old.display(), e))?;
     std::fs::create_dir(old.join("wal")).map_err(err)?;
-    let mut files: Vec<_> = ["flushed", "stopped-clean", "logbase", "hardstate"].iter().map(|f| Path::new(f).to_path_buf()).filter(|f| dir.join(f).exists()).collect();
+    let mut files: Vec<_> = [parts::NODE, "flushed", "stopped-clean", "logbase", "hardstate"].iter().map(|f| Path::new(f).to_path_buf()).filter(|f| dir.join(f).exists()).collect();
     match std::fs::read_dir(dir.join("wal")) {
         Ok(l) => files.extend(l.flatten().map(|f| Path::new("wal").join(f.file_name()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -146,6 +159,8 @@ mod tests {
         let d = std::env::temp_dir().join(format!("nadb-logtool-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
+        assert!(show(&d).unwrap_err().contains("no files of a node"));
+        crate::rebuild::found(&d, 0, NodeKind::Data).unwrap();
         wal::save_hard_state(&d, &HardState { term: 2, voted_for: None }).unwrap();
         let (mut w, _, _) = wal::Wal::open(&d).unwrap();
         for i in 1..=9 {
@@ -181,6 +196,14 @@ mod tests {
         w.sync().unwrap();
         drop(w);
         assert!(show(&d).unwrap().contains("last entry  6 (term 3)"));
+        // Parts that are gone are named; without its log it knows how far it went.
+        std::fs::remove_dir_all(d.join("wal")).unwrap();
+        let said = show(&d).unwrap();
+        assert!(said.contains("MISSING     wal (") && said.contains("Entries 1..6 are lost here"), "{said}");
+        std::fs::remove_file(d.join("flushed")).unwrap();
+        let said = show(&d).unwrap();
+        assert!(said.contains("MISSING     wal, flushed (") && said.contains("nothing can be said"), "{said}");
+        assert!(cut(&d, "1..6").unwrap_err().contains("flushed missing"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
