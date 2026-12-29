@@ -50,6 +50,12 @@ reads everything, passwords for the console included (docs/06, part 6).
   and never while a node is down. Otherwise nothing can be read until the others are upgraded. On its first start with
   this version a node does not vote for 30 s; go on when `nadb status` shows that it votes. `nadb install` refuses
   another order. While versions are mixed, change no tables and rely on no `GET_LOCK` ([docs/13](docs/13-setup.md)).
+- **The read lease has a gap: in a rare moment an old answer is still possible.** A node that has just asked whether it may
+  stand for election can hear the old Peacekeeper again, promise it not to elect another, and then go on with the election
+  all the same when the answer comes. The old one, cut off again in that moment, may answer one more read from its old
+  state, for half an election timeout at most. Found on 29 December 2026 by reading the code, not seen in any test or on
+  running servers; no setting avoids it. Lowering `--election-ms` node by node opens a second, longer one: stop all
+  nodes for that. Both are being repaired.
 - **At `--durability instant` a `SELECT` can show a write that a power cut then takes back.** It sees a write as soon
   as two data nodes have it in memory, some milliseconds before it is on their disks and its writer is told. If all
   nodes lose power in that moment, the row can be gone although somebody has read it. Writes that were confirmed are
@@ -67,6 +73,10 @@ reads everything, passwords for the console included (docs/06, part 6).
   is not hit by that. Fixed, but not in what is loaded already: if you loaded such a dump, load it again into an empty cluster.
 - **Change no tables while the nodes run different versions.** A following node older than 29 December 2026 types a
   prepared statement by the columns before the change: `v = ?` with `007` also finds, updates and deletes the row with `7`.
+- **A `DELETE` with a text that is no number or no date can delete rows where MySQL deletes none.** Two cases, both open:
+  `DELETE FROM t WHERE IF(g = 1, 'b-7', i) = 0`, with `i` a number, takes the text as 0 and deletes; MySQL in strict mode,
+  its default, refuses the statement (1292). And without strict mode a prepared `DELETE FROM t WHERE d <=> ?`, with `d` a
+  date and a text that is no date, deletes the rows where `d` is NULL; MySQL deletes none. Found 29 December 2026.
 - **What a prepared statement works out from a parameter can be stored as another text than in MySQL.** Of 3,332
   prepared statements (`COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST`, `+` of a column of each kind and a parameter) 415
   answer or store something else; in 305 of them only zeros at the end differ. `UPDATE t SET o = n + ?`, a `DECIMAL` given
@@ -85,6 +95,9 @@ reads everything, passwords for the console included (docs/06, part 6).
   how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
 - **Versions older than this one can delete too much with `TIME IN (SELECT text ...)`:** they compare as times, MySQL
   as texts, and so find rows that are not equal. Fixed.
+- **`DELETE FROM t WHERE d > 20240231`, with `d` a `DATE`, deletes every row,** also with MySQL's default settings: a number
+  that is no date of the calendar is taken as no lower end at all, `>=` and `99999999` too. MySQL deletes the later rows
+  only, or refuses (1292). Compare with real dates. Found 29 December 2026; the fix is written and being tested.
 - **A `BETWEEN` with a date that has a zero as its month or day takes too many rows, in a `DELETE` too.** With
   `sql_mode` without `NO_ZERO_IN_DATE`, `DELETE ... WHERE v BETWEEN '2024-00-31' AND '2024-05-13'` deleted all of five
   rows, MySQL three: nadb reads such a bound as `0000-00-00`. `v = '2024-00-31'` is refused with 1525, also where
@@ -106,6 +119,9 @@ reads everything, passwords for the console included (docs/06, part 6).
   type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
   9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
   into their own type were equal in 310 of 312. All numbers: [compat/receipts/matrix.md](compat/receipts/matrix.md).
+- **`nadb restore` takes the row security off a table that it makes again.** The file drops the table, and its policies go
+  with it: the new one is open to everyone who has a grant on it, and the report does not say so. Set the policies again
+  before you let accounts in. Found 29 December 2026; it is going to refuse such a table.
 - **`nadb restore` can leave you without the old table.** A file drops a table and makes it again; if the new one is
   refused only because of a foreign key to a table that is not there, the old one is gone already. The import ends with an
   error and names the table (NOT CREATED). MySQL's client does the same. Load into an empty database, or keep a backup.
