@@ -2131,10 +2131,6 @@ fn texts_compared(e: &Expr, sources: &Sources) -> Expr {
                 return Expr::Lit(Lit::Num(t.clone()));
             }
         }
-        // ('' is 0 beside an INT, and beside a DECIMAL an error in a strict write.)
-        if matches!(x, Expr::Lit(Lit::Str(t)) if t.is_empty()) && others.iter().any(|o| matches!(num_kind(o, sources), Some(Kind::Dec { .. })) && numeric(o)) {
-            return Expr::Func(crate::eval::READ_AS_DOUBLE.into(), vec![x.clone(), Expr::Lit(Lit::Bool(true)), Expr::Lit(Lit::Bool(true))]);
-        }
         let x2 = on(x);
         if text(x) && others.iter().any(|o| number(o)) {
             // (A constant says it once for the statement, not once a row.)
@@ -2230,10 +2226,6 @@ thread_local! {
     pub(crate) static STRICT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn k_fsp(k: &Kind) -> Option<u8> {
-    if let Kind::DateTime { fsp } = k { Some(*fsp) } else { None }
-}
-
 /// `e`, the error of comparing column `x` with a text that is no date.
 fn compared_with(x: &Expr, e: String) -> String {
     if let Expr::Col(_, n) = x {
@@ -2251,30 +2243,15 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
 
 fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
     let kind = |e: &Expr| date_kind(e, sources).filter(|k| !matches!(k, Kind::Time { .. }));
-    // 20240231 (not beside a TIMESTAMP, where it is no moment).
-    let stamp = |x: &Expr| cell_of(x, sources).is_some_and(|(s, c)| sources[s].def.columns[c].stamp);
-    let loose = |t: &str, k: &Kind, with: &Expr| {
-        crate::dates::loose_number(t).filter(|_| !stamp(with)).and_then(|d| crate::dates::low(&d, k_fsp(k)))
-    };
     // `strict`: a text that is no date is an error (=, <, ...); elsewhere,
-    // and as a number, it is the zero date. `with`: what is compared with it;
-    // with a column a strict write refuses a number that is none too.
-    let fit_as = |e: Expr, k: &Kind, strict: bool, with: &Expr| -> Result<Expr, String> {
-        let col = matches!(with, Expr::Col(..));
-        let fsp = k_fsp(k);
-        let e = if let Expr::Lit(Lit::Bool(b)) = e { Expr::Lit(Lit::Num(u8::from(b).to_string())) } else { e };
+    // and as a number, it is the zero date.
+    let fit_as = |e: Expr, k: &Kind, strict: bool| -> Result<Expr, String> {
+        let fsp = if let Kind::DateTime { fsp } = k { Some(*fsp) } else { None };
         match &e {
             Expr::Lit(Lit::Null) => Ok(e),
-            // (20240500 is no date beside a TIMESTAMP.)
-            Expr::Lit(l @ (Lit::Str(t) | Lit::Num(t))) => match crate::dates::fit(&if matches!(l, Lit::Num(_)) { crate::value::parse_number(t) } else { None }.unwrap_or_else(|| Value::Text(t.clone())), fsp).filter(|d| !(matches!(l, Lit::Num(_)) && stamp(with) && d[4..10].contains("-00") && !d.starts_with("0000-00-00"))).filter(|d| !strict || crate::rare::zero_dates() || !d.starts_with("0000-00-00") || matches!(e, Expr::Lit(Lit::Num(_)))) {
-                // (The number of a moment has no time beside a DATE.)
-                Some(d) if fsp.is_none() && matches!(e, Expr::Lit(Lit::Num(_))) => Ok(Expr::Lit(Lit::Str(d[..10].into()))),
+            Expr::Lit(Lit::Str(t) | Lit::Num(t)) => match crate::dates::fit(&Value::Text(t.clone()), fsp).filter(|d| !strict || crate::rare::zero_dates() || !d.starts_with("0000-00-00") || matches!(e, Expr::Lit(Lit::Num(_)))) {
                 Some(t) => Ok(Expr::Lit(Lit::Str(t))),
-                None if matches!(e, Expr::Lit(Lit::Num(_))) && loose(t, k, with).is_some() => Ok(Expr::Lit(Lit::Str(loose(t, k, with).unwrap_or_default()))),
-                // (The zero date in its place would let every row in by >.
-                // MySQL has it there for a DATETIME.)
-                None if matches!(e, Expr::Lit(Lit::Num(_))) && !(col && STRICT_WRITE.get()) => Ok(Expr::Lit(Lit::Str(if strict && fsp.is_none() { crate::dates::number_as_date(t) } else { crate::dates::zero_date(fsp) }))),
-                None if !strict && !matches!(e, Expr::Lit(Lit::Num(_))) => Ok(Expr::Lit(Lit::Str(crate::dates::zero_date(fsp)))),
+                None if !strict || matches!(e, Expr::Lit(Lit::Num(_))) => Ok(Expr::Lit(Lit::Str(crate::dates::zero_date(fsp)))),
                 None => Err(format!("Incorrect {} value: '{}'", if fsp.is_some() { "DATETIME" } else { "DATE" }, t)),
             },
             _ if kind(&e).as_ref() == Some(k) => Ok(e),
@@ -2292,8 +2269,6 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                     Lit::Str(if zero == Lit::Null { crate::dates::DAY_OR_NULL } else { crate::dates::DAY_ONLY }.into())
                 } else if strict && !asks && !varies && zero != Lit::Null && kind(&e).is_none() {
                     Lit::Str(crate::dates::STRICT.into())
-                } else if zero != Lit::Null && kind(&e).is_some() {
-                    Lit::Str(crate::dates::STORED.into())
                 } else {
                     zero
                 };
@@ -2301,7 +2276,7 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
             }
         }
     };
-    let fit = |e: Expr, k: &Kind| fit_as(e, k, false, &Expr::Lit(Lit::Null));
+    let fit = |e: Expr, k: &Kind| fit_as(e, k, false);
     let go = |e: &Expr| dates_in(e, sources);
     let all = |es: &[Expr]| es.iter().map(go).collect::<Result<Vec<_>, _>>();
     let bx = |e: &Expr| go(e).map(Box::new);
@@ -2316,10 +2291,10 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
             // A column stays itself where it can: it may be indexed.
             (Some(_), Some(k)) if !matches!(a, Expr::Col(..)) => (fit(a, &k)?, b),
             (Some(k), _) => {
-                let b = fit_as(b, &k, true, &a).map_err(|e| compared_with(&a, e))?;
+                let b = fit_as(b, &k, true).map_err(|e| compared_with(&a, e))?;
                 (a, b)
             }
-            (None, Some(k)) => (fit_as(a, &k, true, &b).map_err(|e| compared_with(&b, e))?, b),
+            (None, Some(k)) => (fit_as(a, &k, true).map_err(|e| compared_with(&b, e))?, b),
             _ => (a, b),
         })
     };
@@ -2350,12 +2325,6 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
         Expr::Between { e, lo, hi, not } => {
             let (mut e, mut lo, mut hi) = (go(e)?, go(lo)?, go(hi)?);
             if is_time(&e) || is_time(&lo) && is_time(&hi) {
-                // (Beside = and < an empty text is no error, between two bounds it is.)
-                if is_time(&e) {
-                    let same = lo == hi;
-                    [&lo, &hi].into_iter().filter(|x| !same || !matches!(x, Expr::Lit(Lit::Str(t)) if t.is_empty())).try_for_each(|x| time_or_refused(&e, x))?;
-                }
-                // (With one that is no time all three are compared as texts.)
                 if let Some(all) = as_times([&e, &lo, &hi].into_iter(), sources) {
                     [e, lo, hi] = all.try_into().expect("three");
                 }
@@ -2364,29 +2333,9 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                 let strict = !*not && lo == hi || matches!(e, Expr::Col(..)) && STRICT_WRITE.get();
                 let go = |x: Expr| {
                     let text = matches!(x, Expr::Lit(Lit::Str(_)));
-                    // (Beside a date a time is today's.)
-                    let x = if is_time(&x) { Expr::Func(crate::dates::TIME_TODAY.into(), vec![x]) } else { x };
-                    fit_as(x, &k, strict && text, &e).map_err(|m| compared_with(&e, m))
+                    fit_as(x, &k, strict && text).map_err(|m| compared_with(&e, m))
                 };
-                // The value is MySQL's without a key: a text that is no date is
-                // the zero date (so NOT of it takes no more rows than there).
-                // The number 99999999 as the lower bound of a DATE stands where its
-                // digits do.
-                let low = match &lo {
-                    Expr::Lit(Lit::Num(t)) if !*not && k_fsp(&k).is_none() && !(STRICT_WRITE.get() && matches!(e, Expr::Col(..))) && loose(t, &k, &e).is_none() && crate::value::parse_number(t).is_some_and(|n| crate::dates::fit(&n, None).is_none()) => Some(crate::dates::number_as_date(t)),
-                    _ => None,
-                };
-                (lo, hi) = (low.map_or_else(|| go(lo), |t| Ok(Expr::Lit(Lit::Str(t))))?, go(hi)?);
-            } else if let (Expr::Lit(Lit::Str(_)), Some(k), true) = (&e, kind(&lo).or_else(|| kind(&hi)), [&lo, &hi].iter().all(|x| kind(x).is_some() || matches!(x, Expr::Lit(Lit::Str(_) | Lit::Null)))) {
-                // '2024-02-31' BETWEEN d AND ...: a constant is compared with a
-                // column as with d = '...', here one that is no date as the zero date.
-                let col = if kind(&lo).is_some() { lo.clone() } else { hi.clone() };
-                let strict = STRICT_WRITE.get() && matches!(col, Expr::Col(..));
-                let go = |x: Expr| {
-                    let text = matches!(x, Expr::Lit(Lit::Str(_)));
-                    if kind(&x).as_ref() == Some(&k) { Ok(x) } else { fit_as(x, &k, strict && text, &col).map_err(|m| compared_with(&col, m)) }
-                };
-                (e, lo, hi) = (go(e)?, go(lo)?, go(hi)?);
+                (lo, hi) = (go(lo)?, go(hi)?);
             } else if let (Some(k), Some(_)) = (kind(&lo), kind(&hi)) {
                 (e, hi) = (fit(e, &k)?, fit(hi, &k)?);
             }
@@ -2404,14 +2353,6 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
             } else if is_time(&e) || kind(&e).is_none() && num_kind(&e, sources).is_none() && moments_in(&list) {
                 // Constants as the column stores them, so that an index serves.
                 let fsp = if let Some(Kind::Time { fsp }) = date_kind(&e, sources) { fsp } else { 0 };
-                // (A strict write refuses a text that is no time, an empty one
-                // beside a number only, and a number if there is no text.)
-                if is_time(&e) {
-                    let (text, number) = (|x: &Expr| matches!(x, Expr::Lit(Lit::Str(_))) || crate::binfn::is_hex(x), |x: &Expr| matches!(x, Expr::Lit(Lit::Num(_))));
-                    let (texts, numbers) = (list.iter().any(text), list.iter().any(number));
-                    let asked = |x: &&Expr| text(x) && (numbers || !matches!(x, Expr::Lit(Lit::Str(t)) if t.is_empty())) || number(x) && !texts;
-                    list.iter().filter(asked).try_for_each(|x| time_or_refused(&e, x))?;
-                }
                 let stored: Option<Vec<Expr>> = list.iter().map(|x| if matches!(e, Expr::Col(..)) { time_lit(x, fsp) } else { None }).collect();
                 if let Some(l) = stored {
                     list = l;
@@ -2445,14 +2386,7 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                 let strict = matches!(e, Expr::Col(..)) && STRICT_WRITE.get();
                 list = list.into_iter().map(|x| {
                     let text = matches!(x, Expr::Lit(Lit::Str(_)));
-                    // (In a list a number keeps its time, and one that is no
-                    // date is equal to nothing, in a strict write too.)
-                    if let (Expr::Lit(Lit::Num(t)), None) = (&x, k_fsp(&k)) {
-                        if let Some(d) = crate::value::parse_number(t).and_then(|n| crate::dates::fit(&n, None)) {
-                            return Ok(Expr::Lit(Lit::Str(d)));
-                        }
-                    }
-                    fit_as(x, &k, strict && text, &Expr::Lit(Lit::Null)).map_err(|m| compared_with(&e, m))
+                    fit_as(x, &k, strict && text).map_err(|m| compared_with(&e, m))
                 }).collect::<Result<_, _>>()?;
             }
             Expr::In { e: Box::new(e), list, not: *not }
@@ -2519,7 +2453,7 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                 // (It compares, as = does: a text that is no date is an
                 // error, P335.)
                 if let Some(k) = kind(&args[0]) {
-                    args[1] = fit_as(args[1].clone(), &k, true, &args[0]).map_err(|e| compared_with(&args[0], e))?;
+                    args[1] = fit_as(args[1].clone(), &k, true).map_err(|e| compared_with(&args[0], e))?;
                 }
             }
             // One of several: each as the type of the whole.
@@ -2618,16 +2552,6 @@ fn time_lit(e: &Expr, fsp: u8) -> Option<Expr> {
     }
 }
 
-/// An error if a strict write compares the TIME column `e` with the constant
-/// `x`, which is no time, as for a date: 6000 (minute 60), 8400000, 'x', 0x05.
-fn time_or_refused(e: &Expr, x: &Expr) -> Result<(), String> {
-    match x {
-        Expr::Unary("-", n) => if let Expr::Lit(Lit::Num(t)) = &**n { time_or_refused(e, &Expr::Lit(Lit::Num(format!("-{}", t)))) } else { Ok(()) },
-        Expr::Lit(Lit::Str(t) | Lit::Num(t)) if STRICT_WRITE.get() && matches!(e, Expr::Col(..)) && (crate::binfn::is_hex(x) || time_lit(x, 6).is_none()) => Err(compared_with(e, format!("Incorrect TIME value: '{}'", t))),
-        _ => Ok(()),
-    }
-}
-
 fn time_us(e: Expr) -> Expr {
     Expr::Func(crate::dates::TIME_US.into(), vec![e])
 }
@@ -2664,9 +2588,6 @@ fn time_pair(eq: bool, a: Expr, fsp: u8, b: Expr, kb: Option<Kind>, sources: &So
         }
         None => {}
     }
-    if crate::binfn::is_hex(&b) {
-        time_or_refused(&a, &b)?;
-    }
     if let (true, true, Some(t)) = (eq, col, time_lit(&b, fsp)) {
         return Ok((a, t));
     }
@@ -2678,19 +2599,7 @@ fn time_pair(eq: bool, a: Expr, fsp: u8, b: Expr, kb: Option<Kind>, sources: &So
         Expr::Col(q, n) => locate(sources, q.as_deref(), n).is_some_and(|(s, c)| matches!(sources[s].def.columns[c].kind, Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } | Kind::Year | Kind::Bit { .. })),
         _ => false,
     };
-    let b = match b {
-        Expr::Unary("-", x) => if let Expr::Lit(Lit::Num(t)) = &*x { Expr::Lit(Lit::Num(format!("-{}", t))) } else { Expr::Unary("-", x) },
-        Expr::Lit(Lit::Bool(b)) => Expr::Lit(Lit::Num(u8::from(b).to_string())),
-        b => b,
-    };
-    if let Expr::Lit(Lit::Num(t)) = &b {
-        time_or_refused(&a, &b)?;
-        // (Of the number of a moment the time of day counts.)
-        if let Some(l) = time_lit(&b, 6).filter(|_| parse_number(t).and_then(|n| n.as_f64()).is_some_and(|n| n >= 1e10)) {
-            return Ok((time_us(a), time_us(l)));
-        }
-    }
-    if number || matches!(b, Expr::Lit(Lit::Num(_))) {
+    if number {
         return Ok((Expr::Func(crate::dates::TIME_NUM.into(), vec![a]), b));
     }
     // (Only a column reads a text as a time: TIME(x) < '9:30' compares texts.)
@@ -2702,13 +2611,7 @@ fn time_pair(eq: bool, a: Expr, fsp: u8, b: Expr, kb: Option<Kind>, sources: &So
             let b = l.pop().expect("two");
             (l.pop().expect("two"), b)
         }
-        // (What is no time is an error in a strict write, as for a date.)
-        None => {
-            if b != Expr::Lit(Lit::Str(String::new())) {
-                time_or_refused(&a, &b)?;
-            }
-            (a, b)
-        }
+        None => (a, b),
     })
 }
 
@@ -10947,152 +10850,6 @@ mod tests {
         }
         // (No view: a routine whose text has the word.)
         assert!(run(&mut db, "CREATE DEFINER=CURRENT_USER() PROCEDURE p() SELECT 1 AS view").is_err());
-    }
-
-    /// A constant that is no date, or no time, as the bound of a range (each as
-    /// MySQL 8.0.45 without a key), and the same turned round.
-    #[test]
-    fn a_bound_that_is_no_date_widens_no_range() {
-        // (In a mode; the rows of a query as texts.)
-        let ask = |db: &Mem, mode: &str, sql: &str| -> Vec<Vec<String>> {
-            let s = Session { modes: crate::session::mode_bits(mode), lax: !mode.contains("STRICT"), ..sess() };
-            let (stmt, cat, mut ctx) = (crate::parse_script(sql).unwrap().remove(0).stmt, Catalog::load(db).unwrap(), Ctx { now: "2026-01-01 00:00:00".into(), ..Ctx::default() });
-            if let Stmt::Select(sel) = &stmt {
-                let rs = select(sel, &cat, db, &mut ctx, &s).unwrap_or_else(|e| panic!("{}: {}", sql, e));
-                return rs.rows.into_iter().map(|r| r.into_iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect()).collect();
-            }
-            for (k, v) in execute(&stmt, sql, &cat, db, &mut ctx, &s).unwrap_or_else(|e| panic!("{}: {}", sql, e)).0.changes {
-                match v {
-                    Some(v) => db.0.borrow_mut().insert(k, v),
-                    None => db.0.borrow_mut().remove(&k),
-                };
-            }
-            Vec::new()
-        };
-        let rows = ["0000-00-00", "2024-00-31", "2024-05-00", "2024-05-13", "2001-03-02", "2024-02-29", "2024-03-01"];
-        for ty in ["DATE", "DATETIME", "DATETIME(3)"] {
-            let db = Mem::default();
-            ask(&db, "", &format!("CREATE TABLE d (id INT PRIMARY KEY, v {}, k {}, KEY (k))", ty, ty));
-            // (A DATETIME does not take a month or day 0 yet.)
-            let has = |id: usize| ty == "DATE" || !matches!(id, 2 | 3);
-            for (i, r) in rows.iter().enumerate().filter(|x| has(x.0 + 1)) {
-                ask(&db, "", &format!("INSERT INTO d VALUES ({}, '{}', '{}')", i + 1, r, r));
-            }
-            for (cond, want) in [
-                ("v BETWEEN '2024-00-31' AND '2024-05-13'", "2,3,4,6,7"), ("v BETWEEN '2024-05-00' AND '2024-05-13'", "3,4"), ("v NOT BETWEEN '2024-05-00' AND '2024-05-13'", "1,2,5,6,7"),
-                ("v BETWEEN '2001-03-02' AND '2024-05-00'", "2,3,5,6,7"), ("v BETWEEN '2024-02-31' AND '2024-05-13'", "1,2,3,4,5,6,7"), ("v BETWEEN '2024-02-30 10:00:00' AND '2024-05-13'", "1,2,3,4,5,6,7"),
-                ("v = '2024-05-00'", "3"), ("v <=> '2024-00-31'", "2"), ("v < '2024-05-00'", "1,2,5,6,7"), ("v >= '2024-05-00'", "3,4"), ("'2024-05-00' < v", "4"), ("v IN ('2024-05-00', '2001-03-02')", "3,5"), ("v NOT IN ('2024-05-00', '2001-03-02')", "1,2,4,6,7"),
-                ("'2024-02-31' BETWEEN v AND '2024-06-01'", "1"), ("'2024-05-13' BETWEEN v AND '2024-06-01'", "1,2,3,4,5,6,7"),
-                ("v > 20240231", "3,4,7"), ("v >= 20240500", "3,4"), ("v > 99999999", "NULL"), ("v < 99999999", "1,2,3,4,5,6,7"), ("v = 99999999", "NULL"), ("v > 1e30", "NULL"), ("v BETWEEN 20240231 AND 20240513", "3,4,7"), ("v BETWEEN '2001-03-02' AND 99999999", "NULL"), ("v NOT BETWEEN 5 AND '2024-05-13'", "NULL"), ("v = 20240513", "4"), ("v < 101", "1"), ("v BETWEEN '2024-02-29' AND 20240231", "6"), ("v IN (20240231, '2001-03-02')", "5"), ("v = 0", "1"),
-            ] {
-                // (Beside a DATETIME MySQL has the zero date for such a number.)
-                if ty != "DATE" && ["20240500", "99999999", "1e30"].iter().any(|n| cond.contains(n)) {
-                    continue;
-                }
-                let ids: Vec<&str> = want.split(',').filter(|i| i.parse().map_or(true, has)).collect();
-                let want = if ids.is_empty() { "NULL".to_string() } else { ids.join(",") };
-                for col in ["v", "k"] {
-                    let cond = cond.replace('v', col);
-                    assert_eq!(ask(&db, "", &format!("SELECT GROUP_CONCAT(id ORDER BY id) FROM d WHERE {}", cond))[0][0], want, "{} {}", ty, cond);
-                }
-            }
-            // What turns a BETWEEN round takes the other rows, no more: its value
-            // is MySQL's, whatever stands around it.
-            for (cond, want) in [("'2024-02-31' AND '2024-03-01'", "1,2,5,6,7"), ("'x' AND '2024-03-01'", "1,2,5,6,7"), ("'2024-03-01' AND '2024-02-31'", ""), ("20240231 AND '2024-05-13'", "3,4,7"), ("'2024-03-01' AND 99999999", "")] {
-                let (with, without): (Vec<_>, Vec<_>) = (1..=rows.len()).filter(|i| has(*i)).map(|i| i.to_string()).partition(|i| want.split(',').any(|w| w == i.as_str()));
-                for col in ["v", "k"] {
-                    let b = format!("{} BETWEEN {}", col, cond);
-                    for (form, same) in [("B", true), ("B AND id > 0", true), ("(B) = 1", true), ("B IS TRUE", true), ("NOT (NOT (B))", true), ("NOT (B)", false), ("(B) = 0", false), ("(B) <> 1", false), ("(B) IS NOT TRUE", false), ("(B) IS FALSE", false), ("IF(B, 0, 1)", false), ("CASE WHEN B THEN 0 ELSE 1 END", false), ("(B) XOR 1", false), ("NOT (B AND id > 0)", false), ("id NOT IN (SELECT id FROM d WHERE B)", false), ("NOT EXISTS (SELECT 1 FROM d y WHERE y.id = d.id AND B)", false)] {
-                        let form = form.replace('B', &b);
-                        let got: Vec<String> = ask(&db, "", &format!("SELECT id FROM d WHERE {} ORDER BY id", form)).into_iter().map(|r| r[0].clone()).collect();
-                        assert_eq!(&got, if same { &with } else { &without }, "{} {}", ty, form);
-                    }
-                }
-            }
-            // A bound that does not come out as a date is never the widest one.
-            for x in ["'x'", "IF(1, 'x', '2024-01-01')", "IF(1, NULL, '2024-01-01')", "COALESCE('x', '2024-01-01')", "DATE('x')", "NULLIF('2024-01-01', '2024-01-01')", "CAST('x' AS DATE)", "CONCAT('x', '')", "(SELECT 'x')", "(SELECT NULL)"] {
-                for col in ["v", "k"] {
-                    for low in ["5", "'2024-01-01'", "99999999", "20240231"] {
-                        let sql = format!("SELECT COUNT(*) FROM d WHERE {} > '2001-01-01' AND {} BETWEEN {} AND {}", col, col, low, x);
-                        assert_eq!(ask(&db, "", &sql)[0][0], "0", "{} {}", ty, sql);
-                    }
-                }
-            }
-            // A column's own value is what it is, whatever the mode.
-            assert_eq!(ask(&db, crate::session::DEFAULT_SQL_MODE, "SELECT COUNT(*) FROM d x JOIN d y ON x.v = y.k AND x.v >= y.v")[0][0], if ty == "DATE" { "7" } else { "5" }, "{}", ty);
-        }
-        // (A TIMESTAMP has no month or day 0: such a number is no date there.)
-        let db = Mem::default();
-        ask(&db, "", "CREATE TABLE d (id INT PRIMARY KEY, v TIMESTAMP NULL)");
-        ask(&db, "", "INSERT INTO d VALUES (1, '2001-03-02'), (2, '2024-02-29'), (4, '2024-05-13')");
-        for (cond, want) in [("v BETWEEN '2024-02-29' AND 20240500", "NULL"), ("NOT (v BETWEEN '2024-02-29' AND 20240500)", "1,2,4"), ("v BETWEEN 20240500 AND '2024-05-13'", "1,2,4"), ("v BETWEEN 0 AND '2024-05-13'", "1,2,4"), ("v < 20240500", "NULL"), ("NOT (v >= 20240500)", "NULL"), ("v > 20240500", "1,2,4"), ("v = 20240500", "NULL"), ("v < '2024-05-00'", "1,2")] {
-            assert_eq!(ask(&db, "", &format!("SELECT GROUP_CONCAT(id ORDER BY id) FROM d WHERE {}", cond))[0][0], want, "{}", cond);
-        }
-        // (A TIME beside a date is today's: 2010 is before it.)
-        ask(&db, "", "CREATE TABLE h (id INT PRIMARY KEY, v TIME)");
-        ask(&db, "", "INSERT INTO h VALUES (1, '00:00:00'), (2, '10:11:12')");
-        assert_eq!(ask(&db, "", "SELECT COUNT(*) FROM h WHERE DATE('10:11:12') BETWEEN v AND '20:00:00'")[0][0], "0");
-        assert_eq!(ask(&db, "", "SELECT COUNT(*) FROM h WHERE DATE('2026-01-01') BETWEEN '2020-01-01' AND v")[0][0], "2");
-        // Without its key, in the default mode; a write is refused, but not
-        // for a number of 31 days a month, nor for one in a list.
-        let mut db = Mem::default();
-        run(&mut db, "CREATE TABLE d (id INT PRIMARY KEY, v DATE, t TIME)").unwrap();
-        run(&mut db, "INSERT INTO d VALUES (1, '2001-03-02', '-01:00:00'), (2, '2024-02-29', '00:00:00'), (3, '2024-05-13', '10:11:12')").unwrap();
-        assert_eq!(q(&db, "SELECT GROUP_CONCAT(id ORDER BY id) FROM d WHERE v BETWEEN '2024-02-31' AND '2024-05-13'")[0][0], "1,2,3");
-        for cond in ["v BETWEEN '2024-02-31' AND '2024-05-13'", "v > 20240500", "v < 99999999", "v = 5", "'2024-02-31' BETWEEN v AND '2024-06-01'", "t BETWEEN '-01:00:00' AND 'x'", "t < 'x'", "t <> '25:61:00'"] {
-            for write in ["DELETE FROM d WHERE", "UPDATE d SET id = id + 9 WHERE"] {
-                let e = run(&mut db, &format!("{} {}", write, cond)).unwrap_err();
-                assert!(e.starts_with("Incorrect date value: '") || e.starts_with("Incorrect time value: '"), "{} {}: {}", write, cond, e);
-            }
-        }
-        for (cond, left) in [("v < 101", "1,2,3"), ("v IN (5, 20240513101112)", "1,2,3"), ("v > 20240231", "1,2"), ("v IN (5, '2001-03-02')", "2")] {
-            run(&mut db, &format!("DELETE FROM d WHERE {}", cond)).unwrap();
-            assert_eq!(q(&db, "SELECT GROUP_CONCAT(id ORDER BY id) FROM d")[0][0], left, "{}", cond);
-        }
-    }
-
-    /// A strict write refuses a constant that is no time beside a TIME column,
-    /// a number as well as a text, and takes no row for it (as MySQL 8.0.45).
-    #[test]
-    fn a_strict_write_refuses_what_is_no_time() {
-        let mut db = Mem::default();
-        run(&mut db, "CREATE TABLE d (id INT PRIMARY KEY, v TIME, k TIME(3), KEY (k))").unwrap();
-        run(&mut db, "INSERT INTO d VALUES (1, '-01:00:00', '-01:00:00'), (2, '00:00:00', '00:00:00'), (3, '00:00:05', '00:00:05'), (4, '10:11:12', '10:11:12'), (5, '20:00:00', '20:00:00')").unwrap();
-        for x in ["6000", "1261", "8400000", "-8400000", "990000000", "1e30", "20240513", "0x05", "X'41'", "'x'", "'25:61:00'"] {
-            for f in ["C = X", "C <=> X", "C <> X", "C < X", "C >= X", "X < C", "NOT (C > X)", "C IN (X)", "C NOT IN (5, X)", "C BETWEEN X AND '10:11:12'", "C NOT BETWEEN X AND '10:11:12'", "C BETWEEN '00:00:00' AND X", "NOT (C BETWEEN 0 AND X)", "C BETWEEN X AND X"] {
-                for (col, write) in [("v", "DELETE FROM d WHERE"), ("k", "DELETE FROM d WHERE"), ("v", "UPDATE d SET id = id + 9 WHERE")] {
-                    let sql = format!("{} {}", write, f.replace('C', col).replace('X', x));
-                    assert!(run(&mut db, &sql).err().is_some_and(|e| e.starts_with("Incorrect time value: '")), "{}", sql);
-                }
-            }
-        }
-        for cond in ["v BETWEEN '' AND '10:11:12'", "v NOT BETWEEN '00:00:00' AND ''", "k BETWEEN 0 AND ''", "v NOT IN ('', 5)", "v IN ('x', '00:00:00')"] {
-            assert!(run(&mut db, &format!("DELETE FROM d WHERE {}", cond)).is_err(), "{}", cond);
-        }
-        for (cond, want) in [("< TRUE", "1,2"), ("< 20240513101112", "1,2,3"), (">= 20240513101112", "4,5"), ("= 101112", "4"), ("> -1", "2,3,4,5"), ("< 0.5", "1,2"), ("> 5959", "4,5"), ("<= 8385959", "1,2,3,4,5"), ("= ''", "NULL"), ("IN ('', '10:11:12')", "4"), ("IN (8400000, '10:11:12')", "4")] {
-            for col in ["v", "k"] {
-                assert_eq!(q(&db, &format!("SELECT GROUP_CONCAT(id ORDER BY id) FROM d WHERE {} {}", col, cond))[0][0], want, "{} {}", col, cond);
-                run(&mut db, &format!("UPDATE d SET id = id WHERE {} {}", col, cond)).unwrap();
-            }
-        }
-        run(&mut db, "DELETE FROM d WHERE v < 5959").unwrap();
-        assert_eq!(q(&db, "SELECT GROUP_CONCAT(id ORDER BY id) FROM d")[0][0], "4,5");
-    }
-
-    /// '' is 0 beside an INT, but no DECIMAL: a strict write refuses it there.
-    #[test]
-    fn a_strict_write_refuses_an_empty_text_beside_a_decimal() {
-        let mut db = Mem::default();
-        run(&mut db, "CREATE TABLE d (id INT PRIMARY KEY, v DECIMAL(10,2), i INT, KEY (v))").unwrap();
-        run(&mut db, "INSERT INTO d VALUES (1, -1.5, -1), (2, 0, 0), (3, 5, 5)").unwrap();
-        for f in ["C = ''", "C <> ''", "C < ''", "C >= ''", "'' < C", "C <=> ''", "C BETWEEN '' AND 3", "C NOT BETWEEN 0 AND ''", "C IN ('')", "C NOT IN ('')"] {
-            let e = run(&mut db, &format!("DELETE FROM d WHERE {}", f.replace('C', "v"))).err().unwrap_or_default();
-            assert_eq!(e, "Truncated incorrect DECIMAL value: ''", "{}", f);
-            q(&db, &format!("SELECT id FROM d WHERE {}", f.replace('C', "v")));
-        }
-        assert_eq!(q(&db, "SELECT GROUP_CONCAT(id) FROM d WHERE v = '' AND i = ''")[0][0], "2");
-        run(&mut db, "DELETE FROM d WHERE i < ''").unwrap();
-        assert_eq!(q(&db, "SELECT GROUP_CONCAT(id ORDER BY id) FROM d")[0][0], "2,3");
     }
 
     /// ALTER VIEW keeps the definer, the SQL SECURITY and the ALGORITHM it

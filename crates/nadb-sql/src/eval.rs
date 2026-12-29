@@ -1671,9 +1671,8 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         ENUM_ZERO => Value::Text(String::new()),
         READ_AS_DOUBLE => {
             let v = arg(0);
-            let empty = (a.len() > 2).then(String::new);
-            if let Some(t) = empty.or_else(|| crate::warn::not_a_number(&v, false)) {
-                let text = format!("Truncated incorrect {} value: '{}'", if a.len() > 2 { "DECIMAL" } else { "DOUBLE" }, t);
+            if let Some(t) = crate::warn::not_a_number(&v, false) {
+                let text = format!("Truncated incorrect DOUBLE value: '{}'", t);
                 if a.len() > 1 {
                     ctx.more.warn_ahead(crate::warn::Warning { level: crate::warn::Level::Warning, code: 1292, text });
                 } else {

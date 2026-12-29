@@ -445,7 +445,7 @@ impl Drop for StrictWrite {
 
 /// d = 'x' is another error in a write (1292) than in a query (1525).
 fn compared_in_write(e: String) -> String {
-    let now = [("Incorrect DATE value: '", "date"), ("Incorrect DATETIME value: '", "datetime"), ("Incorrect TIME value: '", "time")];
+    let now = [("Incorrect DATE value: '", "date"), ("Incorrect DATETIME value: '", "datetime")];
     let column = crate::query::COMPARED.with(|c| c.borrow_mut().take()).map_or(String::new(), |c| format!(" for column '{}'", c));
     match now.iter().find_map(|(was, is)| e.strip_prefix(was).map(|t| format!("Incorrect {} value: '{}{} at row 1", is, t, column))) {
         Some(e) => e,

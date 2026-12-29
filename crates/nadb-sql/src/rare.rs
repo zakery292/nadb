@@ -85,9 +85,8 @@ pub fn locale(v: &Value) -> Result<u8, String> {
 
 thread_local! {
     static DIV: Cell<u8> = const { Cell::new(4) };
-    /// May a comparison have a zero date, may CAST make one or one with a
-    /// month or day 0? (session::ZERO_DATE, ZERO_IN_DATE)
-    static ZERO: Cell<u8> = const { Cell::new(ZEROS) };
+    /// May a comparison have a zero date? (NO_ZERO_DATE)
+    static ZERO: Cell<bool> = const { Cell::new(true) };
     static TEXTS: Cell<(u16, TextMode)> = const { Cell::new((0, TextMode::ALL[0])) };
 }
 
@@ -125,28 +124,16 @@ pub(crate) fn div() -> u8 {
     DIV.get()
 }
 
-const ZEROS: u8 = crate::session::ZERO_DATE | crate::session::ZERO_IN_DATE;
-
 pub(crate) fn zero_dates() -> bool {
-    ZERO.get() & crate::session::ZERO_DATE != 0
-}
-
-pub(crate) fn zeros() -> u8 {
     ZERO.get()
 }
 
 /// Sets all for this thread until it is dropped.
-pub(crate) struct Digits(u8, (u16, TextMode), u8);
+pub(crate) struct Digits(u8, (u16, TextMode), bool);
 impl Digits {
     pub(crate) fn of(s: &Session) -> Digits {
         let d = Digits::new(s.rare.div.unwrap_or(4), s.rare.names);
-        ZERO.set(s.modes & ZEROS);
-        d
-    }
-    /// As another thread of the statement has them.
-    pub(crate) fn there(n: u8, names: u16, zeros: u8) -> Digits {
-        let d = Digits::new(n, names);
-        ZERO.set(zeros);
+        ZERO.set(s.modes & crate::session::ZERO_DATE != 0);
         d
     }
     /// For the expressions of a table: its texts compare by the default
@@ -155,7 +142,7 @@ impl Digits {
         Digits::new(DIV.get(), 0)
     }
     pub(crate) fn new(n: u8, names: u16) -> Digits {
-        Digits(DIV.replace(n), TEXTS.replace((names, TextMode::from_collation(named(names)))), ZERO.replace(ZEROS))
+        Digits(DIV.replace(n), TEXTS.replace((names, TextMode::from_collation(named(names)))), ZERO.replace(true))
     }
 }
 impl Drop for Digits {
