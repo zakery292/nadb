@@ -1097,7 +1097,17 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             // a bare NULL or bytes) does not have this behaviour.
             fn typed_time(x: &Expr) -> Option<&Expr> {
                 match x {
-                    Expr::Func(n, a) if n == crate::dates::TIME_US => a.first().filter(|v| !matches!(v, Expr::Lit(_))),
+                    Expr::Func(n, a) if n == crate::dates::TIME_US => a.first().filter(|v| match v {
+                        Expr::Lit(_) => false,
+                        // A failed numeric conversion is written as a
+                        // cast of the original text. Clipping that value
+                        // does not give the range a known endpoint.
+                        Expr::Cast { e, .. } => match &**e {
+                            Expr::Lit(Lit::Str(s)) => crate::dates::store_time(&Value::Text(s.clone()), 6).is_ok(),
+                            _ => true,
+                        },
+                        _ => true,
+                    }),
                     _ => None,
                 }
             }

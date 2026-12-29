@@ -1351,6 +1351,11 @@ mod tests {
         assert_eq!(run(&db, "SELECT tm BETWEEN ? AND IF(?, ?, ?) FROM pt ORDER BY id", &mut None, &[bound, g, a, b]), "0, NULL, NULL, 0, NULL");
         assert_eq!(run(&db, "SELECT tm NOT BETWEEN IF(?, ?, ?) AND ? FROM pt ORDER BY id", &mut None, &[g, a, b, bound]), "NULL, NULL, NULL, NULL, 1");
         assert_eq!(run(&db, "SELECT tm BETWEEN 0x05 AND IF(?, ?, ?) FROM pt ORDER BY id", &mut None, &condition), "NULL, NULL, NULL, NULL, NULL");
+        for value in ["8400000", "1e30", "1000000000000000000000000000000"] {
+            let number = (Sent::Double, value);
+            assert_eq!(run(&db, "SELECT tm BETWEEN ? AND IF(?, ?, ?) FROM pt ORDER BY id", &mut None, &[number, g, a, b]), "NULL, NULL, NULL, NULL, NULL", "{value}");
+            assert_eq!(run(&db, "SELECT tm NOT BETWEEN IF(?, ?, ?) AND ? FROM pt ORDER BY id", &mut None, &[g, a, b, number]), "NULL, NULL, NULL, NULL, NULL", "{value}");
+        }
     }
 
     #[test]
