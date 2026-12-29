@@ -37,7 +37,7 @@ pub fn claim(dir: &Path) -> Result<(), String> {
         return Ok(());
     }
     if used(dir).map_err(|e| e.to_string())? {
-        return Err(refusal(NO_ORDER));
+        return Err(format!("{}. Or its store has lost its MANIFEST, or all of it: then keep the directory as it is, and do not start this node with an empty one while another node is down (docs/02-write-path.md, 5)", refusal(NO_ORDER)));
     }
     Store::open(&store, options()).map(drop).map_err(|e| format!("store: {}", e))
 }

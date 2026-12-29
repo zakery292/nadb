@@ -190,22 +190,34 @@ pub fn drop_copy(dir: &Path) -> io::Result<()> {
 }
 
 /// Start-up: finish an install whose log base was written, or drop a copy
-/// that never got that far.
+/// that never got that far. Which of the two is decided before anything is
+/// deleted: with the log cut at the copy's index, the copy is the only place
+/// for what was below it.
 pub fn settle(dir: &Path, base: (Index, Term)) -> io::Result<()> {
-    let _ = disk::remove_dir_all(&dir.join("store.old"));
-    if !incoming_dir(dir).exists() {
-        return Ok(());
-    }
-    match read_marker(dir) {
-        Some((at, _)) if at == base.0 => {
-            eprintln!("nadb: finishing the install of a snapshot at index {}", at);
-            swap(dir)
+    let live = dir.join("store");
+    if incoming_dir(dir).exists() {
+        let refuse = |why: String| Err(io::Error::other(format!("{why}. Nothing was changed, and this node does not start: keep its directory as it is (docs/02-write-path.md, 5)")));
+        match read_marker(dir) {
+            Some(m) if m == base => {
+                eprintln!("nadb: finishing the install of a snapshot at index {}", m.0);
+                return swap(dir);
+            }
+            Some((at, term)) if at == base.0 => {
+                return refuse(format!("store.incoming is a copy at index {at} of term {term}, but the log starts after that index of term {}", base.1));
+            }
+            _ => {}
         }
-        _ => {
-            eprintln!("nadb: dropping an unfinished snapshot copy");
-            drop_copy(dir)
+        let whole = nadb_store::checkpoint_of(&live)?.unwrap_or(0);
+        if whole < base.0 {
+            return refuse(format!("the log starts after index {}, the store has the rows up to {whole} only, and the copy in store.incoming has no mark that fits", base.0));
         }
+        eprintln!("nadb: dropping an unfinished snapshot copy");
+        drop_copy(dir)?;
     }
+    if live.exists() {
+        let _ = disk::remove_dir_all(&dir.join("store.old"));
+    }
+    Ok(())
 }
 
 /// Copy the state of the node at `addr` (its client port) into
@@ -277,7 +289,10 @@ mod tests {
     fn marker_and_settle() {
         let d = std::env::temp_dir().join(format!("nadb-snapmod-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(d.join("store")).unwrap();
+        let mut s = Store::open(&d.join("store"), crate::order::options()).unwrap();
+        s.load(b"k".to_vec(), 5, b"v".to_vec());
+        s.finish_load(5).unwrap();
+        drop(s);
         fs::write(d.join("store").join("old-file"), b"x").unwrap();
         // An unmarked copy is dropped.
         fs::create_dir_all(incoming_dir(&d)).unwrap();
@@ -289,9 +304,25 @@ mod tests {
         write_marker(&d, 9, 2).unwrap();
         settle(&d, (5, 1)).unwrap();
         assert!(!incoming_dir(&d).exists());
-        // Marked and the base names it: the swap is finished.
+        // The log was cut for a copy, and that one has another mark, a
+        // damaged one or none: refused, nothing is deleted.
         fs::create_dir_all(incoming_dir(&d)).unwrap();
+        fs::create_dir_all(d.join("store.old")).unwrap();
         fs::write(incoming_dir(&d).join("new-file"), b"y").unwrap();
+        let no = |base| {
+            assert!(settle(&d, base).is_err());
+            assert!(incoming_dir(&d).join("new-file").exists() && d.join("store/old-file").exists() && d.join("store.old").exists());
+        };
+        no((9, 2));
+        write_marker(&d, 8, 2).unwrap();
+        no((9, 2));
+        write_marker(&d, 9, 2).unwrap();
+        no((9, 1));
+        let mut b = fs::read(marker_path(&d)).unwrap();
+        b[3] ^= 1;
+        fs::write(marker_path(&d), &b).unwrap();
+        no((9, 2));
+        // Marked and the base names it: the swap is finished.
         write_marker(&d, 9, 2).unwrap();
         settle(&d, (9, 2)).unwrap();
         assert!(d.join("store").join("new-file").exists());

@@ -29,11 +29,6 @@ try "mark: a cut does not lower the mark" nadb power_cut_log $W "        if self
 try "mark: a lowered mark is not synced" nadb power_cut_log $W "            self.write_mark()?;
             self.sync_mark()?;" "            self.write_mark()?;"
 try "mark: records from before a cut count" nadb power_cut_log $W "if c < cuts { 0 } else { i }" "{ let _ = c; i }"
-try "mark: segments cut off go in any order" nadb power_cut_log $W "            disk::sync_dir(&self.wdir())?;
-        }
-        let seg" "            self.dir_dirty = true;
-        }
-        let seg"
 try "mark: the base's name is not synced at a start" nadb power_cut_log $W "        // middle of its first save and then a power cut there was neither.)
         disk::sync_dir(dir)?;" ""
 try "log: a sync does not sync the segment" nadb power_cut_log $W "        self.file.get_ref().sync_data()?;
@@ -132,7 +127,7 @@ try "snapshot: the marker goes before the swap is synced" nadb power_cut_install
     // (Not before: without it the copy would be thrown away on a start.)
     let _ = disk::remove_file(&live.join(\"SNAPSHOT\"));" "    let _ = disk::remove_file(&live.join(\"SNAPSHOT\"));
     disk::sync_dir(dir)?;"
-try "snapshot: any marked copy is taken" nadb power_cut_install $S "Some((at, _)) if at == base.0 => {" "Some((at, _)) if at > 0 => {"
+try "snapshot: any marked copy is taken" nadb power_cut_install $S "Some(m) if m == base => {" "Some(m) if m.0 > 0 => {"
 # Whole nodes.
 try "nodes: the store runs ahead of what a majority has" nadb power_cut_all_nodes $L "if *applied > durable)" "if *applied == 0 && durable == 0)"
 try "nodes: jobs go on while the store is swapped" nadb power_cut_all_nodes $T "matches!(up.install, Some(Install::Committing))" "false"

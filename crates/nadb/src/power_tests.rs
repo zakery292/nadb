@@ -401,6 +401,7 @@ impl Group {
         let r = (|| -> std::io::Result<Up> {
             let hard = wal::load_hard_state(&m.dir)?;
             let (wal, base, log) = Wal::open_with(&m.dir, seg)?;
+            wal::check_vote(&m.dir, &hard, log.last().map_or(base, |e| (e.index, e.term)))?;
             snapshot::settle(&m.dir, base)?;
             let node = if hard.is_none() && log.is_empty() && base.0 == 0 {
                 Node::new(i as NodeId, members, cfg, now, seed)

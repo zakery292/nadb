@@ -190,36 +190,40 @@ fn damaged(what: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("{what}. Nothing was changed, and this node does not start: others may rely on what it no longer has. Keep its directory as it is, and do not start it with an empty one while another node is down (docs/02-write-path.md, 5)"))
 }
 
-impl Wal {
-    /// Open or create the log in `dir`; returns the log, its base, and the
-    /// entries after the base that survived.
-    pub fn open(dir: &Path) -> io::Result<(Wal, (Index, Term), Vec<Entry>)> {
-        Self::open_with(dir, SEGMENT_BYTES)
-    }
+/// What is in a log's files. Reading them changes nothing.
+struct Found {
+    base: (Index, Term),
+    segs: Vec<Segment>,
+    entries: Vec<Entry>,
+    /// The first place that cannot be read on from: file, byte, and the entry
+    /// that should be there.
+    bad: Option<(PathBuf, usize, Index)>,
+    /// Bytes to cut off the last of `segs`.
+    torn: usize,
+    remove: Vec<PathBuf>,
+    mark: Option<Mark>,
+    /// Does the last record say how far the log was synced?
+    marks: Option<bool>,
+    cuts: u64,
+    /// The highest entry that anything here says was synced.
+    synced: Index,
+}
 
-    pub fn open_with(dir: &Path, seg_limit: u64) -> io::Result<(Wal, (Index, Term), Vec<Entry>)> {
+impl Found {
+    fn read(dir: &Path, base: (Index, Term)) -> io::Result<Found> {
         let wdir = dir.join("wal");
-        disk::create_dir_all(&wdir)?;
-        let legacy = dir.join("log");
-        if legacy.exists() {
-            disk::rename(&legacy, &seg_path(&wdir, 1))?;
-            disk::sync_dir(&wdir)?;
-            disk::sync_dir(dir)?;
-        }
-        let base = load_base(dir)?.unwrap_or((0, 0));
-        sync_if_there(&base_path(dir))?;
-        // (Its name too, before a segment below it goes: after a kill in the
-        // middle of its first save and then a power cut there was neither.)
-        disk::sync_dir(dir)?;
         let mut firsts: Vec<Index> = Vec::new();
-        for ent in fs::read_dir(&wdir)? {
+        let list = match fs::read_dir(&wdir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            l => Some(l?),
+        };
+        for ent in list.into_iter().flatten() {
             let name = ent?.file_name().to_string_lossy().into_owned();
             if let Some(n) = name.strip_prefix("seg-").and_then(|n| n.parse::<Index>().ok()) {
                 firsts.push(n);
             }
         }
         firsts.sort_unstable();
-        // Read all of it first; nothing is changed before it is known to be whole.
         let mark = load_mark(dir)?;
         let cuts = mark.map_or(0, |m| m.cuts);
         let mut segs: Vec<Segment> = Vec::new();
@@ -261,28 +265,76 @@ impl Wal {
             }
             segs.push(Segment { first, path, offsets: offs, end: good as u64 });
         }
-        let last = expect - 1;
         // (No mark in the last record: an older version wrote on, and the
         // file says nothing about that.)
         let mark = mark.filter(|_| marks != Some(false));
         let synced = synced.max(mark.map_or(0, |m| m.index)).max(clean_mark(dir).unwrap_or(0));
-        if synced > last {
-            let (path, at, lost) = bad.unwrap_or_else(|| match segs.last() {
-                Some(s) if s.last() >= base.0 => (s.path.clone(), s.end as usize, last + 1),
-                _ => (wdir.clone(), 0, last + 1),
+        Ok(Found { base, segs, entries, bad, torn, remove, mark, marks, cuts, synced })
+    }
+
+    /// Is all of it there that was synced?
+    fn whole(&self, dir: &Path) -> io::Result<()> {
+        let last = self.base.0 + self.entries.len() as Index;
+        if self.synced > last {
+            let (path, at, lost) = self.bad.clone().unwrap_or_else(|| match self.segs.last() {
+                Some(s) if s.last() >= self.base.0 => (s.path.clone(), s.end as usize, last + 1),
+                _ => (dir.join("wal"), 0, last + 1),
             });
-            return Err(damaged(format!("the log is damaged: {}, byte {at}, where entry {lost} should be. Entries up to {synced} were on this disk", path.display())));
+            return Err(damaged(format!("the log is damaged: {}, byte {at}, where entry {lost} should be. Entries up to {} were on this disk", path.display(), self.synced)));
         }
-        let term_of = |i: Index| if i == base.0 { Some(base.1) } else { i.checked_sub(base.0 + 1).and_then(|i| entries.get(i as usize)).map(|e| e.term) };
-        if let Some((i, was, is)) = mark.and_then(|m| Some((m.index, m.term, term_of(m.index)?))).filter(|(_, was, is)| was != is) {
+        let term_of = |i: Index| if i == self.base.0 { Some(self.base.1) } else { i.checked_sub(self.base.0 + 1).and_then(|i| self.entries.get(i as usize)).map(|e| e.term) };
+        if let Some((i, was, is)) = self.mark.and_then(|m| Some((m.index, m.term, term_of(m.index)?))).filter(|(_, was, is)| was != is) {
             return Err(damaged(format!("the log is damaged: entry {i} is of term {is}, and the one that was on this disk of term {was}")));
         }
-        if mark.is_none() && marks == Some(true) {
+        if self.mark.is_none() && self.marks == Some(true) {
             return Err(damaged(format!("{} is missing", mark_path(dir).display())));
         }
+        Ok(())
+    }
+}
+
+/// A new mark file in place of the old one.
+fn save_mark(dir: &Path, m: &Mark) -> io::Result<()> {
+    let mut whole = m.bytes();
+    whole.resize(SLOT as usize, 0);
+    let tmp = dir.join("flushed.tmp");
+    let mut f = File::create(&tmp)?;
+    f.write_all(&whole)?;
+    f.sync_all()?;
+    disk::rename(&tmp, &mark_path(dir))?;
+    disk::sync_dir(dir)
+}
+
+impl Wal {
+    /// Open or create the log in `dir`; returns the log, its base, and the
+    /// entries after the base that survived.
+    pub fn open(dir: &Path) -> io::Result<(Wal, (Index, Term), Vec<Entry>)> {
+        Self::open_with(dir, SEGMENT_BYTES)
+    }
+
+    pub fn open_with(dir: &Path, seg_limit: u64) -> io::Result<(Wal, (Index, Term), Vec<Entry>)> {
+        let wdir = dir.join("wal");
+        disk::create_dir_all(dir)?;
+        let legacy = dir.join("log");
+        if legacy.exists() {
+            disk::create_dir_all(&wdir)?;
+            disk::rename(&legacy, &seg_path(&wdir, 1))?;
+            disk::sync_dir(&wdir)?;
+            disk::sync_dir(dir)?;
+        }
+        let base = load_base(dir)?.unwrap_or((0, 0));
+        sync_if_there(&base_path(dir))?;
+        // (Its name too, before a segment below it goes: after a kill in the
+        // middle of its first save and then a power cut there was neither.)
+        disk::sync_dir(dir)?;
+        let found = Found::read(dir, base)?;
+        found.whole(dir)?;
+        let Found { mut segs, mut entries, bad, torn, remove, cuts, .. } = found;
+        let last = base.0 + entries.len() as Index;
         if let Some((path, at, lost)) = &bad {
             eprintln!("nadb: the log ends at entry {}: what is after it ({}, byte {at}) had not been synced yet; cut off", lost - 1, path.display());
         }
+        disk::create_dir_all(&wdir)?;
         for path in remove {
             disk::remove_file(&path)?;
         }
@@ -330,14 +382,7 @@ impl Wal {
         let marked = Mark { index: last, term: terms.last().unwrap().1, cuts };
         let p = mark_path(dir);
         if !p.exists() {
-            let mut whole = marked.bytes();
-            whole.resize(SLOT as usize, 0);
-            let tmp = dir.join("flushed.tmp");
-            let mut f = File::create(&tmp)?;
-            f.write_all(&whole)?;
-            f.sync_all()?;
-            disk::rename(&tmp, &p)?;
-            disk::sync_dir(dir)?;
+            save_mark(dir, &marked)?;
         }
         let file = File::open(&p)?;
         file.write_sector_at(&marked.bytes(), 0)?;
@@ -552,69 +597,80 @@ impl Wal {
     }
 }
 
-// ------------------------------------------------------------ log base file
+// ------------------------------------------- two slots: log base, term and vote
 
-// Same two-slot scheme as the hard state: counter u64, index u64, term u64,
-// fnv64 of the 24 bytes before it.
-const BASE_LEN: usize = 32;
+// Two 512-byte slots, written in turn and overwritten in place with one
+// fdatasync (for the vote that is on the event loop, and a rename plus two
+// fsyncs took seconds on a busy disk). Each: a counter u64, the value, fnv64
+// of both. The higher counter wins. A slot is inside one sector, so a power
+// cut leaves the old one or the new one: a slot that cannot be read is
+// damage, and perhaps the newer one, a vote that was given. A new file has
+// both from the start, with counters 2 and 3. (Older versions left the other
+// one empty until the second save, with counter 1; that is taken, and the
+// next save makes a new file.)
+const SLOT: u64 = 512;
+
+/// The newest value, its counter, and whether the file has both slots.
+type Slots = Option<(u64, Vec<u8>, bool)>;
+
+fn load_two(path: &Path, len: usize) -> io::Result<Slots> {
+    let buf = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let slot = |i: usize| {
+        let b = buf.get(i * SLOT as usize..)?.get(..len + 16)?;
+        let sum = u64::from_le_bytes(b[len + 8..].try_into().unwrap());
+        (fnv64(&b[..len + 8]) == sum).then(|| (u64::from_le_bytes(b[..8].try_into().unwrap()), b[8..len + 8].to_vec()))
+    };
+    let empty = |i: usize| buf.get(i * SLOT as usize..(i + 1) * SLOT as usize).is_some_and(|b| b.iter().all(|x| *x == 0));
+    match (slot(0), slot(1)) {
+        (Some(a), Some(b)) => Ok(Some(if a.0 >= b.0 { (a.0, a.1, true) } else { (b.0, b.1, true) })),
+        (None, Some((1, v))) if empty(0) => Ok(Some((1, v, false))),
+        _ => Err(damaged(format!("{} is damaged", path.display()))),
+    }
+}
+
+fn save_two(path: &Path, prev: Slots, value: &[u8]) -> io::Result<()> {
+    let slot = |counter: u64| {
+        let mut b = [&counter.to_le_bytes()[..], value].concat();
+        b.extend_from_slice(&fnv64(&b).to_le_bytes());
+        b
+    };
+    if let Some((c, _, true)) = prev {
+        let f = File::open(path)?;
+        f.write_sector_at(&slot(c + 1), ((c + 1) % 2) * SLOT)?;
+        return f.sync_data();
+    }
+    // Both at once, with a rename: the file is never half-made.
+    let mut whole = vec![0u8; 2 * SLOT as usize];
+    for c in [2, 3] {
+        let b = slot(c);
+        let at = (c % 2 * SLOT) as usize;
+        whole[at..at + b.len()].copy_from_slice(&b);
+    }
+    let tmp = path.with_extension("tmp");
+    let mut f = File::create(&tmp)?;
+    f.write_all(&whole)?;
+    f.sync_all()?;
+    disk::rename(&tmp, path)?;
+    disk::sync_dir(path.parent().expect("a file in the node's directory"))
+}
 
 fn base_path(dir: &Path) -> PathBuf {
     dir.join("logbase")
 }
 
-fn decode_base(b: &[u8]) -> Option<(u64, (Index, Term))> {
-    if b.len() < BASE_LEN || fnv64(&b[..24]) != u64::from_le_bytes(b[24..32].try_into().unwrap()) {
-        return None;
-    }
-    let c = u64::from_le_bytes(b[0..8].try_into().unwrap());
-    Some((c, (u64::from_le_bytes(b[8..16].try_into().unwrap()), u64::from_le_bytes(b[16..24].try_into().unwrap()))))
-}
-
-fn load_base_slots(dir: &Path) -> io::Result<Option<(u64, (Index, Term))>> {
-    let buf = match fs::read(base_path(dir)) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let a = decode_base(&buf[..buf.len().min(SLOT as usize)]);
-    let b = buf.get(SLOT as usize..).and_then(decode_base);
-    match (a, b) {
-        (None, None) => Err(io::Error::new(io::ErrorKind::InvalidData, "log base file is corrupt (both slots)")),
-        (Some(x), None) | (None, Some(x)) => Ok(Some(x)),
-        (Some(x), Some(y)) => Ok(Some(if x.0 >= y.0 { x } else { y })),
-    }
-}
-
+/// Index u64, term u64.
 pub fn load_base(dir: &Path) -> io::Result<Option<(Index, Term)>> {
-    Ok(load_base_slots(dir)?.map(|(_, b)| b))
+    let word = |v: &[u8], i: usize| u64::from_le_bytes(v[8 * i..8 * i + 8].try_into().unwrap());
+    Ok(load_two(&base_path(dir), 16)?.map(|(_, v, _)| (word(&v, 0), word(&v, 1))))
 }
 
 pub fn save_base(dir: &Path, base: (Index, Term)) -> io::Result<()> {
-    let prev = load_base_slots(dir)?;
-    let counter = prev.as_ref().map_or(1, |(c, _)| c + 1);
-    let mut b = Vec::with_capacity(BASE_LEN);
-    b.extend_from_slice(&counter.to_le_bytes());
-    b.extend_from_slice(&base.0.to_le_bytes());
-    b.extend_from_slice(&base.1.to_le_bytes());
-    let sum = fnv64(&b);
-    b.extend_from_slice(&sum.to_le_bytes());
     let p = base_path(dir);
-    if prev.is_none() || fs::metadata(&p).map(|m| m.len() != 2 * SLOT).unwrap_or(true) {
-        let mut whole = vec![0u8; 2 * SLOT as usize];
-        let at = ((counter % 2) * SLOT) as usize;
-        whole[at..at + BASE_LEN].copy_from_slice(&b);
-        let tmp = dir.join("logbase.tmp");
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&whole)?;
-            f.sync_all()?;
-        }
-        disk::rename(&tmp, &p)?;
-        return disk::sync_dir(dir);
-    }
-    let f = File::open(&p)?;
-    f.write_all_at(&b, (counter % 2) * SLOT)?;
-    f.sync_data()
+    save_two(&p, load_two(&p, 16)?, &[base.0.to_le_bytes(), base.1.to_le_bytes()].concat())
 }
 
 /// A killed process may have left a file in the kernel's memory only.
@@ -629,46 +685,24 @@ fn hard_state_path(dir: &Path) -> PathBuf {
     dir.join("hardstate")
 }
 
-// Two 512-byte slots, written alternately and overwritten in place with one
-// fdatasync (it is on the event loop, and a rename plus two fsyncs took
-// seconds on a busy disk). Each slot: counter u64, term u64, voted flag u8,
-// voted id u32, fnv64 of the 21 bytes before it. The valid slot with the
-// higher counter wins, so a torn write of one slot loses nothing.
-const SLOT: u64 = 512;
-const SLOT_LEN: usize = 8 + 8 + 1 + 4 + 8;
+/// Term u64, voted flag u8, voted id u32.
+const VOTE: usize = 13;
 
-fn decode_slot(b: &[u8]) -> Option<(u64, HardState)> {
-    if b.len() < SLOT_LEN || fnv64(&b[..21]) != u64::from_le_bytes(b[21..29].try_into().unwrap()) {
-        return None;
-    }
-    let counter = u64::from_le_bytes(b[0..8].try_into().unwrap());
-    let term = u64::from_le_bytes(b[8..16].try_into().unwrap());
-    let voted_for = (b[16] == 1).then(|| u32::from_le_bytes(b[17..21].try_into().unwrap()));
-    Some((counter, HardState { term, voted_for }))
+fn decode_vote(v: &[u8]) -> HardState {
+    HardState { term: u64::from_le_bytes(v[..8].try_into().unwrap()), voted_for: (v[8] == 1).then(|| u32::from_le_bytes(v[9..13].try_into().unwrap())) }
 }
 
-fn load_slots(dir: &Path) -> io::Result<Option<(u64, HardState)>> {
-    let buf = match fs::read(hard_state_path(dir)) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if buf.len() == 21 {
-        // Format before the two slots.
-        if fnv64(&buf[..13]) != u64::from_le_bytes(buf[13..21].try_into().unwrap()) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "hard state file is corrupt"));
+fn load_vote(dir: &Path) -> io::Result<Slots> {
+    let p = hard_state_path(dir);
+    if fs::metadata(&p).is_ok_and(|m| m.len() == 21) {
+        // The format before the two slots.
+        let b = fs::read(&p)?;
+        if fnv64(&b[..VOTE]) != u64::from_le_bytes(b[VOTE..].try_into().unwrap()) {
+            return Err(damaged(format!("{} is damaged", p.display())));
         }
-        let term = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-        let voted_for = (buf[8] == 1).then(|| u32::from_le_bytes(buf[9..13].try_into().unwrap()));
-        return Ok(Some((0, HardState { term, voted_for })));
+        return Ok(Some((0, b[..VOTE].to_vec(), false)));
     }
-    let a = decode_slot(&buf[..buf.len().min(SLOT as usize)]);
-    let b = buf.get(SLOT as usize..).and_then(decode_slot);
-    match (a, b) {
-        (None, None) => Err(io::Error::new(io::ErrorKind::InvalidData, "hard state file is corrupt (both slots)")),
-        (Some(x), None) | (None, Some(x)) => Ok(Some(x)),
-        (Some(x), Some(y)) => Ok(Some(if x.0 >= y.0 { x } else { y })),
-    }
+    load_two(&p, VOTE)
 }
 
 fn clean_path(dir: &Path) -> PathBuf {
@@ -704,7 +738,7 @@ pub fn take_clean(dir: &Path, last: (Index, Term)) -> io::Result<bool> {
 
 /// At start: what it gives is on the disk.
 pub fn load_hard_state(dir: &Path) -> io::Result<Option<HardState>> {
-    let found = load_slots(dir)?.map(|(_, h)| h);
+    let found = load_vote(dir)?.map(|(_, v, _)| decode_vote(&v));
     if found.is_some() {
         sync_if_there(&hard_state_path(dir))?;
         disk::sync_dir(dir)?;
@@ -712,36 +746,21 @@ pub fn load_hard_state(dir: &Path) -> io::Result<Option<HardState>> {
     Ok(found)
 }
 
-pub fn save_hard_state(dir: &Path, h: &HardState) -> io::Result<()> {
-    let prev = load_slots(dir)?;
-    let counter = prev.as_ref().map_or(1, |(c, _)| c + 1);
-    let mut b = Vec::with_capacity(SLOT_LEN);
-    b.extend_from_slice(&counter.to_le_bytes());
-    b.extend_from_slice(&h.term.to_le_bytes());
-    b.push(h.voted_for.is_some() as u8);
-    b.extend_from_slice(&h.voted_for.unwrap_or(0).to_le_bytes());
-    let sum = fnv64(&b);
-    b.extend_from_slice(&sum.to_le_bytes());
-    let p = hard_state_path(dir);
-    let fresh = prev.is_none() || fs::metadata(&p).map(|m| m.len() != 2 * SLOT).unwrap_or(true);
-    if fresh {
-        // First write (or old format): build both slots and install with a
-        // rename, so the file is never half-made.
-        let mut whole = vec![0u8; 2 * SLOT as usize];
-        let at = ((counter % 2) * SLOT) as usize;
-        whole[at..at + SLOT_LEN].copy_from_slice(&b);
-        let tmp = dir.join("hardstate.tmp");
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&whole)?;
-            f.sync_all()?;
-        }
-        disk::rename(&tmp, &p)?;
-        return disk::sync_dir(dir);
+/// A term is on the disk before anything of it is logged. So a log without a
+/// vote file, or with a later term, has lost a vote that was given.
+pub fn check_vote(dir: &Path, hard: &Option<HardState>, last: (Index, Term)) -> io::Result<()> {
+    match hard {
+        None if last.0 > 0 => Err(damaged(format!("{} is missing beside a log that ends at entry {}", hard_state_path(dir).display(), last.0))),
+        Some(h) if h.term < last.1 => Err(damaged(format!("{} says term {}, and the log has entries of term {}", hard_state_path(dir).display(), h.term, last.1))),
+        _ => Ok(()),
     }
-    let f = File::open(&p)?;
-    f.write_all_at(&b, (counter % 2) * SLOT)?;
-    f.sync_data()
+}
+
+pub fn save_hard_state(dir: &Path, h: &HardState) -> io::Result<()> {
+    let mut v = h.term.to_le_bytes().to_vec();
+    v.push(h.voted_for.is_some() as u8);
+    v.extend_from_slice(&h.voted_for.unwrap_or(0).to_le_bytes());
+    save_two(&hard_state_path(dir), load_vote(dir)?, &v)
 }
 
 #[cfg(test)]
@@ -1095,7 +1114,7 @@ mod tests {
         fs::remove_file(base_path(&d)).unwrap();
         bad.extend(went_on(&d, "no base file"));
         put_back(&d, &whole);
-        let newest = load_base_slots(&d).unwrap().unwrap().0;
+        let newest = load_two(&base_path(&d), 16).unwrap().unwrap().0;
         let mut b = fs::read(base_path(&d)).unwrap();
         b[((newest % 2) * SLOT) as usize + 9] ^= 1;
         fs::write(base_path(&d), &b).unwrap();
@@ -1106,13 +1125,12 @@ mod tests {
 
     /// (A slot lies in one sector: a cut leaves the old one or the new one.)
     #[test]
-    #[ignore = "R10: the vote before is taken for the last one"]
     fn a_damaged_vote_is_refused() {
         let d = tmpdir("lostvote");
         fs::create_dir_all(&d).unwrap();
         save_hard_state(&d, &HardState { term: 7, voted_for: None }).unwrap();
         save_hard_state(&d, &HardState { term: 7, voted_for: Some(2) }).unwrap();
-        let newest = load_slots(&d).unwrap().unwrap().0;
+        let newest = load_vote(&d).unwrap().unwrap().0;
         let p = hard_state_path(&d);
         let mut b = fs::read(&p).unwrap();
         b[((newest % 2) * SLOT) as usize + 9] ^= 1;
@@ -1120,6 +1138,10 @@ mod tests {
         let got = load_hard_state(&d);
         let _ = fs::remove_dir_all(&d);
         assert!(got.is_err(), "node 2 had the vote of term 7, and now it says {got:?}");
+        assert!(check_vote(&d, &None, (0, 0)).is_ok());
+        assert!(check_vote(&d, &None, (3, 1)).is_err());
+        assert!(check_vote(&d, &Some(HardState { term: 2, voted_for: None }), (3, 2)).is_ok());
+        assert!(check_vote(&d, &Some(HardState { term: 2, voted_for: None }), (3, 3)).is_err());
     }
 
     /// The mark file: below a whole log it is only old, above it or of
@@ -1290,19 +1312,25 @@ mod tests {
     }
 
     #[test]
-    fn base_file_survives_a_torn_slot() {
+    fn base_file_with_a_bad_slot_is_refused() {
         let d = tmpdir("basefile");
         fs::create_dir_all(&d).unwrap();
         for i in 1..6 {
             save_base(&d, (i * 10, i)).unwrap();
             assert_eq!(load_base(&d).unwrap(), Some((i * 10, i)));
         }
+        // Either slot damaged: refused, the good one may be the older one.
         let p = base_path(&d);
-        let mut buf = fs::read(&p).unwrap();
-        let (newest, _) = load_base_slots(&d).unwrap().unwrap();
-        buf[((newest % 2) * SLOT) as usize + 9] ^= 0xff;
-        fs::write(&p, &buf).unwrap();
-        assert_eq!(load_base(&d).unwrap(), Some((40, 4)));
+        let whole = fs::read(&p).unwrap();
+        for slot in [0, 1] {
+            let mut buf = whole.clone();
+            buf[slot * SLOT as usize + 9] ^= 0xff;
+            fs::write(&p, &buf).unwrap();
+            assert!(load_base(&d).is_err());
+            buf[slot * SLOT as usize..][..SLOT as usize].fill(0);
+            fs::write(&p, &buf).unwrap();
+            assert!(load_base(&d).is_err());
+        }
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1320,15 +1348,19 @@ mod tests {
             save_hard_state(&d, &h).unwrap();
             assert_eq!(load_hard_state(&d).unwrap(), Some(h));
         }
-        // Tear the newest slot: the previous state is still there.
+        // As an older version left it after its first save: one slot, counter 1.
         let p = hard_state_path(&d);
-        let mut buf = fs::read(&p).unwrap();
-        let (newest, _) = load_slots(&d).unwrap().unwrap();
-        buf[((newest % 2) * SLOT) as usize + 9] ^= 0xff;
+        let mut buf = vec![0u8; 2 * SLOT as usize];
+        let mut b = [&1u64.to_le_bytes()[..], &7u64.to_le_bytes(), &[1, 2, 0, 0, 0]].concat();
+        b.extend_from_slice(&fnv64(&b).to_le_bytes());
+        buf[SLOT as usize..][..b.len()].copy_from_slice(&b);
         fs::write(&p, &buf).unwrap();
-        assert_eq!(load_hard_state(&d).unwrap(), Some(HardState { term: 12, voted_for: None }));
-        // Both slots torn: refused, never guessed.
-        buf[(((newest + 1) % 2) * SLOT) as usize + 9] ^= 0xff;
+        assert_eq!(load_hard_state(&d).unwrap(), Some(h.clone()));
+        save_hard_state(&d, &h).unwrap();
+        assert_eq!(load_vote(&d).unwrap().map(|v| (v.0, v.2)), Some((3, true)));
+        // Its second save made both; one of them empty is damage.
+        let mut buf = fs::read(&p).unwrap();
+        buf[SLOT as usize..].fill(0);
         fs::write(&p, &buf).unwrap();
         assert!(load_hard_state(&d).is_err());
         let _ = fs::remove_dir_all(&d);

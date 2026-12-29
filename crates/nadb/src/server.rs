@@ -192,6 +192,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let config = Config { election_timeout: opts.election_ms * 1000, heartbeat: (opts.election_ms * 1000 / 5).min(100_000), ..Config::default() };
     let fresh = hard.is_none() && log.is_empty() && base.0 == 0;
     let last = log.last().map_or(base, |e| (e.index, e.term));
+    wal::check_vote(&opts.dir, &hard, last).unwrap_or_else(|e| die(&format!("hard state: {}", e)));
     let clean = wal::take_clean(&opts.dir, last).unwrap_or_else(|e| die(&format!("the mark of the last stop: {}", e))) && !fresh;
     let mut node = if fresh {
         Node::new(opts.id, members.clone(), config, now(), seed)
@@ -272,7 +273,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Storage engine, with one background thread for its flushes and compactions.
     let mut store = Store::open(&opts.dir.join("store"), crate::order::options()).unwrap_or_else(|e| die(&format!("store: {}", e)));
     if me.kind == NodeKind::Data && store.checkpoint() < base.0 {
-        die(&format!("the store's checkpoint {} is behind the log base {}: entries in between are gone; this node needs a rebuild", store.checkpoint(), base.0));
+        die(&format!("the store has the rows up to {} only, and the log starts after index {}: what is between is gone. Nothing was changed, and this node does not start: keep its directory as it is (docs/02-write-path.md, 5)", store.checkpoint(), base.0));
     }
     if store.checkpoint() > 0 {
         eprintln!("nadb: store checkpoint at index {} ({} tables); replaying the log above it", store.checkpoint(), store.stats().tables);

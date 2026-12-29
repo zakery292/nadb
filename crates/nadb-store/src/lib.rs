@@ -87,6 +87,16 @@ pub fn order_of(dir: &Path) -> io::Result<Option<u32>> {
     }
 }
 
+/// Up to where the store at `dir` holds every write on its own; None
+/// without a MANIFEST of this format. Reads only.
+pub fn checkpoint_of(dir: &Path) -> io::Result<Option<Version>> {
+    if !matches!(order_of(dir)?, Some(o) if o != NO_ORDER) {
+        return Ok(None);
+    }
+    let b = fs::read(dir.join("MANIFEST"))?;
+    Ok(b.get(16..24).map(|c| u64::from_le_bytes(c.try_into().unwrap())))
+}
+
 impl Default for Options {
     fn default() -> Self {
         Options { mem_limit: 8 << 20, max_tables: 4, history: 100_000, table_size: 32 << 20, level_base: 128 << 20, order: 1 }
