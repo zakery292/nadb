@@ -43,7 +43,7 @@ impl Load {
 }
 
 pub fn unfinished(id: &str) -> String {
-    format!("this cluster holds an unfinished restore of backup {}: run `nadb backup restore` with the same file again, or start with empty data directories", id)
+    format!("this cluster holds an unfinished restore of backup {}: run `nadb backup restore` with the same file again. The database holds only what has been restored so far. To start over, copy the old directories first if they contain anything else. Then start with empty data directories.", id)
 }
 
 pub fn run(l: &Load, rd: &dyn Reader) -> Result<(Batch, Outcome), String> {

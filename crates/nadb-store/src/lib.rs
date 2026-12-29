@@ -226,7 +226,7 @@ pub enum Job {
     /// Make a new MANIFEST durable, then delete the table files it no longer
     /// lists. Off the caller's thread: two fsyncs can take seconds on a busy disk.
     /// `aside`: it has a later checkpoint, and what was put aside goes too.
-    Manifest { seq: u64, bytes: Vec<u8>, delete: Vec<u64>, aside: bool, written: Arc<Mutex<u64>> },
+    Manifest { seq: u64, bytes: Vec<u8>, delete: Vec<(u64, Marker)>, aside: bool, written: Arc<Mutex<u64>> },
 }
 
 pub enum Done {
@@ -381,7 +381,26 @@ pub struct View {
     gaps: Arc<gaps::Gaps>,
 }
 
+type Marker = std::sync::Weak<std::sync::atomic::AtomicBool>;
+
+/// A view can be monitored without keeping any file open on its behalf.
+pub struct Pins(Vec<Marker>);
+
+fn unlinked(marker: &Marker) -> bool {
+    marker.upgrade().is_some_and(|m| m.load(AtOrd::Acquire))
+}
+
+impl Pins {
+    pub fn retains(&self) -> bool {
+        self.0.iter().any(unlinked)
+    }
+}
+
 impl View {
+    pub fn pins(&self) -> Pins {
+        Pins(self.l0.iter().chain(self.levels.iter().flatten()).map(|t| Arc::downgrade(&t.unlinked)).collect())
+    }
+
     /// Every live key at the view's version with its value, in key order:
     /// one streaming merge over all sources.
     pub fn rows(self) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
@@ -1310,7 +1329,8 @@ pub struct Store {
     /// manifest job is ever out, so their memory is bounded (review of
     /// a493cb1).
     manifest_dirty: bool,
-    deferred_deletes: Vec<u64>,
+    deferred_deletes: Vec<(u64, Marker)>,
+    retired: Vec<(u64, Marker)>,
     /// Checkpoint of the newest MANIFEST known to be durable.
     durable_ckpt: Version,
     /// `next_file` in the newest MANIFEST that is on the disk.
@@ -1377,6 +1397,7 @@ impl Store {
             manifest_jobs: 0,
             manifest_dirty: false,
             deferred_deletes: Vec::new(),
+            retired: Vec::new(),
             durable_ckpt: 0,
             durable_number: 0,
             aside: false,
@@ -1452,7 +1473,7 @@ impl Store {
 
     /// Queue a MANIFEST write as a background job; `delete` are table files
     /// to remove once it (or a newer one) is durable.
-    fn queue_manifest(&mut self, delete: Vec<u64>) {
+    fn queue_manifest(&mut self, delete: Vec<(u64, Marker)>) {
         if self.manifest_jobs > 0 {
             self.manifest_dirty = true;
             self.deferred_deletes.extend(delete);
@@ -1766,6 +1787,12 @@ impl Store {
                 for lv in self.levels.iter_mut() {
                     take(lv);
                 }
+                self.retired.retain(|(_, m)| m.strong_count() > 0);
+                let mut delete = Vec::with_capacity(gone.len());
+                for t in &gone {
+                    self.retired.push((t.size, Arc::downgrade(&t.unlinked)));
+                    delete.push((t.id, Arc::downgrade(&t.unlinked)));
+                }
                 if !gone.is_empty() {
                     free(gone);
                 }
@@ -1779,7 +1806,7 @@ impl Store {
                     assert!(dst.windows(2).all(|t| t[0].last_key < t[1].first_key), "nadb-store: compaction left overlapping tables in level {}", target);
                 }
                 self.horizon = self.horizon.max(horizon);
-                self.queue_manifest(input_ids);
+                self.queue_manifest(delete);
             }
             Done::Manifest { result } => {
                 self.manifest_jobs = self.manifest_jobs.saturating_sub(1);
@@ -1803,6 +1830,12 @@ impl Store {
         }
         self.schedule();
         Ok(())
+    }
+
+    /// Count a compacted file once, only after unlink and until its last
+    /// handle closes, even if several transactions share the old table.
+    pub fn retained(&self) -> (usize, u64) {
+        self.retired.iter().filter(|(_, m)| unlinked(m)).fold((0, 0), |(n, bytes), (size, _)| (n + 1, bytes + size))
     }
 
     /// Run all pending jobs on this thread (tests, shutdown).
@@ -1951,7 +1984,7 @@ impl Store {
 /// Durably install MANIFEST version `seq` unless a newer one is already in
 /// place (jobs may finish out of order), then delete `delete`: those files
 /// are listed by neither this version nor any newer one.
-fn install_manifest(dir: &Path, seq: u64, bytes: &[u8], delete: &[u64], written: &Mutex<u64>) -> io::Result<()> {
+fn install_manifest(dir: &Path, seq: u64, bytes: &[u8], delete: &[(u64, Marker)], written: &Mutex<u64>) -> io::Result<()> {
     {
         let mut w = written.lock().unwrap_or_else(|p| p.into_inner());
         if seq > *w {
@@ -1966,8 +1999,12 @@ fn install_manifest(dir: &Path, seq: u64, bytes: &[u8], delete: &[u64], written:
             *w = seq;
         }
     }
-    for id in delete {
-        let _ = disk::remove_file(&table_path(dir, *id));
+    for (id, marker) in delete {
+        if disk::remove_file(&table_path(dir, *id)).is_ok() {
+            if let Some(m) = marker.upgrade() {
+                m.store(true, AtOrd::Release);
+            }
+        }
     }
     Ok(())
 }
@@ -1975,6 +2012,41 @@ fn install_manifest(dir: &Path, seq: u64, bytes: &[u8], delete: &[u64], written:
 #[cfg(test)]
 mod gap_tests {
     use super::*;
+    #[test]
+    fn retained_files_count_once_until_last_view_drops() {
+        let dir = std::env::temp_dir().join(format!("nadb-pinned-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut st = Store::open(&dir, Options { mem_limit: 1, history: 0, ..Default::default() }).unwrap();
+        let write = |st: &mut Store, v| {
+            st.write(b"k".to_vec(), v, Some(vec![v as u8; 512]));
+            st.set_applied(v);
+            st.run_jobs_now().unwrap();
+        };
+        write(&mut st, 1);
+        let a = st.view(1).unwrap();
+        let b = st.view(1).unwrap();
+        let size = a.l0[0].size;
+        let watch = a.pins();
+        assert_eq!(st.retained(), (0, 0));
+        for v in 2..=18 {
+            write(&mut st, v);
+        }
+        assert!(watch.retains());
+        assert_eq!(a.get(b"k").unwrap(), vec![1; 512]);
+        drop(a);
+        // Background free may still be releasing unrelated file handles.
+        for _ in 0..100 {
+            if st.retained() == (1, size) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(st.retained(), (1, size));
+        drop(b);
+        assert!(!watch.retains());
+        assert_eq!(st.retained(), (0, 0));
+        drop(st);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+
 
     /// A key written many times, in tables: a read of now or of long ago
     /// gives its one row, and does not go through them all.

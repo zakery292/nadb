@@ -68,6 +68,27 @@ const PIECE: usize = 18 << 10;
 const MOST: usize = 64 << 10;
 
 impl Stream {
+    /// Retain the same sealed records across a short socket timeout.
+    /// Once sealed, a failure closes this session even if only part of
+    /// one record reached the client.
+    pub fn write_checked(&self, b: &[u8], mut check: impl FnMut() -> io::Result<()>) -> io::Result<usize> {
+        match self {
+            Stream::Plain(s) => (&**s).write(b),
+            Stream::Tls(t) => t.send_with(b, |mut sock, mut rest| {
+                while !rest.is_empty() {
+                    check()?;
+                    match sock.write(rest) {
+                        Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                        Ok(n) => rest = &rest[n..],
+                        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            }),
+        }
+    }
+
     /// For timeouts, addresses and closing; never to read or write.
     pub fn sock(&self) -> &TcpStream {
         self.tcp()
@@ -163,7 +184,7 @@ impl Tls {
         }
     }
 
-    fn send(&self, b: &[u8]) -> io::Result<usize> {
+    fn send_with(&self, b: &[u8], send: impl FnOnce(&TcpStream, &[u8]) -> io::Result<()>) -> io::Result<usize> {
         let mut out = lock(&self.to);
         if out.dead {
             return Err(ErrorKind::BrokenPipe.into());
@@ -174,7 +195,7 @@ impl Tls {
             s.writer().write_all(&b[..n])?;
             seal(&mut s, &mut out.b)?;
         }
-        let r = (&*self.sock).write_all(&out.b);
+        let r = send(&self.sock, &out.b);
         out.dead = r.is_err();
         out.b.clear();
         // (A thousand connections do not each keep a large one.)
@@ -267,7 +288,7 @@ impl Write for &Stream {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         match self {
             Stream::Plain(s) => (&**s).write(b),
-            Stream::Tls(t) => t.send(b),
+            Stream::Tls(t) => t.send_with(b, |mut s, bytes| s.write_all(bytes)),
         }
     }
     fn flush(&mut self) -> io::Result<()> {

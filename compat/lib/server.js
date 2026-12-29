@@ -8,7 +8,7 @@
 const mysql = require('mysql2/promise');
 
 const TIMEOUT_MS = 30000;
-const asText = { dateStrings: true, supportBigNumbers: true, bigNumberStrings: true, charset: 'utf8mb4', timezone: 'Z' };
+const asText = { dateStrings: true, supportBigNumbers: true, bigNumberStrings: true, decimalNumbers: false, charset: 'utf8mb4', timezone: 'Z' };
 // JSON as the text sent, marked: a driver that parses it would hide the
 // order of names, 1 against 1.0, and JSON against a string.
 const typeCast = (field, next) => (field.type === 'JSON' ? jsonText(field.string('utf8')) : next());
@@ -58,7 +58,14 @@ class Server {
 
 function answer([r, fields]) {
   if (!Array.isArray(r)) return { done: `ok ${r.affectedRows} changed ${r.changedRows} id ${r.insertId}` };
-  return { rows: r, types: (fields || []).map(typeName), names: (fields || []).map((f) => f.name) };
+  const columns = fields || [];
+  const result = { rows: r, types: columns.map(typeName), names: columns.map(f => f.name) };
+  // Keep the wire precision for diagnostics without changing the public
+  // type categories. A base column also has an original table and name.
+  if (result.types.includes('double')) {
+    result.real = columns.map(f => ({ bytes: f.columnType === 4 ? 4 : 8, stored: !!(f.orgTable && f.orgName) }));
+  }
+  return result;
 }
 
 const INTS = { 1: 'int', 2: 'int', 3: 'int', 8: 'int', 9: 'int', 13: 'year', 16: 'bit' };

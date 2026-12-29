@@ -150,7 +150,7 @@ is refused with a clear error, never answered wrongly.
 | Id | What | Doc |
 |---|---|---|
 | 🔨 R1 | Power loss (`kill -9` keeps the page cache, so it proves nothing here). Done: power cuts and disk errors on recorded real files, for the log, the store, snapshots, three nodes and real servers. To do: cut the power of a virtual machine | 00 |
-| ✅ R2 | Backup of a running cluster at one moment, `verify`, restore into an empty cluster (`nadb backup`), proved by `scripts/backup-drill.sh`; `mysqldump --single-transaction` loads into MySQL and nadb (`scripts/dump-drill.sh`). Open: a table larger than the answer budget (256 MiB at most) must be dumped by mysqldump in pieces | 11 |
+| ✅ R2 | Backup of a running cluster at one moment, `verify`, restore into an empty cluster (`nadb backup`), proved by `scripts/backup-drill.sh`; `mysqldump --single-transaction` loads into MySQL and nadb (`scripts/dump-drill.sh`). Open: a table larger than the answer budget (256 MiB at most) must be dumped by mysqldump in pieces. [Streaming SELECT proposal](17-streaming-select.md) | 11 |
 | ⬜ R3 | Add, remove and replace a node while running | 02 |
 | ⬜ R4 | Rolling upgrade between two versions (blocks and log carry a format version; the catalog keeps a `CREATE TABLE` as written, so an older node must not meet a spelling only the newer one knows) | 07 |
 | ✅ R6 | Under a shortage of threads, address space or CPU the leader stays: elections wait 300 ms (`--election-ms`), reads run on threads started with the server and wait their turn, and an address-space limit sets how many threads and connections there are | 09 |

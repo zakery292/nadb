@@ -1,3 +1,4 @@
+const { write } = require('../lib/after');
 // What a transaction's SELECTs see while others write, at the levels READ
 // COMMITTED and REPEATABLE READ: three connections, one statement at a time.
 //
@@ -88,7 +89,12 @@ module.exports = {
           const [a, b] = await both(who, sql);
           told.push(`${who}: ${sql}`);
           if (opt.at) opt.log(`${who} ${sql}\n  -- nadb:  ${JSON.stringify(a.rows || a.done || a.message)}\n  -- mysql: ${JSON.stringify(b.rows || b.done || b.message)}`);
-          if (!await tally.judge(told.join('; '), a, b, `${round}.${i}`, random(opt.seed, 'isolation', round, i, 'plant'))) break;
+          let good = await tally.judge(told.join('; '), a, b, `${round}.${i}`, random(opt.seed, 'isolation', round, i, 'plant'));
+          if (write(sql)) {
+            const look = 'SELECT * FROM iso ORDER BY id', [x, y] = await both(who, look);
+            good = await tally.read(told.join('; ') + '; ' + look, look, x, y, `${round}.${i}`, random(opt.seed, 'isolation', round, i, 'rows')) && good;
+          }
+          if (!good) break;
         }
       }
     } finally { for (const c of Object.values(conns)) c.close(); }

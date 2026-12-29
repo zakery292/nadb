@@ -7,6 +7,8 @@
 //!   nadb uninstall [--data] [--dry-run]      the service away again; with --data its data too
 //!   nadb serve  --id N --dir PATH --cluster SPEC
 //!   nadb status [--cluster SPEC]
+//!   nadb go-on                               nobody leads, and a node will not come back with its files: what is lost
+//!                                            without it, and how to go on (--give-up-node N --code CODE)
 //!   nadb status --seen                       somebody has seen that the cluster went on after a majority had crashed: say it no more
 //!   nadb top [--once] [--cluster SPEC]      live dashboard (q quits)
 //!   nadb put KEY VALUE [--fast | --instant] [--cluster SPEC]
@@ -59,6 +61,7 @@ mod tls;
 mod login;
 mod logtool;
 mod server;
+mod stream;
 mod direct;
 mod ansi;
 mod settings;
@@ -109,6 +112,7 @@ mod check_beside;
 mod check_page;
 mod uservars;
 mod waiting;
+mod goon;
 mod rebuild;
 mod refusal;
 mod zones;
@@ -158,7 +162,7 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write", "--new-cluster", "--into-existing", "--seen"];
-    const VALUED: &[&str] = &["--drop", "--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--web"];
+    const VALUED: &[&str] = &["--drop", "--at", "--beside", "--cache-mb", "--cluster", "--code", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--give-up-node", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--web"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -173,6 +177,7 @@ fn real_main() {
             Some("setup") => &["--plan", "--yes", "--check", "--undo", "--user", "--password-file", "--json", "--web"],
             Some("reach") => &["--config", "--cluster", "--key-file", "--tls", "--id", "--run", "--listen", "--json"],
             Some("log") => &["--config", "--cluster", "--key-file", "--tls", "--dir", "--drop"],
+            Some("go-on") => &["--config", "--cluster", "--key-file", "--tls", "--give-up-node", "--code"],
             Some("wait") => &["--config", "--cluster", "--key-file", "--tls", "--secs", "--write", "--json"],
             Some("account") => &["--config", "--user", "--password-stdin", "--json"],
             Some("uninstall") => &["--data", "--undo", "--yes", "--dry-run", "--json"],
@@ -356,6 +361,7 @@ fn real_main() {
             };
             println!("{}", said.unwrap_or_else(|e| die(&e)));
         }
+        Some("go-on") => println!("{}", goon::run(&cluster(), get("--give-up-node"), get("--code")).unwrap_or_else(|e| die(&e))),
         Some("top") => top::run(cluster(), flag("--once")),
         Some("put") => {
             let (k, v) = match positional.as_slice() {
@@ -682,6 +688,9 @@ fn status(c: &[Member]) {
                 notes.push(w.to_string());
             }
             let n = |k| field(r, k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            if let Some(error) = field(r, "went_on_error").filter(|e| !e.is_empty()) {
+                notes.push(format!("node {}: {error}", m.id));
+            }
             if n("went_on") > 0 {
                 went_on.push((m.id, n("went_on"), n("went_on_times").max(1)));
             }
@@ -918,6 +927,7 @@ mod wire_tests {
 
 /// A connection for SQL frames that follows the Peacekeeper across failovers.
 pub struct SqlConn {
+    pub stream: bool,
     members: Vec<Member>,
     conn: Option<(Stream, BufReader<Stream>)>,
     /// In place of `conn`: the Peacekeeper is this node.
@@ -1001,7 +1011,7 @@ pub const LOCKS_LOST: &str = "the Peacekeeper changed: the locks this connection
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, typed_at: None, asks: false, opts: String::new(), due: None, who: String::new(), access: String::new(), temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None, at: String::new(), again: false, seen: 0, spoilt: false, looks: LOOKS, until: None, short: None, quiet_limit: Duration::from_secs(3) }
+        SqlConn { stream: false, members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, typed_at: None, asks: false, opts: String::new(), due: None, who: String::new(), access: String::new(), temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None, at: String::new(), again: false, seen: 0, spoilt: false, looks: LOOKS, until: None, short: None, quiet_limit: Duration::from_secs(3) }
     }
 
     /// For the clients of node `me`.
@@ -1053,6 +1063,7 @@ impl SqlConn {
             _ => "r",
         };
         let mut head = format!("SQL {}{} {}{}", kind, text.len(), wire_name(db), tx);
+        if self.stream { head.push_str(" stream:1"); }
         if let Some(d) = &mut self.here {
             return d.ask(&head, text, self.given.take(), self.client.as_ref());
         }
@@ -1083,7 +1094,13 @@ impl SqlConn {
         let (_, r) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
         let (mut line, mut had, mut looks) = (Vec::new(), 0, 0);
         loop {
-            match r.read_until(b'\n', &mut line) {
+            let read = r.read_until(b'\n', &mut line);
+            // Even an incomplete stream tag means it has started. Spaces
+            // alone are keepalives while the statement waits to run.
+            if self.stream && line.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'N') {
+                self.again = false;
+            }
+            match read {
                 Ok(0) if line.is_empty() => return Err(std::io::Error::other("connection closed")),
                 Ok(_) => return Ok(String::from_utf8(line).map_err(std::io::Error::other)?.trim().to_string()),
                 // (What was read so far is in `line`.)
@@ -1284,7 +1301,7 @@ impl SqlConn {
             let was = std::mem::replace(&mut self.spoilt, true);
             let answer = send(self);
             if let Ok(r) = &answer {
-                self.spoilt = was || field(r, "error") == Some("timeout");
+                self.spoilt = was || field(r, "error") == Some("timeout") || r == stream::TAG;
             }
             let lost = answer.as_ref().map_or(true, |r| field(r, "error") == Some("not_leader"));
             if self.pinned && lost {

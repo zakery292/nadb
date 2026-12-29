@@ -48,7 +48,7 @@ def until(what, t=40):
 
 
 def said():
-    return next((l for l in nadb("status")[1].splitlines() if "went on with what was on their disks" in l), "")
+    return next((l for l in nadb("status")[1].splitlines() if "went on with what was on the disks it had" in l), "")
 
 
 def marks():

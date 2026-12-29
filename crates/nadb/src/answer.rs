@@ -40,6 +40,7 @@ pub fn room(bytes: usize) -> bool {
 pub struct Answer {
     text: String,
     counted: usize,
+    pub stream: Option<crate::stream::Input>,
 }
 
 impl Answer {
@@ -48,7 +49,7 @@ impl Answer {
         if counted > 0 {
             ALIVE.fetch_add(counted, Ordering::AcqRel);
         }
-        Answer { text, counted }
+        Answer { text, counted, stream: None }
     }
     pub fn as_str(&self) -> &str {
         &self.text
@@ -89,6 +90,12 @@ impl From<String> for Answer {
 pub struct Reply(mpsc::Sender<Answer>);
 
 impl Reply {
+    pub fn stream(&self, input: crate::stream::Input) -> Result<(), String> {
+        let mut a = Answer::new(crate::stream::TAG.into());
+        a.stream = Some(input);
+        self.0.send(a).map_err(|_| "client disconnected".to_string())
+    }
+
     pub fn send(&self, text: String) -> Result<(), mpsc::SendError<String>> {
         let a = if text.len() >= LARGE && !room(text.len()) { Answer::new(BUSY.to_string()) } else { Answer::new(text) };
         self.0.send(a).map_err(|e| mpsc::SendError(e.0.into_string()))
@@ -121,3 +128,18 @@ mod tests {
         assert_eq!(ALIVE.load(Ordering::Acquire), before, "an answer nobody receives is released");
     }
 }
+
+/// Reserve before allocation. Both formatted answers and in-flight stream
+/// buffers count against ALIVE on the node that owns them.
+pub struct Reservation(usize);
+impl Reservation {
+    pub fn take(n: usize) -> Result<Self, String> {
+        ALIVE.try_update(Ordering::AcqRel, Ordering::Acquire, |live| live.checked_add(n).filter(|&new| new <= budget()))
+            .map(|_| Self(n)).map_err(|_| crate::stream::LARGE.to_string())
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) { ALIVE.fetch_sub(self.0, Ordering::AcqRel); }
+}
+
+pub fn alive() -> usize { ALIVE.load(Ordering::Acquire) }

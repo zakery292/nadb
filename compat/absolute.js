@@ -21,7 +21,10 @@ function record(report, group, side, result, mysql, deletion = false) {
   if (!differs) return;
   counts.differ++;
   if (!deletion) return;
-  const rows = value => value.startsWith('left ') ? value.slice(5).split(',').filter(Boolean) : [...value];
+  const rows = result => {
+    const value = result.split('|')[0];
+    return value.startsWith('left ') ? value.slice(5).split(',').filter(Boolean) : [...value];
+  };
   if (refusal(result[0])) counts.refuses++;
   else if (refusal(mysql[0])) counts.runs++;
   else {
