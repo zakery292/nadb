@@ -100,12 +100,20 @@ reads everything, passwords for the console included (docs/06, part 6).
   `DELETE` too.** Without `NO_ZERO_IN_DATE` in the `sql_mode`, `DELETE ... WHERE v BETWEEN '2024-00-31' AND '2024-05-13'`
   deleted all of five rows, MySQL three: nadb read such a bound as `0000-00-00`. A `SELECT` did so with `'2024-02-31'`
   in every mode. The same with a number that is no date, in every mode: `DELETE ... WHERE v > 20240231` or
-  `v > 99999999` on a `DATE` emptied the table. And `TIME BETWEEN '-01:00:00' AND 'x'`, compared as texts. Fixed.
+  `v > 99999999` on a `DATE` emptied the table. Fixed.
   `v = '2024-00-31'` was refused with 1525 there and finds the row now.
   One difference is left, without a STRICT mode: `'2024-02-31'` as a lower bound is `0000-00-00`, as in MySQL without a
   key; by a key MySQL takes its digits, so a `DELETE ... WHERE k BETWEEN '2024-02-31' AND ...` takes more here.
   And from a number that is no date to a date, `v BETWEEN 5 AND '2024-05-13'`, MySQL asks for `v >= 5` alone, nadb for
   both: `BETWEEN` takes fewer rows here, and so `NOT (v BETWEEN 5 AND ...)` more. In a STRICT mode a write refuses it.
+- **Versions older than this one can empty a table by a `TIME` beside what is no time, in the default `sql_mode` too:**
+  `DELETE ... WHERE v < 6000` (there is no minute 60), `v < 8400000`, `v < 'x'`, `v NOT BETWEEN '00:00:00' AND ''`. MySQL
+  refuses these (1292), and so does nadb now, where it is a constant. **Not repaired yet:** the same from a column or an
+  expression (`v BETWEEN '00:00:00' AND CONCAT('')`), and, in a `SELECT` or without a STRICT mode, a `BETWEEN` of a `TIME`
+  with a bound that is no time or a number below 0: all three are compared as texts, and it takes other rows than MySQL.
+- **A write that MySQL refuses in a STRICT mode and nadb does not:** an `ENUM`, a `YEAR` or a `JSON` beside a constant
+  that is none of its values, a `DATE` or `DATETIME` beside `20240513.5`: `DELETE ... WHERE v <> 20240513.5` empties a
+  table with a `DATETIME`. An empty text beside a `DECIMAL` is refused now.
 - **`ALTER VIEW` in versions older than this one can let people read what they have no right to.** It forgot
   `SQL SECURITY INVOKER` and the `DEFINER` of the view: from then on everyone who may read the view read with the
   rights of whoever altered it. Fixed: it keeps both, as in MySQL. The upgrade does not repair a view that was altered
