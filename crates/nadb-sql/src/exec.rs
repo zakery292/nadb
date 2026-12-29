@@ -3564,6 +3564,25 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
+    fn mixed_probe_keeps_a_strict_day_conversion_on_both_sides() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY,g INT,m DATETIME,d DATE,mark INT)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,1,'2024-05-06 00:00:00','2024-05-06',0),(2,2,'2024-05-06 10:11:12','2024-05-06',0),(3,2,'2024-05-05 10:11:12','2024-05-06',0),(4,2,NULL,NULL,0)").unwrap();
+        for test in ["IF(g=1,5e-1,m) <= DATE'2024-05-06'", "DATE'2024-05-06' >= IF(g=1,5e-1,m)", "IF(g=1,5e-1,m) <= d"] {
+            for write in ["DELETE FROM t", "UPDATE t SET mark=1"] {
+                let sql = format!("{write} WHERE {test}");
+                let err = run(&db, &sql).unwrap_err();
+                assert!(err.contains("date value"), "{sql}: {err}");
+            }
+        }
+        assert_eq!(rows(&db, "SELECT id,mark FROM t ORDER BY id"), [["1","0"],["2","0"],["3","0"],["4","0"]]);
+        assert_eq!(rows(&db, "SELECT IF(g=1,5e-1,m) <= DATE'2024-05-06', IF(g=1,5e-1,m) <= d FROM t ORDER BY id"),
+            [["1","NULL"],["0","1"],["1","1"],["NULL","NULL"]]);
+        run_as(&db, "DELETE FROM t WHERE IF(g=1,5e-1,m) <= DATE'2024-05-06'", &Session { database: "app".into(), lax: true, ..Default::default() }).unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id"), [["2"],["4"]]);
+    }
+
+    #[test]
     fn mixed_probe_returns_a_numeric_clock_in_an_enum_list() {
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY, n DECIMAL(8,2), y YEAR, e ENUM('x','0','abc'))").unwrap();

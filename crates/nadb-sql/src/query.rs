@@ -2555,7 +2555,7 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
     let kind = |e: &Expr| date_kind(e, sources).filter(|k| !matches!(k, Kind::Time { .. }));
     // `strict`: a text that is no date is an error (=, <, ...); elsewhere,
     // and as a number, it is the zero date.
-    let fit_as = |e: Expr, k: &Kind, strict: bool| -> Result<Expr, String> {
+    let convert = |e: Expr, k: &Kind, strict: bool, other: Option<&Expr>| -> Result<Expr, String> {
         let fsp = if let Kind::DateTime { fsp } = k { Some(*fsp) } else { None };
         match &e {
             Expr::Lit(Lit::Null) => Ok(e),
@@ -2567,6 +2567,7 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
             _ if kind(&e).as_ref() == Some(k) => Ok(e),
             _ => {
                 let (mut as_clock, mut zero) = (false, Lit::Bool(true));
+                let mut mixed_day = false;
                 if let Expr::Func(n, a) = &e {
                     let clock = |x: &Expr| matches!(date_kind(x, sources), Some(Kind::Time { .. }));
                     let year = |x: &Expr| whole::is_year(x, sources) || matches!(x, Expr::Func(f, a) if f == "lpad" && a.first().is_some_and(|v| whole::is_year(v, sources)));
@@ -2576,6 +2577,12 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                         let parts = a.get(1..).unwrap_or_default();
                         let number = |x: &Expr| matches!(x, Expr::Cast { ty, e } if ty == "char" && num_kind(e, sources).is_some());
                         let literal = |x: &Expr| matches!(x, Expr::Cast { ty, e } if ty == "char" && matches!(**e, Expr::Lit(Lit::Num(_))));
+                        // A varying day and a numeric literal give IF a
+                        // text result. A DATE column reads that text as a
+                        // day. A DATE literal retains the time of day.
+                        let temporal = |x: &Expr| matches!(x, Expr::Cast { ty, e } if ty == "char" && matches!(**e, Expr::Col(..)) && kind(e).is_some())
+                            || matches!(x, Expr::Col(..)) && kind(x).is_some();
+                        mixed_day = other.is_some() && fsp.is_none() && parts.iter().any(literal) && parts.iter().any(temporal);
                         if !parts.iter().any(year) && !parts.iter().any(literal) && !(parts.iter().any(number) && !parts.iter().any(|v| date_kind(v, sources).is_some())) {
                             zero = Lit::Null;
                         }
@@ -2602,7 +2609,10 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                     varies |= matches!(x, Expr::Col(..)) || matches!(x, Expr::Func(n, a) if n == crate::eval::OF_MEMBERS || n == crate::eval::OF_ROW || n == crate::eval::OF_COLLATION && a.len() == 3);
                     asks |= matches!(x, Expr::Subquery(_) | Expr::Star);
                 });
-                let zero = if strict && !asks && varies && fsp.is_none() && kind(&e).is_none() {
+                let zero = if mixed_day && matches!(other, Some(Expr::Col(..))) {
+                    // Truncation must not discard a strict write error.
+                    Lit::Str(if STRICT_WRITE.get() { crate::dates::STRICT_DAY } else { crate::dates::DAY_OR_NULL }.into())
+                } else if !mixed_day && strict && !asks && varies && fsp.is_none() && kind(&e).is_none() {
                     Lit::Str(if zero == Lit::Null { crate::dates::DAY_OR_NULL } else { crate::dates::DAY_ONLY }.into())
                 } else if strict && !asks && !varies && zero != Lit::Null && kind(&e).is_none() {
                     Lit::Str(crate::dates::STRICT.into())
@@ -2613,6 +2623,8 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
             }
         }
     };
+    let fit_as = |e, k: &Kind, strict| convert(e, k, strict, None);
+    let compared = |e, k: &Kind, other: &Expr| convert(e, k, true, Some(other)).map_err(|err| compared_with(other, err));
     // A generated value evaluates its range and IN operands only as
     // needed. An invalid constant after a match or beside a NULL probe
     // must not reject the INSERT while the expression is being prepared.
@@ -2639,10 +2651,10 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
             // A column stays itself where it can: it may be indexed.
             (Some(_), Some(k)) if !matches!(a, Expr::Col(..)) => (fit(a, &k)?, b),
             (Some(k), _) => {
-                let b = fit_as(b, &k, true).map_err(|e| compared_with(&a, e))?;
+                let b = compared(b, &k, &a)?;
                 (a, b)
             }
-            (None, Some(k)) => (fit_as(a, &k, true).map_err(|e| compared_with(&b, e))?, b),
+            (None, Some(k)) => (compared(a, &k, &b)?, b),
             _ => (a, b),
         })
     };

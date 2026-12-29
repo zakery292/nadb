@@ -868,6 +868,7 @@ pub(crate) fn packed_clock(s: &str) -> Option<(i64, String)> {
 pub const RANGE_MOMENT: &str = "range moment";
 /// Take the day alone (no date gives the zero date or NULL).
 pub const DAY_ONLY: &str = "day";
+pub const STRICT_DAY: &str = "strict day";
 pub const DAY_OR_NULL: &str = "day or null";
 pub const STRICT: &str = "strict";
 
@@ -998,10 +999,10 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
             d = Dt::parse(arg(0)).filter(|x| (x.m == 0 || x.d == 0) && x.m <= 12 && x.d <= 31)
                 .map(|x| Dt { timed: true, fsp: 6, ..x }.text());
         }
-        if let (true, None, Value::Text(t)) = (how == STRICT || how == RANGE_TEXT && crate::query::STRICT_WRITE.get(), &d, arg(0)) {
+        if let (true, None, Value::Text(t)) = (how == STRICT || how == STRICT_DAY || how == RANGE_TEXT && crate::query::STRICT_WRITE.get(), &d, arg(0)) {
             return Some(Err(format!("Incorrect {} value: '{}'", if fsp.is_some() { "DATETIME" } else { "DATE" }, t)));
         }
-        if let (true, Some(d)) = (how == DAY_ONLY || how == DAY_OR_NULL, &mut d) {
+        if let (true, Some(d)) = (how == DAY_ONLY || how == STRICT_DAY || how == DAY_OR_NULL, &mut d) {
             d.truncate(10);
         }
         return Some(Ok(d.or_else(|| zero.then(|| zero_date(fsp))).map_or(Value::Null, Value::Text)));
