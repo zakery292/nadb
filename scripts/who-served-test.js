@@ -15,6 +15,7 @@
 const { spawn, execFileSync } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path'), net = require('net');
 const mysql = require('../compat/node_modules/mysql2/promise');
+const fresh = require('./new-cluster');
 const [bin, p0 = '23900', roundsArg = '3'] = process.argv.slice(2);
 const P = +p0, ROUNDS = +roundsArg;
 const peerPort = (i) => P + i, clientPort = (i) => P + 3 + i, mysqlPort = (i) => P + 6 + i, via = (from, to) => P + 10 + 3 * from + to;
@@ -43,7 +44,7 @@ const cutOff = (n, yes) => {
     if (yes) for (const [c, u] of open[f][t]) { c.destroy(); u.destroy(); }
   }
 };
-const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
+const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', ...fresh(bin), '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
   { env: { ...process.env, NADB_CLUSTER: clusterOf(i) }, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] }));
 // The Peacekeeper as node `n` (or any) says: { node, term, applied }.
 const leader = (n) => {
