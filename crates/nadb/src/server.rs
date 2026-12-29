@@ -175,21 +175,37 @@ pub fn serve(opts: ServeOpts) -> ! {
     let members: Vec<(NodeId, NodeKind)> = opts.cluster.iter().map(|m| (m.id, m.kind)).collect();
     let client_addr: BTreeMap<NodeId, String> = opts.cluster.iter().map(|m| (m.id, m.client_addr())).collect();
 
-    disk::create_dir_all(&opts.dir).and_then(|_| disk::sync_parent(&opts.dir)).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
     // Whatever can keep this node from starting is looked at before anything
-    // is written there.
-    let look = || crate::start::look(&(&opts.dir).into(), me.id, me.kind).unwrap_or_else(|e| die(&e.to_string()));
-    if !opts.dir.join(crate::logtool::RUNNING).exists() {
-        look(); // (or it would get this file)
+    // is written there. (The directory itself and the file that says that a
+    // node runs are made first, and go again.)
+    let lock = opts.dir.join(crate::logtool::RUNNING);
+    let (had_dir, had_lock) = (opts.dir.exists(), lock.exists());
+    let refuse = |why: &str| -> ! {
+        if !had_lock {
+            let _ = disk::remove_file(&lock);
+        }
+        if !had_dir {
+            let _ = std::fs::remove_dir(&opts.dir);
+        }
+        die(why)
+    };
+    let look = || {
+        let seen = crate::start::look(&(&opts.dir).into(), me.id, me.kind).unwrap_or_else(|e| refuse(&e.to_string()));
+        if seen.is_none() {
+            crate::start::may_be_empty(&(&opts.dir).into(), opts.cluster.len() - 1, opts.new_cluster).unwrap_or_else(|e| refuse(&e));
+        }
+        seen
+    };
+    if !had_lock {
+        look();
     }
+    disk::create_dir_all(&opts.dir).and_then(|_| disk::sync_parent(&opts.dir)).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
+    // (Another one that runs here keeps its file.)
     let _one = crate::logtool::alone(&opts.dir).unwrap_or_else(|e| die(&e));
     let seen = look();
-    if seen.is_none() {
-        crate::start::may_be_empty(&(&opts.dir).into(), opts.cluster.len() - 1, opts.new_cluster).unwrap_or_else(|e| die(&e));
-    }
     for (what, addr) in [("peer port", Some(format!("{ip}:{}", me.peer_port))), ("client port", Some(format!("{ip}:{}", me.client_port))), ("http", opts.http.clone()), ("the MySQL port", opts.mysql.clone())] {
         if let Some(Err(e)) = addr.as_deref().map(TcpListener::bind) {
-            die(&format!("bind {what} {}: {e}", addr.unwrap_or_default()));
+            refuse(&format!("bind {what} {}: {e}", addr.unwrap_or_default()));
         }
     }
     if crate::tls::mode() == crate::tls::Mode::Off {
@@ -199,7 +215,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         let mut names = vec![me.host.clone()];
         names.extend([named(&opts.http), named(&opts.mysql)].into_iter().flatten());
         names.extend(opts.http_origin.iter().filter_map(|o| Some(o.split_once("://")?.1.split(':').next()?.to_string())));
-        let what = crate::tls::serve(&opts.dir, opts.id, names, opts.tls_files.clone()).unwrap_or_else(|e| die(&e));
+        let what = crate::tls::serve(&opts.dir, opts.id, names, opts.tls_files.clone()).unwrap_or_else(|e| refuse(&e));
         eprintln!("nadb: TLS{}: {}", if crate::tls::mode() == crate::tls::Mode::Require { " (required of MySQL clients and browsers)" } else { "" }, what);
     }
     crate::rebuild::prepare(&opts.dir, &me, &opts.cluster, opts.new_cluster).unwrap_or_else(|e| die(&e));
@@ -603,8 +619,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }
             }
             Some(Ev::SnapFetched { index, result }) => match result {
-                // (Not when the log goes past it by now: what was confirmed there would go.)
-                Ok((at, term)) if at > store.applied() && at > node.snapshot_index() && node.term_of(at) != Some(term) => {
+                Ok((at, term)) if node.wants_copy(at, term, store.applied()) => {
                     install = Some(Install::Draining { index: at, term });
                 }
                 Ok((at, _)) => {

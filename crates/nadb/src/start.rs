@@ -39,8 +39,7 @@ pub enum Plan {
 
 /// A directory that a node can start with, as it was found.
 pub struct Look {
-    /// (None: a log in one file, of a very old version.)
-    log: Option<wal::Found>,
+    log: wal::Found,
     hard: HardState,
     plan: Plan,
 }
@@ -53,31 +52,17 @@ pub fn look(dir: &Still, id: NodeId, kind: NodeKind) -> io::Result<Option<Look>>
         return Ok(None);
     }
     let hard = wal::read_vote(dir)?.ok_or_else(|| damaged(format!("{dir} has no vote file")))?;
-    if dir.has("log")? {
-        return Ok(Some(Look { log: None, hard, plan: Plan::Keep }));
-    }
     let log = wal::read(dir)?;
     wal::check_vote(dir, &Some(hard), log.last())?;
     log.check_vote_file(dir)?;
     let plan = decide(dir, kind, &log, hard.term)?;
-    Ok(Some(Look { log: Some(log), hard, plan }))
+    Ok(Some(Look { log, hard, plan }))
 }
 
 /// The start itself, with a directory that `look` found good.
 #[allow(clippy::type_complexity)]
 pub fn open(dir: &Path, id: NodeId, kind: NodeKind, segment: u64, seen: Look) -> io::Result<(HardState, Wal, (Index, Term), Vec<Entry>)> {
-    let Look { log, hard, mut plan } = seen;
-    let still = Still::from(dir);
-    let log = match log {
-        Some(l) => l,
-        None => {
-            drop(Wal::open_with(dir, segment)?);
-            let l = wal::read(&still)?;
-            wal::check_vote(&still, &Some(hard), l.last())?;
-            plan = decide(&still, kind, &l, hard.term)?;
-            l
-        }
-    };
+    let Look { log, hard, plan } = seen;
     // (After a kill the vote may be in the kernel's memory only.)
     if wal::load_hard_state(dir)? != Some(hard) {
         return Err(io::Error::other("the vote file changed while this node started"));
@@ -113,7 +98,7 @@ pub fn open(dir: &Path, id: NodeId, kind: NodeKind, segment: u64, seen: Look) ->
         }
     }
     parts::seal(dir, id, kind)?;
-    wal.voted(wal::vote_counter(&still)?)?;
+    wal.voted(wal::vote_counter(&dir.into())?)?;
     Ok((hard, wal, base, entries))
 }
 
@@ -122,7 +107,9 @@ fn decide(dir: &Still, kind: NodeKind, log: &wal::Found, term: Term) -> io::Resu
     let (base, last) = (log.base(), log.last().0);
     let (live, copy, old) = (dir.sub("store"), dir.sub("store.incoming"), dir.sub("store.old"));
     if kind == NodeKind::Witness {
-        return Ok(Plan::Keep); // (it has no rows, and never a copy)
+        // (It has no rows, and never a copy, whatever is beside its store.)
+        nadb_store::check(&live, order::OURS, false).map_err(|e| damaged(format!("{live}: {e}")))?;
+        return Ok(Plan::Keep);
     }
     let mut why: Vec<String> = Vec::new();
     let read = |name: &str, full: bool| {

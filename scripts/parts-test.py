@@ -38,12 +38,16 @@ Two more kinds change something instead of taking it away:
               if that says nothing wrong (`flushed`, which may lag), else it
               stops.
 
+  "beside"    a healthy directory with something in it that does not belong
+              there. That is no reason to look at less: the node runs with
+              all it has, or stops.
+
 A node that stops has left every byte of its directory as it was.
 
 NADB_BIN, PORT (the first of 9, default 18800), SEED, RANDOM (so many more
 subsets, default 10). Needs the mysql client.
 """
-import atexit, hashlib, os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+import atexit, hashlib, os, random, re, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.abspath(os.environ.get("NADB_BIN", HERE + "/../target/release/nadb"))
@@ -293,6 +297,11 @@ def went_back(d, how):
     return "runs"
 
 
+# Something beside the parts of a healthy node.
+BESIDE = {"log": "stops", "incomplete": "runs", "new-cluster": "runs", "node.tmp": "runs", "hardstate.tmp": "runs", "flushed.tmp": "runs", "logbase.tmp": "runs",
+          "stopped-clean": "runs", "wal/seg-1": "runs", "wal/seg-x": "runs", "store.incoming/MANIFEST": "runs", "store.incoming/SNAPSHOT": "runs",
+          "store.incoming/x": "runs", "store.old/MANIFEST": "runs", "store/000900.sst": "runs", "store/MANIFEST.tmp": "runs", "store/unnamed/000001.sst": "runs"}
+
 # What an older one of each file must lead to, in a node that has tables and
 # whose log starts later, and in one without.
 # (logbase: the log here is one file still, so from the older base on every
@@ -319,6 +328,10 @@ def case(kind, tmpl, rows, lost):
             elif what == "harm":
                 harm(f"{d}/{i}/store", *how)
                 want[i] = "stops"
+            elif what == "beside":
+                want[i] = BESIDE[how[0]]
+                os.makedirs(os.path.dirname(f"{d}/{i}/{how[0]}"), exist_ok=True)
+                put(f"{d}/{i}/{how[0]}", b"not of this node")
             else:
                 want[i] = (AGED if kind == "aged" else AGED_SMALL)[how[0]]
                 for f in at(f"{d}/{i}", how[0]):
@@ -340,6 +353,10 @@ def case(kind, tmpl, rows, lost):
         start(d, i, BIN)
     runs = [i for i in up if want[i] == "runs"]
     serves = len(runs) >= 2 and any(i in runs for i in ([1] if kind == "stale" else [0, 1]))
+    # (The copy ends where node 1 last wrote its tables. What came after that was
+    # confirmed by node 1 and the witness, which keeps no rows: only node 1 has it.)
+    only_1 = kind == "takeover" and want[1] == "down"
+    serves &= not only_1
     all_of = {i for i in (0, 1) if serves and want[i] in ("runs", "waits")}
     bad, full, t0 = [], set(), time.time()
     # Every answer counts, from the first one on.
@@ -373,8 +390,16 @@ def case(kind, tmpl, rows, lost):
         bad.append(f"every row only from {sorted(full)}")
     if not serves and full:
         bad.append(f"rows from {sorted(full)}, without two whole nodes")
+    if only_1 and not bad:
+        s = {i: line(i, "STATUS") for i in (0, 2)}
+        last = {i: int(re.search(r'"last":(\d+)', s[i])[1]) for i in s if '"last":' in s[i]}
+        if len(last) < 2 or last[0] >= last[2] or any('"role":"peacekeeper"' in x for x in s.values()):
+            bad.append(f"no answer, and not because the witness knows of later entries: last {last}")
+        start(d, 1, BIN)
+        if not until(40, lambda: all(sql(i, "SELECT COUNT(*), COALESCE(SUM(LENGTH(v)), 0) FROM f.t") == rows for i in (0, 1))):
+            bad.append("node 1 is back, and not every row is there")
     stop()
-    return list(dict.fromkeys(bad)), " ".join(f"{i} {want[i]}," for i in range(3)) + (" every row" if serves else " no answer")
+    return list(dict.fromkeys(bad)), " ".join(f"{i} {want[i]}," for i in range(3)) + (" every row" if serves else " no answer until node 1 is back, then every row" if only_1 else " no answer")
 
 
 NEW_MANIFEST = ROOT + "/new-MANIFEST" # (as in a new, empty store)
@@ -399,10 +424,12 @@ for s in [], ["hardstate"], ["wal"], ["segment"], ["store"], ["MANIFEST"], ["tab
 
 cases += [("takeover", {0: ("takeover", step, how)}) for step in STEPS for how in HARMS if not (how == "bad-mark" and step in ("copied", "settled", "removing") or how == "bad-block" and step in ("settled", "removing"))]
 # (With node 1 down nobody else has the rows.)
-cases += [("takeover", {0: ("takeover", step, "whole"), 1: "down"}) for step in STEPS[1:]]
+cases += [("takeover", {0: ("takeover", step, "whole"), 1: "down"}) for step in STEPS]
 for other in {}, {1: "down"}:
     cases += [("big", {0: ("back", how)} | other) for how in HARMS[1:]] + [("small", {0: ("back", how)} | other) for how in ("gone", "no-MANIFEST", "bad-mark")]
     cases += [("big", {0: ("harm", how)} | other) for how in ("no-table", "no-MANIFEST", "old-MANIFEST")]
+for f in BESIDE:
+    cases += [("small", {0: ("beside", f)}), ("small", {0: ("beside", f), 1: "down"}), ("small", {2: ("beside", f)}), ("small", {2: ("beside", f), 1: "down"})]
 for f in AGED:
     cases += [(kind, {i: ("older", f) for i in nodes} | other) for kind in ("aged", "aged-small") for nodes, other in (([0], {}), ([0], {1: "down"}), ([1], {0: "down"}), ([2], {}), ([0, 1, 2], {}))]
 
@@ -412,6 +439,17 @@ assert until(20, lambda: os.path.exists(ROOT + "/new/0/node")), "a new node does
 stop()
 shutil.copy(ROOT + "/new/0/store/MANIFEST", NEW_MANIFEST)
 templates, count, failed, seen = {}, 0, 0, set()
+# A start that is refused makes no directory either, and no file in one.
+for why, make in ("alone and not told that it is new", False), ("the same, in an empty directory", True), ("a port in use", False):
+    d = f"{ROOT}/none"
+    shutil.rmtree(d, ignore_errors=True)
+    if make:
+        os.makedirs(d)
+    with socket.create_server(("127.0.0.1", P + 6)) if "port" in why else open(os.devnull):
+        r = subprocess.run([BIN, "serve", *(["--new-cluster"] if "port" in why else []), "--id", "0", "--dir", d, "--mysql", f"127.0.0.1:{P + 6}"], env=ENV | {"NADB_CLUSTER": f"0=D@127.0.0.1:{P}:{P + 3}"}, capture_output=True, text=True, timeout=20)
+    good = r.returncode != 0 and os.path.isdir(d) == make and not (make and os.listdir(d))
+    count, failed = count + 1, failed + (not good)
+    print(f"{'ok  ' if good else 'FAIL'} refused, {why}: {r.stderr.strip()[-100:]}", flush=True)
 for kind, lost in cases:
     name = f"{kind}: " + ", ".join(f"node {i} " + ("down" if s == "down" else "empty" if s == EMPTY else "without " + "+".join(s) if s else "whole") if not isinstance(s, tuple) else f"node {i} " + " ".join(s) for i, s in sorted(lost.items()))
     if name in seen or not all(w in name for w in sys.argv[1:]) or kind == "old" and not OLD:

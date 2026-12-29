@@ -49,7 +49,7 @@ fn clear(dir: &Path) -> io::Result<()> {
             _ => {}
         }
     }
-    for f in ["stopped-clean", "log", "node", "node.tmp", "hardstate", "hardstate.tmp", "logbase", "logbase.tmp", "flushed", "flushed.tmp"] {
+    for f in ["stopped-clean", "node", "node.tmp", "hardstate", "hardstate.tmp", "logbase", "logbase.tmp", "flushed", "flushed.tmp"] {
         match disk::remove_file(&dir.join(f)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
@@ -72,7 +72,28 @@ pub fn begin(dir: &Path) -> io::Result<()> {
 /// Will a start get a copy (or found a cluster, if told so)? An error: it
 /// must not start at all.
 pub fn needs_copy(dir: &Still, id: NodeId, kind: NodeKind) -> io::Result<bool> {
-    Ok(dir.has(NOTE)? || parts::look(dir, id, kind)? == Dir::Empty)
+    if dir.has("log")? {
+        // (Until 27 December 2026 the whole log was that file. Nothing takes
+        // it over: such data has no number for the order of its texts either.)
+        return Err(wal::damaged(format!("{dir} has a file `log`, the log of a very old version, which this one does not read")));
+    }
+    Ok(dir.has(NOTE)? && filling(dir)? || parts::look(dir, id, kind)? == Dir::Empty)
+}
+
+/// Is what lies beside the note not whole yet, and never in use? Only then may
+/// it go. The vote file says that all is there as the last step before the
+/// note goes (`fill`): from then on the note means nothing.
+fn filling(dir: &Still) -> io::Result<bool> {
+    if wal::vote_says_whole(dir)? {
+        return Ok(false);
+    }
+    let w = dir.sub("wal");
+    for name in w.names()?.unwrap_or_default() {
+        if w.read(&name)?.is_some_and(|b| !b.is_empty()) {
+            return Err(wal::damaged(format!("{dir} has the file `{NOTE}`, of a node that was never in use, and a log with entries")));
+        }
+    }
+    Ok(true)
 }
 
 /// The first node files of a new cluster, all of them.
@@ -136,7 +157,7 @@ pub fn prepare(dir: &Path, me: &Member, cluster: &[Member], new_cluster: bool) -
     let err = |e: io::Error| format!("{}: {}", dir.display(), e);
     let others: Vec<&Member> = cluster.iter().filter(|m| m.id != me.id).collect();
     if !needs_copy(&dir.into(), me.id, me.kind).map_err(|e| e.to_string())? {
-        return drop_file(dir, FOUND).map_err(err);
+        return drop_file(dir, NOTE).and_then(|_| drop_file(dir, FOUND)).map_err(err);
     }
     if new_cluster || dir.join(FOUND).exists() {
         // The one mistake this can catch: it is not new.

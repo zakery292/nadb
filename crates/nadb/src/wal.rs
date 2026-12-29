@@ -28,8 +28,7 @@
 //! before any segment is removed, so a crash leaves either the old base with
 //! its entries still on disk or the new one. Segments wholly at or below the
 //! base are deleted; entries at or below it in the first kept segment are
-//! skipped on open. A log from before segments (one file `log`) is adopted as
-//! the first segment.
+//! skipped on open.
 //!
 //! The segment is filled with zeros ahead of the records (`make_room`), so a
 //! sync writes data only and not the file's new length too: about a third of
@@ -108,6 +107,14 @@ pub struct Wal {
 
 fn seg_name(first: Index) -> String {
     format!("seg-{:020}", first)
+}
+
+/// The segments in `wdir`: the entries they start with, in order.
+pub fn firsts(wdir: &Still) -> io::Result<Vec<Index>> {
+    let first = |n: &String| n.strip_prefix("seg-")?.parse().ok().filter(|i| seg_name(*i) == *n);
+    let mut v: Vec<Index> = wdir.names()?.unwrap_or_default().iter().filter_map(first).collect();
+    v.sort_unstable();
+    Ok(v)
 }
 
 fn seg_path(wdir: &Path, first: Index) -> PathBuf {
@@ -261,8 +268,7 @@ impl Found {
     fn read(dir: &Still) -> io::Result<Found> {
         let (base, number) = load_base_and(dir)?.unwrap_or(((0, 0), 0));
         let wdir = dir.sub("wal");
-        let mut firsts: Vec<Index> = wdir.names()?.unwrap_or_default().iter().filter_map(|n| n.strip_prefix("seg-")?.parse().ok()).collect();
-        firsts.sort_unstable();
+        let firsts = firsts(&wdir)?;
         let mark = load_mark(dir)?;
         let cuts = mark.map_or(0, |m| m.cuts);
         let mut segs: Vec<Read> = Vec::new();
@@ -433,15 +439,7 @@ impl Wal {
     }
 
     pub fn open_with(dir: &Path, seg_limit: u64) -> io::Result<(Wal, (Index, Term), Vec<Entry>)> {
-        let wdir = dir.join("wal");
         disk::create_dir_all(dir)?;
-        let legacy = dir.join("log");
-        if legacy.exists() {
-            disk::create_dir_all(&wdir)?;
-            disk::rename(&legacy, &seg_path(&wdir, 1))?;
-            disk::sync_dir(&wdir)?;
-            disk::sync_dir(dir)?;
-        }
         Self::open_read(dir, seg_limit, read(&dir.into())?)
     }
 
@@ -1487,26 +1485,6 @@ mod tests {
             }
             let _ = fs::remove_dir_all(&d);
         }
-    }
-
-    #[test]
-    fn legacy_single_log_file_is_adopted() {
-        let d = tmpdir("legacy");
-        fs::create_dir_all(&d).unwrap();
-        let mut raw = Vec::new();
-        for e in es(1, 4, 1) {
-            let mut enc = Enc::new();
-            enc.entry(&e);
-            raw.extend_from_slice(&(enc.0.len() as u32).to_le_bytes());
-            raw.extend_from_slice(&enc.0);
-            raw.extend_from_slice(&fnv64(&enc.0).to_le_bytes());
-        }
-        fs::write(d.join("log"), &raw).unwrap();
-        let (_, base, got) = Wal::open(&d).unwrap();
-        assert_eq!(base, (0, 0));
-        assert_eq!(got.len(), 4);
-        assert!(!d.join("log").exists());
-        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

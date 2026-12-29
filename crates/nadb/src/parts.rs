@@ -38,9 +38,7 @@ fn text(id: NodeId, kind: NodeKind) -> String {
 
 /// The files of the log in `wal/`: the entries they start with.
 fn segments(dir: &Still) -> io::Result<Vec<Index>> {
-    let mut v: Vec<Index> = dir.sub("wal").names()?.unwrap_or_default().iter().filter_map(|n| n.strip_prefix("seg-")?.parse().ok()).collect();
-    v.sort_unstable();
-    Ok(v)
+    wal::firsts(&dir.sub("wal"))
 }
 
 /// What is known of a directory that is not empty. Reads only.
@@ -56,7 +54,7 @@ pub fn parts(dir: &Still) -> io::Result<Option<Parts>> {
     let there = |f: &str| dir.has(f);
     let store = dir.sub("store");
     let parts = ["hardstate", "wal", "store", "flushed", "logbase", NODE];
-    let traces = ["log", "store.incoming", "store.old", "stopped-clean"];
+    let traces = ["store.incoming", "store.old", "stopped-clean"];
     let mut any = false;
     for f in parts.iter().chain(&traces) {
         any |= there(f)?;
@@ -71,7 +69,7 @@ pub fn parts(dir: &Still) -> io::Result<Option<Parts>> {
     let mut gone: Vec<String> = Vec::new();
     for f in parts {
         let need = marked || ["hardstate", "wal", "store"].contains(&f);
-        if need && !there(f)? && !(f == "store" && moving) && !(f == "wal" && !marked && there("log")?) {
+        if need && !there(f)? && !(f == "store" && moving) {
             gone.push(f.into());
         }
     }
