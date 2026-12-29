@@ -314,8 +314,9 @@ connection to MySQL 8 has by default: `sql_mode` in all its forms, with
 `foreign_key_checks`; the character sets; the values kept in `@OLD_...`. A mode
 nadb is not able to be in, and a `time_zone` other than UTC, stop the restore at
 the next statement that would be run (mysqldump writes `+00:00`; without any,
-nadb takes the times of `TIMESTAMP` columns as UTC, whatever the zone of the
-server was). A few settings that change neither how a file is read nor what is stored
+nadb takes the times of `TIMESTAMP` columns as UTC, as a MySQL whose session is at UTC does, and
+the report has a remark that names the tables: a dump made with `--skip-tz-utc` on
+a server in another zone is off by that much). A few settings that change neither how a file is read nor what is stored
 are passed over, each with its reason in the code; `unique_checks` is one: a duplicate is
 refused in any case, by MySQL 8 too. Any other `SET` stops the restore by its name.
 
@@ -326,6 +327,9 @@ remark in the report, no failure. (An enforced `CHECK` refuses its row.)
 A dump of several databases goes into the one of `--db`, and that is told too.
 
 ## 8a. Content checksum (restore verification)
+
+Tried with dumps of mysqldump 8.0.46. Dumps of MySQL 5.7 and of MariaDB are **untried**: what is
+known of their SETs is followed, and one that nadb does not know stops the restore.
 
 "Identical" in the report means that nadb holds the rows of the file as nadb read
 it. The MySQL server the file came from is not asked: a text that nadb read

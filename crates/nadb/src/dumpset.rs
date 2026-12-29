@@ -46,6 +46,8 @@ pub struct Reading {
     /// SET @OLD_SQL_MODE = @@SQL_MODE: what it was.
     kept: HashMap<String, String>,
     pub fk_were_off: bool,
+    /// A SET says which time zone the times are of.
+    pub zone_said: bool,
 }
 
 const FOLLOWED: [(&str, &str); 6] = [
@@ -60,7 +62,7 @@ const FOLLOWED: [(&str, &str); 6] = [
 impl Default for Reading {
     /// What a connection to MySQL begins with.
     fn default() -> Self {
-        Reading { now: FOLLOWED.iter().map(|(n, v)| (*n, v.to_string())).collect(), kept: HashMap::new(), fk_were_off: false }
+        Reading { now: FOLLOWED.iter().map(|(n, v)| (*n, v.to_string())).collect(), kept: HashMap::new(), fk_were_off: false, zone_said: false }
     }
 }
 
@@ -116,7 +118,7 @@ impl Reading {
         toks.retain(|t| !matches!(t.tok, Tok::End | Tok::Sym(";")));
         let mut rest = &toks[1.min(toks.len())..];
         // (All of one SET read what was before it.)
-        let before = Reading { now: self.now.clone(), kept: self.kept.clone(), fk_were_off: false };
+        let before = Reading { now: self.now.clone(), kept: self.kept.clone(), fk_were_off: false, zone_said: false };
         while !rest.is_empty() {
             let end = comma(rest).unwrap_or(rest.len());
             self.one(&before, &rest[..end])?;
@@ -206,7 +208,10 @@ impl Reading {
                 self.now.insert("character_set_connection", c.split('_').next().unwrap_or_default().to_string());
                 self.now.insert(key, c);
             }
-            _ => drop(self.now.insert(key, v)),
+            _ => {
+                self.zone_said |= !v.eq_ignore_ascii_case("SYSTEM");
+                self.now.insert(key, v);
+            }
         }
         Ok(())
     }
@@ -310,7 +315,7 @@ mod tests {
     fn a_dump_of_mysqldump_and_back() {
         let head = ["/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */", "/*!40101 SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION */", "/*!50503 SET NAMES utf8mb4 */", "/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */", "/*!40103 SET TIME_ZONE='+00:00' */", "/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */", "/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */", "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */", "/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */", "SET @MYSQLDUMP_TEMP_LOG_BIN = @@SESSION.SQL_LOG_BIN", "SET @@SESSION.SQL_LOG_BIN= 0", "SET @@GLOBAL.GTID_PURGED=/*!80000 '+'*/ 'a:1-2'"];
         let mut r = after(&head);
-        assert!(!r.foreign_keys() && r.fk_were_off && r.refused().is_none() && r.foreign_set().is_none());
+        assert!(!r.foreign_keys() && r.fk_were_off && r.zone_said && !Reading::default().zone_said && r.refused().is_none() && r.foreign_set().is_none());
         assert_eq!(r.opts(), format!(" mode:{} lax", session::mode_bits("NO_AUTO_VALUE_ON_ZERO")));
         // Around a trigger (5.7), an event, a view.
         for s in ["/*!50003 SET @saved_sql_mode       = @@sql_mode */", "/*!50003 SET sql_mode              = 'STRICT_TRANS_TABLES,NO_AUTO_CREATE_USER,ALLOW_INVALID_DATES' */", "/*!50106 SET @save_time_zone= @@TIME_ZONE */", "/*!50003 SET time_zone = 'Europe/Paris' */", "/*!50001 SET @saved_cs_client = @@character_set_client */", "/*!50001 SET character_set_client = latin1 */"] {

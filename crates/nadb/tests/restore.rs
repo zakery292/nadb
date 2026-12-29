@@ -119,41 +119,81 @@ fn a_file_is_run_only_as_far_as_it_is_understood() {
         ("zone", format!("SET time_zone='+02:00';\n{}", made), false, &["time_zone +02:00"], ""),
         ("setting", format!("{}SET insert_id=5;\nINSERT INTO m VALUES (2,'y');\n", made), false, &["STOPPED at line 3", "SET insert_id"], "1:x"),
     ];
-    let keys = "CREATE TABLE pa (a INT PRIMARY KEY);\nCREATE TABLE m (a INT PRIMARY KEY, v INT, KEY k (v), CONSTRAINT f FOREIGN KEY (v) REFERENCES pa (a), CHECK (a < 5) NOT ENFORCED);\n";
     with_node("cases", |run, dir| {
-        let file = dir.join("dump.sql");
-        let restore = |sql: &[u8], more: &[&str]| {
-            std::fs::write(&file, sql).unwrap();
-            run(&[&["restore", file.to_str().unwrap(), "--db", "a"], more].concat())
-        };
-        let rows = || run(&["sql", "SELECT GROUP_CONCAT(CONCAT(a,':',v) ORDER BY a) FROM m", "--db", "a"]).1;
-        let is = |want: &str| if want.is_empty() { !rows().contains("\"ok\":true") } else { rows().contains(&format!("[[\"{}\"]]", want.replace('\\', "\\\\").replace('"', "\\\""))) };
+        // (All of them, not the first only: each stands for a fault.)
+        let mut bad = Vec::new();
         for (name, sql, good, said, want) in cases {
             run(&["sql", "DROP TABLE IF EXISTS m", "--db", "a"]);
-            let (ok, out) = restore(sql.as_bytes(), &[]);
-            assert!(ok == *good && said.iter().all(|s| out.contains(s)), "{}: {}", name, out);
-            assert!(is(want), "{}: {}", name, rows());
+            run(&["sql", "CREATE TABLE IF NOT EXISTS keep (a INT PRIMARY KEY, b INT)", "--db", "a"]);
+            run(&["sql", "DELETE FROM keep", "--db", "a"]);
+            let (ok, out) = restore(run, dir, sql.as_bytes(), &[]);
             let kept = run(&["sql", "SELECT COUNT(*) FROM keep", "--db", "a"]).1;
-            assert!(kept.contains("[[0]]") || kept.contains("[[\"0\"]]"), "{}: {}", name, kept);
+            if ok != *good || !said.iter().all(|s| out.contains(s)) {
+                bad.push(format!("{}: ended {}, said {}", name, ok, out));
+            }
+            if !is(run, want) || !(kept.contains("[[0]]") || kept.contains("[[\"0\"]]")) {
+                bad.push(format!("{}: WRONG ROWS, m {} keep {}", name, rows(run), kept));
+            }
         }
         // UTF-16, by its name.
         let wide: Vec<u8> = [0xff, 0xfe].into_iter().chain("SELECT 1;".bytes().flat_map(|b| [b, 0])).collect();
-        let (ok, out) = restore(&wide, &[]);
-        assert!(!ok && out.contains("UTF-16"), "{}", out);
+        let (ok, out) = restore(run, dir, &wide, &[]);
+        if ok || !out.contains("UTF-16") {
+            bad.push(format!("utf-16: {}", out));
+        }
+        assert!(bad.is_empty(), "{} bad\n{}", bad.len(), bad.join("\n"));
+    });
+}
+
+fn restore(run: Run, dir: &std::path::Path, sql: &[u8], more: &[&str]) -> (bool, String) {
+    let file = dir.join("dump.sql");
+    std::fs::write(&file, sql).unwrap();
+    run(&[&["restore", file.to_str().unwrap(), "--db", "a"], more].concat())
+}
+
+fn rows(run: Run) -> String {
+    run(&["sql", "SELECT GROUP_CONCAT(CONCAT(a,':',v) ORDER BY a) FROM m", "--db", "a"]).1
+}
+
+/// Are these the rows of `m`? ("": there is no such table.)
+fn is(run: Run, want: &str) -> bool {
+    let have = rows(run);
+    if want.is_empty() { !have.contains("\"ok\":true") } else { have.contains(&format!("[[\"{}\"]]", want.replace('\\', "\\\\").replace('"', "\\\""))) }
+}
+
+#[test]
+fn keys_are_checked_as_the_file_says_and_looked_at_in_the_end() {
+    let keys = "CREATE TABLE pa (a INT PRIMARY KEY);\nCREATE TABLE m (a INT PRIMARY KEY, v INT, KEY k (v), CONSTRAINT f FOREIGN KEY (v) REFERENCES pa (a), CHECK (a < 5) NOT ENFORCED);\n";
+    with_node("keys", |run, dir| {
         // A child without its parent: refused with the checks on; loaded with
         // them off as MySQL does, and told.
-        run(&["sql", "DROP TABLE IF EXISTS m", "--db", "a"]);
-        let (ok, out) = restore(format!("{}SET FOREIGN_KEY_CHECKS=1;\nINSERT INTO m VALUES (9,999);\n", keys).as_bytes(), &[]);
-        assert!(!ok && out.contains("foreign key") && !is("9:999"), "{}", out);
-        let (ok, out) = restore(format!("SET FOREIGN_KEY_CHECKS=0;\nDROP TABLE m, pa;\n{}INSERT INTO m VALUES (9,999);\n", keys).as_bytes(), &[]);
-        assert!(ok && out.contains("remark: 1 of its rows in m (foreign key f (v): no such row in pa)") && out.contains("remark: 1 of its rows in m (CHECK") && is("9:999"), "{}", out);
+        let (ok, out) = restore(run, dir, format!("{}SET FOREIGN_KEY_CHECKS=1;\nINSERT INTO m VALUES (9,999);\n", keys).as_bytes(), &[]);
+        assert!(!ok && out.contains("foreign key") && !is(run, "9:999"), "{}", out);
+        let (ok, out) = restore(run, dir, format!("SET FOREIGN_KEY_CHECKS=0;\nDROP TABLE m, pa;\n{}INSERT INTO m VALUES (9,999);\n", keys).as_bytes(), &[]);
+        assert!(ok && out.contains("remark: 1 of its rows in m (foreign key f (v): no such row in pa)") && out.contains("remark: 1 of its rows in m (CHECK") && is(run, "9:999"), "{}", out);
         // A UNIQUE key is checked whatever the file says, as in MySQL.
-        let (ok, out) = restore(b"DROP TABLE IF EXISTS u;\nCREATE TABLE u (a INT PRIMARY KEY, b INT, UNIQUE (b));\nSET UNIQUE_CHECKS=0;\nINSERT INTO u VALUES (1,1);\nINSERT INTO u VALUES (2,1);\n", &[]);
+        let (ok, out) = restore(run, dir, b"DROP TABLE IF EXISTS u;\nCREATE TABLE u (a INT PRIMARY KEY, b INT, UNIQUE (b));\nSET UNIQUE_CHECKS=0;\nINSERT INTO u VALUES (1,1);\nINSERT INTO u VALUES (2,1);\n", &[]);
         assert!(!ok && out.contains("Duplicate entry"), "{}", out);
+    });
+}
+
+/// TIMESTAMP and DATETIME, and rows for a table of somebody else.
+#[test]
+fn times_and_tables_of_others() {
+    with_node("times", |run, dir| {
+        // TIMESTAMP: the times are UTC, as the file says, whatever zone reads
+        // them; a file that does not say so gets a remark.
+        let times = "DROP TABLE IF EXISTS z;\nCREATE TABLE z (a INT PRIMARY KEY, t TIMESTAMP NULL, d DATETIME);\nINSERT INTO z VALUES (1,'2024-06-01 10:00:00','2024-06-01 12:00:00');\n";
+        for (set, told) in [("SET TIME_ZONE='+00:00';\n", false), ("", true)] {
+            let (ok, out) = restore(run, dir, format!("{}{}", set, times).as_bytes(), &[]);
+            assert!(ok && out.contains("TIMESTAMP values of z were taken as UTC") == told, "{}", out);
+            let got = run(&["sql", "SELECT UNIX_TIMESTAMP(t), CONCAT(d) FROM z", "--db", "a"]).1;
+            assert!(got.contains("1717236000") && got.contains("2024-06-01 12:00:00"), "{}", got);
+        }
         // Into tables of others only when told to.
         let more = b"INSERT INTO keep VALUES (1,1);\n";
-        assert!(restore(more, &[]).1.contains("--into-existing"));
-        restore(more, &["--into-existing"]);
+        assert!(restore(run, dir, more, &[]).1.contains("--into-existing"));
+        restore(run, dir, more, &["--into-existing"]);
         assert!(run(&["sql", "SELECT b FROM keep WHERE a = 1", "--db", "a"]).1.contains("\"ok\":true"));
         let n = run(&["sql", "SELECT COUNT(*) FROM keep", "--db", "a"]).1;
         assert!(n.contains("[[1]]") || n.contains("[[\"1\"]]"), "{}", n);

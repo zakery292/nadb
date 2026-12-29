@@ -56,6 +56,8 @@ struct Content {
     sum: nadb_sql::canon::Sum,
     /// One sum per column of `cols`: on a difference, names the columns.
     per_col: Vec<nadb_sql::canon::Sum>,
+    /// It has a TIMESTAMP column.
+    stamps: bool,
     /// Why the sum cannot be compared, if it cannot.
     broken: Option<String>,
 }
@@ -65,6 +67,7 @@ impl Content {
         match nadb_sql::catalog::TableDef::new(ct, 0, name) {
             Ok(t) => {
                 self.shape = Some(t.shape());
+                self.stamps = t.columns.iter().any(|c| c.stamp);
                 // (The columns a dump has: no hidden row id or key column.)
                 self.all = t.shown().iter().map(|c| c.name.clone()).collect();
                 self.kinds = t.shown().iter().map(|c| (c.name.to_ascii_lowercase(), c.kind.clone())).collect();
@@ -174,6 +177,8 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
     // before each CREATE, and any other takes away what it does not know.
     let mut drops: BTreeMap<String, (u64, Vec<&str>)> = BTreeMap::new();
     let mut keys: Vec<Look> = Vec::new();
+    // Tables with a TIMESTAMP whose rows came before any SET time_zone.
+    let mut zoneless = std::collections::BTreeSet::new();
     // Where and why the file was read no further, and that statement.
     let mut stopped: Option<(u64, String, String)> = None;
     while let Some(piece) = stmts.next() {
@@ -369,7 +374,12 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
             e.into_existing = into_existing;
             match &parsed {
                 Stmt::CreateTable(ct) => e.content.create(ct, &format!("{}.{}", db, t)),
-                Stmt::Insert(i) => e.content.insert(i, &mut buf),
+                Stmt::Insert(i) => {
+                    if !reading.zone_said && e.content.stamps {
+                        zoneless.insert(t.clone());
+                    }
+                    e.content.insert(i, &mut buf)
+                }
                 _ => {}
             }
         }
@@ -481,6 +491,9 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
         } else {
             stats.remarks.push(said);
         }
+    }
+    if !zoneless.is_empty() {
+        stats.remarks.push(format!("the file does not say its time zone (mysqldump --skip-tz-utc): the TIMESTAMP values of {} were taken as UTC. If its server had another zone they are off by as much", zoneless.into_iter().collect::<Vec<_>>().join(", ")));
     }
     if databases.len() > 1 {
         let said = format!("the dump holds {} databases ({}), and all of it went to {}: dump them one by one", databases.len(), databases.into_iter().collect::<Vec<_>>().join(", "), db);
