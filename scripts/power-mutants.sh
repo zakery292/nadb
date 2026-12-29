@@ -96,9 +96,7 @@ try "store: its directory's name is not synced" nadb-store power_cut_store $L " 
 try "store: a start does not sync the names it read" nadb-store power_cut_store $L "        disk::sync_dir(dir)?;
         let mut s = Store {" "        let mut s = Store {"
 try "store: a rollback forgets a MANIFEST job" nadb-store power_cut_store $L "        self.pending.retain(|j| matches!(j, Job::Manifest { .. }));" "        self.pending.clear();"
-try "store: the horizon passes the checkpoint" nadb-store power_cut_store $L ".min(self.checkpoint);
-            if let" ";
-            if let"
+try "store: the horizon passes the checkpoint" nadb-store power_cut_store $L "saturating_sub(self.opts.history).min(self.checkpoint);" "saturating_sub(self.opts.history);"
 try "store: an error of a table's sync is ignored" nadb-store disk_errors_store $B "        self.w.get_ref().sync_all()?;
 " "        let _ = self.w.get_ref().sync_all();
 "
@@ -122,8 +120,7 @@ try "rebuild: the vote is free in the term it was told of" nadb power_cut_rebuil
 P=crates/nadb/src/parts.rs
 try "parts: the old log goes before the new one is there" nadb power_cut_install $W "            let f = File::create(&path)?;
             disk::sync_dir(&self.wdir())?;" "            let f = File::create(&path)?;"
-try "parts: the vote file says it before node is synced" nadb power_cut_first_start $P "        disk::rename(&tmp, &dir.join(NODE))?;
-        disk::sync_dir(dir)?;" "        disk::rename(&tmp, &dir.join(NODE))?;"
+# (Equivalent: "the vote file says it before the name of node is synced": reading the vote file, just before, syncs the directory too.)
 try "parts: a new directory counts before it is whole" nadb power_cut_first_start $B2 "    begin(dir)?;
     crate::order::claim(dir).map_err(io::Error::other)?;" "    clear(dir)?;
     crate::order::claim(dir).map_err(io::Error::other)?;"
