@@ -1,8 +1,8 @@
 {
  "claim": "differs",
- "nadb_built_from": "commit 8947f3b",
+ "nadb_built_from": "commit 157cf1a",
  "mysql_version": "8.0.45",
- "made": "2026-12-29T01:04Z",
+ "made": "2026-12-29T06:29Z",
  "steps": [
   [
    "A",
@@ -31,6 +31,14 @@
   [
    "A",
    "SELECT SUM(y) FROM t WHERE x IS NOT NULL AND y >= 3"
+  ],
+  [
+   "A",
+   "FLUSH TABLE t"
+  ],
+  [
+   "A",
+   "SELECT o.id, (SELECT SUM(t.y) FROM t WHERE t.x IS NOT NULL AND t.y >= o.x) v FROM t o ORDER BY 1"
   ]
  ],
  "nadb": [
@@ -40,7 +48,9 @@
   "1, 15 / 2, null / 3, null / 4, 6 / 5, 15 / 6, null / 7, 6 / 8, null / 9, 15 / 10, 15",
   "3, null / 7, 6 / 9, 15 / 2, null / 1, 15 / 5, 15 / 10, 15 / 6, null / 4, 6 / 8, null",
   "3, null / 7, 6 / 9, 15 / 2, null / 1, 15 / 5, 15 / 10, 15 / 6, null / 4, 6 / 8, null",
-  "6"
+  "6",
+  "ok",
+  "1, 15 / 2, null / 3, null / 4, 6 / 5, 15 / 6, null / 7, 6 / 8, null / 9, 15 / 10, 15"
  ],
  "mysql": [
   "ok",
@@ -49,6 +59,8 @@
   "1, 15 / 2, null / 3, null / 4, 6 / 5, 15 / 6, null / 7, 6 / 8, null / 9, 15 / 10, 15",
   "3, null / 7, null / 9, null / 2, null / 1, null / 5, null / 10, null / 6, null / 4, null / 8, null",
   "3, null / 7, 6 / 9, 15 / 2, null / 1, 15 / 5, 15 / 10, 15 / 6, null / 4, 6 / 8, null",
-  "6"
+  "6",
+  "ok",
+  "1, 15 / 2, null / 3, null / 4, 6 / 5, 15 / 6, null / 7, 6 / 8, null / 9, 15 / 10, 15"
  ]
 }

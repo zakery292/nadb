@@ -151,6 +151,9 @@ module.exports = [
   { id: 'latin1-variable-in-like', receipt: 'latin1-variable-in-like', part: 'fixed-text', kind: 'wrong', sql: /^SELECT id FROM lk WHERE [abm] (LIKE @e|BETWEEN @e AND @e) ORDER BY id$/, mysql: /^0 rows/,
     confirm: (sql) => sql.replace(/\bWHERE ([abm]) /, 'WHERE CONCAT($1) '),
     reason: 'LIKE and BETWEEN with a latin1 variable that holds an é: MySQL finds nothing by a key of another set, and without the key what nadb finds' },
+  { id: 'mysql-range-by-prefix-key', receipt: 'mysql-range-by-prefix-key', part: 'collations', kind: 'wrong', sql: /^SELECT (?:id|COUNT\(\*\).*) FROM co WHERE (\w) (>=?|BETWEEN) /,
+    confirm: (sql) => sql.replace(/ FROM co WHERE (\w) (>=?|BETWEEN) /, ' FROM co IGNORE INDEX (k$1) WHERE $1 $2 '),
+    reason: 'a range from below by a key on the first characters, KEY (u(2)): MySQL misses a text with a character without weight among them, and finds it with IGNORE INDEX' },
 
   // ---------- either is allowed ----------
   { id: 'children-go-first', receipt: 'children-go-first', part: ['joinwrites', 'fixed-writes'], kind: 'accepted', sql: /^DELETE \w+, ?\w+ FROM/, mysql: /^ERR 1451 /,
