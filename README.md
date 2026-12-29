@@ -50,6 +50,10 @@ reads everything, passwords for the console included (docs/06, part 6).
   and never while a node is down. Otherwise nothing can be read until the others are upgraded. On its first start with
   this version a node does not vote for 30 s; go on when `nadb status` shows that it votes. `nadb install` refuses
   another order. While versions are mixed, change no tables and rely on no `GET_LOCK` ([docs/13](docs/13-setup.md)).
+- **Do not lower `--election-ms` on a running cluster, node by node: stop all nodes for it.** A node started again with
+  less than half of what it was can take part in electing another Peacekeeper while the old one, cut off from both,
+  still answers reads: an old answer. Found 29 December 2026 in a test of the protocol, not seen on running servers; a
+  cluster whose setting stays the same is not hit. The fix is written and being tested.
 - **At `--durability instant` a `SELECT` can show a write that a power cut then takes back.** It sees a write as soon
   as two data nodes have it in memory, some milliseconds before it is on their disks and its writer is told. If all
   nodes lose power in that moment, the row can be gone although somebody has read it. Writes that were confirmed are
