@@ -1,0 +1,48 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit dfed6df (same program code as b39b0e7)",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:08Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (a BIGINT, b DOUBLE, d DECIMAL(20,2), c DATETIME)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, 1, 1, '2024-01-01 10:11:12')"
+  ],
+  [
+   "A",
+   "UPDATE t SET a = c"
+  ],
+  [
+   "A",
+   "UPDATE t SET b = c"
+  ],
+  [
+   "A",
+   "UPDATE t SET d = c"
+  ],
+  [
+   "A",
+   "SELECT * FROM t"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 1 row(s)",
+  "ERROR 1265: Data truncated for column 'a' at row 1",
+  "ERROR 1265: Data truncated for column 'b' at row 1",
+  "ERROR 1366: Incorrect decimal value: '2024-01-01 10:11:12' for column 'd' at row 1",
+  "1, 1, 1.00, 2024-01-01 10:11:12"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "20240101101112, 20240101101112, 20240101101112.00, 2024-01-01 10:11:12"
+ ]
+}

@@ -4,7 +4,7 @@ Both sessions read the balances, work out new ones and write them. At REPEATABLE
 
 **Claim: the same on both.** Steps that differ: none.
 
-MySQL 8.0.45, nadb built from commit dfed6df (same program code as b39b0e7), 2026-12-29T00:06Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.45, nadb built from commit dfed6df (same program code as b39b0e7), 2026-12-29T00:08Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
