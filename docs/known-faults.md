@@ -66,6 +66,143 @@ attached to each release.
 
 ## Open: SQL and restore
 
+### Which rows a write changes
+
+**A known predicate error could hide a different row after a write.**
+The checker used the SQL of a write to classify the result of reading the
+table. Even an unrelated change to another column could pass with
+`--allow-open`. The [separate read check](../compat/README.md#which-rules-can-hide-a-row-after-a-write)
+reports every such difference. No exemption was added.
+
+In particular, **a prepared DELETE on a TIME list can remove extra rows**.
+In `between/1234/184.1`, `DELETE FROM bt WHERE h IN (?, ?)` given the text
+`10203` and NULL left two rows where MySQL kept three. In
+`between/1235/138.1` only one of three survived. See also
+`between/1236/23.1` and `between/1236/103.1`. Check the keys on a
+disposable copy before using such a write.
+
+Replaying the original `between` and `jsondocs` samples on 0.1.0
+(`e9e6f71`) and main (`032c424`, identical code at `7f1645d`) against
+MySQL 8.0.45 found **21 previously excused reads of 19 writes**
+on each build. The same reads differ on the joint SQL repair (`b80289a`).
+The table gives `round.statement` within each part and seed. Both the
+single-document read and the full table differed for each JSON insert.
+One text differed in its trailing digits. These counts describe observed
+values, including formatting differences.
+
+| Part and seed | Rule that excused the read | IDs |
+| --- | --- | --- |
+| between/1234 | `no-date-beside-a-date` | 82.1, 111.1, 124.1 |
+| between/1234 | `between-with-null` | 86.1 |
+| between/1234 | `prepared-times-in-a-list` | 121.1, 175.1, 181.1, 184.1 |
+| between/1235 | `no-date-beside-a-date` | 226.1, 230.1, 247.1 |
+| between/1235 | `prepared-times-in-a-list` | 138.1 |
+| between/1236 | `no-date-beside-a-date` | 124.1 |
+| between/1236 | `between-with-null` | 77.1 |
+| between/1236 | `prepared-times-in-a-list` | 23.1, 103.1 |
+| between/1236 | `prepared-decimal-as-text` | 46.1 |
+| jsondocs/1235 | `json-last-digit` | 0.120 (twice) |
+| jsondocs/1236 | `json-last-digit` | 7.75 (twice) |
+
+The original timed samples reached 803, 1,049 and 750 statements in
+`between`, and 4,206, 7,017 and 6,164 in `jsondocs`. For this replay the
+stop condition used each original statement count. The old rule totals
+on 0.1.0 reconcile exactly with the remaining exemptions plus these reads.
+
+**A prepared write can store the name of a dropped database.**
+In `presets`, `UPDATE ... SET v = IFNULL(DATABASE(), 'none')` could
+store the previous database name after a drop. The old
+`database-dropped` exception matched both subsequent reads in each
+of 518.0, 518.1, 519.0 and 519.1. The part uses the same cases for
+all seeds. Use a short test database name so the generated name fits
+the 20-character column. A longer name can produce a length error.
+
+The same rule also covered 88 differences of error code per seed.
+Both servers refused these reads. The IDs have suffixes .0 and .1
+on rounds 506–507, 512–513, 518–519, 524–525, 648–651, 668–671,
+688–691, 708–711, 728–731, 748–751, 788–791 and 808–811.
+Rounds 506, 512, 518 and 524 each have two such reads per suffix.
+
+Across seeds 1234, 1235 and 1236 the original sample therefore had
+**45 excused reads with different values or rows** on each build
+(21 above plus 8 per seed in `presets`), and **264 excused error-code
+differences**. The 45 reads span 31 part/seed/statement IDs. Repeated
+reads and the same fixed cases under different seeds are included.
+
+For a separate timed recheck we ran 12 seconds per random part and
+21,000 rounds of `ONEOF=all` per seed. We repeated `presets` with short
+database names on all three builds. In these timed samples each build
+had 8, 10 and 9 excused reads with changed values or rows, respectively,
+plus the same 88 error-code differences per seed. Besides the fixed cases
+these were `jsondocs/1235/0.120` twice and `between/1236/23.1` once.
+The timed samples reached different numbers of statements. Use the IDs
+above to repeat particular cases regardless of machine speed.
+
+**Extra reads and extra exemptions count different things.** In the
+original three samples, reading the complete table also showed the
+state left by 1,632 writes for which an earlier answer already differed.
+An earlier checker could observe that difference and still excuse it.
+[All round ids by seed](../compat/write-cases.txt) include the 42 cases where
+oneof got equal packets and different rows. The previous id and o check
+already found all 42, including 1234/4610, 1235/4893, 1235/17003 and
+1236/11061. A comparison between two builds can miss a fault both have.
+
+| Seed | oneof, equal packet | oneof, different packet | joinwrites, earlier difference | jsondocs, earlier difference |
+| --- | ---: | ---: | ---: | ---: |
+| 1234 | 13 | 537 | 6 | 0 |
+| 1235 | 15 | 553 | 4 | 1 |
+| 1236 | 14 | 522 | 8 | 1 |
+
+The three runs used 12 seconds per random part and 21,000 rounds
+of `ONEOF=all` per seed. Counts are distinct statements. A joined update
+can leave two tables wrong (30 table differences from 18 updates).
+The JSON cases already differed when reading the inserted document.
+Use a short database name for presets so that the generated database
+name fits in its 20-character column. Presets and locks were repeated
+separately, with short names and the final locking schedule.
+
+The separate value-order.js check previously discarded 12,096 calls
+before measuring the next execution. On 0.1.0, 2,601 of those calls
+differed from MySQL across 70 expressions. There were 144 cases of an
+extra deletion, 1,935 of too few deletions, 504 running where MySQL
+refused and 18 refusals where MySQL ran. These are calls, including
+repeated histories, not 2,601 separate causes.
+[History ids](../compat/write-cases.txt) identify
+all 867 differing calls repeated for the three planned schema changes.
+
+The 26,214-expression check in both modes measured 308,556 cases
+in six forms on 0.1.0 and the candidate. The added reads after inserts
+(generated columns, expression keys and CHECK) and DELETE revealed
+no further changes to the input fields or previously stored rows in
+this run. Many results already differed, including 4,056 direct DELETE
+cases on 0.1.0 that lost a row MySQL kept. A matching packet alone
+does not establish that the correct rows remain.
+
+What the tools compared before adding whole-table reads
+
+- In compare.js, members could finish a write with just the reply
+  and last insert id. The other ordinary generators checked follow-up
+  queries only after matching replies. Some read whole tables (for
+  example upserts and joinwrites), some projections or one row (marks,
+  jsondocs, variables), or warnings and session state. A difference
+  could stop the checks before the last table.
+- oneof and between read id and o. oneof skipped this on a different
+  reply. kept read kw and three columns of kp, stopping on the first
+  difference. modes and presets sampled session state and selected
+  tables at specified steps. isolation and locks relied on later reads,
+  sometimes after rollback. Scripted lock tests now read the writer's
+  view, or committed rows at each job commit where an extra scan could
+  take locks or observe another transaction's uncommitted change.
+- In not-worse.js, d read surviving ids on success. g read the generated
+  result, k and c compared insert success or refusal, with a later
+  lookup for k. s and p are reads. value-order.js compared ids after a
+  successful measured DELETE and skipped the initial calls that set
+  the parameter history. Both tools now check all stored fields and
+  read after errors too. They use fixed lists and histories, without
+  a random seed. Unchanged rows are represented by id only after
+  checking all fields against the common input.
+
+
 - **`IFNULL`, `COALESCE`, `IF` or `CASE` of a text and a number, compared with a text, can take the wrong rows, in a
   `DELETE` too.** `DELETE FROM t WHERE IFNULL(name, 0) = 'x'` also deletes the rows where `name` is NULL, at the default settings;
   MySQL keeps them. MySQL makes the whole expression a text, nadb compares row by row, and the number 0 equals any text that

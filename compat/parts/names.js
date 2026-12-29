@@ -2,7 +2,7 @@
 // databases beside each other: joins, USING, `*`, subqueries, writes.
 const COL = ['id', 'v', 'k'];
 module.exports = {
-  name: 'names', about: 'database.table.column, one table name in two databases', perRound: 10, tables: ['s', 'u'], second: true,
+  name: 'names', about: 'database.table.column, one table name in two databases', perRound: 10, tables: ['s', 'u'], written: ['s', '{db}_two.s'], second: true,
   setup(r) {
     const rows = (n) => { const out = []; for (let i = 1; i <= 6; i++) if (r.below(4)) out.push(`(${[i, ...Array.from({ length: n }, () => r.below(5))]})`); return out.length ? out : [`(1${',1'.repeat(n)})`]; };
     return [

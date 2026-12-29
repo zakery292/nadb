@@ -12,6 +12,7 @@
 // {db} in any statement is the database; with `second` there is another one
 // beside it, {db}_two (or the name it gives: parts run at the same time).
 // Optional: tol (for doubles), names (compare column names too).
+const { write, inspect, target } = require('./after');
 const fs = require('fs');
 const path = require('path');
 const { Server, makeDatabase, dropDatabase } = require('./server');
@@ -32,22 +33,56 @@ const plans = (mysql, sql, params) => async () => {
   return [other];
 };
 
+// The result can be text or binary. Round FLOAT back to its declared
+// precision before comparing bits, including the sign of zero.
+function bits(v, bytes = 8) {
+  const b = Buffer.alloc(bytes);
+  if (bytes === 4) b.writeFloatBE(v);
+  else b.writeDoubleBE(v);
+  return b.toString('hex');
+}
+
 class Tally {
   constructor(part, opt) {
     this.part = part; this.opt = opt; this.statements = 0; this.refusedByBoth = 0;
-    this.fresh = []; this.known = {}; this.open = {}; this.planted = 0; this.missed = []; this.excused = [];
+    this.closeFloats = []; this.after = []; this.fresh = []; this.known = {}; this.open = {}; this.planted = 0; this.missed = []; this.excused = [];
+  }
+
+  // Keep the write in the report for replay. Its rules cannot justify
+  // the contents of the next result set. No current rule specifies the
+  // exact rows and cells a write is allowed to change.
+  read(sql, look, a, b, where, r) {
+    return this.judge(sql, a, b, where, r, undefined, look);
   }
 
   /** Count one pair of answers; true when they are the same. */
-  async judge(sql, a, b, where, r, again) {
+  async judge(sql, a, b, where, r, again, read) {
+    // Fail closed for older generators providing only the combined label.
+    if (read === undefined && /(?:^|: )\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)) {
+      read = /;\s*(SELECT \* FROM [^;]+)$/i.exec(sql)?.[1];
+    }
     const how = { tol: this.part.tol, names: this.part.names };
     this.statements++;
-    let d = compare(a, b, how);
-    if (this.opt.plant && !d && r.chance(0.1)) await this.plant(sql, a, b, how, where, r);
+    const near = [];
+    const close = (row, k, v, w) => {
+      if (!read && !b.real?.[k].stored) return;
+      const nadb = bits(v, a.real?.[k].bytes), mysql = bits(w, b.real?.[k].bytes);
+      if (nadb !== mysql) near.push({ row, column: b.names[k], nadb, mysql });
+    };
+    let d = compare(a, b, { ...how, close });
+    if (near.length) this.closeFloats.push({ part: this.part.name, where, sql, cells: near });
+    if (this.opt.plant && !d && r.chance(0.1)) await this.plant(sql, a, b, how, where, r, read);
     if (!d) { if (a.error) this.refusedByBoth++; return true; }
     if (d.kind === 'wrong' && again) d.otherPlan = (await again()).some((x) => !compare(a, x, how));
-    const k = await this.confirmed(reasons(this.part.name, sql, d), sql, a, how);
     const { cells, lengths, ...found } = { part: this.part.name, where, sql, ...d };
+    if (read) {
+      // Audit the old classification without running any confirmation
+      // query from a write label, even one starting with SELECT.
+      const former = this.opt.json && reasons(this.part.name, sql, d).find(k => !k.confirm);
+      this.fresh.push({ ...found, read, ...(former && { formerly: former.id }) });
+      return false;
+    }
+    const k = await this.confirmed(reasons(this.part.name, sql, d), sql, a, how);
     if (!k) this.fresh.push(found);
     else {
       const list = k.open ? this.open : this.known;
@@ -76,13 +111,13 @@ class Tally {
 
   /** --plant: spoil nadb's answer and see that it is noticed, and not
    *  excused by a rule for known differences. */
-  async plant(sql, a, b, how, where, r) {
+  async plant(sql, a, b, how, where, r, read) {
     const [what, spoiled] = spoil(a, r);
     this.planted++;
     const d = compare(spoiled, b, how);
-    const k = d && await this.confirmed(reasons(this.part.name, sql, d), sql, spoiled, how);
+    const k = d && !read && await this.confirmed(reasons(this.part.name, sql, d), sql, spoiled, how);
     if (!d) this.missed.push({ what, where, sql, why: 'was not noticed' });
-    else if (k) this.excused.push({ what, where, sql, fault: !!k.open, why: `would pass as ${k.open ? 'the known fault' : 'allowed'}, "${k.id}"` });
+    else if (k) this.excused.push({ what, where, sql, read, id: k.id, fault: !!k.open, why: `would pass as ${k.open ? 'the known fault' : 'allowed'}, "${k.id}"` });
   }
 }
 
@@ -150,25 +185,45 @@ async function runPart(part, opt) {
       for (const sql of part.setup(random(opt.seed, part.name, round, 'setup'))) {
         const [a, b] = await both(sql);
         say(sql);
-        if (!await tally.judge(sql, a, b, `${round}.0`, random('setup'))) return; // no use going on without the tables
+        const good = await tally.judge(sql, a, b, `${round}.0`, random('setup'));
+        if (write(sql)) {
+          await inspect([target(sql)], both, (look, x, y) => tally.read(`${sql}; ${look}`, look, x, y, `${round}.0`, random('setup', look)));
+        }
+        if (!good) return; // no use going on without the tables
       }
       for (let i = 0; i < part.perRound && (opt.at ? i <= opt.at[1] : Date.now() < end); i++) {
         const r = random(opt.seed, part.name, round, i);
         const made = part.next(r, i), q = typeof made === 'string' ? { sql: made } : made;
         // A repeat of a read needs its tables only, not the reads before it.
-        if (opt.at && !q.after && i < opt.at[1]) continue;
+        if (opt.at && !q.after && !write(q.sql) && i < opt.at[1]) continue;
         const [a, b] = await both(q.sql, q.params);
         say(q.sql, a, b);
         const shown = q.params ? `${q.sql}   -- with ${JSON.stringify(q.params)}` : q.sql;
         let good = await tally.judge(shown, a, b, `${round}.${i}`, r, plans(mysql, named(q.sql), q.params));
+        let changed = write(q.sql);
         for (const look of (good && q.after) || []) {
           const [x, y] = await both(look);
-          if (!await tally.judge(`${shown}; ${look}`, x, y, `${round}.${i}`, r)) { good = false; say(look, x, y); break; }
+          changed ||= write(look);
+          const read = (changed || /^(ALTER|CREATE|DROP)\b/i.test(q.sql)) && /^SELECT\b/i.test(look) && /\bFROM\b/i.test(look);
+          if (!await tally.judge(`${shown}; ${look}`, x, y, `${round}.${i}`, r, undefined, read && look)) { good = false; say(look, x, y); break; }
         }
         // (Last: it ends the warnings, ROW_COUNT() and FOUND_ROWS().)
         if (good && !/^\s*\(*\s*(SELECT|WITH|VALUES|TABLE|SHOW|SET)\b/i.test(q.sql)) {
           const look = 'SELECT LAST_INSERT_ID()', [x, y] = await both(look);
           if (!await tally.judge(`${shown}; ${look}`, x, y, `${round}.${i}`, r)) { good = false; say(look, x, y); }
+        }
+        // Read warnings and session counters first. A difference in
+        // any of those, or even an error, must not hide changed rows.
+        if (write(q.sql)) {
+          const tables = part.written || part.tables;
+          if (!tables?.length) throw new Error('No tables for ' + shown);
+          const same = await inspect(tables, both, async (look, x, y) => {
+            const where = `${round}.${i}`, sql = `${shown}; ${look}`;
+            const ok = await tally.read(sql, look, x, y, where, random(opt.seed, part.name, round, i, look));
+            if (!ok) { tally.after.push({ where, sql, earlier: !good }); say(look, x, y); }
+            return ok;
+          });
+          if (!same) break;
         }
         if (a.error === 'no answer' && ++lost >= 3) return;
         if (a.error && q.ends) break;

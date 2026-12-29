@@ -1,3 +1,4 @@
+const { target, write } = require('../lib/after');
 // Prepared statements kept over changes of what they read and write: each is
 // executed again after every change and compared with the same one MySQL kept
 // (which keeps the types its parameters got at the prepare: docs/10), and
@@ -75,7 +76,13 @@ async function one(round, { tally, opt, random, open }) {
         const a = await both(d, q);
         log(q, a);
         // (Nothing after it could be compared.)
-        if (!await tally.judge(q, a[0], a[1], `${round}.${n++}`, random(opt.seed, 'kept', round, n))) return;
+        let good = await tally.judge(q, a[0], a[1], `${round}.${n++}`, random(opt.seed, 'kept', round, n));
+        if (write(q)) {
+          const look = 'SELECT * FROM ' + target(q) + ' ORDER BY id';
+          const [x, y] = await both(d, look);
+          good = await tally.read(q + '; ' + look, look, x, y, `${round}.${n - 1}`, random(opt.seed, 'kept', round, n, 'rows')) && good;
+        }
+        if (!good) return;
       }
       const shape = opt.json ? (await d[1].ask(named('SHOW COLUMNS FROM {db}.kp'))).rows : [];
       const is = shape && shape[1] ? ` {kp.v ${shape[1][1]}}` : '';
@@ -88,10 +95,12 @@ async function one(round, { tally, opt, random, open }) {
           await tally.judge(`${now ? 'prepared now' : `kept over ${step} changes, given ${JSON.stringify(k.said)}`}${is}: ${k.sql} -- with ${JSON.stringify(p)}`, a[0], a[1], `${round}.${n++}`, random(opt.seed, 'kept', round, n));
           if (!/^SELECT/.test(k.sql)) {
             const told = `${k.sql} -- with ${JSON.stringify(p)}`;
-            for (const q of ['SELECT * FROM kw ORDER BY id', 'SELECT id, v, g FROM kp ORDER BY id']) {
+            let same = true;
+            for (const q of ['SELECT * FROM kw ORDER BY id', 'SELECT * FROM kp ORDER BY id']) {
               const t = await both(d, q.replace('FROM ', 'FROM {db}.'));
-              if (!await tally.judge(`${told}; ${q}`, t[0], t[1], `${round}.${n++}`, random(opt.seed, 'kept', round, n))) return;
+              if (!await tally.read(`${told}; ${q}`, q, t[0], t[1], `${round}.${n++}`, random(opt.seed, 'kept', round, n))) same = false;
             }
+            if (!same) return;
           }
         }
         k.said.push(p[0]);

@@ -29,7 +29,8 @@ MYSQL_USER, MYSQL_PWD (user root without them). Passwords only that way.
   --other H:P     another node of the same nadb: the part kept changes its
                   tables through that one
   --plant         spoil about every tenth right answer of nadb and see that
-                  the comparison notices: a test of this tool, not of nadb
+                  whether the comparison notices. An excused change to a
+                  table read after a write also fails, even with --allow-open
   --allow-open    end with 0 when nothing but known faults is left: a gate for
                   what is new
   --json FILE     write what was found
@@ -94,6 +95,9 @@ async function main() {
     return all;
   };
   const count = (list) => Object.values(list).reduce((n, k) => n + k.count, 0);
+  const closeFloats = tallies.flatMap(t => t.closeFloats);
+  console.log(`${closeFloats.length} stored floating point cases within tolerance with different bits (${closeFloats.reduce((n, x) => n + x.cells.length, 0)} cells)`);
+  for (const x of closeFloats) console.log(`  ${x.part}/${run.seed}/${x.where} ${x.sql} ${JSON.stringify(x.cells)}`);
   const seen = total('known'), open = total('open'), fresh = tallies.flatMap((t) => t.fresh), missed = sum((t) => t.missed.length);
   console.log('');
   for (const k of known) if (seen[k.id]) console.log(`${whose(k)} ${String(seen[k.id].count).padStart(5)}  ${k.id}: ${k.reason}`);
@@ -101,13 +105,26 @@ async function main() {
   console.log(`${sum((t) => t.statements)} statements in ${((Date.now() - t0) / 1000).toFixed(0)} s, ${sum((t) => t.refusedByBoth)} of them refused by both: ${fresh.length} new differences, ${count(open)} by known faults of nadb (${Object.keys(open).length} causes), ${count(seen)} allowed (${Object.keys(seen).length} causes)`);
   console.log(fresh.length ? 'NEW differences: look at them first' : count(open) ? 'Nothing new. Known faults of nadb are left: this is not "the same as MySQL"' : 'Nothing but what is allowed');
   if (run.plant) console.log(`${sum((t) => t.planted)} answers spoiled on purpose, ${missed} of them not noticed, ${sum((t) => t.excused.filter((x) => !x.fault).length)} would pass as allowed and ${sum((t) => t.excused.filter((x) => x.fault).length)} as a known fault (an entry of known.js may be too wide)`);
+  const excused = {};
+  for (const t of tallies) for (const x of t.excused) {
+    const counts = excused[x.id] ||= { other: 0, afterWrite: 0 };
+    counts[x.read ? 'afterWrite' : 'other']++;
+  }
+  for (const [id, c] of Object.entries(excused)) console.log(`  ${id} excused ${c.afterWrite} planted reads after writes and ${c.other} other planted answers`);
   if (opt.json) {
     fs.writeFileSync(opt.json, JSON.stringify({
-      at: new Date().toISOString(), seed: run.seed, seconds: run.seconds, known: seen, open, new: fresh,
+      at: new Date().toISOString(), seed: run.seed, seconds: run.seconds, closeFloats, known: seen, open, new: fresh,
+      ...(run.plant && { excused }),
+      after: tallies.flatMap(t => t.after.map(x => ({ part: t.part.name, ...x }))),
       parts: tallies.map((t) => ({ part: t.part.name, statements: t.statements, refused_by_both: t.refusedByBoth, new: t.fresh.length, ms: t.ms })),
     }, null, 2));
   }
-  return fresh.length || missed ? 1 : count(open) && !opt['allow-open'] ? 3 : 0;
+  return exitCode(tallies, opt['allow-open']);
+}
+
+function exitCode(tallies, allowOpen) {
+  if (tallies.some(t => t.fresh.length || t.missed.length || t.excused.some(x => x.read))) return 1;
+  return !allowOpen && tallies.some(t => Object.keys(t.open).length) ? 3 : 0;
 }
 
 function report(t, again, run) {
@@ -123,4 +140,5 @@ function report(t, again, run) {
 
 const show = (d, again, run) => console.log(`  ${d.kind}: ${d.sql}\n    nadb:   ${d.nadb}\n    mysql:  ${d.mysql}\n    repeat: node compare.js${again} --repeat ${d.part}/${run.seed}/${d.where}`);
 
-main().then((code) => process.exit(code), (e) => { console.error('could not run:', e.code || '', e.message); process.exit(2); });
+module.exports = { exitCode };
+if (require.main === module) main().then((code) => process.exit(code), (e) => { console.error('could not run:', e.code || '', e.message); process.exit(2); });

@@ -11,10 +11,10 @@
 const known = require('../known');
 
 /** Doubles may differ in the last digits: the two add up in another order. */
-function same(x, y, tol) {
+function same(x, y, tol, floating) {
   if (x === y) return true;
   if (Buffer.isBuffer(x) && Buffer.isBuffer(y)) return x.equals(y);
-  if (typeof x !== 'number' || typeof y !== 'number') return false;
+  if (!floating || !Number.isFinite(x) || !Number.isFinite(y)) return false;
   return Math.abs(x - y) <= Math.max(tol.abs || 0, (tol.rel || 1e-9) * Math.max(Math.abs(x), Math.abs(y)));
 }
 /** "1" for 1: the right value, which the driver hands over as a string. */
@@ -25,7 +25,7 @@ const sameButDigits = (c) => c.nadb !== null && c.mysql !== null && bare(c.nadb)
 
 /** null when both gave the same, else { kind, nadb, mysql } as text, with the
  *  cells that differ and the number of rows when only values do, or the lengths when those do. */
-function compare(a, b, { tol = {}, names = false } = {}) {
+function compare(a, b, { tol = {}, names = false, close } = {}) {
   if (a.error || b.error) {
     if (a.error && b.error) return a.error === b.error && a.error !== 'no answer' ? null : diff('code', a, b);
     // (With how many columns the one that answered did: a spoiled answer
@@ -33,13 +33,18 @@ function compare(a, b, { tol = {}, names = false } = {}) {
     return { ...diff(a.error ? 'refused' : 'accepted', a, b), width: (a.error ? b : a).names?.length ?? 0 };
   }
   if (a.done || b.done) return a.done === b.done ? null : diff('wrong', a, b);
-  const equal = (v, w) => same(v, w, tol) || sameText(v, w);
+  const floating = k => a.types[k] === 'double' && b.types[k] === 'double';
+  const equal = (v, w, k) => same(v, w, tol, floating(k)) || sameText(v, w);
   if (a.rows.length !== b.rows.length || a.names.length !== b.names.length) {
-    const i = a.rows.findIndex((x, n) => !b.rows[n] || !x.every((v, k) => equal(v, b.rows[n][k])));
+    const i = a.rows.findIndex((x, n) => !b.rows[n] || !x.every((v, k) => equal(v, b.rows[n][k], k)));
     return { ...diff('wrong', a, b, i < 0 ? a.rows.length : i), lengths: [a.rows.length, b.rows.length] };
   }
   const cells = [];
-  a.rows.forEach((x, i) => x.forEach((v, k) => { if (!equal(v, b.rows[i][k])) cells.push({ row: i, column: a.names[k], nadb: v, mysql: b.rows[i][k] }); }));
+  a.rows.forEach((x, i) => x.forEach((v, k) => {
+    const w = b.rows[i][k];
+    if (!equal(v, w, k)) cells.push({ row: i, column: a.names[k], nadb: v, mysql: w });
+    else if (close && floating(k) && Number.isFinite(v) && Number.isFinite(w) && !Object.is(v, w)) close(i, k, v, w);
+  }));
   for (const c of cells) c.digits = sameButDigits(c);
   if (cells.length) return { ...diff(cells.every((c) => c.digits) ? 'digits' : 'wrong', a, b, cells[0].row), cells, rows: a.rows.length };
   if (a.types.join() !== b.types.join()) return { kind: 'type', nadb: types(a, b), mysql: types(b, a) };
