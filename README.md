@@ -52,6 +52,9 @@ reads everything, passwords for the console included (docs/06, part 6).
   is no number. With `<>` and `NOT IN` it takes too few rows. Until it is repaired give both the same type: `IFNULL(name, '0')`
   or `COALESCE(name, CAST(i AS CHAR))` are right. With a parameter, `IF(g = 1, ?, i)`, it happens after a change of the table;
   without one such an `IF` finds too little with `LIKE` and `REGEXP`. Found 29 December 2026, being fixed.
+- **A node whose disk is full while it takes a copy from the others does not stop.** It asks for the copy again and again and says so only in its log
+  (`snapshot fetch failed: No space left on device`). It confirms nothing meanwhile, so the cluster has one copy less than it
+  seems. Look for a node whose `applied` in `nadb status` stands still.
 - **With more than three nodes, never let two be without their files at the same time.** Each waits to hear all the others first, so
   neither gets a copy. The others go on with every confirmed row, but with five nodes they stop at the next failure. We know no way out yet.
 - **If a background thread of the store fails, the node does not notice.** Should the thread that writes tables to disk, merges
