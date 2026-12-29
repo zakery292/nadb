@@ -1135,7 +1135,11 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             // Text operands coerced to one collation have a single
             // ordering. A known endpoint can exclude a value even
             // when the other endpoint is NULL.
-            let collated = [e.as_ref(), lo.as_ref(), hi.as_ref()].iter().all(|x| matches!(x, Expr::Func(n, _) if n == OF_COLLATION));
+            // A CASE explicitly widened to text can still return NULL.
+            // A bound on the other side can then exclude a text value.
+            let branch_text = |x: &Expr| matches!(x, Expr::Case { arms, .. } if arms.iter().any(|(_, v)| matches!(v, Expr::Cast { ty, .. } if ty == "char")));
+            let collated = matches!(v, Value::Text(_)) && (branch_text(lo) && matches!(h, Value::Text(_)) || branch_text(hi) && matches!(l, Value::Text(_)))
+                || [e.as_ref(), lo.as_ref(), hi.as_ref()].iter().all(|x| matches!(x, Expr::Func(n, _) if n == OF_COLLATION));
             let r = match (compare_in(&v, &l, m), compare_in(&v, &h, m)) {
                 (Some(a), Some(b)) => Some(a != Ordering::Less && b != Ordering::Greater),
                 (Some(Ordering::Less), None) if branch(hi, lo) => Some(false),

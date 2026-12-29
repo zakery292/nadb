@@ -1948,6 +1948,12 @@ fn members_in(e: &Expr, sources: &Sources) -> Expr {
     // side as text would reduce a day to its year.
     let temporal_nullif = |x: &Expr| matches!(x, Expr::Func(n, a) if n == whole::BOTH && matches!(&a[0], Expr::Func(f, _) if f == "nullif"));
     let digits = |x: &Expr| moment_number(num(x), sources, crate::dates::TIME_NUM);
+    let mixed_member = |x: &Expr| {
+        if !is_member(x, sources) || !whole::any(x) { return false; }
+        let mut member = false;
+        walk(x, &mut |v| member |= members_of(v, sources).is_some());
+        member
+    };
     match e {
         Expr::Binary(o, a, b) if matches!(o.as_str(), "|" | "&" | "^" | "<<" | ">>") => Expr::Binary(o.clone(), Box::new(integer(a)), Box::new(integer(b))),
         Expr::Unary("~", a) => Expr::Unary("~", Box::new(integer(a))),
@@ -1970,6 +1976,23 @@ fn members_in(e: &Expr, sources: &Sources) -> Expr {
         Expr::In { e: x, list, not } if matches!(**x, Expr::Col(..)) && is_num(x)
             && list.iter().any(|v| members_of(v, sources).is_some()) => {
             Expr::In { e: bx(x), list: list.iter().map(num).collect(), not: *not }
+        }
+        // For a number against mixed branches, ask the selected value
+        // for its number. A nonnumeric text still has to warn or fail.
+        Expr::In { e: x, list, not } if matches!(**x, Expr::Lit(Lit::Num(_))) && list.iter().any(mixed_member)
+            && !list.iter().any(|v| date_kind(v, sources).is_some() || is_json(v, sources)) => {
+            let numeric = |v: &Expr| if mixed_member(v) {
+                Expr::Func(crate::eval::READ_AS_DOUBLE.into(), vec![digits(v)])
+            } else { num(v) };
+            Expr::In { e: bx(x), list: list.iter().map(numeric).collect(), not: *not }
+        }
+        // Splitting this list into equalities loses IN's choice across
+        // the list. A date in an otherwise numeric list does not turn
+        // the other comparison into a date comparison. Likewise JSON
+        // must see the original branches, not the member indexes.
+        Expr::In { e: x, list, not } if std::iter::once(x.as_ref()).chain(list).any(mixed_member)
+            && std::iter::once(x.as_ref()).chain(list).any(|v| is_json(v, sources) || matches!(date_kind(v, sources), Some(Kind::Date | Kind::DateTime { .. }))) => {
+            Expr::In { e: bx(x), list: list.iter().map(on).collect(), not: *not }
         }
         // Each of a list is compared by itself.
         Expr::In { e: x, list, not } if is_member(x, sources) && list.iter().any(is_num)
@@ -2611,6 +2634,30 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
         Expr::In { e, list, not } => {
             let (mut e, mut list) = (go(e)?, all(list)?);
             let is_number = |x: &Expr| date_kind(x, sources).is_none() && num_kind(x, sources).is_some();
+            // A numeric probe asks LEAST for its numeric minimum. With
+            // a day among the arguments an invalid day contributes zero,
+            // even when the text form of LEAST would have kept a date.
+            // This is the mixed list converted by members_in. Keep the
+            // ordinary evaluation of string functions outside that context.
+            if is_number(&e) && list.iter().any(|v| matches!(v, Expr::Func(f, _) if matches!(f.as_str(), crate::eval::SET_NUMBER | crate::eval::ENUM_NUMBER))) {
+                for x in &mut list {
+                    let Expr::Func(n, args) = x else { continue };
+                    if n == "concat" {
+                        for v in args { *v = whole::string_arg(v, sources); }
+                        continue;
+                    }
+                    if n != "least" { continue; }
+                    if let Some(k) = args.iter().filter_map(kind).next() {
+                        for v in args {
+                            *v = Expr::Func(crate::dates::TIME_NUM.into(), vec![fit(v.clone(), &k)?]);
+                        }
+                    } else if args.iter().any(|v| whole::is_year(v, sources)) {
+                        for v in args {
+                            *v = Expr::Cast { e: Box::new(v.clone()), ty: "double".into() };
+                        }
+                    }
+                }
+            }
             // (MySQL compares a list of texts, dates and times with a date in
             // it as DATETIMEs, all of it.)
             let moments_in = |list: &[Expr]| list.iter().any(|x| kind(x).is_some()) && !list.iter().any(is_number);

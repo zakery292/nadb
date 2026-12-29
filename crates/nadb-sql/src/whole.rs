@@ -25,6 +25,12 @@ enum Of {
     Unknown,
 }
 
+/// BIT supplies its packed bytes to a string function.
+pub(super) fn string_arg(x: &Expr, sources: &Sources) -> Expr {
+    let k = of(x, sources);
+    if matches!(k, Of::Bits(_)) { made(x.clone(), k, Of::Text) } else { x.clone() }
+}
+
 pub(crate) fn is_year(e: &Expr, sources: &Sources) -> bool {
     of(e, sources) == Of::Year
 }
@@ -226,10 +232,14 @@ fn rewrite(e: &Expr, sources: &Sources) -> Expr {
             matches!(of(x, sources), Of::Json | Of::Year | Of::Time(_))
                 || has(x, |k| matches!(k, Of::Year | Of::Time(_) | Of::Bits(_) | Of::Json))
         };
-        if std::iter::once(e.as_ref()).chain(list).any(several) {
+        // A numeric branch used as a date bound must keep its native
+        // conversion (a bad number gives the zero date, a bad text NULL).
+        let day = matches!(of(e, sources), Of::Date | Of::DateTime(_));
+        let json = list.iter().any(|x| is_json(x, sources));
+        if day && list.iter().any(|x| super::is_member(x, sources)) || std::iter::once(e.as_ref()).chain(list).any(several) {
             // Compare the digits of a temporal item, or the bits of
             // a binary one, before converting it for display.
-            let item = |x: &Expr| if matches!(of(x, sources), Of::DateTime(_)) || bits(x) { native(x) } else { on(x) };
+            let item = |x: &Expr| if day && super::is_member(x, sources) || json && has(x, |k| matches!(k, Of::Date | Of::DateTime(_))) || matches!(of(x, sources), Of::DateTime(_)) || bits(x) { native(x) } else { on(x) };
             return Expr::In { e: Box::new(native(e)), list: list.iter().map(item).collect(), not: *not };
         }
     }
