@@ -53,6 +53,27 @@ impl Net {
         let how = if clean { Node::restore_clean } else { Node::restore };
         self.nodes.insert(id, how(id, MEMBERS.to_vec(), Config::default(), self.now, 11 + id as u64 + self.now, d.hard, (0, 0), d.log));
     }
+    /// Node `id` without files asks the Peacekeeper for a state until it gets
+    /// one, as rebuild.rs does. (These logs keep all entries: a state is the
+    /// log up to there.) False: nobody could give it one.
+    fn rebuild(&mut self, id: NodeId, start: u64) -> bool {
+        for _ in 0..3_000 {
+            if let Some(l) = self.leader() {
+                self.step(l, Input::Rebuild { node: id, start });
+                let n = &self.nodes[&l];
+                if n.rebuild_ready(id, start).is_some_and(|r| r.0) {
+                    let (at, term) = (n.durable_index(), n.term());
+                    let kind = MEMBERS[id as usize].1;
+                    let log = self.disks[&l].log.iter().filter(|e| e.index <= at).map(|e| if kind == NodeKind::Data { e.clone() } else { e.metadata() }).collect();
+                    self.disks.insert(id, Disk { hard: HardState { term, voted_for: Some(id) }, log });
+                    self.start(id, false);
+                    return true;
+                }
+            }
+            self.run(1);
+        }
+        false
+    }
     fn leader(&self) -> Option<NodeId> {
         self.nodes.iter().find(|(_, n)| n.is_leader()).map(|(id, _)| *id)
     }
@@ -118,9 +139,10 @@ fn a_clean_stop_waits_for_nobody_and_a_crash_does() {
 
 /// Node 1 was stopped, 0 and the witness confirmed a write, all went down.
 /// Node 0 comes back with an empty directory: it has forgotten what it
-/// confirmed. `torn`: and the witness without its last entry. Who leads then:
+/// confirmed. `witness`: that one is up too (one whose log is damaged does
+/// not start). Who leads then:
 /// (node, its log's end), and the entry confirmed.
-fn wiped(torn: bool) -> (Option<(NodeId, u64)>, u64) {
+fn wiped(witness: bool) -> (Option<(NodeId, u64)>, u64) {
     let mut net = Net { now: 0, nodes: BTreeMap::new(), disks: BTreeMap::new(), wire: Vec::new() };
     for (id, _) in MEMBERS {
         net.nodes.insert(id, Node::new(id, MEMBERS.to_vec(), Config::default(), 0, 3 + id as u64));
@@ -136,27 +158,83 @@ fn wiped(torn: bool) -> (Option<(NodeId, u64)>, u64) {
     assert!(at > net.disks[&1].log.len() as u64);
     net.nodes.clear();
     net.disks.remove(&0);
-    net.nodes.insert(0, Node::new(0, MEMBERS.to_vec(), Config::default(), net.now, 77));
     net.start(1, true);
-    if torn {
-        let log = &mut net.disks.get_mut(&2).unwrap().log;
-        log.retain(|e| e.index < at);
+    if witness {
         net.start(2, false);
     }
-    net.run(5_000);
+    assert!(!net.rebuild(0, 77));
     (net.leader().map(|l| (l, net.nodes[&l].last_index())), at)
 }
 
 #[test]
-#[ignore = "R10: a node with an empty directory votes at once"]
 fn a_wiped_node_does_not_vote_for_one_that_lacks_a_write() {
     let (led, at) = wiped(false);
     assert_eq!(led, None, "a leader (node, end of its log) without entry {at}, which was confirmed");
 }
 
 #[test]
-#[ignore = "R10: a node with an empty directory votes at once"]
-fn a_wiped_node_and_one_with_a_torn_end_do_not_go_on() {
+fn nor_does_the_witness() {
     let (led, at) = wiped(true);
     assert_eq!(led, None, "a leader (node, end of its log) without entry {at}, which was confirmed");
+}
+
+/// Each node in turn comes back without files while the others are up. What
+/// it confirmed before counts for nothing: not when it is said again late.
+#[test]
+fn a_wiped_node_gets_a_state_and_counts_again() {
+    for id in 0..3 {
+        let mut net = Net { now: 0, nodes: BTreeMap::new(), disks: BTreeMap::new(), wire: Vec::new() };
+        for (id, _) in MEMBERS {
+            net.nodes.insert(id, Node::new(id, MEMBERS.to_vec(), Config::default(), 0, 3 + id as u64));
+        }
+        net.run(2_000);
+        net.nodes.remove(&id);
+        net.disks.remove(&id);
+        net.run(2_000);
+        let l = net.leader().expect("two of three are up");
+        let (term, last) = (net.nodes[&l].term(), net.nodes[&l].last_index());
+        net.step(l, Input::Rebuild { node: id, start: 5 });
+        assert_eq!(net.nodes[&l].rebuild_ready(id, 5), Some((false, last + 1)));
+        assert_eq!(net.nodes[&l].rebuild_ready(id, 6), None);
+        let late = Message::AppendResp { term, success: true, received: last, flushed: last, rejected: 0 };
+        net.step(l, Input::Receive { from: id, msg: late });
+        assert!(net.nodes[&l].peer_progress().contains(&(id, 0, 0)));
+        assert_eq!(net.nodes[&l].rebuild_ready(id, 5), Some((false, last + 1)));
+        assert!(net.rebuild(id, 5));
+        // The other one goes: the new one is as good as it was.
+        net.run(1_000);
+        let other = (0..3).find(|o| *o != id && *o != l).unwrap();
+        net.nodes.remove(&other);
+        net.run(2_000);
+        assert_eq!(net.leader(), Some(l));
+        net.step(l, Input::Write { req: 1, payload: b"w".to_vec(), level: Durability::Instant });
+        net.run(100);
+        let n = &net.nodes[&l];
+        assert_eq!(n.durable_index(), n.last_index());
+        assert!(n.peer_progress().contains(&(id, n.last_index(), n.last_index())));
+    }
+}
+
+/// Node 2 voted for 0 in term T and lost its files; 1 was a candidate in T
+/// too, and asks again.
+#[test]
+fn a_wiped_node_does_not_vote_twice_in_a_term() {
+    let mut net = Net { now: 0, nodes: BTreeMap::new(), disks: BTreeMap::new(), wire: Vec::new() };
+    for (id, _) in MEMBERS {
+        net.nodes.insert(id, Node::new(id, MEMBERS.to_vec(), Config::default(), 0, 3 + id as u64));
+    }
+    net.run(2_000);
+    let l = net.leader().unwrap();
+    let t = net.nodes[&l].term();
+    net.nodes.remove(&2);
+    net.disks.remove(&2);
+    assert!(net.rebuild(2, 9));
+    let last = net.nodes[&l].last_index();
+    let mut ask = |term| {
+        let n = net.nodes.get_mut(&2).unwrap();
+        let out = n.step(net.now, Input::Receive { from: 1 - l, msg: Message::RequestVote { term, last_index: last + 9, last_term: t } });
+        out.iter().any(|o| matches!(o, Output::Send { msg: Message::Vote { granted: true, .. }, .. }))
+    };
+    assert!(!ask(t));
+    assert!(ask(t + 1));
 }

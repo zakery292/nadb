@@ -29,6 +29,8 @@ SEED = int(os.environ.get("SEED", "1"))
 ROOT = tempfile.mkdtemp(prefix="nadb-damage-", dir="/dev/shm")
 BASE = {k: v for k, v in os.environ.items() if not k.startswith(("NADB_", "MYSQL_"))}
 PAGE, procs = 4096, {}
+# (To run it against a version that has no such option.)
+NEW = [] if os.environ.get("OLD") else ["--new-cluster"]
 
 
 def finish():
@@ -49,8 +51,8 @@ class Case:
         self.dir = f"{ROOT}/c"
         self.env = BASE | {"NADB_CLUSTER": ",".join(f"{i}={shape[i]}@127.0.0.1:{P + i}:{P + 3 + i}" for i in range(3))}
 
-    def start(self, i):
-        a = [BIN, "serve", "--id", str(i), "--dir", f"{self.dir}/{i}", "--durability", self.level]
+    def start(self, i, *new):
+        a = [BIN, "serve", *new, "--id", str(i), "--dir", f"{self.dir}/{i}", "--durability", self.level]
         if self.shape[i] == "D":
             a += ["--mysql", f"127.0.0.1:{P + 6 + i}"]
         with open(f"{self.dir}/{i}.log", "a") as log:
@@ -78,7 +80,7 @@ class Case:
     def run(self, rng):
         os.makedirs(self.dir)
         for i in range(3):
-            self.start(i)
+            self.start(i, *NEW)
         assert self.ask(0, "CREATE DATABASE f; CREATE TABLE f.t (id INT PRIMARY KEY, v VARCHAR(200), KEY (v))", 20) is not None, "no cluster"
         time.sleep(1)
         if self.other != "in step":
@@ -131,9 +133,21 @@ class Case:
         self.start(self.out)
         with_it = self.shape[self.out] == "D"
         saw.append("then node %d too: %s" % (self.out, look(self.out if with_it else 0, 15)))
+        # One killed and one stopped cleanly wait for the third, which has nothing:
+        # the killed one may have forgotten what it confirmed from memory, and
+        # the other one was not there. A kill of that one too gets them going.
+        if with_it and self.other == "stopped" and (procs[0].poll() is not None or self.how == "wipe") and saw[-1].endswith("no answer"):
+            self.stop(self.behind, signal.SIGKILL)
+            self.start(self.behind)
+            saw.append("they wait for it; node %d killed too: %s" % (self.behind, look(self.out, 15)))
         lost = self.how in ("wipe-all", "wipe+torn")  # (then waiting is all it can do)
         if (with_it or self.how == "none") and not lost and not saw[-1].endswith("every row") and "ROWS LOST" not in bad:
             bad.append("NEVER CAME BACK")
+        # Without files it has asked for a copy, and serves it.
+        if self.how == "wipe" and with_it and saw[-1].endswith("every row"):
+            saw.append("then node 0 itself: " + look(0, 30))
+            if not saw[-1].endswith("every row"):
+                bad.append("GOT NO COPY")
         return bad, saw
 
 
@@ -149,7 +163,7 @@ def damage(d, how, rng):
         shutil.rmtree(d + "/wal")
     if how in ("none", "wipe", "no-wal"):
         return
-    path = max((f"{d}/wal/{f}" for f in os.listdir(d + "/wal")), key=os.path.getsize)
+    path = max((f"{d}/wal/{f}" for f in os.listdir(d + "/wal")), key=lambda f: len(open(f, "rb").read().rstrip(b"\0")))
     b = bytearray(open(path, "rb").read())
     used = len(b.rstrip(b"\0"))  # zeros after it are only room
     pages = used // PAGE

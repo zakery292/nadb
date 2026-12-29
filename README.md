@@ -25,9 +25,9 @@ reads everything, passwords for the console included (docs/06, part 6).
 - **Two data nodes and a witness can lose confirmed writes to one broken disk.** The witness keeps
   no rows. While one data node is down or behind, new writes are on the other one only. If that disk
   breaks then, nobody has them, and the cluster stops. Three data nodes do not have this gap.
-- **A node whose directory was emptied votes at once**, although it has forgotten what it had
-  confirmed: with another node behind or down, confirmed writes can be lost. Do that only while all
-  other nodes are up. Being fixed (roadmap R10).
+- **A new cluster has to be called new.** A node that starts with an empty directory cannot know
+  whether it lost its data. It waits for a copy from the others and does not vote before. Every node
+  of a new cluster is therefore started once with `--new-cluster` (`nadb setup` and `nadb try` do it).
 - **A read can be out of date for a moment.** When the leading node (the Peacekeeper) was frozen
   or cut off and wakes up after another node has taken over, it may still answer a read from its
   old state. Confirmed writes are not lost by it. Seen on 28 December 2026: one read in 366 in a

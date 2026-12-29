@@ -17,7 +17,7 @@ procs, failed = {}, 0
 
 def start(i):
     log = open(f"{DIR}/{i}.log", "a")
-    procs[i] = subprocess.Popen([BIN, "serve", "--id", str(i), "--dir", f"{DIR}/{i}"], env=ENV, stdout=log, stderr=log)
+    procs[i] = subprocess.Popen([BIN, "serve", "--new-cluster", "--id", str(i), "--dir", f"{DIR}/{i}"], env=ENV, stdout=log, stderr=log)
 
 
 def stop(i, how):

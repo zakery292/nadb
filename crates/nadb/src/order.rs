@@ -49,7 +49,7 @@ fn refusal(other: u32) -> String {
 
 /// Has a node ever run here? (Without a MANIFEST: one that was stopped
 /// before its first tables were written has a log only.)
-fn used(dir: &Path) -> io::Result<bool> {
+pub fn used(dir: &Path) -> io::Result<bool> {
     if ["hardstate", "logbase", "log"].iter().any(|f| dir.join(f).exists()) {
         return Ok(true);
     }

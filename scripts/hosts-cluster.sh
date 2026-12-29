@@ -1,11 +1,13 @@
 #!/bin/bash
 # Run a nadb cluster across machines over ssh. One node per host.
-#   scripts/hosts-cluster.sh deploy | start | stop | wipe | kill N | start-node N | status | logs N
+#   scripts/hosts-cluster.sh deploy | start-new | start | stop | wipe | kill N | start-node N | status | logs N
 # NADB_CLUSTER names every node: "id=D|W@host:peerport:clientport,..." (the same
 # string every node is given). The binary is copied from $NADB_BIN (default:
 # this checkout's release build) to ~/nadb-run/nadb on each host, the console to ~/nadb-run/ui; data and log
 # live in ~/nadb-run/data and ~/nadb-run/node.log there. Extra serve flags
 # (e.g. --http 0.0.0.0:7300) come from $NADB_SERVE_ARGS.
+# `start-new` once, for a cluster that has no data yet; without it nodes that
+# have none wait for a copy from the others.
 # The cluster key: NADB_KEY_FILE=FILE (nadb key new FILE); deploy copies it to
 # ~/nadb-run/cluster.key on each host, and start uses it. While keys are changed
 # NADB_KEY_FILE=NEW,OLD (docs/06-access-control.md, section 6). Without a key
@@ -32,7 +34,7 @@ key_args() { local n=0; for _ in $(keys); do echo -n " --key-file cluster.key$([
 start_node() {
   local h; h=$(host_of "$1")
   $SSH "$h" "cd ~/nadb-run && if [ -f node.pid ] && kill -0 \$(cat node.pid) 2>/dev/null; then echo 'node $1 already running'; else
-    NADB_CLUSTER='$NADB_CLUSTER' NADB_TLS='${NADB_TLS:-}' nohup ./nadb serve --id $1 --dir data$(key_args) ${NADB_SERVE_ARGS:-} >>node.log 2>&1 & echo \$! > node.pid; echo 'node $1 started on $h'; fi"
+    NADB_CLUSTER='$NADB_CLUSTER' NADB_TLS='${NADB_TLS:-}' nohup ./nadb serve ${2:-} --id $1 --dir data$(key_args) ${NADB_SERVE_ARGS:-} >>node.log 2>&1 & echo \$! > node.pid; echo 'node $1 started on $h'; fi"
 }
 
 stop_node() {
@@ -48,11 +50,12 @@ finish() { [ -z "$failed" ] || { echo "$1 failed on node(s):$failed" >&2; exit 1
 case "${1:-}" in
   deploy) for i in $(ids); do h=$(host_of "$i"); { $SSH "$h" 'mkdir -p ~/nadb-run' && scp -q "$BIN" "$h:nadb-run/nadb.new" && $SSH "$h" 'mv ~/nadb-run/nadb.new ~/nadb-run/nadb' && scp -qr "$(dirname "$0")/../ui" "$h:nadb-run/" && copy_keys "$h" && echo "deployed to $h"; } || note "$i"; done; finish deploy deployed ;;
   start) for i in $(ids); do start_node "$i" || note "$i"; done; finish start started ;;
+  start-new) for i in $(ids); do start_node "$i" --new-cluster || note "$i"; done; finish start-new started ;;
   start-node) start_node "$2" ;;
   stop) for i in $(ids); do stop_node "$i" || note "$i"; done; finish stop stopped ;;
   kill) h=$(host_of "$2"); $SSH "$h" 'kill -9 $(cat ~/nadb-run/node.pid) && rm -f ~/nadb-run/node.pid' && echo "node $2 on $h killed (SIGKILL)" ;;
   wipe) for i in $(ids); do { stop_node "$i" && $SSH "$(host_of "$i")" 'rm -rf ~/nadb-run/data ~/nadb-run/node.log && ! test -e ~/nadb-run/data'; } || note "$i"; done; finish wipe wiped ;;
   status) "$BIN" status ;;
   logs) $SSH "$(host_of "$2")" 'tail -n 30 ~/nadb-run/node.log' ;;
-  *) echo "usage: $0 deploy | start | stop | wipe | kill N | start-node N | status | logs N"; exit 2 ;;
+  *) echo "usage: $0 deploy | start-new | start | stop | wipe | kill N | start-node N | status | logs N"; exit 2 ;;
 esac

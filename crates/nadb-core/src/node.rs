@@ -28,6 +28,9 @@ struct Peer {
     last_heard: Micros,
     /// When we last offered this peer a snapshot (at most one per heartbeat).
     snap_sent_at: Option<Micros>,
+    /// It lost its files: what it confirmed below here it has forgotten, and
+    /// an old message that says so counts for nothing.
+    floor: Index,
 }
 
 /// State of a node that restarted and may have lost entries it had only in
@@ -112,6 +115,9 @@ pub struct Node {
     /// When we last accepted an Append from a Peacekeeper.
     leader_seen: Option<Micros>,
     peers: BTreeMap<NodeId, Peer>,
+    /// Peacekeeper only: nodes that build their files anew, which start of
+    /// theirs, and the entry logged when they asked.
+    rebuilding: BTreeMap<NodeId, (u64, Index)>,
     pending: Vec<Pending>,
 
     out: Vec<Output>,
@@ -224,6 +230,7 @@ impl Node {
             prevotes: None,
             leader_seen: None,
             peers: BTreeMap::new(),
+            rebuilding: BTreeMap::new(),
             pending: Vec::new(),
             out: Vec::new(),
         };
@@ -334,6 +341,7 @@ impl Node {
                 // next offer, whatever its index.
                 self.fetching = None;
             }
+            Input::Rebuild { node, start } => self.on_rebuild(node, start),
         }
         self.check_invariants();
         std::mem::take(&mut self.out)
@@ -448,6 +456,7 @@ impl Node {
                 self.out.push(Output::Reject { req: p.req, reason: RejectReason::Indeterminate });
             }
             self.peers.clear();
+            self.rebuilding.clear();
         }
         self.role = Role::Follower;
         self.leader_hint = leader;
@@ -620,7 +629,7 @@ impl Node {
         self.peers = self
             .others()
             .into_iter()
-            .map(|p| (p, Peer { next, probing: true, paused: false, match_received: 0, match_flushed: 0, last_heard: self.now, snap_sent_at: None }))
+            .map(|p| (p, Peer { next, probing: true, paused: false, match_received: 0, match_flushed: 0, last_heard: self.now, snap_sent_at: None, floor: 0 }))
             .collect();
         // A no-op in our term lets earlier entries commit (Raft §5.4.2).
         self.local_append(Vec::new());
@@ -628,6 +637,33 @@ impl Node {
             self.send_append(p);
         }
         self.advance_commit();
+    }
+
+    /// A node without files asks for our state. Nothing it confirmed counts
+    /// any more, and an entry is logged now. Once that one is durable, by a
+    /// majority without the node, all it may have confirmed is below it and
+    /// durable as well (or never was, and never will be): a state from there on
+    /// is one the node can vote with again.
+    fn on_rebuild(&mut self, id: NodeId, start: u64) {
+        if self.role != Role::Leader || self.rebuilding.get(&id).is_some_and(|r| r.0 == start) {
+            return;
+        }
+        let next = self.last_index() + 1;
+        let Some(p) = self.peers.get_mut(&id) else { return };
+        *p = Peer { next, probing: true, paused: false, match_received: 0, match_flushed: 0, last_heard: 0, snap_sent_at: None, floor: next };
+        self.rebuilding.insert(id, (start, next));
+        self.local_append(Vec::new());
+        for p in self.others() {
+            self.send_append(p);
+        }
+        self.advance_commit();
+    }
+
+    /// For a node that asked with `Input::Rebuild`: is the entry logged then
+    /// durable, and which is it? A state from there on will do then. None:
+    /// this node is no Peacekeeper, or was not asked yet.
+    pub fn rebuild_ready(&self, id: NodeId, start: u64) -> Option<(bool, Index)> {
+        self.rebuilding.get(&id).filter(|r| r.0 == start).map(|r| (self.instant_commit >= r.1, r.1))
     }
 
     // ------------------------------------------------------------------ writes
@@ -1128,6 +1164,15 @@ impl Node {
         let last = self.last_index();
         let limit = self.send_limit(from);
         let Some(p) = self.peers.get_mut(&from) else { return };
+        if success && received < p.floor {
+            // From before it lost its files, or it is still catching up.
+            (p.probing, p.paused) = (false, false);
+            p.next = p.next.max(received + 1).min(last + 1);
+            if p.next <= limit {
+                self.send_append(from);
+            }
+            return;
+        }
         p.last_heard = self.now;
         if success {
             p.match_received = p.match_received.max(received.min(last));

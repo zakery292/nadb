@@ -128,6 +128,22 @@ try "snapshot: the marker goes before the swap is synced" nadb power_cut_install
     let _ = disk::remove_file(&live.join(\"SNAPSHOT\"));" "    let _ = disk::remove_file(&live.join(\"SNAPSHOT\"));
     disk::sync_dir(dir)?;"
 try "snapshot: any marked copy is taken" nadb power_cut_install $S "Some(m) if m == base => {" "Some(m) if m.0 > 0 => {"
+# An empty directory.
+B2=crates/nadb/src/rebuild.rs
+try "rebuild: it is called whole before the store is there" nadb power_cut_rebuild $B2 "    if kind == NodeKind::Data {
+        snapshot::swap(dir)?;
+    }
+    disk::sync_dir(dir)?;
+    drop_file(dir, NOTE)" "    drop_file(dir, NOTE)?;
+    if kind == NodeKind::Data {
+        snapshot::swap(dir)?;
+    }
+    disk::sync_dir(dir)"
+try "rebuild: the note is not synced" nadb power_cut_rebuild $B2 "        f.sync_all()?;
+        disk::sync_dir(dir)?;
+    }
+    clear(dir)" "    }
+    clear(dir)"
 # Whole nodes.
 try "nodes: the store runs ahead of what a majority has" nadb power_cut_all_nodes $L "if *applied > durable)" "if *applied == 0 && durable == 0)"
 try "nodes: jobs go on while the store is swapped" nadb power_cut_all_nodes $T "matches!(up.install, Some(Install::Committing))" "false"

@@ -27,7 +27,7 @@ let fails = 0;
 const step = (t) => console.log(`\n== ${t}`);
 const ok = (what, good, seen = '') => { console.log(good ? '   ok:' : '   FAILED:', what, seen === '' ? '' : `(${seen})`); if (!good) fails++; };
 const run = (cmd, args, options) => { const p = spawn(cmd, args, { stdio: 'ignore', ...options }); running.push(p); return p; };
-const node = (i) => run(BIN, ['serve', '--id', i, '--dir', `${DIR}/${i}`, ...(i < 2 ? ['--http', `127.0.0.1:${HTTP[i]}`, '--ui', UI] : []), ...(i === 0 ? ['--mysql', `127.0.0.1:${MYSQL}`] : [])].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${DIR}/${i}.log`, 'a')] });
+const node = (i) => run(BIN, ['serve', '--new-cluster', '--id', i, '--dir', `${DIR}/${i}`, ...(i < 2 ? ['--http', `127.0.0.1:${HTTP[i]}`, '--ui', UI] : []), ...(i === 0 ? ['--mysql', `127.0.0.1:${MYSQL}`] : [])].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${DIR}/${i}.log`, 'a')] });
 process.on('exit', () => { for (const p of running) p.kill('SIGKILL'); fs.rmSync(DIR, { recursive: true, force: true }); });
 const sql = (t, pw = '') => execFileSync('mysql', ['--no-defaults', '--ssl-mode=REQUIRED', '-h127.0.0.1', `-P${MYSQL}`, '-uroot', '-e', t], { env: { ...process.env, MYSQL_PWD: pw }, stdio: 'pipe' });
 

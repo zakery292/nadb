@@ -10,7 +10,7 @@ const dir = fs.mkdtempSync(path.join(fs.existsSync('/dev/shm') ? '/dev/shm' : os
 fs.writeFileSync(`${dir}/key`, require('crypto').randomBytes(32).toString('hex') + '\n', { mode: 0o600 });
 const env = { ...process.env, NADB_KEY_FILE: `${dir}/key`, NADB_CLUSTER: `0=D@127.0.0.1:${P}:${P + 3},1=D@127.0.0.1:${P + 1}:${P + 4},2=W@127.0.0.1:${P + 2}:${P + 5}` };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, '--mysql', `127.0.0.1:${P + 6 + i}`].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] }));
+const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', '--new-cluster', '--id', i, '--dir', `${dir}/${i}`, '--mysql', `127.0.0.1:${P + 6 + i}`].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] }));
 (async () => {
   let bad = 0, lead = null;
   const say = (ok, what) => { if (!ok) bad++; console.log(ok ? 'ok   ' : 'BAD  ', what); };

@@ -2,6 +2,7 @@
 //!
 //!   nadb-sim --seeds 10000 [--start 1] [--mode single|chaos] [--topology 2d1w] [--threads 12]
 //!   nadb-sim --seed 42 --verbose [--mode chaos]
+//!   --wipes: some crashed nodes come back with an empty disk
 //!   nadb-sim --seed 42 --fault-ms 3000 --trace run.jsonl   (timeline for viewer/index.html)
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,12 +27,15 @@ fn main() {
     let heal_ms: u64 = get("--heal-ms").map(|s| s.parse().unwrap()).unwrap_or(5_000);
     let clients: usize = get("--clients").map(|s| s.parse().unwrap()).unwrap_or(3);
 
+    // Some crashed nodes come back with an empty disk.
+    let wipes = flag("--wipes");
     let mk = move |seed: u64, verbose: bool| {
         let mut c = SimConfig::new(seed, mode, topology.clone());
         c.fault_time = fault_ms * 1_000;
         c.heal_time = heal_ms * 1_000;
         c.clients = clients;
         c.verbose = verbose;
+        c.wipes = wipes;
         c
     };
 
@@ -86,6 +90,8 @@ fn main() {
                 t.events += r.stats.events;
                 t.compactions += r.stats.compactions;
                 t.snapshots += r.stats.snapshots;
+                t.rebuilds += r.stats.rebuilds;
+                t.waits += r.stats.waits;
                 t.max_term = t.max_term.max(r.stats.max_term);
                 drop(t);
                 if !r.ok() {
@@ -105,9 +111,9 @@ fn main() {
         seeds, start, start + seeds - 1, mode, topo_s, t0.elapsed().as_secs_f64(), f.len()
     );
     println!(
-        "  acks fast/default/instant {}/{}/{} (degraded {}), crashes {}, unflushed ops lost {}, rollbacks {}, overwritten default/fast {}/{}, compactions {}, snapshots {}, events {}",
+        "  acks fast/default/instant {}/{}/{} (degraded {}), crashes {}, unflushed ops lost {}, rollbacks {}, overwritten default/fast {}/{}, compactions {}, snapshots {}, rebuilt {}, waiting for a person {}, events {}",
         t.acks_fast, t.acks_default, t.acks_instant, t.acks_degraded, t.crashes, t.lost_unflushed_ops,
-        t.rollbacks, t.overwritten_default, t.overwritten_fast, t.compactions, t.snapshots, t.events
+        t.rollbacks, t.overwritten_default, t.overwritten_fast, t.compactions, t.snapshots, t.rebuilds, t.waits, t.events
     );
     for (s, v) in f.iter().take(10) {
         println!("  seed {}: {}", s, v.first().cloned().unwrap_or_default());

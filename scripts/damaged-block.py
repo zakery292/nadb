@@ -25,7 +25,7 @@ def ok(what, good, seen=""):
     if not good: fails.append(what)
 
 def start(i):
-    a = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=512M", BIN, "serve", "--id", str(i), "--dir", f"{DIR}/{i}"]
+    a = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=512M", BIN, "serve", "--new-cluster", "--id", str(i), "--dir", f"{DIR}/{i}"]
     if i < 2: a += ["--mysql", f"127.0.0.1:{P + 20 + i}"]
     procs[i] = subprocess.Popen(a, env=env, stdout=subprocess.DEVNULL, stderr=open(f"{DIR}/{i}.log", "a"))
 

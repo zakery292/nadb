@@ -44,5 +44,7 @@ try "leader durable = commit (not instant)" "            self.instant_commit
             self.durable_known" "            self.commit
         } else {
             self.durable_known" --mode chaos
+# Nodes that come back without files (docs/02 5). "Old acks count" and a kept vote need late messages: crates/nadb-core/tests/restart.rs.
+try "a node without files gets a state too early" "(self.instant_commit >= r.1, r.1)" "(true, r.1)" --wipes
 # (A failed fetch keeping a newer offer pending is pinned by crates/nadb-core/tests/snapshot_retry.rs: the simulator rarely reaches it.)
 cargo build --release -q; diff -q crates/nadb-core/src/node.rs $GOOD && echo restored

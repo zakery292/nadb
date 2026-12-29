@@ -98,7 +98,7 @@ fn beside_another_server() {
     std::fs::create_dir_all(&dir).unwrap();
     let ports: Vec<u16> = (0..3).map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect::<Vec<_>>().iter().map(|l| l.local_addr().unwrap().port()).collect();
     let mut node = Command::new(env!("CARGO_BIN_EXE_nadb"))
-        .args(["serve", "--id", "0", "--cluster", &format!("0=D@127.0.0.1:{}:{}", ports[0], ports[1]), "--mysql", &format!("127.0.0.1:{}", ports[2]), "--dir"])
+        .args(["serve", "--new-cluster", "--id", "0", "--cluster", &format!("0=D@127.0.0.1:{}:{}", ports[0], ports[1]), "--mysql", &format!("127.0.0.1:{}", ports[2]), "--dir"])
         .arg(dir.join("data"))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

@@ -39,6 +39,10 @@ pub struct Stats {
     pub events: u64,
     pub compactions: u64,
     pub snapshots: u64,
+    /// Nodes that came back without files and got new ones.
+    pub rebuilds: u64,
+    /// Runs that ended waiting for a person: see `Sim::nobody_has_it`.
+    pub waits: u64,
 }
 
 pub struct Checker {

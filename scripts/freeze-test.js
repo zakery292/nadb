@@ -8,7 +8,7 @@ const [bin, p0 = '18640'] = process.argv.slice(2), P = +p0;
 const cluster = `0=D@127.0.0.1:${P}:${P + 3},1=D@127.0.0.1:${P + 1}:${P + 4},2=W@127.0.0.1:${P + 2}:${P + 5}`;
 const env = { ...process.env, NADB_CLUSTER: cluster }, wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const dir = fs.mkdtempSync(path.join(fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir(), 'nadb-freeze-'));
-const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, '--mysql', `127.0.0.1:${P + 6 + i}`].map(String), { env, stdio: 'ignore' }));
+const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', '--new-cluster', '--id', i, '--dir', `${dir}/${i}`, '--mysql', `127.0.0.1:${P + 6 + i}`].map(String), { env, stdio: 'ignore' }));
 const FREEZE = 6000;
 (async () => {
   let bad = 0;

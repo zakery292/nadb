@@ -982,6 +982,77 @@ fn power_cut_install() {
     run("install", &[1, 0, 25], 30, install_seed);
 }
 
+/// An empty node takes another's state (rebuild.rs), cut at every change: a
+/// start finds all of it, or knows that it has to begin again.
+fn rebuild_seed(seed: u64, dir: &Path) -> Res {
+    use crate::rebuild;
+    let mut rng = SmallRng::new(seed);
+    write_image(dir, &Image::new());
+    let from = test_dir("rebuild-from");
+    let mut other = Store::open(&from.join("store"), crate::order::options()).unwrap();
+    let at = 5 + seed % 40;
+    for v in 1..=at {
+        other.write(format!("k{:03}", rng.below(20)).into_bytes(), v, Some(format!("{v}").repeat(9).into_bytes()));
+        other.set_applied(v);
+        other.run_jobs_now().unwrap();
+    }
+    let whole = rows(&other);
+    let kind = if seed % 4 == 0 { NodeKind::Witness } else { NodeKind::Data };
+    let r = Recorder::start(dir);
+    crate::order::claim(dir).unwrap();
+    // (The second time over what the first one left.)
+    for round in 0..1 + seed % 2 {
+        rebuild::begin(dir).unwrap();
+        crate::order::claim(dir).unwrap();
+        if kind == NodeKind::Data {
+            copy(other.view(at).unwrap(), 2, dir).map_err(|e| e.to_string())?;
+        }
+        if round == seed % 2 {
+            rebuild::complete(dir, 1, kind, (at, 2), 7).unwrap();
+            swapped(dir);
+        }
+    }
+    let done = r.count();
+    let ops = r.stop();
+    let mut disk = Disk::new(&Image::new());
+    let mut filled = 0;
+    for n in 0..=done {
+        for _ in 0..4 {
+            write_image(dir, &disk.cut(&mut rng));
+            let bad = |e: String| format!("cut at {n} of {done}: {e}");
+            if rebuild::needs_copy(dir).map_err(|e| bad(e.to_string()))? {
+                if n == done {
+                    return Err(bad("it is not done at the end".into()));
+                }
+                continue;
+            }
+            filled += 1;
+            let hard = wal::load_hard_state(dir).map_err(|e| bad(e.to_string()))?;
+            if hard != Some(HardState { term: 7, voted_for: Some(1) }) {
+                return Err(bad(format!("its vote is {hard:?}")));
+            }
+            let (_, base, es) = Wal::open_with(dir, 1000).map_err(|e| bad(e.to_string()))?;
+            snapshot::settle(dir, base).map_err(|e| bad(e.to_string()))?;
+            swapped(dir);
+            let s = Store::open(&dir.join("store"), crate::order::options()).map_err(|e| bad(e.to_string()))?;
+            if base != (at, 2) || !es.is_empty() || kind == NodeKind::Data && (s.checkpoint() != at || rows(&s) != whole) {
+                return Err(bad(format!("base {base:?}, {} entries, store at {}", es.len(), s.checkpoint())));
+            }
+        }
+        if n < done {
+            disk.apply(&ops[n]);
+        }
+    }
+    assert!(filled > 0);
+    let _ = fs::remove_dir_all(&from);
+    Ok(())
+}
+
+#[test]
+fn power_cut_rebuild() {
+    run("rebuild", &[1, 0, 25], 30, rebuild_seed);
+}
+
 fn group_seed(seed: u64, dir: &Path, all_at_once: bool) -> Res {
     let mut g = Group::new(seed, dir, all_at_once);
     let r = g.run().map_err(|e| format!("at {} ms, after {} falls: {e}", g.now / MS, g.cuts));

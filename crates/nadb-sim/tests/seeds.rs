@@ -38,16 +38,20 @@ fn chaos_2d1w() {
 /// One node at a time crashes, and some come back with an empty disk: what
 /// they had confirmed still counts.
 #[test]
-#[ignore = "R10: a node with an empty disk votes at once"]
 fn wiped_nodes() {
     let mut failed = Vec::new();
-    for topo in ["2d1w", "3d"] {
+    for topo in ["2d1w", "3d", "3d2w"] {
+        let (mut rebuilt, mut waits) = (0, 0);
         for s in 1..61 {
             let r = run_seed(SimConfig { wipes: true, ..SimConfig::new(s, Mode::SingleFault, parse_topology(topo).unwrap()) });
+            rebuilt += r.stats.rebuilds;
+            waits += r.stats.waits;
             if !r.ok() {
                 failed.push((topo, s, r.violations[0].clone()));
             }
         }
+        assert!(waits <= if topo == "3d" { 0 } else { 15 }, "{topo}: {waits} runs ended waiting");
+        assert!(rebuilt > 60, "{topo}: only {rebuilt} nodes came back without files");
     }
     assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
 }

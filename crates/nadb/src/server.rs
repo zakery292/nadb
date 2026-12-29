@@ -19,7 +19,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nadb_core::{Config, Durability, Entry, Index, Input, Message, Node, NodeId, NodeKind, Output, RejectReason, Role, Term};
+use nadb_core::{Config, Durability, Entry, HardState, Index, Input, Message, Node, NodeId, NodeKind, Output, RejectReason, Role, Term};
 
 use crate::tls::Stream;
 use crate::cluster::Member;
@@ -126,6 +126,8 @@ pub struct ServeOpts {
     pub http_origin: Vec<String>,
     /// Bytes of the disk that stay free (`--min-free-mb`, room.rs).
     pub min_free: Option<u64>,
+    /// `--new-cluster`: an empty directory is a new node's (rebuild.rs).
+    pub new_cluster: bool,
     /// Milliseconds without a Peacekeeper before the others elect a new one.
     pub election_ms: u64,
     /// When an SQL write is confirmed.
@@ -182,6 +184,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         let what = crate::tls::serve(&opts.dir, opts.id, names, opts.tls_files.clone()).unwrap_or_else(|e| die(&e));
         eprintln!("nadb: TLS{}: {}", if crate::tls::mode() == crate::tls::Mode::Require { " (required of MySQL clients and browsers)" } else { "" }, what);
     }
+    crate::rebuild::prepare(&opts.dir, &me, &opts.cluster, opts.new_cluster).unwrap_or_else(|e| die(&e));
     crate::room::watch(me.id, &opts.dir, opts.min_free, opts.cluster.iter().filter(|m| m.id != me.id).map(|m| (m.id, m.client_addr())).collect());
     let hard = wal::load_hard_state(&opts.dir).unwrap_or_else(|e| die(&format!("hard state: {}", e)));
     let (wal, base, log) = Wal::open(&opts.dir).unwrap_or_else(|e| die(&format!("log: {}", e)));
@@ -190,16 +193,19 @@ pub fn serve(opts: ServeOpts) -> ! {
     let now = || start.elapsed().as_micros() as u64;
     let seed = random_seed();
     let config = Config { election_timeout: opts.election_ms * 1000, heartbeat: (opts.election_ms * 1000 / 5).min(100_000), ..Config::default() };
-    let fresh = hard.is_none() && log.is_empty() && base.0 == 0;
     let last = log.last().map_or(base, |e| (e.index, e.term));
     wal::check_vote(&opts.dir, &hard, last).unwrap_or_else(|e| die(&format!("hard state: {}", e)));
+    let Some(hard) = hard else {
+        die(&format!("{} has data of a node, but no file hardstate (whom it voted for). Nothing was changed, and this node does not start: keep the directory as it is (docs/02-write-path.md, 5)", opts.dir.display()));
+    };
+    let fresh = hard == HardState::default() && log.is_empty() && base.0 == 0;
     let clean = wal::take_clean(&opts.dir, last).unwrap_or_else(|e| die(&format!("the mark of the last stop: {}", e))) && !fresh;
     let mut node = if fresh {
         Node::new(opts.id, members.clone(), config, now(), seed)
     } else if clean {
-        Node::restore_clean(opts.id, members.clone(), config, now(), seed, hard.unwrap_or_default(), base, log)
+        Node::restore_clean(opts.id, members.clone(), config, now(), seed, hard, base, log)
     } else {
-        Node::restore(opts.id, members.clone(), config, now(), seed, hard.unwrap_or_default(), base, log)
+        Node::restore(opts.id, members.clone(), config, now(), seed, hard, base, log)
     };
     eprintln!(
         "nadb: node {} ({:?}) peers on {}, clients on {}, data in {} — {}",
@@ -894,6 +900,19 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     Cmd::Status => {
                         let _ = reply.send(status_json(&node, &store, &client_addr, opts.http.as_deref(), &spent, &opts.dir));
+                    }
+                    Cmd::Rebuild { id, start } => {
+                        if node.is_leader() && node.rebuild_ready(id, start).is_none() {
+                            eprintln!("nadb: node {id} has no data and asks for a copy; nothing it confirmed before counts any more");
+                        }
+                        outs = node.step(now(), Input::Rebuild { node: id, start });
+                        let at = node.durable_index();
+                        let (ready, barrier) = node.rebuild_ready(id, start).unwrap_or((false, 0));
+                        let _ = reply.send(format!(
+                            "{{\"ok\":true,\"start\":{start},\"term\":{},\"ready\":{ready},\"barrier\":{barrier},\"durable\":{at},\"durable_term\":{}}}",
+                            node.term(),
+                            node.term_of(at).unwrap_or(0)
+                        ));
                     }
                     Cmd::Bad(why) => {
                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"{}\"}}", esc(&why)));
@@ -2944,13 +2963,13 @@ fn client_listener(l: TcpListener, home: Home) {
             if let Some(from) = from {
                 crate::links::came_from(from, stream.tcp());
             }
-            client(stream, home)
+            client(stream, from, home)
         });
     }
 }
 
 /// One connection to the client port, on a thread of its own.
-fn client(mut stream: Stream, home: Home) {
+fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
     if CLIENTS.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
         CLIENTS.fetch_sub(1, Ordering::AcqRel);
         let _ = stream.write_all(b"{\"ok\":false,\"error\":\"busy\",\"detail\":\"too many connections\"}\n");
@@ -2990,6 +3009,12 @@ fn client(mut stream: Stream, home: Home) {
             let l = line.trim_end().to_string();
             if l.trim().is_empty() {
                 continue;
+            }
+            // Only the node itself says that it has lost its files.
+            let mut words = l.split_whitespace();
+            if words.next().is_some_and(|w| w.eq_ignore_ascii_case("REBUILD")) && from.is_some_and(|f| words.next() != Some(f.to_string().as_str())) {
+                let _ = w.write_all(b"{\"ok\":false,\"error\":\"REBUILD is for the node itself\"}\n").and_then(|_| w.flush());
+                return;
             }
             if l == "SNAPSHOT" && writer.is_none() {
                 // Stream our state as frames until the loop closes the channel.
@@ -3127,6 +3152,8 @@ enum Cmd {
     Get { key: String, at: Option<u64> },
     Scan { prefix: String, limit: usize, at: Option<u64> },
     Status,
+    /// From a node without files (rebuild.rs).
+    Rebuild { id: NodeId, start: u64 },
     Tables,
     Count(String),
     Checksum { table: String, cols: Vec<String> },
@@ -3185,6 +3212,13 @@ fn parse_command(line: &str) -> Cmd {
             }
         }
         "STATUS" => Cmd::Status,
+        "REBUILD" => {
+            let mut w = line.split_whitespace().skip(1).map(|w| w.parse::<u64>().ok());
+            match (w.next().flatten().and_then(|i| NodeId::try_from(i).ok()), w.next().flatten()) {
+                (Some(id), Some(start)) => Cmd::Rebuild { id, start },
+                _ => Cmd::Bad("usage: REBUILD <node> <start>".into()),
+            }
+        }
         "TABLES" => Cmd::Tables,
         // ROWS <database.table> <limit> <after-key hex or ->: one page of rows in key order.
         "ROWS" => {

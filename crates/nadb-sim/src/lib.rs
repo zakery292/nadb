@@ -96,6 +96,8 @@ enum Event {
     /// A snapshot fetch from `from` finishes (or fails) on `node`.
     SnapshotDone { node: NodeId, inc: u64, from: NodeId, index: Index, term: Term },
     Restart { node: NodeId },
+    /// A node without files asks the others for a state.
+    Rebuild { node: NodeId },
     ClientGo { client: usize },
     ClientTimeout { client: usize, req: u64 },
     Fault,
@@ -117,6 +119,7 @@ impl Event {
             Event::Deliver { to, .. } => 2 + 16 * *to as u64,
             Event::FlushDone { node, .. } => 3 + 16 * *node as u64,
             Event::Restart { node } => 4 + 16 * *node as u64,
+            Event::Rebuild { node } => 15 + 16 * *node as u64,
             Event::ClientGo { client } => 5 + 16 * *client as u64,
             Event::ClientTimeout { client, .. } => 6 + 16 * *client as u64,
             Event::Fault => 7,
@@ -150,6 +153,9 @@ struct SimNode {
     /// A snapshot fetch is running; like the server, further offers are
     /// ignored until it ends.
     fetching: bool,
+    /// It lost its files and has no new ones yet: this start of it, and the
+    /// terms it was told since.
+    wiped: Option<(u64, BTreeMap<NodeId, Term>)>,
 }
 
 /// Raft paper figure 8: an old-term entry copied to a majority by a later
@@ -239,6 +245,7 @@ impl Sim {
                 rejoin_at: 0,
                 clean: false,
                 fetching: false,
+                wiped: None,
             })
             .collect();
         let clients = (0..cfg.clients).map(|_| Client { busy: None, guess: None, counter: 0 }).collect();
@@ -467,6 +474,7 @@ impl Sim {
                 }
             }
             Event::Restart { node } => self.restart(node),
+            Event::Rebuild { node } => self.rebuild(node),
             Event::ClientGo { client } => self.client_go(client),
             Event::ClientTimeout { client, req } => {
                 if self.clients[client].busy.as_ref().map(|b| b.0) == Some(req) {
@@ -763,6 +771,7 @@ impl Sim {
         let lost = n.disk.crash(&mut self.rng).lost;
         if self.cfg.wipes && !clean && self.rng.chance(400_000) {
             n.disk = SimDisk::default();
+            n.wiped = Some((0, BTreeMap::new()));
             self.log(|| format!("WIPE node {}", id));
         }
         self.checker.stats.crashes += 1;
@@ -779,6 +788,12 @@ impl Sim {
         }
         let seed = self.rng.next_u64();
         let n = &mut self.nodes[id as usize];
+        if n.wiped.is_some() {
+            n.wiped = Some((seed, BTreeMap::new()));
+            self.log(|| format!("node {} starts without files", id));
+            self.schedule(self.now + 1, Event::Rebuild { node: id });
+            return;
+        }
         let rec = n.disk.crash(&mut self.rng); // no-op: disk is already in its crashed state
         let group_commit = self.nodes.iter().filter_map(|x| x.node.as_ref()).map(|x| x.commit_index()).max().unwrap_or(0);
         let n = &mut self.nodes[id as usize];
@@ -786,18 +801,52 @@ impl Sim {
         // The engine restarts from its checkpoint (the log base) and replays the log after it.
         n.applied = rec.state;
         let start = if n.clean { Node::restore_clean } else { Node::restore };
-        // (As the server decides it.)
-        let fresh = self.cfg.wipes && rec.hard == HardState::default() && rec.log.is_empty() && rec.base.0 == 0;
-        let node = if fresh {
-            Node::new(id, self.members.clone(), self.core_cfg.clone(), self.now, seed)
-        } else {
-            start(id, self.members.clone(), self.core_cfg.clone(), self.now, seed, rec.hard, rec.base, rec.log)
-        };
+        let node = start(id, self.members.clone(), self.core_cfg.clone(), self.now, seed, rec.hard, rec.base, rec.log);
         n.node = Some(node);
         let inc = n.inc;
         self.log(|| format!("RESTART node {}", id));
         self.snapshot(id);
         self.schedule(self.now + 1, Event::Tick { node: id, inc });
+    }
+
+    /// As the server does it (rebuild.rs): ask everybody, and take the state
+    /// of the Peacekeeper once what it logged at the first question is durable.
+    fn rebuild(&mut self, id: NodeId) {
+        let Some((start, mut terms)) = self.nodes[id as usize].wiped.clone() else { return };
+        let mut state = None;
+        for o in 0..self.nodes.len() as NodeId {
+            let shut = self.blocked.contains(&(id, o)) || self.blocked.contains(&(o, id)) || self.now < self.nodes[o as usize].stalled_until;
+            if o == id || !self.alive(o) || shut || self.rng.chance(100_000) {
+                continue;
+            }
+            self.step(o, Input::Rebuild { node: id, start });
+            let Some(n) = self.nodes[o as usize].node.as_ref() else { continue };
+            terms.insert(o, n.term());
+            let at = n.durable_index();
+            if n.rebuild_ready(id, start).is_some_and(|r| r.0) && self.nodes[o as usize].applied.len() as Index >= at {
+                state = Some((o, at, n.term_of(at).expect("the durable end is in the log"), n.term()));
+            }
+        }
+        let all = terms.len() == self.nodes.len() - 1;
+        let spent = terms.values().copied().max().unwrap_or(0);
+        let Some((from, index, term, leads)) = state.filter(|_| self.nodes.len() <= 3 || all) else {
+            self.nodes[id as usize].wiped = Some((start, terms));
+            let next = self.now + self.rng.between(5_000, 50_000);
+            self.schedule(next, Event::Rebuild { node: id });
+            return;
+        };
+        let data = self.members[id as usize].1 == NodeKind::Data;
+        let state = if data { self.nodes[from as usize].applied[..index as usize].to_vec() } else { Vec::new() };
+        if data {
+            self.checker.on_install(self.now, id, &state);
+        }
+        self.checker.stats.rebuilds += 1;
+        self.log(|| format!("node {} rebuilt from node {}: state {} (term {}), votes after term {}", id, from, index, term, spent.max(leads)));
+        let n = &mut self.nodes[id as usize];
+        n.wiped = None;
+        n.disk.hard = HardState { term: spent.max(leads), voted_for: Some(id) };
+        n.disk.set_base((index, term), state, Vec::new());
+        self.restart(id);
     }
 
     /// Copy `from`'s engine state up to `index` into `node`, if `from` still has it.
@@ -1008,8 +1057,20 @@ impl Sim {
 
     // ----------------------------------------------------------- final checks
 
+    /// Is a node without files waiting, and nobody can lead, because a witness
+    /// knows of an entry that no data node has? It may have been confirmed by
+    /// the lost disk and the witness, so to wait is right (docs/02 §5).
+    fn nobody_has_it(&self) -> bool {
+        let end = |k| self.nodes.iter().filter_map(|n| n.node.as_ref()).filter(|n| n.kind() == k).map(|n| (n.last_term(), n.last_index())).max();
+        self.nodes.iter().any(|n| n.wiped.is_some()) && self.current_leader().is_none() && end(NodeKind::Witness) > end(NodeKind::Data)
+    }
+
     fn final_checks(&mut self) {
         let now = self.now;
+        if self.nobody_has_it() {
+            self.checker.stats.waits += 1;
+            return;
+        }
         // Liveness: once healed, the group must confirm writes again within 3 s
         // (or 60% of a shorter heal phase).
         let window = 3_000_000.min(self.cfg.heal_time * 6 / 10);
