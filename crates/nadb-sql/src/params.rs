@@ -58,12 +58,30 @@ pub enum At {
     Column,
 }
 
+/// Who asks for the IF or CASE that a parameter is a value of. Beside a number
+/// it is one, but a text that was sent is still seen by some.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Asked {
+    #[default]
+    Number,
+    /// Compared with a text: as a DOUBLE, also beside a YEAR.
+    Double,
+    /// CONCAT, LIKE, LENGTH: the text as it was sent.
+    Text,
+    /// An item of a SELECT: beside a DECIMAL it is shown as sent.
+    Shown,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Param {
     pub ty: Ty,
     pub at: At,
     /// Beside an unsigned one.
     pub unsigned: bool,
+    /// Beside a YEAR: a text is read as a whole number, '9.5' as 9, and a
+    /// DOUBLE makes it one for all that follow.
+    pub year: bool,
+    pub asked: Asked,
     /// Of the type of what stands beside it or of a function's argument, and
     /// stays one: a number sent for a text is not what the next value is.
     pub beside: bool,
@@ -107,6 +125,8 @@ struct Infer<'a> {
     out: Vec<Param>,
     told: Vec<bool>,
     unsigned: bool,
+    year: bool,
+    asked: Asked,
     beside: bool,
 }
 
@@ -150,7 +170,7 @@ pub fn stands_on(st: &Stmt, cat: &Catalog, s: &Session, temps: &Temps, last: imp
 /// None: they cannot be told (a table that is not there).
 pub fn infer(st: &Stmt, n: usize, cat: &Catalog, s: &Session, temps: &Temps) -> Option<Vec<Param>> {
     let none = Temps::new();
-    let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, beside: false, dated: None }; n], told: vec![false; n], unsigned: false, beside: false };
+    let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None }; n], told: vec![false; n], unsigned: false, year: false, asked: Asked::Number, beside: false };
     // (A view is a table of its columns here. It reads no temporary table.)
     if !cat.views.is_empty() {
         i.temps = &none;
@@ -427,6 +447,7 @@ impl Infer<'_> {
         for (k, it) in out.items.iter_mut().enumerate() {
             match it {
                 SelItem::Expr(e, alias) => {
+                    self.asked = if sel.union.is_empty() && !sel.distinct && around.is_empty() { Asked::Shown } else { Asked::Number };
                     *e = self.settle(e, want.get(k).copied().flatten(), if want.is_empty() { At::Value } else { At::Column }, &of);
                     let name = alias.clone().unwrap_or_else(|| if let Expr::Col(_, n) = &*e { n.clone() } else { expr_text(e) });
                     let kind = match &*e {
@@ -487,7 +508,7 @@ impl Infer<'_> {
 
     fn ty(&self, e: &Expr, of: &Sources) -> Ty {
         if let Expr::Subquery(sub) = e {
-            let mut i = Infer { cat: Cow::Borrowed(&self.cat), s: self.s, temps: self.temps, ctx: Ctx::new(0, 1), out: Vec::new(), told: Vec::new(), unsigned: false, beside: false };
+            let mut i = Infer { cat: Cow::Borrowed(&self.cat), s: self.s, temps: self.temps, ctx: Ctx::new(0, 1), out: Vec::new(), told: Vec::new(), unsigned: false, year: false, asked: Asked::Number, beside: false };
             return i.select(sub, &[of], &[], None).and_then(|(_, c)| Some(column_ty(&c.first()?.kind))).unwrap_or(Ty::Text);
         }
         if let Expr::Lit(Lit::Null) = e {
@@ -516,6 +537,7 @@ impl Infer<'_> {
                 _ => Ty::Dec,
             },
             // (As MySQL: NULLIF of a date is a text.)
+            Expr::Func(n, a) if n == "nullif" && a.first().is_some_and(|a| crate::query::whole::is_year(a, of)) => Ty::Text,
             Expr::Func(n, a) if n == "nullif" => match a.first().map(|a| self.ty(a, of)) {
                 Some(t @ (Ty::Int | Ty::Dec | Ty::Double)) => t,
                 _ => Ty::Text,
@@ -549,13 +571,26 @@ impl Infer<'_> {
     fn together(&mut self, es: &[&Expr], none: Ty, at: At, of: &Sources) -> Vec<Expr> {
         let mut ty = None;
         let mut unsigned = false;
+        let (mut year, mut whole) = (false, true);
+        let asked = match at {
+            At::Compare if es.iter().any(|e| !Self::open(e) && self.ty(e, of) == Ty::Text) => Asked::Double,
+            At::Branch => std::mem::take(&mut self.asked),
+            // (GREATEST(n, 'x') is a text.)
+            At::Among if es.iter().any(|e| matches!(e, Expr::Lit(Lit::Str(_)))) => Asked::Text,
+            _ => Asked::Number,
+        };
         let mut out: Vec<Option<Expr>> = es
             .iter()
             .map(|e| {
                 if Self::open(e) {
                     return None;
                 }
+                self.asked = asked;
                 let x = self.settle(e, None, at, of);
+                if x != Expr::Lit(Lit::Null) {
+                    year |= ty.is_none() && crate::query::whole::is_year(&x, of);
+                    whole &= self.ty(&x, of) == Ty::Int;
+                }
                 // (A NULL says nothing.)
                 if ty.is_none() && x != Expr::Lit(Lit::Null) {
                     ty = Some(self.ty(&x, of));
@@ -566,19 +601,23 @@ impl Infer<'_> {
             .collect();
         // (A text among texts is shown as it is.)
         let at = if at == At::Among && ty == Some(Ty::Text) { At::Branch } else { at };
-        let before = (std::mem::replace(&mut self.unsigned, unsigned), (self.beside, self.beside = ty.is_some() || self.beside && none == Ty::Text).0);
+        let before = (std::mem::replace(&mut self.unsigned, unsigned), std::mem::replace(&mut self.year, year && whole && at != At::Compare), (self.beside, self.beside = ty.is_some() || self.beside && none == Ty::Text).0);
         for (e, x) in es.iter().zip(&mut out) {
             if x.is_none() {
+                self.asked = if at == At::Branch { asked } else { Asked::Number };
                 *x = Some(self.settle(e, Some(ty.unwrap_or(none)), at, of));
             }
         }
-        (self.unsigned, self.beside) = before;
+        (self.unsigned, self.year, self.beside) = before;
         out.into_iter().flatten().collect()
     }
 
     /// `e` where a function takes a `ty`, whatever has been sent.
     fn stays(&mut self, e: &Expr, ty: Ty, at: At, of: &Sources) -> Expr {
         let before = std::mem::replace(&mut self.beside, true);
+        if ty == Ty::Text {
+            self.asked = Asked::Text;
+        }
         let e = self.settle(e, Some(ty), at, of);
         self.beside = before;
         e
@@ -587,12 +626,13 @@ impl Infer<'_> {
     /// `e` with its parameters typed: `want` is the type it goes into, for
     /// one that has none of its own.
     fn settle(&mut self, e: &Expr, want: Option<Ty>, at: At, of: &Sources) -> Expr {
+        let asked = std::mem::take(&mut self.asked);
         if let Some(i) = marked(e) {
             let ty = want.unwrap_or(Ty::Text);
             // (Written once, read twice: `(?, 1) IN ((a, b), (c, d))` is two
             // comparisons here. The first says it.)
             if let Some(p) = self.out.get_mut(i).filter(|_| !std::mem::replace(&mut self.told[i], true)) {
-                *p = Param { ty, at, unsigned: self.unsigned && ty == Ty::Int, beside: self.beside, dated: None };
+                *p = Param { ty, at, unsigned: self.unsigned && ty == Ty::Int, year: self.year && ty == Ty::Int, asked, beside: self.beside, dated: None };
             }
             return null_of(ty);
         }
@@ -601,6 +641,9 @@ impl Infer<'_> {
         walk(e, &mut |x| any |= marked(x).is_some() || matches!(x, Expr::Subquery(_) | Expr::Exists(_)));
         if !any {
             return e.clone();
+        }
+        if matches!(e, Expr::Case { .. }) || matches!(e, Expr::Func(n, _) if n == "if" || n == "nullif") {
+            self.asked = asked;
         }
         let bx = Box::new;
         let row = |e: &Expr| if let Expr::Func(n, a) = e { (n == "row").then(|| a.clone()) } else { None };
@@ -654,10 +697,12 @@ impl Infer<'_> {
             Expr::Like { e, pat, not } => Expr::Like { e: bx(self.stays(e, Ty::Text, At::Value, of)), pat: bx(self.stays(pat, Ty::Text, At::Value, of)), not: *not },
             Expr::Is { e, what, not } => Expr::Is { e: bx(self.settle(e, Some(if *what == Lit::Null { Ty::Text } else { Ty::Int }), At::Value, of)), what: what.clone(), not: *not },
             Expr::Case { operand, arms, otherwise } => {
+                let asked = std::mem::take(&mut self.asked);
                 let whens: Vec<Expr> = match operand {
                     Some(o) => self.together(&std::iter::once(&**o).chain(arms.iter().map(|x| &x.0)).collect::<Vec<_>>(), Ty::Text, At::Compare, of),
                     None => arms.iter().map(|x| self.settle(&x.0, Some(Ty::Text), At::Value, of)).collect(),
                 };
+                self.asked = asked;
                 let mut vals = self.together(&arms.iter().map(|x| &x.1).chain(otherwise.as_deref()).collect::<Vec<_>>(), want.unwrap_or(Ty::Text), At::Branch, of);
                 let last = otherwise.as_ref().and_then(|_| vals.pop());
                 let skip = usize::from(operand.is_some());
@@ -691,7 +736,15 @@ impl Infer<'_> {
                 "nullif" => (want.unwrap_or(Ty::Text), At::Branch),
                 _ => (want.unwrap_or(Ty::Text), At::Among),
             };
+            // (Its second one is only compared with the first: NULLIF(t, ?) given
+            // 5 is t = 5.)
+            if n == "nullif" && a.len() == 2 && marked(&a[0]).is_none() && marked(&a[1]).is_some() {
+                let first = self.ty(&a[0], of);
+                return vec![self.settle(&a[0], want, At::Branch, of), self.stays(&a[1], first, At::Compare, of)];
+            }
+            let asked = std::mem::take(&mut self.asked);
             let mut out: Vec<Expr> = a[..k].iter().map(|e| settle(self, e, Ty::Int)).collect();
+            self.asked = asked;
             out.extend(self.together(&a[k..].iter().collect::<Vec<_>>(), none, at, of));
             // (Its answer is the first one, whatever the other is.)
             if let Some(p) = marked(&a[0]).filter(|_| n == "nullif").and_then(|i| self.out.get_mut(i)) {
@@ -721,6 +774,8 @@ impl Infer<'_> {
             ("collate", [e, rest @ ..]) => std::iter::once(self.stays(e, Ty::Text, At::Value, of)).chain(rest.iter().cloned()).collect(),
             // (These look at what the value is.)
             ("hex" | "json_quote" | "json_array" | "json_object", _) => a.iter().map(|e| self.settle(e, Some(Ty::Text), At::Among, of)).collect(),
+            // (Of a value that is one of several it takes the number.)
+            ("group_concat", _) if !a.iter().any(Self::open) => a.iter().map(|e| self.settle(e, Some(Ty::Text), At::Value, of)).collect(),
             _ => a.iter().enumerate().map(|(i, e)| self.stays(e, argument(n, i, a.len()), argument_at(n, i, a), of)).collect(),
         }
     }
@@ -811,8 +866,10 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
                 (Ty::Text | Ty::Date, Sent::Int | Sent::Dec | Sent::Double, At::Among | At::Branch | At::Value) if params[i].beside && types[i] == params[i].ty => types[i],
                 // (COALESCE(date, ?): a number before does not make the text after it one.)
                 (Ty::Int | Ty::Dec | Ty::Double, Sent::Text, At::Among | At::Branch) if params[i].beside && matches!(params[i].ty, Ty::Date | Ty::DateTime | Ty::Time) => if params[i].ty == Ty::Date { Ty::Text } else { params[i].ty },
+                (Ty::Int | Ty::Dec, Sent::Double, _) if params[i].year => Ty::Double,
                 // (A number with a point has been one of an INT's kind before.)
                 (Ty::Dec, Sent::Double, _) if params[i].ty == Ty::Int && becomes(Ty::Int, sent[i], &vals[i]) == Ty::Int => Ty::Dec,
+                (Ty::Int, Sent::Text | Sent::Bytes, at) if params[i].year && at != At::Ratio => Ty::Int,
                 _ => becomes(types[i], sent[i], &vals[i]),
             } }).collect();
     let kept = !again && now == types;
@@ -1001,11 +1058,18 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
     // it, and a write is refused.
     if text && matches!(ty, Ty::Int | Ty::Dec | Ty::Double | Ty::Text | Ty::Bytes) && (matches!(ty, Ty::Int | Ty::Dec | Ty::Double) || matches!(at, At::Sum | At::Ratio)) {
         let (n, more) = leading_number(v);
+        if at == At::Branch && (p.asked == Asked::Text || p.asked == Asked::Shown && ty == Ty::Dec && (n.is_none() || more)) {
+            // (A number is one: ' 7' is shown as 7.)
+            return if n.is_some() && !more { format!("'{}'", v.trim()) } else { as_text(lit) };
+        }
+        if p.year && !(at == At::Branch && p.asked == Asked::Double) && ty == Ty::Int && at != At::Ratio && !v.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("CAST({} AS SIGNED)", as_text(lit));
+        }
         if n.is_none() || more {
             let lit = as_text(lit);
             return match ty {
                 // (CASE and IF show it, as MySQL: 'n/a' in place of a price.)
-                Ty::Dec if at == At::Branch || at == At::Value && p.ty == Ty::Text => lit,
+                Ty::Dec if at == At::Value && p.ty == Ty::Text => lit,
                 Ty::Int if p.unsigned => format!("CAST({} AS UNSIGNED)", lit),
                 Ty::Int => format!("CAST({} AS SIGNED)", lit),
                 Ty::Dec => format!("CAST({} AS DECIMAL(65,30))", lit),
@@ -1391,7 +1455,7 @@ mod tests {
 
     #[test]
     fn what_a_kept_type_becomes_when_its_table_changed() {
-        let p = |ty| Param { ty, at: At::Compare, unsigned: false, beside: false, dated: None };
+        let p = |ty| Param { ty, at: At::Compare, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None };
         // (Prepared beside an INT; the column is a VARCHAR now.)
         let after = |vals: &[(Sent, &str)]| {
             let mut held = Some(vec![Ty::Int]);
@@ -1421,7 +1485,7 @@ mod tests {
     fn a_kept_date_beside_a_column_of_another_type() {
         // (Prepared beside a date or a time; the column is a `now`.)
         let after = |was: Ty, now: Ty, v: &str| {
-            let p = Param { ty: now, at: At::Compare, unsigned: false, beside: false, dated: Some(was) };
+            let p = Param { ty: now, at: At::Compare, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: Some(was) };
             write(&[p], &mut Some(vec![was]), &[if v.starts_with('\'') { Sent::Text } else { Sent::Int }], &[v.to_string()], true).remove(0)
         };
         for v in ["'2024-5-6'", "'20240506'", "20240506"] {

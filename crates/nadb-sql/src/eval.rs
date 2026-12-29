@@ -110,8 +110,12 @@ pub const OF_MEMBERS: &str = "of members";
 pub const AS_COLUMN: &str = "as column";
 /// A scalar subquery whose column has a binary collation: (subquery,
 /// collation). It is the subquery's value, compared under that collation
-/// as a column's would be (query::mark_subqueries).
+/// as a column's would be (query::mark_subqueries). With a third argument it
+/// is the text of a column of a row further out.
 pub const OF_COLLATION: &str = "of collation";
+/// A number of a row further out (its value), in an expression that makes a
+/// text of it: no constant.
+pub const OF_ROW: &str = "of row";
 /// (text, character set): the bytes a text has in its character set, for
 /// functions of bytes (HEX, LENGTH, MD5).
 pub const IN_CHARSET: &str = "in character set";
@@ -1721,7 +1725,7 @@ fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             },
             v => v,
         },
-        OF_MEMBERS | AS_COLUMN | OF_COLLATION => arg(0),
+        OF_MEMBERS | AS_COLUMN | OF_COLLATION | OF_ROW => arg(0),
         INTRODUCED => match (arg(0), arg(1)) {
             // (Four bytes that utf8mb3 cannot read.)
             (Value::Text(t), Value::Text(c)) if c.starts_with("utf8mb3") && t.chars().any(|c| c > '\u{ffff}') => Value::Text(t.chars().map(|c| if c > '\u{ffff}' { "????".into() } else { c.to_string() }).collect()),

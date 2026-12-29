@@ -86,10 +86,10 @@ pub(super) fn of_settings(e: &Expr, s: &Session) -> Expr {
     })
 }
 
-/// DEFAULT(c) is of its column's type.
+/// DEFAULT(c) is of its column's type, a value of an outer row of its own.
 pub(crate) fn column(e: &Expr) -> &Expr {
     match e {
-        Expr::Func(n, a) if n == DEFAULT && !a.is_empty() => &a[0],
+        Expr::Func(n, a) if (n == DEFAULT || n == crate::eval::OF_ROW || n == super::whole::BOTH) && !a.is_empty() => &a[0],
         e => e,
     }
 }
@@ -584,7 +584,7 @@ fn collation(e: &Expr, at: &Around) -> Option<Coll> {
         match (n.as_str(), args.as_slice()) {
             (crate::eval::INTRODUCED, [Expr::Lit(Lit::Str(t)), Expr::Lit(Lit::Str(c))]) => return made(c, 4, t.is_ascii()),
             // (A value of a query around this one, or one marked before.)
-            (crate::eval::OF_COLLATION, [_, Expr::Lit(Lit::Str(c))]) => return made(c, 2, false),
+            (crate::eval::OF_COLLATION, [_, Expr::Lit(Lit::Str(c)), ..]) => return made(c, 2, false),
             ("collate", [x, Expr::Lit(Lit::Str(c))]) => return on(x).and_then(|x| made(&c.to_ascii_lowercase(), 0, x.ascii)),
             (super::window::OVER, [x, ..]) => return on(x),
             ("lag" | "lead" | "first_value" | "last_value" | "nth_value", [x]) | ("lag" | "lead" | "nth_value", [x, _]) => return on(x),

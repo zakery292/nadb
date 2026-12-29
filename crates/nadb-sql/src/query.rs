@@ -42,6 +42,8 @@ mod moments;
 mod subkinds;
 #[path = "params.rs"]
 pub mod params;
+#[path = "whole.rs"]
+pub(crate) mod whole;
 #[path = "years.rs"]
 mod years;
 #[path = "behind.rs"]
@@ -1570,6 +1572,9 @@ fn unsigned_bits(e: &Expr, sources: &Sources) -> Option<u8> {
 /// digits a decimal has does not depend on the values. None for what is not
 /// known to be a number.
 pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
+    if whole::text_of_year(e, sources) {
+        return None;
+    }
     let e = about::column(e);
     const INT: Kind = Kind::Int { bits: 64, unsigned: false };
     const FLOAT: Kind = Kind::Float { single: false, unsigned: false };
@@ -1776,7 +1781,7 @@ pub(crate) fn is_text(e: &Expr, sources: &Sources) -> bool {
         Expr::Col(q, n) if !n.starts_with('@') => locate(sources, q.as_deref(), n).is_some_and(|(s, c)| matches!(sources[s].def.columns[c].kind, Kind::Text { .. } | Kind::Date | Kind::Time { .. } | Kind::DateTime { .. })),
         Expr::Func(n, a) if matches!(n.as_str(), "min" | "max" | "any_value" | "nullif") => a.first().is_some_and(|x| is_text(x, sources)),
         Expr::Func(n, a) if !matches!(n.as_str(), "greatest" | "least") && crate::eval::OF_ARGS.contains(&n.as_str()) && !matches!(n.as_str(), "coalesce" | "ifnull") => !a.is_empty(),
-        e => or_text(e, sources) || date_kind(e, sources).is_some(),
+        e => whole::text_of_year(e, sources) || or_text(e, sources) || date_kind(e, sources).is_some(),
     }
 }
 
@@ -1864,8 +1869,31 @@ fn members_of(e: &Expr, sources: &Sources) -> Option<crate::value::Members> {
     }
 }
 
+/// Is it an ENUM or SET column, or an IF or CASE that may give one?
+fn is_member(e: &Expr, sources: &Sources) -> bool {
+    let of = |x: &Expr| is_member(x, sources);
+    members_of(e, sources).is_some() || match e {
+        Expr::Func(n, _) if n == whole::BOTH => true,
+        Expr::Func(n, a) if n == "if" && a.len() == 3 => a[1..].iter().any(of),
+        Expr::Case { arms, otherwise, .. } => arms.iter().any(|(_, v)| of(v)) || otherwise.as_deref().is_some_and(of),
+        _ => false,
+    }
+}
+
 /// An ENUM or SET as the number it stands for; anything else as it is.
 fn by_number(e: &Expr, sources: &Sources) -> Expr {
+    let on = |x: &Expr| by_number(x, sources);
+    if let Some(x) = whole::by_itself(e, &on) {
+        return x;
+    }
+    match e {
+        // (IF and CASE ask the value they take for its number.)
+        Expr::Func(n, a) if n == "if" && a.len() == 3 => return Expr::Func(n.clone(), vec![a[0].clone(), on(&a[1]), on(&a[2])]),
+        Expr::Case { operand, arms, otherwise } => {
+            return Expr::Case { operand: operand.clone(), arms: arms.iter().map(|(w, v)| (w.clone(), on(v))).collect(), otherwise: otherwise.as_ref().map(|v| Box::new(on(v))) };
+        }
+        _ => {}
+    }
     let Some(m) = members_of(e, sources) else { return e.clone() };
     let name = if m.set { crate::eval::SET_NUMBER } else { crate::eval::ENUM_NUMBER };
     Expr::Func(name.into(), std::iter::once(e.clone()).chain(m.iter().map(|x| Expr::Lit(Lit::Str(x.clone())))).collect())
@@ -1877,7 +1905,8 @@ fn into_kind(e: &Expr, kind: &Kind, sources: &Sources) -> Expr {
     if hex_number(e, kind) {
         return Expr::Binary("+".into(), Box::new(e.clone()), Box::new(Expr::Lit(Lit::Num("0".into()))));
     }
-    if matches!(kind, Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } | Kind::Bit { .. }) { by_number(e, sources) } else { e.clone() }
+    // (Not one of several: IF(g = 1, e, 'x') goes in as the text it is.)
+    if members_of(e, sources).is_some() && matches!(kind, Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } | Kind::Bit { .. }) { by_number(e, sources) } else { e.clone() }
 }
 
 fn hex_number(e: &Expr, kind: &Kind) -> bool {
@@ -1888,15 +1917,24 @@ fn hex_number(e: &Expr, kind: &Kind) -> bool {
 /// to one, in arithmetic, summed.
 fn as_members(e: &Expr, sources: &Sources) -> Expr {
     let mut any = false;
-    walk(e, &mut |x| any |= members_of(x, sources).is_some());
+    let mut both = false;
+    walk(e, &mut |x| {
+        any |= members_of(x, sources).is_some();
+        both |= matches!(x, Expr::Func(n, _) if n == whole::BOTH);
+    });
     let e = years::as_years(e, sources);
-    if any { members_in(&e, sources) } else { e.into_owned() }
+    if both { whole::settled(&members_in(&e, sources)) } else if any { members_in(&e, sources) } else { e.into_owned() }
 }
 
 fn members_in(e: &Expr, sources: &Sources) -> Expr {
     let on = |x: &Expr| members_in(x, sources);
     let bx = |x: &Expr| Box::new(on(x));
-    let num = |x: &Expr| if members_of(x, sources).is_some() { by_number(x, sources) } else { on(x) };
+    let num = |x: &Expr| match x {
+        x if members_of(x, sources).is_some() => by_number(x, sources),
+        Expr::Func(n, _) if n == "if" || n == whole::BOTH => by_number(&on(x), sources),
+        Expr::Case { .. } => by_number(&on(x), sources),
+        x => on(x),
+    };
     let is_num = |x: &Expr| members_of(x, sources).is_none() && num_kind(x, sources).is_some();
     match e {
         Expr::Binary(o, a, b) => {
@@ -1908,7 +1946,7 @@ fn members_in(e: &Expr, sources: &Sources) -> Expr {
         }
         Expr::Unary(o, a) => Expr::Unary(o, Box::new(num(a))),
         // Each of a list is compared by itself.
-        Expr::In { e: x, list, not } if members_of(x, sources).is_some() && list.iter().any(is_num) => {
+        Expr::In { e: x, list, not } if is_member(x, sources) && list.iter().any(is_num) || is_num(x) && list.iter().any(|v| is_member(v, sources)) => {
             let mut parts = list.iter().map(|v| on(&Expr::Binary("=".into(), x.clone(), Box::new(v.clone()))));
             let first = parts.next().unwrap();
             let any = parts.fold(first, |a, b| Expr::Binary("or".into(), Box::new(a), Box::new(b)));
@@ -1919,11 +1957,19 @@ fn members_in(e: &Expr, sources: &Sources) -> Expr {
         Expr::Between { e, lo, hi, not } => Expr::Between { e: bx(e), lo: bx(lo), hi: bx(hi), not: *not },
         Expr::Like { e, pat, not } => Expr::Like { e: bx(e), pat: bx(pat), not: *not },
         Expr::Is { e, what, not } => Expr::Is { e: if *what == Lit::Null { bx(e) } else { Box::new(num(e)) }, what: what.clone(), not: *not },
+        // (And of a CASE x WHEN y.)
+        Expr::Case { operand: Some(x), arms, otherwise } if is_member(x, sources) && arms.iter().any(|(w, _)| is_num(w)) || is_num(x) && arms.iter().any(|(w, _)| is_member(w, sources)) => Expr::Case {
+            operand: None,
+            arms: arms.iter().map(|(w, v)| (on(&Expr::Binary("=".into(), x.clone(), Box::new(w.clone()))), on(v))).collect(),
+            otherwise: otherwise.as_ref().map(|v| bx(v)),
+        },
         Expr::Case { operand, arms, otherwise } => Expr::Case {
             operand: operand.as_ref().map(|o| bx(o)),
             arms: arms.iter().map(|(w, v)| (if operand.is_none() { num(w) } else { on(w) }, on(v))).collect(),
             otherwise: otherwise.as_ref().map(|v| bx(v)),
         },
+        // (A whole number is read from the text of IF and CASE, not a DECIMAL.)
+        Expr::Cast { e, ty } if (ty.starts_with("signed") || ty.starts_with("unsigned")) && members_of(e, sources).is_none() => Expr::Cast { e: bx(e), ty: ty.clone() },
         Expr::Cast { e, ty } => Expr::Cast { e: if matches!(crate::eval::cast_kind(ty), Some(Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. })) || ty.starts_with("signed") || ty.starts_with("unsigned") { Box::new(num(e)) } else { bx(e) }, ty: ty.clone() },
         Expr::Json { e, path, unquote } => Expr::Json { e: bx(e), path: path.clone(), unquote: *unquote },
         // FIND_IN_SET of a SET's value: the member's place among the SET's
@@ -2047,7 +2093,8 @@ pub(crate) fn for_table(e: &Expr, t: &Arc<TableDef>) -> Result<Expr, String> {
 /// As `typed`, of a value that is written. (Without its dates d + 0 stored
 /// 2020 for 2020-01-02, and d = '2020-1-2' was 0.)
 pub(crate) fn to_write(e: &Expr, sources: &Sources) -> Result<Expr, String> {
-    as_dates(&as_numbers(&as_json(&as_members(e, sources), sources), sources), sources)
+    let e = whole::one_type(e, sources);
+    as_dates(&as_numbers(&as_json(&as_members(&e, sources), sources), sources), sources)
 }
 
 /// A generated column's expression with its dates made plain, if it has any.
@@ -2133,7 +2180,8 @@ fn typed(e: &Expr, sources: &Sources, condition: bool) -> Result<Expr, String> {
     if condition {
         walk(e, &mut |x| json |= is_json(x, sources));
     }
-    let e = if json { as_conditions(e, true, sources) } else if condition { by_number(e, sources) } else { e.clone() };
+    let e = &*whole::one_type(e, sources);
+    let e = if json { as_conditions(&by_number(e, sources), true, sources) } else if condition { by_number(e, sources) } else { e.clone() };
     let e = bits_of(e, sources)?;
     // (WHERE tm: a condition is a number that is not 0.)
     let e = if condition { moment_number(e, sources, crate::dates::TIME_NUM) } else { e };
@@ -2353,7 +2401,8 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                 // alone, a constant one with its time; the constant must be a date.
                 let (mut varies, mut asks) = (false, false);
                 walk(&e, &mut |x| {
-                    varies |= matches!(x, Expr::Col(..));
+                    // (Or a column of a row further out: bind_outer.)
+                    varies |= matches!(x, Expr::Col(..)) || matches!(x, Expr::Func(n, a) if n == crate::eval::OF_MEMBERS || n == crate::eval::OF_ROW || n == crate::eval::OF_COLLATION && a.len() == 3);
                     asks |= matches!(x, Expr::Subquery(_) | Expr::Star);
                 });
                 let zero = if strict && !asks && varies && fsp.is_none() && kind(&e).is_none() {
@@ -4941,6 +4990,7 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
     let aliases: Vec<String> = sel.items.iter().filter_map(|i| if let SelItem::Expr(_, Some(a)) = i { Some(a.to_ascii_lowercase()) } else { None }).collect();
     let mut correlated = false;
     let mut fix = |e: &Expr| -> Expr {
+        let several = whole::any(e);
         map_cols(e, &mut |q, n| {
             if n.starts_with('@') || q.is_some_and(|q| q.starts_with(crate::parser::USING_LEFT)) || locate(&inner, q, n).is_some() || (q.is_none() && aliases.contains(&n.to_ascii_lowercase())) {
                 return None;
@@ -4954,13 +5004,14 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
             };
             let lit = match named {
                 // (A column's collation, not an explicit COLLATE: P192.)
-                Some(c) => Expr::Func(crate::eval::OF_COLLATION.into(), vec![value_lit(&v), Expr::Lit(Lit::Str(c.into()))]),
+                Some(c) => Expr::Func(crate::eval::OF_COLLATION.into(), vec![value_lit(&v), Expr::Lit(Lit::Str(c.into())), Expr::Lit(Lit::Bool(true))]),
                 None => value_lit(&v),
             };
             // Its type too: a date stays a date (+ 0, comparisons), an ENUM
             // keeps its members' numbers.
             if v.is_null() {
-                return Some(lit);
+                // (Beside a number too: IFNULL(o.s, 0) is a text.)
+                return Some(modes.1.as_ref().filter(|_| several).and_then(|f| f(q, n)).and_then(|k| whole::null_of(&k)).unwrap_or(lit));
             }
             // A binary string compares as bytes (its literal, 0x..., would not).
             if matches!(v, Value::Bytes(_)) {
@@ -4977,6 +5028,7 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
                     crate::eval::OF_MEMBERS.into(),
                     [lit, Expr::Lit(Lit::Str(if m.set { "set" } else { "enum" }.into()))].into_iter().chain(m.names.iter().map(|x| Expr::Lit(Lit::Str(x.clone())))).collect(),
                 ),
+                _ if several && matches!(lit, Expr::Lit(Lit::Num(_)) | Expr::Unary(..)) => Expr::Func(crate::eval::OF_ROW.into(), vec![lit]),
                 _ => lit,
             })
         })
@@ -9848,6 +9900,35 @@ mod tests {
         let st = crate::parser::parse_script("SELECT 1 FROM a.b UNION SELECT 1 FROM c.d").unwrap().remove(0).stmt;
         let Stmt::Select(sel) = st else { panic!() };
         assert_eq!(tables_read(&sel).len(), 2);
+    }
+
+    // Answers measured on MySQL 8.0.45: IF, CASE, COALESCE and IFNULL of a text
+    // and a number are texts in every row (0 = 'x' was true).
+    #[test]
+    fn one_of_several_values_is_of_the_type_of_all() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE w (id INT PRIMARY KEY, g INT, i INT, s VARCHAR(9), d DATE, e ENUM('x','y'))").unwrap();
+        run(&db, "INSERT INTO w VALUES (1, 1, 7, 'x', '2024-05-06', 'x'), (2, 2, 0, NULL, NULL, 'y'), (3, 1, -7, 'abc', '2020-01-01', NULL), (4, 2, 10, '0', '2024-05-06', 'x')").unwrap();
+        let ids = |w: &str| q(&db, &format!("SELECT id FROM w WHERE {} ORDER BY id", w)).into_iter().map(|r| r[0].clone()).collect::<Vec<_>>().join(",");
+        for (w, want) in [
+            ("IFNULL(s, 0) = 'x'", "1"),
+            ("COALESCE(s, 0) IN ('x', 'y')", "1"),
+            ("IFNULL(s, 0) <> 'x'", "2,3,4"),
+            ("IF(g = 1, 'b-7', i) = 'b-7'", "1,3"),
+            ("IF(g = 1, 'b-7', i) BETWEEN 'a' AND 'x'", "1,3"),
+            ("CASE WHEN g = 1 THEN s ELSE i END = 'x'", "1"),
+            ("IF(g = 1, 'z', i) = 0", "1,2,3"),
+            ("IFNULL(d, i) = '0'", "2"),
+            ("IF(g = 1, e, i)", "1,4"),
+            // (The same in a subquery that takes the row's values.)
+            ("EXISTS (SELECT 1 FROM w p WHERE p.id = 1 AND p.s = IFNULL(w.s, 0))", "1"),
+            ("EXISTS (SELECT 1 FROM w p WHERE p.id = 1 AND p.d = IFNULL(w.d, w.i))", "1,4"),
+        ] {
+            assert_eq!(ids(w), want, "{}", w);
+        }
+        assert_eq!(q(&db, "SELECT MIN(IFNULL(s, i)), MAX(IFNULL(s, i)), COUNT(DISTINCT IFNULL(s, i)) FROM w"), vec![vec!["0", "x", "3"]]);
+        assert_eq!(q(&db, "SELECT id FROM w ORDER BY IF(g = 2, i, s), id"), vec![vec!["2"], vec!["4"], vec!["3"], vec!["1"]]);
+        assert_eq!(q(&db, "SELECT a.id, b.id FROM w a JOIN w b ON IFNULL(a.s, a.i) = b.s ORDER BY 1"), vec![vec!["1", "1"], vec!["2", "4"], vec!["3", "3"], vec!["4", "4"]]);
     }
 
     // Answers measured on MySQL 8.0.45: a strict write that reads a text as

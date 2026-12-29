@@ -1,0 +1,201 @@
+//! One of several values (IF, CASE, COALESCE, IFNULL) is of one type in
+//! MySQL, whichever value a row gives: a text and a number make a text, a DATE
+//! and a TIME a DATETIME. Here each value is made one of that type, so that
+//! 0 = 'x' is not true in the rows where IF(g = 1, 'x', 0) gives the number,
+//! and that it is sorted, grouped and joined as MySQL does.
+
+use super::{about, date_kind, is_json, is_text, locate, num_kind, walk, Sources};
+use crate::ast::{Expr, Lit};
+use crate::commontype::children;
+use crate::value::Kind;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Of {
+    Null,
+    Number,
+    /// Bits: bytes in a text, a number among numbers.
+    Bits(u8),
+    Year,
+    Date,
+    DateTime(u8),
+    Time(u8),
+    Json,
+    Text,
+    /// Not known here: such a value stays as it is.
+    Unknown,
+}
+
+pub(crate) fn is_year(e: &Expr, sources: &Sources) -> bool {
+    of(e, sources) == Of::Year
+}
+
+fn of(e: &Expr, sources: &Sources) -> Of {
+    let e = about::column(e);
+    if let Some(values) = values(e) {
+        return whole(&values, sources);
+    }
+    if let Expr::Col(q, n) = e {
+        if let Some((s, c)) = locate(sources, q.as_deref(), n).filter(|_| !n.starts_with('@')) {
+            match sources[s].def.columns[c].kind {
+                Kind::Bit { bits } => return Of::Bits(bits),
+                Kind::Year => return Of::Year,
+                _ => {}
+            }
+        }
+    }
+    match (e, date_kind(e, sources)) {
+        (Expr::Lit(Lit::Null), _) => Of::Null,
+        (_, Some(Kind::Date)) => Of::Date,
+        (_, Some(Kind::DateTime { fsp })) => Of::DateTime(fsp),
+        (_, Some(Kind::Time { fsp })) => Of::Time(fsp),
+        _ if is_json(e, sources) => Of::Json,
+        _ if crate::binfn::is_hex(e) => Of::Unknown,
+        // (A text of a row further out.)
+        (Expr::Func(n, a), _) if n == crate::eval::OF_COLLATION || n == crate::eval::OF_MEMBERS => if a.len() == 2 { of(&a[0], sources) } else { Of::Text },
+        (Expr::Cast { ty, .. }, _) if ty.starts_with("char") => Of::Text,
+        _ if num_kind(e, sources).is_some() => Of::Number,
+        _ if is_text(e, sources) => Of::Text,
+        _ => Of::Unknown,
+    }
+}
+
+/// The values that `e` is one of.
+fn values(e: &Expr) -> Option<Vec<&Expr>> {
+    match e {
+        Expr::Func(n, a) if matches!(n.as_str(), "coalesce" | "ifnull") => Some(a.iter().collect()),
+        Expr::Func(n, a) if n == "if" && a.len() == 3 => Some(a[1..].iter().collect()),
+        Expr::Case { arms, otherwise, .. } => Some(arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect()),
+        _ => None,
+    }
+}
+
+fn nullif_of_year(e: &Expr, sources: &Sources) -> bool {
+    matches!(e, Expr::Func(n, a) if n == "nullif" && a.first().is_some_and(|x| is_year(x, sources)))
+}
+
+/// NULLIF(y, 0) of a YEAR is a number by itself, and a text as one of several
+/// values: IFNULL(NULLIF(y, 0), 7) is one, as MySQL.
+pub(super) fn text_of_year(e: &Expr, sources: &Sources) -> bool {
+    values(e).is_some_and(|v| v.iter().any(|x| nullif_of_year(x, sources) || text_of_year(x, sources)))
+}
+
+/// The type of all together.
+fn whole(values: &[&Expr], sources: &Sources) -> Of {
+    let mut all = values.iter().map(|x| if nullif_of_year(x, sources) { Of::Text } else { of(x, sources) }).filter(|k| *k != Of::Null);
+    let Some(first) = all.next() else { return Of::Null };
+    let digits = |k: Of| if let Of::DateTime(n) | Of::Time(n) = k { n } else { 0 };
+    let number = |k: Of| matches!(k, Of::Number | Of::Bits(_) | Of::Year);
+    all.fold(first, |a, b| match (a, b) {
+        (a, b) if a == b => a,
+        (Of::Text, _) | (_, Of::Text) => Of::Text,
+        (Of::Unknown, _) | (_, Of::Unknown) => Of::Unknown,
+        (Of::Bits(a), Of::Bits(b)) => Of::Bits(a.max(b)),
+        (a, b) if number(a) && number(b) => Of::Number,
+        (Of::Time(a), Of::Time(b)) => Of::Time(a.max(b)),
+        (Of::Date | Of::DateTime(_) | Of::Time(_), Of::Date | Of::DateTime(_) | Of::Time(_)) => Of::DateTime(digits(a).max(digits(b))),
+        _ => Of::Text,
+    })
+}
+
+/// `x`, a value of type `is`, as one of type `to`.
+fn made(x: Expr, is: Of, to: Of) -> Expr {
+    let cast = |x: Expr, ty: String| Expr::Cast { e: Box::new(x), ty };
+    let num = |n: u32| Expr::Lit(Lit::Num(n.to_string()));
+    let zeros = |x: Expr, n: u32| Expr::Func("lpad".into(), vec![x, num(n), Expr::Lit(Lit::Str("0".into()))]);
+    match (is, to) {
+        (Of::Null | Of::Unknown | Of::Text, _) => x,
+        (Of::Bits(n), Of::Text) => cast(Expr::Func("unhex".into(), vec![zeros(Expr::Func("hex".into(), vec![x]), u32::from(n).div_ceil(8) * 2)]), "char".into()),
+        (Of::Year, Of::Text) => zeros(x, 4),
+        (_, Of::Text) => cast(x, "char".into()),
+        // (Of today, as MySQL.)
+        (Of::Time(_), Of::DateTime(n)) => cast(Expr::Func(crate::dates::TIME_TODAY.into(), vec![x]), format!("datetime({})", n)),
+        (Of::Date, Of::DateTime(n)) => cast(x, format!("datetime({})", n)),
+        _ => x,
+    }
+}
+
+/// (what the text or DATETIME of all is, the value itself): a value of IF or
+/// CASE that has two forms. Only until as_members has chosen one of them.
+pub(crate) const BOTH: &str = "one of both";
+
+/// The value itself as a number, which is what IF and CASE give where a
+/// number is wanted: IF(g = 1, d, 'x') + 0 is 20240506.
+pub(super) fn by_itself(e: &Expr, on: &dyn Fn(&Expr) -> Expr) -> Option<Expr> {
+    match e {
+        Expr::Func(n, a) if n == BOTH => Some(Expr::Binary("+".into(), Box::new(on(&a[1])), Box::new(Expr::Lit(Lit::Num("0".into()))))),
+        _ => None,
+    }
+}
+
+/// `e` with the first form of what is left.
+pub(super) fn settled(e: &Expr) -> Expr {
+    match e {
+        Expr::Func(n, a) if n == BOTH => settled(&a[0]),
+        e => children(e, &settled),
+    }
+}
+
+/// Is there an IF, CASE, COALESCE, IFNULL or NULLIF in it?
+pub(super) fn any(e: &Expr) -> bool {
+    let mut any = false;
+    walk(e, &mut |x| any |= values(x).is_some() || matches!(x, Expr::Func(n, _) if n == "nullif"));
+    any
+}
+
+/// NULL, of a column of this kind in a row further out.
+pub(super) fn null_of(k: &Kind) -> Option<Expr> {
+    let ty = match k {
+        Kind::Text { mode, .. } => return Some(Expr::Func(crate::eval::OF_COLLATION.into(), vec![Expr::Lit(Lit::Null), Expr::Lit(Lit::Str(mode.collation().into())), Expr::Lit(Lit::Bool(true))])),
+        Kind::Int { .. } => "signed".into(),
+        Kind::Dec { scale, .. } => format!("decimal(65,{})", scale),
+        Kind::Float { .. } => "double".into(),
+        Kind::Date => "date".into(),
+        Kind::DateTime { fsp } => format!("datetime({})", fsp),
+        Kind::Time { fsp } => format!("time({})", fsp),
+        _ => return None,
+    };
+    Some(Expr::Cast { e: Box::new(Expr::Lit(Lit::Null)), ty })
+}
+
+/// `e` with each value of an IF, CASE, COALESCE or IFNULL of the type of all.
+pub(super) fn one_type<'e>(e: &'e Expr, sources: &Sources) -> std::borrow::Cow<'e, Expr> {
+    if any(e) { std::borrow::Cow::Owned(rewrite(e, sources)) } else { std::borrow::Cow::Borrowed(e) }
+}
+
+fn rewrite(e: &Expr, sources: &Sources) -> Expr {
+    let on = |x: &Expr| rewrite(x, sources);
+    // (NULLIF compares as = does, a TIME with 5 or with TIME'0:0:5.000'.)
+    if let Expr::Func(n, a) = e {
+        if n == "nullif" && a.len() == 2 && matches!(of(&a[0], sources), Of::Date | Of::DateTime(_) | Of::Time(_)) {
+            let (x, y) = (on(&a[0]), on(&a[1]));
+            let same = Expr::Binary("=".into(), Box::new(x.clone()), Box::new(y));
+            let either = |x: Expr, y: Expr| Expr::Func("if".into(), vec![same.clone(), x, y]);
+            let text = Expr::Func(n.clone(), vec![x.clone(), either(x.clone(), Expr::Lit(Lit::Null))]);
+            // (As a number it is that of the date, a DOUBLE.)
+            let number = Expr::Cast { e: Box::new(either(Expr::Lit(Lit::Null), x)), ty: "double".into() };
+            return Expr::Func(BOTH.into(), vec![text, number]);
+        }
+    }
+    if let (true, Expr::Func(n, a)) = (nullif_of_year(e, sources), e) {
+        let x = on(&a[0]);
+        let same = Expr::Binary("=".into(), Box::new(x.clone()), Box::new(on(&a[1])));
+        return Expr::Func(n.clone(), vec![x.clone(), Expr::Func("if".into(), vec![same, x, Expr::Lit(Lit::Null)])]);
+    }
+    let Some(all) = values(e) else { return children(e, &on) };
+    let to = whole(&all, sources);
+    let asks = !matches!(e, Expr::Func(n, _) if n != "if");
+    let one = |x: &Expr| {
+        let (x, is) = (on(x), if nullif_of_year(x, sources) { Of::Year } else { of(x, sources) });
+        let all = made(x.clone(), is, to);
+        if asks && is != Of::Number && all != x { Expr::Func(BOTH.into(), vec![all, x]) } else { all }
+    };
+    match e {
+        Expr::Func(n, a) => Expr::Func(n.clone(), a.iter().enumerate().map(|(i, x)| if n == "if" && i == 0 { on(x) } else { one(x) }).collect()),
+        Expr::Case { operand, arms, otherwise } => Expr::Case {
+            operand: operand.as_ref().map(|o| Box::new(on(o))),
+            arms: arms.iter().map(|(w, v)| (on(w), one(v))).collect(),
+            otherwise: otherwise.as_ref().map(|v| Box::new(one(v))),
+        },
+        e => e.clone(),
+    }
+}
