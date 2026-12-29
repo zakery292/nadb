@@ -43,7 +43,7 @@ reads everything, passwords for the console included (docs/06, part 6).
   in the directory shows it. Two leaders in one term or lost writes can follow. Start the node with an
   empty directory instead; it gets a copy from the others. One file put back is noticed, except an older
   `hardstate` that lacks only votes from the last 100 ms before a power cut (docs/02, part 5).
-- **Do not use what was built from `main` on 29 December 2026 between 09:25 and 11:00 UTC** (commits 1353653 to 2271498). It can
+- **Do not use what was built from `main` on 29 December 2026 from 09:25 UTC until 0.1.0 was put there** (commits 1353653 to 2271498). It can
   delete rows that every other version and MySQL keep: `DELETE ... WHERE DATE(d) = 20240101101112` took every row of that day. The
   change that did it is taken out; it is in no release.
 - **`IFNULL`, `COALESCE`, `IF` or `CASE` of a text and a number, compared with a text, can take the wrong rows, in a
