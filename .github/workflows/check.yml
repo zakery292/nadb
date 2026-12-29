@@ -1,0 +1,133 @@
+# The big check of one finished repair, on GitHub's own machines, before it goes into main: the test suite, and every
+# answer of the new version beside those of 0.1.0 and of MySQL (scripts/not-worse.sh, spread over many machines).
+# Starts when a branch check/NAME is pushed, or by hand. Red means: something is worse than in 0.1.0, or not measured.
+name: check
+
+on:
+  push:
+    branches: ['check/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_RELEASE_STRIP: debuginfo
+  OLD: e9e6f71e77de9209aefb11bad7d7856ebcd0a7ea # 0.1.0
+
+jobs:
+  suite:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - &source
+        name: The source of this commit
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q --force FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - run: cargo test --release --locked --workspace
+      - run: cd compat && npm ci --ignore-scripts --no-audit --no-fund && npm test
+
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        which: [old, new]
+    steps:
+      - name: Build
+        run: |
+          git init -q .
+          commit=$GITHUB_SHA; [ ${{ matrix.which }} = new ] || commit=$OLD
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$commit"
+          git checkout -q --force FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$commit"
+          cargo build --release --locked -p nadb
+          mkdir out && cp target/release/nadb out/${{ matrix.which }} && sha256sum out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: 'nadb-${{ matrix.which }}', path: out, retention-days: 7 }
+
+  # Twenty parts of not-worse.js on ten machines, the kept DELETEs and ONEOF on one each.
+  answers:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ['0 1', '2 3', '4 5', '6 7', '8 9', '10 11', '12 13', '14 15', '16 17', '18 19', value-order, oneof]
+    steps:
+      - *source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: 'nadb-*', merge-multiple: true, path: bin }
+      - name: MySQL of this throwaway machine, root without a password
+        run: |
+          chmod +x bin/old bin/new; sha256sum bin/*
+          (cd compat && npm ci --ignore-scripts --no-audit --no-fund)
+          sudo systemctl start mysql
+          mysql -uroot -proot -e "ALTER USER root@localhost IDENTIFIED WITH mysql_native_password BY ''; SET GLOBAL sync_binlog = 0; SET GLOBAL innodb_flush_log_at_trx_commit = 0" 2> /dev/null
+          mysql -h127.0.0.1 -uroot -e 'SELECT VERSION(), @@sql_mode, @@time_zone, @@system_time_zone, @@collation_server'
+      - name: Measure
+        env:
+          JOB: ${{ matrix.job }}
+        run: |
+          mkdir out
+          start() { # NAME PORT
+            new=; grep -q -e --new-cluster bin/$1 && new=--new-cluster
+            NADB_CLUSTER="0=D@127.0.0.1:$(($2 + 8)):$(($2 + 9))" nohup bin/$1 serve --id 0 --dir data-$1 --mysql 127.0.0.1:$2 $new > out/$1.log 2>&1 &
+            for i in $(seq 150); do grep -q "MySQL protocol on 127.0.0.1:$2" out/$1.log && return; sleep 0.2; done
+            tail out/$1.log; exit 2
+          }
+          worst=0
+          case $JOB in
+            value-order | oneof)
+              start old 17710; start new 17720
+              script=value-order; [ $JOB = oneof ] && script=oneof-check
+              GATE_REPORT=out/totals.$JOB node compat/$script.js 17710 17720 3306 > out/$JOB.txt 2> out/$JOB.err || worst=$? ;;
+            *)
+              for k in $JOB; do
+                GATE_REPORT=out/totals.$k GATE_PORT=$((17710 + 10 * (k % 2))) GATE_PART=$k/20 node compat/not-worse.js "$PWD/bin/old" "$PWD/bin/new" 3306 > out/part.$k.txt 2> out/part.$k.err & run="$run $!"
+              done
+              for p in $run; do wait $p || { r=$?; [ $r -gt $worst ] && worst=$r; }; done ;;
+          esac
+          for f in out/*.txt; do echo "== $f"; head -c 60000 $f; done
+          [ $worst -lt 2 ] || tail -n 5 out/*.err
+          [ $worst -gt 2 ] && worst=2
+          case $worst in 0) echo "NOT WORSE" ;; 1) echo "WORSE" ;; *) echo "NOT MEASURED: no pass" ;; esac
+          echo "$worst" > "out/exit.${JOB// /-}"
+          exit $worst
+      - name: A name for the results
+        if: always()
+        id: name
+        env:
+          JOB: ${{ matrix.job }}
+        run: echo "name=answers-${JOB// /-}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: '${{ steps.name.outputs.name }}', path: out, retention-days: 30 }
+
+  # One page for everybody: how far from MySQL, before and after.
+  result:
+    needs: answers
+    if: always()
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - *source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: 'answers-*', merge-multiple: true, path: out }
+      - run: |
+          for f in out/exit.*; do echo "${f#out/exit.}: $(cat $f)"; done
+          n=$(ls out/exit.* | wc -l); t=$(ls out/totals.* | grep -cE '\.[0-9]+$')
+          node compat/absolute.js $(ls out/totals.* | grep -v oneof) | tr '|' '\n' | sed 's/^ *//' | tee total.txt
+          { echo "Against MySQL, OLD is 0.1.0, NEW is $GITHUB_SHA"; echo '```'; cat total.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          grep -hE '^(oneof/|WORSE|NOT WORSE)' out/oneof.txt | grep -v '^WORSE' || true
+          [ $n = 12 ] && [ $t = 20 ] || { echo "NOT MEASURED: $n of 12 machines, $t of 20 parts"; exit 2; }
+          worst=$(sort -n out/exit.* | tail -1); echo "worst: $worst"; exit $worst
