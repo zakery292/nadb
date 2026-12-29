@@ -403,7 +403,6 @@ impl Group {
             let (wal, base, log) = Wal::open_with(&m.dir, seg)?;
             snapshot::settle(&m.dir, base)?;
             let fresh = hard.is_none() && log.is_empty() && base.0 == 0;
-            let et = cfg.election_timeout;
             let mut node = if fresh {
                 Node::new(i as NodeId, members, cfg, now, seed)
             } else {
