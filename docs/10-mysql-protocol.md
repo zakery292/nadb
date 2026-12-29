@@ -679,7 +679,7 @@ it is the default: nadb would forget it.
   the rest, as the time zone and the strict modes, from the session it runs in. This is
   set once, at the prepare (`kept.rs`), and nothing changes it later: neither an error
   nor a table that was dropped and made again. That no database was chosen is kept
-  too: such a statement never takes a later one. What a prepared `SET` or `USE` changes
+  too: such a statement never takes a later one. What a prepared `SET` changes
   in the session stays changed.
 - **Refused at the prepare**, as in MySQL: a statement that cannot be read (1064), one
   that needs a database when none is chosen (1046), and one that reads or writes a table
@@ -1188,6 +1188,11 @@ Other than MySQL:
 `mysql.rs`) and count towards the same limits as a driver's prepared
 statements. The text is read at PREPARE (`Conn::prepare`, the same for a driver's) and runs as
 if it had been sent, with every check. PREPARE inside PREPARE: 1295.
+What MySQL prepares in neither way is refused for a driver as well (1295 at the
+prepare): `USE`, `BEGIN`, `START TRANSACTION`, savepoints, `LOCK` and `UNLOCK TABLES`,
+`ALTER VIEW`, `CREATE ROLE`, `CHECK TABLE`, `LOAD DATA`, `SHOW WARNINGS` and more; the
+whole list is asked on both by `compat/parts/unprepared.js`. A program
+sends them as plain text, as to MySQL.
 
 `SET @v = (SELECT ...)` reads its tables as any SELECT, with the account's
 grants. `CREATE [UNIQUE] INDEX` and `DROP INDEX` run as the ALTER TABLE they

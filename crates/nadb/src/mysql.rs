@@ -2015,8 +2015,7 @@ impl Conn {
         let filled = |text: &str| { let at = placeholders(text); bind(text, &at, &[], &vec!["1".to_string(); at.len()], &[]) };
         let filled = filled(&plain);
         let first = filled.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase();
-        // (A driver may prepare the others, which MySQL refuses it too.)
-        if matches!(first.as_str(), "PREPARE" | "EXECUTE" | "DEALLOCATE") || named && matches!(first.as_str(), "USE" | "BEGIN" | "START" | "LOCK" | "UNLOCK") {
+        if crate::kept::never(&plain) {
             return Err((1295, "HY000", "This command is not supported in the prepared statement protocol yet".into()));
         }
         // (Run as a query on information_schema.)
@@ -2034,13 +2033,13 @@ impl Conn {
             Ok(mut s) if s.len() == 1 => match s.remove(0).stmt {
                 Stmt::Other(w) if w == "SET" => var_sets(&filled).into_iter().map(|(_, t)| format!("SELECT ({})", t)).collect(),
                 Stmt::Other(w) if w == "DO" => vec![format!("SELECT {}", filled.trim_start().get(2..).unwrap_or(""))],
-                Stmt::Other(w) if named && !KNOWN.contains(&w.as_str()) && w != "FLUSH" => return Err((1064, "42000", format!("You have an error in your SQL syntax near '{}'", text.chars().take(60).collect::<String>()))),
+                Stmt::Other(w) if !KNOWN.contains(&w.as_str()) && !matches!(w.as_str(), "FLUSH" | "KILL" | "START" | "STOP") => return Err((1064, "42000", format!("You have an error in your SQL syntax near '{}'", text.chars().take(60).collect::<String>()))),
                 st => {
                     self.all_there(&st)?;
                     Vec::new()
                 }
             },
-            Ok(s) if s.is_empty() && !named => return Err((1065, "42000", "Query was empty".into())),
+            Ok(s) if s.is_empty() => return Err((1065, "42000", "Query was empty".into())),
             Ok(_) => return Err((1064, "42000", "You have an error in your SQL syntax: PREPARE takes one statement".into())),
             // (An account statement is read elsewhere, and more of those that
             // come with the protocol's own command.)
