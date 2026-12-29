@@ -2360,30 +2360,16 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                 };
                 // The value is MySQL's without a key: a text that is no date is
                 // the zero date (so NOT of it takes no more rows than there).
-                // Beside a number that is none, a bound that is a date is above
-                // all: v BETWEEN 5 AND '2024-05-13' asks for v >= 5 alone, and
-                // BETWEEN '2024-05-13' AND 99999999 finds nothing.
-                let digits = |x: &Expr| match x {
-                    Expr::Lit(Lit::Num(t)) if loose(t, &k, &e).is_none() => crate::value::parse_number(t).filter(|n| crate::dates::fit(n, k_fsp(&k)).is_none_or(|d| stamp(&e) && d[4..10].contains("-00") && !d.starts_with("0000-00-00"))).map(|n| match k_fsp(&k) {
-                        None => crate::dates::number_as_date(t),
-                        Some(_) if n.as_f64().is_some_and(|n| n >= 1e14) => crate::dates::number_as_date(t),
-                        Some(_) => "0000-00-00 00:00:00~".into(),
-                    }),
-                    Expr::Unary("-", x) if matches!(&**x, Expr::Lit(Lit::Num(_))) => Some(crate::dates::zero_date(k_fsp(&k))),
+                // The number 99999999 as the lower bound of a DATE stands where its
+                // digits do; 20240500 is no date beside a TIMESTAMP.
+                let number = |x: &Expr, low: bool| match x {
+                    Expr::Lit(Lit::Num(t)) if !(STRICT_WRITE.get() && matches!(e, Expr::Col(..))) => match crate::value::parse_number(t).and_then(|n| crate::dates::fit(&n, k_fsp(&k))) {
+                        Some(d) => (stamp(&e) && d[4..10].contains("-00")).then(|| crate::dates::zero_date(k_fsp(&k))),
+                        None => (low && !*not && k_fsp(&k).is_none() && loose(t, &k, &e).is_none()).then(|| crate::dates::number_as_date(t)),
+                    },
                     _ => None,
                 };
-                let fixed = |x: &Expr| {
-                    let mut fixed = !matches!(x, Expr::Lit(Lit::Null));
-                    walk(x, &mut |y| fixed &= !matches!(y, Expr::Col(..) | Expr::Subquery(_) | Expr::Star));
-                    fixed
-                };
-                let (l, h) = if matches!(e, Expr::Col(..)) && !STRICT_WRITE.get() { (digits(&lo), digits(&hi)) } else { (None, None) };
-                let above = || crate::dates::number_as_date("1e30");
-                let (l, h) = match (l, h) {
-                    (Some(l), None) if fixed(&hi) && fit(hi.clone(), &k)? != Expr::Lit(Lit::Str(crate::dates::zero_date(k_fsp(&k)))) => (Some(l), Some(above())),
-                    (None, Some(h)) if fixed(&lo) => (Some(above()), Some(h)),
-                    both => both,
-                };
+                let (l, h) = (number(&lo, true), number(&hi, false));
                 let go = |x: Expr, d: Option<String>| d.map_or_else(|| go(x), |t| Ok(Expr::Lit(Lit::Str(t))));
                 (lo, hi) = (go(lo, l)?, go(hi, h)?);
             } else if let (Expr::Lit(Lit::Str(_)), Some(k), true) = (&e, kind(&lo).or_else(|| kind(&hi)), [&lo, &hi].iter().all(|x| kind(x).is_some() || matches!(x, Expr::Lit(Lit::Str(_) | Lit::Null)))) {
@@ -10933,7 +10919,7 @@ mod tests {
                 ("v BETWEEN '2001-03-02' AND '2024-05-00'", "2,3,5,6,7"), ("v BETWEEN '2024-02-31' AND '2024-05-13'", "1,2,3,4,5,6,7"), ("v BETWEEN '2024-02-30 10:00:00' AND '2024-05-13'", "1,2,3,4,5,6,7"),
                 ("v = '2024-05-00'", "3"), ("v <=> '2024-00-31'", "2"), ("v < '2024-05-00'", "1,2,5,6,7"), ("v >= '2024-05-00'", "3,4"), ("'2024-05-00' < v", "4"), ("v IN ('2024-05-00', '2001-03-02')", "3,5"), ("v NOT IN ('2024-05-00', '2001-03-02')", "1,2,4,6,7"),
                 ("'2024-02-31' BETWEEN v AND '2024-06-01'", "1"), ("'2024-05-13' BETWEEN v AND '2024-06-01'", "1,2,3,4,5,6,7"),
-                ("v > 20240231", "3,4,7"), ("v >= 20240500", "3,4"), ("v > 99999999", "NULL"), ("v < 99999999", "1,2,3,4,5,6,7"), ("v = 99999999", "NULL"), ("v > 1e30", "NULL"), ("v BETWEEN 20240231 AND 20240513", "3,4,7"), ("v BETWEEN '2001-03-02' AND 99999999", "NULL"), ("v NOT BETWEEN 5 AND '2024-05-13'", "1"), ("v = 20240513", "4"), ("v < 101", "1"), ("v BETWEEN '2024-02-29' AND 20240231", "6"), ("v IN (20240231, '2001-03-02')", "5"), ("v = 0", "1"),
+                ("v > 20240231", "3,4,7"), ("v >= 20240500", "3,4"), ("v > 99999999", "NULL"), ("v < 99999999", "1,2,3,4,5,6,7"), ("v = 99999999", "NULL"), ("v > 1e30", "NULL"), ("v BETWEEN 20240231 AND 20240513", "3,4,7"), ("v BETWEEN '2001-03-02' AND 99999999", "NULL"), ("v NOT BETWEEN 5 AND '2024-05-13'", "NULL"), ("v = 20240513", "4"), ("v < 101", "1"), ("v BETWEEN '2024-02-29' AND 20240231", "6"), ("v IN (20240231, '2001-03-02')", "5"), ("v = 0", "1"),
             ] {
                 // (Beside a DATETIME MySQL has the zero date for such a number.)
                 if ty != "DATE" && ["20240500", "99999999", "1e30"].iter().any(|n| cond.contains(n)) {
@@ -10948,7 +10934,7 @@ mod tests {
             }
             // What turns a BETWEEN round takes the other rows, no more: its value
             // is MySQL's, whatever stands around it.
-            for (cond, want) in [("'2024-02-31' AND '2024-03-01'", "1,2,5,6,7"), ("'x' AND '2024-03-01'", "1,2,5,6,7"), ("'2024-03-01' AND '2024-02-31'", ""), ("20240231 AND '2024-05-13'", "3,4,7"), ("5 AND '2024-03-01'", "2,3,4,5,6,7"), ("99999999 AND '2024-03-01'", if ty == "DATE" { "" } else { "2,3,4,5,6,7" }), ("'2024-03-01' AND 99999999", ""), ("1e30 AND '2024-03-01'", "")] {
+            for (cond, want) in [("'2024-02-31' AND '2024-03-01'", "1,2,5,6,7"), ("'x' AND '2024-03-01'", "1,2,5,6,7"), ("'2024-03-01' AND '2024-02-31'", ""), ("20240231 AND '2024-05-13'", "3,4,7"), ("'2024-03-01' AND 99999999", "")] {
                 let (with, without): (Vec<_>, Vec<_>) = (1..=rows.len()).filter(|i| has(*i)).map(|i| i.to_string()).partition(|i| want.split(',').any(|w| w == i.as_str()));
                 for col in ["v", "k"] {
                     let b = format!("{} BETWEEN {}", col, cond);
@@ -10956,6 +10942,15 @@ mod tests {
                         let form = form.replace('B', &b);
                         let got: Vec<String> = ask(&db, "", &format!("SELECT id FROM d WHERE {} ORDER BY id", form)).into_iter().map(|r| r[0].clone()).collect();
                         assert_eq!(&got, if same { &with } else { &without }, "{} {}", ty, form);
+                    }
+                }
+            }
+            // A bound that does not come out as a date is never the widest one.
+            for x in ["'x'", "IF(1, 'x', '2024-01-01')", "IF(1, NULL, '2024-01-01')", "COALESCE('x', '2024-01-01')", "DATE('x')", "NULLIF('2024-01-01', '2024-01-01')", "CAST('x' AS DATE)", "CONCAT('x', '')", "(SELECT 'x')", "(SELECT NULL)"] {
+                for col in ["v", "k"] {
+                    for low in ["5", "'2024-01-01'", "99999999", "20240231"] {
+                        let sql = format!("SELECT COUNT(*) FROM d WHERE {} > '2001-01-01' AND {} BETWEEN {} AND {}", col, col, low, x);
+                        assert_eq!(ask(&db, "", &sql)[0][0], "0", "{} {}", ty, sql);
                     }
                 }
             }

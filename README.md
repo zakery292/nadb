@@ -104,6 +104,8 @@ reads everything, passwords for the console included (docs/06, part 6).
   `v = '2024-00-31'` was refused with 1525 there and finds the row now.
   One difference is left, without a STRICT mode: `'2024-02-31'` as a lower bound is `0000-00-00`, as in MySQL without a
   key; by a key MySQL takes its digits, so a `DELETE ... WHERE k BETWEEN '2024-02-31' AND ...` takes more here.
+  And from a number that is no date to a date, `v BETWEEN 5 AND '2024-05-13'`, MySQL asks for `v >= 5` alone, nadb for
+  both: `BETWEEN` takes fewer rows here, and so `NOT (v BETWEEN 5 AND ...)` more. In a STRICT mode a write refuses it.
 - **`ALTER VIEW` in versions older than this one can let people read what they have no right to.** It forgot
   `SQL SECURITY INVOKER` and the `DEFINER` of the view: from then on everyone who may read the view read with the
   rights of whoever altered it. Fixed: it keeps both, as in MySQL. The upgrade does not repair a view that was altered
