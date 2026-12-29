@@ -112,7 +112,7 @@ mod tests {
         assert_eq!((ids.make(&mut counter, 9, &tiny), counter), (Ok(126), 127));
         assert!(ids.make(&mut counter, 9, &tiny).is_ok_and(|id| id == 127) && ids.make(&mut counter, 9, &tiny).is_err());
         assert_eq!(Ids::default().make(&mut counter, 1, &tiny), Ok(127));
-        assert!(Ids::default().make(&mut u64::MAX, 1, &Kind::Int { bits: 64, unsigned: true }).is_err());
+        assert!(Ids::default().make(&mut { u64::MAX }, 1, &Kind::Int { bits: 64, unsigned: true }).is_err());
         assert_eq!(most(&Kind::Int { bits: 64, unsigned: false }), i64::MAX as u64);
     }
 }
