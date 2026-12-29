@@ -46,6 +46,14 @@ async function run(server, one) {
   return out;
 }
 const brief = (t) => t.replace(/^(ERROR \d+).*/s, '$1'); // the number is compared, the wording is only shown
+const whose = (one) => (one.claim === 'same' ? 'the same on both' : one.wrong === 'mysql' ? 'they differ: MySQL is wrong' : 'they differ: a fault of nadb, open');
+// One line for each receipt: the step that tells them apart, or the last one.
+function table(found) {
+  return '| What | Result | The step that shows it | nadb | MySQL |\n|---|---|---|---|---|\n' + found.map(([name, one, got, link]) => {
+    const apart = got.nadb.findIndex((x, i) => brief(x) !== brief(got.mysql[i])), i = apart < 0 ? one.steps.length - 1 : apart, [, a, b] = one.steps[i];
+    return `| ${link ? `[${one.title}](${name}.md)` : one.title} | ${whose(one)} | \`${cell(a.startsWith('execute ') ? a + ' ' + JSON.stringify(b) : a)}\` | ${cell(got.nadb[i])} | ${cell(got.mysql[i])} |`;
+  }).join('\n') + '\n';
+}
 const cell = (t) => t.replace(/\|/g, '\\|').replace(/\n/g, ' ');
 
 (async () => {
@@ -53,9 +61,11 @@ const cell = (t) => t.replace(/\|/g, '\\|').replace(/\n/g, ' ');
   for (const s of ['nadb', 'mysql']) { const c = await mysql.createConnection(servers[s]); version[s] = (await c.query('SELECT VERSION() v'))[0][0].v; c.destroy(); }
   if (/nadb/i.test(version.mysql) || !/^8\./.test(version.mysql)) throw new Error('the second server is no MySQL 8: ' + version.mysql);
   let bad = 0;
+  const seen = [];
   for (const [name, one] of Object.entries(cases)) {
     if (opt('--only') && opt('--only') !== name) continue;
     const got = { nadb: await run('nadb', one), mysql: await run('mysql', one) };
+    seen.push([name, one, got, false]);
     const differ = got.nadb.map((x, i) => (brief(x) === brief(got.mysql[i]) ? null : i + 1)).filter(Boolean);
     const same = one.claim === 'same';
     if (same === differ.length > 0) { bad++; console.log(`CLAIM IS FALSE ${name}: said "${one.claim}", steps that differ: ${differ.join(', ') || 'none'}`); }
@@ -64,7 +74,7 @@ const cell = (t) => t.replace(/\|/g, '\\|').replace(/\n/g, ' ');
       if (same === differ.length > 0) continue;
       const how = { nadb_built_from: opt('--write'), mysql: version.mysql, made: new Date().toISOString().slice(0, 16) + 'Z' };
       fs.writeFileSync(file, JSON.stringify({ claim: one.claim, ...how, steps: one.steps, ...got }, null, 1) + '\n');
-      fs.writeFileSync(page, `# ${one.title}\n\n${one.why}\n\n**Claim: ${same ? 'nadb and MySQL answer the same.' : 'the two differ, and nadb means to.'}** Steps that differ: ${differ.join(', ') || 'none'}.\n\nMySQL ${how.mysql}, nadb built from ${how.nadb_built_from}, ${how.made}. Made by \`compat/receipts.js\`, not by hand.\n\n` +
+      fs.writeFileSync(page, `# ${one.title}\n\n${one.why}\n\n**Claim: ${whose(one)}.** Steps that differ: ${differ.join(', ') || 'none'}.\n\nMySQL ${how.mysql}, nadb built from ${how.nadb_built_from}, ${how.made}. Made by \`compat/receipts.js\`, not by hand.\n\n` +
         '| | Session | Sent | nadb | MySQL |\n|---|---|---|---|---|\n' + one.steps.map(([s, a, b], i) => `| ${i + 1} | ${s} | \`${cell(a.startsWith('execute ') ? a + ' ' + JSON.stringify(b) : a + (b ? ': ' + b : ''))}\` | ${cell(got.nadb[i])} | ${cell(got.mysql[i])} |`).join('\n') + '\n' + (one.docs ? `\nMySQL's manual: ${one.docs}\n` : "\nWe have not found this in MySQL's manual; the proof is the run above.\n"));
       console.log('written ', name);
     } else {
@@ -75,5 +85,11 @@ const cell = (t) => t.replace(/\|/g, '\\|').replace(/\n/g, ' ');
       if (ok) console.log('ok      ', name); else bad++;
     }
   }
+  if (opt('--write')) {
+    const all = Object.entries(cases).filter(([n]) => fs.existsSync(path.join(dir, n + '.json'))).map(([n, one]) => [n, one, JSON.parse(fs.readFileSync(path.join(dir, n + '.json'))), true]);
+    fs.writeFileSync(path.join(dir, 'README.md'), '# nadb beside MySQL: the receipts\n\nEach line was run on both databases by `compat/receipts.js`; nobody typed the answers. A line opens every step of its run.\n\n' + table(all));
+  }
+  // On GitHub: the same table on the page of the run, with the answers of that run.
+  if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Receipts: nadb beside MySQL ${version.mysql}\n\n${bad ? `**${bad} NOT as on file, see the log.**` : 'All as on file.'}\n\n` + table(seen));
   process.exit(bad ? 1 : 0);
 })().catch((e) => { console.error(e.message); process.exit(2); });

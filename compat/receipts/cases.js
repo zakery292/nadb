@@ -1,4 +1,5 @@
-// The cases of compat/receipts.js. claim: 'same' = nadb and MySQL answer alike; 'differs' = they do not, on purpose.
+// The cases of compat/receipts.js. claim: 'same' = nadb and MySQL answer alike; 'differs' = they do not, by a fault of nadb, or with
+// wrong: 'mysql' by one of MySQL.
 const kept = (change) => [
   ['A', 'CREATE TABLE t (id INT PRIMARY KEY, v INT, hit INT)'], ['A', 'INSERT INTO t VALUES (1, 7, 0), (2, 8, 0)'],
   ['A', 'prepare find', 'SELECT id FROM t WHERE v = ? ORDER BY id'], ['A', 'prepare mark', 'UPDATE t SET hit = hit + 1 WHERE v = ?'],

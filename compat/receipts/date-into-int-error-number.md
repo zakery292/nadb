@@ -2,9 +2,9 @@
 
 Both refuse and change nothing. nadb says 1265, MySQL 1264. A fault of nadb, small and open.
 
-**Claim: the two differ, and nadb means to.** Steps that differ: 4.
+**Claim: they differ: a fault of nadb, open.** Steps that differ: 4.
 
-MySQL 8.0.45, nadb built from commit dfed6df (same program code as b39b0e7), 2026-12-28T23:10Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.45, nadb built from commit dfed6df (same program code as b39b0e7), 2026-12-29T00:06Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

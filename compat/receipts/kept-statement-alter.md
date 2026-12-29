@@ -2,9 +2,9 @@
 
 Prepared against an INT column, `v = ?` with the text 007 goes on comparing as a number when the column has become text: it finds and CHANGES the row with 7 as well as the one with 007. The same text sent as a plain statement finds only 007. A reviewer reported this as silent corruption by nadb.
 
-**Claim: nadb and MySQL answer the same.** Steps that differ: none.
+**Claim: the same on both.** Steps that differ: none.
 
-MySQL 8.0.45, nadb built from commit dfed6df (same program code as b39b0e7), 2026-12-28T23:10Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.45, nadb built from commit dfed6df (same program code as b39b0e7), 2026-12-29T00:06Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
