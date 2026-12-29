@@ -52,6 +52,10 @@ reads everything, passwords for the console included (docs/06, part 6).
   is no number. With `<>` and `NOT IN` it takes too few rows. Until it is repaired give both the same type: `IFNULL(name, '0')`
   or `COALESCE(name, CAST(i AS CHAR))` are right. With a parameter, `IF(g = 1, ?, i)`, it happens after a change of the table;
   without one such an `IF` finds too little with `LIKE` and `REGEXP`. Found 29 December 2026, being fixed.
+- **If a background thread of the store fails, the node does not notice.** Should the thread that writes tables to disk, merges
+  files or writes the list of files end by an error inside it, the node goes on without a word: it confirms writes, which are in its log, and
+  after some time a write can hang. We have not seen such an error; we made one on purpose. A node that hangs so must be killed
+  and started again. Found 29 December 2026, the repair is written: the node will stop and say why.
 - **At `default`, two crashes shortly after each other can cost the last confirmed writes, even if the third node has them on
   its disk.** A `default` write is confirmed when two nodes hold it, and promises to survive one failure. If two of three crash
   within moments, come back, and hear each other but not the third (a bad network just then), they go on without it, and it drops
