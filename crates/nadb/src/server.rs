@@ -206,8 +206,8 @@ pub fn serve(opts: ServeOpts) -> ! {
         look();
     }
     disk::create_dir_all(&opts.dir).and_then(|_| disk::sync_parent(&opts.dir)).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
-    // (Another one that runs here keeps its file.)
-    let _one = crate::logtool::alone(&opts.dir).unwrap_or_else(|e| die(&e));
+    // A killed node may still be closing its files when its replacement starts.
+    let _one = crate::logtool::alone(&opts.dir, Duration::from_secs(10)).unwrap_or_else(|e| die(&e));
     let seen = look();
     for (what, addr) in [("peer port", Some(format!("{ip}:{}", me.peer_port))), ("client port", Some(format!("{ip}:{}", me.client_port))), ("http", opts.http.clone()), ("the MySQL port", opts.mysql.clone())] {
         if let Some(Err(e)) = addr.as_deref().map(TcpListener::bind) {

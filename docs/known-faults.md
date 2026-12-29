@@ -50,7 +50,8 @@ holds it. The differences from MySQL with their proof are in [`receipts`](../com
   up to 37 seconds until the first write.
 - **A node started within moments of a `kill -9` can refuse to start:** `a node is running with ...`. The old process has not let go of its
   files yet. New in 0.1.0; seen once in our Jepsen runs, two nodes stayed down. As a service it is started again after 2 seconds; with a
-  script of your own, wait until the old process is gone, or try again. The repair comes with the next version.
+  script of your own, wait until the old process is gone, or try again. In the development version, `nadb serve` logs the wait once
+  and retries for up to 10 seconds. If the directory is still locked it refuses to start. `nadb log cut` still refuses at once.
 
 Jepsen's tests are run by us; this is not a review by the Jepsen company. The records will be
 attached to each release.

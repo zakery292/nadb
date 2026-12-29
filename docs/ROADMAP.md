@@ -34,7 +34,7 @@ environment before H is complete. Speed (P) is good enough for S and goes on bes
 | ✅ B4 | SQL: joins (also in brackets), subqueries, derived tables, UNION, grouping, foreign keys, collations, dates | 08, 10 |
 | ✅ B4a | Texts are stored in MySQL's order and with its equality for every accepted collation, so ORDER BY, ranges, LIKE 'x%', UNIQUE and joins on texts use the index; the order has a number, and data of another number is refused | 08 |
 | ✅ B4b | Writes without STRICT, as in MySQL (a dump turns it off) | 10 |
-| ✅ B4c | Restarts: a witness and a cleanly stopped node vote at once; a crashed data node waits only for one that may know more | 02 |
+| ✅ B4c | Restarts: a witness and a cleanly stopped node vote at once; a crashed data node waits only for one that may know more. Before opening the files, `serve` allows up to 10 s for a killed process to release the directory lock (`scripts/lock-wait-test.py`) | 02 |
 | ✅ B5 | MySQL protocol, prepared statements, transactions (MySQL's REPEATABLE READ unless one asks for another level; SERIALIZABLE checks all that was read), `ALTER TABLE` (main forms) | 10 |
 | ✅ B6 | Accounts, password login and table grants on the MySQL port | 06, 10 |
 | ✅ B7 | Scans, filters and grouping on several threads within a CPU budget; memory budgets; a node outlives a shortage of threads | 08 |

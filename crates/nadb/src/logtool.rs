@@ -2,7 +2,7 @@
 //! entries that nobody has any more (docs/02-write-path.md, 5).
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nadb_core::{Index, NodeKind};
 use nadb_store::disk;
@@ -13,13 +13,28 @@ use crate::{field, parts, request_wait, wal};
 pub const RUNNING: &str = "running.lock";
 
 /// Held as long as a node or this tool works on `dir`.
-pub fn alone(dir: &Path) -> Result<std::fs::File, String> {
+pub fn alone(dir: &Path, wait: Duration) -> Result<std::fs::File, String> {
     let at = dir.join(RUNNING);
-    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&at).map_err(|e| format!("{}: {}", at.display(), e))?;
-    match f.try_lock() {
-        Ok(()) => Ok(f),
-        Err(std::fs::TryLockError::WouldBlock) => Err(format!("a node is running with {}", dir.display())),
-        Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {}", at.display(), e)),
+    let start = Instant::now();
+    let mut told = false;
+    loop {
+        // A refused start can remove a lock file it made. Reopen by name
+        // after sleeping so we do not take a lock on a file that is gone.
+        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&at).map_err(|e| format!("{}: {}", at.display(), e))?;
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {}", at.display(), e)),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+        }
+        let left = wait.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err(format!("a node is running with {}", dir.display()));
+        }
+        if !told {
+            eprintln!("nadb: waiting for the lock on {} (up to {} s)", dir.display(), wait.as_secs());
+            told = true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
     }
 }
 
@@ -70,7 +85,7 @@ pub fn cut(dir: &Path, range: &str) -> Result<String, String> {
             return Err(format!("run this as the user whose {} is (for the service: sudo -u nadb nadb log cut ...)", dir.display()));
         }
     }
-    let _one = alone(dir)?;
+    let _one = alone(dir, Duration::ZERO)?;
     // (A log that is gone can be given up; without the rest there is no node.)
     let gone = parts::parts(&dir.into()).map_err(err)?.map_or(Vec::new(), |p| p.gone);
     let mut rest: Vec<String> = gone.into_iter().filter(|g| !g.starts_with("wal")).collect();
@@ -193,7 +208,7 @@ mod tests {
             assert!(cut(&d, no).is_err(), "{no}");
             assert_eq!(std::fs::read(&seg).unwrap(), b);
         }
-        let running = alone(&d).unwrap();
+        let running = alone(&d, Duration::ZERO).unwrap();
         assert!(cut(&d, "8..9").unwrap_err().contains("running"));
         drop(running);
         cut(&d, "8..9").unwrap();
