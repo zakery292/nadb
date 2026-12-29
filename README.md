@@ -82,6 +82,8 @@ reads everything, passwords for the console included (docs/06, part 6).
   `DELETE FROM t WHERE IF(g = 1, 'b-7', i) = 0`, with `i` a number, takes the text as 0 and deletes; MySQL in strict mode,
   its default, refuses the statement (1292). And without strict mode a prepared `DELETE FROM t WHERE d <=> ?`, with `d` a
   date and a text that is no date, deletes the rows where `d` is NULL; MySQL deletes none. Found 29 December 2026.
+- **A negative number beside a `DATE` or `DATETIME` is taken for `0000-00-00`.** Without strict mode
+  `DELETE FROM t WHERE d <= -1` deletes the rows with that date, MySQL none. In strict mode it is refused, as in MySQL.
 - **A change of any table can make a prepared statement write or delete other rows.** If some table is made, altered or
   dropped between its prepare and its run, also one it does not name, a parameter inside `COALESCE`, `IF` or `LEAST` is
   taken as it was sent and not in the type MySQL gives it. `DELETE ... WHERE COALESCE(d, ?) = '2024-05-06'` given
