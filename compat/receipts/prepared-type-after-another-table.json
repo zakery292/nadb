@@ -1,0 +1,52 @@
+{
+ "claim": "same",
+ "nadb_built_from": "try",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T07:08Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, d DATE)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, '2024-05-05'), (2, NULL)"
+  ],
+  [
+   "A",
+   "prepare del",
+   "DELETE FROM t WHERE COALESCE(d, ?) = '2024-05-06'"
+  ],
+  [
+   "B",
+   "CREATE TABLE u (id INT)"
+  ],
+  [
+   "A",
+   "execute del",
+   [
+    "2024-5-6"
+   ]
+  ],
+  [
+   "A",
+   "SELECT id FROM t ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 2 row(s)",
+  "ok",
+  "ok",
+  "ok, 1 row(s)",
+  "1"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 2 row(s)",
+  "ok",
+  "ok",
+  "ok, 1 row(s)",
+  "1"
+ ]
+}

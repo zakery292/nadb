@@ -148,8 +148,16 @@ impl Typed {
     /// other rows.
     pub fn first(&mut self, index: u64, sql: &str, at: &[usize], places: &[super::Place], db: &str, own: &Own) -> Result<(), &'static str> {
         let Some((_, home)) = crate::direct::HOME.get() else { return Ok(()) };
-        crate::server::DEFINED.fetch_max(index, std::sync::atomic::Ordering::AcqRel);
-        self.look(home, sql, at, places, db, own).map(|_| ())
+        // (Asked for again: a statement of another connection that waited in
+        // vain takes the mark away, and a catalog from before would do.)
+        for _ in 0..20 {
+            crate::server::DEFINED.fetch_max(index, std::sync::atomic::Ordering::AcqRel);
+            if self.look(home, sql, at, places, db, own)?.0 >= index {
+                return Ok(());
+            }
+            self.of = None;
+        }
+        Err(BEHIND)
     }
 
     /// `lits` as they are written for `sql`, whose parameters stand at `at`.

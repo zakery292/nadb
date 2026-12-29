@@ -63,22 +63,21 @@ reads everything, passwords for the console included (docs/06, part 6).
 - **`nadb restore` passes over `SET sql_mode` in a file.** With `NO_BACKSLASH_ESCAPES` a text with a backslash is
   stored changed, and the report still says "identical": that word means "as nadb read the file". What `mysqldump`
   writes by itself is not hit; files made or changed by hand can be. Found 29 December 2026, being fixed.
-- **A prepared statement after `USE` runs in the new database.** MySQL keeps the one it was
-  prepared in. Only a program that changes its database and goes on with statements prepared
-  before is hit, but its writes go to the wrong tables. The fix is written and being tested.
 - **Change no tables while the nodes run different versions.** A following node older than 29 December 2026 types a
   prepared statement by the columns before the change: `v = ?` with `007` also finds, updates and deletes the row with `7`.
-- **A change of any table can make a prepared statement write or delete other rows.** If some table is made, altered or
-  dropped between its prepare and its run, also one it does not name, a parameter inside `COALESCE`, `IF` or `LEAST` is
-  taken as it was sent and not in the type MySQL gives it. `DELETE ... WHERE COALESCE(d, ?) = '2024-05-06'` given
-  `2024-5-6` deleted nothing, MySQL 4 rows; `DELETE ... WHERE IF(g = 1, ?, i) = 0` given `b-7` deleted 4 rows, MySQL
-  refuses it. A parameter compared with a column directly (`s = ?`, `i < ?`, `s IN (?, ?)`) was right in our tests,
-  and so was every one with no change of a table in between. Until the fix is out, change no tables while programs with
-  prepared statements run. Found 29 December 2026; the fix is written and being tested.
-- **After a change of a column's type, a prepared statement can write other rows.** One that was prepared before
-  through a view and failed in between, because the column was gone for a moment (error 1356), can run on another node by the old type:
-  `DELETE ... WHERE v <> ?` with `'007'` also deleted the row with `7`. Shown only for a view, and only in this
-  order. The fix is written and being checked.
+- **What a prepared statement works out from a parameter can be stored as another text than in MySQL.** Of 3,332
+  prepared statements (`COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST`, `+` of a column of each kind and a parameter) 415
+  answer or store something else; in 305 of them only zeros at the end differ. `UPDATE t SET o = n + ?`, a `DECIMAL` given
+  `1.50`, puts `9.000000000000000000000000000000` into the text column `o`, MySQL `9.00`; in a number column it is
+  right. The other 110 are other values, most of them with `TIME`: `WHERE IF(g = 1, ?, n) = '2024-05-06'` given
+  `2024-5-6` finds a row in MySQL and none here. No change of a table is needed for it. Found 29 December 2026, next to be fixed.
+- **Versions older than this one can write other rows with a prepared statement.** Three ways, all fixed. If any table
+  was made, altered or dropped between its prepare and its run, a parameter inside `COALESCE`, `IF` or `LEAST` was taken
+  as it was sent: `DELETE ... WHERE COALESCE(d, ?) = '2024-05-06'` given `2024-5-6` deleted nothing, MySQL 4 rows, and
+  `DELETE ... WHERE IF(g = 1, ?, i) = 0` given `b-7` deleted 4 rows, MySQL refuses it. After `USE` it ran in the new
+  database and not in the one it was prepared in. And one prepared through a view, whose column was then made a
+  `VARCHAR`, gone for a moment and back, could compare texts and not numbers on a node that follows: `v <> ?` with `'007'`
+  also deleted the row with `7`. What was written so stays: look at such rows if tables changed while programs ran.
 - **Versions before 29 December 2026 lost the keys on `a` in `ALTER TABLE t DROP COLUMN a, ADD COLUMN a ...`,** a
   `UNIQUE` one too, and duplicates were stored from then on. Fixed, but a lost key does not come back by itself:
   how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".

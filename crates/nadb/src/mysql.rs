@@ -1920,7 +1920,7 @@ impl Conn {
 
     /// PREPARE name FROM 'text' | @v, EXECUTE name [USING @a, ...] and
     /// DEALLOCATE | DROP PREPARE name. Some(text): run this. None: not one.
-    fn named_stmt(&mut self, w: &str, sql: &str) -> Result<Option<Option<(String, Kept)>>, (u16, &'static str, String)> {
+    fn named_stmt(&mut self, w: &str, sql: &str) -> Result<Option<Option<(String, Kept, String)>>, (u16, &'static str, String)> {
         use nadb_sql::lexer::Tok;
         let syntax = || (1064, "42000", format!("You have an error in your SQL syntax: {} name{}", if w == "DROP" { "DROP PREPARE" } else if w == "DEALLOCATE" { "DEALLOCATE PREPARE" } else { w }, match w { "PREPARE" => " FROM 'statement' | @variable", "EXECUTE" => " [USING @variable, ...]", _ => "" }));
         let toks = nadb_sql::lexer::tokenize(sql).map_err(|_| syntax())?;
@@ -1988,7 +1988,7 @@ impl Conn {
                     vals = kept(&places, &sent, typed.literals(text, &at, &places, of.db(), &self.temps, &sent, lits).map_err(|e| (1205, "HY000", e.to_string()))?);
                     self.typed_at = typed.at;
                 }
-                Ok(Some(Some((bind(text, &at, &places, &vals, &typed.titles), of.clone()))))
+                Ok(Some(Some((bind(text, &at, &places, &vals, &typed.titles), of.clone(), key))))
             }
             _ => {
                 if t.next().is_some() {
@@ -2095,7 +2095,14 @@ impl Conn {
     /// The log entry that last changed a table, by the Peacekeeper.
     fn tables_at(&mut self) -> Result<u64, (u16, &'static str, String)> {
         // (Nothing was to run: another try does no harm.)
-        self.sql.tables_at().map_err(|ans| (1205, "HY000", crate::field(&ans, "detail").unwrap_or("the Peacekeeper did not answer").to_string()))
+        // (Nor do its words fit: "may or may not have run" is of a statement.)
+        self.sql.tables_at().map_err(|ans| {
+            let why = match crate::field(&ans, "error") {
+                Some("no_peacekeeper") => crate::field(&ans, "detail").unwrap_or(""),
+                _ => "the Peacekeeper did not answer in time",
+            };
+            (1205, "HY000", format!("nothing was done, try again: the last change to a table is not known ({})", why))
+        })
     }
 
     /// `sql` with its calls of the lock functions (GET_LOCK ...) made, and
@@ -2955,9 +2962,9 @@ impl Conn {
                                             let of = st.of.clone();
                                             self.refused = 0;
                                             self.as_prepared(of, |c| c.query(&sql, Some(())));
-                                            let (again, unknown) = (self.typed_again(), matches!(self.refused, 1054 | 1146 | 1222 | 1271 | 1356));
-                                            if n > 0 && (again || unknown || self.refused == 1525) {
-                                                self.stmts.entry(id).and_modify(|st| st.typed.undo(unknown));
+                                            let (again, undo) = self.ran_with();
+                                            if let (Some(unknown), Some(st)) = (undo, self.stmts.get_mut(&id)) {
+                                                st.typed.undo(unknown);
                                             }
                                             if !again {
                                                 break;
@@ -3244,6 +3251,13 @@ impl Conn {
         Ok(typed)
     }
 
+    /// After an execution: is it sent again, and do its values leave nothing
+    /// behind (`Typed::undo`)?
+    fn ran_with(&mut self) -> (bool, Option<bool>) {
+        let (again, unknown) = (self.typed_again(), matches!(self.refused, 1054 | 1146 | 1222 | 1271 | 1356));
+        (again, (again || unknown || self.refused == 1525).then_some(unknown))
+    }
+
     /// Was its statement sent back because a table changed since its
     /// parameters were typed? (It was prepared before the change, so they
     /// keep the types they have, as in MySQL.) Then this node waits for that
@@ -3351,9 +3365,14 @@ impl Conn {
                     self.ok(0, 0, more, "");
                     return true;
                 }
-                Ok(Some(Some((text, of)))) => {
+                Ok(Some(Some((text, of, key)))) => {
+                    self.refused = 0;
                     let ok = self.as_prepared(of, |c| c.one_inner(&text, binary, more));
-                    return if self.typed_again() { self.one_inner(sql, binary, more) } else { ok };
+                    let (again, undo) = self.ran_with();
+                    if let (Some(unknown), Some((typed, _))) = (undo, self.named.get_mut(&key)) {
+                        typed.undo(unknown);
+                    }
+                    return if again { self.one_inner(sql, binary, more) } else { ok };
                 }
                 Err((code, state, msg)) => {
                     self.err(code, state, &msg);

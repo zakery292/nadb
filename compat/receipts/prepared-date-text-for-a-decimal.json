@@ -1,0 +1,46 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "try",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T07:09Z",
+ "steps": [
+  [
+   "A",
+   "SET sql_mode = ''"
+  ],
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, g INT, n DECIMAL(8,2))"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, 1, 7.5), (2, 2, 7.5)"
+  ],
+  [
+   "A",
+   "prepare find",
+   "SELECT id FROM t WHERE IF(g = 1, ?, n) = '2024-05-06' ORDER BY id"
+  ],
+  [
+   "A",
+   "execute find",
+   [
+    "2024-5-6"
+   ]
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok",
+  "ok, 2 row(s)",
+  "ok",
+  "(no rows)"
+ ],
+ "mysql": [
+  "ok",
+  "ok",
+  "ok, 2 row(s)",
+  "ok",
+  "1"
+ ]
+}

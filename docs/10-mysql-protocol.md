@@ -749,10 +749,12 @@ MySQL. Prepared beside an INT, `v = ?` with the text '007' still finds both '7'
 and '007', and an UPDATE or DELETE writes both, after `ALTER TABLE ... MODIFY v
 VARCHAR(16)`, and also when the table was dropped and made again or another
 was renamed into its place, on the table itself and through views. Prepare the
-statement again after such a change and it finds only '007'. Three things
+statement again after such a change and it finds only '007'. Four things
 move the type on, there and here: a number given beside a VARCHAR
 counts from the next change of the table on; a NULL in the first execution
-after a change gives the parameter the type the column has by then; and an
+after a change gives the parameter the type the column has by then; a value that cannot be
+read as the date the parameter was (`COALESCE(d, ?)` given 'b-7') goes in as it is
+sent, while '2024-5-6' and 20240506 stay dates; and an
 execution that was refused (no such table or column) lets go of it. Only the types
 move: the statement means the same database as at its prepare. The
 part `kept` of `compat/compare.js` compares kept statements over random

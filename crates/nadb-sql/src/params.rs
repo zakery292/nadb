@@ -823,7 +823,9 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
             if sent[i] != Sent::Text {
                 // (COALESCE(date, 8) is a text.)
                 if matches!((params[i].at, params[i].ty, sent[i]), (At::Among | At::Branch, Ty::Date | Ty::DateTime | Ty::Time, Sent::Int | Sent::Dec | Sent::Double)) {
-                    *ty = natural(sent[i], *ty);
+                    // (After a change 20240506 is still a day.)
+                    let day = again && params[i].ty != Ty::Time && crate::dates::cast_date(&crate::value::parse_number(&vals[i]).unwrap_or(Value::Null), Some(6)) != Value::Null;
+                    *ty = if day { Ty::Date } else { natural(sent[i], *ty) };
                 }
                 continue;
             }
@@ -838,6 +840,10 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
                     *ty = if day && v.len() > 10 { Ty::DateTime } else if time { Ty::Time } else { Ty::Text };
                 }
                 (At::Branch | At::Value, Ty::Text) if !matches!(leading_number(v), (Some(_), false)) => *ty = Ty::Text,
+                // (After a change so is '2024-5-6': as sent only what is no date.)
+                (At::Among | At::Branch, Ty::Date | Ty::DateTime) if again && !day && crate::dates::cast_date(&Value::Text(v.into()), Some(6)) != Value::Null => {
+                    *ty = if v.trim().contains([' ', 'T']) { Ty::DateTime } else { Ty::Date };
+                }
                 (At::Among | At::Branch | At::Clock, Ty::DateTime) if day && v.len() == 10 => *ty = Ty::Date,
                 (At::Among | At::Branch, Ty::Date) if again && *ty == Ty::DateTime && day && v.len() == 10 => *ty = Ty::Date,
                 (At::Among | At::Branch, Ty::Date | Ty::DateTime | Ty::Time) if match params[i].ty {

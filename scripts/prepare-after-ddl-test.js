@@ -41,6 +41,9 @@ const leader = () => { const l = execFileSync(bin, ['status'], { env }).toString
     ['DELETE', prepared, (t) => `DELETE FROM ${t} WHERE v = ?`, '0 rows'], ['PREPARE and EXECUTE', text, (t) => `SELECT id FROM ${t} WHERE v = ?`, 'ids []'],
     ['UPDATE in a transaction', inside, (t) => `UPDATE ${t} SET hit = hit + 1 WHERE v = ?`, '0 rows'],
     ['SELECT prepared before the change', null, (t) => `SELECT id FROM ${t} WHERE v = ?`, 'ids [1]'],
+    // (Another table changes, not its own: the parameter stays the number it was, and 7 is '7'.)
+    ['DELETE, another table made in between', 'other', (t) => `DELETE FROM ${t} WHERE COALESCE(NULLIF(v, 7), ?) = '7'`, '1 rows'],
+    ['EXECUTE of a DELETE, another table made in between', 'other', (t) => `DELETE FROM ${t} WHERE COALESCE(NULLIF(v, 7), ?) = '7'`, '1 rows'],
     // (Between two executions its view is without the column: the parameter stays a number.)
     ['DELETE through a view, its column gone and back', 'back', (t) => `DELETE FROM ${t}w WHERE v <> ?`, '1 rows'],
   ];
@@ -61,6 +64,13 @@ const leader = () => { const l = execFileSync(bin, ['status'], { env }).toString
             const none = await s.execute(['007']).then(() => 'accepted', (e) => e.errno);
             await ddl.query(`ALTER TABLE ${t} RENAME COLUMN w TO v`);
             a = none === 1356 ? ids((await s.execute(['007']))[0]) : `${none} without the column`; await s.close();
+          } else if (how === 'other') {
+            const named = name.startsWith('EXECUTE');
+            const s = named ? await x.query(`PREPARE p FROM ${JSON.stringify(q(t))}`) : await x.prepare(q(t));
+            await ddl.query(`CREATE TABLE ${t}o (id INT)`);
+            if (named) await x.query("SET @p = '007'");
+            a = ids((named ? await x.query('EXECUTE p USING @p') : await s.execute(['007']))[0]);
+            if (!named) await s.close();
           } else if (how) { await change(); a = await how(x)(q(t)); }
           else { const s = await x.prepare(q(t)); await change(); a = ids((await s.execute(['007']))[0]); await s.close(); }
         } catch (e) { a = `error ${e.errno}: ${e.message}`; }

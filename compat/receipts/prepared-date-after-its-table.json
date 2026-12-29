@@ -1,0 +1,78 @@
+{
+ "claim": "same",
+ "nadb_built_from": "try",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T07:08Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, d DATE)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, '2024-05-05'), (2, NULL)"
+  ],
+  [
+   "A",
+   "prepare a",
+   "SELECT id, COALESCE(d, ?) x FROM t ORDER BY id"
+  ],
+  [
+   "A",
+   "prepare b",
+   "SELECT id, COALESCE(d, ?) x FROM t ORDER BY id"
+  ],
+  [
+   "A",
+   "prepare c",
+   "SELECT id, COALESCE(d, ?) x FROM t ORDER BY id"
+  ],
+  [
+   "B",
+   "ALTER TABLE t ADD COLUMN z INT"
+  ],
+  [
+   "A",
+   "execute a",
+   [
+    "2024-5-6"
+   ]
+  ],
+  [
+   "A",
+   "execute b",
+   [
+    20240506
+   ]
+  ],
+  [
+   "A",
+   "execute c",
+   [
+    "b-7"
+   ]
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 2 row(s)",
+  "ok",
+  "ok",
+  "ok",
+  "ok",
+  "1, 2024-05-05 / 2, 2024-05-06",
+  "1, 2024-05-05 / 2, 2024-05-06",
+  "1, 2024-05-05 / 2, b-7"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 2 row(s)",
+  "ok",
+  "ok",
+  "ok",
+  "ok",
+  "1, 2024-05-05 / 2, 2024-05-06",
+  "1, 2024-05-05 / 2, 2024-05-06",
+  "1, 2024-05-05 / 2, b-7"
+ ]
+}

@@ -7,7 +7,8 @@
 //   leader paused     the Peacekeeper and the witness get SIGSTOP; clients
 //                     on the other data node's port
 // In each: a read, a write, a PREPARE and an EXECUTE (of one prepared
-// before) on connections opened before, and a new login.
+// before, and of one whose column was gone when it last ran) on connections
+// opened before, and a new login.
 // Each must fail within LIMIT_MS (default 5000) with 1205 (did not run),
 // 1053 (may have run, or go to another server) or 2013/4031 (closed).
 //   node scripts/no-majority-test.js BINARY [PORT=25400]
@@ -45,6 +46,8 @@ async function run(account) {
     // (The first account closes this connection: made last.)
     await k.query('CREATE DATABASE f');
     await k.query('CREATE TABLE f.t (v INT)');
+    await k.query('CREATE TABLE f.w (id INT PRIMARY KEY, v INT)');
+    await k.query('CREATE VIEW f.x AS SELECT id, v FROM f.w');
     if (account) await k.query("CREATE USER 'root'@'%' IDENTIFIED BY 'pw-for-this-test'");
     k.end().catch(() => {});
     await wait(1500);
@@ -52,15 +55,23 @@ async function run(account) {
       const a = await conn(port), b = await conn(port), d = await conn(port), e = await conn(port);
       await a.query('SELECT 1'); await b.query('SELECT 1'); await d.query('SELECT 1');
       const before = await e.prepare('SELECT COUNT(*) FROM f.t WHERE v = ?');
+      // (Its column was gone at its last run, so the next one asks the
+      // Peacekeeper for the last change of the table first.)
+      const g = await conn(port), untyped = await g.prepare('DELETE FROM f.x WHERE v <> ?');
+      await d.query('ALTER TABLE f.w RENAME COLUMN v TO gone');
+      const failed = await untyped.execute([1]).then(() => 0, (e) => e.errno);
+      say(failed === 1356, `${account ? 'account' : 'no account'}, ${name}: with its column gone the statement fails with 1356 (${failed})`);
+      await d.query('ALTER TABLE f.w RENAME COLUMN gone TO v');
       for (const i of stop) nodes[i].kill('SIGSTOP');
       await wait(1000);
       await fails(`${name}: read on an open connection`, () => a.query('SELECT COUNT(*) FROM f.t'));
       await fails(`${name}: write on an open connection`, () => b.query('INSERT INTO f.t VALUES (1)'));
       await fails(`${name}: PREPARE on an open connection`, () => d.prepare('SELECT v FROM f.t WHERE v > ?'));
       await fails(`${name}: EXECUTE of one prepared before`, () => before.execute([1]));
+      await fails(`${name}: EXECUTE of one whose column was gone before`, () => untyped.execute([1]));
       await fails(`${name}: new login`, async () => { const c = await conn(port); await c.query('SELECT 1'); c.end(); });
       for (const i of stop) nodes[i].kill('SIGCONT');
-      a.destroy(); b.destroy(); d.destroy(); e.destroy();
+      a.destroy(); b.destroy(); d.destroy(); e.destroy(); g.destroy();
       // (Until it leads again.)
       for (let i = 0; i < 100; i++) { try { const c = await conn(port); await c.query('SELECT 1'); c.end(); break; } catch { await wait(200); } }
     }
