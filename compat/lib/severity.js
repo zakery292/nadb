@@ -118,58 +118,29 @@ function rankRows(a, b, sql, write, score) {
   }
 }
 
-// Longest subsequence in reference order using only occurrences available
-// in both results. Counts limit duplicates, without imposing the other
-// result's order. The release generator has small anonymous projections.
-function sharedLength(a, other, mysql) {
-  const equal = (row, side, i) => mysql.names.every((_, col) =>
-    cellDifference(side, row, mysql, mysql.rows[i], col) !== 'wrong');
-  const memo = new Map();
-  function length(i, j, available) {
-    if (i === mysql.rows.length || j === a.rows.length || !available.length) return 0;
-    const id = [i, j, ...available].join(',');
-    if (memo.has(id)) return memo.get(id);
-    let n = Math.max(length(i + 1, j, available), length(i, j + 1, available));
-    if (equal(a.rows[j], a, i)) {
-      const k = available.find(index => equal(other.rows[index], other, i));
-      if (k !== undefined) n = Math.max(n, 1 + length(i + 1, j + 1, available.filter(index => index !== k)));
-    }
-    memo.set(id, n);
-    return n;
-  }
-  return length(0, 0, [...other.rows.keys()]);
-}
-
+// Map the first occurrence of an anonymous row to the first matching
+// reference row, the second to the second, and so on. Restoring a row
+// can shift its neighbours without reversing any shared pair.
 function protectOrder(old, candidate, mysql, sql, write, before, after) {
   if (!mysql.rows || !old.rows || !candidate.rows || (!before.level && !after.level)) return;
   const key = rowKey(mysql, write);
-  if (key) {
-    const positions = a => {
-      const map = new Map();
-      a.rows.forEach((r, i) => { if (!map.has(key(r))) map.set(key(r), i); });
-      return map;
-    };
-    const x = positions(old), y = positions(candidate);
-    const common = mysql.rows.map(key).filter(id => x.has(id) && y.has(id));
-    for (const [i, left] of common.entries()) for (const right of common.slice(i + 1)) {
-      const pair = 'reversed ' + left + ' ' + right;
-      if (x.get(left) > x.get(right)) before.damage.push(pair);
-      if (y.get(left) > y.get(right)) after.damage.push(pair);
-    }
-    return;
-  }
-  if (!/\bORDER\s+BY\b/i.test(sql)) return;
-  const complete = r => !r.missing && !r.extra && !r.wrong;
-  if (complete(before) && complete(after)) {
-    for (const [i, row] of mysql.rows.entries()) {
-      cells(old, old.rows[i], mysql, row, 'position ' + i, before);
-      cells(candidate, candidate.rows[i], mysql, row, 'position ' + i, after);
-    }
-  } else {
-    before.inOrder = sharedLength(old, candidate, mysql);
-    after.inOrder = sharedLength(candidate, old, mysql);
-    if (before.inOrder > after.inOrder) after.damage.push('shorter shared subsequence');
-    if (after.inOrder > before.inOrder) before.damage.push('shorter shared subsequence');
+  if (!key && !/\bORDER\s+BY\b/i.test(sql)) return;
+  const positions = a => {
+    const map = new Map();
+    a.rows.forEach((row, at) => {
+      const id = key ? key(row) : mysql.rows.findIndex((ref, i) => !map.has(i) &&
+        mysql.names.every((_, col) => cellDifference(a, row, mysql, ref, col) !== 'wrong'));
+      if (id !== -1 && !map.has(id)) map.set(id, at);
+    });
+    return map;
+  };
+  const x = positions(old), y = positions(candidate);
+  const ids = key ? mysql.rows.map(key) : [...mysql.rows.keys()];
+  const common = ids.filter(id => x.has(id) && y.has(id));
+  for (const [i, left] of common.entries()) for (const right of common.slice(i + 1)) {
+    const pair = 'reversed ' + left + ' ' + right;
+    if (x.get(left) > x.get(right)) before.damage.push(pair);
+    if (y.get(left) > y.get(right)) after.damage.push(pair);
   }
 }
 

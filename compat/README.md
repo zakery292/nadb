@@ -50,10 +50,9 @@ neighbours without reversing any such pair. The misplaced-row count
 is diagnostic only.
 
 Without a unique key the checker matches occurrences of complete
-rows and values in each column as multisets. For ORDER BY it protects
-each correct position when both versions have the full multiset.
-Otherwise it checks that the longest subsequence in MySQL's order
-does not shrink among occurrences the two results have in common.
+rows and values in each column as multisets. For ORDER BY it numbers
+equal rows by occurrence and checks every shared pair in reference
+order, even with missing or extra rows.
 The report includes both ranks and the locations of the differences.
 This test does not distinguish two wrong values of the same cell at
 the same severity. Each check counts the regressions where both

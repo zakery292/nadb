@@ -934,14 +934,14 @@ test('a newly reversed common pair fails even when every position was wrong', as
   assert.equal(await run([3,4,1,2],[4,3,2,1]),1);
 });
 
-test('order without keys protects shared subsequences until both multisets are complete', async () => {
+test('order without keys protects every shared pair, including duplicate occurrences', async () => {
   const data = ids => rows(ids.map(id => [id, id%2]));
   const run = async (a,b,m) => (await ranked(data(a),data(b),data(m),'SELECT x,g FROM t ORDER BY x')).length;
   assert.equal(await run([3,4],[2,3,4,6],[1,2,3,4,5,6]),0);
   assert.equal(await run([2,3],[1,3,2],[1,2,3,4]),1);
-  assert.equal(await run([2,1,3],[1,3,2],[1,2,3,4]),0);
+  assert.equal(await run([2,1,3],[1,3,2],[1,2,3,4]),1);
   assert.equal(await run([1,2,1],[1,1,2],[1,2,1,3]),1);
-  assert.equal(await run([1,2],[2,1,2],[1,2,2,3]),0);
+  assert.equal(await run([1,2],[2,1,2],[1,2,2,3]),1);
   assert.equal(await run([2,1,3,4],[1,2,4,3],[1,2,3,4]),1);
 });
 
