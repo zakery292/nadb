@@ -1,0 +1,304 @@
+//! A proof is published by the node loop. A client writer can wait for a
+//! newer proof without keeping either the loop or a CPU slot occupied.
+use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, Weak, atomic::{AtomicBool, AtomicU64, Ordering}};
+use nadb_store::cpu::{self, Stop};
+use crate::server::boot_us;
+
+#[derive(Default)]
+pub struct Progress { bytes: u64, last: Duration }
+impl Progress {
+    pub fn allowed(&self, elapsed: Duration, pending: bool) -> bool {
+        (!pending || elapsed.saturating_sub(self.last) < Duration::from_secs(60))
+            && (elapsed < Duration::from_secs(120) || self.bytes as u128 * 1_000_000_000 >= elapsed.as_nanos() * 65536)
+    }
+    pub fn wrote(&mut self, elapsed: Duration, bytes: usize) {
+        self.last = elapsed;
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+    }
+    pub fn pending(&mut self, elapsed: Duration) {
+        self.last = elapsed;
+    }
+}
+#[derive(Default)]
+struct Proof { term: u64, until: u64, round: u64 }
+impl Proof {
+    fn permits(&self, term: u64, heard: u64, now: u64, ready: u64) -> Option<bool> {
+        (term != 0 && term == self.term && heard <= term).then_some(now < self.until || self.round > ready)
+    }
+}
+fn pressure(free: u64, reserve: u64) -> bool {
+    reserve > 0 && free <= reserve.saturating_add((reserve / 10).min(128 << 20))
+}
+#[cfg(test)]
+mod tests;
+pub mod wire;
+
+#[derive(Default)]
+pub struct Gate {
+    proof: Mutex<Proof>,
+    pub heard: AtomicU64,
+    request: AtomicU64,
+}
+
+impl Gate {
+    pub fn publish(&self, term: u64, until: u64) {
+        let mut p = self.proof.lock().unwrap();
+        if term != p.term {
+            p.round = 0;
+            self.request.store(0, Ordering::Release);
+        }
+        p.term = term;
+        p.until = until;
+    }
+    pub fn requested(&self) -> bool {
+        self.request.load(Ordering::Acquire) > 0
+    }
+    pub fn confirmed(&self, term: u64, began: u64) {
+        let mut p = self.proof.lock().unwrap();
+        if p.term == term {
+            p.round = began;
+            if self.request.load(Ordering::Acquire) < began {
+                self.request.store(0, Ordering::Release);
+            }
+        }
+    }
+}
+
+pub const DISK: &str = "Disk full. The read was stopped to release old files";
+pub const LOST: &str = "The Peacekeeper changed or could not confirm the read";
+pub const LARGE: &str = "A row is too large for this node's answer budget";
+
+/// A registry of weak handles in admission order, including blocked writers.
+static ACTIVE: Mutex<Vec<Weak<Control>>> = Mutex::new(Vec::new());
+pub struct Control {
+    gate: Arc<Gate>,
+    term: u64,
+    timeout: u64,
+    tx: Option<u64>,
+    due: Option<Instant>,
+    pins: nadb_store::Pins,
+    pub stop: Stop,
+    pub disk: AtomicBool,
+}
+
+pub fn active(tx: u64) -> bool {
+    ACTIVE.lock().unwrap().iter().filter_map(Weak::upgrade).any(|c| c.tx == Some(tx))
+}
+
+/// At most one cancellation per local sample. An idle transaction that is
+/// unrelated to the affected stream keeps its snapshot.
+pub fn relieve(free: u64, reserve: u64) -> Option<u64> {
+    if pressure(free, reserve) {
+        for c in ACTIVE.lock().unwrap().iter().filter_map(Weak::upgrade) {
+            if c.pins.retains() && !c.disk.swap(true, Ordering::AcqRel) {
+                c.stop.store(true, Ordering::Release);
+                return c.tx;
+            }
+        }
+    }
+    None
+}
+
+impl Control {
+    pub fn admit(gate: Arc<Gate>, term: u64, timeout: u64, tx: Option<u64>, due: Option<Instant>,
+                 pins: nadb_store::Pins, stop: Stop, slots: usize) -> Option<Arc<Self>> {
+        let mut current = ACTIVE.lock().unwrap();
+        current.retain(|c| c.strong_count() > 0);
+        if current.len() >= slots { return None; }
+        let c = Arc::new(Self { gate, term, timeout, tx, due, pins, stop, disk: AtomicBool::new(false) });
+        current.push(Arc::downgrade(&c));
+        Some(c)
+    }
+    pub fn check(&self) -> Result<(), &'static str> {
+        if self.disk.load(Ordering::Acquire) { return Err(DISK); }
+        if self.stop.load(Ordering::Acquire) { return Err(cpu::STOPPED); }
+        if self.due.is_some_and(|d| Instant::now() >= d) { return Err(cpu::TIMED_OUT); }
+        Ok(())
+    }
+
+    /// Called by the consumer after it dequeues a batch. An expired lease
+    /// never authorises an old batch merely because it was once queued.
+    pub fn release(&self, ready: u64) -> Result<(), &'static str> {
+        loop {
+            self.check()?;
+            {
+                let p = self.gate.proof.lock().unwrap();
+                let now = boot_us();
+                match p.permits(self.term, self.gate.heard.load(Ordering::Acquire), now, ready) {
+                    None => return Err(LOST),
+                    Some(true) => return Ok(()),
+                    Some(false) if now.saturating_sub(ready) >= self.timeout => return Err(LOST),
+                    Some(false) => self.gate.request.fetch_max(ready, Ordering::Release),
+                };
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+use crate::answer::{Reply, Reservation};
+use nadb_sql::{query::{ResultSet, stream::Sink}, value::{Kind, Value}};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+
+pub static STARTED: AtomicU64 = AtomicU64::new(0);
+pub const TAG: &str = "NADB-ROWS-1";
+pub const BATCH: usize = 64 << 10;
+pub const POLL: Duration = Duration::from_millis(100);
+
+/// The row payload has one length per cell, or u32::MAX for NULL.
+/// Numeric cells are rendered exactly as for buffered results. Blobs
+/// stay bytes, even when they happen to contain valid UTF-8.
+pub struct Frame {
+    pub kind: u8,
+    pub bytes: Vec<u8>,
+    _memory: Reservation,
+}
+
+impl Frame {
+    pub fn new(kind: u8, n: usize) -> Result<Self, String> {
+        let memory = Reservation::take(n)?;
+        Ok(Self { kind, bytes: Vec::with_capacity(n), _memory: memory })
+    }
+    fn text(kind: u8, s: String) -> Result<Self, String> {
+        let memory = Reservation::take(s.capacity())?;
+        Ok(Self { kind, bytes: s.into_bytes(), _memory: memory })
+    }
+}
+
+pub struct Input {
+    pub rx: Receiver<Frame>,
+    pub control: Arc<Control>,
+}
+
+impl Input {
+    /// On interruption a transaction can issue COMMIT immediately on the
+    /// very same link. Wait for the worker to report the reads it made
+    /// before that is possible. Never wait from Drop or the node loop.
+    pub fn interrupted(&self) {
+        if self.control.tx.is_some() {
+            self.control.stop.store(true, Ordering::Release);
+            while self.rx.recv().is_ok() {}
+        }
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.control.stop.store(true, Ordering::Release);
+    }
+}
+
+pub struct Output<'a> {
+    loose: &'a std::collections::HashSet<(u32, u16)>,
+    reply: Reply,
+    control: Arc<Control>,
+    send: Option<SyncSender<Frame>>,
+    pending: Option<Frame>,
+    kinds: Vec<Option<Kind>>,
+    count: u64,
+    at: u64,
+}
+
+impl<'a> Output<'a> {
+    pub fn new(reply: Reply, control: Arc<Control>, at: u64, loose: &'a std::collections::HashSet<(u32, u16)>) -> Self {
+        Self { reply, control, at, loose, pending: None, send: None, kinds: Vec::new(), count: 0 }
+    }
+
+    fn put(&self, mut f: Frame) -> Result<(), String> {
+        let tx = self.send.as_ref().unwrap();
+        loop {
+            self.control.check()?;
+            match tx.try_send(f) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Disconnected(_)) => return Err(cpu::STOPPED.into()),
+                Err(TrySendError::Full(back)) => {
+                    f = back;
+                    cpu::blocking(|| std::thread::sleep(Duration::from_millis(1)));
+                }
+            }
+        }
+    }
+    fn flush(&mut self) -> Result<(), String> {
+        if let Some(f) = self.pending.take() { self.put(f)?; }
+        Ok(())
+    }
+    pub fn abort(mut self, reason: String) {
+        self.pending = None;
+        if let Ok(f) = Frame::text(b'X', reason) { let _ = self.put(f); }
+    }
+    pub fn started(&self) -> bool { self.send.is_some() }
+
+    /// The producer calls this only after it handed back the transaction's
+    /// read set. A missing terminal event is a failed statement.
+    pub fn finish(mut self, result: Result<ResultSet, String>, extra: &nadb_sql::funcs::Extra) {
+        let terminal = match result {
+            Ok(mut rs) => {
+                if self.flush().is_err() { return; }
+                rs.columns.clear();
+                rs.flags.clear();
+                rs.found = Some(self.count);
+                Frame::text(b'E', crate::server::result_json(&rs, self.at, 0, extra))
+            }
+            Err(e) => {
+                self.pending = None;
+                Frame::text(b'X', format!(r#"{{"ok":false,"error":"statement","detail":"{}"{}}}"#, crate::server::esc(&e), crate::warnings::json(&extra.warned())))
+            }
+        };
+        if let Ok(f) = terminal { let _ = self.put(f); }
+    }
+}
+
+impl Sink for Output<'_> {
+    fn orders(&self, table: u32, index: u16) -> bool {
+        // A value visible twice in a transaction has one bare entry and
+        // another with the older primary key appended. This index still
+        // exists for hints and lookups, but cannot prove primary-key order.
+        !self.loose.contains(&(table, index))
+    }
+
+    fn fields(&mut self, rs: &ResultSet) -> Result<(), String> {
+        self.control.check()?;
+        // Reserve space for the field descriptors and escaped metadata
+        // before formatting. A successful frame owns its own reservation.
+        let estimate = rs.columns.iter().try_fold(512usize, |n, c|
+            n.checked_add(512 + (c.name.len() + c.table.len()).saturating_mul(12))).ok_or(LARGE)?;
+        let _metadata = Reservation::take(estimate)?;
+        self.kinds = rs.columns.iter().map(|c| c.kind.clone()).collect();
+        let header = Frame::text(b'F', crate::server::result_json(rs, self.at, 0, &Default::default()))?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.reply.stream(Input { rx, control: self.control.clone() })?;
+        self.send = Some(tx);
+        STARTED.fetch_add(1, Ordering::Relaxed);
+        self.put(header)
+    }
+
+    fn row(&mut self, cells: Vec<Value>) -> Result<(), String> {
+        self.control.check()?;
+        let width = cells.iter().try_fold(0usize, |n, v| n.checked_add(4 + match v {
+            Value::Text(s) | Value::Json(s) => s.capacity(),
+            Value::Bytes(b) => b.capacity(),
+            _ => 128,
+        })).ok_or(LARGE)?;
+        let _scratch = Reservation::take(width)?;
+        if self.pending.as_ref().is_some_and(|f| f.bytes.len() + width > BATCH) { self.flush()?; }
+        if self.pending.is_none() { self.pending = Some(Frame::new(b'R', BATCH.max(width))?); }
+        let out = &mut self.pending.as_mut().unwrap().bytes;
+        for (v, kind) in cells.into_iter().zip(&self.kinds) {
+            let bytes = match v {
+                Value::Null => None,
+                Value::Text(s) | Value::Json(s) => Some(s.into_bytes()),
+                Value::Bytes(b) => Some(b),
+                Value::Float(f) if !f.is_finite() => None,
+                Value::Float(_) if kind.is_some() => Some(crate::server::value_json(&v, kind.as_ref().unwrap()).into_bytes()),
+                v => v.to_text().map(String::into_bytes),
+            };
+            let n = bytes.as_ref().map_or(u32::MAX, |b| b.len() as u32);
+            out.extend_from_slice(&n.to_le_bytes());
+            if let Some(b) = bytes { out.extend_from_slice(&b); }
+        }
+        self.count += 1;
+        if self.count == 1 || out.len() >= BATCH { self.flush()?; }
+        Ok(())
+    }
+}

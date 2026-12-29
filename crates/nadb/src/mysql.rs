@@ -30,6 +30,7 @@ use crate::link::{Gate, Pass, Timed};
 use crate::tls::{self, Stream};
 #[path = "typed.rs"]
 pub(crate) mod typed;
+mod rows;
 use crate::SqlConn;
 
 // ---------- a small JSON reader (answers come from our own server) ----------
@@ -256,7 +257,7 @@ impl Io {
     }
 
     /// Queue a packet (sent by `flush`).
-    fn put(&mut self, p: &[u8]) {
+    fn queue(&mut self, p: &[u8]) {
         let mut rest = p;
         loop {
             let n = rest.len().min(0xff_ffff);
@@ -268,6 +269,10 @@ impl Io {
                 break;
             }
         }
+    }
+
+    fn put(&mut self, p: &[u8]) {
+        self.queue(p);
         if self.out.len() > 1 << 20 {
             let _ = self.flush();
         }
@@ -527,7 +532,10 @@ fn date_parts(s: &str) -> Option<(u16, u8, u8, u8, u8, u8, u32)> {
 
 /// A value in the binary protocol for a column of type `t`.
 fn binary_value(out: &mut Vec<u8>, v: &J, t: &ColType) {
-    let s = text_bytes(v).unwrap_or_default();
+    binary_bytes(out, text_bytes(v).unwrap_or_default(), t)
+}
+
+fn binary_bytes(out: &mut Vec<u8>, s: Vec<u8>, t: &ColType) {
     let st = String::from_utf8_lossy(&s);
     let int = || -> i128 { st.parse::<i128>().or_else(|_| st.parse::<f64>().map(|f| f as i128)).unwrap_or(0) };
     match t.code {
@@ -3343,6 +3351,7 @@ impl Conn {
     }
 
     fn one_told(&mut self, sql: &str, binary: bool, more: bool) -> bool {
+        let began = Instant::now();
         let acct = crate::auth::parse(sql).or_else(|| crate::auth::parse_grant(sql));
         // Logged in while no account existed: always a fresh look before account and grant statements, and what
         // names the system database: a stale session could DELETE the first
@@ -3781,7 +3790,14 @@ impl Conn {
         let given = if same && matches!(parsed, Ok(Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)))) { std::mem::replace(&mut parsed, Ok(None)).ok().flatten() } else { None };
         // (Not one whose named locks were taken: it would take them again.)
         self.sql.typed_at = self.typed_at.take().filter(|_| !contains_ci(sql, "_LOCK"));
+        self.sql.stream = self.assigns.is_none() && self.into.is_none() && matches!(&given, Some(Stmt::Select(_)));
+        if self.sql.stream {
+            if let Some(ms) = self.sql.due {
+                self.sql.due = Some(ms.saturating_sub(began.elapsed().as_millis() as u64));
+            }
+        }
         let ans = self.run_checked(&db, sql, given);
+        self.sql.stream = false;
         self.sql.typed_at = None;
         self.sql.who.clear();
         if ans.starts_with("{\"ok\":false") && crate::field(&ans, "error") == Some(crate::server::MOVED) {
@@ -3807,7 +3823,12 @@ impl Conn {
         }
         // (The whole transaction may be gone, as after a MySQL deadlock.)
         self.lost_tx(&ans);
-        let done = self.answer(&ans, binary, more, delete);
+        let done = if ans == crate::stream::TAG {
+            let input = self.sql.here.as_mut().and_then(|d| d.stream.take());
+            self.deliver(input, binary, more)
+        } else {
+            self.answer(&ans, binary, more, delete)
+        };
         if done && self.sql.tx.is_none() {
             (self.set.next, self.set.next_isolation) = (None, None); // it was a transaction of its own
         }

@@ -68,7 +68,7 @@ pub(crate) enum Ev {
     BaseInstalled { index: Index, term: Term },
     /// What a read inside a transaction read, for its COMMIT check; sent by
     /// the query thread before it answers, so it lands before the next statement.
-    TxReads { tx: u64, log: TxLog },
+    TxReads { tx: u64, log: TxLog, accepted: Option<mpsc::Sender<bool>> },
     /// A connection that had a transaction has ended.
     Closed { conn: u64 },
     /// A connection types its parameters (typed.rs) and the catalog is not
@@ -523,6 +523,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             // senders repeat no heartbeat from here on: one that passed its
             // check is written before the Release (same thread, same queue),
             // and a voter takes no promise from a released term anyway.
+            keep.streams.publish(0, 0);
             keep.leader_term.store(0, Ordering::Relaxed);
             for out in node.resign(now()) {
                 if let Output::Send { to, msg: msg @ Message::Release { .. } } = out {
@@ -566,6 +567,11 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(nadb_core::ReadProof::Lease { until }) => until.saturating_add(start),
             _ => 0,
         }, Ordering::Relaxed);
+        match proof {
+            Some(nadb_core::ReadProof::Lease { until }) => keep.streams.publish(node.term(), until.saturating_add(start)),
+            Some(nadb_core::ReadProof::Round) => keep.streams.publish(node.term(), 0),
+            _ => keep.streams.publish(0, 0),
+        }
         keep.as_before.store(matches!(proof, Some(nadb_core::ReadProof::AsBefore)), Ordering::Relaxed);
         // The generation of named locks ends when this node is no longer sure
         // it leads: the next one starts with none (P505).
@@ -748,7 +754,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     r.back = Some(done);
                 }
             }
-            Some(Ev::TxReads { tx, log }) => {
+            Some(Ev::TxReads { tx, log, accepted }) => {
                 if let Some(t) = txs.get_mut(&tx) {
                     t.log.absorb(log);
                 }
@@ -761,6 +767,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     tx_dropped.insert(tx, tx_too_large());
                 }
+                if let Some(accepted) = accepted { let _ = accepted.send(txs.contains_key(&tx)); }
             }
             Some(Ev::Catalog) => {
                 // (What is not applied yet and changes it is waited for.)
@@ -1088,6 +1095,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         // SQL writes run one at a time on the Peacekeeper, against a fully
         // applied log, so each statement sees every earlier one (doc 08 §4).
         if node.role() != Role::Leader {
+            keep.streams.publish(0, 0);
             recent.clear();
             for r in searching.drain(..).chain(sql_running.take()) {
                 let _ = r.reply.send(not_leader_json(&node, &client_addr)); // never proposed: safe to retry
@@ -1215,6 +1223,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             if let Some((began, term, _)) = read_round {
                 if node.confirmed(began) {
+                    keep.streams.confirmed(term, start.saturating_add(began));
                     // (Any commit known now is committed: reading at least it
                     // is reading all that was confirmed before the round.)
                     let c = node.commit_index();
@@ -1278,7 +1287,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     i += 1;
                 }
             }
-            if (console_held.iter().any(|h| h.confirmed.is_none()) || proving.iter().any(|p| p.confirmed.is_none())) && leading.is_some() {
+            if (keep.streams.requested() || console_held.iter().any(|h| h.confirmed.is_none()) || proving.iter().any(|p| p.confirmed.is_none())) && leading.is_some() {
                 let t = now();
                 if read_round.is_none_or(|(b, _, _)| t >= b + opts.election_ms * 1000 / 5) {
                     read_round = Some((t, node.term(), 0));
@@ -1417,18 +1426,24 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let asked = Instant::now();
                 // max_execution_time: a SELECT's reads end then.
                 let due = opts.due.filter(|_| matches!(stmt, Stmt::Select(_))).map(|d| asked + d);
+                let due = if opts.stream {
+                    opts.due.and_then(|d| opts.received.unwrap_or(asked).checked_add(d))
+                } else { due };
+                let stream = proven.filter(|_| opts.stream && matches!(stmt, Stmt::Select(_)) && !short)
+                    .and_then(|(_, term)| crate::stream::Control::admit(keep.streams.clone(), term, limit, tx, due, view.pins(), opts.stop.clone(), (queries.2 / 2).max(1)));
+                let long_read = stream.is_some();
                 ctx.more.due = due;
                 // SLEEP and BENCHMARK: as long as the client waits.
                 let stop = opts.stop.clone();
-                let end = due.map_or(asked + SQL_WAIT, |d| d.min(asked + SQL_WAIT));
+                let end = if long_read { due } else { Some(due.map_or(asked + SQL_WAIT, |d| d.min(asked + SQL_WAIT))) };
                 ctx.more.pause = Some(std::sync::Arc::new(move |d: Duration| {
-                    if Instant::now() >= end {
+                    if end.is_some_and(|e| Instant::now() >= e) {
                         return Err(nadb_store::cpu::TIMED_OUT.into());
                     }
                     if d.is_zero() {
                         nadb_store::cpu::rows(64);
                     } else {
-                        let until = Instant::now() + d.min(end.saturating_duration_since(Instant::now()));
+                        let until = Instant::now() + end.map_or(d, |e| d.min(e.saturating_duration_since(Instant::now())));
                         nadb_store::cpu::blocking(|| {
                             while !stop.load(Ordering::Relaxed) && Instant::now() < until {
                                 std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
@@ -1438,12 +1453,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                     if stop.load(Ordering::Relaxed) {
                         return Err(nadb_store::cpu::STOPPED.into());
                     }
-                    if Instant::now() < end { Ok(()) } else { Err(nadb_store::cpu::TIMED_OUT.into()) }
+                    if end.is_none_or(|e| Instant::now() < e) { Ok(()) } else { Err(nadb_store::cpu::TIMED_OUT.into()) }
                 }));
                 let line = if short { &queries.1 } else { &queries.0 };
                 let _ = line.send(Box::new(move || {
                         // (Its client has stopped waiting for the answer.)
-                        if asked.elapsed() > SQL_WAIT || opts.stop.load(Ordering::Relaxed) {
+                        if (!long_read && asked.elapsed() > SQL_WAIT) || opts.stop.load(Ordering::Relaxed) {
                             let _ = reply.send(stopped_json());
                             return;
                         }
@@ -1478,8 +1493,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let tb: std::sync::Arc<Batch> = tx_batch.unwrap_or_default();
                         // In a SERIALIZABLE transaction every read is checked again at
                         // COMMIT: a value read then written back stays right.
-                        let log = std::cell::RefCell::new(TxLog::default());
                         let logged = tx.is_some() && level == Isolation::Serializable;
+                        let report = tx.filter(|_| logged && long_read).map(|id| (id, back.clone()));
+                        let log = std::cell::RefCell::new(TxLog { report, ..TxLog::default() });
                         let moved = later.filter(|_| matches!(stmt, Stmt::Select(_)) && !tb.is_empty()).map(|l| l.lock().unwrap_or_else(|p| p.into_inner()).seen_from(&vr, &tb, &cat)).unwrap_or_default();
                         // (REPEATABLE READ after a write of its own: its rows may be
                         // newer than the moment it reads the others from.)
@@ -1487,7 +1503,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let cat = moved.catalog(cat);
                         let then = TxReader { base: &vr, batch: &moved.entries, reserved: &none, log: None };
                         let rd = TxReader { base: if moved.entries.is_empty() { &vr } else { &then }, batch: &tb, reserved: &none, log: (logged && !matches!(stmt, Stmt::Show(_))).then_some(&log) };
+                        let mut out = stream.map(|c| crate::stream::Output::new(reply.clone(), c, at, &moved.loose));
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &stmt {
+                            Stmt::Select(sel) if out.is_some() => nadb_sql::query::stream::select_to(sel, &cat, &rd, &mut ctx, &session, out.as_mut().unwrap()),
                             Stmt::Select(sel) => nadb_sql::query::select_limited(sel, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
@@ -1503,7 +1521,25 @@ pub fn serve(opts: ServeOpts) -> ! {
                         .unwrap_or_else(|p| Err(panic_detail(p)));
                         drop(rd);
                         if let Some(id) = tx.filter(|_| logged) {
-                            let _ = back.send(Ev::TxReads { tx: id, log: log.into_inner() });
+                            let mut log = log.into_inner();
+                            if long_read {
+                                log.deliver();
+                                if log.overflow {
+                                    if let Some(out) = out.filter(|o| o.started()) {
+                                        out.abort(tx_too_large());
+                                    } else {
+                                        let _ = reply.send(tx_too_large());
+                                    }
+                                    return;
+                                }
+                            } else {
+                                let _ = back.send(Ev::TxReads { tx: id, log, accepted: None });
+                            }
+                        }
+                        drop(vr);
+                        if let Some(out) = out.filter(|o| o.started()) {
+                            out.finish(res, &ctx.more);
+                            return;
                         }
                         let _ = reply.send(match res {
                             Ok(rs) => result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more),
@@ -2212,7 +2248,10 @@ pub fn serve(opts: ServeOpts) -> ! {
         if last_tx_sweep.elapsed() >= Duration::from_secs(1) {
             last_tx_sweep = Instant::now();
             // A transaction idle for 10 minutes is rolled back (its client is gone).
-            txs.retain(|_, t| t.used.elapsed() < Duration::from_secs(600));
+            if let Some((free, least, _)) = crate::room::here() {
+                relieve_streams(free, least, &mut txs, &mut tx_dropped);
+            }
+            txs.retain(|id, t| t.used.elapsed() < Duration::from_secs(600) || crate::stream::active(*id));
             relook = true;
         }
         if !waiting.is_empty() && last_wait_sweep.elapsed() >= Duration::from_millis(10) {
@@ -2244,6 +2283,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         tick_deferred = long_turn && now() >= next_tick;
         if !long_turn && now() >= next_tick && !matches!(install, Some(Install::Draining { .. } | Install::Committing)) {
             outs.extend(node.step(now(), Input::Tick));
+            if node.role() != Role::Leader { keep.streams.publish(0, 0); }
             next_tick = now() + 1_000;
             let led = node.is_leader() || node.leader_hint().and_then(|l| heard.get(&l)).is_some_and(|t| t.elapsed() < Duration::from_secs(1));
             if led {
@@ -2633,7 +2673,7 @@ struct Keepalive {
     /// reader threads as messages arrive: repeats stop the moment a higher
     /// term is seen, even while the loop is still in the turn that steps
     /// down (review of f1afac6: 7 old-term heartbeats over 69 ms otherwise).
-    heard_term: AtomicU64,
+    streams: Arc<crate::stream::Gate>,
     /// When each peer was last heard from (`since`-relative ms, 0 = never),
     /// set by the reader threads. Repeats need a majority heard within
     /// KEEPALIVE_QUORUM: a Peacekeeper cut off from its replies must not
@@ -2720,7 +2760,7 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
                         Some((t, frame))
                             if wrote.elapsed() >= KEEPALIVE_EVERY
                                 && *t == keep.leader_term.load(Ordering::Relaxed)
-                                && *t >= keep.heard_term.load(Ordering::Relaxed)
+                                && *t >= keep.streams.heard.load(Ordering::Acquire)
                                 && keep.majority_heard()
                                 && loop_age < KEEPALIVE_FOR =>
                         {
@@ -2841,6 +2881,12 @@ fn off_loop(bytes: usize, reply: crate::answer::Reply, make: impl FnOnce() -> St
     // cap), and at most 256 MiB of answers waiting for it; past that a
     // large read is refused as busy (retryable) rather than held in memory.
     let max_waiting = crate::answer::budget();
+    // Retrying can free a worker or a pending answer, never make this
+    // GET value or these SCAN keys and values fit by themselves.
+    if bytes > max_waiting {
+        let _ = reply.send(format!(r#"{{"ok":false,"error":"too_large","detail":"GET or SCAN needs {bytes} bytes, the limit is {max_waiting} bytes"}}"#));
+        return;
+    }
     if bytes < 64 * 1024 {
         let _ = reply.send(make());
         return;
@@ -2855,6 +2901,34 @@ fn off_loop(bytes: usize, reply: crate::answer::Reply, make: impl FnOnce() -> St
     if let Err(mpsc::SendError((n, reply, _))) = answer_pool().lock().unwrap_or_else(|p| p.into_inner()).send((bytes, reply, Box::new(make))) {
         ANSWERS_WAITING.fetch_sub(n, Ordering::AcqRel);
         let _ = reply.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"no thread for the answer; try again\"}".into());
+    }
+}
+
+/// Both GET and SCAN pass the input size to the same formatter. Hold the
+/// worker at the exact limit to distinguish contention from an impossible fit.
+#[test]
+fn text_answer_budget_boundary() {
+    let budget = crate::answer::budget();
+    let (release, wait) = mpsc::channel();
+    let (tx, rx) = crate::answer::channel();
+    off_loop(budget, tx, move || {
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        "at the limit".into()
+    });
+    let refused = |bytes| {
+        let (tx, rx) = crate::answer::channel();
+        off_loop(bytes, tx, || panic!("a refused answer must not be formatted"));
+        rx.recv_timeout(Duration::from_secs(2)).unwrap().into_string()
+    };
+    let busy = refused(crate::answer::LARGE);
+    let over = refused(budget + 1);
+    release.send(()).unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().as_str(), "at the limit");
+    assert_eq!(ANSWERS_WAITING.load(Ordering::Acquire), 0);
+    assert_eq!(crate::field(&busy, "error"), Some("busy"));
+    for message in [over, refused(budget + 1)] {
+        assert_eq!(crate::field(&message, "error"), Some("too_large"), "{message}");
+        assert!(!message.contains("try again"));
     }
 }
 
@@ -2953,7 +3027,7 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSe
                         Message::PreVoteResp { current, .. } => *current,
                         m => m.term(),
                     };
-                    keep.heard_term.fetch_max(real, Ordering::Relaxed);
+                    keep.streams.heard.fetch_max(real, Ordering::AcqRel);
                     let shows = match &msg {
                         Message::AppendResp { success: true, rejected, .. } => Some(rejected & nadb_core::MARK != 0),
                         Message::Append { sent: Some(_), .. } | Message::Release { .. } => Some(true),
@@ -3286,7 +3360,7 @@ impl Asker {
                 _ => return Asked::Broken,
             };
             let db = crate::name_of_wire(it.next().unwrap_or("main"));
-            let mut tx = SqlOpts { conn: self.conn, stop: stop.clone(), ..SqlOpts::default() };
+            let mut tx = SqlOpts { conn: self.conn, received: Some(Instant::now()), stop: stop.clone(), ..SqlOpts::default() };
             if limited {
                 tx.acts = Some(Default::default()); // (one that may do nothing, until `as:`)
             }
@@ -3295,6 +3369,8 @@ impl Asker {
                 if let Some(id) = t.strip_prefix("tx:").and_then(|t| t.parse::<u64>().ok()) {
                     tx.tx = Some(id);
                     self.had_tx = true;
+                } else if t == "stream:1" {
+                    tx.stream = true;
                 } else if let Some(node) = t.strip_prefix("via:").and_then(|t| t.parse::<NodeId>().ok()) {
                     // From a node's own MySQL port, which counts what
                     // it sends its client itself.
@@ -3566,7 +3642,7 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
                     for (rx, wait, stop) in wrx {
                         let _settle = Owed(&owed);
                         let until = Instant::now() + wait;
-                        let resp = loop {
+                        let mut resp = loop {
                             match rx.recv_timeout(SIGN.min(until.saturating_duration_since(Instant::now()))) {
                                 Ok(a) => break a,
                                 // (A MySQL port hangs up on a node that says
@@ -3585,7 +3661,9 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
                         };
                         // A client that stopped reading (write timeout) or went
                         // away: close the connection, which also ends the reader.
-                        if writeln!(w, "{}", resp).is_err() || w.flush().is_err() {
+                        if writeln!(w, "{}", resp).is_err() || w.flush().is_err()
+                            || resp.stream.take().is_some_and(|input| crate::stream::wire::forward(w.get_mut(), input).is_err())
+                        {
                             let _ = w.get_ref().0.sock().shutdown(std::net::Shutdown::Both);
                             return;
                         }
@@ -3787,6 +3865,9 @@ fn role_name(n: &Node) -> &'static str {
 
 fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, http: Option<&str>, spent: &BTreeMap<&'static str, (u128, u64)>, dir: &std::path::Path) -> String {
     let reads = reads_json(store);
+    let (retained_files, retained_bytes) = store.retained();
+    let answer_bytes = crate::answer::alive();
+    let select_streams = crate::stream::STARTED.load(Ordering::Relaxed);
     let lp: Vec<String> = spent.iter().map(|(k, (us, n))| format!("\"{}\":{{\"ms\":{},\"turns\":{}}}", k, us / 1000, n)).collect();
     let peers: Vec<String> = n
         .peer_progress()
@@ -3795,7 +3876,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
+        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"retained_files\":{retained_files},\"retained_bytes\":{retained_bytes},\"answer_bytes\":{answer_bytes},\"select_streams\":{select_streams},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
         n.id(),
         if n.kind() == NodeKind::Data { "data" } else { "witness" },
         role_name(n),
@@ -4057,7 +4138,7 @@ fn tried_here(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> bo
 }
 
 /// CLOCK_BOOTTIME in µs: monotonic, and counting while suspended.
-fn boot_us() -> u64 {
+pub(crate) fn boot_us() -> u64 {
     #[repr(C)]
     struct Timespec {
         s: i64,
@@ -4336,6 +4417,8 @@ const TX_LOST: &str = "{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\
 /// in) and `nofk` (SET FOREIGN_KEY_CHECKS = 0 on that connection).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SqlOpts {
+    stream: bool,
+    received: Option<Instant>,
     /// When it came (the core's clock), and whether a round to a majority
     /// begun after that confirmed this node as Peacekeeper (a read without
     /// a lease, docs/16-read-lease.md h).
@@ -4867,6 +4950,10 @@ impl Tx {
 /// they held. COMMIT reads them again; any difference fails it.
 #[derive(Default)]
 pub(crate) struct TxLog {
+    // Only for a SERIALIZABLE read worker. Deliver bounded chunks to the
+    // transaction owner before scanning further or sending a terminal event.
+    report: Option<(u64, SyncSender<Ev>)>,
+    overflow: bool,
     /// Key -> hash of the value read (None: absent). Once per key (review
     /// of e51ef46: every repeated read kept a full copy of a 4 MiB row, 166
     /// reads OOM'd a 768 MiB leader).
@@ -4883,6 +4970,23 @@ pub(crate) struct TxLog {
 }
 
 impl TxLog {
+    fn deliver(&mut self) {
+        let Some((tx, back)) = self.report.take() else { return };
+        let log = std::mem::take(self);
+        let accepted = nadb_store::cpu::blocking(|| {
+            let (sent, rx) = mpsc::channel();
+            back.send(Ev::TxReads { tx, log, accepted: Some(sent) }).is_ok() && rx.recv().unwrap_or(false)
+        });
+        self.overflow = !accepted;
+        if accepted { self.report = Some((tx, back)); }
+    }
+    fn check_size(&mut self) {
+        if self.bytes >= crate::stream::BATCH && self.report.is_some() {
+            self.deliver();
+            if self.overflow { std::panic::resume_unwind(Box::new("transaction read limit exceeded")); }
+        }
+    }
+
     fn absorb(&mut self, o: TxLog) {
         self.stale |= o.stale;
         self.read += o.read;
@@ -4944,6 +5048,7 @@ impl TxLog {
             None => {
                 self.bytes += k.len() + 64;
                 self.gets.insert(k, v);
+                self.check_size();
             }
         }
     }
@@ -4955,6 +5060,7 @@ impl TxLog {
             None => {
                 self.bytes += key.0.len() + key.1.len() + to.len() + 104;
                 self.scans.insert(key, (h, to, bytes));
+                self.check_size();
             }
         }
     }
@@ -5327,39 +5433,85 @@ impl Reader for TxReader<'_> {
         if self.batch.is_empty() && self.log.is_none() {
             return self.base.scan(start, end, limit);
         }
-        self.over(start, end, limit, false).0
+        self.over(start, end, limit)
     }
 
     fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
         if self.batch.is_empty() && self.log.is_none() {
             return self.base.scan_page(start, end, limit, back);
         }
-        if back {
-            let page = self.scan_rev(start, end, limit.min(16));
-            let more = page.len() == limit.min(16);
-            return (page, more);
-        }
-        self.over(start, end, limit, true)
+        self.bounded(start, end, limit, back)
     }
 }
 
 impl TxReader<'_> {
-    /// The batch over the shared state; `paged`: no more than a page of it,
-    /// and may there be more?
-    fn over(&self, start: &[u8], end: &[u8], limit: usize, paged: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+    /// Page through shared rows and staged changes in the same direction.
+    /// Merge references, so a large batch is never copied into a tiny page.
+    fn bounded(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        let (mut lo, mut hi) = (start.to_vec(), end.to_vec());
+        while lo < hi && limit > 0 {
+            let (page, full) = self.base.scan_page(&lo, &hi, limit, back);
+            let mut from = lo.clone();
+            let mut to = hi.clone();
+            if let Some((k, _)) = page.last().filter(|_| full) {
+                if back {
+                    from = k.clone();
+                } else {
+                    to = [k.as_slice(), &[0]].concat();
+                }
+            }
+            let own = self.batch.changes.range(from.clone()..to.clone());
+            let own: Box<dyn Iterator<Item = _> + '_> = if back { Box::new(own.rev()) } else { Box::new(own) };
+            let mut own = own.peekable();
+            let mut shared = page.iter().peekable();
+            let (mut out, mut held, mut more) = (Vec::new(), 0, full && !page.is_empty());
+            loop {
+                let choose = match (own.peek(), shared.peek()) {
+                    (None, None) => break,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (Some((k, _)), Some((base, _))) if *k == base => { shared.next(); true }
+                    (Some((k, _)), Some((base, _))) => (*k > base) == back,
+                };
+                let (k, v) = if choose {
+                    let (k, Some(v)) = own.next().unwrap() else { continue };
+                    (k, v)
+                } else {
+                    let (k, v) = shared.next().unwrap();
+                    (k, v)
+                };
+                held += k.len() + v.len();
+                out.push((k.clone(), v.clone()));
+                if out.len() == limit || held >= nadb_sql::catalog::PAGE_BYTES {
+                    more = true;
+                    if back { from = k.clone(); } else { to = [k.as_slice(), &[0]].concat(); }
+                    break;
+                }
+            }
+            if let Some(log) = self.log {
+                // COMMIT replays the exact shared interval, in forward order.
+                let mut seen: Vec<_> = page.into_iter().filter(|(k, _)| k >= &from && k < &to).collect();
+                if back { seen.reverse(); }
+                let mut log = log.borrow_mut();
+                let n = page_bytes(&seen);
+                log.read += n;
+                log.note_scan(from.clone(), to.clone(), seen.len() + 1, page_hash(&seen), to.clone(), n);
+            }
+            if !out.is_empty() || !more { return (out, more); }
+            if back { hi = from; } else { lo = to; }
+        }
+        (Vec::new(), false)
+    }
+
+    /// The batch over the shared state for an unpaged read.
+    fn over(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         // Page through the shared state, laying the batch over each stretch,
         // until `limit` rows (deletions in the batch can thin a page out).
         let mut out = Vec::new();
         let mut from = start.to_vec();
-        let mut more = true;
         loop {
-            let (page, full) = if paged {
-                self.base.scan_page(&from, end, limit, false)
-            } else {
-                let page = self.base.scan(&from, end, limit);
-                let full = page.len() == limit && limit > 0;
-                (page, full)
-            };
+            let page = self.base.scan(&from, end, limit);
+            let full = page.len() == limit && limit > 0;
             let bound = match page.last() {
                 Some((k, _)) if full => [k.as_slice(), &[0]].concat(),
                 _ => end.to_vec(),
@@ -5397,17 +5549,13 @@ impl TxReader<'_> {
                 l.note_scan(from.clone(), to.clone(), n + 1, hash, to, bytes);
             }
             out.extend(merged);
-            if !full {
-                more = out.len() > limit;
-                break;
-            }
-            if out.len() >= limit || paged && !out.is_empty() {
+            if !full || out.len() >= limit {
                 break;
             }
             from = bound;
         }
         out.truncate(limit);
-        (out, more)
+        out
     }
 }
 
@@ -5424,7 +5572,7 @@ pub use nadb_sql::hashfn::hex;
 
 /// A value as JSON. Integers beyond 2^53 and decimals are strings, so a
 /// browser does not round them.
-fn value_json(v: &nadb_sql::value::Value, kind: &nadb_sql::value::Kind) -> String {
+pub(crate) fn value_json(v: &nadb_sql::value::Value, kind: &nadb_sql::value::Kind) -> String {
     use nadb_sql::value::{Kind, Value};
     match v {
         Value::Null => "null".into(),
@@ -5604,6 +5752,24 @@ mod count_tests {
         assert!(answered > 50 && refused > 50, "{} answered, {} refused", answered, refused);
     }
 
+    #[test]
+    fn pages_through_an_overlay_stop_at_the_byte_limit_in_both_directions() {
+        struct Empty;
+        impl Reader for Empty {
+            fn get(&self, _: &[u8]) -> Option<Vec<u8>> { None }
+            fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> { vec![] }
+        }
+        let mut batch = Batch::default();
+        for i in 1..=8 { batch.changes.insert(vec![i], Some(vec![i; 600_000])); }
+        let rd = TxReader { base: &Empty, batch: &batch, reserved: &HashMap::new(), log: None };
+        for back in [false, true] {
+            let (page, more) = rd.scan_page(&[0], &[10], 8, back);
+            assert_eq!(page.len(), 2);
+            assert!(more);
+            assert_eq!(page[1].0, [if back { 7 } else { 2 }]);
+        }
+    }
+
     /// A backward read under staged writes gives the end of what a forward
     /// read gives, and records no more than it looked at.
     #[test]
@@ -5772,4 +5938,67 @@ mod count_tests {
         assert_eq!(o.waits_from(false), o.waits_since.unwrap());
         assert!(o.waits_from(true).1 && o.waits_from(true).0.elapsed() < Duration::from_secs(2));
     }
+}
+
+
+fn relieve_streams(free: u64, least: u64, txs: &mut HashMap<u64, Tx>, tx_dropped: &mut HashMap<u64, String>) {
+    if let Some(id) = crate::stream::relieve(free, least) {
+        // A READ COMMITTED read has a view of its own. Cancelling it
+        // releases its files without undoing unrelated earlier writes.
+        if txs.get(&id).and_then(|t| t.snap.as_ref()).is_some_and(|(v, _)| v.pins().retains()) {
+            txs.remove(&id);
+            if tx_dropped.len() > 10_000 { tx_dropped.clear(); }
+            tx_dropped.insert(id, format!(r#"{{"ok":false,"error":"transaction_lost","detail":"{} and the transaction was rolled back"}}"#, crate::stream::DISK));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn disk_relief_stops_only_affected_streams_in_order() {
+    use nadb_store::{Options, Store};
+    let dir = std::env::temp_dir().join(format!("nadb-pressure-{}-{}", std::process::id(), boot_us()));
+    let mut st = Store::open(&dir, Options { mem_limit: 1, history: 0, ..Default::default() }).unwrap();
+    let write = |st: &mut Store, v| {
+        st.write(b"k".to_vec(), v, Some(vec![v as u8; 512]));
+        st.set_applied(v);
+        st.run_jobs_now().unwrap();
+    };
+    write(&mut st, 1);
+    let view = st.view(1).unwrap();
+    let admit = |id, v: &nadb_store::View| crate::stream::Control::admit(Default::default(),
+        1, 10, Some(id), None, v.pins(), Default::default(), 8).unwrap();
+    let mut txs = HashMap::new();
+    let mut dropped = HashMap::new();
+    for id in 1..=3 {
+        let mut t = Tx::new(0, None, id, Isolation::RepeatableRead);
+        if id != 2 { t.snap = Some((view.clone(), Default::default())); }
+        txs.insert(id, t);
+    }
+    let a = admit(1, &view);
+    let b = admit(2, &view);
+    let c = admit(3, &view);
+    for v in 2..=18 { write(&mut st, v); }
+    drop(view);
+    assert!(st.retained().0 > 0);
+    relieve_streams(111, 100, &mut txs, &mut dropped);
+    assert!(a.check().is_ok());
+    relieve_streams(110, 100, &mut txs, &mut dropped);
+    assert_eq!(a.check(), Err(crate::stream::DISK));
+    assert!(b.check().is_ok() && c.check().is_ok());
+    assert!(!txs.contains_key(&1));
+    assert!(tx_lost(&mut dropped, 1).contains("rolled back"));
+    relieve_streams(109, 100, &mut txs, &mut dropped);
+    assert_eq!(b.check(), Err(crate::stream::DISK));
+    assert!(txs.contains_key(&2), "no transaction snapshot to roll back");
+    relieve_streams(108, 100, &mut txs, &mut dropped);
+    assert_eq!(c.check(), Err(crate::stream::DISK));
+    assert!(tx_lost(&mut dropped, 3).contains("rolled back"));
+    for _ in 0..100 {
+        if st.retained() == (0, 0) { break; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(st.retained(), (0, 0));
+    drop(st);
+    std::fs::remove_dir_all(dir).unwrap();
 }

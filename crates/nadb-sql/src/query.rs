@@ -32,6 +32,7 @@ use crate::value::*;
 pub(crate) mod window;
 #[path = "explain.rs"]
 pub mod explain;
+pub mod stream;
 #[path = "join.rs"]
 mod join;
 #[path = "lateral.rs"]
@@ -5208,6 +5209,10 @@ pub fn select_limited(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
 }
 
 pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    select_to(sel, cat, rd, ctx, s, None)
+}
+
+fn select_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, sink: Option<&mut dyn stream::Sink>) -> Result<ResultSet, String> {
     ctx.more.session(s);
     let _digits = crate::rare::Digits::of(s);
     // A statement's WITH results live while its outermost SELECT runs.
@@ -5218,9 +5223,9 @@ pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     }
     let mut r = policy::enter(cat, rd, s, |cat, rd| crate::zone::read(cat, rd, ctx, s, |rd, ctx| {
         if !sel.calc {
-            return select_here(sel, cat, rd, ctx, s);
+            return select_here(sel, cat, rd, ctx, s, sink);
         }
-        let mut r = select_here(&Select { calc: false, limit: None, offset: 0, ..sel.clone() }, cat, rd, ctx, s)?;
+        let mut r = select_here(&Select { calc: false, limit: None, offset: 0, ..sel.clone() }, cat, rd, ctx, s, None)?;
         r.found = Some(r.rows.len() as u64);
         r.rows.drain(..r.rows.len().min(sel.offset as usize));
         r.rows.truncate(sel.limit.map_or(usize::MAX, |l| l as usize));
@@ -5260,7 +5265,7 @@ pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     Ok(r)
 }
 
-fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, sink: Option<&mut dyn stream::Sink>) -> Result<ResultSet, String> {
     let runner = subquery_runner(cat, rd, s);
     let marked;
     let sel = if uses_subquery(sel) {
@@ -5286,7 +5291,7 @@ fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             return select_union(sel, cat, rd, ctx, s);
         }
         if !has_derived(sel) {
-            return select_top(sel, cat, rd, ctx, s);
+            return select_top_to(sel, cat, rd, ctx, s, sink);
         }
         let (sel, ov) = derive(sel, cat, rd, ctx, s)?;
         select_top(&sel, &ov.cat, &ov, ctx, s)
@@ -6253,6 +6258,10 @@ fn tables_of_select<'a>(sel: &'a Select, out: &mut Vec<&'a TableRef>) {
 }
 
 fn select_top(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    select_top_to(sel, cat, rd, ctx, s, None)
+}
+
+fn select_top_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, sink: Option<&mut dyn stream::Sink>) -> Result<ResultSet, String> {
     // (A name that will not do is told of before what is not grouped.)
     let renamed = behind::select(sel, cat, s).map_err(|e| behind::told_first(sel, false, cat, s).unwrap_or(e))?;
     let sel = renamed.as_ref().unwrap_or(sel);
@@ -6282,10 +6291,14 @@ fn select_top(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
         let is = crate::infoschema::build(cat, rd, s.access.as_deref());
         return select_from(sel, &is.cat, &is, ctx, s);
     }
-    select_from(sel, cat, rd, ctx, s)
+    select_from_to(sel, cat, rd, ctx, s, sink)
 }
 
 fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    select_from_to(sel, cat, rd, ctx, s, None)
+}
+
+fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, sink: Option<&mut dyn stream::Sink>) -> Result<ResultSet, String> {
     let rollup = sel.group_by.last().is_some_and(is_rollup);
     let unrolled;
     let sel = if rollup {
@@ -6564,7 +6577,9 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     let early = !grouped && sel.order_by.is_empty() && !sel.distinct;
 
     let charge = std::sync::Arc::new(Charge::default());
-    if sel.limit == Some(0) && plain {
+    let sink = sink.filter(|_| !grouped && !subquery && sources.len() == 1
+        && cols.iter().all(|c| c.kind.is_some() || c.whole.is_some()));
+    if sel.limit == Some(0) && plain && sink.is_none() {
         // Nothing to read, and nothing for a transaction to depend on.
         // (A function or subquery is evaluated all the same: it may be an
         // error. Review of 0f28e78.)
@@ -6595,7 +6610,8 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     // ORDER BY ... LIMIT on one table, by columns only: read a key that is in
     // that order and stop, instead of reading and sorting every match.
     let mut ordered = None;
-    if let (false, false, [src], Some(w), false) = (grouped, sel.distinct, &sources[..], want, sel.order_by.is_empty()) {
+    let walk_limit = want.or_else(|| sink.as_ref().map(|_| u64::MAX));
+    if let (false, false, [src], Some(w), false) = (grouped, sel.distinct, &sources[..], walk_limit, sel.order_by.is_empty()) {
         let order: Option<Vec<(usize, bool)>> = sel
             .order_by
             .iter()
@@ -6606,8 +6622,23 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             .collect();
         if let Some(order) = order {
             let by_col = conditions(0, &filter, &sources, &vec![None], ctx);
-            ordered = ordered_plan(&src.def, &by_col, &order, !filter.is_empty(), plan_from(&src.def, &by_col).as_ref(), rd).map(|(p, back)| (p, back, w));
+            let usual = plan_from(&src.def, &by_col);
+            // A wider primary scan can replace a sort only if the plans
+            // differ in cost alone. A truncated text key can select a
+            // different set of matches under the column collation.
+            let prefix = usual.as_ref().and_then(|p| p.index)
+                .is_some_and(|i| src.def.indexes[i].parts.iter().any(|p| p.prefix.is_some()));
+            ordered = ordered_plan(&src.def, &by_col, &order, !filter.is_empty(), usual.as_ref(), rd)
+                .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
+                .or_else(|| sink.as_ref().filter(|_| !prefix).and_then(|_| ordered_plan(&src.def, &by_col, &order, true, None, rd)))
+                .map(|(p, back)| (p, back, w));
         }
+    }
+    if let Some(sink) = sink.filter(|_| sel.order_by.is_empty() || ordered.is_some()) {
+        return stream::walk(sink, sel, cat, rd, ctx, &sources, cols, &exprs, &filter, ordered);
+    }
+    if sel.limit == Some(0) && plain {
+        return Ok(ResultSet { columns: cols, ..ResultSet::default() });
     }
     let early = early || ordered.is_some();
     // What a join may do in another order, or on several threads.
