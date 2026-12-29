@@ -86,13 +86,16 @@ reads everything, passwords for the console included (docs/06, part 6).
   dropped between its prepare and its run, also one it does not name, a parameter inside `COALESCE`, `IF` or `LEAST` is
   taken as it was sent and not in the type MySQL gives it. `DELETE ... WHERE COALESCE(d, ?) = '2024-05-06'` given
   `2024-5-6` deleted nothing, MySQL 4 rows; `DELETE ... WHERE IF(g = 1, ?, i) = 0` given `b-7` deleted 4 rows, MySQL
-  refuses it. A parameter compared with a column directly (`s = ?`, `i < ?`, `s IN (?, ?)`) was right in our tests,
-  and so was every one with no change of a table in between. Until the fix is out, change no tables while programs with
+  refuses it. A parameter compared with a column directly (`s = ?`, `i < ?`, `s IN (?, ?)`) was right in our tests
+  as long as its own column kept its type (next point), and so was every one with no change of a table in between. Until the fix is out, change no tables while programs with
   prepared statements run. Found 29 December 2026; the fix is written and being tested.
 - **After a change of a column's type, a prepared statement can write other rows.** One that was prepared before
   through a view and failed in between, because the column was gone for a moment (error 1356), can run on another node by the old type:
-  `DELETE ... WHERE v <> ?` with `'007'` also deleted the row with `7`. Shown only for a view, and only in this
-  order. The fix is written and being checked.
+  `DELETE ... WHERE v <> ?` with `'007'` also deleted the row with `7`. The fix of this one is written and being checked.
+  And without a view: prepared while `d` is a `DATE`, `DATETIME` or `TIME`, run after `d` became a `VARCHAR`. MySQL still
+  reads the parameter as a date, nadb as plain text: `DELETE ... WHERE d <> ?` given `2024-5-6` also deleted the row with
+  `2024-05-06`, `d < ?` deleted both of two rows and MySQL none, `d = ?` found nothing. This is being repaired; until
+  then prepare such statements again after the change. Found 29 December 2026.
 - **Versions before 29 December 2026 lost the keys on `a` in `ALTER TABLE t DROP COLUMN a, ADD COLUMN a ...`,** a
   `UNIQUE` one too, and duplicates were stored from then on. Fixed, but a lost key does not come back by itself:
   how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
