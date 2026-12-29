@@ -34,6 +34,12 @@ const CASES = [
   ['insert select, empty source', 'INSERT INTO f.s VALUES (1)', [], 'INSERT INTO f.t SELECT id + 10, 0 FROM f.s', (r) => r.affectedRows === 0],
   ['table made since', 'CREATE TABLE f.u (id INT PRIMARY KEY)', [], 'INSERT INTO f.u VALUES (1)', (r) => r.errno === 1146],
   ['table made since, read', 'CREATE TABLE f.u (id INT PRIMARY KEY)', [], 'SELECT * FROM f.u', (r) => r.errno === 1146],
+  // (prepare-after-ddl-test.js has no proxies to cut a node off: here.)
+  // Typed by the old INT column, '000' finds the row v = 0; by the new
+  // VARCHAR one it does not ('0' is not '000').
+  ['prepare after a change', 'ALTER TABLE f.t MODIFY v VARCHAR(16)', [],
+    async (k) => { const st = await k.prepare('SELECT id FROM f.t WHERE v = ?'); try { return await st.execute(['000']); } finally { st.close(); } },
+    (r) => rows(r).some((x) => x.id === 1)],
   ['read in a transaction', 'UPDATE f.t SET v = 1 WHERE id = 1', ['BEGIN'], 'SELECT v FROM f.t WHERE id = 1', (r) => rows(r)[0]?.v === 0],
   ['empty write in a transaction', 'UPDATE f.t SET v = 1 WHERE id = 1', ['BEGIN'], 'DELETE FROM f.t WHERE v = 1', (r) => r.affectedRows === 0],
   ['locking read in a transaction', 'UPDATE f.t SET v = 1 WHERE id = 1', ['BEGIN'], 'SELECT v FROM f.t WHERE id = 1 FOR UPDATE', (r) => rows(r)[0]?.v === 0],
@@ -81,11 +87,11 @@ async function run([name, onNew, first, onOld, old]) {
       try {
         w = w || await within(connect(1), 3000);
         const [r] = await within(w.query(onNew), 2000);
-        if (r.affectedRows >= 1 || /^CREATE/.test(onNew)) wrote = Date.now() - t0;
+        if (r.affectedRows >= 1 || /^(CREATE|ALTER)/.test(onNew)) wrote = Date.now() - t0;
       } catch { if (w) w.end().catch(() => {}); w = null; await wait(50); }
     }
     if (wrote == null) return [false, `${name}: node 1 confirmed nothing in 20 s`];
-    const late = within(k.query(onOld), +(process.env.ANSWER_MS || 15000)).then(([r]) => r, (e) => ({ errno: e.errno, code: e.code, message: e.message }));
+    const late = within(typeof onOld === 'function' ? onOld(k) : k.query(onOld), +(process.env.ANSWER_MS || 15000)).then(([r]) => r, (e) => ({ errno: e.errno, code: e.code, message: e.message }));
     await wait(20);
     nodes[0].kill('SIGCONT');
     const got = await late;
