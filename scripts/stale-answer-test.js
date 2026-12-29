@@ -96,6 +96,13 @@ async function run([name, onNew, first, onOld, old]) {
     await k.query('CREATE TABLE f.s (id INT PRIMARY KEY)');
     await k.query('INSERT INTO f.t VALUES (1, 0)');
     start(1);
+    // Not frozen before node 1 has its copy: without one it rightly waits for
+    // ever, and the case would ask nothing (seen on a busy machine).
+    const row = async (i) => (await new Promise((r) => execFile(bin, ['status'], { env: { ...process.env, NADB_CLUSTER: [0, 1, 2].map((n) => `${n}=${kind(n)}@127.0.0.1:${peerPort(n)}:${clientPort(n)}`).join(',') }, timeout: 15000 }, (e, out) => r(String(out)))))
+      .split('\n').map((l) => l.trim().split(/\s+/)).find((l) => l[0] === String(i)) || [];
+    let has = false;
+    for (let i = 0; i < 150 && !has; i++) { const [a, b] = [await row(0), await row(1)]; has = a[2] === 'peacekeeper' && b[2] === 'follower' && +a[6] > 0 && +b[7] >= +a[6]; if (!has) await wait(200); }
+    if (!has) return [false, `${name}: node 1 had no copy after 30 s`];
     await wait(800);
     for (const q of first) await k.query(q);
     const t0 = Date.now();
