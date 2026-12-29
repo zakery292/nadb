@@ -450,3 +450,8 @@ BEGIN;
 UPDATE mix_a SET o=o+1 WHERE 20240506 < COALESCE(d,m);
 SELECT id,o FROM mix_a ORDER BY id;
 ROLLBACK;
+
+-- In a UNION with text, a truncated DECIMAL marker keeps the
+-- digits read before the warning. Extra zeroes change DISTINCT.
+SELECT COUNT(*) FROM (SELECT CASE g WHEN 1 THEN n WHEN 2 THEN ? END v FROM mix_a UNION SELECT t FROM mix_a) z -- with ["x"];
+SELECT CASE g WHEN 1 THEN n WHEN 2 THEN ? END v FROM mix_a UNION SELECT t FROM mix_a ORDER BY v -- with ["2.50x"];
