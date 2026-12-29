@@ -1,0 +1,36 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 157cf1a",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T06:29Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, u VARCHAR(9), KEY k (u(2)))"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, CONVERT(x'617F63' USING utf8mb4)), (2, 'b')"
+  ],
+  [
+   "A",
+   "SELECT id FROM t FORCE INDEX (k) WHERE u > 'ab' ORDER BY id"
+  ],
+  [
+   "A",
+   "SELECT id FROM t IGNORE INDEX (k) WHERE u > 'ab' ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 2 row(s)",
+  "1 / 2",
+  "1 / 2"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 2 row(s)",
+  "2",
+  "1 / 2"
+ ]
+}

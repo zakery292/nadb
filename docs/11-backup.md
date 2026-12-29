@@ -189,7 +189,9 @@ The way over is SQL, through the nadb that wrote the data:
    ```
 
    The first range has no lower end and the last no upper one. A primary key
-   that is a text goes the same way (`--where "code < 'm'"`).
+   that is a text goes the same way (`--where "code < 'm'"`). `nadb restore`
+   takes the files without a `CREATE TABLE` only with `--into-existing`; its
+   report compares the whole table with one file, so it says "differs" for a part.
 3. Start the new nadb on **empty** directories, load the files, and make the
    accounts anew. Compare the number of rows of each table.
 4. Keep the old directories until then.

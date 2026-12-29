@@ -119,7 +119,8 @@ pub const IN_CHARSET: &str = "in character set";
 /// collation of what it meets.
 pub const LITERAL_BYTES: &str = "binary ";
 /// (text, collation): a constant with its character set, _utf8mb4'x'.
-pub const INTRODUCED: &str = "introduced";
+/// (A space in the name, as all of the parser's own: funcs::unknown.)
+pub const INTRODUCED: &str = "introduced text";
 
 /// The collation a comparison follows: that of a column on either side
 /// (review of 1104ecb: `user = 'Alice'` on a utf8mb4_bin column matched

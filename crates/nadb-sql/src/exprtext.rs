@@ -53,11 +53,17 @@ fn text(e: &Expr) -> String {
             otherwise.iter().for_each(|o| s += &format!(" else {}", text(o)));
             s + " end)"
         }
+        Expr::Cast { e, ty } if ty == crate::eval::LITERAL_BYTES => text(e).replacen("utf8mb4", "binary", 1),
         Expr::Cast { e, ty } => cast(&text(e), ty),
         Expr::Json { e, path, unquote } => {
             let x = format!("json_extract({},{})", text(e), text(&Expr::Lit(Lit::Str(path.clone()))));
             if *unquote { format!("json_unquote({})", x) } else { x }
         }
+        // (_latin1'x' with its own set, where a plain text has utf8mb4.)
+        Expr::Func(n, a) if n == crate::eval::INTRODUCED => match a.as_slice() {
+            [x, Expr::Lit(Lit::Str(c))] => text(x).replacen("utf8mb4", c.split('_').next().unwrap_or(c), 1),
+            a => list(a),
+        },
         Expr::Func(n, a) => call(n, a),
         Expr::Keyword(k, p) => format!("{}({})", if k.eq_ignore_ascii_case("CURRENT_TIMESTAMP") { "now".into() } else { k.to_lowercase() }, p.map_or(String::new(), |p| p.to_string())),
         // (No generated column has them.)
@@ -181,6 +187,8 @@ mod tests {
             ("CASE WHEN d=1 THEN 'x' ELSE 'it''s' END", "(case when (`d` = 1) then _utf8mb4'x' else _utf8mb4'it\\'s' end)"),
             ("j->>'$.a'", "json_unquote(json_extract(`j`,_utf8mb4'$.a'))"),
             ("CAST(d AS CHAR(5))", "cast(`d` as char(5) charset utf8mb4)"),
+            ("CONCAT(s, _latin1'x', _utf8mb4'y')", "concat(`s`,_latin1'x',_utf8mb4'y')"),
+            ("CONCAT(s, _binary'x')", "concat(`s`,_binary'x')"),
             ("dt - INTERVAL 1 MONTH", "(`dt` - interval 1 month)"),
         ] {
             assert_eq!(super::text(&crate::parser::Parser::new(sql).unwrap().expr().unwrap()), want, "{}", sql);

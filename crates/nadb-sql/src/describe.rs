@@ -91,7 +91,7 @@ fn default_text(d: &Default, kind: &Kind) -> Option<String> {
         Default::Keyword(k, p) => now_text(k, *p),
         // (uuid(), as MySQL has it.)
         Default::Expr(e @ Expr::Func(_, a)) if a.is_empty() => crate::query::expr_text(e).to_lowercase(),
-        Default::Expr(e) => crate::query::expr_text(e),
+        Default::Expr(e) => crate::exprtext::generation(e),
     })
 }
 

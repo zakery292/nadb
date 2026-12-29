@@ -74,6 +74,8 @@ pub fn text(b: &[u8]) -> Result<Cow<'_, str>, String> {
         let word = out.trim_ascii_end().len();
         if word >= 7 && out[word - 7..word].eq_ignore_ascii_case(b"_binary") {
             out.truncate(word - 7);
+        } else if out.last().is_some_and(|c| c.is_ascii_alphanumeric()) {
+            out.push(b' '); // (_latin1'...', as mysqldump writes it)
         }
         out.extend_from_slice(b"X'");
         for x in bytes {
@@ -92,6 +94,7 @@ mod tests {
     fn binary_values_keep_their_bytes() {
         assert_eq!(text(b"INSERT INTO t VALUES (1,_binary '\xff\\0\\'\\\\a''\\n',\"\xfe\",'\xc3\xa9')").unwrap(), "INSERT INTO t VALUES (1,X'ff00275c61270a',X'fe','\u{e9}')");
         assert!(matches!(text(b"SELECT _binary 'a\\0'"), Ok(std::borrow::Cow::Borrowed(_))));
+        assert_eq!(text(b"SELECT _latin1'\xe9'").unwrap(), "SELECT _latin1 X'e9'");
         // A quote in a comment starts nothing.
         assert_eq!(text(b"-- it's \xff\nSELECT '\xff' /* ' */ # '\n, '\xfe'").unwrap(), "-- it's \u{fffd}\nSELECT X'ff' /* ' */ # '\n, X'fe'");
         assert!(text(b"SELECT `\xff`").is_err());

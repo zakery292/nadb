@@ -722,7 +722,8 @@ it is the default: nadb would forget it.
 - `TIMEDIFF` of a DATETIME and the number 0 is NULL (MySQL: 838:59:59), and
   `ADDTIME(t, (SELECT d))` reads the date as a text (MySQL: its day of the month
   in days, as for a column).
-- `nadb restore` loads as a dump asks: ids of 0 and zero dates stay.
+- `nadb restore` loads as a dump asks by its own SETs: with those of mysqldump ids of 0 and
+  zero dates stay ([doc 08](08-sql-and-restore.md)).
 
 A statement that is not UTF-8 (`rawtext.rs`): a quoted value is taken as its
 bytes (`X'...'`), as mysqldump writes binary columns without `--hex-blob`;
@@ -755,7 +756,8 @@ counts from the next change of the table on; a NULL in the first execution
 after a change gives the parameter the type the column has by then; a value that cannot be
 read as the date the parameter was (`COALESCE(d, ?)` given 'b-7') goes in as it is
 sent, while '2024-5-6' and 20240506 stay dates; and an
-execution that was refused (no such table or column) lets go of it. Only the types
+execution that was refused (no such table or column) lets go of it. (`FLUSH TABLES` counts
+as a change in MySQL, not here.) Only the types
 move: the statement means the same database as at its prepare. The
 part `kept` of `compat/compare.js` compares kept statements over random
 changes, the part `presets` what a prepared statement keeps of the session and

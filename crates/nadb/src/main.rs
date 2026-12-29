@@ -16,6 +16,7 @@
 //!   nadb sql "STATEMENT" [--db NAME]
 //!   nadb restore DUMP.sql --db NAME          load a mysqldump, then print the parity report
 //!   nadb restore DUMP.sql --db NAME --verify-only   check an already loaded database against the dump (writes nothing)
+//!   nadb restore DUMP.sql --db NAME --into-existing   rows also into tables that the dump does not make
 //!   nadb backup --to DIR|FILE [--node N]     all data of one moment, from a running cluster
 //!   nadb backup verify FILE                  is it whole, and what is in it (needs no cluster)
 //!   nadb backup restore FILE                 into an empty cluster
@@ -94,6 +95,8 @@ mod metrics;
 mod answer;
 mod backup;
 mod check;
+mod cut;
+mod dumpset;
 mod check_beside;
 mod check_page;
 mod uservars;
@@ -144,13 +147,13 @@ fn real_main() {
     let valued = |a: &str| VALUED.contains(&a) || a == "--undo" && args[0] == "uninstall";
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
-    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write"];
+    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--into-existing", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write"];
     const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--web"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
         let cmd_takes: &[&str] = match args.first().map(String::as_str) {
-            Some("restore") => &["--config", "--cluster", "--key-file", "--tls", "--db", "--verify-only"],
+            Some("restore") => &["--config", "--cluster", "--key-file", "--tls", "--db", "--verify-only", "--into-existing"],
             Some("backup") => &["--config", "--cluster", "--key-file", "--tls", "--to", "--node"],
             Some("check") => &["--queries", "--db", "--report", "--beside", "--html", "--source", "--page", "--progress"],
             Some("zones") => &["--config", "--cluster", "--key-file", "--tls", "--from"],
@@ -360,11 +363,14 @@ fn real_main() {
         }
         Some("restore") => {
             if positional.len() != 1 {
-                die(&format!("usage: nadb restore DUMP.sql --db NAME [--verify-only] (one dump file; got {})", positional.len()));
+                die(&format!("usage: nadb restore DUMP.sql --db NAME [--verify-only | --into-existing] (one dump file; got {})", positional.len()));
             }
             let file = positional[0].to_string();
             let db = get("--db").unwrap_or_else(|| die("restore needs --db NAME (the database the dump's tables go into)"));
-            restore::run(cluster(), &file, &db, flag("--verify-only"));
+            if flag("--verify-only") && flag("--into-existing") {
+                die("--verify-only writes nothing: leave out --into-existing");
+            }
+            restore::run(cluster(), &file, &db, flag("--verify-only"), flag("--into-existing"));
         }
         Some("backup") => match (positional.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..].as_ref(), get("--to")) {
             ([], Some(to)) => backup::take(&cluster(), &to, get("--node").as_deref()),

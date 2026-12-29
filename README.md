@@ -21,8 +21,11 @@ reads everything, passwords for the console included (docs/06, part 6).
   directory was emptied starts as a new node. If the other data node is healthy and up to date, it
   brings them back. If the other data node was behind and both start together, the shortened data was
   served as if it were everything: seen in our tests with three data nodes **and with two and a
-  witness**. If the files of all nodes are gone, they start an empty cluster and say nothing. Never
-  empty a node's directory while another node is down. Being fixed: such a node must refuse (R10).
+  witness**. If the files of all nodes are gone, they start an empty cluster and say nothing. Played with
+  three data nodes: one was stopped, 20 rows were confirmed by the other two, both were killed and one of them emptied;
+  all three started again answered "0 rows" in 3 of 3 runs, without an error, and the rows were cut from the last disk
+  that held them. **Never start a node with an emptied directory while another node is down, behind or just starting.**
+  With the fix the cluster waits instead, and the rows stay. Being fixed: such a node must refuse (R10).
 - **With two data nodes and a witness, a confirmed write can be on one data disk only.** The witness
   keeps no rows, only that a write happened. If the other data node is down or behind, the
   Peacekeeper's disk and the witness are enough to confirm, at `default` and at `instant`. If that
@@ -31,7 +34,9 @@ reads everything, passwords for the console included (docs/06, part 6).
 - **A confirmed write can be lost when the leading node changes while another node copies the whole state,** and the
   new leading node then fails as well, before it has sent its last writes again. Three things must meet: a node that was
   away long enough to need a full copy, a change of the leading node during it, and a second failure right after.
-  Found 29 December 2026 in a test of the protocol, not seen on a running cluster. The fix is written and being tested.
+  Found 29 December 2026 in a test of the protocol, then shown with real servers whose copy was slowed down on purpose:
+  in 3 of 3 clusters confirmed writes were left on the lost node's disk only, and the other two stopped answering. With
+  the fix 3 of 3 kept every write. It comes with the next versions.
 - **Versions without the read lease (before 29 December 2026, 05:45 UTC) can answer with old data: please upgrade, in the order below.** When the leading node
   (the Peacekeeper) was frozen or cut off and woke up after another node had taken over, it could still answer from
   its old state, `SELECT ... FOR UPDATE`, "0 rows changed" and "duplicate entry" included. Confirmed writes were not
@@ -54,15 +59,12 @@ reads everything, passwords for the console included (docs/06, part 6).
   connection is not stopped by that, as with MySQL.
 - **The console's table view shows the node it is open on.** On a node that follows it can be a
   moment behind, without any fault. Queries through MySQL are not affected. Part of R9.
-- **Do not load a dump with stored procedures, functions, triggers or events by `nadb restore`.** It cuts their
-  bodies at each `;` and runs pieces of them as statements: an `INSERT` in a procedure nobody called put its row
-  into a table, a `DROP TABLE` took a table away. Dump without `--routines` and `--events`, and with
-  `--skip-triggers` (mysqldump writes triggers unless told not to). If you have loaded such a dump, load it again
-  into an empty cluster. Found 29 December 2026, the fix is written and being checked. Some MySQL 8 dumps also lose
-  whole tables with a text in a `CHECK`, a generated column or a default: the report says NOT CREATED.
-- **`nadb restore` passes over `SET sql_mode` in a file.** With `NO_BACKSLASH_ESCAPES` a text with a backslash is
-  stored changed, and the report still says "identical": that word means "as nadb read the file". What `mysqldump`
-  writes by itself is not hit; files made or changed by hand can be. Found 29 December 2026, being fixed.
+- **Versions before this one can have run pieces of a dump that `nadb restore` loaded.** Of stored procedures, functions, events
+  and some triggers, pieces of the body ran as statements: an `INSERT` put its row in, a `DROP TABLE` took a table away. A plain
+  `mysqldump` was enough if a trigger had a `/* comment */` in its body. Whole tables with a text in a `CHECK`, a generated
+  column or an expression default were left out (NOT CREATED in the report). `SET sql_mode` in a file was passed over: with
+  `NO_BACKSLASH_ESCAPES` a text with a backslash was stored changed, and called identical; what `mysqldump` writes by itself
+  is not hit by that. Fixed, but not in what is loaded already: if you loaded such a dump, load it again into an empty cluster.
 - **Change no tables while the nodes run different versions.** A following node older than 29 December 2026 types a
   prepared statement by the columns before the change: `v = ?` with `007` also finds, updates and deletes the row with `7`.
 - **What a prepared statement works out from a parameter can be stored as another text than in MySQL.** Of 3,332
@@ -97,11 +99,19 @@ reads everything, passwords for the console included (docs/06, part 6).
   title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
+- **Versions older than this one took a table with the same name twice,** `CREATE TABLE t (a INT, a INT)`, and lost
+  the value of the second column: `1, 2` was stored as `1, 1`. Now refused with 1060, as in MySQL. A table made that way
+  still opens; make it again.
 - **Turning one type into another can store a wrong value.** Of 45,570 such writes and `ALTER`s in strict mode, every
   type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
   9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
   into their own type were equal in 310 of 312. All numbers: [compat/receipts/matrix.md](compat/receipts/matrix.md).
-- **30 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
+- **`nadb restore` can leave you without the old table.** A file drops a table and makes it again; if the new one is
+  refused only because of a foreign key to a table that is not there, the old one is gone already. The import ends with an
+  error and names the table (NOT CREATED). MySQL's client does the same. Load into an empty database, or keep a backup.
+- **"Identical" in the report of `nadb restore` means: nadb holds the rows of the file as nadb read it.** The MySQL server is
+  not asked. Compare some rows of your own before you rely on it.
+- **32 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
   beside MySQL's own answers. That list is as long as what we have asked so far, not as what there is.
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
