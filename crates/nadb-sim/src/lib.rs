@@ -316,6 +316,8 @@ struct Default {
     term: Term,
     checksum: u64,
     had: Vec<NodeId>,
+    /// A crash can beat its node's last reply to the Peacekeeper.
+    down_at_confirmation: bool,
 }
 
 struct Client {
@@ -1041,7 +1043,10 @@ impl Sim {
             // (An entry at or below the base of a log is settled there.)
             let has = |n: &Node| index <= n.snapshot_index() || n.entry(index).is_some_and(|x| x.checksum == e.checksum);
             let had = self.data_nodes().into_iter().filter(|d| self.nodes[*d as usize].node.as_ref().is_some_and(has)).collect();
-            self.defaults.insert(req, Default { at: self.now, index, term: e.term, checksum: e.checksum, had });
+            // Count absent processes here. A peer that is merely slow or
+            // recovering is no evidence of a crash before this confirmation.
+            let down_at_confirmation = self.nodes.iter().filter(|n| n.node.is_none()).count() > (self.nodes.len() - 1) / 2;
+            self.defaults.insert(req, Default { at: self.now, index, term: e.term, checksum: e.checksum, had, down_at_confirmation });
         }
         if self.checker.strict(level) {
             if let Some(t) = self.nodes[node as usize].node.as_ref().map(|n| n.term()) {
@@ -1861,6 +1866,9 @@ impl Sim {
             let all = d.had.iter().all(|n| self.crashed[*n as usize] >= d.at);
             let line = |w: &str| format!("{w} Default WRITE req {req} at index {}{on}; had by {:?} when confirmed", d.index, d.had);
             match (word, too_many) {
+                // many_down may predate the client reply. Name that overlap
+                // without excusing the loss or changing the failure count.
+                ("LOST", false) if d.down_at_confirmation => bad.push(line("LOST, OVERLAP BEFORE THE CONFIRMATION:")),
                 ("LOST", false) => bad.push(line("LOST")),
                 ("LOST", true) => {
                     self.checker.stats.gone_default += 1;
