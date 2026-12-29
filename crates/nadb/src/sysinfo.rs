@@ -89,6 +89,10 @@ struct DirInfo {
 
 static DIR: Mutex<DirInfo> = Mutex::new(DirInfo { at: None, busy: false, dir_bytes: None, fs_free: None, fs_total: None });
 
+pub fn resident() -> Option<u64> {
+    kib_field(&read("/proc/self/status")?, "VmRSS:")
+}
+
 pub fn snapshot(data_dir: &Path) -> String {
     let now = Instant::now();
     let stat = read("/proc/self/stat").and_then(|s| parse_stat(&s));

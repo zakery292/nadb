@@ -17,6 +17,8 @@ holds it. The differences from MySQL with their proof are in [`receipts`](../com
   25 minutes; MySQL did the same work in 2.3 GB. The other node took over each time, statements on their way got an error; every row
   we could check that had been confirmed was still there. **Until it is repaired leave `--cache-mb` at its default (a quarter of the
   memory)**: with 1024 of 4096 the same kind of load made with our own rows stayed at 1.98 GB. `nadb_resident_bytes` in `/metrics` shows it.
+  When readers replace blocks, the allocator can keep hundreds of MiB in free buffers.
+  Reproduce on a disposable node with `scripts/cache-memory-test.js`.
 - **A long question ends with error 1053, "no answer in time (no majority reachable?)", after about 100 seconds**, although every node
   is well. MySQL goes on until it has the answer. Ask in smaller parts, along the primary key.
 - **A data node that fell far behind can stay behind.** If it needs a whole copy, and its `term` in `nadb status` is higher

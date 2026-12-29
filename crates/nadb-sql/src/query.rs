@@ -125,6 +125,11 @@ pub struct ResultSet {
 static RESULT_LIVE: AtomicUsize = AtomicUsize::new(0);
 static RESULT_LIMIT: AtomicUsize = AtomicUsize::new(256 << 20);
 
+/// Bytes currently charged to the node-wide result pool.
+pub fn result_bytes() -> usize {
+    RESULT_LIVE.load(Ordering::Acquire)
+}
+
 /// Set the node-wide result pool (the server sizes it to its memory).
 pub fn set_result_limit(bytes: usize) {
     RESULT_LIMIT.store(bytes, Ordering::Release);
