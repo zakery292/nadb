@@ -41,11 +41,15 @@ code is level 2. Wrong results and executing what MySQL refuses are
 level 3. A higher level fails the check. At level 3, an increase in
 any count of wrong, missing, extra or misplaced rows also fails it.
 The checker measures errors in affected and changed counts separately.
-For an ordered projection with an ID it matches by that ID, or by
-both IDs for a join. For other results it aligns the shorter sequence
-with the longer one in order, counting gaps separately. After a write
-a newly missing or extra key or a newly wrong cell fails the check
-even when a different row was repaired. The report includes both ranks.
+For a SELECT or a read after a write, a newly missing key, extra
+key or wrong cell fails the check even when another row was repaired.
+The checker matches on the ID, or both IDs for a join, and tracks
+cells by column number. Without a unique key it matches occurrences
+of complete rows and of values in each column as multisets. An
+ORDER BY also protects each correct position. A missing position
+already lacks every cell, so returning a previously missing row
+does not by itself introduce a positional error. The report includes
+both ranks and the locations of the differences.
 This test does not distinguish two wrong values of the same cell at
 the same severity. Each check counts the regressions where both
 versions differ from MySQL. For expressions this counts cases (mode,

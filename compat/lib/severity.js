@@ -1,53 +1,128 @@
-// Rank individual answers against the same reference. A post-write read
-// is also checked by primary key so a repair cannot pay for another loss.
+// Rank each answer against the same reference, retaining where the
+// damage was found. A repair cannot pay for another loss.
 const { compare } = require('./compare');
 
-function one(a, r) {
-  return { ...a, rows: [r] };
-}
-function wrong(a, r, b, s) {
-  return compare(one(a, r), one(b, s))?.kind === 'wrong';
+// Use column numbers. Two projected columns can have the same name.
+// Keep both levels for a wrong value: changing it to different digits
+// of the right number is an improvement in the same cell.
+function cellDifference(a, row, b, expected, col) {
+  const project = (r, side) => ({ names: ['v'], types: [side.types[col]], rows: [[r[col]]] });
+  return compare(project(row, a), project(expected, b))?.kind;
 }
 
-// Match the shorter result to an ordered subsequence of the longer one.
-// An omitted first row does not make every subsequent value wrong.
-function mismatches(a, b) {
-  if (a.rows.length > b.rows.length) return mismatches(b, a);
-  const gaps = b.rows.length - a.rows.length;
-  const cost = Array(gaps + 1).fill(0);
-  for (const [i, r] of a.rows.entries()) {
-    for (let j = 0; j <= gaps; j++) {
-      cost[j] += Number(wrong(a, r, b, b.rows[i + j]));
-      if (j) cost[j] = Math.min(cost[j], cost[j - 1]);
+function cells(a, row, b, expected, label, score) {
+  let wrong = false;
+  for (let col = 0; col < expected.length; col++) {
+    const kind = cellDifference(a, row, b, expected, col);
+    if (kind === 'wrong' || kind === 'digits') score.damage.push('changed ' + label + '.' + col);
+    if (kind === 'wrong') {
+      score.damage.push('wrong ' + label + '.' + col);
+      wrong = true;
     }
   }
-  return cost[gaps];
+  return wrong;
 }
 
-function byKey(a, b, write, width, score) {
-  const key = row => JSON.stringify(row.slice(0, width).map(String));
+// Tuple keys are unique in the generated projections (including joins).
+// A duplicate in the reference needs multiset matching instead.
+function byKey(a, b, key, score) {
   const wanted = new Map(b.rows.map(row => [key(row), row]));
   const positions = b.rows.map(key);
   const matched = [];
-  const note = (kind, id) => {
-    score[kind]++;
-    if (write) score.damage.push(kind + ' ' + id);
-  };
   for (const row of a.rows) {
     const id = key(row), expected = wanted.get(id);
-    if (!expected) { note('extra', id); continue; }
+    if (!expected) {
+      score.extra++;
+      score.damage.push('extra ' + id);
+      continue;
+    }
     wanted.delete(id);
     matched.push(id);
-    const d = compare(one(a, row), one(b, expected));
-    if (d?.kind !== 'wrong') continue;
-    score.wrong++;
-    if (write) for (const col of d.cells?.filter(c => !c.digits).map(c => c.column) || ['*']) {
-      score.damage.push('changed ' + id + '.' + col);
-    }
+    if (cells(a, row, b, expected, id, score)) score.wrong++;
   }
   const ordered = positions.filter(id => !wanted.has(id));
-  for (const id of wanted.keys()) note('missing', id);
-  score.outOfOrder = matched.filter((id, i) => id !== ordered[i]).length;
+  for (const id of wanted.keys()) {
+    score.missing++;
+    score.damage.push('missing ' + id);
+  }
+  matched.forEach((id, i) => {
+    if (id !== ordered[i]) {
+      score.outOfOrder++;
+      score.damage.push('misplaced ' + id);
+    }
+  });
+}
+
+// Match occurrences one to one, using the same number and buffer rules
+// as compare(). A floating point tolerance can overlap, so allow an
+// earlier match to move to make room for another occurrence.
+function multiset(a, b, columns, digits, label, score) {
+  const owner = new Map();
+  const fits = (i, j) => columns.every(col => {
+    const d = cellDifference(a, a.rows[j], b, b.rows[i], col);
+    return d !== 'wrong' && (digits || d !== 'digits');
+  });
+  function find(i, seen) {
+    for (let j = 0; j < a.rows.length; j++) {
+      if (seen.has(j) || !fits(i, j)) continue;
+      seen.add(j);
+      if (!owner.has(j) || find(owner.get(j), seen)) {
+        owner.set(j, i);
+        return true;
+      }
+    }
+    return false;
+  }
+  for (let i = 0; i < b.rows.length; i++) {
+    if (!find(i, new Set())) score.damage.push(label + ' missing #' + i);
+  }
+  if (a.rows.length > b.rows.length && digits && label === 'row') {
+    for (const [j, row] of a.rows.entries()) if (!owner.has(j)) score.damage.push('extra ' + JSON.stringify(row));
+  }
+  return owner.size;
+}
+
+function anonymous(a, b, score) {
+  const columns = b.names.map((_, i) => i);
+  const matched = multiset(a, b, columns, true, 'row', score);
+  const exact = multiset(a, b, columns, false, 'exact row', score);
+  // Whole tuples can all be wrong and still contain correct cells.
+  if (columns.length > 1 && exact < b.rows.length) for (const col of columns) {
+    multiset(a, b, [col], true, 'column ' + col, score);
+    multiset(a, b, [col], false, 'exact column ' + col, score);
+  }
+  score.missing = Math.max(0, b.rows.length - a.rows.length);
+  score.extra = Math.max(0, a.rows.length - b.rows.length);
+  score.wrong = Math.min(a.rows.length, b.rows.length) - matched;
+  return exact;
+}
+
+function rankRows(a, b, sql, write, score) {
+  const width = write ? 1 : b.names[0] !== 'id' ? 0 : b.names[1] === 'id' ? 2 : 1;
+  const key = row => JSON.stringify(row.slice(0, width).map(v => v === null ? null : String(v)));
+  const keyed = width && new Set(b.rows.map(key)).size === b.rows.length;
+  const ordered = /\bORDER\s+BY\b/i.test(sql);
+  for (let i = 0; i < Math.max(a.types.length, b.types.length); i++) {
+    if (a.types[i] !== b.types[i]) score.damage.push('type ' + i);
+  }
+  if (keyed) byKey(a, b, key, score);
+  else {
+    const exact = anonymous(a, b, score);
+    if (!ordered && !score.wrong && !score.missing && !score.extra && a.names.length === b.names.length) {
+      score.kind = exact < b.rows.length ? 'digits' : score.damage.length ? 'type' : 'equal';
+      score.level = Number(score.kind !== 'equal');
+    }
+  }
+  if (ordered) for (const [i, row] of b.rows.entries()) {
+    // At an absent position every cell is already missing. Filling
+    // it can never introduce a newly incorrect cell at that position.
+    const label = 'position ' + i;
+    if (!a.rows[i]) {
+      for (let col = 0; col < row.length; col++) {
+        score.damage.push('changed ' + label + '.' + col, 'wrong ' + label + '.' + col);
+      }
+    } else cells(a, a.rows[i], b, row, label, score);
+  }
 }
 
 function counts(done) {
@@ -58,9 +133,8 @@ function counts(done) {
 function rank({ answer: a, mysql: b, difference: d, sql, write = false }) {
   const score = { level: 0, kind: d?.kind || 'equal', wrong: 0, extra: 0, missing: 0, outOfOrder: 0, damage: [] };
   if (!d) return score;
-  if (['type', 'digits', 'name'].includes(d.kind)) return { ...score, level: 1 };
   if (a.error) return { ...score, level: 2 };
-  score.level = 3;
+  score.level = ['type', 'digits', 'name'].includes(d.kind) ? 1 : 3;
   if (a.done) {
     const got = counts(a.done), expected = b.error ? [0, 0, '0'] : counts(b.done);
     if (got && expected) {
@@ -76,23 +150,23 @@ function rank({ answer: a, mysql: b, difference: d, sql, write = false }) {
     // ONEOF projects unique id, (id,id) on joins, or aggregates.
     // Its full table reads after UPDATE/DELETE have id in column zero.
     write ||= /\b(?:UPDATE|DELETE)\b[^;]*;\s*SELECT \* FROM/i.test(sql);
-    const width = write ? 1 : b.names[0] !== 'id' ? 0 : b.names[1] === 'id' ? 2 : 1;
-    if (width) byKey(a, b, write, width, score);
-    else {
-      score.missing = Math.max(0, b.rows.length - a.rows.length);
-      score.extra = Math.max(0, a.rows.length - b.rows.length);
-      score.wrong = mismatches(a, b);
-    }
+    rankRows(a, b, sql, write, score);
   }
   return score;
 }
 
 function worse(before, after) {
-  if (after.level !== before.level) return after.level > before.level;
-  return ['wrong', 'extra', 'missing', 'outOfOrder', 'affected', 'changed'].some(k => (after[k] || 0) > (before[k] || 0)) ||
-    after.damage.some(x => !before.damage.includes(x));
+  if (after.level > before.level) return true;
+  if (before.level === 2 || after.level === 2) return false;
+  // Count repeated damage too (two extra copies of the same row).
+  const remaining = new Map();
+  for (const id of before.damage) remaining.set(id, (remaining.get(id) || 0) + 1);
+  for (const id of after.damage) {
+    if (!remaining.get(id)) return true;
+    remaining.set(id, remaining.get(id) - 1);
+  }
+  return ['wrong', 'extra', 'missing', 'outOfOrder', 'affected', 'changed'].some(k => (after[k] || 0) > (before[k] || 0));
 }
-
 
 // All three stages compare the same two ranks, always with the same
 // reference. A single regression is enough, even in an improved case.

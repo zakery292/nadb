@@ -894,3 +894,13 @@ test('indexed expression reads protect IDs even when counts stay the same', () =
   const { compact } = require('./lib/severity');
   assert.equal(compact('rows 1','rows 2','rows 1,2','k',[]).worse,true);
 });
+
+test('all ordered subsets preserve every recovered row without charging a missing position twice', () => {
+  for (const name of ['id','v']) {
+    const answer = mask => ({ ...rows([1,2,3,4].filter(v => mask & (1 << (v-1))).map(v => [v])), names:[name] });
+    for (let a = 0; a < 16; a++) for (let b = 0; b < 16; b++) {
+      const r = require('./lib/severity').assess(answer(a), answer(b), answer(15), 'SELECT v FROM t ORDER BY v');
+      assert.equal(r.worse, (a & b) !== a, name + ' ' + a + ' -> ' + b);
+    }
+  }
+});
