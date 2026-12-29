@@ -437,3 +437,16 @@ BEGIN;
 UPDATE mix_nested SET o=o+1 WHERE GREATEST(j,z) NOT IN (f,z);
 SELECT id,o FROM mix_nested ORDER BY id;
 ROLLBACK;
+
+-- A DATE returned by COALESCE keeps its eight digits in numeric
+-- comparisons, even beside a DATETIME branch.
+SET sql_mode='STRICT_TRANS_TABLES';
+BEGIN;
+DELETE FROM mix_a WHERE COALESCE(d,m) <> 20240506;
+SELECT id FROM mix_a ORDER BY id;
+ROLLBACK;
+SET sql_mode='';
+BEGIN;
+UPDATE mix_a SET o=o+1 WHERE 20240506 < COALESCE(d,m);
+SELECT id,o FROM mix_a ORDER BY id;
+ROLLBACK;
