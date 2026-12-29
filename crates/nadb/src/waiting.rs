@@ -10,11 +10,19 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static WHY: Mutex<String> = Mutex::new(String::new());
-/// When this node went on after a majority had crashed (Unix seconds), until a
-/// person says that it was seen. Kept in the file too: people restart nodes
-/// just then.
-static WENT_ON: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-/// Held while that file is written or removed.
+/// When the cluster went on after a majority had crashed. Every node keeps it,
+/// in the file too, until a person says that it was seen: people restart nodes
+/// just then. Those that had not crashed, or came later, have it from the
+/// others (`heard`), and so that it was seen.
+struct WentOn {
+    /// Unix seconds, all after `seen`.
+    times: Vec<u64>,
+    seen: u64,
+}
+static WENT_ON: Mutex<WentOn> = Mutex::new(WentOn { times: Vec::new(), seen: 0 });
+/// Two nodes that say so within this time (s) mean the same crash.
+const SAME: u64 = 60;
+/// Held while that file is written.
 static SAVING: Mutex<()> = Mutex::new(());
 pub const FILE: &str = "went-on";
 /// The node's directory.
@@ -81,7 +89,7 @@ pub fn now() -> String {
 
 pub const LOST: &str = "a majority of the nodes had crashed, and the cluster went on with what was on their disks: writes confirmed at `default` or `fast` in the last moment before may be missing, those at `instant` are not";
 
-fn times() -> MutexGuard<'static, Vec<u64>> {
+fn kept() -> MutexGuard<'static, WentOn> {
     WENT_ON.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -89,11 +97,16 @@ fn times() -> MutexGuard<'static, Vec<u64>> {
 pub fn load(dir: &Path) {
     let _ = DIR.set(dir.to_path_buf());
     match std::fs::read_to_string(dir.join(FILE)) {
-        Ok(t) => *times() = t.lines().filter_map(|l| l.split(' ').next()?.parse().ok()).collect(),
+        Ok(t) => {
+            let number = |w: Option<&str>| w.and_then(|w| w.parse::<u64>().ok());
+            let mut k = kept();
+            k.seen = t.lines().filter_map(|l| number(l.strip_prefix("seen ")?.split(' ').next())).max().unwrap_or(0);
+            k.times = t.lines().filter_map(|l| number(l.split(' ').next())).filter(|t| *t > k.seen).collect();
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => return,
         Err(e) => eprintln!("nadb: {}: {e}", dir.join(FILE).display()),
     }
-    if let Some(at) = times().last() {
+    if let Some(at) = kept().times.last() {
         eprintln!("nadb: not seen by anybody yet (nadb status --seen): at {} UTC {LOST}", when(*at));
     }
 }
@@ -101,54 +114,86 @@ pub fn load(dir: &Path) {
 /// The file says what `WENT_ON` does.
 fn save(dir: &Path) -> io::Result<()> {
     let _one = SAVING.lock().unwrap_or_else(|p| p.into_inner());
-    let (at, text) = (dir.join(FILE), times().iter().map(|t| format!("{t} {} UTC: {LOST}\n", when(*t))).collect::<String>());
-    if text.is_empty() {
-        match disk::remove_file(&at) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            r => r?,
-        }
-    } else {
-        let tmp = dir.join("went-on.tmp");
-        let mut f = File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        disk::rename(&tmp, &at)?;
-    }
+    let text = {
+        let k = kept();
+        let seen = if k.seen > 0 { format!("seen {} {} UTC\n", k.seen, when(k.seen)) } else { String::new() };
+        k.times.iter().fold(seen, |s, t| s + &format!("{t} {} UTC: {LOST}\n", when(*t)))
+    };
+    let tmp = dir.join("went-on.tmp");
+    let mut f = File::create(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    disk::rename(&tmp, &dir.join(FILE))?;
     disk::sync_dir(dir)
+}
+
+fn save_or_say(dir: &Path) {
+    if let Err(e) = save(dir) {
+        eprintln!("nadb: {}: {e}. After the next start this node may not know of it", dir.join(FILE).display());
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs())
 }
 
 /// Said by the loop, which does not wait for the disk.
 pub fn went_on(dir: &Path) {
-    times().push(SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs()));
+    {
+        let mut k = kept();
+        // (Whatever the clock says, it is after what was seen.)
+        let at = unix_now().max(k.seen + 1);
+        k.times.push(at);
+    }
     eprintln!("nadb: {LOST}");
     let dir = dir.to_path_buf();
-    std::thread::spawn(move || {
-        if let Err(e) = save(&dir) {
-            eprintln!("nadb: {}: {e}. After the next start this node does not know of it", dir.join(FILE).display());
-        }
-    });
+    std::thread::spawn(move || save_or_say(&dir));
 }
 
-/// `nadb status --seen`, for one node.
+/// What another node's STATUS says of it (room.rs asks every two seconds).
+pub fn heard(status: &str) {
+    let n = |k| crate::field(status, k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    if take_over(&mut kept(), n("went_on"), n("went_on_seen")) {
+        if let Some(dir) = DIR.get() {
+            save_or_say(dir);
+        }
+    }
+}
+
+/// True if that was new.
+fn take_over(k: &mut WentOn, last: u64, seen: u64) -> bool {
+    let mut new = seen > k.seen;
+    if new {
+        k.seen = seen;
+        k.times.retain(|t| *t > seen);
+    }
+    if last > k.seen && k.times.iter().all(|t| t.abs_diff(last) > SAME) {
+        k.times.push(last);
+        k.times.sort_unstable();
+        new = true;
+    }
+    new
+}
+
+/// `nadb status --seen`: all up to now. The others hear of it.
 pub fn seen(dir: &Path) -> io::Result<()> {
-    let had = std::mem::take(&mut *times());
-    save(dir).inspect_err(|_| {
-        // (One that came meanwhile stays behind it.)
-        let mut t = times();
-        let new = std::mem::replace(&mut *t, had);
-        t.extend(new);
-    })
+    {
+        let mut k = kept();
+        let to = unix_now().max(k.times.last().copied().unwrap_or(0));
+        take_over(&mut k, 0, to);
+    }
+    save(dir)
 }
 
 fn when(secs: u64) -> String {
     nadb_sql::eval::format_utc(secs * 1_000_000)[..19].to_string()
 }
 
-/// For STATUS: the reason ("": none); when it last went on (0: never, or it
-/// was seen) and how often.
+/// For STATUS: the reason ("": none); when the cluster last went on (0: never,
+/// or it was seen), how often, and up to when it was seen.
 pub fn json() -> String {
-    let t = times();
-    format!("\"waits\":\"{}\",\"went_on\":{},\"went_on_times\":{}", crate::server::esc(&now()), t.last().unwrap_or(&0), t.len())
+    let k = kept();
+    format!("\"waits\":\"{}\",\"went_on\":{},\"went_on_times\":{},\"went_on_seen\":{}", crate::server::esc(&now()), k.times.last().unwrap_or(&0), k.times.len(), k.seen)
 }
 
 /// One sentence for all nodes that say so: (node, last time, how often).
@@ -187,17 +232,30 @@ mod tests {
     fn it_stays_until_it_was_seen() {
         let d = std::env::temp_dir().join(format!("nadb-went-on-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        *times() = vec![1_766_995_200, 1_766_998_800];
+        let at = 1_766_998_800;
+        *kept() = WentOn { times: vec![at - 3_600, at], seen: 5 };
         save(&d).unwrap();
-        times().clear();
+        *kept() = WentOn { times: vec![], seen: 0 };
         load(&d); // the next start
-        assert!(json().ends_with("\"went_on\":1766998800,\"went_on_times\":2"), "{}", json());
-        let said = told_by(&[(0, 1_766_998_800, 2), (2, 1_766_998_799, 1)]).unwrap();
+        assert!(json().ends_with("\"went_on\":1766998800,\"went_on_times\":2,\"went_on_seen\":5"), "{}", json());
+        let said = told_by(&[(0, at, 2), (2, at - 1, 1)]).unwrap();
         assert!(said.starts_with("Nodes 0 and 2 say, 2 times, last at 2025-12-29 09:00:00 UTC: a majority"), "{said}");
         seen(&d).unwrap();
-        assert!(!d.join(FILE).exists());
+        *kept() = WentOn { times: vec![], seen: 0 };
         load(&d);
-        assert!(json().ends_with("\"went_on\":0,\"went_on_times\":0") && told_by(&[]).is_none());
+        assert!(kept().seen > at && kept().times.is_empty() && told_by(&[]).is_none());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_others_have_it_and_that_it_was_seen() {
+        let mut k = WentOn { times: vec![], seen: 0 };
+        assert!(take_over(&mut k, 1_000, 0) && k.times == [1_000]);
+        assert!(!take_over(&mut k, 1_001, 0) && k.times == [1_000], "the same crash");
+        assert!(take_over(&mut k, 2_000, 0) && k.times == [1_000, 2_000]);
+        // It was down while somebody saw it: what it has does not come back.
+        assert!(take_over(&mut k, 0, 1_500) && k.times == [2_000]);
+        assert!(take_over(&mut k, 3_000, 2_500) && k.times == [3_000]);
+        assert!(!take_over(&mut k, 2_000, 0) && k.times == [3_000], "it was seen");
     }
 }

@@ -327,18 +327,19 @@ fn real_main() {
             _ => die("usage: nadb key new FILE"),
         },
         Some("status") if flag("--seen") => {
-            let mut left = 0;
+            let mut told = 0;
             for m in &cluster() {
                 let said = match request(&m.client_addr(), "SEEN") {
-                    Ok(r) if field(&r, "ok") == Some("true") => "seen".to_string(),
-                    r => {
-                        left += 1;
-                        format!("not told ({}); it goes on saying it", r.map_or_else(|e| e.to_string(), |r| field(&r, "error").unwrap_or("?").to_string()))
+                    Ok(r) if field(&r, "ok") == Some("true") => {
+                        told += 1;
+                        "seen".to_string()
                     }
+                    Ok(r) => format!("not told: {}", field(&r, "error").unwrap_or("?")),
+                    Err(e) => format!("not told: {e}. Once it runs it hears of it from the others"),
                 };
                 println!("node {}: {said}", m.id);
             }
-            if left > 0 {
+            if told == 0 {
                 std::process::exit(1);
             }
         }

@@ -128,6 +128,7 @@ pub fn watch(me: NodeId, dir: &Path, least: Option<u64>, others: Vec<(NodeId, St
         let _ = std::thread::Builder::new().name("room".into()).stack_size(crate::server::SMALL_STACK).spawn(move || loop {
             std::thread::sleep(Duration::from_secs(2));
             let Ok(s) = crate::request_wait(&addr, "STATUS", Duration::from_secs(2)) else { continue };
+            crate::waiting::heard(&s);
             // (A node of before this says nothing of it.)
             match crate::field(&s, "disk_low") {
                 Some("true") => said(id, Some(crate::field(&s, "fs_free_bytes").and_then(|f| f.parse().ok()).unwrap_or(0))),
