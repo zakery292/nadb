@@ -145,6 +145,60 @@ fn a_file_is_run_only_as_far_as_it_is_understood() {
     });
 }
 
+/// What the file does not commit MySQL drops; a dump cut off looks like that.
+#[test]
+fn rows_that_the_file_does_not_commit_are_told() {
+    let made = "DROP TABLE IF EXISTS m;\nCREATE TABLE m (a INT PRIMARY KEY, v INT);\n";
+    // (What follows `made`; the lines that are not committed, if any.)
+    let cases: &[(&str, &[&str])] = &[
+        ("SET autocommit=0;\nINSERT INTO m VALUES (1,7);\n", &["lines 4 to 4"]),
+        ("SET autocommit=0;\nINSERT INTO m VALUES (1,7);\nCOMMIT;\nINSERT INTO m\nVALUES (2,7);\nINSERT INTO m VALUES (3,7);\n", &["lines 6 to 8"]),
+        ("BEGIN;\nINSERT INTO m VALUES (1,7);\nROLLBACK;\nINSERT INTO m VALUES (2,7);\n", &["lines 4 to 4"]),
+        ("SET autocommit=0;\nINSERT INTO m VALUES (1,7);\nROLLBACK;\nINSERT INTO m VALUES (2,7);\n", &["lines 4 to 4", "lines 6 to 6"]),
+        ("START TRANSACTION;\nINSERT INTO m VALUES (1,7);\nUNLOCK TABLES;\nSET autocommit=1;\n", &["lines 4 to 4"]),
+        ("BEGIN;\nINSERT INTO m VALUES (1,7);\nEND;\n", &["lines 4 to 4"]),
+        ("BEGIN;\nINSERT INTO m VALUES (1,7);\nCOMMIT;\nROLLBACK;\n", &[]),
+        ("SET autocommit=0;\nINSERT INTO m VALUES (1,7);\nSET autocommit=1;\n", &[]),
+        ("SET @a=@@autocommit, autocommit=0;\nINSERT INTO m VALUES (1,7);\nSET autocommit=@a;\nINSERT INTO m VALUES (2,7);\n", &[]),
+        ("BEGIN;\nINSERT INTO m VALUES (1,7);\nBEGIN;\n", &[]),
+        ("BEGIN;\nINSERT INTO m VALUES (1,7);\n/*!40000 ALTER TABLE m ENABLE KEYS */;\n", &[]),
+        ("LOCK TABLES m WRITE;\nset autocommit=0;\nINSERT INTO m VALUES (1,7);\nUNLOCK TABLES;\n", &[]),
+        ("BEGIN;\nINSERT INTO m VALUES (1,7);\nDROP TABLE IF EXISTS n;\nCREATE TABLE n (a INT);\n", &[]),
+    ];
+    with_node("commits", |run, dir| {
+        let mut bad = Vec::new();
+        for (sql, lines) in cases {
+            let (ok, out) = restore(run, dir, format!("{}{}", made, sql).as_bytes(), &[]);
+            let told = out.matches("MySQL would not keep them").count();
+            if ok != lines.is_empty() || told < lines.len() || lines.is_empty() && told > 0 || !lines.iter().all(|l| out.contains(&format!("{}: ", l))) {
+                bad.push(format!("{}: ended {}, said {}", sql, ok, out));
+            }
+        }
+        // Cut off between two statements, by mysqldump's own first and last line.
+        let head = "-- MySQL dump 10.13  Distrib 8.0.46, for Linux (x86_64)\n--\n";
+        for (sql, whole) in [(format!("{}{}", head, made), false), (format!("{}{}-- Dump completed on 2026-12-29  5:00:00\n", head, made), true), (format!("{}{}-- Dump completed\n{}{}", head, made, head, made.replace(" m", " n")), false), (made.to_string(), true)] {
+            let (ok, out) = restore(run, dir, sql.as_bytes(), &[]);
+            if !ok || out.contains("remark: the file has no line \"-- Dump completed\"") == whole {
+                bad.push(format!("{}: ended {}, said {}", sql, ok, out));
+            }
+        }
+        assert!(bad.is_empty(), "{} bad\n{}", bad.len(), bad.join("\n"));
+    });
+}
+
+/// The DROP of a table whose CREATE is refused took it away before.
+#[test]
+fn a_table_is_not_dropped_for_one_that_cannot_be_made() {
+    with_node("guard", |run, dir| {
+        for create in ["a INT DEFAULT 'x'", "a INT, a INT", "a INT, KEY (b)", "a INT, CHECK (b > 1)", "a VARCHAR(3) DEFAULT 'long'", "a INT COLLATE nowhere_ci"] {
+            run(&["sql", "INSERT IGNORE INTO keep VALUES (1,1)", "--db", "a"]);
+            let (ok, out) = restore(run, dir, format!("DROP TABLE IF EXISTS keep;\nCREATE TABLE keep ({});\n", create).as_bytes(), &[]);
+            let n = run(&["sql", "SELECT CONCAT('n', COUNT(*), b) FROM keep GROUP BY b", "--db", "a"]).1;
+            assert!(!ok && n.contains("n11"), "{}: {} {}", create, n, out);
+        }
+    });
+}
+
 fn restore(run: Run, dir: &std::path::Path, sql: &[u8], more: &[&str]) -> (bool, String) {
     let file = dir.join("dump.sql");
     std::fs::write(&file, sql).unwrap();

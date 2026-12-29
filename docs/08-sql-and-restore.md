@@ -320,6 +320,17 @@ a server in another zone is off by that much). A few settings that change neithe
 are passed over, each with its reason in the code; `unique_checks` is one: a duplicate is
 refused in any case, by MySQL 8 too. Any other `SET` stops the restore by its name.
 
+**Transactions are followed too**: with `SET autocommit=0` or `BEGIN`, rows that the
+file does not commit before it ends, or that it takes back with `ROLLBACK`, are ones MySQL
+would not keep. nadb loads every statement as it comes, so they are in, and the
+report says so with their lines and tables, exit code 1. A dump cut off in the
+middle looks like that. One cut off between two statements that lacks
+mysqldump's last line (`-- Dump completed`) gets a remark.
+
+**The old table is dropped only for a new one**: the `CREATE TABLE` is read and
+checked before the `DROP` in front of it is run. What only the other tables can tell, a foreign
+key that does not fit its parent, comes after it: then the old table is gone.
+
 **Rows without their parent**: mysqldump switches the foreign key checks off, and
 MySQL then loads such rows without a word. So does nadb, but it counts them at
 the end, for each key, and the rows that break a `CHECK ... NOT ENFORCED`: a

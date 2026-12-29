@@ -12,7 +12,6 @@ use std::collections::HashMap;
 /// Settings that change neither how a file is read nor what is stored.
 const PASSED: &[(&str, &str)] = &[
     ("unique_checks", "nadb checks every unique key, always; so does MySQL 8 where it matters"),
-    ("autocommit", "each statement of a restore is confirmed by itself"),
     ("transaction_isolation", "a restore reads no rows"),
     ("character_set_results", "answers only"),
     ("sql_notes", "answers only"),
@@ -50,7 +49,8 @@ pub struct Reading {
     pub zone_said: bool,
 }
 
-const FOLLOWED: [(&str, &str); 6] = [
+const FOLLOWED: [(&str, &str); 7] = [
+    ("autocommit", "1"),
     ("sql_mode", session::DEFAULT_SQL_MODE),
     ("time_zone", "SYSTEM"),
     ("foreign_key_checks", "1"),
@@ -76,6 +76,9 @@ impl Reading {
     }
     pub fn foreign_keys(&self) -> bool {
         self.now["foreign_key_checks"] == "1"
+    }
+    pub fn autocommit(&self) -> bool {
+        self.now["autocommit"] == "1"
     }
     /// The words of the mode for each statement sent.
     pub fn opts(&self) -> String {
@@ -192,13 +195,13 @@ impl Reading {
                 }
                 self.now.insert(key, modes.join(","));
             }
-            "foreign_key_checks" => {
+            "foreign_key_checks" | "autocommit" => {
                 let on = match v.to_ascii_lowercase().as_str() {
                     "1" | "on" | "true" => "1",
                     "0" | "off" | "false" => "0",
-                    _ => return Err(format!("SET foreign_key_checks to {}", v)),
+                    _ => return Err(format!("SET {} to {}", key, v)),
                 };
-                self.fk_were_off |= on == "0";
+                self.fk_were_off |= *key == "foreign_key_checks" && on == "0";
                 self.now.insert(key, on.into());
             }
             "character_set_client" => self.client(&v.to_ascii_lowercase())?,

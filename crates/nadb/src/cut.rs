@@ -77,7 +77,7 @@ pub fn words(sql: &str) -> Vec<Piece> {
     out
 }
 
-fn word(w: &[Piece], i: usize) -> &str {
+pub fn word(w: &[Piece], i: usize) -> &str {
     match w.get(i) {
         Some(Word(w)) => w,
         _ => "",

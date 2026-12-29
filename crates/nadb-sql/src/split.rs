@@ -20,6 +20,8 @@ pub struct Statements<R> {
     quotes: (bool, bool),
     /// A piece said `stop`: there is no other.
     stopped: bool,
+    /// First and last lines of mysqldump ("-- MySQL dump", "-- Dump completed").
+    dumps: (u32, u32),
     pub bytes_read: u64,
 }
 
@@ -41,13 +43,23 @@ pub struct Piece {
 
 impl<R: BufRead> Statements<R> {
     pub fn new(r: R) -> Self {
-        Statements { r, line: Vec::new(), pos: 0, no: 0, delimiter: b";".to_vec(), quotes: (false, false), stopped: false, bytes_read: 0 }
+        Statements { r, line: Vec::new(), pos: 0, no: 0, delimiter: b";".to_vec(), quotes: (false, false), stopped: false, dumps: (0, 0), bytes_read: 0 }
     }
 
     /// The file is read on with this sql_mode: a backslash is itself, "a" is
     /// a name.
     pub fn read_as(&mut self, no_backslash_escapes: bool, ansi_quotes: bool) {
         self.quotes = (no_backslash_escapes, ansi_quotes);
+    }
+
+    /// The line that was read last.
+    pub fn line(&self) -> u64 {
+        self.no
+    }
+
+    /// At the end: does a dump of mysqldump lack its last line?
+    pub fn cut_off(&self) -> bool {
+        self.dumps.0 > self.dumps.1
     }
 
     /// Passes over the rest of the file: its last line.
@@ -234,6 +246,8 @@ impl<R: BufRead> Statements<R> {
                 }
                 if st == St::Code {
                     let l = &self.line[self.pos..];
+                    self.dumps.0 += (l.starts_with(b"-- MySQL dump ") || l.starts_with(b"-- MariaDB dump ")) as u32;
+                    self.dumps.1 += l.starts_with(b"-- Dump completed") as u32;
                     if let Some(rest) = after(l, "DELIMITER") {
                         if out.line > 0 {
                             return stop(out, self.no, format!("DELIMITER stands within a statement (line {})", self.no));

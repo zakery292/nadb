@@ -555,6 +555,17 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
     Ok((batch, out))
 }
 
+/// Would this CREATE TABLE be refused, whatever tables there are? (nadb
+/// restore asks before it drops the old one.)
+pub fn check_create(ct: &ast::CreateTable, name: &str) -> Result<(), String> {
+    crate::alter::charsets(ct)?;
+    crate::catalog::check_column_exprs(ct)?;
+    let def = TableDef::new(ct, 0, name)?;
+    crate::alter::with_fk_indexes(ct, &def)?;
+    crate::checks::validate(&def, &Catalog::default())?;
+    def.columns.iter().try_for_each(check_default)
+}
+
 /// Insert `rows` (all or a slice of `ins.rows`) on top of `batch`, which may
 /// already hold earlier slices of the same statement: a big INSERT can run in
 /// pieces between heartbeats and still become one atomic batch.

@@ -181,6 +181,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
     let mut zoneless = std::collections::BTreeSet::new();
     // Where and why the file was read no further, and that statement.
     let mut stopped: Option<(u64, String, String)> = None;
+    let mut open = Open::default();
     while let Some(piece) = stmts.next() {
         let piece = piece.unwrap_or_else(|e| die(&format!("reading {}: {}", file, e)));
         let (bytes, line) = (&piece.text, piece.line);
@@ -215,6 +216,18 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
                 break;
             }
             let shape = shape_of(&text);
+            match open.saw(&words, line) {
+                Ok(true) => {
+                    stats.statements += 1;
+                    *skipped.entry("ROLLBACK".into()).or_default() += 1;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(why) => {
+                    stopped = Some((line, why, seen()));
+                    break;
+                }
+            }
             if let Some((kind, name)) = left(&shape) {
                 stats.statements += 1;
                 left_out.entry(kind).or_default().push(name);
@@ -222,9 +235,13 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
             }
             if shape.verb == "SET" && bad.is_none() {
                 stats.statements += 1;
+                let before = reading.autocommit();
                 if let Err(why) = reading.set(&text) {
                     stopped = Some((line, why, seen()));
                     break;
+                }
+                if !before && reading.autocommit() {
+                    open.commit();
                 }
                 // (What is in flight may be sent once more: as it was read.)
                 drain(&mut conn, db, &mut tally, &mut other_errors, sent, &mut window);
@@ -392,6 +409,23 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
                 continue;
             }
         }
+        // (The old table stays if the new one cannot be made in its place.)
+        if let (Stmt::CreateTable(c), true) = (&parsed, !verify_only) {
+            let why = drops.contains_key(&c.name).then(|| nadb_sql::exec::check_create(c, &format!("{}.{}", db, c.name)).err()).flatten();
+            if let (Some(why), Some(e)) = (why, tally.get_mut(&c.name)) {
+                drops.remove(&c.name);
+                e.errors += 1;
+                e.first_error = Some(format!("CREATE refused ({}); a table of this name that was there is left as it was", why));
+                e.blocked = Some(why.clone());
+                e.content.broken = Some(why);
+                continue;
+            }
+        }
+        if let (Stmt::Insert(_), Some(t)) = (&parsed, &table) {
+            if open.begun || !reading.autocommit() {
+                open.rows(line, stmts.line(), t);
+            }
+        }
         let made = match &parsed {
             Stmt::CreateTable(c) => {
                 keys.extend(looks(c));
@@ -506,6 +540,16 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
         stats.unsupported.push(said.clone());
         other_errors.insert(0, said);
     }
+    let ended = if stopped.is_some() { "the restore stopped before the file committed these rows" } else { "the file does not commit these rows" };
+    open.lose(ended);
+    for l in open.lost {
+        let said = if verify_only { l } else { format!("{}. They are in nadb now, and not taken out", l) };
+        stats.unsupported.push(said.clone());
+        other_errors.insert(0, said);
+    }
+    if stopped.is_none() && stmts.cut_off() {
+        stats.remarks.push("the file has no line \"-- Dump completed\", with which mysqldump ends: it may be cut off, look whether all tables are here".into());
+    }
     if let Some((line, why, text)) = stopped {
         let end = stmts.to_the_end().unwrap_or(line).max(line);
         let said = format!("STOPPED at line {}: {}. Lines {} to {} of the file were not read, nothing in them was run. There: {}", line, why, line, end, text);
@@ -521,6 +565,86 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
     }
     if !at_parity {
         std::process::exit(1);
+    }
+}
+
+/// The transaction the file is in, as MySQL would have it: what is not
+/// committed when the connection ends is not kept. (Here each statement is
+/// kept as it comes; this only tells.)
+#[derive(Default)]
+struct Open {
+    /// BEGIN; with autocommit=0 a statement begins one by itself.
+    begun: bool,
+    locked: bool,
+    /// Rows since the last commit: from and to which line, their tables.
+    rows: Option<(u64, u64, std::collections::BTreeSet<String>)>,
+    lost: Vec<String>,
+}
+
+impl Open {
+    fn commit(&mut self) {
+        (self.begun, self.rows) = (false, None);
+    }
+
+    fn rows(&mut self, from: u64, to: u64, table: &str) {
+        let r = self.rows.get_or_insert((from, to, Default::default()));
+        r.1 = to;
+        if !r.2.contains(table) {
+            r.2.insert(table.into());
+        }
+    }
+
+    fn lose(&mut self, why: &str) {
+        if let Some((from, to, tables)) = self.rows.take() {
+            self.lost.push(format!("lines {} to {}: {} (tables: {}); MySQL would not keep them", from, to, why, tables.into_iter().collect::<Vec<_>>().join(", ")));
+        }
+        self.begun = false;
+    }
+
+    /// A statement other than rows and SET. Was it a ROLLBACK?
+    fn saw(&mut self, w: &[crate::cut::Piece], line: u64) -> Result<bool, String> {
+        use crate::cut::word;
+        let has = |x: &str| (0..w.len()).any(|i| word(w, i) == x);
+        let chain = has("CHAIN") && !has("NO");
+        match word(w, 0) {
+            "ROLLBACK" if has("TO") => {
+                if self.rows.is_some() {
+                    return Err("ROLLBACK TO takes back a part of the rows before it, and nadb restore cannot follow that".into());
+                }
+                return Ok(true);
+            }
+            "ROLLBACK" => {
+                self.lose(&format!("the file takes these rows back in line {}", line));
+                self.begun = chain;
+                return Ok(true);
+            }
+            "BEGIN" => {
+                self.commit();
+                (self.begun, self.locked) = (true, false);
+            }
+            "START" if word(w, 1) == "TRANSACTION" => {
+                self.commit();
+                (self.begun, self.locked) = (true, false);
+            }
+            "COMMIT" => {
+                self.commit();
+                self.begun = chain;
+            }
+            "LOCK" if matches!(word(w, 1), "TABLES" | "TABLE") => {
+                self.commit();
+                self.locked = true;
+            }
+            "UNLOCK" => {
+                if std::mem::take(&mut self.locked) {
+                    self.commit();
+                }
+            }
+            // (They commit by themselves, before they do anything: also one
+            // that fails. TEMPORARY tables do not.)
+            "CREATE" | "ALTER" | "DROP" | "RENAME" | "TRUNCATE" | "ANALYZE" | "FLUSH" | "GRANT" | "REVOKE" if word(w, 1) != "TEMPORARY" => self.commit(),
+            _ => {}
+        }
+        Ok(false)
     }
 }
 
