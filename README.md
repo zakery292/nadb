@@ -57,6 +57,10 @@ reads everything, passwords for the console included (docs/06, part 6).
   before is hit, but its writes go to the wrong tables. The fix is written and being tested.
 - **Change no tables while the nodes run different versions.** A following node older than 29 December 2026 types a
   prepared statement by the columns before the change: `v = ?` with `007` also finds, updates and deletes the row with `7`.
+- **After a change of a column's type, a prepared statement can write other rows.** One that was prepared before
+  through a view and failed in between, because the column was gone for a moment (error 1356), can run on another node by the old type:
+  `DELETE ... WHERE v <> ?` with `'007'` also deleted the row with `7`. Shown only for a view, and only in this
+  order. The fix is written and being checked.
 - **Versions before 29 December 2026 lost the keys on `a` in `ALTER TABLE t DROP COLUMN a, ADD COLUMN a ...`,** a
   `UNIQUE` one too, and duplicates were stored from then on. Fixed, but a lost key does not come back by itself:
   how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
