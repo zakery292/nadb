@@ -191,30 +191,40 @@ attached to each release.
 
 ## Unreleased repairs
 
-The same 26,214 difficult conditions in both modes still expose differences.
-The table counts cases where the public build (`8111376`) and the unreleased
-repair (`14b3056`) each differ from MySQL 8.0.45. The four parts of the
-comparison keep the same statement histories on all three servers. A case
-can contain several rows. Two refusals count as agreement even when their
-error numbers differ.
+The table compares 0.1.0 (`e9e6f71`) and the repair (`b80289a`) with
+MySQL 8.0.45 on 26,214 conditions in strict and permissive modes. The
+prepared forms cover the conditions that accept parameters. Each of the
+four partitions uses the same statement history on all three servers.
+A case can include several rows. Two refusals count as agreement even
+when the error numbers differ.
 
-| Form | Cases | Public differences | With repair |
+| Form | Cases | 0.1.0 differences | With repair |
 |---|---:|---:|---:|
-| SELECT | 52,428 | 15,226 | 14,790 |
+| SELECT | 52,428 | 15,226 | 14,714 |
 | Prepared SELECT, new statement each time | 46,416 | 17,042 | 16,701 |
-| Prepared SELECT, kept through a table change | 46,416 | 24,579 | 23,800 |
-| DELETE | 52,428 | 16,794 | 16,485 |
+| Prepared SELECT, kept through a table change | 46,416 | 24,440 | 23,800 |
+| DELETE | 52,428 | 16,794 | 16,391 |
 | Generated column | 52,428 | 31,045 | 29,177 |
 | Expression key | 52,428 | 30,802 | 28,894 |
-| CHECK | 52,428 | 26,513 | 25,828 |
+| CHECK | 52,428 | 26,513 | 25,760 |
 
-Of those 16,485 DELETE differences, 3,951 removed a row MySQL kept,
-4,062 missed rows, 308 refused the statement and 8,164 ran it where MySQL
+Of the 16,391 DELETE differences, 3,929 removed a row MySQL kept,
+4,066 missed rows, 308 refused the statement and 8,088 ran it where MySQL
 refused it. Test the condition on a disposable copy before using it on data
 you need. The counts describe this selection of conditions only.
 
 These faults affect 0.1.0. Check rows already written or deleted. Upgrading cannot undo a write.
 
+- **A numeric column compared with an ENUM in a mixed list could delete extra rows.**
+  In `DELETE FROM r WHERE u IN (IFNULL(i,t), e)`, the label `'0'` of
+  `e` could match a numeric zero even though its ENUM index is positive.
+  The repair uses the index for this comparison. The last transaction in
+  [mixed comparisons](../compat/fixed/mixed.sql) checks the surviving keys.
+- **The type of another result or bound could change a comparison.**
+  For example, a range on `IFNULL(y,e)` with a YEAR and an ENUM could
+  match a different set of rows after conversion to a common type.
+  The same [regression cases](../compat/fixed/mixed.sql) cover the individual
+  comparisons in CASE, temporal bounds and the values left after UPDATE.
 - **The type of an unselected branch could change which rows matched.** Given `2024-5-6`,
   [IF with a DECIMAL](../compat/receipts/prepared-date-text-for-a-decimal.md) now compares
   the leading numbers of both date texts. [COALESCE with a number and a text](../compat/receipts/number-as-a-time.md)
