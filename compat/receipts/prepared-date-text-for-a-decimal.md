@@ -4,7 +4,7 @@ Given 2024-5-6, MySQL makes it the number 2024 and so finds the row. nadb compar
 
 **Claim: they differ: a fault of nadb, open.** Steps that differ: 5.
 
-MySQL 8.0.45, nadb built from try, 2026-12-29T07:09Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.45, nadb built from commit 1533ac9 (same program code as c2d20f1), 2026-12-29T07:44Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
