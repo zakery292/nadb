@@ -2213,6 +2213,9 @@ thread_local! {
     /// The column whose comparison with a text that is no date failed: a
     /// write names it in its error (exec::compared_in_write).
     pub(crate) static COMPARED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// A strict write is running: there what is only a warning in a query
+    /// (a text that is no date, in a list or a range) is an error too.
+    pub(crate) static STRICT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `e`, the error of comparing column `x` with a text that is no date.
@@ -2234,7 +2237,7 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
         let fsp = if let Kind::DateTime { fsp } = k { Some(*fsp) } else { None };
         match &e {
             Expr::Lit(Lit::Null) => Ok(e),
-            Expr::Lit(Lit::Str(t) | Lit::Num(t)) => match crate::dates::fit(&Value::Text(t.clone()), fsp) {
+            Expr::Lit(Lit::Str(t) | Lit::Num(t)) => match crate::dates::fit(&Value::Text(t.clone()), fsp).filter(|d| !strict || crate::rare::zero_dates() || !d.starts_with("0000-00-00") || matches!(e, Expr::Lit(Lit::Num(_)))) {
                 Some(t) => Ok(Expr::Lit(Lit::Str(t))),
                 None if !strict || matches!(e, Expr::Lit(Lit::Num(_))) => Ok(Expr::Lit(Lit::Str(crate::dates::zero_date(fsp)))),
                 None => Err(format!("Incorrect {} value: '{}'", if fsp.is_some() { "DATETIME" } else { "DATE" }, t)),
@@ -2314,7 +2317,13 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                     [e, lo, hi] = all.try_into().expect("three");
                 }
             } else if let Some(k) = kind(&e) {
-                (lo, hi) = (fit(lo, &k)?, fit(hi, &k)?);
+                // (Of one text to the same it is =, as in MySQL.)
+                let strict = !*not && lo == hi || matches!(e, Expr::Col(..)) && STRICT_WRITE.get();
+                let go = |x: Expr| {
+                    let text = matches!(x, Expr::Lit(Lit::Str(_)));
+                    fit_as(x, &k, strict && text).map_err(|m| compared_with(&e, m))
+                };
+                (lo, hi) = (go(lo)?, go(hi)?);
             } else if let (Some(k), Some(_)) = (kind(&lo), kind(&hi)) {
                 (e, hi) = (fit(e, &k)?, fit(hi, &k)?);
             }
@@ -2348,7 +2357,11 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                         return Ok(Expr::In { e: Box::new(e), list, not: *not });
                     }
                 }
-                list = list.into_iter().map(|x| fit(x, &k)).collect::<Result<_, _>>()?;
+                let strict = matches!(e, Expr::Col(..)) && STRICT_WRITE.get();
+                list = list.into_iter().map(|x| {
+                    let text = matches!(x, Expr::Lit(Lit::Str(_)));
+                    fit_as(x, &k, strict && text).map_err(|m| compared_with(&e, m))
+                }).collect::<Result<_, _>>()?;
             }
             Expr::In { e: Box::new(e), list, not: *not }
         }
@@ -9957,7 +9970,7 @@ mod tests {
         let o = run(&db, "INSERT INTO users (email, name, age) VALUES ('e@x', 'Eve', 20) ON DUPLICATE KEY UPDATE name = VALUES(name)").unwrap();
         assert_eq!((o.affected, o.last_insert_id), (1, 5));
         let o = run(&db, "INSERT INTO users (email, name, age) VALUES ('A@X', 'Annie', 99) ON DUPLICATE KEY UPDATE name = VALUES(name), age = age + 1").unwrap();
-        assert_eq!((o.affected, o.last_insert_id), (2, 1), "updated: 2 affected, the row's id");
+        assert_eq!((o.affected, o.last_insert_id, o.insert_id), (2, 0, 1), "updated: 2 affected, the row's id for the packet alone");
         assert_eq!(q(&db, "SELECT name, age, email FROM users WHERE id = 1"), vec![vec!["Annie", "31", "a@x"]]);
         // Same values again: matched, nothing changed.
         let o = run(&db, "INSERT INTO users (id, email, name) VALUES (1, 'a@x', 'Annie') ON DUPLICATE KEY UPDATE name = VALUES(name)").unwrap();

@@ -137,10 +137,12 @@ pub struct Outcome {
     pub affected: u64,
     /// UPDATE: rows the WHERE matched, changed or not.
     pub matched: u64,
+    /// The first id generated for a row that was then inserted (not one that
+    /// updated another row, or that IGNORE left out): LAST_INSERT_ID().
     pub last_insert_id: u64,
-    /// The AUTO_INCREMENT value of the last row written when none was
-    /// generated: what MySQL's OK packet reports then (LAST_INSERT_ID()
-    /// stays as it was; review of b00aae3: VALUES (21), (22) reported 0).
+    /// The AUTO_INCREMENT value the last row had in the end, also one that
+    /// was not written: what MySQL's OK packet reports when no id was
+    /// generated and any row was `affected`. LAST_INSERT_ID() stays then.
     pub insert_id: u64,
     /// What LAST_INSERT_ID(n) said: the session's from now on.
     pub said_id: Option<u64>,
@@ -406,6 +408,7 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
     let ignore = matches!(stmt, Stmt::Insert(ast::Insert { ignore: true, .. }) | Stmt::Update(ast::Update { ignore: true, .. }) | Stmt::Delete(ast::Delete { ignore: true, .. }));
     let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
     crate::query::COMPARED.with(|c| c.borrow_mut().take());
+    let _strict = StrictWrite(crate::query::STRICT_WRITE.replace(!ignore && crate::session::is_strict(s) && matches!(stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))));
     let (mut batch, mut out) = match stmt {
         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => crate::zone::write(cat, rd, ctx, s, run),
         Stmt::AlterTable(a) => crate::zone::define(Some(&qualify(s, &a.name)), &qualify(s, &a.name), cat, rd, ctx, s, run),
@@ -425,6 +428,14 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
     out.said_id = ctx.more.last_id();
     out.warned.append(ctx.more.warned());
     Ok((batch, out))
+}
+
+/// Puts back what STRICT_WRITE was.
+struct StrictWrite(bool);
+impl Drop for StrictWrite {
+    fn drop(&mut self) {
+        crate::query::STRICT_WRITE.set(self.0);
+    }
 }
 
 /// d = 'x' is another error in a write (1292) than in a query (1525).
@@ -636,6 +647,9 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
         let l = Layered { base: rd, batch };
         l.get(&ai_key).map(|v| u64::from_le_bytes(v[..8].try_into().unwrap())).unwrap_or(0)
     };
+    let mut ids = ctx.more.ids();
+    // (Of the whole statement, of which these rows may be a part.)
+    let known = if ins.select.is_some() { 0 } else { ins.rows.len() as u64 };
     let mut out = Outcome::default();
     let in_place = ins.replace && replaces_in_place(cat, &t);
     // (Of the row given, and of the one it meets by a key.)
@@ -697,31 +711,32 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             }
             vals[ci] = Some(default_value(c, ctx).map_err(|e| format!("column {}: {}", c.name, e))?);
         }
-        let mut own_id = None;
-        let before = (counter, out.last_insert_id);
+        let (mut own_id, mut made) = (None, 0);
+        let before = (counter, ids);
         if let Some(ai) = ai_col {
             let v = vals[ai].as_ref().unwrap();
             let given = given_id(v, s).map(|i| i.max(0));
             own_id = given.filter(|&i| i > 0).map(|i| i as u64);
             match given {
-                Some(i) => counter = counter.max(i as u64),
+                Some(i) => ids.given(i as u64),
                 None => {
                     // (insert_id: the first one of the statement.)
                     let own = match ctx.more.insert_id() {
-                        0 => counter + 1,
-                        n => n,
+                        0 => ids.make(&mut counter, known, &t.columns[ai].kind)?,
+                        n => {
+                            ids.told(n);
+                            n
+                        }
                     };
-                    counter = counter.max(own);
                     vals[ai] = Some(Value::UInt(own).coerce(&t.columns[ai].kind)?);
-                    // As MySQL: the first id this statement generated.
-                    if out.last_insert_id == 0 {
-                        out.last_insert_id = own;
-                    }
+                    made = own;
                 }
             }
         }
         // Generated columns see the other values of the row.
         let mut vals: Vec<Value> = vals.into_iter().map(|v| v.unwrap_or(Value::Null)).collect();
+        let id_of = |row: &[Value]| ai_col.and_then(|ai| row[ai].as_i128()).map_or(0, |i| i as u64);
+        out.insert_id = id_of(&vals);
         for (ci, c) in t.columns.iter().enumerate() {
             if let Some((e, _)) = &c.generated {
                 vals[ci] = crate::query::generate(e, c, &t, &vals, (at, crate::eval::Writes::inserting(s, ins.ignore, ins.select.is_none() && ins.rows.len() == 1)), ctx)?;
@@ -738,11 +753,15 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 out.refused += 1;
                 unseen += 1;
                 // Left out before it takes an AUTO_INCREMENT value, as MySQL.
-                (counter, out.last_insert_id) = before;
+                (counter, ids) = before;
+                if made > 0 {
+                    out.insert_id = 0;
+                }
                 continue;
             }
             return Err(e);
         }
+        ids.tried();
         gate.new_row(&vals)?; // (before a duplicate is told of)
         let pk = pk_bytes(&t, &vals);
         let rk = row_key(&t, &pk);
@@ -762,9 +781,9 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 }
             };
             if let Some(old_pk) = existing {
-                if own_id.is_none() && ctx.more.rare.insert_id == counter && counter != 0 {
-                    // (The id of SET insert_id, for no row.)
-                    counter = before.0;
+                ids.back(&before.1, made, !ins.on_duplicate.is_empty());
+                if ins.select.is_some() {
+                    counter = counter.max(own_id.unwrap_or(0));
                 }
                 // (MySQL works this row's generated values out again when it
                 // collides: their warnings come twice.)
@@ -780,6 +799,14 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 let mut new = old.clone();
                 upsert.assign(&mut new, &vals, side.rows.get(rn - first).map_or(&[], |r| r), ctx, s, At { row: at, ignore: ins.ignore, insert: true, single: ins.select.is_none() && ins.rows.len() == 1 })?;
                 let set: Vec<usize> = upsert.sets.iter().map(|(c, _)| *c).collect();
+                out.insert_id = id_of(&new);
+                if made > 0 && ai_col.is_some_and(|ai| set.contains(&ai)) {
+                    match id_of(&new) {
+                        id if id == made => ids.given(id),
+                        id if ids.has(id) => return Err("Auto-increment value in UPDATE conflicts with internally generated values".into()),
+                        _ => {}
+                    }
+                }
                 let written = crate::adjust::attempt(ins.ignore, rd, batch, ctx, |rd, batch, ctx| {
                     let was = std::mem::replace(&mut ctx.writes, crate::eval::Writes { row: at, ..crate::eval::Writes::of(s, ins.ignore) });
                     let written = crate::query::rewrite_row(&t, &old_pk, &old, new, &set, &changed, rd, batch, ctx);
@@ -802,17 +829,10 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                         if let Some(ai) = ai_col {
                             if let Some(i) = written[ai].as_i128().filter(|&i| i > 0) {
                                 counter = counter.max(i as u64);
-                                // (LAST_INSERT_ID(n) among the assignments says it.)
-                                out.last_insert_id = if ctx.more.last_id().is_some() { before.1 } else { i as u64 };
                             }
                         }
                     }
-                    None => {
-                        out.matched += 1;
-                        if ctx.more.last_id().is_some() {
-                            out.last_insert_id = before.1;
-                        }
-                    }
+                    None => out.matched += 1,
                 }
                 continue;
             }
@@ -829,17 +849,24 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
         let dup = {
             let l = Layered { base: rd, batch };
             if l.get(&rk).is_some() {
-                Some(duplicate(&t, None, &vals))
+                Some(None)
             } else {
-                entries.iter().find(|(k, _, u, _)| *u && l.get(k).is_some()).map(|(_, _, _, ix)| duplicate(&t, Some(ix), &vals))
+                entries.iter().find(|(k, _, u, _)| *u && l.get(k).is_some()).map(|(_, _, _, ix)| Some(*ix))
             }
         };
+        // (REPLACE keeps the row whose id it has just made: the ids are used up.)
+        let by_id = made > 0 && dup.is_some_and(|ix| ix.map_or(&t.pk, |ix| &ix.parts).first().map(|p| p.col) == ai_col);
+        let dup = dup.map(|ix| duplicate(&t, ix, &vals));
         if let Some(d) = dup {
             if ins.ignore {
                 ctx.more.warn(0, d);
+                ids.back(&before.1, made, !ins.on_duplicate.is_empty());
+                if ins.select.is_some() {
+                    counter = counter.max(own_id.unwrap_or(0));
+                }
                 continue;
             }
-            if !ins.replace {
+            if !ins.replace || by_id {
                 return Err(d);
             }
             // REPLACE: delete the row with this key, and any row it collides with on a unique key.
@@ -869,6 +896,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             match crate::fk::check_child(cat, &t, &vals, None, rd, batch) {
                 Err(e) if ins.ignore && crate::adjust::skippable(&e) => {
                     ctx.more.warn(0, e);
+                    ids.back(&before.1, made, !ins.on_duplicate.is_empty());
                     continue;
                 }
                 r => r?,
@@ -879,13 +907,19 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             batch.put(k, v);
         }
         out.affected += 1;
-        // (Of a row written: one IGNORE skips does not count; as commit_step.)
-        if let Some(i) = own_id {
-            out.insert_id = i;
+        counter = counter.max(own_id.unwrap_or(made));
+        if out.last_insert_id == 0 {
+            out.last_insert_id = made;
         }
+        ctx.more.inserted(made);
     }
     if ai_col.is_some() {
         batch.put(ai_key, counter.to_le_bytes().to_vec());
+    }
+    ctx.more.keep_ids(ids);
+    if ins.select.is_some() && !ins.on_duplicate.is_empty() {
+        // (As MySQL: it has forgotten the last row's by then.)
+        out.insert_id = 0;
     }
     Ok(out)
 }
@@ -1202,7 +1236,7 @@ pub fn commit_step(ins: &ast::Insert, c: &mut Committing, cat: &Catalog, rd: &dy
         let r = &mut c.p.rows[c.next];
         c.next += 1;
         if let Some(i) = r.ai {
-            c.counter = c.counter.max(Some(i));
+            c.out.insert_id = i;
         }
         let dup = {
             // (The statement's own rows first, as Layered: then what was
@@ -1244,9 +1278,7 @@ pub fn commit_step(ins: &ast::Insert, c: &mut Committing, cat: &Catalog, rd: &dy
             batch.put(k, v);
         }
         c.out.affected += 1;
-        if let Some(i) = r.ai {
-            c.out.insert_id = i;
-        }
+        c.counter = c.counter.max(r.ai);
     }
     if t.auto_inc_column().is_some() {
         batch.put(ai_key, c.counter.unwrap_or(0).to_le_bytes().to_vec());
@@ -1947,7 +1979,7 @@ mod tests {
   KEY `idx_sn` (`sn_hash`)
 ) ENGINE=InnoDB AUTO_INCREMENT=100 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci").unwrap();
         let o = run(&db, "INSERT INTO users (email, sn) VALUES ('Bob@x.com','ABC'),('amy@x.com',NULL)").unwrap();
-        assert_eq!(o, Outcome { affected: 2, last_insert_id: 100, note: Some("Records: 2  Duplicates: 0  Warnings: 0".into()), ..Default::default() });
+        assert_eq!(o, Outcome { affected: 2, last_insert_id: 100, insert_id: 101, note: Some("Records: 2  Duplicates: 0  Warnings: 0".into()), ..Default::default() });
         // A column of the SELECT is not the target's column of that name.
         for (sql, want) in [
             ("INSERT INTO users (email, sn) SELECT u.email, u.sn FROM users u ON DUPLICATE KEY UPDATE sn = u.nn", "Unknown column 'u.nn'"),

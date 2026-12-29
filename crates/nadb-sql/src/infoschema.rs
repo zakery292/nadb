@@ -246,7 +246,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
                 s("def"), s(db), s(name), s(&c.name), n(ci as u64 + 1), word(&sh.default), s(if c.nullable { "YES" } else { "NO" }), s(&sh.short),
                 opt(sh.chars.map(|c| c.0)), opt(sh.chars.map(|c| c.1)), opt(sh.precision), opt(scale), opt(dtp),
                 word(&sh.charset), word(&sh.collation), s(&sh.full), s(crate::describe::key(t, ci)), s(&sh.extra),
-                s(&may), s(&sh.comment), s(c.generated.as_ref().map(|g| crate::query::expr_text(&g.0)).as_deref().unwrap_or("")), Value::Null,
+                s(&may), s(&sh.comment), s(c.generated.as_ref().map(|g| crate::exprtext::generation(&g.0)).as_deref().unwrap_or("")), Value::Null,
             ]);
         }
         let mut keys: Vec<(&str, bool, &[Part])> = if t.hidden_key() { Vec::new() } else { vec![("PRIMARY", true, &t.pk)] };

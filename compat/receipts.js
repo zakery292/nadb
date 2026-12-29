@@ -46,7 +46,7 @@ async function run(server, one) {
         else if (what.startsWith('prepare ')) { kept[what.slice(8)] = await c.prepare(more); text = 'ok'; }
         else {
           [r] = what.startsWith('execute ') ? await kept[what.slice(8)].execute(more) : await c.query({ sql: what, rowsAsArray: true });
-          text = Array.isArray(r) ? (r.length ? r.map((x) => Object.values(x).map(value).join(', ')).join(' / ') : '(no rows)') : r.affectedRows ? `ok, ${r.affectedRows} row(s)` : 'ok';
+          text = Array.isArray(r) ? (r.length ? r.map((x) => Object.values(x).map(value).join(', ')).join(' / ') : '(no rows)') : r.affectedRows ? `ok, ${r.affectedRows} row(s)${r.insertId ? `, insert id ${r.insertId}` : ''}` : 'ok';
         }
       } catch (e) { if (!(e.errno > 0)) throw e; text = `ERROR ${e.errno}: ${e.sqlMessage || e.message}`; }
       out.push(text.replaceAll(DB, 'nadb_receipt')); // (the same receipt whatever the database was called)

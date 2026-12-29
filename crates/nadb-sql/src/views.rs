@@ -770,7 +770,9 @@ pub fn create(cv: &CreateView, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     let mut shaped = sel.clone();
     shaped.limit = Some(0);
     shaped.offset = 0;
-    let rs = select(&shaped, &without, rd, ctx, s).map_err(|e| if was && e.starts_with("View '") { format!("table {} does not exist", name) } else { e })?;
+    // (A zero date is told to who reads the view, as in MySQL.)
+    let zero = Session { modes: s.modes | crate::session::ZERO_DATE, ..s.clone() };
+    let rs = select(&shaped, &without, rd, ctx, &zero).map_err(|e| if was && e.starts_with("View '") { format!("table {} does not exist", name) } else { e })?;
     let titles: Vec<String> = rs.columns.iter().map(|c| c.name.clone()).collect();
     let names = match &cv.columns {
         Some(n) if n.len() != titles.len() => return Err("In definition of view, derived table or common table expression, SELECT list and column names list have different column counts".into()),

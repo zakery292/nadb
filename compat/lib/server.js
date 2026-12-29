@@ -2,7 +2,7 @@
 //
 // An answer is one of
 //   { rows, types, names }        a result set
-//   { done: 'ok 2 changed 1' }    a write
+//   { done: 'ok 2 changed 1 id 7' }   a write, with the insert id of its packet
 //   { error: 1146, message }      refused, with MySQL's number
 //   { error: 'no answer', ... }   lost, or longer than the time limit
 const mysql = require('mysql2/promise');
@@ -45,7 +45,7 @@ class Server {
 }
 
 function answer([r, fields]) {
-  if (!Array.isArray(r)) return { done: `ok ${r.affectedRows} changed ${r.changedRows}` };
+  if (!Array.isArray(r)) return { done: `ok ${r.affectedRows} changed ${r.changedRows} id ${r.insertId}` };
   return { rows: r, types: (fields || []).map(typeName), names: (fields || []).map((f) => f.name) };
 }
 

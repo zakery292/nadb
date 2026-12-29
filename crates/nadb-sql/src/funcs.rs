@@ -47,6 +47,10 @@ struct Kept {
     id_used: bool,
     /// What LAST_INSERT_ID(n) said last.
     last_id: Option<u64>,
+    /// The first id made for a row that was inserted; 0: none yet.
+    made_id: u64,
+    /// The ids set aside for the INSERT (autoinc.rs).
+    ids: crate::autoinc::Ids,
     warned: crate::warn::Warned,
     /// It reads through a view: a warning's value may be of a row that the
     /// view leaves out.
@@ -80,6 +84,29 @@ impl Extra {
     /// What LAST_INSERT_ID(n) said in this statement: the session's from now on.
     pub fn last_id(&self) -> Option<u64> {
         self.kept().last_id
+    }
+    /// What LAST_INSERT_ID() is after the statement, if it changes it, also
+    /// when it failed: MySQL keeps it then.
+    pub fn id_after(&self) -> Option<u64> {
+        let k = self.kept();
+        Some(k.made_id).filter(|i| *i > 0).or(k.last_id)
+    }
+    /// What a statement said that failed on another thread, for its answer.
+    pub fn pass_on(&self, to: &Extra) {
+        let said = std::mem::take(&mut *self.kept());
+        *to.kept() = said;
+    }
+    pub(crate) fn inserted(&self, made: u64) {
+        let mut k = self.kept();
+        if k.made_id == 0 {
+            k.made_id = made;
+        }
+    }
+    pub(crate) fn ids(&self) -> crate::autoinc::Ids {
+        self.kept().ids
+    }
+    pub(crate) fn keep_ids(&self, ids: crate::autoinc::Ids) {
+        self.kept().ids = ids;
     }
     /// The id SET insert_id gives, once a statement; 0: none.
     pub(crate) fn insert_id(&self) -> u64 {
@@ -1082,5 +1109,30 @@ mod tests {
         assert_eq!((o.last_insert_id, o.said_id), (1, Some(70)));
         let o = d.ok("INSERT INTO n (k) VALUES (70) ON DUPLICATE KEY UPDATE k = LAST_INSERT_ID(500)");
         assert_eq!((o.last_insert_id, o.said_id), (0, Some(500)));
+    }
+
+    #[test]
+    fn insert_ids_dates_and_intervals_as_mysql() {
+        let mut d = Db::new();
+        d.ok("CREATE TABLE n (id INT AUTO_INCREMENT PRIMARY KEY, k INT UNIQUE, v INT)");
+        d.ok("INSERT INTO n VALUES (1, 1, 1), (2, 2, 1)");
+        // (Rows, LAST_INSERT_ID() if one was made, the last row's id.)
+        for (rows, want) in [("VALUES (1, 1)", (0, 0, 1)), ("VALUES (1, 2)", (2, 0, 1)), ("VALUES (1, 3), (3, 1), (4, 1)", (4, 5, 6)), ("SELECT 1, 9", (2, 0, 0))] {
+            let o = d.ok(&format!("INSERT INTO n (k, v) {} ON DUPLICATE KEY UPDATE v = VALUES(v)", rows));
+            assert_eq!((o.affected, o.last_insert_id, o.insert_id), want, "{}", rows);
+        }
+        assert!(d.err("INSERT INTO n (k, v) VALUES (1, 1), (9, 1) ON DUPLICATE KEY UPDATE id = 10").contains("conflicts with internally generated"));
+        d.ok("CREATE TABLE e (id INT PRIMARY KEY, dt DATETIME)");
+        d.ok("INSERT INTO e VALUES (1, '2026-01-01')");
+        for w in ["dt BETWEEN '1' AND '1'", "dt = '1'", "dt IN ('1')", "dt > '0000-00-00'"] {
+            assert!(d.q(&format!("SELECT id FROM e WHERE {}", w)).starts_with("ERR Incorrect DATETIME value"), "{}", w);
+        }
+        for w in ["dt BETWEEN '1' AND '2'", "dt IN ('1', '2')"] {
+            assert_eq!(d.q(&format!("SELECT id FROM e WHERE {}", w)), "", "{}", w);
+            assert!(d.err(&format!("DELETE FROM e WHERE {}", w)).starts_with("Incorrect datetime value"), "{}", w);
+        }
+        assert_eq!(d.q("SELECT '2026-01-01' + INTERVAL 1=1 DAY, DATE_ADD('2026-01-01', INTERVAL 3 > 4 DAY)"), "2026-01-02|2026-01-01");
+        d.ok("CREATE TABLE g (d INT, w INT AS (d IN (0, 6)))");
+        assert_eq!(d.q("SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE COLUMN_NAME = 'w'"), "(`d` in (0,6))");
     }
 }

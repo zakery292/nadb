@@ -5,6 +5,8 @@ pub mod adjust;
 pub mod aes;
 pub mod access;
 pub mod acl;
+mod autoinc;
+mod exprtext;
 pub mod ast;
 pub mod big;
 pub mod binfn;

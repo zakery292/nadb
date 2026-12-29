@@ -1553,6 +1553,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // (An ALTER goes on without its client.)
                         let stop = (!stmt.is_ddl() && !matches!(stmt, Stmt::AlterStep)).then(|| r.opts.stop.clone());
                         ctx.more.stop = stop.clone();
+                        let told = r.ctx.more.clone();
                         let started = crate::limits::thread("write", crate::STACK, move || {
                             crate::prio::background();
                             let _cpu = nadb_store::cpu::Share::join();
@@ -1570,6 +1571,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 let vr = Watched { base: &vr, seen: Default::default() };
                                 let rd = TxReader { base: &vr, batch: own, reserved: &reserved, log: note.then_some(&log) };
                                 let res = carry_out(&stmt, &text, &cat, &rd, &mut ctx, &session, at);
+                                if res.is_err() {
+                                    ctx.more.pass_on(&told);
+                                }
                                 (res, vr.seen.into_inner())
                             }));
                             // (What a panic saw is not known: not looked at again.)
@@ -1642,9 +1646,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                     r.out.said_id = o.said_id;
                                     r.out.refused += o.refused;
                                     r.out.warned.append(o.warned);
-                                    if o.insert_id > 0 {
-                                        r.out.insert_id = o.insert_id;
-                                    }
+                                    r.out.insert_id = o.insert_id;
                                     if o.last_insert_id > 0 {
                                         if r.out.last_insert_id == 0 {
                                             r.out.last_insert_id = o.last_insert_id;
@@ -1791,7 +1793,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // SHOW WARNINGS has it (a dump's duplicate after its 1265s).
                         let mut said = std::mem::take(&mut r.out.warned);
                         said.append(r.ctx.more.warned());
-                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"{}}}", esc(&e), crate::warnings::json(&said)), &mut deferred);
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"{}{}}}", esc(&e), r.ctx.more.id_after().map(|n| format!(",\"said_id\":{}", n)).unwrap_or_default(), crate::warnings::json(&said)), &mut deferred);
                     }
                     Ok(false) => {
                         if let Some(t) = r.tx.and_then(|id| txs.get_mut(&id)) {
@@ -3593,7 +3595,7 @@ fn outcome_json(o: &exec::Outcome, index: Option<u64>) -> String {
         o.affected,
         o.matched.max(o.affected),
         o.last_insert_id,
-        o.insert_id,
+        if o.affected > 0 { o.insert_id } else { 0 },
         index.map(|i| i.to_string()).unwrap_or("null".into()),
         o.said_id.map(|n| format!(",\"said_id\":{}", n)).unwrap_or_default(),
         o.note.as_ref().map(|n| format!(",\"note\":\"{}\"", esc(n))).unwrap_or_default(),

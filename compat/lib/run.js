@@ -4,8 +4,8 @@
 // touches a server is here:
 //   { name, about, tables, perRound, setup(r), next(r, i) }
 //        setup: the statements that make and fill the tables of a round
-//        next:  number i of the round: one statement, or { sql, params, after: [SELECT ...] }, where
-//               `after` reads back what a write left behind
+//        next:  number i of the round: one statement, or { sql, params, after: [SELECT ...], ends }, where
+//               `after` reads back what a write left behind; ends: an error is the round's last
 //   { name, about, tables, file }          a fixed list, fixed/<file>.sql: one
 //        statement a line, {db} is the database, `-- with [1]` its parameters
 //   { name, about, tables, run(ctx) }      anything else (row locks)
@@ -155,7 +155,13 @@ async function runPart(part, opt) {
           const [x, y] = await both(look);
           if (!await tally.judge(`${shown}; ${look}`, x, y, `${round}.${i}`, r)) { good = false; say(look, x, y); break; }
         }
+        // (Last: it ends the warnings, ROW_COUNT() and FOUND_ROWS().)
+        if (good && !/^\s*\(*\s*(SELECT|WITH|VALUES|TABLE|SHOW|SET)\b/i.test(q.sql)) {
+          const look = 'SELECT LAST_INSERT_ID()', [x, y] = await both(look);
+          if (!await tally.judge(`${shown}; ${look}`, x, y, `${round}.${i}`, r)) { good = false; say(look, x, y); }
+        }
         if (a.error === 'no answer' && ++lost >= 3) return;
+        if (a.error && q.ends) break;
         if (!good && q.after) break; // the tables are no longer the same: next round
       }
     }

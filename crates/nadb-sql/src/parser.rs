@@ -3198,7 +3198,8 @@ impl<'a> Parser<'a> {
                         if let Some(args) = self.interval_function()? {
                             return Ok(Expr::Func("interval".into(), args));
                         }
-                        let e = self.expr_add()?;
+                        // (Any condition too: INTERVAL a = b SECOND.)
+                        let e = self.expr()?;
                         let unit = self.ident()?.to_ascii_lowercase();
                         return Ok(Expr::Func(INTERVAL.into(), vec![e, Expr::Lit(Lit::Str(unit))]));
                     }

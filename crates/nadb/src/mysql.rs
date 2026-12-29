@@ -1089,6 +1089,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("invalid json text in argument", 3141, "22032"),
         ("invalid json path expression", 3143, "42000"),
         ("you can't specify target table '", 1093, "HY000"),
+        ("auto-increment value in update conflicts", 1869, "HY000"),
+        ("failed to read auto-increment value", 1467, "HY000"),
         ("invalid data type for json data in argument", 3146, "22032"),
         ("in this situation, path expressions may not", 3149, "42000"),
         ("the path expression '$' is not allowed", 3153, "42000"),
@@ -3568,7 +3570,7 @@ impl Conn {
             self.err(code, state, text);
             return false;
         }
-        let is_write = matches!(parsed, Ok(Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))));
+        let delete = matches!(parsed, Ok(Some(Stmt::Delete(_))));
         // autocommit=0: every statement is in a transaction until COMMIT.
         if !self.autocommit && !ddl && self.sql.tx.is_none() && !self.begin_tx(more, false, false) {
             return false;
@@ -3612,7 +3614,7 @@ impl Conn {
         }
         // (The whole transaction may be gone, as after a MySQL deadlock.)
         self.lost_tx(&ans);
-        let done = self.answer(&ans, binary, more, is_write);
+        let done = self.answer(&ans, binary, more, delete);
         if done && self.sql.tx.is_none() {
             (self.set.next, self.set.next_isolation) = (None, None); // it was a transaction of its own
         }
@@ -3728,7 +3730,7 @@ impl Conn {
     }
 
     /// Turn a JSON answer into packets.
-    fn answer(&mut self, ans: &str, binary: bool, more: bool, _write: bool) -> bool {
+    fn answer(&mut self, ans: &str, binary: bool, more: bool, delete: bool) -> bool {
         let Some(j) = parse_json(ans) else {
             self.err(1105, "HY000", &format!("unreadable answer from the cluster: {}", ans.chars().take(200).collect::<String>()));
             return false;
@@ -3742,6 +3744,9 @@ impl Conn {
             };
             if matches!(code, 1062 | 1452 | 3819) {
                 self.insert_id_used();
+            }
+            if let Some(n) = j.get("said_id") {
+                self.last_insert_id = n.u64();
             }
             // (The warnings before it, then the error.)
             self.hear_json(&j);
@@ -3766,6 +3771,8 @@ impl Conn {
             // No id generated: the packet carries the last row's own
             // AUTO_INCREMENT value, as MySQL; LAST_INSERT_ID() does not change.
             let packet_id = if id > 0 { id } else { said.unwrap_or_else(|| j.get("insert_id").map(|v| v.u64()).unwrap_or(0)) };
+            // (A DELETE's has none, whatever its WHERE said.)
+            let packet_id = if delete { 0 } else { packet_id };
             let info = j.get("note").and_then(|n| n.str()).unwrap_or("");
             // (Other notes are nadb's own: they are not for the packet.)
             let mut info = info.strip_suffix("Warnings: 0").map(|i| format!("{}Warnings: {}", i, self.warned.n)).unwrap_or_default();
