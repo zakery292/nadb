@@ -25,7 +25,8 @@ could answer with old data; prepared statements could write other rows after a t
 - `BETWEEN` and `IN` of a date with a time of day, a number or `NULL` often answer differently, also with valid values: about 3 in 10 of
   the difficult conditions we tried. Compare dates with dates, written as `'2024-01-31'`.
 - `IFNULL`, `COALESCE`, `IF`, `CASE` and `NULLIF` of values of different kinds can take the wrong rows, in a `DELETE` too.
-- At `default`, two crashes within moments can cost the last confirmed writes. In the runs that showed it all `instant` writes were kept.
+- At `default`, two crashes within moments can cost the last confirmed writes. With two data nodes and a witness, erasing the sole
+  data copy while the other node is behind can lose even an `instant` write. See [the simulator counts](#confirmed-writes-lost-in-simulation).
 - After several failures at once the cluster can stand still although nothing is lost. In the development version,
   `nadb status`, the log and client errors identify the crashed and missing nodes. Keep every node’s files for recovery.
 - If `nadb restore` ends early, the old table can be gone. Restore into an empty database.
@@ -97,13 +98,38 @@ $LIM ./target/release/nadb-sim --seeds 1000 --threads 3   # batch (ask before lo
 ./target/release/nadb-sim --seed 42 --verbose --mode chaos # replay one seed exactly
 ```
 
-Modes:
-- `single`: at most one node impaired at a time. Default and instant writes must never be lost.
-- `chaos`: any number of crashes, including a site-wide power cut. Only instant writes must survive.
+In `single` the simulator impairs at most one node at a time. In `chaos` it can crash any number together.
+A site-wide power cut leaves flushed data on disk. With `--wipes` a disk can instead lose all its files.
+An `instant` write needs a majority to flush, but a witness has no rows. In a group with two data nodes
+and a witness, when one data node is away the other can confirm both `default` and `instant` writes on one
+data copy. If that disk is erased before the second data node catches up, the write is lost.
 
-Topologies: `2d1w` (two data nodes and a witness), `3d`, `4d1w`.
+Topologies include `2d1w` (two data nodes and a witness), `3d` and `4d1w`.
 
-A run fails on any of: two Peacekeepers in one term, a confirmed write lost or replaced, two nodes applying different entries, applied entries rolled back under single fault, no progress after faults heal, an event storm, or a panic in the core.
+### Confirmed writes lost in simulation
+
+We ran each scenario on the same 2,000 seeds.
+Each cell gives **lost / confirmed** at that level, with losses per 1,000 in parentheses.
+
+| Scenario | Default | Instant | Fast |
+|---|---:|---:|---:|
+| `2d1w` chaos | 66 / 3,990,553 (0.017) | 0 / 1,327,355 (0) | 940 / 1,337,559 (0.703) |
+| `2d1w` chaos with `--again` | 0 / 3,607,856 (0) | 0 / 1,200,601 (0) | 1,225 / 1,206,466 (1.015) |
+| `2d1w` chaos with `--again --wipes` | 710,238 / 913,088 (777.842) | 236,047 / 303,373 (778.075) | 240,047 / 308,174 (778.933) |
+| `3d` chaos with `--again` | 3,656 / 4,402,077 (0.831) | 0 / 1,462,614 (0) | 2,694 / 1,469,947 (1.833) |
+
+Run `$LIM ./target/release/nadb-sim --mode chaos --topology 2d1w --start 100000 --seeds 2000 --threads 3`
+with the flags in each row. Use `--topology 3d` for the last row.
+The simulator injects faults for ten seconds and then lets the cluster recover. With `--again` it repeatedly
+crashes one data node and erases another node’s files. In `2d1w` it erases the witness. In `3d` it erases
+a data node. Adding `--wipes` lets other crashes erase disks too. The third row includes runs that erase
+**both** data disks. These figures describe the injected faults and workload. They cannot predict
+how often a running installation loses a write.
+
+Read the loss counts even when a run passes. A destroyed sole copy is counted even when the cluster correctly
+waits for an operator. A write still on disk but unreadable is reported separately. The simulator fails unexplained
+losses at `default` and `instant`. It also checks for two Peacekeepers in one term, inconsistent application,
+rollback under a single fault, failure to make progress, an event storm or a panic in the core.
 
 ## Real cluster (crates/nadb)
 
