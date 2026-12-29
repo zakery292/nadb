@@ -632,3 +632,20 @@ test('a SELECT after SET is an ordinary query, even when the label joins their t
   assert.equal(t.fresh.length, 1);
   assert.ok(!t.fresh[0].read);
 });
+
+test('the schema-wide check runs alone while other parts can overlap', async () => {
+  const { schedule } = require('./compare');
+  const names = ['fixed-generated', 'fixed-checks', 'fixed-written'];
+  const active = new Set(), seen = [];
+  let peak = 0;
+  await schedule(names.map(name => ({ name })), 3, async ({ name }) => {
+    active.add(name);
+    seen.push(name);
+    if (active.has('fixed-checks')) assert.equal(active.size, 1);
+    peak = Math.max(peak, active.size);
+    await new Promise(resolve => setImmediate(resolve));
+    active.delete(name);
+  });
+  assert.deepEqual(seen.sort(), names.sort());
+  assert.equal(peak, 2);
+});

@@ -78,15 +78,12 @@ async function main() {
   for (const at of [run.nadb, run.mysql]) await makeDatabase(at, run.db);
 
   console.log(`seed ${run.seed}, ${chosen.length} parts, ${run.seconds} s for each random one`);
-  const t0 = Date.now(), tallies = [], queue = [...chosen], again = run.db === 'compat' ? '' : ` --db ${run.db}`;
-  const worker = async () => {
-    for (let p; (p = queue.shift());) {
-      const t = await runPart(p, run);
-      tallies.push(t);
-      report(t, again, run);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(number('jobs', 3), chosen.length) }, worker));
+  const t0 = Date.now(), tallies = [], again = run.db === 'compat' ? '' : ` --db ${run.db}`;
+  await schedule(chosen, number('jobs', 3), async (part) => {
+    const t = await runPart(part, run);
+    tallies.push(t);
+    report(t, again, run);
+  });
 
   const sum = (f) => tallies.reduce((n, t) => n + f(t), 0);
   const total = (which) => {
@@ -140,5 +137,16 @@ function report(t, again, run) {
 
 const show = (d, again, run) => console.log(`  ${d.kind}: ${d.sql}\n    nadb:   ${d.nadb}\n    mysql:  ${d.mysql}\n    repeat: node compare.js${again} --repeat ${d.part}/${run.seed}/${d.where}`);
 
-module.exports = { exitCode };
+// fixed-checks lists all check constraints in this database. Another
+// part can create a constraint between the two servers' metadata reads.
+async function schedule(chosen, jobs, visit) {
+  const queue = chosen.filter(p => p.name !== 'fixed-checks');
+  const worker = async () => {
+    for (let p; (p = queue.shift());) await visit(p);
+  };
+  for (const p of chosen) if (p.name === 'fixed-checks') await visit(p);
+  await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, worker));
+}
+
+module.exports = { exitCode, schedule };
 if (require.main === module) main().then((code) => process.exit(code), (e) => { console.error('could not run:', e.code || '', e.message); process.exit(2); });
