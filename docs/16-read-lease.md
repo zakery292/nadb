@@ -38,7 +38,9 @@ the port then asks the new Peacekeeper.
 - (b) After any start (clean or not), the witness included, a voter grants no
   vote or pre-vote, and takes no term from a RequestVote, until every promise
   it may have given before has run out. So a voter that promised 1000 ms and
-  restarts with `--election-ms 100` still waits 1000 ms. `nadb status` shows
+  restarts with `--election-ms 100` still waits 1000 ms. Its own vote is one
+  too: it does not stand for election before (until 29 December 2026 it did,
+  one election timeout of now after its start). `nadb status` shows
   such a node with `(votes in N s)`.
 - On disk: the file `promise` in the data folder holds the longest promise
   that may still run (8 bytes and a checksum, replaced whole: written to a new

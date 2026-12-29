@@ -49,10 +49,7 @@ async function round(keepFile) {
   try {
     // Node 1 once before the others: it is new then. One that starts beside a
     // cluster with a log gets a copy first, and votes after 30 s only.
-    start(1, 500);
-    for (let i = 0; i < 100 && !fs.existsSync(`${dir}/1/node`); i++) await wait(100);
-    nodes[1].kill('SIGKILL');
-    await wait(200);
+    await fresh.before(bin, `${dir}/1`, () => { start(1, 500); return nodes[1]; });
     start(0, 1000); start(2, 5000);
     let k = null;
     for (let i = 0; i < 100 && !k; i++) { try { k = await connect(0); await k.query('CREATE DATABASE f'); } catch { if (k) k.end().catch(() => {}); k = null; await wait(200); } }
