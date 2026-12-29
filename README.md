@@ -117,8 +117,7 @@ reads everything, passwords for the console included (docs/06, part 6).
   as texts, and so find rows that are not equal. Fixed.
 - **Versions before 0.1.0 take too many rows with a `BETWEEN` whose lower bound is no date of the calendar, in a
   `DELETE` too.** Without `NO_ZERO_IN_DATE` in the `sql_mode`, `DELETE ... WHERE v BETWEEN '2024-00-31' AND '2024-05-13'`
-  deleted all of five rows, MySQL three: nadb read such a bound as `0000-00-00`. A `SELECT` did so with `'2024-02-31'`
-  in every mode. The same with a number that is no date, in every mode: `DELETE ... WHERE v > 20240231` or
+  deleted all of five rows, MySQL three: nadb read such a bound as `0000-00-00`. The same with a number that is no date, in every mode: `DELETE ... WHERE v > 20240231` or
   `v > 99999999` on a `DATE` emptied the table. And `TIME BETWEEN '-01:00:00' AND 'x'`, compared as texts. Fixed.
   `v = '2024-00-31'` was refused with 1525 there and finds the row now.
   One difference is left, without a STRICT mode: `'2024-02-31'` as a lower bound is `0000-00-00`, as in MySQL without a
