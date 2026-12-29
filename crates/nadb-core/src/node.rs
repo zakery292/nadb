@@ -577,7 +577,14 @@ impl Node {
                         self.send_probes();
                     }
                 } else if self.kind == NodeKind::Data && self.now >= self.election_due {
-                    self.start_pre_vote();
+                    // (Its own vote is one too: a promise from before the
+                    // start may be longer than our election timeout is now.)
+                    let bound = self.started + self.promise_before;
+                    if self.now < bound && self.majority() > 1 {
+                        self.election_due = bound + self.rng.below(self.cfg.election_timeout);
+                    } else {
+                        self.start_pre_vote();
+                    }
                 }
             }
         }
