@@ -327,9 +327,14 @@ report says so with their lines and tables, exit code 1. A dump cut off in the
 middle looks like that. One cut off between two statements that lacks
 mysqldump's last line (`-- Dump completed`) gets a remark.
 
-**The old table is dropped only for a new one**: the `CREATE TABLE` is read and
-checked before the `DROP` in front of it is run. What only the other tables can tell, a foreign
-key that does not fit its parent, comes after it: then the old table is gone.
+**The old table goes only when the new one is there**: a `DROP` is run together
+with the `CREATE` of that name that follows, as one change of the catalog. If the new table is
+refused, for whatever reason, the old one stays with its rows and the report says
+so. (With MySQL's client it is gone.) The same for a view. mysqldump makes a stand-in for
+each view first: that one replaces the old view, and stays if the real one is refused, which
+the report tells by the view's name.
+Once the new table is there the old rows are gone, also if rows of the file are refused after
+that: keep a backup.
 
 **Rows without their parent**: mysqldump switches the foreign key checks off, and
 MySQL then loads such rows without a word. So does nadb, but it counts them at

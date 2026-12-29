@@ -107,9 +107,6 @@ reads everything, passwords for the console included (docs/06, part 6).
   type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
   9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
   into their own type were equal in 310 of 312. All numbers: [compat/receipts/matrix.md](compat/receipts/matrix.md).
-- **`nadb restore` can leave you without the old table.** A file drops a table and makes it again; if the new one is
-  refused only because of a foreign key to a table that is not there, the old one is gone already. The import ends with an
-  error and names the table (NOT CREATED). MySQL's client does the same. Load into an empty database, or keep a backup.
 - **"Identical" in the report of `nadb restore` means: nadb holds the rows of the file as nadb read it.** The MySQL server is
   not asked. Compare some rows of your own before you rely on it.
 - **32 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),

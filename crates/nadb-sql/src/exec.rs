@@ -172,6 +172,9 @@ pub struct Session {
     pub from: String,
     /// SET FOREIGN_KEY_CHECKS = 0 on this connection.
     pub no_fk_checks: bool,
+    /// A CREATE takes the place of what has its name: of a table, of a view
+    /// (nadb restore, for the file's DROP before it).
+    pub anew: (bool, bool),
     /// SET autocommit = 0 on this connection (@@autocommit reads it).
     pub manual_commit: bool,
     /// sql_mode: what it allows (session.rs), and as it was set.
@@ -393,7 +396,31 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
     if let Some(r) = crate::temporary::execute(stmt, sql, cat, rd, ctx, s) {
         return r;
     }
+    if let Some(old) = in_its_place(stmt, cat, s) {
+        // One change of the catalog: if the new one is refused, the old one
+        // is still there.
+        let (mut batch, _) = execute_made(&old, sql, cat, rd, ctx, s)?;
+        let over = crate::zone::Over { rd, batch: &batch };
+        let (b, out) = execute_made(stmt, sql, &Catalog::load(&over)?, &over, ctx, s)?;
+        batch.changes.extend(b.changes);
+        return Ok((batch, out));
+    }
     execute_made(stmt, sql, cat, rd, ctx, s)
+}
+
+/// The DROP a CREATE stands for too (`Session::anew`), if there is something
+/// to drop.
+fn in_its_place(stmt: &Stmt, cat: &Catalog, s: &Session) -> Option<Stmt> {
+    let n = match stmt {
+        Stmt::CreateTable(c) if !c.temporary => &c.name,
+        Stmt::CreateView(v) => &v.name,
+        _ => return None,
+    };
+    let (name, names) = (qualify(s, n), vec![n.clone()]);
+    if s.anew.0 && cat.tables.contains_key(&name) {
+        return Some(Stmt::DropTable { names, if_exists: false, temporary: false });
+    }
+    (s.anew.1 && cat.views.contains_key(&name)).then_some(Stmt::DropView { names, if_exists: false })
 }
 
 /// (CREATE TEMPORARY TABLE is then made as a table: temporary.rs.)
@@ -567,18 +594,6 @@ fn names_once(ct: &ast::CreateTable) -> Result<(), String> {
         Some(n) => Err(format!("Duplicate key name '{}'", n)),
         None => Ok(()),
     }
-}
-
-/// Would this CREATE TABLE be refused, whatever tables there are? (nadb
-/// restore asks before it drops the old one.)
-pub fn check_create(ct: &ast::CreateTable, name: &str) -> Result<(), String> {
-    crate::alter::charsets(ct)?;
-    names_once(ct)?;
-    crate::catalog::check_column_exprs(ct)?;
-    let def = TableDef::new(ct, 0, name)?;
-    crate::alter::with_fk_indexes(ct, &def)?;
-    crate::checks::validate(&def, &Catalog::default())?;
-    def.columns.iter().try_for_each(check_default)
 }
 
 /// Insert `rows` (all or a slice of `ins.rows`) on top of `batch`, which may

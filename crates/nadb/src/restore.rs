@@ -409,18 +409,6 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
                 continue;
             }
         }
-        // (The old table stays if the new one cannot be made in its place.)
-        if let (Stmt::CreateTable(c), true) = (&parsed, !verify_only) {
-            let why = drops.contains_key(&c.name).then(|| nadb_sql::exec::check_create(c, &format!("{}.{}", db, c.name)).err()).flatten();
-            if let (Some(why), Some(e)) = (why, tally.get_mut(&c.name)) {
-                drops.remove(&c.name);
-                e.errors += 1;
-                e.first_error = Some(format!("CREATE refused ({}); a table of this name that was there is left as it was", why));
-                e.blocked = Some(why.clone());
-                e.content.broken = Some(why);
-                continue;
-            }
-        }
         if let (Stmt::Insert(_), Some(t)) = (&parsed, &table) {
             if open.begun || !reading.autocommit() {
                 open.rows(line, stmts.line(), t);
@@ -434,17 +422,11 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
             Stmt::CreateView(v) => Some(&v.name),
             _ => None,
         };
-        if let Some((name, (_, kinds))) = made.and_then(|n| drops.remove_entry(n)).filter(|_| !verify_only) {
-            drain(&mut conn, db, &mut tally, &mut other_errors, sent, &mut window);
-            for kind in kinds {
-                let r = conn.run(db, &format!("DROP {} IF EXISTS {}", kind, quoted(&name)));
-                if field(&r, "ok") != Some("true") {
-                    other_errors.push(format!("DROP {} {}: {}", kind, name, detail(&r)));
-                }
-            }
-        }
+        // The file's DROP goes with its CREATE, as one change: the old table
+        // stays if the new one is refused.
+        let old = made.and_then(|n| drops.remove(n)).map(|(_, kinds)| kinds);
         sent += 1;
-        let item = Pending { text, parsed, table };
+        let item = Pending { text, parsed, table, drops: old.is_some() };
         if verify_only {
             // As if every statement succeeded: the checksums decide.
             let r = match &item.parsed {
@@ -470,8 +452,13 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
         } else {
             // Anything else waits for every earlier statement's answer.
             drain(&mut conn, db, &mut tally, &mut other_errors, sent, &mut window);
+            let opts = conn.opts.clone();
+            if let Some(kinds) = old {
+                conn.opts += &format!(" anew:{}", kinds.iter().map(|k| if *k == "VIEW" { 'v' } else { 't' }).collect::<String>());
+            }
             let r = conn.run(db, &item.text);
             settle(&mut conn, db, &mut tally, &mut other_errors, sent, item, r);
+            conn.opts = opts;
         }
         if last.elapsed().as_secs() >= 2 {
             last = Instant::now();
@@ -727,6 +714,8 @@ struct Pending {
     text: String,
     parsed: Stmt,
     table: Option<String>,
+    /// A CREATE that takes the place of what the file drops.
+    drops: bool,
 }
 
 /// The answer says the statement must be settled with nothing else in
@@ -794,8 +783,7 @@ fn drain(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>,
 /// duplicate on its first row, which proves the first attempt committed).
 /// Runs with nothing else in flight whenever it has to retry.
 fn settle(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>, other_errors: &mut Vec<String>, sent: u64, item: Pending, r: String) {
-    let Pending { text: _, parsed, table } = &item;
-    let (parsed, table) = (parsed, table);
+    let Pending { text: _, parsed, table, drops } = &item;
     let mut r = r;
     // Sent to a node that is not the Peacekeeper, or answered "retry" (it read
     // a statement that was not confirmed): it certainly wrote nothing.
@@ -850,7 +838,7 @@ fn settle(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>
             }
             if !ok {
                 e.errors += 1;
-                e.first_error.get_or_insert(detail(&r));
+                e.first_error.get_or_insert(refused(&r, *drops));
             }
         }
         (Some(t), _) => {
@@ -870,8 +858,18 @@ fn settle(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>
                 }
             }
         }
-        (None, _) if !ok => other_errors.push(detail(&r)),
+        (None, _) if !ok => other_errors.push(refused(&r, *drops)),
         _ => {}
+    }
+}
+
+/// Why a CREATE was not done, and what became of what had its name.
+fn refused(r: &str, drops: bool) -> String {
+    let why = detail(r);
+    match field(r, "error") {
+        _ if !drops => why,
+        Some("indeterminate" | "connection_lost" | "timeout") => format!("CREATE without an answer: if the new one is there, what had its name before is gone ({})", why),
+        _ => format!("CREATE refused, what had this name before is left as it was: {}", why),
     }
 }
 
@@ -1217,7 +1215,7 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
             num(&i, "foreign_keys"),
             num(&i, "generated"),
             if field(&i, "auto_increment") == Some("true") { "yes" } else { "" },
-            note.chars().take(if note.contains(" are equal under ") { 600 } else { 110 }).collect::<String>()
+            note.chars().take(if !t.created && !verify_only || note.contains(" are equal under ") { 600 } else { 110 }).collect::<String>()
         );
         created += t.created as u64;
         shape_matched += shape_ok as u64;

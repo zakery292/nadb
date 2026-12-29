@@ -3218,6 +3218,7 @@ impl Asker {
                     let who = tx.who.get_or_insert_default();
                     match t.split_once(':') {
                         Some(("id", v)) => who.last_insert_id = v.parse().unwrap_or(0),
+                        Some(("anew", v)) => who.anew = (v.contains('t'), v.contains('v')),
                         Some(("rc", v)) => who.row_count = v.parse().unwrap_or(0),
                         Some(("fr", v)) => who.found_rows = v.parse().unwrap_or(0),
                         Some(("tz", v)) => who.offset = v.parse().unwrap_or(0),
@@ -4397,7 +4398,10 @@ impl SqlOpts {
     }
 
     fn session(&self, db: &str) -> Session {
-        Session { database: db.to_string(), no_fk_checks: self.nofk, ..self.who.as_deref().cloned().unwrap_or_default() }
+        let who = self.who.as_deref().cloned().unwrap_or_default();
+        // (An account's right to DROP is asked of a DROP.)
+        let anew = if self.acts.is_some() { (false, false) } else { who.anew };
+        Session { database: db.to_string(), no_fk_checks: self.nofk, anew, ..who }
     }
 }
 

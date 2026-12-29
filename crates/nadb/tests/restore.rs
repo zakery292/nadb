@@ -186,7 +186,7 @@ fn rows_that_the_file_does_not_commit_are_told() {
     });
 }
 
-/// The DROP of a table whose CREATE is refused took it away before.
+/// The DROP of a table whose CREATE is refused took it away before (P552).
 #[test]
 fn a_table_is_not_dropped_for_one_that_cannot_be_made() {
     with_node("guard", |run, dir| {
@@ -196,6 +196,42 @@ fn a_table_is_not_dropped_for_one_that_cannot_be_made() {
             let n = run(&["sql", "SELECT CONCAT('n', COUNT(*), b) FROM keep GROUP BY b", "--db", "a"]).1;
             assert!(!ok && n.contains("n11"), "{}: {} {}", create, n, out);
         }
+    });
+}
+
+/// What only the other tables can say: the CREATE is asked of the catalog,
+/// and the old table goes in the same change or not at all.
+#[test]
+fn the_old_table_goes_only_when_the_new_one_is_there() {
+    with_node("swap", |run, dir| {
+        let sql = |s: &str| run(&["sql", s, "--db", "a"]).1;
+        let kept = || sql("SELECT CONCAT('n', COUNT(*), b) FROM keep GROUP BY b").contains("n11");
+        sql("INSERT IGNORE INTO keep VALUES (1,1)");
+        sql("CREATE TABLE pa (a INT PRIMARY KEY, s VARCHAR(5))");
+        let key = |of: &str| format!("DROP TABLE IF EXISTS keep;\nCREATE TABLE keep (a INT PRIMARY KEY, b INT, CONSTRAINT f FOREIGN KEY (b) REFERENCES {});\n", of);
+        let after = format!("{}CREATE TABLE late (a INT PRIMARY KEY);\n", key("late (a)"));
+        for (what, dump) in [("no table", key("absent (a)")), ("no column", key("pa (x)")), ("another type", key("pa (s)")), ("made later", after)] {
+            let (ok, out) = restore(run, dir, dump.as_bytes(), &[]);
+            assert!(!ok && kept() && out.contains("what had this name before is left as it was"), "{}: {}", what, out);
+        }
+        // One that others refer to: neither goes with the checks on, both do
+        // with them off, and the new one is empty but for the file's rows.
+        sql("CREATE TABLE child (a INT, CONSTRAINT c FOREIGN KEY (a) REFERENCES keep (a))");
+        let new = "DROP TABLE IF EXISTS keep;\nCREATE TABLE keep (a INT PRIMARY KEY, b INT, c INT);\nINSERT INTO keep VALUES (7,8,9);\n";
+        let (ok, out) = restore(run, dir, new.as_bytes(), &[]);
+        assert!(!ok && kept() && out.contains("Cannot drop table"), "{}", out);
+        let (ok, out) = restore(run, dir, format!("SET FOREIGN_KEY_CHECKS=0;\n{}", new).as_bytes(), &[]);
+        assert!(ok && sql("SELECT GROUP_CONCAT(a, b, c) FROM keep").contains("\"789\""), "{}", out);
+        // A view, and each in the place of the other.
+        sql("CREATE VIEW v AS SELECT 5 AS x");
+        let (ok, out) = restore(run, dir, b"DROP VIEW IF EXISTS v;\nCREATE VIEW v AS SELECT nothing FROM pa;\n", &[]);
+        assert!(!ok && sql("SELECT CONCAT('x', x) FROM v").contains("x5") && out.contains("left as it was"), "{}", out);
+        let (ok, out) = restore(run, dir, b"DROP TABLE IF EXISTS v;\nCREATE TABLE v (a INT PRIMARY KEY);\n", &[]);
+        assert!(!ok && sql("SELECT CONCAT('x', x) FROM v").contains("x5"), "a view is no table: {}", out);
+        let (ok, out) = restore(run, dir, b"DROP VIEW IF EXISTS v;\nCREATE TABLE v (a INT PRIMARY KEY);\nINSERT INTO v VALUES (3);\nDROP TABLE IF EXISTS pa;\nDROP VIEW IF EXISTS pa;\nCREATE VIEW pa AS SELECT 6 AS y;\n", &[]);
+        assert!(ok && sql("SELECT CONCAT(a, y) FROM v, pa").contains("\"36\""), "{}", out);
+        // (A CREATE by itself takes nobody's place.)
+        assert!(sql("CREATE TABLE keep (a INT)").contains("already exists"));
     });
 }
 
