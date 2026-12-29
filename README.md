@@ -39,11 +39,8 @@ reads everything, passwords for the console included (docs/06, part 6).
 - **A prepared statement after `USE` runs in the new database.** MySQL keeps the one it was
   prepared in. Only a program that changes its database and goes on with statements prepared
   before is hit, but its writes go to the wrong tables. The fix is written and being tested.
-- **Right after a column's type was changed, a prepared statement can hit the wrong rows,** without an
-  error: when it is prepared on the node that follows, moments after the change was made through the
-  other one. `v` was INT and is now text; `WHERE v = ?` with `007` also finds, updates and deletes
-  the row with `7`. Found on 28 December 2026, the fix is being tested. (The same through a view
-  is fixed.)
+- **Change no tables while the nodes run different versions.** A following node older than 29 December 2026 types a
+  prepared statement by the columns before the change: `v = ?` with `007` also finds, updates and deletes the row with `7`.
 - **`ALTER TABLE t DROP COLUMN a, ADD COLUMN a ...` in one statement loses the keys on `a`,** a `UNIQUE`
   one too, and duplicates are stored from then on. MySQL keeps them. Look with `SHOW KEYS` after such a change.
 - **`TIME IN (SELECT text ...)` can find, and delete, rows that are not equal.** It compares as times, MySQL as texts.
