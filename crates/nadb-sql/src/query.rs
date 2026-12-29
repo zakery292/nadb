@@ -1965,6 +1965,12 @@ fn members_in(e: &Expr, sources: &Sources) -> Expr {
         Expr::Between { e, lo, hi, not } if is_num(e) && (temporal_nullif(lo) || temporal_nullif(hi)) => {
             Expr::Between { e: Box::new(digits(e)), lo: Box::new(digits(lo)), hi: Box::new(digits(hi)), not: *not }
         }
+        // Against a numeric column an ENUM supplies its index even
+        // when another list item has a text result. Keep one probe.
+        Expr::In { e: x, list, not } if matches!(**x, Expr::Col(..)) && is_num(x)
+            && list.iter().any(|v| members_of(v, sources).is_some()) => {
+            Expr::In { e: bx(x), list: list.iter().map(num).collect(), not: *not }
+        }
         // Each of a list is compared by itself.
         Expr::In { e: x, list, not } if is_member(x, sources) && list.iter().any(is_num)
             && !(temporal_nullif(x) && list.iter().any(|v| whole::is_year(v, sources)) && !list.iter().any(|v| is_num(v) && !whole::is_year(v, sources)))
