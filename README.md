@@ -82,6 +82,11 @@ reads everything, passwords for the console included (docs/06, part 6).
   `DELETE FROM t WHERE IF(g = 1, 'b-7', i) = 0`, with `i` a number, takes the text as 0 and deletes; MySQL in strict mode,
   its default, refuses the statement (1292). And without strict mode a prepared `DELETE FROM t WHERE d <=> ?`, with `d` a
   date and a text that is no date, deletes the rows where `d` is NULL; MySQL deletes none. Found 29 December 2026.
+- **A `TIME` column compared with what is no time can empty the table, at the default settings.** `DELETE FROM t WHERE
+  v < 'x'`, `v <> '25:61:00'`, `v < 8400000` or `v <> 6000` (there is no minute 60) deleted all of five rows, `v < 6000`
+  three of them; MySQL refuses each of these (1292) and deletes nothing. The same with `BETWEEN` and an empty text, and
+  with `UPDATE`. `v < 20240513101112` takes all rows too, MySQL goes by the time of day in it. Times that are times,
+  `v < 5000` or `v < '10:00:00'`, are right. Found 29 December 2026, being fixed.
 - **A negative number beside a `DATE` or `DATETIME` is taken for `0000-00-00`.** Without strict mode
   `DELETE FROM t WHERE d <= -1` deletes the rows with that date, MySQL none. In strict mode it is refused, as in MySQL.
 - **A change of any table can make a prepared statement write or delete other rows.** If some table is made, altered or
