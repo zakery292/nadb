@@ -347,7 +347,7 @@ MySQL's manual: https://dev.mysql.com/doc/refman/9.7/en/innodb-consistent-read.h
 
 Without NO_ZERO_IN_DATE a DATE can hold 2024-05-00. nadb reads it, as the bound of a BETWEEN, as 0000-00-00, so that a DELETE takes every row up to the upper bound, and refuses = and < with it (1525). A number that is no date, 20240231, does the same with > in every mode. Not repaired yet.
 
-**Claim: they differ: a fault of nadb, open.** Steps that differ: 4, 5, 6, 7, 8, 9, 10, 13.
+**Claim: they differ: a fault of nadb, open.** Steps that differ: 4, 5, 6, 9, 10, 13.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -357,8 +357,8 @@ Without NO_ZERO_IN_DATE a DATE can hold 2024-05-00. nadb reads it, as the bound 
 | 4 | A | `SELECT id FROM t WHERE v BETWEEN '2024-00-31' AND '2024-05-13' ORDER BY id` | 1 / 2 / 3 / 4 / 5 | 2 / 3 / 4 |
 | 5 | A | `SELECT id FROM t WHERE v = '2024-05-00'` | ERROR 1525: Incorrect DATE value: '2024-05-00' | 3 |
 | 6 | A | `SELECT id FROM t WHERE v < '2024-05-00' ORDER BY id` | ERROR 1525: Incorrect DATE value: '2024-05-00' | 1 / 2 / 5 |
-| 7 | A | `SELECT id FROM t WHERE v IN ('2024-05-00', '2001-03-02') ORDER BY id` | 1 / 5 | 3 / 5 |
-| 8 | A | `SELECT id FROM t WHERE v > 20240231 ORDER BY id` | 2 / 3 / 4 / 5 | 3 / 4 |
+| 7 | A | `SELECT id FROM t WHERE v IN ('2024-05-00', '2001-03-02') ORDER BY id` | 3 / 5 | 3 / 5 |
+| 8 | A | `SELECT id FROM t WHERE v > 20240231 ORDER BY id` | 3 / 4 | 3 / 4 |
 | 9 | A | `DELETE FROM t WHERE v BETWEEN '2024-05-00' AND '2024-05-13'` | ok, 5 row(s) | ok, 2 row(s) |
 | 10 | A | `SELECT id FROM t ORDER BY id` | (no rows) | 1 / 2 / 5 |
 | 11 | A | `SET sql_mode = DEFAULT` | ok | ok |
@@ -1434,20 +1434,20 @@ MySQL sets ids aside for the statement, and a row that has to delete another one
 | 7 | A | `SELECT * FROM t ORDER BY k` | 1, 1 / 2, 13 / 6, 12 / 50, 15 | 1, 1 / 2, 13 / 6, 12 / 50, 15 |
 
 <a id="time-in-with-a-text-that-is-none"></a>
-## UPDATE and DELETE with tm IN (s, '10:0') where s holds no time: MySQL refuses, nadb does it
+## UPDATE and DELETE with tm IN (s, '10:0') where s holds no time is refused
 
-In strict mode MySQL answers 1292 and changes nothing when the column s has a text that is no time. nadb takes that text as not equal, as both do in a SELECT, and changes the rows that are equal. A program that counts on the error is not told of the bad text.
+In strict mode MySQL answers 1292 and changes nothing when the column s has a text that is no time. nadb 0.1.0 took that text as not equal, as both do in a SELECT, and changed the rows that are equal; since 9d427dd it refuses too.
 
-**Claim: they differ: a fault of nadb, open.** Steps that differ: 4, 5, 6.
+**Claim: the same on both.** Steps that differ: none.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
 | 1 | A | `CREATE TABLE t (id INT PRIMARY KEY, tm TIME, s VARCHAR(20))` | ok | ok |
 | 2 | A | `INSERT INTO t VALUES (1, '10:00:00', 'abc'), (2, '11:00:00', '11:0'), (3, '12:00:00', '1:0')` | ok, 3 row(s) | ok, 3 row(s) |
 | 3 | A | `SELECT id FROM t WHERE tm IN (s, '10:0') ORDER BY id` | 1 / 2 | 1 / 2 |
-| 4 | A | `UPDATE t SET s = 'hit' WHERE tm IN (s, '10:0')` | ok, 2 row(s) | ERROR 1292: Truncated incorrect time value: 'abc' |
-| 5 | A | `DELETE FROM t WHERE tm IN (s, '10:0')` | ok, 1 row(s) | ERROR 1292: Truncated incorrect time value: 'abc' |
-| 6 | A | `SELECT * FROM t ORDER BY id` | 2, 11:00:00, hit / 3, 12:00:00, 1:0 | 1, 10:00:00, abc / 2, 11:00:00, 11:0 / 3, 12:00:00, 1:0 |
+| 4 | A | `UPDATE t SET s = 'hit' WHERE tm IN (s, '10:0')` | ERROR 1292: Truncated incorrect time value: 'abc' | ERROR 1292: Truncated incorrect time value: 'abc' |
+| 5 | A | `DELETE FROM t WHERE tm IN (s, '10:0')` | ERROR 1292: Truncated incorrect time value: 'abc' | ERROR 1292: Truncated incorrect time value: 'abc' |
+| 6 | A | `SELECT * FROM t ORDER BY id` | 1, 10:00:00, abc / 2, 11:00:00, 11:0 / 3, 12:00:00, 1:0 | 1, 10:00:00, abc / 2, 11:00:00, 11:0 / 3, 12:00:00, 1:0 |
 
 <a id="mysqldump-of-a-generated-first-column"></a>
 ## MySQL cannot read its own dump of a table whose first column is generated

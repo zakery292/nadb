@@ -2,10 +2,10 @@
 
 Each line was run on both databases by `compat/receipts.js`; nobody typed the answers. A line opens every step of its run.
 
-Measured 2026-12-30: MySQL 9.7.4, nadb built from 66da045. They are asked again every night, and the run fails if an answer has changed:
+Measured 2026-12-30: MySQL 9.7.4, nadb built from 9d427dd. They are asked again every night, and the run fails if an answer has changed:
 [![tests](https://github.com/zakery292/nadb/actions/workflows/tests.yml/badge.svg)](https://github.com/zakery292/nadb/actions/workflows/tests.yml)
 
-## Faults of nadb, open: 42
+## Faults of nadb, open: 41
 
 nadb answers otherwise than MySQL, and MySQL is right.
 
@@ -33,7 +33,6 @@ nadb answers otherwise than MySQL, and MySQL is right.
 | [A YEAR of 0 as a text: 0000 in MySQL, 0 in nadb](steps.md#year-zero-as-text) | they differ: a fault of nadb, open | `SELECT CONCAT(y, 'x'), LENGTH(y), CAST(y AS CHAR) FROM t ORDER BY id` | 0x, 1, 0 / 1999x, 4, 1999 | 0000x, 4, 0000 / 1999x, 4, 1999 |
 | [CHAR(n USING utf8mb4) of bytes that are no text: nadb does not warn, and gives NULL without strict mode too](steps.md#char-using-of-no-text) | they differ: a fault of nadb, open | `SHOW WARNINGS` | (no rows) | Warning, 1300, Invalid utf8mb4 character string: 'C8' |
 | [SUM of DOUBLEs: 1 where MySQL gives 0](steps.md#sum-of-doubles) | they differ: a fault of nadb, open | `SELECT SUM(f), AVG(f) FROM t` | 0.6, 0.19999999999999998 | 0.6000000000000001, 0.20000000000000004 |
-| [UPDATE and DELETE with tm IN (s, '10:0') where s holds no time: MySQL refuses, nadb does it](steps.md#time-in-with-a-text-that-is-none) | they differ: a fault of nadb, open | `UPDATE t SET s = 'hit' WHERE tm IN (s, '10:0')` | ok, 2 row(s) | ERROR 1292: Truncated incorrect time value: 'abc' |
 | [A key on the first characters: an equal text with a character without weight is never found, not even with IGNORE INDEX](steps.md#prefix-key-and-no-weight) | they differ: a fault of nadb, open | `SELECT id FROM t IGNORE INDEX (k) WHERE b = 'ab' ORDER BY id` | 1 | 1 / 2 |
 | [A DOUBLE made into text: -0 becomes 0, 4.4e-5 is written out](steps.md#doubles-as-text) | they differ: a fault of nadb, open | `SELECT CONCAT(f) FROM t WHERE id = 1` | 0 | -0 |
 | [UNION of TIME and TIME(3): nadb gives values of two shapes](steps.md#union-of-times) | they differ: a fault of nadb, open | `SELECT a FROM t UNION SELECT b FROM t` | 10:00:00 / 10:00:00.000 | 10:00:00.000 |
@@ -95,7 +94,7 @@ Each names a step in which MySQL gives the other answer itself.
 | [UPDATE of two tables where one SET reads what the other writes: 12, 12, 12 or 12, 13, 13 or 13, 13, 13](steps.md#joined-update-reads-own-write) | they differ: either is allowed | `SELECT * FROM b ORDER BY id` | 1, 1, 12 / 2, 1, 12 / 3, 1, 12 | 1, 1, 12 / 2, 1, 13 / 3, 1, 13 |
 | [The hour that is there twice when summer time ends: MySQL finds one row by an index and two without](steps.md#by-clock-or-by-key) | they differ: either is allowed | `SELECT id FROM t WHERE ts = '2026-10-25 01:30:00' ORDER BY id` | 1 / 2 | 1 |
 
-## The same on both: 49
+## The same on both: 50
 
 Asked because somebody doubted it, or because it was once a fault.
 
@@ -135,6 +134,7 @@ Asked because somebody doubted it, or because it was once a fault.
 | [TIME IN ('10:0', 'nope') finds '10:0'](steps.md#mysql-time-in-constants) | the same on both | `SELECT id FROM t WHERE tm = '10:0' OR tm = NULL` | 1 | 1 |
 | [A text with its character set (_utf8mb4'x') in a CHECK, a generated column or a default](steps.md#text-with-a-character-set-in-a-table) | the same on both | `SELECT * FROM t` | 1, ab, 1-ab | 1, ab, 1-ab |
 | [The id after a REPLACE whose rows partly bring their own](steps.md#replace-with-ids-given-and-made) | the same on both | `SELECT * FROM t ORDER BY k` | 1, 1 / 2, 13 / 6, 12 / 50, 15 | 1, 1 / 2, 13 / 6, 12 / 50, 15 |
+| [UPDATE and DELETE with tm IN (s, '10:0') where s holds no time is refused](steps.md#time-in-with-a-text-that-is-none) | the same on both | `SELECT * FROM t ORDER BY id` | 1, 10:00:00, abc / 2, 11:00:00, 11:0 / 3, 12:00:00, 1:0 | 1, 10:00:00, abc / 2, 11:00:00, 11:0 / 3, 12:00:00, 1:0 |
 | [MySQL cannot read its own dump of a table whose first column is generated](steps.md#mysqldump-of-a-generated-first-column) | the same on both | `SELECT * FROM f` | 2, 1 | 2, 1 |
 | [A value given to a generated column is refused](steps.md#value-for-a-generated-column) | the same on both | `INSERT INTO t (id, a) VALUES (1, 7)` | ERROR 3105: The value specified for generated column 'a' in table 't' is not allowed. | ERROR 3105: The value specified for generated column 'a' in table 't' is not allowed. |
 | [A prepared statement after SET NAMES: 'a' = 'A' keeps its answer](steps.md#prepared-keeps-the-collation) | the same on both | `EXECUTE p USING @a` | 1, 1, utf8mb4_0900_ai_ci | 1, 1, utf8mb4_0900_ai_ci |
