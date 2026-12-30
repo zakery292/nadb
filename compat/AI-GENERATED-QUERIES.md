@@ -1,17 +1,15 @@
 # The AI-generated queries: not a benchmark
 
-**This set of queries is AI-generated randomness, to see how nadb and other databases perform.**
+**This set of queries is AI-generated randomness, to see how nadb performs.**
 
-**It is not a benchmark but a question. It is not independently validated.** We get 2,805 wrong; others get:
+**It is not a benchmark but a question. It is not independently validated.** We get 2,805 wrong:
 
 | 26,214 strict `DELETE`s | Answered otherwise than MySQL 9.7.4 |
 |---|---:|
 | MySQL 9.7.4 | 0, because its answers are what counts as right here |
 | nadb | **2,805** |
-| TiDB 8.5.8 | 5,411 |
-| PostgreSQL 17 | not comparable: it refuses 24,708 of them outright |
 
-Measured on one machine on 30 December 2026. This says nothing about which database is better.
+Measured on one machine on 30 December 2026.
 
 **Any change we make aims not to make this number any worse.** But the SQL inside is obscure, and it is unlikely that anyone would ever
 write SQL like this:

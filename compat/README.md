@@ -10,7 +10,7 @@ Each of these takes a nadb and a MySQL (8.0) and measures; none guesses.
 | `node bank.js NADB[,NADB...]` | Money moved between accounts by many connections, checked against a ledger; one run that has to go wrong |
 | `node receipts.js NADB MYSQL` | What an ordinary application can meet when it moves from MySQL, asked on both: one table in [receipts](receipts/README.md) |
 | `node matrix.js NADB MYSQL` | Every column type with every operation, and assigned to every other type: how many answers are not equal, how many values are stored wrong. The table: [matrix](receipts/matrix.md). Seven to eight minutes on a busy machine |
-| `node particledb.js NADB MYSQL` | The single-client faults Jepsen found in another new database (ParticleDB 1.1.4), asked here |
+| `node single-client.js NADB MYSQL` | Statements of one client, without any node failing, that both must answer the same |
 | `scripts/public-suite.sh PORT [PART/OF]` | **The SQL test that fails a build.** `sqllogictest`, the public suite of the SQLite project: 5.7 million queries with their answers, written by others. Fetches one fixed commit (1.1 GB). `SUITE_EVERY=20` runs every 20th file |
 | `scripts/not-worse.sh OLD NEW MYSQL_PORT` | **[AI-generated queries, not a benchmark](AI-GENERATED-QUERIES.md)**: is the new program worse anywhere than the public one, by MySQL's measure? Runs the three below and gives one exit code: 0 no, 1 yes, 2 not measured, which is no pass. It starts the nodes itself. Set `OUT` to a new directory in an existing parent without symbolic links, or omit it for a temporary directory |
 | `node not-worse.js OLD NEW MYSQL_PORT` | [26,214 AI-generated expressions](AI-GENERATED-QUERIES.md) (`not-worse.txt`) as a generated column, `CHECK`, key, `SELECT`, `DELETE` and prepared. Checks each answer for a regression, even when both versions differ from MySQL. MySQL receives every case. The final line compares both programs with MySQL for each form in each mode, including shared mistakes. Kept statements run in groups of at most 800 SQL texts, each text on one connection across both modes |
@@ -94,7 +94,7 @@ target moves, nadb goes red, and is repaired.
 `mysql-versions.json` pins the exact versions, `scripts/mysql-refs.sh start` starts them. `not-worse.js`, `value-order.js` and
 `oneof-check.js` take the target's port alone, or all three (`3306,3307,3308`); `scorecard.js` makes the scoreboard. It is made every
 night on `main` and for each finished repair (`.github/workflows/check.yml`), and a release needs a green run for its very commit.
-Where the target contradicts itself: [inconsistent.md](inconsistent.md).
+Where the target's answer depends on how it is asked: [inconsistent.md](inconsistent.md).
 
 ## compare.js
 
@@ -239,7 +239,7 @@ A case claims one of four things, and the run has to bear it out:
 |---|---|
 | `same` | every step has the same answer |
 | `differs` | a fault of nadb |
-| `differs`, `mysql` | MySQL is wrong: `itself: [[i, j]]` says that MySQL gives in step j what nadb gave in step i, where they differ. Every step that differs needs one |
+| `differs`, `mysql` | MySQL's answer depends on how it is asked: `itself: [[i, j]]` says that MySQL gives in step j what nadb gave in step i, where they differ. Every step that differs needs one |
 | `differs`, `neither` | either answer is allowed; `itself` as above |
 
 `--plant` makes each claim and each answer untrue in turn and counts what was not noticed. What the tool cannot see is whether step j

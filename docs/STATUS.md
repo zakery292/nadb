@@ -39,15 +39,14 @@ A strict `UPDATE` or `DELETE` with a value its date or time column cannot take i
 
 **Rows changed or removed that MySQL 9.7.4 keeps** (statements, fewer is better):
 
-| Difficult statements on dates, times and ordinary columns | Tested | nadb before (`23450f3`) | TiDB 8.5.8 | nadb 0.1.1 |
-|---|---:|---:|---:|---:|
-| DELETE, values in the SQL | 28,830 | 3,387 | 1,966 | **243** |
-| DELETE, prepared | 26,646 | 1,982 | 2,340 | 1,982 (not repaired yet) |
-| A second set, values the repair was not made from, default mode | 48,048 | 5,902 | 3,244 | **1,008** |
-| The second set without strict mode | 48,048 | 2,166 | 2,416 | 2,166 (not changed) |
+| Difficult statements on dates, times and ordinary columns | Tested | nadb before (`23450f3`) | nadb 0.1.1 |
+|---|---:|---:|---:|
+| DELETE, values in the SQL | 28,830 | 3,387 | **243** |
+| DELETE, prepared | 26,646 | 1,982 | 1,982 (not repaired yet) |
+| A second set, values the repair was not made from, default mode | 48,048 | 5,902 | **1,008** |
+| The second set without strict mode | 48,048 | 2,166 | 2,166 (not changed) |
 
-Measured on one machine on 30 December 2026. The scripts for TiDB are not in this repository yet, so nobody else can repeat that column.
-TiDB is made to be compatible with older versions of MySQL. In comparisons of two columns of unlike type it was better than nadb.
+Measured on one machine on 30 December 2026.
 
 **The check in this repository** (`compat/not-worse.txt`, 26,214 strict DELETEs): 5,224 unlike MySQL before, 2,862 now; 2,362 better, none
 worse. Of the 2,862, 374 take too many rows, 514 too few, 144 are refused and 1,830 run where MySQL refuses. All parts of the check

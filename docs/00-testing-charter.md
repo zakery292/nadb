@@ -34,7 +34,7 @@ Retrofitting this later is close to impossible, which is why it is rule zero.
 `sqllogictest`, the public suite of the SQLite project: 5.7 million queries for MySQL with their answers, written by others
 (`scripts/public-suite.sh`; all of it in `.github/workflows/check.yml`). Nobody measures a database by queries it made up itself.
 
-**The AI-generated queries are not a benchmark but a question.** What they are, what nadb and others get, and how to run them:
+**The AI-generated queries are not a benchmark but a question.** What they are, what nadb gets, and how to run them:
 [AI-GENERATED-QUERIES.md](../compat/AI-GENERATED-QUERIES.md). Any change aims not to make that number worse; if it gets better, it gets better. It never
 fails a build. nadb refuses such queries or answers as MySQL does, as far as it goes today. Nobody works on single ones, and nobody
 makes another list like it.

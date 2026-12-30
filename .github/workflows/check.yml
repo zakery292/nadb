@@ -219,7 +219,7 @@ jobs:
             echo "In $(wc -l < versions.jsonl) cases the versions of MySQL differ among themselves: artifact 'versions'."; } | tee -a "$GITHUB_STEP_SUMMARY"
           { echo "Against MySQL $(node -p 'require("./compat/mysql-versions.json")[0].version') alone, OLD is 0.1.0, NEW is $GITHUB_SHA"; echo '```'; cat total.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           grep -hE '^(oneof/|WORSE|NOT WORSE)' out/oneof.txt | grep -v '^WORSE' || true
-          { echo "Where MySQL contradicts itself: no passes, see compat/inconsistent.md"; echo '```'; cat out/inconsistent.txt; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+          { echo "Where MySQL's answer depends on how it is asked: no passes, see compat/inconsistent.md"; echo '```'; cat out/inconsistent.txt; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
           [ $n = 12 ] && [ $t = 20 ] || { echo "NOT MEASURED: $n of 12 machines, $t of 20 parts"; exit 2; }
           grep '^column lists ' out/column-lists.txt | tee -a "$GITHUB_STEP_SUMMARY" || { echo "NOT MEASURED: column lists"; exit 2; }
           grep '^constant functions ' out/constants.txt | tee -a "$GITHUB_STEP_SUMMARY" || { echo "NOT MEASURED: constant functions"; exit 2; }
