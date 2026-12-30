@@ -1,7 +1,7 @@
 # Once a night, and by hand after a batch of changes: the whole test suite, simulated clusters and a comparison
 # with MySQL, on GitHub's own machines, for anybody to read.
 # What this does NOT run: Jepsen, kills of real nodes, planted bugs, the long random comparison (compat/, scripts/).
-name: tests
+name: Nightly cluster tests
 
 on:
   schedule:

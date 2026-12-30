@@ -1,7 +1,7 @@
 # Jepsen's tests (jepsen/README.md) on GitHub's own machines: three nodes of nadb that are killed, frozen and cut off while clients
 # write. Ten machines, one or two lists of runs each, about 40 minutes. Not a review by the Jepsen company: we run it.
 # Starts for a branch jepsen/NAME, for a published release, or by hand. The program is built here from the same commit.
-name: jepsen
+name: Jepsen
 
 on:
   push:

@@ -4,7 +4,7 @@
 # many machines. The first version is the target, the older ones are a scoreboard that fails nothing (compat/scorecard.js).
 # Starts when a branch check/NAME is pushed, every night on main, or by hand; release.yml wants a green one for its commit.
 # Red means: one of nadb's own tests or a query of the public suite fails. The made-up queries never turn it red (doc 00).
-name: check
+name: SQL and full tests
 
 on:
   push:
