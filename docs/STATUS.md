@@ -1,6 +1,7 @@
 # Where we are
 
 Every change goes: commit, test, review, merge. A result is always given with the base it is compared with.
+A review has limits: one round, only what the change touches, and a short list of what may stop a merge ([CLAUDE.md](../CLAUDE.md), "How we work").
 
 ## The line we work to
 
