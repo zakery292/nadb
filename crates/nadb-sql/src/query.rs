@@ -2736,6 +2736,17 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                 let k = Kind::DateTime { fsp: 6 };
                 let moment = |x: Expr| fit(clock_on_day(x, sources), &k);
                 (e, lo, hi) = (moment(e)?, moment(lo)?, moment(hi)?);
+            } else if day && clock && operands.iter().any(|x| matches!(x, Expr::Cast { ty, .. } if ty == "double")) {
+                // A number bound as a DOUBLE is not a literal a field
+                // can store. Use temporal digits on both sides. A DATE
+                // column converts a constant clock before this step.
+                let column = matches!(e, Expr::Col(..)) && kind(&e) == Some(Kind::Date);
+                let digits = |x: Expr| {
+                    if column && is_time(&x) && matches!(&x, Expr::Cast { e, .. } if matches!(**e, Expr::Lit(_))) {
+                        Expr::Func(crate::dates::TIME_NUM.into(), vec![clock_on_day(x, sources)])
+                    } else { number(x) }
+                };
+                (e, lo, hi) = (digits(e), digits(lo), digits(hi));
             } else if text_and_date && numeric {
                 // When the third operand is numeric, compare the date's digits
                 // with the number at the start of the text.
@@ -2771,7 +2782,7 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                     let x = clock_on_day(x, sources);
                     // A CHECK may be prepared once and evaluated in several
                     // sessions. Read strictness and zero modes at evaluation.
-                    let as_text = text(&x) || (clock || missing) && reads_text(&x, sources);
+                    let as_text = text(&x) || (clock || missing) && (reads_text(&x, sources) || crate::binfn::is_hex(&x));
                     let how = Lit::Str(if as_text { crate::dates::RANGE_TEXT } else { crate::dates::RANGE_MOMENT }.into());
                     Expr::Func(crate::dates::FIT.into(), vec![x, Expr::Lit(Lit::Num("6".into())), Expr::Lit(how)])
                 };
@@ -9652,6 +9663,21 @@ mod tests {
         assert_eq!(d.q("SELECT id FROM q WHERE i = 1 ORDER BY id"), "2, 7");
         d.ok("DELETE FROM k WHERE tm IN (SELECT s FROM q)");
         assert_eq!(d.q("SELECT id FROM k ORDER BY id"), "1, 3, 4, 5, 6");
+    }
+
+    #[test]
+    fn range_day_checks_text_and_binary_before_changing_rows() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE, tm TIME)");
+        db.ok("INSERT INTO r VALUES(1,'2024-01-01','00:05:00')");
+        for pred in ["d BETWEEN '0' AND tm", "d BETWEEN 0x05 AND tm", "d NOT BETWEEN NULL AND '0'", "tm NOT BETWEEN 0x05 AND d"] {
+            let err = db.err(&format!("DELETE FROM r WHERE {}", pred));
+            assert!(err.contains("Incorrect datetime value"), "{}: {}", pred, err);
+            assert_eq!(db.q("SELECT id FROM r"), "1");
+            db.ok(&format!("CREATE TABLE ck(id INT PRIMARY KEY, d DATE, tm TIME, CHECK ({}))", pred));
+            assert!(db.err("INSERT INTO ck VALUES(1,'2024-01-01','00:05:00')").contains("Check constraint"));
+            db.ok("DROP TABLE ck");
+        }
     }
 
     #[test]
