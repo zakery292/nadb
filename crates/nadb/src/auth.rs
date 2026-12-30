@@ -684,9 +684,9 @@ pub fn parse_grant(sql: &str) -> Option<Result<UserStmt, String>> {
     };
     // REVOKE ALL PRIVILEGES, GRANT OPTION FROM u: every level.
     if !grant && !p.kw("ON") {
-        // (Of single ones that takes ON: they took everything here.)
-        if PRIVS.iter().any(|x| *x != "GRANT OPTION" && !privs.iter().any(|p| p == x)) {
-            return Some(Err("You have an error in your SQL syntax: REVOKE of single privileges takes ON and a level".into()));
+        // (Anything less takes ON, as in MySQL: it took everything here.)
+        if PRIVS.iter().any(|x| !privs.iter().any(|p| p == x)) {
+            return Some(Err("You have an error in your SQL syntax: REVOKE without ON takes only ALL PRIVILEGES, GRANT OPTION".into()));
         }
         if !p.kw("FROM") {
             return Some(Err("REVOKE: expected ON or FROM".into()));
@@ -833,7 +833,7 @@ mod tests {
         }
         assert!(matches!(parse_grant("GRANT EXECUTE ON *.* TO a"), Some(Err(_))));
         assert!(matches!(parse_grant("REVOKE ALL PRIVILEGES, GRANT OPTION FROM a"), Some(Ok(UserStmt::Revoke { .. }))));
-        for sql in ["REVOKE SELECT, GRANT OPTION FROM a", "REVOKE USAGE, GRANT OPTION FROM a", "REVOKE GRANT OPTION FROM a", "GRANT USAGE (c) ON t TO a"] {
+        for sql in ["REVOKE SELECT, GRANT OPTION FROM a", "REVOKE USAGE, GRANT OPTION FROM a", "REVOKE GRANT OPTION FROM a", "REVOKE ALL FROM a", "REVOKE ALL PRIVILEGES FROM a", "GRANT USAGE (c) ON t TO a"] {
             assert!(matches!(parse_grant(sql), Some(Err(_))), "{}", sql);
         }
         // No right: nothing is added, nothing is taken.
