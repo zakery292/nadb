@@ -4,6 +4,7 @@
 //! writes its values as literals of their types.
 
 use nadb_sql::parser::Titles;
+use nadb_sql::query::bound::{refused, Bound};
 use nadb_sql::query::params::{infer, stands_on, write_in_mode, At, MARK, Param, Sent, Temps, Ty};
 use nadb_sql::ast::{AlterAction, AlterTable, CreateTable};
 use nadb_sql::catalog::TableDef;
@@ -17,6 +18,8 @@ pub struct Typed {
     /// (`Own::changes`) and this database. None inside: they cannot be told,
     /// values go in as they are sent.
     of: Option<(u64, u64, String, Option<Vec<Param>>)>,
+    /// Those of them that a date or time column is compared with (bound.rs).
+    bound: Vec<Bound>,
     /// The tables of the statement, as they were then (`stands_on`).
     on: u64,
     /// Their types since a value was of another kind, or a table changed
@@ -166,9 +169,15 @@ impl Typed {
     }
 
     /// `lits` as they are written for `sql`, whose parameters stand at `at`.
-    pub fn literals(&mut self, sql: &str, at: &[usize], places: &[super::Place], db: &str, own: &Own, sent: &[Sent], lits: Vec<String>, mode: Option<&str>) -> Result<Vec<String>, &'static str> {
+    pub fn literals(&mut self, sql: &str, at: &[usize], places: &[super::Place], db: &str, own: &Own, sent: &[Sent], lits: Vec<String>, mode: Option<&str>) -> Result<Vec<String>, (u16, &'static str, String)> {
         let Some((_, home)) = crate::direct::HOME.get() else { return Ok(lits) };
-        let (now, again) = self.look(home, sql, at, places, db, own)?;
+        let (now, again) = self.look(home, sql, at, places, db, own).map_err(|e| (1205, "HY000", e.to_string()))?;
+        let mode = mode.unwrap_or(nadb_sql::session::DEFAULT_SQL_MODE);
+        if let Some(why) = refused(&self.bound, sent, &lits, mode) {
+            // (These values leave nothing behind.)
+            self.redo |= again;
+            return Err((1292, "22007", why));
+        }
         // (Taken in either case: left, it made the execution after this one the
         // first after a change as well.)
         let again = std::mem::take(&mut self.redo) || again;
@@ -176,7 +185,7 @@ impl Typed {
         Ok(match &self.of {
             Some((_, _, _, Some(p))) if p.len() == lits.len() => {
                 self.at = Some(now);
-                write_in_mode(p, &mut self.held, sent, &lits, again, mode.unwrap_or(nadb_sql::session::DEFAULT_SQL_MODE))
+                write_in_mode(p, &mut self.held, sent, &lits, again, mode)
             }
             // (Not typed: maybe only because this node does not have the last
             // change yet, a column that is back. So that is asked as well.)
@@ -227,7 +236,7 @@ impl Typed {
                 (at[before - 1] + 1 + (end - marks[before - 1] - written[before - 1]), t)
             }).collect();
             let mut tries = 0;
-            let (number, mut types, on) = loop {
+            let (number, mut types, bound, on) = loop {
                 let Some((number, cat)) = home.catalog() else { return Err(BEHIND) };
                 let later = home.applied();
                 if home.catalog_number() == Some(number) {
@@ -237,11 +246,12 @@ impl Typed {
                     [one] => infer(&one.stmt, at.len(), &cat, &s, &own.tables),
                     _ => None,
                 };
+                let (types, bound) = types.map_or((None, Vec::new()), |(t, b)| (Some(t), b));
                 let on = parsed.first().map_or(0, |p| stands_on(&p.stmt, &cat, &s, &own.tables, changed_at));
                 // (Changed on the way: `on` may count a change that these types
                 // do not know, and the next look would not see one.)
                 if home.still(number) {
-                    break (number, types, on);
+                    break (number, types, bound, on);
                 }
                 tries += 1;
                 if tries > 100 {
@@ -264,6 +274,7 @@ impl Typed {
                     types.iter_mut().flatten().zip(p).for_each(|(new, old)| new.dated = old.dated);
                 }
             }
+            self.bound = bound;
             self.of = Some((number, own.changes, db.to_string(), types));
         }
         Ok((now, again))

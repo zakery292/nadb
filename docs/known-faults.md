@@ -89,11 +89,14 @@ attached to each release.
 Measured against MySQL 9.7.4 with conditions chosen to be difficult. The counts are in [STATUS](STATUS.md); they do not say how
 many statements of a program are wrong. Before a `DELETE` with such a condition, run it as a `SELECT` or on a copy.
 
-- **A prepared `DELETE` or `UPDATE` with a value its date or time column cannot take can change rows where MySQL refuses.** Written
-  into the SQL the same value is refused since 0.1.1. Bind real dates and times, and always the same type.
+- **0.1.1 and older: a prepared `DELETE` or `UPDATE` with a value that is no date or time, bound beside a date or time column, can
+  change rows where MySQL refuses.** After 0.1.1 it is refused (1292) by the node that receives it, counts in [STATUS](STATUS.md). Still
+  open: values beside a `YEAR` column, in lists and ranges with a second column, and computed ones.
+- **On purpose stricter than MySQL, after 0.1.1:** such a bound value is refused also where MySQL takes it: `2024-02-31`, `2024-05-06x`,
+  a number that is no date, a text ending in `Z` in `IN`, `BETWEEN` and `ON`, and also if no row would be reached. A text that is no
+  number, `''` too, written beside an integer or `DECIMAL` column is refused; MySQL takes `i = ''` for `i = 0`. Write the date or number.
 - **A strict write still runs where MySQL refuses (1292)** when the bad value is worked out (`d <> TRUE + 0`, a `CONCAT` in a range),
-  stands in a list with a column (`d NOT IN ('24-5-6', other_day)`), or is a text beside a number: `v <> ''` on a `DECIMAL`,
-  `IF(g = 1, 'b-7', i) = 0`.
+  stands in a list with a column (`d NOT IN ('24-5-6', other_day)`), or is a computed text beside a number: `IF(g = 1, 'b-7', i) = 0`.
 - **Some ranges and lists of dates take too many or too few rows,** mostly a date with a month or day of zero beside a number, a text
   with a time offset in a list, and `NOT BETWEEN` with NULL on a `TIME`. Compare a date with dates of its own kind: `'2024-01-31'`.
 - **Without strict mode more is wrong:** a prepared `DELETE FROM t WHERE d <=> ?` given a text that is no date deletes the rows

@@ -121,8 +121,36 @@ fn truths_as_numbers(e: &Expr, sources: &Sources) -> Expr {
     }))
 }
 
+/// A text written beside an integer or DECIMAL column that is no number, an
+/// empty one too: refused before any row is read. (MySQL takes '' for 0
+/// beside an integer and in lists and ranges. Here it is not guessed.)
+pub(super) fn numbers(e: &Expr, sources: &Sources) -> Result<(), String> {
+    if !STRICT_WRITE.get() { return Ok(()); }
+    let refused: RefCell<Option<String>> = RefCell::new(None);
+    let look = |c: &Expr, others: &[&Expr]| {
+        let whole = matches!(c, Expr::Col(..)) && cell_of(c, sources).is_some_and(|(s, c)| matches!(sources[s].def.columns[c].kind, Kind::Int { .. } | Kind::Dec { .. }));
+        if !whole || !others.iter().all(|x| matches!(x, Expr::Lit(_))) { return; }
+        let bad = |x: &&Expr| match x { Expr::Lit(l @ Lit::Str(t)) => if t.is_empty() { Some(String::new()) } else { crate::warn::not_a_number(&crate::eval::lit_value(l), false) }, _ => None };
+        if let Some(t) = others.iter().find_map(bad) { refused.borrow_mut().get_or_insert(format!("Truncated incorrect DOUBLE value: '{t}'")); }
+    };
+    map_all(e, &|node| {
+        match node {
+            Expr::Binary(o, a, b) if matches!(o.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=" | "<=>") => {
+                look(a, &[b]);
+                look(b, &[a]);
+            }
+            Expr::In { e, list, .. } => look(e, &list.iter().collect::<Vec<_>>()),
+            Expr::Between { e, lo, hi, .. } => look(e, &[lo, hi]),
+            _ => {}
+        }
+        None
+    });
+    refused.into_inner().map_or(Ok(()), Err)
+}
+
 pub(super) fn condition(e: Expr, sources: &Sources) -> Result<Expr, String> {
     if !STRICT_WRITE.get() { return Ok(e); }
+    numbers(&e, sources)?;
     let e = truths_as_numbers(&e, sources);
     let refused: RefCell<Option<String>> = RefCell::new(None);
     let refuse = |why: String| { refused.borrow_mut().get_or_insert(why); };
@@ -228,6 +256,14 @@ mod tests {
         for w in ["d = '2024-5-6'", "d IN ('2024-05-06 00:00:00', '24-5-7')", "dt = '2024-05-06T09:30:00+00:00'", "d BETWEEN 101 AND 20240506", "tm = ''", "tm BETWEEN '' AND ''", "tm NOT BETWEEN '' AND ''"] {
             db.ok(&format!("UPDATE t SET tm = tm WHERE {w}"));
         }
+        // A text beside a number column that is no number.
+        db.ok("CREATE TABLE n (id INT PRIMARY KEY, i INT, m DECIMAL(9,2), f DOUBLE)");
+        db.ok("INSERT INTO n VALUES (1,5,5,5),(2,0,0,0)");
+        for w in ["m <> ''", "'' < i", "i NOT IN (1, '')", "m BETWEEN '' AND 7", "id = 99 AND i = 'abc'"] {
+            assert!(db.err(&format!("DELETE FROM n WHERE {w}")).starts_with("Truncated incorrect DOUBLE value: '"), "{w}");
+            assert!(db.err(&format!("DELETE x FROM n x JOIN t z ON x.id = z.id AND ({})", w.replace("id =", "x.id ="))).starts_with("Truncated incorrect DOUBLE value: '"), "{w}");
+        }
+        for w in ["m = '5'", "i = ' 5 '", "i IN ('5e0', 7)", "f <> ''"] { db.ok(&format!("UPDATE n SET id = id WHERE {w}")); }
         // IGNORE and no STRICT: no refusal of a range or list.
         db.ok("UPDATE IGNORE t SET tm = tm WHERE d BETWEEN '2024-05-06' AND 'x'");
         db.s.lax = true;
