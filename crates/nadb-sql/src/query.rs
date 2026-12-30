@@ -1185,13 +1185,19 @@ fn outer_aggs(sel: &Select, ours: &Sources, cat: &Catalog, s: &Session) -> Optio
     any.then_some(b)
 }
 
+/// The string result of NULLIF of a temporal column sorts the colon
+/// after the digits, unlike the default UTF-8 collation.
+fn temporal_text(x: Expr) -> Expr {
+    Expr::Func(crate::eval::OF_COLLATION.into(), vec![x, Expr::Lit(Lit::Str("latin1_swedish_ci".into()))])
+}
+
 /// What a sort compares for `x`: times as times, not as their texts, and
 /// ENUM and SET by number.
 fn sort_form(x: &Expr, sources: &Sources) -> Expr {
     // MySQL sorts the string returned by NULLIF of a TIME column
     // under latin1_swedish_ci, including the colon in a long clock.
     if matches!(x, Expr::Func(n, a) if n == "nullif" && matches!(a.first(), Some(h @ Expr::Col(..)) if matches!(date_kind(h, sources), Some(Kind::Time { .. })))) {
-        return Expr::Func(crate::eval::OF_COLLATION.into(), vec![x.clone(), Expr::Lit(Lit::Str("latin1_swedish_ci".into()))]);
+        return temporal_text(x.clone());
     }
     match date_kind(x, sources) {
         Some(Kind::Time { .. }) => time_us(x.clone()),
@@ -2789,7 +2795,10 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                 _ => false,
             };
             let operands = [&e, &lo, &hi];
-            let text_and_date = operands.iter().any(|x| matches!(x, Expr::Col(..)) && text(x)) && operands.iter().any(|x| kind(x).is_some());
+            let day = operands.iter().any(|x| kind(x).is_some());
+            let text_and_date = day && operands.iter().any(|x| matches!(x, Expr::Col(..)) && text(x));
+            let clock = operands.iter().any(|x| is_time(x));
+            let missing = [&lo, &hi].iter().any(|x| matches!(x, Expr::Lit(Lit::Null)));
             let winner = |x: &Expr| matches!(x, Expr::Func(n, _) if n == crate::dates::GREATEST_DATE);
             let numeric = operands.iter().any(|x| !winner(x) && kind(x).is_none() && num_kind(x, sources).is_some());
             // GREATEST(date, JSON) exposes text in a text range. A numeric
@@ -2804,11 +2813,21 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                 (e, lo, hi) = (digits(e), digits(lo), digits(hi));
             } else if operands.iter().any(|x| winner(x)) && operands.iter().any(|x| kind(x).is_some()) {
                 let k = Kind::DateTime { fsp: 6 };
-                let moment = |x: Expr| {
-                    let x = if is_time(&x) { Expr::Func(crate::dates::TIME_TODAY.into(), vec![x]) } else { x };
-                    fit(x, &k)
-                };
+                let moment = |x: Expr| fit(clock_on_day(x, sources), &k);
                 (e, lo, hi) = (moment(e)?, moment(lo)?, moment(hi)?);
+            } else if day && (clock || missing) && operands.iter().any(|x| matches!(x, Expr::Cast { ty, .. } if ty == "double")) {
+                // A number bound as a DOUBLE is not a literal a field
+                // can store. Use temporal digits on both sides. A DATE
+                // column converts a constant clock before this step.
+                let column = matches!(e, Expr::Col(..)) && kind(&e) == Some(Kind::Date);
+                let digits = |x: Expr| {
+                    if matches!(x, Expr::Lit(Lit::Null)) {
+                        Expr::Func(crate::eval::READ_AS_DOUBLE.into(), vec![x])
+                    } else if column && is_time(&x) && matches!(&x, Expr::Cast { e, .. } if matches!(**e, Expr::Lit(_))) {
+                        Expr::Func(crate::dates::TIME_NUM.into(), vec![clock_on_day(x, sources)])
+                    } else { number(x) }
+                };
+                (e, lo, hi) = (digits(e), digits(lo), digits(hi));
             } else if text_and_date && numeric {
                 // When the third operand is numeric, compare the date's digits
                 // with the number at the start of the text.
@@ -2835,11 +2854,17 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                     }
                 };
                 (e, lo, hi) = (numeric(e), numeric(lo), numeric(hi));
-            } else if text_and_date && operands.iter().all(|x| kind(x).is_some() || text(x) || matches!(x, Expr::Lit(Lit::Null))) {
+            } else if (day && (clock || missing) && !numeric && !operands.iter().any(|x| is_json(x, sources)))
+                || text_and_date && operands.iter().all(|x| kind(x).is_some() || text(x) || matches!(x, Expr::Lit(Lit::Null))) {
+                // Choose one comparison for the whole range. A TIME is
+                // relative to the statement date, even on the other
+                // side of the probe from the DATE or DATETIME.
                 let moment = |x: Expr| {
+                    let x = clock_on_day(x, sources);
                     // A CHECK may be prepared once and evaluated in several
                     // sessions. Read strictness and zero modes at evaluation.
-                    let how = Lit::Str(if text(&x) { crate::dates::RANGE_TEXT } else { crate::dates::RANGE_MOMENT }.into());
+                    let as_text = text(&x) || (clock || missing) && (reads_text(&x, sources) || crate::binfn::is_hex(&x));
+                    let how = Lit::Str(if as_text { crate::dates::RANGE_TEXT } else { crate::dates::RANGE_MOMENT }.into());
                     Expr::Func(crate::dates::FIT.into(), vec![x, Expr::Lit(Lit::Num("6".into())), Expr::Lit(how)])
                 };
                 (e, lo, hi) = (moment(e), moment(lo), moment(hi));
@@ -2862,6 +2887,11 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
             } else if is_time(&e) || is_time(&lo) && is_time(&hi) {
                 if let Some(all) = as_times([&e, &lo, &hi].into_iter(), sources) {
                     [e, lo, hi] = all.try_into().expect("three");
+                } else if is_time(&lo) && is_time(&hi)
+                    && matches!(&e, Expr::Func(n, a) if n == "nullif" && a.first().is_some_and(|x| kind(x).is_some())) {
+                    // NULLIF of a day returns text. With two TIME bounds
+                    // there is no longer a date to require moments.
+                    e = temporal_text(e);
                 }
             } else if let Some(k) = kind(&e) {
                 // (Of one text to the same it is =, as in MySQL.)
@@ -2925,7 +2955,7 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                 } else if moments_in(&list) {
                     // With a date in it: all as moments, a time as today's.
                     let k = Kind::DateTime { fsp: 6 };
-                    let day = |x: Expr| if is_time(&x) { Expr::Func(crate::dates::TIME_TODAY.into(), vec![x]) } else { x };
+                    let day = |x: Expr| clock_on_day(x, sources);
                     // A mixed IF or CASE returns a clock as text here.
                     // Parse both the probe and list as moments, including
                     // partial dates: 00:00:07 and 7.0 are distinct.
@@ -3219,6 +3249,16 @@ fn as_times<'a>(all: impl Iterator<Item = &'a Expr>, sources: &Sources) -> Optio
     .collect()
 }
 
+/// A TIME compared as a DATETIME uses the session date at statement start.
+/// Keep it in the expression so a prepared statement reads the execution date.
+fn clock_on_day(x: Expr, sources: &Sources) -> Expr {
+    if matches!(date_kind(&x, sources), Some(Kind::Time { .. })) {
+        Expr::Func(crate::dates::TIME_TODAY.into(), vec![x])
+    } else {
+        x
+    }
+}
+
 /// A TIME (`a`) and what it is compared with: with a time or a constant that
 /// is one, as times; with a date, as today at that time; with a number, as
 /// the number hhmmss; with any other text, as text.
@@ -3230,7 +3270,7 @@ fn time_pair(eq: bool, a: Expr, fsp: u8, b: Expr, kb: Option<Kind>, sources: &So
         Some(Kind::Time { .. }) => return Ok((time_us(a), time_us(b))),
         Some(_) => {
             let k = Kind::DateTime { fsp: 6 };
-            return Ok((fit(Expr::Func(crate::dates::TIME_TODAY.into(), vec![a]), &k)?, fit(b, &k)?));
+            return Ok((fit(clock_on_day(a, sources), &k)?, fit(b, &k)?));
         }
         None => {}
     }
@@ -9719,6 +9759,61 @@ mod tests {
         assert_eq!(d.q("SELECT id FROM q WHERE i = 1 ORDER BY id"), "2, 7");
         d.ok("DELETE FROM k WHERE tm IN (SELECT s FROM q)");
         assert_eq!(d.q("SELECT id FROM k ORDER BY id"), "1, 3, 4, 5, 6");
+    }
+
+    #[test]
+    fn range_day_checks_text_and_binary_before_changing_rows() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE, tm TIME)");
+        db.ok("INSERT INTO r VALUES(1,'2024-01-01','00:05:00')");
+        for pred in ["d BETWEEN '0' AND tm", "d BETWEEN 0x05 AND tm", "d NOT BETWEEN NULL AND '0'", "tm NOT BETWEEN 0x05 AND d"] {
+            let err = db.err(&format!("DELETE FROM r WHERE {}", pred));
+            assert!(err.contains("Incorrect datetime value"), "{}: {}", pred, err);
+            assert_eq!(db.q("SELECT id FROM r"), "1");
+            db.ok(&format!("CREATE TABLE ck(id INT PRIMARY KEY, d DATE, tm TIME, CHECK ({}))", pred));
+            assert!(db.err("INSERT INTO ck VALUES(1,'2024-01-01','00:05:00')").contains("Check constraint"));
+            db.ok("DROP TABLE ck");
+        }
+    }
+
+    #[test]
+    fn range_day_places_the_clock_on_the_statement_date() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE, tm TIME, hit INT, KEY(d))");
+        db.ok("INSERT INTO r VALUES(1,'2024-01-01','10:11:12',0),(2,'2030-12-31','-01:00:00',0),(3,NULL,NULL,0)");
+        assert_eq!(db.q("SELECT d BETWEEN tm AND d, d BETWEEN d AND tm FROM r ORDER BY id"), "0|1, 1|0, NULL|NULL");
+        assert_eq!(db.ok("UPDATE r SET hit=1 WHERE d BETWEEN DATE '2024-01-01' AND TIME '10:11:12'").affected, 1);
+        assert_eq!(db.q("SELECT id FROM r WHERE hit=1"), "1");
+        assert_eq!(db.ok("DELETE FROM r WHERE d BETWEEN tm AND d").affected, 1);
+        assert_eq!(db.q("SELECT id FROM r ORDER BY id"), "1, 3");
+    }
+
+    #[test]
+    fn range_day_nullif_as_text_between_clocks() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE, k DATE, tm TIME)");
+        db.ok("INSERT INTO r VALUES(1,'2024-01-01','2024-01-01','10:11:12'),(2,'2024-01-01','2024-05-13','20:00:00'),(3,'2024-05-05','2001-03-02','00:00:00')");
+        assert_eq!(db.ok("DELETE FROM r WHERE NULLIF(d,k) NOT BETWEEN TIME '10:11:12' AND tm").affected, 1);
+        assert_eq!(db.q("SELECT id FROM r ORDER BY id"), "1, 2");
+    }
+
+    #[test]
+    fn range_day_rejects_invalid_computed_text_in_a_strict_write() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE)");
+        db.ok("INSERT INTO r VALUES(1,'2024-01-01')");
+        assert!(db.run("DELETE FROM r WHERE d BETWEEN CONCAT('x','') AND TIME '10:00:00'").is_err());
+        assert_eq!(db.q("SELECT id FROM r"), "1");
+    }
+
+    #[test]
+    fn range_day_known_endpoint_can_exclude_a_row() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE, KEY(d))");
+        db.ok("INSERT INTO r VALUES(1,'2024-01-01'),(2,'2024-05-05'),(3,NULL)");
+        assert_eq!(db.q("SELECT d BETWEEN NULL AND DATE '2024-01-01', d NOT BETWEEN DATE '2024-05-05' AND NULL FROM r ORDER BY id"), "NULL|1, 0|NULL, NULL|NULL");
+        assert_eq!(db.ok("DELETE FROM r WHERE d NOT BETWEEN NULL AND DATE '2024-01-01'").affected, 1);
+        assert_eq!(db.q("SELECT id FROM r ORDER BY id"), "1, 3");
     }
 
     #[test]

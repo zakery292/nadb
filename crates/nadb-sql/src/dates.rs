@@ -999,7 +999,13 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
             d = Dt::parse(arg(0)).filter(|x| (x.m == 0 || x.d == 0) && x.m <= 12 && x.d <= 31)
                 .map(|x| Dt { timed: true, fsp: 6, ..x }.text());
         }
-        if let (true, None, Value::Text(t)) = (how == STRICT || how == STRICT_DAY || how == RANGE_TEXT && crate::query::STRICT_WRITE.get(), &d, arg(0)) {
+        // FIT also accepts a zero already stored in a temporal column.
+        // A text or binary bound must pass the session's date checks.
+        if how == RANGE_TEXT && crate::query::STRICT_WRITE.get() && !arg(0).is_null()
+            && (d.is_none() || text(0).as_deref() == Some("0") || !crate::rare::zero_dates() && d.as_deref().is_some_and(|s| s.starts_with("0000-00-00"))) {
+            return Some(Err(format!("Incorrect DATETIME value: '{}'", text(0).unwrap_or_default())));
+        }
+        if let (true, None, Value::Text(t)) = (how == STRICT || how == STRICT_DAY, &d, arg(0)) {
             return Some(Err(format!("Incorrect {} value: '{}'", if fsp.is_some() { "DATETIME" } else { "DATE" }, t)));
         }
         if let (true, Some(d)) = (how == DAY_ONLY || how == STRICT_DAY || how == DAY_OR_NULL, &mut d) {

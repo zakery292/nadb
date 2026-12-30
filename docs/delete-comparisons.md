@@ -66,6 +66,30 @@ failing cases only. Do not apply them automatically to working queries.
 | Lists with either conversion | 1,087 | 846 |
 | **Total** | **20,445** | **17,433** |
 
+## Clock and day ranges after the repair
+
+When a range mixes a day and a clock without a number, compare all
+three values as moments. The clock is relative to the session date at
+statement start. A known endpoint can also rule out a day when the
+other endpoint is NULL. For example, `d NOT BETWEEN NULL AND DATE
+'2024-01-01'` selects IDs 3 and 5 below. A probe such as `NULLIF(d,k)`
+returns text, so with two TIME bounds its collation decides the order.
+
+On the fixture below, replaying the original predicates against MySQL
+8.0.45 gave the following counts for each of DELETE and UPDATE, over
+both text and prepared execution. Each of the four paths gave the same
+counts. The 3,278 distinct mode and predicate pairs include 3,632 cases
+when weighted by their original repetitions.
+
+| Build | Extra rows only | Missing rows only | Both | Exact match |
+|---|---:|---:|---:|---:|
+| Before (`0ac92f5`) | 3,480 | 0 | 152 | 0 |
+| After | 0 | 0 | 0 | 3,632 |
+
+The replay checked affected IDs and errors before rolling each write
+back. UPDATE set a separate marker column. These cases were selected
+for extra deletions, so they give no estimate of missing rows elsewhere.
+
 ## Reproducing the examples
 
 Use a disposable schema with the session time zone set to UTC. The
