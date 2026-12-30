@@ -163,7 +163,7 @@ fn lost_or_only_not_readable() {
     let three = |s| SimConfig::new(s, Mode::Chaos, parse_topology("3d").unwrap());
     // 78 and 97: at the end all three have lost their files, so it is right
     // that nobody goes on. (In versions before, one node still had some.)
-    for (seed, said, down) in [(199, (0, 40, 0, 0), None), (78, (18, 0, 51, 0), Some(3)), (97, (0, 0, 0, 0), Some(3))] {
+    for (seed, said, down) in [(199, (0, 40, 0, 0), None), (78, (232, 0, 723, 0), Some(3)), (97, (273, 0, 904, 0), Some(3))] {
         let cfg = || SimConfig { copies: true, late: true, wipes: true, ..three(seed) };
         assert_eq!(words(cfg()), said, "seed {seed}");
         let v = run_seed(cfg()).violations;

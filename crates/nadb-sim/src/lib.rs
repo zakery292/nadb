@@ -312,12 +312,14 @@ struct Fig8 {
     stage: u8,
 }
 
-/// A confirmed `default` write: when, and the data nodes that had it then.
-struct Default {
+/// Keep each request even when a new term reuses the same log position.
+struct Confirmation {
+    level: Durability,
     at: Micros,
     index: Index,
     term: Term,
     checksum: u64,
+    /// Data nodes with the entry (flushed copies only for instant).
     had: Vec<NodeId>,
     /// A crash can beat its node's last reply to the Peacekeeper.
     down_at_confirmation: bool,
@@ -350,8 +352,10 @@ pub struct Sim {
     /// Peacekeeper committed, by the term of the one that said so (to find
     /// a stale read).
     acked_by_term: BTreeMap<Term, Index>,
-    /// Every `default` write that was confirmed, by its request.
-    defaults: BTreeMap<u64, Default>,
+    confirmed: BTreeMap<u64, Confirmation>,
+    /// Entries on data disks at erasure, including a disk erased while
+    /// its acknowledgment was in flight. A witness does not hold the data.
+    erased: BTreeMap<(Index, u64), BTreeMap<NodeId, Micros>>,
     /// When each node last crashed or lost its files (not: was stopped).
     crashed: Vec<Micros>,
     /// When a crash last left a majority impaired at the same time.
@@ -494,7 +498,8 @@ impl Sim {
             still: None,
             last_snap: Vec::new(),
             acked_by_term: BTreeMap::new(),
-            defaults: BTreeMap::new(),
+            confirmed: BTreeMap::new(),
+            erased: BTreeMap::new(),
             crashed: Vec::new(),
             many_down: 0,
             restart_rng: SmallRng::new(cfg_seed ^ 0x7368_6f72_7421),
@@ -1059,14 +1064,27 @@ impl Sim {
         let entry = self.nodes[node as usize].node.as_ref().and_then(|n| n.entry(index)).cloned();
         self.log(|| format!("ack req {} idx {} {:?} degraded={} from {}", req, index, level, degraded, node));
         self.checker.on_ack(self.now, req, index, level, degraded, &payload, entry.as_ref());
-        if let (Durability::Default, Some(e)) = (level, &entry) {
-            // (An entry at or below the base of a log is settled there.)
-            let has = |n: &Node| index <= n.snapshot_index() || n.entry(index).is_some_and(|x| x.checksum == e.checksum);
-            let had = self.data_nodes().into_iter().filter(|d| self.nodes[*d as usize].node.as_ref().is_some_and(has)).collect();
+        if let Some(e) = &entry {
+            let had = if level == Durability::Fast {
+                Vec::new()
+            } else {
+                self.data_nodes().into_iter().filter(|&id| {
+                    let peer = &self.nodes[id as usize];
+                    let Some(n) = &peer.node else {
+                        return level == Durability::Instant && peer.disk.keeps(index, e.checksum);
+                    };
+                    if level == Durability::Instant && n.flushed_index() < index { return false; }
+                    if index <= n.snapshot_index() {
+                        peer.applied.get(index as usize - 1).is_some_and(|x| x.1 == e.checksum)
+                    } else {
+                        n.entry(index).is_some_and(|x| x.checksum == e.checksum)
+                    }
+                }).collect()
+            };
             // Count absent processes here. A peer that is merely slow or
             // recovering is no evidence of a crash before this confirmation.
             let down_at_confirmation = self.nodes.iter().filter(|n| n.node.is_none()).count() > (self.nodes.len() - 1) / 2;
-            self.defaults.insert(req, Default { at: self.now, index, term: e.term, checksum: e.checksum, had, down_at_confirmation });
+            self.confirmed.insert(req, Confirmation { level, at: self.now, index, term: e.term, checksum: e.checksum, had, down_at_confirmation });
         }
         if self.checker.strict(level) {
             if let Some(t) = self.nodes[node as usize].node.as_ref().map(|n| n.term()) {
@@ -1126,9 +1144,18 @@ impl Sim {
         if !n.installing {
             n.copy = None;
         }
-        let lost = n.disk.crash(&mut self.rng).lost;
+        let recovered = n.disk.crash(&mut self.rng);
+        let lost = recovered.lost;
         if wipe || self.cfg.wipes && !clean && self.rng.chance(400_000) {
+            if self.members[id as usize].1 == NodeKind::Data {
+                let entries = recovered.state.iter().map(|x| x.1).chain(recovered.log.iter().map(|e| e.checksum));
+                for (i, checksum) in entries.enumerate() {
+                    self.erased.entry((i as Index + 1, checksum)).or_default().insert(id, self.now);
+                }
+            }
             n.disk = SimDisk::default();
+            // A wiped node has no applied state for the end-of-run checks.
+            n.applied.clear();
             n.wiped = Some((0, BTreeMap::new()));
             self.log(|| format!("WIPE node {}", id));
         }
@@ -1425,8 +1452,8 @@ impl Sim {
     fn leads_again(&mut self, id: NodeId, term: Term) {
         let led = self.checker.leaders.range(..term).rev().find(|(_, l)| **l == id).map_or(0, |(t, _)| *t);
         let n = self.nodes[id as usize].node.as_ref().expect("it leads");
-        let has = |d: &Default| d.index <= n.snapshot_index() || n.entry(d.index).is_some_and(|e| e.checksum == d.checksum);
-        let gone: Vec<String> = self.defaults.iter().filter(|(_, d)| d.term >= led && !has(d)).map(|(r, d)| format!("req {r} at index {} of term {}", d.index, d.term)).collect();
+        let has = |d: &Confirmation| d.index <= n.snapshot_index() || n.entry(d.index).is_some_and(|e| e.checksum == d.checksum);
+        let gone: Vec<String> = self.confirmed.iter().filter(|(_, d)| d.level == Durability::Default && d.term >= led && !has(d)).map(|(r, d)| format!("req {r} at index {} of term {}", d.index, d.term)).collect();
         if let Some(first) = gone.first() {
             self.checker.fail(self.now, format!("VOTE OF A RECOVERING NODE: node {id} leads term {term}, led term {led} before, and lacks {} confirmed writes: {first}", gone.len()));
         }
@@ -1798,11 +1825,28 @@ impl Sim {
             let msg = format!("PILE-UP: {n} messages still on the link {link:?} with nothing to send");
             self.checker.fail(self.now, msg);
         }
-        let now = self.now;
         if self.nobody_has_it() {
             self.checker.stats.waits += 1;
-            return;
+        } else {
+            self.check_progress();
         }
+        // Even an intentional wait must pass the consistency and loss checks.
+        // Every data node's engine must agree on the common prefix.
+        let data = self.data_nodes();
+        for w in data.windows(2) {
+            let (a, b) = (&self.nodes[w[0] as usize].applied, &self.nodes[w[1] as usize].applied);
+            let common = a.len().min(b.len());
+            if let Some(i) = (0..common).find(|&i| a[i] != b[i]) {
+                self.checker.violations.push(format!(
+                    "DIVERGENCE: nodes {} and {} applied different entries at index {}", w[0], w[1], i + 1));
+            }
+        }
+        let longest = data.iter().map(|d| &self.nodes[*d as usize].applied).max_by_key(|a| a.len()).cloned().unwrap_or_default();
+        self.count_losses(&longest);
+    }
+
+    fn check_progress(&mut self) {
+        let now = self.now;
         self.checker.stats.stalls += self.could_go_on() as u64;
         // Liveness: once healed, the group must confirm writes again within 3 s
         // (or 60% of a shorter heal phase).
@@ -1829,42 +1873,6 @@ impl Sim {
                     "CONVERGENCE: data node {} applied {} of {} after the quiet end of the run and {} s more", d, have, top, DRAIN / 1_000_000));
             }
         }
-        // Every data node's engine must agree on the common prefix.
-        let data = self.data_nodes();
-        for w in data.windows(2) {
-            let (a, b) = (&self.nodes[w[0] as usize].applied, &self.nodes[w[1] as usize].applied);
-            let common = a.len().min(b.len());
-            if let Some(i) = (0..common).find(|&i| a[i] != b[i]) {
-                self.checker.violations.push(format!(
-                    "DIVERGENCE: nodes {} and {} applied different entries at index {}", w[0], w[1], i + 1));
-            }
-        }
-        // Every strictly acked write must be in the longest applied log.
-        let longest = data.iter().map(|d| &self.nodes[*d as usize].applied).max_by_key(|a| a.len()).cloned().unwrap_or_default();
-        let strict: Vec<(Index, checker::Acked)> = self
-            .checker
-            .acked
-            .iter()
-            .filter(|(_, a)| match a.level {
-                Durability::Instant => true,
-                Durability::Default => self.cfg.mode == Mode::SingleFault,
-                Durability::Fast => false,
-            })
-            .map(|(i, a)| (*i, a.clone()))
-            .collect();
-        for (i, a) in strict {
-            match longest.get(i as usize - 1) {
-                Some(&(_, c)) if c == a.checksum => {}
-                Some(_) => self.checker.violations.push(format!("LOST {:?} WRITE req {} at index {}: replaced", a.level, a.req, i)),
-                None => {
-                    let what = self.missing(i, a.checksum);
-                    self.checker.violations.push(format!("{} {:?} WRITE req {} at index {}: missing (longest applied {}){}", what.0, a.level, a.req, i, longest.len(), what.1));
-                }
-            }
-        }
-        if self.cfg.mode == Mode::Chaos {
-            self.gone_defaults(&longest);
-        }
     }
 
     /// The word for a confirmed write that no store has. It is on a disk, and
@@ -1877,30 +1885,78 @@ impl Sim {
         ("KEPT BUT NOT READABLE", format!(", on the disk of {on:?}"))
     }
 
-    /// `default` writes that no store has, with any number of crashes at once.
-    /// The run is bad if no majority was impaired at one time since: the level
-    /// survives that. Else the loss is allowed, as ever; it is told in a run
-    /// that is bad anyway.
-    fn gone_defaults(&mut self, longest: &[(Term, u64)]) {
+    /// Count before selecting examples. Losing two entries at the same
+    /// position is two losses, losing several copies of one is only one.
+    fn count_losses(&mut self, longest: &[(Term, u64)]) {
         let (mut bad, mut told) = (Vec::new(), Vec::new());
-        for (req, d) in &self.defaults {
-            if longest.get(d.index as usize - 1).is_some_and(|x| x.1 == d.checksum) {
+        for (&req, d) in &self.confirmed {
+            let applied = longest.get(d.index as usize - 1);
+            if applied.is_some_and(|x| x.1 == d.checksum) { continue; }
+            let strict = self.checker.strict(d.level);
+            let (word, on) = if strict && applied.is_some() {
+                ("LOST", String::from(": replaced"))
+            } else {
+                self.missing(d.index, d.checksum)
+            };
+            let stats = &mut self.checker.stats;
+            let counts = match d.level {
+                Durability::Fast => {
+                    stats.lost_fast += (word == "LOST") as u64;
+                    continue;
+                }
+                Durability::Default => &mut stats.default_losses,
+                Durability::Instant => &mut stats.instant_losses,
+            };
+            let line = |w: &str| format!("{w} {:?} WRITE req {req} at index {}{on}; had by {:?} when confirmed", d.level, d.index, d.had);
+            if word != "LOST" {
+                counts.kept += 1;
+                if strict && stats.waits == 0 { bad.push(line(word)); } else { told.push(line(word)); }
                 continue;
             }
-            let (word, on) = self.missing(d.index, d.checksum);
-            let too_many = self.many_down >= d.at;
-            let all = d.had.iter().all(|n| self.crashed[*n as usize] >= d.at);
-            let line = |w: &str| format!("{w} Default WRITE req {req} at index {}{on}; had by {:?} when confirmed", d.index, d.had);
-            match (word, too_many) {
-                // many_down may predate the client reply. Name that overlap
-                // without excusing the loss or changing the failure count.
-                ("LOST", false) if d.down_at_confirmation => bad.push(line("LOST, OVERLAP BEFORE THE CONFIRMATION:")),
-                ("LOST", false) => bad.push(line("LOST")),
-                ("LOST", true) => {
-                    self.checker.stats.gone_default += 1;
-                    told.push(line(if all { "LOST, MORE FAILURES THAN PROMISED:" } else { "LOST" }));
+            let erased = self.erased.get(&(d.index, d.checksum));
+            // Require evidence of this very entry on a wiped data disk,
+            // and of erasure of every known holder at confirmation.
+            let wiped = erased.is_some_and(|disks| {
+                d.had.iter().all(|id| disks.get(id).is_some_and(|t| *t >= d.at))
+            });
+            let one_copy = wiped && d.had.len() == 1;
+            if d.level == Durability::Instant {
+                if wiped {
+                    counts.one_copy += one_copy as u64;
+                    counts.wiped += 1;
+                    told.push(format!("{}; flushed copies wiped", line("LOST")));
+                } else {
+                    counts.unexplained += 1;
+                    bad.push(line("LOST"));
                 }
-                (w, _) => told.push(line(w)),
+                continue;
+            }
+            // Keep the historical counter for comparisons. An overlap
+            // can precede the reply and later also be followed by a crash.
+            let excess = !strict && self.many_down >= d.at;
+            if excess { stats.gone_default += 1; }
+            if !d.down_at_confirmation && wiped && (one_copy || stats.waits != 0) {
+                counts.wiped += 1;
+                counts.one_copy += one_copy as u64;
+                told.push(line("LOST, COPIES WIPED:"));
+                continue;
+            }
+            if d.down_at_confirmation {
+                counts.overlap += 1;
+            } else if !excess {
+                counts.unexplained += 1;
+            } else if erased.is_some() {
+                counts.wiped += 1;
+            } else {
+                counts.excess += 1;
+            }
+            if excess {
+                let all = d.had.iter().all(|n| self.crashed[*n as usize] >= d.at);
+                told.push(line(if all { "LOST, MORE FAILURES THAN PROMISED:" } else { "LOST" }));
+            } else if d.down_at_confirmation {
+                bad.push(line("LOST, OVERLAP BEFORE THE CONFIRMATION:"));
+            } else {
+                bad.push(line("LOST"));
             }
         }
         self.checker.violations.append(&mut bad);

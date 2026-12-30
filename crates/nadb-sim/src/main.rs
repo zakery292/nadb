@@ -27,14 +27,39 @@
 //! READABLE, if it is on a disk and no node leads who could go on without it;
 //! and a `default` one is LOST, MORE FAILURES THAN PROMISED, if every node that
 //! had it crashed since, and a majority was impaired at one time. A seed with
-//! an `instant` write of any of these words is bad. A default loss
-//! labelled OVERLAP BEFORE THE CONFIRMATION also fails the seed.
+//! a lost `instant` write fails unless erasure accounts for every
+//! flushed data copy. A default loss labelled OVERLAP BEFORE THE
+//! CONFIRMATION also fails the seed. Totals include passing seeds.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nadb_sim::checker::Mode;
 use nadb_sim::{parse_topology, run_seed, SimConfig};
+
+fn losses(t: &nadb_sim::checker::Stats) {
+    let rate = |n: u64, acks: u64| {
+        if acks == 0 { return "n/a".to_owned(); }
+        let per = 1000.0 * n as f64 / acks as f64;
+        if n > 0 && per < 0.001 { format!("{per:.6} per 1000") } else { format!("{per:.3} per 1000") }
+    };
+    for (name, acks, lost) in [
+        ("default", t.acks_default, &t.default_losses),
+        ("instant", t.acks_instant, &t.instant_losses),
+    ] {
+        println!("{name} lost {} of {acks} ({})", lost.total(), rate(lost.total(), acks));
+        for (cause, n) in [
+            ("overlap", lost.overlap), ("other excess", lost.excess),
+            ("wiped", lost.wiped),
+            ("  of which confirmed on ONE data copy (the other data node was away), that disk erased", lost.one_copy),
+            ("  other wiped", lost.wiped - lost.one_copy),
+            ("unexplained", lost.unexplained), ("kept but not readable (excluded)", lost.kept),
+        ] {
+            println!("  {cause} {n} ({})", rate(n, acks));
+        }
+    }
+    println!("fast lost {} of {} ({})", t.lost_fast, t.acks_fast, rate(t.lost_fast, t.acks_fast));
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -101,6 +126,7 @@ fn main() {
         }
         println!("seed {} {:?} {}: {}", seed, mode, topo_s, if r.ok() { "OK" } else { "FAILED" });
         println!("{:#?}", r.stats);
+        losses(&r.stats);
         for v in &r.violations {
             println!("  {}", v);
         }
@@ -138,6 +164,9 @@ fn main() {
                 t.overwritten_default += r.stats.overwritten_default;
                 t.overwritten_fast += r.stats.overwritten_fast;
                 t.gone_default += r.stats.gone_default;
+                t.lost_fast += r.stats.lost_fast;
+                t.default_losses.add(&r.stats.default_losses);
+                t.instant_losses.add(&r.stats.instant_losses);
                 t.events += r.stats.events;
                 t.compactions += r.stats.compactions;
                 t.snapshots += r.stats.snapshots;
@@ -183,7 +212,7 @@ fn main() {
     if let Some((s, _)) = worst.first() {
         println!("replay: nadb-sim --seed {} --verbose --mode {}", s, if mode == Mode::Chaos { "chaos" } else { "single" });
     }
-    println!("default writes gone by more failures than promised: {}", t.gone_default);
+    losses(&t);
     if !f.is_empty() {
         std::process::exit(1);
     }
