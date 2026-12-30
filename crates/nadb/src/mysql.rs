@@ -1994,7 +1994,7 @@ impl Conn {
                 if !at.is_empty() {
                     let sent: Vec<_> = vals.iter().map(|v| typed::sent_variable(v)).collect();
                     let lits = vals.iter().map(|v| as_sent(v)).collect();
-                    vals = kept(&places, &sent, typed.literals(text, &at, &places, of.db(), &self.temps, &sent, lits).map_err(|e| (1205, "HY000", e.to_string()))?);
+                    vals = kept(&places, &sent, typed.literals(text, &at, &places, of.db(), &self.temps, &sent, lits, self.set.sql_mode.as_deref()).map_err(|e| (1205, "HY000", e.to_string()))?);
                     self.typed_at = typed.at;
                 }
                 Ok(Some(Some((bind(text, &at, &places, &vals, &typed.titles), of.clone(), key))))
@@ -2958,7 +2958,7 @@ impl Conn {
                                         let sent: Vec<_> = st.types.iter().zip(&l).map(|(t, l)| typed::sent(t.0, l)).collect();
                                         while let Some(st) = self.stmts.get_mut(&id) {
                                             let l = if n == 0 { Vec::new() } else {
-                                                match st.typed.literals(st.of.text(), &st.at, &st.places, st.of.db(), &self.temps, &sent, l.clone()) {
+                                                match st.typed.literals(st.of.text(), &st.at, &st.places, st.of.db(), &self.temps, &sent, l.clone(), self.set.sql_mode.as_deref()) {
                                                     Ok(l) => kept(&st.places, &sent, l),
                                                     Err(e) => {
                                                         self.err(1205, "HY000", e);

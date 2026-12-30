@@ -1116,6 +1116,17 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             // A text column read as a moment, or as a number alongside the
             // digits of a date. The known endpoint can rule out the row.
             let text_range = |missing: &Expr| {
+                // For a missing date endpoint the other comparison can
+                // still exclude the probe, including under NOT BETWEEN.
+                if matches!(missing, Expr::Func(n, a) if n == crate::dates::FIT
+                    && (matches!(a.first(), Some(Expr::Lit(Lit::Null)))
+                        // A parameter that failed conversion still has
+                        // a comparison on the opposite side.
+                        || matches!(a.first(), Some(Expr::Cast { e, ty }) if ty.starts_with("datetime")
+                            && matches!(**e, Expr::Lit(Lit::Str(_) | Lit::Num(_)))))
+                    && matches!(a.last(), Some(Expr::Lit(Lit::Str(how))) if how == crate::dates::RANGE_MOMENT)) {
+                    return true;
+                }
                 // The typed NULL of NULLIF is not a missing text bound.
                 if matches!(missing, Expr::Func(n, a) if n == crate::dates::FIT && matches!(a.first(), Some(Expr::Func(f, _)) if f == "nullif")) {
                     return false;
