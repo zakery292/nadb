@@ -63,13 +63,27 @@ fn reduce(bytes: u64) {
     if bytes < before {
         cache.set_capacity(bytes);
         eprintln!("nadb: leaving room for the rest of the node, block cache reduced from {} to {} MiB", before >> 20, bytes >> 20);
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         if cache.evictions.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-            extern "C" { fn malloc_trim(pad: usize) -> i32; }
-            // Safety: ask the allocator to release free pages after eviction.
-            unsafe { malloc_trim(0); }
+            hand_back();
         }
     }
+}
+
+/// Ask the allocator to give free pages back to the system. It keeps what
+/// large answers and sorts have freed, which counts as the node's memory.
+fn hand_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" { fn malloc_trim(pad: usize) -> i32; }
+        // Safety: no arguments to get wrong, callable from any thread.
+        unsafe { malloc_trim(0); }
+    }
+}
+
+/// When the allocator may be asked again. It walks all it has and locks an
+/// arena while it does, so this stays within a twentieth of the time.
+fn ask_again(done: Instant, took: Duration) -> Instant {
+    done + (took * 19).max(Duration::from_secs(1))
 }
 
 // Walking allocator free lists can take locks in every arena. Sample
@@ -81,6 +95,7 @@ pub fn watch() {
     reduce(ceiling(limit, crate::answer::budget() as u64));
     let mut recovery = Recovery::new(global().capacity());
     let mut growing = false;
+    let mut ask = Instant::now();
     if let Err(e) = crate::limits::thread("memory", crate::server::SMALL_STACK, move || loop {
         let sample = allocator();
         *ALLOCATOR.lock().unwrap() = sample;
@@ -89,7 +104,20 @@ pub fn watch() {
             if recovery.ceiling == 0 { continue; }
             let cache = global();
             let cap = cache.capacity();
-            let next = recovery.target(Instant::now(), limit, crate::sysinfo::resident(), cap, || cache.bytes());
+            let rss = crate::sysinfo::resident();
+            let mut next = recovery.target(Instant::now(), limit, rss, cap, || cache.bytes());
+            // The cache is given up only for memory that is really in use.
+            if next < cap {
+                let start = Instant::now();
+                if start >= ask {
+                    hand_back();
+                    let (done, now) = (Instant::now(), crate::sysinfo::resident());
+                    ask = ask_again(done, done - start);
+                    next = recovery.target(done, limit, now, cap, || cache.bytes()).min(cap);
+                    let back = rss.zip(now).map_or(0, |(before, now)| before.saturating_sub(now));
+                    eprintln!("nadb: memory near its limit, {} MiB of free memory handed back in {} ms", back >> 20, (done - start).as_millis());
+                }
+            }
             if next < cap {
                 reduce(next);
                 growing = false;
@@ -158,6 +186,38 @@ mod tests {
         assert_eq!(pressure(1024, 896, 512), None);
         assert_eq!(pressure(1024, 960, 512), Some(320));
         assert_eq!(pressure(1024, 960, 128), Some(0));
+    }
+
+    #[test]
+    fn free_memory_is_handed_back_before_the_cache_is_cut() {
+        // The figures of the node that gave up its cache: 4 GiB, 3.5 in
+        // use, 2 of them free but kept.
+        let (limit, cap, start) = (4096 * MIB, 498 * MIB, Instant::now());
+        let mut recovery = Recovery::new(2048 * MIB);
+        assert!(recovery.target(start, limit, Some(3700 * MIB), cap, || cap) < cap);
+        // Asked first, 1.7 are left, and the cache stays as it is.
+        assert_eq!(recovery.target(start, limit, Some(1700 * MIB), cap, || cap), cap);
+        // Really in use: the cache makes room.
+        assert!(recovery.target(start, limit, Some(3650 * MIB), cap, || cap) < cap);
+        // A slow answer of the allocator is asked for less often.
+        assert_eq!(ask_again(start, Duration::from_millis(3)), start + Duration::from_secs(1));
+        assert_eq!(ask_again(start, Duration::from_millis(400)), start + Duration::from_millis(7600));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn the_allocator_gives_freed_pages_back() {
+        // Small blocks on another thread's arena, every hundredth kept, so
+        // that nothing at the top of the arena can be returned by itself.
+        let kept = std::thread::spawn(|| {
+            let all: Vec<Vec<u8>> = (0..120_000).map(|_| vec![1u8; 2000]).collect();
+            all.into_iter().enumerate().filter(|(i, _)| i % 100 == 0).map(|(_, v)| v).collect::<Vec<_>>()
+        }).join().unwrap();
+        let before = crate::sysinfo::resident().unwrap();
+        hand_back();
+        let after = crate::sysinfo::resident().unwrap();
+        assert!(before > after + 100 * MIB, "{} MiB, then {}", before / MIB, after / MIB);
+        assert_eq!(kept.len(), 1200);
     }
 
     #[test]
