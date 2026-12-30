@@ -1091,7 +1091,11 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
                 // For a missing date endpoint the other comparison can
                 // still exclude the probe, including under NOT BETWEEN.
                 if matches!(missing, Expr::Func(n, a) if n == crate::dates::FIT
-                    && matches!(a.first(), Some(Expr::Lit(Lit::Null)))
+                    && (matches!(a.first(), Some(Expr::Lit(Lit::Null)))
+                        // A parameter that failed conversion still has
+                        // a comparison on the opposite side.
+                        || matches!(a.first(), Some(Expr::Cast { e, ty }) if ty.starts_with("datetime")
+                            && matches!(**e, Expr::Lit(Lit::Str(_) | Lit::Num(_)))))
                     && matches!(a.last(), Some(Expr::Lit(Lit::Str(how))) if how == crate::dates::RANGE_MOMENT)) {
                     return true;
                 }

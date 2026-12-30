@@ -2736,13 +2736,15 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                 let k = Kind::DateTime { fsp: 6 };
                 let moment = |x: Expr| fit(clock_on_day(x, sources), &k);
                 (e, lo, hi) = (moment(e)?, moment(lo)?, moment(hi)?);
-            } else if day && clock && operands.iter().any(|x| matches!(x, Expr::Cast { ty, .. } if ty == "double")) {
+            } else if day && (clock || missing) && operands.iter().any(|x| matches!(x, Expr::Cast { ty, .. } if ty == "double")) {
                 // A number bound as a DOUBLE is not a literal a field
                 // can store. Use temporal digits on both sides. A DATE
                 // column converts a constant clock before this step.
                 let column = matches!(e, Expr::Col(..)) && kind(&e) == Some(Kind::Date);
                 let digits = |x: Expr| {
-                    if column && is_time(&x) && matches!(&x, Expr::Cast { e, .. } if matches!(**e, Expr::Lit(_))) {
+                    if matches!(x, Expr::Lit(Lit::Null)) {
+                        Expr::Func(crate::eval::READ_AS_DOUBLE.into(), vec![x])
+                    } else if column && is_time(&x) && matches!(&x, Expr::Cast { e, .. } if matches!(**e, Expr::Lit(_))) {
                         Expr::Func(crate::dates::TIME_NUM.into(), vec![clock_on_day(x, sources)])
                     } else { number(x) }
                 };

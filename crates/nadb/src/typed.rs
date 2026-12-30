@@ -4,7 +4,7 @@
 //! writes its values as literals of their types.
 
 use nadb_sql::parser::Titles;
-use nadb_sql::query::params::{infer, stands_on, write, At, MARK, Param, Sent, Temps, Ty};
+use nadb_sql::query::params::{infer, stands_on, write_in_mode, At, MARK, Param, Sent, Temps, Ty};
 use nadb_sql::ast::{AlterAction, AlterTable, CreateTable};
 use nadb_sql::catalog::TableDef;
 use std::collections::BTreeMap;
@@ -166,7 +166,7 @@ impl Typed {
     }
 
     /// `lits` as they are written for `sql`, whose parameters stand at `at`.
-    pub fn literals(&mut self, sql: &str, at: &[usize], places: &[super::Place], db: &str, own: &Own, sent: &[Sent], lits: Vec<String>) -> Result<Vec<String>, &'static str> {
+    pub fn literals(&mut self, sql: &str, at: &[usize], places: &[super::Place], db: &str, own: &Own, sent: &[Sent], lits: Vec<String>, mode: Option<&str>) -> Result<Vec<String>, &'static str> {
         let Some((_, home)) = crate::direct::HOME.get() else { return Ok(lits) };
         let (now, again) = self.look(home, sql, at, places, db, own)?;
         // (Taken in either case: left, it made the execution after this one the
@@ -176,7 +176,7 @@ impl Typed {
         Ok(match &self.of {
             Some((_, _, _, Some(p))) if p.len() == lits.len() => {
                 self.at = Some(now);
-                write(p, &mut self.held, sent, &lits, again)
+                write_in_mode(p, &mut self.held, sent, &lits, again, mode.unwrap_or(nadb_sql::session::DEFAULT_SQL_MODE))
             }
             // (Not typed: maybe only because this node does not have the last
             // change yet, a column that is back. So that is asked as well.)

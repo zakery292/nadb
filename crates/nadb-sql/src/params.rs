@@ -43,8 +43,8 @@ pub enum At {
     NullIfMoment,
     /// A range without a numeric operand can acquire a temporal type.
     Range,
-    /// A direct bound with both a day and a clock in the range.
-    ClockDay,
+    /// A direct bound beside a day and a clock or a missing endpoint.
+    DayBound,
     /// One of COALESCE's or GREATEST's: of their common type.
     Among,
     /// A result of CASE or IF: with its own digits.
@@ -96,6 +96,12 @@ pub struct Param {
     /// Beside a column that was of this type, a date or a time, when the
     /// statement was prepared, and is no longer: what can be read as one stays one.
     pub dated: Option<Ty>,
+}
+
+impl Param {
+    fn day_bound(&self) -> bool {
+        self.at == At::DayBound || self.at == At::Range && matches!(self.ty, Ty::Date | Ty::DateTime)
+    }
 }
 
 /// What a value was sent as.
@@ -739,8 +745,9 @@ impl Infer<'_> {
                 // a numeric bound at reprepare. Keep the usual inference
                 // for a DATE or DATETIME column beside a TIME column.
                 let place = match known.as_slice() {
-                    [(0, Ty::Time), (_, Ty::Date | Ty::DateTime)] => At::ClockDay,
-                    [(0, Ty::Date), (_, Ty::Time)] if columns < 2 => At::ClockDay,
+                    [(0, Ty::Date | Ty::DateTime), (i, _)] if matches!(es[*i], Expr::Lit(Lit::Null)) => At::DayBound,
+                    [(0, Ty::Time), (_, Ty::Date | Ty::DateTime)] => At::DayBound,
+                    [(0, Ty::Date), (_, Ty::Time)] if columns < 2 => At::DayBound,
                     _ if columns == 2 && known.iter().all(|(_, t)| matches!(t, Ty::Text | Ty::Date | Ty::DateTime | Ty::Time)) => At::Range,
                     _ => At::Compare,
                 };
@@ -936,6 +943,11 @@ fn bare(sent: Sent, lit: &str) -> std::borrow::Cow<'_, str> {
 /// `held`: the types the parameters have since a value was of another kind;
 /// `again`: a table has changed since, too.
 pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: &[String], again: bool) -> Vec<String> {
+    write_in_mode(params, held, sent, lits, again, crate::session::DEFAULT_SQL_MODE)
+}
+
+/// A bound that acquired a temporal type uses the execution's date modes.
+pub fn write_in_mode(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: &[String], again: bool, mode: &str) -> Vec<String> {
     let types: Vec<Ty> = params.iter().enumerate().map(|(i, p)| held.as_ref().and_then(|h| h.get(i).copied()).unwrap_or(p.ty)).collect();
     // (A long text that stays one is not looked at.)
     let vals: Vec<std::borrow::Cow<str>> = lits.iter().enumerate().map(|(i, l)| if params[i].at == At::Column && matches!(sent[i], Sent::Text | Sent::Int | Sent::Bytes) || !matches!(params[i].at, At::Column | At::Sum | At::Ratio | At::Apart | At::NullIfMoment) && matches!((types[i], sent[i]), (Ty::Text | Ty::Bytes | Ty::Json, Sent::Text | Sent::Bytes)) { "".into() } else { bare(sent[i], l) }).collect();
@@ -961,8 +973,12 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
     if !kept {
         // (Prepared again, a text is what it looks like: a number, a date, or a text.)
         for (i, ty) in now.iter_mut().enumerate() {
-            if params[i].at == At::ClockDay && again && no_moment(params[i].ty, sent[i], &vals[i]) {
-                *ty = natural(sent[i], params[i].ty);
+            if params[i].at == At::DayBound && again && no_moment(params[i].ty, sent[i], &vals[i]) {
+                // A date with a zero day or month still fits DATE.
+                // Otherwise a non-date can leave a text or a number.
+                *ty = if matches!(params[i].ty, Ty::Date | Ty::DateTime) && sent[i] == Sent::Text && partial_day(&vals[i]) {
+                    Ty::Date
+                } else { natural(sent[i], params[i].ty) };
                 continue;
             }
             // (After a change of its table a NULL lets go of the type it had.)
@@ -1043,6 +1059,26 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
                 let v = bare(sent[i], &lits[i]);
                 return literal(becomes(p.ty, sent[i], &v), p, sent[i], &lits[i], &v);
             }
+            // Even when the previous execution left the parameter
+            // as text, a partial day beside DATE is still a DATE.
+            if p.at == At::Range && p.ty == Ty::Date && types[i] == Ty::Text && sent[i] == Sent::Text {
+                let v = bare(sent[i], &lits[i]);
+                if partial_day(&v) {
+                    return literal(Ty::Date, p, sent[i], &lits[i], &v);
+                }
+            }
+            if p.day_bound() && matches!(types[i], Ty::Time | Ty::Date | Ty::DateTime)
+                && matches!(sent[i], Sent::Double | Sent::Dec | Sent::Int) {
+                // Beyond the TIME range MySQL can read the number as
+                // YYYYMMDD, even with a three-digit year. A missing
+                // month or day depends on NO_ZERO_IN_DATE at execution.
+                if let Ok(n @ 8385960..=99991231) = vals[i].parse::<u32>() {
+                    let day = format!("{:08}", n);
+                    if (types[i] != Ty::Time || !mode.split(',').any(|m| m == "NO_ZERO_IN_DATE")) && partial_day(&day) {
+                        return format!("CAST('{}' AS DATE)", day);
+                    }
+                }
+            }
             if p.at == At::NullIfMoment && p.ty == Ty::Date {
                 let v = &vals[i];
                 let text = matches!(sent[i], Sent::Text | Sent::Bytes);
@@ -1082,7 +1118,7 @@ fn no_moment(ty: Ty, sent: Sent, v: &str) -> bool {
 }
 
 fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
-    let at = if matches!(p.at, At::NullIfMoment | At::Range | At::ClockDay) { At::Compare } else { p.at };
+    let at = if matches!(p.at, At::NullIfMoment | At::Range | At::DayBound) { At::Compare } else { p.at };
     let text = matches!(sent, Sent::Text | Sent::Bytes);
     let temporal = |t: Ty| matches!(t, Ty::Date | Ty::DateTime | Ty::Time);
     let cast = |n: &str, digits: u8| format!("CAST({} AS DECIMAL(65,{}))", n, digits);
@@ -1132,7 +1168,7 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
     // A range with a clock and a day compares moments. The stored
     // clock uses the statement date. A parameter keeps its own day
     // when present. A clock alone precedes any real calendar date.
-    if p.at == At::ClockDay && temporal(ty) {
+    if p.day_bound() && temporal(ty) {
         let given = if text || matches!(sent, Sent::Date | Sent::DateTime | Sent::Time) {
             Value::Text(v.into())
         } else { crate::value::parse_number(v).unwrap_or(Value::Null) };
@@ -1147,7 +1183,10 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
             if !v.is_empty() && !given.is_null() && crate::dates::store_time(&given, 6).is_ok() {
                 return zero.into();
             }
-            return "CAST(NULL AS DATETIME(6))".into();
+            // Keep the failed conversion. It warns on SELECT and
+            // stops a strict DELETE before a row can be changed.
+            let arg = if text { as_text(lit) } else { lit.into() };
+            return format!("CAST({} AS DATETIME(6))", arg);
         }
     }
     if temporal(ty) || at == At::Apart && dated {
@@ -1250,7 +1289,7 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
     if at == At::Compare && sent == Sent::Double {
         // A sent number is already typed. A date column can convert a
         // numeric SQL constant to its packed form, but not this parameter.
-        if p.at == At::ClockDay || p.at == At::Range && matches!(p.ty, Ty::Text | Ty::Date | Ty::DateTime) {
+        if p.at == At::DayBound || p.at == At::Range && matches!(p.ty, Ty::Text | Ty::Date | Ty::DateTime) {
             return format!("CAST({} AS DOUBLE)", lit);
         }
         return lit.into();
@@ -1698,6 +1737,39 @@ mod tests {
         let mut lits = write(&params, held, &sent, &lits, false).into_iter();
         let text: String = sql.split('?').enumerate().map(|(i, p)| if i == 0 { p.to_string() } else { lits.next().unwrap() + p }).collect();
         db.q(&text)
+    }
+
+    #[test]
+    fn range_day_missing_or_invalid_bound_keeps_the_other_comparison() {
+        let db = db();
+        db.ok("INSERT INTO pt(id,dt,tm) VALUES (1,'2023-05-06','00:05:00'),(2,'2024-02-29','-01:00:00'),(3,NULL,NULL)");
+        let sql = "SELECT tm BETWEEN ? AND dt FROM pt ORDER BY id";
+        assert_eq!(run(&db, sql, &mut None, &[(Sent::Double, "1e30")]), "0, 0, NULL");
+        let sql = "DELETE FROM pt WHERE tm NOT BETWEEN ? AND dt";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        for (sent, value) in [(Sent::Double, "1e30"), (Sent::Text, "'x'"), (Sent::Double, "8400000")] {
+            let bound = write(&params, &mut None, &[sent], &[value.into()], false);
+            assert!(db.err(&sql.replace('?', &bound[0])).contains("Incorrect datetime value"));
+            assert_eq!(db.q("SELECT COUNT(*) FROM pt"), "3");
+        }
+        let sql = "SELECT tm BETWEEN dt AND ? FROM pt ORDER BY id";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        for (mode, expected) in [("NO_ZERO_IN_DATE", "NULL, NULL, NULL"), ("", "0, 0, NULL")] {
+            let bound = write_in_mode(&params, &mut None, &[Sent::Double], &["8400000".into()], false, mode);
+            assert_eq!(db.q(&sql.replace('?', &bound[0])), expected);
+        }
+        // Without a day operand the same number stays a clock.
+        let params = told(&db.cat(), "SELECT tm BETWEEN s AND ? FROM pt", &Temps::new()).unwrap();
+        let as_clock = |mode| write_in_mode(&params, &mut None, &[Sent::Double], &["8400000".into()], false, mode);
+        assert_eq!(as_clock(""), as_clock("NO_ZERO_IN_DATE"));
+        // With a missing endpoint a dynamic number still compares with
+        // the column's digits. A temporal value instead reads YYMMDD.
+        let sql = "SELECT dt BETWEEN ? AND NULL FROM pt ORDER BY id";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        let mut held = None;
+        assert_eq!(run(&db, sql, &mut held, &[(Sent::Double, "240101")]), "0, NULL, NULL");
+        write(&params, &mut held, &[Sent::Text], &["''".into()], true);
+        assert_eq!(run(&db, sql, &mut held, &[(Sent::Double, "240101")]), "NULL, NULL, NULL");
     }
 
     #[test]
