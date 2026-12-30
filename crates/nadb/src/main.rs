@@ -841,8 +841,10 @@ fn bench(c: &[Member], n: usize, conc: usize, level: String, size: usize, verify
     }
 }
 
+/// Ends the process, also when nobody can be told why: eprintln! panics when
+/// stderr is closed or its disk is full, and then only the thread would end.
 pub fn die(msg: &str) -> ! {
-    eprintln!("nadb: {}", msg);
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("nadb: {msg}\n").as_bytes());
     std::process::exit(1)
 }
 

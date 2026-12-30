@@ -64,4 +64,4 @@ Asked because somebody doubted it, or because it was once a fault.
 | [INSERT IGNORE of a duplicate leaves LAST_INSERT_ID() as it was](steps.md#insert-id-of-an-ignored-duplicate) | the same on both | `SELECT * FROM t ORDER BY id` | 1, 1 / 3, 2 / 4, 3 | 1, 1 / 3, 2 / 4, 3 |
 | [A statement that failed changes LAST_INSERT_ID()](steps.md#insert-id-after-failure) | the same on both | `SELECT * FROM t` | 10, 1, 1 | 10, 1, 1 |
 
-18 more cases, in which MySQL itself is wrong, are at the end of [steps.md](steps.md#where-mysql-is-wrong): `compare.js` needs their proof.
+18 more cases, in which MySQL's answer depends on how it is asked, are at the end of [steps.md](steps.md#where-mysqls-answer-depends-on-how-it-is-asked): `compare.js` needs their proof.

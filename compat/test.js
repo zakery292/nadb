@@ -508,7 +508,7 @@ test('the release check replays the changed statement and its table separately',
   await assert.rejects(regressions(a, b, 2), /different numbers/);
 });
 
-test('where MySQL contradicts itself: nothing passes but the exact case, unchanged', () => {
+test('where the answer of MySQL depends on how it is asked: nothing passes but the exact case, unchanged', () => {
   const { cases, judge, listed } = require('./inconsistent');
   const page = fs.readFileSync(path.join(__dirname, 'inconsistent.md'), 'utf8');
   for (const one of cases) {

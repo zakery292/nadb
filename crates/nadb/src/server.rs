@@ -266,7 +266,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let (disk_tx, disk_rx) = mpsc::sync_channel::<DiskOp>(65_536);
     {
         let ev_tx = ev_tx.clone();
-        thread::Builder::new().name("disk".into()).stack_size(SMALL_STACK).spawn(move || disk_loop(wal, disk_rx, ev_tx)).unwrap();
+        needed("disk".into(), SMALL_STACK, move || disk_loop(wal, disk_rx, ev_tx));
     }
 
     answer_pool();
@@ -285,7 +285,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     for m in opts.cluster.iter().filter(|m| m.id != me.id) {
         let (tx, rx) = mpsc::sync_channel::<Outgoing>(8_192);
         let (addr, my_id, to, keep) = (m.peer_addr(), me.id, m.id, keep.clone());
-        thread::Builder::new().name(format!("out-{}", to)).stack_size(SMALL_STACK).spawn(move || outbound(addr, my_id, rx, keep)).unwrap();
+        needed(format!("out-{}", to), SMALL_STACK, move || outbound(addr, my_id, rx, keep));
         peers.insert(m.id, tx);
     }
 
@@ -295,7 +295,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         let (wake, ev_tx) = (ev_tx.clone(), peer_tx.clone());
         let l = TcpListener::bind((ip, me.peer_port)).unwrap_or_else(|e| die(&format!("bind peer port {}: {}", me.peer_port, e)));
         let ids: Vec<NodeId> = members.iter().map(|m| m.0).collect();
-        thread::Builder::new().name("peer-listen".into()).stack_size(SMALL_STACK).spawn({ let keep = keep.clone(); move || peer_listener(l, ev_tx, wake, ids, keep) }).unwrap();
+        needed("peer-listen".into(), SMALL_STACK, { let keep = keep.clone(); move || peer_listener(l, ev_tx, wake, ids, keep) });
     }
     let lock_table: Arc<crate::locks::Locks> = Default::default();
     {
@@ -340,18 +340,14 @@ pub fn serve(opts: ServeOpts) -> ! {
         // keeps at most one job of each kind out, so nothing piles up.
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         let (ev_tx, dir) = (ev_tx.clone(), opts.dir.join("store"));
-        thread::Builder::new()
-            .name(name.into())
-            .stack_size(4 * SMALL_STACK)
-            .spawn(move || {
-                crate::prio::background();
-                while let Ok(job) = job_rx.recv() {
-                    if ev_tx.send(Ev::Store(job.run(&dir))).is_err() {
-                        return;
-                    }
+        needed(name.into(), 4 * SMALL_STACK, move || {
+            crate::prio::background();
+            while let Ok(job) = job_rx.recv() {
+                if ev_tx.send(Ev::Store(job.run(&dir))).is_err() {
+                    return;
                 }
-            })
-            .unwrap();
+            }
+        });
         job_txs.push(job_tx);
     }
 
@@ -2627,6 +2623,23 @@ fn prefix_end(p: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// A thread that the node cannot do without. If an error inside it ends it,
+/// the node stops and says so: another one takes over. (The store hands out
+/// one job of each kind and waits for it. With its thread gone it waited for
+/// ever, and the node went on confirming writes until one hung.)
+fn needed(name: String, stack: usize, work: impl FnOnce() + Send + 'static) {
+    let of = name.clone();
+    thread::Builder::new()
+        .name(name)
+        .stack_size(stack)
+        .spawn(move || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+                die(&format!("the thread {of} ended by an error (see the line above). This node stops, as it cannot work without it; others take over if they can"));
+            }
+        })
+        .unwrap();
+}
+
 fn send_disk(tx: &SyncSender<DiskOp>, op: DiskOp) {
     if tx.send(op).is_err() {
         die("disk thread stopped");
@@ -4029,8 +4042,7 @@ pub(crate) fn random_seed() -> u64 {
 }
 
 fn die(msg: &str) -> ! {
-    eprintln!("nadb: {}", msg);
-    std::process::exit(1)
+    crate::die(msg)
 }
 
 /// A frozen store view as a SQL reader (queries run over one consistent state).
@@ -5823,6 +5835,41 @@ mod count_tests {
         assert!(looked(true, || panic!("a plan of the loop's thread")));
         assert!(!looked(false, || panic!("a plan of the loop's thread")));
         assert!(looked(false, || true) && !looked(true, || false));
+    }
+
+    /// In a process of its own, as the node ends with it.
+    #[test]
+    fn a_node_stops_when_a_thread_it_needs_is_gone() {
+        const CHILD: &str = "NADB_TEST_NEEDED_CHILD";
+        if let Ok(how) = std::env::var(CHILD) {
+            let (tx, rx) = mpsc::channel::<u32>();
+            needed("store-flush".into(), SMALL_STACK, move || while let Ok(n) = rx.recv() {
+                assert!(n != 7, "made on purpose");
+            });
+            tx.send(1).unwrap();
+            if how == "error" {
+                tx.send(7).unwrap();
+                thread::sleep(Duration::from_secs(20));
+            }
+            drop(tx); // (one that is done ends nothing)
+            thread::sleep(Duration::from_millis(200));
+            std::process::exit(42);
+        }
+        for (how, code) in [("error", 1), ("done", 42)] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture", "server::count_tests::a_node_stops_when_a_thread_it_needs_is_gone"])
+                .env(CHILD, how).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(code), "{how}: {said}");
+            assert_eq!(said.contains("the thread store-flush ended by an error"), how == "error", "{said}");
+            assert_eq!(said.contains("made on purpose"), how == "error", "{said}");
+        }
+        // Also when it cannot say so: whoever read its stderr is gone.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "server::count_tests::a_node_stops_when_a_thread_it_needs_is_gone"])
+            .env(CHILD, "error").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        drop(child.stderr.take());
+        assert_eq!(child.wait().unwrap().code(), Some(1), "without a stderr that can be written");
     }
 
     #[test]

@@ -667,7 +667,7 @@ InnoDB does not take its counter back when a statement is undone. In nadb the co
 
 MySQL's manual: https://dev.mysql.com/doc/refman/9.7/en/innodb-auto-increment-handling.html ("lost" values)
 
-# Where MySQL is wrong
+# Where MySQL's answer depends on how it is asked
 
 Each names a step in which MySQL itself gives the answer nadb gives. `compare.js` needs these.
 
@@ -676,7 +676,7 @@ Each names a step in which MySQL itself gives the answer nadb gives. `compare.js
 
 `r.j = q.g` compares the JSON "a" with 'A ', which is false, as step 9 shows on both. Because the join has `p.g = q.g`, MySQL's optimizer puts p.g ('a') where q.g was written. Step 8 says the same join in a way the optimizer does not look through.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 7. MySQL itself gives nadb's answer of step 7 in step 8.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 7. MySQL itself gives nadb's answer of step 7 in step 8.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -695,7 +695,7 @@ Each names a step in which MySQL itself gives the answer nadb gives. `compare.js
 
 After ANALYZE, step 8 forces q first. EXPLAIN FORMAT=TREE shows a filter on `r.j = q.g`, so MySQL compares the JSON with 'á' and loses the row. Step 9 forces p first and the filter uses `r.j = p.g`. Both servers find the row. Step 10 checks the equality through CONCAT and step 11 checks each JSON comparison directly.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 8. MySQL itself gives nadb's answer of step 8 in step 9.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 8. MySQL itself gives nadb's answer of step 8 in step 9.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -716,7 +716,7 @@ After ANALYZE, step 8 forces q first. EXPLAIN FORMAT=TREE shows a filter on `r.j
 
 q.k is 'a ' and only the JSON "a " is equal to it (step 11). MySQL compares p.k ('a') instead and joins the row with "a".
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 7, 9. MySQL itself gives nadb's answer of step 7 in step 8. MySQL itself gives nadb's answer of step 9 in step 10.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 7, 9. MySQL itself gives nadb's answer of step 7 in step 8. MySQL itself gives nadb's answer of step 9 in step 10.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -737,7 +737,7 @@ q.k is 'a ' and only the JSON "a " is equal to it (step 11). MySQL compares p.k 
 
 With the index MySQL does not find 9 and a tab; without it, it does.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 3. MySQL itself gives nadb's answer of step 3 in step 4.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 3. MySQL itself gives nadb's answer of step 3 in step 4.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -751,7 +751,7 @@ With the index MySQL does not find 9 and a tab; without it, it does.
 
 The second text is '{', a space, a combining accent and a zero-width joiner: equal to '{' (step 3). COUNT(DISTINCT) and GROUP BY with a sort count one, GROUP BY and UNION with a temporary table two.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 4, 6. MySQL itself gives nadb's answer of step 4 in step 5. MySQL itself gives nadb's answer of step 6 in step 7.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 4, 6. MySQL itself gives nadb's answer of step 4 in step 5. MySQL itself gives nadb's answer of step 6 in step 7.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -768,7 +768,7 @@ The second text is '{', a space, a combining accent and a zero-width joiner: equ
 
 The first text is 'a', the character 7F and 'c': greater than 'ab', as 7F has no weight. The key holds 'a' and 7F only, which is less than 'ab', and MySQL looks no further back. Without the key it finds the row, as nadb does by the key too. For = both miss such a row by the key: see prefix-key-and-no-weight.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 3. MySQL itself gives nadb's answer of step 3 in step 4.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 3. MySQL itself gives nadb's answer of step 3 in step 4.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -782,7 +782,7 @@ The first text is 'a', the character 7F and 'c': greater than 'ab', as 7F has no
 
 By the index MySQL looks at one row of each group and drops the group when NOT EXISTS is false for that row. Without the index, and without DISTINCT (step 8), the row is there.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 6. MySQL itself gives nadb's answer of step 6 in step 7.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 6. MySQL itself gives nadb's answer of step 6 in step 7.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -800,7 +800,7 @@ By the index MySQL looks at one row of each group and drops the group when NOT E
 
 MIN skips NULL. MIN(v + 0) over the same rows, and MIN(v) without the index (step 6), give the least value in MySQL too.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 4. MySQL itself gives nadb's answer of step 4 in step 5.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 4. MySQL itself gives nadb's answer of step 4 in step 5.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -816,7 +816,7 @@ MIN skips NULL. MIN(v + 0) over the same rows, and MIN(v) without the index (ste
 
 Compared under utf8mb4_bin, which pads with spaces, 'a' = 'a ' (step 13, on both). The index of the other column does not pad, and MySQL still uses it: a join, a subquery, IN and COLLATE each lose rows that MySQL finds itself without that index.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 5, 7, 9, 11. MySQL itself gives nadb's answer of step 5 in step 6. MySQL itself gives nadb's answer of step 7 in step 8. MySQL itself gives nadb's answer of step 9 in step 10. MySQL itself gives nadb's answer of step 11 in step 12.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 5, 7, 9, 11. MySQL itself gives nadb's answer of step 5 in step 6. MySQL itself gives nadb's answer of step 7 in step 8. MySQL itself gives nadb's answer of step 9 in step 10. MySQL itself gives nadb's answer of step 11 in step 12.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -839,7 +839,7 @@ Compared under utf8mb4_bin, which pads with spaces, 'a' = 'a ' (step 13, on both
 
 One example. compare.js puts a difference under this name only after it has asked MySQL again with those parts switched off and got the answer of nadb, each time.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 5. MySQL itself gives nadb's answer of step 5 in step 7.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 5. MySQL itself gives nadb's answer of step 5 in step 7.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -856,7 +856,7 @@ One example. compare.js puts a difference under this name only after it has aske
 
 9007199254740993 = 9007199254740992e0 is true in MySQL (step 9), as numbers of two kinds are compared as DOUBLE. By the index on the whole number it finds only the row that is equal digit by digit.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 5, 7. MySQL itself gives nadb's answer of step 5 in step 6. MySQL itself gives nadb's answer of step 7 in step 8.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 5, 7. MySQL itself gives nadb's answer of step 5 in step 6. MySQL itself gives nadb's answer of step 7 in step 8.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -877,7 +877,7 @@ MySQL's manual: https://dev.mysql.com/doc/refman/9.7/en/type-conversion.html
 
 MySQL finds the row in the table and not in the index.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 3, 5. MySQL itself gives nadb's answer of step 3 in step 4. MySQL itself gives nadb's answer of step 5 in step 6.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 3, 5. MySQL itself gives nadb's answer of step 3 in step 4. MySQL itself gives nadb's answer of step 5 in step 6.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -893,7 +893,7 @@ MySQL finds the row in the table and not in the index.
 
 The last two steps ask the same but for one more SELECT around the name. MySQL answers 1, 1, 1 to one and 1, 2, 4 to the other.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 3. MySQL itself gives nadb's answer of step 3 in step 4.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 3. MySQL itself gives nadb's answer of step 3 in step 4.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -907,7 +907,7 @@ The last two steps ask the same but for one more SELECT around the name. MySQL a
 
 The average of id is 5.5 and of x 1.9. MySQL looks 6 and 2 up in the index: the smallest id above 5.5 becomes 7, and x = 1.9 finds a 2. Without the index, or with the number written out (step 12), it answers as nadb.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 4, 6, 8, 10, 13, 15. MySQL itself gives nadb's answer of step 4 in step 5. MySQL itself gives nadb's answer of step 6 in step 7. MySQL itself gives nadb's answer of step 8 in step 9. MySQL itself gives nadb's answer of step 10 in step 11. MySQL itself gives nadb's answer of step 13 in step 14. MySQL itself gives nadb's answer of step 15 in step 16.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 4, 6, 8, 10, 13, 15. MySQL itself gives nadb's answer of step 4 in step 5. MySQL itself gives nadb's answer of step 6 in step 7. MySQL itself gives nadb's answer of step 8 in step 9. MySQL itself gives nadb's answer of step 10 in step 11. MySQL itself gives nadb's answer of step 13 in step 14. MySQL itself gives nadb's answer of step 15 in step 16.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -933,7 +933,7 @@ The average of id is 5.5 and of x 1.9. MySQL looks 6 and 2 up in the index: the 
 
 A reads at REPEATABLE READ, B gives the value 10 up, A takes it for another row. A then sees 10 twice, on both databases (step 8). By the index MySQL shows only one of them. After the COMMIT there is one.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 9. MySQL itself gives nadb's answer of step 9 in step 10.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 9. MySQL itself gives nadb's answer of step 9 in step 10.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -955,7 +955,7 @@ A reads at REPEATABLE READ, B gives the value 10 up, A takes it for another row.
 
 The manual makes the two the same.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 3, 5. MySQL itself gives nadb's answer of step 3 in step 4. MySQL itself gives nadb's answer of step 5 in step 6.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 3, 5. MySQL itself gives nadb's answer of step 3 in step 4. MySQL itself gives nadb's answer of step 5 in step 6.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -973,7 +973,7 @@ MySQL's manual: https://dev.mysql.com/doc/refman/9.7/en/comparison-operators.htm
 
 Without the index it finds both rows, as with = (step 8).
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 4, 6. MySQL itself gives nadb's answer of step 4 in step 5. MySQL itself gives nadb's answer of step 6 in step 7.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 4, 6. MySQL itself gives nadb's answer of step 4 in step 5. MySQL itself gives nadb's answer of step 6 in step 7.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -991,7 +991,7 @@ Without the index it finds both rows, as with = (step 8).
 
 In MySQL's default collation 'ß' = 'ss'. A key of the first character holds 'ß' whole but only the 's' of 'ss', and MySQL looks for the cut value: by the key it misses the row, without the key (IGNORE INDEX) it finds it. The same with < and BETWEEN, and in UPDATE and DELETE. With = nadb misses the row as well: see prefix-key-and-no-weight.
 
-**Claim: they differ: MySQL is wrong.** Steps that differ: 4. MySQL itself gives nadb's answer of step 4 in step 5.
+**Claim: nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way.** Steps that differ: 4. MySQL itself gives nadb's answer of step 4 in step 5.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

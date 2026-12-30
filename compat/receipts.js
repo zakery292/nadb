@@ -1,11 +1,11 @@
-// Receipts: whenever we say "MySQL does that too" (or "MySQL is wrong there"), the proof is here.
+// Receipts: whenever we say "MySQL does that too" (or "MySQL answers otherwise when asked in another way"), the proof is here.
 //
 //   node compat/receipts.js NADB_HOST:PORT MYSQL_HOST:PORT [--only NAME[,NAME...]] [--write "what nadb was built from"] [--plant] [--db NAME]
 //
 // Runs every case of compat/receipts/cases.js on both servers, step by step, and shows what each answered.
 // Without --write it compares with the receipts on file and exits 1 if either server answers otherwise now.
 // With --write it makes the receipts anew: nobody types them. DROPS the database nadb_receipt (--db) on both.
-// "MySQL is wrong" and "either is allowed" are not believed: the case names in `itself` the step where MySQL ITSELF gives
+// "asked in another way" and "either is allowed" are not believed: the case names in `itself` the step where MySQL ITSELF gives
 // nadb's answer, for every step that differs, and a run where it does not fails (see faults() below).
 // A case with `builds` is wrong in some builds of MySQL only. A run on another one says NOT SEEN HERE and does not fail, if MySQL
 // and nadb then agree in every step, also with the step named in `itself`; --write needs a MySQL that shows it.
@@ -65,7 +65,7 @@ async function run(server, one) {
   return out;
 }
 const brief = (t) => t.replace(/^(ERROR \d+).*/s, '$1'); // the number is compared, the wording is only shown
-const whose = (one) => (one.claim === 'same' ? 'the same on both' : one.wrong === 'mysql' ? `they differ: MySQL is wrong${one.builds ? ', in some of its builds' : ''}` : one.wrong === 'neither' ? 'they differ: either is allowed' : 'they differ: a fault of nadb, open');
+const whose = (one) => (one.claim === 'same' ? 'the same on both' : one.wrong === 'mysql' ? `nadb answers otherwise than MySQL, and MySQL gives nadb's answer when asked in another way${one.builds ? ', in some of its builds' : ''}` : one.wrong === 'neither' ? 'they differ: either is allowed' : 'they differ: a fault of nadb, open');
 
 /** Why the answers do not bear out what the case says; empty when they do. Steps are counted from 1.
  *  What it cannot see: whether the step named in `itself` asks the same thing in other words. That is for the reader. */
@@ -105,7 +105,7 @@ function* planted(one, got) {
 function table(found) {
   return '| What | Result | The step that shows it | nadb | MySQL |\n|---|---|---|---|---|\n' + found.map(([name, one, got, link]) => {
     const absent = faults(one, got).absent, apart = got.nadb.findIndex((x, i) => brief(x) !== brief(got.mysql[i])), i = one.show ? one.show - 1 : apart < 0 ? one.steps.length - 1 : apart, [, a, b] = one.steps[i];
-    return `| ${link ? `[${one.title}](steps.md#${name})` : one.title} | ${absent ? 'the same on both here: MySQL is wrong in other builds only' : whose(one)} | \`${cell(sent(a, b))}\` | ${cell(got.nadb[i])} | ${cell(got.mysql[i])} |`;
+    return `| ${link ? `[${one.title}](steps.md#${name})` : one.title} | ${absent ? 'the same on both here: they differ in other builds of MySQL only' : whose(one)} | \`${cell(sent(a, b))}\` | ${cell(got.nadb[i])} | ${cell(got.mysql[i])} |`;
   }).join('\n') + '\n';
 }
 /// The page of all receipts: what is open first, what is alike last.
@@ -119,7 +119,7 @@ function overview(all) {
     part('Faults of nadb, open', 'nadb answers otherwise than MySQL, and MySQL is right.', (o) => o.claim === 'differs' && !o.wrong) +
     part('Either is allowed', 'Each names a step in which MySQL gives the other answer itself.', (o) => o.wrong === 'neither') +
     part('The same on both', 'Asked because somebody doubted it, or because it was once a fault.', (o) => o.claim === 'same') +
-    `${proof.length} more cases, in which MySQL itself is wrong, are at the end of [steps.md](steps.md#where-mysql-is-wrong): \`compare.js\` needs their proof.\n`;
+    `${proof.length} more cases, in which MySQL's answer depends on how it is asked, are at the end of [steps.md](steps.md#where-mysqls-answer-depends-on-how-it-is-asked): \`compare.js\` needs their proof.\n`;
 }
 function steps([name, one, got]) {
   const { differ } = faults(one, got);
@@ -164,7 +164,7 @@ if (require.main === module) (async () => {
     fs.writeFileSync(answers, JSON.stringify(Object.fromEntries(all.map(([n, , got]) => [n, got])), null, 1) + '\n');
     fs.writeFileSync(path.join(dir, 'README.md'), overview(all));
     fs.writeFileSync(path.join(dir, 'steps.md'), '# The receipts, step by step\n\nMade by `compat/receipts.js`, not by hand. The overview: [README.md](README.md).\n\n' + all.filter(([, one]) => !one.proof).map(steps).join('\n') +
-      '\n# Where MySQL is wrong\n\nEach names a step in which MySQL itself gives the answer nadb gives. `compare.js` needs these.\n\n' + all.filter(([, one]) => one.proof).map(steps).join('\n'));
+      '\n# Where MySQL\'s answer depends on how it is asked\n\nEach names a step in which MySQL itself gives the answer nadb gives. `compare.js` needs these.\n\n' + all.filter(([, one]) => one.proof).map(steps).join('\n'));
   }
   if (args.includes('--plant')) console.log(`${spoiled} claims or answers made untrue on purpose, ${unseen} of them not noticed`);
   // On GitHub: the same table on the page of the run, with the answers of that run.

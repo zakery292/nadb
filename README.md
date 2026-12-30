@@ -60,7 +60,8 @@ this is not a review by the Jepsen company.**
 | 0.1.0 | 29 December 2026 | 56 | 566,035 | **0** | **0** |
 | 0.1.2 | [30 December 2026](https://github.com/zakery292/nadb/actions/runs/52843112243) | 56 | 569,683 | **0** | **0** |
 
-- At the isolation level `REPEATABLE READ` six runs of each version failed Jepsen's check. MySQL 8.0 fails the same checks: that level promises less than its name says.
+- At the isolation level `REPEATABLE READ` six runs of each version failed Jepsen's check. At that level two overlapping transactions can each act on what the other
+  is changing. A program that needs protection from this uses `SERIALIZABLE` or `SELECT ... FOR UPDATE`.
 - In one run of 0.1.0 two nodes refused to start right after they were killed. The test now waits for the old process to end; the table has the repeat, which passed.
 - Not tested: power cuts, wrong clocks, slow networks, nodes on separate machines.
 
@@ -296,8 +297,9 @@ scans at the same index before and after.
 
 **How well do our own tests see faults?** On 29 December 2026 we put 40 faults into copies of the code on purpose, to test the tests. They were never in
 nadb itself. 13 changed nothing that matters. Of the other 27 our tests caught 20 and missed 7. Tests for three of those seven are in since 0.1.2,
-among them the only one that would have lost a confirmed write. Four are still without a test: a dead storage thread that nobody notices, a damaged end of a log
-followed by an older file, a wrong "degraded" note on a `fast` write, and a rebuild that never ends.
+among them the only one that would have lost a confirmed write. The other four have one since after 0.1.2, and one of them was a real
+fault of nadb: a node did not notice that its storage thread had ended. That is repaired. We have not planted a new set since, so we do not know yet how much better
+the tests are.
 
 ## How far can it grow?
 
@@ -307,6 +309,6 @@ All writes go through one machine, so one cluster writes as fast as that machine
 |---|---|
 | Make the single leader faster | Being worked on |
 | A leader for each database, on different machines | Designed ([doc 03](docs/03-placement.md)), not built |
-| One table spread over many machines, as in TiDB or CockroachDB | Not planned soon: years of work |
+| One table spread over many machines | Not planned soon: years of work |
 
-If you need that today, use one of those. What is done and what is next: [the roadmap](docs/ROADMAP.md).
+If you need that today, nadb is not the right choice. What is done and what is next: [the roadmap](docs/ROADMAP.md).
