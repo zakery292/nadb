@@ -112,7 +112,7 @@ pub enum Sent {
     Time,
 }
 
-fn result_arms(e: &Expr) -> Option<Vec<&Expr>> {
+pub(super) fn result_arms(e: &Expr) -> Option<Vec<&Expr>> {
     match e {
         Expr::Case { arms, otherwise, .. } => Some(arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect()),
         Expr::Func(n, a) if n == "if" => Some(a.iter().skip(1).collect()),
@@ -729,8 +729,11 @@ impl Infer<'_> {
                     return Expr::In { e: e.clone(), list: Vec::new(), not: *not };
                 }
                 let mut x = self.together(&std::iter::once(&**e).chain(list).collect::<Vec<_>>(), Ty::Text, At::Compare, of);
-                if list.iter().all(|x| super::json_number(x, of)) {
-                    self.json_comparison(e, of, true);
+                // A direct marker beside a JSON arm is a document even
+                // in a list with more than one comparison type. After a
+                // numeric bind, a mixed list reads each operand in order.
+                if list.iter().any(|x| super::json_number(x, of) || matches!(x, Expr::Lit(Lit::Str(_))) || is_json(x, of)) {
+                    self.json_comparison(e, of, list.iter().all(|x| super::json_number(x, of)));
                 }
                 // A floating-point probe reads every numeric branch as
                 // DOUBLE. Only direct result markers inherit this request.
@@ -1723,6 +1726,53 @@ mod tests {
         let arg = write(&params, &mut None, &[Sent::Text], &["'x'".into()], false).remove(0);
         assert!(db.err(&sql.replace('?', &arg)).contains("Invalid JSON text in argument"));
         assert_eq!(db.q("SELECT id FROM pt WHERE u=0 ORDER BY id"), "1, 4");
+    }
+
+    #[test]
+    fn a_mixed_range_converts_the_selected_result_before_comparing() {
+        let db = db();
+        db.ok("INSERT INTO pt (id,i,j,u) VALUES (1,1,'0',0),(4,2,'7',0)");
+        for bounds in ["5 AND '10'", "'5' AND 10", "5 AND CAST('10' AS JSON)"] {
+            let sql = format!("UPDATE pt SET u=1 WHERE IF(i=1,?,j) BETWEEN {bounds}");
+            let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+            let mut held = None;
+            let arg = write(&params, &mut held, &[Sent::Text], &["'x'".into()], false).remove(0);
+            assert!(db.err(&sql.replace('?', &arg)).contains("Truncated incorrect DOUBLE"));
+            assert_eq!(db.q("SELECT id FROM pt WHERE u=0 ORDER BY id"), "1, 4");
+            let arg = write(&params, &mut held, &[Sent::Text], &["'7'".into()], false).remove(0);
+            db.ok(&sql.replace('?', &arg));
+            assert_eq!(db.q("SELECT id FROM pt WHERE u=1 ORDER BY id"), "1, 4");
+            db.ok("UPDATE pt SET u=0");
+        }
+    }
+
+    #[test]
+    fn a_mixed_list_reads_the_selected_document_in_member_order() {
+        let db = db();
+        db.ok("INSERT INTO pt (id,i,j,u) VALUES (1,1,'0',0),(4,2,'7',0)");
+        for probe in ["IF(i=1,?,j)", "CASE i WHEN 1 THEN ? ELSE j END"] {
+            for (items, first_number) in [("7e0,'x'", true), ("'x',7e0", false)] {
+                let sql = format!("UPDATE pt SET u=1 WHERE {probe} IN ({items})");
+                let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+                let mut held = None;
+                let mut bind = |sent, lit: &str| {
+                    let arg = write(&params, &mut held, &[sent], &[lit.into()], false).remove(0);
+                    sql.replace('?', &arg)
+                };
+                assert!(db.err(&bind(Sent::Text, "'x'")).contains("Invalid JSON text in argument"));
+                assert_eq!(db.q("SELECT id FROM pt WHERE u=0 ORDER BY id"), "1, 4");
+                db.ok(&bind(Sent::Double, "7"));
+                db.ok("UPDATE pt SET u=0");
+                let stmt = bind(Sent::Text, "'x'");
+                if first_number {
+                    assert!(db.err(&stmt).contains("Truncated incorrect DOUBLE"));
+                } else {
+                    db.ok(&stmt);
+                    assert_eq!(db.q("SELECT id FROM pt WHERE u=1 ORDER BY id"), "1, 4");
+                    db.ok("UPDATE pt SET u=0");
+                }
+            }
+        }
     }
 
     #[test]

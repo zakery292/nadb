@@ -834,6 +834,7 @@ fn eval_in(e: &Expr, list: &[Expr], not: bool, row: &dyn Fn(Option<&str>, &str) 
     let all: Vec<&Expr> = std::iter::once(e).chain(list.iter()).collect();
     let m = mode_all(&all, "IN", ctx)?;
     let mut pending = matches!(e, Expr::Func(n, _) if n == READ_IN_LIST);
+    let mixed = matches!(e, Expr::Func(n, _) if n == JSON_IN_LIST);
     let v = ev(e, ctx)?;
     if v.is_null() {
         return Ok(Value::Null);
@@ -845,10 +846,21 @@ fn eval_in(e: &Expr, list: &[Expr], not: bool, row: &dyn Fn(Option<&str>, &str) 
             pending = false;
             check_double(&v, false, ctx);
         }
-        if is_numeric(&v) {
+        let read;
+        let probe = if !mixed {
+            &v
+        } else if is_numeric(&w) && !crate::binfn::is_hex(item) {
+            check_double(&v, false, ctx);
+            read = func(JSON_DOUBLE, vec![v.clone()], ctx)?;
+            &read
+        } else {
+            read = v.to_text().map_or(Value::Null, Value::Text);
+            &read
+        };
+        if is_numeric(probe) {
             crate::binfn::as_number(item, &mut w);
         }
-        match compare_in(&v, &w, m) {
+        match compare_in(probe, &w, m) {
             Some(Ordering::Equal) => return Ok(Value::Int(!not as i64)),
             None => saw_null = true,
             _ => {}
@@ -1409,7 +1421,10 @@ pub const JSON_DOUBLE: &str = "json double";
 /// A text compared with a number, as it is: 1292 if it is no number
 /// (query::texts_compared).
 pub const READ_AS_DOUBLE: &str = "as double read";
-/// Mixed IN probe. Defer conversion until a numeric member is reached.
+/// The string result of a mixed branch compared with a JSON list.
+pub const JSON_AS_STRING: &str = "json string comparison";
+/// Mixed IN probes defer conversion until a numeric member is reached.
+pub const JSON_IN_LIST: &str = "mixed json list";
 pub const READ_IN_LIST: &str = "read in list";
 /// The '' of an ENUM (its index 0) copied from one (INSERT ... SELECT):
 /// another ENUM keeps it, where a '' given is no member.
@@ -1787,7 +1802,11 @@ fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         // (Where there are rows that roll others up, the query layer answers it.)
         "grouping" => return Err("Invalid use of group function".into()),
         ENUM_ZERO => Value::Text(String::new()),
-        READ_IN_LIST => arg(0),
+        JSON_AS_STRING => match arg(0).to_text() {
+            Some(t) => Value::Json(crate::jsonfn::json_of(&Value::Text(t))?),
+            None => Value::Null,
+        },
+        READ_IN_LIST | JSON_IN_LIST => arg(0),
         READ_AS_DOUBLE => {
             let v = arg(0);
             check_double(&v, a.len() > 1, ctx);
