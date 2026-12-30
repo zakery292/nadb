@@ -8,22 +8,6 @@ voters), a leveled LSM store, and a MySQL-flavoured SQL layer that can restore a
 Machine-specific notes (hosts, paths, data) live in `CLAUDE.local.md`, which is
 git-ignored. Read it if it exists.
 
-## How we work (read this first)
-
-1. **Only the public SQL suite and nadb's own tests decide.** Never write lists of made-up queries, and never work on
-   single entries of the ones there are (`compat/AI-GENERATED-QUERIES.md`): they are one number, which should not get worse.
-2. **Do the task you were given.** Anything else you find gets one line in `docs/known-faults.md`, not a repair. The
-   exception is a confirmed write that is lost, or a way in without a login: tell the leader at once.
-3. **Two failed attempts at the same fault: stop and report** what you tried and what you saw. No third patch on top.
-4. **One review for each change,** by somebody who did not write it, about 30 minutes, only on what the change touches.
-   It stops a merge only for one of these, shown with steps that repeat it in normal use or a realistic failure: a lost
-   confirmed write, wrong rows changed, an old answer, a crash or hang, a security hole, or the change not doing what it
-   says. The rest is a line in known faults, or dropped. A second look covers only the repair; if that is not right
-   either, the owner decides. Changes to documents or tests alone need no reviewer.
-5. **Work on your own branch, in your own worktree.** The order is commit, test, review, merge. Only the leader merges to `main`.
-6. **Say what you tested and what you did not,** with the result before and after. Green means that the command ended
-   with exit code 0, not that a search of its output found nothing.
-
 ## Layout
 
 ```
