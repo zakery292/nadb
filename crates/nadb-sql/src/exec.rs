@@ -3564,6 +3564,26 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
+    fn a_mixed_clock_in_a_datetime_list_retains_its_seconds() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY,g INT,h TIME)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,1,'00:00:00'),(2,2,'10:11:12'),(3,1,'-01:00:00'),(4,2,NULL),(5,1,'100:00:00'),(6,2,'00:00:07')").unwrap();
+        let lax = Session { database: "app".into(), lax: true, ..Default::default() };
+        let day = "TIMESTAMP'2024-05-06 00:00:00'";
+        for probe in ["IF(g=1,7.00,h)", "CASE WHEN g=1 THEN 7.00 ELSE h END"] {
+            let write = format!("DELETE FROM t WHERE {probe} IN ({day},'7.0')");
+            assert!(run(&db, &write).unwrap_err().contains("datetime value"));
+            assert_eq!(rows(&db, "SELECT COUNT(*) FROM t"), [["6"]]);
+            for (list, ids) in [(format!("{day},'7.0'"), "135"), (format!("'7.0',{day}"), "135"), (format!("{day},'00:00:07'"), "6")] {
+                let sql = format!("SELECT id FROM t WHERE {probe} IN ({list}) ORDER BY id");
+                let Stmt::Select(sel) = crate::parse_script(&sql).unwrap().remove(0).stmt else { unreachable!() };
+                let found = crate::query::select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &lax).unwrap();
+                assert_eq!(found.rows.iter().filter_map(|row| row[0].to_text()).collect::<String>(), ids, "{sql}");
+            }
+        }
+    }
+
+    #[test]
     fn json_in_a_case_compared_to_a_number_checks_the_selected_document() {
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY,g INT,j JSON,mark INT)").unwrap();
