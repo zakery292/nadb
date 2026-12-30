@@ -1,0 +1,9 @@
+# Old reads after a thaw or a healing: strict-serializable, real time. The first
+# has a client that answers with older values: it has to be reported as invalid.
+-w linear -i repeatable-read --concurrency 28 -r 100 --time-limit 30 --old-reads 50
+-w linear -i repeatable-read --concurrency 28 -r 100 --time-limit 30
+--db mysql -w linear -i repeatable-read --concurrency 28 -r 100 --time-limit 30
+-w linear -i repeatable-read --concurrency 28 -r 100 --nemesis pause --pause-targets primaries --time-limit 120
+-w linear -i serializable --concurrency 28 -r 100 --nemesis pause --pause-targets primaries --time-limit 120
+-w linear -i repeatable-read --concurrency 28 -r 100 --nemesis partition --partitions primaries,one --time-limit 120
+-w linear -i serializable --concurrency 28 -r 100 --nemesis partition --partitions primaries,one --time-limit 120

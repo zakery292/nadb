@@ -1,0 +1,13 @@
+# Every fault aimed at the Peacekeeper, one kind at a time. It cut off or frozen
+# leaves an end of its log that nobody confirmed; the next fault, aimed at its
+# successor, makes it lead again. These lines are also run against programs with a
+# fault planted in them, five times each (tests/planted.txt, planted/RESULTS.md).
+-w set -i serializable --nemesis partition --partitions primaries --nemesis-interval 5 --time-limit 60
+-w set -i serializable --nemesis pause --pause-targets primaries --nemesis-interval 5 --time-limit 60
+-w append -i serializable --nemesis partition --partitions primaries --nemesis-interval 5 --time-limit 60
+-w append -i serializable --nemesis pause --pause-targets primaries --nemesis-interval 5 --time-limit 60
+-w linear -i serializable --concurrency 28 -r 100 --nemesis partition --partitions primaries --nemesis-interval 5 --time-limit 60
+-w linear -i serializable --concurrency 28 -r 100 --nemesis pause --pause-targets primaries --nemesis-interval 5 --time-limit 60
+# The Peacekeeper sleeps through its replacement and wakes cut off: does it still
+# answer reads?
+-w linear -i serializable --concurrency 28 -r 100 --nemesis asleep --time-limit 60

@@ -1233,3 +1233,11 @@ test('computed temporal constants check both precisions and extra keys on wrong 
     assert.strictEqual(score([after, ref, ref], () => {}), 0);
   }
 });
+
+test('the headline is whole or says that it was not measured', () => {
+  const { headline, svg } = require('./headline.js'), of = (part, wrong) => 'x\npublic suite ' + JSON.stringify({ part, queries: 1000, wrong }) + '\n';
+  assert.deepEqual(headline([of('0/2', 0), of('1/2', 0)], 2, 'abcdef0123', 'D'), { good: true, text: '2,000 queries, 0 wrong · D · abcdef0' });
+  assert.deepEqual(headline([of('0/2', 0), of('1/2', 3)], 2, 'abcdef0123', 'D'), { good: false, text: '2,000 queries, 3 wrong · D · abcdef0' });
+  for (const some of [[of('0/2', 0)], [of('0/2', 0), of('0/2', 0)], []]) assert.match(JSON.stringify(headline(some, 2, 'abc', 'D')), /false.*not measured/);
+  assert.match(svg({ good: false, text: 'x' }), /#b42318/);
+});

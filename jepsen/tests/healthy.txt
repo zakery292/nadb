@@ -1,0 +1,14 @@
+# Three nodes, no faults
+-w append -i serializable --time-limit 30
+-w append -i repeatable-read --time-limit 30
+-w append -i read-committed --time-limit 30
+-w wr -i serializable --time-limit 30
+-w wr -i repeatable-read --time-limit 30
+-w bank -i serializable --time-limit 30
+-w bank -i repeatable-read --time-limit 30
+-w bank -i read-committed --time-limit 30
+-w closed-predicate -i serializable --time-limit 30
+-w closed-predicate -i repeatable-read --time-limit 30
+-w mav -i repeatable-read --time-limit 30
+-w nonrepeatable-read -i repeatable-read --time-limit 30
+-w set --time-limit 30

@@ -81,6 +81,30 @@ jobs:
           set -o pipefail
           scripts/public-suite.sh 17710 ${{ matrix.part }}/8 | tee public.txt
           grep '^public suite ' public.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: 'public-${{ matrix.part }}', path: public.txt, retention-days: 30 }
+
+  # The headline of README.md. A branch of its own, `results`, holds nothing but this picture, so that main stays as people wrote it.
+  headline:
+    needs: public
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - *source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with: { pattern: 'public-*', path: got }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p results; node compat/headline.js "$GITHUB_SHA" results/public-suite.svg 8 $(ls got/*/public.txt) | tee -a "$GITHUB_STEP_SUMMARY"
+          cd results; git init -q -b results .; git add public-suite.svg
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -q -m "Public suite on $GITHUB_SHA"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push -q --force "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" results
 
   # A report, it fails nothing: made-up queries. Twenty parts of not-worse.js on ten machines, the kept DELETEs and
   # ONEOF on one each.

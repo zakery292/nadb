@@ -1,0 +1,11 @@
+# Can the runs fail? PLANTED FAULTS THAT IT SHOULD NOTICE | a line of the release's lists
+# bin/planted.sh runs each REPEAT times (5) against nadb with each of these faults
+# (planted/, bin/plant.sh), and all of them as often against the same nadb without one.
+early-answer old-log-kept             | -w set -i serializable --nemesis partition --partitions primaries --nemesis-interval 5 --time-limit 60
+old-log-kept no-proof                 | -w set -i serializable --nemesis pause --pause-targets primaries --nemesis-interval 5 --time-limit 60
+early-answer follower-reads           | -w append -i serializable --nemesis partition --partitions primaries --nemesis-interval 5 --time-limit 60
+no-proof                              | -w append -i serializable --nemesis pause --pause-targets primaries --nemesis-interval 5 --time-limit 60
+early-answer old-log-kept follower-reads | -w linear -i serializable --concurrency 28 -r 100 --nemesis partition --partitions primaries --nemesis-interval 5 --time-limit 60
+follower-reads no-proof               | -w linear -i serializable --concurrency 28 -r 100 --nemesis pause --pause-targets primaries --nemesis-interval 5 --time-limit 60
+follower-reads                        | -w append -i serializable --time-limit 30
+no-proof                              | -w linear -i serializable --concurrency 28 -r 100 --nemesis asleep --time-limit 60

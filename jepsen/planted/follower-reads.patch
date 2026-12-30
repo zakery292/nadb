@@ -1,0 +1,67 @@
+diff --git a/crates/nadb/src/main.rs b/crates/nadb/src/main.rs
+index 225e7de..08c59e8 100644
+--- a/crates/nadb/src/main.rs
++++ b/crates/nadb/src/main.rs
+@@ -973,6 +973,24 @@ impl SqlConn {
+     /// `given`: the statement in `text`, if it was parsed already. (It goes
+     /// with this text only.)
+     fn run_given(&mut self, db: &str, text: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
++        // PLANTED FAULT: at SERIALIZABLE a SELECT is answered by the node the
++        // client is on, from what that one has applied, until its transaction writes.
++        if let (true, Some((addr, home)), Some(st @ nadb_sql::ast::Stmt::Select(_))) = (self.via.is_some() && (self.tx.is_none() || !self.begun), direct::HOME.get(), &given) {
++            let serializable = self.opts.contains(" iso:3") || self.begin.is_some_and(|b| b.eq_ignore_ascii_case("SERIALIZABLE"));
++            if serializable && home.term() == 0 && server::is_read(st) {
++                let was = (self.here.take(), self.tx.take());
++                self.here = direct::Direct::to(addr);
++                self.given = given.clone();
++                let ans = self.once(db, text);
++                (self.here, self.tx) = was;
++                self.given = None;
++                if let Ok(a) = ans {
++                    if field(&a, "ok") == Some("true") {
++                        return a;
++                    }
++                }
++            }
++        }
+         self.again = self.tx.is_none() && given.as_ref().is_some_and(server::is_read);
+         self.given = given;
+         let ans = self.ask(|c| c.once(db, text));
+diff --git a/crates/nadb/src/server.rs b/crates/nadb/src/server.rs
+index c569abf..8010a28 100644
+--- a/crates/nadb/src/server.rs
++++ b/crates/nadb/src/server.rs
+@@ -703,7 +703,23 @@ pub fn serve(opts: ServeOpts) -> ! {
+                             });
+                         }
+                         stmt => {
+-                            if node.role() != Role::Leader {
++                            // PLANTED FAULT: a follower answers a SELECT at SERIALIZABLE.
++                            let here = match (&stmt, node.role() != Role::Leader && node.kind() == NodeKind::Data && tx.tx.is_none()) {
++                                (Stmt::Select(sel), true) if tx.session(&db).isolation == Isolation::Serializable => {
++                                    let at = store.applied();
++                                    match (renew(&mut catalog, &mut accounts_changed, &store), store.view(at)) {
++                                        (Ok(()), Ok(view)) => {
++                                            let mut ctx = Ctx::new(0, random_seed());
++                                            nadb_sql::query::select_limited(sel, catalog.as_ref().unwrap(), &ViewReader(view), &mut ctx, &tx.session(&db)).ok().map(|rs| result_json(&rs, at, 0, &ctx.more))
++                                        }
++                                        _ => None,
++                                    }
++                                }
++                                _ => None,
++                            };
++                            if let Some(ans) = here {
++                                let _ = reply.send(ans);
++                            } else if node.role() != Role::Leader {
+                                 let _ = reply.send(not_leader_json(&node, &client_addr));
+                             } else if sql_queue.len() >= 1024 {
+                                 let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
+@@ -2853,7 +2869,7 @@ pub(crate) struct Home {
+ 
+ impl Home {
+     /// The term this node leads in, 0 when it does not.
+-    fn term(&self) -> u64 {
++    pub(crate) fn term(&self) -> u64 {
+         self.keep.leader_term.load(Ordering::Relaxed)
+     }
+ }

@@ -1,13 +1,81 @@
 # nadb — Not Another Database (experimental)
 
-A small, true-quorum, high-availability SQL database, started for a production IoT monitoring platform ("the reference application"). The design has four parts:
-- one Raft group per placement, with consensus and failover built into the server
-- data nodes plus witness voters
-- row-change replication with per-write durability (`fast`, default, `--instant`)
-- the MySQL wire protocol: `mysql2`, Sequelize and `mysqldump` files work; not all of MySQL does yet
+A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
+speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.1, experimental.
 
-**How it does now, in numbers: [`docs/STATUS.md`](docs/STATUS.md). What is done and what is next: [`docs/ROADMAP.md`](docs/ROADMAP.md).**
-Design: `docs/00` to `13`; start with `00-testing-charter.md` and `02-write-path.md`.
+[![Public SQL suite: the result of the last nightly run](https://raw.githubusercontent.com/zakery292/nadb/results/public-suite.svg)](https://github.com/zakery292/nadb/actions/workflows/check.yml)
+
+The number is written by the nightly test, not by hand. `sqllogictest` is the public SQL test suite of the SQLite project: 7.2 million
+queries with their right answers, written by others. It is a general SQL suite and belongs to no version of MySQL. 26 of its statements
+are SQLite's own SQL, which MySQL 9.7.4 refuses too; they are [listed](compat/public-suite-known.json) and not counted.
+Run it yourself: `scripts/public-suite.sh PORT`.
+
+## 1. Can I drop it in and replace MySQL?
+
+**For some applications, to try it. Not yet for data that you cannot lose.** Your program keeps its MySQL driver (`mysql2` and Sequelize are
+tested) and `mysqldump` files load. It will not work without changes if the program needs something from the "No" list below. `nadb check` reads your dump,
+migrations or query log and names what would have to change ([doc 12](docs/12-check.md)). What an application can meet that differs:
+[compat/receipts](compat/receipts/README.md).
+
+## 2. Which versions of MySQL?
+
+**nadb behaves like MySQL 9.7.4**, and is compared with that version.
+
+| Moving from | Its `mysqldump` file loads into nadb |
+|---|---|
+| MySQL 5.6.51, the oldest one tried | Yes |
+| MySQL 5.7.44, 8.0.46, 8.4.13 | Yes |
+| MariaDB 11.8.10 | **No**, not as it is: it names a collation that MySQL and nadb do not have |
+
+This was one small database (two tables, a view, a foreign key, most column types) on 30 December 2026: every row was the same afterwards. It is no proof for
+every dump. A program written for 5.6 or 5.7 meets the same changes as when it moves to a new MySQL. We know of no public suite that
+gives a score for each version of MySQL.
+
+## 3. What can it do?
+
+| Yes | No |
+|---|---|
+| Transactions, savepoints, row locks, `GET_LOCK`, `LOCK TABLES` | Triggers, stored procedures and functions, events |
+| Joins, subqueries, `WITH RECURSIVE`, window functions | Full-text search, spatial types |
+| JSON columns and functions | `JSON_TABLE` |
+| Foreign keys, `CHECK`, generated columns, views, temporary tables | Partitions |
+| `ALTER TABLE`, prepared statements, `EXPLAIN` | `LOAD DATA`, `XA` |
+| Accounts and rights, TLS, web console | Feeding a MySQL replica (binary log) |
+| Switches over by itself when a machine dies; backup and restore | One table spread over many machines |
+
+What is on the "No" list is refused with an error that says what to do instead. Details: [doc 10](docs/10-mysql-protocol.md).
+
+## 4. Jepsen's tests
+
+[Jepsen](https://jepsen.io)'s tests kill, freeze and cut off the machines while programs write, and then look for what is missing. **We run them ourselves;
+this is not a review by the Jepsen company.**
+
+| Version | Date | Runs | Confirmed writes | Lost | Old answers |
+|---|---|---:|---:|---:|---:|
+| 0.1.0 | 29 December 2026 | 56 | 566,035 | **0** | **0** |
+| 0.1.2 | before its release | | | | |
+
+- At the isolation level `REPEATABLE READ` six runs failed Jepsen's check. MySQL 8.0 fails the same checks: that level promises less than its name says.
+- In one run two nodes refused to start right after they were killed. The test now waits for the old process to end; the table has the repeat, which passed.
+- Not tested: power cuts, wrong clocks, slow networks, nodes on separate machines.
+
+The tests are in [`jepsen/`](jepsen/README.md) and run on [GitHub's machines](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml).
+
+## 5. How fast is it beside MySQL?
+
+**No numbers yet.** They come from a run of 48 hours that is not finished. They will stand here with all of this:
+
+| | |
+|---|---|
+| Machine | processor, memory, disk, operating system |
+| Versions | nadb and MySQL, with their settings |
+| Conditions | number of machines, how safely each write was stored, connections, size of the data, length |
+| Result | writes and reads per second, waiting times (middle, slowest 1 %), memory, side by side |
+
+---
+
+**What is done and what is next: [`docs/ROADMAP.md`](docs/ROADMAP.md). All numbers: [`docs/STATUS.md`](docs/STATUS.md).** Design: `docs/00` to `13`; start with
+`00-testing-charter.md` and `02-write-path.md`.
 
 Do not keep data in it that you cannot lose, and do not expose it to an
 untrusted network. With a cluster key the nodes speak TLS to each other, and MySQL clients and
@@ -32,8 +100,7 @@ could answer with old data; prepared statements could write other rows after a t
   `nadb status`, the log and client errors identify the crashed and missing nodes. Keep every node’s files for recovery.
 - If `nadb restore` ends early, the old table can be gone. Restore into an empty database.
 
-**The whole list, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md)** (25 open entries, one of them
-standing for 41 differences from MySQL, each with its proof). Read it before you rely on anything here. In every setup, keep backups.
+**The whole list, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md).** Read it before you rely on anything here. In every setup, keep backups.
 
 ## Trying to break it
 
@@ -94,6 +161,7 @@ undo it, and the same by hand with `nadb install`:
 | `crates/nadb-sql` | Parser, catalog, planner and executor. |
 | `crates/nadb` | The server and the command line. |
 | `ui`, `compat` | The web console; the MySQL driver checks. |
+| `jepsen` | Jepsen's tests on nadb, under their own licence (EPL 2.0); nothing of it is in the program. |
 | `scripts/seeds.sh` | Run seeds one at a time with a wall-clock cap. |
 | `scripts/power.sh`, `scripts/power-mutants.sh` | Power cuts and disk errors on the real files, and the planted bugs they must catch. |
 | `scripts/parts-test.py` | Takes parts of the directories away, from one node, two or all: a node starts with all of them, waits for a copy with none, and refuses anything between. |

@@ -1,0 +1,8 @@
+# A node cut off or frozen must not keep rows locked; how soon writes go on
+-w append -i serializable --nemesis pause --time-limit 100
+-w set --nemesis pause --time-limit 80
+-w append -i serializable --nemesis partition --partitions link,primaries --time-limit 120
+-w set --nemesis partition --partitions link,primaries,ring --time-limit 150
+-w append -i serializable --nemesis partition --partitions ring,primaries --time-limit 90
+-w append -i serializable --nemesis kill,pause,partition --time-limit 150
+-w set --nemesis kill,pause,partition --time-limit 150

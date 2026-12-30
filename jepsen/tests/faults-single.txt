@@ -1,0 +1,9 @@
+# One kind of fault at a time
+-w set --nemesis kill --time-limit 120
+-w set --nemesis pause --time-limit 120
+-w set --nemesis partition --time-limit 120
+-w append -i serializable --nemesis kill --time-limit 120
+-w append -i serializable --nemesis pause --time-limit 120
+-w append -i serializable --nemesis partition --time-limit 120
+-w set --nemesis kill --kill-targets all --durability instant --time-limit 120
+-w append -i serializable --nemesis kill --kill-targets all,majority --durability instant --time-limit 120

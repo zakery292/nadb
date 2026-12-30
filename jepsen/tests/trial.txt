@@ -1,0 +1,15 @@
+# One short run of each workload, to see that everything runs with a new build
+# (LISTS=trial bin/all.sh ...). It shows nothing about nadb: far too short.
+-w append -i serializable --nemesis kill,pause,partition --time-limit 45
+-w wr -i serializable --nemesis kill,pause,partition --time-limit 45
+-w closed-predicate -i serializable --nemesis kill,pause,partition --time-limit 45
+-w bank -i serializable --nemesis kill,pause,partition --time-limit 45
+-w bank-lock -i repeatable-read --nemesis kill,pause,partition --time-limit 45
+-w bank-cond -i repeatable-read --nemesis kill,pause,partition --time-limit 45
+-w mav -i repeatable-read --nemesis kill,pause,partition --time-limit 45
+-w nonrepeatable-read -i repeatable-read --nemesis kill,pause,partition --time-limit 45
+-w set -i serializable --nemesis kill,pause,partition --time-limit 45
+-w linear -i serializable --concurrency 28 -r 100 --nemesis kill,pause,partition --time-limit 45
+-w linear -i serializable --concurrency 28 -r 100 --nemesis asleep --time-limit 45
+--shape 3d -w append -i serializable --nemesis kill,pause,partition --time-limit 45
+--db mysql -w linear -i repeatable-read --concurrency 28 -r 100 --time-limit 15

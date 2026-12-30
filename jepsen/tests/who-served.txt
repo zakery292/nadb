@@ -1,0 +1,12 @@
+# The two workloads whose reads ask nadb who served them (:told in results.edn)
+-w linear -i serializable --concurrency 28 -r 100 --time-limit 30
+-w linear -i repeatable-read --concurrency 28 -r 100 --time-limit 30
+-w linear -i serializable --concurrency 28 -r 100 --nemesis kill --kill-targets primaries --time-limit 120
+-w linear -i serializable --concurrency 28 -r 100 --nemesis pause --pause-targets primaries --time-limit 120
+-w linear -i serializable --concurrency 28 -r 100 --nemesis partition --partitions primaries --time-limit 120
+-w linear -i serializable --concurrency 28 -r 100 --nemesis kill,pause,partition --time-limit 180
+-w set --time-limit 30
+-w set --nemesis kill --kill-targets primaries --time-limit 120
+-w set --nemesis pause --pause-targets primaries --time-limit 120
+-w set --nemesis partition --partitions primaries --time-limit 120
+-w set --nemesis kill,pause,partition --time-limit 180

@@ -1,0 +1,14 @@
+# The same workloads on a single MySQL 8.0, no faults
+--db mysql -w append -i serializable --time-limit 30
+--db mysql -w append -i repeatable-read --time-limit 30
+--db mysql -w append -i read-committed --time-limit 30
+--db mysql -w wr -i serializable --time-limit 30
+--db mysql -w wr -i repeatable-read --time-limit 30
+--db mysql -w bank -i serializable --time-limit 30
+--db mysql -w bank -i repeatable-read --time-limit 30
+--db mysql -w bank -i read-committed --time-limit 30
+--db mysql -w closed-predicate -i serializable --time-limit 30
+--db mysql -w closed-predicate -i repeatable-read --time-limit 30
+--db mysql -w mav -i repeatable-read --time-limit 30
+--db mysql -w nonrepeatable-read -i repeatable-read --time-limit 30
+--db mysql -w set --time-limit 30

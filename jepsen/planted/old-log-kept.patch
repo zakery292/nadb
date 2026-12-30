@@ -1,0 +1,14 @@
+diff --git a/crates/nadb-core/src/node.rs b/crates/nadb-core/src/node.rs
+index 20fd9c3..1d9fc6c 100644
+--- a/crates/nadb-core/src/node.rs
++++ b/crates/nadb-core/src/node.rs
+@@ -1189,7 +1189,8 @@ impl Node {
+                 if self.term_at(e.index) == Some(e.term) {
+                     continue; // already have it (duplicate or reordered message)
+                 }
+-                self.truncate_from(e.index);
++                // PLANTED FAULT: an entry of an older term stays in its place.
++                continue;
+             }
+             debug_assert_eq!(e.index, self.last_index() + 1);
+             let stored = if self.kind == NodeKind::Witness { e.metadata() } else { e };

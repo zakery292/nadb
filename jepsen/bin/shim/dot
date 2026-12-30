@@ -1,0 +1,7 @@
+#!/bin/bash
+# Stands in for Graphviz, which only draws Elle's cycles here. Without any
+# "dot" Elle fails after it has found an anomaly, and the verdict is "unknown".
+# The explanations in words (elle/*.txt) do not need it. This one keeps the
+# graph's source where the picture would be.
+out=; for a in "$@"; do case $a in -o) next=1 ;; -o*) out=${a#-o} ;; *) [ -z "${next:-}" ] || { out=$a; next=; } ;; esac; done
+if [ -n "$out" ]; then cat > "$out"; else cat; fi

@@ -1,0 +1,8 @@
+# LISTS=smoke bin/all.sh ...: some minutes, to see that everything works here
+-w append -i serializable --nemesis kill,pause,partition --time-limit 45
+-w linear -i serializable --concurrency 28 -r 100 --nemesis pause --pause-targets primaries --time-limit 45
+-w bank -i repeatable-read --time-limit 15
+-w set --time-limit 15 --drop-acked 50
+--db mysql -w linear -i repeatable-read --concurrency 28 -r 100 --time-limit 15
+--db mysql -w closed-predicate -i repeatable-read --time-limit 20
+-w closed-predicate -i repeatable-read --time-limit 20

@@ -1,0 +1,80 @@
+# Jepsen's tests (jepsen/README.md) on GitHub's own machines: three nodes of nadb that are killed, frozen and cut off while clients
+# write. Ten machines, one or two lists of runs each, about 40 minutes. Not a review by the Jepsen company: we run it.
+# Starts for a branch jepsen/NAME, for a published release, or by hand. The program is built here from the same commit.
+name: jepsen
+
+on:
+  push:
+    branches: ['jepsen/**']
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jepsen-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - &source
+        name: The source of this commit
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q --force FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - run: |
+          CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release --locked -p nadb
+          mkdir out; cp target/release/nadb out/nadb.ci
+          printf '%s\t%s\t%s\n' "$(sha256sum out/nadb.ci | cut -c1-64)" "$GITHUB_SHA" "GitHub run $GITHUB_RUN_ID: cargo build --release --locked, $(rustc --version)" | tee out/built.tsv
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: nadb, path: out }
+
+  runs:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        list: [healthy, baseline, lying, bank, linear, aimed, faults-single, faults-mixed, deadlink, by-design]
+    defaults:
+      run: { working-directory: jepsen }
+    steps:
+      - *source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: nadb, path: got }
+      - name: Tools, each against its checksum
+        run: |
+          chmod +x ../got/nadb.ci; cp ../got/nadb.ci bin/nadb.ci; cp ../got/built.tsv bin/built.tsv; rm -r ../got
+          bin/setup.sh && bin/use.sh bin/nadb.ci && bin/up.sh
+      - name: Runs
+        run: |
+          bin/matrix.sh tests/${{ matrix.list }}.txt
+          cut -c1-400 store/summary.tsv
+      - name: Keep the records
+        if: always()
+        run: mkdir -p "../out/${{ matrix.list }}" && cp store/summary.tsv "../out/${{ matrix.list }}/"; tar -cJf "../out/${{ matrix.list }}/store.tar.xz" store
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: 'jepsen-${{ matrix.list }}', path: out, retention-days: 90 }
+
+  result:
+    needs: runs
+    if: always()
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - *source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: 'jepsen-*', merge-multiple: true, path: out }
+      - name: Good or not
+        run: |
+          set -o pipefail
+          python3 -I jepsen/bin/judge.py out count.json | tee -a "$GITHUB_STEP_SUMMARY"

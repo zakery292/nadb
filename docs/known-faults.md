@@ -271,7 +271,7 @@ Version 0.1.0 has these faults. Upgrading cannot undo a write: check rows alread
   while a majority has promised it not to elect another. That rests on clocks: no node's clock may run twice as
   fast as another's, and **a virtual machine that is paused or moved while its clock stands still is not covered**: stop
   the node first. How it works, what it does not cover and how to repeat each test: [docs/16](16-read-lease.md).
-  Not yet run on this version: our full Jepsen set.
+  Our full Jepsen set on 0.1.0 found no old answer.
 - **The read lease of the versions before 0.1.0 had a gap: in a rare moment an old answer was still possible.** A node
   that had just asked whether it may stand for election could hear the old Peacekeeper again, promise it not to elect
   another, and go on with the election all the same when the answer came. The old one, cut off again in that moment, could

@@ -1,0 +1,6 @@
+# The checkers must see something: a client that confirms every 50th pure
+# write without sending it. Each of these has to be reported as invalid.
+-w append -i serializable --time-limit 30 --drop-acked 50
+-w set --time-limit 30 --drop-acked 50
+# ... and that a run whose connections have another isolation level than its name
+-w bank -i repeatable-read --time-limit 15 --wrong-level read-committed

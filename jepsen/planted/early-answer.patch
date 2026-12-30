@@ -1,0 +1,14 @@
+diff --git a/crates/nadb-core/src/node.rs b/crates/nadb-core/src/node.rs
+index 20fd9c3..438f45d 100644
+--- a/crates/nadb-core/src/node.rs
++++ b/crates/nadb-core/src/node.rs
+@@ -929,7 +929,8 @@ impl Node {
+             v.iter().filter(|(x, k)| *x >= i && (!data_only || *k == NodeKind::Data)).count()
+         };
+         let default_ok = |i: Index| {
+-            count(&received, i, false) >= maj
++            // PLANTED FAULT: confirmed as soon as it is on this node's own disk.
++            count(&received, i, false) >= 1
+                 && (count(&received, i, true) >= need_data || count(&flushed, i, true) >= 1)
+         };
+         let instant_ok =

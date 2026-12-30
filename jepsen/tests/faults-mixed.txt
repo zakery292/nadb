@@ -1,0 +1,11 @@
+# All kinds together
+-w append -i serializable --nemesis kill,pause,partition --time-limit 180
+-w set --nemesis kill,pause,partition --time-limit 180
+-w append -i repeatable-read --nemesis kill,pause,partition --time-limit 120
+-w append -i read-committed --nemesis kill,pause,partition --time-limit 120
+-w bank -i serializable --nemesis kill,pause,partition --time-limit 120
+-w bank -i repeatable-read --nemesis kill,pause,partition --time-limit 120
+-w wr -i serializable --nemesis kill,pause,partition --time-limit 120
+-w closed-predicate -i serializable --nemesis kill,pause,partition --time-limit 120
+--shape 3d -w append -i serializable --nemesis kill,pause,partition --time-limit 180
+--shape 3d -w set --nemesis kill,pause,partition --time-limit 120

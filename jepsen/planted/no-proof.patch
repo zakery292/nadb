@@ -1,0 +1,32 @@
+diff --git a/crates/nadb/src/server.rs b/crates/nadb/src/server.rs
+index e57a3ba..9ba9a2c 100644
+--- a/crates/nadb/src/server.rs
++++ b/crates/nadb/src/server.rs
+@@ -1218,7 +1218,8 @@ pub fn serve(opts: ServeOpts) -> ! {
+             }
+             while applied {
+                 let proof = node.read_proof(now());
+-                let unproven = |o: &SqlOpts| o.confirmed.is_none() && proof == nadb_core::ReadProof::Round;
++                // PLANTED FAULT: a node that thinks it leads answers reads without proof of it.
++                let unproven = |_: &SqlOpts| false && proof == nadb_core::ReadProof::Round;
+                 let mut before: HashSet<u64> = sql_running.iter().chain(&searching).map(|r| r.opts.conn).collect();
+                 let t = now();
+                 let mut waits = false;
+@@ -1276,7 +1277,7 @@ pub fn serve(opts: ServeOpts) -> ! {
+                 // The proof that counts, after the view: a loop that stood
+                 // still between the two would have taken an old one.
+                 let still = opts.confirmed.is_some_and(|(term, c)| node.role() == Role::Leader && node.term() == term && store.applied() >= c);
+-                if !still {
++                if false && !still {
+                     opts.confirmed = None;
+                     match node.read_proof(now()) {
+                         nadb_core::ReadProof::Lease { .. } => {}
+@@ -1297,7 +1298,7 @@ pub fn serve(opts: ServeOpts) -> ! {
+                 // What proved it, for @@nadb_node and @@nadb_term: the round of
+                 // that term, or a lease that holds now, after the view. Not
+                 // known (voters of an older version): they are NULL.
+-                let proven = opts.confirmed.map(|(term, _)| term).or_else(|| matches!(node.read_proof(now()), nadb_core::ReadProof::Lease { .. }).then(|| node.term())).map(|term| (node.id() as u64, term));
++                let proven = opts.confirmed.map(|(term, _)| term).or_else(|| Some(node.term())).map(|term| (node.id() as u64, term));
+                 // (Published above: shared, not a copy per read.)
+                 let (gen, now_cat) = match &*shared_catalog.lock().unwrap_or_else(|p| p.into_inner()) {
+                     (g, c) => (*g, c.clone().unwrap_or_default()),

@@ -1,0 +1,10 @@
+# Withdrawals: read then take (goes below zero at repeatable-read, in MySQL
+# too), with FOR UPDATE, with a condition in the UPDATE (may not, anywhere)
+-w bank -i repeatable-read --time-limit 30
+-w bank-lock -i repeatable-read --time-limit 30
+-w bank-cond -i repeatable-read --time-limit 30
+--db mysql -w bank -i repeatable-read --time-limit 30
+--db mysql -w bank-lock -i repeatable-read --time-limit 30
+--db mysql -w bank-cond -i repeatable-read --time-limit 30
+-w bank-lock -i repeatable-read --nemesis kill,pause,partition --time-limit 120
+-w bank-cond -i repeatable-read --nemesis kill,pause,partition --time-limit 120

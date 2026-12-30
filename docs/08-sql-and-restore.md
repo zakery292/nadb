@@ -347,7 +347,7 @@ A dump of several databases goes into the one of `--db`, and that is told too.
 
 ## 8a. Content checksum (restore verification)
 
-Tried with dumps of mysqldump 8.0.46. Dumps of MySQL 5.7 and of MariaDB are **untried**: what is
+Tried with dumps of mysqldump 8.0.46. One small database each from MySQL 5.6, 5.7 and 8.4 loaded through the `mysql` client too, MariaDB 11.8 did not (its collation `utf8mb4_uca1400_ai_ci`); larger dumps of 5.7 and MariaDB are **untried**: what is
 known of their SETs is followed, and one that nadb does not know stops the restore.
 
 "Identical" in the report means that nadb holds the rows of the file as nadb read
