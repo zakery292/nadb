@@ -442,9 +442,11 @@ are covered by `unstable_temporal_case_cannot_choose_rows`.
 order.** In round 1235 / 16369 the predicate
 `CASE WHEN g=1 THEN DATE'2024-05-06' WHEN id>4 THEN b ELSE b END <= '7.0'`
 matched 1 and 2 in ascending order on MySQL 8.0.45, and 5 and 2 in
-descending order. An UPDATE cannot safely choose rows that way. The
-repair returns 1235 before changing any rows. The following read therefore
-shows unchanged values, which differ from MySQL's completed write.
+descending order. By the manual and by each row alone it is 1, 2, 3 and 5
+([measured in 15 ways](../compat/inconsistent.md)). nadb does not give that
+yet: it returns 1235, a fault of its own, before changing any rows. The
+following read therefore shows unchanged values, which differ from MySQL's
+completed write.
 Ordering and ranking such expressions can also distinguish identical
 displayed values (1234 / 18430, 20093 and 1235 / 17064). These sorts
 return 1235 too. Convert the branches explicitly to a common type.

@@ -5,6 +5,7 @@ const { random } = require('./lib/random');
 const { compare, text } = require('./lib/compare');
 const { Server } = require('./lib/server');
 const { assess } = require('./lib/severity');
+const { listed } = require('./inconsistent');
 const seeds = ['1234', '1235', '1236'];
 const rounds = 21000;
 const trouble = new Set([1021, 1030, 1037, 1038, 1040, 1041, 1053, 1114, 1158, 1159, 1160, 1161, 1180, 1203, 1205, 1213, 1226, 1290, 1317, 1461, 1792, 1836, 3024, 3572]);
@@ -129,10 +130,14 @@ async function check(ports) {
         const at = where.split('.').map(Number);
         return (await run(0, at)).get(where);
       });
-      for (const r of worse) console.log('WORSE oneof/' + seed + '/' + r.where, JSON.stringify(r));
+      // One exact line to which MySQL itself has several answers (inconsistent.md), as long as nadb refused it and wrote nothing.
+      // It is printed each time and never counted as right.
+      const own = r => listed(String(seed), r.where, r.sql, b.get(r.where.split('.')[0] + '.0')?.answer);
+      const open = worse.filter(r => !own(r));
+      for (const r of worse) console.log((own(r) ? 'MYSQL INCONSISTENT, not a pass: ' : 'WORSE ') + 'oneof/' + seed + '/' + r.where, JSON.stringify(r));
       const differences = m => [...m.values()].filter(x => x.difference).length;
-      console.log(`oneof/${seed}: ${count} rounds, ${a.size} answers, OLD differs ${differences(a)}, NEW differs ${differences(b)}, ${worse.length} replayed and worse, ${worse.filter(r => r.before.level).length} both wrong, but worse`);
-      total += worse.length;
+      console.log(`oneof/${seed}: ${count} rounds, ${a.size} answers, OLD differs ${differences(a)}, NEW differs ${differences(b)}, ${open.length} replayed and worse, ${open.filter(r => r.before.level).length} both wrong, but worse${worse.length > open.length ? `, ${worse.length - open.length} where MySQL is inconsistent` : ''}`);
+      total += open.length;
     }
   } finally {
     const cleanup = await Promise.allSettled(created.map(async host => {

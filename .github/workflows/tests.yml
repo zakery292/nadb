@@ -84,6 +84,13 @@ jobs:
       - name: Receipts, each "MySQL does that too" once more
         run: node compat/receipts.js 127.0.0.1:21020 127.0.0.1:3306
 
+      - name: Where MySQL contradicts itself, no passes
+        if: ${{ !cancelled() && steps.up.outcome == 'success' }}
+        run: |
+          { echo 'Where MySQL contradicts itself: no passes, see compat/inconsistent.md'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          r=0; node compat/inconsistent.js 21020 3306 > said.txt || r=$?
+          cat said.txt; { cat said.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; exit $r
+
       - name: What Jepsen found in ParticleDB
         if: ${{ !cancelled() && steps.up.outcome == 'success' }}
         run: node compat/particledb.js 127.0.0.1:21020 127.0.0.1:3306

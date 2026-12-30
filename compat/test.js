@@ -469,6 +469,29 @@ test('the release check replays the changed statement and its table separately',
   await assert.rejects(regressions(a, b, 2), /different numbers/);
 });
 
+test('where MySQL contradicts itself: nothing passes but the exact case, unchanged', () => {
+  const { cases, judge, listed } = require('./inconsistent');
+  const page = fs.readFileSync(path.join(__dirname, 'inconsistent.md'), 'utf8');
+  for (const one of cases) {
+    const ways = Object.keys(one.mysql.rows), v = one.mysql.versions[0], all = (x) => Object.fromEntries(ways.map((w) => [w, x]));
+    assert.ok(page.includes('## ' + one.id));
+    const mysql = { out: { ...one.mysql.rows } }, refuses = { out: all('E1235'), touched: [] }, right = { out: all(one.expected), touched: [] };
+    const counts = (...x) => { const r = judge(one, ...x); return [r.review.length, r.wrong.length, r.refused.length]; };
+    assert.deepStrictEqual(counts(v, '', mysql, right), [0, 0, 0]);
+    assert.deepStrictEqual(counts(v, '', mysql, refuses), [0, 0, ways.length]);
+    assert.deepStrictEqual(counts('8.0.99', '', mysql, right), [1, 0, 0]); // a version nobody measured
+    for (const w of ways) {
+      assert.deepStrictEqual(counts(v, '', { out: { ...mysql.out, [w]: '6' } }, right), [1, 0, 0]); // MySQL changed
+      assert.deepStrictEqual(counts(v, '', { out: { ...mysql.out, [w]: undefined } }, right), [1, 0, 0]);
+      for (const x of ['1,2', '', 'E1292', undefined]) assert.deepStrictEqual(counts(v, '', mysql, { out: { ...right.out, [w]: x }, touched: [] }), [0, 1, 0]); // MySQL's rows are wrong for nadb too
+    }
+    assert.strictEqual(counts(v, '', mysql, { out: all('E1235'), touched: ['UPDATE: 1'] })[1], 1); // refused, and wrote
+    const { seed, where, sql } = one.oneof;
+    assert.ok(listed(seed, where, sql, { error: 1235 }));
+    for (const x of [['1234', where, sql, { error: 1235 }], [seed, '16369.0', sql, { error: 1235 }], [seed, where, sql + ' ', { error: 1235 }], [seed, where, sql, { done: 'ok 4' }], [seed, where, sql, { error: 1292 }], [seed, where, sql, undefined]]) assert.ok(!listed(...x));
+  }
+});
+
 test('the release check rejects duplicate IDs and statement drift', async () => {
   const { sample, regressions } = require('./oneof-check');
   const part = { async run({ tally }) {

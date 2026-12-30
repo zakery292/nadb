@@ -90,7 +90,11 @@ jobs:
             value-order | oneof)
               start old 17710; start new 17720
               script=value-order; [ $JOB = oneof ] && script=oneof-check
-              GATE_REPORT=out/totals.$JOB node compat/$script.js 17710 17720 3306 > out/$JOB.txt 2> out/$JOB.err || worst=$? ;;
+              GATE_REPORT=out/totals.$JOB node compat/$script.js 17710 17720 3306 > out/$JOB.txt 2> out/$JOB.err || worst=$?
+              if [ $JOB = oneof ]; then
+                r=0; node compat/inconsistent.js 17720 3306 > out/inconsistent.txt 2> out/inconsistent.err || r=$?
+                [ $r -gt $worst ] && worst=$r
+              fi ;;
             *)
               for k in $JOB; do
                 GATE_REPORT=out/totals.$k GATE_PORT=$((17710 + 10 * (k % 2))) GATE_PART=$k/20 node compat/not-worse.js "$PWD/bin/old" "$PWD/bin/new" 3306 > out/part.$k.txt 2> out/part.$k.err & run="$run $!"
@@ -129,5 +133,6 @@ jobs:
           node compat/absolute.js $(ls out/totals.* | grep -v oneof) | tr '|' '\n' | sed 's/^ *//' | tee total.txt
           { echo "Against MySQL, OLD is 0.1.0, NEW is $GITHUB_SHA"; echo '```'; cat total.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           grep -hE '^(oneof/|WORSE|NOT WORSE)' out/oneof.txt | grep -v '^WORSE' || true
+          { echo "Where MySQL contradicts itself: no passes, see compat/inconsistent.md"; echo '```'; cat out/inconsistent.txt; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
           [ $n = 12 ] && [ $t = 20 ] || { echo "NOT MEASURED: $n of 12 machines, $t of 20 parts"; exit 2; }
           worst=$(sort -n out/exit.* | tail -1); echo "worst: $worst"; exit $worst
