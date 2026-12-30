@@ -41,6 +41,8 @@ mod lateral;
 mod moments;
 #[path = "strict.rs"]
 mod strict;
+#[path = "valid.rs"]
+mod valid;
 #[path = "subkinds.rs"]
 mod subkinds;
 #[path = "params.rs"]
@@ -9293,6 +9295,7 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
     if let Some(f) = filter {
         let f = about::answered(&with_session(f, s), &sources, cat, ctx, s)?;
         check_names(&f, &sources, "where clause")?;
+        let f = valid::condition(f, &sources)?;
         let f = strict::temporal_texts(moments::condition(&f, &sources, cat, s), &sources, ctx);
         let filter = typed_for(&f, &sources, true, DateUse::WriteFilter)?;
         conjuncts(&filter, &mut conds);
@@ -9642,6 +9645,7 @@ fn open_join(table: &TableRef, joins: &[Join], filter: &Option<Expr>, cat: &Cata
     let mut conds = Vec::new();
     if let Some(f) = filter {
         let f = about::answered(&with_session(f, s), &sources, cat, ctx, s)?;
+        let f = valid::condition(f, &sources)?;
         let f = strict::temporal_texts(moments::condition(&f, &sources, cat, s), &sources, ctx);
         let f = typed_for(&f, &sources, true, DateUse::WriteFilter)?;
         check_names(&f, &sources, "where clause")?;
@@ -10767,9 +10771,10 @@ mod tests {
         let db = crate::testkit::Db::new();
         db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE, tm TIME)");
         db.ok("INSERT INTO r VALUES(1,'2024-01-01','00:05:00')");
-        for pred in ["d BETWEEN '0' AND tm", "d BETWEEN 0x05 AND tm", "d NOT BETWEEN NULL AND '0'", "tm NOT BETWEEN 0x05 AND d"] {
+        let day = "Incorrect date value: '0' for column 'd' at row 1";
+        for (pred, want) in [("d BETWEEN '0' AND tm", day), ("d BETWEEN 0x05 AND tm", "Incorrect datetime value"), ("d NOT BETWEEN NULL AND '0'", day), ("tm NOT BETWEEN 0x05 AND d", "Incorrect datetime value")] {
             let err = db.err(&format!("DELETE FROM r WHERE {}", pred));
-            assert!(err.contains("Incorrect datetime value"), "{}: {}", pred, err);
+            assert!(err.contains(want), "{}: {}", pred, err);
             assert_eq!(db.q("SELECT id FROM r"), "1");
             db.ok(&format!("CREATE TABLE ck(id INT PRIMARY KEY, d DATE, tm TIME, CHECK ({}))", pred));
             assert!(db.err("INSERT INTO ck VALUES(1,'2024-01-01','00:05:00')").contains("Check constraint"));
@@ -10972,7 +10977,7 @@ mod tests {
         assert_eq!(db.q(q), "1, 2");
         db.s.modes = crate::session::mode_bits(crate::session::DEFAULT_SQL_MODE);
         db.s.lax = false;
-        assert!(db.err("DELETE FROM r WHERE d BETWEEN s AND '2024-05-00'").contains("Incorrect datetime value"));
+        assert_eq!(db.err("DELETE FROM r WHERE d BETWEEN s AND '2024-05-00'"), "Incorrect date value: '2024-05-00' for column 'd' at row 1");
         assert_eq!(db.q("SELECT id FROM r ORDER BY id"), "1, 2");
     }
 

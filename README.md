@@ -53,6 +53,20 @@ Please do. A fault that you can show helps more than praise.
 - **How to report:** an issue on GitHub with the version, the statements or steps, what you expected and what came. If it lets somebody in,
   please do not write the steps in public first: open an issue that says only that you have one.
 
+## Which tests should be green
+
+[All runs](https://github.com/zakery292/nadb/actions)
+
+| Test | Runs | Should be green |
+|---|---|---|
+| `tests` on `main` | every night, and by hand | Yes |
+| `check` on `main` | every night, and by hand | Yes |
+| `check` on a `check/...` branch | when a change is tried before it goes into `main` | Only then may the change go in. Red means it did not. |
+| `release` | when a version is tagged | Yes |
+
+`tests` simulates clusters with new random faults each night. It can turn red from a fault that is on the
+[known list](docs/known-faults.md); it stays red until that is repaired.
+
 ## Install
 
 One file, no dependencies: server, commands and web console. From the releases

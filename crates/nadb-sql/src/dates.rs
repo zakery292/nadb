@@ -733,6 +733,34 @@ pub fn store_date(s: &str, fsp: Option<u8>) -> Result<String, String> {
     Ok(x.text())
 }
 
+/// What a text says that is compared with a date column (valid.rs).
+/// None: it is no date and time from its start to its end.
+pub(crate) struct Written {
+    /// A day the calendar has.
+    pub real: bool,
+    /// 0000-00-00, and a month or day of zero.
+    pub zero: bool,
+    pub partial: bool,
+    /// A time of day other than midnight.
+    pub clock: bool,
+    /// Between 1970 and 2038, as a TIMESTAMP holds it.
+    pub stamp: bool,
+}
+
+pub(crate) fn written_moment(s: &str) -> Option<Written> {
+    // (A time may end with its offset, +01:00.)
+    let cut = s.len().checked_sub(6).and_then(|i| s.split_at_checked(i)).filter(|(_, off)| off.starts_with(['+', '-']) && minutes(off).is_some());
+    let offset = cut.and_then(|(head, _)| Dt::parse_all(head)).filter(|x| x.1 && x.0.timed);
+    let (x, _) = offset.or_else(|| Dt::parse_all(s)).filter(|x| x.1)?;
+    let zero = x.y + x.m + x.d == 0;
+    Some(Written { real: x.days().is_some(), zero, partial: !zero && (x.m == 0 || x.d == 0), clock: x.t != 0, stamp: in_stamp(&Dt { timed: true, fsp: 6, ..x }.text()) })
+}
+
+/// Is it a moment a TIMESTAMP can hold (UTC)?
+pub(crate) fn in_stamp(t: &str) -> bool {
+    fit(&Value::Text(t.into()), Some(6)).is_some_and(|t| ("1970-01-01 00:00:01".."2038-01-19 03:14:08").contains(&t.as_str()))
+}
+
 /// A value as a TIME(fsp) column stores it.
 pub fn store_time(v: &Value, fsp: u8) -> Result<String, String> {
     let s = v.to_text().unwrap_or_default();

@@ -1532,6 +1532,9 @@ pub const READ_IN_LIST: &str = "read in list";
 pub const ENUM_ZERO: &str = "as enum zero";
 /// A text compared with a date or time, as it is: 1292 if it is none.
 pub const READ_AS_MOMENT: &str = "as datetime read";
+/// The refusal of a strict write whose condition a row has reached
+/// (valid.rs): the message, and the column that was read.
+pub const REFUSED: &str = "refused condition";
 /// Constant compared with a TIME column in NULLIF.
 pub const READ_AS_CLOCK: &str = "as clock read";
 
@@ -1921,6 +1924,7 @@ fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             Value::Json(t) => crate::jsonfn::as_number(&t),
             v => v,
         },
+        REFUSED => return Err(arg(0).to_text().unwrap_or_default()),
         READ_AS_CLOCK => {
             let v = arg(0);
             let fsp = arg(1).as_i128().unwrap_or(0) as u8;
