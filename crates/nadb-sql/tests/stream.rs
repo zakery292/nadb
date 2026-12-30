@@ -170,3 +170,32 @@ fn few_rows_by_an_index_are_sorted_not_looked_for_in_the_table() {
         assert!(rows > 100 || db.1.get() < 4 * rows, "{sql}: {} entries read", db.1.get());
     }
 }
+
+/// A first table whose only key finds nearly every row is as good as one
+/// without a key: the join starts at the table that a key does narrow.
+#[test]
+fn a_join_does_not_start_at_a_key_that_finds_nearly_every_row() {
+    let mut db = Mem::default();
+    run(&mut db, "CREATE TABLE big (id INT PRIMARY KEY, u INT, s VARCHAR(20), KEY u(u), KEY s(s))");
+    run(&mut db, "CREATE TABLE small (id INT PRIMARY KEY, who INT, KEY who(who))");
+    for from in (0..20_000).step_by(1000) {
+        let rows: Vec<_> = (from..from + 1000).map(|i| format!("({i},{},'planned')", i % 500)).collect();
+        run(&mut db, &format!("INSERT INTO big VALUES {}", rows.join(",")));
+    }
+    let rows: Vec<_> = (0..500).map(|i| format!("({i},{})", i + 7)).collect();
+    run(&mut db, &format!("INSERT INTO small VALUES {}", rows.join(",")));
+    let cat = Catalog::load(&db).unwrap();
+    let db = Counted(db, Default::default());
+    for sql in [
+        "SELECT big.id FROM big JOIN small ON small.id=big.u WHERE small.who=9 AND big.s IN ('planned','other')",
+        "SELECT big.id FROM big JOIN small ON small.id=big.u WHERE small.who=9 AND big.s='planned' ORDER BY big.id",
+        "SELECT big.id FROM big, small WHERE small.id=big.u AND small.who=9 AND big.s='planned' ORDER BY big.id DESC LIMIT 50",
+    ] {
+        let Stmt::Select(sel) = nadb_sql::parse_script(sql).unwrap().remove(0).stmt else { panic!("{sql}") };
+        db.1.set(0);
+        let mut rows: Vec<_> = select(&sel, &cat, &db, &mut Ctx::default(), &session()).unwrap().rows.into_iter().map(|r| match r[0] { Value::Int(n) => n, ref x => panic!("{x:?}") }).collect();
+        assert!(db.1.get() < 200, "{sql}: {} entries read", db.1.get());
+        rows.sort_unstable();
+        assert_eq!(rows, (0..40).map(|i| 2 + 500 * i).collect::<Vec<_>>(), "{sql}");
+    }
+}
