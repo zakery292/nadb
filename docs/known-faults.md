@@ -231,6 +231,10 @@ What the tools compared before adding whole-table reads
   `IF(g = 1, ?, i) IN ('b-7','7x')` can still delete rows where MySQL refuses the conversion.
   In the other direction, nadb can refuse a strict DELETE that MySQL runs. Examples include an empty text after a
   number in `NULLIF(y, ?)` for a YEAR and a time text in `NULLIF(DATE(d3), ?)`.
+- **In strict mode a constant that a function makes and that is no date or time does not stop a write.** MySQL refuses
+  `DELETE FROM t WHERE a = NULLIF(b, LOWER('NOPE'))` with `a` and `b` times (1292), on an empty table too; nadb runs it and
+  removes the rows where `a` equals `b`. The same with `UPPER`, `REPLACE`, `TRIM`, `CONCAT_WS`, `CONCAT('no', CAST('pe' AS CHAR))`,
+  and with `COALESCE` of a DATETIME. In 0.1.0 and still open. Found 30 December 2026.
 - **What a prepared statement works out from a parameter can be stored as another text than in MySQL.** Of 3,332
   prepared statements (`COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST`, `+` of a column of each kind and a parameter) 415
   answer or store something else; in 305 of them only zeros at the end differ. `UPDATE t SET o = n + ?`, a `DECIMAL` given
