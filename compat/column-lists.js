@@ -35,6 +35,26 @@ function* plans() {
         }
       }
     }
+    if (mode) {
+      // Check the losing argument as well as the result of an extremum.
+      // Reversing a comparison can change whether a NULL skips conversion.
+      const compare = function* (group, field, value) {
+        for (const cmp of ['=', '<>', '<', '<=', '>', '>=', '<=>']) {
+          for (const expr of [field + ' ' + cmp + ' ' + value, value + ' ' + cmp + ' ' + field]) {
+            for (const op of ['S', 'D', 'U']) yield { mode, group, expr, op };
+          }
+        }
+      };
+      const clocks = ['a', 'b', 'a3'], dates = ['d', 'e', 'dt', 'd2'];
+      for (const field of clocks) for (const other of clocks) {
+        yield* compare('clock', field, `NULLIF(${other},CONCAT('no','pe'))`);
+      }
+      for (const field of dates) for (const other of dates) {
+        for (const name of ['LEAST', 'GREATEST']) for (const v of ["''", "'0'", "'10:00'", '1.5', '0x05', 'n']) {
+          yield* compare('calendar', field, `${name}(${other},${v})`);
+        }
+      }
+    }
     // Reuse the same handles across a change of this table.
     for (const group of ['prepared', 'altered']) {
       for (const left of columns) for (const right of columns) if (left !== right) {
@@ -112,6 +132,15 @@ async function measure(port, reference) {
   }
 }
 
+// Even if both servers should have refused, never allow a new row
+// to be deleted or updated. For DELETE the reply lists surviving keys.
+function additionalChanges(op, values) {
+  if (op === 'S') return [];
+  const [old, next, mysql] = values.map(([, ids]) => new Set(ids.split(',').filter(Boolean)));
+  return op === 'D' ? [...mysql].filter(id => old.has(id) && !next.has(id))
+    : [...next].filter(id => !mysql.has(id) && !old.has(id));
+}
+
 function score([before, after, expected], log = console.log) {
   for (const rows of [before, after, expected]) if (rows.length !== cases.length) throw Error('incomplete answers');
   const totals = {};
@@ -119,7 +148,7 @@ function score([before, after, expected], log = console.log) {
   for (const [i, entry] of cases.entries()) {
     const values = [before[i], after[i], expected[i]];
     const [old, next, mysql] = values.map(JSON.stringify);
-    const counts = totals[entry.group] ??= { cases: 0, old: 0, next: 0, fixed: 0, worse: 0 };
+    const counts = totals[entry.group] ??= { cases: 0, old: 0, next: 0, fixed: 0, worse: 0, more: 0 };
     counts.cases++;
     counts.old += old !== mysql;
     counts.next += next !== mysql;
@@ -130,7 +159,12 @@ function score([before, after, expected], log = console.log) {
     const packets = values.map(([v]) => /^E/.test(v) ? { error: +v.slice(1) } : { done: 'ok ' + v + ' changed 0 id 0' });
     const worse = entry.op === 'S' ? compact(...reads, 'k').worse
       : assess(...packets).worse || compact(...values.map(v => rows(v[1])), 'k').worse;
-    if (worse || old === mysql) {
+    const more = additionalChanges(entry.op, values);
+    if (more.length) {
+      counts.more++;
+      log('MORE ' + JSON.stringify([i, entry, more, ...values]));
+    }
+    if (more.length || worse || old === mysql) {
       counts.worse++;
       failed = true;
       log('WORSE ' + JSON.stringify([i, entry, ...values]));

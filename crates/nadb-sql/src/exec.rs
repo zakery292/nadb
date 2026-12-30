@@ -3508,6 +3508,50 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
+    fn nullif_checks_a_computed_time_during_a_strict_write() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, a TIME, b TIME(3))").unwrap();
+        let sql = "DELETE FROM t WHERE NULLIF(b,CONCAT('no','pe')) = a";
+        assert!(run(&db, sql).unwrap_err().contains("time value"));
+        run(&db, "INSERT INTO t VALUES (1,'09:30:00','09:30:00')").unwrap();
+        for stmt in [sql, "UPDATE t SET id=2 WHERE a <=> NULLIF(b,CONCAT('no','pe'))"] {
+            assert!(run(&db, stmt).unwrap_err().contains("time value"), "{stmt}");
+            assert_eq!(rows(&db, "SELECT id FROM t"), [["1"]]);
+        }
+    }
+
+    #[test]
+    fn datetime_extrema_check_members_in_order_then_convert_the_winner() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, d DATE, dt DATETIME, n INT)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,'2024-05-06',NULL,0)").unwrap();
+        run(&db, "DELETE FROM t WHERE d < GREATEST(dt,'')").unwrap();
+        assert!(run(&db, "DELETE FROM t WHERE d < GREATEST('',dt)").is_err());
+        run(&db, "UPDATE t SET dt='2024-05-07'").unwrap();
+        run(&db, "DELETE FROM t WHERE d > GREATEST(dt,0.0)").unwrap();
+        assert!(run(&db, "DELETE FROM t WHERE d > LEAST(dt,n)").is_err());
+        assert_eq!(rows(&db, "SELECT id FROM t"), [["1"]]);
+    }
+
+    #[test]
+    fn a_strict_write_checks_even_the_losing_datetime_member() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, d DATE, dt DATETIME, n INT)").unwrap();
+        let sql = "DELETE FROM t WHERE d < GREATEST(dt,'')";
+        run(&db, sql).unwrap();
+        run(&db, "INSERT INTO t VALUES (1,NULL,'2024-05-07 00:00:00',7)").unwrap();
+        run(&db, sql).unwrap();
+        assert!(run(&db, "DELETE FROM t WHERE d <=> GREATEST(dt,'')").is_err());
+        run(&db, "UPDATE t SET d='2024-05-06'").unwrap();
+        for v in ["''", "'0'", "'10:00'", "1.5", "0x05", "n"] {
+            for stmt in [format!("DELETE FROM t WHERE d < GREATEST(dt,{v})"), format!("UPDATE t SET id=2 WHERE LEAST(dt,{v}) <=> d")] {
+                assert!(run(&db, &stmt).unwrap_err().to_lowercase().contains("date"), "{stmt}");
+                assert_eq!(rows(&db, "SELECT id FROM t"), [["1"]]);
+            }
+        }
+    }
+
+    #[test]
     fn nullif_invalid_clock_stops_strict_writes() {
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY, tm TIME)").unwrap();

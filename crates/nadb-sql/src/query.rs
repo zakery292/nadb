@@ -3028,6 +3028,14 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
             // (A long list of ANDs is a balanced tree, so this is not deep.)
             let (mut a, mut b) = (go(a)?, go(b)?);
             if matches!(o.as_str(), "=" | "<=>" | "!=" | "<>" | "<" | "<=" | ">" | ">=") {
+                if usage == DateUse::WriteFilter && STRICT_WRITE.get() {
+                    if let Some(v) = strict::datetime_extremum(&a, &b, sources, o != "<=>") {
+                        return Ok(Expr::Binary(o.clone(), Box::new(v.0), Box::new(v.1)));
+                    }
+                    if let Some(v) = strict::datetime_extremum(&b, &a, sources, false) {
+                        return Ok(Expr::Binary(o.clone(), Box::new(v.1), Box::new(v.0)));
+                    }
+                }
                 if let Some(v) = calendar_choice(&a, &b, sources, usage, true) {
                     return Ok(Expr::Binary(o.clone(), Box::new(a), Box::new(v)));
                 }
@@ -3674,6 +3682,11 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
         }
         Expr::Func(n, args) => {
             let mut args = all(args)?;
+            // MySQL converts a constant text beside a TIME in NULLIF
+            // when the comparison is prepared, even on an empty table.
+            if n == crate::eval::READ_AS_CLOCK && usage == DateUse::WriteFilter && STRICT_WRITE.get() {
+                strict::clock_concat(&args)?;
+            }
             // A DATE has the time 0:00 (a text "2026-03-01" would not).
             if matches!(n.as_str(), "hour" | "minute" | "second" | "microsecond" | "time" | "time_to_sec" | "extract") {
                 let moved = |x: &Expr| matches!(x, Expr::Func(n, _) if matches!(n.as_str(), crate::dates::SIX | "date_add" | "date_sub" | "adddate" | "subdate" | "timestampadd"));

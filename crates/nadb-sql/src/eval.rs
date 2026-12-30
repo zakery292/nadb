@@ -1408,6 +1408,29 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             }
             best.map_or(Value::Null, Value::Text)
         }
+        Expr::Func(name, args) if matches!(name.as_str(), crate::dates::STRICT_GREATEST_DATETIME | crate::dates::STRICT_LEAST_DATETIME) => {
+            // A NULL stops evaluation before later members. Numeric zero
+            // can enter the comparison, but its text is not a valid
+            // datetime if it wins and the outer column reads it.
+            let greatest = name == crate::dates::STRICT_GREATEST_DATETIME;
+            let mut best: Option<(String, bool)> = None;
+            for arg in args {
+                let v = ev(arg, ctx)?;
+                if v.is_null() { return Ok(Value::Null); }
+                let zero = is_numeric(&v) && v.as_f64() == Some(0.0);
+                let key = if zero {
+                    crate::dates::zero_date(Some(6))
+                } else {
+                    crate::dates::fit(&v, Some(6)).filter(|_| v.to_text().as_deref() != Some("0"))
+                        .ok_or_else(|| format!("Incorrect DATETIME value: '{}'", crate::warn::shown(&v.to_text().unwrap_or_default())))?
+                };
+                if best.as_ref().is_none_or(|(prev, _)| (key >= *prev) == greatest) {
+                    best = Some((key, zero));
+                }
+            }
+            if matches!(best, Some((_, true))) { return Err("Incorrect DATETIME value: '0'".into()); }
+            best.map_or(Value::Null, |(key, _)| Value::Text(key))
+        }
         Expr::Func(name, args) if name == crate::dates::GREATEST_DATE => {
             let mut best = (String::new(), Value::Null);
             for arg in args {

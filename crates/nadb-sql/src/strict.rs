@@ -144,3 +144,47 @@ pub(super) fn range(probe: &mut Expr, lo: &mut Expr, hi: &mut Expr, sources: &So
         }
     }
 }
+
+/// Fold only concatenated literal strings. Other expressions have to
+/// be evaluated by the normal clock conversion on the selected branch.
+pub(super) fn clock_concat(args: &[Expr]) -> Result<(), String> {
+    let [Expr::Func(n, parts), Expr::Lit(Lit::Num(fsp)), Expr::Lit(Lit::Str(name))] = args else { return Ok(()) };
+    if n != "concat" { return Ok(()); }
+    let mut text = String::new();
+    for part in parts {
+        let Expr::Lit(Lit::Str(s)) = part else { return Ok(()) };
+        text.push_str(s);
+    }
+    if crate::dates::store_time(&Value::Text(text.clone()), fsp.parse().unwrap_or(0)).is_err() {
+        return Err(format!("Incorrect time value: '{}' for column '{}'", crate::warn::shown(&text), name));
+    }
+    Ok(())
+}
+
+/// Against a calendar field, a DATETIME argument makes LEAST and
+/// GREATEST compare moments. An invalid input fails even if it would
+/// lose. A NULL left operand can skip the right side except for <=>.
+pub(super) fn datetime_extremum(field: &Expr, other: &Expr, sources: &Sources, skip_null: bool) -> Option<(Expr, Expr)> {
+    if !matches!(field, Expr::Col(..)) || !matches!(date_kind(field, sources), Some(Kind::Date | Kind::DateTime { .. })) {
+        return None;
+    }
+    let Expr::Func(n, args) = other else { return None };
+    if !matches!(n.as_str(), "least" | "greatest") { return None; }
+    let args: Vec<_> = args.iter().map(|x| match x {
+        Expr::Cast { ty, e } if ty == "char" => e.as_ref(),
+        _ => x,
+    }).collect();
+    let stamp = |x: &Expr| matches!(x, Expr::Col(..)) && matches!(date_kind(x, sources), Some(Kind::DateTime { .. }));
+    if !args.iter().any(|x| stamp(x)) || args.iter().all(|x| stamp(x))
+        || !args.iter().all(|x| stamp(x) || text(x, sources) || number(x, sources) || crate::binfn::is_hex(x)) {
+        return None;
+    }
+    let op = if n == "greatest" { crate::dates::STRICT_GREATEST_DATETIME } else { crate::dates::STRICT_LEAST_DATETIME };
+    let mut result = Expr::Func(op.into(), args.into_iter().cloned().collect());
+    if skip_null {
+        let missing = Expr::Is { e: Box::new(field.clone()), what: Lit::Null, not: false };
+        result = Expr::Func("if".into(), vec![missing, Expr::Lit(Lit::Null), result]);
+    }
+    let field = Expr::Func(crate::dates::FIT.into(), vec![field.clone(), Expr::Lit(Lit::Num("6".into())), Expr::Lit(Lit::Null)]);
+    Some((field, result))
+}

@@ -1158,3 +1158,25 @@ test('column lists count a new wrong row even when the affected count is unchang
   assert.strictEqual(score([next, expected, expected], () => {}), 0);
   assert.throws(() => score([[], [], []]), /incomplete/);
 });
+
+test('strict writes cover computed clocks and mixed calendar extrema', () => {
+  const { cases } = require('./column-lists');
+  for (const op of ['S', 'D', 'U']) {
+    const exprs = new Set(cases.filter(c => c.op === op && c.mode === 'STRICT_TRANS_TABLES').map(c => c.expr));
+    for (const expr of ["NULLIF(a3,CONCAT('no','pe')) = b", "a <=> NULLIF(b,CONCAT('no','pe'))",
+      "d < GREATEST(d2,'')", 'LEAST(dt,0x05) >= e', 'dt <= GREATEST(d2,n)']) assert(exprs.has(expr), expr);
+  }
+});
+
+test('a previously wrong write cannot change any additional protected row', () => {
+  const { cases, score } = require('./column-lists');
+  const ref = cases.map(c => c.op === 'S' ? ['5'] : ['E1292', c.op === 'D' ? '3,4,5,6' : '']);
+  for (const op of ['D', 'U']) {
+    const old = ref.slice(), next = ref.slice(), i = cases.findIndex(c => c.op === op);
+    old[i] = [1, op === 'D' ? '3,4,6' : '5'];
+    next[i] = [1, op === 'D' ? '3,5,6' : '4'];
+    const log = [];
+    assert.strictEqual(score([old, next, ref], s => log.push(s)), 1);
+    assert(log.some(s => s.startsWith('MORE ') && s.includes('"4"')));
+  }
+});
