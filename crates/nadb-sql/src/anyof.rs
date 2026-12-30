@@ -131,10 +131,10 @@ fn all_of<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
 }
 
 impl Search<'_> {
-    fn conditions(&mut self, conds: &[&Expr], ctx: &mut Ctx) -> Option<ByCol> {
+    fn conditions(&mut self, conds: &[&Expr], arm: bool, ctx: &mut Ctx) -> Option<ByCol> {
         let few = || conds.iter().copied().filter(|c| listed(c) <= LIST);
         self.left = self.left.checked_sub(few().map(|c| 1 + listed(c)).sum())?;
-        Some(conditions_of(self.si, few(), self.sources, self.bound, ctx))
+        Some(conditions_of(self.si, few(), self.sources, self.bound, arm, ctx))
     }
 
     /// Keys for each arm of `or`, into `out`. None: one has none.
@@ -162,7 +162,7 @@ impl Search<'_> {
         all_of(arm, &mut conds);
         self.left = self.left.checked_sub(1 + self.src.def.indexes.len())?;
         // Its conditions go before those of all, and away again after it.
-        let mine = self.conditions(&conds, ctx)?;
+        let mine = self.conditions(&conds, true, ctx)?;
         let added: Vec<(usize, usize)> = mine.into_iter().map(|(col, cs)| {
             let n = cs.len();
             self.all.entry(col).or_default().splice(..0, cs);
@@ -227,7 +227,7 @@ fn look(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row,
     let mut arms: Vec<Plan> = Vec::new();
     let mut search = Search { src, si, sources, bound, left: WORK, all: HashMap::new(), out: Vec::new() };
     let beside: Vec<&Expr> = conds.iter().filter(|c| !is_or(c)).chain(src.policy.iter().flatten()).collect();
-    search.all = search.conditions(&beside, ctx)?;
+    search.all = search.conditions(&beside, false, ctx)?;
     search.one_of(conds.iter(), ctx)?;
     for p in search.out {
         if p.score.0 == usize::MAX {
@@ -488,7 +488,7 @@ fn bounds(conds: &[Expr], sources: &Sources, ctx: &mut Ctx) -> Vec<(usize, Cond)
         let arms: Vec<_> = arms.into_iter().map(|arm| {
             let mut all = Vec::new();
             all_of(arm, &mut all);
-            conditions_of(0, all.into_iter().filter(|c| listed(c) <= LIST), sources, &vec![None], ctx)
+            conditions_of(0, all.into_iter().filter(|c| listed(c) <= LIST), sources, &vec![None], true, ctx)
         }).collect();
         for &col in arms[0].keys() {
             let column = &t.columns[col];

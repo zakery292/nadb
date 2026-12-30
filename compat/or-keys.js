@@ -2,7 +2,7 @@
 // against MySQL 9.7.4 (crates/nadb-sql/src/anyof.rs). SELECT, UPDATE and DELETE; literal and prepared; NULLs, folded
 // texts, prefix, descending and several-column keys, a table without a primary key, rows of the own transaction. Three
 // quarters of them in zones with another time, two of which put their clocks forward and back: rows and values lie
-// around those hours, also in primary keys. nadb must know the zones (nadb zones, or mysql_tzinfo_to_sql).
+// around those hours, also in primary keys. Then joins and subqueries with an OR, one for each 10 conditions. nadb must know the zones (nadb zones, or mysql_tzinfo_to_sql).
 //   node compat/or-keys.js NADB_PORT MYSQL_PORT [CONDITIONS=20000] [SEED=1]
 // Ends with 1 if any answer is wrong, or if fewer than a third of the conditions were read by keys.
 'use strict';
@@ -120,7 +120,7 @@ async function part(k) {
         return verb === 'SELECT' ? said : (said.startsWith('error') ? said : '') + JSON.stringify((await c.query(`SELECT n, a, mark FROM ${x} ORDER BY n`))[0]);
       };
       if (own || verb !== 'SELECT') await both('BEGIN');
-      if (own) for (const x of [kind + 'k', kind + 'n']) { await both(`INSERT INTO ${x} VALUES ${more}`); await both(`DELETE FROM ${x} WHERE n IN (5, 50, 150)`); await both(`UPDATE ${x} SET b = 4, c = 2 WHERE n IN (6, 60, 160)`); }
+      if (own) for (const x of [kind + 'k', kind + 'n']) { await both("SET time_zone = '+00:00'"); await both(`INSERT INTO ${x} VALUES ${more}`); await both(`SET time_zone = '${ZONES[k]}'`); await both(`DELETE FROM ${x} WHERE n IN (5, 50, 150)`); await both(`UPDATE ${x} SET b = 4, c = 2 WHERE n IN (6, 60, 160)`); }
       const [x, y, z] = await Promise.all([get(mine, kind + 'k').then(async x => [x, await get(mine, kind + 'n', !free)]), get(theirs, kind + 'n', !free)]).then(([[x, y], z]) => (free ? [some(x, y, +free.slice(7)), y, z].map(sorted) : [x, y, z]));
       const [plan] = await mine.query('EXPLAIN ' + text(`SELECT * FROM ${kind}k WHERE ${where}`)).catch(() => [[]]);
       if (own || verb !== 'SELECT') await both('ROLLBACK');
@@ -132,6 +132,45 @@ async function part(k) {
       if (error[2] || error[0]) t.errors++;
       if ((x !== y || x !== z) && !unfit) t.wrong.push(`${i} ${ZONES[k]} ${prepared ? 'prepared ' : ''}${own ? 'own rows ' : ''}${text(q(kind + 'k')(what))}\n   keys   ${x.slice(0, 160)}\n   no key ${y.slice(0, 160)}\n   MySQL  ${z.slice(0, 160)}`);
       else if (x !== y || x !== z) t.unfit.push(`${i} with keys ${error[0] || 'ok'}, without ${error[1] || 'ok'}, MySQL ${error[2] || 'ok'}: ${text(q(kind + 'k')(what))}`);
+    }
+  } finally { await both('ROLLBACK').catch(() => {}); await both(`DROP DATABASE ${db}`).catch(() => {}); await Promise.all([mine.end(), theirs.end()]); }
+  return t;
+}
+/// Joins, LEFT JOINs, subqueries of an outer row and writes by them, ON x OR y with a TIMESTAMP against one of the other
+/// table: also around the hours that come twice or not at all.
+async function joins(k) {
+  const open = p => mysql.createConnection({ host: '127.0.0.1', port: p, user: 'root', timezone: 'Z', dateStrings: true, rowsAsArray: true });
+  const [mine, theirs] = await Promise.all([open(port), open(reference)]), both = q => Promise.all([mine, theirs].map(c => c.query(q)));
+  const db = schema('orkeys') + '_j' + k, t = { asked: 0, keyed: 0, wrong: [] }, fill = random(seed * 1000 + 77 + k), hex = () => Array.from({ length: 12 }, () => fill.below(2 ** 32).toString(16)).join('');
+  await both("SET time_zone = '+00:00'");
+  await both(`CREATE DATABASE ${db}`);
+  await both(`USE ${db}`);
+  try {
+    const rows = Array.from({ length: 4000 }, (_, i) => `(${i}, '${moment(fill)}', '${moment(fill)}', ${fill.below(900)}, ${fill.below(12)}, '${hex()}', 0)`).join();
+    for (const [name, keys] of [['k', ', PRIMARY KEY (id), KEY (y), KEY (a), KEY (b, y DESC)'], ['q', ', PRIMARY KEY (y, id), KEY (id), KEY (a), KEY (w)'], ['n', '']]) {
+      await both(`CREATE TABLE ${name} (id INT NOT NULL, y TIMESTAMP NOT NULL, w TIMESTAMP NOT NULL, a INT, b INT, pad VARCHAR(120), mark INT${keys})`);
+      await both(`INSERT INTO ${name} VALUES ${rows}`);
+    }
+    await both('CREATE TABLE f (fid INT PRIMARY KEY, x TIMESTAMP NULL, v TIMESTAMP NULL, z INT, b INT)');
+    await both(`INSERT INTO f VALUES ${Array.from({ length: 12 }, (_, i) => `(${i}, ${i === 11 ? 'NULL' : `'${moment(fill)}'`}, '${moment(fill)}', ${fill.below(900)}, ${fill.below(12)})`)}`);
+    await both(`SET time_zone = '${ZONES[k]}'`);
+    for (let i = 0; i < count / 40; i++) {
+      const r = random(seed * 1e6 + 5e5 + i * PARTS + k), x = r.pick(['k', 'q']);
+      const two = () => r.pick(['t.y = f.x', 't.y = f.x', 'f.x = t.y', 't.y <=> f.x', 't.y IN (f.x, f.v)', 't.w = f.x', 't.y < f.x', 't.y <= f.x', 't.y > f.x', 't.y >= f.x', 't.y BETWEEN f.x AND f.v', `t.y = '${VALUE.y(r)}'`]);
+      const arm = () => r.pick([two, two, () => `(t.b = f.b AND ${two()})`, () => `(${two()} AND (t.a = f.z OR t.b = ${r.below(12)}))`, () => 't.a = f.z', () => `t.id = ${r.below(4000)}`])();
+      const on = Array.from({ length: 2 + r.below(2) }, arm).join(' OR ') + (r.odds(1, 2) ? ' OR t.a = f.z' : ''), not = r.pick(['', 'NOT ']), some = `EXISTS (SELECT 1 FROM \0 t WHERE t.id < ${r.pick([40, 400, 4000])} AND (${on}))`;
+      const [q, after] = r.pick([
+        [`SELECT f.fid, t.id FROM f JOIN \0 t ON ${on} ORDER BY 1, 2`], [`SELECT f.fid, t.id FROM f LEFT JOIN \0 t ON ${on} ORDER BY 1, 2`],
+        [`SELECT f.fid, (SELECT COUNT(*) FROM \0 t WHERE ${on}) FROM f ORDER BY 1`], [`SELECT f.fid FROM f WHERE ${not}${some} ORDER BY 1`],
+        [`DELETE FROM f WHERE ${not}${some}`, 'SELECT fid FROM f ORDER BY 1'], [`DELETE t FROM f JOIN \0 t ON ${on} WHERE f.fid < 6`, 'SELECT id FROM \0 ORDER BY 1'],
+        [`UPDATE f JOIN \0 t ON ${on} SET t.mark = 1`, 'SELECT id FROM \0 WHERE mark = 1 ORDER BY 1']]);
+      const get = async (c, name) => { const of = s => s.replace('\0', name); try { const [a] = await c.query(of(q)); return JSON.stringify(after ? (await c.query(of(after)))[0] : a); } catch (e) { if (e.fatal) throw e; return 'error ' + e.errno; } };
+      const run = async (c, name) => { if (after) await c.query('BEGIN'); const a = await get(c, name); if (after) await c.query('ROLLBACK'); return a; };
+      const [[a, b], z] = await Promise.all([run(mine, x).then(async a => [a, await run(mine, 'n')]), run(theirs, 'n')]);
+      const [plan] = await mine.query('EXPLAIN ' + (after ? `SELECT 1 FROM f JOIN ${x} t ON ${on}` : q.replace('\0', x))).catch(() => [[]]);
+      t.asked++;
+      t.keyed += plan.some(l => l[2] === 't' && l[6] !== null) ? 1 : 0;
+      if (a !== b || a !== z || a.startsWith('error')) t.wrong.push(`${ZONES[k]} ${q.replace('\0', x)}\n   keys   ${a.slice(0, 160)}\n   no key ${b.slice(0, 160)}\n   MySQL  ${z.slice(0, 160)}`);
     }
   } finally { await both('ROLLBACK').catch(() => {}); await both(`DROP DATABASE ${db}`).catch(() => {}); await Promise.all([mine.end(), theirs.end()]); }
   return t;
@@ -158,5 +197,8 @@ async function locks(p) {
   list('wrong').slice(0, 10).forEach(w => console.log('WRONG ' + w));
   if (process.env.UNFIT) list('unfit').forEach(w => console.log('UNFIT ' + w));
   console.log(`${sum('asked')} conditions, ${sum('keyed')} read by keys, ${list('wrong').length} wrong, ${sum('errors')} errors, ${list('unfit').length} not all the same with a value that does not fit its column`);
-  process.exit(held !== wanted || list('wrong').length || sum('keyed') * 3 < sum('asked') ? 1 : 0);
+  const joined = await Promise.all(ZONES.map((_, k) => joins(k))), total = f => joined.reduce((n, t) => n + t[f], 0), bad = joined.flatMap(t => t.wrong);
+  bad.slice(0, 10).forEach(w => console.log('WRONG ' + w));
+  console.log(`${total('asked')} joins and subqueries, ${total('keyed')} read by keys, ${bad.length} wrong`);
+  process.exit(bad.length || total('keyed') * 5 < total('asked') || held !== wanted || list('wrong').length || sum('keyed') * 3 < sum('asked') ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(2); });

@@ -242,6 +242,47 @@ fn a_moment_two_arms_find_comes_once() {
     }
 }
 
+/// `k.ts = f.x` in an arm is true by the clock: the key finds both moments of
+/// an hour that comes twice, as the condition takes both.
+#[test]
+fn an_arm_of_two_timestamps_finds_both_moments() {
+    let mut db = Db::new();
+    db.ok("CREATE TABLE k (id INT PRIMARY KEY, ts TIMESTAMP NOT NULL, w TIMESTAMP NOT NULL, a INT, KEY (ts), KEY (a), KEY (a, w))");
+    db.ok("CREATE TABLE n (id INT PRIMARY KEY, ts TIMESTAMP NOT NULL, w TIMESTAMP NOT NULL, a INT)");
+    db.ok("CREATE TABLE f (fid INT PRIMARY KEY, x TIMESTAMP NULL, y TIMESTAMP NULL, z INT)");
+    let far = (10..90).map(|i| format!("({i}, '2026-06-01 00:{:02}:00', '2026-06-01 00:00:00', {i})", i % 60)).collect::<Vec<_>>().join(", ");
+    for t in ["k", "n"] {
+        db.ok(&format!("INSERT INTO {t} VALUES (1, '2026-10-25 00:20:00', '2026-10-25 00:20:00', -1), (2, '2026-10-25 01:20:00', '2026-10-25 01:20:00', -1), (3, '2026-03-29 01:00:00', '2026-03-29 01:00:00', -2), {far}"));
+    }
+    db.ok("INSERT INTO f VALUES (1, '2026-10-25 00:20:00', '2026-10-25 01:20:00', -1), (2, '2026-10-25 01:20:00', '2026-10-25 01:20:00', -9), (3, '2026-03-29 01:00:00', '2026-10-25 00:20:00', 20), (4, NULL, NULL, NULL)");
+    crate::tz::tests::zones(&mut db);
+    let size = Some(9000);
+    for zone in ["Europe/London", "Europe/Paris"] {
+        crate::tz::tests::at(&mut db, zone);
+        for op in ["k.ts = f.x", "f.x = k.ts", "k.ts <=> f.x", "k.ts < f.x", "k.ts <= f.x", "k.ts > f.x", "k.ts >= f.x", "k.ts IN (f.x, f.y)", "k.ts BETWEEN f.x AND f.y", "(k.a = f.z AND k.w = f.x)", "(k.ts = f.x AND (k.a = -1 OR k.w = f.y))"] {
+            for on in [format!("{op} OR k.a = f.z"), format!("{op} OR k.id = 50")] {
+                for q in [
+                    format!("SELECT k.id * 10 + f.fid FROM f JOIN t k ON {on} ORDER BY 1"),
+                    format!("SELECT COALESCE(k.id, 0) * 10 + f.fid FROM f LEFT JOIN t k ON {on} ORDER BY 1"),
+                    format!("SELECT f.fid * 1000 + (SELECT COUNT(*) FROM t k WHERE {on}) FROM f ORDER BY 1"),
+                    format!("SELECT fid FROM f WHERE NOT EXISTS (SELECT 1 FROM t k WHERE k.id < 3 AND ({on})) ORDER BY 1"),
+                ] {
+                    let ask = |t: &str| counted(&db, &q.replace(" t k ", &format!(" {t} k ")), size).0;
+                    assert_eq!(ask("k"), ask("n"), "{zone}: {q}");
+                }
+            }
+        }
+    }
+    // (By the key of the arm, not by reading all.)
+    let (found, read) = counted(&db, "SELECT k.id FROM f JOIN k ON k.ts = f.x OR k.a = f.z WHERE f.fid = 2 ORDER BY 1", size);
+    assert_eq!(found, "1, 2");
+    assert!(read < 20, "{read}");
+    // (The row that is found by the clock alone goes too, and none stays for want of a key.)
+    db.ok("DELETE FROM k WHERE id = 1");
+    let away = db.ok("DELETE FROM f WHERE fid = 1 AND NOT EXISTS (SELECT 1 FROM k WHERE k.ts = f.x OR k.a = 77 AND k.id = 1)").affected;
+    assert_eq!(away, 0);
+}
+
 /// Ranges that are not apart give each row once all the same.
 #[test]
 fn a_row_of_two_ranges_comes_once() {

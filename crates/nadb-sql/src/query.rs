@@ -4386,10 +4386,13 @@ fn same_expr(e: &Expr, g: &Expr, col: &dyn Fn(Option<&str>, &str, &str) -> bool)
 }
 
 fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &mut Ctx) -> HashMap<usize, Vec<Cond>> {
-    conditions_of(si, conds.iter().chain(sources[si].policy.iter().flatten()), sources, bound, ctx)
+    conditions_of(si, conds.iter().chain(sources[si].policy.iter().flatten()), sources, bound, false, ctx)
 }
 
-fn conditions_of<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &Sources, bound: &Row, ctx: &mut Ctx) -> HashMap<usize, Vec<Cond>> {
+/// `arm`: they are of an arm of an OR. There two TIMESTAMPs are equal by the
+/// clock (moments.rs tells the hours apart only where all must be true), so
+/// a key looks for both moments of a time that is there twice.
+fn conditions_of<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &Sources, bound: &Row, arm: bool, ctx: &mut Ctx) -> HashMap<usize, Vec<Cond>> {
     let mut by_col: HashMap<usize, Vec<Cond>> = HashMap::new();
     // (RAND() and UUID() have another value for each row: no key.)
     let known = |e: &Expr| join::pure(e) && refs(e, sources).is_some_and(|r| r.iter().all(|&x| x < si));
@@ -4424,7 +4427,7 @@ fn conditions_of<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: 
                     continue;
                 }
                 // (In a key a TIMESTAMP finds its own moment.)
-                let own = if op == "=" && sources[si].def.columns[col].stamp { crate::zone::sought(other, &look) } else { None };
+                let own = if op == "=" && !arm && sources[si].def.columns[col].stamp { crate::zone::sought(other, &look) } else { None };
                 // (One that is there twice, found by what is no TIMESTAMP,
                 // is both; a range goes to the later: P286, P302.)
                 let twice = own.is_none() && sources[si].def.columns[col].stamp && crate::zone::named();
