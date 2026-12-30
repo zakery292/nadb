@@ -296,8 +296,9 @@ scans at the same index before and after.
 
 **How well do our own tests see faults?** On 29 December 2026 we put 40 faults into copies of the code on purpose, to test the tests. They were never in
 nadb itself. 13 changed nothing that matters. Of the other 27 our tests caught 20 and missed 7. Tests for three of those seven are in since 0.1.2,
-among them the only one that would have lost a confirmed write. Four are still without a test: a dead storage thread that nobody notices, a damaged end of a log
-followed by an older file, a wrong "degraded" note on a `fast` write, and a rebuild that never ends.
+among them the only one that would have lost a confirmed write. The other four have one since after 0.1.2, and one of them was a real
+fault of nadb: a node did not notice that its storage thread had ended. That is repaired. We have not planted a new set since, so we do not know yet how much better
+the tests are.
 
 ## How far can it grow?
 
