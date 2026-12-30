@@ -481,6 +481,36 @@ mod tests {
     }
 
     #[test]
+    fn constant_date_text_is_checked_before_scanning() {
+        let mut db = Db::new();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.sql_mode = Some(String::new());
+        db.ok("CREATE TABLE c (id INT PRIMARY KEY, d DATE, dt DATETIME, KEY (d))");
+        for populated in [false, true] {
+            if populated {
+                db.ok("INSERT INTO c VALUES (1,NULL,NULL),(2,'2024-01-01','2024-01-01 00:00:00')");
+            }
+            for (cond, want) in [
+                ("d <=> IF(1,'x','2024-01-01')", "Incorrect DATE value: 'x'"),
+                ("0x05 < dt", "Incorrect DATETIME value: '\x05'"),
+                ("d NOT IN (0x05)", "Incorrect DATE value: '\x05'"),
+            ] {
+                for write in ["DELETE FROM c", "UPDATE c SET d=NULL"] {
+                    assert_eq!(db.err(&format!("{write} WHERE {cond}")), want, "{cond}");
+                }
+            }
+        }
+        for (cond, want) in [
+            ("d = 0x3230323430313031", "2"),
+            ("d = IF(0,'x','2024-01-01')", "2"),
+            ("d <=> IF(1,NULL,'x')", "1"),
+            ("d = IF(id=1,'x','2024-01-01')", "2"),
+        ] {
+            assert_eq!(db.q(&format!("SELECT id FROM c WHERE {cond}")), want, "{cond}");
+        }
+    }
+
+    #[test]
     fn dates_next_to_mixed_values() {
         let d = Db::new();
         d.ok("CREATE TABLE e (id INT PRIMARY KEY, d DATE, dt DATETIME, s VARCHAR(30), KEY (d))");
