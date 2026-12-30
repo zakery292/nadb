@@ -2862,7 +2862,10 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
                     varies |= matches!(x, Expr::Col(..)) || matches!(x, Expr::Func(n, a) if n == crate::eval::OF_MEMBERS || n == crate::eval::OF_ROW || n == crate::eval::OF_COLLATION && a.len() == 3);
                     asks |= matches!(x, Expr::Subquery(_) | Expr::Star);
                 });
-                let zero = if mixed_day && matches!(other, Some(Expr::Col(..))) {
+                let selected_text = strict && STRICT_WRITE.get() && usage == DateUse::WriteFilter && strict::text_fallback(&e);
+                let zero = if selected_text {
+                    Lit::Str(crate::dates::STRICT.into())
+                } else if mixed_day && matches!(other, Some(Expr::Col(..))) {
                     // Truncation must not discard a strict write error.
                     Lit::Str(if STRICT_WRITE.get() { crate::dates::STRICT_DAY } else { crate::dates::DAY_OR_NULL }.into())
                 } else if !mixed_day && strict && !asks && varies && fsp.is_none() && kind(&e).is_none() && usage != DateUse::WriteFilter {
@@ -3029,6 +3032,17 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
             let (mut a, mut b) = (go(a)?, go(b)?);
             if matches!(o.as_str(), "=" | "<=>" | "!=" | "<>" | "<" | "<=" | ">" | ">=") {
                 if usage == DateUse::WriteFilter && STRICT_WRITE.get() {
+                    // The left calendar column is read first. A text
+                    // fallback cannot be NULL, even for a null-safe
+                    // comparison. A calendar extremum can be NULL.
+                    if matches!(a, Expr::Col(..)) && kind(&a).is_some()
+                        && (strict::text_fallback(&b) || o != "<=>" && calendar_extremum(&b)) {
+                        let missing = Expr::Is { e: Box::new(a.clone()), what: Lit::Null, not: false };
+                        let skipped = if o == "<=>" { Lit::Bool(false) } else { Lit::Null };
+                        let (x, y) = pair(matches!(o.as_str(), "=" | "<=>" | "!=" | "<>"), a, b)?;
+                        let compare = Expr::Binary(o.clone(), Box::new(x), Box::new(y));
+                        return Ok(Expr::Func("if".into(), vec![missing, Expr::Lit(skipped), compare]));
+                    }
                     if let Some(v) = strict::datetime_extremum(&a, &b, sources, o != "<=>") {
                         return Ok(Expr::Binary(o.clone(), Box::new(v.0), Box::new(v.1)));
                     }
@@ -3660,6 +3674,7 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
                     // A typed or varying member requires runtime comparison.
                     let literals = original.iter().all(|x| matches!(x, Expr::Lit(_)));
                     let partial = days || crate::rare::zeros() & crate::session::ZERO_IN_DATE != 0;
+                    let per_row = strict && usage == DateUse::WriteFilter && list.iter().any(|v| matches!(v, Expr::Col(..)) && kind(v).is_some());
                     list = list.into_iter().map(|x| {
                         // Binary literals supply bytes. An invalid packed day
                         // cannot equal any stored DATE, including zero.
@@ -3674,6 +3689,13 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
                                 return Ok(Expr::Lit(Lit::Str(t)));
                             }
                         }
+                        // A partial calendar literal keeps the field's
+                        // preparation-time zero-component checks.
+                        if per_row && matches!(&x, Expr::Lit(Lit::Str(s)) if crate::dates::partial_day(s, None).is_none())
+                            && fit_as(x.clone(), &k, true).is_err() {
+                            let how = Expr::Lit(Lit::Str(crate::dates::RANGE_TEXT.into()));
+                            return Ok(Expr::Func(crate::dates::FIT.into(), vec![x, Expr::Lit(Lit::Num("6".into())), how]));
+                        }
                         bound(x, &k, strict).map_err(|m| compared_with(&e, m))
                     }).collect::<Result<_, _>>()?;
                 }
@@ -3685,7 +3707,11 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
             // MySQL converts a constant text beside a TIME in NULLIF
             // when the comparison is prepared, even on an empty table.
             if n == crate::eval::READ_AS_CLOCK && usage == DateUse::WriteFilter && STRICT_WRITE.get() {
-                strict::clock_concat(&args)?;
+                if let [Expr::Lit(Lit::Str(text)), Expr::Lit(Lit::Num(fsp)), Expr::Lit(Lit::Str(name))] = args.as_slice() {
+                    if crate::dates::store_time(&Value::Text(text.clone()), fsp.parse().unwrap_or(0)).is_err() {
+                        return Err(format!("Incorrect time value: '{}' for column '{}'", crate::warn::shown(text), name));
+                    }
+                }
             }
             // A DATE has the time 0:00 (a text "2026-03-01" would not).
             if matches!(n.as_str(), "hour" | "minute" | "second" | "microsecond" | "time" | "time_to_sec" | "extract") {
@@ -3956,6 +3982,7 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
                 otherwise: otherwise.as_ref().map(|o| one(o).map(Box::new)).transpose()?,
             }
         }
+        Expr::Cast { e, ty } if ty == params::BOUND_TEXT => Expr::Cast { e: bx(e)?, ty: "char".into() },
         Expr::Cast { e, ty } if ty == params::BOUND_TIMESTAMP => Expr::Func(crate::eval::AS_COLUMN.into(), vec![go(e)?]),
         Expr::Cast { e, ty } => {
             let k = crate::eval::cast_kind(ty);
@@ -9266,7 +9293,8 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
     if let Some(f) = filter {
         let f = about::answered(&with_session(f, s), &sources, cat, ctx, s)?;
         check_names(&f, &sources, "where clause")?;
-        let filter = typed_for(&moments::condition(&f, &sources, cat, s), &sources, true, DateUse::WriteFilter)?;
+        let f = strict::temporal_texts(moments::condition(&f, &sources, cat, s), &sources, ctx);
+        let filter = typed_for(&f, &sources, true, DateUse::WriteFilter)?;
         conjuncts(&filter, &mut conds);
     }
     order_by.iter().try_for_each(|(e, _)| check_names(e, &sources, "order clause"))?;
@@ -9613,7 +9641,9 @@ fn open_join(table: &TableRef, joins: &[Join], filter: &Option<Expr>, cat: &Cata
     }
     let mut conds = Vec::new();
     if let Some(f) = filter {
-        let f = typed_for(&moments::condition(&about::answered(&with_session(f, s), &sources, cat, ctx, s)?, &sources, cat, s), &sources, true, DateUse::WriteFilter)?;
+        let f = about::answered(&with_session(f, s), &sources, cat, ctx, s)?;
+        let f = strict::temporal_texts(moments::condition(&f, &sources, cat, s), &sources, ctx);
+        let f = typed_for(&f, &sources, true, DateUse::WriteFilter)?;
         check_names(&f, &sources, "where clause")?;
         conjuncts(&f, &mut conds);
     }

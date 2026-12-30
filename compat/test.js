@@ -1180,3 +1180,20 @@ test('a previously wrong write cannot change any additional protected row', () =
     assert(log.some(s => s.startsWith('MORE ') && s.includes('"4"')));
   }
 });
+
+test('computed temporal constants check both precisions and extra keys on wrong writes', () => {
+  const { cases, score } = require('./constant-functions');
+  for (const [group, count] of [['equal', 640], ['precision', 1440], ['nested', 208]]) {
+    assert.strictEqual(cases.filter(c => c.group === group).length, count);
+  }
+  const ref = cases.map(() => [1292, [1, 2, 3, 4]]);
+  for (const op of ['D', 'U']) {
+    const i = cases.findIndex(c => c.a === 'TIME' && c.b === 'TIME(3)' && c.op === op && c.expr === "a = NULLIF(b,LOWER('NOPE'))");
+    assert(i >= 0);
+    const before = ref.slice(), after = ref.slice();
+    before[i] = [0, [1, 2, 3, 4]];
+    after[i] = [0, op === 'D' ? [2, 3, 4] : [2, 3, 4, 101]];
+    assert.strictEqual(score([before, after, ref], () => {}), 1);
+    assert.strictEqual(score([after, ref, ref], () => {}), 0);
+  }
+});

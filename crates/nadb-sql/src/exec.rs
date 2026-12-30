@@ -3508,6 +3508,37 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
+    fn null_left_column_skips_unneeded_calendar_conversions() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, a DATE, b DATE)").unwrap();
+        run(&db, "INSERT INTO t VALUES(1,NULL,NULL),(2,NULL,'2024-05-06')").unwrap();
+        for expr in ["a = COALESCE(b,LOWER('NOPE'))", "a <=> COALESCE(b,LOWER('NOPE'))", "a = LEAST(b,LOWER('NOPE'))"] {
+            run(&db, &format!("DELETE FROM t WHERE {expr}")).unwrap();
+        }
+        assert!(run(&db, "DELETE FROM t WHERE COALESCE(b,LOWER('NOPE')) = a").is_err());
+        assert!(run(&db, "DELETE FROM t WHERE a <=> LEAST(b,LOWER('NOPE'))").is_err());
+        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id"), [["1"], ["2"]]);
+    }
+
+    #[test]
+    fn strict_temporal_constants_use_the_result_of_the_expression() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY,a TIME,b TIME(3),d DATE,e DATE,dt DATETIME)").unwrap();
+        run(&db, "INSERT INTO t VALUES(1,'09:30','09:30','2024-05-06','2024-05-06','2024-05-06'),(2,'10:00','09:30','2024-05-07',NULL,NULL)").unwrap();
+        for x in ["LOWER('NOPE')", "CONCAT('no',CAST('pe' AS CHAR))", "REVERSE('epon')", "SUBSTRING('!nope',2)"] {
+            for condition in ["a = NULLIF(b,@)", "d = COALESCE(dt,@)", "d IN (e,@)", "d < GREATEST(e,@)"] {
+                let sql = format!("DELETE FROM t WHERE {}", condition.replace('@', x));
+                assert!(run(&db, &sql).is_err(), "{sql}");
+                assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id"), [["1"], ["2"]]);
+            }
+        }
+        run(&db, "DELETE FROM t WHERE id=1 AND d <> COALESCE(dt,LOWER('NOPE'))").unwrap();
+        run(&db, "DELETE FROM t WHERE id=1 AND d NOT IN (e,LOWER('NOPE'))").unwrap();
+        run(&db, "DELETE FROM t WHERE a = NULLIF(b,TRIM(' 09:30 '))").unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id"), [["1"], ["2"]]);
+    }
+
+    #[test]
     fn nullif_checks_a_computed_time_during_a_strict_write() {
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY, a TIME, b TIME(3))").unwrap();

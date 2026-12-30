@@ -145,20 +145,44 @@ pub(super) fn range(probe: &mut Expr, lo: &mut Expr, hi: &mut Expr, sources: &So
     }
 }
 
-/// Fold only concatenated literal strings. Other expressions have to
-/// be evaluated by the normal clock conversion on the selected branch.
-pub(super) fn clock_concat(args: &[Expr]) -> Result<(), String> {
-    let [Expr::Func(n, parts), Expr::Lit(Lit::Num(fsp)), Expr::Lit(Lit::Str(name))] = args else { return Ok(()) };
-    if n != "concat" { return Ok(()); }
-    let mut text = String::new();
-    for part in parts {
-        let Expr::Lit(Lit::Str(s)) = part else { return Ok(()) };
-        text.push_str(s);
-    }
-    if crate::dates::store_time(&Value::Text(text.clone()), fsp.parse().unwrap_or(0)).is_err() {
-        return Err(format!("Incorrect time value: '{}' for column '{}'", crate::warn::shown(&text), name));
-    }
-    Ok(())
+pub(super) fn text_fallback(x: &Expr) -> bool {
+    matches!(x, Expr::Func(n, a) if matches!(n.as_str(), "coalesce" | "ifnull")
+        && a.iter().any(|v| matches!(v, Expr::Lit(Lit::Str(_)))))
+}
+
+/// A constant text in a temporal comparison is read like a literal.
+/// Evaluate it with this execution's context. Preserve typed dates,
+/// row inputs, non-deterministic functions and expressions with effects.
+pub(super) fn temporal_texts(e: Expr, sources: &Sources, ctx: &mut Ctx) -> Expr {
+    if !STRICT_WRITE.get() { return e; }
+    let ctx = std::cell::RefCell::new(ctx);
+    map_all(&e, &|node| {
+        let (members, kind) = match node {
+            Expr::Func(n, a) if matches!(n.as_str(), "nullif" | "coalesce" | "ifnull" | "greatest" | "least") =>
+                (a, a.iter().find_map(|v| date_kind(v, sources))?),
+            Expr::In { e, list, .. } => (list, date_kind(e, sources)?),
+            _ => return None,
+        };
+        let mut result = None;
+        for (i, x) in members.iter().enumerate() {
+            if matches!(x, Expr::Lit(_) | Expr::Col(..)) || date_kind(x, sources).is_some()
+                || matches!(x, Expr::Cast { ty, .. } if ty.starts_with("nadb "))
+                || !is_steady(x) || !join::pure(x) || is_json(x, sources) {
+                continue;
+            }
+            let mut c = ctx.borrow_mut();
+            if join::may_fail(x, &c) { continue; }
+            if let Some(Value::Text(t)) = fixed(x, &kind, sources, &mut c) {
+                result.get_or_insert_with(|| members.clone())[i] = Expr::Lit(Lit::Str(t));
+            }
+        }
+        let args = result?;
+        Some(match node {
+            Expr::Func(n, _) => Expr::Func(n.clone(), args),
+            Expr::In { e, not, .. } => Expr::In { e: e.clone(), list: args, not: *not },
+            _ => unreachable!(),
+        })
+    })
 }
 
 /// Against a calendar field, a DATETIME argument makes LEAST and

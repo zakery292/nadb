@@ -842,6 +842,13 @@ fn eval_in(e: &Expr, list: &[Expr], not: bool, row: &dyn Fn(Option<&str>, &str) 
     if v.is_null() {
         // With a row-dependent clock list only a match skips later
         // conversion errors. NULL cannot match, even against NULL.
+        // A calendar field also reads deferred text on a miss.
+        for item in list {
+            if matches!(item, Expr::Func(n, a) if n == crate::dates::FIT
+                && matches!(a.last(), Some(Expr::Lit(Lit::Str(how))) if how == crate::dates::RANGE_TEXT)) {
+                ev(item, ctx)?;
+            }
+        }
         // Check just the deferred clock literals of a strict write.
         if matches!(e, Expr::Func(n, _) if n == crate::dates::TIME_US) {
             for item in list {

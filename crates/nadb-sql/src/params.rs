@@ -1409,6 +1409,8 @@ pub(super) const INVALID_DAY: &str = "nadb invalid day";
 /// A reprepare can leave a DATETIME parameter next to a TIME column.
 /// Unlike a typed literal, it retains its day in this comparison.
 pub(super) const BOUND_TIMESTAMP: &str = "nadb bound timestamp";
+/// A re-prepared text parameter must not be folded as a SQL constant.
+pub(super) const BOUND_TEXT: &str = "nadb bound text";
 
 fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
     let at = if matches!(p.at, At::NullIfMoment | At::Range | At::DayBound | At::BinaryClock | At::TemporalList | At::ReturnedClock | At::ReturnedYear) { At::Compare } else { p.at };
@@ -1645,7 +1647,7 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
     // against the column as a TIME and could stop a strict DELETE.
     if p.at == At::NullIfMoment && p.ty == Ty::Time {
         if text && matches!(ty, Ty::Text | Ty::Bytes) && crate::dates::store_time(&Value::Text(v.into()), 6).is_err() {
-            return format!("CAST({} AS CHAR)", as_text(lit));
+            return format!("CAST({} AS {BOUND_TEXT})", as_text(lit));
         }
         if matches!(sent, Sent::Double | Sent::Dec | Sent::Int) && no_moment(Ty::Time, sent, v) {
             return format!("CAST({} AS DOUBLE)", lit);

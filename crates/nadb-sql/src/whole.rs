@@ -249,7 +249,6 @@ fn clock_constant(e: &Expr) -> bool {
     match e {
         Expr::Lit(Lit::Num(_) | Lit::Str(_)) => true,
         Expr::Unary(op, x) if *op == "-" => clock_constant(x),
-        Expr::Func(n, a) if n == "concat" && super::STRICT_WRITE.get() => a.iter().all(clock_constant),
         Expr::Func(n, a) if matches!(n.as_str(), "if" | "ifnull" | "coalesce") => a.iter().all(clock_constant),
         _ => false,
     }
