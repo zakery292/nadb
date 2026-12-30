@@ -5432,6 +5432,10 @@ impl Reader for TxReader<'_> {
         if self.batch.is_empty() && self.log.is_none() { self.base.about(start, end) } else { None }
     }
 
+    fn rough(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        self.base.rough(start, end)
+    }
+
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         if self.batch.is_empty() && self.log.is_none() {
             return self.base.visit(start, end, f);

@@ -1136,16 +1136,23 @@ impl<'b> Joins<'b> {
         }
         let settled = matches!((&key, step.agreed.get()), (Some(Key::Bytes(_)), Some(true)));
         let plan = if settled && !(first && j > 0 && step.probed.get() == 2) { None } else if j == 0 { plan_worth(src, j, &step.conds, sources, row, self.rd, ctx) } else { plan_for(src, j, &step.conds, sources, row, ctx) };
+        // (No one key: one for each arm of an OR?)
+        let any = match &plan {
+            None if j == 0 && self.from.is_none_or(|f| f.ordered.is_none()) => anyof::plan(src, j, &step.conds, sources, row, self.rd, ctx),
+            None if j > 0 && !settled => anyof::inner(src, j, &step.conds, sources, row, self.rd, ctx),
+            _ => None,
+        };
+        let any = any.map(|a| a.find(&src.def, self.rd, ctx)).transpose()?.flatten();
         if let (Some(f), Some(Key::Bytes(_)), None) = (&step.fast, &key, step.agreed.get()) {
             step.agreed.set(Some(plan.as_ref().is_some_and(|p| f.is(p))));
         }
-        if first && j > 0 && step.probed.get() == 2 {
+        if first && j > 0 && step.probed.get() == 2 && any.is_none() {
             let b = Buffer::build(sources, step, j, self.rd, plan.as_ref(), None, None, ctx).map(Arc::new);
             if let Some(b) = step.held.get_or_init(|| b) {
                 return self.run_held(b, j, stop, row, ctx, then);
             }
         }
-        if !settled && plan.is_none() && j > 0 {
+        if !settled && plan.is_none() && j > 0 && any.is_none() {
             // An index serves most rows, but all of the table would be read
             // for this one (a text next to a number, say).
             step.unkeyed.set(step.unkeyed.get().saturating_add(1));
@@ -1211,7 +1218,7 @@ impl<'b> Joins<'b> {
                     }
                 }
             }
-            _ => scan_rows(&src.def, plan.as_ref(), &step.pick, self.rd, &mut each)?,
+            _ => anyof::read(&src.def, plan.as_ref(), any.as_ref(), &step.pick, self.rd, &mut each)?,
         }
         if let Some(e) = err {
             return Err(e);
@@ -1487,6 +1494,9 @@ pub(super) fn spread(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn 
         return false;
     }
     let plain = steps(sources, filter, ctx);
+    if anyof::follows(sources, &plain[1].conds, rd, ctx) {
+        return false;
+    }
     let m = movable(sources);
     // The table with the most rows for each of the others, probably.
     let many = |j: usize| !plain[j].fast.as_ref().is_some_and(|f| f.full);
@@ -1711,7 +1721,9 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
     let t = &sources[0].def;
     let n = sources.len();
     let none: Row = vec![None; n];
-    let (start, end) = match plan_worth(&sources[0], 0, &own(0, filter, sources), sources, &none, rd, ctx) {
+    let mine = own(0, filter, sources);
+    let (start, end) = match plan_worth(&sources[0], 0, &mine, sources, &none, rd, ctx) {
+        None if anyof::serves(sources, &mine, rd, ctx) => return false,
         None => (prefix(t.id, 0), prefix(t.id, 1)),
         Some(p) if p.index.is_none() => match &merge_ranges(&p.ranges)[..] {
             [(a, b)] => (a.clone(), b.clone()),

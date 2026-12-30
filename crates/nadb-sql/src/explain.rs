@@ -28,7 +28,7 @@ struct Line {
     how: Option<&'static str>,
     possible: Vec<String>,
     key: Option<String>,
-    key_len: Option<u32>,
+    key_len: Option<String>,
     refs: Option<String>,
     rows: Option<u64>,
     filtered: bool,
@@ -307,7 +307,7 @@ fn in_order(sources: &Sources, conds: &[Expr], here: &[&Expr], plan: &super::Pla
     if plan.score.0 == 0 && !plan.score.1 {
         let t = &sources[0].def;
         l.how = Some("index");
-        l.key_len = Some(plan.index.map_or(&t.pk, |i| &t.indexes[i].parts).iter().map(|p| part_len(t, p)).sum());
+        l.key_len = Some(plan.index.map_or(&t.pk, |i| &t.indexes[i].parts).iter().map(|p| part_len(t, p)).sum::<u32>().to_string());
     }
     where_and_more(&mut l, sources, 0, here, Some(plan));
     if back {
@@ -374,18 +374,29 @@ pub(super) fn joins(sources: &Sources, filter: &[Expr], steps: &[Step], tried: O
             l.extra.push(format!("Range checked for each record (index map: 0x{:X})", map));
         } else {
             let (row, plan) = plans.into_iter().next().unwrap();
+            let any = match &plan {
+                None if j == 0 && targets.is_some() => super::anyof::plan_for_reader(src, j, conds, sources, row, true, rd, ctx),
+                None if j == 0 => super::anyof::plan(src, j, conds, sources, row, rd, ctx),
+                None => super::anyof::inner(src, j, conds, sources, row, rd, ctx),
+                _ => None,
+            };
+            if any.as_ref().is_some_and(|a| j == 0 && a.arms.is_empty()) {
+                nothing("Impossible WHERE");
+                return Ok(());
+            }
             // Read again for each row before it, unless its rows are held.
-            let held = (!one).then(|| Buffer::build(sources, &steps[j], j, rd, plan.as_ref(), None, None, ctx)).flatten();
+            let held = (!one && any.is_none()).then(|| Buffer::build(sources, &steps[j], j, rd, plan.as_ref(), None, None, ctx)).flatten();
             let join = held.map(|b| if b.probe.is_empty() { "Using join buffer (Block Nested Loop)" } else { "Using join buffer (hash join)" });
             let (plan, row) = if join.is_some() { (trace(|t| t.held.take()).flatten(), &alone) } else { (plan, row) };
             l = match &plan {
+                None if any.is_some() => by_arms(sources, j, &any.unwrap().arms),
                 Some(p) => {
                     unique = p.score.2 && points(p) <= 1;
                     access(sources, j, conds, p, row, ctx)
                 }
                 None => Line { table: Some(table_name(sources, j)), how: Some("ALL"), ..Line::default() },
             };
-            l.possible = possible(sources, j, conds, row, ctx);
+            possible(sources, j, conds, row, ctx).into_iter().for_each(|k| if !l.possible.contains(&k) { l.possible.push(k) });
             where_and_more(&mut l, sources, j, &here, plan.as_ref());
             l.extra.extend(join.map(String::from));
         }
@@ -436,7 +447,7 @@ pub(super) fn written(sources: &Sources, conds: &[Expr], order_by: &[(Expr, bool
 pub(super) fn seeks(sources: &Sources, id: u16, n: usize, reads_rows: bool) {
     let t = &sources[0].def;
     let (_, name, parts) = keys(t).into_iter().find(|k| k.0.map_or(0, |i| t.indexes[i].id) == id).unwrap();
-    let mut l = Line { table: Some(table_name(sources, 0)), how: Some("range"), possible: vec![name.clone()], key: Some(name), key_len: Some(parts.iter().take(n).map(|p| part_len(t, p)).sum()), ..Line::default() };
+    let mut l = Line { table: Some(table_name(sources, 0)), how: Some("range"), possible: vec![name.clone()], key: Some(name), key_len: Some(parts.iter().take(n).map(|p| part_len(t, p)).sum::<u32>().to_string()), ..Line::default() };
     l.extra.push(if reads_rows { "Using index for group-by (rows read at its ends)" } else { "Using index for group-by" }.into());
     trace(|t| {
         t.after.retain(|a| *a != "Using temporary");
@@ -451,7 +462,7 @@ pub(super) fn counts(sources: &Sources, from: &[u8]) {
     }
     let t = &sources[0].def;
     let (_, name, parts) = keys(t).into_iter().find(|k| from == prefix(t.id, k.0.map_or(0, |i| t.indexes[i].id))).unwrap();
-    let l = Line { table: Some(table_name(sources, 0)), how: Some("index"), key: Some(name), key_len: Some(parts.iter().map(|p| part_len(t, p)).sum()), filtered: true, extra: vec!["Using index".into()], ..Line::default() };
+    let l = Line { table: Some(table_name(sources, 0)), how: Some("index"), key: Some(name), key_len: Some(parts.iter().map(|p| part_len(t, p)).sum::<u32>().to_string()), filtered: true, extra: vec!["Using index".into()], ..Line::default() };
     trace(|t| push(t, l));
 }
 
@@ -503,13 +514,30 @@ fn access(sources: &Sources, j: usize, conds: &[Expr], plan: &super::Plan, row: 
         how: Some(how),
         possible: possible(sources, j, conds, row, ctx),
         key: Some(name),
-        key_len: Some(parts[..used].iter().map(|p| part_len(t, p)).sum()),
+        key_len: Some(parts[..used].iter().map(|p| part_len(t, p)).sum::<u32>().to_string()),
         refs: point.then(|| from.into_iter().map(|f| f.0).collect::<Vec<_>>().join(",")),
         // (Not known for anything but whole unique keys: there are no
         // statistics.)
         rows: unique.then_some(ranges as u64),
         ..Line::default()
     }
+}
+
+/// The line of a table read by a key for each arm of an OR (anyof.rs).
+fn by_arms(sources: &Sources, j: usize, arms: &[super::Plan]) -> Line {
+    let t = &sources[j].def;
+    let used: Vec<(String, String)> = arms.iter().map(|a| {
+        let (_, name, parts) = keys(t).into_iter().find(|k| k.0 == a.index).unwrap();
+        let n = (a.score.0 + usize::from(a.score.1)).min(parts.len());
+        (name, parts[..n].iter().map(|p| part_len(t, p)).sum::<u32>().to_string())
+    }).collect();
+    let names: Vec<String> = used.iter().map(|u| u.0.clone()).collect();
+    let mut l = Line { table: Some(table_name(sources, j)), how: Some("range"), possible: names.clone(), key: Some(names.join(",")), key_len: Some(used.iter().map(|u| u.1.clone()).collect::<Vec<_>>().join(",")), ..Line::default() };
+    if arms.len() > 1 {
+        l.how = Some("index_merge");
+        l.extra.push(format!("Using union({})", names.join(",")));
+    }
+    l
 }
 
 /// How many places of the key are looked up (`merge_ranges` would make one
@@ -821,7 +849,7 @@ fn values(l: Line) -> Vec<Value> {
     let filtered = if l.filtered && l.rows.is_some() { Value::Float(100.0) } else { Value::Null };
     vec![
         Value::UInt(l.id.into()), Value::Text(l.kind), or(l.table), Value::Null, or(l.how.map(String::from)), list(l.possible, ","),
-        or(l.key), or(l.key_len.map(|n| n.to_string())), or(l.refs), l.rows.map_or(Value::Null, Value::UInt), filtered, list(l.extra, "; "),
+        or(l.key), or(l.key_len), or(l.refs), l.rows.map_or(Value::Null, Value::UInt), filtered, list(l.extra, "; "),
     ]
 }
 
@@ -927,6 +955,10 @@ mod tests {
             ("SELECT * FROM (SELECT x, MAX(id) m FROM a GROUP BY x) t JOIN a ON a.id = t.m", vec!["PRIMARY|<derived2>|ALL|-|-|-|-", "PRIMARY|a|eq_ref|PRIMARY|4|t.m|-", "DERIVED|a|ALL|-|-|-|Using temporary"]),
             ("SELECT id FROM a UNION SELECT g FROM b UNION ALL SELECT 1 ORDER BY 1", vec!["PRIMARY|a|ALL|-|-|-|-", "UNION|b|ALL|-|-|-|-", "UNION|-|-|-|-|-|No tables used", "UNION RESULT|<union1,2,3>|ALL|-|-|-|Using temporary; Using filesort"]),
             ("SELECT RANK() OVER (ORDER BY y) FROM a WHERE x = 1", vec!["SIMPLE|a|ref|kx|5|const|Using temporary; Using filesort"]),
+            ("SELECT * FROM a WHERE x = 1 OR x = 3", vec!["SIMPLE|a|range|kx|5|-|Using where"]),
+            ("SELECT * FROM a WHERE x = 1 OR u = 3 OR id = 4", vec!["SIMPLE|a|index_merge|kx,ku,PRIMARY|5,9,4|-|Using union(kx,ku,PRIMARY); Using where"]),
+            ("SELECT * FROM a WHERE x = 1 OR y = 3", vec!["SIMPLE|a|ALL|-|-|-|Using where"]),
+            ("DELETE FROM a WHERE x = 1 OR u = 3", vec!["DELETE|a|index_merge|kx,ku|5,9|-|Using union(kx,ku); Using where"]),
             ("UPDATE a SET y = (SELECT MAX(x) FROM b) WHERE id > 4", vec!["UPDATE|a|range|PRIMARY|4|-|Using where", "SUBQUERY|b|ALL|-|-|-|-"]),
             ("UPDATE a JOIN b ON b.g = a.id SET b.x = 1 WHERE a.id = 2", vec!["SIMPLE|a|const|PRIMARY|4|const|-", "UPDATE|b|ref|PRIMARY|4|app.a.id|-"]),
             ("DELETE FROM a WHERE u = 4", vec!["DELETE|a|const|ku|9|const|-"]),
@@ -979,7 +1011,7 @@ mod tests {
             seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
             (seed >> 33) as usize % to
         };
-        let (mut checked, mut nonempty, mut orders) = (0, 0, 0);
+        let (mut checked, mut nonempty, mut orders, mut merged) = (0, 0, 0, 0);
         for _ in 0..4000 {
             let tables: Vec<&str> = (0..1 + n(3)).map(|_| ["a", "b"][n(2)]).collect();
             let ints = |t: &str| if t == "a" { vec!["id", "x", "y", "u"] } else { vec!["g", "x"] };
@@ -1014,7 +1046,13 @@ mod tests {
                 let on: Vec<String> = (0..1 + n(2)).map(|_| cond(j, true, &mut n)).collect();
                 from += &format!(" {} {} t{} ON {}", ["JOIN", "LEFT JOIN"][n(2)], t, j, on.join(" AND "));
             }
-            let filter: Vec<String> = (0..n(3)).map(|_| { let j = n(tables.len()); cond(j, false, &mut n) }).collect();
+            let filter: Vec<String> = (0..n(3)).map(|_| {
+                let j = n(tables.len());
+                match n(3) {
+                    0 => format!("({} OR {})", cond(j, false, &mut n), cond(j, false, &mut n)),
+                    _ => cond(j, false, &mut n),
+                }
+            }).collect();
             let filter = if filter.is_empty() { String::new() } else { format!(" WHERE {}", filter.join(" AND ")) };
             let sql = match n(5) {
                 0 => format!("SELECT t0.x, MAX(t0.d) FROM {}{} GROUP BY t0.x ORDER BY t0.x", from, filter),
@@ -1051,7 +1089,17 @@ mod tests {
                     (0..8).for_each(|i| { told.insert((def.id, i)); });
                     continue;
                 }
-                let id = def.indexes.iter().find(|i| i.name == l[6]).map_or(0, |i| i.id);
+                let named = |k: &str| def.indexes.iter().find(|i| i.name == k).map_or(0, |i| i.id);
+                if l[4] == "index_merge" {
+                    merged += 1;
+                    let ids: Vec<_> = l[6].split(',').map(|k| (def.id, named(k))).collect();
+                    told.extend(ids.clone());
+                    if !tried {
+                        sure.extend(ids);
+                    }
+                    continue;
+                }
+                let id = named(&l[6]);
                 told.insert((def.id, id));
                 if l[11].contains("join buffer") {
                     // (Held from the second row before it on: the first is
@@ -1076,7 +1124,7 @@ mod tests {
             }
             checked += 1;
         }
-        assert!(checked == 4000 && nonempty > 800 && orders > 200, "{} of {}, {}", nonempty, checked, orders);
+        assert!(checked == 4000 && nonempty > 800 && orders > 200 && merged > 100, "{} of {}, {}, {}", nonempty, checked, orders, merged);
     }
 
     #[test]

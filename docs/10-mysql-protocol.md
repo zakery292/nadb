@@ -525,6 +525,10 @@ What to know when reading it:
   stands for a value of the outer row in a `DEPENDENT SUBQUERY`.
 - `key_len` counts the bytes MySQL would, so it tells how many parts of the
   key are used.
+- `index_merge`, `Using union(a,b)`: the arms of an OR are read each by its own
+  key (doc 08, "OR by keys"); `key` and `key_len` have one for each. If all use
+  the same key it is a `range`. Not told: that the table is read instead when
+  more keys are found than may be held.
 - `Using join buffer (hash join)`: the table is read once, from the second row
   before it on, and its rows are looked up in memory; `(Block Nested Loop)`:
   the same without a column to look up by. The first row may be looked up by

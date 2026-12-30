@@ -7,6 +7,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
+- [Fixed after 0.1.1](#fixed-after-011)
 - [Fixed in 0.1.1](#fixed-in-011)
 - [Fixed in 0.1.0, but older versions have them](#fixed-in-010)
 
@@ -206,6 +207,15 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
   title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
+
+## Fixed after 0.1.1
+
+- **Two conditions joined by `OR` read the whole table, even if each has a key.** So did `a = 1 OR a = 2`, a list of
+  pairs, and `at < x OR (at = x AND id < y)` with `ORDER BY at DESC LIMIT 20`. The answers were right, but the time grew with the
+  table: two ranges of the primary key took 2.6 seconds in 1.6 million rows, and an `UPDATE` locked every row. Now each arm is
+  read by its key ([doc 08](08-sql-and-restore.md)). In 0.1.0 and 0.1.1 write `IN` where it says the same, or one query for each
+  arm, put together with `UNION`. Still read whole: an arm without a key, or with `IS NULL`, `<>` or a function of the column.
+  [or-keys.js](../compat/or-keys.js) compares random conditions with the same table without keys and with MySQL.
 
 ## Fixed in 0.1.1
 

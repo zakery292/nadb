@@ -49,11 +49,15 @@ pub(super) fn walk(sink: &mut dyn Sink, sel: &Select, cat: &Catalog, rd: &dyn Re
                    sources: &Sources, columns: Vec<Column>, exprs: &[Expr], filter: &[Expr],
                    ordered: Option<(Plan, bool, u64)>) -> Result<ResultSet, String> {
     let t = &sources[0].def;
+    let mut any = None;
     let (index, ranges, back) = match ordered {
         Some((p, back, _)) => (p.index, p.ranges, back),
         None => match plan_worth(&sources[0], 0, filter, sources, &vec![None], rd, ctx) {
             Some(p) => (p.index, merge_ranges(&p.ranges), false),
-            None => (None, vec![(prefix(t.id, 0), prefix(t.id, 1))], false),
+            None => {
+                any = anyof::plan(&sources[0], 0, filter, sources, &vec![None], rd, ctx).map(|a| a.find(t, rd, ctx)).transpose()?.flatten();
+                (None, vec![(prefix(t.id, 0), prefix(t.id, 1))], false)
+            }
         },
     };
     let (pick, tested) = Pick::new(0, filter.iter(), sources, ctx);
@@ -63,32 +67,42 @@ pub(super) fn walk(sink: &mut dyn Sink, sel: &Select, cat: &Catalog, rd: &dyn Re
     sink.fields(&meta)?;
     let (mut skip, mut left) = (sel.offset, sel.limit.unwrap_or(u64::MAX));
     let mut row: Row = vec![None];
+    let mut give = |ctx: &mut Ctx, vals: Vec<Value>, left: &mut u64| {
+        row[0] = Some(vals.into());
+        for c in &filter[tested..] {
+            if !truthy(&eval(c, &|q, n| lookup(sources, &row, q, n), ctx)?) {
+                return Ok(true);
+            }
+        }
+        if skip > 0 {
+            skip -= 1;
+            return Ok(true);
+        }
+        let mut vals = exprs.iter().zip(&at).map(|(e, pos)| value_at(e, *pos, sources, &row, ctx)).collect::<Result<Vec<_>, _>>()?;
+        convert(&mut vals, &meta.columns, exprs, sources);
+        sink.row(vals)?;
+        *left -= 1;
+        Ok(*left != 0)
+    };
+    if let Some(found) = any {
+        if left > 0 {
+            found.one_by_one(t, &pick, rd, &mut |_, vals| {
+                ctx.more.go_on()?;
+                give(ctx, vals, &mut left)
+            })?;
+        }
+        return Ok(meta);
+    }
     for (mut lo, mut hi) in ranges {
         while lo < hi && left > 0 {
             ctx.more.go_on()?;
-            let size = left.saturating_add(skip).min(PAGE as u64) as usize;
+            let size = left.saturating_add(sel.offset).min(PAGE as u64) as usize;
             let (page, more) = rd.scan_page(&lo, &hi, size, back);
             // One secondary lookup at a time. Holding a page of large
             // primary values alongside the index can exceed the budget.
             for entry in &page {
                 ctx.more.go_on()?;
-                let go = visit_page(t, index, std::slice::from_ref(entry), &pick, rd, &mut 0, &mut |_, vals| {
-                    row[0] = Some(vals.into());
-                    for c in &filter[tested..] {
-                        if !truthy(&eval(c, &|q, n| lookup(sources, &row, q, n), ctx)?) {
-                            return Ok(true);
-                        }
-                    }
-                    if skip > 0 {
-                        skip -= 1;
-                        return Ok(true);
-                    }
-                    let mut vals = exprs.iter().zip(&at).map(|(e, pos)| value_at(e, *pos, sources, &row, ctx)).collect::<Result<Vec<_>, _>>()?;
-                    convert(&mut vals, &meta.columns, exprs, sources);
-                    sink.row(vals)?;
-                    left -= 1;
-                    Ok(left != 0)
-                })?;
+                let go = visit_page(t, index, std::slice::from_ref(entry), &pick, rd, &mut 0, &mut |_, vals| give(ctx, vals, &mut left))?;
                 if !go {
                     return Ok(meta);
                 }

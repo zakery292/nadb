@@ -103,6 +103,9 @@ jobs:
                 r=0
                 node compat/refusals.js 17720 3306 > out/refusals.txt 2> out/refusals.err || r=$?
                 [ $r -le $worst ] || worst=$r
+                r=0
+                node compat/or-keys.js 17720 3306 > out/or-keys.txt 2> out/or-keys.err || r=$?
+                [ $r -le $worst ] || worst=$r
               fi
               if [ $JOB = oneof ]; then
                 # (Older versions: shown only. What fails here is the target.)
