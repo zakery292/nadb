@@ -36,7 +36,7 @@ use crate::value::{row_decode, row_encode, Value};
 /// value, or an error, for the same row: `rules.txt` holds what they give,
 /// and its test fails where that changed and this did not. (No mark: 0.1.0,
 /// or older.)
-pub const RULES: u32 = 7;
+pub const RULES: u32 = 8;
 
 /// How long a table's mark is.
 pub(crate) const MARK: usize = 12;
@@ -388,6 +388,10 @@ mod tests {
             "IF(id % 2, i, s) IN ('', DATE'2024-05-06')",
             "GREATEST(d, j) BETWEEN 9.5 AND 'abc'",
             "GREATEST(d, j) BETWEEN COALESCE(m, s, s) AND en",
+            "GREATEST(d, CAST('7' AS JSON))",
+            "LEAST(d, 0x05)",
+            "d IN ('2024-05-00', '2024-01-01')",
+            "d BETWEEN s AND 20240101",
         ].map(String::from));
         all
     }

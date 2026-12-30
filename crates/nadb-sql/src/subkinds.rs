@@ -88,7 +88,7 @@ impl Marks<'_> {
                         return if *not { Expr::Unary("not", Box::new(any)) } else { any };
                     }
                 }
-                let mut all = self.compared_all(std::iter::once(&**x).chain(list), rows);
+                let mut all = self.compared_all(std::iter::once(&**x).chain(list), rows, matches!(&**x, Expr::Func(n, _) if n == "year"));
                 let x = all.remove(0);
                 Expr::In { e: Box::new(x), list: all, not: *not }
             }
@@ -119,11 +119,11 @@ impl Marks<'_> {
     }
 
     fn compared<const N: usize>(&self, all: [&Expr; N], rows: &Rows) -> [Expr; N] {
-        self.compared_all(all.into_iter(), rows).try_into().expect("as many")
+        self.compared_all(all.into_iter(), rows, false).try_into().expect("as many")
     }
 
     /// The sides of a comparison.
-    fn compared_all<'e>(&self, all: impl Iterator<Item = &'e Expr>, rows: &Rows) -> Vec<Expr> {
+    fn compared_all<'e>(&self, all: impl Iterator<Item = &'e Expr>, rows: &Rows, year_list: bool) -> Vec<Expr> {
         let all: Vec<&Expr> = all.collect();
         let types: Vec<Option<String>> = all
             .iter()
@@ -132,7 +132,9 @@ impl Marks<'_> {
         let column = all.iter().any(|x| matches!(x, Expr::Col(..)));
         let types: Vec<_> = types.into_iter().map(|t| if t.as_deref() == Some(WRITTEN) { (!column).then(|| TEXT.into()) } else { t }).collect();
         let dated = |(x, t): (&&Expr, &Option<String>)| date_kind(x, self.sources).is_some() || t.as_ref().is_some_and(|t| t != TEXT && t != NUMBER);
-        if !all.iter().zip(&types).any(dated) || all.iter().any(|x| is_json(x, self.sources)) {
+        // YEAR's list comparison needs to distinguish a scalar
+        // string from an exact number before the marks are removed.
+        if !year_list && !all.iter().zip(&types).any(dated) || all.iter().any(|x| is_json(x, self.sources)) {
             return all.into_iter().cloned().collect();
         }
         all.into_iter()

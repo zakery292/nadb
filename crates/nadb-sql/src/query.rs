@@ -2897,6 +2897,14 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                 let column = matches!(&e, Expr::Func(_, a) if matches!(a.first(), Some(Expr::Col(..))));
                 e = fit(if column { e } else { Expr::Func(crate::dates::TIME_TODAY.into(), vec![e]) }, &k)?;
                 (lo, hi) = (end(lo)?, end(hi)?);
+            } else if is_time(&e) && ((subkinds::told(&lo) == Some(Kind::Date) && strict::number(&hi, sources))
+                || (subkinds::told(&hi) == Some(Kind::Date) && strict::number(&lo, sources))) {
+                // A scalar DATE is midnight when the opposite bound is
+                // numeric. Preserve NULL for an empty scalar result.
+                let clock = |x| if subkinds::told(&x) == Some(Kind::Date) {
+                    time_us(Expr::Func(crate::dates::MIDNIGHT.into(), vec![x]))
+                } else { time_us(x) };
+                (e, lo, hi) = (time_us(e), clock(lo), clock(hi));
             } else if is_time(&e) || is_time(&lo) && is_time(&hi) {
                 if let Some(all) = as_times([&e, &lo, &hi].into_iter(), sources) {
                     [e, lo, hi] = all.try_into().expect("three");
@@ -3003,7 +3011,18 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                     }
                 }
                 let strict = matches!(e, Expr::Col(..)) && STRICT_WRITE.get();
-                list = list.into_iter().map(|x| bound(x, &k, strict).map_err(|m| compared_with(&e, m))).collect::<Result<_, _>>()?;
+                // A temporal list compares partial days in their own place.
+                // The column's write restrictions apply to the stored row.
+                let temporal = !list.iter().any(is_number);
+                list = list.into_iter().map(|x| {
+                    if let (true, Expr::Lit(Lit::Str(s))) = (temporal, &x) {
+                        let fsp = if let Kind::DateTime { fsp } = k { Some(fsp) } else { None };
+                        if let Some(t) = crate::dates::partial_day(s, fsp) {
+                            return Ok(Expr::Lit(Lit::Str(t)));
+                        }
+                    }
+                    bound(x, &k, strict).map_err(|m| compared_with(&e, m))
+                }).collect::<Result<_, _>>()?;
             }
             Expr::In { e: Box::new(e), list, not: *not }
         }
@@ -3070,6 +3089,28 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                 // error, P335.)
                 if let Some(k) = kind(&args[0]) {
                     args[1] = fit_as(args[1].clone(), &k, true).map_err(|e| compared_with(&args[0], e))?;
+                }
+            }
+            // A binary or JSON constant beside a DATE is converted to
+            // a day. A JSON column retains its per-row comparison type.
+            if matches!(n.as_str(), "greatest" | "least") {
+                let raw = |x: &Expr| match x {
+                    Expr::Func(f, a) if f == jsonfn::JSON_TEXT => a.first().and_then(kind),
+                    _ => kind(x),
+                };
+                if args.iter().any(|x| raw(x) == Some(Kind::Date))
+                    && args.iter().any(|x| raw(x).is_none())
+                    && args.iter().all(|x| raw(x) == Some(Kind::Date) || crate::binfn::is_hex(x)
+                        || matches!(x, Expr::Func(f, _) if f == jsonfn::JSON_TEXT && strict::constant(x))) {
+                    let binary = args.iter().any(crate::binfn::is_hex);
+                    for x in &mut args {
+                        if let Expr::Func(f, a) = x {
+                            if f == jsonfn::JSON_TEXT { *x = a.remove(0); }
+                        }
+                    }
+                    let op = if n == "greatest" { crate::dates::GREATEST_DAY } else { crate::dates::LEAST_DAY };
+                    let best = Expr::Func(op.into(), args);
+                    return Ok(if binary { Expr::Cast { e: Box::new(best), ty: "binary".into() } } else { best });
                 }
             }
             // One of several: each as the type of the whole.
@@ -9795,6 +9836,58 @@ mod tests {
         db.s.lax = false;
         assert!(db.err("DELETE FROM r WHERE d BETWEEN s AND '2024-05-00'").contains("Incorrect datetime value"));
         assert_eq!(db.q("SELECT id FROM r ORDER BY id"), "1, 2");
+    }
+
+    #[test]
+    fn a_date_extreme_distinguishes_a_document_constant_from_a_column() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE, j JSON)");
+        db.ok("INSERT INTO r VALUES(1,'2024-01-02','7'),(2,NULL,'7')");
+        assert_eq!(db.q("SELECT GREATEST(d,CAST('7' AS JSON)), GREATEST(d,j) FROM r ORDER BY id"),
+            "16383-15-31|2024-01-02, NULL|NULL");
+        assert_eq!(db.q("SELECT HEX(LEAST(d,0x05)) FROM r ORDER BY id"), "323032342D30312D3032, NULL");
+        assert!(db.err("DELETE FROM r WHERE LEAST(d,0x05)").contains("incorrect date"));
+        assert_eq!(db.q("SELECT id FROM r ORDER BY id"), "1, 2");
+    }
+
+    #[test]
+    fn strings_in_a_year_list_do_not_take_a_numeric_prefix() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE, s VARCHAR(20))");
+        db.ok("INSERT INTO r VALUES(1,'2024-01-01','2024-01-01')");
+        assert_eq!(db.ok("DELETE FROM r WHERE YEAR(d) IN ('2024-01-01','2024-05-05')").affected, 0);
+        assert!(db.err("DELETE FROM r WHERE YEAR(d) IN (s,'2024-05-05')").contains("Truncated incorrect DOUBLE"));
+        assert_eq!(db.ok("DELETE FROM r WHERE YEAR(d) IN ('2024','2023')").affected, 1);
+    }
+
+    #[test]
+    fn a_partial_day_in_a_list_is_distinct_from_the_zero_date() {
+        let mut db = crate::testkit::Db::new();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.lax = true;
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE, s VARCHAR(20))");
+        db.ok("INSERT INTO r VALUES(1,'2024-01-02','2024-01-02'),(2,'2024-05-00','2024-05-00'),(3,'0000-00-00','')");
+        for n in ["240101", "20240101", "20240101000000", "20240101101112"] {
+            assert_eq!(db.q(&format!("SELECT id FROM r WHERE d BETWEEN s AND {n} ORDER BY id")), "3");
+        }
+        db.s.modes = crate::session::mode_bits(crate::session::DEFAULT_SQL_MODE);
+        db.s.lax = false;
+        assert_eq!(db.ok("DELETE FROM r WHERE d IN ('2024-05-00','2024-00-31')").affected, 1);
+        assert_eq!(db.q("SELECT id FROM r ORDER BY id"), "1, 3");
+    }
+
+    #[test]
+    fn a_scalar_day_is_midnight_in_a_numeric_time_range() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY, tm TIME)");
+        db.ok("CREATE TABLE o(d DATE)");
+        db.ok("INSERT INTO r VALUES(1,'00:00:00'),(2,'10:11:12')");
+        let sql = "DELETE FROM r WHERE tm BETWEEN (SELECT d FROM o) AND 5";
+        assert_eq!(db.ok(sql).affected, 0);
+        db.ok("INSERT INTO o VALUES('2024-01-01')");
+        assert_eq!(db.ok("DELETE FROM r WHERE tm BETWEEN 5 AND (SELECT d FROM o)").affected, 0);
+        assert_eq!(db.ok(sql).affected, 1);
+        assert_eq!(db.q("SELECT id FROM r"), "2");
     }
 
     #[test]

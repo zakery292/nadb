@@ -800,6 +800,8 @@ pub fn cast_time(v: &Value, fsp: u8) -> Value {
 pub const TIME_US: &str = "as time";
 pub const TIME_BACK: &str = "time text";
 pub const GREATEST_DATE: &str = "greatest by date";
+pub const LEAST_DAY: &str = "least calendar day";
+pub const GREATEST_DAY: &str = "greatest calendar day";
 pub const TIME_NUM: &str = "time number";
 /// The same where only an integer will do: rounded to a second first, as a
 /// time is (10:11:59.6 is 101200, not 101160).
@@ -872,15 +874,30 @@ pub const STRICT_DAY: &str = "strict day";
 pub const DAY_OR_NULL: &str = "day or null";
 pub const STRICT: &str = "strict";
 
-/// MySQL compares a converted range bound with the packed number of
-/// the stored date when a text column keeps the comparison numeric.
+/// A partial date can be compared in an IN list even when the
+/// connection would reject it as a new stored value.
+pub(crate) fn partial_day(s: &str, fsp: Option<u8>) -> Option<String> {
+    let (x, complete) = Dt::parse_all(s)?;
+    if !complete || x.m != 0 && x.d != 0 || x.y == 0 && x.m == 0 && x.d == 0 {
+        return None;
+    }
+    Some(if fsp.is_none() && x.t == 0 { x.date() } else {
+        Dt { timed: true, fsp: x.fsp.max(fsp.unwrap_or(0) as usize), ..x }.text()
+    })
+}
+
+/// In a numeric range with a text column a DATE constant contributes
+/// YYYYMMDD. DATETIME still uses its packed representation.
 pub(crate) fn packed_bound(n: &str, datetime: bool) -> Option<i64> {
     let d = Dt::parse(&crate::value::parse_number(n)?)?;
     d.days()?;
+    if !datetime {
+        return Some(d.y * 10_000 + d.m * 100 + d.d);
+    }
     let day = (d.y * 13 + d.m) << 5 | d.d;
-    let sec = if datetime { d.t / 1_000_000 } else { 0 };
+    let sec = d.t / 1_000_000;
     let clock = ((sec / 3600) << 12) | ((sec / 60 % 60) << 6) | (sec % 60);
-    Some((day << 17 | clock) << 24 | if datetime { d.t % 1_000_000 } else { 0 })
+    Some((day << 17 | clock) << 24 | (d.t % 1_000_000))
 }
 
 /// Has a number the shape of a date (MySQL takes 20260231 here, not 5)?

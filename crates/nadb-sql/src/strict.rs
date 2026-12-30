@@ -69,7 +69,7 @@ pub(super) fn truth(e: Expr, sources: &Sources) -> Expr {
 
 /// A constant expression may be stored in a field for the comparison.
 /// A variable and a subquery that reads another table are row inputs.
-fn constant(x: &Expr) -> bool {
+pub(super) fn constant(x: &Expr) -> bool {
     let mut fixed = true;
     walk(scalar(x).unwrap_or(x), &mut |e| {
         fixed &= !matches!(e, Expr::Col(..) | Expr::Subquery(_) | Expr::Star)

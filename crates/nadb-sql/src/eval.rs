@@ -1337,6 +1337,31 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
         // Only what is asked for is worked out: IF(n = 0, 0, a / n) divides
         // by no zero.
         // Texts are compared under the collation of the columns among them.
+        Expr::Func(name, args) if matches!(name.as_str(), crate::dates::LEAST_DAY | crate::dates::GREATEST_DAY) => {
+            // A failed conversion sets every packed DATE bit. Compare
+            // the calendar fields before formatting the five-digit year.
+            let greatest = name == crate::dates::GREATEST_DAY;
+            let mut best: Option<String> = None;
+            for arg in args {
+                let v = ev(arg, ctx)?;
+                let Some(t) = v.to_text() else { return Ok(Value::Null) };
+                let mut day = match crate::dates::fit(&v, None).or_else(|| crate::dates::partial_day(&t, None)) {
+                    Some(mut s) => { s.truncate(10); s }
+                    None => {
+                        if matches!(v, Value::Json(_)) && crate::query::STRICT_WRITE.get() {
+                            return Err("Invalid JSON value for CAST to DATE".into());
+                        }
+                        ctx.more.warn(1292, format!("Truncated incorrect date value: '{}'", crate::warn::shown(&t)));
+                        "16383-15-31".into()
+                    }
+                };
+                if let Some(prev) = best {
+                    if ((prev.len(), &prev) > (day.len(), &day)) == greatest { day = prev; }
+                }
+                best = Some(day);
+            }
+            best.map_or(Value::Null, Value::Text)
+        }
         Expr::Func(name, args) if name == crate::dates::GREATEST_DATE => {
             let mut best = (String::new(), Value::Null);
             for arg in args {
