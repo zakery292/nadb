@@ -940,9 +940,6 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
                 (Ty::Text | Ty::Date, Sent::Int | Sent::Dec | Sent::Double, At::Among | At::Branch | At::Value) if params[i].beside && types[i] == params[i].ty => types[i],
                 // (COALESCE(date, ?): a number before does not make the text after it one.)
                 (Ty::Int | Ty::Dec | Ty::Double, Sent::Text, At::Among | At::Branch) if params[i].beside && matches!(params[i].ty, Ty::Date | Ty::DateTime | Ty::Time) => if params[i].ty == Ty::Date { Ty::Text } else { params[i].ty },
-                // A number sent in place of the inferred JSON branch
-                // changes the type kept for later text and NULL values.
-                (Ty::Json, Sent::Int | Sent::Dec | Sent::Double, At::Branch) if params[i].beside => natural(sent[i], types[i]),
                 (Ty::Int | Ty::Dec, Sent::Double, _) if params[i].year => Ty::Double,
                 // (A number with a point has been one of an INT's kind before.)
                 (Ty::Dec, Sent::Double, _) if params[i].ty == Ty::Int && becomes(Ty::Int, sent[i], &vals[i]) == Ty::Int => Ty::Dec,
@@ -1078,11 +1075,10 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
     let text = matches!(sent, Sent::Text | Sent::Bytes);
     let temporal = |t: Ty| matches!(t, Ty::Date | Ty::DateTime | Ty::Time);
     let cast = |n: &str, digits: u8| format!("CAST({} AS DECIMAL(65,{}))", n, digits);
-    // A text marker taking the type of a JSON branch is parsed as
-    // a document. Leaving it quoted would make this a mixed string
-    // result and request a DOUBLE from each selected document.
+    // A bound string beside JSON remains text. Keep its type explicit
+    // so the comparison cannot mistake it for a literal in the SQL.
     if ty == Ty::Json && at == At::Branch && p.beside && sent == Sent::Text {
-        return format!("CAST({} AS JSON)", lit);
+        return format!("CAST({} AS CHAR)", lit);
     }
     if at == At::Column {
         // As it is sent. (A date in a number is its digits, a Buffer its text.)
@@ -1678,27 +1674,24 @@ mod tests {
     }
 
     #[test]
-    fn a_text_marker_beside_json_is_a_document_in_case() {
+    fn a_text_marker_beside_json_stays_text() {
         let db = db();
         db.ok(r#"INSERT INTO pt (id,i,j) VALUES (1,1,'0'),(2,2,'"x"'),(3,1,'[1]'),(4,2,'7'),(5,1,NULL),(6,2,'"7"')"#);
-        let sql = "UPDATE pt SET u=1 WHERE CASE i WHEN 1 THEN ? WHEN 2 THEN j END=7e0";
-        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
-        let mut held = None;
-        // A literal makes this a mixed CASE. Reading the selected
-        // document as a DOUBLE fails before the UPDATE can change data.
-        assert!(db.err(&sql.replace('?', "'0'")).contains("Invalid JSON value for CAST to DOUBLE"));
-        assert_eq!(db.q("SELECT COUNT(*) FROM pt WHERE u=1"), "0");
-        for (lit, ids) in [("'0'", "4"), ("'7'", "1, 3, 4, 5"), (r#"'"7"'"#, "4")] {
-            let arg = write(&params, &mut held, &[Sent::Text], &[lit.into()], false).remove(0);
-            db.ok(&sql.replace('?', &arg));
-            assert_eq!(db.q("SELECT id FROM pt WHERE u=1 ORDER BY id"), ids);
-            db.ok("UPDATE pt SET u=NULL");
+        for value in ["CASE i WHEN 1 THEN ? WHEN 2 THEN j END", "IF(i=1,?,j)"] {
+            let sql = format!("UPDATE pt SET u=1 WHERE {value}=7e0");
+            assert!(db.err(&sql.replace('?', "'0'")).contains("Invalid JSON value for CAST to DOUBLE"));
+            assert_eq!(db.q("SELECT COUNT(*) FROM pt WHERE u=1"), "0");
+            let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+            let mut held = None;
+            for (lit, ids) in [("'0'", "4"), ("'7'", "1, 3, 4, 5")] {
+                let arg = write(&params, &mut held, &[Sent::Text], &[lit.into()], false).remove(0);
+                db.ok(&sql.replace('?', &arg));
+                assert_eq!(db.q("SELECT id FROM pt WHERE u=1 ORDER BY id"), ids);
+                db.ok("UPDATE pt SET u=NULL");
+            }
+            let sql = format!("SELECT id FROM pt WHERE {value} NOT LIKE 'x%' ORDER BY id");
+            assert_eq!(run(&db, &sql, &mut None, &[(Sent::Text, "'x'")]), "2, 4, 6");
         }
-        for (sent, lit) in [(Sent::Double, "7"), (Sent::Null, "NULL"), (Sent::Text, "'0'")] {
-            let arg = write(&params, &mut held, &[sent], &[lit.into()], false).remove(0);
-            assert!(db.err(&sql.replace('?', &arg)).contains("Invalid JSON value for CAST to DOUBLE"));
-        }
-        assert_eq!(db.q("SELECT COUNT(*) FROM pt WHERE u=1"), "0");
     }
 
     #[test]

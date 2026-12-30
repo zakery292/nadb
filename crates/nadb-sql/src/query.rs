@@ -2113,19 +2113,22 @@ fn json_in(e: &Expr, sources: &Sources) -> Expr {
     let list = |es: &[&Expr]| es.iter().any(|e| json(e));
     // In numeric context a selected JSON arm is converted directly.
     // Converting it to text first loses strict error 3156.
+    let literal_text = |v: &Expr| matches!(v, Expr::Lit(Lit::Str(_)));
     let numeric_branch = |x: &Expr, comparison: bool| {
         let value = |v: &Expr| if json(v) { wrap(crate::eval::JSON_DOUBLE, col(v)) }
             else if date_kind(v, sources).is_some() { moment_number(col(v), sources, crate::dates::TIME_NUM) }
             else { col(v) };
         match x {
             Expr::Case { operand, arms, otherwise } if
-                comparison && arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).any(json)
+                comparison && arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).any(literal_text)
+                    && arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).any(json)
                 || arms.iter().any(|(_, v)| json(v)) && arms.iter().any(|(_, v)| date_kind(v, sources).is_some()) => Expr::Case {
                 operand: operand.as_ref().map(|o| bx(o)),
                 arms: arms.iter().map(|(w, v)| (col(w), value(v))).collect(),
                 otherwise: otherwise.as_ref().map(|v| Box::new(value(v))),
             },
-            Expr::Func(n, a) if n == "if" && a.len() == 3 && a[1..].iter().any(json) && (comparison || a[1..].iter().any(|v| matches!(v, Expr::Func(f, _) if f == crate::eval::SET_NUMBER || f == crate::eval::ENUM_NUMBER))) =>
+            Expr::Func(n, a) if n == "if" && a.len() == 3 && a[1..].iter().any(json) && (comparison && a[1..].iter().any(literal_text)
+                || a[1..].iter().any(|v| matches!(v, Expr::Func(f, _) if f == crate::eval::SET_NUMBER || f == crate::eval::ENUM_NUMBER))) =>
                 Expr::Func(n.clone(), vec![col(&a[0]), value(&a[1]), value(&a[2])]),
             _ => json_in(x, sources),
         }
@@ -2142,8 +2145,9 @@ fn json_in(e: &Expr, sources: &Sources) -> Expr {
                     (operand(a), operand(b))
                 }
                 "=" | "<=>" | "<>" | "!=" | "<" | "<=" | ">" | ">=" => {
-                    // Mixed CASE and IF supply the selected branch's
-                    // number directly, including JSON strings.
+                    // A literal text beside JSON requests the selected
+                    // branch's number directly. Bound text keeps the
+                    // ordinary mixed string result.
                     let read = |x, other| if num_kind(other, sources).is_some() && date_kind(other, sources).is_none() {
                         numeric_branch(x, true)
                     } else { col(x) };
