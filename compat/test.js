@@ -913,3 +913,61 @@ test('a second newly wrong cell in the same SELECT row fails replay', async () =
   assert.equal((await ranked(old, next, mysql, sql)).length, 1);
   assert.deepStrictEqual(await ranked(next, old, mysql, sql), []);
 });
+
+test('restoring deleted rows may shift intact neighbours but cannot hide a lost ID or inversion', async () => {
+  const data = ids => ({ ...rows(ids.map(id => [id, 1 + (id - 1) % 2, 0])), names:['id','g','o'] });
+  const sql = 'lax: DELETE FROM oo WHERE g=1; SELECT * FROM oo ORDER BY id';
+  const m = data([1,2,3,4,5,6]);
+  const worse = async (a,b) => (await ranked(data(a), data(b), m, sql)).length;
+  assert.equal(await worse([3,4], [2,3,4,6]), 0);
+  assert.equal(await worse([1,2,3], [2,1,3]), 1);
+  assert.equal(await worse([4], [1,3,5]), 1);
+  assert.equal(await worse([1,4,5], [1,2,4,5]), 0);
+  assert.equal(await worse([1,3], [2,1,3]), 0);
+});
+
+test('a newly reversed common pair fails even when every position was wrong', async () => {
+  const data = ids => ({ ...rows(ids.map(id => [id])), names:['id'] });
+  const m = data([1,2,3,4]);
+  const run = async (a,b) => (await ranked(data(a),data(b),m,'SELECT id FROM t ORDER BY id')).length;
+  assert.equal(await run([4,3,2,1],[3,4,1,2]),0);
+  assert.equal(await run([3,4,1,2],[4,3,2,1]),1);
+});
+
+test('order without keys protects every shared pair, including duplicate occurrences', async () => {
+  const data = ids => rows(ids.map(id => [id, id%2]));
+  const run = async (a,b,m) => (await ranked(data(a),data(b),data(m),'SELECT x,g FROM t ORDER BY x')).length;
+  assert.equal(await run([3,4],[2,3,4,6],[1,2,3,4,5,6]),0);
+  assert.equal(await run([2,3],[1,3,2],[1,2,3,4]),1);
+  assert.equal(await run([2,1,3],[1,3,2],[1,2,3,4]),1);
+  assert.equal(await run([1,2,1],[1,1,2],[1,2,1,3]),1);
+  assert.equal(await run([1,2],[2,1,2],[1,2,2,3]),1);
+  assert.equal(await run([2,1,3,4],[1,2,4,3],[1,2,3,4]),1);
+});
+
+test('keyed order checks only new pair reversals across all four-ID permutations', () => {
+  const { assess } = require('./lib/severity');
+  const data = ids => ({ ...rows(ids.map(id => [id])), names:['id'] });
+  const permutations = ids => ids.length ? ids.flatMap(id =>
+    permutations(ids.filter(k => k !== id)).map(rest => [id,...rest])) : [[]];
+  const ids = [1,2,3,4], orders = permutations(ids);
+  for (const old of orders) for (const next of orders) {
+    const expected = old.some((i,p) => old.slice(p+1).some(j => i < j && next.indexOf(i) > next.indexOf(j)));
+    assert.equal(assess(data(old),data(next),data(ids),'SELECT id FROM t ORDER BY id').worse, expected);
+  }
+});
+
+test('group order retains each good pair despite missing, extra or duplicate rows', async () => {
+  const sql = 'SELECT COUNT(*), MIN(id) FROM oo GROUP BY g ORDER BY 2';
+  const packet = (ids,key) => ({ ...rows(ids.map(id => [1,id])), names: key ? ['id','id'] : ['COUNT(*)','MIN(id)'] });
+  for (const [a,b,m,key] of [
+    [[2,1,3,4],[1,2,4,3],[1,2,3,4,5],false],
+    [[2,1,3,4,9],[1,2,4,3,9],[1,2,3,4],false],
+    [[2,1,3,4],[1,2,4,3],[1,2,3,4,5],true],
+    [[1,1,2,3],[1,2,1,3],[1,1,2,3,4],false],
+  ]) {
+    const args = [packet(a,key),packet(b,key),packet(m,key),sql];
+    assert.equal(require('./lib/severity').assess(...args).worse,true);
+    assert.equal((await ranked(...args)).length,1);
+  }
+});

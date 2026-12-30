@@ -48,7 +48,6 @@ function byKey(a, b, key, score) {
   matched.forEach((id, i) => {
     if (id !== ordered[i]) {
       score.outOfOrder++;
-      score.damage.push('misplaced ' + id);
     }
   });
 }
@@ -97,15 +96,19 @@ function anonymous(a, b, score) {
   return exact;
 }
 
-function rankRows(a, b, sql, write, score) {
+function rowKey(b, write) {
   const width = write ? 1 : b.names[0] !== 'id' ? 0 : b.names[1] === 'id' ? 2 : 1;
   const key = row => JSON.stringify(row.slice(0, width).map(v => v === null ? null : String(v)));
-  const keyed = width && new Set(b.rows.map(key)).size === b.rows.length;
+  return width && new Set(b.rows.map(key)).size === b.rows.length ? key : null;
+}
+
+function rankRows(a, b, sql, write, score) {
+  const key = rowKey(b, write);
   const ordered = /\bORDER\s+BY\b/i.test(sql);
   for (let i = 0; i < Math.max(a.types.length, b.types.length); i++) {
     if (a.types[i] !== b.types[i]) score.damage.push('type ' + i);
   }
-  if (keyed) byKey(a, b, key, score);
+  if (key) byKey(a, b, key, score);
   else {
     const exact = anonymous(a, b, score);
     if (!ordered && !score.wrong && !score.missing && !score.extra && a.names.length === b.names.length) {
@@ -113,15 +116,31 @@ function rankRows(a, b, sql, write, score) {
       score.level = Number(score.kind !== 'equal');
     }
   }
-  if (ordered) for (const [i, row] of b.rows.entries()) {
-    // At an absent position every cell is already missing. Filling
-    // it can never introduce a newly incorrect cell at that position.
-    const label = 'position ' + i;
-    if (!a.rows[i]) {
-      for (let col = 0; col < row.length; col++) {
-        score.damage.push('changed ' + label + '.' + col, 'wrong ' + label + '.' + col);
-      }
-    } else cells(a, a.rows[i], b, row, label, score);
+}
+
+// Map the first occurrence of an anonymous row to the first matching
+// reference row, the second to the second, and so on. Restoring a row
+// can shift its neighbours without reversing any shared pair.
+function protectOrder(old, candidate, mysql, sql, write, before, after) {
+  if (!mysql.rows || !old.rows || !candidate.rows || (!before.level && !after.level)) return;
+  const key = rowKey(mysql, write);
+  if (!key && !/\bORDER\s+BY\b/i.test(sql)) return;
+  const positions = a => {
+    const map = new Map();
+    a.rows.forEach((row, at) => {
+      const id = key ? key(row) : mysql.rows.findIndex((ref, i) => !map.has(i) &&
+        mysql.names.every((_, col) => cellDifference(a, row, mysql, ref, col) !== 'wrong'));
+      if (id !== -1 && !map.has(id)) map.set(id, at);
+    });
+    return map;
+  };
+  const x = positions(old), y = positions(candidate);
+  const ids = key ? mysql.rows.map(key) : [...mysql.rows.keys()];
+  const common = ids.filter(id => x.has(id) && y.has(id));
+  for (const [i, left] of common.entries()) for (const right of common.slice(i + 1)) {
+    const pair = 'reversed ' + left + ' ' + right;
+    if (x.get(left) > x.get(right)) before.damage.push(pair);
+    if (y.get(left) > y.get(right)) after.damage.push(pair);
   }
 }
 
@@ -149,7 +168,6 @@ function rank({ answer: a, mysql: b, difference: d, sql, write = false }) {
   } else {
     // ONEOF projects unique id, (id,id) on joins, or aggregates.
     // Its full table reads after UPDATE/DELETE have id in column zero.
-    write ||= /\b(?:UPDATE|DELETE)\b[^;]*;\s*SELECT \* FROM/i.test(sql);
     rankRows(a, b, sql, write, score);
   }
   return score;
@@ -165,14 +183,16 @@ function worse(before, after) {
     if (!remaining.get(id)) return true;
     remaining.set(id, remaining.get(id) - 1);
   }
-  return ['wrong', 'extra', 'missing', 'outOfOrder', 'affected', 'changed'].some(k => (after[k] || 0) > (before[k] || 0));
+  return ['wrong', 'extra', 'missing', 'affected', 'changed'].some(k => (after[k] || 0) > (before[k] || 0));
 }
 
 // All three stages compare the same two ranks, always with the same
 // reference. A single regression is enough, even in an improved case.
 function assess(old, candidate, mysql, sql = '', write = false) {
+  write ||= /\b(?:UPDATE|DELETE)\b[^;]*;\s*SELECT \* FROM/i.test(sql);
   const measure = answer => rank({ answer, mysql, sql, write, difference: compare(answer, mysql) });
   const before = measure(old), after = measure(candidate);
+  protectOrder(old, candidate, mysql, sql, write, before, after);
   return { before, after, worse: worse(before, after), better: worse(after, before) };
 }
 
