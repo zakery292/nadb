@@ -39,7 +39,7 @@ MySQL 9.7.4 was asked after these three were written down, and gives the same ro
 Rows 1, 3 and 5 have the same value, so no rule can take one and leave another. What MySQL finds depends on whether a row with the
 BIT branch was read before. With `CAST('2024-05-06' AS DATE)` in place of the constant it has the right rows in any order.
 
-nadb: 0.1.0 took rows 1, 3, 5 (2 missing), also in a write. Now it refuses; the answer itself is still to be built.
+nadb: 0.1.0 took rows 1, 3, 5 (2 missing), also in a write. Then it refused; since 30 December 2026 it gives the expected rows in all 15 ways.
 
 ### The least that shows it
 
