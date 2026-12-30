@@ -174,7 +174,7 @@ undo it, and the same by hand with `nadb install`:
 
 ## Running
 
-**On the shared dev box, always run under a resource limit.** An unbounded run used up all memory on 2026-12-26.
+**Run the tests under a resource limit** on a machine that does other work too: without one they can use up all its memory.
 
 ```bash
 LIM="systemd-run --user --scope -q -p MemoryMax=3G -p MemorySwapMax=0 -p CPUQuota=300%"
@@ -279,34 +279,28 @@ in-memory reference. Cluster: 400k writes at 28k/s with flushes and
 compactions; `kill -9` of all three nodes; both data nodes return identical
 scans at the same index before and after.
 
-## Status of the replication core (2026-12-28)
+## Keeping copies on several machines: what works (0.1.2)
 
-- Core: election, replication, the three durability levels, the witness (receives only entries already flushed on the Peacekeeper), and amnesia-safe recovery (a data node that crashed does not vote until it has caught up, or until f+1 healthy peers have set its voting bar; a witness and a node that was stopped cleanly vote at once).
-- Simulator: random faults plus targeted scenarios (cut off the Peacekeeper; amnesia: a follower lags, another crashes with memory-only acks, the Peacekeeper is cut off; and Raft figure 8). Protocol knobs (batch size, timeouts) vary per seed.
-- **Planted bugs: not all are caught.** The nine written by hand (`scripts/mutants.sh`) are, two of them only in 1–2 of 1,000 seeds.
-  Of 40 put in at random places of the core, the answer path and the log on 29 December 2026, 27 mattered: the tests of the
-  crates and the simulator caught 20 and missed 7. One of the seven would have lost a confirmed write when the Peacekeeper
-  changes. They were planted, they are not in nadb; the missing tests are being written. This says how much our tests see, and it
-  was measured without the tests on real servers.
-- Bugs found by the simulator, all fixed: duplicated refusals caused unbounded resends; Peacekeeper–witness empty-Append ping-pong; a checker false positive (a cut-off old Peacekeeper may still ack `fast` writes, which its level allows to be lost).
-- Log compaction and snapshot transfer (doc 07 §6): segmented log with a durable base; a wiped follower copies the Peacekeeper's state (2.1 GB in 3 minutes across machines, no elections) and catches up.
-- Since then: pre-vote, flow control, a stall fault in the simulator, the storage engine (doc 07), SQL tables and the reference application restore (doc 08: 113 of 113 dev tables restored on three machines, Peacekeeper killed mid-load without loss).
-- `nadb check` tells what of a MySQL database would have to change before it can move here (doc 12): it runs the dump, migrations and a query log on a nadb of its own and names file, line and reason.
-- Everything else, and what is not built: `docs/ROADMAP.md`.
+- **One machine leads and orders all writes.** If it dies, another takes over by itself. Leading and answering need a majority of the machines.
+- **Three levels of safety for each write:** `fast`, `default` and `instant` ([doc 02](docs/02-write-path.md)).
+- **A small extra machine without data (a witness)** can give the deciding vote, so two machines with data are enough.
+- **No old answers:** a machine that was cut off or frozen must prove that it still leads before it answers ([doc 16](docs/16-read-lease.md), with its limits).
+- **A machine that lost its files** gets a whole copy from the leader and catches up.
+- **After several failures at once** `nadb status` says why nobody leads, and `nadb go-on` shows what would be lost by going on without a machine.
+- **Not yet:** adding or removing a machine while the cluster runs.
 
-## Scale-out path (how far one cluster goes)
+**How well do our own tests see faults?** On 29 December 2026 we put 40 faults into the code on purpose. 27 of them mattered; our tests caught 20 and
+missed 7, one of which would have lost a confirmed write. (They were never in a version that anybody got.) Tests have been added since; we have
+not measured it again. Jepsen's tests, above, were not part of that count.
 
-One cluster is one replicated log, so all its writes are ordered by one
-Peacekeeper on one machine: tens of thousands of statements per second
-today, an estimated 100–300 k small writes/s once tuned. That is far above
-what the reference application writes. Beyond it, in order of cost:
+## How far can it grow?
 
-1. **Faster single group**: group many statements per log entry, pipeline
-   instead of one statement at a time.
-2. **One group per database** (doc 03): each database has its own
-   Peacekeeper, placed on different machines, so total writes grow with
-   the number of machines. A single table still lives on one machine.
-3. **Ranges: one table split across many groups** (the CockroachDB / TiKV
-   model). The only way to millions of writes per second into one table;
-   needs transactions across groups. Years of work; nothing built so far
-   blocks it (a group is an instance of the core).
+All writes go through one machine, so one cluster writes as fast as that machine can. Adding machines makes it safer, not faster at writing.
+
+| Step | State |
+|---|---|
+| Make the single leader faster | Being worked on |
+| A leader for each database, on different machines | Designed ([doc 03](docs/03-placement.md)), not built |
+| One table spread over many machines, as in TiDB or CockroachDB | Not planned soon: years of work |
+
+If you need that today, use one of those. What is done and what is next: [the roadmap](docs/ROADMAP.md).
