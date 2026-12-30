@@ -12,7 +12,7 @@ Measured against MySQL 9.7.4 ([the decision](00-testing-charter.md), 30 December
 3. AI-generated queries that nobody would write are [a question, not a benchmark](../compat/AI-GENERATED-QUERIES.md). Changes aim not to make
    their number worse; no single one of them is worked on.
 
-## After 0.1.1, not in a release
+## Now: 0.1.2
 
 A strict `UPDATE` or `DELETE` is refused if a value bound beside a date or time column is no date or time. This refuses more than MySQL: a
 write is not guessed. A date and time that ends in `Z` or ` UTC` is taken beside one value, and refused in `BETWEEN`, a list of several and
@@ -20,7 +20,7 @@ the `ON` of an outer join. As in MySQL, one text compared with a `DECIMAL` colum
 subquery's own `WHERE` is not checked. Rows changed or removed that
 MySQL 9.7.4 keeps, strict mode, measured on one machine on 30 December 2026:
 
-| | Tested | 0.1.1 | now | refused though MySQL runs it: 0.1.1 | now |
+| | Tested | 0.1.1 | 0.1.2 | refused though MySQL runs it: 0.1.1 | 0.1.2 |
 |---|---:|---:|---:|---:|---:|
 | `compat/bound-refusals.js`, WHERE | 12,768 | 1,644 | **0** | 1,373 | 2,272 |
 | the same values in the ON of a join | 21,888 | 4,206 | **12** | 2,144 | 3,408 |
@@ -33,7 +33,7 @@ a LEFT JOIN, `NOT BETWEEN` with NULL). Most of the 581 compare two columns, comp
 **The public SQL suite** (`sqllogictest`) is now the SQL test that counts; the AI-generated lists on
 this page are [no benchmark](../compat/AI-GENERATED-QUERIES.md). Repaired by it: `NOT BETWEEN` with a NULL end missed rows, and `SUM(ALL x)` was refused.
 
-## Now: 0.1.1
+## Before: 0.1.1
 
 A strict `UPDATE` or `DELETE` with a value its date or time column cannot take is refused, as in MySQL. Before, it ran.
 

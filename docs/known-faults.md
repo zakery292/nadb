@@ -7,6 +7,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
+- [Fixed in 0.1.2](#fixed-in-012)
 - [Fixed in 0.1.1](#fixed-in-011)
 - [Fixed in 0.1.0, but older versions have them](#fixed-in-010)
 
@@ -90,9 +91,9 @@ Measured against MySQL 9.7.4 with conditions chosen to be difficult. The counts 
 many statements of a program are wrong. Before a `DELETE` with such a condition, run it as a `SELECT` or on a copy.
 
 - **0.1.1 and older: a prepared `DELETE` or `UPDATE` with a value that is no date or time, bound beside a date or time column, can
-  change rows where MySQL refuses.** After 0.1.1 it is refused (1292) by the node that receives it, counts in [STATUS](STATUS.md). Still
+  change rows where MySQL refuses.** Since 0.1.2 it is refused (1292) by the node that receives it, counts in [STATUS](STATUS.md). Still
   open: values beside a `YEAR` column, in lists and ranges with a second column, and computed ones.
-- **On purpose stricter than MySQL, after 0.1.1:** such a bound value is refused also where MySQL takes it: `2024-02-31`, `2024-05-06x`,
+- **On purpose stricter than MySQL, since 0.1.2:** such a bound value is refused also where MySQL takes it: `2024-02-31`, `2024-05-06x`,
   a number that is no date, `2024-05-06T09:30:00` with a small `t`, `2024-05-06Z` without a time, and also if no row would be reached.
   A date and time in UTC (`2024-05-06T09:30:00.000Z`, `2024-05-06 09:30:00Z`, `2024-05-06 09:30:00 UTC`) is taken beside one value,
   in `WHERE` and in the `ON` of an inner join. In a list of several, in `BETWEEN` and in the `ON` of an outer join it is refused, as
@@ -215,6 +216,15 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
   title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
+
+## Fixed in 0.1.2
+
+- **Two conditions joined by `OR` read the whole table, even if each has a key.** So did `a = 1 OR a = 2`, a list of
+  pairs, and `at < x OR (at = x AND id < y)` with `ORDER BY at DESC LIMIT 20`. The answers were right, but the time grew with the
+  table: two ranges of the primary key took 2.6 seconds in 1.6 million rows, and an `UPDATE` locked every row. Now each arm is
+  read by its key ([doc 08](08-sql-and-restore.md)). In 0.1.0 and 0.1.1 write `IN` where it says the same, or one query for each
+  arm, put together with `UNION`. Still read whole: an arm without a key, or with `IS NULL`, `<>` or a function of the column.
+  [or-keys.js](../compat/or-keys.js) compares random conditions with the same table without keys and with MySQL.
 
 ## Fixed in 0.1.1
 

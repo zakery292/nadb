@@ -163,6 +163,37 @@ refused (doc 11 section 7).
   and date columns order this way; ordering by text sorts. Not used with
   GROUP BY or DISTINCT. Otherwise every match is read, and only the
   best LIMIT + OFFSET rows (at most about twice that) are held.
+- **OR by keys** (`anyof.rs`). If no one key serves the WHERE but one serves
+  each arm of an OR (with what is ANDed to it), the arms are read by their
+  keys: `a = 1 OR b = 2`, `a IN (..) OR s LIKE 'x%'`, a list of pairs,
+  `(dev = 'A' AND ts < ..) OR (dev = 'B' AND ts < ..)`. Arms on the primary key
+  become ranges of the table. Of other keys the primary keys found are put
+  together, sorted, each once, and the rows read in the order of the table,
+  so the answer and what a LIMIT keeps are those of the full read. In a time
+  zone that changes its clocks, a `TIMESTAMP` in the key has a different order
+  by the clock than as stored (UTC): the arms' ranges are then not put
+  together, and the primary keys found are sorted and each taken once, by the
+  clock, also for a primary key; a LIMIT without ORDER BY may then keep other
+  rows than the full read, each still fitting the WHERE. The whole
+  WHERE is checked on every row. An arm without a column (`? IS NULL OR
+  a = ?`) is worked out first. The table is read as before if one arm has no
+  key (`IS NULL`, `<>`, a function of the column), beyond 2,000 arms or a
+  bound on what planning costs (what is ANDed to the OR is worked out once for
+  all arms, and a list of over 1,000 values narrows no key), if the
+  keys found would take more than 16 MiB, or if they would find too much: over
+  a twelfth of the table in a plain read, a quarter by the primary key, a
+  third where what is read is locked or noted for COMMIT. A strict write
+  does it only if every condition is `column op constant` (or `IN`,
+  `BETWEEN`, `IS NULL`), so that a row that must refuse the write is still
+  reached. `UPDATE` and `DELETE` lock the ranges of the arms and the rows
+  found, not the table.
+- **A cursor with OR**: `at < x OR (at = x AND id < y) ORDER BY at DESC, id DESC
+  LIMIT 20`. All arms together bound `at`, so the key is walked from `x` and
+  stops at the LIMIT (without an `=` before it only for a LIMIT + OFFSET up to
+  1,000).
+- A joined table is read by an OR for each row before it (`ON t.a = s.x OR
+  t.b = s.y`) if it is longer than some 300 kB and no one key serves it. A
+  first table of at most 200 rows is then not turned round.
 - A WHERE no key can narrow reads every row, but copies few: conditions of
   the form `column op constant` (also `IN`, `BETWEEN`, `IS [NOT] NULL`) are
   tested on the stored bytes, up to the first condition that is anything
@@ -272,7 +303,8 @@ refused (doc 11 section 7).
   nothing, unless a clause has a function or a subquery (they run, as they
   may be errors) or the FROM has a derived table (it is still built).
 - **Planner** (simple, honest): primary-key or index point/range when the
-  `WHERE` allows it, otherwise a full scan. `EXPLAIN` tells which (doc 10).
+  `WHERE` allows it, one for each arm of an OR (see "OR by keys"), otherwise a
+  full scan. `EXPLAIN` tells which (doc 10).
 - **Access**: `nadb sql` (native protocol) for loading and tests first;
   the MySQL wire protocol (doc 10), so the `mysql` client, mysqldump replay and
   the reference application services' drivers connect unchanged. Grants and policies (doc 06)

@@ -1,7 +1,7 @@
 # nadb — Not Another Database (experimental)
 
 A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
-speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.1, experimental.
+speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.2, experimental.
 
 [![Public SQL suite: the result of the last nightly run](https://raw.githubusercontent.com/zakery292/nadb/results/public-suite.svg)](https://github.com/zakery292/nadb/actions/workflows/check.yml)
 
@@ -53,7 +53,7 @@ this is not a review by the Jepsen company.**
 | Version | Date | Runs | Confirmed writes | Lost | Old answers |
 |---|---|---:|---:|---:|---:|
 | 0.1.0 | 29 December 2026 | 56 | 566,035 | **0** | **0** |
-| 0.1.2 | before its release | | | | |
+| 0.1.2 | to follow: the first run on GitHub | | | | |
 
 - At the isolation level `REPEATABLE READ` six runs failed Jepsen's check. MySQL 8.0 fails the same checks: that level promises less than its name says.
 - In one run two nodes refused to start right after they were killed. The test now waits for the old process to end; the table has the repeat, which passed.
@@ -84,14 +84,15 @@ reads everything, passwords for the console included (docs/06, part 6).
 
 ## Known faults
 
+**Fixed in 0.1.2:** a prepared `UPDATE` or `DELETE` given a value that is no date or time is refused instead of run; `NOT BETWEEN` with a `NULL` end missed rows; `OR` of
+several ranges of a key reads by the key instead of the whole table ([list](docs/known-faults.md#fixed-in-012)).
 **Fixed in 0.1.1:** many strict writes that MySQL refuses because a value is no date or time ran and removed rows ([list](docs/known-faults.md#fixed-in-011)).
 **Fixed in 0.1.0**, so upgrade from anything older: confirmed writes could be lost when a node's files were damaged or gone; a former leader
 could answer with old data; prepared statements could write other rows after a table was changed; `nadb restore` could run pieces of a dump.
 
 **Still open, the ones to know before you try it:**
 
-- **Prepared** `DELETE` and `UPDATE` statements given a value that is no date or time can change rows where MySQL refuses. Written into the
-  SQL such a value is refused, except when it is worked out or stands in a list with a column.
+- A strict `UPDATE` or `DELETE` can still run where MySQL refuses if the bad date is worked out, stands in a list with a column, or in a subquery's own `WHERE`.
 - `BETWEEN` and `IN` of a date with a number, a time of day or `NULL` can still answer differently. Compare dates with dates, written
   as `'2024-01-31'`.
 - At `default`, two crashes within moments can cost the last confirmed writes. With two data nodes and a witness, erasing the sole

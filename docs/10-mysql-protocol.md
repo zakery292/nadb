@@ -525,6 +525,10 @@ What to know when reading it:
   stands for a value of the outer row in a `DEPENDENT SUBQUERY`.
 - `key_len` counts the bytes MySQL would, so it tells how many parts of the
   key are used.
+- `index_merge`, `Using union(a,b)`: the arms of an OR are read each by its own
+  key (doc 08, "OR by keys"); `key` and `key_len` have one for each. If all use
+  the same key it is a `range`. Not told: that the table is read instead when
+  more keys are found than may be held.
 - `Using join buffer (hash join)`: the table is read once, from the second row
   before it on, and its rows are looked up in memory; `(Block Nested Loop)`:
   the same without a column to look up by. The first row may be looked up by
@@ -722,7 +726,8 @@ it is the default: nadb would forget it.
 - **sql_select_limit** cuts a SELECT without a LIMIT of its own, and the lists
   of SHOW; not the SELECT of an INSERT or CREATE TABLE.
 - **sql_safe_updates**: an UPDATE or DELETE without LIMIT that finds its rows by
-  no key is 1175. One of joined tables is then refused (1235).
+  no key, or by a key for each arm of an OR (as MySQL), is 1175. One of joined
+  tables is then refused (1235).
 - **lc_time_names** (MySQL's 111 locales, by name or number; 1649),
   **default_week_format**, **div_precision_increment** (0 to 30),
   **cte_max_recursion_depth** (3636) and **insert_id** (for the next INSERT that

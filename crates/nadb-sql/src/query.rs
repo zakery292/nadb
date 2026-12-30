@@ -66,6 +66,8 @@ use members::Answer;
 pub(crate) use join::may_fail;
 #[path = "policy.rs"]
 pub mod policy;
+#[path = "anyof.rs"]
+mod anyof;
 use join::{cell, cell_of, join_rows, value_at, Cells};
 
 /// One column of a result.
@@ -4415,6 +4417,13 @@ fn same_expr(e: &Expr, g: &Expr, col: &dyn Fn(Option<&str>, &str, &str) -> bool)
 }
 
 fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &mut Ctx) -> HashMap<usize, Vec<Cond>> {
+    conditions_of(si, conds.iter().chain(sources[si].policy.iter().flatten()), sources, bound, false, ctx)
+}
+
+/// `arm`: they are of an arm of an OR. There two TIMESTAMPs are equal by the
+/// clock (moments.rs tells the hours apart only where all must be true), so
+/// a key looks for both moments of a time that is there twice.
+fn conditions_of<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &Sources, bound: &Row, arm: bool, ctx: &mut Ctx) -> HashMap<usize, Vec<Cond>> {
     let mut by_col: HashMap<usize, Vec<Cond>> = HashMap::new();
     // (RAND() and UUID() have another value for each row: no key.)
     let known = |e: &Expr| join::pure(e) && refs(e, sources).is_some_and(|r| r.iter().all(|&x| x < si));
@@ -4435,7 +4444,7 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
         walk(e, &mut |x| of_row |= matches!(x, Expr::Col(..)));
         if of_row { of(ctx) } else { ahead(ctx, of) }.ok()
     };
-    for c in conds.iter().chain(sources[si].policy.iter().flatten()) {
+    for c in conds {
         match c {
             Expr::Binary(op, a, b) if matches!(op.as_str(), "=" | "<" | "<=" | ">" | ">=") => {
                 let (col, other, flip) = match (colof(a), colof(b)) {
@@ -4449,7 +4458,7 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                     continue;
                 }
                 // (In a key a TIMESTAMP finds its own moment.)
-                let own = if op == "=" && sources[si].def.columns[col].stamp { crate::zone::sought(other, &look) } else { None };
+                let own = if op == "=" && !arm && sources[si].def.columns[col].stamp { crate::zone::sought(other, &look) } else { None };
                 // (One that is there twice, found by what is no TIMESTAMP,
                 // is both; a range goes to the later: P286, P302.)
                 let twice = own.is_none() && sources[si].def.columns[col].stamp && crate::zone::named();
@@ -5922,6 +5931,7 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
         return None;
     }
     let (start, end) = match plan_worth(src, 0, filter, sources, &vec![None], rd, ctx) {
+        None if anyof::serves(sources, filter, rd, ctx) => return None,
         None => (prefix(src.def.id, 0), prefix(src.def.id, 1)),
         Some(p) if p.index.is_none() => match &merge_ranges(&p.ranges)[..] {
             [(a, b)] => (a.clone(), b.clone()),
@@ -7422,6 +7432,9 @@ impl Reader for Derived<'_> {
     fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
         if derived_key(s) { None } else { self.base.about(s, e) }
     }
+    fn rough(&self, s: &[u8], e: &[u8]) -> Option<u64> {
+        if derived_key(s) { None } else { self.base.rough(s, e) }
+    }
     fn visit_where(&self, s: &[u8], e: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         if derived_key(s) {
             self.visit(s, e, &mut |k, v| !keep(v) || f(k, v))
@@ -8343,7 +8356,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             })
             .collect();
         if let Some(order) = order {
-            let by_col = conditions(0, &filter, &sources, &vec![None], ctx);
+            let mut by_col = conditions(0, &filter, &sources, &vec![None], ctx);
             let usual = plan_from(&src.def, &by_col);
             // A wider primary scan can replace a sort only if the plans
             // differ in cost alone. A truncated text key can select a
@@ -8354,7 +8367,25 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                 .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
                 .or_else(|| sink.as_ref().filter(|_| !prefix && !usual.as_ref().is_some_and(|p| finds_few(&src.def, p, rd))).and_then(|_| ordered_plan(&src.def, &by_col, &order, true, None, rd)))
                 .map(|(p, back)| (p, back, w));
+            // (With what the arms of an OR bound together, if that is better.)
+            let hull = if prefix { Vec::new() } else { anyof::hull(&filter, &sources, ctx) };
+            if !hull.is_empty() {
+                hull.into_iter().for_each(|(c, x)| by_col.entry(c).or_default().push(x));
+                let usual = plan_from(&src.def, &by_col);
+                ordered = ordered_plan(&src.def, &by_col, &order, true, usual.as_ref(), rd)
+                    .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
+                    .filter(|(p, _)| p.score.1 && (p.score.0 > 0 || w <= PAGE as u64) && ordered.as_ref().is_none_or(|(o, ..)| p.score > o.score))
+                    .map(|(p, back)| (p, back, w))
+                    .or(ordered);
+            }
+            // (A walk along the rows themselves, past those no arm finds.)
+            if ordered.as_ref().is_some_and(|(p, ..)| p.index.is_none() && p.score == (0, false, false)) && anyof::sooner(src, &filter, &sources, w, rd, ctx) {
+                ordered = None;
+            }
         }
+    }
+    if let (false, false, [src], Some(w), true) = (grouped, sel.distinct, &sources[..], want, sel.order_by.is_empty()) {
+        ordered = anyof::along(src, &filter, &sources, w, rd, ctx).filter(|_| plan_worth(src, 0, &filter, &sources, &vec![None], rd, ctx).is_none()).map(|p| (p, false, w));
     }
     if let Some(sink) = sink.filter(|_| sel.order_by.is_empty() || ordered.is_some()) {
         return stream::walk(sink, sel, cat, rd, ctx, &sources, cols, &exprs, &filter, ordered);
@@ -9344,14 +9375,16 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
         return Ok((def, Vec::new()));
     }
     let plan = plan_for(&sources[0], 0, &conds, &sources, &vec![None], ctx);
-    if s.safe_updates && limit.is_none() && plan.is_none() {
+    let any = if plan.is_none() { anyof::plan(&sources[0], 0, &conds, &sources, &vec![None], rd, ctx) } else { None };
+    if s.safe_updates && limit.is_none() && plan.is_none() && !any.as_ref().is_some_and(|a| a.arms.len() == 1) {
         return Err(UNSAFE.into());
     }
     let mut out: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)> = Vec::new();
     let mut err = None;
     let early = order_by.is_empty();
     let (pick, tested) = Pick::new(0, conds.iter(), &sources, ctx);
-    scan_rows(&sources[0].def, plan.as_ref(), &pick, rd, &mut |pk, vals| {
+    let found = any.map(|a| a.find(&sources[0].def, rd, ctx)).transpose()?.flatten();
+    anyof::read(&sources[0].def, plan.as_ref(), found.as_ref(), &pick, rd, &mut |pk, vals| {
         let row: Row = vec![Some(vals.into())];
         let r = (|| -> Result<Option<Vec<Value>>, String> {
             for c in &conds[tested..] {
@@ -9915,8 +9948,18 @@ fn few_keys(f: &Expr, sources: &Sources) -> bool {
 }
 
 /// A write, or a read that locks, of one table and nothing else: how much it
-/// reads is not known. What waits (SLEEP) is none.
+/// reads is not known. What waits (SLEEP) is none, nor what is long to plan
+/// and to check on each row (anyof.rs): it is not for the event loop.
 pub fn is_plain_write(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
+    let filter = match st {
+        Stmt::Select(sel) => &sel.filter,
+        Stmt::Update(u) => &u.filter,
+        Stmt::Delete(d) => &d.filter,
+        _ => &None,
+    };
+    if filter.as_ref().is_some_and(anyof::long) {
+        return false;
+    }
     let (table, exprs) = match st {
         Stmt::Select(sel) => {
             let Some(from) = &sel.from else { return false };

@@ -644,6 +644,12 @@ impl Reader for Local<'_> {
             Some(_) => self.rd.about(&self.of.bound(start), &self.of.bound(end)),
         }
     }
+    fn rough(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        match self.of.table(start) {
+            None => self.rd.rough(start, end),
+            Some(_) => self.rd.rough(&self.of.bound(start), &self.of.bound(end)),
+        }
+    }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.rd.count(&self.of.bound(start), &self.of.bound(end))
     }

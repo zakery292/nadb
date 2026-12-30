@@ -582,6 +582,11 @@ pub trait Reader {
     fn about(&self, _start: &[u8], _end: &[u8]) -> Option<u64> {
         None
     }
+    /// `about`, also of a reader that records: what the store below holds,
+    /// without what the transaction has written itself.
+    fn rough(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        self.about(start, end)
+    }
     /// How many keys are in [start, end). Readers over a store walk the
     /// keys; others page through `scan` (so overlays see their own writes
     /// and record what they read).
