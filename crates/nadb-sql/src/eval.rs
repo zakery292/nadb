@@ -1345,7 +1345,8 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             for arg in args {
                 let v = ev(arg, ctx)?;
                 let Some(t) = v.to_text() else { return Ok(Value::Null) };
-                let mut day = match crate::dates::fit(&v, None).or_else(|| crate::dates::partial_day(&t, None)) {
+                let valid = (t != "0").then(|| crate::dates::fit(&v, None)).flatten();
+                let mut day = match valid.or_else(|| crate::dates::partial_day(&t, None)) {
                     Some(mut s) => { s.truncate(10); s }
                     None => {
                         if matches!(v, Value::Json(_)) && crate::query::STRICT_WRITE.get() {

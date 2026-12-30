@@ -858,13 +858,18 @@ fn a_day(v: &Value) -> Option<i64> {
 pub const FIT: &str = "as date";
 /// The third argument of FIT distinguishes a text bound from a stored date.
 pub const RANGE_TEXT: &str = "text in a range";
-/// Packed TIME uses six bits each for minutes and seconds and 24
-/// low bits for microseconds.
-pub(crate) fn packed_clock(s: &str) -> Option<(i64, String)> {
+/// A day literal converted to the precision of a TIME column.
+pub(crate) fn clock_of_day(s: &str, fsp: u8) -> Option<String> {
     let t = Dt::parse_all(s)?.0.t;
-    let seconds = t / 1_000_000;
-    let hms = ((seconds / 3600) << 12) | ((seconds / 60 % 60) << 6) | (seconds % 60);
-    Some(((hms << 24) + t % 1_000_000, time_text(t, 6)))
+    Some(time_text(round_us(t, fsp), fsp.into()))
+}
+
+/// A decimal supplies its own scale, an approximate number six places.
+pub(crate) fn fractional_moment(num: &str) -> Option<String> {
+    let n = num.parse::<f64>().ok()?;
+    if !(0.0 < n && n < 1.0) { return None; }
+    let fsp = if num.contains(['E', 'e']) { 6 } else { num.split_once('.')?.1.len().min(6) };
+    Some(Dt { y: 0, m: 0, d: 0, t: (n * 1_000_000.0).round() as i64, timed: true, fsp }.text())
 }
 
 pub const RANGE_MOMENT: &str = "range moment";
@@ -949,7 +954,11 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         // (With a second argument: query::time_only.)
         TIME_US if a.len() > 1 => {
             let dated = text(0).is_some_and(|t| t.contains('-') && Dt::parse_all(&t).is_some());
-            return Some(Ok(if arg(0).is_null() { Value::Null } else { Value::Int(time_all(arg(0)).filter(|t| t.2 && !dated).map_or(i64::MIN, |t| t.0)) }));
+            let t = time_all(arg(0)).filter(|t| t.2 && !dated);
+            if t.is_none() && !dated && !arg(0).is_null() && text(1).as_deref() == Some(STRICT) {
+                return Some(Err(format!("Truncated incorrect time value: '{}'", text(0).unwrap_or_default())));
+            }
+            return Some(Ok(if arg(0).is_null() { Value::Null } else { Value::Int(t.map_or(i64::MIN, |t| t.0)) }));
         }
         TIME_US => return Some(Ok(int(time_of(arg(0)).map(|t| t.0)))),
         TIME_BACK => return Some(Ok(txt(arg(0).as_i128().map(|t| time_text(t as i64, arg(1).as_i128().unwrap_or(0) as usize))))),
@@ -1010,6 +1019,11 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         let mut d = if how == RANGE_MOMENT && text(0).as_deref() == Some("00:00:00") {
             Some(zero_date(fsp))
         } else { fit(arg(0), fsp) };
+        // A fractional DATETIME extremum may have a zero date
+        // with a nonzero time. Retain its microseconds.
+        if d.is_none() && fsp.is_some() && text(0).is_some_and(|t| t.starts_with("0000-00-00 00:00:00.")) {
+            d = Dt::parse(arg(0)).map(|x| Dt { timed: true, fsp: x.fsp.max(fsp.unwrap_or(0) as usize), ..x }.text());
+        }
         if d.is_none() && (how == RANGE_MOMENT || how == RANGE_TEXT && crate::rare::zeros() & crate::session::ZERO_IN_DATE != 0) {
             // A partial day already present in a column retains its place
             // in the range, even under a stricter connection mode.

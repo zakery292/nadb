@@ -530,8 +530,11 @@ impl Infer<'_> {
         if let Expr::Lit(Lit::Null) = e {
             return Ty::Bytes;
         }
-        if let Some(k) = date_kind(e, of) {
-            return column_ty(&k);
+        // A computed temporal NULLIF supplies text when deriving
+        // a parameter type. Direct DATETIME list markers are handled
+        // by the list once its other members are known.
+        if !matches!(e, Expr::Func(n, _) if n == "nullif") {
+            if let Some(k) = date_kind(e, of) { return column_ty(&k); }
         }
         if is_json(e, of) {
             return Ty::Json;
@@ -729,6 +732,15 @@ impl Infer<'_> {
                     return Expr::In { e: e.clone(), list: Vec::new(), not: *not };
                 }
                 let mut x = self.together(&std::iter::once(&**e).chain(list).collect::<Vec<_>>(), Ty::Text, At::Compare, of);
+                // A DATETIME NULLIF gives a direct list marker its
+                // DATETIME type. Invalid text casts to NULL in a permissive
+                // statement and warns in a strict write. DATE differs.
+                if matches!(e.as_ref(), Expr::Func(n, a) if n == "nullif" && a.len() == 2
+                    && !Self::open(&a[0]) && self.ty(&a[0], of) == Ty::DateTime) {
+                    for i in list.iter().filter_map(marked) {
+                        if let Some(p) = self.out.get_mut(i) { p.ty = Ty::DateTime; }
+                    }
+                }
                 // A direct marker beside a JSON arm is a document even
                 // in a list with more than one comparison type. After a
                 // numeric bind, a mixed list reads each operand in order.
@@ -1726,6 +1738,21 @@ mod tests {
         let arg = write(&params, &mut None, &[Sent::Text], &["'x'".into()], false).remove(0);
         assert!(db.err(&sql.replace('?', &arg)).contains("Invalid JSON text in argument"));
         assert_eq!(db.q("SELECT id FROM pt WHERE u=0 ORDER BY id"), "1, 4");
+    }
+
+    #[test]
+    fn a_datetime_nullif_gives_a_list_marker_its_type() {
+        let mut db = db();
+        db.ok("INSERT INTO pt(id,ts,j,s) VALUES (1,'2024-05-06','0','abc'),(2,'2024-05-07','7','x')");
+        let sql = "DELETE FROM pt WHERE NULLIF(ts,j) NOT IN (?,s)";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        let arg = write(&params, &mut None, &[Sent::Text], &["''".into()], false).remove(0);
+        let stmt = sql.replace('?', &arg);
+        assert!(db.run(&stmt).is_err());
+        db.s.lax = true;
+        db.s.modes = crate::session::mode_bits("");
+        assert_eq!(db.ok(&stmt).affected, 0);
+        assert_eq!(db.q("SELECT id FROM pt ORDER BY id"), "1, 2");
     }
 
     #[test]
