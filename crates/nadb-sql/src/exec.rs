@@ -3564,6 +3564,43 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
+    fn json_in_a_case_compared_to_a_number_checks_the_selected_document() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY,g INT,j JSON,mark INT)").unwrap();
+        run(&db, r#"INSERT INTO t VALUES (1,1,'0',0),(2,2,'"x"',0),(3,1,'[1]',0),(4,2,'7',0),(5,1,NULL,0),(6,2,'"7"',0)"#).unwrap();
+        let value = "CASE g WHEN 1 THEN '0' WHEN 2 THEN j END";
+        for condition in [format!("{value}=7e0"), format!("7e0={value}")] {
+            let sql = format!("UPDATE t SET mark=mark+1 WHERE {condition}");
+            let err = run(&db, &sql).unwrap_err();
+            assert!(err.contains("Invalid JSON value for CAST to DOUBLE"), "{sql}: {err}");
+        }
+        assert!(rows(&db, "SELECT id FROM t WHERE mark<>0").is_empty());
+        // Neither the invalid document in row 2 nor the unused branch
+        // in row 3 is read when the predicate rules it out.
+        run(&db, &format!("UPDATE t SET mark=1 WHERE id>=3 AND {value}=7e0")).unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM t WHERE mark=1 ORDER BY id"), [["4"],["6"]]);
+        run(&db, &format!("UPDATE t SET mark=2 WHERE {value}='7'")).unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM t WHERE mark=2"), [["4"]]);
+    }
+
+    #[test]
+    fn a_case_condition_reads_only_the_selected_column_as_a_number() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY,g INT,x VARCHAR(20),e ENUM('x','0','abc'),mark INT)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,1,'x','0',0),(2,2,'0','x',0),(3,1,NULL,'abc',0),(4,2,'7',NULL,0),(5,1,'abc','0',0),(6,2,'10','x',0)").unwrap();
+        for condition in ["CASE WHEN g=1 THEN x WHEN id>4 THEN x ELSE e END", "CASE g WHEN 1 THEN x WHEN 2 THEN e END"] {
+            assert_eq!(rows(&db, &format!("SELECT id FROM t WHERE {condition} ORDER BY id")), [["2"], ["6"]]);
+            for write in ["UPDATE t SET mark=1 WHERE", "DELETE FROM t WHERE NOT"] {
+                let sql = format!("{write} {condition}");
+                let err = run(&db, &sql).unwrap_err();
+                assert!(err.contains("DOUBLE"), "{sql}: {err}");
+            }
+        }
+        run(&db, "UPDATE t SET mark=1 WHERE id=2 AND CASE WHEN g=1 THEN x ELSE e END").unwrap();
+        assert_eq!(rows(&db, "SELECT id,mark FROM t ORDER BY id"), [["1","0"],["2","1"],["3","0"],["4","0"],["5","0"],["6","0"]]);
+    }
+
+    #[test]
     fn mixed_probe_keeps_a_strict_day_conversion_on_both_sides() {
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY,g INT,m DATETIME,d DATE,mark INT)").unwrap();

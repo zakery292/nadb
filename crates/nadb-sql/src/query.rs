@@ -2113,17 +2113,19 @@ fn json_in(e: &Expr, sources: &Sources) -> Expr {
     let list = |es: &[&Expr]| es.iter().any(|e| json(e));
     // In numeric context a selected JSON arm is converted directly.
     // Converting it to text first loses strict error 3156.
-    let numeric_branch = |x: &Expr| {
+    let numeric_branch = |x: &Expr, comparison: bool| {
         let value = |v: &Expr| if json(v) { wrap(crate::eval::JSON_DOUBLE, col(v)) }
             else if date_kind(v, sources).is_some() { moment_number(col(v), sources, crate::dates::TIME_NUM) }
             else { col(v) };
         match x {
-            Expr::Case { operand, arms, otherwise } if arms.iter().any(|(_, v)| json(v)) && arms.iter().any(|(_, v)| date_kind(v, sources).is_some()) => Expr::Case {
+            Expr::Case { operand, arms, otherwise } if
+                comparison && arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).any(json)
+                || arms.iter().any(|(_, v)| json(v)) && arms.iter().any(|(_, v)| date_kind(v, sources).is_some()) => Expr::Case {
                 operand: operand.as_ref().map(|o| bx(o)),
                 arms: arms.iter().map(|(w, v)| (col(w), value(v))).collect(),
                 otherwise: otherwise.as_ref().map(|v| Box::new(value(v))),
             },
-            Expr::Func(n, a) if n == "if" && a.len() == 3 && a[1..].iter().any(json) && a[1..].iter().any(|v| matches!(v, Expr::Func(f, _) if f == crate::eval::SET_NUMBER || f == crate::eval::ENUM_NUMBER)) =>
+            Expr::Func(n, a) if n == "if" && a.len() == 3 && a[1..].iter().any(json) && (comparison || a[1..].iter().any(|v| matches!(v, Expr::Func(f, _) if f == crate::eval::SET_NUMBER || f == crate::eval::ENUM_NUMBER))) =>
                 Expr::Func(n.clone(), vec![col(&a[0]), value(&a[1]), value(&a[2])]),
             _ => json_in(x, sources),
         }
@@ -2139,6 +2141,14 @@ fn json_in(e: &Expr, sources: &Sources) -> Expr {
                     } else { val(x) };
                     (operand(a), operand(b))
                 }
+                "=" | "<=>" | "<>" | "!=" | "<" | "<=" | ">" | ">=" => {
+                    // Mixed CASE and IF supply the selected branch's
+                    // number directly, including JSON strings.
+                    let read = |x, other| if num_kind(other, sources).is_some() && date_kind(other, sources).is_none() {
+                        numeric_branch(x, true)
+                    } else { col(x) };
+                    (read(a, b), read(b, a))
+                }
                 _ => (col(a), col(b)),
             };
             Expr::Binary(o.clone(), Box::new(a), Box::new(b))
@@ -2146,7 +2156,7 @@ fn json_in(e: &Expr, sources: &Sources) -> Expr {
         Expr::Unary(o, a) => Expr::Unary(o, Box::new(col(a))),
         Expr::In { e, list: l, not } if json(e) || list(&l.iter().collect::<Vec<_>>()) => Expr::In { e: Box::new(val(e)), list: l.iter().map(val).collect(), not: *not },
         Expr::In { e, list, not } if num_kind(e, sources).is_some() && date_kind(e, sources).is_none() && list.iter().any(|x| matches!(x, Expr::Func(n, _) if n == crate::eval::ENUM_NUMBER || n == crate::eval::SET_NUMBER)) =>
-            Expr::In { e: bx(e), list: list.iter().map(numeric_branch).collect(), not: *not },
+            Expr::In { e: bx(e), list: list.iter().map(|x| numeric_branch(x, false)).collect(), not: *not },
         Expr::In { e, list, not } => Expr::In { e: bx(e), list: list.iter().map(|x| json_in(x, sources)).collect(), not: *not },
         Expr::Between { e, lo, hi, not } if date_kind(e, sources).is_some() && list(&[lo, hi])
             && [lo, hi].iter().any(|x| matches!(x.as_ref(), Expr::Func(n, a) if n == "greatest" && a.iter().any(json) && a.iter().any(|v| date_kind(v, sources).is_some()))) => {
@@ -2155,7 +2165,7 @@ fn json_in(e: &Expr, sources: &Sources) -> Expr {
         }
         Expr::Between { e, lo, hi, not } if num_kind(e, sources).is_some() && date_kind(e, sources).is_none()
             && !list(&[e, lo, hi]) && [lo, hi].iter().any(|x| date_kind(x, sources).is_some()) =>
-            Expr::Between { e: bx(e), lo: Box::new(numeric_branch(lo)), hi: Box::new(numeric_branch(hi)), not: *not },
+            Expr::Between { e: bx(e), lo: Box::new(numeric_branch(lo, false)), hi: Box::new(numeric_branch(hi, false)), not: *not },
         Expr::Between { e, lo, hi, not } if list(&[e, lo, hi])
             && [e, lo, hi].iter().any(|x| date_kind(x, sources).is_some())
             && [e, lo, hi].iter().any(|x| !json(x) && num_kind(x, sources).is_some()) => {
@@ -2343,7 +2353,29 @@ fn typed(e: &Expr, sources: &Sources, condition: bool) -> Result<Expr, String> {
     let e = bits_of(e, sources)?;
     // (WHERE tm: a condition is a number that is not 0.)
     let e = if condition { moment_number(e, sources, crate::dates::TIME_NUM) } else { e };
-    Ok(texts_compared(&as_dates(&as_numbers(&as_json(&as_members(&e, sources), sources), sources), sources)?, sources))
+    let e = as_members(&e, sources);
+    let e = if condition && STRICT_WRITE.get() { case_condition(e, sources) } else { e };
+    Ok(texts_compared(&as_dates(&as_numbers(&as_json(&e, sources), sources), sources)?, sources))
+}
+
+/// A CASE used directly as a condition asks the selected branch for
+/// a number. ENUM already supplies its index. An ordinary text column
+/// must still report a failed conversion to the write.
+fn case_condition(e: Expr, sources: &Sources) -> Expr {
+    let on = |x: Box<Expr>| Box::new(case_condition(*x, sources));
+    let read = |x: Expr| if matches!(x, Expr::Col(..)) && reads_text(&x, sources) && members_of(&x, sources).is_none() {
+        Expr::Func(crate::eval::READ_AS_DOUBLE.into(), vec![x])
+    } else { x };
+    match e {
+        Expr::Binary(o, a, b) if matches!(o.as_str(), "and" | "or" | "xor") => Expr::Binary(o, on(a), on(b)),
+        Expr::Unary("not", x) => Expr::Unary("not", on(x)),
+        Expr::Case { operand, arms, otherwise } => Expr::Case {
+            operand,
+            arms: arms.into_iter().map(|(w, v)| (w, read(v))).collect(),
+            otherwise: otherwise.map(|v| Box::new(read(*v))),
+        },
+        x => x,
+    }
 }
 
 /// Digits, perhaps with a point. (Beside an INT or DECIMAL column MySQL makes
