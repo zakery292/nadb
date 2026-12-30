@@ -12,41 +12,42 @@ Measured against MySQL 9.7.4. A result counts for the statements that were teste
    otherwise listed with their proof in [compat/receipts](../compat/receipts/README.md).
 4. Where MySQL contradicts itself, for example with and without an index, nadb follows the answer without an index, and the case is listed.
 
-Not reached yet. In `11c105a`, of 195,648 difficult DELETEs 3,418 remove too many rows and 4,894 run where MySQL refuses.
+Not reached yet.
 
-## Baseline of 30 December 2026, 02:00 UTC
+## Now: 0.1.1
 
-Measured against MySQL 9.7.4 by `.github/workflows/check.yml`,
-[run 52656776513](https://github.com/zakery292/nadb/actions/runs/52656776513). The statements are chosen to be difficult (dates
-beside numbers, odd texts); this is not the share of ordinary statements that go wrong.
+A strict `UPDATE` or `DELETE` with a value its date or time column cannot take is refused, as in MySQL. Before, it ran.
 
-| | Tested | Before: 0.1.0 (`e9e6f71`) | DELETE repair (`f7276c3`, not in main) |
-|---|---|---|---|
-| DELETEs unlike MySQL | 195,648 | 39,228 (20.1 %) | 30,942 (15.8 %) |
-| Mixed reads and writes unlike MySQL | 71,507 | 13,334 | 8,763 |
-| Answers that got worse | | | 505 |
+**Rows changed or removed that MySQL 9.7.4 keeps** (statements, fewer is better):
 
-The run failed because of the 505, so the DELETE repair is not in main.
+| Difficult statements on dates, times and ordinary columns | Tested | nadb before (`23450f3`) | TiDB 8.5.8 | nadb 0.1.1 |
+|---|---:|---:|---:|---:|
+| DELETE, values in the SQL | 28,830 | 3,387 | 1,966 | **243** |
+| DELETE, prepared | 26,646 | 1,982 | 2,340 | 1,982 (not repaired yet) |
+| A second set, values the repair was not made from, default mode | 48,048 | 5,902 | 3,244 | **1,008** |
+| The second set without strict mode | 48,048 | 2,166 | 2,416 | 2,166 (not changed) |
 
-`main` at that time (`059428a`) was measured by itself afterwards: 39,228 and 13,334, the same as 0.1.0
-([run 52662251263](https://github.com/zakery292/nadb/actions/runs/52662251263)).
+Measured on one machine on 30 December 2026. The scripts for TiDB are not in this repository yet, so nobody else can repeat that column.
+TiDB is made to be compatible with older versions of MySQL. In comparisons of two columns of unlike type it was better than nadb.
 
-## Since then
+**The check in this repository** (`compat/not-worse.txt`, 26,214 strict DELETEs): 5,224 unlike MySQL before, 2,862 now; 2,362 better, none
+worse. Of the 2,862, 374 take too many rows, 514 too few, 144 are refused and 1,830 run where MySQL refuses. All parts of the check
+on GitHub's machines: [runs of `check`](https://github.com/zakery292/nadb/actions/workflows/check.yml).
 
-| Commit | What it is for | DELETEs unlike MySQL | Mixed | Got worse | Test | Review | In main |
-|---|---|---|---|---|---|---|---|
-| `96f5002` | Dates, times and lists in conditions | 25,370 | 7,696 | 1,682 answers, 115 mixed | [failed](https://github.com/zakery292/nadb/actions/runs/52668463284) |  | no |
-| `cb42f97` | The same, ranges and lists repaired | 23,994 | 7,633 | 66 reads | [failed](https://github.com/zakery292/nadb/actions/runs/52691370295) |  | no |
-| `3834a6c` | The same, prepared LEAST and GREATEST repaired | 23,994 | 7,632 | 20 reads, wrong before too | [failed](https://github.com/zakery292/nadb/actions/runs/52696227269) |  | no |
-| `3636d87` | The same, bound IF and CASE in a list of times repaired | 23,994 | 7,632 | 0 of what was asked | [passed](https://github.com/zakery292/nadb/actions/runs/52700326117) | stopped: a wrong DELETE with a second time column in a list | no |
-| `9d4eba5` | The same, lists and IF with a second column repaired; the check asks such lists now, not yet such IFs | 23,994 | 7,632 | 0 | [passed](https://github.com/zakery292/nadb/actions/runs/52709351331) | accepted, then held: 10 strict DELETEs took more rows than 0.1.0 where MySQL refuses | no |
-| `231a51a` | The same, those 10 refuse now | 23,994 | 7,632 | 0 of what was asked | [passed](https://github.com/zakery292/nadb/actions/runs/52718415745) | **after the merge: a strict DELETE that is worse than in 0.1.0, below** | yes |
-| `11c105a` | A strict write with a text that a function makes and that is no date or time refuses | 23,680 | 7,632 | 0 | [passed](https://github.com/zakery292/nadb/actions/runs/52731834071) | nothing worse than `main` or `059428a` in what was tested | yes |
+**Known to be worse than before:** 8 statements of the first set and 12 of the second are refused where MySQL runs them, all because the
+column has an index; without the index MySQL refuses them too.
 
-Ordinary statements (values a program sends, 13,548 DELETEs): 0.1.0 and `059428a` differ from MySQL in 1,164, `231a51a` in 1,068.
+**Next:** the same rule for prepared statements.
 
-**Worse than before, in `main` from 1a6ab73 until 11c105a, repaired.** In strict mode MySQL refuses a constant that a function
-makes and that is no date or time (`a = NULLIF(b, LOWER('NOPE'))`). Of 720 such DELETEs over columns of unlike type or precision
-(`a` TIME and `b` TIME(3), DATE beside DATETIME), `1a6ab73` removed a row that `059428a` kept in 21. The first version of this page said
-that none got worse: it was measured only with two columns of the same type. Of 2,288 such DELETEs and UPDATEs `059428a` answers
-1,378 unlike MySQL, `11c105a` none; the check asks them all now.
+## How we got here
+
+All against MySQL 9.7.4 by `check.yml`; 195,648 difficult DELETEs. 0.1.0 (`e9e6f71`) had 39,228 unlike MySQL
+([baseline](https://github.com/zakery292/nadb/actions/runs/52656776513)).
+
+| Commit | What it is for | DELETEs unlike MySQL | Test | In main |
+|---|---|---:|---|---|
+| `231a51a` | Dates, times and lists in conditions | 23,994 | [passed](https://github.com/zakery292/nadb/actions/runs/52718415745) | yes |
+| `11c105a` | A text made by a function that is no date or time | 23,680 | [passed](https://github.com/zakery292/nadb/actions/runs/52731834071) | yes |
+
+Five attempts before `231a51a` made other answers worse and did not go in. `231a51a` itself was worse in 21 of 720 strict DELETEs with a
+text made by a function; `11c105a` repaired that, and the check asks them now.

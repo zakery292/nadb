@@ -182,86 +182,8 @@ own. See the [receipt](receipts/steps.md#joined-update-reads-own-write).
 What it cannot see: a statement both refuse, a mistake both make, and whatever
 no part asks about.
 
-### Checking numeric comparisons
-
-The previous tolerance accepted `1000000000` and `1000000001` as equal in
-an INT or numeric COUNT result. It also missed a last-digit change in a
-DECIMAL presented as a JavaScript number. The driver already preserved
-the BIGINT and DECIMAL string controls. Comparing both protocols on
-0.1.0 and MySQL 8.0.45 confirmed that they returned the full digits for
-`1152921504606846976` and its successor and for adjacent DECIMAL values
-at scale eight. A separate test caught loss of the same large integers
-while constructing prepared parameters in the release check.
-
-For this audit, each pair of answers went through both the comparator
-at `6bf85b5` and its replacement. A hidden difference means the previous
-comparison returned agreement for an answer the new one flagged. No
-such IDs occurred. No answer changed difference category and there
-were no stored floating point cases with distinct bits inside tolerance.
-This counts answers. It does not count additional cells inside an answer
-that already differed.
-
-| Seed | 0.1.0 answers | Repair at `b80289a` | Hidden on either build |
-|---|---:|---:|---:|
-| 1234 | 76,191 | 77,878 | 0 |
-| 1235 | 80,702 | 142,953 | 0 |
-| 1236 | 83,507 | 73,388 | 0 |
-
-These counts include the 45 parts below. Three additional reference
-probes (`fixed-order`, `fixed-generated`, `warnings`) used aggregates
-or conversions internally but returned no qualifying value. The first
-reference run of `moments` was repeated with the time zones loaded.
-Each timed part had 12 seconds with three jobs. Different speeds give
-different sample sizes. All six comparison runs returned 1 for existing
-differences against MySQL. Only the numeric comparison rules are under
-test here.
-
-`ONEOF=all` ran 21,000 rounds per seed. The counts of reported differences
-on 0.1.0 were 4,236, 4,277 and 4,108. On the repair they were 2,713, 2,817
-and 2,708. No ID and SQL pair appeared only on the repair.
-
-```
---only alters,datenumbers,dates,ends,fixed-views,fixed-unions,fixed-windows,fixed-json,fixed-times,fixed-counter,fixed-clock,fixed-subqueries,fixed-text,fixed-zones,fixed-values,fixed-bytes,fixed-functions,fixed-syntax,fixed-spellings,fixed-written,fixed-checks,fixed-waits,functions,groups,ignore,isolation,jointypes,json,kept,lax,linked,locks,marks,members,moments,names,nesting,numbers,oneof,params,presets,titles,unions,windows,zones
-```
-
-### Which rules can hide a row after a write?
-
-Before the separate verdict, 26 of 84 entries in `known.js` accepted
-`wrong` or `digits` for at least one part that checks a table after
-writing. The part, SQL pattern and answer shape narrow that set further.
-This is the full audit of those 26 entries. A rule in the first two groups
-was a possible exemption even when a particular sample never hit it.
-
-| Former scope | Rule ids | Risk or restriction |
-| --- | --- | --- |
-| Prepared writes in `between` | `prepared-times-in-a-list`, `between-with-null`, `prepared-text-among-numbers` | A predicate in the label could excuse a wrong value in **any** column, or a missing row. |
-| Particular cell shapes | `no-date-beside-a-date`, `prepared-decimal-as-text`, `json-last-digit`, `joined-update-reads-own-write`, `database-dropped` | The patterns constrain some values or columns. None identifies the complete set of changed rows and cells. |
-| Confirmation required | `mysql-text-by-key`, `mysql-text-by-prefix-key`, `mysql-text-by-hash`, `mysql-range-by-prefix-key`, `mysql-no-pad-index-under-pad-collate`, `mysql-year-zero-under-an-index`, `mysql-range-of-a-bin-char`, `mysql-by-clock-or-by-key`, `prefix-key-and-no-weight` | The generated write labels do not support confirming a table read with another MySQL plan. |
-| Other statements or evidence | `mysql-by-plan`, `mysql-keeps-first-outer-row-in-nested-with`, `unique-value-of-two-rows`, `mysql-1030-virtual-update`, `parameter-after-its-table-changed`, `set-read-when-it-runs`, `column-read-when-it-runs`, `settings-not-kept`, `variable-of-a-quotient` | Need an alternative plan, a specific query, a storage error, or a session setting absent from the generated table reads. |
-
-After the change **zero entries apply to a table read after a write**.
-No entry was added, removed or edited. The checker still judges the
-reply to the write itself, including the affected count, under the
-original rules. It records the historical rule for a read only for
-diagnosis. A future exception would need evidence for the exact keys,
-columns and before and after values, including unchanged cells.
-
-For other planted answers, a useful next gate would fail an excused row
-loss, value change, invented answer or refusal unless an independent
-MySQL replay demonstrates that exact alternative. A broad predicate
-pattern gives no such evidence. Keep display-only changes visible
-separately when the underlying value agrees.
-
-In a seed 1234 plant run on 0.1.0 covering `between`, `kept`,
-`modes`, `presets` and `titles`, all 1,730 spoils were noticed.
-Zero planted table reads were excused. These ten other spoils still
-matched rules. The counts below are for that run only.
-
-| Rule | Excused | Proposed failure and reason |
-| --- | ---: | --- |
-| `parameter-after-its-table-changed` | 3 | Fail a lost row. The precision of LEAST cannot change the number returned by a projection. |
-| `having-a-repeated-group` | 1 | Fail an invented empty answer in place of an error. A grouping bug alone cannot establish the columns and rows of an accepted query. |
-| `set-read-when-it-runs` | 6 | Fail changed cells, row counts and missing rows unless the exact effect on the session is verified. The SET text cannot prove those effects. |
+No rule in `known.js` excuses a table read after a write. A planted fault in another answer can still match one of its rules;
+`--plant` lists those for review.
 
 ## check.js
 

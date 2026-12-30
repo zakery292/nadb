@@ -4,7 +4,7 @@ The one place that says what is done and what comes next. The numbered docs
 hold the design; when a doc and this page disagree about status, this page is
 right. Update the row in the same commit as the work.
 
-Status: ✅ done · 🔨 in progress · ⬜ to do · ⏸ parked. Last reviewed 2026-12-28.
+Status: ✅ done · 🔨 in progress · ⬜ to do · ⏸ parked. Last reviewed 2026-12-28; numbers against MySQL: [STATUS](STATUS.md).
 
 ## Where it stands
 

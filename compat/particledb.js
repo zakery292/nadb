@@ -7,7 +7,8 @@
 //   node compat/particledb.js NADB_HOST:PORT MYSQL_HOST:PORT     drops the database nadb_particle on both
 //   NADB_USER, NADB_PWD, MYSQL_USER, MYSQL_PWD (default root, none). Exits 1 on a new difference.
 const m = require('mysql2/promise');
-const KNOWN = { 'UPDATE t SET a = c': 'a date set into an INT that is too small: refused by both, 1265 here, 1264 there',
+const KNOWN = { 'UPDATE t SET a = c': 'a date set into a number: refused here, stored by MySQL 9.7.4 (receipts/steps.md#date-into-bigint-refused)',
+  '7 wrong types assigned/SELECT * FROM t': 'the same: the number was not stored',
   '32 real and double/SELECT * FROM t': 'FLOAT: nadb shows 413491800, MySQL rounds to six digits, 413492000' };
 const C={
 '20 aggregate in CASE':['CREATE TABLE t (a INT)','INSERT INTO t VALUES (1),(2)',"SELECT CASE WHEN COUNT(*) = 2 THEN 'ok' ELSE 'bad' END v FROM t"],

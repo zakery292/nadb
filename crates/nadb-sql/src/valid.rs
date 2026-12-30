@@ -109,8 +109,21 @@ fn member_by_member(f: &Field, c: &Expr, list: &[Expr], not: bool) -> Option<Exp
     Some(Expr::Func("if".into(), vec![found, Expr::Lit(Lit::Bool(!not)), stop]))
 }
 
+/// TRUE and FALSE beside such a column are the numbers 1 and 0.
+fn truths_as_numbers(e: &Expr, sources: &Sources) -> Expr {
+    let beside = |x: &Expr| field(x, sources).is_some();
+    let number = |x: &Expr| match x { Expr::Lit(Lit::Bool(b)) => Expr::Lit(Lit::Num(u8::from(*b).to_string())), x => x.clone() };
+    map_all(e, &|node| Some(match node {
+        Expr::Binary(o, a, b) if beside(a) || beside(b) => Expr::Binary(o.clone(), Box::new(number(a)), Box::new(number(b))),
+        Expr::In { e: c, list, not } if beside(c) => Expr::In { e: c.clone(), list: list.iter().map(number).collect(), not: *not },
+        Expr::Between { e: c, lo, hi, not } if beside(c) => Expr::Between { e: c.clone(), lo: Box::new(number(lo)), hi: Box::new(number(hi)), not: *not },
+        _ => return None,
+    }))
+}
+
 pub(super) fn condition(e: Expr, sources: &Sources) -> Result<Expr, String> {
     if !STRICT_WRITE.get() { return Ok(e); }
+    let e = truths_as_numbers(&e, sources);
     let refused: RefCell<Option<String>> = RefCell::new(None);
     let refuse = |why: String| { refused.borrow_mut().get_or_insert(why); };
     let made = map_all(&e, &|node| {
@@ -177,6 +190,7 @@ mod tests {
         // Before any row is read.
         for (cond, says) in [
             ("d = '2024-05-06x'", "Incorrect date value: '2024-05-06x' for column 'd' at row 1"),
+            ("d <> TRUE", "Incorrect date value: '1' for column 'd' at row 1"),
             ("'x' > dt", "Incorrect datetime value: 'x' for column 'dt' at row 1"),
             ("d IN ('2024-05-06', 'x')", "Truncated incorrect date value: 'x'"),
             ("d IN ('2024-05-06', '2024-05-06 09:30')", "Truncated incorrect date value: '2024-05-06 09:30'"),

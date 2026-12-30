@@ -1,13 +1,13 @@
-# Known faults of nadb 0.1.0
+# Known faults of nadb
 
-Everything we know to be wrong, with what to do about it. The section on unreleased repairs lists faults that still affect 0.1.0.
+Everything we know to be wrong, with what to do about it. What only 0.1.0 has is under [Fixed in 0.1.1](#fixed-in-011).
 Each repair has a test. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
 
 - [Open: the cluster](#open-the-cluster)
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
-- [Unreleased repairs](#unreleased-repairs)
+- [Fixed in 0.1.1](#fixed-in-011)
 - [Fixed in 0.1.0, but older versions have them](#fixed-in-010)
 
 ## Open: the cluster
@@ -86,155 +86,25 @@ attached to each release.
 
 ### Which rows a write changes
 
-**A known predicate error could hide a different row after a write.**
-The checker used the SQL of a write to classify the result of reading the
-table. Even an unrelated change to another column could pass with
-`--allow-open`. The [separate read check](../compat/README.md#which-rules-can-hide-a-row-after-a-write)
-reports every such difference. No exemption was added.
+Measured against MySQL 9.7.4 with conditions chosen to be difficult. The counts are in [STATUS](STATUS.md); they do not say how
+many statements of a program are wrong. Before a `DELETE` with such a condition, run it as a `SELECT` or on a copy.
 
-In particular, **a prepared DELETE on a TIME list can remove extra rows**.
-In `between/1234/184.1`, `DELETE FROM bt WHERE h IN (?, ?)` given the text
-`10203` and NULL left two rows where MySQL kept three. In
-`between/1235/138.1` only one of three survived. See also
-`between/1236/23.1` and `between/1236/103.1`. Check the keys on a
-disposable copy before using such a write.
+- **A prepared `DELETE` or `UPDATE` with a value its date or time column cannot take can change rows where MySQL refuses.** Written
+  into the SQL the same value is refused since 0.1.1. Bind real dates and times, and always the same type.
+- **A strict write still runs where MySQL refuses (1292)** when the bad value is worked out (`d <> TRUE + 0`, a `CONCAT` in a range),
+  stands in a list with a column (`d NOT IN ('24-5-6', other_day)`), or is a text beside a number: `v <> ''` on a `DECIMAL`,
+  `IF(g = 1, 'b-7', i) = 0`.
+- **Some ranges and lists of dates take too many or too few rows,** mostly a date with a month or day of zero beside a number, a text
+  with a time offset in a list, and `NOT BETWEEN` with NULL on a `TIME`. Compare a date with dates of its own kind: `'2024-01-31'`.
+- **Without strict mode more is wrong:** a prepared `DELETE FROM t WHERE d <=> ?` given a text that is no date deletes the rows
+  where `d` is NULL; MySQL deletes none.
+- **nadb refuses some strict writes that MySQL runs.** Nothing is changed then. One kind: MySQL accepts the value only because the
+  column has an index; nadb gives the answer without one.
+- **Sorting by an expression that is a date in one row and a BIT or a number in another is refused (1235).** MySQL's order of such rows
+  changes with the order they are read in. Cast both to one type.
 
-Replaying the original `between` and `jsondocs` samples on 0.1.0
-(`e9e6f71`) and main (`032c424`, identical code at `7f1645d`) against
-MySQL 8.0.45 found **21 previously excused reads of 19 writes**
-on each build. The same reads differ on the joint SQL repair (`b80289a`).
-The table gives `round.statement` within each part and seed. Both the
-single-document read and the full table differed for each JSON insert.
-One text differed in its trailing digits. These counts describe observed
-values, including formatting differences.
+### Other differences
 
-| Part and seed | Rule that excused the read | IDs |
-| --- | --- | --- |
-| between/1234 | `no-date-beside-a-date` | 82.1, 111.1, 124.1 |
-| between/1234 | `between-with-null` | 86.1 |
-| between/1234 | `prepared-times-in-a-list` | 121.1, 175.1, 181.1, 184.1 |
-| between/1235 | `no-date-beside-a-date` | 226.1, 230.1, 247.1 |
-| between/1235 | `prepared-times-in-a-list` | 138.1 |
-| between/1236 | `no-date-beside-a-date` | 124.1 |
-| between/1236 | `between-with-null` | 77.1 |
-| between/1236 | `prepared-times-in-a-list` | 23.1, 103.1 |
-| between/1236 | `prepared-decimal-as-text` | 46.1 |
-| jsondocs/1235 | `json-last-digit` | 0.120 (twice) |
-| jsondocs/1236 | `json-last-digit` | 7.75 (twice) |
-
-The original timed samples reached 803, 1,049 and 750 statements in
-`between`, and 4,206, 7,017 and 6,164 in `jsondocs`. For this replay the
-stop condition used each original statement count. The old rule totals
-on 0.1.0 reconcile exactly with the remaining exemptions plus these reads.
-
-**A prepared write can store the name of a dropped database.**
-In `presets`, `UPDATE ... SET v = IFNULL(DATABASE(), 'none')` could
-store the previous database name after a drop. The old
-`database-dropped` exception matched both subsequent reads in each
-of 518.0, 518.1, 519.0 and 519.1. The part uses the same cases for
-all seeds. Use a short test database name so the generated name fits
-the 20-character column. A longer name can produce a length error.
-
-The same rule also covered 88 differences of error code per seed.
-Both servers refused these reads. The IDs have suffixes .0 and .1
-on rounds 506–507, 512–513, 518–519, 524–525, 648–651, 668–671,
-688–691, 708–711, 728–731, 748–751, 788–791 and 808–811.
-Rounds 506, 512, 518 and 524 each have two such reads per suffix.
-
-Across seeds 1234, 1235 and 1236 the original sample therefore had
-**45 excused reads with different values or rows** on each build
-(21 above plus 8 per seed in `presets`), and **264 excused error-code
-differences**. The 45 reads span 31 part/seed/statement IDs. Repeated
-reads and the same fixed cases under different seeds are included.
-
-For a separate timed recheck we ran 12 seconds per random part and
-21,000 rounds of `ONEOF=all` per seed. We repeated `presets` with short
-database names on all three builds. In these timed samples each build
-had 8, 10 and 9 excused reads with changed values or rows, respectively,
-plus the same 88 error-code differences per seed. Besides the fixed cases
-these were `jsondocs/1235/0.120` twice and `between/1236/23.1` once.
-The timed samples reached different numbers of statements. Use the IDs
-above to repeat particular cases regardless of machine speed.
-
-**Extra reads and extra exemptions count different things.** In the
-original three samples, reading the complete table also showed the
-state left by 1,632 writes for which an earlier answer already differed.
-An earlier checker could observe that difference and still excuse it.
-[All round ids by seed](../compat/write-cases.txt) include the 42 cases where
-oneof got equal packets and different rows. The previous id and o check
-already found all 42, including 1234/4610, 1235/4893, 1235/17003 and
-1236/11061. A comparison between two builds can miss a fault both have.
-
-| Seed | oneof, equal packet | oneof, different packet | joinwrites, earlier difference | jsondocs, earlier difference |
-| --- | ---: | ---: | ---: | ---: |
-| 1234 | 13 | 537 | 6 | 0 |
-| 1235 | 15 | 553 | 4 | 1 |
-| 1236 | 14 | 522 | 8 | 1 |
-
-The three runs used 12 seconds per random part and 21,000 rounds
-of `ONEOF=all` per seed. Counts are distinct statements. A joined update
-can leave two tables wrong (30 table differences from 18 updates).
-The JSON cases already differed when reading the inserted document.
-Use a short database name for presets so that the generated database
-name fits in its 20-character column. Presets and locks were repeated
-separately, with short names and the final locking schedule.
-
-The separate value-order.js check previously discarded 12,096 calls
-before measuring the next execution. On 0.1.0, 2,601 of those calls
-differed from MySQL across 70 expressions. There were 144 cases of an
-extra deletion, 1,935 of too few deletions, 504 running where MySQL
-refused and 18 refusals where MySQL ran. These are calls, including
-repeated histories, not 2,601 separate causes.
-[History ids](../compat/write-cases.txt) identify
-all 867 differing calls repeated for the three planned schema changes.
-
-The 26,214-expression check in both modes measured 308,556 cases
-in six forms on 0.1.0 and the candidate. The added reads after inserts
-(generated columns, expression keys and CHECK) and DELETE revealed
-no further changes to the input fields or previously stored rows in
-this run. Many results already differed, including 4,056 direct DELETE
-cases on 0.1.0 that lost a row MySQL kept. A matching packet alone
-does not establish that the correct rows remain.
-
-What the tools compared before adding whole-table reads
-
-- In compare.js, members could finish a write with just the reply
-  and last insert id. The other ordinary generators checked follow-up
-  queries only after matching replies. Some read whole tables (for
-  example upserts and joinwrites), some projections or one row (marks,
-  jsondocs, variables), or warnings and session state. A difference
-  could stop the checks before the last table.
-- oneof and between read id and o. oneof skipped this on a different
-  reply. kept read kw and three columns of kp, stopping on the first
-  difference. modes and presets sampled session state and selected
-  tables at specified steps. isolation and locks relied on later reads,
-  sometimes after rollback. Scripted lock tests now read the writer's
-  view, or committed rows at each job commit where an extra scan could
-  take locks or observe another transaction's uncommitted change.
-- In not-worse.js, d read surviving ids on success. g read the generated
-  result, k and c compared insert success or refusal, with a later
-  lookup for k. s and p are reads. value-order.js compared ids after a
-  successful measured DELETE and skipped the initial calls that set
-  the parameter history. Both tools now check all stored fields and
-  read after errors too. They use fixed lists and histories, without
-  a random seed. Unchanged rows are represented by id only after
-  checking all fields against the common input.
-
-
-- **A `DELETE` with a text that is no number or no date can delete rows where MySQL deletes none.** Two cases, both open:
-  `DELETE FROM t WHERE IF(g = 1, 'b-7', i) = 0`, with `i` a number, takes the text as 0 and deletes; MySQL in strict mode,
-  its default, refuses the statement (1292). And without strict mode a prepared `DELETE FROM t WHERE d <=> ?`, with `d` a
-  date and a text that is no date, deletes the rows where `d` is NULL; MySQL deletes none. Found 29 December 2026.
-- **A strict write with an invalid date or time in `NULLIF` can still take extra rows.** For example, MySQL can
-  refuse `DELETE FROM t WHERE NULLIF(tm, 'x') IS NOT NULL` with 1292 where nadb deletes rows. Validate the time
-  before sending the statement. For prepared writes avoid mixing types between executions. After a table change
-  `IF(g = 1, ?, i) IN ('b-7','7x')` can still delete rows where MySQL refuses the conversion.
-  In the other direction, nadb can refuse a strict DELETE that MySQL runs. Examples include an empty text after a
-  number in `NULLIF(y, ?)` for a YEAR and a time text in `NULLIF(DATE(d3), ?)`.
-- **In 0.1.0 a constant that a function makes and that is no date or time does not stop a strict write.** MySQL refuses
-  `DELETE FROM t WHERE a = NULLIF(b, LOWER('NOPE'))` with `a` and `b` times (1292), on an empty table too; nadb runs it and
-  removes the rows where `a` equals `b`. Repaired since; between 1a6ab73 and 11c105a it took more rows than in 0.1.0 where the
-  columns differ in type or precision. Found 30 December 2026.
 - **What a prepared statement works out from a parameter can be stored as another text than in MySQL.** Of 3,332
   prepared statements (`COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST`, `+` of a column of each kind and a parameter) 415
   answer or store something else; in 305 of them only zeros at the end differ. `UPDATE t SET o = n + ?`, a `DECIMAL` given
@@ -244,39 +114,10 @@ What the tools compared before adding whole-table reads
   `IF(g = 1, ?, i)` a decimal sent as text can give the right values with a DOUBLE column type instead of DECIMAL(30).
   In a kept `TIMEDIFF(c, ?)`, with a TIME column, sending a datetime and then a time can give a
   difference where MySQL gives NULL. A text parameter in a nested CASE can also take the wrong WHEN arm.
-- **A date or time column compared with what is no date or time can empty the table, at the default settings.** On a
-  `DATE` or `DATETIME`, `DELETE FROM t WHERE d > -1`, `d <> -1`, `d <> 1.5`, `d <> TRUE` or `d > 20240231` deleted every
-  row; on a `TIME`, `v < 'x'`, `v <> '25:61:00'`, `v < 8400000` or `v <> 6000` (there is no minute 60). MySQL refuses each
-  of these (1292) and deletes nothing. The same with `UPDATE`, and on a `TIME` with `BETWEEN` and an empty text. On a
-  `DECIMAL`, `v <> ''` deletes all rows but those with 0, MySQL refuses it. It is not only odd values, see the
-  next entry. Without strict mode `d <= -1` also deletes the rows with `0000-00-00`, MySQL none. Found 29 December 2026.
-  A repair was made and taken out again: it was wrong in other comparisons. It comes back when it is wrong in none that was right.
-- **Comparisons of dates and times differ from MySQL far more often than the entries here let you think.** Measured on 0.1.0 on
-  29 December 2026 against MySQL 8.0.45, without any change of a table: 26,214 conditions, chosen to be difficult (mostly
-  `BETWEEN`, `IN` and `NULLIF` with a `DATE`, `DATETIME`, `TIMESTAMP` or `TIME` column and values that are none), each in strict mode
-  and without. Of 52,428 `SELECT`s 15,226 gave another answer, of 46,416 prepared ones 17,042. Of 52,428 `DELETE`s 4,056 took rows
-  that MySQL keeps, and 8,196 ran where MySQL refuses. The version before gives nearly the same answers. This says how these
-  difficult conditions do, not how many queries of a program are wrong. But valid values are hit too: of 2,206 `SELECT`s with only
-  dates that exist 276 differ, and 18 such `DELETE`s took too many rows; with a date beside a time of day 740 of 1,564 and 316.
-  Examples: `x NOT BETWEEN day AND NULL` is NULL here, MySQL knows some rows; `day IN (other_day, 20240101000000)`;
-  `day BETWEEN '2024-01-01' AND time_column`. Until it is repaired compare a date only with dates of its own kind, written as
-  `'2024-01-31'` or `'2024-01-31 10:00:00'`, not with numbers, times of day or NULL, and run a `SELECT` before a `DELETE` with such
-  a condition. We knew single cases; the number was not known, because our check compared the new version with the old one.
-- **A `BETWEEN` with a date that has a zero as its month or day takes too many rows, in a `DELETE` too.** With
-  `sql_mode` without `NO_ZERO_IN_DATE`, `DELETE ... WHERE v BETWEEN '2024-00-31' AND '2024-05-13'` deleted all of five
-  rows, MySQL three: nadb reads such a bound as `0000-00-00`. `v = '2024-00-31'` is refused with 1525, also where
-  MySQL finds the row. Found 29 December 2026, not repaired yet.
-- **More writes that MySQL refuses in a STRICT mode and nadb does not:** an `ENUM`, a `YEAR` or a `JSON` beside a constant that is none of
-  its values, a `DATE` or `DATETIME` beside `20240513.5`: `DELETE ... WHERE v <> 20240513.5` empties a table with a `DATETIME`.
 - **Turning one type into another can store a wrong value.** Of 45,570 such writes and `ALTER`s in strict mode, every
   type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
   9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
   into their own type were equal in 310 of 312. All numbers: [compat/receipts/matrix.md](../compat/receipts/matrix.md).
-- **A date or time used as a number can be read as its first digits only.** `NOT tm`, `IF(tm, ...)` and `WHERE tm`, with
-  `tm` a `TIME`, take `00:05:00` for 0: `DELETE FROM t WHERE NOT tm` also deleted that row, MySQL only those with `00:00:00`.
-  `d & 255`, `SIN(d)`, `STDDEV(d)`, `SUM(tm) OVER ()` and `(SELECT MAX(tm) ...) + 0` count with 2024 for `2024-01-31` or 10 for
-  `10:00:00`. `d + 0`, `SUM(d)` and comparisons are right. And `SUM(DISTINCT s)` of texts counts `'2'` and `'2.0'` both. Found 29
-  December 2026; repaired after 0.1.0.
 - **While tables are created, altered or dropped without a pause, a prepared statement can be refused with error 1205.**
   `this node does not have the last change to a table yet; nothing was done, try again` is meant so: nothing was written, a
   transaction stays open, send the statement again. The node waits for the last change of any table, not only of its
@@ -288,7 +129,7 @@ What the tools compared before adding whole-table reads
 - **`nadb restore` can leave you without the old table.** A file drops a table and makes it again; if the new one is
   refused only because of a foreign key to a table that is not there, the old one is gone already. The import ends with an
   error and names the table (NOT CREATED). MySQL's client does the same. Load into an empty database, or keep a backup.
-- **42 faults that we know are listed with their proof** in [compat/receipts](../compat/receipts/README.md),
+- **41 faults that we know are listed with their proof** in [compat/receipts](../compat/receipts/README.md),
   beside the answers of MySQL 9.7.4. That list is as long as what we have asked so far, not as what there is.
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
@@ -366,134 +207,15 @@ What the tools compared before adding whole-table reads
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
 
-## Unreleased repairs
+## Fixed in 0.1.1
 
-A separate sweep found 39,479 cases where both 0.1.0 and the repair
-removed rows that MySQL kept. See [DELETE comparison examples](delete-comparisons.md)
-for the causes, the surviving IDs and the effect of changing conversions.
+Version 0.1.0 has these faults. Upgrading cannot undo a write: check rows already changed.
 
-The table compares 0.1.0 (`e9e6f71`) and the repair (`b80289a`) with
-MySQL 8.0.45 on 26,214 conditions in strict and permissive modes. The
-prepared forms cover the conditions that accept parameters. Each of the
-four partitions uses the same statement history on all three servers.
-A case can include several rows. Two refusals count as agreement even
-when the error numbers differ.
-
-| Form | Cases | 0.1.0 differences | With repair |
-|---|---:|---:|---:|
-| SELECT | 52,428 | 15,226 | 14,714 |
-| Prepared SELECT, new statement each time | 46,416 | 17,042 | 16,701 |
-| Prepared SELECT, kept through a table change | 46,416 | 24,440 | 23,800 |
-| DELETE | 52,428 | 16,794 | 16,391 |
-| Generated column | 52,428 | 31,045 | 29,177 |
-| Expression key | 52,428 | 30,802 | 28,894 |
-| CHECK | 52,428 | 26,513 | 25,760 |
-
-Of the 16,391 DELETE differences, 3,929 removed a row MySQL kept,
-4,066 missed rows, 308 refused the statement and 8,088 ran it where MySQL
-refused it. Test the condition on a disposable copy before using it on data
-you need. The counts describe this selection of conditions only.
-
-### Why the earlier comparison missed a write
-
-A development build changed row 3 of the [mixed fixture](../compat/fixed/mixed.sql)
-under `utf8mb4_0900_ai_ci`. The predicate was
-`GREATEST(d,j) BETWEEN COALESCE(n,t,t) AND e`, with a DATE, a JSON array,
-a DECIMAL, a nullable string and an ENUM. MySQL kept the row. The driver
-used `utf8mb4_general_ci`, where both engines kept it. Under that setting
-nadb added collation markers and widened the decimal to text. Without the
-markers it compared the lower bound numerically and the upper bound as
-text. The test compared both the affected count and the following read.
-It exercised only the connection setting that hid the fault.
-
-With a plain numeric lower bound the same build changed the row under
-both settings. The range now uses the date digits for both comparisons
-when a number calls for them. The fixture checks both collations and
-executes a prepared write on each side of an ALTER.
-
-The original random generator could draw this pair, but it sampled
-many other contexts and favoured text neighbours. It guaranteed no
-particular function, type pair or position. The 26,214 conditions in
-the table above omitted this combination. The separate `ONEOF=nested`
-[comparison](../compat/README.md#comparejs) enumerates the pairs and
-positions, then checks 144 literal ranges. Its results include any
-change to the surviving keys and the updated column.
-
-### When both versions already give a wrong answer
-
-Counting just the queries that first became wrong missed changes to
-individual rows. For instance, the YEAR range below changed three rows
-in 0.1.0. An earlier repair changed none. MySQL changed just row 2.
-Check the keys and values after each write, even if both affected counts
-already differ from MySQL.
-
-These are the original `ONEOF=all` rounds by seed. The stable comparisons
-are in [mixed.sql](../compat/fixed/mixed.sql). The exceptions below
-are covered by `unstable_temporal_case_cannot_choose_rows`.
-
-| Seed and rounds | How the comparison chooses its result |
-|---|---|
-| 1234 / 4054 | YEAR between a JSON number and a TIME uses the clock's digits. For example, 10:11:12 contributes 101112. |
-| 1234 / 6307, 11228, 13217, 20035 and 1235 / 7998, 8110, 8279, 9143, 14814, 15255 | In a correlated comparison the selected temporal branch can supply its digits. Retain the outer column type, including a NULL, and widen a clock in a DATETIME COALESCE before taking its number. |
-| 1234 / 12874 and 1236 / 4174, 6946, 10487 | A numeric and a text branch give IF a text value. A failed conversion to a day can compare as zero. A strict write can instead fail with 1292. |
-| 1234 / 16029 and 1236 / 10277, 15478 | GREATEST needs the outer JSON or ENUM type to choose the later date before comparison with a date column. |
-| 1235 / 3163, 12320 | A numeric range on GREATEST needs the date digits and numeric text bounds. An unknown lower test and a false upper test give false for BETWEEN. |
-| 1235 / 3862, 20149 | NULLIF on a clock column supplies text in a date list or range. Midnight compares as zero. A nonzero clock can give a partial day. |
-| 1235 / 5824 and 1236 / 7730 | NULLIF on a temporal constant against a TIME column compares clocks. MySQL returns the packed clock of the constant on a mismatch, zero at midnight. |
-| 1236 / 4392, 6155 | A text column after a COALESCE parameter affects its type. Sorting must keep an empty string or `'x'` as text. |
-
-**A CASE mixing BIT columns with temporal constants can depend on scan
-order.** In round 1235 / 16369 the predicate
-`CASE WHEN g=1 THEN DATE'2024-05-06' WHEN id>4 THEN b ELSE b END <= '7.0'`
-matched 1 and 2 in ascending order on MySQL 8.0.45, and 5 and 2 in
-descending order. By the manual and by each row alone it is 1, 2, 3 and 5
-([measured in 15 ways](../compat/inconsistent.md)). nadb does not give that
-yet: it returns 1235, a fault of its own, before changing any rows. The
-following read therefore shows unchanged values, which differ from MySQL's
-completed write.
-Ordering and ranking such expressions can also distinguish identical
-displayed values (1234 / 18430, 20093 and 1235 / 17064). These sorts
-return 1235 too. Convert the branches explicitly to a common type.
-
-**Sorting a simple CASE mixing TIME and decimal literals under
-utf8mb4_0900_ai_ci can depend on scan order too.** In 1235 / 19480,
-`ORDER BY CASE g WHEN 1 THEN TIME'10:11:12' WHEN 2 THEN 7.00 END, id`
-puts the first clock before all the decimals and the remaining identical
-clocks after them on MySQL 8.0.45. Skipping the first row changes which
-clock comes first. The repair refuses that sort with 1235. Convert both
-arms explicitly to text for a text sort. The same query with
-utf8mb4_general_ci sorts all three clocks together.
-
-**An explicit tie-breaker cannot make every mixed temporal sort
-repeatable.** On the six rows of the
-[conditional expression test](../compat/parts/oneof.js), change the
-input from `SELECT * FROM oo ORDER BY id LIMIT 100` to the same six
-rows in descending ID order. Sort that derived table on the key below,
-then by ID. The two columns show the resulting ID sequences on MySQL
-8.0.45 under utf8mb4_0900_ai_ci. Each key also changed order under
-utf8mb4_general_ci.
-
-| Rounds | Key | Ascending input | Descending input |
-|---|---|---|---|
-| 1234 / 18087 | `CASE WHEN g=1 THEN DATE'2024-05-06' WHEN id>4 THEN d ELSE b END` | 162345 | 562143 |
-| 1234 / 20291 and 1236 / 1651 | `IF(g=1,b,TIMESTAMP'2024-05-06 00:00:00')` | 134562 | 132546 |
-| 1235 / 14247 | `CASE g WHEN 1 THEN i WHEN 2 THEN TIMESTAMP'2024-05-06 00:00:00' END` | 563421 | 543261 |
-| 1235 / 19580 | `CASE g WHEN 1 THEN y WHEN 2 THEN TIMESTAMP'2024-05-06 00:00:00' END DESC` | 241653 | 612453 |
-| 1236 / 2523 | `IF(g=1,DATE'2024-05-06',b)` | 612345 | 652143 |
-
-The second example also changes the DENSE_RANK values in ID order
-from 152345 to 132545. The repair returns 1235 for these order keys
-and window sorts. This covers IF between a date or timestamp literal
-and BIT, a searched CASE starting with such a literal with date or
-datetime results and a BIT fallback, and a two-arm simple CASE without
-ELSE that returns an integer column of up to 32 bits or YEAR followed
-by a timestamp literal. Projection alone remains available. Cast the
-arms explicitly to the desired common type before sorting.
-
-### Repairs affecting the release
-
-These faults affect 0.1.0. Check rows already written or deleted. Upgrading cannot undo a write.
-
+- **A strict `UPDATE` or `DELETE` with a value its date or time column cannot take ran and could empty the table.** On a `DATE`
+  `d <> 20240513.5`, on a `TIME` `v < 'x'` or `v <> '25:61:00'` took every row with a value. MySQL refuses them (1292), nadb now too, with
+  the same message. [refusals.js](../compat/refusals.js) asks such values again in every check.
+- **A value made by a function that is no date or time did not stop a strict write,** as in `a = NULLIF(b, LOWER('NOPE'))`.
+- **A date or time used as a number was read as its first digits only.** `DELETE FROM t WHERE NOT tm` also took `00:05:00`.
 - **A numeric column compared with an ENUM in a mixed list could delete extra rows.**
   In `DELETE FROM r WHERE u IN (IFNULL(i,t), e)`, the label `'0'` of
   `e` could match a numeric zero even though its ENUM index is positive.
@@ -522,7 +244,7 @@ These faults affect 0.1.0. Check rows already written or deleted. Upgrading cann
   `NULLIF(d, 0) = 2024` could match dates throughout 2024. A prepared `NULLIF(tm, ?) IS NOT NULL` given 5
   could include `00:00:05`. The repair compares the operands as for equality and keeps the numeric or text
   interpretation needed on the next execution. `kept_nullif_comparisons` checks the rows left after each
-  DELETE, including a text after a number in `IFNULL(NULLIF(y, 0), ?)`. Invalid inputs remain a risk as described above.
+  DELETE, including a text after a number in `IFNULL(NULLIF(y, 0), ?)`.
 
 ## Fixed in 0.1.0
 

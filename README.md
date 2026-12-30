@@ -6,7 +6,7 @@ A small, true-quorum, high-availability SQL database, started for a production I
 - row-change replication with per-write durability (`fast`, default, `--instant`)
 - the MySQL wire protocol: `mysql2`, Sequelize and `mysqldump` files work; not all of MySQL does yet
 
-**What is done and what is next: [`docs/ROADMAP.md`](docs/ROADMAP.md).**
+**How it does now, in numbers: [`docs/STATUS.md`](docs/STATUS.md). What is done and what is next: [`docs/ROADMAP.md`](docs/ROADMAP.md).**
 Design: `docs/00` to `13`; start with `00-testing-charter.md` and `02-write-path.md`.
 
 Do not keep data in it that you cannot lose, and do not expose it to an
@@ -16,23 +16,23 @@ reads everything, passwords for the console included (docs/06, part 6).
 
 ## Known faults
 
+**Fixed in 0.1.1:** many strict writes that MySQL refuses because a value is no date or time ran and removed rows ([list](docs/known-faults.md#fixed-in-011)).
 **Fixed in 0.1.0**, so upgrade from anything older: confirmed writes could be lost when a node's files were damaged or gone; a former leader
 could answer with old data; prepared statements could write other rows after a table was changed; `nadb restore` could run pieces of a dump.
 
 **Still open, the ones to know before you try it:**
 
-- A `DELETE` or `UPDATE` that compares a date or a number with a text that is neither can take **more rows than in MySQL**.
-- `BETWEEN` and `IN` of a date with a time of day, a number or `NULL` often answer differently, also with valid values: about 3 in 10 of
-  the difficult conditions we tried. Compare dates with dates, written as `'2024-01-31'`.
-- In 0.1.0, mixed branches such as `IFNULL(name, 0) = 'x'` can delete rows with a NULL name. See [unreleased repairs](docs/known-faults.md#unreleased-repairs).
-  Invalid dates and times in `NULLIF` and some prepared writes after a table change still need care.
+- **Prepared** `DELETE` and `UPDATE` statements given a value that is no date or time can change rows where MySQL refuses. Written into the
+  SQL such a value is refused, except when it is worked out or stands in a list with a column.
+- `BETWEEN` and `IN` of a date with a number, a time of day or `NULL` can still answer differently. Compare dates with dates, written
+  as `'2024-01-31'`.
 - At `default`, two crashes within moments can cost the last confirmed writes. With two data nodes and a witness, erasing the sole
   data copy while the other node is behind can lose even an `instant` write. See [the simulator counts](#confirmed-writes-lost-in-simulation).
-- After several failures at once the cluster can stand still although nothing is lost. In the development version,
+- After several failures at once the cluster can stand still although nothing is lost. Since 0.1.1
   `nadb status`, the log and client errors identify the crashed and missing nodes. Keep every node’s files for recovery.
 - If `nadb restore` ends early, the old table can be gone. Restore into an empty database.
 
-**The whole list, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md)** (26 open entries, one of them
+**The whole list, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md)** (25 open entries, one of them
 standing for 41 differences from MySQL, each with its proof). Read it before you rely on anything here. In every setup, keep backups.
 
 ## Trying to break it
