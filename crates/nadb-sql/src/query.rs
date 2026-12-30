@@ -2555,8 +2555,14 @@ pub(crate) fn moment_number(e: Expr, sources: &Sources, how: &str) -> Expr {
 // constant IF of text literals must also be checked before the first row.
 // Keep the expression intact if it can read a row or produce a warning.
 fn date_literal(e: Expr) -> Expr {
-    match &e {
-        Expr::Lit(l) if crate::binfn::is_hex(&e) => Expr::Lit(Lit::Str(lit_value(l).to_text().unwrap_or_default())),
+    // A mixed collation can mark the first operand as binary. The
+    // comparison reads a date in either operand order.
+    let literal = match &e {
+        Expr::Func(n, a) if n == crate::eval::OF_COLLATION && a.len() == 2 => &a[0],
+        _ => &e,
+    };
+    match literal {
+        Expr::Lit(l) if crate::binfn::is_hex(literal) => Expr::Lit(Lit::Str(lit_value(l).to_text().unwrap_or_default())),
         Expr::Func(n, a) if n == "if" => {
             if let [Expr::Lit(test @ (Lit::Bool(_) | Lit::Num(_) | Lit::Null)), yes, no] = &a[..] {
                 let text = |x: &Expr| matches!(x, Expr::Lit(Lit::Str(_) | Lit::Null));

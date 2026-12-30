@@ -485,6 +485,7 @@ mod tests {
         let mut db = Db::new();
         db.s.modes = crate::session::mode_bits("");
         db.s.sql_mode = Some(String::new());
+        db.s.rare.names = crate::rare::connection("utf8mb4_unicode_ci").unwrap();
         db.ok("CREATE TABLE c (id INT PRIMARY KEY, d DATE, dt DATETIME, KEY (d))");
         for populated in [false, true] {
             if populated {
@@ -493,6 +494,7 @@ mod tests {
             for (cond, want) in [
                 ("d <=> IF(1,'x','2024-01-01')", "Incorrect DATE value: 'x'"),
                 ("0x05 < dt", "Incorrect DATETIME value: '\x05'"),
+                ("0x05 < COALESCE(d,d)", "Incorrect DATE value: '\x05'"),
                 ("d NOT IN (0x05)", "Incorrect DATE value: '\x05'"),
             ] {
                 for write in ["DELETE FROM c", "UPDATE c SET d=NULL"] {
