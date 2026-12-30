@@ -275,7 +275,7 @@ test('the public suite: records, answers and sorting', () => {
 
 test('the made-up queries give one number beside the one on file', () => {
   const { line } = require('./made-up'), held = { queries: 10, wrong: 3 }, r = (cases, differ) => ({ 'strict d': { NEW: { cases, differ } } });
-  assert.match(line([r(4, 1), r(6, 2)], held), /3 of 10 wrong, the same as/);
+  assert.match(line([r(4, 1), r(6, 2)], held), /3 of 10 unlike MySQL, the same as/);
   assert.match(line([r(10, 5)], held), /2 WORSE than/);
   assert.match(line([r(10, 1)], held), /2 better than/);
   assert.match(line([r(9, 1)], held), /not measured/);

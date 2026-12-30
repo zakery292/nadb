@@ -139,7 +139,7 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
   error and names the table (NOT CREATED). MySQL's client does the same. Load into an empty database, or keep a backup.
 - **Differences from MySQL that an application can meet are listed with their proof** in [compat/receipts](../compat/receipts/README.md),
   beside the answers of MySQL 9.7.4. Rare ones are not listed one by one: dates with a day of zero, texts that are no date, comparisons
-  of unlike types. Of 26,214 made-up strict DELETEs of that sort 2,805 differ, and some remove rows that MySQL keeps.
+  of unlike types. In such statements a DELETE can remove rows that MySQL keeps ([how many, and examples](../compat/AI-GENERATED-QUERIES.md)).
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
   without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. In work; see

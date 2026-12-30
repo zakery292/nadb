@@ -9,8 +9,8 @@ Measured against MySQL 9.7.4 ([the decision](00-testing-charter.md), 30 December
 1. Common SQL compliance suites pass, all of them that we run. Today: `sqllogictest`. This is what fails a build, with nadb's own tests.
 2. Ordinary statements (values a program normally sends) answer as MySQL does. What an application can still meet is listed with its proof
    in [compat/receipts](../compat/receipts/README.md).
-3. Statements that nobody writes are refused or answered as MySQL does, as far as that goes today. They are one number, 2,805 wrong of
-   26,214, which should not get worse. No single one of them is worked on.
+3. AI-generated queries that nobody would write are [a question, not a benchmark](../compat/AI-GENERATED-QUERIES.md). Changes aim not to make
+   their number worse; no single one of them is worked on.
 
 ## After 0.1.1, not in a release
 
@@ -30,9 +30,8 @@ MySQL 9.7.4 keeps, strict mode, measured on one machine on 30 December 2026:
 No statement of these changed a row that 0.1.1 keeps. The 12 are an older fault (a fraction of a second beside a `TIME` column in the ON of
 a LEFT JOIN, `NOT BETWEEN` with NULL). Most of the 581 compare two columns, computed values or a `YEAR`.
 
-**The public SQL suite** (`sqllogictest`) is now the SQL test that counts; the made-up lists on this page only report
-([doc 00](00-testing-charter.md)). Repaired by it: `NOT BETWEEN` with a NULL end missed rows, and `SUM(ALL x)` was refused.
-Of the 26,214 made-up strict DELETEs 2,805 differ from MySQL, 2,847 before that repair.
+**The public SQL suite** (`sqllogictest`) is now the SQL test that counts; the AI-generated lists on
+this page are [no benchmark](../compat/AI-GENERATED-QUERIES.md). Repaired by it: `NOT BETWEEN` with a NULL end missed rows, and `SUM(ALL x)` was refused.
 
 ## Now: 0.1.1
 

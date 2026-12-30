@@ -1,3 +1,6 @@
+// AI-GENERATED QUERIES, NOT A BENCHMARK: read AI-GENERATED-QUERIES.md first. Do not work on
+// single ones, do not add any, do not make another list.
+//
 // Does a new version answer worse than an old one, by MySQL's measure?
 // Compare both versions with MySQL even when both differ.
 //

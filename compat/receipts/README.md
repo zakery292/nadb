@@ -1,7 +1,7 @@
 # nadb beside MySQL: the receipts
 
 What an ordinary application can meet when it moves from MySQL to nadb. Statements that nobody writes are not listed here;
-how many of those differ is one number in the [testing charter](../../docs/00-testing-charter.md).
+see [the AI-generated queries](../AI-GENERATED-QUERIES.md).
 
 Each line was run on both databases by `compat/receipts.js`; nobody typed the answers. A line opens every step of its run.
 

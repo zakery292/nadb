@@ -34,14 +34,10 @@ Retrofitting this later is close to impossible, which is why it is rule zero.
 `sqllogictest`, the public suite of the SQLite project: 7.2 million queries with their answers, written by others
 (`scripts/public-suite.sh`; all of it in `.github/workflows/check.yml`). Nobody measures a database by queries it made up itself.
 
-**The made-up queries are a regression count, not a standard and not a failing test.** `compat/not-worse.txt` holds 26,214
-conditions that an AI generated. As strict `DELETE`s nadb answers **2,805** of them otherwise than MySQL 9.7.4 does
-(`compat/made-up.json`).
-
-- We should not make that number worse. If it gets better, it gets better. The check prints it and never turns red for it.
-- For such queries nadb either refuses or answers as MySQL, as of this date. What still differs is known and left as it is.
-- They may run. Nobody chases single entries, and no release waits for them.
-- The same holds for the other generated lists in `compat/` (kept statements, ONEOF, column lists, constant functions, refusals).
+**The AI-generated queries are not a benchmark but a question.** What they are, what nadb and others get, and how to run them:
+[AI-GENERATED-QUERIES.md](../compat/AI-GENERATED-QUERIES.md). Any change aims not to make that number worse; if it gets better, it gets better. It never
+fails a build. nadb refuses such queries or answers as MySQL does, as far as it goes today. Nobody works on single ones, and nobody
+makes another list like it.
 
 ## The layers
 

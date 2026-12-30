@@ -114,7 +114,7 @@ function overview(all) {
   const built = [...new Set(all.map(([, , got]) => `MySQL ${got.mysql_version}, nadb built from ${got.nadb_built_from}`))], days = all.map(([, , got]) => got.made).sort();
   const proof = all.filter(([, one]) => one.proof);
   all = all.filter(([, one]) => !one.proof);
-  return '# nadb beside MySQL: the receipts\n\nWhat an ordinary application can meet when it moves from MySQL to nadb. Statements that nobody writes are not listed here;\nhow many of those differ is one number in the [testing charter](../../docs/00-testing-charter.md).\n\nEach line was run on both databases by `compat/receipts.js`; nobody typed the answers. A line opens every step of its run.\n\n' +
+  return '# nadb beside MySQL: the receipts\n\nWhat an ordinary application can meet when it moves from MySQL to nadb. Statements that nobody writes are not listed here;\nsee [the AI-generated queries](../AI-GENERATED-QUERIES.md).\n\nEach line was run on both databases by `compat/receipts.js`; nobody typed the answers. A line opens every step of its run.\n\n' +
     `Measured ${days[0].slice(0, 10)}${days[0].slice(0, 10) === days.at(-1).slice(0, 10) ? '' : ' to ' + days.at(-1).slice(0, 10)}: ${built.join('; ')}. They are asked again every night; a changed answer is reported there:\n[![tests](https://github.com/zakery292/nadb/actions/workflows/tests.yml/badge.svg)](https://github.com/zakery292/nadb/actions/workflows/tests.yml)\n\n` +
     part('Faults of nadb, open', 'nadb answers otherwise than MySQL, and MySQL is right.', (o) => o.claim === 'differs' && !o.wrong) +
     part('Either is allowed', 'Each names a step in which MySQL gives the other answer itself.', (o) => o.wrong === 'neither') +
