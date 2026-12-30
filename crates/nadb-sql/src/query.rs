@@ -2093,6 +2093,13 @@ fn members_in(e: &Expr, sources: &Sources) -> Expr {
     }
 }
 
+// A numeric operand of a mixed JSON comparison. Binary strings and
+// temporal values use their own comparison rules.
+fn json_number(e: &Expr, sources: &Sources) -> bool {
+    !crate::binfn::is_hex(e) && date_kind(e, sources).is_none()
+        && !is_json(e, sources) && num_kind(e, sources).is_some()
+}
+
 fn json_in(e: &Expr, sources: &Sources) -> Expr {
     let wrap = |f: &str, e: Expr| Expr::Func(f.into(), vec![e]);
     let json = |e: &Expr| is_json(e, sources);
@@ -2113,21 +2120,23 @@ fn json_in(e: &Expr, sources: &Sources) -> Expr {
     let list = |es: &[&Expr]| es.iter().any(|e| json(e));
     // In numeric context a selected JSON arm is converted directly.
     // Converting it to text first loses strict error 3156.
-    let literal_text = |v: &Expr| matches!(v, Expr::Lit(Lit::Str(_)));
+    let text_arm = |v: &Expr| matches!(v, Expr::Lit(Lit::Str(_))) || matches!(v, Expr::Cast { ty, .. } if ty == "char");
+    let numeric_read = |v: &Expr| text_arm(v) || json_number(v, sources);
     let numeric_branch = |x: &Expr, comparison: bool| {
         let value = |v: &Expr| if json(v) { wrap(crate::eval::JSON_DOUBLE, col(v)) }
+            else if comparison && text_arm(v) && STRICT_WRITE.get() { wrap(crate::eval::READ_AS_DOUBLE, col(v)) }
             else if date_kind(v, sources).is_some() { moment_number(col(v), sources, crate::dates::TIME_NUM) }
             else { col(v) };
         match x {
             Expr::Case { operand, arms, otherwise } if
-                comparison && arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).any(literal_text)
+                comparison && arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).any(numeric_read)
                     && arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).any(json)
                 || arms.iter().any(|(_, v)| json(v)) && arms.iter().any(|(_, v)| date_kind(v, sources).is_some()) => Expr::Case {
                 operand: operand.as_ref().map(|o| bx(o)),
                 arms: arms.iter().map(|(w, v)| (col(w), value(v))).collect(),
                 otherwise: otherwise.as_ref().map(|v| Box::new(value(v))),
             },
-            Expr::Func(n, a) if n == "if" && a.len() == 3 && a[1..].iter().any(json) && (comparison && a[1..].iter().any(literal_text)
+            Expr::Func(n, a) if n == "if" && a.len() == 3 && a[1..].iter().any(json) && (comparison && a[1..].iter().any(numeric_read)
                 || a[1..].iter().any(|v| matches!(v, Expr::Func(f, _) if f == crate::eval::SET_NUMBER || f == crate::eval::ENUM_NUMBER))) =>
                 Expr::Func(n.clone(), vec![col(&a[0]), value(&a[1]), value(&a[2])]),
             _ => json_in(x, sources),
@@ -2145,10 +2154,9 @@ fn json_in(e: &Expr, sources: &Sources) -> Expr {
                     (operand(a), operand(b))
                 }
                 "=" | "<=>" | "<>" | "!=" | "<" | "<=" | ">" | ">=" => {
-                    // A literal text beside JSON requests the selected
-                    // branch's number directly. Bound text keeps the
-                    // ordinary mixed string result.
-                    let read = |x, other| if num_kind(other, sources).is_some() && date_kind(other, sources).is_none() {
+                    // With text literals or numeric arms beside JSON,
+                    // request the selected branch's number directly.
+                    let read = |x, other| if json_number(other, sources) {
                         numeric_branch(x, true)
                     } else { col(x) };
                     (read(a, b), read(b, a))
@@ -2161,6 +2169,15 @@ fn json_in(e: &Expr, sources: &Sources) -> Expr {
         Expr::In { e, list: l, not } if json(e) || list(&l.iter().collect::<Vec<_>>()) => Expr::In { e: Box::new(val(e)), list: l.iter().map(val).collect(), not: *not },
         Expr::In { e, list, not } if num_kind(e, sources).is_some() && date_kind(e, sources).is_none() && list.iter().any(|x| matches!(x, Expr::Func(n, _) if n == crate::eval::ENUM_NUMBER || n == crate::eval::SET_NUMBER)) =>
             Expr::In { e: bx(e), list: list.iter().map(|x| numeric_branch(x, false)).collect(), not: *not },
+        Expr::In { e, list, not } if list.iter().all(|x| json_number(x, sources)) =>
+            Expr::In { e: Box::new(numeric_branch(e, true)), list: list.iter().map(col).collect(), not: *not },
+        Expr::Between { e, lo, hi, not } if json_number(lo, sources) && json_number(hi, sources)
+            && (matches!(e.as_ref(), Expr::Case { .. }) || matches!(e.as_ref(), Expr::Func(n, _) if n == "if")) => {
+            // BETWEEN takes the selected value as a number even if
+            // a bound NULL left the whole expression typed as JSON.
+            let value = if json(e) { wrap(crate::eval::JSON_DOUBLE, col(e)) } else { numeric_branch(e, true) };
+            Expr::Between { e: Box::new(value), lo: bx(lo), hi: bx(hi), not: *not }
+        }
         Expr::In { e, list, not } => Expr::In { e: bx(e), list: list.iter().map(|x| json_in(x, sources)).collect(), not: *not },
         Expr::Between { e, lo, hi, not } if date_kind(e, sources).is_some() && list(&[lo, hi])
             && [lo, hi].iter().any(|x| matches!(x.as_ref(), Expr::Func(n, a) if n == "greatest" && a.iter().any(json) && a.iter().any(|v| date_kind(v, sources).is_some()))) => {

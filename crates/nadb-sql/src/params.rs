@@ -72,6 +72,8 @@ pub enum Asked {
     Double,
     /// Numeric CASE or IF on the right of a floating-point IN probe.
     FloatList,
+    /// A direct result marker compared as part of a JSON value.
+    JsonComparison { numeric: bool },
     /// CONCAT, LIKE, LENGTH: the text as it was sent.
     Text,
     /// An item of a SELECT: beside a DECIMAL it is shown as sent.
@@ -108,6 +110,14 @@ pub enum Sent {
     Date,
     DateTime,
     Time,
+}
+
+fn result_arms(e: &Expr) -> Option<Vec<&Expr>> {
+    match e {
+        Expr::Case { arms, otherwise, .. } => Some(arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect()),
+        Expr::Func(n, a) if n == "if" => Some(a.iter().skip(1).collect()),
+        _ => None,
+    }
 }
 
 fn marked(e: &Expr) -> Option<usize> {
@@ -577,6 +587,21 @@ impl Infer<'_> {
         }
     }
 
+    // In a document-valued IF or CASE, only a marker that is itself
+    // a result arm takes the document type. Nested calls bind their own
+    // arguments. A number sent later replaces that type.
+    fn json_comparison(&mut self, branch: &Expr, of: &Sources, numeric: bool) {
+        let Some(values) = result_arms(branch) else { return };
+        if !values.iter().all(|v| marked(v).is_some() || matches!(v, Expr::Lit(Lit::Null)) || is_json(v, of)) {
+            return;
+        }
+        for i in values.into_iter().filter_map(marked) {
+            if let Some(p) = self.out.get_mut(i).filter(|p| p.at == At::Branch && p.ty == Ty::Json && p.beside) {
+                p.asked = Asked::JsonComparison { numeric };
+            }
+        }
+    }
+
     /// Several that take the type of the first that has one; else `none`.
     fn together(&mut self, es: &[&Expr], none: Ty, at: At, of: &Sources) -> Vec<Expr> {
         let mut ty = None;
@@ -681,6 +706,13 @@ impl Infer<'_> {
                     return Expr::Binary(o.clone(), side(0), side(1));
                 }
                 let mut x = self.together(&[a, b], none, at, of);
+                if at == At::Compare && matches!(o.as_str(), "=" | "<=>" | "<>" | "!=" | "<" | "<=" | ">" | ">=") {
+                    for (branch, other) in [(a, b), (b, a)] {
+                        if date_kind(other, of).is_none() {
+                            self.json_comparison(branch, of, super::json_number(other, of));
+                        }
+                    }
+                }
                 let b = x.pop().unwrap_or(Expr::Lit(Lit::Null));
                 Expr::Binary(o.clone(), bx(x.pop().unwrap_or(Expr::Lit(Lit::Null))), bx(b))
             }
@@ -697,16 +729,15 @@ impl Infer<'_> {
                     return Expr::In { e: e.clone(), list: Vec::new(), not: *not };
                 }
                 let mut x = self.together(&std::iter::once(&**e).chain(list).collect::<Vec<_>>(), Ty::Text, At::Compare, of);
+                if list.iter().all(|x| super::json_number(x, of)) {
+                    self.json_comparison(e, of, true);
+                }
                 // A floating-point probe reads every numeric branch as
                 // DOUBLE. Only direct result markers inherit this request.
                 // The arguments of a nested function have their own type.
                 if !Self::open(e) && self.ty(e, of) == Ty::Double {
                     for item in list {
-                        let values: Vec<_> = match item {
-                            Expr::Case { arms, otherwise, .. } => arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect(),
-                            Expr::Func(n, a) if n == "if" => a.iter().skip(1).collect(),
-                            _ => continue,
-                        };
+                        let Some(values) = result_arms(item) else { continue };
                         if values.iter().all(|v| marked(v).is_some() || matches!(v, Expr::Lit(Lit::Null)) || num_kind(v, of).is_some()) {
                             for i in values.into_iter().filter_map(marked) {
                                 if let Some(p) = self.out.get_mut(i).filter(|p| p.at == At::Branch && matches!(p.ty, Ty::Int | Ty::Dec | Ty::Double)) {
@@ -940,6 +971,9 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
                 (Ty::Text | Ty::Date, Sent::Int | Sent::Dec | Sent::Double, At::Among | At::Branch | At::Value) if params[i].beside && types[i] == params[i].ty => types[i],
                 // (COALESCE(date, ?): a number before does not make the text after it one.)
                 (Ty::Int | Ty::Dec | Ty::Double, Sent::Text, At::Among | At::Branch) if params[i].beside && matches!(params[i].ty, Ty::Date | Ty::DateTime | Ty::Time) => if params[i].ty == Ty::Date { Ty::Text } else { params[i].ty },
+                // A number sent in place of the inferred JSON branch
+                // changes the type kept for later text and NULL values.
+                (Ty::Json, Sent::Int | Sent::Dec | Sent::Double, At::Branch) if matches!(params[i].asked, Asked::JsonComparison { .. }) => natural(sent[i], types[i]),
                 (Ty::Int | Ty::Dec, Sent::Double, _) if params[i].year => Ty::Double,
                 // (A number with a point has been one of an INT's kind before.)
                 (Ty::Dec, Sent::Double, _) if params[i].ty == Ty::Int && becomes(Ty::Int, sent[i], &vals[i]) == Ty::Int => Ty::Dec,
@@ -1075,10 +1109,17 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
     let text = matches!(sent, Sent::Text | Sent::Bytes);
     let temporal = |t: Ty| matches!(t, Ty::Date | Ty::DateTime | Ty::Time);
     let cast = |n: &str, digits: u8| format!("CAST({} AS DECIMAL(65,{}))", n, digits);
-    // A bound string beside JSON remains text. Keep its type explicit
-    // so the comparison cannot mistake it for a literal in the SQL.
+    // A direct comparison reads a marker inferred as JSON as a
+    // document. LIKE, ranges and projection still read the bound text.
     if ty == Ty::Json && at == At::Branch && p.beside && sent == Sent::Text {
-        return format!("CAST({} AS CHAR)", lit);
+        let kind = if matches!(p.asked, Asked::JsonComparison { .. }) { "JSON" } else { "CHAR" };
+        return format!("CAST({} AS {})", lit, kind);
+    }
+    // After a numeric bind the mixed result compares as text
+    // against a string or document. There is no numeric read of
+    // the next string in this context.
+    if matches!(p.asked, Asked::JsonComparison { numeric: false }) && text && matches!(ty, Ty::Int | Ty::Dec | Ty::Double) {
+        return as_text(lit);
     }
     if at == At::Column {
         // As it is sent. (A date in a number is its digits, a Buffer its text.)
@@ -1674,7 +1715,18 @@ mod tests {
     }
 
     #[test]
-    fn a_text_marker_beside_json_stays_text() {
+    fn an_invalid_document_aborts_before_another_arm_can_update() {
+        let db = db();
+        db.ok("INSERT INTO pt (id,i,j,u) VALUES (1,1,'0',0),(4,2,'7',0)");
+        let sql = "UPDATE pt SET u=1 WHERE CASE i WHEN 1 THEN ? ELSE j END=7e0";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        let arg = write(&params, &mut None, &[Sent::Text], &["'x'".into()], false).remove(0);
+        assert!(db.err(&sql.replace('?', &arg)).contains("Invalid JSON text in argument"));
+        assert_eq!(db.q("SELECT id FROM pt WHERE u=0 ORDER BY id"), "1, 4");
+    }
+
+    #[test]
+    fn a_numeric_comparison_reads_json_markers_as_documents() {
         let db = db();
         db.ok(r#"INSERT INTO pt (id,i,j) VALUES (1,1,'0'),(2,2,'"x"'),(3,1,'[1]'),(4,2,'7'),(5,1,NULL),(6,2,'"7"')"#);
         for value in ["CASE i WHEN 1 THEN ? WHEN 2 THEN j END", "IF(i=1,?,j)"] {
@@ -1683,15 +1735,49 @@ mod tests {
             assert_eq!(db.q("SELECT COUNT(*) FROM pt WHERE u=1"), "0");
             let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
             let mut held = None;
-            for (lit, ids) in [("'0'", "4"), ("'7'", "1, 3, 4, 5")] {
+            for (lit, ids) in [("'0'", "4"), ("'7'", "1, 3, 4, 5"), (r#"'"7"'"#, "4")] {
                 let arg = write(&params, &mut held, &[Sent::Text], &[lit.into()], false).remove(0);
                 db.ok(&sql.replace('?', &arg));
                 assert_eq!(db.q("SELECT id FROM pt WHERE u=1 ORDER BY id"), ids);
                 db.ok("UPDATE pt SET u=NULL");
             }
+            let arg = write(&params, &mut held, &[Sent::Text], &["'x'".into()], false).remove(0);
+            assert!(db.err(&sql.replace('?', &arg)).contains("Invalid JSON text in argument"));
+            for (sent, lit) in [(Sent::Double, "7"), (Sent::Null, "NULL"), (Sent::Text, "'0'")] {
+                let arg = write(&params, &mut held, &[sent], &[lit.into()], false).remove(0);
+                assert!(db.err(&sql.replace('?', &arg)).contains("Invalid JSON value for CAST to DOUBLE"));
+            }
+            let arg = write(&params, &mut held, &[Sent::Text], &["'x'".into()], false).remove(0);
+            assert!(db.err(&sql.replace('?', &arg)).contains("Truncated incorrect DOUBLE"));
+            assert_eq!(db.q("SELECT COUNT(*) FROM pt WHERE u=1"), "0");
             let sql = format!("SELECT id FROM pt WHERE {value} NOT LIKE 'x%' ORDER BY id");
             assert_eq!(run(&db, &sql, &mut None, &[(Sent::Text, "'x'")]), "2, 4, 6");
         }
+    }
+
+    #[test]
+    fn a_json_arm_takes_the_comparison_type_across_bindings() {
+        let db = db();
+        db.ok(r#"INSERT INTO pt (id,i,j) VALUES (1,1,'0'),(2,2,'"x"'),(3,2,'7'),(4,2,'"7"')"#);
+        for value in ["CASE WHEN i=1 THEN ? ELSE j END", "IF(i=1,?,j)"] {
+            for (op, ids) in [("='7'", "4"), ("=CAST('7' AS JSON)", "3"), (" IN (7e0,5e0)", "3")] {
+                let sql = format!("SELECT id FROM pt WHERE {value}{op} ORDER BY id");
+                assert_eq!(run(&db, &sql, &mut None, &[(Sent::Text, "'0'")]), ids);
+            }
+            let sql = format!("UPDATE pt SET u=1 WHERE {value} BETWEEN 5 AND 10");
+            let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+            let mut held = None;
+            for (sent, lit, error) in [
+                (Sent::Null, "NULL", "Invalid JSON value"),
+                (Sent::Text, "'x'", "Truncated incorrect DOUBLE"),
+                (Sent::Double, "7", "Invalid JSON value"),
+                (Sent::Null, "NULL", "Invalid JSON value"),
+            ] {
+                let arg = write(&params, &mut held, &[sent], &[lit.into()], false).remove(0);
+                assert!(db.err(&sql.replace('?', &arg)).contains(error));
+            }
+        }
+        assert_eq!(db.q("SELECT COUNT(*) FROM pt WHERE u=1"), "0");
     }
 
     #[test]

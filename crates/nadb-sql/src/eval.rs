@@ -1557,7 +1557,8 @@ pub(crate) fn cast(v: Value, ty: &str) -> Result<Value, String> {
             if y == 0 || (1901..=2155).contains(&y) { Value::Int(y as i64) } else { Value::Null }
         }
         Kind::Json => match v {
-            Value::Text(t) => Value::Json(crate::json::normalize(&t)?),
+            Value::Text(t) => Value::Json(crate::json::normalize(&t).map_err(|e|
+                e.replacen("Invalid JSON text:", "Invalid JSON text in argument 1 to function cast_as_json:", 1))?),
             Value::Bytes(_) => return v.coerce(&kind),
             v => Value::Json(crate::jsonfn::json_of(&v)?),
         },
@@ -1781,7 +1782,10 @@ fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             v
         }
         JSON_DOUBLE => match arg(0) {
-            Value::Json(t) if crate::query::STRICT_WRITE.get() => crate::jsonfn::strict_number(&t).ok_or("Invalid JSON value for CAST to DOUBLE")?,
+            // A prior row may already have failed to read the retained
+            // numeric parameter. Report the first failed conversion.
+            Value::Json(t) if crate::query::STRICT_WRITE.get() => crate::jsonfn::strict_number(&t).ok_or_else(||
+                ctx.more.take_truncated().unwrap_or_else(|| "Invalid JSON value for CAST to DOUBLE".into()))?,
             Value::Json(t) => crate::jsonfn::as_number(&t),
             v => v,
         },
