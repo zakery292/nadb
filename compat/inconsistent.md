@@ -12,8 +12,8 @@ ways and in two `sql_mode`s.
 
 ## case-bit-date-constant
 
-A `CASE` (or `IF`) of a `DATE'...'` constant and a `BIT` column, compared with a text. MySQL 8.0.45 and 8.0.46, last measured
-2026-12-30. The table is that of `parts/oneof.js` (seed 1235, round 16369), written out in `inconsistent.js`.
+A `CASE` (or `IF`) of a `DATE'...'` constant and a `BIT` column, compared with a text. MySQL 8.0.45, 8.0.46 and 8.4.13, last
+measured 2026-12-30. **MySQL 9.7.4 has it right:** 1, 2, 3, 5 in all 15 ways. The table is that of `parts/oneof.js` (seed 1235, round 16369), written out in `inconsistent.js`.
 
     CASE WHEN g = 1 THEN DATE'2024-05-06' WHEN id > 4 THEN b ELSE b END <= '7.0'
 
@@ -34,6 +34,8 @@ A `CASE` (or `IF`) of a `DATE'...'` constant and a `BIT` column, compared with a
 3. The values, by MySQL's `HEX()` of the same expression: `2024-05-06` for rows 1, 3 and 5, `7` (55) for row 2, `x` (120) for
    row 4, NULL for row 6. As strings `2024-05-06` and `7` come before `7.0`, `x` does not.
 
+MySQL 9.7.4 was asked after these three were written down, and gives the same rows in every way.
+
 Rows 1, 3 and 5 have the same value, so no rule can take one and leave another. What MySQL finds depends on whether a row with the
 BIT branch was read before. With `CAST('2024-05-06' AS DATE)` in place of the constant it has the right rows in any order.
 
@@ -41,7 +43,8 @@ nadb: 0.1.0 took rows 1, 3, 5 (2 missing), also in a write. Now it refuses; the 
 
 ### The least that shows it
 
-Three rows, for MySQL's bug tracker. Not reported yet; a search there on 2026-12-30 found no report of it.
+Three rows, for MySQL's bug tracker: 8.4.13 still has it, 9.7.4 no longer (1, 1, 1, and the `DELETE` leaves no row). Not reported
+yet; a search there and in the release notes of 9.x on 2026-12-30 found neither a report nor the repair.
 
 ```sql
 CREATE TABLE t (id INT PRIMARY KEY, g INT, b BIT(8));

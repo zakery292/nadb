@@ -480,6 +480,10 @@ test('where MySQL contradicts itself: nothing passes but the exact case, unchang
     assert.deepStrictEqual(counts(v, '', mysql, right), [0, 0, 0]);
     assert.deepStrictEqual(counts(v, '', mysql, refuses), [0, 0, ways.length]);
     assert.deepStrictEqual(counts('8.0.99', '', mysql, right), [1, 0, 0]); // a version nobody measured
+    for (const fixed of one.mysql.right) {
+      assert.deepStrictEqual(counts(fixed, '', { out: all(one.expected) }, right), [0, 0, 0]);
+      assert.ok(counts(fixed, '', mysql, right)[0] > 0); // the old answers on a version that was right
+    }
     for (const w of ways) {
       assert.deepStrictEqual(counts(v, '', { out: { ...mysql.out, [w]: '6' } }, right), [1, 0, 0]); // MySQL changed
       assert.deepStrictEqual(counts(v, '', { out: { ...mysql.out, [w]: undefined } }, right), [1, 0, 0]);

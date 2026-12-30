@@ -24,7 +24,8 @@ const cases = [{
   ],
   value: DAY, test: "<= '7.0'", bound: '7.0', expected: '1,2,3,5',
   mysql: {
-    versions: ['8.0.45', '8.0.46'],
+    versions: ['8.0.45', '8.0.46', '8.4.13'],
+    right: ['9.7.4'], // MySQL has repaired it there: the expected rows in every way
     rows: {
       forward: '1,2', reverse: '2,5', 'one by one': '1,2,3,5', 'by a key': '1,2,3,5', 'derived table': '1,2,3,5', prepared: '1,2', 'prepared, bound': '1,2',
       'UPDATE': '1,2', 'UPDATE reverse': '1,2', 'UPDATE one by one': '1,2,3,5', 'UPDATE prepared': '1,2',
@@ -80,9 +81,10 @@ async function measure(c, one) {
 /// What is to be said of one case: { review: [...], wrong: [...], refused: [...] }.
 function judge(one, version, mode, mysql, nadb) {
   const review = [], wrong = [], refused = [], at = (way) => `${one.id} (sql_mode '${mode}') ${way}`;
-  if (!one.mysql.versions.includes(version)) review.push(`${one.id}: MySQL ${version} was not measured before`);
+  const right = one.mysql.right.includes(version), file = (way) => (right && way in one.mysql.rows ? one.expected : one.mysql.rows[way]);
+  if (!right && !one.mysql.versions.includes(version)) review.push(`${one.id}: MySQL ${version} was not measured before`);
   for (const way of new Set([...Object.keys(one.mysql.rows), ...Object.keys(mysql.out)])) {
-    if (mysql.out[way] !== one.mysql.rows[way]) review.push(`${at(way)}: MySQL has ${mysql.out[way]}, on file ${one.mysql.rows[way]}`);
+    if (mysql.out[way] !== file(way)) review.push(`${at(way)}: MySQL has ${mysql.out[way]}, on file ${file(way)}`);
   }
   for (const way of Object.keys(one.mysql.rows)) {
     const is = nadb.out[way];
@@ -108,7 +110,7 @@ async function main([nadbPort, mysqlPort]) {
       const mysql = await measure(m, one), nadb = await measure(n, one), r = judge(one, version, mode, mysql, nadb);
       const ways = Object.entries(mysql.out), answers = new Map();
       for (const [way, rows] of ways) answers.set(rows, [...(answers.get(rows) || []), way]);
-      console.log(`MYSQL INCONSISTENT, not a pass: ${one.id}, MySQL ${version}, sql_mode '${mode}', expected ${one.expected}`);
+      console.log(`${answers.size > 1 ? 'MYSQL INCONSISTENT' : 'MYSQL INCONSISTENT IN OTHER VERSIONS'}, not a pass: ${one.id}, MySQL ${version}, sql_mode '${mode}', expected ${one.expected}`);
       for (const [rows, by] of answers) console.log(`  MySQL ${rows}: ${by.join('; ')}`);
       console.log(`  nadb: ${ways.length - r.refused.length - r.wrong.length} of ${ways.length} ways as expected, ${r.refused.length} refused (a fault of nadb), ${r.wrong.length} WRONG`);
       r.wrong.forEach((x) => console.log('WRONG ' + x));
