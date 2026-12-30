@@ -56,6 +56,8 @@ order, even with missing or extra rows. Known limit: without a key,
 two DOUBLEs of one answer that lie closer together than the tolerance
 (1e-9 of the value) can hide that they changed places; no statement of
 the generator gives such an answer.
+And where equal rows are partly missing, it may report a change of
+order that is none: look at such a case by hand.
 The report includes both ranks and the locations of the differences.
 This test does not distinguish two wrong values of the same cell at
 the same severity. Each check counts the regressions where both
