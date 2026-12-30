@@ -54,10 +54,10 @@ this is not a review by the Jepsen company.**
 | Version | Date | Runs | Confirmed writes | Lost | Old answers |
 |---|---|---:|---:|---:|---:|
 | 0.1.0 | 29 December 2026 | 56 | 566,035 | **0** | **0** |
-| 0.1.2 | to follow: the first run on GitHub | | | | |
+| 0.1.2 | [30 December 2026](https://github.com/zakery292/nadb/actions/runs/52843112243) | 56 | 569,683 | **0** | **0** |
 
-- At the isolation level `REPEATABLE READ` six runs failed Jepsen's check. MySQL 8.0 fails the same checks: that level promises less than its name says.
-- In one run two nodes refused to start right after they were killed. The test now waits for the old process to end; the table has the repeat, which passed.
+- At the isolation level `REPEATABLE READ` six runs of each version failed Jepsen's check. MySQL 8.0 fails the same checks: that level promises less than its name says.
+- In one run of 0.1.0 two nodes refused to start right after they were killed. The test now waits for the old process to end; the table has the repeat, which passed.
 - Not tested: power cuts, wrong clocks, slow networks, nodes on separate machines.
 
 The tests are in [`jepsen/`](jepsen/README.md) and run on [GitHub's machines](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml).
