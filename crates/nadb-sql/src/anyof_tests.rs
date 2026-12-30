@@ -167,12 +167,112 @@ fn an_or_reads_only_what_its_keys_find() {
     }
 }
 
+/// As in MySQL: several values of one key are a condition by a key, two keys
+/// (index_merge) are not.
 #[test]
-fn safe_updates_take_an_or_by_keys() {
+fn safe_updates_take_an_or_by_one_key() {
     let mut db = db();
     db.s.safe_updates = true;
-    db.ok("UPDATE k SET e = 1 WHERE a = 1 OR b = 2");
-    assert!(db.err("UPDATE k SET e = 1 WHERE a = 1 OR c = 2").contains("safe update"));
+    for w in ["a = 1 OR a = 2", "id = 1 OR id > 50", "(a = 1 AND c = 1) OR a = 4"] {
+        db.ok(&format!("UPDATE k SET e = 1 WHERE {w}"));
+    }
+    for w in ["a = 1 OR b = 2", "a = 1 OR id = 2", "a = 1 OR c = 2"] {
+        assert!(db.err(&format!("UPDATE k SET e = 1 WHERE {w}")).contains("safe update"), "{w}");
+        assert!(db.err(&format!("DELETE FROM k WHERE {w}")).contains("safe update"), "{w}");
+        db.ok(&format!("DELETE FROM k WHERE {w} LIMIT 1"));
+    }
+}
+
+/// An hour that comes twice or not at all: keys are in the order of the
+/// moments, conditions in that of the clock.
+#[test]
+fn a_moment_two_arms_find_comes_once() {
+    for zone in ["Europe/London", "Europe/Paris"] {
+        let mut db = Db::new();
+        let cols = "ts TIMESTAMP NOT NULL, id INT, dev INT, v INT DEFAULT 0";
+        db.ok(&format!("CREATE TABLE k ({cols}, PRIMARY KEY (ts, id))"));
+        db.ok(&format!("CREATE TABLE p ({cols}, PRIMARY KEY (dev, ts DESC, id))"));
+        db.ok(&format!("CREATE TABLE i ({cols}, KEY (dev, ts), PRIMARY KEY (id))"));
+        db.ok(&format!("CREATE TABLE n ({cols}, PRIMARY KEY (id))"));
+        db.ok("CREATE TABLE j (at TIMESTAMP NOT NULL, dev INT)");
+        let times: Vec<String> = (0..48).map(|n| format!("2026-{} {:02}:{:02}:00", if n < 24 { "03-29" } else { "10-25" }, n % 24 / 6, n % 6 * 10)).collect();
+        let rows = times.iter().enumerate().map(|(n, t)| format!("('{t}', {n}, {}, 0)", n % 2)).collect::<Vec<_>>().join(", ");
+        for t in ["k", "p", "i", "n"] {
+            db.ok(&format!("INSERT INTO {t} VALUES {rows}"));
+        }
+        db.ok("INSERT INTO j VALUES ('2026-10-25 00:20:00', 0), ('2026-10-25 01:20:00', 1), ('2026-03-29 01:00:00', 0)");
+        crate::tz::tests::zones(&mut db);
+        crate::tz::tests::at(&mut db, zone);
+        let clocks = ["2026-03-29 00:50:00", "2026-03-29 02:00:00", "2026-03-29 03:10:00", "2026-10-25 00:50:00", "2026-10-25 01:20:00", "2026-10-25 01:50:00", "2026-10-25 02:20:00", "2026-10-25 03:00:00"];
+        for t in clocks {
+            let mut all = Vec::new();
+            for (o, by) in [(">", ["ts, id", "ts DESC, id DESC"]), ("<", ["ts DESC, id DESC", "ts, id"])] {
+                for w in [format!("ts {o} '{t}' OR (ts = '{t}' AND id >= 0)"), format!("dev = 1 AND (ts {o} '{t}' OR ts = '{t}')"), format!("(dev = 1 AND ts {o}= '{t}') OR (dev = 1 AND ts = '{t}') OR (dev = 0 AND ts = '{t}')")] {
+                    all.push(format!("SELECT id FROM t WHERE {w}"));
+                    by.iter().for_each(|by| all.push(format!("SELECT id FROM t WHERE {w} ORDER BY {by} LIMIT 9")));
+                }
+            }
+            for x in clocks {
+                all.push(format!("SELECT id FROM t WHERE ts BETWEEN '{t}' AND '{x}' OR ts >= '{x}' OR ts = '{t}'"));
+            }
+            for q in all {
+                let ask = |table: &str| {
+                    let r = db.q(&q.replace(" t ", &format!(" {table} ")));
+                    let mut ids: Vec<&str> = r.split(", ").collect();
+                    if !q.contains("ORDER") {
+                        ids.sort_unstable();
+                    }
+                    ids.join(" ")
+                };
+                for table in ["k", "p", "i"] {
+                    assert_eq!(ask(table), ask("n"), "{zone} {table}: {q}");
+                }
+            }
+        }
+        for on in ["t.ts > j.at OR t.ts = j.at", "(t.dev = j.dev AND t.ts <= j.at) OR (t.dev = j.dev AND t.ts = j.at)"] {
+            let ask = |t: &str| counted(&db, &format!("SELECT t.id FROM j JOIN {t} t ON {on} ORDER BY t.id, j.at"), Some(9000)).0;
+            for t in ["k", "p", "i"] {
+                assert_eq!(ask(t), ask("n"), "{zone} {t}: {on}");
+            }
+        }
+        for t in ["k", "p", "i"] {
+            assert_eq!(db.ok(&format!("DELETE FROM {t} WHERE ts > '2026-10-25 01:20:00' OR ts = '2026-10-25 01:20:00' LIMIT 3")).affected, 3);
+            assert_eq!(db.q(&format!("SELECT COUNT(*) FROM {t}")), "45", "{zone} {t}");
+        }
+    }
+}
+
+/// Ranges that are not apart give each row once all the same.
+#[test]
+fn a_row_of_two_ranges_comes_once() {
+    let db = db();
+    let cat = db.cat();
+    let t = cat.tables.values().find(|t| t.name.ends_with("k")).unwrap().clone();
+    let all = (prefix(t.id, 0), prefix(t.id, 1));
+    let found = Found::Ranges(Plan { index: None, ranges: vec![all.clone(), all], score: (0, true, false) });
+    let mut n = 0;
+    found.one_by_one(&t, &Pick::default(), &db, &mut |_, _| { n += 1; Ok(true) }).unwrap();
+    assert_eq!(n, 60);
+}
+
+/// What is beside the OR is worked out once, not for each arm, and planning
+/// ends at a bound.
+#[test]
+fn planning_an_or_is_not_arms_times_the_rest() {
+    let db = db();
+    let list = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    let arms = |n: usize, k: &str| (0..n).map(|i| format!("{k} = {i}")).collect::<Vec<_>>().join(" OR ");
+    let time = |w: &str| (0..3).map(|_| { let t = std::time::Instant::now(); plan_of(&db, "k", w); t.elapsed() }).min().unwrap();
+    for n in [900, 30_000] {
+        let (few, many) = (format!("({}) AND c IN ({})", arms(2, "a"), list(n)), format!("({}) AND c IN ({})", arms(300, "a"), list(n)));
+        assert!(plan_of(&db, "k", &many).is_some());
+        let (few, many) = (time(&few), time(&many));
+        assert!(many < few * 20 + std::time::Duration::from_millis(5), "{few:?}, {many:?}");
+    }
+    assert!(plan_of(&db, "k", &arms(2000, "a")).is_some());
+    assert!(plan_of(&db, "k", &arms(2001, "a")).is_none());
+    let wide = (0..1500).map(|i| format!("a IN ({i}, {})", list(20))).collect::<Vec<_>>().join(" OR ");
+    assert!(plan_of(&db, "k", &wide).is_none());
 }
 
 /// A constant that a plan only looks at warns of nothing: a row that comes to

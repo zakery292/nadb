@@ -4386,6 +4386,10 @@ fn same_expr(e: &Expr, g: &Expr, col: &dyn Fn(Option<&str>, &str, &str) -> bool)
 }
 
 fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &mut Ctx) -> HashMap<usize, Vec<Cond>> {
+    conditions_of(si, conds.iter().chain(sources[si].policy.iter().flatten()), sources, bound, ctx)
+}
+
+fn conditions_of<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &Sources, bound: &Row, ctx: &mut Ctx) -> HashMap<usize, Vec<Cond>> {
     let mut by_col: HashMap<usize, Vec<Cond>> = HashMap::new();
     // (RAND() and UUID() have another value for each row: no key.)
     let known = |e: &Expr| join::pure(e) && refs(e, sources).is_some_and(|r| r.iter().all(|&x| x < si));
@@ -4406,7 +4410,7 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
         walk(e, &mut |x| of_row |= matches!(x, Expr::Col(..)));
         if of_row { of(ctx) } else { ahead(ctx, of) }.ok()
     };
-    for c in conds.iter().chain(sources[si].policy.iter().flatten()) {
+    for c in conds {
         match c {
             Expr::Binary(op, a, b) if matches!(op.as_str(), "=" | "<" | "<=" | ">" | ">=") => {
                 let (col, other, flip) = match (colof(a), colof(b)) {
@@ -9336,7 +9340,7 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
     }
     let plan = plan_for(&sources[0], 0, &conds, &sources, &vec![None], ctx);
     let any = if plan.is_none() { anyof::plan(&sources[0], 0, &conds, &sources, &vec![None], rd, ctx) } else { None };
-    if s.safe_updates && limit.is_none() && plan.is_none() && any.is_none() {
+    if s.safe_updates && limit.is_none() && plan.is_none() && !any.as_ref().is_some_and(|a| a.arms.len() == 1) {
         return Err(UNSAFE.into());
     }
     let mut out: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)> = Vec::new();
@@ -9908,8 +9912,18 @@ fn few_keys(f: &Expr, sources: &Sources) -> bool {
 }
 
 /// A write, or a read that locks, of one table and nothing else: how much it
-/// reads is not known. What waits (SLEEP) is none.
+/// reads is not known. What waits (SLEEP) is none, nor what is long to plan
+/// and to check on each row (anyof.rs): it is not for the event loop.
 pub fn is_plain_write(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
+    let filter = match st {
+        Stmt::Select(sel) => &sel.filter,
+        Stmt::Update(u) => &u.filter,
+        Stmt::Delete(d) => &d.filter,
+        _ => &None,
+    };
+    if filter.as_ref().is_some_and(anyof::long) {
+        return false;
+    }
     let (table, exprs) = match st {
         Stmt::Select(sel) => {
             let Some(from) = &sel.from else { return false };

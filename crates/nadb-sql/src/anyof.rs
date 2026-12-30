@@ -12,8 +12,12 @@
 
 use super::*;
 
-/// So many arms at most (and places looked at to find them).
+/// So many arms at most.
 const ARMS: usize = 2000;
+/// What planning may take: a condition, a value of a list and a key looked at
+/// for an arm are 1 each. It may run on the event loop, so it must be over in
+/// some milliseconds; beyond it the table is read.
+const WORK: usize = 20_000;
 /// What the primary keys found may take, with what holds each. Beyond it the
 /// table is read.
 const HELD: usize = 16 << 20;
@@ -35,7 +39,8 @@ struct Size { part: f64, rows: f64, bytes: f64 }
 
 /// What it found, before a row is given out.
 pub(super) enum Found {
-    /// All by the primary key: ranges of the rows themselves.
+    /// All by the primary key: ranges of the rows themselves, ascending and
+    /// apart in the order in which they are stored.
     Ranges(Plan),
     /// Keys of rows, ascending, each once.
     Keys(Vec<Vec<u8>>, #[allow(dead_code)] Charge),
@@ -43,6 +48,13 @@ pub(super) enum Found {
 
 fn is_or(e: &Expr) -> bool {
     matches!(e, Expr::Binary(op, ..) if op == "or")
+}
+
+/// Is it a condition with OR and more than a thousand parts?
+pub(super) fn long(e: &Expr) -> bool {
+    let (mut or, mut parts) = (false, 0);
+    walk(e, &mut |x| (or, parts) = (or || is_or(x), parts + 1));
+    or && parts > 1000
 }
 
 fn split<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
@@ -60,6 +72,13 @@ fn split<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
 fn calm(e: &Expr, si: usize, sources: &Sources, ctx: &mut Ctx) -> bool {
     match e {
         Expr::Binary(op, a, b) if op == "or" || op == "and" => calm(a, si, sources, ctx) && calm(b, si, sources, ctx),
+        // (Numbers beside a number, texts beside a text: however many.)
+        Expr::In { e: c, list, .. } if list.len() > 16 && matches!(**c, Expr::Col(..)) && cell_of(c, sources).is_some_and(|(s, c)| s == si && match sources[si].def.columns[c].kind {
+            Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } => list.iter().all(|x| matches!(x, Expr::Lit(Lit::Num(_))) && !crate::binfn::is_hex(x)),
+            Kind::Text { members: None, .. } => list.iter().all(|x| matches!(x, Expr::Lit(Lit::Str(_)))),
+            _ => false,
+        }) => true,
+        e if listed(e) > LIST => false,
         e => !join::may_fail(e, ctx) && Test::new(e, si, sources, ctx).is_some_and(|t| suits(e, &sources[si].def.columns[t.col].kind, ctx)),
     }
 }
@@ -89,25 +108,39 @@ fn suits(e: &Expr, kind: &Kind, ctx: &mut Ctx) -> bool {
     })
 }
 
-struct Search<'a> { src: &'a Source, si: usize, sources: &'a Sources, bound: &'a Row<'a>, left: usize }
+type ByCol = HashMap<usize, Vec<Cond>>;
+
+/// `all` is what every arm has: the conditions beside the OR, worked out once.
+struct Search<'a> { src: &'a Source, si: usize, sources: &'a Sources, bound: &'a Row<'a>, left: usize, all: ByCol, out: Vec<Plan> }
+
+/// A list of more values narrows no key (`plan_from`): it is not worked out.
+const LIST: usize = 1000;
+
+fn listed(c: &Expr) -> usize {
+    if let Expr::In { list, .. } = c { list.len() } else { 0 }
+}
+
+fn all_of<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match e {
+        Expr::Binary(op, a, b) if op == "and" => {
+            all_of(a, out);
+            all_of(b, out);
+        }
+        e => out.push(e),
+    }
+}
 
 impl Search<'_> {
-    /// Keys for `conds`: one that serves them all, or one for each arm of an
-    /// OR among them.
-    fn keys(&mut self, conds: &[Expr], whole: bool, ctx: &mut Ctx) -> Option<Vec<Plan>> {
-        self.left = self.left.checked_sub(1)?;
-        if !whole {
-            if let Some(p) = plan_for(self.src, self.si, conds, self.sources, self.bound, ctx) {
-                return Some(vec![p]);
-            }
-        }
-        (0..conds.len()).filter(|&i| is_or(&conds[i])).find_map(|i| self.arms(conds, i, ctx))
+    fn conditions(&mut self, conds: &[&Expr], ctx: &mut Ctx) -> Option<ByCol> {
+        let few = || conds.iter().copied().filter(|c| listed(c) <= LIST);
+        self.left = self.left.checked_sub(few().map(|c| 1 + listed(c)).sum())?;
+        Some(conditions_of(self.si, few(), self.sources, self.bound, ctx))
     }
 
-    fn arms(&mut self, conds: &[Expr], i: usize, ctx: &mut Ctx) -> Option<Vec<Plan>> {
+    /// Keys for each arm of `or`, into `out`. None: one has none.
+    fn arms(&mut self, or: &Expr, ctx: &mut Ctx) -> Option<()> {
         let mut arms = Vec::new();
-        split(&conds[i], &mut arms);
-        let mut out = Vec::new();
+        split(or, &mut arms);
         for arm in arms {
             // (`:x IS NULL OR a = :x`: an arm without a column is true for
             // every row or for none.)
@@ -118,16 +151,54 @@ impl Search<'_> {
                 }
                 return None;
             }
-            let mut all = Vec::new();
-            conjuncts(arm, &mut all);
-            all.extend(conds.iter().enumerate().filter(|(n, _)| *n != i).map(|(_, c)| c.clone()));
-            out.extend(self.keys(&all, false, ctx)?);
-            if out.len() > ARMS {
-                return None;
-            }
+            self.arm(arm, ctx)?;
         }
-        (!out.is_empty()).then_some(out)
+        Some(())
     }
+
+    /// A key that serves all of an arm, or keys for an OR in it.
+    fn arm(&mut self, arm: &Expr, ctx: &mut Ctx) -> Option<()> {
+        let mut conds = Vec::new();
+        all_of(arm, &mut conds);
+        self.left = self.left.checked_sub(1 + self.src.def.indexes.len())?;
+        // Its conditions go before those of all, and away again after it.
+        let mine = self.conditions(&conds, ctx)?;
+        let added: Vec<(usize, usize)> = mine.into_iter().map(|(col, cs)| {
+            let n = cs.len();
+            self.all.entry(col).or_default().splice(..0, cs);
+            (col, n)
+        }).collect();
+        let found = match plan_from(&self.src.def, &self.all) {
+            Some(p) => {
+                self.out.push(p);
+                (self.out.len() <= ARMS).then_some(())
+            }
+            None => self.one_of(conds.into_iter(), ctx),
+        };
+        for (col, n) in added {
+            self.all.get_mut(&col).expect("added").drain(..n);
+        }
+        found
+    }
+
+    /// Keys for the first OR among `conds` that has one for each arm.
+    fn one_of<'e>(&mut self, conds: impl Iterator<Item = &'e Expr>, ctx: &mut Ctx) -> Option<()> {
+        let from = self.out.len();
+        for or in conds.filter(|c| is_or(c)) {
+            if self.arms(or, ctx).is_some() {
+                return Some(());
+            }
+            self.out.truncate(from);
+        }
+        None
+    }
+}
+
+/// Two orders of a key: the bytes in the session's zone are not in the order
+/// of the moments where a clock is put back or forward, so ranges cannot be
+/// put together by them, and overlap where they seem not to.
+fn turns(t: &TableDef, parts: &[Part]) -> bool {
+    crate::zone::named() && parts.iter().any(|p| t.columns[p.col].stamp)
 }
 
 /// Keys for the ORs among `conds`, for a table that no one key serves. None:
@@ -154,7 +225,11 @@ fn look(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row,
     }
     let t = &src.def;
     let mut arms: Vec<Plan> = Vec::new();
-    for p in (Search { src, si, sources, bound, left: ARMS }).keys(conds, true, ctx)? {
+    let mut search = Search { src, si, sources, bound, left: WORK, all: HashMap::new(), out: Vec::new() };
+    let beside: Vec<&Expr> = conds.iter().filter(|c| !is_or(c)).chain(src.policy.iter().flatten()).collect();
+    search.all = search.conditions(&beside, ctx)?;
+    search.one_of(conds.iter(), ctx)?;
+    for p in search.out {
         if p.score.0 == usize::MAX {
             continue; // never true
         }
@@ -166,12 +241,19 @@ fn look(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row,
             None => arms.push(p),
         }
     }
-    arms.iter_mut().for_each(|a| a.ranges = merge_ranges(&a.ranges));
+    for a in &mut arms {
+        if turns(t, a.index.map_or(&t.pk, |i| &t.indexes[i].parts)) {
+            a.ranges.sort();
+            a.ranges.dedup();
+        } else {
+            a.ranges = merge_ranges(&a.ranges);
+        }
+    }
     let size = size(t, &arms, rd);
     let known = size.is_some_and(|s| s.bytes / s.part.max(1e-9) >= WIDE_FROM as f64);
     // (A row is locked when it is read: not one that is then not looked up.)
     let by_rows = arms.iter().all(|a| a.index.is_none());
-    if rd.takes() && !by_rows && arms.iter().any(|a| a.index.is_none()) {
+    if rd.takes() && (!by_rows || turns(t, &t.pk)) && arms.iter().any(|a| a.index.is_none()) {
         return None;
     }
     if known && !noted && arms.iter().any(|a| too_wide(t, a, rd)) {
@@ -265,7 +347,7 @@ impl AnyOf {
     /// Read the keys. None: more than may be held; read the table.
     pub fn find(self, t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<Option<Found>, String> {
         let mut arms = self.arms;
-        if arms.iter().all(|a| a.index.is_none()) {
+        if arms.iter().all(|a| a.index.is_none()) && !turns(t, &t.pk) {
             return Ok(Some(Found::Ranges(arms.pop().unwrap_or(Plan { index: None, ranges: Vec::new(), score: (usize::MAX, false, true) }))));
         }
         let charge = Charge::default();
@@ -301,6 +383,23 @@ impl AnyOf {
     }
 }
 
+/// `f` for each row that comes after the last one: ranges that are apart give
+/// rows in rising order, and if they were not, no row comes twice.
+fn rising<'f>(f: &'f mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> impl FnMut(&[u8], Vec<Value>) -> Result<bool, String> + 'f {
+    let mut last: Option<Vec<u8>> = None;
+    move |pk, vals| {
+        match &mut last {
+            Some(l) if pk <= l.as_slice() => return Ok(true),
+            Some(l) => {
+                l.clear();
+                l.extend_from_slice(pk);
+            }
+            None => last = Some(pk.to_vec()),
+        }
+        f(pk, vals)
+    }
+}
+
 impl Found {
     /// `rows`, holding one at a time: for a client that may be slow to take
     /// them.
@@ -317,6 +416,7 @@ impl Found {
                 return Ok(());
             }
         };
+        let f = &mut rising(f);
         for (start, end) in ranges {
             let mut from = start.clone();
             loop {
@@ -335,7 +435,7 @@ impl Found {
     /// `scan_rows` of what was found.
     pub fn rows(&self, t: &TableDef, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
         let keys = match self {
-            Found::Ranges(p) => return scan_rows(t, Some(p), pick, rd, f),
+            Found::Ranges(p) => return scan_rows(t, Some(p), pick, rd, &mut rising(f)),
             Found::Keys(keys, _) => keys,
         };
         // (Few at first: `f` may stop early.)
@@ -387,8 +487,8 @@ fn bounds(conds: &[Expr], sources: &Sources, ctx: &mut Ctx) -> Vec<(usize, Cond)
         }
         let arms: Vec<_> = arms.into_iter().map(|arm| {
             let mut all = Vec::new();
-            conjuncts(arm, &mut all);
-            conditions(0, &all, sources, &vec![None], ctx)
+            all_of(arm, &mut all);
+            conditions_of(0, all.into_iter().filter(|c| listed(c) <= LIST), sources, &vec![None], ctx)
         }).collect();
         for &col in arms[0].keys() {
             let column = &t.columns[col];

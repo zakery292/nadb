@@ -726,7 +726,8 @@ it is the default: nadb would forget it.
 - **sql_select_limit** cuts a SELECT without a LIMIT of its own, and the lists
   of SHOW; not the SELECT of an INSERT or CREATE TABLE.
 - **sql_safe_updates**: an UPDATE or DELETE without LIMIT that finds its rows by
-  no key is 1175. One of joined tables is then refused (1235).
+  no key, or by a key for each arm of an OR (as MySQL), is 1175. One of joined
+  tables is then refused (1235).
 - **lc_time_names** (MySQL's 111 locales, by name or number; 1649),
   **default_week_format**, **div_precision_increment** (0 to 30),
   **cte_max_recursion_depth** (3636) and **insert_id** (for the next INSERT that
