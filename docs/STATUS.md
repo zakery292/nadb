@@ -16,8 +16,8 @@ Not reached yet.
 
 ## After 0.1.1, not in a release
 
-A strict `UPDATE` or `DELETE` is refused if a value bound beside a date or time column is no date or time, or a text written beside an
-integer or `DECIMAL` column is no number. This refuses more than MySQL: a write is not guessed. Rows changed or removed that
+A strict `UPDATE` or `DELETE` is refused if a value bound beside a date or time column is no date or time. This refuses more than MySQL: a
+write is not guessed. As in MySQL, one text compared with a `DECIMAL` column that is no number (`m <> ''`) is refused too. Rows changed or removed that
 MySQL 9.7.4 keeps, strict mode, measured on one machine on 30 December 2026:
 
 | | Tested | 0.1.1 | now | refused though MySQL runs it: 0.1.1 | now |
@@ -25,11 +25,10 @@ MySQL 9.7.4 keeps, strict mode, measured on one machine on 30 December 2026:
 | `compat/bound-refusals.js`, WHERE | 10,976 | 702 | **0** | 1,358 | 2,233 |
 | the same values in the ON of a join | 18,816 | 1,752 | **12** | 2,144 | 3,472 |
 | `not-worse.txt` as prepared DELETEs | 23,208 | 730 | **581** | 4,849 | 5,109 |
-| `not-worse.txt`, values in the SQL | 26,214 | 1,313 | **1,296** | | 103 more |
+| `not-worse.txt`, values in the SQL | 26,214 | 1,313 | **1,298** | | none more |
 
 No statement of these changed a row that 0.1.1 keeps. The 12 are an older fault (a fraction of a second beside a `TIME` column in the ON of
-a LEFT JOIN, `NOT BETWEEN` with NULL). Most of the 581 compare two columns, computed values or a `YEAR`. `scripts/not-worse.sh` calls the
-103 refusals (`i <> ''`, `m IN ('', 5)`) worse; they are meant.
+a LEFT JOIN, `NOT BETWEEN` with NULL). Most of the 581 compare two columns, computed values or a `YEAR`.
 
 ## Now: 0.1.1
 

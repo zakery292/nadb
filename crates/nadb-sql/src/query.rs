@@ -9641,7 +9641,7 @@ fn open_join(table: &TableRef, joins: &[Join], filter: &Option<Expr>, cat: &Cata
     ctx.modes = modes_for(&sources);
     about::ons(&mut sources, cat, ctx, s)?;
     for on in joins.iter().flat_map(|j| j.ons()) {
-        valid::numbers(on, &sources)?;
+        valid::decimals(on, &sources)?;
     }
     typed_ons(&mut sources, cat, s)?;
     for x in sources.iter().flat_map(|x| x.on.iter().chain(x.groups.iter().filter_map(|g| g.on.as_ref()))) {

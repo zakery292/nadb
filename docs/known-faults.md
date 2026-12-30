@@ -93,8 +93,8 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
   change rows where MySQL refuses.** After 0.1.1 it is refused (1292) by the node that receives it, counts in [STATUS](STATUS.md). Still
   open: values beside a `YEAR` column, in lists and ranges with a second column, and computed ones.
 - **On purpose stricter than MySQL, after 0.1.1:** such a bound value is refused also where MySQL takes it: `2024-02-31`, `2024-05-06x`,
-  a number that is no date, a text ending in `Z` in `IN`, `BETWEEN` and `ON`, and also if no row would be reached. A text that is no
-  number, `''` too, written beside an integer or `DECIMAL` column is refused; MySQL takes `i = ''` for `i = 0`. Write the date or number.
+  a number that is no date, a text ending in `Z` in `IN`, `BETWEEN` and `ON`, and also if no row would be reached.
+  Write the date.
 - **A strict write still runs where MySQL refuses (1292)** when the bad value is worked out (`d <> TRUE + 0`, a `CONCAT` in a range),
   stands in a list with a column (`d NOT IN ('24-5-6', other_day)`), or is a computed text beside a number: `IF(g = 1, 'b-7', i) = 0`.
 - **Some ranges and lists of dates take too many or too few rows,** mostly a date with a month or day of zero beside a number, a text
