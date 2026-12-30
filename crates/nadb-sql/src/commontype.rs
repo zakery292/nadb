@@ -513,6 +513,184 @@ mod tests {
     }
 
     #[test]
+    fn invalid_numbers_with_temporal_columns() {
+        let _mode = crate::rare::Digits::there(4, 0, 0);
+        let db = Db::new();
+        db.ok("CREATE TABLE w (id INT PRIMARY KEY, d DATE, dt DATETIME, ts TIMESTAMP NULL, tm TIME)");
+        db.ok("INSERT INTO w VALUES (1,'2024-01-01','2024-01-01','2024-01-01','00:00:00'),(2,'2024-05-13','2024-05-13','2024-05-13','10:00:00')");
+        assert_eq!(db.q("SELECT ts < 20240231, 20240231 > ts, dt > 20240500, ts > 20240500 FROM w ORDER BY id"), "0|0|1|1, 0|0|1|1");
+        assert_eq!(db.q("SELECT d < 1e30, d = 20240500 FROM w ORDER BY id"), "1|0, 1|0");
+        assert!(db.err("DELETE FROM w WHERE ts < 20240231").contains("Incorrect"));
+        let mut strict = db.s.clone();
+        strict.modes = crate::session::mode_bits("STRICT_TRANS_TABLES");
+        strict.sql_mode = Some("STRICT_TRANS_TABLES".into());
+        db.run_as("UPDATE w SET id=id WHERE dt < 20240500", &strict).unwrap();
+        db.run_as("UPDATE w SET id=id WHERE d < 20240500", &strict).unwrap();
+    }
+
+    #[test]
+    fn clocks_with_binary_bounds() {
+        let db = Db::new();
+        db.ok("CREATE TABLE w (id INT PRIMARY KEY, tm TIME)");
+        db.ok("INSERT INTO w VALUES (1,'00:05:00'),(2,'10:00:00'),(3,'-01:00:00'),(4,'838:59:59'),(5,'00:00:05'),(6,'00:00:00')");
+        assert_eq!(db.q("SELECT id FROM w WHERE tm BETWEEN 0x05 AND 0 ORDER BY id"), "");
+        assert_eq!(db.q("SELECT id FROM w WHERE tm BETWEEN 0x05 AND '10:00' ORDER BY id"), "1, 2, 5");
+        assert_eq!(db.q("SELECT id FROM w WHERE tm BETWEEN '0' AND b'110111' ORDER BY id"), "5, 6");
+        assert_eq!(db.q("SELECT id FROM w WHERE tm BETWEEN 0x05 AND 5.5 ORDER BY id"), "5");
+        assert_eq!(db.q("SELECT id FROM w WHERE tm BETWEEN -5 AND 0x05 ORDER BY id"), "5, 6");
+        assert_eq!(db.q("SELECT id FROM w WHERE tm BETWEEN 0x05 AND 20240101101112 ORDER BY id"), "1, 2, 5");
+        assert!(db.err("DELETE FROM w WHERE tm >= 0x05").contains("time value"));
+    }
+
+    #[test]
+    fn nullif_keeps_the_year_used_for_a_constant_date() {
+        let db = Db::new();
+        db.ok("CREATE TABLE w (id INT PRIMARY KEY, y YEAR, e ENUM('x','0','abc'))");
+        db.ok("INSERT INTO w VALUES (1,2024,'0'),(2,2007,'x'),(3,1999,NULL)");
+        assert_eq!(db.q("SELECT NULLIF(DATE'2024-05-06',y) FROM w ORDER BY id"), "NULL, 2024, 2024");
+        db.ok("DELETE FROM w WHERE NULLIF(DATE'2024-05-06',y) NOT BETWEEN e AND ''");
+        assert_eq!(db.q("SELECT id FROM w ORDER BY id"), "1");
+    }
+
+    #[test]
+    fn outer_temporal_columns_are_not_literals() {
+        let db = Db::new();
+        db.ok("CREATE TABLE w (id INT PRIMARY KEY, y YEAR, d DATE, dt DATETIME, tm TIME)");
+        db.ok("INSERT INTO w VALUES (1,2024,'2024-05-06','2024-05-06 00:00:00','00:00:00'),(2,0,'1999-12-31','2020-01-01 10:11:12','10:11:12')");
+        assert_eq!(db.q("SELECT id, (SELECT COUNT(*) FROM w i WHERE i.y=o.d), (SELECT COUNT(*) FROM w i WHERE i.tm=o.dt), (SELECT COUNT(*) FROM w i WHERE i.y=o.tm) FROM w o ORDER BY id"), "1|0|0|1, 2|0|0|0");
+        assert_eq!(db.q("SELECT id FROM w WHERE IF(id=1,y,y) >= DATE'2024-05-06' ORDER BY id"), "");
+    }
+
+    #[test]
+    fn days_and_numbers_in_write_comparisons() {
+        let mut db = Db::new();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.sql_mode = Some(String::new());
+        db.ok("CREATE TABLE v (id INT PRIMARY KEY, d DATE, dt DATETIME, n BIGINT, m DECIMAL(20,2), hit INT DEFAULT 0, KEY (d))");
+        db.ok("INSERT INTO v (id,d,dt,n,m) VALUES (1,'2024-01-01','2024-01-01 10:11:12',20240101,20240101),(2,'2024-05-05','2024-05-05 00:00:00',20240505000000,20240505000000),(3,NULL,NULL,NULL,NULL)");
+        for (cond, want) in [
+            ("d = n", "1"), ("m = d", "1"), ("dt = n", "2"),
+            ("d = 20240101101112", "1"), ("20240101.5 = d", "1"),
+            ("DATE(dt) = 20240101101112", ""), ("DATE(dt) < 20240101.5", "1"),
+            ("CAST(d AS DATETIME) = 20240101", ""), ("dt = 20240505", "2"),
+            ("dt < 20240231", "1"), ("dt > 99999999", "1, 2"),
+            ("d < 1e30", "1, 2"), ("d = NULL", ""),
+        ] {
+            db.ok(&format!("UPDATE v SET hit=1 WHERE {cond}"));
+            assert_eq!(db.q("SELECT id FROM v WHERE hit=1 ORDER BY id"), want, "{cond}");
+            db.ok("UPDATE v SET hit=0");
+        }
+        db.ok("DELETE FROM v WHERE d = m");
+        assert_eq!(db.q("SELECT id FROM v ORDER BY id"), "2, 3");
+    }
+
+    #[test]
+    fn clock_lists_read_binary_members_as_bytes() {
+        let db = Db::new();
+        db.ok("CREATE TABLE t (id INT PRIMARY KEY, tm TIME)");
+        db.ok("INSERT INTO t VALUES (1,'10:11:12'),(2,'00:00:00'),(3,'00:00:05')");
+        assert_eq!(db.q("SELECT id FROM t WHERE tm NOT IN (0,0x05) ORDER BY id"), "1, 3");
+        assert_eq!(db.q("SELECT id FROM t WHERE tm IN ('10:11:12',0x05) ORDER BY id"), "1, 2");
+        assert_eq!(db.q("SELECT id FROM t WHERE tm IN (0x35,0x35) ORDER BY id"), "3");
+    }
+
+    #[test]
+    fn numeric_constants_in_temporal_lists() {
+        let mut db = Db::new();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.sql_mode = Some(String::new());
+        db.ok("CREATE TABLE z (id INT PRIMARY KEY, d DATE, tm TIME, hit INT DEFAULT 0)");
+        db.ok("INSERT INTO z (id,d,tm) VALUES (1,'2024-01-01','10:11:12'),(2,'2024-05-05','00:00:00'),(3,NULL,NULL)");
+        // An invalid nullable member is unknown on a miss, while a
+        // non-nullable number can still give a definite false.
+        assert_eq!(db.q("SELECT CAST(d AS DATETIME) IN (NULLIF(5,6),20240101), CAST(d AS DATETIME) IN (5,20240101) FROM z ORDER BY id"), "1|1, NULL|0, NULL|NULL");
+        for (cond, want) in [
+            ("d IN (20240101,(0-1))", "1"), ("d NOT IN (20240101,(5+0))", "2"),
+            ("d IN (20240101,20240505+0)", "1, 2"), ("d IN (20240101,8400000)", "1"),
+            ("tm IN (101112,20240505)", "1"), ("tm IN (101112,6000)", "1"),
+            ("tm IN (101112,NULL)", "1"), ("tm IN (0,NULL)", "2"),
+            ("tm NOT IN (101112,NULL)", ""), ("tm IN (101112,0)", "1, 2"),
+            ("tm IN (20240101101112,TRUE)", "1"), ("tm IN (20240101101112,FALSE)", "1, 2"),
+        ] {
+            db.ok(&format!("UPDATE z SET hit=1 WHERE {cond}"));
+            assert_eq!(db.q("SELECT id FROM z WHERE hit=1 ORDER BY id"), want, "{cond}");
+            db.ok("UPDATE z SET hit=0");
+        }
+    }
+
+    #[test]
+    fn members_of_a_temporal_list() {
+        let db = Db::new();
+        db.ok("CREATE TABLE v (id INT PRIMARY KEY, d DATE, dt DATETIME, y YEAR, tm TIME, hit INT DEFAULT 0)");
+        db.ok("INSERT INTO v (id,d,dt,y,tm) VALUES (1,'2024-01-01','2024-01-01 10:11:12',2024,'10:11:12'),(2,'2024-05-05','2024-05-05 00:00:00',2001,'20:00:00'),(3,NULL,NULL,NULL,NULL)");
+        for (cond, want) in [
+            ("DATE(dt) NOT IN (20240101.5,20240505)", ""),
+            ("y IN (5,dt)", ""), ("YEAR(d) IN (d,20240505)", ""),
+            ("DATE(dt) IN (5,20240505)", "2"), ("d IN (20240101101112,20240505)", "1, 2"),
+            ("CAST(d AS DATETIME) IN (20240101,20240505)", "1, 2"),
+            ("d IN (20240101.5,dt)", "2"), ("tm IN (20240101101112,dt)", "1"),
+            ("COALESCE(d,dt) IN (20240101.5,dt)", "2"),
+            ("d IN (CAST(20240101 AS nadb variable numeric),20240505)", "1, 2"),
+            ("(SELECT d) IN (CAST(20240101 AS nadb variable numeric),20240505)", "1, 2"),
+        ] {
+            db.ok(&format!("UPDATE v SET hit=1 WHERE {cond}"));
+            assert_eq!(db.q("SELECT id FROM v WHERE hit=1 ORDER BY id"), want, "{cond}");
+            db.ok("UPDATE v SET hit=0");
+        }
+        for cond in ["tm IN ('x',5)", "tm IN ('2024-01-01',5)", "d IN (20240101,0x05)"] {
+            assert!(db.err(&format!("DELETE FROM v WHERE {cond}")).contains("Incorrect"), "{cond}");
+        }
+        assert!(db.err("DELETE FROM v WHERE d IN (20240101,'no')").contains("Incorrect"));
+        db.ok("DELETE FROM v WHERE y NOT IN (5,dt)");
+        assert_eq!(db.q("SELECT id FROM v"), "3");
+    }
+
+    #[test]
+    fn temporal_write_filters_keep_the_clock() {
+        let mut db = Db::new();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.sql_mode = Some(String::new());
+        db.ok("CREATE TABLE v (id INT PRIMARY KEY, d DATE, dt DATETIME, s VARCHAR(32), tm TIME, y YEAR, hit INT DEFAULT 0)");
+        db.ok("INSERT INTO v (id,d,dt,s,tm,y) VALUES (1,'2024-01-01','2024-01-01 10:11:12','2024-01-01','10:11:12',2024),(2,'2030-12-31','2030-12-31 23:59:59','2030-12-31 23:59:59','-01:00:00',2030)");
+        assert_eq!(db.q("SELECT id FROM v WHERE d=s ORDER BY id"), "1, 2");
+        for (cond, want) in [
+            ("d=s", "1"), ("d=CONCAT(s)", "1"), ("COALESCE(d,dt) > 20240101101112", "2"),
+            ("tm < 20240101101112", "2"), ("tm < 0x05", ""),
+            ("tm = TIMESTAMP '2024-01-01 10:11:12'", "1"),
+            ("tm < DATE '2024-01-01'", "2"), ("y=DATE '2024-01-01'", "1"),
+            ("YEAR(d) < TIME(dt)", "1, 2"),
+        ] {
+            db.ok(&format!("UPDATE v SET hit=1 WHERE {cond}"));
+            assert_eq!(db.q("SELECT id FROM v WHERE hit=1 ORDER BY id"), want, "{cond}");
+            db.ok("UPDATE v SET hit=0");
+        }
+        db.ok("DELETE FROM v WHERE d = s");
+        assert_eq!(db.q("SELECT id FROM v"), "2");
+    }
+
+    #[test]
+    fn temporal_comparisons_with_subqueries_and_bytes() {
+        let mut db = Db::new();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.sql_mode = Some(String::new());
+        db.s.rare.names = crate::rare::connection("utf8mb4_unicode_ci").unwrap();
+        db.ok("CREATE TABLE v (id INT PRIMARY KEY, d DATE, k DATE, tm TIME, y YEAR, dt DATETIME, hit INT DEFAULT 0)");
+        db.ok("INSERT INTO v (id,d,k,tm,y,dt) VALUES (1,'2024-01-01','2024-05-13','20:00:00',2001,'2024-01-01 00:00:00'),(2,'2024-05-05','2001-03-02','00:00:00',0,'2024-05-05 01:02:03')");
+        let mut wrong = Vec::new();
+        for (cond, want) in [
+            ("tm > (SELECT '2024-01-01')", ""), ("NULLIF(d,k) > tm", ""),
+            ("NULLIF(d,k) <> (SELECT 20240101)", "2"), ("TIME(dt) < 0x05", ""),
+            ("y = tm", "2"), ("dt = CAST(20240101 AS nadb variable numeric)", ""),
+        ] {
+            db.ok(&format!("UPDATE v SET hit=1 WHERE {cond}"));
+            let got = db.q("SELECT id FROM v WHERE hit=1 ORDER BY id");
+            if got != want { wrong.push((cond, got, want)); }
+            db.ok("UPDATE v SET hit=0");
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
     fn dates_next_to_mixed_values() {
         let d = Db::new();
         d.ok("CREATE TABLE e (id INT PRIMARY KEY, d DATE, dt DATETIME, s VARCHAR(30), KEY (d))");
@@ -529,11 +707,11 @@ mod tests {
             ("d > COALESCE('nodate', d)", "1, 2, 3"),
             ("d < IF(1, 'nodate', d)", ""),
             // A list of numbers.
-            ("d IN (20260115, 5)", ""),
-            ("d NOT IN (20260115, 5)", "1, 2, 3"),
+            ("d IN (20260115, 5)", "1"),
+            ("d NOT IN (20260115, 5)", "2, 3"),
             ("d IN (20260115, 20260231)", "1"),
             ("d IN (20260115, 0)", "1"),
-            ("d IN (20260115, 20260116, NULL)", ""),
+            ("d IN (20260115, 20260116, NULL)", "1, 2"),
             ("d IN ('2026-01-15', 20260116, NULL)", "1, 2"),
             ("d IN (20260115, '2026-01-16', 5)", "1, 2"),
             ("dt IN (20260116, 20260115100000)", "1, 2"),

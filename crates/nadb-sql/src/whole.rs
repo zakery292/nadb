@@ -281,6 +281,21 @@ fn rewrite(e: &Expr, sources: &Sources) -> Expr {
                 let same = Expr::Binary("=".into(), Box::new(clock.clone()), Box::new(y));
                 return Expr::Func("if".into(), vec![same, Expr::Lit(Lit::Null), clock]);
             }
+            if let Expr::Cast { e, ty } = &x {
+                let column = matches!(y, Expr::Col(..)) || matches!(&y, Expr::Func(f, _) if f == crate::eval::AS_COLUMN)
+                    || matches!(&y, Expr::Cast { e, .. } if matches!(**e, Expr::Lit(Lit::Null)));
+                // Against a YEAR column a literal day is cached as
+                // its year. NULLIF returns those bytes on a non-match.
+                if column && ty == "date" && is_year(&a[1], sources) {
+                    if let Expr::Lit(Lit::Str(t)) = &**e {
+                        if let Some(year) = t.get(..4).filter(|_| t.as_bytes().get(4) == Some(&b'-')) {
+                            let same = Expr::Binary("=".into(), Box::new(x.clone()), Box::new(y));
+                            let bytes = Expr::Cast { e: Box::new(Expr::Lit(Lit::Str(year.into()))), ty: "binary".into() };
+                            return Expr::Func("if".into(), vec![same, Expr::Lit(Lit::Null), bytes]);
+                        }
+                    }
+                }
+            }
             // A TIME column asks for a constant in the column's format.
             // Invalid constants warn even if the NULLIF result is only
             // tested for NULL. Bound TIME values already carry a cast.

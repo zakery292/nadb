@@ -383,6 +383,8 @@ mod tests {
                 .map(String::from),
         );
         all.extend([
+            "d BETWEEN s AND 20240101101112",
+            "d3 BETWEEN s AND 20240231",
             "y BETWEEN CAST('7' AS JSON) AND tm",
             "NULLIF(DATE'2024-05-06', tm) = 0",
             "IF(id % 2, i, s) IN ('', DATE'2024-05-06')",

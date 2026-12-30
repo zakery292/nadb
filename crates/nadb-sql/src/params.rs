@@ -41,6 +41,8 @@ pub enum At {
     Compare,
     /// Second operand of NULLIF with a date or time on its left.
     NullIfMoment,
+    /// A TIME range with a binary literal for the other endpoint.
+    BinaryClock,
     /// A range without a numeric operand can acquire a temporal type.
     Range,
     /// A direct bound beside a day and a clock or a missing endpoint.
@@ -786,18 +788,22 @@ impl Infer<'_> {
                 // Only two known columns can establish the range context.
                 // Parameters inside a function take their type there.
                 let columns = known.iter().filter(|(i, _)| matches!(es[*i], Expr::Col(..))).count();
-                // A TIME probe needs the bound's date when the other end
-                // has a day. A DATE probe and a constant TIME can acquire
-                // a numeric bound at reprepare. Keep the usual inference
-                // for a DATE or DATETIME column beside a TIME column.
+                // A range with a day and a clock or a missing endpoint
+                // gives its parameter a temporal comparison type.
                 let place = match known.as_slice() {
-                    [(0, Ty::Date | Ty::DateTime), (i, _)] if matches!(es[*i], Expr::Lit(Lit::Null)) => At::DayBound,
-                    [(0, Ty::Time), (_, Ty::Date | Ty::DateTime)] => At::DayBound,
-                    [(0, Ty::Date), (_, Ty::Time)] if columns < 2 => At::DayBound,
+                    [(_, Ty::Date | Ty::DateTime), (i, ty)] | [(i, ty), (_, Ty::Date | Ty::DateTime)]
+                        if *ty == Ty::Time || matches!(es[*i], Expr::Lit(Lit::Null)) => At::DayBound,
                     _ if columns == 2 && known.iter().all(|(_, t)| matches!(t, Ty::Text | Ty::Date | Ty::DateTime | Ty::Time)) => At::Range,
                     _ => At::Compare,
                 };
                 let x = self.together(&at.map(|i| es[i]), Ty::Text, place, of);
+                if matches!(**e, Expr::Col(..)) && self.ty(e, of) == Ty::Time {
+                    for (bound, other) in [(lo, hi), (hi, lo)] {
+                        if crate::binfn::is_hex(other) {
+                            if let Some(p) = marked(bound).and_then(|i| self.out.get_mut(i)) { p.at = At::BinaryClock; }
+                        }
+                    }
+                }
                 let x = at.map(|i| bx(x[i].clone()));
                 let [e, lo, hi] = x;
                 Expr::Between { e, lo, hi, not: *not }
@@ -1022,6 +1028,20 @@ pub fn write_in_mode(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent]
     if !kept {
         // (Prepared again, a text is what it looks like: a number, a date, or a text.)
         for (i, ty) in now.iter_mut().enumerate() {
+            // When the table changes, a text timestamp with a clock
+            // leaves a DATETIME. A date alone leaves a text comparison.
+            if again && params[i].at == At::DayBound && params[i].ty == Ty::Time && sent[i] == Sent::Text {
+                let v = vals[i].trim();
+                if !v.contains('T') && crate::dates::has_clock(v) {
+                    *ty = Ty::DateTime;
+                    continue;
+                }
+                if v.len() >= 8 && (v.contains('-') || v.bytes().all(|b| b.is_ascii_digit()))
+                    && !no_moment(Ty::DateTime, sent[i], v) {
+                    *ty = Ty::Text;
+                    continue;
+                }
+            }
             if params[i].at == At::DayBound && again && no_moment(params[i].ty, sent[i], &vals[i]) {
                 // A date with a zero day or month still fits DATE.
                 // Otherwise a non-date can leave a text or a number.
@@ -1044,6 +1064,17 @@ pub fn write_in_mode(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent]
                 let zero = number && v.parse::<f64>() == Ok(0.0);
                 let date = zero || partial_day(v) || !no_moment(Ty::Date, sent[i], v);
                 *ty = if date { becomes(Ty::Date, sent[i], v) } else { Ty::Text };
+            }
+            // On reprepare a full timestamp string keeps its day.
+            // A number outside TIME keeps its numeric type instead
+            // of being clipped to the largest representable clock.
+            if again && params[i].at == At::BinaryClock && sent[i] != Sent::Null {
+                let v = &vals[i];
+                *ty = if matches!(sent[i], Sent::Text | Sent::Bytes) && crate::dates::has_clock(v) {
+                    Ty::DateTime
+                } else if no_moment(Ty::Time, sent[i], v) {
+                    natural(sent[i], Ty::Time)
+                } else { Ty::Time };
             }
             // A timestamp sent as the table is prepared again leaves a
             // DATETIME beside a TIME. Later values keep that comparison.
@@ -1170,8 +1201,12 @@ fn no_moment(ty: Ty, sent: Sent, v: &str) -> bool {
     }
 }
 
+/// A reprepare can leave a DATETIME parameter next to a TIME column.
+/// Unlike a typed literal, it retains its day in this comparison.
+pub(super) const BOUND_TIMESTAMP: &str = "nadb bound timestamp";
+
 fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
-    let at = if matches!(p.at, At::NullIfMoment | At::Range | At::DayBound) { At::Compare } else { p.at };
+    let at = if matches!(p.at, At::NullIfMoment | At::Range | At::DayBound | At::BinaryClock) { At::Compare } else { p.at };
     let text = matches!(sent, Sent::Text | Sent::Bytes);
     let temporal = |t: Ty| matches!(t, Ty::Date | Ty::DateTime | Ty::Time);
     let cast = |n: &str, digits: u8| format!("CAST({} AS DECIMAL(65,{}))", n, digits);
@@ -1230,23 +1265,45 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
         }
         _ => {}
     }
-    // A range with a clock and a day compares moments. The stored
-    // clock uses the statement date. A parameter keeps its own day
-    // when present. A clock alone precedes any real calendar date.
+    // A TIME bound in a range with a day uses the statement date,
+    // just like a TIME column. A supplied calendar date stays attached.
     if p.day_bound() && temporal(ty) {
         let given = if text || matches!(sent, Sent::Date | Sent::DateTime | Sent::Time) {
             Value::Text(v.into())
         } else { crate::value::parse_number(v).unwrap_or(Value::Null) };
-        let zero = "CAST('0000-00-00 00:00:00' AS DATETIME(6))";
-        if matches!(sent, Sent::Int | Sent::Double | Sent::Dec) && given.as_f64() == Some(0.0) {
-            return zero.into();
+        if ty == Ty::Time {
+            // An integer or a text spelling YYYYMMDDhhmmss supplies
+            // the whole moment. A DOUBLE supplies only the clock from
+            // those digits. Short values such as 240101 fit TIME first.
+            let digits = v.trim_start().bytes().take_while(u8::is_ascii_digit).count();
+            let clock = !v.is_empty() && !given.is_null() && (sent == Sent::Double || digits < 8 && !v.contains(' ') && !v.trim_start_matches('-').contains(['-', '/']));
+            if clock {
+                if let Ok(t) = crate::dates::store_time(&given, 6) {
+                    return format!("TIME'{}'", t);
+                }
+            }
+        }
+        if p.at == At::DayBound {
+            if let Some(key) = crate::dates::range_parameter(v) {
+                if ty == Ty::Time && !v.contains(':') {
+                    // A date without a clock must itself be a calendar
+                    // date to supply a TIME. Reject even the zero date.
+                    return format!("CAST({} AS {})", as_text(lit), crate::dates::RANGE_PARAMETER);
+                }
+                return format!("CAST('{}' AS {})", key, crate::dates::RANGE_PARAMETER);
+            }
+        }
+        if ty == Ty::Date && text && crate::dates::cast_date(&given, None).is_null() {
+            // Keep an invalid bound nullable. The other end can
+            // independently exclude the row in a temporal range.
+            return format!("CAST({} AS DATETIME(6))", as_text(lit));
+        }
+        if ty != Ty::Time && matches!(sent, Sent::Int | Sent::Double | Sent::Dec) && given.as_f64() == Some(0.0) {
+            return "CAST('0000-00-00 00:00:00' AS DATETIME(6))".into();
         }
         if ty == Ty::Time {
             if let Some(d) = crate::dates::cast_date(&given, Some(6)).to_text().filter(|d| !d.contains("-00")) {
                 return format!("TIMESTAMP'{}'", d);
-            }
-            if !v.is_empty() && !given.is_null() && crate::dates::store_time(&given, 6).is_ok() {
-                return zero.into();
             }
             // Keep the failed conversion. It warns on SELECT and
             // stops a strict DELETE before a row can be changed.
@@ -1323,6 +1380,7 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
                 let day = ty == Ty::DateTime && !v.contains(':') && t.get(11..19) == Some("00:00:00");
                 digits_of(if day { &t[..10] } else if ty == Ty::Date && v.contains(':') { return format!("{}000000", digits_of(&t)) } else { &t })
             }
+            Some(t) if matches!(p.at, At::NullIfMoment | At::BinaryClock) && p.ty == Ty::Time && ty == Ty::DateTime => format!("CAST(TIMESTAMP'{t}' AS {BOUND_TIMESTAMP})"),
             Some(t) if p.dated.is_some() => format!("{}'{}'", word, t),
             // (Of this type by an earlier value: a text is a text here.)
             _ if text && !temporal(p.ty) && !matches!(p.at, At::Apart | At::Range) && p.dated.is_none() => as_text(lit),
@@ -1350,11 +1408,19 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
             return format!("CAST({} AS DOUBLE)", lit);
         }
     }
+    // A day range that acquired a DOUBLE on reprepare keeps that
+    // comparison for later text too, including a string of digits.
+    if p.at == At::DayBound && ty == Ty::Double && text {
+        return format!("CAST({} AS {})", as_text(lit), crate::dates::RANGE_DOUBLE);
+    }
     // (Compared as it is, so that an index is found.)
     if at == At::Compare && sent == Sent::Double {
         // A sent number is already typed. A date column can convert a
         // numeric SQL constant to its packed form, but not this parameter.
-        if p.at == At::DayBound || p.at == At::Range && matches!(p.ty, Ty::Text | Ty::Date | Ty::DateTime) {
+        if p.at == At::DayBound {
+            return format!("CAST({} AS {})", lit, crate::dates::RANGE_DOUBLE);
+        }
+        if p.at == At::Range && matches!(p.ty, Ty::Text | Ty::Date | Ty::DateTime) {
             return format!("CAST({} AS DOUBLE)", lit);
         }
         return lit.into();
@@ -1878,6 +1944,90 @@ mod tests {
     }
 
     #[test]
+    fn binary_clock_range_after_reprepare() {
+        let db = db();
+        db.ok("INSERT INTO pt (id,tm) VALUES (1,'00:05:00'),(2,'10:00:00'),(3,NULL),(4,'-01:00:00'),(5,'838:59:59'),(6,'00:00:05'),(7,'00:00:00')");
+        let sql = "SELECT id FROM pt WHERE tm BETWEEN 0x05 AND ? ORDER BY id";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        for (sent, lit, want) in [
+            (Sent::Double, "8400000", "1, 2, 5, 6"),
+            (Sent::Double, "1e30", "1, 2, 5, 6"),
+            (Sent::Double, "20240101101112", "1, 2, 4, 6, 7"),
+            (Sent::Text, "'2000-01-01 10:00:00'", ""),
+            (Sent::Text, "'2099-01-01 10:00:00'", "1, 2, 4, 5, 6, 7"),
+        ] {
+            let mut held = None;
+            for again in [true, false] {
+                let arg = write(&params, &mut held, &[sent], &[lit.into()], again).remove(0);
+                assert_eq!(db.q(&sql.replace('?', &arg)), want, "{arg}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bound_clock_and_a_number_do_not_give_the_same_binary_range() {
+        let mut db = Db::new();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.sql_mode = Some(String::new());
+        db.ok("CREATE TABLE w (id INT PRIMARY KEY, tm TIME)");
+        let insert = "INSERT INTO w VALUES (1,'00:05:00'),(2,'10:00:00'),(3,NULL),(4,'-01:00:00'),(5,'838:59:59'),(6,'00:00:05'),(7,'00:00:00')";
+        let n = "20240101101112";
+        for (op, literal, bound, left_literal, left_bound) in [
+            ("BETWEEN", "1, 2, 6", "1, 2, 4, 6, 7", "3, 4, 5, 7", "3, 5"),
+            ("NOT BETWEEN", "4, 5, 7", "5", "1, 2, 3, 6", "1, 2, 3, 4, 6, 7"),
+        ] {
+            for write_rows in [false, true] {
+                let sql = if write_rows { "DELETE FROM w" } else { "SELECT id FROM w" };
+                let sql = format!("{sql} WHERE tm {op} 0x05 AND ?{}", if write_rows { "" } else { " ORDER BY id" });
+                let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+                let mut held = None;
+                for prepared in [false, true, true] {
+                    db.ok("DELETE FROM w");
+                    db.ok(insert);
+                    let hi = if prepared { write(&params, &mut held, &[Sent::Double], &[n.into()], false).remove(0) } else { n.into() };
+                    let query = sql.replace('?', &hi);
+                    if write_rows {
+                        db.ok(&query);
+                        assert_eq!(db.q("SELECT id FROM w ORDER BY id"), if prepared { left_bound } else { left_literal }, "{query}");
+                    } else {
+                        assert_eq!(db.q(&query), if prepared { bound } else { literal }, "{query}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bound_members_of_a_clock_list() {
+        let db = Db::new();
+        let values = [(Sent::Text, "'10:11:12'"), (Sent::Text, "'20:00:00'")];
+        for fsp in [0, 3, 6] {
+            let name = format!("clocks{fsp}");
+            db.ok(&format!("CREATE TABLE {name} (id INT PRIMARY KEY, tm TIME({fsp}), hit INT DEFAULT 0, KEY(tm))"));
+            db.ok(&format!("INSERT INTO {name} (id,tm) VALUES (1,'10:11:12'),(2,'20:00:00'),(3,'-01:00:00'),(4,NULL)"));
+            for (list, count, want) in [
+                ("?", 1, "1"),
+                ("?,?", 2, "1, 2"),
+                ("?,200000", 1, "1, 2"),
+                ("?,'20:00:00'", 1, "1, 2"),
+                ("'10:11:12','20:00:00'", 0, "1, 2"),
+                ("'10:11:12',NULL", 0, "1"),
+            ] {
+                let sql = format!("UPDATE {name} SET hit=1 WHERE tm IN ({list})");
+                let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+                let (sent, lits): (Vec<_>, Vec<_>) = values[..count].iter().map(|(s, t)| (*s, t.to_string())).unzip();
+                let mut text = sql;
+                for value in write(&params, &mut None, &sent, &lits, false) {
+                    text = text.replacen('?', &value, 1);
+                }
+                db.ok(&text);
+                assert_eq!(db.q(&format!("SELECT id FROM {name} WHERE hit=1 ORDER BY id")), want, "{text}");
+                db.ok(&format!("UPDATE {name} SET hit=0"));
+            }
+        }
+    }
+
+    #[test]
     fn a_numeric_comparison_reads_json_markers_as_documents() {
         let db = db();
         db.ok(r#"INSERT INTO pt (id,i,j) VALUES (1,1,'0'),(2,2,'"x"'),(3,1,'[1]'),(4,2,'7'),(5,1,NULL),(6,2,'"7"')"#);
@@ -1982,14 +2132,85 @@ mod tests {
     }
 
     #[test]
+    fn range_day_compares_bound_parts_without_storing_an_impossible_date() {
+        let db = db();
+        db.ok("INSERT INTO pt(id,dt,tm) VALUES (1,'2024-02-29','10:00:00'),(2,'2024-03-01','20:00:00'),(3,NULL,NULL),(4,'2030-01-01','01:00:00')");
+        let sql = "SELECT dt BETWEEN ? AND tm FROM pt ORDER BY id";
+        let bad = [(Sent::Text, "'2024-02-31'")];
+        assert_eq!(run(&db, sql, &mut None, &bad), "0, 1, NULL, 0");
+        assert_eq!(run(&db, "SELECT dt BETWEEN NULL AND ? FROM pt ORDER BY id", &mut None, &bad), "NULL, 0, NULL, 0");
+        assert_eq!(run(&db, "SELECT ? BETWEEN dt AND tm FROM pt ORDER BY id", &mut None, &bad), "1, 0, NULL, 0");
+        assert_eq!(run(&db, sql, &mut None, &[(Sent::Text, "'2024-01-32'")]), "NULL, NULL, NULL, 0");
+        let sql = "DELETE FROM pt WHERE dt NOT BETWEEN ? AND tm";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        let bound = |value: &str| sql.replace('?', &write(&params, &mut None, &[Sent::Text], &[value.into()], false)[0]);
+        assert!(db.run(&bound("'2024-13-01'")).is_err());
+        assert!(db.run("INSERT INTO pt(id,dt) VALUES (5,'2024-02-31')").is_err());
+        assert_eq!(db.ok(&bound("'2024-02-31'")).affected, 2);
+        assert_eq!(db.q("SELECT id FROM pt ORDER BY id"), "2, 3");
+    }
+
+    #[test]
+    fn range_clock_constant_converted_before_a_reprepared_number() {
+        let db = db();
+        db.ok("INSERT INTO pt(id,dt,ts) VALUES (1,'2024-01-01','2024-01-01 10:11:12'),(2,'9999-12-31','9999-12-31 23:59:59')");
+        for (field, small, large) in [("dt", "1, 0", "0, 0"), ("ts", "1, 1", "0, 1")] {
+            let sql = format!("SELECT {} BETWEEN ? AND TIME '10:00:00' FROM pt ORDER BY id", field);
+            let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+            let mut held = None;
+            write(&params, &mut held, &[Sent::Text], &["''".into()], true);
+            for (v, expected) in [("0", small), ("20240101101113", large), ("1e30", small), ("20240101.1", small)] {
+                assert_eq!(run(&db, &sql, &mut held, &[(Sent::Double, v)]), expected, "{} {}", field, v);
+            }
+            for v in ["'x'", "'2024-01-01'", "'0'"] {
+                assert_eq!(run(&db, &sql, &mut held, &[(Sent::Text, v)]), small, "{} {}", field, v);
+            }
+        }
+    }
+
+    #[test]
+    fn range_day_clock_uses_the_wire_type_of_a_numeric_bound() {
+        let db = db();
+        db.ok("INSERT INTO pt(id,dt,tm) VALUES (1,'2024-01-01','10:11:12'),(2,'2024-01-01','20:00:00'),(3,'2024-05-05','00:00:00')");
+        let sql = "SELECT tm BETWEEN dt AND ? FROM pt ORDER BY id";
+        for (sent, value, expected) in [
+            (Sent::Time, "'20:00:00'", "1, 1, 1"),
+            (Sent::Text, "'00:00:00'", "0, 0, 1"),
+            (Sent::Text, "'0000-00-00'", "NULL, NULL, NULL"),
+            (Sent::Int, "0", "0, 0, 1"),
+            (Sent::Double, "100000", "0, 0, 1"),
+            (Sent::Double, "240101", "1, 1, 1"),
+            (Sent::Double, "20240101101112", "1, 0, 1"),
+            (Sent::Int, "20240101101112", "0, 0, 0"),
+            (Sent::Text, "'20300101101112'", "1, 1, 1"),
+        ] {
+            assert_eq!(run(&db, sql, &mut None, &[(sent, value)]), expected, "{:?} {}", sent, value);
+        }
+    }
+
+    #[test]
+    fn range_clock_after_table_change_keeps_a_supplied_datetime() {
+        let db = db();
+        db.ok("INSERT INTO pt(id,dt,tm) VALUES (1,'2024-01-01','00:00:00')");
+        let sql = "SELECT tm BETWEEN dt AND ? FROM pt";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        for (first, expected) in [("'2024-01-01 10:00:00'", "0"), ("'2024-01-01'", "0"), ("'10:00:00'", "1")] {
+            let mut held = None;
+            write(&params, &mut held, &[Sent::Text], &[first.into()], true);
+            assert_eq!(run(&db, sql, &mut held, &[(Sent::Double, "0")]), expected);
+            assert_eq!(run(&db, sql, &mut held, &[(Sent::Double, "20240101101112")]), expected);
+        }
+    }
+
+    #[test]
     fn range_day_bound_preserves_the_date_supplied_with_a_clock() {
         let db = db();
         db.ok("INSERT INTO pt(id,dt,tm) VALUES (1,'2024-01-01','00:05:00'),(2,'2024-02-29','-01:00:00'),(3,NULL,NULL)");
         let sql = "SELECT tm BETWEEN dt AND ? FROM pt ORDER BY id";
         let mut held = None;
         for (sent, value, expected) in [
-            (Sent::Double, "0", "0, 0, NULL"),
-            (Sent::Text, "'10:00'", "0, 0, NULL"),
+            (Sent::Double, "0", "0, 1, NULL"),
+            (Sent::Text, "'10:00'", "1, 1, NULL"),
             (Sent::Text, "'2024-01-01 10:00:00'", "0, 0, NULL"),
             (Sent::Text, "'2030-01-01 10:00:00'", "1, 1, NULL"),
             (Sent::Date, "'2030-01-01'", "1, 1, NULL"),

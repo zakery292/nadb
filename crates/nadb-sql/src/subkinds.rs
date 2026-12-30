@@ -33,6 +33,13 @@ pub(super) fn is_number(e: &Expr) -> bool {
     matches!(told(e), Some(Kind::Float { .. }))
 }
 
+/// A user variable needs its numeric origin before the query is marked.
+pub(super) fn scalar_kind(x: &Expr, sources: &Sources, cat: &Catalog, s: &Session) -> Option<Kind> {
+    let Expr::Subquery(q) = x else { return None };
+    let ty = Marks { sources, cat, s }.types(q).into_iter().next()??;
+    crate::eval::cast_kind(&ty)
+}
+
 /// Without the marks.
 pub(super) fn bare(e: Expr) -> Expr {
     let mut any = false;
@@ -131,7 +138,9 @@ impl Marks<'_> {
             .collect();
         let column = all.iter().any(|x| matches!(x, Expr::Col(..)));
         let types: Vec<_> = types.into_iter().map(|t| if t.as_deref() == Some(WRITTEN) { (!column).then(|| TEXT.into()) } else { t }).collect();
-        let dated = |(x, t): (&&Expr, &Option<String>)| date_kind(x, self.sources).is_some() || t.as_ref().is_some_and(|t| t != TEXT && t != NUMBER);
+        let dated = |(x, t): (&&Expr, &Option<String>)| date_kind(x, self.sources).is_some()
+            || matches!(x, Expr::Func(n, a) if n == "nullif" && a.first().is_some_and(|v| date_kind(v, self.sources).is_some()))
+            || t.as_ref().is_some_and(|t| t != TEXT && t != NUMBER);
         // YEAR's list comparison needs to distinguish a scalar
         // string from an exact number before the marks are removed.
         if !year_list && !all.iter().zip(&types).any(dated) || all.iter().any(|x| is_json(x, self.sources)) {

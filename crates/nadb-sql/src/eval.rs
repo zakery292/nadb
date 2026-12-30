@@ -826,6 +826,9 @@ fn check_double(v: &Value, fixed: bool, ctx: &Ctx) {
         }
     }
 }
+/// A temporal member of an otherwise numeric IN. Compare the probe
+/// as a moment here, keeping its original digits for numeric members.
+pub(crate) const IN_MOMENT: &str = "\u{1}moment in list";
 
 /// `e IN (list)`, each item worked out and compared in turn.
 fn eval_in(e: &Expr, list: &[Expr], not: bool, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
@@ -840,7 +843,17 @@ fn eval_in(e: &Expr, list: &[Expr], not: bool, row: &dyn Fn(Option<&str>, &str) 
         return Ok(Value::Null);
     }
     let mut saw_null = false;
+    let mut moment = None;
     for item in list {
+        if let Expr::Func(n, args) = item {
+            if n == IN_MOMENT && args.len() == 1 {
+                let w = ev(&args[0], ctx)?;
+                let key = moment.get_or_insert_with(|| crate::dates::fit(&v, Some(6)));
+                if w.is_null() { saw_null = true; }
+                else if key.is_some() && *key == w.to_text() { return Ok(Value::Int(!not as i64)); }
+                continue;
+            }
+        }
         let mut w = ev(item, ctx)?;
         if pending && is_numeric(&w) {
             pending = false;
@@ -1127,6 +1140,9 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
                     && matches!(a.last(), Some(Expr::Lit(Lit::Str(how))) if how == crate::dates::RANGE_MOMENT)) {
                     return true;
                 }
+                if matches!(missing, Expr::Func(n, _) if n == crate::dates::RANGE_PARAMETER) {
+                    return true;
+                }
                 // The typed NULL of NULLIF is not a missing text bound.
                 if matches!(missing, Expr::Func(n, a) if n == crate::dates::FIT && matches!(a.first(), Some(Expr::Func(f, _)) if f == "nullif")) {
                     return false;
@@ -1185,7 +1201,11 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             // text endpoint. Its order cannot rule out a NULL bound.
             let json_range = || matches!(v, Value::Text(_)) && json_text(e)
                 && [lo, hi].iter().all(|x| !json_text(x) && expr_mode(x, ctx).is_some());
-            let collated = matches!(v, Value::Text(_)) && (branch_text(lo) && matches!(h, Value::Text(_)) || branch_text(hi) && matches!(l, Value::Text(_)))
+            // A known string endpoint also excludes a binary value,
+            // even when the other endpoint is NULL.
+            let binary = matches!(v, Value::Bytes(_)) && matches!((&l, &h),
+                (Value::Null, Value::Text(_) | Value::Bytes(_)) | (Value::Text(_) | Value::Bytes(_), Value::Null));
+            let collated = binary || matches!(v, Value::Text(_)) && (branch_text(lo) && matches!(h, Value::Text(_)) || branch_text(hi) && matches!(l, Value::Text(_)))
                 || [e.as_ref(), lo.as_ref(), hi.as_ref()].iter().all(|x| matches!(x, Expr::Func(n, _) if n == OF_COLLATION));
             let r = match (compare_in(&v, &l, m), compare_in(&v, &h, m)) {
                 (Some(a), Some(b)) => Some(a != Ordering::Less && b != Ordering::Greater),
@@ -1872,6 +1892,16 @@ fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
                         Value::Null
                     }
                 }
+            }
+        }
+        crate::dates::RANGE_PARAMETER => {
+            let v = arg(0);
+            let s = v.to_text().unwrap_or_default();
+            if crate::dates::range_parameter(&s).as_ref() == Some(&s) {
+                v
+            } else {
+                ctx.more.warn(1292, format!("Incorrect datetime value: '{}'", crate::warn::shown(&s)));
+                Value::Null
             }
         }
         READ_AS_MOMENT => {

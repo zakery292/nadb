@@ -4192,6 +4192,7 @@ mod tests {
         let vars: HashMap<String, String> = [("@a".into(), "(5)".into()), ("@b".into(), "'x'".into())].into();
         let put = |s: &str| put_vars(s, &vars);
         assert_eq!(put("SELECT @a, id FROM t WHERE n = @A AND s = '@a'").unwrap(), "SELECT (5) AS '@a', id FROM t WHERE n = (5) AND s = '@a'");
+        assert_eq!(put("DELETE FROM t WHERE dt = @a").unwrap(), "DELETE FROM t WHERE dt = CAST((5) AS nadb variable numeric)");
         assert_eq!(put("SELECT @a + 1, f(@b)").unwrap(), "SELECT (5) + 1, f('x')");
         assert_eq!(put("SELECT @other"), None);
         assert_eq!(put("/*!40014 SET FOREIGN_KEY_CHECKS=@a */"), None);
@@ -4475,6 +4476,7 @@ fn put_named(sql: &str, vars: &HashMap<String, String>, titles: bool) -> Option<
     if matches!(&toks[0].tok, Tok::Word(w) if w.eq_ignore_ascii_case("SET")) {
         return None;
     }
+    let write = matches!(&toks[0].tok, Tok::Word(w) if ["UPDATE", "DELETE", "WITH"].iter().any(|op| w.eq_ignore_ascii_case(op)));
     let (mut puts, mut names, mut lists) = (Vec::new(), Vec::new(), Vec::new());
     for (i, t) in toks.iter().enumerate() {
         match &t.tok {
@@ -4489,6 +4491,7 @@ fn put_named(sql: &str, vars: &HashMap<String, String>, titles: bool) -> Option<
                 let item = lists.is_empty() && word(&toks[0].tok, "SELECT") && !toks[..i].iter().any(|t| word(&t.tok, "FROM")) && (first || i > 0 && matches!(toks[i - 1].tok, Tok::Sym(",")));
                 let last = toks.get(i + 1).is_none_or(|t| matches!(t.tok, Tok::End | Tok::Sym("," | ";")) || word(&t.tok, "FROM"));
                 // (Not a LIMIT: MySQL takes no variable there.)
+                let comparison = |t: &nadb_sql::lexer::Token| matches!(t.tok, Tok::Sym("=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" | "<=>"));
                 let value = match place(&toks, i) {
                     Place::Item => "NULL".into(),
                     // (Its own collation: not that of a constant.)
@@ -4499,8 +4502,9 @@ fn put_named(sql: &str, vars: &HashMap<String, String>, titles: bool) -> Option<
                     // (Bytes, not the number that 0x41 is in a sum.)
                     _ if v == "0x" => "CAST('' AS BINARY)".into(),
                     _ if v.starts_with("0x") => format!("CAST({} AS BINARY)", v),
-                    // Keep the origin of a numeric IN member until the
-                    // comparison knows whether any member needs text.
+                    // A numeric variable need not compare as a literal.
+                    _ if write && v.starts_with('(') && (i > 0 && comparison(&toks[i - 1]) || toks.get(i + 1).is_some_and(comparison)) =>
+                        format!("CAST({} AS {}numeric)", v, nadb_sql::query::VARIABLE),
                     _ if v.starts_with('(') && lists.last() == Some(&true)
                         && matches!(toks[i - 1].tok, Tok::Sym("(" | ","))
                         && toks.get(i + 1).is_some_and(|t| matches!(t.tok, Tok::Sym(")" | ","))) =>

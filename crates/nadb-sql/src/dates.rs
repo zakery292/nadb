@@ -92,6 +92,9 @@ impl Dt {
     }
     /// The date `s` starts with, and whether that is all of it.
     fn parse_all(s: &str) -> Option<(Dt, bool)> {
+        Self::parse_parts(s, true)
+    }
+    fn parse_parts(s: &str, calendar: bool) -> Option<(Dt, bool)> {
         let b = s.trim_start().as_bytes();
         let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
         let two = |y: i64, n: usize| if n != 2 { y } else if y < 70 { 2000 + y } else { 1900 + y };
@@ -134,7 +137,7 @@ impl Dt {
                 rest = r;
             }
         }
-        if x.m > 12 || x.d > 31 || x.m > 0 && x.d > month_len(x.y, x.m) || hms[0] > 23 || hms[1] > 59 || hms[2] > 59 {
+        if x.m > 12 || x.d > 31 || calendar && x.m > 0 && x.d > month_len(x.y, x.m) || hms[0] > 23 || hms[1] > 59 || hms[2] > 59 {
             return None;
         }
         x.t = (hms[0] * 3600 + hms[1] * 60 + hms[2]) * 1_000_000;
@@ -639,6 +642,44 @@ fn add(x: Dt, (months, us, fsp): (i64, i64, usize), timed: bool, sign: i64) -> O
     Some(x)
 }
 
+/// A numeric constant compared to a date field can be packed even
+/// with a day beyond the end of the month. A DATE field drops the
+/// time. A number outside the packed format stays a number.
+pub(crate) fn comparison_date(n: &str, k: &crate::value::Kind) -> Option<String> {
+    use crate::value::Kind;
+    let whole = n.split_once('.').map_or(n, |x| x.0);
+    if !like_a_date(whole) { return None; }
+    let fsp = if let Kind::DateTime { fsp } = k { Some(*fsp) } else { None };
+    if whole == "0" { return Some(zero_date(fsp)); }
+    let (d, _) = Dt::parse_parts(n, false)?;
+    Some(match fsp {
+        None => d.date(),
+        Some(f) => Dt { timed: true, fsp: usize::from(f).max(d.fsp), ..d }.text(),
+    })
+}
+
+/// Numeric IN members are read independently. Short DATEs are
+/// YYMMDD with leading zeroes (5 is 2000-00-05). A DATETIME also
+/// checks a nonzero fraction supplied without a time of day.
+pub(crate) fn list_date(n: &str, k: &crate::value::Kind, strict: bool) -> Option<String> {
+    let (whole, fraction) = n.split_once('.').unwrap_or((n, ""));
+    let value = whole.parse::<u64>().ok()?;
+    if matches!(k, crate::value::Kind::Date) && whole.len() <= 6 {
+        let century = if value < 700_000 { 20_000_000 } else { 19_000_000 };
+        return comparison_date(&(century + value).to_string(), k);
+    }
+    if strict && !matches!(k, crate::value::Kind::Date) && whole.len() <= 8 && value != 0 && fraction.bytes().any(|b| b != b'0') {
+        return None;
+    }
+    if whole.len() == 7 {
+        comparison_date(&format!("0{n}"), k)
+    } else if (101..100_000).contains(&value) {
+        comparison_date(&format!("{value:06}"), k)
+    } else {
+        comparison_date(n, k)
+    }
+}
+
 /// A value as a date column's own text, to be compared with one: a DATE has
 /// its midnight dropped, a DATETIME(fsp) gets a time and `fsp` digits (more
 /// only where they say something). None = no date.
@@ -797,6 +838,7 @@ pub fn cast_time(v: &Value, fsp: u8) -> Value {
 /// Functions `query::as_dates` puts around TIME values, whose text is not in
 /// the order of time ("-01:00:00", "100:00:00"): microseconds, back to text,
 /// the number hhmmss, and today at that time.
+pub const CLOCK_DIGITS: &str = "clock digits";
 pub const TIME_US: &str = "as time";
 pub const TIME_BACK: &str = "time text";
 pub const GREATEST_DATE: &str = "greatest by date";
@@ -873,6 +915,15 @@ pub(crate) fn fractional_moment(num: &str) -> Option<String> {
 }
 
 pub const RANGE_MOMENT: &str = "range moment";
+/// A temporal parameter can supply a comparison key even for a day
+/// such as February 31. It cannot be stored or used in date arithmetic.
+pub(crate) const RANGE_PARAMETER: &str = "nadb range parameter";
+pub(crate) fn range_parameter(s: &str) -> Option<String> {
+    let (d, all) = Dt::parse_parts(s, false)?;
+    (all && (d.m == 0 || d.d == 0 || d.d > month_len(d.y, d.m)))
+        .then(|| Dt { timed: true, fsp: 6, ..d }.text())
+}
+
 /// Take the day alone (no date gives the zero date or NULL).
 pub const DAY_ONLY: &str = "day";
 pub const STRICT_DAY: &str = "strict day";
@@ -891,18 +942,34 @@ pub(crate) fn partial_day(s: &str, fsp: Option<u8>) -> Option<String> {
     })
 }
 
-/// In a numeric range with a text column a DATE constant contributes
-/// YYYYMMDD. DATETIME still uses its packed representation.
-pub(crate) fn packed_bound(n: &str, datetime: bool) -> Option<i64> {
-    let d = Dt::parse(&crate::value::parse_number(n)?)?;
-    d.days()?;
-    if !datetime {
-        return Some(d.y * 10_000 + d.m * 100 + d.d);
+/// A numeric constant converted by a DATE column compares as
+/// YYYYMMDD. DATETIME and TIMESTAMP instead use packed values.
+pub(crate) fn numeric_bound(n: &str, kind: &crate::value::Kind, stamp: bool) -> Option<i64> {
+    use crate::value::Kind;
+    let v = crate::value::parse_number(n)?;
+    if stamp {
+        let d = Dt::parse(&v)?;
+        d.days()?;
+        return Some(pack(d));
     }
+    let (mut d, all) = Dt::parse_parts(&v.to_text()?, false)?;
+    if !all || (d.m == 0 || d.d == 0) && crate::rare::zeros() & crate::session::ZERO_IN_DATE == 0 {
+        return None;
+    }
+    if matches!(kind, Kind::Date) {
+        if d.t >= DAY - 500_000 { d = Dt::at((d.days()? + 1) * DAY, false, 0)?; }
+        return Some(d.y * 10000 + d.m * 100 + d.d);
+    }
+    Some(pack(d))
+}
+
+pub const PACKED_MOMENT: &str = "packed moment";
+pub const RANGE_DOUBLE: &str = "nadb range double";
+fn pack(d: Dt) -> i64 {
     let day = (d.y * 13 + d.m) << 5 | d.d;
     let sec = d.t / 1_000_000;
     let clock = ((sec / 3600) << 12) | ((sec / 60 % 60) << 6) | (sec % 60);
-    Some((day << 17 | clock) << 24 | (d.t % 1_000_000))
+    ((day << 17 | clock) << 24) | (d.t % 1_000_000)
 }
 
 /// Has a number the shape of a date (MySQL takes 20260231 here, not 5)?
@@ -961,7 +1028,18 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
             return Some(Ok(if arg(0).is_null() { Value::Null } else { Value::Int(t.map_or(i64::MIN, |t| t.0)) }));
         }
         TIME_US => return Some(Ok(int(time_of(arg(0)).map(|t| t.0)))),
+        // A mixed numeric IN compares HHMMSS. Keep the sentinel for
+        // a non-clock distinct from a SQL NULL and from midnight.
+        CLOCK_DIGITS => {
+            let Value::Int(us) = arg(0) else { return Some(Ok(Value::Null)) };
+            let us = i128::from(*us);
+            if us == i128::from(i64::MIN) { return Some(Ok(Value::Int(i64::MIN))); }
+            let s = us.abs() / 1_000_000;
+            let hms = (s / 3600 * 10_000 + s / 60 % 60 * 100 + s % 60) * us.signum();
+            return Some(Ok(Value::Dec(hms * 1_000_000 + us % 1_000_000, 6)));
+        }
         TIME_BACK => return Some(Ok(txt(arg(0).as_i128().map(|t| time_text(t as i64, arg(1).as_i128().unwrap_or(0) as usize))))),
+        PACKED_MOMENT => return Some(Ok(int(Dt::parse(arg(0)).map(pack)))),
         TIME_NUM => {
             // The fraction with the type's digits when given (else six).
             let digits = arg(1).as_i128().map(|d| d.clamp(0, 6) as u32);

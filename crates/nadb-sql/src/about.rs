@@ -422,9 +422,15 @@ fn mixes(e: &Expr, at: &Around) -> Result<Expr, String> {
         let vars = args.iter().any(|x| has_variable(x));
         let of: Vec<&Expr>;
         let args = if vars {
+            let day = args.iter().any(|x| {
+                let k = date_kind(x, at.sources).or_else(|| super::subkinds::scalar_kind(x, at.sources, at.cat, at.s));
+                matches!(k, Some(Kind::Date | Kind::DateTime { .. }))
+            });
             let keep = super::STRICT_WRITE.get() && super::strict::variable_read(args, op, at.sources);
             texts = args.iter().map(|x| variable(x).map_or_else(|| bare(x), |(v, c)| {
-                if keep && !matches!(v, Expr::Lit(Lit::Null)) {
+                if day && c == "numeric" {
+                    Expr::Func(crate::eval::AS_COLUMN.into(), vec![v.clone()])
+                } else if keep && !matches!(v, Expr::Lit(Lit::Null)) {
                     Expr::Func(crate::eval::OF_COLLATION.into(), vec![v.clone(), Expr::Lit(Lit::Str(c.into()))])
                 } else { v.clone() }
             })).collect();
