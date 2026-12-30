@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sqllogictest, the public SQL test suite of the SQLite project (7.2 million queries with their answers), on a server.
+# sqllogictest, the public SQL test suite of the SQLite project (5.7 million queries for MySQL with their answers; those meant for other databases only are left out), on a server.
 #   scripts/public-suite.sh PORT [PART/OF]
 # PORT: 127.0.0.1, root without a password: a throwaway server only. SUITE_EVERY=20: every 20th file, a few minutes.
 # SUITE_DIR: where the suite is kept (1.1 GB; default ~/.cache/nadb-public-suite). See compat/public-suite.js.

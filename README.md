@@ -5,9 +5,10 @@ speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.2, exp
 
 [![Public SQL suite: the result of the last nightly run](https://raw.githubusercontent.com/zakery292/nadb/results/public-suite.svg)](https://github.com/zakery292/nadb/actions/workflows/check.yml)
 
-The number is written by the nightly test, not by hand. `sqllogictest` is the public SQL test suite of the SQLite project: 7.2 million
-queries with their right answers, written by others. It is a general SQL suite and belongs to no version of MySQL. 26 of its statements
-are SQLite's own SQL, which MySQL 9.7.4 refuses too; they are [listed](compat/public-suite-known.json) and not counted.
+The number is written by the nightly test, not by hand. `sqllogictest` is the public SQL test suite of the SQLite project: 5.7 million
+queries with their right answers, written by others. It is a general SQL suite and belongs to no version of MySQL. MySQL 9.7.4
+fails 62 of its statements too: 26 are SQLite's own SQL, and 36 join more than 61 tables. nadb fails the same ones; they are
+[listed](compat/public-suite-known.json) and not counted as wrong.
 Run it yourself: `scripts/public-suite.sh PORT`.
 
 ## 1. Can I drop it in and replace MySQL?
@@ -85,7 +86,7 @@ reads everything, passwords for the console included (docs/06, part 6).
 ## Known faults
 
 **Fixed in 0.1.2:** a prepared `UPDATE` or `DELETE` given a value that is no date or time is refused instead of run; `NOT BETWEEN` with a `NULL` end missed rows; `OR` of
-several ranges of a key reads by the key instead of the whole table ([list](docs/known-faults.md#fixed-in-012)).
+several ranges of a key reads by the key instead of the whole table; a join of many tables no longer runs for ever ([list](docs/known-faults.md#fixed-in-012)).
 **Fixed in 0.1.1:** many strict writes that MySQL refuses because a value is no date or time ran and removed rows ([list](docs/known-faults.md#fixed-in-011)).
 **Fixed in 0.1.0**, so upgrade from anything older: confirmed writes could be lost when a node's files were damaged or gone; a former leader
 could answer with old data; prepared statements could write other rows after a table was changed; `nadb restore` could run pieces of a dump.

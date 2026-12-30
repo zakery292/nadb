@@ -261,7 +261,9 @@ refused (doc 11 section 7).
     LIMIT only where the order of the rows stays the same.)
   - *Little to read first.* If the first table has no key to narrow it and
     another inner-joined one has (`FROM child JOIN parent ... WHERE
-    parent.id = 7`), that one goes first, if indexes lead back from it. If
+    parent.id = 7`), that one goes first, if indexes or equalities lead back from it. So does
+    the first table itself if the written order multiplies tables that no equality
+    ties to those before them (then given up after 1,000,000 rows). If
     `ORDER BY ... LIMIT` is by columns of one table and a key has that order,
     the table is read in it until the LIMIT is met. Both are given up after
     10,000 rows (3,333 for a range, up to 100,000 for a large LIMIT).

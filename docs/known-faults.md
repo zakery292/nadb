@@ -219,6 +219,10 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
 
 ## Fixed in 0.1.2
 
+- **A join of many tables could run for ever.** `FROM a, b, c, ... WHERE` with 17 tables or more, written in an order in which neighbours have nothing to
+  do with each other, multiplied their rows. Now each table follows one that it is tied to: all joins of up to 61 tables in the public suite take less
+  than 0.1 s each. In 0.1.1 write the tables in the order in which they are joined.
+
 - **Two conditions joined by `OR` read the whole table, even if each has a key.** So did `a = 1 OR a = 2`, a list of
   pairs, and `at < x OR (at = x AND id < y)` with `ORDER BY at DESC LIMIT 20`. The answers were right, but the time grew with the
   table: two ranges of the primary key took 2.6 seconds in 1.6 million rows, and an `UPDATE` locked every row. Now each arm is

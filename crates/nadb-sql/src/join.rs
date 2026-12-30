@@ -1331,14 +1331,21 @@ fn own(j: usize, conds: &[Expr], sources: &Sources) -> Vec<Expr> {
 }
 
 /// The tables with `first` in front, each of the next found by a key of
-/// those before it (one row's before several rows'). None if table 0 is not.
+/// those before it (one row's before several rows'), else tied to one of them
+/// by an equality: a table that is tied to none multiplies the rows (25
+/// tables of ten rows each never ended). None if table 0 is not reached.
 fn led_by(sources: &Sources, filter: &[Expr], first: usize, ctx: &Ctx) -> Option<(Vec<usize>, Sources, Vec<Expr>)> {
     let m = movable(sources);
+    let mut ties = Vec::new();
+    sources[..m].iter().filter_map(|s| s.on.as_ref()).for_each(|on| conjuncts(on, &mut ties));
+    ties.extend(filter.iter().cloned());
+    let ties = equalities(ties.iter(), sources);
     let mut order = vec![first];
     let mut left: Vec<usize> = (0..m).filter(|&i| i != first).collect();
     while !left.is_empty() {
         let mut best: Option<(bool, usize)> = None;
-        for (at, &i) in left.iter().enumerate() {
+        // (A key of a joined table comes from an equality with those before.)
+        for (at, &i) in left.iter().enumerate().filter(|(_, i)| tied(&ties, **i, &order)) {
             let o: Vec<usize> = order.iter().copied().chain([i]).chain((0..sources.len()).filter(|x| *x != i && !order.contains(x))).collect();
             let (s, conds) = moved(sources, filter, &o)?;
             if let Some(f) = Fast::new(order.len(), &conds, &s, ctx) {
@@ -1349,8 +1356,11 @@ fn led_by(sources: &Sources, filter: &[Expr], first: usize, ctx: &Ctx) -> Option
         }
         match best {
             Some((_, at)) => order.push(left.remove(at)),
-            None if order.contains(&0) => order.push(left.remove(0)),
-            None => return None,
+            None => match left.iter().position(|&i| tied(&ties, i, &order)) {
+                Some(at) => order.push(left.remove(at)),
+                None if order.contains(&0) => order.push(left.remove(0)),
+                None => return None,
+            },
         }
     }
     order.extend(m..sources.len());
@@ -1392,9 +1402,14 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
     conds.extend(filter.iter().cloned());
     let plan = |j: usize, ctx: &mut Ctx| plan_for(&sources[j], j, &own(j, &conds, sources), sources, &none, ctx);
     // (A key that finds nearly every row is not used in the end: as none.)
-    if plan_worth(&sources[0], 0, &own(0, &conds, sources), sources, &none, rd, ctx).is_none() {
+    let bare = plan_worth(&sources[0], 0, &own(0, &conds, sources), sources, &none, rd, ctx).is_none();
+    // Does the written order multiply tables that nothing ties to those before?
+    let ties = equalities(conds.iter(), sources);
+    let loose = |o: &[usize]| (1..movable(sources)).filter(|&i| !tied(&ties, o[i], &o[..i])).count();
+    let written = loose(&(0..sources.len()).collect::<Vec<_>>());
+    if bare || written > 0 {
         let mut best: Option<((bool, usize), usize)> = None;
-        for j in 1..movable(sources) {
+        for j in if bare { 1..movable(sources) } else { 0..0 } {
             if let Some(p) = plan(j, ctx).filter(|p| p.score.0 > 0 || p.score.1) {
                 let score = (p.score.2, p.score.0);
                 if best.is_none_or(|(b, _)| score > b) {
@@ -1408,9 +1423,15 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
             let start = prefix(sources[j].def.id, 0);
             sources[j].db == super::DERIVED_DB && rd.scan(&start, &prefix_end(&start), FEW_DERIVED + 1).len() <= FEW_DERIVED
         };
-        let best = best.map(|((_, eqs), j)| (if eqs > 0 { TRY } else { TRY / 3 }, j)).or_else(|| (1..movable(sources)).find(|&j| sources[0].db != super::DERIVED_DB && few(j)).map(|j| (TRY, j)));
-        if let Some((most, (order, s, f))) = best.and_then(|(most, j)| Some((most, led_by(sources, filter, j, ctx)?))) {
-            // (A range may have many rows: less is staked on it.)
+        let best = best.map(|((_, eqs), j)| (if eqs > 0 { TRY } else { TRY / 3 }, j)).or_else(|| (1..movable(sources)).find(|&j| bare && sources[0].db != super::DERIVED_DB && few(j)).map(|j| (TRY, j)));
+        let mut led = best.and_then(|(most, j)| Some((most, led_by(sources, filter, j, ctx)?)));
+        if led.is_none() && written > 0 {
+            led = led_by(sources, filter, 0, ctx).filter(|(o, ..)| loose(o) < written).map(|l| (TRY, l));
+        }
+        if let Some((most, (order, s, f))) = led {
+            // (A range may have many rows: less is staked on it. More where
+            // the written order multiplies.)
+            let most = if loose(&order) < written { 100 * TRY } else { most };
             let from = From0 { ordered: None, most, read: Cell::new(0) };
             if attempt(&order, &s, &f, &from, rd, ctx, &mut |r| emit(Some(r), false)) {
                 return true;
@@ -1533,21 +1554,28 @@ pub(super) fn spread(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn 
     lead(sources, filter, &Lead { order: &order, stable, paired: false, instead: None, outer: None }, rd, ctx, work)
 }
 
+/// The tables on both sides of each equality.
+fn equalities<'e>(conds: impl Iterator<Item = &'e Expr>, sources: &Sources) -> Vec<(Vec<usize>, Vec<usize>)> {
+    conds.filter_map(|c| match c {
+        Expr::Binary(op, a, b) if op == "=" => Some((refs(a, sources)?, refs(b, sources)?)),
+        _ => None,
+    }).collect()
+}
+
+/// Does an equality tie table `i` to those in `order`?
+fn tied(ties: &[(Vec<usize>, Vec<usize>)], i: usize, order: &[usize]) -> bool {
+    let one = |a: &[usize], b: &[usize]| !a.is_empty() && a.iter().all(|&x| x == i) && !b.is_empty() && b.iter().all(|x| order.contains(x));
+    ties.iter().any(|(a, b)| one(a, b) || one(b, a))
+}
+
 /// Table `d` first, then each table joined to one before it by an equality,
 /// where there is one. Those after the first `m` stay.
 fn linked(sources: &Sources, plain: &[Step], d: usize, m: usize) -> Vec<usize> {
     let mut order = vec![d];
     let mut left: Vec<usize> = (0..m.max(d + 1)).filter(|&i| i != d).collect();
-    let conds: Vec<(Vec<usize>, Vec<usize>)> = plain.iter().flat_map(|s| &s.conds).filter_map(|c| match c {
-        Expr::Binary(op, a, b) if op == "=" => Some((refs(a, sources)?, refs(b, sources)?)),
-        _ => None,
-    }).collect();
+    let ties = equalities(plain.iter().flat_map(|s| &s.conds), sources);
     while !left.is_empty() {
-        let to = |i: usize| {
-            let one = |a: &[usize], b: &[usize]| !a.is_empty() && a.iter().all(|&x| x == i) && !b.is_empty() && b.iter().all(|x| order.contains(x));
-            conds.iter().any(|(a, b)| one(a, b) || one(b, a))
-        };
-        let at = left.iter().position(|&i| to(i)).unwrap_or(0);
+        let at = left.iter().position(|&i| tied(&ties, i, &order)).unwrap_or(0);
         order.push(left.remove(at));
     }
     order.extend((0..sources.len()).filter(|i| !order.contains(i)).collect::<Vec<_>>());

@@ -10627,6 +10627,28 @@ mod tests {
         assert_eq!(one("WITH u AS (SELECT id, UUID() u FROM p) SELECT COUNT(DISTINCT a.u) + COUNT(b.u) FROM u a RIGHT JOIN c ON c.x = a.id LEFT JOIN u b ON b.u = a.u AND b.id = c.x"), 420.0);
     }
 
+    /// Twenty tables written so that neighbours have nothing to do with each
+    /// other: tried in that order it never ends (sqllogictest, select5.test).
+    #[test]
+    fn a_join_of_many_tables_follows_what_ties_them() {
+        let db = Mem::default();
+        let n = 20;
+        for t in 0..n {
+            run(&db, &format!("CREATE TABLE t{t} (a INT PRIMARY KEY, b INT)")).unwrap();
+            let rows: Vec<String> = (0..10).map(|i| format!("({i}, {})", (i * 3 + t) % 10)).collect();
+            run(&db, &format!("INSERT INTO t{t} VALUES {}", rows.join(", "))).unwrap();
+        }
+        // (The even ones, then the odd ones: no table is tied to the one before it.)
+        let written: Vec<String> = (0..n).step_by(2).chain((1..n).step_by(2)).map(|i| format!("t{i}")).collect();
+        let ties: Vec<String> = (1..n).map(|t| format!("t{}.b = t{t}.a", t - 1)).collect();
+        let last = (0..n - 1).fold(4, |a, t| (a * 3 + t) % 10);
+        // Fixed in the first table; and in the last, from where no key leads back.
+        for fixed in ["t0.a = 4".to_string(), format!("t{}.a = {last}", n - 1)] {
+            let got = q(&db, &format!("SELECT t0.a, t{}.a FROM {} WHERE {} AND {fixed}", n - 1, written.join(", "), ties.join(" AND ")));
+            assert_eq!(got, vec![vec!["4".to_string(), last.to_string()]], "{fixed}");
+        }
+    }
+
     /// Joins in another order or on several threads give the rows that
     /// nested loops give (what a locking read does).
     #[test]

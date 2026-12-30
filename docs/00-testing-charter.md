@@ -31,7 +31,7 @@ Retrofitting this later is close to impossible, which is why it is rule zero.
 ## What may fail a build, and what may not (30 December 2026, the owner's decision)
 
 **Only common SQL compliance suites are failing tests for SQL**, next to nadb's own unit and fault tests. Today that is
-`sqllogictest`, the public suite of the SQLite project: 7.2 million queries with their answers, written by others
+`sqllogictest`, the public suite of the SQLite project: 5.7 million queries for MySQL with their answers, written by others
 (`scripts/public-suite.sh`; all of it in `.github/workflows/check.yml`). Nobody measures a database by queries it made up itself.
 
 **The AI-generated queries are not a benchmark but a question.** What they are, what nadb and others get, and how to run them:

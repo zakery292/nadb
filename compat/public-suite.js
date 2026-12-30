@@ -86,6 +86,7 @@ if (require.main === module) (async () => {
   await Promise.all([...Array(Math.min(all, Number(process.env.SUITE_WORKERS || 4))).keys()].map(async w => {
     const db = `public_suite_${process.pid}_${w}`, c = await mysql.createConnection({ host: '127.0.0.1', port: Number(port), user: 'root', rowsAsArray: true, dateStrings: true, supportBigNumbers: true, bigNumberStrings: true });
     await c.query("SET sql_mode = REPLACE(@@sql_mode, 'ONLY_FULL_GROUP_BY', '')");
+    await c.query('SET max_execution_time = 60000'); // (A query that never ends is a wrong one, by name: once a join of 25 tables hung here.)
     for (let f; (f = list.shift());) {
       await c.query(`DROP DATABASE IF EXISTS ${db}`); await c.query(`CREATE DATABASE ${db}`); await c.query(`USE ${db}`);
       await run(c, path.join(dir, f), f, count, failed);

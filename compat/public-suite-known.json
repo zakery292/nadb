@@ -39,5 +39,46 @@
    "evidence/slt_lang_createview.test#20",
    "evidence/slt_lang_createview.test#23"
   ]
+ },
+ {
+  "reason": "62 to 64 tables in one join; MySQL refuses more than 61 (1116), and so does nadb.",
+  "records": [
+   "select5.test#1401",
+   "select5.test#1402",
+   "select5.test#1403",
+   "select5.test#1404",
+   "select5.test#1405",
+   "select5.test#1406",
+   "select5.test#1407",
+   "select5.test#1408",
+   "select5.test#1409",
+   "select5.test#1410",
+   "select5.test#1411",
+   "select5.test#1412",
+   "select5.test#1413",
+   "select5.test#1414",
+   "select5.test#1415",
+   "select5.test#1416",
+   "select5.test#1417",
+   "select5.test#1418",
+   "select5.test#1419",
+   "select5.test#1420",
+   "select5.test#1421",
+   "select5.test#1422",
+   "select5.test#1423",
+   "select5.test#1424",
+   "select5.test#1425",
+   "select5.test#1426",
+   "select5.test#1427",
+   "select5.test#1428",
+   "select5.test#1429",
+   "select5.test#1430",
+   "select5.test#1431",
+   "select5.test#1432",
+   "select5.test#1433",
+   "select5.test#1434",
+   "select5.test#1435",
+   "select5.test#1436"
+  ]
  }
 ]
