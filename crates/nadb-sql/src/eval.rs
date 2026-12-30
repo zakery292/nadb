@@ -848,7 +848,10 @@ fn eval_in(e: &Expr, list: &[Expr], not: bool, row: &dyn Fn(Option<&str>, &str) 
         if let Expr::Func(n, args) = item {
             if n == IN_MOMENT && args.len() == 1 {
                 let w = ev(&args[0], ctx)?;
-                let key = moment.get_or_insert_with(|| crate::dates::fit(&v, Some(6)));
+                // The numeric probe still represents a stored day, including
+                // a partial one. Compare its calendar parts with date members.
+                let key = moment.get_or_insert_with(|| crate::dates::fit(&v, Some(6))
+                    .or_else(|| crate::dates::partial_day(&v.to_text()?, Some(6))));
                 if w.is_null() { saw_null = true; }
                 else if key.is_some() && *key == w.to_text() { return Ok(Value::Int(!not as i64)); }
                 continue;

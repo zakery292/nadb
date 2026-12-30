@@ -595,6 +595,241 @@ mod tests {
     }
 
     #[test]
+    fn mixed_date_lists_preserve_the_partial_day_of_a_field() {
+        let mut db = Db::new();
+        let strict = db.s.clone();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.sql_mode = Some(String::new());
+        db.s.lax = true;
+        db.ok("CREATE TABLE t(id INT PRIMARY KEY,d DATE,m DECIMAL(9,2))");
+        db.ok("INSERT INTO t VALUES(1,'2024-05-00',7),(2,'0000-00-00',1),(3,'2024-02-29',2),(4,NULL,NULL)");
+        for _ in 0..2 {
+            for list in ["d,20240101000000", "5.5,d", "m,d", "d,TRUE"] {
+                let sql = format!("SELECT id FROM t WHERE d IN ({list}) ORDER BY id");
+                assert_eq!(db.q(&sql), "1, 2, 3", "{sql}");
+                db.ok(&format!("DELETE FROM t WHERE d NOT IN ({list})"));
+                assert_eq!(db.q("SELECT id FROM t ORDER BY id"), "1, 2, 3, 4");
+            }
+            db.s = strict.clone();
+        }
+        db.ok("DELETE FROM t WHERE d IN (m,d)");
+        assert_eq!(db.q("SELECT id FROM t"), "4");
+    }
+
+    #[test]
+    fn datetimes_contribute_their_clock_in_constant_time_lists() {
+        let db = Db::new();
+        db.ok("CREATE TABLE t(id INT PRIMARY KEY,tm TIME)");
+        db.ok("INSERT INTO t VALUES(1,'00:05:00'),(2,'10:00:00'),(3,NULL),(4,'00:00:00')");
+        for list in ["'2024-01-01 10:00:00',5.5", "-5,'2024-01-01 10:00:00'", "'2024-01-01 10:00:00',20240101101112"] {
+            let sql = format!("SELECT id FROM t WHERE tm IN ({list}) ORDER BY id");
+            assert_eq!(db.q(&sql), "2", "{sql}");
+        }
+        db.ok("DELETE FROM t WHERE tm NOT IN (5.5,'2024-01-01 10:00:00')");
+        assert_eq!(db.q("SELECT id FROM t ORDER BY id"), "2, 3");
+    }
+
+    #[test]
+    fn partial_date_text_is_checked_in_mixed_lists() {
+        let db = Db::new();
+        db.ok("CREATE TABLE t(id INT PRIMARY KEY, d DATE, dt DATETIME(3), ts TIMESTAMP NULL, s VARCHAR(20))");
+        db.ok("INSERT INTO t VALUES(1,'2024-05-13','2024-05-13','2024-05-13','2024-05-13')");
+        for cond in [
+            "d IN (d,'2024-05-00')", "d NOT IN ('2024-00-31',ts)", "dt IN ('2024-00-31',NULL)",
+            "ts IN ('2024-05-00','2024-05-13')", "DATE(dt) NOT IN ('2024-02-31',20240101000000)",
+            "DATE(dt) NOT IN ('',20240101000000)",
+        ] {
+            let sql = format!("DELETE FROM t WHERE {cond}");
+            assert!(db.err(&sql).to_lowercase().contains("incorrect"), "{sql}");
+        }
+        db.ok("DELETE FROM t WHERE d IN ('2024-05-00','2024-05-13')");
+        assert_eq!(db.q("SELECT id FROM t"), "");
+    }
+
+    #[test]
+    fn a_folded_null_still_forces_moment_comparison() {
+        let db = Db::new();
+        db.ok("CREATE TABLE t(d DATE)");
+        db.ok("INSERT INTO t VALUES ('2024-01-01')");
+        assert!(db.err("DELETE FROM t WHERE d IN ('2024-05-00',NULLIF(1,1))").contains("Incorrect"));
+    }
+
+    #[test]
+    fn text_expressions_in_a_mixed_list_obey_date_checks() {
+        let mut db = Db::new();
+        db.ok("CREATE TABLE t(id INT PRIMARY KEY,d DATE,s VARCHAR(20))");
+        db.ok("INSERT INTO t VALUES(1,'2024-01-01','x')");
+        for item in ["CONCAT('x','')", "IF(1,'x','2024-01-01')", "s"] {
+            let sql = format!("DELETE FROM t WHERE d NOT IN (240101,{item})");
+            assert!(db.err(&sql).to_lowercase().contains("incorrect"), "{sql}");
+        }
+        db.s.modes = crate::session::mode_bits("");
+        db.s.sql_mode = Some(String::new());
+        db.s.lax = true;
+        db.ok("INSERT INTO t VALUES(2,'0000-00-00',''),(3,'2024-05-00','2024-05-00'),(4,NULL,NULL)");
+        assert_eq!(db.q("SELECT id FROM t WHERE d IN (5.5,IF(1,'x','2024-01-01')) ORDER BY id"), "2");
+        assert_eq!(db.q("SELECT id FROM t WHERE d IN (5.5,s) ORDER BY id"), "2, 3");
+        assert_eq!(db.q("SELECT id FROM t WHERE d IN (5.5,'2024-05-00') ORDER BY id"), "3");
+        assert_eq!(db.q("SELECT id FROM t WHERE d NOT IN (5.5,NULLIF(1,1)) ORDER BY id"), "");
+    }
+
+    #[test]
+    fn date_lists_do_not_match_a_bad_binary_day_to_zero() {
+        let mut db = Db::new();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.sql_mode = Some(String::new());
+        db.s.lax = true;
+        db.ok("CREATE TABLE t(id INT PRIMARY KEY,d DATE)");
+        db.ok("INSERT INTO t VALUES(1,'0000-00-00'),(2,'2024-01-01'),(3,NULL)");
+        assert_eq!(db.q("SELECT id FROM t WHERE d IN (0x05,NULL)"), "");
+        db.ok("DELETE FROM t WHERE d NOT IN (0x05,0x05)");
+        assert_eq!(db.q("SELECT id FROM t"), "3");
+    }
+
+    #[test]
+    fn year_in_a_generated_list_checks_text_beside_a_date() {
+        let db = Db::new();
+        db.ok("CREATE TABLE t(y YEAR,d DATE,s VARCHAR(20),g INT AS (y IN (d,s)) STORED)");
+        assert!(db.err("INSERT INTO t(y,d,s) VALUES(2024,'2024-01-01','x')").to_lowercase().contains("incorrect"));
+        db.ok("INSERT INTO t(y,d,s) VALUES(2024,'2024-01-01','2024')");
+        assert_eq!(db.q("SELECT g FROM t"), "1");
+    }
+
+    #[test]
+    fn mixed_list_clocks_preserve_the_branch_type_and_strict_delete() {
+        let db = Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY,g INT,d DATE,m DATETIME,h TIME,y YEAR,t VARCHAR(20))");
+        db.ok("INSERT INTO r VALUES(1,1,'2024-05-06','2024-05-06 00:00:00','00:00:00',2024,'x'),(2,2,NULL,'2024-05-06 10:11:12','10:11:12',2020,'0')");
+        assert_eq!(db.q("SELECT id FROM r WHERE '2024-05-06' IN (h,CASE g WHEN 1 THEN y ELSE t END) ORDER BY id"), "1");
+        assert_eq!(db.q("SELECT id FROM r WHERE LEAST(m,y) NOT IN ('2024-05-06',DATE'2024-05-06') ORDER BY id"), "1, 2");
+        assert!(db.err("DELETE FROM r WHERE '7.0' IN (CASE g WHEN 1 THEN d ELSE t END,h)").contains("time value"));
+        assert_eq!(db.q("SELECT id FROM r ORDER BY id"), "1, 2");
+    }
+
+    #[test]
+    fn mixed_list_day_branches_read_numbers_before_json_conversion() {
+        let db = Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY,g INT,f DOUBLE,j JSON)");
+        db.ok("INSERT INTO r VALUES(1,1,0,'0'),(2,2,7,'7'),(3,1,0.5,'[1]')");
+        let predicate = "CASE g WHEN 1 THEN f ELSE j END NOT IN (DATE'2024-05-06','2024-05-06')";
+        assert_eq!(db.q(&format!("SELECT id FROM r WHERE {predicate} ORDER BY id")), "1, 3");
+    }
+
+    #[test]
+    fn fixed_day_membership_uses_the_selected_type_and_the_temporal_extremum() {
+        let db = Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY,g INT,i INT,t VARCHAR(20),d DATE,e ENUM('x','0','abc'),b BIT(8))");
+        db.ok("INSERT INTO r VALUES(1,1,7,'x','2024-05-06','0',0),(2,2,0,'0',NULL,'x',55),(3,1,10,NULL,'2020-01-01','abc',7),(4,2,NULL,'7','2024-05-06',NULL,120),(5,1,-3,'abc','1999-12-31','0',10),(6,2,0,'10','2024-05-07','x',NULL)");
+        assert_eq!(db.q("SELECT IF(g=1,i,t) IN ('',DATE'2024-05-06') FROM r ORDER BY id"), "0, NULL, 0, NULL, NULL, NULL");
+        assert_eq!(db.q("SELECT id FROM r WHERE LEAST(d,b) NOT IN (DATE'2024-05-06','x') ORDER BY id"), "3, 5");
+        assert_eq!(db.q("SELECT id FROM r WHERE GREATEST(e,TIMESTAMP'2024-05-06 00:00:00') NOT IN ('7.0',DATE'2024-05-06') ORDER BY id"), "");
+    }
+
+    #[test]
+    fn a_returned_datetime_does_not_let_a_text_probe_read_only_clocks() {
+        let db = Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY,m DATETIME,h TIME)");
+        db.ok("INSERT INTO r VALUES(6,'2024-05-07 01:02:03','00:00:07')");
+        assert_eq!(db.q("SELECT id FROM r WHERE '7.0' IN (NULLIF(m, 5e-1), h)"), "");
+    }
+
+    #[test]
+    fn a_mixed_clock_probe_keeps_its_range_conversion_in_a_fixed_date_list() {
+        let mut db = Db::new();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.lax = true;
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY,g INT,h TIME,f DOUBLE)");
+        db.ok("INSERT INTO r VALUES(1,1,'00:00:00',0),(2,2,'10:11:12',7),(3,1,'-01:00:00',0.5),(4,2,NULL,1e20),(5,1,'100:00:00',NULL),(6,2,'00:00:07',-3.25)");
+        assert_eq!(db.q("SELECT id FROM r WHERE CASE WHEN g=1 THEN h WHEN id>4 THEN 5e-1 ELSE f END NOT IN ('0',DATE'2024-05-06') ORDER BY id"), "1, 2, 3, 5, 6");
+    }
+
+    #[test]
+    fn a_constant_date_list_differs_from_a_varying_day_and_a_timestamp() {
+        let db = Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY,g INT,i INT,t VARCHAR(20),d DATE,e ENUM('x','0','abc'),n DECIMAL(8,2))");
+        db.ok("INSERT INTO r VALUES(1,1,7,'x','2024-05-06','0',0),(2,2,0,'0',NULL,'x',7),(3,1,10,NULL,'2020-01-01','abc',9.50),(4,2,NULL,'7','2024-05-06',NULL,NULL),(5,1,-3,'abc','1999-12-31','0',-3.25),(6,2,0,'10','2024-05-07','x',10)");
+        assert_eq!(db.q("SELECT id FROM r WHERE GREATEST(e,d) NOT IN (DATE'2024-05-06','') ORDER BY id"), "1, 3, 5, 6");
+        assert_eq!(db.q("SELECT id FROM r WHERE IF(g=1,i,t) IN ('',DATE'2024-05-06') ORDER BY id"), "");
+        assert_eq!(db.q("SELECT id FROM r WHERE IF(g=1,n,e) IN ('',DATE'2024-05-06') ORDER BY id"), "");
+        assert_eq!(db.q("SELECT id FROM r WHERE t IN ('x',DATE'2024-05-06') ORDER BY id"), "");
+        assert_eq!(db.q("SELECT id FROM r WHERE t IN ('x',d) ORDER BY id"), "1, 2, 4, 5, 6");
+        assert_eq!(db.q("SELECT id FROM r WHERE t IN ('x',TIMESTAMP'2024-05-06 00:00:00') ORDER BY id"), "1, 2, 4, 5, 6");
+    }
+
+    #[test]
+    fn a_text_probe_reads_the_clock_in_a_mixed_case_list() {
+        let db = Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY,g INT,h TIME,o INT DEFAULT 0)");
+        db.ok("INSERT INTO r(id,g,h) VALUES(1,1,'00:00:00'),(2,2,'10:11:12'),(3,1,'-01:00:00'),(4,2,NULL),(5,1,'100:00:00'),(6,2,'00:00:07')");
+        let filter = "'7.0' IN (CASE WHEN g=1 THEN 7e0 WHEN id>4 THEN h ELSE TIME'10:11:12' END, TIME'10:11:12')";
+        assert_eq!(db.q(&format!("SELECT id FROM r WHERE {filter} ORDER BY id")), "1, 3, 5, 6");
+        db.ok(&format!("UPDATE r SET o=o+1 WHERE {filter}"));
+        assert_eq!(db.q("SELECT id FROM r WHERE o=1 ORDER BY id"), "1, 3, 5, 6");
+    }
+
+    #[test]
+    fn text_in_a_day_list_compares_the_converted_moments() {
+        let mut db = Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY,t VARCHAR(20),d DATE,e ENUM('x','0'))");
+        db.ok("INSERT INTO r VALUES(1,'x','2024-05-06','x'),(2,'0',NULL,'0'),(3,NULL,NULL,NULL)");
+        assert_eq!(db.q("SELECT id FROM r WHERE t IN (d,'0') ORDER BY id"), "1, 2");
+        assert_eq!(db.q("SELECT id FROM r WHERE e IN (d,'0') ORDER BY id"), "1, 2");
+        assert_eq!(db.q("SELECT id FROM r WHERE '' IN (d,'x') ORDER BY id"), "1, 2, 3");
+        db.s.modes = crate::session::mode_bits("");
+        db.s.lax = true;
+        db.ok("DELETE FROM r WHERE '' IN (d,'0')");
+        assert_eq!(db.q("SELECT id FROM r"), "");
+    }
+
+    #[test]
+    fn a_time_in_a_text_list_and_a_time_probe_differ() {
+        let db = Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY,h TIME,t VARCHAR(10),n DECIMAL(8,2))");
+        db.ok("INSERT INTO r VALUES(1,'00:00:00','x',0),(2,'10:11:12','0',7),(3,NULL,NULL,NULL)");
+        assert_eq!(db.q("SELECT id FROM r WHERE '' IN (TIME'10:11:12','x') ORDER BY id"), "");
+        assert_eq!(db.q("SELECT id FROM r WHERE h IN (NULLIF(h,n),'x') ORDER BY id"), "2");
+        assert_eq!(db.q("SELECT id FROM r WHERE h IN (CAST('7' AS JSON),t) ORDER BY id"), "");
+    }
+
+    #[test]
+    fn nullif_in_a_mixed_list_retains_the_selected_value() {
+        let db = Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY,d DATE,m DATETIME,t VARCHAR(10),n DECIMAL(8,2))");
+        db.ok("INSERT INTO r VALUES(1,'2024-05-06','2024-05-06','x',7),(2,NULL,NULL,'0',0)");
+        assert_eq!(db.q("SELECT id FROM r WHERE NULLIF(d,d) IN (n,'0') ORDER BY id"), "");
+        assert_eq!(db.q("SELECT id FROM r WHERE NULLIF(m,TIME'10:11:12') NOT IN (7.00,'') ORDER BY id"), "1");
+        assert_eq!(db.q("SELECT id FROM r WHERE '7.0' IN (NULLIF(m,n),t) ORDER BY id"), "");
+    }
+
+    #[test]
+    fn date_lists_with_typed_constants_still_compare_days() {
+        let mut db = Db::new();
+        let strict = db.s.clone();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.sql_mode = Some(String::new());
+        db.s.lax = true;
+        db.ok("CREATE TABLE t(id INT PRIMARY KEY, d DATE,ts TIMESTAMP NULL)");
+        db.ok("INSERT INTO t VALUES(1,'0000-00-00',NULL),(2,'2024-05-00',NULL),(3,'2024-01-01',NULL)");
+        for rhs in ["ts", "NULLIF(1,1)"] {
+            let sql = format!("SELECT id FROM t WHERE d IN (0x05,{rhs}) ORDER BY id");
+            assert_eq!(db.q(&sql), "1", "{sql}");
+        }
+        db.ok("DELETE FROM t WHERE d IN (ts,0x05)");
+        assert_eq!(db.q("SELECT id FROM t ORDER BY id"), "2, 3");
+        db.s = strict;
+        db.ok("DELETE FROM t WHERE d IN ('2024-05-00',DATE '2024-01-01')");
+        assert_eq!(db.q("SELECT id FROM t ORDER BY id"), "");
+    }
+
+    #[test]
+    fn a_typed_day_does_not_reject_a_partial_date_in_a_generated_list() {
+        let db = Db::new();
+        db.ok("CREATE TABLE t(d DATE, g INT AS (d IN (DATE '2024-01-01','2024-00-31')) STORED)");
+        db.ok("INSERT INTO t(d) VALUES ('2024-01-01'),('2024-12-31')");
+        assert_eq!(db.q("SELECT g FROM t ORDER BY d"), "1, 0");
+    }
+
+    #[test]
     fn numeric_constants_in_temporal_lists() {
         let mut db = Db::new();
         db.s.modes = crate::session::mode_bits("");

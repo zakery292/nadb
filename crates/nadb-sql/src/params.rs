@@ -41,6 +41,14 @@ pub enum At {
     Compare,
     /// Second operand of NULLIF with a date or time on its left.
     NullIfMoment,
+    /// Bound text compared against the result of a temporal NULLIF.
+    MomentComparison,
+    /// A direct list value beside a DATE and a number, or a TIME and bytes.
+    TemporalList,
+    /// A direct marker borrowing TIME from NULLIF in a calendar list.
+    ReturnedClock,
+    /// An integer marker compared to a returned YEAR and a clock.
+    ReturnedYear,
     /// A TIME range with a binary literal for the other endpoint.
     BinaryClock,
     /// A range without a numeric operand can acquire a temporal type.
@@ -49,6 +57,8 @@ pub enum At {
     DayBound,
     /// One of COALESCE's or GREATEST's: of their common type.
     Among,
+    /// A marker compared with DATE arguments of LEAST or GREATEST.
+    DateExtremum,
     /// A result of CASE or IF: with its own digits.
     Branch,
     /// Of an INTERVAL.
@@ -721,6 +731,9 @@ impl Infer<'_> {
                 let mut x = self.together(&[a, b], none, at, of);
                 if at == At::Compare && matches!(o.as_str(), "=" | "<=>" | "<>" | "!=" | "<" | "<=" | ">" | ">=") {
                     for (branch, other) in [(a, b), (b, a)] {
+                        if matches!(&**other, Expr::Func(n, _) if n == "nullif") && matches!(date_kind(other, of), Some(Kind::Date | Kind::DateTime { .. })) {
+                            if let Some(p) = marked(branch).and_then(|i| self.out.get_mut(i)) { p.at = At::MomentComparison; }
+                        }
                         if date_kind(other, of).is_none() {
                             self.json_comparison(branch, of, super::json_number(other, of));
                         }
@@ -742,6 +755,47 @@ impl Infer<'_> {
                     return Expr::In { e: e.clone(), list: Vec::new(), not: *not };
                 }
                 let mut x = self.together(&std::iter::once(&**e).chain(list).collect::<Vec<_>>(), Ty::Text, At::Compare, of);
+                // The initial prepare borrows the column's temporal type.
+                // A reprepare with an invalid value can release it.
+                if list.len() > 1 && matches!(e.as_ref(), Expr::Col(..)) {
+                    let ty = self.ty(e, of);
+                    let mixed = match ty {
+                        Ty::Date => list.iter().any(|v| num_kind(v, of).is_some() || matches!(v, Expr::Unary("-", _) | Expr::Lit(Lit::Bool(_)))),
+                        Ty::Time => list.iter().any(crate::binfn::is_hex),
+                        _ => false,
+                    };
+                    if mixed {
+                        for item in list {
+                            let values = result_arms(item).unwrap_or_else(|| vec![item]);
+                            if values.iter().all(|x| marked(x).is_some()) {
+                                for i in values.into_iter().filter_map(marked) {
+                                    if let Some(p) = self.out.get_mut(i) {
+                                        p.at = At::TemporalList;
+                                        p.ty = ty;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // A marker compared with a TIME returned by NULLIF
+                // acquires that type even alongside a calendar member.
+                // A quoted literal retains its independent string type.
+                let operands = || std::iter::once(&**e).chain(list);
+                if operands().find(|x| marked(x).is_none()).is_some_and(|x| matches!(x, Expr::Func(n, a) if n == "nullif" && a.len() == 2
+                    && !Self::open(&a[0]) && self.ty(&a[0], of) == Ty::Time))
+                    && operands().any(|x| matches!(date_kind(x, of), Some(Kind::Date | Kind::DateTime { .. }))) {
+                    for i in operands().filter_map(marked) {
+                        if let Some(p) = self.out.get_mut(i) { p.ty = Ty::Time; p.at = At::ReturnedClock; }
+                    }
+                }
+                if let Some(i) = marked(e) {
+                    if list.first().is_some_and(|v| matches!(v, Expr::Func(n, a) if n == "nullif"
+                        && a.first().is_some_and(|x| whole::is_year(x, of))))
+                        && list.iter().any(|v| matches!(date_kind(v, of), Some(Kind::Time { .. }))) {
+                        if let Some(p) = self.out.get_mut(i) { p.ty = Ty::Int; p.at = At::ReturnedYear; }
+                    }
+                }
                 // A DATETIME NULLIF gives a direct list marker its
                 // DATETIME type. Invalid text casts to NULL in a permissive
                 // statement and warns in a strict write. DATE differs.
@@ -797,6 +851,13 @@ impl Infer<'_> {
                     _ => At::Compare,
                 };
                 let x = self.together(&at.map(|i| es[i]), Ty::Text, place, of);
+                if matches!(&**e, Expr::Func(n, _) if n == "nullif") && matches!(date_kind(e, of), Some(Kind::Date | Kind::DateTime { .. })) {
+                    for (bound, other) in [(lo, hi), (hi, lo)] {
+                        if matches!(date_kind(other, of), Some(Kind::Date | Kind::DateTime { .. })) {
+                            if let Some(p) = marked(bound).and_then(|i| self.out.get_mut(i)) { p.at = At::MomentComparison; }
+                        }
+                    }
+                }
                 if matches!(**e, Expr::Col(..)) && self.ty(e, of) == Ty::Time {
                     for (bound, other) in [(lo, hi), (hi, lo)] {
                         if crate::binfn::is_hex(other) {
@@ -882,6 +943,13 @@ impl Infer<'_> {
                 } else { self.settle(x, None, at, of) }));
             } else {
                 out.extend(self.together(&a[k..].iter().collect::<Vec<_>>(), none, at, of));
+            }
+            if matches!(n, "least" | "greatest") {
+                for x in a {
+                    if let Some(p) = marked(x).and_then(|i| self.out.get_mut(i)) {
+                        if p.at == At::Among && p.ty == Ty::Date { p.at = At::DateExtremum; }
+                    }
+                }
             }
             // (Its answer is the first one, whatever the other is.)
             if let Some(p) = marked(&a[0]).filter(|_| n == "nullif").and_then(|i| self.out.get_mut(i)) {
@@ -1003,7 +1071,30 @@ pub fn write_in_mode(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent]
     let types: Vec<Ty> = params.iter().enumerate().map(|(i, p)| held.as_ref().and_then(|h| h.get(i).copied()).unwrap_or(p.ty)).collect();
     // (A long text that stays one is not looked at.)
     let vals: Vec<std::borrow::Cow<str>> = lits.iter().enumerate().map(|(i, l)| if params[i].at == At::Column && matches!(sent[i], Sent::Text | Sent::Int | Sent::Bytes) || !matches!(params[i].at, At::Column | At::Sum | At::Ratio | At::Apart | At::NullIfMoment) && matches!((types[i], sent[i]), (Ty::Text | Ty::Bytes | Ty::Json, Sent::Text | Sent::Bytes)) { "".into() } else { bare(sent[i], l) }).collect();
+    // An inferred DATE reads the calendar fields, including a zero
+    // month or an impossible day. Zero and a number containing a clock
+    // instead establish DATETIME(6) for subsequent executions.
+    let numeric_day = |i: usize| {
+        if params[i].at != At::DateExtremum || !matches!(sent[i], Sent::Int | Sent::Dec | Sent::Double) {
+            return None;
+        }
+        let n = vals[i].parse::<f64>().ok()?;
+        let digits = n.trunc().to_string();
+        if (0.0..1.0).contains(&n) || n >= 100_000_000.0 && crate::dates::comparison_date(&digits, &Kind::Date).is_some() {
+            return None;
+        }
+        Some(crate::dates::list_date(&digits, &Kind::Date, false))
+    };
     let mut now: Vec<Ty> = (0..lits.len()).map(|i| if params[i].at == At::Column { types[i] } else { match (types[i], sent[i], params[i].at) {
+                // Repreparing after a table change starts from the field
+                // again. A failed temporal binding then compares as text.
+                (_, Sent::Double | Sent::Dec | Sent::Int, At::DateExtremum) if again => match numeric_day(i) {
+                    Some(Some(_)) if vals[i].parse::<f64>().is_ok_and(|n| n >= 101.0) => Ty::Date,
+                    Some(_) => Ty::Text,
+                    None => Ty::DateTime,
+                },
+                (Ty::Text, _, At::DateExtremum) => Ty::Text,
+                (Ty::Date, _, At::DateExtremum) if numeric_day(i).is_some() => Ty::Date,
                 // After reprepare with a value that was no date the
                 // comparison reads a text, even after another number.
                 (Ty::Text, _, At::NullIfMoment) if params[i].ty == Ty::Date => Ty::Text,
@@ -1042,6 +1133,35 @@ pub fn write_in_mode(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent]
                     continue;
                 }
             }
+            // On a table change retain the temporal comparison when
+            // the value still supplies complete date parts. It need
+            // not be a day that can be stored on the calendar.
+            if params[i].at == At::DayBound && again && matches!(params[i].ty, Ty::Date | Ty::DateTime)
+                && crate::dates::range_parameter(&vals[i]).is_some() {
+                *ty = params[i].ty;
+                continue;
+            }
+            if params[i].at == At::TemporalList && again {
+                let v = &vals[i];
+                // A numeric zero still denotes a zero DATE. Releasing its
+                // type here would also change the next execution.
+                let zero = params[i].ty == Ty::Date && matches!(sent[i], Sent::Int | Sent::Dec | Sent::Double)
+                    && v.parse::<f64>() == Ok(0.0);
+                if zero {
+                    *ty = Ty::DateTime;
+                    continue;
+                }
+                // With a binary member the initial TIME binding drops
+                // the day. A reprepare with a timestamp keeps it.
+                if params[i].ty == Ty::Time && matches!(sent[i], Sent::Text | Sent::Bytes) && crate::dates::has_clock(v) {
+                    *ty = Ty::DateTime;
+                    continue;
+                }
+                if no_moment(params[i].ty, sent[i], v) {
+                    *ty = natural(sent[i], params[i].ty);
+                    continue;
+                }
+            }
             if params[i].at == At::DayBound && again && no_moment(params[i].ty, sent[i], &vals[i]) {
                 // A date with a zero day or month still fits DATE.
                 // Otherwise a non-date can leave a text or a number.
@@ -1058,11 +1178,17 @@ pub fn write_in_mode(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent]
                 *ty = params[i].ty;
                 continue;
             }
+            if again && params[i].at == At::DateExtremum && sent[i] == Sent::Text {
+                *ty = if crate::dates::range_parameter(&vals[i]).is_some() || !no_moment(Ty::Date, sent[i], &vals[i]) {
+                    becomes(Ty::Date, sent[i], &vals[i])
+                } else { Ty::Text };
+                continue;
+            }
             if again && params[i].at == At::NullIfMoment && params[i].ty == Ty::Date && sent[i] != Sent::Null {
                 let v = &vals[i];
                 let number = matches!(sent[i], Sent::Int | Sent::Dec | Sent::Double);
                 let zero = number && v.parse::<f64>() == Ok(0.0);
-                let date = zero || partial_day(v) || !no_moment(Ty::Date, sent[i], v);
+                let date = zero || crate::dates::range_parameter(v).is_some() || !no_moment(Ty::Date, sent[i], v);
                 *ty = if date { becomes(Ty::Date, sent[i], v) } else { Ty::Text };
             }
             // On reprepare a full timestamp string keeps its day.
@@ -1151,6 +1277,17 @@ pub fn write_in_mode(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent]
                     return literal(Ty::Date, p, sent[i], &lits[i], &v);
                 }
             }
+            if p.at == At::TemporalList && p.ty == Ty::Date && matches!(types[i], Ty::Date | Ty::DateTime)
+                && matches!(sent[i], Sent::Int | Sent::Double | Sent::Dec) {
+                if vals[i].parse::<f64>() == Ok(0.0) {
+                    return "CAST('0000-00-00' AS DATE)".into();
+                }
+                // A partial calendar date retains its components in DATE.
+                // A DATETIME cast would discard the whole value.
+                if vals[i].len() <= 8 && partial_day(&vals[i]) {
+                    return format!("CAST({} AS DATE)", lits[i]);
+                }
+            }
             if p.day_bound() && matches!(types[i], Ty::Time | Ty::Date | Ty::DateTime)
                 && matches!(sent[i], Sent::Double | Sent::Dec | Sent::Int) {
                 // Beyond the TIME range MySQL can read the number as
@@ -1161,6 +1298,57 @@ pub fn write_in_mode(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent]
                     if (types[i] != Ty::Time || !mode.split(',').any(|m| m == "NO_ZERO_IN_DATE")) && partial_day(&day) {
                         return format!("CAST('{}' AS DATE)", day);
                     }
+                }
+            }
+            if p.at == At::DateExtremum && matches!(sent[i], Sent::Int | Sent::Dec | Sent::Double) {
+                if types[i] == Ty::Text {
+                    // A text result still compares packed days. Convert
+                    // from the numeric value before formatting as text.
+                    if let Ok(n) = vals[i].parse::<f64>() {
+                        let digits = n.trunc().to_string();
+                        let day = crate::dates::list_date(&digits, &Kind::Date, false).unwrap_or(digits);
+                        return format!("'{day}'");
+                    }
+                } else if types[i] == Ty::Date {
+                    if let Some(day) = numeric_day(i) {
+                        return match day {
+                            Some(d) if crate::dates::range_parameter(&d).is_some() =>
+                                format!("CAST('{d}' AS {})", crate::dates::RANGE_PARAMETER),
+                            Some(d) => format!("DATE'{d}'"),
+                            None => format!("CAST({} AS {INVALID_DAY})", lits[i]),
+                        };
+                    }
+                } else if types[i] == Ty::DateTime {
+                    let key = if vals[i].parse::<f64>() == Ok(0.0) { Some(crate::dates::zero_date(Some(6))) }
+                        else { crate::dates::range_parameter(&vals[i]) };
+                    if let Some(key) = key {
+                        return format!("CAST('{key}' AS {})", crate::dates::RANGE_PARAMETER);
+                    }
+                }
+            }
+            if p.at == At::MomentComparison && sent[i] == Sent::Text {
+                // A failed conversion at execution yields an unknown
+                // comparison. A literal can fail during preparation.
+                let v = bare(sent[i], &lits[i]);
+                if no_moment(Ty::DateTime, sent[i], &v) || v == "0" {
+                    return "NULL".into();
+                }
+            }
+            if matches!(p.at, At::DateExtremum | At::NullIfMoment) && p.ty == Ty::Date && sent[i] == Sent::Text {
+                let v = &vals[i];
+                if matches!(types[i], Ty::Date | Ty::DateTime) {
+                    if let Some(day) = crate::dates::range_parameter(v) {
+                        // An impossible day can participate in the ordering,
+                        // but can never equal a stored DATE.
+                        if p.at == At::DateExtremum {
+                            let key = if v.contains(':') { &day[..] } else { &day[..10] };
+                            return format!("CAST('{key}' AS {})", crate::dates::RANGE_PARAMETER);
+                        }
+                        if !partial_day(v) { return "CAST(NULL AS DATE)".into(); }
+                    }
+                }
+                if p.at == At::NullIfMoment && partial_day(v) {
+                    return literal(Ty::Date, p, sent[i], &lits[i], v);
                 }
             }
             if p.at == At::NullIfMoment && p.ty == Ty::Date {
@@ -1201,15 +1389,24 @@ fn no_moment(ty: Ty, sent: Sent, v: &str) -> bool {
     }
 }
 
+/// A number which failed to supply a packed day in a DATE extremum.
+pub(super) const INVALID_DAY: &str = "nadb invalid day";
+
 /// A reprepare can leave a DATETIME parameter next to a TIME column.
 /// Unlike a typed literal, it retains its day in this comparison.
 pub(super) const BOUND_TIMESTAMP: &str = "nadb bound timestamp";
 
 fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
-    let at = if matches!(p.at, At::NullIfMoment | At::Range | At::DayBound | At::BinaryClock) { At::Compare } else { p.at };
+    let at = if matches!(p.at, At::NullIfMoment | At::Range | At::DayBound | At::BinaryClock | At::TemporalList | At::ReturnedClock | At::ReturnedYear) { At::Compare } else { p.at };
     let text = matches!(sent, Sent::Text | Sent::Bytes);
     let temporal = |t: Ty| matches!(t, Ty::Date | Ty::DateTime | Ty::Time);
     let cast = |n: &str, digits: u8| format!("CAST({} AS DECIMAL(65,{}))", n, digits);
+    if p.at == At::ReturnedYear && text {
+        return format!("CAST({lit} AS SIGNED)");
+    }
+    if p.at == At::ReturnedClock && text && v.contains('-') && crate::dates::fit(&Value::Text(v.into()), None).is_some() {
+        return format!("CAST({} AS DATETIME(6))", lit);
+    }
     // A direct comparison reads a marker inferred as JSON as a
     // document. LIKE, ranges and projection still read the bound text.
     if ty == Ty::Json && at == At::Branch && p.beside && sent == Sent::Text {
@@ -1326,6 +1523,27 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
             _ => crate::dates::cast_time(&given, 6),
         }
         .to_text();
+        if p.at == At::TemporalList && ty == Ty::DateTime && made.is_none() {
+            // A clock-only string in a DATETIME slot has no calendar
+            // part. Numeric slots take a packed day, including zero.
+            if text && v.contains(':') && !v.contains('-') {
+                if let Ok(t) = crate::dates::store_time(&given, 6) {
+                    return format!("CAST('0000-00-00 {t}' AS DATETIME(6))");
+                }
+            }
+            if matches!(sent, Sent::Int | Sent::Dec | Sent::Double) {
+                if let Some(t) = crate::dates::comparison_date(v, &Kind::DateTime { fsp: 6 }) {
+                    return format!("CAST('{t}' AS DATETIME(6))");
+                }
+            }
+        }
+        // A failed clock read in a constant list contributes midnight,
+        // while an actual NULL remains NULL. Keep the literal so that
+        // strict writes can still report a conversion error.
+        if p.at == At::TemporalList && ty == Ty::Time && made.is_none() {
+            if text { return as_text(lit); }
+            if matches!(sent, Sent::Int | Sent::Dec | Sent::Double) { return format!("'{v}'"); }
+        }
         if p.at == At::NullIfMoment {
             // A numeric zero is the zero date. Retain a zero day of a
             // numeric DATE too, without adding a time that changes equality.
@@ -1395,6 +1613,12 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
     if at == At::Value && p.beside && ty == Ty::Text && matches!(sent, Sent::Int | Sent::Dec | Sent::Double) {
         let float = (sent == Sent::Double).then(|| v.parse().ok().and_then(|f| Value::Float(f).to_text())).flatten();
         return format!("'{}'", float.unwrap_or(v.into()));
+    }
+    // Reprepare on an invalid numeric day can leave a numeric
+    // slot. A later complete calendar string still supplies its day.
+    if p.at == At::TemporalList && p.ty == Ty::Date && text && matches!(ty, Ty::Int | Ty::Dec | Ty::Double)
+        && crate::dates::fit(&Value::Text(v.into()), Some(6)).is_some() {
+        return format!("CAST({} AS DATETIME(6))", as_text(lit));
     }
     // Repreparing NULLIF(time_column, ?) with a value outside TIME
     // leaves a number or a text. Preserve that type when writing the
@@ -1842,6 +2066,34 @@ mod tests {
     }
 
     #[test]
+    fn a_returned_year_gives_a_numeric_probe_to_a_clock_member() {
+        let db = db();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY,h TIME,f DOUBLE,y YEAR)");
+        db.ok("INSERT INTO r VALUES(1,'00:00:00',0,2024),(2,'00:00:07',-3.25,2007)");
+        let sql = "SELECT id FROM r WHERE ? IN (NULLIF(y,f),h) ORDER BY id";
+        assert_eq!(db.q(&sql.replace('?', "'7.0'")), "");
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        for (sent, expected) in [("'7.0'", "2"), ("''", "1"), ("'2024-05-06'", "1")] {
+            let arg = write(&params, &mut None, &[Sent::Text], &[sent.into()], false).remove(0);
+            assert_eq!(db.q(&sql.replace('?', &arg)), expected, "{sent}: {arg}");
+        }
+    }
+
+    #[test]
+    fn a_time_nullif_gives_a_list_marker_a_clock_but_not_a_literal() {
+        let db = db();
+        db.ok("CREATE TABLE clocks(id INT PRIMARY KEY,h TIME,f DOUBLE)");
+        db.ok("INSERT INTO clocks VALUES(1,'00:00:07',-3.25),(2,'10:11:12',7)");
+        let sql = "SELECT id FROM clocks WHERE NULLIF(h,f) IN (?,DATE'2024-05-06') ORDER BY id";
+        assert_eq!(db.q(&sql.replace('?', "'7.0'")), "");
+        for sql in [sql, "SELECT id FROM clocks WHERE ? IN (NULLIF(h,f),DATE'2024-05-06') ORDER BY id"] {
+            let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+            let arg = write(&params, &mut None, &[Sent::Text], &["'7.0'".into()], false).remove(0);
+            assert_eq!(db.q(&sql.replace('?', &arg)), "1", "{sql}: {arg}");
+        }
+    }
+
+    #[test]
     fn a_statement_stands_on_its_own_tables() {
         let db = db();
         for sql in ["CREATE TABLE other (id INT PRIMARY KEY)", "CREATE VIEW vp AS SELECT id, d FROM pt", "CREATE VIEW vv AS SELECT d FROM vp"] {
@@ -1879,6 +2131,48 @@ mod tests {
         let arg = write(&params, &mut None, &[Sent::Text], &["'x'".into()], false).remove(0);
         assert!(db.err(&sql.replace('?', &arg)).contains("Invalid JSON text in argument"));
         assert_eq!(db.q("SELECT id FROM pt WHERE u=0 ORDER BY id"), "1, 4");
+    }
+
+    #[test]
+    fn a_clock_list_keeps_the_day_after_reprepare_and_zero_remains_a_date() {
+        let mut db = Db::new();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.sql_mode = Some(String::new());
+        db.s.lax = true;
+        db.ok("CREATE TABLE t(id INT PRIMARY KEY, d DATE, tm TIME)");
+        db.ok("INSERT INTO t VALUES(1,'0000-00-00','00:00:00'),(2,'2024-05-00','10:00:00'),(3,'2024-01-01','00:00:05'),(4,NULL,NULL)");
+        let mut wrong = Vec::new();
+        for (col, member, cases) in [
+            ("d", "TRUE", vec![(Sent::Double, "0", false, "1, 0, 0, NULL"),
+                (Sent::Double, "0", true, "1, 0, 0, NULL"),
+                (Sent::Double, "1", false, "NULL, NULL, NULL, NULL"),
+                (Sent::Double, "20240500", false, "0, 1, 0, NULL")]),
+            ("tm", "0x05", vec![(Sent::Text, "'2024-01-01 10:00:00'", false, "1, 1, 0, NULL"),
+                (Sent::Double, "6000", false, "1, 0, 0, NULL"),
+                (Sent::Text, "'2024-01-01 10:00:00'", true, "0, 0, 0, NULL"),
+                (Sent::Double, "6000", false, "NULL, NULL, NULL, NULL"),
+                (Sent::Text, "'10:00:00'", false, "0, 0, 0, NULL"),
+                (Sent::Double, "0", false, "0, 0, 0, NULL"),
+                (Sent::Double, "100000", false, "0, 0, 0, NULL")]),
+            ("d", "TRUE", vec![(Sent::Double, "6000", false, "NULL, NULL, NULL, NULL"),
+                (Sent::Double, "6000", true, "0, 0, 0, NULL"),
+                (Sent::Text, "'2024-01-01 10:00:00'", false, "0, 0, 0, NULL"),
+                (Sent::Text, "'2024-01-01'", false, "0, 0, 1, NULL")]),
+            ("tm", "0x35", vec![(Sent::Text, "'2024-01-01 10:00:00'", false, "0, 1, 1, NULL"),
+                (Sent::Text, "'2024-01-01 10:00:00'", true, "0, 0, 0, NULL")]),
+        ] {
+            for list in [format!("?, {member}"), format!("{member}, ?")] {
+                let sql = format!("SELECT {col} IN ({list}) FROM t ORDER BY id");
+                let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+                let mut held = None;
+                for &(sent, lit, again, want) in &cases {
+                    let value = write_in_mode(&params, &mut held, &[sent], &[lit.into()], again, "").remove(0);
+                    let got = db.q(&sql.replace('?', &value));
+                    if got != want { wrong.push(format!("{sql} {lit} after reprepare={again} -> {value} got {got}, want {want}")); }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]
@@ -1994,6 +2288,56 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn mixed_list_markers_after_the_table_changes() {
+        let mut db = Db::new();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.sql_mode = Some(String::new());
+        db.s.lax = true;
+        db.ok("CREATE TABLE t(id INT PRIMARY KEY, d DATE, i INT, tm TIME)");
+        db.ok("INSERT INTO t VALUES(1,'0000-00-00',7,'00:00:00'),(2,'2024-05-00',7,'10:00:00'),(3,NULL,NULL,NULL)");
+        let mut wrong = Vec::new();
+        for (cond, cases) in [
+            ("d IN (?, i)", vec![(Sent::Text, "'x'", false, "NULL, NULL, NULL"),
+                (Sent::Double, "0", false, "1, 0, NULL"), (Sent::Text, "''", true, "1, 0, NULL"),
+                (Sent::Text, "'2024-05-00'", false, "0, 1, NULL"), (Sent::Text, "'x'", false, "1, 0, NULL")]),
+            ("d IN (?, TRUE)", vec![(Sent::Text, "'x'", false, "NULL, NULL, NULL"),
+                (Sent::Text, "''", true, "1, 0, NULL"), (Sent::Double, "20240500", false, "0, 1, NULL")]),
+            ("tm IN (0x05, ?)", vec![(Sent::Double, "100000", false, "1, 1, NULL"),
+                (Sent::Text, "''", true, "1, 0, NULL"), (Sent::Text, "'10:00'", false, "1, 1, NULL"),
+                (Sent::Double, "100000", false, "0, 1, NULL"), (Sent::Double, "8400000", false, "0, 0, NULL")]),
+        ] {
+            let sql = format!("SELECT {cond} FROM t ORDER BY id");
+            let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+            let mut held = None;
+            for (sent, value, again, expected) in cases {
+                let arg = write_in_mode(&params, &mut held, &[sent], &[value.to_string()], again, "").remove(0);
+                let got = db.q(&sql.replace('?', &arg));
+                if got != expected { wrong.push(format!("{cond} {value} -> {arg} {got} expected {expected}")); }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn a_bound_text_branch_in_a_date_list_can_change_type() {
+        let mut db = Db::new();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.sql_mode = Some(String::new());
+        db.s.lax = true;
+        db.ok("CREATE TABLE t(d DATE)");
+        db.ok("INSERT INTO t VALUES('0000-00-00')");
+        let sql = "SELECT d IN (IF(?,?,?), -?) FROM t";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        let mut held = None;
+        for (again, want) in [(false, "NULL"), (true, "1")] {
+            let args = write_in_mode(&params, &mut held, &[Sent::Double, Sent::Text, Sent::Text, Sent::Double],
+                &["1".into(), "'x'".into(), "'2024-01-01'".into(), "5".into()], again, "");
+            let stmt = args.iter().fold(sql.to_string(), |s, a| s.replacen('?', a, 1));
+            assert_eq!(db.q(&stmt), want, "{stmt}");
         }
     }
 
@@ -2129,6 +2473,165 @@ mod tests {
         assert_eq!(run(&db, sql, &mut held, &[(Sent::Double, "240101")]), "0, NULL, NULL");
         write(&params, &mut held, &[Sent::Text], &["''".into()], true);
         assert_eq!(run(&db, sql, &mut held, &[(Sent::Double, "240101")]), "NULL, NULL, NULL");
+    }
+
+    #[test]
+    fn a_reprepared_day_retains_its_comparison_parts() {
+        let db = db();
+        db.ok("INSERT INTO pt (id,dt,ts) VALUES (1,'2024-01-01','2024-01-01'),(2,'2024-05-13','2024-05-13'),(3,NULL,NULL)");
+        for sql in ["SELECT ts BETWEEN NULL AND ? FROM pt ORDER BY id", "SELECT dt BETWEEN NULL AND ? FROM pt ORDER BY id"] {
+            let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+            for (sent, lit) in [(Sent::Text, "'2024-02-31'"), (Sent::Text, "'2024-02-30 10:00:00'"), (Sent::Double, "20240231")] {
+                let mut held = None;
+                for again in [false, true, false] {
+                    let bound = write_in_mode(&params, &mut held, &[sent], &[lit.into()], again, "");
+                    let q = sql.replace('?', &bound[0]);
+                    assert_eq!(db.q(&q), "NULL, 0, NULL", "{q}, reprepare {again}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn date_extrema_and_nullif_keep_calendar_parts_after_a_table_change() {
+        let mut db = db();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.sql_mode = Some(String::new());
+        db.s.lax = true;
+        db.ok("INSERT INTO pt(id,dt) VALUES (1,'2024-01-01'),(2,'2024-05-13'),(3,'0000-00-00'),(4,'2024-05-00')");
+        for (op, bad, partial) in [
+            ("LEAST", "2024-01-01, 2024-02-31, 0000-00-00, 2024-02-31", "2024-01-01, 2024-05-00, 0000-00-00, 2024-05-00"),
+            ("NULLIF", "2024-01-01, 2024-05-13, 0000-00-00, 2024-05-00", "2024-01-01, 2024-05-13, 0000-00-00, NULL"),
+        ] {
+            let sql = format!("SELECT {op}(dt, ?) FROM pt ORDER BY id");
+            let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+            let mut held = None;
+            for (again, v, want) in [(true, "'2024-02-31'", bad), (false, "'2024-05-00'", partial)] {
+                let lit = write_in_mode(&params, &mut held, &[Sent::Text], &[v.into()], again, "");
+                let q = sql.replace('?', &lit[0]);
+                assert_eq!(db.q(&q), want, "{q}");
+            }
+            if op == "LEAST" {
+                let lit = write_in_mode(&params, &mut held, &[Sent::Text], &["'2024-02-30 10:00:00'".into()], false, "");
+                let q = sql.replace('?', &lit[0]);
+                assert_eq!(db.q(&q), "2024-01-01 00:00:00.000000, 2024-02-30 10:00:00.000000, 0000-00-00 00:00:00.000000, 2024-02-30 10:00:00.000000", "{q}");
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_date_extrema_retain_the_day_until_a_clock_is_bound() {
+        let db = db();
+        db.ok("INSERT INTO pt(id,dt,ts) VALUES (1,'2024-05-06','2024-05-06 10:00:00'),(2,'1999-12-31','1999-12-31'),(3,NULL,NULL)");
+        for field in ["dt", "DATE(ts)"] {
+            for args in [format!("{field}, ?"), format!("?, {field}")] {
+                for op in ["LEAST", "GREATEST"] {
+                    let sql = format!("SELECT {op}({args}) FROM pt ORDER BY id");
+                    let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+                    let mut held = None;
+                    for (num, day) in [
+                        ("20240101", "2024-01-01"), ("20240231", "2024-02-31"),
+                        ("20240500", "2024-05-00"), ("99999999", "16383-15-31"), ("1e30", "16383-15-31"),
+                        ("20240101101112", "2024-01-01 10:11:12.000000"), ("20240101", "2024-01-01 00:00:00.000000"),
+                    ] {
+                        let lit = write(&params, &mut held, &[Sent::Double], &[num.into()], false);
+                        let q = sql.replace('?', &lit[0]);
+                        let Stmt::Select(sel) = Db::stmt(&q) else { panic!("{q}") };
+                        let result = select(&sel, &db.cat(), &db, &mut Ctx::default(), &db.s).unwrap();
+                        let timed = day.contains(':');
+                        let kind = if timed { Kind::DateTime { fsp: 6 } } else { Kind::Date };
+                        assert_eq!(result.columns[0].kind, Some(kind), "{q}");
+                        let clock = if timed { " 00:00:00.000000" } else { "" };
+                        let later = format!("2024-05-06{clock}");
+                        let earlier = format!("1999-12-31{clock}");
+                        let high = day == "16383-15-31";
+                        let want = match (op, high) {
+                            ("LEAST", true) => format!("{later}, {earlier}, NULL"),
+                            ("LEAST", false) => format!("{day}, {earlier}, NULL"),
+                            (_, true) => format!("{day}, {day}, NULL"),
+                            (_, false) => format!("{later}, {day}, NULL"),
+                        };
+                        assert_eq!(db.q(&q), want, "{q}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_date_extremum_reinfers_the_type_after_a_table_change() {
+        let db = db();
+        db.ok("INSERT INTO pt(id,dt) VALUES (1,'2024-05-06')");
+        let sql = "SELECT LEAST(dt, ?) FROM pt";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        let mut held = None;
+        for (num, again, kind, want) in [
+            ("0", false, Kind::DateTime { fsp: 6 }, "0000-00-00 00:00:00.000000"),
+            ("20240231", false, Kind::DateTime { fsp: 6 }, "2024-02-31 00:00:00.000000"),
+            ("20240101", true, Kind::Date, "2024-01-01"),
+            ("20240500", false, Kind::Date, "2024-05-00"),
+        ] {
+            let lit = write(&params, &mut held, &[Sent::Double], &[num.into()], again);
+            let q = sql.replace('?', &lit[0]);
+            let Stmt::Select(sel) = Db::stmt(&q) else { panic!("{q}") };
+            let result = select(&sel, &db.cat(), &db, &mut Ctx::default(), &db.s).unwrap();
+            assert_eq!(result.columns[0].kind, Some(kind), "{q}");
+            assert_eq!(db.q(&q), want, "{q}");
+        }
+    }
+
+    #[test]
+    fn a_failed_numeric_day_after_reprepare_compares_as_a_day_with_a_text_result() {
+        let db = db();
+        db.ok("INSERT INTO pt(id,dt) VALUES (1,'2024-05-06'),(2,'1999-12-31')");
+        for (op, want) in [("LEAST", "2024-05-06, 1999-12-31"), ("GREATEST", "16383-15-31, 16383-15-31")] {
+            let sql = format!("SELECT {op}(dt, ?) FROM pt ORDER BY id");
+            let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+            for value in ["1e30", "99999999"] {
+                let mut held = None;
+                let lit = write(&params, &mut held, &[Sent::Double], &[value.into()], true);
+                let q = sql.replace('?', &lit[0]);
+                assert_eq!(held.as_deref(), Some([Ty::Text].as_slice()));
+                assert_eq!(db.q(&q), want, "{q}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_number_in_a_date_extremum_depends_on_the_held_type() {
+        let mut db = db();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.sql_mode = Some(String::new());
+        db.s.lax = true;
+        db.ok("INSERT INTO pt(id,dt) VALUES(1,'2024-05-06'),(2,'1999-12-31'),(3,NULL)");
+        let sql = "SELECT MIN(LEAST(dt, ?)), MAX(LEAST(dt, ?)) FROM pt";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        let mut held = None;
+        for (v, want) in [
+            ("7", "1999-12-31|2000-00-07"), ("31", "1999-12-31|2000-00-31"),
+            ("101", "1999-12-31|2000-01-01"), ("0", "0000-00-00 00:00:00.000000|0000-00-00 00:00:00.000000"),
+            ("7", "NULL|NULL"),
+        ] {
+            let lit = write_in_mode(&params, &mut held, &[Sent::Double; 2], &[v.into(), v.into()], false, "");
+            let q = sql.replace('?', &lit[0]);
+            assert_eq!(db.q(&q), want, "{q}");
+        }
+    }
+
+    #[test]
+    fn a_mixed_range_binds_an_invalid_endpoint_as_unknown() {
+        let db = db();
+        db.ok("INSERT INTO pt(id,ts,i) VALUES(1,'2024-05-06',7),(2,'2024-05-06 10:11:12',0),(3,NULL,1)");
+        for (condition, value, expected) in [
+            ("NULLIF(ts,i) <= ?", "''", ""),
+            ("NULLIF(ts,i) <= ?", "'2024-05-06'", "1"),
+            ("NULLIF(DATE'2024-05-06',5e-1) NOT BETWEEN ts AND ?", "'7.0'", "2"),
+        ] {
+            let sql = format!("SELECT id FROM pt WHERE {condition} ORDER BY id");
+            let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+            let marker = write(&params, &mut None, &[Sent::Text], &[value.into()], false);
+            assert_eq!(db.q(&sql.replace('?', &marker[0])), expected, "{condition}");
+        }
     }
 
     #[test]

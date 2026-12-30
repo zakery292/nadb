@@ -1099,3 +1099,34 @@ test('the scoreboard measures by the target; older versions are shown, not mixed
   assert.match(describe(t), /^RED   MySQL 9.7.4 \(the target\): writes 2 of 8 different$/m);
   assert.throws(() => combine([]), /missing/);
 });
+
+test('timestamp and BIT sort discrepancies require the exact queries and both full answers', () => {
+  const { sorts, listed } = require('./inconsistent');
+  assert.deepStrictEqual(sorts.map(x => [x.seed, x.where]), [['1235', '3473.0'], ['1235', '10832.0']]);
+  for (const s of sorts) {
+    const { seed, where, sql, expected, mysql, version } = s;
+    const args = [seed, where, sql, expected, mysql, version];
+    assert.strictEqual(listed(...args), s);
+    for (const [index, value] of [
+      [0, '1234'], [1, '3473.1'], [2, sql + ' '], [3, { error: 1235 }], [3, mysql], [4, expected], [5, '9.7.5'],
+    ]) {
+      const changed = [...args];
+      changed[index] = value;
+      assert.ok(!listed(...changed));
+    }
+    for (const i of [3, 4]) for (const field of ['types', 'names', 'rows']) {
+      const changed = [...args];
+      changed[i] = { ...args[i], [field]: args[i][field].slice(1) };
+      assert.ok(!listed(...changed));
+    }
+    // Derive the expected order and ranks from the unsorted HEX keys.
+    const keys = s.bytes.map(h => h ?? '');
+    const order = keys.map((_, i) => i + 1).sort((a, b) => {
+      const x = keys[a - 1], y = keys[b - 1];
+      return x === y ? a - b : x < y ? -1 : 1;
+    });
+    const distinct = [...new Set(keys)].sort();
+    const ranks = keys.map((h, i) => [i + 1, String(distinct.indexOf(h) + 1)]);
+    assert.deepStrictEqual(expected.rows, expected.names.length === 1 ? order.map(id => [id]) : ranks);
+  }
+});

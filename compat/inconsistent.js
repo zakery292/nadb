@@ -94,8 +94,65 @@ function judge(one, version, mode, mysql, nadb) {
   return { review, wrong, refused };
 }
 
-/// Is this difference of oneof-check.js the one on file, and did nadb change nothing by it? `reply`: its answer to the UPDATE itself.
-const listed = (seed, where, sql, reply) => cases.find((c) => c.oneof.seed === seed && c.oneof.where === where && c.oneof.sql === sql && reply?.error === 1235);
+// A timestamp arm has the same bytes on each row. On 9.7.4 sorting
+// can change those bytes after the BIT arm has supplied a value.
+const { isDeepStrictEqual } = require('node:util');
+const stamp = "TIMESTAMP'2024-05-06 00:00:00'";
+const hex = '323032342D30352D30362030303A30303A3030';
+const stampFirst = `CASE g WHEN 1 THEN ${stamp} WHEN 2 THEN oo.b END`;
+const bitFirst = `CASE g WHEN 1 THEN oo.b WHEN 2 THEN ${stamp} END`;
+const ordered = ids => ({ rows: ids.map(id => [id]), types: ['int'], names: ['id'] });
+const ranked = ranks => ({ rows: ranks.map((rank, i) => [i + 1, String(rank)]), types: ['int', 'int unsigned'], names: ['id', 'k'] });
+const sorts = [
+  {
+    seed: '1235', where: '3473.0', version: '9.7.4', key: stampFirst,
+    sql: `strict: SELECT id FROM oo ORDER BY ${stampFirst}, id`,
+    bytes: [hex, '37', hex, '78', hex, null],
+    mysql: ordered([6, 1, 2, 3, 4, 5]), expected: ordered([6, 1, 3, 5, 2, 4]),
+  },
+  {
+    seed: '1235', where: '10832.0', version: '9.7.4', key: bitFirst,
+    sql: `strict: SELECT id, DENSE_RANK() OVER (ORDER BY ${bitFirst}) k FROM oo ORDER BY id`,
+    bytes: ['00', hex, '07', hex, '0A', hex],
+    mysql: ranked([1, 5, 2, 3, 4, 5]), expected: ranked([1, 4, 2, 4, 3, 4]),
+  },
+];
+
+// Use the original six rows without a secondary index. Verify the
+// unsorted bytes independently of each engine's order and rank.
+async function checkSorts(n, m, version) {
+  const active = sorts.filter(s => s.version === version);
+  if (!active.length) return 0;
+  for (const c of [n, m]) {
+    await c.query("SET sql_mode = 'STRICT_TRANS_TABLES'");
+    await c.query('DROP TABLE IF EXISTS oo');
+    for (const sql of cases[0].setup.slice(0, 2)) await c.query(sql);
+  }
+  let bad = 0;
+  for (const s of active) {
+    console.log(`MYSQL INCONSISTENT, not a pass: oneof/${s.seed}/${s.where}, MySQL ${version}`);
+    for (const [name, c, want] of [['MySQL', m, s.mysql], ['nadb', n, s.expected]]) {
+      const [plain] = await c.query(`SELECT id, HEX(${s.key}) AS h FROM oo`);
+      const bytes = plain.sort((a, b) => a.id - b.id).map(r => r.h);
+      const [result] = await c.query(s.sql.slice('strict: '.length));
+      const rows = result.map(r => want.names.map(k => k === 'k' && r[k] != null ? String(r[k]) : r[k]));
+      console.log(`  ${name} bytes ${JSON.stringify(bytes)}, sorted ${JSON.stringify(rows)}`);
+      if (!isDeepStrictEqual(bytes, s.bytes) || !isDeepStrictEqual(rows, want.rows)) {
+        console.log(`${c === m ? 'REVIEW' : 'WRONG'} ${name} expected bytes ${JSON.stringify(s.bytes)}, sorted ${JSON.stringify(want.rows)}`);
+        bad++;
+      }
+    }
+  }
+  return bad;
+}
+
+// Match the original refusal only on the UPDATE. A sort requires
+// both complete answers, including types and column names.
+function listed(seed, where, sql, reply, mysql, version) {
+  const same = s => s.seed === seed && s.where === where && s.sql === sql;
+  return cases.find(c => same(c.oneof) && reply?.error === 1235)
+    || sorts.find(s => same(s) && s.version === version && isDeepStrictEqual(reply, s.expected) && isDeepStrictEqual(mysql, s.mysql));
+}
 
 async function main([nadbPort, mysqlPort]) {
   const { createConnection } = require('mysql2/promise');
@@ -117,10 +174,11 @@ async function main([nadbPort, mysqlPort]) {
       r.review.forEach((x) => console.log('REVIEW ' + x));
       bad += r.wrong.length + r.review.length;
     }
+    bad += await checkSorts(n, m, version);
     for (const c of [n, m]) await c.query(`DROP DATABASE ${db}`);
   } finally { await Promise.allSettled([n.end(), m.end()]); }
   return bad ? 1 : 0;
 }
 
-module.exports = { cases, judge, listed };
+module.exports = { cases, judge, listed, sorts, checkSorts };
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; }).catch((e) => { console.error('NOT MEASURED:', e.message); process.exitCode = 2; });

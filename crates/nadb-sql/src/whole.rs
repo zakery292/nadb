@@ -284,6 +284,13 @@ fn rewrite(e: &Expr, sources: &Sources) -> Expr {
             if let Expr::Cast { e, ty } = &x {
                 let column = matches!(y, Expr::Col(..)) || matches!(&y, Expr::Func(f, _) if f == crate::eval::AS_COLUMN)
                     || matches!(&y, Expr::Cast { e, .. } if matches!(**e, Expr::Lit(Lit::Null)));
+                // Alongside an integer field a constant DATE is cached
+                // as its digits. A non-match returns that cached value.
+                if ty == "date" && matches!(**e, Expr::Lit(Lit::Str(_))) && matches!(&y, Expr::Col(q, n)
+                    if matches!(super::kind_of(sources, q.as_deref(), n), Some(Kind::Int { .. }))) {
+                    let digits = Expr::Func(crate::dates::TIME_NUM.into(), vec![x.clone()]);
+                    return Expr::Func(n.clone(), vec![digits, y]);
+                }
                 // Against a YEAR column a literal day is cached as
                 // its year. NULLIF returns those bytes on a non-match.
                 if column && ty == "date" && is_year(&a[1], sources) {

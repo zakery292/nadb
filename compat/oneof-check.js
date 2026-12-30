@@ -111,7 +111,7 @@ async function check(ports, others = [], primary = 'MySQL') {
   const hosts = [...ports, ...others.map(x => x[1])].map(port => ({ host: '127.0.0.1', port, user: 'root' }));
   const db = schema('oneof');
   const created = [];
-  let total = 0;
+  let total = 0, targetVersion;
   const cases = [];
   try {
     for (const [i, host] of hosts.entries()) {
@@ -119,6 +119,7 @@ async function check(ports, others = [], primary = 'MySQL') {
       try {
         const [[{ v }]] = await c.query('SELECT VERSION() v');
         if (i >= 2 ? !/^[89]\./.test(v) || /nadb/i.test(v) : !/nadb/i.test(v)) throw new Error('unexpected server version ' + v);
+        if (i === 2) targetVersion = v.split('-')[0];
         await c.query('CREATE DATABASE ' + db);
         created.push(host);
       } finally { await c.end(); }
@@ -143,9 +144,9 @@ async function check(ports, others = [], primary = 'MySQL') {
         const at = where.split('.').map(Number);
         return (await run(0, at)).get(where);
       });
-      // One exact line to which MySQL itself has several answers (inconsistent.md), as long as nadb refused it and wrote nothing.
-      // It is printed each time and never counted as right.
-      const own = r => listed(String(seed), r.where, r.sql, b.get(r.where.split('.')[0] + '.0')?.answer);
+      // Keep named inconsistencies visible and out of the pass count.
+      const own = r => listed(String(seed), r.where, r.sql, b.get(r.where.split('.')[0] + '.0')?.answer,
+        b.get(r.where)?.mysql, targetVersion);
       const open = worse.filter(r => !own(r));
       for (const r of worse) console.log((own(r) ? 'MYSQL INCONSISTENT, not a pass: ' : 'WORSE ') + 'oneof/' + seed + '/' + r.where, JSON.stringify(r));
       const differences = m => [...m.values()].filter(x => x.difference).length;

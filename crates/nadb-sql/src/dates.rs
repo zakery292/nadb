@@ -914,6 +914,8 @@ pub(crate) fn fractional_moment(num: &str) -> Option<String> {
     Some(Dt { y: 0, m: 0, d: 0, t: (n * 1_000_000.0).round() as i64, timed: true, fsp }.text())
 }
 
+pub const STRICT_CLOCK: &str = "strict time in list";
+pub const LIST_BRANCH: &str = "day list branch";
 pub const RANGE_MOMENT: &str = "range moment";
 /// A temporal parameter can supply a comparison key even for a day
 /// such as February 31. It cannot be stored or used in date arithmetic.
@@ -1022,7 +1024,7 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         TIME_US if a.len() > 1 => {
             let dated = text(0).is_some_and(|t| t.contains('-') && Dt::parse_all(&t).is_some());
             let t = time_all(arg(0)).filter(|t| t.2 && !dated);
-            if t.is_none() && !dated && !arg(0).is_null() && text(1).as_deref() == Some(STRICT) {
+            if t.is_none() && !arg(0).is_null() && (text(1).as_deref() == Some(STRICT_CLOCK) || !dated && text(1).as_deref() == Some(STRICT)) {
                 return Some(Err(format!("Truncated incorrect time value: '{}'", text(0).unwrap_or_default())));
             }
             return Some(Ok(if arg(0).is_null() { Value::Null } else { Value::Int(t.map_or(i64::MIN, |t| t.0)) }));
@@ -1097,6 +1099,31 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         let mut d = if how == RANGE_MOMENT && text(0).as_deref() == Some("00:00:00") {
             Some(zero_date(fsp))
         } else { fit(arg(0), fsp) };
+        if how == LIST_BRANCH {
+            let v = arg(0);
+            let s = text(0).unwrap_or_default();
+            if matches!(v, Value::Text(_) | Value::Bytes(_)) {
+                if s == "0" { d = None; }
+                if s == "0000-00-00 00:00:00.000000" { d = Some(s.clone()); }
+                if d.is_none() { d = partial_day(&s, fsp); }
+            } else if d.is_none() {
+                // Short positive numbers are partial days, not failed
+                // string reads. Keep them distinct from the zero date.
+                if let Some(n) = v.as_i128().filter(|n| (0..=31).contains(n) && !s.starts_with('-')) {
+                    d = Some(format!("2000-00-{n:02} 00:00:00.000000"));
+                }
+            }
+            if crate::query::STRICT_WRITE.get() && !v.is_null() && d.is_none() {
+                return Some(Err(format!("Truncated incorrect datetime value: '{}'", crate::warn::shown(&s))));
+            }
+            if arg(3).as_i128() == Some(1) {
+                if let Some(t) = &mut d {
+                    t.truncate(10);
+                    t.push_str(" 00:00:00.000000");
+                }
+            }
+            return Some(Ok(txt(d)));
+        }
         // A fractional DATETIME extremum may have a zero date
         // with a nonzero time. Retain its microseconds.
         if d.is_none() && fsp.is_some() && text(0).is_some_and(|t| t.starts_with("0000-00-00 00:00:00.")) {

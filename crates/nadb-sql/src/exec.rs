@@ -3597,7 +3597,9 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY,g INT,h TIME)").unwrap();
         run(&db, "INSERT INTO t VALUES (1,1,'00:00:00'),(2,2,'10:11:12'),(3,1,'-01:00:00'),(4,2,NULL),(5,1,'100:00:00'),(6,2,'00:00:07')").unwrap();
-        let lax = Session { database: "app".into(), lax: true, ..Default::default() };
+        // Loose writes and partial dates are independent mode settings.
+        let lax = Session { database: "app".into(), lax: true, modes: crate::session::mode_bits(""), ..Default::default() };
+        let no_zeros = Session { database: "app".into(), lax: true, ..Default::default() };
         let day = "TIMESTAMP'2024-05-06 00:00:00'";
         for probe in ["IF(g=1,7.00,h)", "CASE WHEN g=1 THEN 7.00 ELSE h END"] {
             let write = format!("DELETE FROM t WHERE {probe} IN ({day},'7.0')");
@@ -3608,6 +3610,8 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
                 let Stmt::Select(sel) = crate::parse_script(&sql).unwrap().remove(0).stmt else { unreachable!() };
                 let found = crate::query::select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &lax).unwrap();
                 assert_eq!(found.rows.iter().filter_map(|row| row[0].to_text()).collect::<String>(), ids, "{sql}");
+                let found = crate::query::select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &no_zeros).unwrap();
+                assert_eq!(found.rows.iter().filter_map(|row| row[0].to_text()).collect::<String>(), "1356", "{sql} without zero dates");
             }
         }
     }
@@ -3781,6 +3785,27 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(rows(&db, "SELECT id FROM t WHERE o=1 ORDER BY id"), [["1"], ["2"], ["3"], ["5"]]);
         run(&db, "DELETE FROM t WHERE id > 0 AND CASE WHEN g=1 THEN DATE'2024-05-06' ELSE b END <= '7.0'").unwrap();
         assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id"), [["4"], ["6"]]);
+    }
+
+    #[test]
+    fn bit_and_timestamp_case_keeps_the_same_bytes_in_each_sort() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, g INT, b BIT(8))").unwrap();
+        run(&db, "INSERT INTO t VALUES(1,1,0),(2,2,55),(3,1,7),(4,2,120),(5,1,10),(6,2,NULL)").unwrap();
+        let stamp = "TIMESTAMP'2024-05-06 00:00:00'";
+        let hex = "323032342D30352D30362030303A30303A3030";
+        for (first, second, order, ranks, groups, min, max) in [
+            ("b", stamp, "135246", "142434", "1311", "00", hex),
+            (stamp, "b", "613524", "232421", "3111", hex, "78"),
+        ] {
+            let key = format!("CASE g WHEN 1 THEN {first} WHEN 2 THEN {second} END");
+            let ask = |sql: &str| rows(&db, &sql.replace('@', &key)).concat().join("");
+            assert_eq!(ask("SELECT id FROM t ORDER BY @, id"), order, "{key}");
+            assert_eq!(ask("SELECT DENSE_RANK() OVER (ORDER BY @) FROM t ORDER BY id"), ranks, "{key}");
+            assert_eq!(ask("SELECT COUNT(*) FROM t GROUP BY @ ORDER BY MIN(id)"), groups, "{key}");
+            assert_eq!(ask("SELECT HEX(MIN(@)) FROM t"), min, "{key}");
+            assert_eq!(ask("SELECT HEX(MAX(@)) FROM t"), max, "{key}");
+        }
     }
 
     #[test]

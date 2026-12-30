@@ -1,14 +1,28 @@
 # Where MySQL contradicts itself
 
-For each of these MySQL has more than one answer to one question on the same rows. They are **not passes** and have their own section
-in every report of the release check and of the nightly run: `node inconsistent.js NADB_PORT MYSQL_PORT` asks each again in 15
-ways and in two `sql_mode`s.
+The release and nightly checks print these differences separately. They remain differences in the scoreboard.
+Run `node inconsistent.js NADB_PORT MYSQL_PORT` on the test servers to check the recorded answers.
+The DATE predicate runs in 15 ways and two SQL modes. The timestamp sorts run on MySQL 9.7.4 in strict mode.
 
-- The run turns red (REVIEW) if MySQL is a version not listed here, or if any one of its answers is not the one on file.
-- It turns red (WRONG) if nadb returns, changes or deletes any rows but the expected ones, in any of the ways.
-- Until nadb gives the expected rows it refuses the statement (1235) and nothing is written. That is counted as a fault of nadb.
-- `oneof-check.js` sets one line apart by this list: by seed, place and whole text, and only if nadb refused that very write. The
-  line is printed every time.
+- A change to a recorded MySQL answer requires review. A different nadb sort order, rank or refusal fails the check.
+- The DATE predicate also checks the rows after each write. A refusal (1235) counts as a nadb fault and must leave every row unchanged.
+- `oneof-check.js` identifies each query by seed, round and exact SQL. For the DATE predicate it requires the recorded refusal.
+  For the sorts it requires the exact version, both engines' rows, column names and types.
+
+## Timestamp constants and BIT sort keys
+
+On MySQL 9.7.4 the unsorted `HEX(CASE ... END)` values and the sorted rows disagree.
+The fixture has six rows. The timestamp is `2024-05-06 00:00:00`, whose text starts with byte `32` in hex.
+The other arm returns one byte or NULL. Sorting these binary strings puts NULL first and gives identical timestamps equal rank.
+
+| Seed and round | Unsorted keys in ID order | MySQL 9.7.4 | nadb |
+|---|---|---|---|
+| 1235 / 3473.0 | timestamp, 37, timestamp, 78, timestamp, NULL | IDs 6, 1, 2, 3, 4, 5 | IDs 6, 1, 3, 5, 2, 4 |
+| 1235 / 10832.0 | 00, timestamp, 07, timestamp, 0A, timestamp | Ranks 1, 5, 2, 3, 4, 5 | Ranks 1, 4, 2, 4, 3, 4 |
+
+Selecting the first sort key as an alias and ordering by that alias also changed the first byte of the displayed
+timestamp from `32` to `78` on MySQL 9.7.4. The check measures the bytes before sorting and compares the two
+original queries separately. The Rust test also checks grouping, minimum and maximum in both arm orders.
 
 ## case-bit-date-constant
 
