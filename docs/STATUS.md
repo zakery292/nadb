@@ -14,6 +14,24 @@ Measured against MySQL 9.7.4. A result counts for the statements that were teste
 
 Not reached yet.
 
+## After 0.1.1, not in a release
+
+A strict `UPDATE` or `DELETE` is refused if a value bound beside a date or time column is no date or time. This refuses more than MySQL: a
+write is not guessed. A date and time that ends in `Z` or ` UTC` is taken beside one value, and refused in `BETWEEN`, a list of several and
+the `ON` of an outer join. As in MySQL, one text compared with a `DECIMAL` column that is no number (`m <> ''`) is refused too. What stands in a
+subquery's own `WHERE` is not checked. Rows changed or removed that
+MySQL 9.7.4 keeps, strict mode, measured on one machine on 30 December 2026:
+
+| | Tested | 0.1.1 | now | refused though MySQL runs it: 0.1.1 | now |
+|---|---:|---:|---:|---:|---:|
+| `compat/bound-refusals.js`, WHERE | 12,768 | 1,644 | **0** | 1,373 | 2,272 |
+| the same values in the ON of a join | 21,888 | 4,206 | **12** | 2,144 | 3,408 |
+| `not-worse.txt` as prepared DELETEs | 23,208 | 730 | **581** | 4,849 | 5,109 |
+| `not-worse.txt`, values in the SQL | 26,214 | 1,313 | **1,298** | | none more |
+
+No statement of these changed a row that 0.1.1 keeps. The 12 are an older fault (a fraction of a second beside a `TIME` column in the ON of
+a LEFT JOIN, `NOT BETWEEN` with NULL). Most of the 581 compare two columns, computed values or a `YEAR`.
+
 ## Now: 0.1.1
 
 A strict `UPDATE` or `DELETE` with a value its date or time column cannot take is refused, as in MySQL. Before, it ran.

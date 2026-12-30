@@ -23,6 +23,7 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_PROFILE_RELEASE_STRIP: debuginfo
   OLD: e9e6f71e77de9209aefb11bad7d7856ebcd0a7ea # 0.1.0
+  VALUE_ORDER_ALLOW: bound # 28 refusals that are meant, each by name: compat/value-order-bound.json
 
 jobs:
   suite:
@@ -105,6 +106,9 @@ jobs:
                 [ $r -le $worst ] || worst=$r
                 r=0
                 node compat/or-keys.js 17720 3306 > out/or-keys.txt 2> out/or-keys.err || r=$?
+                [ $r -le $worst ] || worst=$r
+                r=0
+                node compat/bound-refusals.js 17720 3306 > out/bound-refusals.txt 2> out/bound-refusals.err || r=$?
                 [ $r -le $worst ] || worst=$r
               fi
               if [ $JOB = oneof ]; then

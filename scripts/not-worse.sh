@@ -14,7 +14,7 @@
 # PARTS=4: how many run side by side. OUT=DIR: a new directory without links.
 # GATE_PREFIX=w_ reserves local scratch schemas. See compat/README.md.
 # LIST=FILE: other expressions (a short run is no proof for a release).
-# VALUE_ORDER_ALLOW=0.1.0: permit only the named 1292 refusals (see compat/README.md).
+# VALUE_ORDER_ALLOW=0.1.0 or =bound: permit only the named 1292 refusals (see compat/README.md).
 set -u
 [ $# = 3 ] || { sed -n '2,17p' "$0" | cut -c3-; exit 2; }
 cd "$(dirname "$0")/.." || exit 2

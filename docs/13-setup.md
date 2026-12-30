@@ -272,6 +272,8 @@ To apply the 0.1.0 exceptions after review, set `VALUE_ORDER_ALLOW=0.1.0` explic
 Only the 19 strict-mode refusals in [the list](../compat/value-order-0.1.0.json) qualify. Each needs the
 same expression, input history, table change, remaining rows and error 1292. The check prints the reason
 and every match and counts them in both `newWorse` and `allowed`. Extra deletions always fail.
+`VALUE_ORDER_ALLOW=bound` does the same for the 28 refusals in [its list](../compat/value-order-bound.json): a date bound beside a
+TIME column after an `ALTER`, which 0.1.0 answered wrongly too. The check on GitHub uses this list.
 
 (The numbers of a run belong to the program it names by its SHA-256, not to a later build.)
 

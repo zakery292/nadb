@@ -47,6 +47,8 @@ mod valid;
 mod subkinds;
 #[path = "params.rs"]
 pub mod params;
+#[path = "bound.rs"]
+pub mod bound;
 #[path = "whole.rs"]
 pub(crate) mod whole;
 #[path = "years.rs"]
@@ -9664,6 +9666,9 @@ fn open_join(table: &TableRef, joins: &[Join], filter: &Option<Expr>, cat: &Cata
     let mut sources = resolve_sources(table, joins, cat, s)?;
     ctx.modes = modes_for(&sources);
     about::ons(&mut sources, cat, ctx, s)?;
+    for on in joins.iter().flat_map(|j| j.ons()) {
+        valid::decimals(on, &sources)?;
+    }
     typed_ons(&mut sources, cat, s)?;
     for x in sources.iter().flat_map(|x| x.on.iter().chain(x.groups.iter().filter_map(|g| g.on.as_ref()))) {
         check_names(x, &sources, "on clause")?;

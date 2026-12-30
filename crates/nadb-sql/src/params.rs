@@ -166,6 +166,8 @@ struct Infer<'a> {
     year: bool,
     asked: Asked,
     beside: bool,
+    /// What bound.rs looks at.
+    bound: Vec<super::bound::Bound>,
 }
 
 /// The tables and views that `st` names, `db.table`.
@@ -206,9 +208,9 @@ pub fn stands_on(st: &Stmt, cat: &Catalog, s: &Session, temps: &Temps, last: imp
 
 /// The parameters of `st`, which has `n` of them, read by `parse_marked`.
 /// None: they cannot be told (a table that is not there).
-pub fn infer(st: &Stmt, n: usize, cat: &Catalog, s: &Session, temps: &Temps) -> Option<Vec<Param>> {
+pub fn infer(st: &Stmt, n: usize, cat: &Catalog, s: &Session, temps: &Temps) -> Option<(Vec<Param>, Vec<super::bound::Bound>)> {
     let none = Temps::new();
-    let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None }; n], told: vec![false; n], unsigned: false, year: false, asked: Asked::Number, beside: false };
+    let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None }; n], told: vec![false; n], unsigned: false, year: false, asked: Asked::Number, beside: false, bound: Vec::new() };
     // (A view is a table of its columns here. It reads no temporary table.)
     if !cat.views.is_empty() {
         i.temps = &none;
@@ -223,7 +225,7 @@ pub fn infer(st: &Stmt, n: usize, cat: &Catalog, s: &Session, temps: &Temps) -> 
         }
     }
     i.stmt(st)?;
-    Some(i.out)
+    Some((i.out, i.bound))
 }
 
 fn column_ty(k: &Kind) -> Ty {
@@ -359,11 +361,13 @@ impl Infer<'_> {
                     let ty = locate(&of, t.as_deref(), c).map(|(si, ci)| into_ty(&of[si].def.columns[ci].kind));
                     self.settle(e, ty, At::Column, &of);
                 }
+                if !u.ignore { self.bound = super::bound::places(&u.filter, &u.joins, &of); }
                 self.clauses(&u.filter, &u.order_by, &u.joins, &of)
             }
             Stmt::Delete(d) => {
                 let sel = Select { joins: d.joins.clone(), ..table(&d.table) };
                 let of = self.sources(&sel, &[])?.0;
+                if !d.ignore { self.bound = super::bound::places(&d.filter, &d.joins, &of); }
                 self.clauses(&d.filter, &d.order_by, &d.joins, &of)
             }
             _ => None,
@@ -546,7 +550,7 @@ impl Infer<'_> {
 
     fn ty(&self, e: &Expr, of: &Sources) -> Ty {
         if let Expr::Subquery(sub) = e {
-            let mut i = Infer { cat: Cow::Borrowed(&self.cat), s: self.s, temps: self.temps, ctx: Ctx::new(0, 1), out: Vec::new(), told: Vec::new(), unsigned: false, year: false, asked: Asked::Number, beside: false };
+            let mut i = Infer { cat: Cow::Borrowed(&self.cat), s: self.s, temps: self.temps, ctx: Ctx::new(0, 1), out: Vec::new(), told: Vec::new(), unsigned: false, year: false, asked: Asked::Number, beside: false, bound: Vec::new() };
             return i.select(sub, &[of], &[], None).and_then(|(_, c)| Some(column_ty(&c.first()?.kind))).unwrap_or(Ty::Text);
         }
         if let Expr::Lit(Lit::Null) = e {
@@ -1060,7 +1064,7 @@ fn becomes(ty: Ty, sent: Sent, v: &str) -> Ty {
 }
 
 /// The value without its quotes.
-fn bare(sent: Sent, lit: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn bare(sent: Sent, lit: &str) -> std::borrow::Cow<'_, str> {
     if !matches!(sent, Sent::Text | Sent::Bytes | Sent::Date | Sent::DateTime | Sent::Time) {
         return lit.trim_start_matches('(').trim_end_matches(')').into();
     }
@@ -1802,7 +1806,7 @@ fn plain_decimal(n: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::testkit::Db;
 
@@ -1812,7 +1816,7 @@ mod tests {
         db
     }
 
-    fn marked_text(sql: &str) -> (String, Vec<usize>) {
+    pub(crate) fn marked_text(sql: &str) -> (String, Vec<usize>) {
         let mut at = Vec::new();
         let mut parts = sql.split('?');
         let mut text = parts.next().unwrap().to_string();
@@ -1840,7 +1844,7 @@ mod tests {
                     at.iter_mut().filter(|a| **a > p).for_each(|a| *a += t.len() - 1);
                 }
                 let st = crate::parser::parse_marked(&text, "", &at).unwrap().0.pop().unwrap().stmt;
-                let got: Vec<Ty> = infer(&st, at.len(), &cat, &Db::new().s, &Temps::new()).unwrap().iter().map(|p| p.ty).collect();
+                let got: Vec<Ty> = infer(&st, at.len(), &cat, &Db::new().s, &Temps::new()).unwrap().0.iter().map(|p| p.ty).collect();
                 assert_eq!(got, want, "{:?}", text);
             }
         }
@@ -2000,7 +2004,7 @@ mod tests {
         ] {
             let (text, at) = marked_text(&format!("SELECT 1 FROM pt WHERE {sql}"));
             let st = crate::parser::parse_marked(&text, "", &at).unwrap().0.pop().unwrap().stmt;
-            let got: Vec<Ty> = infer(&st, at.len(), &cat, &Db::new().s, &Temps::new()).unwrap().iter().map(|p| p.ty).collect();
+            let got: Vec<Ty> = infer(&st, at.len(), &cat, &Db::new().s, &Temps::new()).unwrap().0.iter().map(|p| p.ty).collect();
             assert_eq!(got, vec![want; at.len()], "{sql}");
         }
     }
@@ -2043,7 +2047,7 @@ mod tests {
     fn told(cat: &Catalog, sql: &str, temps: &Temps) -> Option<Vec<Param>> {
         let (text, at) = marked_text(sql);
         let st = crate::parser::parse_marked(&text, "", &at).unwrap().0.pop().unwrap().stmt;
-        infer(&st, at.len(), cat, &Db::new().s, temps)
+        infer(&st, at.len(), cat, &Db::new().s, temps).map(|p| p.0)
     }
 
     /// Measured: the types MySQL 8.0.45 gives them at PREPARE.
@@ -2962,7 +2966,7 @@ mod tests {
         let ty = |sql: &str| {
             let at = sql.find('?').unwrap();
             let (p, _) = crate::parser::parse_marked(&sql.replace('?', MARK), &db.s.database, &[at]).unwrap();
-            infer(&p[0].stmt, 1, &Catalog::load(&db).unwrap(), &db.s, &Temps::new()).map(|p| p[0].ty)
+            infer(&p[0].stmt, 1, &Catalog::load(&db).unwrap(), &db.s, &Temps::new()).map(|p| p.0[0].ty)
         };
         let all = ["SELECT 1 FROM nb WHERE v = ?", "SELECT 1 FROM n1 WHERE v = ?", "SELECT 1 FROM n2 WHERE v = ?", "SELECT 1 FROM n3 WHERE v = ?", "UPDATE n1 SET v = ?", "DELETE FROM n1 WHERE v = ?", "INSERT INTO n1 (v) VALUES (?)",
             "SELECT (SELECT 1 FROM n2 WHERE v = ?)", "SELECT 1 FROM (SELECT v FROM n2) q WHERE v = ?"];

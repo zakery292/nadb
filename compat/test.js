@@ -245,6 +245,20 @@ test('the release check leaves existing directories and links alone', t => {
   assert.ok(!fs.existsSync(path.join(dir, 'missing')));
 });
 
+test('a meant refusal of a bound date is allowed by its exact history and all three answers', () => {
+  const { verdict } = require('./value-order'), allow = require('./value-order-bound.json');
+  const run = (k, p, n, m, a = allow) => verdict([{ [k]: p }, { [k]: n }, { [k]: m }], a, () => {});
+  assert.equal(new Set(allow.cases).size, 28);
+  const name = 'strict | m < ? | one | own | day';
+  assert.equal(run(name, '2367', 'E1292', '367'), 0);
+  assert.equal(run(name, '2367', 'E1292', '367', null), 1);
+  assert.equal(run(name.replace('own', 'none'), '2367', 'E1292', '367'), 1);
+  assert.equal(run(name.replace('m <', 'a <'), '2367', 'E1292', '367'), 1);
+  assert.equal(run(name, '367', 'E1292', '367'), 1);
+  assert.equal(run(name, '2367', 'E1366', '367'), 1);
+  assert.equal(run(name, '2367', '67', '367'), 1);
+});
+
 test('a kept DELETE fails for fewer rows, and allows only a named refusal with both answers', () => {
   const { verdict } = require('./value-order');
   const allow = require('./value-order-0.1.0.json');

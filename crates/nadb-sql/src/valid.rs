@@ -121,8 +121,29 @@ fn truths_as_numbers(e: &Expr, sources: &Sources) -> Expr {
     }))
 }
 
+/// One text compared with a DECIMAL column that is no number, an empty one
+/// too: refused before any row is read. (Beside an integer, and in a list or
+/// range, MySQL takes '' for 0, and so does nadb.)
+pub(super) fn decimals(e: &Expr, sources: &Sources) -> Result<(), String> {
+    if !STRICT_WRITE.get() { return Ok(()); }
+    let decimal = |c: &Expr| matches!(c, Expr::Col(..)) && cell_of(c, sources).is_some_and(|(s, c)| matches!(sources[s].def.columns[c].kind, Kind::Dec { .. }));
+    let mut refused = None;
+    walk(e, &mut |node| {
+        let Expr::Binary(o, a, b) = node else { return };
+        if !matches!(o.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=" | "<=>") { return; }
+        for (c, x) in [(a, b), (b, a)] {
+            let Expr::Lit(l @ Lit::Str(t)) = &**x else { continue };
+            if (t.is_empty() || crate::warn::not_a_number(&crate::eval::lit_value(l), false).is_some()) && decimal(c) {
+                refused.get_or_insert(format!("Truncated incorrect DECIMAL value: '{}'", crate::warn::shown(t)));
+            }
+        }
+    });
+    refused.map_or(Ok(()), Err)
+}
+
 pub(super) fn condition(e: Expr, sources: &Sources) -> Result<Expr, String> {
     if !STRICT_WRITE.get() { return Ok(e); }
+    decimals(&e, sources)?;
     let e = truths_as_numbers(&e, sources);
     let refused: RefCell<Option<String>> = RefCell::new(None);
     let refuse = |why: String| { refused.borrow_mut().get_or_insert(why); };
@@ -228,6 +249,14 @@ mod tests {
         for w in ["d = '2024-5-6'", "d IN ('2024-05-06 00:00:00', '24-5-7')", "dt = '2024-05-06T09:30:00+00:00'", "d BETWEEN 101 AND 20240506", "tm = ''", "tm BETWEEN '' AND ''", "tm NOT BETWEEN '' AND ''"] {
             db.ok(&format!("UPDATE t SET tm = tm WHERE {w}"));
         }
+        // A text beside a DECIMAL column that is no number.
+        db.ok("CREATE TABLE n (id INT PRIMARY KEY, i INT, m DECIMAL(9,2), f DOUBLE)");
+        db.ok("INSERT INTO n VALUES (1,5,5,5),(2,0,0,0)");
+        for w in ["m <> ''", "'' < m", "m <=> ' '", "id = 99 AND m = 'abc'"] {
+            assert!(db.err(&format!("DELETE FROM n WHERE {w}")).starts_with("Truncated incorrect DECIMAL value: '"), "{w}");
+            assert!(db.err(&format!("DELETE x FROM n x JOIN t z ON x.id = z.id AND ({})", w.replace("id =", "x.id ="))).starts_with("Truncated incorrect DECIMAL value: '"), "{w}");
+        }
+        for w in ["m = '5'", "i = ' 5 '", "i IN ('5e0', 7)", "f <> ''", "i <> ''", "i IN (1, '')", "m NOT IN ('', 7)", "m BETWEEN '' AND 7"] { db.ok(&format!("UPDATE n SET id = id WHERE {w}")); }
         // IGNORE and no STRICT: no refusal of a range or list.
         db.ok("UPDATE IGNORE t SET tm = tm WHERE d BETWEEN '2024-05-06' AND 'x'");
         db.s.lax = true;
