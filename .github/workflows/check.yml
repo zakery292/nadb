@@ -93,6 +93,11 @@ jobs:
               start old 17710; start new 17720
               script=value-order; [ $JOB = oneof ] && script=oneof-check
               GATE_REPORT=out/totals.$JOB GATE_SCORE=out/score.$JOB GATE_VERSIONS=out/versions.$JOB node compat/$script.js 17710 17720 3306,3307,3308 > out/$JOB.txt 2> out/$JOB.err || worst=$?
+              if [ $JOB = value-order ]; then
+                r=0
+                node compat/column-lists.js 17710 17720 3306 > out/column-lists.txt 2> out/column-lists.err || r=$?
+                [ $r -le $worst ] || worst=$r
+              fi
               if [ $JOB = oneof ]; then
                 # (Older versions: shown only. What fails here is the target.)
                 for my in 3306 3307 3308; do
@@ -145,6 +150,7 @@ jobs:
           grep -hE '^(oneof/|WORSE|NOT WORSE)' out/oneof.txt | grep -v '^WORSE' || true
           { echo "Where MySQL contradicts itself: no passes, see compat/inconsistent.md"; echo '```'; cat out/inconsistent.txt; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
           [ $n = 12 ] && [ $t = 20 ] || { echo "NOT MEASURED: $n of 12 machines, $t of 20 parts"; exit 2; }
+          grep '^column lists ' out/column-lists.txt | tee -a "$GITHUB_STEP_SUMMARY" || { echo "NOT MEASURED: column lists"; exit 2; }
           worst=$(sort -n out/exit.* | tail -1); echo "worst: $worst"; exit $worst
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

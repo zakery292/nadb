@@ -84,6 +84,8 @@ pub enum Asked {
     Number,
     /// Compared with a text: as a DOUBLE, also beside a YEAR.
     Double,
+    /// A direct list marker alongside a clock from the current row.
+    RowClock,
     /// Numeric CASE or IF on the right of a floating-point IN probe.
     FloatList,
     /// A direct result marker compared as part of a JSON value.
@@ -759,6 +761,12 @@ impl Infer<'_> {
                 // A reprepare with an invalid value can release it.
                 if list.len() > 1 && matches!(e.as_ref(), Expr::Col(..)) {
                     let ty = self.ty(e, of);
+                    if ty == Ty::Time && list.iter().any(|v| !super::is_steady(v) && self.ty(v, of) == Ty::Time)
+                        && list.iter().all(|v| matches!(v, Expr::Lit(_)) || self.ty(v, of) == Ty::Time) {
+                        for i in list.iter().filter_map(marked) {
+                            if let Some(p) = self.out.get_mut(i) { p.asked = Asked::RowClock; }
+                        }
+                    }
                     let mixed = match ty {
                         Ty::Date => list.iter().any(|v| num_kind(v, of).is_some() || matches!(v, Expr::Unary("-", _) | Expr::Lit(Lit::Bool(_)))),
                         Ty::Time => list.iter().any(crate::binfn::is_hex),
@@ -1407,6 +1415,11 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
     let text = matches!(sent, Sent::Text | Sent::Bytes);
     let temporal = |t: Ty| matches!(t, Ty::Date | Ty::DateTime | Ty::Time);
     let cast = |n: &str, digits: u8| format!("CAST({} AS DECIMAL(65,{}))", n, digits);
+    // Preserve the spelling so a failed read stays distinct from
+    // SQL NULL and a prior match can avoid the conversion entirely.
+    if p.asked == Asked::RowClock && text {
+        return as_text(lit);
+    }
     if p.at == At::ReturnedYear && text {
         return format!("CAST({lit} AS SIGNED)");
     }
@@ -2376,6 +2389,26 @@ mod tests {
             let stmt = args.iter().fold(sql.to_string(), |s, a| s.replacen('?', a, 1));
             assert_eq!(db.q(&stmt), want, "{stmt}");
         }
+    }
+
+    #[test]
+    fn a_bound_text_with_a_clock_column_is_read_when_reached() {
+        let mut db = Db::new();
+        db.ok("CREATE TABLE t(id INT PRIMARY KEY, tm TIME, t3 TIME(3))");
+        db.ok("INSERT INTO t VALUES(1,'00:00','09:00'),(2,'09:30','09:30'),(3,NULL,'09:30')");
+        let sql = "DELETE FROM t WHERE tm NOT IN (t3, ?)";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        let mut held = None;
+        for again in [false, true] {
+            let v = write(&params, &mut held, &[Sent::Text], &["'nope'".into()], again).remove(0);
+            assert!(db.err(&sql.replace('?', &v)).to_lowercase().contains("time"));
+            assert_eq!(db.q(&format!("SELECT tm NOT IN (t3,{v}) FROM t ORDER BY id")), "1, 0, NULL");
+        }
+        db.s.modes = crate::session::mode_bits("");
+        db.s.lax = true;
+        let v = write(&params, &mut held, &[Sent::Text], &["'nope'".into()], false).remove(0);
+        assert_eq!(db.ok(&sql.replace('?', &v)).affected, 1);
+        assert_eq!(db.q("SELECT id FROM t ORDER BY id"), "2, 3");
     }
 
     #[test]

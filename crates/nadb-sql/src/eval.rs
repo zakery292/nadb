@@ -840,6 +840,17 @@ fn eval_in(e: &Expr, list: &[Expr], not: bool, row: &dyn Fn(Option<&str>, &str) 
     let mixed = matches!(e, Expr::Func(n, _) if n == JSON_IN_LIST);
     let v = ev(e, ctx)?;
     if v.is_null() {
+        // With a row-dependent clock list only a match skips later
+        // conversion errors. NULL cannot match, even against NULL.
+        // Check just the deferred clock literals of a strict write.
+        if matches!(e, Expr::Func(n, _) if n == crate::dates::TIME_US) {
+            for item in list {
+                if matches!(item, Expr::Func(n, a) if n == crate::dates::TIME_US
+                    && matches!(a.as_slice(), [Expr::Lit(_), Expr::Lit(Lit::Str(how))] if how == crate::dates::STRICT_CLOCK)) {
+                    ev(item, ctx)?;
+                }
+            }
+        }
         return Ok(Value::Null);
     }
     let mut saw_null = false;

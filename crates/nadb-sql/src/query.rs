@@ -2741,6 +2741,67 @@ fn fractional_extremum(args: &[Expr], sources: &Sources) -> bool {
 #[derive(Clone, Copy, PartialEq)]
 enum DateUse { Expression, Generated, Check, WriteFilter }
 
+// A calendar field compared with a conditional temporal column and
+// number reads the chosen arm as a date. In a write filter the same
+// conditional supplies text, including the original spelling of a TIME.
+fn calendar_choice(field: &Expr, choice: &Expr, sources: &Sources, usage: DateUse, first: bool) -> Option<Expr> {
+    if !matches!(field, Expr::Col(..)) { return None; }
+    let kind = date_kind(field, sources)?;
+    let precision = match kind {
+        Kind::Date => Lit::Null,
+        Kind::DateTime { fsp } => Lit::Num(fsp.to_string()),
+        _ => return None,
+    };
+    fn value(x: &Expr) -> &Expr {
+        if let Expr::Cast { e, ty } = x {
+            if ty == "char" { return e; }
+        }
+        x
+    }
+    let (x, y) = match choice {
+        Expr::Func(n, a) if n == "if" && a.len() == 3 => (&a[1], &a[2]),
+        Expr::Case { arms, otherwise: Some(y), .. } if arms.len() == 1 => (&arms[0].1, y.as_ref()),
+        _ => return None,
+    };
+    let (field_arm, number) = match (value(x), value(y)) {
+        (a @ Expr::Col(..), Expr::Lit(Lit::Num(n))) | (Expr::Lit(Lit::Num(n)), a @ Expr::Col(..)) => (a, n),
+        _ => return None,
+    };
+    let clock = matches!(date_kind(field_arm, sources)?, Kind::Time { .. });
+    let write = usage == DateUse::WriteFilter;
+    let mut result = choice.clone();
+    let convert = |a: &mut Expr| {
+        if matches!(value(a), Expr::Col(..)) {
+            if clock && !write {
+                *a = Expr::Func(crate::dates::TIME_TODAY.into(), vec![field_arm.clone()]);
+            }
+        } else if write {
+            // Compact date text consumes year and month first. In a
+            // five-digit value, only the day lacks a leading zero.
+            let mut text = number.clone();
+            if text.len() == 5 && text.bytes().all(|b| b.is_ascii_digit()) {
+                text.insert(4, '0');
+            }
+            *a = Expr::Lit(Lit::Str(text));
+        } else {
+            let d = if number == "0" { crate::dates::comparison_date(number, &kind) }
+                else { crate::dates::list_date(number, &kind, false) };
+            *a = Expr::Lit(d.map_or(Lit::Null, Lit::Str));
+        }
+    };
+    match &mut result {
+        Expr::Func(_, a) => { convert(&mut a[1]); convert(&mut a[2]); }
+        Expr::Case { arms, otherwise: Some(y), .. } => { convert(&mut arms[0].1); convert(y); }
+        _ => unreachable!(),
+    }
+    let policy = if write { Lit::Str(crate::dates::CHOICE_WRITE.into()) }
+        else { Lit::Str(crate::dates::CHOICE_READ.into()) };
+    let mut args = vec![result, Expr::Lit(precision), Expr::Lit(policy)];
+    // A NULL on the left suppresses conversion of the other operand.
+    if first && write { args.push(field.clone()); }
+    Some(Expr::Func(crate::dates::FIT.into(), args))
+}
+
 fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String> {
     let generated = usage == DateUse::Generated;
     let kind = |e: &Expr| date_kind(e, sources).filter(|k| !matches!(k, Kind::Time { .. }));
@@ -2967,6 +3028,12 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
             // (A long list of ANDs is a balanced tree, so this is not deep.)
             let (mut a, mut b) = (go(a)?, go(b)?);
             if matches!(o.as_str(), "=" | "<=>" | "!=" | "<>" | "<" | "<=" | ">" | ">=") {
+                if let Some(v) = calendar_choice(&a, &b, sources, usage, true) {
+                    return Ok(Expr::Binary(o.clone(), Box::new(a), Box::new(v)));
+                }
+                if let Some(v) = calendar_choice(&b, &a, sources, usage, false) {
+                    return Ok(Expr::Binary(o.clone(), Box::new(v), Box::new(b)));
+                }
                 let numeric = |x: &Expr| date_kind(x, sources).is_none() && num_kind(x, sources).is_some();
                 let branch = |x: &Expr, other: &Expr| match x {
                     Expr::Case { .. } => !matches!(num_kind(other, sources), Some(Kind::Dec { .. })),
@@ -3269,6 +3336,11 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
             if list.len() > 1 && date_kind(&e, sources).is_some() {
                 for x in &mut list { fold_list_number(x); }
             }
+            let clocks = is_time(&e) && list.iter().all(|x| matches!(x, Expr::Lit(_)) || is_time(x) && !returned(x));
+            // A clock depending on this row makes the list a series
+            // of comparisons. A match skips conversion of later text.
+            let row_clocks = clocks && list.iter().any(|x| !is_steady(x))
+                && !list.iter().any(|x| is_number(x) && !crate::binfn::is_hex(x));
             // A numeric member calls for individual comparisons. Otherwise
             // the temporal members determine how to compare the list.
             // In a write, check the text in the domain selected by
@@ -3281,7 +3353,7 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
                 let year = operands().any(|v| matches!(v, Expr::Func(n, a) if n == "nullif"
                     && a.first().is_some_and(|x| whole::is_year(x, sources))));
                 let mixed = operands().any(|v| matches!(v, Expr::Func(n, _) if matches!(n.as_str(), "coalesce" | "if" | "nullif" | "least" | "greatest")) || matches!(v, Expr::Case { .. }));
-                if mixed && (has_date || operands().any(is_time)) {
+                if mixed && !row_clocks && (has_date || operands().any(is_time)) {
                     for v in operands() {
                         if let Expr::Lit(Lit::Num(t)) = v {
                             if operands().any(|x| matches!(x, Expr::Func(f, a) if matches!(f.as_str(), "least" | "greatest") && a.iter().all(|x| whole::is_year(x, sources)))) && t.contains('.') {
@@ -3315,7 +3387,7 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
             let year_arm = |x: &Expr| arm(x, &|v| whole::is_year(v, sources)
                 || matches!(v, Expr::Func(f, a) if f == "lpad" && a.first().is_some_and(|x| whole::is_year(x, sources))));
             let moments_in = |list: &[Expr]| list.iter().any(|x| kind(x).is_some()) && !list.iter().any(is_number);
-            if is_time(&e) && usage == DateUse::WriteFilter {
+            if is_time(&e) && !row_clocks && usage == DateUse::WriteFilter {
                 for x in &list { check_clock_bytes(&e, x)?; }
             }
             if let ([x], false) = (list.as_slice(), matches!(list.as_slice(), [Expr::Subquery(_)])) {
@@ -3394,7 +3466,7 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
                 // A constant list compares clocks at their supplied precision.
                 // Rounding a member to the field width can create a false hit.
                 let strict = STRICT_WRITE.get() && usage == DateUse::WriteFilter;
-                if strict {
+                if strict && !row_clocks {
                     for x in &list {
                         if let Expr::Lit(Lit::Str(t)) = x {
                             if time_lit(x, 6).is_none() && (!moments_in(&list) || crate::dates::fit(&Value::Text(t.clone()), Some(6)).is_none()) {
@@ -3404,7 +3476,6 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
                     }
                 }
                 let numeric = list.iter().any(|x| is_number(x) && !crate::binfn::is_hex(x));
-                let clocks = is_time(&e) && list.iter().all(|x| matches!(x, Expr::Lit(_)) || is_time(x) && !returned(x));
                 let numbers = list.iter().all(|x| matches!(x, Expr::Lit(Lit::Num(_) | Lit::Null)) && !crate::binfn::is_hex(x));
                 if numeric && !numbers {
                     // A numeric member in a mixed list sees HHMMSS.
@@ -3424,10 +3495,15 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
                         if let Some(t) = time_lit(x, 6) {
                             *x = time_us(t);
                         } else if let Expr::Lit(Lit::Num(n) | Lit::Str(n)) = x {
-                            if strict {
+                            *x = if row_clocks {
+                                // A failed read is unequal even to midnight.
+                                // A real NULL still propagates on a miss.
+                                if strict {
+                                    Expr::Func(crate::dates::TIME_US.into(), vec![x.clone(), Expr::Lit(Lit::Str(crate::dates::STRICT_CLOCK.into()))])
+                                } else { time_only(x.clone()) }
+                            } else if strict {
                                 return Err(compared_with(&e, format!("Incorrect time value: '{n}'")));
-                            }
-                            *x = if numeric && !n.contains(['e', 'E']) {
+                            } else if numeric && !n.contains(['e', 'E']) {
                                 time_only(x.clone())
                             } else {
                                 // An invalid text in a list of clock literals
@@ -10534,6 +10610,49 @@ mod tests {
     /// tm IN (SELECT s ...): it found, and deleted, what is not equal. In a
     /// list each is read as a time: '10:0' beside a column was lost.
     #[test]
+    fn clock_list_with_a_column_does_not_match_invalid_text_to_midnight() {
+        let mut db = crate::testkit::Db::new();
+        db.s.modes = crate::session::mode_bits("");
+        db.s.lax = true;
+        db.ok("CREATE TABLE t(id INT PRIMARY KEY, tm TIME, t3 TIME(3))");
+        db.ok("INSERT INTO t VALUES(1,'00:00','09:00'),(2,'09:30','09:30'),(3,NULL,'09:30'),(4,'09:30',NULL)");
+        for invalid in ["'nope'", "''", "0x05"] {
+            for members in [format!("t3,{invalid}"), format!("{invalid},t3")] {
+                let sql = format!("SELECT tm IN ({members}),tm NOT IN ({members}) FROM t ORDER BY id");
+                assert_eq!(db.q(&sql), "0|1, 1|0, NULL|NULL, NULL|NULL", "{sql}");
+            }
+        }
+        assert_eq!(db.ok("DELETE FROM t WHERE tm IN (t3, 'nope')").affected, 1);
+        assert_eq!(db.q("SELECT id FROM t ORDER BY id"), "1, 3, 4");
+    }
+
+    #[test]
+    fn a_clock_match_precedes_a_later_conversion_in_a_strict_write() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE t(id INT PRIMARY KEY, tm TIME, t3 TIME(3), hit INT)");
+        db.ok("INSERT INTO t VALUES(1,'00:00','00:00',0),(2,'09:30','09:30',0)");
+        for invalid in ["'nope'", "''", "0x05", "'2024-05-06'"] {
+            assert_eq!(db.ok(&format!("DELETE FROM t WHERE tm NOT IN (t3,{invalid})")).affected, 0);
+            assert!(db.err(&format!("UPDATE t SET hit=1 WHERE tm IN ({invalid},t3)")).to_lowercase().contains("time"));
+        }
+        assert_eq!(db.ok("UPDATE t SET hit=1 WHERE tm IN (t3,'nope')").affected, 2);
+    }
+
+    #[test]
+    fn a_null_clock_cannot_skip_validation_by_matching_a_list_member() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE t(id INT PRIMARY KEY,h TIME,b TIME)");
+        db.ok("INSERT INTO t VALUES(1,NULL,'00:00'),(2,'00:00','00:00')");
+        for probe in ["h", "NULLIF(h,h)", "IF(1,h,b)", "ADDTIME(h,0)"] {
+            for lit in ["'x'", "'2024-05-06'", "0x05"] {
+                let sql = format!("DELETE FROM t WHERE {probe} IN (b,{lit})");
+                assert!(db.err(&sql).to_lowercase().contains("time"), "{sql}");
+                assert_eq!(db.q("SELECT id FROM t ORDER BY id"), "1, 2");
+            }
+        }
+    }
+
+    #[test]
     fn times_in_lists_and_subqueries() {
         let d = crate::testkit::Db::new();
         for (t, keys) in [("q", ""), ("k", ", KEY (tm), KEY (s), KEY (i)")] {
@@ -10824,6 +10943,26 @@ mod tests {
         assert_eq!(db.q("SELECT HEX(LEAST(d,0x05)) FROM r ORDER BY id"), "323032342D30312D3032, NULL");
         assert!(db.err("DELETE FROM r WHERE LEAST(d,0x05)").contains("incorrect date"));
         assert_eq!(db.q("SELECT id FROM r ORDER BY id"), "1, 2");
+    }
+
+    #[test]
+    fn calendar_compared_to_a_conditional_clock_or_number() {
+        let mut db = crate::testkit::Db::new();
+        db.s.modes = crate::session::mode_bits("STRICT_TRANS_TABLES");
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE, dt DATETIME, a TIME, n INT, e DATE)");
+        db.ok("INSERT INTO r VALUES(3,'2024-01-01','2024-01-01','100:00:00',0,NULL),\
+            (4,'2024-05-06','2024-05-06','00:00:00',7,'2024-05-07'),\
+            (5,'2024-05-06','2024-05-06','09:30:00',9,'2024-05-06'),(6,NULL,NULL,NULL,1,'2024-01-01')");
+        for branch in ["IF(n,a,0)", "CASE WHEN n THEN a ELSE 0 END"] {
+            assert_eq!(db.q(&format!("SELECT id FROM r WHERE d >= {branch} ORDER BY id")), "3");
+            assert_eq!(db.q(&format!("SELECT id FROM r WHERE {branch} > dt ORDER BY id")), "4, 5");
+            assert_eq!(db.q(&format!("SELECT id FROM r WHERE dt <=> {branch} ORDER BY id")), "6");
+        }
+        assert_eq!(db.q("SELECT id FROM r WHERE dt >= IF(n,a,7) ORDER BY id"), "");
+        assert!(db.run("DELETE FROM r WHERE IF(n,d,7) <= e").is_err());
+        assert_eq!(db.ok("UPDATE r SET n = 2 WHERE d < CASE WHEN n THEN dt ELSE 93000 END").affected, 0);
+        assert_eq!(db.ok("DELETE FROM r WHERE e >= IF(n,d,7)").affected, 2);
+        assert_eq!(db.q("SELECT id FROM r ORDER BY id"), "3, 6");
     }
 
     #[test]

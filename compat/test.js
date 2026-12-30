@@ -1130,3 +1130,31 @@ test('timestamp and BIT sort discrepancies require the exact queries and both fu
     assert.deepStrictEqual(expected.rows, expected.names.length === 1 ? order.map(id => [id]) : ranks);
   }
 });
+
+test('column lists cover both orders and retain the same statements across ALTER', () => {
+  const { cases } = require('./column-lists');
+  assert.strictEqual(cases.filter(c => c.group === 'pairs').length, 9072);
+  for (const mode of ['', 'STRICT_TRANS_TABLES']) {
+    for (const op of ['S', 'D', 'U']) {
+      const group = cases.filter(c => c.mode === mode && c.op === op);
+      for (const expr of ["a IN (a3,'nope')", "a IN ('nope',a3)", "a NOT IN (a3,'nope')",
+        "a IN (a3,b,'nope')", "a IN (ADDTIME(a3,0),'nope')", "a IN (IF(1,a3,a),'nope')"]) {
+        assert(group.some(c => c.expr === expr), expr);
+      }
+      const bindings = phase => group.filter(c => c.group === phase).map(c => [c.expr, c.value]);
+      assert(bindings('prepared').length > 0);
+      assert.deepStrictEqual(bindings('prepared'), bindings('altered'));
+    }
+  }
+});
+
+test('column lists count a new wrong row even when the affected count is unchanged', () => {
+  const { cases, score } = require('./column-lists');
+  const expected = cases.map(c => c.op === 'S' ? ['5'] : [1, '3,4,6']);
+  const next = expected.slice();
+  const i = cases.findIndex(c => c.op === 'D');
+  next[i] = [1, '3,5,6'];
+  assert.strictEqual(score([expected, next, expected], () => {}), 1);
+  assert.strictEqual(score([next, expected, expected], () => {}), 0);
+  assert.throws(() => score([[], [], []]), /incomplete/);
+});

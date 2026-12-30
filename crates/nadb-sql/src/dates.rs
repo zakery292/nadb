@@ -928,6 +928,8 @@ pub(crate) fn range_parameter(s: &str) -> Option<String> {
 
 /// Take the day alone (no date gives the zero date or NULL).
 pub const DAY_ONLY: &str = "day";
+pub const CHOICE_READ: &str = "conditional read";
+pub const CHOICE_WRITE: &str = "conditional write";
 pub const STRICT_DAY: &str = "strict day";
 pub const DAY_OR_NULL: &str = "day or null";
 pub const STRICT: &str = "strict";
@@ -1099,6 +1101,23 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         let mut d = if how == RANGE_MOMENT && text(0).as_deref() == Some("00:00:00") {
             Some(zero_date(fsp))
         } else { fit(arg(0), fsp) };
+        if how == CHOICE_READ {
+            if d.is_none() && crate::rare::zeros() & crate::session::ZERO_IN_DATE != 0 {
+                d = partial_day(&text(0).unwrap_or_default(), fsp);
+            }
+            if fsp.is_none() { if let Some(t) = &mut d { t.truncate(10); } }
+            return Some(Ok(txt(d)));
+        }
+        if how == CHOICE_WRITE {
+            if a.len() == 4 && arg(3).is_null() { return Some(Ok(arg(0).clone())); }
+            let s = text(0).unwrap_or_default();
+            if d.is_none() && crate::rare::zeros() & crate::session::ZERO_IN_DATE != 0 {
+                d = partial_day(&s, fsp);
+            }
+            if crate::query::STRICT_WRITE.get() && !arg(0).is_null() && (d.is_none() || s == "0") {
+                return Some(Err(format!("Incorrect {} value: '{}'", if fsp.is_some() { "DATETIME" } else { "DATE" }, s)));
+            }
+        }
         if how == LIST_BRANCH {
             let v = arg(0);
             let s = text(0).unwrap_or_default();
