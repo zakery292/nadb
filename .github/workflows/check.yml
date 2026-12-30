@@ -1,8 +1,8 @@
 # The big check of one finished repair, on GitHub's own machines, before it goes into main: the test suite, and every
 # answer of the new version beside those of 0.1.0 and of three versions of MySQL (compat/mysql-versions.json), spread over
-# many machines. Three scorecards that are never added up: correctness, compatibility, regression (compat/scorecard.js).
+# many machines. The first version is the target, the older ones are a scoreboard that fails nothing (compat/scorecard.js).
 # Starts when a branch check/NAME is pushed, every night on main, or by hand; release.yml wants a green one for its commit.
-# Red means: something is worse than in 0.1.0 by the primary version, or not measured.
+# Red means: something is worse than in 0.1.0 by the target, or not measured.
 name: check
 
 on:
@@ -92,16 +92,17 @@ jobs:
             value-order | oneof)
               start old 17710; start new 17720
               script=value-order; [ $JOB = oneof ] && script=oneof-check
-              GATE_REPORT=out/totals.$JOB GATE_SCORE=out/score.$JOB GATE_DISPUTED=out/disputed.$JOB node compat/$script.js 17710 17720 3306,3307,3308 > out/$JOB.txt 2> out/$JOB.err || worst=$?
+              GATE_REPORT=out/totals.$JOB GATE_SCORE=out/score.$JOB GATE_VERSIONS=out/versions.$JOB node compat/$script.js 17710 17720 3306,3307,3308 > out/$JOB.txt 2> out/$JOB.err || worst=$?
               if [ $JOB = oneof ]; then
+                # (Older versions: shown only. What fails here is the target.)
                 for my in 3306 3307 3308; do
                   r=0; node compat/inconsistent.js 17720 $my >> out/inconsistent.txt 2>> out/inconsistent.err || r=$?
-                  [ $r -gt $worst ] && worst=$r
+                  [ $my = 3306 ] && [ $r -gt $worst ] && worst=$r
                 done
               fi ;;
             *)
               for k in $JOB; do
-                GATE_REPORT=out/totals.$k GATE_SCORE=out/score.$k GATE_DISPUTED=out/disputed.$k GATE_PORT=$((17710 + 10 * (k % 2))) GATE_PART=$k/20 node compat/not-worse.js "$PWD/bin/old" "$PWD/bin/new" 3306,3307,3308 > out/part.$k.txt 2> out/part.$k.err & run="$run $!"
+                GATE_REPORT=out/totals.$k GATE_SCORE=out/score.$k GATE_VERSIONS=out/versions.$k GATE_PORT=$((17710 + 10 * (k % 2))) GATE_PART=$k/20 node compat/not-worse.js "$PWD/bin/old" "$PWD/bin/new" 3306,3307,3308 > out/part.$k.txt 2> out/part.$k.err & run="$run $!"
               done
               for p in $run; do wait $p || { r=$?; [ $r -gt $worst ] && worst=$r; }; done ;;
           esac
@@ -137,9 +138,9 @@ jobs:
           node compat/absolute.js $(ls out/totals.* | grep -v oneof) | tr '|' '\n' | sed 's/^ *//' | tee total.txt
           [ "$(ls out/score.* | wc -l)" = 22 ] || { echo "NOT MEASURED: a scorecard is missing"; exit 2; }
           node compat/scorecard.js out/score.* > scorecards.txt
-          cat out/disputed.* > disputed.jsonl
-          { echo "nadb $GITHUB_SHA, three scorecards"; echo '```'; cat scorecards.txt; echo '```'
-            echo "$(wc -l < disputed.jsonl) cases have different answers in the three versions of MySQL: neither right nor wrong here, all of them in the artifact 'disputed'."; } | tee -a "$GITHUB_STEP_SUMMARY"
+          cat out/versions.* > versions.jsonl
+          { echo "nadb $GITHUB_SHA"; echo '```'; cat scorecards.txt; echo '```'
+            echo "In $(wc -l < versions.jsonl) cases the versions of MySQL differ among themselves: artifact 'versions'."; } | tee -a "$GITHUB_STEP_SUMMARY"
           { echo "Against MySQL $(node -p 'require("./compat/mysql-versions.json")[0].version') alone, OLD is 0.1.0, NEW is $GITHUB_SHA"; echo '```'; cat total.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           grep -hE '^(oneof/|WORSE|NOT WORSE)' out/oneof.txt | grep -v '^WORSE' || true
           { echo "Where MySQL contradicts itself: no passes, see compat/inconsistent.md"; echo '```'; cat out/inconsistent.txt; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
@@ -147,4 +148,4 @@ jobs:
           worst=$(sort -n out/exit.* | tail -1); echo "worst: $worst"; exit $worst
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
-        with: { name: disputed, path: "disputed.jsonl\nscorecards.txt", retention-days: 90 }
+        with: { name: versions, path: "versions.jsonl\nscorecards.txt", retention-days: 90 }

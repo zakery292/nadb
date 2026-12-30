@@ -1,37 +1,30 @@
-// Three scorecards that are never added up, from one run of not-worse.js against several versions of MySQL:
-//   correctness    nadb beside the primary version. Cases the versions answer differently are DISPUTED: counted apart,
-//                  neither right nor wrong, until somebody has read the manual (compat/disputed.md).
-//   compatibility  nadb beside each older version, whatever the primary says.
-//   regression     nadb beside the older nadb: what was right before and is not now.
+// One target and a scoreboard, from one run of not-worse.js, value-order.js or oneof-check.js:
+//   target      nadb beside the pinned version of MySQL (the first of mysql-versions.json): what we repair to.
+//   older       nadb beside each older version: green or red, for information. Nothing is repaired for them, nothing fails.
+//   regression  what nadb 0.1.0 answered as the target does and this nadb does not, and the other way round.
 //   node compat/scorecard.js score.0 score.1 ...
 const fs = require('fs');
 const { same } = require('./absolute');
 const lists = (a, b) => a.length === b.length && a.every((x, i) => same(x, b[i]));
 const add = (o, k, n = 1) => { o[k] = (o[k] || 0) + n; };
 
-/// One case of the kind `of` (writes or reads); `mysql` is a Map of version to answer, the primary version first.
+/// One case of the kind `of` (writes or reads); `mysql` is a Map of version to answer, the target first.
+/// Says whether the versions of MySQL differ.
 function judge(score, of, old, now, mysql, equal = lists) {
-  const [primary, ...others] = mysql.keys();
-  const card = (name) => ((score[name] ??= {})[of] ??= {});
-  score.primary ??= primary;
-  const disputed = others.some(v => !equal(mysql.get(v), mysql.get(primary)));
-  const c = card('correctness');
-  add(c, 'cases');
-  if (disputed) {
-    add(c, 'disputed');
-    const as = [...mysql.keys()].filter(v => equal(now, mysql.get(v)));
-    add(c, 'disputed: nadb as ' + (as.join(' and ') || 'none of them'));
-  } else add(c, equal(now, mysql.get(primary)) ? 'right' : 'wrong');
-  for (const v of others) {
-    const o = card('compatibility ' + v);
-    add(o, 'cases'); add(o, equal(now, mysql.get(v)) ? 'same' : 'different');
-  }
-  const r = card('regression'), before = equal(old, mysql.get(primary)), after = equal(now, mysql.get(primary));
+  const [target, ...older] = mysql.keys();
+  score.target ??= target;
+  const count = (name, same) => {
+    const c = ((score[name] ??= {})[of] ??= {});
+    add(c, 'cases'); add(c, same ? 'same' : 'different');
+  };
+  const before = equal(old, mysql.get(target)), after = equal(now, mysql.get(target));
+  count(target, after);
+  for (const v of older) count(v, equal(now, mysql.get(v)));
+  const r = ((score.regression ??= {})[of] ??= {});
   add(r, 'cases');
-  if (disputed) { if (!equal(old, now)) add(r, 'changed where disputed'); }
-  else if (before && !after) add(r, 'lost');
-  else if (!before && after) add(r, 'gained');
-  return disputed;
+  if (before && !after) add(r, 'lost');
+  if (!before && after) add(r, 'gained');
+  return older.some(v => !equal(mysql.get(v), mysql.get(target)));
 }
 /// The servers behind "3306" or "3306,3307,3308": Map of version to port. Several have to be the pinned ones, in their order.
 async function versions(ports) {
@@ -50,39 +43,40 @@ async function versions(ports) {
   if ([...found.keys()].join() !== pinned) throw Error(`found MySQL ${[...found.keys()]}, pinned are ${pinned}`);
   return found;
 }
-/// Scores of all cases, into GATE_SCORE; every disputed case with all answers, one JSON a line, into GATE_DISPUTED.
-/// `cases` yields [name, of, old, new, Map of version to answer]. Returns the names of the disputed ones.
+/// Scores of all cases, into GATE_SCORE; where the versions differ, all answers, one JSON a line, into GATE_VERSIONS.
+/// `cases` yields [name, of, old, new, Map of version to answer].
 function publish(cases, equal = lists, show = x => x) {
-  const score = {}, names = new Set(), lines = [];
+  const score = {}, lines = [];
   for (const [name, of, old, now, mysql] of cases) {
     if (!judge(score, of, old, now, mysql, equal)) continue;
-    names.add(name);
     const line = { name, mysql: {}, nadb: show(now), 'nadb 0.1.0': show(old) };
     for (const [v, answer] of mysql) line.mysql[v] = show(answer);
     lines.push(JSON.stringify(line) + '\n');
   }
   if (process.env.GATE_SCORE) fs.writeFileSync(process.env.GATE_SCORE, JSON.stringify(score));
-  if (process.env.GATE_DISPUTED) fs.writeFileSync(process.env.GATE_DISPUTED, lines.join(''));
-  return names;
+  if (process.env.GATE_VERSIONS) fs.writeFileSync(process.env.GATE_VERSIONS, lines.join(''));
 }
 function combine(scores) {
   const total = {};
-  for (const s of scores) for (const [card, kinds] of Object.entries(s)) {
-    if (card === 'primary') { if ((total.primary ??= kinds) !== kinds) throw Error('different primary versions'); continue; }
-    for (const [of, values] of Object.entries(kinds)) for (const [k, n] of Object.entries(values)) add((total[card] ??= {})[of] ??= {}, k, n);
+  for (const s of scores) for (const [name, kinds] of Object.entries(s)) {
+    if (name === 'target') { if ((total.target ??= kinds) !== kinds) throw Error('different targets'); continue; }
+    for (const [of, values] of Object.entries(kinds)) for (const [k, n] of Object.entries(values)) add((total[name] ??= {})[of] ??= {}, k, n);
   }
-  if (!total.primary) throw Error('missing scores');
+  if (!total.target) throw Error('missing scores');
   return total;
 }
 function describe(total) {
   const lines = [];
-  for (const [card, kinds] of Object.entries(total)) {
-    if (card === 'primary') continue;
-    lines.push(card === 'correctness' ? `correctness, MySQL ${total.primary}` : card === 'regression' ? 'regression, nadb 0.1.0' : card.replace(' ', ', MySQL '));
-    for (const of of Object.keys(kinds).sort()) {
-      const { cases, ...rest } = kinds[of];
-      lines.push(`  ${of}: ${cases} cases` + Object.keys(rest).sort().map(k => `, ${k} ${rest[k]}`).join(''));
+  for (const [name, kinds] of Object.entries(total)) {
+    if (name === 'target') continue;
+    const all = Object.keys(kinds).sort(), n = (of, k) => kinds[of][k] || 0;
+    if (name === 'regression') {
+      lines.push(`since nadb 0.1.0, by MySQL ${total.target}: ` + all.map(of => `${of} ${n(of, 'gained')} more right, ${n(of, 'lost')} no longer right`).join('; '));
+      continue;
     }
+    const green = all.every(of => !n(of, 'different'));
+    lines.push(`${green ? 'GREEN' : 'RED  '} MySQL ${name}${name === total.target ? ' (the target)' : ''}: ` +
+      all.map(of => `${of} ${n(of, 'different')} of ${n(of, 'cases')} different`).join('; '));
   }
   return lines.join('\n');
 }

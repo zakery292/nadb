@@ -80,10 +80,15 @@ old `ord` names with a partition number. Unprefixed names are left alone.
 
 ## Which MySQL
 
-Three pinned versions, `mysql-versions.json`; `scripts/mysql-refs.sh start` starts them. 9.7.4 is the primary one. `not-worse.js`,
-`value-order.js` and `oneof-check.js` take one port or all three (`3306,3307,3308`). Cases the versions answer differently are
-disputed, neither right nor wrong: [disputed.md](disputed.md). `scorecard.js` keeps correctness, compatibility and regression apart.
-The receipts on file are still those of MySQL 8.0.
+**The target is MySQL 9.7.4**, the newest release with long-term support. Everything is repaired to its answers. 8.4.13 and 8.0.46 are a
+scoreboard: green or red, for information; nothing is repaired for them and they fail nothing. nadb cannot answer as all versions at
+once: where MySQL changed an answer, nadb goes with the target, and is red on the older one there. With a new release of MySQL the
+target moves, nadb goes red, and is repaired.
+
+`mysql-versions.json` pins the exact versions, `scripts/mysql-refs.sh start` starts them. `not-worse.js`, `value-order.js` and
+`oneof-check.js` take the target's port alone, or all three (`3306,3307,3308`); `scorecard.js` makes the scoreboard. It is made every
+night on `main` and for each finished repair (`.github/workflows/check.yml`), and a release needs a green run for its very commit.
+Where the target contradicts itself: [inconsistent.md](inconsistent.md). The receipts on file are still those of MySQL 8.0.
 
 ## compare.js
 

@@ -7,8 +7,8 @@
 // OLD, NEW: a nadb program (a node of its own is started and stopped, on
 // GATE_PORT, +8 and +9; 17710 if not set) or the port of a node that runs.
 // MYSQL: the port of a MySQL (127.0.0.1, root without a password:
-// throwaway servers only), or several with commas, the primary one first:
-// "worse" is by the first, GATE_SCORE and GATE_DISPUTED get all of them
+// throwaway servers only), or several with commas, the target first:
+// "worse" is by the first, GATE_SCORE and GATE_VERSIONS get all of them
 // (scorecard.js, scripts/mysql-refs.sh). EXPRESSIONS: a file with one in each line; without
 // it not-worse.txt (26,214). FORMS: letters of
 //   g  a STORED generated column      c  a CHECK
@@ -224,7 +224,7 @@ if (require.main === module) (async () => {
   if (process.env.GATE_KEEP) fs.writeFileSync(process.env.GATE_KEEP, JSON.stringify([a, b, m]));
   const base = JSON.parse(fixture);
   for (const k of expected) for (const [v, answers] of all) if (!answers[k]?.length) throw new Error('missing MySQL answer ' + v + ' ' + k);
-  const disputed = score([...expected].map(k => [k, k.split('\t')[1] === 'd' ? 'writes' : 'reads', a[k], b[k], new Map([...all].map(([v, x]) => [v, x[k]]))]));
+  score([...expected].map(k => [k, k.split('\t')[1] === 'd' ? 'writes' : 'reads', a[k], b[k], new Map([...all].map(([v, x]) => [v, x[k]]))]));
   let bothWrongWorse = 0, worse = 0, better = 0, neither = 0, none = 0; const exprs = new Set(), forms = {};
   for (const k of expected) {
     const [mode, form] = k.split('\t');
@@ -260,7 +260,7 @@ if (require.main === module) (async () => {
         continue;
       }
       const [mode, f, e] = k.split('\t');
-      console.log((disputed.has(k) ? 'DISPUTED ' : '') + [mode, f, e, i < 0 ? 'CREATE' : i + 1, 'old ' + x, 'NEW ' + y, 'MySQL ' + z, JSON.stringify(change)].join(' | '));
+      console.log([mode, f, e, i < 0 ? 'CREATE' : i + 1, 'old ' + x, 'NEW ' + y, 'MySQL ' + z, JSON.stringify(change)].join(' | '));
       bad = true; exprs.add(e); forms[f] = (forms[f] || 0) + 1;
     }
     if (bad) {
