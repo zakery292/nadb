@@ -563,6 +563,9 @@ fn priv_list(p: &mut Scan) -> Result<Privs, String> {
         if p.kw("ALL") {
             p.kw("PRIVILEGES");
             found = Some(PRIVS.iter().filter(|x| **x != "GRANT OPTION").map(|x| x.to_string()).collect::<Vec<_>>());
+        } else if p.kw("USAGE") {
+            // No right at all: what SHOW GRANTS says of every account.
+            found = Some(Vec::new());
         } else {
             // (The long names first: CREATE USER is not CREATE.)
             for name in PRIVS.iter().rev() {
@@ -681,6 +684,10 @@ pub fn parse_grant(sql: &str) -> Option<Result<UserStmt, String>> {
     };
     // REVOKE ALL PRIVILEGES, GRANT OPTION FROM u: every level.
     if !grant && !p.kw("ON") {
+        // (Of single ones that takes ON: they took everything here.)
+        if PRIVS.iter().any(|x| *x != "GRANT OPTION" && !privs.iter().any(|p| p == x)) {
+            return Some(Err("You have an error in your SQL syntax: REVOKE of single privileges takes ON and a level".into()));
+        }
         if !p.kw("FROM") {
             return Some(Err("REVOKE: expected ON or FROM".into()));
         }
@@ -826,6 +833,13 @@ mod tests {
         }
         assert!(matches!(parse_grant("GRANT EXECUTE ON *.* TO a"), Some(Err(_))));
         assert!(matches!(parse_grant("REVOKE ALL PRIVILEGES, GRANT OPTION FROM a"), Some(Ok(UserStmt::Revoke { .. }))));
+        for sql in ["REVOKE SELECT, GRANT OPTION FROM a", "REVOKE USAGE, GRANT OPTION FROM a", "REVOKE GRANT OPTION FROM a", "GRANT USAGE (c) ON t TO a"] {
+            assert!(matches!(parse_grant(sql), Some(Err(_))), "{}", sql);
+        }
+        // No right: nothing is added, nothing is taken.
+        for (sql, want) in [("GRANT USAGE ON *.* TO a", &[][..]), ("REVOKE USAGE ON d.* FROM a", &[]), ("GRANT USAGE, INSERT ON d.* TO a", &["INSERT"]), ("GRANT USAGE ON *.* TO a WITH GRANT OPTION", &["GRANT OPTION"])] {
+            assert!(matches!(parse_grant(sql), Some(Ok(UserStmt::Grant { ref privs, .. } | UserStmt::Revoke { ref privs, .. })) if privs == want), "{}", sql);
+        }
         assert_eq!(parse_grant("SHOW GRANTS FOR 'a'@'%'"), Some(Ok(UserStmt::ShowGrants(Some(("a".into(), "%".into())), vec![]))));
         assert_eq!(parse_grant("SHOW TABLES"), None);
         assert!(matches!(parse_grant("GRANT SELECT ON app.t TO bob"), Some(Ok(UserStmt::Grant { db: Some(ref d), ref tbl, .. })) if d == "app" && tbl == "t"));

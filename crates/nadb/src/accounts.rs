@@ -457,6 +457,10 @@ impl Plan<'_> {
         let mut had: Vec<ColumnGrant> = self.acl.accounts.get(w).map(|a| a.columns.iter().filter(|c| c.db == db && c.tbl == tbl).cloned().collect()).unwrap_or_default();
         let have = self.has_at(w, db, tbl);
         if have.is_none() && had.is_empty() {
+            // (USAGE, which is no right, can be taken where there is none. Not of a table: as MySQL.)
+            if privs.is_empty() && cols.is_empty() && tbl == "*" && self.exists(w) {
+                return Ok(());
+            }
             return none();
         }
         let was = had.clone();

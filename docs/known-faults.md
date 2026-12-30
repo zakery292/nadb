@@ -22,6 +22,8 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
   was killed, it ran 15 minutes and 11 million replaced blocks. After such a moment the cache stays small until the restart. A jump
   in memory faster than the check (four times a second) can still reach the limit. `nadb_resident_bytes` in `/metrics` shows the use.
   Reproduce on a disposable node with `scripts/cache-memory-test.js`.
+- **Up to 0.1.2, `REVOKE SELECT, GRANT OPTION FROM u` (single privileges and no `ON`) takes every right of the account**, not only those
+  named. MySQL refuses the statement, and so does nadb in development. Name the level: `REVOKE SELECT ON db.* FROM u`.
 - **In 0.1.0 a long SELECT can end with error 1053 after 120 seconds** even with every node healthy. The server stops
   waiting for the first answer on either data node's port. Its message about a possible lack of a majority is misleading.
   Ask in smaller parts along the primary key. In development the wait no longer limits a read. Time spent computing
