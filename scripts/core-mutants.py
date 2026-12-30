@@ -25,10 +25,12 @@ import json, os, random, re, subprocess, sys, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # File, and the lines between which (a pattern for the first, and one for where it stops); None: all but the tests.
 GROUPS = [
-    ("consensus", 28, [("crates/nadb-core/src/node.rs", (r"^    fn majority\b", r"\Z"))]),
-    ("answer", 6, [("crates/nadb/src/server.rs", (r"^        for out in outs \{", r"^fn look_for_spaces\b")),
-                   ("crates/nadb/src/server.rs", (r"^fn leave\b", r"^fn parse_command\b"))]),
-    ("wal", 6, [("crates/nadb/src/wal.rs", None)]),
+    ("consensus", 14, [("crates/nadb-core/src/node.rs", (r"^    fn majority\b", r"\Z"))]),
+    # (The first set fell into the apply loop only; these are where a client is told yes or no.)
+    ("answer", 14, [("crates/nadb/src/server.rs", (r"^ +// Answers held for proof:", r"^            while applied \{")),
+                    ("crates/nadb/src/server.rs", (r"^ +Output::Ack \{ req, index, \.\. \} if", r"^ +Output::Apply \{ entry \} =>")),
+                    ("crates/nadb/src/server.rs", (r"^fn leave\b", r"^struct Proving\b"))]),
+    ("wal", 12, [("crates/nadb/src/wal.rs", None)]),
 ]
 KINDS = ["edge", "turn", "logic", "if-true", "if-false", "drop", "by-one", "constant"]
 SETUPS = [[], ["--topology", "3d"], ["--topology", "4d1w"], ["--mode", "chaos"], ["--mode", "chaos", "--topology", "3d"]]
