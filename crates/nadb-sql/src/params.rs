@@ -112,7 +112,7 @@ pub enum Sent {
     Time,
 }
 
-fn result_arms(e: &Expr) -> Option<Vec<&Expr>> {
+pub(super) fn result_arms(e: &Expr) -> Option<Vec<&Expr>> {
     match e {
         Expr::Case { arms, otherwise, .. } => Some(arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect()),
         Expr::Func(n, a) if n == "if" => Some(a.iter().skip(1).collect()),
@@ -530,8 +530,11 @@ impl Infer<'_> {
         if let Expr::Lit(Lit::Null) = e {
             return Ty::Bytes;
         }
-        if let Some(k) = date_kind(e, of) {
-            return column_ty(&k);
+        // A computed temporal NULLIF supplies text when deriving
+        // a parameter type. Direct DATETIME list markers are handled
+        // by the list once its other members are known.
+        if !matches!(e, Expr::Func(n, _) if n == "nullif") {
+            if let Some(k) = date_kind(e, of) { return column_ty(&k); }
         }
         if is_json(e, of) {
             return Ty::Json;
@@ -729,8 +732,20 @@ impl Infer<'_> {
                     return Expr::In { e: e.clone(), list: Vec::new(), not: *not };
                 }
                 let mut x = self.together(&std::iter::once(&**e).chain(list).collect::<Vec<_>>(), Ty::Text, At::Compare, of);
-                if list.iter().all(|x| super::json_number(x, of)) {
-                    self.json_comparison(e, of, true);
+                // A DATETIME NULLIF gives a direct list marker its
+                // DATETIME type. Invalid text casts to NULL in a permissive
+                // statement and warns in a strict write. DATE differs.
+                if matches!(e.as_ref(), Expr::Func(n, a) if n == "nullif" && a.len() == 2
+                    && !Self::open(&a[0]) && self.ty(&a[0], of) == Ty::DateTime) {
+                    for i in list.iter().filter_map(marked) {
+                        if let Some(p) = self.out.get_mut(i) { p.ty = Ty::DateTime; }
+                    }
+                }
+                // A direct marker beside a JSON arm is a document even
+                // in a list with more than one comparison type. After a
+                // numeric bind, a mixed list reads each operand in order.
+                if list.iter().any(|x| super::json_number(x, of) || matches!(x, Expr::Lit(Lit::Str(_))) || is_json(x, of)) {
+                    self.json_comparison(e, of, list.iter().all(|x| super::json_number(x, of)));
                 }
                 // A floating-point probe reads every numeric branch as
                 // DOUBLE. Only direct result markers inherit this request.
@@ -1723,6 +1738,68 @@ mod tests {
         let arg = write(&params, &mut None, &[Sent::Text], &["'x'".into()], false).remove(0);
         assert!(db.err(&sql.replace('?', &arg)).contains("Invalid JSON text in argument"));
         assert_eq!(db.q("SELECT id FROM pt WHERE u=0 ORDER BY id"), "1, 4");
+    }
+
+    #[test]
+    fn a_datetime_nullif_gives_a_list_marker_its_type() {
+        let mut db = db();
+        db.ok("INSERT INTO pt(id,ts,j,s) VALUES (1,'2024-05-06','0','abc'),(2,'2024-05-07','7','x')");
+        let sql = "DELETE FROM pt WHERE NULLIF(ts,j) NOT IN (?,s)";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        let arg = write(&params, &mut None, &[Sent::Text], &["''".into()], false).remove(0);
+        let stmt = sql.replace('?', &arg);
+        assert!(db.run(&stmt).is_err());
+        db.s.lax = true;
+        db.s.modes = crate::session::mode_bits("");
+        assert_eq!(db.ok(&stmt).affected, 0);
+        assert_eq!(db.q("SELECT id FROM pt ORDER BY id"), "1, 2");
+    }
+
+    #[test]
+    fn a_mixed_range_converts_the_selected_result_before_comparing() {
+        let db = db();
+        db.ok("INSERT INTO pt (id,i,j,u) VALUES (1,1,'0',0),(4,2,'7',0)");
+        for bounds in ["5 AND '10'", "'5' AND 10", "5 AND CAST('10' AS JSON)"] {
+            let sql = format!("UPDATE pt SET u=1 WHERE IF(i=1,?,j) BETWEEN {bounds}");
+            let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+            let mut held = None;
+            let arg = write(&params, &mut held, &[Sent::Text], &["'x'".into()], false).remove(0);
+            assert!(db.err(&sql.replace('?', &arg)).contains("Truncated incorrect DOUBLE"));
+            assert_eq!(db.q("SELECT id FROM pt WHERE u=0 ORDER BY id"), "1, 4");
+            let arg = write(&params, &mut held, &[Sent::Text], &["'7'".into()], false).remove(0);
+            db.ok(&sql.replace('?', &arg));
+            assert_eq!(db.q("SELECT id FROM pt WHERE u=1 ORDER BY id"), "1, 4");
+            db.ok("UPDATE pt SET u=0");
+        }
+    }
+
+    #[test]
+    fn a_mixed_list_reads_the_selected_document_in_member_order() {
+        let db = db();
+        db.ok("INSERT INTO pt (id,i,j,u) VALUES (1,1,'0',0),(4,2,'7',0)");
+        for probe in ["IF(i=1,?,j)", "CASE i WHEN 1 THEN ? ELSE j END"] {
+            for (items, first_number) in [("7e0,'x'", true), ("'x',7e0", false)] {
+                let sql = format!("UPDATE pt SET u=1 WHERE {probe} IN ({items})");
+                let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+                let mut held = None;
+                let mut bind = |sent, lit: &str| {
+                    let arg = write(&params, &mut held, &[sent], &[lit.into()], false).remove(0);
+                    sql.replace('?', &arg)
+                };
+                assert!(db.err(&bind(Sent::Text, "'x'")).contains("Invalid JSON text in argument"));
+                assert_eq!(db.q("SELECT id FROM pt WHERE u=0 ORDER BY id"), "1, 4");
+                db.ok(&bind(Sent::Double, "7"));
+                db.ok("UPDATE pt SET u=0");
+                let stmt = bind(Sent::Text, "'x'");
+                if first_number {
+                    assert!(db.err(&stmt).contains("Truncated incorrect DOUBLE"));
+                } else {
+                    db.ok(&stmt);
+                    assert_eq!(db.q("SELECT id FROM pt WHERE u=1 ORDER BY id"), "1, 4");
+                    db.ok("UPDATE pt SET u=0");
+                }
+            }
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ fn is_year(e: &Expr, sources: &Sources) -> bool {
 }
 
 /// The constant as a year; None: compared as it is.
-fn year(e: &Expr) -> Option<Expr> {
+pub(super) fn year(e: &Expr) -> Option<Expr> {
     let mut plain = true;
     walk(e, &mut |x| plain &= matches!(x, Expr::Lit(_) | Expr::Unary(..) | Expr::Binary(..)));
     if !plain {
@@ -37,7 +37,8 @@ pub(super) fn as_years<'e>(e: &'e Expr, sources: &Sources) -> Cow<'e, Expr> {
     walk(e, &mut |x| {
         any |= match x {
             Expr::Binary(o, a, b) => compares(o) && (is_year(a, sources) || is_year(b, sources)),
-            Expr::In { e, .. } | Expr::Between { e, .. } => is_year(e, sources),
+            Expr::In { e, .. } => year_probe(e, sources),
+            Expr::Between { e, .. } => is_year(e, sources),
             _ => false,
         }
     });
@@ -45,6 +46,26 @@ pub(super) fn as_years<'e>(e: &'e Expr, sources: &Sources) -> Cow<'e, Expr> {
         return Cow::Borrowed(e);
     }
     Cow::Owned(rewrite(e, sources))
+}
+
+fn year_probe(e: &Expr, sources: &Sources) -> bool {
+    is_year(e, sources) || matches!(e, Expr::Func(n, _) if n == "year")
+}
+
+/// An invariant string list uses the displayed year. A row input or
+/// an exact number forces the numeric comparison, including any
+/// truncation of strings in a strict write.
+fn string_member(e: &Expr, sources: &Sources) -> bool {
+    let mut row = false;
+    walk(e, &mut |v| row |= matches!(v, Expr::Col(..)));
+    if row { return false; }
+    match e {
+        Expr::Lit(Lit::Null | Lit::Str(_)) => true,
+        Expr::Lit(Lit::Num(n)) => crate::binfn::is_hex(e) || n.contains(['e', 'E']),
+        Expr::Func(n, a) if n == "nullif" => a.first().is_some_and(|v| string_member(v, sources)),
+        _ => super::strict::text(e, sources) || super::subkinds::is_text(e)
+            || matches!(super::date_kind(e, sources), Some(Kind::Time { .. })),
+    }
 }
 
 fn rewrite(e: &Expr, sources: &Sources) -> Expr {
@@ -56,9 +77,19 @@ fn rewrite(e: &Expr, sources: &Sources) -> Expr {
         Expr::Binary(o, a, b) if compares(o) && is_year(b, sources) => Expr::Binary(o.clone(), Box::new(put(a)), b.clone()),
         Expr::Binary(o, a, b) => Expr::Binary(o.clone(), bx(a), bx(b)),
         Expr::Unary(o, a) => Expr::Unary(o, bx(a)),
-        // Texts, or one value; a list of numbers stays as it is.
+        // A list made of strings compares the printed year, including
+        // for YEAR(date). A single member still follows equality.
         Expr::In { e: x, list, not } => {
-            let each = is_year(x, sources) && (list.len() == 1 || list.iter().all(|x| matches!(x, Expr::Lit(Lit::Str(_)))));
+            if list.len() > 1 && year_probe(x, sources)
+                && list.iter().any(|v| super::strict::text(v, sources))
+                && list.iter().all(|v| string_member(v, sources)) {
+                let text = |v| Expr::Cast { e: bx(v), ty: "char".into() };
+                let probe = if is_year(x, sources) {
+                    Expr::Func("lpad".into(), vec![on(x), Expr::Lit(Lit::Num("4".into())), Expr::Lit(Lit::Str("0".into()))])
+                } else { text(x) };
+                return Expr::In { e: Box::new(probe), list: list.iter().map(text).collect(), not: *not };
+            }
+            let each = is_year(x, sources) && list.len() == 1;
             Expr::In { e: bx(x), list: list.iter().map(|x| if each { put(x) } else { on(x) }).collect(), not: *not }
         }
         Expr::Between { e: x, lo, hi, not } => {

@@ -816,12 +816,25 @@ fn eval_seen(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
     v
 }
 
+fn check_double(v: &Value, fixed: bool, ctx: &Ctx) {
+    if let Some(t) = crate::warn::not_a_number(v, false) {
+        let text = format!("Truncated incorrect DOUBLE value: '{}'", t);
+        if fixed {
+            ctx.more.warn_ahead(crate::warn::Warning { level: crate::warn::Level::Warning, code: 1292, text });
+        } else {
+            ctx.more.warn(1292, text);
+        }
+    }
+}
+
 /// `e IN (list)`, each item worked out and compared in turn.
 fn eval_in(e: &Expr, list: &[Expr], not: bool, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
     let ev = |x: &Expr, ctx: &mut Ctx| eval(x, row, ctx);
     // Collations first: a mix is refused whatever the values are.
     let all: Vec<&Expr> = std::iter::once(e).chain(list.iter()).collect();
     let m = mode_all(&all, "IN", ctx)?;
+    let mut pending = matches!(e, Expr::Func(n, _) if n == READ_IN_LIST);
+    let mixed = matches!(e, Expr::Func(n, _) if n == JSON_IN_LIST);
     let v = ev(e, ctx)?;
     if v.is_null() {
         return Ok(Value::Null);
@@ -829,10 +842,25 @@ fn eval_in(e: &Expr, list: &[Expr], not: bool, row: &dyn Fn(Option<&str>, &str) 
     let mut saw_null = false;
     for item in list {
         let mut w = ev(item, ctx)?;
-        if is_numeric(&v) {
+        if pending && is_numeric(&w) {
+            pending = false;
+            check_double(&v, false, ctx);
+        }
+        let read;
+        let probe = if !mixed {
+            &v
+        } else if is_numeric(&w) && !crate::binfn::is_hex(item) {
+            check_double(&v, false, ctx);
+            read = func(JSON_DOUBLE, vec![v.clone()], ctx)?;
+            &read
+        } else {
+            read = v.to_text().map_or(Value::Null, Value::Text);
+            &read
+        };
+        if is_numeric(probe) {
             crate::binfn::as_number(item, &mut w);
         }
-        match compare_in(&v, &w, m) {
+        match compare_in(probe, &w, m) {
             Some(Ordering::Equal) => return Ok(Value::Int(!not as i64)),
             None => saw_null = true,
             _ => {}
@@ -1309,6 +1337,32 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
         // Only what is asked for is worked out: IF(n = 0, 0, a / n) divides
         // by no zero.
         // Texts are compared under the collation of the columns among them.
+        Expr::Func(name, args) if matches!(name.as_str(), crate::dates::LEAST_DAY | crate::dates::GREATEST_DAY) => {
+            // A failed conversion sets every packed DATE bit. Compare
+            // the calendar fields before formatting the five-digit year.
+            let greatest = name == crate::dates::GREATEST_DAY;
+            let mut best: Option<String> = None;
+            for arg in args {
+                let v = ev(arg, ctx)?;
+                let Some(t) = v.to_text() else { return Ok(Value::Null) };
+                let valid = (t != "0").then(|| crate::dates::fit(&v, None)).flatten();
+                let mut day = match valid.or_else(|| crate::dates::partial_day(&t, None)) {
+                    Some(mut s) => { s.truncate(10); s }
+                    None => {
+                        if matches!(v, Value::Json(_)) && crate::query::STRICT_WRITE.get() {
+                            return Err("Invalid JSON value for CAST to DATE".into());
+                        }
+                        ctx.more.warn(1292, format!("Truncated incorrect date value: '{}'", crate::warn::shown(&t)));
+                        "16383-15-31".into()
+                    }
+                };
+                if let Some(prev) = best {
+                    if ((prev.len(), &prev) > (day.len(), &day)) == greatest { day = prev; }
+                }
+                best = Some(day);
+            }
+            best.map_or(Value::Null, Value::Text)
+        }
         Expr::Func(name, args) if name == crate::dates::GREATEST_DATE => {
             let mut best = (String::new(), Value::Null);
             for arg in args {
@@ -1393,6 +1447,11 @@ pub const JSON_DOUBLE: &str = "json double";
 /// A text compared with a number, as it is: 1292 if it is no number
 /// (query::texts_compared).
 pub const READ_AS_DOUBLE: &str = "as double read";
+/// The string result of a mixed branch compared with a JSON list.
+pub const JSON_AS_STRING: &str = "json string comparison";
+/// Mixed IN probes defer conversion until a numeric member is reached.
+pub const JSON_IN_LIST: &str = "mixed json list";
+pub const READ_IN_LIST: &str = "read in list";
 /// The '' of an ENUM (its index 0) copied from one (INSERT ... SELECT):
 /// another ENUM keeps it, where a '' given is no member.
 pub const ENUM_ZERO: &str = "as enum zero";
@@ -1769,16 +1828,14 @@ fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         // (Where there are rows that roll others up, the query layer answers it.)
         "grouping" => return Err("Invalid use of group function".into()),
         ENUM_ZERO => Value::Text(String::new()),
+        JSON_AS_STRING => match arg(0).to_text() {
+            Some(t) => Value::Json(crate::jsonfn::json_of(&Value::Text(t))?),
+            None => Value::Null,
+        },
+        READ_IN_LIST | JSON_IN_LIST => arg(0),
         READ_AS_DOUBLE => {
             let v = arg(0);
-            if let Some(t) = crate::warn::not_a_number(&v, false) {
-                let text = format!("Truncated incorrect DOUBLE value: '{}'", t);
-                if a.len() > 1 {
-                    ctx.more.warn_ahead(crate::warn::Warning { level: crate::warn::Level::Warning, code: 1292, text });
-                } else {
-                    ctx.more.warn(1292, text);
-                }
-            }
+            check_double(&v, a.len() > 1, ctx);
             v
         }
         JSON_DOUBLE => match arg(0) {

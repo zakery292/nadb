@@ -1384,8 +1384,8 @@ mod float_tests {
         for (bad, why) in [("100", "Out of range value"), ("-1", "Out of range value"), ("2156", "Out of range value"), ("99.6", "Out of range value"), ("''", "Incorrect integer value: ''"), ("'a'", "Incorrect integer value: 'a'"), ("'5a'", "Data truncated")] {
             assert_eq!(d.err(&format!("INSERT INTO e (id,y) VALUES (99,{})", bad)), format!("{} for column 'y' at row 1", why));
         }
-        // A constant beside a YEAR is one, but not in a list of numbers.
-        for (cond, n) in [("y = 5", "2"), ("'5' = y", "2"), ("y = 0", "3"), ("y = '0'", "3"), ("y IN (5,99)", "0"), ("y IN ('5','99')", "4"), ("y > 99", "8"), ("y BETWEEN 1 AND 5", "3"), ("y <> 5", "12"), ("y + 0 = 5", "0")] {
+        // A single constant takes the YEAR type. A list keeps its own type.
+        for (cond, n) in [("y = 5", "2"), ("'5' = y", "2"), ("y = 0", "3"), ("y = '0'", "3"), ("y IN (5,99)", "0"), ("y IN ('5','99')", "0"), ("y IN ('0000','99')", "3"), ("y > 99", "8"), ("y BETWEEN 1 AND 5", "3"), ("y <> 5", "12"), ("y + 0 = 5", "0")] {
             assert_eq!(d.q(&format!("SELECT COUNT(*) FROM e WHERE {}", cond)), n, "{}", cond);
         }
     }

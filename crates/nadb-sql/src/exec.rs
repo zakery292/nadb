@@ -450,6 +450,7 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
     let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
     crate::query::COMPARED.with(|c| c.borrow_mut().take());
     let _strict = StrictWrite::set(!ignore && crate::session::is_strict(s) && matches!(stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)));
+    crate::query::INSERT_SELECT.set(matches!(stmt, Stmt::Insert(ins) if ins.select.is_some()));
     let (mut batch, mut out) = match stmt {
         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => crate::zone::write(cat, rd, ctx, s, run),
         Stmt::AlterTable(a) => crate::zone::define(Some(&qualify(s, &a.name)), &qualify(s, &a.name), cat, rd, ctx, s, run),
@@ -472,16 +473,17 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
     Ok((batch, out))
 }
 
-/// Puts back what STRICT_WRITE was.
-pub(crate) struct StrictWrite(bool);
+/// Restore the enclosing write context on every exit.
+pub(crate) struct StrictWrite(bool, bool);
 impl StrictWrite {
     pub(crate) fn set(strict: bool) -> StrictWrite {
-        StrictWrite(crate::query::STRICT_WRITE.replace(strict))
+        StrictWrite(crate::query::STRICT_WRITE.replace(strict), crate::query::INSERT_SELECT.replace(false))
     }
 }
 impl Drop for StrictWrite {
     fn drop(&mut self) {
         crate::query::STRICT_WRITE.set(self.0);
+        crate::query::INSERT_SELECT.set(self.1);
     }
 }
 
@@ -3473,16 +3475,16 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
-    fn nullif_compares_clock_microseconds_before_returning_the_packed_value() {
+    fn nullif_returns_the_clock_at_column_precision() {
         let db = Mem::default();
         run(&db, "CREATE TABLE clocks (id INT PRIMARY KEY, h TIME(6))").unwrap();
         run(&db, "INSERT INTO clocks VALUES (1,'00:00:00'),(2,'10:11:12'),(3,'10:11:12.012345'),(4,NULL)").unwrap();
         let got = rows(&db, "SELECT NULLIF(TIMESTAMP'2024-05-06 10:11:12.012345',h), NULLIF(DATE'2024-05-06',h) FROM clocks ORDER BY id");
         assert_eq!(got, [
-            ["699207266361", "NULL"],
-            ["699207266361", "0"],
-            ["NULL", "0"],
-            ["699207266361", "0"],
+            ["10:11:12.012345", "NULL"],
+            ["10:11:12.012345", "00:00:00.000000"],
+            ["NULL", "00:00:00.000000"],
+            ["10:11:12.012345", "00:00:00.000000"],
         ]);
     }
 
@@ -3553,14 +3555,41 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
-    fn nullif_time_column_sorts_as_latin1_text() {
+    fn nullif_time_column_sorts_as_time() {
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY, h TIME, j JSON)").unwrap();
         run(&db, "INSERT INTO t VALUES (1,'10:11:12','0'),(2,'100:00:00',NULL),(3,'-01:00:00','[1]'),(4,NULL,'7')").unwrap();
         for key in ["NULLIF(h,j)", "v", "2"] {
             let got = rows(&db, &format!("SELECT id, NULLIF(h,j) v FROM t ORDER BY {key}, id"));
-            assert_eq!(got.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(), ["4", "3", "2", "1"], "{key}");
+            assert_eq!(got.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(), ["4", "3", "1", "2"], "{key}");
         }
+    }
+
+    #[test]
+    fn temporal_list_comparisons_keep_the_same_rows_in_a_write() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY,h TIME,i INT,d DATE,s VARCHAR(8),j JSON)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,'00:00:00',7,'2024-05-06','x','0'),(2,'00:00:07',0,'2024-05-07','10','7'),(3,NULL,1,NULL,'0','0')").unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM t WHERE '7.0' IN (d,NULLIF(h,i)) ORDER BY id"), [["2"]]);
+        assert_eq!(rows(&db, "SELECT id FROM t WHERE '7.0' IN (h,d) ORDER BY id").len(), 0);
+        let sql = "DELETE FROM t WHERE NULLIF(h,i) NOT IN (s,j)";
+        assert!(run(&db, sql).unwrap_err().contains("time value"));
+        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id"), [["1"], ["2"], ["3"]]);
+        let lax = Session { database: "app".into(), lax: true, modes: crate::session::mode_bits(""), ..Default::default() };
+        run_as(&db, sql, &lax).unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id"), [["1"], ["2"], ["3"]]);
+    }
+
+    #[test]
+    fn calendar_extrema_keep_their_type_in_outer_references_and_conditions() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY,d DATE,s VARCHAR(8),h TIME)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,'2024-05-06','0','00:00:00'),(2,'2024-05-07',NULL,'10:11:12')").unwrap();
+        let sql = "SELECT id,(SELECT COUNT(*) FROM t p WHERE p.d=LEAST(DATE'2024-05-06',t.s)) FROM t ORDER BY id";
+        assert_eq!(rows(&db, sql), [["1", "1"], ["2", "0"]]);
+        let low = "LEAST(5e-1,TIMESTAMP'2024-05-06 00:00:00')";
+        assert_eq!(rows(&db, &format!("SELECT {low} FROM t WHERE {low} LIMIT 1")), [["0000-00-00 00:00:00.500000"]]);
+        assert_eq!(rows(&db, &format!("SELECT id FROM t WHERE IF(id=1,d,h) > {low} ORDER BY id")), [["1"], ["2"]]);
     }
 
     #[test]
@@ -3621,6 +3650,46 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
+    fn a_typed_branch_is_not_a_second_read_of_its_display_text() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, g INT, y YEAR, e ENUM('x','0','abc'), i INT, mark INT)").unwrap();
+        run(&db, "INSERT INTO t VALUES(2,2,2020,'x',0,0),(5,1,0,'0',-3,0)").unwrap();
+        // Reading the selected ENUM label as a DOUBLE would fail
+        // on 'x' before the YEAR branch could update the second row.
+        run(&db, "UPDATE t SET mark=1 WHERE IF(g=1,y,e) BETWEEN i AND ''").unwrap();
+        assert_eq!(rows(&db, "SELECT id,mark FROM t ORDER BY id"), [["2","0"],["5","1"]]);
+        run(&db, "DELETE FROM t WHERE CASE WHEN g=1 THEN y ELSE e END BETWEEN i AND ''").unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM t"), [["2"]]);
+    }
+
+    #[test]
+    fn strict_conditions_report_only_reached_numeric_conversions() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE src(id INT PRIMARY KEY, s VARCHAR(20), d DATE, k DATE, n INT, y YEAR, mark INT)").unwrap();
+        run(&db, "CREATE TABLE dst(id INT PRIMARY KEY)").unwrap();
+        run(&db, "INSERT INTO src VALUES (1,'1','2024-01-01','2024-01-01',1,2024,0),(2,'x','2024-01-01','2024-05-13',5,2001,0)").unwrap();
+        for predicate in ["CONCAT(s)", "NOT CONCAT(s)", "CONCAT(s)=0", "d BETWEEN CONCAT(s) AND n",
+            "CONCAT(d) IN (k,20240101)", "y=IF(1,'x','2024-01-01')"] {
+            for write in ["DELETE FROM src", "UPDATE src SET mark=1", "INSERT INTO dst SELECT id FROM src"] {
+                let sql = format!("{write} WHERE {predicate}");
+                let err = run(&db, &sql).unwrap_err();
+                assert!(err.contains("Truncated incorrect DOUBLE"), "{sql}: {err}");
+            }
+        }
+        assert_eq!(rows(&db, "SELECT id,mark FROM src ORDER BY id"), [["1","0"],["2","0"]]);
+        assert!(rows(&db, "SELECT id FROM dst").is_empty());
+        run(&db, "UPDATE src SET mark=1 WHERE id=99 AND CONCAT(s)=0").unwrap();
+        run(&db, "UPDATE src SET mark=2 WHERE IF(id=1,CONCAT(s),0)").unwrap();
+        assert_eq!(rows(&db, "SELECT id,mark FROM src ORDER BY id"), [["1","2"],["2","0"]]);
+        // The first list member matches. The next member never asks
+        // for a numeric conversion of the day text.
+        run(&db, "INSERT INTO dst SELECT id FROM src WHERE CONCAT(d) IN (d,20240101)").unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM dst ORDER BY id"), [["1"],["2"]]);
+        run_as(&db, "UPDATE src SET mark=3 WHERE CONCAT(s)=0", &Session { database: "app".into(), lax: true, ..Default::default() }).unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM src WHERE mark=3"), [["2"]]);
+    }
+
+    #[test]
     fn mixed_probe_keeps_a_strict_day_conversion_on_both_sides() {
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY,g INT,m DATETIME,d DATE,mark INT)").unwrap();
@@ -3651,15 +3720,15 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
-    fn mixed_probe_keeps_the_packed_clock_as_text() {
+    fn extrema_keep_the_time_type_of_nullif() {
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY, h TIME)").unwrap();
         run(&db, "INSERT INTO t VALUES (1,'10:00:00')").unwrap();
         let sql = "SELECT MIN(NULLIF(DATE'2024-05-06', h)), MAX(NULLIF(DATE'2024-05-06', h)) FROM t";
         let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
         let rs = crate::query::select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).unwrap();
-        assert_eq!(rows(&db, sql), [["0", "0"]]);
-        assert!(rs.columns.iter().all(|c| matches!(c.kind, None | Some(crate::value::Kind::Text { .. }))));
+        assert_eq!(rows(&db, sql), [["00:00:00", "00:00:00"]]);
+        assert!(rs.columns.iter().all(|c| matches!(c.kind, Some(crate::value::Kind::Time { fsp: 0 }))));
         assert!(rs.rows[0].iter().all(|v| matches!(v, Value::Text(_) | Value::Bytes(_))));
     }
 
@@ -3680,13 +3749,19 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         for sql in [
             "SELECT id FROM t ORDER BY IF(g=1,DATE'2024-05-06',b),id",
             "SELECT id, DENSE_RANK() OVER (ORDER BY IF(g=1,b,TIMESTAMP'2024-05-06 00:00:00')) FROM t",
-            "SELECT id, CASE g WHEN 1 THEN i WHEN 2 THEN TIMESTAMP'2024-05-06 00:00:00' END k FROM t ORDER BY k,id",
-            "SELECT id FROM t ORDER BY CASE g WHEN 1 THEN y WHEN 2 THEN TIMESTAMP'2024-05-06 00:00:00' END DESC,id",
             "SELECT id, CASE WHEN g=1 THEN DATE'2024-05-06' WHEN id>4 THEN d ELSE b END k FROM t ORDER BY 2,id",
         ] {
             let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
             let result = crate::query::select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() });
             assert!(result.is_err_and(|e| e.contains("not supported yet")), "{sql}");
+        }
+        for (key, expected) in [
+            ("CASE g WHEN 1 THEN i WHEN 2 THEN TIMESTAMP'2024-05-06 00:00:00' END", "321"),
+            ("CASE g WHEN 1 THEN y WHEN 2 THEN TIMESTAMP'2024-05-06 00:00:00' END DESC", "213"),
+            ("CASE g WHEN 1 THEN TIME'10:11:12' WHEN 2 THEN b END", "132"),
+            ("CASE g WHEN 1 THEN b WHEN 2 THEN DATE'2024-05-06' END DESC", "231"),
+        ] {
+            assert_eq!(rows(&db, &format!("SELECT id FROM t ORDER BY {key}, id")).concat().join(""), expected);
         }
         assert_eq!(rows(&db, "SELECT id FROM t ORDER BY IF(g=1,d,b),id").len(), 3);
         assert_eq!(rows(&db, "SELECT IF(g=1,DATE'2024-05-06',b) FROM t ORDER BY id").len(), 3);
@@ -3717,7 +3792,6 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
             "DELETE FROM t WHERE id > 0 AND CASE WHEN g=1 THEN TIME'10:11:12' ELSE b END <= '7.0'",
             "SELECT id FROM t ORDER BY CASE g WHEN 1 THEN TIME'10:11:12' WHEN 2 THEN 7.00 END, id",
             "SELECT id, CASE g WHEN 1 THEN TIME'10:11:12' ELSE 7.00 END AS v FROM t ORDER BY v, id",
-            "SELECT id FROM t ORDER BY CASE g WHEN 1 THEN b WHEN 2 THEN TIME'10:11:12' END DESC, id",
             "SELECT id, DENSE_RANK() OVER (ORDER BY CASE WHEN g=1 THEN TIMESTAMP'2024-05-06 00:00:00' ELSE b END) FROM t",
         ] {
             let error = match crate::parse_script(sql).unwrap().remove(0).stmt {
@@ -3726,6 +3800,7 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
             };
             assert!(error.contains("not supported yet"), "{sql}: {error}");
         }
+        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY CASE g WHEN 1 THEN b WHEN 2 THEN TIME'10:11:12' END DESC, id"), [["2"], ["3"], ["1"]]);
         assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id").into_iter().flatten().collect::<Vec<_>>(), ["1", "2", "3"]);
     }
 

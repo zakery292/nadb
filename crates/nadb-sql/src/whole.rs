@@ -67,12 +67,9 @@ pub(super) fn unstable_order(e: &Expr, sources: &Sources) -> bool {
         }
         Expr::Case { operand: None, arms, otherwise: Some(last) } if arms.first().is_some_and(|(_, v)| day(v))
             && bits(last) && arms.iter().all(|(_, v)| matches!(of(v, sources), Of::Date | Of::DateTime(_))) => true,
-        Expr::Case { operand: Some(_), arms, otherwise: None } if arms.len() == 2 => {
-            let (_, v) = &arms[1];
-            let small = matches!(&arms[0].1, Expr::Col(q, n) if matches!(super::kind_of(sources, q.as_deref(), n),
-                Some(Kind::Year | Kind::Int { bits: 8..=32, .. })));
-            small && day(v) && matches!(of(v, sources), Of::DateTime(_)) || unstable_case(e, sources, true)
-        }
+        // Simple CASE compares the common string result on every row.
+        // The separate IF guard above still applies to a date and BIT.
+        Expr::Case { operand: Some(_), arms, otherwise: None } if arms.len() == 2 => false,
         _ => unstable_case(e, sources, true),
     }
 }
@@ -257,36 +254,32 @@ fn clock_constant(e: &Expr) -> bool {
     }
 }
 
-fn rewrite(e: &Expr, sources: &Sources) -> Expr {
-    rewrite_value(e, sources, false)
+/// NULLIF of a date literal and a TIME field takes the precision
+/// of the field for both its comparison and its result column.
+pub(super) fn literal_clock(a: &[Expr], sources: &Sources) -> Option<(String, u8)> {
+    let [Expr::Cast { e, ty }, y] = a else { return None };
+    let Expr::Lit(Lit::Str(s)) = &**e else { return None };
+    if ty.starts_with("time") || !matches!(date_kind(&a[0], sources), Some(Kind::Date | Kind::DateTime { .. })) {
+        return None;
+    }
+    if !matches!(y, Expr::Col(..)) && !matches!(y, Expr::Func(f, _) if f == crate::eval::AS_COLUMN)
+        && !matches!(y, Expr::Cast { e, .. } if matches!(**e, Expr::Lit(Lit::Null))) {
+        return None;
+    }
+    let Of::Time(fsp) = of(y, sources) else { return None };
+    Some((crate::dates::clock_of_day(s, fsp)?, fsp))
 }
 
-fn rewrite_value(e: &Expr, sources: &Sources, extremum: bool) -> Expr {
+fn rewrite(e: &Expr, sources: &Sources) -> Expr {
     let on = |x: &Expr| rewrite(x, sources);
-    if matches!(e, Expr::Func(n, _) if matches!(n.as_str(), "min" | "max")) {
-        return children(e, &|x| rewrite_value(x, sources, true));
-    }
     // (NULLIF compares as = does, a TIME with 5 or with TIME'0:0:5.000'.)
     if let Expr::Func(n, a) = e {
         if n == "nullif" && a.len() == 2 && matches!(of(&a[0], sources), Of::Date | Of::DateTime(_) | Of::Time(_)) {
             let (x, y) = (on(&a[0]), on(&a[1]));
-            // With a constant day against a TIME column MySQL caches the
-            // constant as a packed clock, also returned by NULLIF.
-            if let Expr::Cast { e, ty } = &x {
-                let column = matches!(y, Expr::Col(..)) || matches!(&y, Expr::Func(f, _) if f == crate::eval::AS_COLUMN)
-                    || matches!(&y, Expr::Cast { e, .. } if matches!(**e, Expr::Lit(Lit::Null)));
-                if column && !ty.starts_with("time") && matches!(of(&a[1], sources), Of::Time(_)) {
-                    if let Expr::Lit(Lit::Str(s)) = &**e {
-                        if let Some((packed, clock)) = crate::dates::packed_clock(s) {
-                            let clock = Expr::Cast { e: Box::new(Expr::Lit(Lit::Str(clock))), ty: "time(6)".into() };
-                            let same = Expr::Binary("=".into(), Box::new(clock), Box::new(y));
-                            // MIN and MAX materialize text even for midnight.
-                            // Comparisons still ask for the numeric clock.
-                            let value = if extremum { Lit::Str(packed.to_string()) } else { Lit::Num(packed.to_string()) };
-                            return Expr::Func("if".into(), vec![same, Expr::Lit(Lit::Null), Expr::Lit(value)]);
-                        }
-                    }
-                }
+            if let Some((t, fsp)) = literal_clock(a, sources) {
+                let clock = Expr::Cast { e: Box::new(Expr::Lit(Lit::Str(t))), ty: format!("time({fsp})") };
+                let same = Expr::Binary("=".into(), Box::new(clock.clone()), Box::new(y));
+                return Expr::Func("if".into(), vec![same, Expr::Lit(Lit::Null), clock]);
             }
             // A TIME column asks for a constant in the column's format.
             // Invalid constants warn even if the NULLIF result is only
