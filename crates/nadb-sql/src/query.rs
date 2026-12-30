@@ -2879,8 +2879,23 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                     // With a date in it: all as moments, a time as today's.
                     let k = Kind::DateTime { fsp: 6 };
                     let day = |x: Expr| if is_time(&x) { Expr::Func(crate::dates::TIME_TODAY.into(), vec![x]) } else { x };
-                    e = fit(day(e), &k)?;
-                    list = list.into_iter().map(|x| fit(day(x), &k)).collect::<Result<_, _>>()?;
+                    // A mixed IF or CASE returns a clock as text here.
+                    // Parse both the probe and list as moments, including
+                    // partial dates: 00:00:07 and 7.0 are distinct.
+                    let mixed_clock = !is_time(&e) && match &e {
+                        Expr::Func(n, a) if n == "if" => a.iter().skip(1).any(is_time),
+                        Expr::Case { arms, otherwise, .. } => arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).any(is_time),
+                        _ => false,
+                    };
+                    let moment = |x| if mixed_clock && date_kind(&x, sources).is_none() {
+                        // A strict write must still stop on invalid text.
+                        // CASE may be holding the number in its native type.
+                        let text = Expr::Cast { e: Box::new(x), ty: "char".into() };
+                        let how = if STRICT_WRITE.get() { crate::dates::STRICT } else { crate::dates::RANGE_MOMENT };
+                        Ok(Expr::Func(crate::dates::FIT.into(), vec![text, Expr::Lit(Lit::Num("6".into())), Expr::Lit(Lit::Str(how.into()))]))
+                    } else { fit(day(x), &k) };
+                    e = moment(e)?;
+                    list = list.into_iter().map(moment).collect::<Result<_, _>>()?;
                 } else {
                     // Else each as a time, whatever its type (`tm = s`
                     // compares texts): what is none is not equal.
