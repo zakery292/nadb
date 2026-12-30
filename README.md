@@ -198,7 +198,6 @@ scans at the same index before and after.
 
 - Core: election, replication, the three durability levels, the witness (receives only entries already flushed on the Peacekeeper), and amnesia-safe recovery (a data node that crashed does not vote until it has caught up, or until f+1 healthy peers have set its voting bar; a witness and a node that was stopped cleanly vote at once).
 - Simulator: random faults plus targeted scenarios (cut off the Peacekeeper; amnesia: a follower lags, another crashes with memory-only acks, the Peacekeeper is cut off; and Raft figure 8). Protocol knobs (batch size, timeouts) vary per seed.
-- **32,000 seeds pass** with log compaction and snapshots on (6,000 single-fault + 2,000 chaos for each of 2d1w/3d/4d1w/2d) on a dedicated simulation box.
 - **Planted bugs: not all are caught.** The nine written by hand (`scripts/mutants.sh`) are, two of them only in 1–2 of 1,000 seeds.
   Of 40 put in at random places of the core, the answer path and the log on 29 December 2026, 27 mattered: the tests of the
   crates and the simulator caught 20 and missed 7. One of the seven would have lost a confirmed write when the Peacekeeper
