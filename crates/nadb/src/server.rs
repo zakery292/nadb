@@ -2634,7 +2634,7 @@ fn needed(name: String, stack: usize, work: impl FnOnce() + Send + 'static) {
         .stack_size(stack)
         .spawn(move || {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
-                die(&format!("the thread {of} ended by an error (see the line above). This node stops, as it cannot work without it; the others go on"));
+                die(&format!("the thread {of} ended by an error (see the line above). This node stops, as it cannot work without it; others take over if they can"));
             }
         })
         .unwrap();
@@ -4042,8 +4042,7 @@ pub(crate) fn random_seed() -> u64 {
 }
 
 fn die(msg: &str) -> ! {
-    eprintln!("nadb: {}", msg);
-    std::process::exit(1)
+    crate::die(msg)
 }
 
 /// A frozen store view as a SQL reader (queries run over one consistent state).
@@ -5865,6 +5864,12 @@ mod count_tests {
             assert_eq!(said.contains("the thread store-flush ended by an error"), how == "error", "{said}");
             assert_eq!(said.contains("made on purpose"), how == "error", "{said}");
         }
+        // Also when it cannot say so: whoever read its stderr is gone.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "server::count_tests::a_node_stops_when_a_thread_it_needs_is_gone"])
+            .env(CHILD, "error").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        drop(child.stderr.take());
+        assert_eq!(child.wait().unwrap().code(), Some(1), "without a stderr that can be written");
     }
 
     #[test]

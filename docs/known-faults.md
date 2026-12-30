@@ -149,6 +149,7 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
 
 ## Limits
 
+- **The listeners for clients, HTTP and MySQL and the answer threads are not watched:** if an error ends one of them, the node goes on without it.
 - **Damage to the last write, together with a power cut, is not seen.** A node that finds its log
   damaged (a flipped bit, a piece missing or in the wrong place) refuses to start, so that it cannot
   help to go on without confirmed writes. One case looks like a write that was simply cut short: the
