@@ -3646,6 +3646,23 @@ fn plan_worth(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound:
 /// entries on disk, 4,000 in memory).
 const WIDE_FROM: u64 = 300_000;
 
+/// Rows of up to this many bytes are sorted in memory at once.
+const FEW: u64 = 4 << 20;
+
+/// Does the plan find so few rows that sorting them costs less than walking
+/// the table in the order asked for? (A size that is not known: as if few,
+/// the plan is by a key.)
+fn finds_few(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
+    let all = |id| rd.about(&prefix(t.id, id), &prefix_end(&prefix(t.id, id)));
+    let read: Option<u64> = merge_ranges(&p.ranges).iter().map(|(a, b)| rd.about(a, b)).sum();
+    let (Some(read), Some(rows)) = (read, all(0)) else { return true };
+    let part = match p.index.map(|i| all(t.indexes[i].id)) {
+        None => read as f64,
+        Some(index) => read as f64 / index.unwrap_or(0).max(1) as f64 * rows as f64,
+    };
+    part <= FEW as f64
+}
+
 /// Does the plan read so much of an index that the table is read sooner?
 fn too_wide(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
     let Some(ix) = p.index.map(|i| &t.indexes[i]) else { return false };
@@ -7321,7 +7338,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                 .is_some_and(|i| src.def.indexes[i].parts.iter().any(|p| p.prefix.is_some()));
             ordered = ordered_plan(&src.def, &by_col, &order, !filter.is_empty(), usual.as_ref(), rd)
                 .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
-                .or_else(|| sink.as_ref().filter(|_| !prefix).and_then(|_| ordered_plan(&src.def, &by_col, &order, true, None, rd)))
+                .or_else(|| sink.as_ref().filter(|_| !prefix && !usual.as_ref().is_some_and(|p| finds_few(&src.def, p, rd))).and_then(|_| ordered_plan(&src.def, &by_col, &order, true, None, rd)))
                 .map(|(p, back)| (p, back, w));
         }
     }

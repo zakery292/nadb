@@ -110,8 +110,12 @@ healthy `prefer`/`normal` node exists; it is never a reason to be unavailable.
   eighth of memory, at least 16 and at most 256 MiB), and an extra eighth
   of the cache for overhead. With no room left, the cache is off.
   On Linux, when resident memory exceeds seven eighths of the limit, the
-  node reduces the cache again to aim for three quarters. Reductions last
-  until restart. The check runs every quarter second. A burst between
+  node reduces the cache again to aim for three quarters. After two minutes
+  below three quarters, it raises the capacity by a thirty-second of the
+  startup capacity every 15 seconds, up to that startup capacity. This
+  also works when a burst emptied the cache. Only reads fill the extra
+  space. A missing sample or a return to three quarters restarts the wait.
+  The check runs every quarter second. A burst between
   checks or a workload larger than the limit with the cache off can still
   exhaust memory.
   See `nadb_cache_capacity_bytes` for the current limit and `nadb_cache_bytes`

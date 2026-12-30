@@ -1384,7 +1384,8 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
     sources[..movable(sources)].iter().filter_map(|s| s.on.as_ref()).for_each(|on| conjuncts(on, &mut conds));
     conds.extend(filter.iter().cloned());
     let plan = |j: usize, ctx: &mut Ctx| plan_for(&sources[j], j, &own(j, &conds, sources), sources, &none, ctx);
-    if plan(0, ctx).is_none() {
+    // (A key that finds nearly every row is not used in the end: as none.)
+    if plan_worth(&sources[0], 0, &own(0, &conds, sources), sources, &none, rd, ctx).is_none() {
         let mut best: Option<((bool, usize), usize)> = None;
         for j in 1..movable(sources) {
             if let Some(p) = plan(j, ctx).filter(|p| p.score.0 > 0 || p.score.1) {

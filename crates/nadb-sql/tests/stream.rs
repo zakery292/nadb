@@ -118,3 +118,84 @@ fn keep_buffering_when_rows_are_needed_together() {
         assert_eq!(out.rows, read(&db, sql).unwrap().rows, "{sql}");
     }
 }
+
+/// `Mem` that counts the entries read, with sizes known.
+struct Counted(Mem, std::cell::Cell<usize>);
+
+impl Reader for Counted {
+    fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+        self.1.set(self.1.get() + 1);
+        self.0.get(k)
+    }
+    fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let got = self.0.scan(s, e, limit);
+        self.1.set(self.1.get() + got.len());
+        got
+    }
+    fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
+        Some(self.0.0.range(s.to_vec()..e.to_vec()).map(|(k, v)| (k.len() + v.len()) as u64).sum())
+    }
+}
+
+/// ORDER BY the primary key may walk the table so that a large answer needs
+/// no memory, but not where an index finds a few rows: those are sorted.
+#[test]
+fn few_rows_by_an_index_are_sorted_not_looked_for_in_the_table() {
+    let mut db = Mem::default();
+    run(&mut db, "CREATE TABLE f (id INT PRIMARY KEY, a INT, s VARCHAR(9), w TEXT, KEY a(a), KEY sa(s, a))");
+    let wide = "x".repeat(3000);
+    for from in (0..4000).step_by(500) {
+        let rows: Vec<_> = (from..from + 500).map(|i| format!("({i},{},'{}','{wide}')", if i % 100 == 7 { 1 } else { 5 }, if i % 200 == 7 { "few" } else { "most" })).collect();
+        run(&mut db, &format!("INSERT INTO f VALUES {}", rows.join(",")));
+    }
+    let cat = Catalog::load(&db).unwrap();
+    let db = Counted(db, Default::default());
+    for (sql, rows, streamed) in [
+        ("SELECT id FROM f WHERE a=1 ORDER BY id", 40, true), // (the index is in that order)
+        ("SELECT id FROM f WHERE s='few' ORDER BY id", 20, false),
+        ("SELECT id FROM f WHERE s='few' AND a=1 AND w>'a' ORDER BY id DESC", 20, true),
+        ("SELECT id FROM f WHERE s IN ('few','none') AND a<=3 ORDER BY id", 20, false),
+        ("SELECT id FROM f WHERE a=5 ORDER BY id", 3960, true),
+        ("SELECT id,w FROM f WHERE s IN ('most','none') ORDER BY id", 3980, true),
+        ("SELECT id FROM f WHERE w>'a' ORDER BY id", 4000, true),
+    ] {
+        let Stmt::Select(sel) = nadb_sql::parse_script(sql).unwrap().remove(0).stmt else { panic!("{sql}") };
+        let mut out = Rows::default();
+        db.1.set(0);
+        let back = select_to(&sel, &cat, &db, &mut Ctx::default(), &session(), &mut out).unwrap();
+        assert_eq!(out.fields.is_some(), streamed, "{sql}");
+        let got: Vec<_> = if streamed { out.rows } else { back.rows };
+        assert_eq!(got, select(&sel, &cat, &db.0, &mut Ctx::default(), &session()).unwrap().rows, "{sql}");
+        assert_eq!(got.len(), rows, "{sql}");
+        assert!(rows > 100 || db.1.get() < 4 * rows, "{sql}: {} entries read", db.1.get());
+    }
+}
+
+/// A first table whose only key finds nearly every row is as good as one
+/// without a key: the join starts at the table that a key does narrow.
+#[test]
+fn a_join_does_not_start_at_a_key_that_finds_nearly_every_row() {
+    let mut db = Mem::default();
+    run(&mut db, "CREATE TABLE big (id INT PRIMARY KEY, u INT, s VARCHAR(20), KEY u(u), KEY s(s))");
+    run(&mut db, "CREATE TABLE small (id INT PRIMARY KEY, who INT, KEY who(who))");
+    for from in (0..20_000).step_by(1000) {
+        let rows: Vec<_> = (from..from + 1000).map(|i| format!("({i},{},'planned')", i % 500)).collect();
+        run(&mut db, &format!("INSERT INTO big VALUES {}", rows.join(",")));
+    }
+    let rows: Vec<_> = (0..500).map(|i| format!("({i},{})", i + 7)).collect();
+    run(&mut db, &format!("INSERT INTO small VALUES {}", rows.join(",")));
+    let cat = Catalog::load(&db).unwrap();
+    let db = Counted(db, Default::default());
+    for sql in [
+        "SELECT big.id FROM big JOIN small ON small.id=big.u WHERE small.who=9 AND big.s IN ('planned','other')",
+        "SELECT big.id FROM big JOIN small ON small.id=big.u WHERE small.who=9 AND big.s='planned' ORDER BY big.id",
+        "SELECT big.id FROM big, small WHERE small.id=big.u AND small.who=9 AND big.s='planned' ORDER BY big.id DESC LIMIT 50",
+    ] {
+        let Stmt::Select(sel) = nadb_sql::parse_script(sql).unwrap().remove(0).stmt else { panic!("{sql}") };
+        db.1.set(0);
+        let mut rows: Vec<_> = select(&sel, &cat, &db, &mut Ctx::default(), &session()).unwrap().rows.into_iter().map(|r| match r[0] { Value::Int(n) => n, ref x => panic!("{x:?}") }).collect();
+        assert!(db.1.get() < 200, "{sql}: {} entries read", db.1.get());
+        rows.sort_unstable();
+        assert_eq!(rows, (0..40).map(|i| 2 + 500 * i).collect::<Vec<_>>(), "{sql}");
+    }
+}

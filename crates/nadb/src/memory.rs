@@ -4,7 +4,7 @@
 
 use nadb_store::cache::global;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 
@@ -18,10 +18,43 @@ fn ceiling(limit: u64, pool: u64) -> u64 {
 }
 
 /// Above 7/8, evict enough to aim for 3/4. Base this on what the cache
-/// holds now, even when it is still filling. A smaller capacity sticks
-/// until restart so that the next reads cannot undo the eviction.
+/// holds now, even when it is still filling.
 fn pressure(limit: u64, rss: u64, used: u64) -> Option<u64> {
     (rss > limit - limit / 8).then(|| used.saturating_sub(rss - (limit - limit / 4)))
+}
+
+// Give repeated bursts time to show up. Even if reads immediately fill a
+// step, it is at most a quarter of the gap from 3/4 to the 7/8 trigger.
+// Growth raises the limit only. It never fetches blocks in the background.
+const QUIET: Duration = Duration::from_secs(120);
+const STEP: Duration = Duration::from_secs(15);
+
+struct Recovery {
+    ceiling: u64,
+    next: Option<Instant>,
+}
+
+impl Recovery {
+    fn new(ceiling: u64) -> Self {
+        Self { ceiling, next: None }
+    }
+
+    fn target(&mut self, now: Instant, limit: u64, rss: Option<u64>, cap: u64, used: impl FnOnce() -> u64) -> u64 {
+        let Some(rss) = rss else {
+            self.next = None;
+            return cap;
+        };
+        if rss >= limit - limit / 4 {
+            self.next = None;
+            return pressure(limit, rss, used()).unwrap_or(cap);
+        }
+        if cap >= self.ceiling || now < *self.next.get_or_insert(now + QUIET) {
+            return cap;
+        }
+        // Do not catch up in one jump after a delayed sample.
+        self.next = Some(now + STEP);
+        cap.saturating_add(self.ceiling.div_ceil(32)).min(self.ceiling)
+    }
 }
 
 fn reduce(bytes: u64) {
@@ -30,13 +63,27 @@ fn reduce(bytes: u64) {
     if bytes < before {
         cache.set_capacity(bytes);
         eprintln!("nadb: leaving room for the rest of the node, block cache reduced from {} to {} MiB", before >> 20, bytes >> 20);
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         if cache.evictions.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-            extern "C" { fn malloc_trim(pad: usize) -> i32; }
-            // Safety: ask the allocator to release free pages after eviction.
-            unsafe { malloc_trim(0); }
+            hand_back();
         }
     }
+}
+
+/// Ask the allocator to give free pages back to the system. It keeps what
+/// large answers and sorts have freed, which counts as the node's memory.
+fn hand_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" { fn malloc_trim(pad: usize) -> i32; }
+        // Safety: no arguments to get wrong, callable from any thread.
+        unsafe { malloc_trim(0); }
+    }
+}
+
+/// When the allocator may be asked again. It walks all it has and locks an
+/// arena while it does, so this stays within a twentieth of the time.
+fn ask_again(done: Instant, took: Duration) -> Instant {
+    done + (took * 19).max(Duration::from_secs(1))
 }
 
 // Walking allocator free lists can take locks in every arena. Sample
@@ -46,15 +93,42 @@ static ALLOCATOR: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 pub fn watch() {
     let Some(limit) = crate::limits::memory().map(|m| m as u64) else { return };
     reduce(ceiling(limit, crate::answer::budget() as u64));
+    let mut recovery = Recovery::new(global().capacity());
+    let mut growing = false;
+    let mut ask = Instant::now();
     if let Err(e) = crate::limits::thread("memory", crate::server::SMALL_STACK, move || loop {
         let sample = allocator();
         *ALLOCATOR.lock().unwrap() = sample;
         for _ in 0..4 {
             std::thread::sleep(Duration::from_millis(250));
-            if global().capacity() == 0 { continue; }
-            let Some(rss) = crate::sysinfo::resident() else { continue };
-            if let Some(next) = pressure(limit, rss, global().bytes()) {
+            if recovery.ceiling == 0 { continue; }
+            let cache = global();
+            let cap = cache.capacity();
+            let rss = crate::sysinfo::resident();
+            let mut next = recovery.target(Instant::now(), limit, rss, cap, || cache.bytes());
+            // The cache is given up only for memory that is really in use.
+            if next < cap {
+                let start = Instant::now();
+                if start >= ask {
+                    hand_back();
+                    let (done, now) = (Instant::now(), crate::sysinfo::resident());
+                    ask = ask_again(done, done - start);
+                    next = recovery.target(done, limit, now, cap, || cache.bytes()).min(cap);
+                    let back = rss.zip(now).map_or(0, |(before, now)| before.saturating_sub(now));
+                    eprintln!("nadb: memory near its limit, {} MiB of free memory handed back in {} ms", back >> 20, (done - start).as_millis());
+                }
+            }
+            if next < cap {
                 reduce(next);
+                growing = false;
+            } else if next > cap {
+                cache.set_capacity(next);
+                if next == recovery.ceiling {
+                    eprintln!("nadb: block cache restored to {} MiB", next >> 20);
+                } else if !growing {
+                    eprintln!("nadb: block cache growing from {} towards {} MiB", cap >> 20, recovery.ceiling >> 20);
+                }
+                growing = true;
             }
         }
     }) {
@@ -112,5 +186,90 @@ mod tests {
         assert_eq!(pressure(1024, 896, 512), None);
         assert_eq!(pressure(1024, 960, 512), Some(320));
         assert_eq!(pressure(1024, 960, 128), Some(0));
+    }
+
+    #[test]
+    fn free_memory_is_handed_back_before_the_cache_is_cut() {
+        // The figures of the node that gave up its cache: 4 GiB, 3.5 in
+        // use, 2 of them free but kept.
+        let (limit, cap, start) = (4096 * MIB, 498 * MIB, Instant::now());
+        let mut recovery = Recovery::new(2048 * MIB);
+        assert!(recovery.target(start, limit, Some(3700 * MIB), cap, || cap) < cap);
+        // Asked first, 1.7 are left, and the cache stays as it is.
+        assert_eq!(recovery.target(start, limit, Some(1700 * MIB), cap, || cap), cap);
+        // Really in use: the cache makes room.
+        assert!(recovery.target(start, limit, Some(3650 * MIB), cap, || cap) < cap);
+        // A slow answer of the allocator is asked for less often.
+        assert_eq!(ask_again(start, Duration::from_millis(3)), start + Duration::from_secs(1));
+        assert_eq!(ask_again(start, Duration::from_millis(400)), start + Duration::from_millis(7600));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn the_allocator_gives_freed_pages_back() {
+        // Small blocks on another thread's arena, every hundredth kept, so
+        // that nothing at the top of the arena can be returned by itself.
+        let kept = std::thread::spawn(|| {
+            let all: Vec<Vec<u8>> = (0..120_000).map(|_| vec![1u8; 2000]).collect();
+            all.into_iter().enumerate().filter(|(i, _)| i % 100 == 0).map(|(_, v)| v).collect::<Vec<_>>()
+        }).join().unwrap();
+        let before = crate::sysinfo::resident().unwrap();
+        hand_back();
+        let after = crate::sysinfo::resident().unwrap();
+        assert!(before > after + 100 * MIB, "{} MiB, then {}", before / MIB, after / MIB);
+        assert_eq!(kept.len(), 1200);
+    }
+
+    #[test]
+    fn restore_the_startup_capacity_after_one_burst() {
+        let start = Instant::now();
+        let max = 285 * MIB;
+        let mut recovery = Recovery::new(max);
+        let mut cap = recovery.target(start, 768 * MIB, Some(700 * MIB), max, || max);
+        assert_eq!(cap, max - 124 * MIB);
+        let mut changes = 0;
+        for sec in 1..=900 {
+            let next = recovery.target(start + Duration::from_secs(sec), 768 * MIB, Some(530 * MIB), cap, || cap);
+            assert!((cap..=max).contains(&next));
+            if next > cap {
+                assert!(sec >= 120);
+                assert!(next - cap <= max.div_ceil(32));
+                changes += 1;
+            }
+            cap = next;
+        }
+        assert_eq!(cap, max);
+        assert_eq!(changes, 14);
+    }
+
+    #[test]
+    fn bursts_and_missing_samples_interrupt_recovery() {
+        let start = Instant::now();
+        let mut recovery = Recovery::new(320);
+        let mut sample = |sec, rss, cap| recovery.target(start + Duration::from_secs(sec), 1024, rss, cap, || cap);
+        assert_eq!(sample(0, Some(960), 128), 0);
+        for sec in 1..=900 {
+            let rss = if sec % 100 == 0 { Some(768) } else { Some(640) };
+            assert_eq!(sample(sec, rss, 0), 0);
+        }
+        assert_eq!(sample(901, Some(640), 0), 0);
+        assert_eq!(sample(1020, None, 0), 0);
+        assert_eq!(sample(1021, Some(640), 0), 0);
+        assert_eq!(sample(1140, Some(640), 0), 0);
+        assert_eq!(sample(1141, Some(640), 0), 10);
+        assert_eq!(sample(1155, Some(640), 10), 10);
+        assert_eq!(sample(1156, Some(640), 10), 20);
+        assert_eq!(sample(1600, Some(640), 20), 30);
+        assert_eq!(sample(1601, Some(960), 30), 0);
+        assert_eq!(sample(1616, Some(640), 0), 0);
+    }
+
+    #[test]
+    fn disabled_cache_stays_disabled() {
+        let mut recovery = Recovery::new(0);
+        let start = Instant::now();
+        for sec in [0, 300, 600] {
+            assert_eq!(recovery.target(start + Duration::from_secs(sec), 1024, Some(0), 0, || 0), 0);
+        }
     }
 }
