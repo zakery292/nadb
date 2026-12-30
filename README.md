@@ -44,7 +44,7 @@ Please do. A fault that you can show helps more than praise.
   so that you can kill, stop, cut off or empty one. `scripts/local-cluster.sh` starts three on one machine.
 - **What counts most:** a confirmed write that is gone; an old answer after a new one; rows too many or too few, above all in an
   `UPDATE` or `DELETE`; somebody who reads or writes what they have no right to; a node that takes damaged files for good ones.
-  Then: standing still when it should go on, a crash, another answer than MySQL 8.0.
+  Then: standing still when it should go on, a crash, another answer than MySQL 9.7.4.
 - **What it promises:** `default` survives one failure, `instant` a power cut of all nodes, `fast` nothing (docs/02). With several
   failures at once say which level you wrote with.
 - **What is known** is in "Known faults" above and, with proof on both servers, in [compat/receipts](compat/receipts/README.md).

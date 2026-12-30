@@ -118,42 +118,19 @@ module.exports = [
     // (MySQL gives nadb's answer without the index, and on a table without one.)
     confirm: (sql) => sql.replace(/\bFROM ey WHERE /, 'FROM ey IGNORE INDEX (y) WHERE '),
     reason: 'YEAR 0 (0000) below a number under 1901: MySQL\'s range over the index on y leaves the row out, a scan finds it' },
-  { id: 'mysql-range-of-a-bin-char', receipt: 'mysql-between-of-a-bin-key', part: 'chars', kind: 'wrong', sql: /\bWHERE b (BETWEEN '[^']*' AND|<=) '[^']*' ORDER BY id$/,
-    when: (d) => d.lengths && d.lengths[0] > d.lengths[1],
-    // (MySQL gives nadb's answer without the index.)
-    confirm: (sql) => sql.replace(/\bFROM ch WHERE b /, 'FROM ch IGNORE INDEX (b) WHERE b '),
-    reason: "a CHAR with a _bin collation and an index, b BETWEEN 'A' AND 'a': MySQL's range misses the row 'a', which it finds itself with b = 'a' or IGNORE INDEX" },
   { id: 'mysql-keeps-first-outer-row-in-nested-with', receipt: 'mysql-keeps-first-outer-row-in-nested-with', kind: 'wrong', sql: /\(WITH \w+ AS \(SELECT \w+\.\w+( AS \w+)?\) SELECT \(SELECT /i,
     when: (d) => every(d, (c) => c.mysql === d.cells[0].mysql) && new Set(d.cells.map((c) => c.row)).size < d.rows,
     reason: 'P178: a WITH query reading the outer row, read again one subquery further in: MySQL keeps the first outer row\'s value for every row (its answer changes with the rows\' order); nadb reads each row\'s' },
-  { id: 'mysql-range-checked-before-analyze', receipt: 'mysql-range-checked-before-analyze', part: 'nesting', kind: 'wrong', sql: /\(SELECT SUM\([^]*\bFROM ns2 q1\b[^]*\bq1\.y >= q0\.x\b/,
-    when: (d) => every(d, (c) => c.mysql === null || (c.nadb !== null && Number(c.mysql) < Number(c.nadb))),
-    confirm: (sql) => sql.replace(/\bFROM ns2 q1\b/g, 'FROM ns2 q1 IGNORE INDEX (y)'),
-    reason: 'a SUM subquery over a range that hangs on the outer row, by KEY (y, x): MySQL gives NULL or too little, and the sums without the index' },
   { id: 'mysql-extreme-of-a-rounded-key', receipt: 'mysql-average-rounded-for-a-key', part: 'nesting', kind: 'wrong', sql: /\(SELECT (MIN|MAX)\((q\d)\.(\w+)\) FROM \w+ \2 WHERE \2\.\3 (?:=|[<>]=?) \(SELECT AVG\(/,
     confirm: (sql) => sql.replace(/\b(MIN|MAX)\((q\d)\.(\w+)\)/g, '$1($2.$3+0)'),
     reason: 'MAX(x) WHERE x = (SELECT AVG(x) ...) of 2.11 on an indexed INT (and < or >): MySQL looks 2 up in the index and gives 2; with COUNT(*) beside it, or IGNORE INDEX, it gives NULL itself, as nadb does' },
   { id: 'ci-column-with-bin-subquery', receipt: 'spaces-in-bin-joins', part: 'fixed-text', kind: 'wrong', sql: /WHERE s (=|IN) \(SELECT k FROM/,
     confirm: (sql) => sql.replace(/\bWHERE s /, 'WHERE CONCAT(s) '),
     reason: "a _0900_ column with an index compared with a _bin subquery: MySQL misses 'a ' for 'a' by the index and finds it without (it is the space at the end, not the case)" },
-  { id: 'mysql-null-safe-row-of-a-subquery', receipt: 'mysql-null-safe-row-of-a-subquery', part: 'syntax', kind: 'wrong', sql: /\) <=> \(SELECT /,
-    // (MySQL gives nadb's answer with the row taken apart: a <=> (SELECT x ...)
-    // AND b <=> (SELECT z ...).)
-    confirm: (sql) => sql.replace(/(?:\bROW)?\(([^()]+)\) <=> \(SELECT ([^()]+?) FROM ([^()]+)\)/g, (all, left, right, rest) => {
-      const l = left.split(',').map((x) => x.trim()), r = right.split(',').map((x) => x.trim());
-      return l.length === r.length && l.length > 1 ? `(${l.map((x, i) => `${x} <=> (SELECT ${r[i]} FROM ${rest})`).join(' AND ')})` : all;
-    }),
-    reason: "a row with a NULL <=> a row of a subquery: MySQL says 0 for (NULL, 2) <=> (SELECT x, z ...) that reads (NULL, 2), and 1 for the same two rows written out; nadb says 1 for both" },
-  { id: 'min-of-its-own-order', receipt: 'min-of-its-own-order', part: 'windows', kind: 'wrong', sql: /M(IN|AX)\((ABS\(x\)|[^()]+)\) OVER \((?:[^()]|\([^()]*\))*ORDER BY \2(?= |,|\)|$)/,
-    // (MySQL gives nadb's answer with the argument in COALESCE().)
-    confirm: (sql) => sql.replace(/\bM(IN|AX)\((ABS\(x\)|[^()]+)\) OVER \(/g, 'M$1(COALESCE($2)) OVER ('),
-    reason: 'MIN or MAX ordered by its own argument: MySQL gives NULL where the row\'s own value is NULL, though aggregates skip NULL (MIN(x+0) is right)' },
   { id: 'distinct-not-exists', receipt: 'distinct-not-exists', part: 'nesting', kind: 'wrong', sql: /^SELECT DISTINCT q0\.y, q0\.x FROM ns2 q0 WHERE (q0\.\S+ \S+ \S+ (AND|OR) )?NOT EXISTS/, when: (d) => !!d.lengths && d.lengths[0] > d.lengths[1],
     // (MySQL gives nadb's answer without the index on (y, x).)
     confirm: (sql) => sql.replace(/^SELECT DISTINCT q0\.y, q0\.x FROM ns2 q0 /, 'SELECT DISTINCT q0.y, q0.x FROM ns2 q0 IGNORE INDEX (y) '),
     reason: 'DISTINCT on the columns of an index with NOT EXISTS: MySQL loses rows, and finds them with IGNORE INDEX' },
-  { id: 'mysql-between-of-a-bin-key', receipt: 'mysql-between-of-a-bin-key', part: 'ends', kind: 'wrong', sql: /\bb BETWEEN 'X' AND 'x'/, confirm: (q) => q.replace(/\bb BETWEEN/g, 'CONCAT(b) BETWEEN'),
-    reason: "b BETWEEN 'X' AND 'x' on an indexed _bin column: MySQL misses the rows with 'x', and finds them without the index" },
   { id: 'mysql-min-with-null-range', receipt: 'mysql-min-with-null-range', part: 'ends', kind: 'wrong', sql: /\bMIN\(v\)[^]*\bv IS NULL\b/, confirm: (q) => q.replace(/\bMIN\(v\)/g, 'MIN(v + 0)'),
     reason: 'MIN(v) by an index with WHERE v IS NULL OR ...: MySQL gives NULL for groups that have values, and the least value for MIN(v + 0)' },
   { id: 'whole-key-with-average', receipt: 'mysql-average-rounded-for-a-key', part: 'nesting', kind: 'wrong', sql: /\bid = \(SELECT AVG\(/, when: (d) => !!d.lengths && d.lengths[0] < d.lengths[1],
@@ -174,11 +151,6 @@ module.exports = [
     reason: 'one transaction sees a value of a unique key in two rows: MySQL finds both in a scan or a range, and only the older one by u=10 (docs/10)' },
   { id: 'key-equals-average', receipt: 'mysql-average-rounded-for-a-key', part: 'nesting', kind: 'wrong', sql: /\(SELECT MIN\((\w+)\.(id|x)\) FROM \w+ \1 WHERE [^]*\b\1\.x = \(SELECT AVG\(/, confirm: (q) => q.replace(/(\w+\.x) = \(SELECT AVG\(/g, '$1 + 0 = (SELECT AVG('),
     reason: 'an indexed INT compared with the AVG of a subquery: MySQL rounds 2.6667 to 3 and finds that; with 2.6667 written out, or without the index, it finds nothing' },
-  { id: 'json-last-digit', receipt: 'json-last-digit', part: 'jsondocs', kind: 'wrong', when: (d) => every(d, (c) => nearly(c.nadb, c.mysql)),
-    reason: 'the last digit of a double in a JSON document: MySQL reads 25e119 as 2.4999999999999998e120' },
-  { id: 'mysql-time-in-constants', receipt: 'mysql-time-in-constants', part: 'fixed-times', kind: 'wrong', sql: /WHERE (tm|t3) IN \(('[^']*'|NULL)(,('[^']*'|NULL))+\)/,
-    confirm: (sql) => sql.replace(/(tm|t3) IN \(([^)]*)\)/, (_, c, l) => `(${l.split(',').map((x) => `${c}=${x}`).join(' OR ')})`),
-    reason: "TIME IN constants of which one is no time, or NULL: MySQL finds none of them, each with = it does, as nadb" },
   { id: 'time-between-no-time', receipt: 'time-between-no-time', part: 'fixed-times', kind: 'wrong', sql: /WHERE tm BETWEEN ('nope'|s) AND/, confirm: (sql) => sql.replace(/tm BETWEEN (\S+) AND/, 'tm >= $1 AND tm <='),
     reason: 'TIME BETWEEN with a bound that is no time: MySQL finds rows that it does not find with >= AND <=' },
   { id: 'latin1-variable-in-like', receipt: 'latin1-variable-in-like', part: 'fixed-text', kind: 'wrong', sql: /^SELECT id FROM lk WHERE [abm] (LIKE @e|BETWEEN @e AND @e) ORDER BY id$/, mysql: /^0 rows/,
@@ -364,7 +336,6 @@ module.exports = [
   { id: 'variable-of-a-quotient', open: true, part: 'presets', kind: ['wrong', 'code', 'accepted', 'refused', 'type', 'digits'], sql: /; prepare SET @a = 1 \/ 3;/, when: (d) => every(d, (c) => c.column === 'a'), reason: 'SET @a = 1/3 keeps the four digits that are shown, MySQL nine' },
   { id: 'no-date-beside-a-date', open: true, receipt: 'prepared-no-date-beside-a-date', part: 'between', kind: ['wrong', 'type'], sql: /^its table .*\b[dt] [=<] \?.* -- with (""|"6"|"7x"|"b-7"|6|1\.5)(;|$)/, when: (d) => /^ok/.test(d.nadb) || every(d, (c) => c.nadb === null && /^[01]$/.test(c.mysql)),
     reason: 'after a change of its table a value that is no date is NULL beside a date, in MySQL smaller than every date' },
-  { id: 'prepared-times-in-a-list', open: true, receipt: 'prepared-times-in-a-list', part: 'between', kind: 'wrong', sql: /(WHERE|\() ?h (NOT )?IN \(\?, \?\)/, reason: 'h IN (?, ?) beside a TIME finds times that MySQL does not' },
   { id: 'between-with-null', open: true, receipt: 'between-with-null', part: 'between', kind: 'wrong', sql: /[dthif] (NOT )?BETWEEN \? AND \?\)?( ORDER BY id)? -- with (null and|.* and null)/, reason: 'x NOT BETWEEN NULL AND y is always NULL; it is true where x is above y' },
   { id: 'prepared-decimal-as-text', open: true, receipt: 'prepared-decimal-stored-as-text', part: 'between', kind: ['wrong', 'type', 'digits'], sql: /COALESCE|IF|CASE|LEAST/, when: (d) => /^x decimal\(\d+\)$/.test(d.nadb) && /^x decimal\(\d+\)$/.test(d.mysql) || every(d, (c) => c.nadb != null && c.mysql != null && /\.\d*0{20,}\|?$/.test(c.nadb.length > c.mysql.length ? c.nadb : c.mysql) && parseFloat(c.nadb) === parseFloat(c.mysql)),
     reason: 'a prepared DECIMAL has 30 digits after the point, also as a text, or, after PREPARE, too few' },

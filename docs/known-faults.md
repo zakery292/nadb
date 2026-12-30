@@ -284,8 +284,8 @@ What the tools compared before adding whole-table reads
 - **`nadb restore` can leave you without the old table.** A file drops a table and makes it again; if the new one is
   refused only because of a foreign key to a table that is not there, the old one is gone already. The import ends with an
   error and names the table (NOT CREATED). MySQL's client does the same. Load into an empty database, or keep a backup.
-- **41 faults that we know are listed with their proof** in [compat/receipts](../compat/receipts/README.md),
-  beside MySQL's own answers. That list is as long as what we have asked so far, not as what there is.
+- **42 faults that we know are listed with their proof** in [compat/receipts](../compat/receipts/README.md),
+  beside the answers of MySQL 9.7.4. That list is as long as what we have asked so far, not as what there is.
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
   without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. In work; see
@@ -501,9 +501,10 @@ These faults affect 0.1.0. Check rows already written or deleted. Upgrading cann
   The same [regression cases](../compat/fixed/mixed.sql) cover the individual
   comparisons in CASE, temporal bounds and the values left after UPDATE.
 - **The type of an unselected branch could change which rows matched.** Given `2024-5-6`,
-  [IF with a DECIMAL](../compat/receipts/prepared-date-text-for-a-decimal.md) now compares
-  the leading numbers of both date texts. [COALESCE with a number and a text](../compat/receipts/number-as-a-time.md)
-  yields text even for the numeric alternative, so extracting minutes from an oversized time gives 59.
+  [IF with a DECIMAL](../compat/receipts/steps.md#prepared-date-text-for-a-decimal) now compares
+  the leading numbers of both date texts. [COALESCE with a number and a text](../compat/receipts/steps.md#number-as-a-time)
+  yields text even for the numeric alternative, so extracting minutes from an oversized time gives 59, as in MySQL 8;
+  MySQL 9.7.4 gives 0, which makes it an open fault again.
 - **A prepared range with a text column and a date column could take the wrong rows.**
   In 0.1.0, `DELETE FROM t WHERE NOT (? BETWEEN name AND day)` could take too many or too few rows.
   The repair compares moments or numbers according to the third operand. The tests

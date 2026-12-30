@@ -1,12 +1,12 @@
 #!/bin/bash
 # The MySQL servers nadb is measured against, as compat/mysql-versions.json pins them: throwaway, in memory, root
 # without a password, 127.0.0.1 only.
-#   scripts/mysql-refs.sh start [FIRST_PORT] | stop [FIRST_PORT]
+#   scripts/mysql-refs.sh start [FIRST_PORT [target]] | stop [FIRST_PORT]     (target: that one alone)
 # FIRST_PORT: 3306, 3307 and 3308 if left out. A server that is not exactly the pinned version ends it with 2.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-list() { node -e 'for (const v of require("./compat/mysql-versions.json")) console.log(v.version, v.port - 3306 + Number(process.argv[1]), v.image)' "$1"; }
-first=${2:-3306}
+list() { node -e 'for (const v of require("./compat/mysql-versions.json")) if (!process.argv[2] || v.role === process.argv[2]) console.log(v.version, v.port - 3306 + Number(process.argv[1]), v.image)' "$1" $only; }
+first=${2:-3306} only=${3:-}
 case ${1:-} in
   start)
     list "$first" | while read -r version port image; do

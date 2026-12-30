@@ -44,14 +44,13 @@ jobs:
             echo "ok: 500 seeds $how"
           done
 
-  # Three nodes and the MySQL 8 that GitHub's machine brings, asked the same.
+  # Three nodes and the MySQL that nadb is measured by (compat/mysql-versions.json), asked the same.
   beside-mysql:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: never
       MYSQL_USER: root
-      MYSQL_PWD: root # of GitHub's throwaway machine
       NADB_CLUSTER: 0=D@127.0.0.1:21000:21010,1=D@127.0.0.1:21001:21011,2=W@127.0.0.1:21002:21012
     steps:
       - name: The source of this commit
@@ -66,15 +65,14 @@ jobs:
         run: |
           cargo build --release --locked -p nadb
           (cd compat && npm ci --ignore-scripts --no-audit --no-fund)
-          sudo systemctl start mysql && mysql -h127.0.0.1 -uroot -e "RENAME USER root@localhost TO root@'%'" # the receipts name root@%
-          mysql -h127.0.0.1 -uroot -e 'SELECT VERSION(), CURRENT_USER()' # with TLS, so that the driver can log in without it after this
+          scripts/mysql-refs.sh start 3306 target
           for i in 0 1 2; do
             [ $i = 2 ] || port="--mysql 127.0.0.1:2102$i"
             nohup target/release/nadb serve --new-cluster --id $i --dir data/$i $port > node$i.log 2>&1 &
             port=
           done
-          for t in $(seq 60); do MYSQL_PWD= mysql --ssl-mode=DISABLED -h127.0.0.1 -P21020 -uroot -e 'SELECT 1' > /dev/null 2>&1 && break; sleep 1; done
-          MYSQL_PWD= mysql --ssl-mode=DISABLED -h127.0.0.1 -P21020 -uroot -e 'SELECT VERSION()' || { tail -n 20 node*.log; exit 1; }
+          for t in $(seq 60); do mysql --ssl-mode=DISABLED -h127.0.0.1 -P21020 -uroot -e 'SELECT 1' > /dev/null 2>&1 && break; sleep 1; done
+          mysql --ssl-mode=DISABLED -h127.0.0.1 -P21020 -uroot -e 'SELECT VERSION()' || { tail -n 20 node*.log; exit 1; }
 
       - name: Time zones by name, on both (a receipt needs them)
         run: |
@@ -98,5 +96,5 @@ jobs:
       - name: Transfers against a ledger, on nadb and on MySQL
         if: ${{ !cancelled() && steps.up.outcome == 'success' }}
         run: |
-          MYSQL_PWD= node compat/bank.js 127.0.0.1:21020,127.0.0.1:21021
-          NADB_PWD=root node compat/bank.js 127.0.0.1:3306
+          node compat/bank.js 127.0.0.1:21020,127.0.0.1:21021
+          node compat/bank.js 127.0.0.1:3306

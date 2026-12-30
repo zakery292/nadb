@@ -16,6 +16,7 @@ const fs = require('fs'), path = require('path'), mysql = require('mysql2/promis
 const cases = require('./receipts/cases.js'), dir = path.join(__dirname, 'receipts');
 const args = process.argv.slice(2), opt = (n) => { const i = args.indexOf(n); return i < 0 ? null : args[i + 1]; };
 const at = (a, user, password) => { const [host, port] = (a || '').split(':'); return { host, port: Number(port), user: user || 'root', password: password || '', dateStrings: true, supportBigNumbers: true, bigNumberStrings: true, jsonStrings: true }; };
+const target = require('./mysql-versions.json')[0].version;
 const DB = opt('--db') || 'nadb_receipt';
 if (!/^\w+$/.test(DB)) { console.error('--db is a plain name: letters, digits, _'); process.exit(2); }
 const servers = { nadb: at(args[0], process.env.NADB_USER, process.env.NADB_PWD), mysql: at(args[1], process.env.MYSQL_USER, process.env.MYSQL_PWD) };
@@ -102,10 +103,26 @@ function* planted(one, got) {
 }
 // One line for each receipt: the step that tells them apart, or the last one.
 function table(found) {
-  return '| What | Result | The step that shows it | nadb | MySQL | Last proven (UTC) |\n|---|---|---|---|---|---|\n' + found.map(([name, one, got, link]) => {
+  return '| What | Result | The step that shows it | nadb | MySQL |\n|---|---|---|---|---|\n' + found.map(([name, one, got, link]) => {
     const absent = faults(one, got).absent, apart = got.nadb.findIndex((x, i) => brief(x) !== brief(got.mysql[i])), i = one.show ? one.show - 1 : apart < 0 ? one.steps.length - 1 : apart, [, a, b] = one.steps[i];
-    return `| ${link ? `[${one.title}](${name}.md)` : one.title} | ${absent ? 'the same on both here: MySQL is wrong in other builds only' : whose(one)} | \`${cell(sent(a, b))}\` | ${cell(got.nadb[i])} | ${cell(got.mysql[i])} | ${got.made.slice(0, 16).replace('T', ' ')}, MySQL ${got.version || got.mysql_version} |`;
+    return `| ${link ? `[${one.title}](steps.md#${name})` : one.title} | ${absent ? 'the same on both here: MySQL is wrong in other builds only' : whose(one)} | \`${cell(sent(a, b))}\` | ${cell(got.nadb[i])} | ${cell(got.mysql[i])} |`;
   }).join('\n') + '\n';
+}
+/// The page of all receipts: what is open first, what is alike last.
+function overview(all) {
+  const part = (title, text, of) => { const some = all.filter(([, one]) => of(one)); return some.length ? `## ${title}: ${some.length}\n\n${text}\n\n${table(some)}\n` : ''; };
+  const built = [...new Set(all.map(([, , got]) => `MySQL ${got.mysql_version}, nadb built from ${got.nadb_built_from}`))], days = all.map(([, , got]) => got.made).sort();
+  return '# nadb beside MySQL: the receipts\n\nEach line was run on both databases by `compat/receipts.js`; nobody typed the answers. A line opens every step of its run.\n\n' +
+    `Measured ${days[0].slice(0, 10)}${days[0].slice(0, 10) === days.at(-1).slice(0, 10) ? '' : ' to ' + days.at(-1).slice(0, 10)}: ${built.join('; ')}. They are asked again every night, and the run fails if an answer has changed:\n[![tests](https://github.com/zakery292/nadb/actions/workflows/tests.yml/badge.svg)](https://github.com/zakery292/nadb/actions/workflows/tests.yml)\n\n` +
+    part('Faults of nadb, open', 'nadb answers otherwise than MySQL, and MySQL is right.', (o) => o.claim === 'differs' && !o.wrong) +
+    part('MySQL is wrong', 'Each names a step in which MySQL itself gives the answer nadb gives.', (o) => o.wrong === 'mysql') +
+    part('Either is allowed', 'Each names a step in which MySQL gives the other answer itself.', (o) => o.wrong === 'neither') +
+    part('The same on both', 'Asked because somebody doubted it, or because it was once a fault.', (o) => o.claim === 'same');
+}
+function steps([name, one, got]) {
+  const { differ } = faults(one, got);
+  return `<a id="${name}"></a>\n## ${one.title}\n\n${one.why}\n\n**Claim: ${whose(one)}.** Steps that differ: ${differ.join(', ') || 'none'}.${(one.itself || []).map(([i, j]) => ` MySQL itself gives nadb's answer of step ${i} in step ${j}.`).join('')}\n\n` +
+    '| | Session | Sent | nadb | MySQL |\n|---|---|---|---|---|\n' + one.steps.map(([s, a, b], i) => `| ${i + 1} | ${s} | \`${cell(sent(a, b))}\` | ${cell(got.nadb[i])} | ${cell(got.mysql[i])} |`).join('\n') + '\n' + (one.docs ? `\nMySQL's manual: ${one.docs}\n` : '');
 }
 const sent = (a, b) => (a.startsWith('execute ') ? a + ' ' + JSON.stringify(b) : a + (b ? ': ' + b : ''));
 const cell = (t) => t.replace(/\|/g, '\\|').replace(/\n/g, ' ');
@@ -114,11 +131,11 @@ module.exports = { faults, planted };
 if (require.main === module) (async () => {
   const version = {};
   for (const s of ['nadb', 'mysql']) { const c = await mysql.createConnection(servers[s]); version[s] = (await c.query('SELECT VERSION() v'))[0][0].v; c.destroy(); }
-  if (/nadb/i.test(version.mysql) || !/^[89]\./.test(version.mysql)) throw new Error('the second server is no MySQL 8 or 9: ' + version.mysql);
+  if (/nadb/i.test(version.mysql) || version.mysql !== target) throw new Error(`the second server is not MySQL ${target}, the target: ${version.mysql}`);
   let bad = 0, spoiled = 0, unseen = 0;
   const only = opt('--only') && opt('--only').split(',');
   for (const n of only || []) if (!cases[n]) throw new Error('no such case: ' + n);
-  const seen = [];
+  const seen = [], answers = path.join(dir, 'answers.json'), onFile = fs.existsSync(answers) ? JSON.parse(fs.readFileSync(answers)) : {};
   for (const [name, one] of Object.entries(cases)) {
     if (only && !only.includes(name)) continue;
     const got = { nadb: await run('nadb', one), mysql: await run('mysql', one) };
@@ -127,26 +144,24 @@ if (require.main === module) (async () => {
     if (absent) console.log(`NOT SEEN HERE ${name}: MySQL ${version.mysql} answers right, as nadb. ${one.builds}`);
     if (out.length) { bad++; for (const o of out) console.log(`CLAIM IS FALSE ${name}: ${o}`); one.steps.forEach(([s, a, b], i) => console.log(`  ${i + 1} ${s} ${sent(a, b)}\n      nadb   ${got.nadb[i]}\n      mysql  ${got.mysql[i]}`)); }
     if (args.includes('--plant') && !out.length) for (const [what, o, g] of planted(one, got)) { spoiled++; if (!faults(o, g).out.length) { unseen++; bad++; console.log(`NOT NOTICED ${name}: ${what}`); } }
-    const file = path.join(dir, name + '.json'), page = path.join(dir, name + '.md');
     if (opt('--write')) {
       if (absent) { bad++; console.log('NOT WRITTEN', name); }
       if (out.length || absent) continue;
-      const how = { nadb_built_from: opt('--write'), mysql_version: version.mysql, made: new Date().toISOString().slice(0, 16) + 'Z' };
-      fs.writeFileSync(file, JSON.stringify({ claim: one.claim, ...how, steps: one.steps, ...got }, null, 1) + '\n');
-      fs.writeFileSync(page, `# ${one.title}\n\n${one.why}\n\n**Claim: ${whose(one)}.** Steps that differ: ${differ.join(', ') || 'none'}.${(one.itself || []).map(([i, j]) => ` MySQL itself gives nadb's answer of step ${i} in step ${j}.`).join('')}\n\nMySQL ${how.mysql_version}, nadb built from ${how.nadb_built_from}, ${how.made}. Made by \`compat/receipts.js\`, not by hand.\n\n` +
-        '| | Session | Sent | nadb | MySQL |\n|---|---|---|---|---|\n' + one.steps.map(([s, a, b], i) => `| ${i + 1} | ${s} | \`${cell(sent(a, b))}\` | ${cell(got.nadb[i])} | ${cell(got.mysql[i])} |`).join('\n') + '\n' + (one.docs ? `\nMySQL's manual: ${one.docs}\n` : "\nWe have not found this in MySQL's manual; the proof is the run above.\n"));
+      onFile[name] = { claim: one.claim, nadb_built_from: opt('--write'), mysql_version: version.mysql, made: new Date().toISOString().slice(0, 16) + 'Z', steps: one.steps, ...got };
       console.log('written ', name);
     } else {
-      if (!fs.existsSync(file)) { bad++; console.log('NO RECEIPT', name); continue; }
-      const was = JSON.parse(fs.readFileSync(file)); let ok = JSON.stringify(was.steps) === JSON.stringify(one.steps);
+      if (!onFile[name]) { bad++; console.log('NO RECEIPT', name); continue; }
+      const was = onFile[name]; let ok = JSON.stringify(was.steps) === JSON.stringify(one.steps);
       if (!ok) console.log('THE CASE CHANGED since its receipt', name);
       for (const s of ['nadb', 'mysql']) got[s].forEach((x, i) => { if (brief(x) !== brief(was[s][i] || '') && !(absent && s === 'mysql' && one.itself.some(([k]) => k === i + 1))) { ok = false; console.log(`CHANGED ${name}, step ${i + 1}, ${s}: was ${was[s][i]}, is ${x}`); } });
       if (ok) console.log('ok      ', name + (one.builds && !absent ? ' (seen here)' : '')); else bad++;
     }
   }
   if (opt('--write')) {
-    const all = Object.entries(cases).filter(([n]) => fs.existsSync(path.join(dir, n + '.json'))).map(([n, one]) => [n, one, JSON.parse(fs.readFileSync(path.join(dir, n + '.json'))), true]);
-    fs.writeFileSync(path.join(dir, 'README.md'), '# nadb beside MySQL: the receipts\n\nEach line was run on both databases by `compat/receipts.js`; nobody typed the answers. A line opens every step of its run.\n\nThe times are those of the answers on file. They are asked again every night on GitHub, with its own MySQL, and the run fails if one has changed:\n[![tests](https://github.com/zakery292/nadb/actions/workflows/tests.yml/badge.svg)](https://github.com/zakery292/nadb/actions/workflows/tests.yml) (the newest run there has this table with its own times).\n\n' + table(all));
+    const all = Object.keys(cases).filter((n) => onFile[n]).map((n) => [n, cases[n], onFile[n], true]);
+    fs.writeFileSync(answers, JSON.stringify(Object.fromEntries(all.map(([n, , got]) => [n, got])), null, 1) + '\n');
+    fs.writeFileSync(path.join(dir, 'README.md'), overview(all));
+    fs.writeFileSync(path.join(dir, 'steps.md'), '# The receipts, step by step\n\nMade by `compat/receipts.js`, not by hand. The overview: [README.md](README.md).\n\n' + all.map(steps).join('\n'));
   }
   if (args.includes('--plant')) console.log(`${spoiled} claims or answers made untrue on purpose, ${unseen} of them not noticed`);
   // On GitHub: the same table on the page of the run, with the answers of that run.

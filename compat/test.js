@@ -182,16 +182,19 @@ test('a seed makes the same statements again', () => {
 });
 
 test('what is excused has a receipt that says so', () => {
-  const file = (n, e) => path.join(__dirname, 'receipts', n + e);
+  const onFile = JSON.parse(fs.readFileSync(path.join(__dirname, 'receipts', 'answers.json'))), steps = fs.readFileSync(path.join(__dirname, 'receipts', 'steps.md'), 'utf8');
   for (const k of known) {
     const one = cases[k.receipt];
-    if (k.receipt) assert.ok(one && fs.existsSync(file(k.receipt, '.json')) && fs.existsSync(file(k.receipt, '.md')), `${k.id}: no receipt ${k.receipt}`);
+    if (k.receipt) assert.ok(one && onFile[k.receipt] && steps.includes(`<a id="${k.receipt}"></a>`), `${k.id}: no receipt ${k.receipt}`);
     if (k.open) assert.ok(!one || (one.claim === 'differs' && !one.wrong), `${k.id} is a fault, its receipt says otherwise`);
     else assert.ok(one && one.claim === 'differs' && one.wrong && one.itself.length, `${k.id} is excused without a receipt where MySQL itself gives nadb's answer`);
   }
-  const onFile = fs.readdirSync(path.join(__dirname, 'receipts')).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5));
-  assert.deepEqual(onFile.sort(), Object.keys(cases).sort());
-  for (const n of onFile) { const was = JSON.parse(fs.readFileSync(file(n, '.json'))); assert.deepEqual(faults(cases[n], was).out, [], n); assert.deepEqual(was.steps, JSON.parse(JSON.stringify(cases[n].steps)), n); }
+  assert.deepEqual(Object.keys(onFile), Object.keys(cases));
+  const target = require('./mysql-versions.json')[0].version;
+  for (const [n, was] of Object.entries(onFile)) {
+    assert.equal(was.mysql_version, target, n);
+    assert.deepEqual(faults(cases[n], was).out, [], n); assert.deepEqual(was.steps, JSON.parse(JSON.stringify(cases[n].steps)), n);
+  }
 });
 
 test('a claim that the answers do not bear out is noticed', () => {
@@ -637,10 +640,10 @@ test('scripted writes check the rows on an equal packet', async () => {
 const readBt = 'SELECT * FROM bt ORDER BY id';
 const bt = o => ({ names: ['id', 'h', 'o'], types: ['int', 'time', 'text'], rows: [[1, '01:02:03', o]] });
 for (const [condition, rule] of [
-  ['h IN (?, ?) -- with 10203 and 5:00', 'prepared-times-in-a-list'],
+  ['h NOT BETWEEN ? AND ? -- with 5:00 and null', 'between-with-null'],
   ['h NOT BETWEEN ? AND ? -- with null and 5:00', 'between-with-null'],
 ]) {
-  test('a changed o after UPDATE is independent of ' + rule, async () => {
+  test(`a changed o after UPDATE ... ${condition} is independent of ${rule}`, async () => {
     const t = new Tally({ name: 'between' }, { json: true });
     const write = "UPDATE bt SET o='x' WHERE " + condition;
     await t.judge(write, { done: 'ok 0' }, { done: 'ok 1' }, '0.0');
@@ -683,8 +686,8 @@ test('a planted ordinary answer reports the matching rule separately', async () 
   const { exitCode } = require('./compare');
   const t = new Tally({ name: 'between' }, { plant: true });
   const r = { chance: () => true, one: (...f) => f[0]() };
-  await t.judge('SELECT id FROM bt WHERE h IN (?, ?)', rows([[1]]), rows([[1]]), '0.0', r);
-  assert.equal(t.excused[0].id, 'prepared-times-in-a-list');
+  await t.judge('SELECT id FROM bt WHERE h NOT BETWEEN ? AND ? -- with null and 5:00', rows([[1]]), rows([[1]]), '0.0', r);
+  assert.equal(t.excused[0].id, 'between-with-null');
   assert.ok(!t.excused[0].read);
   assert.equal(exitCode([t], true), 0);
   t.missed.push({ what: 'one cell' });

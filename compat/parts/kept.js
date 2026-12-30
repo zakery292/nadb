@@ -67,7 +67,7 @@ async function one(round, { tally, opt, random, open }) {
     // (Strict, a write is refused or not by which rows the plan looks at.)
     await both(c, "SET sql_mode = ''");
     // (With it a number given for a text in a UNION is compared as a text, on
-    // the table itself as a number: compat/receipts/number-through-a-union.md.)
+    // the table itself as a number: compat/receipts/steps.md.)
     await c[1].ask("SET optimizer_switch = 'derived_condition_pushdown=off'");
     const kept = r.times(6, () => ({ sql: r.pick(kinds)(), said: [] }));
     let n = 0;

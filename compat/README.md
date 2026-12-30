@@ -88,7 +88,7 @@ target moves, nadb goes red, and is repaired.
 `mysql-versions.json` pins the exact versions, `scripts/mysql-refs.sh start` starts them. `not-worse.js`, `value-order.js` and
 `oneof-check.js` take the target's port alone, or all three (`3306,3307,3308`); `scorecard.js` makes the scoreboard. It is made every
 night on `main` and for each finished repair (`.github/workflows/check.yml`), and a release needs a green run for its very commit.
-Where the target contradicts itself: [inconsistent.md](inconsistent.md). The receipts on file are still those of MySQL 8.0.
+Where the target contradicts itself: [inconsistent.md](inconsistent.md).
 
 ## compare.js
 
@@ -174,7 +174,7 @@ For `joinwrites/502/204.1`, MySQL can match 16 rows and change either
 join order on MySQL and rolls it back. A changed count is allowed only
 if the two complete replies match those two measurements and the numbers
 of matched rows agree. The subsequent table reads still stand on their
-own. See the [receipt](receipts/joined-update-reads-own-write.md).
+own. See the [receipt](receipts/steps.md#joined-update-reads-own-write).
 
 What it cannot see: a statement both refuse, a mistake both make, and whatever
 no part asks about.
@@ -301,8 +301,9 @@ so it needs an administrator on both: `NADB_USER`, `NADB_PWD`, `MYSQL_USER`,
 
 **Who says "MySQL does the same" or "MySQL is wrong there" puts a receipt into `receipts/`, in the same commit.** Without one it
 counts as a fault of nadb. Add the case to `receipts/cases.js`, run `node receipts.js NADB MYSQL --write "what nadb was built from"`,
-and add the two files it makes. They hold what was sent, what each server answered, and MySQL's version; nobody types them. GitHub runs all
-of them again every night, on its own MySQL, and fails if either server answers otherwise.
+with the target MySQL as the second server, and add the three files it changes: `README.md` (the overview, open faults first), `steps.md`
+(every step, with both answers) and `answers.json` (the same for the machine). Nobody types them. GitHub runs all of them again every
+night and fails if either server answers otherwise. A case that is no difference any more becomes `same`: it stays as a check.
 
 A case claims one of four things, and the run has to bear it out:
 

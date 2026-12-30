@@ -56,7 +56,7 @@ async function main() {
   if (opt.list) {
     for (const p of parts) console.log(`${p.name.padEnd(12)} ${p.about}`);
     console.log('\nKnown differences:');
-    for (const k of known) console.log(`  ${whose(k)} ${k.id}: ${k.reason}${k.receipt ? ` [receipts/${k.receipt}.md]` : ''}`);
+    for (const k of known) console.log(`  ${whose(k)} ${k.id}: ${k.reason}${k.receipt ? ` [receipts/steps.md#${k.receipt}]` : ''}`);
     return 0;
   }
   const nadb = words[0] || process.env.NADB, mysql = words[1] || process.env.MYSQL;
