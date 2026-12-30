@@ -1,0 +1,33 @@
+{
+  "reason": "A date bound beside a TIME column is no time, and a strict UPDATE or DELETE refuses it (1292, crates/nadb-sql/src/bound.rs). After ALTER of its table MySQL runs this DELETE; 0.1.0 ran it too and left a row that MySQL deletes. Nothing is deleted now. Only these exact histories and answers qualify.",
+  "cases": [
+    "strict | NOT (m >= ?) | b1 | own | day: public 2367, mysql 367, new E1292",
+    "strict | NOT (m >= ?) | b15 | own | day: public 2367, mysql 367, new E1292",
+    "strict | NOT (m >= ?) | bday | own | day: public 2367, mysql 367, new E1292",
+    "strict | NOT (m >= ?) | big | own | day: public 2367, mysql 367, new E1292",
+    "strict | NOT (m >= ?) | bx | own | day: public 2367, mysql 367, new E1292",
+    "strict | NOT (m >= ?) | d15 | own | day: public 2367, mysql 367, new E1292",
+    "strict | NOT (m >= ?) | date | own | day: public 2367, mysql 367, new E1292",
+    "strict | NOT (m >= ?) | day | own | day: public 2367, mysql 367, new E1292",
+    "strict | NOT (m >= ?) | empty | own | day: public 2367, mysql 367, new E1292",
+    "strict | NOT (m >= ?) | i1 | own | day: public 2367, mysql 367, new E1292",
+    "strict | NOT (m >= ?) | neg | own | day: public 2367, mysql 367, new E1292",
+    "strict | NOT (m >= ?) | nul | own | day: public 2367, mysql 367, new E1292",
+    "strict | NOT (m >= ?) | one | own | day: public 2367, mysql 367, new E1292",
+    "strict | NOT (m >= ?) | x | own | day: public 2367, mysql 367, new E1292",
+    "strict | m < ? | b1 | own | day: public 2367, mysql 367, new E1292",
+    "strict | m < ? | b15 | own | day: public 2367, mysql 367, new E1292",
+    "strict | m < ? | bday | own | day: public 2367, mysql 367, new E1292",
+    "strict | m < ? | big | own | day: public 2367, mysql 367, new E1292",
+    "strict | m < ? | bx | own | day: public 2367, mysql 367, new E1292",
+    "strict | m < ? | d15 | own | day: public 2367, mysql 367, new E1292",
+    "strict | m < ? | date | own | day: public 2367, mysql 367, new E1292",
+    "strict | m < ? | day | own | day: public 2367, mysql 367, new E1292",
+    "strict | m < ? | empty | own | day: public 2367, mysql 367, new E1292",
+    "strict | m < ? | i1 | own | day: public 2367, mysql 367, new E1292",
+    "strict | m < ? | neg | own | day: public 2367, mysql 367, new E1292",
+    "strict | m < ? | nul | own | day: public 2367, mysql 367, new E1292",
+    "strict | m < ? | one | own | day: public 2367, mysql 367, new E1292",
+    "strict | m < ? | x | own | day: public 2367, mysql 367, new E1292"
+  ]
+}

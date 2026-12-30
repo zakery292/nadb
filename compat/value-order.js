@@ -7,7 +7,8 @@
 // to be 0: rows that the new version deletes, and the old one and MySQL keep.
 // newWorse also counts refusals and under-deletes where public matched MySQL.
 // Exit code: 0 no unlisted regression, 1 worse, 2 not measured.
-// VALUE_ORDER_ALLOW=0.1.0 opts in to the named refusals in value-order-0.1.0.json.
+// VALUE_ORDER_ALLOW=0.1.0 or =bound opts in to the named refusals in
+// value-order-0.1.0.json or value-order-bound.json, one of them.
 // EXPR='y = ?' runs one condition, every regression is printed.
 let mysql;
 const V = { x: 'x', one: '1', neg: '-1.5', empty: '', day: '2024-01-01', bx: Buffer.from('x'), b1: Buffer.from('1'), b15: Buffer.from('1.5'), bday: Buffer.from('2024-01-01'), i1: 1, d15: 1.5, date: new Date(Date.UTC(2024, 0, 1)), nul: null, big: 9007199254740993n };
@@ -95,9 +96,11 @@ function verdict([p, n, m], allow, log = console.log) {
       if (p[k] !== m[k]) c.bothWrongWorse++;
       const line = p[k] === m[k] ? `${k}: public and mysql ${m[k]}, new ${n[k]}` :
         `${k}: public ${p[k]}, mysql ${m[k]}, new ${n[k]} ${JSON.stringify(change)}`;
-      if (allow && p[k] === m[k] && n[k] === 'E1292' && allow.cases.includes(line)) {
+      // (Without the details of the change, which follow the three answers.)
+      const named = p[k] === m[k] ? line : `${k}: public ${p[k]}, mysql ${m[k]}, new ${n[k]}`;
+      if (allow && n[k] === 'E1292' && allow.cases.includes(named)) {
         c.allowed++;
-        worse.push('ALLOWED 0.1.0: ' + line);
+        worse.push('ALLOWED: ' + line);
       } else worse.push(line);
     }
     if (p[k] !== m[k] && n[k] === m[k]) c.newBetter++;
@@ -105,7 +108,7 @@ function verdict([p, n, m], allow, log = console.log) {
   if (Object.keys(p).length !== c.cases || Object.keys(n).length !== c.cases) throw new Error('incomplete comparison');
   if (!c.cases) throw new Error('nothing was measured');
   log(JSON.stringify(c));
-  if (allow) log('VALUE_ORDER_ALLOW=0.1.0: ' + allow.reason);
+  if (allow) log('VALUE_ORDER_ALLOW: ' + allow.reason);
   for (const line of worse) log(line);
   for (const [k, v] of Object.entries(by)) log(`${v.length} x ${k} | ${v.slice(0, 3).join(' ; ')}`);
   log('Measured ' + c.cases + ' of ' + c.cases + ' cases');
@@ -117,8 +120,8 @@ module.exports = { verdict, histories, ROWS };
 if (require.main === module) (async () => {
   mysql = require('mysql2/promise');
   const list = process.env.VALUE_ORDER_ALLOW;
-  if (list && list !== '0.1.0') throw new Error('unknown VALUE_ORDER_ALLOW');
-  const allow = list && require('./value-order-0.1.0.json');
+  if (list && !['0.1.0', 'bound'].includes(list)) throw new Error('unknown VALUE_ORDER_ALLOW');
+  const allow = list && require(`./value-order-${list}.json`);
   if (allow && !allow.reason.trim()) throw new Error('missing reason for VALUE_ORDER_ALLOW');
   const [P, N] = process.argv.slice(2).map((x) => ['', Number(x)]), of = 4, all = [];
   const { versions, publish: score } = require('./scorecard'), servers = await versions(process.argv[4]);
