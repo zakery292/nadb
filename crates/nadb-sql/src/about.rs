@@ -65,7 +65,7 @@ fn bare(e: &Expr) -> Expr {
     super::map_all(e, &|x| {
         let (t, c) = variable(x)?;
         let plain = matches!(t, Expr::Lit(Lit::Str(t)) if t.bytes().all(|b| b.is_ascii_digit() || b"-:.+/".contains(&b)));
-        Some(if matches!(t, Expr::Lit(Lit::Null)) || plain || TextMode::from_collation(c) == crate::rare::texts() { t.clone() } else { Expr::Func(crate::eval::OF_COLLATION.into(), vec![t.clone(), Expr::Lit(Lit::Str(c.into()))]) })
+        Some(if c == "numeric" || matches!(t, Expr::Lit(Lit::Null)) || plain || TextMode::from_collation(c) == crate::rare::texts() { t.clone() } else { Expr::Func(crate::eval::OF_COLLATION.into(), vec![t.clone(), Expr::Lit(Lit::Str(c.into()))]) })
     })
 }
 
@@ -317,15 +317,36 @@ const LEVELS: [&str; 7] = ["EXPLICIT", "NONE", "IMPLICIT", "SYSCONST", "COERCIBL
 fn meet(args: &[&Expr], op: &str, at: &Around) -> Result<Option<Coll>, String> {
     let mut colls = Vec::new();
     let mut none = None;
+    // An IN list with a string comparison resolves the collations of
+    // all members, even a number used by a separate numeric comparison.
+    // Temporal operands count as strings here and in BETWEEN.
+    let moment = |x: &Expr| super::date_kind(x, at.sources).is_some();
+    let string = |x: &Expr| moment(x) || collation(x, at).is_some_and(|c| c.level < 5);
+    let list = op == " IN " && (string(args[0]) || matches!(args[0], Expr::Lit(Lit::Null)))
+        && args[1..].iter().any(|x| string(x));
+    let mut numeric = false;
     for x in args {
-        match collation(x, at) {
-            Some(c) if c.level == 6 => none = Some((*x, c)),
-            // BETWEEN checks the two texts' collations before converting
-            // the range to moments. The date has numeric coercibility.
-            Some(c) if op == "between" && args.iter().any(|a| variable(a).is_some()) && matches!(super::date_kind(x, at.sources), Some(Kind::Date | Kind::DateTime { .. })) => colls.push((*x, c)),
-            Some(c) if c.level != 5 && !is_json(x, at.sources) => colls.push((*x, c)),
+        let mut c = match collation(x, at) {
+            Some(c) if !is_json(x, at.sources) => c,
             _ => return Ok(None),
+        };
+        if c.level == 6 && !list && op != "between" {
+            none = Some((*x, c));
+            continue;
         }
+        if c.level == 5 {
+            numeric = true;
+            if list && matches!(variable(x), Some((_, "numeric"))) {
+                // A user variable read as text has implicit strength.
+                c = Coll { name: crate::rare::names().into(), level: 2, ascii: true };
+            } else if list || op == "between" && moment(x) {
+                c.name = "latin1_swedish_ci".into();
+                c.ascii = true;
+            } else {
+                return Ok(None);
+            }
+        }
+        colls.push((*x, c));
     }
     // (What has no collation is refused next to NULL too.)
     if colls.len() == 1 && colls[0].1.level == 1 {
@@ -371,7 +392,9 @@ fn meet(args: &[&Expr], op: &str, at: &Around) -> Result<Option<Coll>, String> {
             return illegal();
         }
     }
-    Ok(Some(won))
+    // A mixed comparison still has to read the original numeric or
+    // temporal value. Do not mark it as a string after validation.
+    Ok((!numeric).then_some(won))
 }
 
 /// Functions of the bytes of their first argument.
@@ -565,6 +588,7 @@ fn collation(e: &Expr, at: &Around) -> Option<Coll> {
         Expr::Exists(_) => return binary(5),
         Expr::Json { unquote, .. } => return made("utf8mb4_bin", if *unquote { 4 } else { 2 }, false),
         Expr::Cast { ty, .. } if ty == crate::eval::LITERAL_BYTES => return binary(4),
+        Expr::Cast { .. } if matches!(variable(e), Some((_, "numeric"))) => return binary(5),
         Expr::Cast { .. } if variable(e).is_some() => return variable(e).and_then(|(t, c)| made(c, 2, matches!(t, Expr::Lit(Lit::Str(t)) if t.is_ascii()))),
         Expr::Cast { ty, .. } => {
             let cs = ty.strip_prefix("using ").or_else(|| ty.split_once("character set ").map(|x| x.1)).or_else(|| ty.split_once("charset ").map(|x| x.1));
@@ -719,6 +743,32 @@ mod tests {
         assert!(d.q("SELECT MAX(IF(id = 1, c, u)) FROM v").contains("Illegal mix"));
         let e = d.q(&format!("SELECT id FROM v WHERE u = {}", x));
         assert!(e.contains("Illegal mix of collations (utf8mb4_unicode_ci,IMPLICIT) and (utf8mb4_0900_ai_ci,IMPLICIT) for operation '='"), "{}", e);
+    }
+
+    #[test]
+    fn mixed_lists_check_collations_before_reading_rows() {
+        let mut db = Db::new();
+        db.s.rare.names = crate::rare::connection("utf8mb4_unicode_ci").unwrap();
+        db.ok("CREATE TABLE v (id INT PRIMARY KEY, s VARCHAR(24) COLLATE utf8mb4_0900_ai_ci, t TIME, d DATETIME, u VARCHAR(24) COLLATE utf8mb4_unicode_ci)");
+        let text = format!("CAST('x' AS {}utf8mb4_unicode_ci)", super::VARIABLE);
+        let number = format!("CAST(42 AS {}numeric)", super::VARIABLE);
+        for (cond, op) in [
+            (format!("s NOT BETWEEN {text} AND t"), "between"),
+            (format!("s IN ({text}, 42)"), " IN "),
+            (format!("s NOT IN ({number}, d)"), " IN "),
+            ("s IN (u, t)".into(), " IN "),
+        ] {
+            let expected = format!("Illegal mix of collations (utf8mb4_0900_ai_ci,IMPLICIT), (utf8mb4_unicode_ci,IMPLICIT), (latin1_swedish_ci,NUMERIC) for operation '{op}'");
+            for write in ["DELETE FROM v", "UPDATE v SET d=NULL"] {
+                assert_eq!(db.err(&format!("{write} WHERE {cond}")), expected, "{cond}");
+            }
+        }
+        for cond in [
+            format!("s BETWEEN {text} AND 42"), format!("s IN ({number}, 42)"),
+            "s IN (42, d)".into(), "id IN (s, u)".into(), "u IN (42, d)".into(),
+        ] {
+            db.ok(&format!("DELETE FROM v WHERE {cond}"));
+        }
     }
 
     #[test]

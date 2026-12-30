@@ -4239,6 +4239,8 @@ mod tests {
         assert_eq!((as_sent("0x6100"), as_sent("0xff"), as_sent("(1)"), as_sent("0x")), ("'a\\0'".into(), "X'ff'".into(), "(1)".into(), "''".into()));
         let vars = HashMap::from([("@x".to_string(), "'a'".to_string()), ("@n".to_string(), "(1)".to_string())]);
         assert_eq!(put_vars("SELECT COLLATION(@x) a, CHARSET(@n) b, @n + 1 c", &vars).unwrap(), "SELECT COLLATION(CAST('a' AS CHAR)) a, CHARSET(CAST((1) AS BINARY)) b, (1) + 1 c");
+        assert_eq!(put_vars("SELECT @n IN (d, @n), s IN (@n, ABS(@n))", &vars).unwrap(),
+            "SELECT (1) IN (d, CAST((1) AS nadb variable numeric)), s IN (CAST((1) AS nadb variable numeric), ABS((1)))");
         let null = HashMap::from([("@b".to_string(), crate::uservars::after(Some(&"0x61".to_string()), "NULL".into()))]);
         assert_eq!(put_vars("SELECT s IN (@b, 'b')", &null).unwrap(), "SELECT s IN (CAST(NULL AS BINARY), 'b')");
         assert_eq!(put_vars("SELECT @b", &HashMap::from([("@b".to_string(), "0x".to_string())])).unwrap(), "SELECT CAST('' AS BINARY) AS '@b'");
@@ -4473,18 +4475,18 @@ fn put_named(sql: &str, vars: &HashMap<String, String>, titles: bool) -> Option<
     if matches!(&toks[0].tok, Tok::Word(w) if w.eq_ignore_ascii_case("SET")) {
         return None;
     }
-    let (mut puts, mut names, mut depth) = (Vec::new(), Vec::new(), 0i32);
+    let (mut puts, mut names, mut lists) = (Vec::new(), Vec::new(), Vec::new());
     for (i, t) in toks.iter().enumerate() {
         match &t.tok {
-            Tok::Sym("(") => depth += 1,
-            Tok::Sym(")") => depth -= 1,
+            Tok::Sym("(") => lists.push(i > 0 && matches!(&toks[i - 1].tok, Tok::Word(w) if w.eq_ignore_ascii_case("IN"))),
+            Tok::Sym(")") => { lists.pop(); }
             Tok::Word(w) => {
                 let about = w.starts_with('@') && i > 1 && toks[i - 1].tok == Tok::Sym("(") && matches!(&toks[i - 2].tok, Tok::Word(f) if ["CHARSET", "COLLATION", "COERCIBILITY"].iter().any(|x| f.eq_ignore_ascii_case(x)));
                 let Some(v) = vars.get(&w.to_ascii_lowercase()).map(String::as_str).or((about && !w.starts_with("@@")).then_some("NULL")) else { continue };
                 let (v, coll) = crate::uservars::parts(v);
                 let word = |t: &Tok, x: &str| matches!(t, Tok::Word(w) if w.eq_ignore_ascii_case(x));
                 let first = i > 0 && word(&toks[i - 1].tok, "SELECT");
-                let item = depth == 0 && word(&toks[0].tok, "SELECT") && !toks[..i].iter().any(|t| word(&t.tok, "FROM")) && (first || i > 0 && matches!(toks[i - 1].tok, Tok::Sym(",")));
+                let item = lists.is_empty() && word(&toks[0].tok, "SELECT") && !toks[..i].iter().any(|t| word(&t.tok, "FROM")) && (first || i > 0 && matches!(toks[i - 1].tok, Tok::Sym(",")));
                 let last = toks.get(i + 1).is_none_or(|t| matches!(t.tok, Tok::End | Tok::Sym("," | ";")) || word(&t.tok, "FROM"));
                 // (Not a LIMIT: MySQL takes no variable there.)
                 let value = match place(&toks, i) {
@@ -4497,6 +4499,12 @@ fn put_named(sql: &str, vars: &HashMap<String, String>, titles: bool) -> Option<
                     // (Bytes, not the number that 0x41 is in a sum.)
                     _ if v == "0x" => "CAST('' AS BINARY)".into(),
                     _ if v.starts_with("0x") => format!("CAST({} AS BINARY)", v),
+                    // Keep the origin of a numeric IN member until the
+                    // comparison knows whether any member needs text.
+                    _ if v.starts_with('(') && lists.last() == Some(&true)
+                        && matches!(toks[i - 1].tok, Tok::Sym("(" | ","))
+                        && toks.get(i + 1).is_some_and(|t| matches!(t.tok, Tok::Sym(")" | ","))) =>
+                        format!("CAST({} AS {}numeric)", v, nadb_sql::query::VARIABLE),
                     _ => v.to_string(),
                 };
                 if item && last {

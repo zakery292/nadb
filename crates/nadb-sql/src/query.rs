@@ -2583,12 +2583,38 @@ pub(crate) fn moment_number(e: Expr, sources: &Sources, how: &str) -> Expr {
     }
 }
 
+// In a date comparison a hex literal supplies its bytes as text. A
+// constant IF of text literals must also be checked before the first row.
+// Keep the expression intact if it can read a row or produce a warning.
+fn date_literal(e: Expr) -> Expr {
+    // A mixed collation can mark the first operand as binary. The
+    // comparison reads a date in either operand order.
+    let literal = match &e {
+        Expr::Func(n, a) if n == crate::eval::OF_COLLATION && a.len() == 2 => &a[0],
+        _ => &e,
+    };
+    match literal {
+        Expr::Lit(l) if crate::binfn::is_hex(literal) => Expr::Lit(Lit::Str(lit_value(l).to_text().unwrap_or_default())),
+        Expr::Func(n, a) if n == "if" => {
+            if let [Expr::Lit(test @ (Lit::Bool(_) | Lit::Num(_) | Lit::Null)), yes, no] = &a[..] {
+                let text = |x: &Expr| matches!(x, Expr::Lit(Lit::Str(_) | Lit::Null));
+                if text(yes) && text(no) && !crate::binfn::is_hex(&a[0]) {
+                    return if crate::eval::truth(&lit_value(test)) == Some(true) { yes.clone() } else { no.clone() };
+                }
+            }
+            e
+        }
+        _ => e,
+    }
+}
+
 fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String> {
     let kind = |e: &Expr| date_kind(e, sources).filter(|k| !matches!(k, Kind::Time { .. }));
     // `strict`: a text that is no date is an error (=, <, ...); elsewhere,
     // and as a number, it is the zero date.
     let convert = |e: Expr, k: &Kind, strict: bool, other: Option<&Expr>| -> Result<Expr, String> {
         let fsp = if let Kind::DateTime { fsp } = k { Some(*fsp) } else { None };
+        let e = if strict { date_literal(e) } else { e };
         match &e {
             Expr::Lit(Lit::Null) => Ok(e),
             Expr::Lit(Lit::Str(t) | Lit::Num(t)) => match crate::dates::fit(&Value::Text(t.clone()), fsp).filter(|d| !strict || crate::rare::zero_dates() && t.len() >= 6 || !d.starts_with("0000-00-00") || matches!(e, Expr::Lit(Lit::Num(_)))) {
