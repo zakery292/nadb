@@ -770,7 +770,13 @@ impl Infer<'_> {
                             if values.iter().all(|x| marked(x).is_some()) {
                                 for i in values.into_iter().filter_map(marked) {
                                     if let Some(p) = self.out.get_mut(i) {
-                                        p.at = At::TemporalList;
+                                        // IF and CASE read each arm as a TIME. A failed
+                                        // conversion is NULL before the list is searched.
+                                        // Only a direct clock marker shares the list's
+                                        // treatment of invalid text as midnight.
+                                        p.at = if ty == Ty::Time && marked(item).is_none() {
+                                            At::Compare
+                                        } else { At::TemporalList };
                                         p.ty = ty;
                                     }
                                 }
@@ -2131,6 +2137,37 @@ mod tests {
         let arg = write(&params, &mut None, &[Sent::Text], &["'x'".into()], false).remove(0);
         assert!(db.err(&sql.replace('?', &arg)).contains("Invalid JSON text in argument"));
         assert_eq!(db.q("SELECT id FROM pt WHERE u=0 ORDER BY id"), "1, 4");
+    }
+
+    #[test]
+    fn a_bound_clock_branch_can_be_null_beside_a_binary_member() {
+        let db = Db::new();
+        db.ok("CREATE TABLE clocks (id INT PRIMARY KEY, tm TIME)");
+        db.ok("INSERT INTO clocks VALUES (1,'00:00:00'),(2,'00:00:05'),(3,'10:00:00'),(4,NULL)");
+        for arm in ["IF(?, ?, ?)", "CASE WHEN ? THEN ? ELSE ? END", "CASE ? WHEN 1 THEN ? ELSE ? END"] {
+            for list in [format!("0x05, {arm}"), format!("{arm}, 0x05")] {
+                for (op, missing, found) in [
+                    ("IN", "1, NULL, NULL, NULL", "1, 0, 1, NULL"),
+                    ("NOT IN", "0, NULL, NULL, NULL", "0, 1, 0, NULL"),
+                ] {
+                    let sql = format!("SELECT tm {op} ({list}) FROM clocks ORDER BY id");
+                    let params = told(&db.cat(), &sql, &Temps::new()).unwrap();
+                    let mut held = None;
+                    for again in [false, true] {
+                        for (value, want) in [("'x'", missing), ("''", missing), ("'10:00'", found)] {
+                            let args = write(&params, &mut held, &[Sent::Double, Sent::Text, Sent::Text],
+                                &["1".into(), value.into(), "'10:00'".into()], again && value == "'x'");
+                            let stmt = args.iter().fold(sql.clone(), |s, a| s.replacen('?', a, 1));
+                            assert_eq!(db.q(&stmt), want, "{stmt}");
+                        }
+                    }
+                }
+            }
+        }
+        let sql = "SELECT tm IN (0x05, ?) FROM clocks ORDER BY id";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        let arg = write(&params, &mut None, &[Sent::Text], &["'x'".into()], false).remove(0);
+        assert_eq!(db.q(&sql.replace('?', &arg)), "1, 0, 0, NULL");
     }
 
     #[test]
