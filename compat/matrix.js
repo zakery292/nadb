@@ -239,7 +239,7 @@ the list at the top of \`matrix.js\`. A value that the two store differently whe
 (async () => {
   const start = Date.now(), root = {}, version = {};
   for (const s of ['nadb', 'mysql']) { root[s] = await mysql.createConnection(servers[s]); version[s] = (await root[s].query('SELECT VERSION() v'))[0][0].v; }
-  if (/nadb/i.test(version.mysql) || !/^8\./.test(version.mysql)) throw new Error('the second server is no MySQL 8: ' + version.mysql);
+  if (/nadb/i.test(version.mysql) || !/^[89]\./.test(version.mysql)) throw new Error('the second server is no MySQL 8 or 9: ' + version.mysql);
   for (const c of Object.values(root)) { await c.query(`DROP DATABASE IF EXISTS ${DB}`); await c.query(`CREATE DATABASE ${DB}`); }
   try {
     const first = [await One.open('nadb'), await One.open('mysql')];

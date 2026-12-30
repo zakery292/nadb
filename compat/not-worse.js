@@ -6,8 +6,10 @@
 // (scripts/not-worse.sh runs all of it, and value-order.js with it.)
 // OLD, NEW: a nadb program (a node of its own is started and stopped, on
 // GATE_PORT, +8 and +9; 17710 if not set) or the port of a node that runs.
-// MYSQL: the port of a MySQL 8.0 (127.0.0.1, root without a password:
-// throwaway servers only). EXPRESSIONS: a file with one in each line; without
+// MYSQL: the port of a MySQL (127.0.0.1, root without a password:
+// throwaway servers only), or several with commas, the primary one first:
+// "worse" is by the first, GATE_SCORE and GATE_DISPUTED get all of them
+// (scorecard.js, scripts/mysql-refs.sh). EXPRESSIONS: a file with one in each line; without
 // it not-worse.txt (26,214). FORMS: letters of
 //   g  a STORED generated column      c  a CHECK
 //   k  a key on the expression (CAST ... AS SIGNED: nadb asks for a type)
@@ -195,6 +197,7 @@ const fresh = what => fs.readFileSync(what).includes('--new-cluster');
 
 const { same, record, publish } = require('./absolute');
 const { compact } = require('./lib/severity');
+const { versions, publish: score } = require('./scorecard');
 let EX, mysql, total = 0;
 module.exports = { parameters, groups };
 if (require.main === module) (async () => {
@@ -210,17 +213,20 @@ if (require.main === module) (async () => {
     if (form !== 'p' || parameters(e)) expected.add([mode,form,e].join('\t'));
   total = expected.size;
   if (!total) throw new Error('nothing was measured');
+  const servers = await versions(MY);
   const [a, b] = [await withNode(OLD, 'old'), await withNode(NEW, 'new')];
   for (const k of expected) if (!a[k]?.length || !b[k]?.length) throw new Error('missing answer ' + k);
   const differ = new Set([...expected].filter(k => a[k].length !== b[k].length || a[k].some((x, i) => x !== b[k][i])));
   const number = Object.keys(a).filter(k => differ.has(k) && a[k].length === b[k].length && a[k].every((x, i) => same(x, b[k][i]))).length;
-  const m = await measure(MY, () => true, 'MySQL');
+  const all = new Map(await Promise.all([...servers].map(async ([v, port]) => [v, await measure(port, () => true, 'MySQL ' + v)])));
+  const m = all.values().next().value;
   const report = {};
   if (process.env.GATE_KEEP) fs.writeFileSync(process.env.GATE_KEEP, JSON.stringify([a, b, m]));
   const base = JSON.parse(fixture);
+  for (const k of expected) for (const [v, answers] of all) if (!answers[k]?.length) throw new Error('missing MySQL answer ' + v + ' ' + k);
+  const disputed = score([...expected].map(k => [k, k.split('\t')[1] === 'd' ? 'writes' : 'reads', a[k], b[k], new Map([...all].map(([v, x]) => [v, x[k]]))]));
   let bothWrongWorse = 0, worse = 0, better = 0, neither = 0, none = 0; const exprs = new Set(), forms = {};
   for (const k of expected) {
-    if (!m[k]?.length) throw new Error('missing MySQL answer ' + k);
     const [mode, form] = k.split('\t');
     record(report, mode + ' ' + form, 'OLD', a[k], m[k], form === 'd');
     record(report, mode + ' ' + form, 'NEW', b[k], m[k], form === 'd');
@@ -254,7 +260,7 @@ if (require.main === module) (async () => {
         continue;
       }
       const [mode, f, e] = k.split('\t');
-      console.log([mode, f, e, i < 0 ? 'CREATE' : i + 1, 'old ' + x, 'NEW ' + y, 'MySQL ' + z, JSON.stringify(change)].join(' | '));
+      console.log((disputed.has(k) ? 'DISPUTED ' : '') + [mode, f, e, i < 0 ? 'CREATE' : i + 1, 'old ' + x, 'NEW ' + y, 'MySQL ' + z, JSON.stringify(change)].join(' | '));
       bad = true; exprs.add(e); forms[f] = (forms[f] || 0) + 1;
     }
     if (bad) {

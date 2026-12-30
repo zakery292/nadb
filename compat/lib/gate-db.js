@@ -36,7 +36,7 @@ if (require.main === module) (async () => {
   });
   try {
     const [[[version]]] = await c.query('SELECT VERSION()');
-    if (!/^8\.0\./.test(version) || /nadb/i.test(version)) throw Error('expected MySQL 8.0');
+    if (!/^(8\.[04]|9)\./.test(version) || /nadb/i.test(version)) throw Error('expected MySQL 8.0, 8.4 or 9');
     await clean(c);
   } finally { await c.end(); }
 })().catch(e => { console.error(e.message); process.exitCode = 2; });

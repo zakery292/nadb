@@ -1,11 +1,13 @@
 // Release comparison of the ONEOF workload, including reads after writes.
-// node oneof-check.js OLD_PORT NEW_PORT MYSQL_PORT
+// node oneof-check.js OLD_PORT NEW_PORT MYSQL_PORT[,PORT,PORT]
+// (Several of MySQL: the first decides, scorecard.js counts all of them.)
 const { schema } = require('./lib/gate-db');
 const { random } = require('./lib/random');
 const { compare, text } = require('./lib/compare');
 const { Server } = require('./lib/server');
 const { assess } = require('./lib/severity');
 const { listed } = require('./inconsistent');
+const { versions, publish: score } = require('./scorecard');
 const seeds = ['1234', '1235', '1236'];
 const rounds = 21000;
 const trouble = new Set([1021, 1030, 1037, 1038, 1040, 1041, 1053, 1114, 1158, 1159, 1160, 1161, 1180, 1203, 1205, 1213, 1226, 1290, 1317, 1461, 1792, 1836, 3024, 3572]);
@@ -98,7 +100,7 @@ const fixed = {
   },
 };
 
-async function check(ports) {
+async function check(ports, others = [], primary = 'MySQL') {
   if (ports.length !== 3 || new Set(ports).size !== 3 || ports.some(p => !Number.isInteger(p) || p < 1 || p > 65535)) {
     throw new Error('supply three different ports: OLD NEW MYSQL');
   }
@@ -106,16 +108,17 @@ async function check(ports) {
   process.env.ONEOF_ROUNDS = String(rounds);
   delete process.env.ONEOF_KINDS;
   const oneof = require('./parts/oneof');
-  const hosts = ports.map(port => ({ host: '127.0.0.1', port, user: 'root' }));
+  const hosts = [...ports, ...others.map(x => x[1])].map(port => ({ host: '127.0.0.1', port, user: 'root' }));
   const db = schema('oneof');
   const created = [];
   let total = 0;
+  const cases = [];
   try {
     for (const [i, host] of hosts.entries()) {
       const c = await require('mysql2/promise').createConnection(host);
       try {
         const [[{ v }]] = await c.query('SELECT VERSION() v');
-        if (i === 2 ? !/^8\./.test(v) || /nadb/i.test(v) : !/nadb/i.test(v)) throw new Error('unexpected server version ' + v);
+        if (i >= 2 ? !/^[89]\./.test(v) || /nadb/i.test(v) : !/nadb/i.test(v)) throw new Error('unexpected server version ' + v);
         await c.query('CREATE DATABASE ' + db);
         created.push(host);
       } finally { await c.end(); }
@@ -123,9 +126,19 @@ async function check(ports) {
     for (const seed of ['mixed', ...seeds]) {
       const part = seed === 'mixed' ? fixed : oneof;
       const count = part === fixed ? 5 : rounds;
-      const run = (index, at) => sample(part, seed,
-        name => new Server(name, hosts[name === 'mysql' ? 2 : index], db).open(), at);
+      const run = (index, at, my = 2) => sample(part, seed,
+        name => new Server(name, hosts[name === 'mysql' ? my : index], db).open(), at);
       const a = await run(0), b = await run(1);
+      const more = [];
+      for (const [i, [v]] of others.entries()) more.push([v, await run(1, undefined, 3 + i)]);
+      for (const [where, x] of b) {
+        const mysql = new Map([[primary, x.mysql]]);
+        for (const [v, m] of more) {
+          if (m.get(where)?.sql !== x.sql || compare(m.get(where).answer, x.answer)) throw Error('nadb answered otherwise the second time at ' + where);
+          mysql.set(v, m.get(where).mysql);
+        }
+        cases.push([`oneof/${seed}/${where} ${x.sql}`, /^(strict|lax): (UPDATE|DELETE) /.test(x.sql) ? 'writes' : 'reads', a.get(where).answer, x.answer, mysql]);
+      }
       const worse = await regressions(a, b, count, async where => {
         const at = where.split('.').map(Number);
         return (await run(0, at)).get(where);
@@ -146,11 +159,15 @@ async function check(ports) {
     }));
     for (const r of cleanup) if (r.status === 'rejected') throw r.reason;
   }
+  score(cases, (x, y) => !compare(x, y), text);
   return total ? 1 : 0;
 }
 
 module.exports = { sample, regressions, fixed };
-if (require.main === module) check(process.argv.slice(2).map(Number)).then(code => {
+if (require.main === module) (async () => {
+  const [[primary, port], ...others] = await versions(process.argv[4]);
+  return check([...process.argv.slice(2, 4).map(Number), port], others, primary);
+})().then(code => {
   process.exitCode = code;
 }).catch(e => {
   console.error('NOT MEASURED:', e.message);

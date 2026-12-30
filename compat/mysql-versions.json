@@ -1,0 +1,5 @@
+[
+  { "version": "9.7.4", "role": "correctness", "port": 3306, "image": "mysql@sha256:5f4a2cb7e07ec00c119d129fea05b4f6013017ff1967eec9754c33dbb076be96" },
+  { "version": "8.4.13", "role": "compatibility", "port": 3307, "image": "mysql@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea" },
+  { "version": "8.0.46", "role": "compatibility", "port": 3308, "image": "mysql@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b" }
+]

@@ -1,7 +1,8 @@
 // Which rows does a kept DELETE take, when it is given values of different
 // kinds in turn, and a table is changed in between? Every pair of values,
 // on two versions of nadb and on MySQL:
-//   node compat/value-order.js OLD_PORT NEW_PORT MYSQL_PORT
+//   node compat/value-order.js OLD_PORT NEW_PORT MYSQL_PORT[,PORT,PORT]
+// (Several of MySQL: the first decides, scorecard.js counts all of them.)
 // (127.0.0.1, root without a password: throwaway servers only.) newTooMany has
 // to be 0: rows that the new version deletes, and the old one and MySQL keep.
 // newWorse also counts refusals and under-deletes where public matched MySQL.
@@ -119,9 +120,11 @@ if (require.main === module) (async () => {
   if (list && list !== '0.1.0') throw new Error('unknown VALUE_ORDER_ALLOW');
   const allow = list && require('./value-order-0.1.0.json');
   if (allow && !allow.reason.trim()) throw new Error('missing reason for VALUE_ORDER_ALLOW');
-  const [P, N, M] = process.argv.slice(2).map((x) => ['', Number(x)]), of = 4, all = [];
-  for (const s of [P, N, M]) all.push(Object.assign({}, ...await Promise.all([...Array(of).keys()].map((k) => one(s, k, of)))));
+  const [P, N] = process.argv.slice(2).map((x) => ['', Number(x)]), of = 4, all = [];
+  const { versions, publish: score } = require('./scorecard'), servers = await versions(process.argv[4]);
+  for (const s of [P, N, ...[...servers.values()].map(port => ['', port])]) all.push(Object.assign({}, ...await Promise.all([...Array(of).keys()].map((k) => one(s, k, of)))));
   const total = only.reduce((sum, e) => sum + histories(e).reduce((n, [before, after]) => n + 6 * (before.length + after.length), 0), 0);
   if (all.some(out => Object.keys(out).length !== total)) throw new Error('incomplete kept DELETE history');
-  process.exitCode = verdict(all, allow);
+  score(Object.keys(all[2]).map(k => [k, 'writes', [all[0][k]], [all[1][k]], new Map([...servers.keys()].map((v, i) => [v, [all[2 + i][k]]]))]));
+  process.exitCode = verdict(all.slice(0, 3), allow);
 })().catch((e) => { console.error('NOT MEASURED:', e); process.exit(2); });

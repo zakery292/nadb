@@ -1081,3 +1081,18 @@ test('group order retains each good pair despite missing, extra or duplicate row
     assert.equal((await ranked(...args)).length,1);
   }
 });
+
+test('the scorecards keep disputed cases apart and never call them right', () => {
+  const { judge, combine } = require('./scorecard');
+  const three = (a, b, c) => new Map([['9', [a]], ['8.4', [b]], ['8.0', [c]]]), score = {};
+  assert.strictEqual(judge(score, 'writes', ['x'], ['x'], three('x', 'x', 'x')), false); // right, and was
+  judge(score, 'writes', ['x'], ['y'], three('x', 'x', 'x')); // lost
+  judge(score, 'writes', ['y'], ['x'], three('x', 'x', 'x')); // gained
+  assert.strictEqual(judge(score, 'writes', ['x'], ['y'], three('x', 'y', 'y')), true); // as the older ones now, as the newest before
+  judge(score, 'writes', ['E1292'], ['E1292'], three('E1366', 'E1292', 'E1292')); // refused by all: no dispute
+  const t = combine([score, score]);
+  assert.deepStrictEqual(t.correctness.writes, { cases: 10, right: 6, wrong: 2, disputed: 2, 'disputed: nadb as 8.4 and 8.0': 2 });
+  assert.deepStrictEqual(t['compatibility 8.0'].writes, { cases: 10, same: 8, different: 2 });
+  assert.deepStrictEqual(t.regression.writes, { cases: 10, lost: 2, gained: 2, 'changed where disputed': 2 });
+  assert.throws(() => combine([]), /missing/);
+});

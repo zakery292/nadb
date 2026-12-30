@@ -78,6 +78,13 @@ only when the complete name matches, the local PID no longer exists
 and no MySQL session has that schema selected. It also recognizes the
 old `ord` names with a partition number. Unprefixed names are left alone.
 
+## Which MySQL
+
+Three pinned versions, `mysql-versions.json`; `scripts/mysql-refs.sh start` starts them. 9.7.4 is the primary one. `not-worse.js`,
+`value-order.js` and `oneof-check.js` take one port or all three (`3306,3307,3308`). Cases the versions answer differently are
+disputed, neither right nor wrong: [disputed.md](disputed.md). `scorecard.js` keeps correctness, compatibility and regression apart.
+The receipts on file are still those of MySQL 8.0.
+
 ## compare.js
 
 `parts/` makes the statements, `fixed/*.sql` are written by hand. All tables

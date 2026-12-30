@@ -114,7 +114,7 @@ module.exports = { faults, planted };
 if (require.main === module) (async () => {
   const version = {};
   for (const s of ['nadb', 'mysql']) { const c = await mysql.createConnection(servers[s]); version[s] = (await c.query('SELECT VERSION() v'))[0][0].v; c.destroy(); }
-  if (/nadb/i.test(version.mysql) || !/^8\./.test(version.mysql)) throw new Error('the second server is no MySQL 8: ' + version.mysql);
+  if (/nadb/i.test(version.mysql) || !/^[89]\./.test(version.mysql)) throw new Error('the second server is no MySQL 8 or 9: ' + version.mysql);
   let bad = 0, spoiled = 0, unseen = 0;
   const only = opt('--only') && opt('--only').split(',');
   for (const n of only || []) if (!cases[n]) throw new Error('no such case: ' + n);
