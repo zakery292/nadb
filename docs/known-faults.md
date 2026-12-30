@@ -234,7 +234,8 @@ What the tools compared before adding whole-table reads
 - **In strict mode a constant that a function makes and that is no date or time does not stop a write.** MySQL refuses
   `DELETE FROM t WHERE a = NULLIF(b, LOWER('NOPE'))` with `a` and `b` times (1292), on an empty table too; nadb runs it and
   removes the rows where `a` equals `b`. The same with `UPPER`, `REPLACE`, `TRIM`, `CONCAT_WS`, `CONCAT('no', CAST('pe' AS CHAR))`,
-  and with `COALESCE` of a DATETIME. In 0.1.0 and still open. Found 30 December 2026.
+  and with `COALESCE` of a DATETIME. Open in 0.1.0; `main` since 1a6ab73 is worse where the columns differ in type or precision
+  (`a` TIME, `b` TIME(3)): it removes rows that 0.1.0 kept. Found 30 December 2026.
 - **What a prepared statement works out from a parameter can be stored as another text than in MySQL.** Of 3,332
   prepared statements (`COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST`, `+` of a column of each kind and a parameter) 415
   answer or store something else; in 305 of them only zeros at the end differ. `UPDATE t SET o = n + ?`, a `DECIMAL` given

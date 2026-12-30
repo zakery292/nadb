@@ -28,10 +28,12 @@ The run failed because of the 505, so the DELETE repair is not in main.
 | `3834a6c` | The same, prepared LEAST and GREATEST repaired | 23,994 | 7,632 | 20 reads, wrong before too | [failed](https://github.com/zakery292/nadb/actions/runs/52696227269) |  | no |
 | `3636d87` | The same, bound IF and CASE in a list of times repaired | 23,994 | 7,632 | 0 of what was asked | [passed](https://github.com/zakery292/nadb/actions/runs/52700326117) | stopped: a wrong DELETE with a second time column in a list | no |
 | `9d4eba5` | The same, lists and IF with a second column repaired; the check asks such lists now, not yet such IFs | 23,994 | 7,632 | 0 | [passed](https://github.com/zakery292/nadb/actions/runs/52709351331) | accepted, then held: 10 strict DELETEs took more rows than 0.1.0 where MySQL refuses | no |
-| `231a51a` | The same, those 10 refuse now | 23,994 | 7,632 | 0 | [passed](https://github.com/zakery292/nadb/actions/runs/52718415745) | nothing worse than before; open: a strict write that MySQL refuses, below | yes |
+| `231a51a` | The same, those 10 refuse now | 23,994 | 7,632 | 0 of what was asked | [passed](https://github.com/zakery292/nadb/actions/runs/52718415745) | **after the merge: a strict DELETE that is worse than in 0.1.0, below** | yes |
 
 Ordinary statements (values a program sends, 13,548 DELETEs): 0.1.0 and `059428a` differ from MySQL in 1,164, `231a51a` in 1,068.
 
-Still open, found by the review of `231a51a` and the same in 0.1.0: in strict mode MySQL refuses a constant that a function makes and
-that is no date or time (`a = NULLIF(b, LOWER('NOPE'))`), nadb runs the DELETE. Of 640 such DELETEs and UPDATEs `059428a` answers 392
-unlike MySQL and `231a51a` 210; none got worse.
+**Worse than before, in `main` since 30 December 2026, 09:35 UTC, being repaired.** In strict mode MySQL refuses a constant that a
+function makes and that is no date or time (`a = NULLIF(b, LOWER('NOPE'))`). nadb runs the write. Of 720 such DELETEs over columns of
+unlike type or precision (`a` TIME and `b` TIME(3), DATE beside DATETIME), 21 remove a row that `059428a` kept, and 24 remove fewer rows
+than `059428a` did; MySQL refuses all 45. The first version of this page said that none got worse: it was measured only with two
+columns of the same type. In all, of 1,440 such DELETEs and UPDATEs `059428a` answers 864 unlike MySQL and `231a51a` 462.
