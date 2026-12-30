@@ -43,3 +43,38 @@ fn stream_disk_pressure_begins_above_write_refusal() {
     assert!(pressure(99, 100));
     assert!(!pressure((2 << 30) + (129 << 20), 2 << 30));
 }
+
+/// A result of one row is three frames through one slot. The producer slept
+/// 1 ms whenever the slot was taken, so at least 1 ms for each such SELECT.
+#[test]
+fn a_taken_frame_wakes_the_producer() {
+    let dir = std::env::temp_dir().join(format!("nadb-stream-wake-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = nadb_store::Store::open(&dir, crate::order::options()).unwrap();
+    let pins = store.view(0).ok().unwrap().pins();
+    let control = Arc::new(Control { gate: Default::default(), term: 1, timeout: 0, tx: None, due: None, pins, stop: Default::default(), disk: AtomicBool::new(false) });
+    let (reply, answers) = crate::answer::channel();
+    let c = control.clone();
+    let made = std::thread::spawn(move || {
+        let loose = Default::default();
+        let mut out = Output::new(reply, c, 1, &loose);
+        out.fields(&ResultSet::default()).unwrap();
+        // As long as nobody takes a frame, the slot stays full.
+        let mut waits = Vec::new();
+        for _ in 0..200 {
+            let t = Instant::now();
+            out.put(Frame::new(b'R', 1).unwrap()).unwrap();
+            waits.push(t.elapsed());
+        }
+        waits.sort();
+        waits[100]
+    });
+    let input = answers.recv().unwrap().stream.take().unwrap();
+    for _ in 0..201 {
+        input.next(Duration::from_secs(5)).unwrap();
+    }
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+    let median = made.join().unwrap();
+    assert!(median < Duration::from_micros(900), "{median:?}");
+}
