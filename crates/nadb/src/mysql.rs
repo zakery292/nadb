@@ -2961,6 +2961,9 @@ impl Conn {
                                                 match st.typed.literals(st.of.text(), &st.at, &st.places, st.of.db(), &self.temps, &sent, l.clone(), self.set.sql_mode.as_deref()) {
                                                     Ok(l) => kept(&st.places, &sent, l),
                                                     Err((code, state, e)) => {
+                                                        // (As one_here does for a statement that runs.)
+                                                        self.warned_before = (self.warned.n, self.warned.errors);
+                                                        self.warned = Warned::default();
                                                         self.err(code, state, &e);
                                                         break;
                                                     }

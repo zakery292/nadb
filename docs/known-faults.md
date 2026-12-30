@@ -93,8 +93,13 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
   change rows where MySQL refuses.** After 0.1.1 it is refused (1292) by the node that receives it, counts in [STATUS](STATUS.md). Still
   open: values beside a `YEAR` column, in lists and ranges with a second column, and computed ones.
 - **On purpose stricter than MySQL, after 0.1.1:** such a bound value is refused also where MySQL takes it: `2024-02-31`, `2024-05-06x`,
-  a number that is no date, a text ending in `Z` in `IN`, `BETWEEN` and `ON`, and also if no row would be reached.
-  Write the date.
+  a number that is no date, `2024-05-06T09:30:00` with a small `t`, `2024-05-06Z` without a time, and also if no row would be reached.
+  A date and time in UTC (`2024-05-06T09:30:00.000Z`, `2024-05-06 09:30:00Z`, `2024-05-06 09:30:00 UTC`) is taken beside one value,
+  in `WHERE` and in the `ON` of an inner join. In a list of several, in `BETWEEN` and in the `ON` of an outer join it is refused, as
+  MySQL mostly does. The `Z` is not read, as in MySQL: the time is taken in the session's time zone. Send a date, not a text.
+- **Not checked, as in 0.1.1: values and texts in a subquery's own `WHERE`.** `DELETE FROM a WHERE id NOT IN (SELECT id FROM b WHERE
+  d < ?)` with `2024-05-06x` or a text ending in `Z`, and `id IN (SELECT id FROM a WHERE m <> '')` on a `DECIMAL`, can remove rows where
+  MySQL refuses.
 - **A strict write still runs where MySQL refuses (1292)** when the bad value is worked out (`d <> TRUE + 0`, a `CONCAT` in a range),
   stands in a list with a column (`d NOT IN ('24-5-6', other_day)`), or is a computed text beside a number: `IF(g = 1, 'b-7', i) = 0`.
 - **Some ranges and lists of dates take too many or too few rows,** mostly a date with a month or day of zero beside a number, a text

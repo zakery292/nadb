@@ -4,11 +4,13 @@
 //   node compat/bound-refusals.js NADB_PORT MYSQL_PORT [OLD_PORT]
 // Ends with 1 if under STRICT nadb changes a row of a statement MySQL refuses, or one more than MySQL, or refuses or answers
 // otherwise with values that are plain dates and times. OLD: an older nadb; no row may change that it keeps.
+// A date and time in UTC (UTC below) is plain beside one value, and refused in a range, a list of several and an outer join.
 'use strict';
 const mysql = require('mysql2/promise');
 const { schema } = require('./lib/gate-db');
 const at = s => new Date(s + 'Z');
-const day = ['2024-05-06', '2024-5-6', '24-5-6', '20240506', '2024-05-06 09:30', '2024-05-06 09:30:00.1234567', '2024-05-06T09:30:00Z', '2024-05-06 09:30:00+01:00', '2024-05-06x', '2024-05-06 09:30:00x',
+const UTC = ['2024-05-06T09:30:00.000Z', '2024-05-06 09:30:00Z', '2024-05-06 09:30:00.000Z', '2024-05-06t09:30:00z', '2024-05-06 09:30:00 UTC'];
+const day = [...UTC, '2024-05-06 09:30 UTC', '2024-05-06Z', '2024-02-31T09:30:00Z', '2024-05-06', '2024-5-6', '24-5-6', '20240506', '2024-05-06 09:30', '2024-05-06 09:30:00.1234567', '2024-05-06T09:30:00Z', '2024-05-06 09:30:00+01:00', '2024-05-06x', '2024-05-06 09:30:00x',
   '2024-05-06;', '2024-05-06 25:00:00', '2024-02-30', '2024-02-31', '2024-02-32', '2024-13-01', '2024-00-10', '2024-05-00', '2024-05-00 12:00:00', '0000-00-00', '', 'abc', '09:30:00', '2024', '1969-01-01', '9999-12-31',
   0, 99, -1, 2024, 20240506, 20240506093000, 20240231, 20241301, at('2024-05-06T09:30:00'), at('2024-05-06T00:00:00'), null];
 const clock = ['09:30:00', '9:30', '-01:00:00', '09:30:00.250', '100:00:00', '839:00:00', '25:61:00', '09:30:00x', 'noon', '', '93000', '2024-05-06', '2024-05-06 09:30:00', '2024-05-06T09:30:00', '20240506', 0, 5, 99, 6000, 93000,
@@ -19,7 +21,7 @@ const rows = [[1, '2024-05-06', '2024-05-06 09:30:00', '2024-05-06 09:30:00.25',
   [5, '2024-03-01', '2024-03-01 00:00:00', '2024-03-01 00:00:00', '2024-03-01 00:00:00', '100:00:00', '100:00:00']];
 const cases = [];
 for (const [c, [, values]] of Object.entries(columns)) values.forEach((v, i) => {
-  const other = values[(i * 7 + 3) % values.length], good = values[0];
+  const other = values[(i * 7 + 3) % values.length], good = values.find(v => !/[ZzC]$/.test(v));
   for (const op of ['=', '<=>', '<>', '<', '<=', '>', '>=']) cases.push([`${c} ${op} ?`, [v]]);
   cases.push([`? > ${c}`, [v]], [`NOT (${c} = ?)`, [v]], [`${c} IN (?)`, [v]], [`id = 99 AND ${c} > ?`, [v]], [`id > 2 AND ${c} < ?`, [v]]);
   for (const w of [good, other]) for (const n of ['', 'NOT ']) cases.push([`${c} ${n}IN (?, ?)`, [v, w]], [`${c} ${n}IN (?, ?)`, [w, v]], [`${c} ${n}BETWEEN ? AND ?`, [v, w]], [`${c} ${n}BETWEEN ? AND ?`, [w, v]]);
@@ -35,7 +37,8 @@ const statement = (t, cond, update) => {
 };
 // What every program may send: whole dates and times, NULL.
 const plain = [new Set(['2024-05-06', '2024-5-6', '20240506', '2024-05-06 09:30', 20240506]), new Set(['09:30:00', '9:30', '-01:00:00', '09:30:00.250', '100:00:00'])];
-const clean = (cond, args) => args.every(v => v === null || plain[/\btm/.test(cond) ? 1 : 0].has(v));
+const one = cond => !/^LEFT|\?.*\?/.test(cond);
+const clean = (cond, args) => args.every(v => v === null || plain[/\btm/.test(cond) ? 1 : 0].has(v) || one(cond) && UTC.includes(v));
 // Older faults with plain values: NOT BETWEEN with NULL on a TIME, and a fraction beside a TIME(0). In a WHERE they change
 // too few rows, in the ON of a LEFT JOIN too many.
 const KNOWN = /tm3? NOT BETWEEN .*(\[null|null\])|\btm (= \?|IN \(\?\)).*\["09:30:00\.250"\]/;
@@ -65,11 +68,30 @@ async function part(port, reference, k, parts) {
         const left = (await q(`SELECT id FROM ${t} WHERE mark=0 ORDER BY id`)).map(r => r.id).join('');
         await q('ROLLBACK');
         c.unprepare(sql);
-        out.push({ mode, sql: `${sql} ${JSON.stringify(cases[i][1])}`, error, left, clean: clean(cases[i][0], cases[i][1]) });
+        out.push({ mode, sql: `${sql} ${JSON.stringify(cases[i][1])}`, error, left, clean: clean(cases[i][0], cases[i][1]), utc: !one(cases[i][0]) && cases[i][1].some(v => UTC.includes(v)) });
       }
     }
   } finally { await q('DROP DATABASE IF EXISTS ' + db); await c.end(); }
   return out;
+}
+// The warnings of a refused EXECUTE are its own error, not also those before it.
+async function warnings(port) {
+  const c = await mysql.createConnection({ host: '127.0.0.1', port: +port, user: 'root' }), db = schema('boundw') + '_' + port, out = [];
+  const q = async s => (await c.query(s))[0], shown = async () => out.push((await q('SHOW WARNINGS')).map(w => w.Level + w.Code).join());
+  try {
+    await q('CREATE DATABASE ' + db);
+    await q(`CREATE TABLE ${db}.t (id INT PRIMARY KEY, d DATE)`);
+    await q(`INSERT INTO ${db}.t VALUES (1, '2024-05-06')`);
+    const st = await c.prepare(`DELETE FROM ${db}.t WHERE d = ?`), refused = () => st.execute(['abc']).then(() => out.push('ran'), e => out.push(e.errno));
+    await q("SELECT CAST('zz' AS SIGNED)");
+    await refused();
+    await shown();
+    for (let i = 0; i < 3; i++) await refused();
+    await shown();
+    await st.execute(['2020-01-01']);
+    await shown();
+  } finally { await q('DROP DATABASE IF EXISTS ' + db); await c.end(); }
+  return out.join(' ');
 }
 (async () => {
   const [nadb, ref, old] = process.argv.slice(2), parts = 8;
@@ -88,8 +110,11 @@ async function part(port, reference, k, parts) {
     if (o[i] && more(x, o[i])) say('MORE THAN OLD');
     else if (my.mode !== 'loose' && KNOWN.test(my.sql) && x.left !== my.left && (/LEFT JOIN/.test(my.sql) || !more(x, my))) known++;
     else if (my.mode !== 'loose' && more(x, my)) say('TOO MANY ROWS');
+    else if (my.mode !== 'loose' && x.utc && !x.error) say('TAKES UTC');
     else if (my.mode !== 'loose' && x.clean && (!x.error !== !my.error || x.left !== my.left) && !(o[i] && o[i].left === x.left && !o[i].error === !x.error)) say('PLAIN VALUES');
   });
+  const [ours, theirs] = await Promise.all([warnings(nadb), warnings(ref)]);
+  if (ours !== theirs) bad.push(`WARNINGS: MySQL ${theirs}, nadb ${ours}`);
   console.table(total);
   console.log(`${known} known faults, ${bad.length} bad\n` + bad.slice(0, 40).join('\n'));
   process.exitCode = bad.length ? 1 : 0;

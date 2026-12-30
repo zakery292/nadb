@@ -18,8 +18,8 @@ pub struct Bound {
     at: usize,
     kind: Kind,
     column: String,
-    /// In a range, a list of several or an ON, where MySQL can refuse a text
-    /// that ends in Z.
+    /// In a range, a list of several or the ON of an outer join, where MySQL
+    /// can refuse a text that ends in Z or UTC.
     whole: bool,
 }
 
@@ -36,7 +36,9 @@ pub(super) fn places(filter: &Option<Expr>, joins: &[Join], of: &Sources) -> Vec
             _ => None,
         }));
     };
-    for (e, on) in filter.iter().map(|e| (e, false)).chain(joins.iter().flat_map(|j| j.ons()).map(|e| (e, true))) {
+    // (An ON with an outer join around it, or of one.)
+    let outer = |i: usize| joins[i].kind == JoinKind::Left || joins[..=i].iter().enumerate().any(|(k, j)| j.groups.iter().any(|g| g.left && k + g.len > i));
+    for (e, on) in filter.iter().map(|e| (e, false)).chain(joins.iter().enumerate().flat_map(|(i, j)| j.ons().map(move |e| (i, e))).map(|(i, e)| (e, outer(i)))) {
         map_all(e, &|node| {
             match node {
                 Expr::Binary(o, a, b) if matches!(o.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=" | "<=>") => {
@@ -70,8 +72,7 @@ fn takes(p: &Bound, how: Sent, v: &str, partial: bool) -> bool {
     let day = |v: &str| crate::dates::written_moment(v).is_some_and(|w| w.real || w.zero || w.partial && partial && !w.clock);
     match (how, &p.kind) {
         (Sent::Text, Kind::Time { fsp }) => !v.trim().is_empty() && crate::dates::store_time(&Value::Text(v.into()), *fsp).is_ok(),
-        // (2024-05-06T09:30:00Z, as JavaScript writes it.)
-        (Sent::Text, _) => day(v) || !p.whole && v.contains('T') && v.strip_suffix('Z').is_some_and(day),
+        (Sent::Text, _) => day(v) || !p.whole && utc(v),
         (Sent::Int | Sent::Dec | Sent::Double, kind) => {
             let Ok(n) = v.parse::<f64>() else { return true };
             if let Kind::Time { fsp } = kind {
@@ -85,6 +86,17 @@ fn takes(p: &Bound, how: Sent, v: &str, partial: bool) -> bool {
         // NULL, what the driver sent as a date or time itself, bytes.
         _ => true,
     }
+}
+
+/// A real day and a time in UTC: 2024-05-06T09:30:00Z, as JavaScript writes
+/// it, with a space too, and `2024-05-06 09:30:00 UTC`. (MySQL refuses
+/// `09:30 UTC`, without its seconds.)
+fn utc(v: &str) -> bool {
+    let head = v.strip_suffix(['Z', 'z']).or_else(|| v.strip_suffix(" UTC").filter(|h| h.matches(':').count() == 2));
+    head.and_then(|h| h.split_once(['T', 't', ' '])).is_some_and(|(d, t)| {
+        t.starts_with(|c: char| c.is_ascii_digit()) && t.bytes().all(|c| c.is_ascii_digit() || matches!(c, b':' | b'.'))
+            && crate::dates::written_moment(&format!("{d} {t}")).is_some_and(|w| w.real)
+    })
 }
 
 #[cfg(test)]
@@ -120,7 +132,23 @@ mod tests {
                 assert_eq!(ask(&sql.replace("DELETE", "DELETE IGNORE").replace("UPDATE", "UPDATE IGNORE"), &vals, strict), None, "{sql}");
             }
         }
-        assert!(ask(&format!("{join} z.dt = ?"), &[(t, "'2024-05-06T09:30:00Z'")], strict).is_some());
+        // UTC: beside one value, not in a range, a list of several or an outer join.
+        for v in ["2024-05-06T09:30:00Z", "2024-05-06 09:30:00Z", "2024-05-06 09:30:00.000Z", "2024-05-06t09:30:00.250z", "2024-05-06T09:30Z", "2024-05-06 09:30:00 UTC", "2024-05-06T09:30:00.123456 UTC"] {
+            let v = format!("'{v}'");
+            let one = [(t, v.as_str())];
+            for sql in ["DELETE FROM a WHERE dt = ?", "DELETE FROM a WHERE ? > d", "DELETE FROM a WHERE d IN (?)", &format!("{join} z.dt >= ?"), &format!("{join} z.dt >= ? LEFT JOIN b w ON w.id = z.id")] {
+                assert_eq!(ask(sql, &one, strict), None, "{sql} {v}");
+            }
+            for sql in ["DELETE x FROM a x LEFT JOIN b z ON x.id = z.id AND z.dt >= ?", "DELETE x FROM b z RIGHT JOIN a x ON x.id = z.id AND z.dt >= ?", "DELETE x FROM a x LEFT JOIN (b z JOIN b w ON w.id = z.id AND z.dt >= ?) ON x.id = z.id"] {
+                assert!(ask(sql, &one, strict).is_some(), "{sql} {v}");
+            }
+            for cond in ["dt IN (?, ?)", "dt BETWEEN ? AND ?"] {
+                assert!(ask(&format!("{join} z.{cond}"), &[(t, "'2024-05-06'"), one[0]], strict).is_some(), "{cond} {v}");
+            }
+        }
+        for v in ["2024-05-06 09:30 UTC", "2024-05-06Z", "2024-05-06 UTC", "2024-05-06  09:30:00Z", "2024-05-06 09:30:00 Z", "2024-05-06 09:30:00+01:00Z", "2024-02-31T09:30:00Z", "2024-05-06 25:00:00Z", "abcZ", "Z", " UTC", "2024-05-06TZ", "2024-05-06 09:30:00ZZ"] {
+            assert!(ask("DELETE FROM a WHERE dt = ?", &[(t, &format!("'{v}'"))], strict).is_some(), "{v}");
+        }
         assert_eq!(ask(&format!("{join} z.dt = ?"), &[(t, "'2024-05-06 09:30'")], strict), None);
         for on in ["z.tm < ?", "z.dt = ?"] {
             assert!(ask(&format!("{join} {on}"), &[(t, "'noon'")], strict).is_some(), "{on}");
