@@ -7,6 +7,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
+- [Fixed after 0.1.2](#fixed-after-012)
 - [Fixed in 0.1.2](#fixed-in-012)
 - [Fixed in 0.1.1](#fixed-in-011)
 - [Fixed in 0.1.0, but older versions have them](#fixed-in-010)
@@ -40,10 +41,6 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
   seems. Look for a node whose `applied` in `nadb status` stands still.
 - **With more than three nodes, never let two be without their files at the same time.** Each waits to hear all the others first, so
   neither gets a copy. The others go on with every confirmed row, but with five nodes they stop at the next failure. We know no way out yet.
-- **If a background thread of the store fails, the node does not notice.** Should the thread that writes tables to disk, merges
-  files or writes the list of files end by an error inside it, the node goes on without a word: it confirms writes, which are in its log, and
-  after some time a write can hang. We have not seen such an error; we made one on purpose. A node that hangs so must be killed
-  and started again. Found 29 December 2026, the repair is written: the node will stop and say why.
 - **When two of three nodes crash within moments of each other, the last confirmed `default` writes can be lost.**
   The client can even hear success after both crashes. One node was already down. The second received the write in
   memory and sent a reply, then crashed before flushing it. The reply reached the Peacekeeper after the crash.
@@ -216,6 +213,12 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
   title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
+
+## Fixed after 0.1.2
+
+- **If a background thread of the store failed, the node did not notice.** It went on confirming writes, which were in its log, until one hung.
+  We have only seen it when we made such an error on purpose: nine more writes of 4 MB were confirmed, the next got no answer. Now the node stops
+  at once and its log says which thread ended; another node takes over. In 0.1.2 and older a node that hangs so must be killed and started again.
 
 ## Fixed in 0.1.2
 

@@ -1,0 +1,37 @@
+//! Rules that the simulator does not see broken: it looks for lost writes, not
+//! for a wrong word to a client or a wait without need.
+
+use nadb_core::{Config, Durability, Input, Node, NodeId, NodeKind, Output};
+
+/// `fast` promises the Peacekeeper's memory and no more, so no copy is missing:
+/// its answer never says `degraded`, also when nobody else is there.
+#[test]
+fn a_fast_write_is_never_called_degraded() {
+    let members: Vec<(NodeId, NodeKind)> = vec![(0, NodeKind::Data)];
+    let mut n = Node::new(0, members, Config::default(), 0, 3);
+    let mut now = 0;
+    while !n.is_leader() {
+        now += 1_000;
+        assert!(now < 5_000_000, "a group of one leads itself");
+        for o in n.step(now, Input::Tick) {
+            if let Output::Flush { seq } = o {
+                n.step(now, Input::FlushDone { seq });
+            }
+        }
+    }
+    let out = n.step(now, Input::Write { req: 1, payload: vec![1], level: Durability::Fast });
+    let said: Vec<_> = out.iter().filter_map(|o| match o {
+        Output::Ack { req, level, degraded, .. } => Some((*req, *level, *degraded)),
+        _ => None,
+    }).collect();
+    assert_eq!(said, [(1, Durability::Fast, false)]);
+}
+
+/// Up to three members: one answer is enough, or a node without files waits for
+/// ever for one that cannot be asked. With more, all: one that is not heard may
+/// have its forgotten vote in a later term.
+#[test]
+fn how_many_a_node_without_files_must_hear() {
+    let hears: Vec<usize> = (2..=7).map(Node::rebuild_hears).collect();
+    assert_eq!(hears, [1, 1, 3, 4, 5, 6]);
+}

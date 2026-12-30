@@ -1237,6 +1237,36 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// A cut took back synced entries, others were written in their place, and
+    /// a power cut left the old ones behind those: whole records with the right
+    /// numbers, but from before the cut. No damage: the node starts without them.
+    #[test]
+    fn old_records_behind_a_torn_tail_are_no_damage() {
+        let d = synced_log("old-behind");
+        let (p, from) = place(&d, 14);
+        let first = p.file_name().unwrap().to_str().unwrap()[4..].parse::<Index>().unwrap();
+        assert!(first <= 12, "one file has 12 to 14");
+        let old = fs::read(&p).unwrap();
+        {
+            let (mut w, _, _) = Wal::open_with(&d, 1_000).unwrap();
+            w.truncate(12).unwrap();
+            w.append(&es(12, 13, 2)).unwrap();
+            w.sync().unwrap();
+            w.sync_mark().unwrap();
+        }
+        assert_eq!(load_mark(&Still::from(&d)).unwrap().map(|m| (m.index, m.cuts)), Some((13, 1)));
+        let mut now = fs::read(&p).unwrap();
+        let read = read_segment(&now, first, None);
+        assert_eq!((read.entries.len() as Index, read.end), (14 - first, from), "the old record starts where the new ones end");
+        now.truncate(from);
+        now.extend_from_slice(&old[from..]);
+        assert!(record(&now, from).is_some_and(|(e, mark, ..)| e.index == 14 && mark.is_some_and(|m| m.1 == 0)));
+        fs::write(&p, now).unwrap();
+        let got = Wal::open_with(&d, 1_000).map(|(_, _, es)| es.iter().map(|e| (e.index, e.term)).collect::<Vec<_>>()).map_err(|e| e.to_string());
+        assert_eq!(got, Ok((1..=13).map(|i| (i, if i < 12 { 1 } else { 2 })).collect()));
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn compaction_drops_whole_segments_and_keeps_the_tail() {
         let d = tmpdir("compact");
