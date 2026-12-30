@@ -118,3 +118,55 @@ fn keep_buffering_when_rows_are_needed_together() {
         assert_eq!(out.rows, read(&db, sql).unwrap().rows, "{sql}");
     }
 }
+
+/// `Mem` that counts the entries read, with sizes known.
+struct Counted(Mem, std::cell::Cell<usize>);
+
+impl Reader for Counted {
+    fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+        self.1.set(self.1.get() + 1);
+        self.0.get(k)
+    }
+    fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let got = self.0.scan(s, e, limit);
+        self.1.set(self.1.get() + got.len());
+        got
+    }
+    fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
+        Some(self.0.0.range(s.to_vec()..e.to_vec()).map(|(k, v)| (k.len() + v.len()) as u64).sum())
+    }
+}
+
+/// ORDER BY the primary key may walk the table so that a large answer needs
+/// no memory, but not where an index finds a few rows: those are sorted.
+#[test]
+fn few_rows_by_an_index_are_sorted_not_looked_for_in_the_table() {
+    let mut db = Mem::default();
+    run(&mut db, "CREATE TABLE f (id INT PRIMARY KEY, a INT, s VARCHAR(9), w TEXT, KEY a(a), KEY sa(s, a))");
+    let wide = "x".repeat(3000);
+    for from in (0..4000).step_by(500) {
+        let rows: Vec<_> = (from..from + 500).map(|i| format!("({i},{},'{}','{wide}')", if i % 100 == 7 { 1 } else { 5 }, if i % 200 == 7 { "few" } else { "most" })).collect();
+        run(&mut db, &format!("INSERT INTO f VALUES {}", rows.join(",")));
+    }
+    let cat = Catalog::load(&db).unwrap();
+    let db = Counted(db, Default::default());
+    for (sql, rows, streamed) in [
+        ("SELECT id FROM f WHERE a=1 ORDER BY id", 40, true), // (the index is in that order)
+        ("SELECT id FROM f WHERE s='few' ORDER BY id", 20, false),
+        ("SELECT id FROM f WHERE s='few' AND a=1 AND w>'a' ORDER BY id DESC", 20, true),
+        ("SELECT id FROM f WHERE s IN ('few','none') AND a<=3 ORDER BY id", 20, false),
+        ("SELECT id FROM f WHERE a=5 ORDER BY id", 3960, true),
+        ("SELECT id,w FROM f WHERE s IN ('most','none') ORDER BY id", 3980, true),
+        ("SELECT id FROM f WHERE w>'a' ORDER BY id", 4000, true),
+    ] {
+        let Stmt::Select(sel) = nadb_sql::parse_script(sql).unwrap().remove(0).stmt else { panic!("{sql}") };
+        let mut out = Rows::default();
+        db.1.set(0);
+        let back = select_to(&sel, &cat, &db, &mut Ctx::default(), &session(), &mut out).unwrap();
+        assert_eq!(out.fields.is_some(), streamed, "{sql}");
+        let got: Vec<_> = if streamed { out.rows } else { back.rows };
+        assert_eq!(got, select(&sel, &cat, &db.0, &mut Ctx::default(), &session()).unwrap().rows, "{sql}");
+        assert_eq!(got.len(), rows, "{sql}");
+        assert!(rows > 100 || db.1.get() < 4 * rows, "{sql}: {} entries read", db.1.get());
+    }
+}
