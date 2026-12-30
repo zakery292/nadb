@@ -99,6 +99,8 @@ SAYS="VOTE OF A" try "it led, in whatever term" "led != 0 && led + 1 == term)" "
 # even when the simulator never reorders messages across two rounds.
 ONLY_CORE=1 CHECK=silent:a_late_reply_cannot_lower_the_voting_bar try "accept a reply from an earlier round" \
   "if nonce != rec.nonce {" "if nonce >> NONCE_BITS != rec.nonce >> NONCE_BITS {"
+ONLY_CORE=1 CHECK=late_append:an_append_from_before_the_crash_does_not_end_the_recovery try "an Append sent before the crash ends the recovery" \
+  "rec.answered.get(&from).is_some_and(|&then| self.verified.1 >= target.max(then))" "self.verified.1 >= target"
 ONLY_CORE=1 CHECK=silent:what_it_said_once_is_the_bar try "lower the remembered voting bar by one" \
   "rec.known.values().copied()" "rec.known.values().map(|&(t, i)| (t, i.saturating_sub(1)))"
 ONLY_CORE=1 CHECK=silent:a_silent_third_node_is_asked_for_a_while try "overlook one silent peer" \

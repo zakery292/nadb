@@ -1213,6 +1213,30 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// A cut just where a segment begins: that segment is emptied, the one
+    /// before is kept whole (planted fault 37 of
+    /// docs/mutants/core-20261229-first.jsonl).
+    #[test]
+    fn a_cut_at_the_first_entry_of_a_segment() {
+        let d = tmpdir("cut-at-first");
+        let at;
+        {
+            let (mut w, _, _) = Wal::open_with(&d, 1_000).unwrap();
+            w.append(&es(1, 50, 1)).unwrap();
+            w.sync().unwrap();
+            assert!(w.segs.len() >= 4, "expected several segments, got {:?}", segs(&d));
+            at = w.segs[2].first;
+            w.truncate(at).unwrap();
+            assert_eq!(w.last_index(), at - 1);
+            w.append(&es(at, at + 5, 2)).unwrap();
+            w.sync().unwrap();
+        }
+        let (w, _, got) = Wal::open_with(&d, 1_000).unwrap();
+        assert_eq!(got.iter().map(|e| (e.index, e.term)).collect::<Vec<_>>(), (1..=at + 5).map(|i| (i, if i < at { 1 } else { 2 })).collect::<Vec<_>>());
+        assert_eq!(w.last_index(), at + 5);
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn compaction_drops_whole_segments_and_keeps_the_tail() {
         let d = tmpdir("compact");

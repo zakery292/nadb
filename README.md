@@ -85,7 +85,8 @@ reads everything, passwords for the console included (docs/06, part 6).
 
 ## Known faults
 
-**Fixed in 0.1.2:** a prepared `UPDATE` or `DELETE` given a value that is no date or time is refused instead of run; `NOT BETWEEN` with a `NULL` end missed rows; `OR` of
+**Fixed in 0.1.2:** a confirmed `default` write could be lost if a machine crashed and the leader was cut off soon after;
+a prepared `UPDATE` or `DELETE` given a value that is no date or time is refused instead of run; `NOT BETWEEN` with a `NULL` end missed rows; `OR` of
 several ranges of a key reads by the key instead of the whole table; a join of many tables no longer runs for ever ([list](docs/known-faults.md#fixed-in-012)).
 **Fixed in 0.1.1:** many strict writes that MySQL refuses because a value is no date or time ran and removed rows ([list](docs/known-faults.md#fixed-in-011)).
 **Fixed in 0.1.0**, so upgrade from anything older: confirmed writes could be lost when a node's files were damaged or gone; a former leader
@@ -289,9 +290,10 @@ scans at the same index before and after.
 - **After several failures at once** `nadb status` says why nobody leads, and `nadb go-on` shows what would be lost by going on without a machine.
 - **Not yet:** adding or removing a machine while the cluster runs.
 
-**How well do our own tests see faults?** On 29 December 2026 we put 40 faults into the code on purpose. 27 of them mattered; our tests caught 20 and
-missed 7, one of which would have lost a confirmed write. (They were never in a version that anybody got.) Tests have been added since; we have
-not measured it again. Jepsen's tests, above, were not part of that count.
+**How well do our own tests see faults?** On 29 December 2026 we put 40 faults into copies of the code on purpose, to test the tests. They were never in
+nadb itself. 13 changed nothing that matters. Of the other 27 our tests caught 20 and missed 7. Tests for three of those seven are in since 0.1.2,
+among them the only one that would have lost a confirmed write. Four are still without a test: a dead storage thread that nobody notices, a damaged end of a log
+followed by an older file, a wrong "degraded" note on a `fast` write, and a rebuild that never ends.
 
 ## How far can it grow?
 

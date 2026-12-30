@@ -79,6 +79,10 @@ struct Recovery {
     asked: Micros,
     /// Catch-up target learnt from the Peacekeeper (term, leader_last).
     target: Option<(Term, Index)>,
+    /// How far the log of each went at its first answer to a probe since our
+    /// start. An Append may have been sent before our crash: it does not
+    /// know what we confirmed from memory since.
+    answered: BTreeMap<NodeId, Index>,
 }
 
 /// A nonce is the node's start (random) above these bits, a count in them.
@@ -287,6 +291,7 @@ impl Node {
                 known: BTreeMap::new(),
                 asked: 0,
                 target: None,
+                answered: BTreeMap::new(),
             }),
             together: BTreeMap::new(),
             went_on: false,
@@ -1390,7 +1395,7 @@ impl Node {
                 rec.target = Some((term, leader_last));
             }
             let target = rec.target.map(|(_, i)| i).unwrap_or(0);
-            if self.verified.1 >= target {
+            if rec.answered.get(&from).is_some_and(|&then| self.verified.1 >= target.max(then)) {
                 // Caught up to a Peacekeeper that holds every committed entry.
                 self.recovery = None;
                 self.together.clear();
@@ -1575,6 +1580,9 @@ impl Node {
     fn on_recovery_resp(&mut self, from: NodeId, nonce: u64, recovering: bool, lt: Term, li: Index) {
         let f = (self.members.len() - 1) / 2;
         let Some(rec) = self.recovery.as_mut() else { return };
+        if nonce >> NONCE_BITS == rec.nonce >> NONCE_BITS {
+            rec.answered.entry(from).or_insert(li);
+        }
         // An older round must not lower or clear a position we already heard.
         if nonce != rec.nonce {
             return;

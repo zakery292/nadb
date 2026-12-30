@@ -61,3 +61,43 @@ fn a_new_peacekeeper_can_send_its_state() {
     }
     assert_eq!(n.durable_index(), 28);
 }
+
+/// Node 1 matched node 0's log of term 1 up to 10; 8 to 10 were never
+/// confirmed. Node 2 leads term 2 with only 1 to 7 of them, and offers a copy
+/// at 7. Node 1 holds 7, but its 8 to 10 are not node 2's: it may say that it
+/// matches up to 7 only, or node 2 counts it for entries it does not hold
+/// (planted fault 1 of docs/mutants/core-20261229-first.jsonl).
+#[test]
+fn a_copy_offer_of_a_new_term_is_matched_no_further_than_the_copy() {
+    let members = vec![(0, NodeKind::Data), (1, NodeKind::Data), (2, NodeKind::Data)];
+    let mut n = Node::restore_clean(1, members, Config::default(), 0, 7, HardState { term: 1, voted_for: None }, (0, 0), entries(1, 1, 10));
+    let mut now = 0;
+    let mut said = |n: &mut Node, from, msg| {
+        now += 1;
+        let mut got = None;
+        let mut todo = n.step(now, Input::Receive { from, msg });
+        while let Some(o) = todo.pop() {
+            match o {
+                Output::Flush { seq } => todo.extend(n.step(now, Input::FlushDone { seq })),
+                Output::Send { msg: Message::AppendResp { success: true, received, .. }, .. } => got = Some(received),
+                _ => {}
+            }
+        }
+        got
+    };
+    assert_eq!(said(&mut n, 0, Message::Append { term: 1, prev_index: 10, prev_term: 1, entries: vec![], commit: 7, leader_last: 10, durable: 7, sent: None }), Some(10));
+    let got = said(&mut n, 2, Message::Snapshot { term: 2, index: 7, last_term: 1 });
+    assert!(got.is_some_and(|r| r <= 7), "node 1 says it matches node 2 up to {:?}", got);
+}
+
+/// The first word of a Peacekeeper of this term may be the offer of a copy:
+/// after it the node knows who leads (where writes go, whose Release frees
+/// it). Planted fault 8 of docs/mutants/core-20261229-first.jsonl.
+#[test]
+fn a_copy_offer_tells_who_leads() {
+    let members = vec![(0, NodeKind::Data), (1, NodeKind::Data), (2, NodeKind::Data)];
+    let mut n = Node::restore_clean(1, members, Config::default(), 0, 7, HardState { term: 2, voted_for: None }, (0, 0), entries(1, 1, 3));
+    assert_eq!(n.leader_hint(), None);
+    n.step(1, Input::Receive { from: 2, msg: Message::Snapshot { term: 2, index: 20, last_term: 2 } });
+    assert_eq!(n.leader_hint(), Some(2));
+}

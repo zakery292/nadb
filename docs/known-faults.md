@@ -219,6 +219,12 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
 
 ## Fixed in 0.1.2
 
+- **0.1.1 and older: a confirmed `default` write could be lost after one crash, if the leader was cut off soon after.** A node confirmed a
+  write from memory, crashed before it was on disk and started again. A message of the leader that was sent before the crash and arrived
+  after the restart told it that it had everything. It then could be elected without the write. Found by the nightly simulator (1 of 1,000
+  clusters with three data nodes; no confirmed write was lost in that run). `instant` writes were not at risk. Now a node that crashed
+  believes the leader only after it has answered a question asked since the restart.
+
 - **A join of many tables could run for ever.** `FROM a, b, c, ... WHERE` with 17 tables or more, written in an order in which neighbours have nothing to
   do with each other, multiplied their rows. Now each table follows one that it is tied to: all joins of up to 61 tables in the public suite take less
   than 0.1 s each. In 0.1.1 write the tables in the order in which they are joined.
