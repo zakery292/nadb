@@ -31,14 +31,22 @@ pub(super) fn string_arg(x: &Expr, sources: &Sources) -> Expr {
     if matches!(k, Of::Bits(_)) { made(x.clone(), k, Of::Text) } else { x.clone() }
 }
 
-pub(super) fn unstable_case(e: &Expr, sources: &Sources) -> bool {
+/// A DATE and a BIT column have a binary string result. one_type
+/// supplies the day as text and the BIT as packed bytes on every row,
+/// including rows following a different arm. Sort keys are checked separately.
+pub(super) fn unstable_comparison(e: &Expr, sources: &Sources) -> bool {
+    unstable_case(e, sources, false)
+}
+
+fn unstable_case(e: &Expr, sources: &Sources, ordering: bool) -> bool {
     let Expr::Case { arms, otherwise, .. } = about::column(e) else { return false };
     let (mut bits, mut moment) = (false, false);
     for v in arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()) {
         if matches!(of(v, sources), Of::Bits(_)) {
             bits = true;
-        } else if matches!(v, Expr::Cast { e, .. } if matches!(**e, Expr::Lit(_))) && date_kind(v, sources).is_some() {
-            moment = true;
+        } else if matches!(v, Expr::Cast { e, .. } if matches!(**e, Expr::Lit(_))) {
+            let Some(kind) = date_kind(v, sources) else { return false };
+            moment |= ordering || !matches!(kind, Kind::Date);
         } else {
             return false;
         }
@@ -63,9 +71,9 @@ pub(super) fn unstable_order(e: &Expr, sources: &Sources) -> bool {
             let (_, v) = &arms[1];
             let small = matches!(&arms[0].1, Expr::Col(q, n) if matches!(super::kind_of(sources, q.as_deref(), n),
                 Some(Kind::Year | Kind::Int { bits: 8..=32, .. })));
-            small && day(v) && matches!(of(v, sources), Of::DateTime(_)) || unstable_case(e, sources)
+            small && day(v) && matches!(of(v, sources), Of::DateTime(_)) || unstable_case(e, sources, true)
         }
-        _ => unstable_case(e, sources),
+        _ => unstable_case(e, sources, true),
     }
 }
 

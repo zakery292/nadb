@@ -3693,12 +3693,28 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
+    fn bit_and_date_case_compares_the_same_bytes_on_every_row() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, g INT, b BIT(8), o INT)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,1,0,0),(2,2,55,0),(3,1,7,0),(4,2,120,0),(5,1,10,0),(6,2,NULL,0)").unwrap();
+        let value = "CASE WHEN g=1 THEN DATE'2024-05-06' WHEN id>4 THEN b ELSE b END";
+        for e in [value.to_owned(), value.replace("DATE'2024-05-06'", "CAST('2024-05-06' AS DATE)")] {
+            assert_eq!(rows(&db, &format!("SELECT id FROM t WHERE {e} <= '7.0' ORDER BY id")), [["1"], ["2"], ["3"], ["5"]]);
+            assert_eq!(rows(&db, &format!("SELECT id FROM t WHERE '7.0' >= {e} ORDER BY id DESC")), [["5"], ["3"], ["2"], ["1"]]);
+        }
+        run(&db, &format!("UPDATE t SET o=o+1 WHERE {value} <= '7.0'")).unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM t WHERE o=1 ORDER BY id"), [["1"], ["2"], ["3"], ["5"]]);
+        run(&db, "DELETE FROM t WHERE id > 0 AND CASE WHEN g=1 THEN DATE'2024-05-06' ELSE b END <= '7.0'").unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id"), [["4"], ["6"]]);
+    }
+
+    #[test]
     fn unstable_temporal_case_cannot_choose_rows() {
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY, g INT, b BIT(8))").unwrap();
         run(&db, "INSERT INTO t VALUES (1,1,0),(2,2,55),(3,1,7)").unwrap();
         for sql in [
-            "DELETE FROM t WHERE id > 0 AND CASE WHEN g=1 THEN DATE'2024-05-06' ELSE b END <= '7.0'",
+            "DELETE FROM t WHERE id > 0 AND CASE WHEN g=1 THEN TIME'10:11:12' ELSE b END <= '7.0'",
             "SELECT id FROM t ORDER BY CASE g WHEN 1 THEN TIME'10:11:12' WHEN 2 THEN 7.00 END, id",
             "SELECT id, CASE g WHEN 1 THEN TIME'10:11:12' ELSE 7.00 END AS v FROM t ORDER BY v, id",
             "SELECT id FROM t ORDER BY CASE g WHEN 1 THEN b WHEN 2 THEN TIME'10:11:12' END DESC, id",

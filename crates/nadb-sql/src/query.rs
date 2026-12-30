@@ -2350,15 +2350,13 @@ fn one_source(t: &Arc<TableDef>) -> Sources {
 
 /// An expression with its dates and its JSON made plain.
 fn typed(e: &Expr, sources: &Sources, condition: bool) -> Result<Expr, String> {
-    // MySQL can change the answer with scan direction after a BIT
-    // branch has been evaluated beside a temporal constant. A write
-    // cannot safely use that comparison to choose its rows.
+    // Keep the guard for unresolved clock and timestamp combinations.
     let mut unstable = false;
     walk(e, &mut |x| {
         if let Expr::Binary(op, a, b) = x {
             let literal = |v: &Expr| matches!(v, Expr::Lit(Lit::Str(_)));
             unstable |= matches!(op.as_str(), "<" | "<=" | ">" | ">=")
-                && (literal(b) && whole::unstable_case(a, sources) || literal(a) && whole::unstable_case(b, sources));
+                && (literal(b) && whole::unstable_comparison(a, sources) || literal(a) && whole::unstable_comparison(b, sources));
         }
     });
     if unstable {
