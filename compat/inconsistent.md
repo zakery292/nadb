@@ -1,4 +1,4 @@
-# Where MySQL contradicts itself
+# Where MySQL's answer depends on how it is asked
 
 The release and nightly checks print these differences separately. They remain differences in the scoreboard.
 Run `node inconsistent.js NADB_PORT MYSQL_PORT` on the test servers to check the recorded answers.

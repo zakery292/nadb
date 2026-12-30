@@ -83,17 +83,17 @@ jobs:
         continue-on-error: true
         run: node compat/receipts.js 127.0.0.1:21020 127.0.0.1:3306
 
-      - name: Where MySQL contradicts itself, a report
+      - name: Where the answer of MySQL depends on how it is asked, a report
         continue-on-error: true
         if: ${{ !cancelled() && steps.up.outcome == 'success' }}
         run: |
-          { echo 'Where MySQL contradicts itself: no passes, see compat/inconsistent.md'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "Where MySQL's answer depends on how it is asked: no passes, see compat/inconsistent.md"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           r=0; node compat/inconsistent.js 21020 3306 > said.txt || r=$?
           cat said.txt; { cat said.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; exit $r
 
-      - name: What Jepsen found in ParticleDB
+      - name: Statements of one client, on both
         if: ${{ !cancelled() && steps.up.outcome == 'success' }}
-        run: node compat/particledb.js 127.0.0.1:21020 127.0.0.1:3306
+        run: node compat/single-client.js 127.0.0.1:21020 127.0.0.1:3306
 
       - name: Transfers against a ledger, on nadb and on MySQL
         if: ${{ !cancelled() && steps.up.outcome == 'success' }}

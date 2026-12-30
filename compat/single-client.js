@@ -1,10 +1,9 @@
-// Faults that Jepsen found in another new database (https://jepsen.io/analyses/particledb-1.1.4), those that
-// one client meets without any node failing, in MySQL's language: nadb and MySQL must answer the same.
-// The number is the issue in that report. Its faults under concurrency and with damaged files are not here:
+// Statements that one client can send without any node failing, in MySQL's language: nadb and MySQL must answer
+// the same. The numbers only name the cases. Faults under concurrency and with damaged files are not here:
 // Jepsen's own workloads, compat/bank.js and compat/parts/isolation.js look for the first kind; the second
 // kind nadb HAS (README, known faults).
 //
-//   node compat/particledb.js NADB_HOST:PORT MYSQL_HOST:PORT     drops the database nadb_particle on both
+//   node compat/single-client.js NADB_HOST:PORT MYSQL_HOST:PORT     drops the database nadb_single on both
 //   NADB_USER, NADB_PWD, MYSQL_USER, MYSQL_PWD (default root, none). Exits 1 on a new difference.
 const m = require('mysql2/promise');
 const KNOWN = { 'UPDATE t SET a = c': 'a date set into a number: refused here, stored by MySQL 9.7.4 (receipts/steps.md#date-into-bigint-refused)',
@@ -60,8 +59,8 @@ const C={
 const show=async(c,q)=>{try{const [r,f]=Array.isArray(q)?await c.execute({sql:q[0],rowsAsArray:true},q[1]):await c.query({sql:q,rowsAsArray:true});if(!Array.isArray(r))return `ok ${r.affectedRows}`;return JSON.stringify([f.map(x=>x.name),f.map(x=>x.columnType),r])}catch(e){return `ERR ${e.errno}`}};
 (async()=>{const at=(a,user,password)=>{const [host,port]=(a||'').split(':');return {host,port:Number(port),user:user||'root',password:password||''}};
 const N=at(process.argv[2],process.env.NADB_USER,process.env.NADB_PWD),M=at(process.argv[3],process.env.MYSQL_USER,process.env.MYSQL_PWD);let known=0;
-if(!N.port||!M.port){console.error('particledb.js NADB_HOST:PORT MYSQL_HOST:PORT');process.exit(2)}
+if(!N.port||!M.port){console.error('single-client.js NADB_HOST:PORT MYSQL_HOST:PORT');process.exit(2)}
 let n=0,bad=0,cases=0;
-for(const [name,qs] of Object.entries(C)){cases++;const cs=[];for(const o of [N,M]){const c=await m.createConnection({...o,supportBigNumbers:true,bigNumberStrings:true,dateStrings:true});await c.query('DROP DATABASE IF EXISTS nadb_particle');await c.query('CREATE DATABASE nadb_particle');await c.query('USE nadb_particle');cs.push(c)}
+for(const [name,qs] of Object.entries(C)){cases++;const cs=[];for(const o of [N,M]){const c=await m.createConnection({...o,supportBigNumbers:true,bigNumberStrings:true,dateStrings:true});await c.query('DROP DATABASE IF EXISTS nadb_single');await c.query('CREATE DATABASE nadb_single');await c.query('USE nadb_single');cs.push(c)}
 for(const q of qs){n++;const [a,b]=await Promise.all(cs.map(c=>show(c,q)));if(a!==b){if(KNOWN[q]||KNOWN[name+'/'+q]){known++;continue}bad++;console.log(`DIFF ${name}\n   ${Array.isArray(q)?q[0]:q}\n   nadb  ${a.slice(0,300)}\n   mysql ${b.slice(0,300)}`)}}cs.forEach(c=>c.destroy())}
 console.log(`${cases} cases, ${n} statements, ${bad} differ, ${known} known`);process.exit(bad||n<280?1:0)})().catch(e=>{console.error(e.message);process.exit(2)});
