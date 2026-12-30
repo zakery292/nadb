@@ -1,0 +1,146 @@
+//! A condition of a strict write must report a failed implicit conversion.
+//! Use the ordinary read wrappers so the value is evaluated exactly once,
+//! on the selected branch. session::no_zero_divisor then rejects the batch
+//! on the first 1292, including for an INSERT ... SELECT.
+
+use super::*;
+
+fn scalar(e: &Expr) -> Option<&Expr> {
+    let expr = match e {
+        Expr::Func(n, a) if n == subkinds::OF_QUERY => a.first()?,
+        _ => e,
+    };
+    let Expr::Subquery(q) = expr else { return None };
+    match q.items.as_slice() {
+        [SelItem::Expr(x, _)] if q.union.is_empty() => Some(x),
+        _ => None,
+    }
+}
+
+pub(super) fn number(e: &Expr, sources: &Sources) -> bool {
+    date_kind(e, sources).is_none() && !crate::binfn::is_hex(e)
+        && (num_kind(e, sources).is_some() || subkinds::is_number(e)
+            || matches!(e, Expr::Func(n, _) if n == "year")
+            || matches!(scalar(e), Some(Expr::Lit(Lit::Num(_)))))
+}
+
+pub(super) fn text(e: &Expr, sources: &Sources) -> bool {
+    if date_kind(e, sources).is_some() || members_of(e, sources).is_some() || is_json(e, sources) {
+        return false;
+    }
+    match e {
+        _ if scalar(e).is_some() => matches!(scalar(e), Some(Expr::Lit(Lit::Str(_)))),
+        // IF, CASE and NULLIF can supply the original typed value
+        // even where their result metadata is text. Do not re-read
+        // an ENUM label or a formatted temporal value as a DOUBLE.
+        Expr::Case { .. } | Expr::Cast { .. } => false,
+        Expr::Func(n, args) if n == crate::eval::OF_COLLATION => matches!(args.first(), Some(Expr::Lit(Lit::Str(_)))),
+        Expr::Func(n, args) if n == "if" => args.iter().skip(1).all(|v| matches!(v, Expr::Lit(Lit::Str(_)))),
+        Expr::Func(n, _) if matches!(n.as_str(), "nullif" | "ifnull" | "coalesce" | "least" | "greatest") => false,
+        _ => reads_text(e, sources),
+    }
+}
+
+fn check(x: Expr, sources: &Sources) -> Expr {
+    if text(&x, sources) {
+        Expr::Func(crate::eval::READ_AS_DOUBLE.into(), vec![x])
+    } else {
+        x
+    }
+}
+
+/// A truth test requests a number, including under NOT. Keep the check
+/// inside each branch so a temporal or ENUM result uses its own digits.
+pub(super) fn truth(e: Expr, sources: &Sources) -> Expr {
+    let on = |x| truth(x, sources);
+    let bx = |x: Box<Expr>| Box::new(on(*x));
+    match e {
+        Expr::Binary(o, a, b) if matches!(o.as_str(), "and" | "or" | "xor") => Expr::Binary(o, bx(a), bx(b)),
+        Expr::Unary("not", x) => Expr::Unary("not", bx(x)),
+        Expr::Func(n, a) if n == "if" => Expr::Func(n, a.into_iter().map(on).collect()),
+        Expr::Case { operand, arms, otherwise } => {
+            let searched = operand.is_none();
+            let arms = arms.into_iter().map(|(w, v)| (if searched { on(w) } else { w }, on(v))).collect();
+            Expr::Case { operand, arms, otherwise: otherwise.map(bx) }
+        }
+        x => check(x, sources),
+    }
+}
+
+/// A constant expression may be stored in a field for the comparison.
+/// A variable and a subquery that reads another table are row inputs.
+fn constant(x: &Expr) -> bool {
+    let mut fixed = true;
+    walk(scalar(x).unwrap_or(x), &mut |e| {
+        fixed &= !matches!(e, Expr::Col(..) | Expr::Subquery(_) | Expr::Star)
+            && !matches!(e, Expr::Func(n, _) if n == crate::eval::OF_COLLATION);
+    });
+    fixed
+}
+
+/// A YEAR field converts a constant with a valid year prefix before
+/// the numeric comparison. A computed invalid string still needs a read.
+pub(super) fn year_bound(x: &Expr, other: &Expr, sources: &Sources) -> bool {
+    if !whole::is_year(other, sources) || !constant(x) {
+        return false;
+    }
+    let mut simple = true;
+    walk(x, &mut |e| simple &= matches!(e, Expr::Lit(_))
+        || matches!(e, Expr::Func(n, _) if matches!(n.as_str(), "if" | "left" | "concat")));
+    if !simple {
+        return true;
+    }
+    let Ok(Value::Text(t)) = crate::eval::eval(x, &|_, _| None, &mut Ctx::default()) else { return true };
+    years::year(&Expr::Lit(Lit::Str(t))).is_some()
+}
+
+/// A variable is read as a number at execution. Preserve its origin
+/// until the type of the comparison is known. If one bound has already
+/// established a field comparison, use the ordinary field conversion.
+pub(super) fn variable_read(args: &[&Expr], op: &str, sources: &Sources) -> bool {
+    let year = |x: &&Expr| whole::is_year(x, sources);
+    if op != "between" {
+        return args.iter().any(year);
+    }
+    // INSERT ... SELECT folds the variable in a range as part of
+    // the read. DELETE and UPDATE convert it while inspecting rows.
+    if INSERT_SELECT.get() {
+        return false;
+    }
+    let [probe, lo, hi] = args else { return false };
+    if year(probe) {
+        return years::year(lo).is_none() && years::year(hi).is_none();
+    }
+    args.iter().any(|x| date_kind(scalar(x).unwrap_or(x), sources).is_some())
+        && args.iter().any(|x| number(x, sources) && !constant(x))
+}
+
+/// BETWEEN chooses one comparison for the three operands. Capture a
+/// numeric text read before a date conversion replaces it with zero.
+/// A temporal or YEAR field can absorb a constant bound first.
+pub(super) fn range(probe: &mut Expr, lo: &mut Expr, hi: &mut Expr, sources: &Sources) {
+    let all = [&*probe, &*lo, &*hi];
+    if !all.iter().any(|x| number(x, sources)) {
+        return;
+    }
+    let field = (matches!(probe, Expr::Col(..)) || matches!(scalar(probe), Some(Expr::Col(..))))
+        && (date_kind(probe, sources).is_some() || whole::is_year(probe, sources));
+    let year = whole::is_year(probe, sources);
+    let row_number = [&*lo, &*hi].iter().any(|x| number(x, sources) && !constant(x));
+    if year {
+        for x in [lo, hi] {
+            if text(x, sources) && !year_bound(x, probe, sources) {
+                *x = check(std::mem::replace(x, Expr::Lit(Lit::Null)), sources);
+            }
+        }
+        return;
+    }
+    for x in [probe, lo, hi] {
+        if field && (constant(x) || !row_number && matches!(x, Expr::Func(n, _) if n == crate::eval::OF_COLLATION)) {
+            continue;
+        }
+        if text(x, sources) {
+            *x = check(std::mem::replace(x, Expr::Lit(Lit::Null)), sources);
+        }
+    }
+}

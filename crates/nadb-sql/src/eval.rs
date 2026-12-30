@@ -816,12 +816,24 @@ fn eval_seen(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
     v
 }
 
+fn check_double(v: &Value, fixed: bool, ctx: &Ctx) {
+    if let Some(t) = crate::warn::not_a_number(v, false) {
+        let text = format!("Truncated incorrect DOUBLE value: '{}'", t);
+        if fixed {
+            ctx.more.warn_ahead(crate::warn::Warning { level: crate::warn::Level::Warning, code: 1292, text });
+        } else {
+            ctx.more.warn(1292, text);
+        }
+    }
+}
+
 /// `e IN (list)`, each item worked out and compared in turn.
 fn eval_in(e: &Expr, list: &[Expr], not: bool, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
     let ev = |x: &Expr, ctx: &mut Ctx| eval(x, row, ctx);
     // Collations first: a mix is refused whatever the values are.
     let all: Vec<&Expr> = std::iter::once(e).chain(list.iter()).collect();
     let m = mode_all(&all, "IN", ctx)?;
+    let mut pending = matches!(e, Expr::Func(n, _) if n == READ_IN_LIST);
     let v = ev(e, ctx)?;
     if v.is_null() {
         return Ok(Value::Null);
@@ -829,6 +841,10 @@ fn eval_in(e: &Expr, list: &[Expr], not: bool, row: &dyn Fn(Option<&str>, &str) 
     let mut saw_null = false;
     for item in list {
         let mut w = ev(item, ctx)?;
+        if pending && is_numeric(&w) {
+            pending = false;
+            check_double(&v, false, ctx);
+        }
         if is_numeric(&v) {
             crate::binfn::as_number(item, &mut w);
         }
@@ -1393,6 +1409,8 @@ pub const JSON_DOUBLE: &str = "json double";
 /// A text compared with a number, as it is: 1292 if it is no number
 /// (query::texts_compared).
 pub const READ_AS_DOUBLE: &str = "as double read";
+/// Mixed IN probe. Defer conversion until a numeric member is reached.
+pub const READ_IN_LIST: &str = "read in list";
 /// The '' of an ENUM (its index 0) copied from one (INSERT ... SELECT):
 /// another ENUM keeps it, where a '' given is no member.
 pub const ENUM_ZERO: &str = "as enum zero";
@@ -1769,16 +1787,10 @@ fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         // (Where there are rows that roll others up, the query layer answers it.)
         "grouping" => return Err("Invalid use of group function".into()),
         ENUM_ZERO => Value::Text(String::new()),
+        READ_IN_LIST => arg(0),
         READ_AS_DOUBLE => {
             let v = arg(0);
-            if let Some(t) = crate::warn::not_a_number(&v, false) {
-                let text = format!("Truncated incorrect DOUBLE value: '{}'", t);
-                if a.len() > 1 {
-                    ctx.more.warn_ahead(crate::warn::Warning { level: crate::warn::Level::Warning, code: 1292, text });
-                } else {
-                    ctx.more.warn(1292, text);
-                }
-            }
+            check_double(&v, a.len() > 1, ctx);
             v
         }
         JSON_DOUBLE => match arg(0) {

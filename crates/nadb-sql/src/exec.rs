@@ -450,6 +450,7 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
     let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
     crate::query::COMPARED.with(|c| c.borrow_mut().take());
     let _strict = StrictWrite::set(!ignore && crate::session::is_strict(s) && matches!(stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)));
+    crate::query::INSERT_SELECT.set(matches!(stmt, Stmt::Insert(ins) if ins.select.is_some()));
     let (mut batch, mut out) = match stmt {
         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => crate::zone::write(cat, rd, ctx, s, run),
         Stmt::AlterTable(a) => crate::zone::define(Some(&qualify(s, &a.name)), &qualify(s, &a.name), cat, rd, ctx, s, run),
@@ -472,16 +473,17 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
     Ok((batch, out))
 }
 
-/// Puts back what STRICT_WRITE was.
-pub(crate) struct StrictWrite(bool);
+/// Restore the enclosing write context on every exit.
+pub(crate) struct StrictWrite(bool, bool);
 impl StrictWrite {
     pub(crate) fn set(strict: bool) -> StrictWrite {
-        StrictWrite(crate::query::STRICT_WRITE.replace(strict))
+        StrictWrite(crate::query::STRICT_WRITE.replace(strict), crate::query::INSERT_SELECT.replace(false))
     }
 }
 impl Drop for StrictWrite {
     fn drop(&mut self) {
         crate::query::STRICT_WRITE.set(self.0);
+        crate::query::INSERT_SELECT.set(self.1);
     }
 }
 
@@ -3618,6 +3620,46 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         }
         run(&db, "UPDATE t SET mark=1 WHERE id=2 AND CASE WHEN g=1 THEN x ELSE e END").unwrap();
         assert_eq!(rows(&db, "SELECT id,mark FROM t ORDER BY id"), [["1","0"],["2","1"],["3","0"],["4","0"],["5","0"],["6","0"]]);
+    }
+
+    #[test]
+    fn a_typed_branch_is_not_a_second_read_of_its_display_text() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, g INT, y YEAR, e ENUM('x','0','abc'), i INT, mark INT)").unwrap();
+        run(&db, "INSERT INTO t VALUES(2,2,2020,'x',0,0),(5,1,0,'0',-3,0)").unwrap();
+        // Reading the selected ENUM label as a DOUBLE would fail
+        // on 'x' before the YEAR branch could update the second row.
+        run(&db, "UPDATE t SET mark=1 WHERE IF(g=1,y,e) BETWEEN i AND ''").unwrap();
+        assert_eq!(rows(&db, "SELECT id,mark FROM t ORDER BY id"), [["2","0"],["5","1"]]);
+        run(&db, "DELETE FROM t WHERE CASE WHEN g=1 THEN y ELSE e END BETWEEN i AND ''").unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM t"), [["2"]]);
+    }
+
+    #[test]
+    fn strict_conditions_report_only_reached_numeric_conversions() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE src(id INT PRIMARY KEY, s VARCHAR(20), d DATE, k DATE, n INT, y YEAR, mark INT)").unwrap();
+        run(&db, "CREATE TABLE dst(id INT PRIMARY KEY)").unwrap();
+        run(&db, "INSERT INTO src VALUES (1,'1','2024-01-01','2024-01-01',1,2024,0),(2,'x','2024-01-01','2024-05-13',5,2001,0)").unwrap();
+        for predicate in ["CONCAT(s)", "NOT CONCAT(s)", "CONCAT(s)=0", "d BETWEEN CONCAT(s) AND n",
+            "CONCAT(d) IN (k,20240101)", "y=IF(1,'x','2024-01-01')"] {
+            for write in ["DELETE FROM src", "UPDATE src SET mark=1", "INSERT INTO dst SELECT id FROM src"] {
+                let sql = format!("{write} WHERE {predicate}");
+                let err = run(&db, &sql).unwrap_err();
+                assert!(err.contains("Truncated incorrect DOUBLE"), "{sql}: {err}");
+            }
+        }
+        assert_eq!(rows(&db, "SELECT id,mark FROM src ORDER BY id"), [["1","0"],["2","0"]]);
+        assert!(rows(&db, "SELECT id FROM dst").is_empty());
+        run(&db, "UPDATE src SET mark=1 WHERE id=99 AND CONCAT(s)=0").unwrap();
+        run(&db, "UPDATE src SET mark=2 WHERE IF(id=1,CONCAT(s),0)").unwrap();
+        assert_eq!(rows(&db, "SELECT id,mark FROM src ORDER BY id"), [["1","2"],["2","0"]]);
+        // The first list member matches. The next member never asks
+        // for a numeric conversion of the day text.
+        run(&db, "INSERT INTO dst SELECT id FROM src WHERE CONCAT(d) IN (d,20240101)").unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM dst ORDER BY id"), [["1"],["2"]]);
+        run_as(&db, "UPDATE src SET mark=3 WHERE CONCAT(s)=0", &Session { database: "app".into(), lax: true, ..Default::default() }).unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM src WHERE mark=3"), [["2"]]);
     }
 
     #[test]

@@ -13,7 +13,7 @@ fn is_year(e: &Expr, sources: &Sources) -> bool {
 }
 
 /// The constant as a year; None: compared as it is.
-fn year(e: &Expr) -> Option<Expr> {
+pub(super) fn year(e: &Expr) -> Option<Expr> {
     let mut plain = true;
     walk(e, &mut |x| plain &= matches!(x, Expr::Lit(_) | Expr::Unary(..) | Expr::Binary(..)));
     if !plain {

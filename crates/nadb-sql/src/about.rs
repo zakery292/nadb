@@ -422,7 +422,12 @@ fn mixes(e: &Expr, at: &Around) -> Result<Expr, String> {
         let vars = args.iter().any(|x| has_variable(x));
         let of: Vec<&Expr>;
         let args = if vars {
-            texts = args.iter().map(|x| variable(x).map_or_else(|| bare(x), |v| v.0.clone())).collect();
+            let keep = super::STRICT_WRITE.get() && super::strict::variable_read(args, op, at.sources);
+            texts = args.iter().map(|x| variable(x).map_or_else(|| bare(x), |(v, c)| {
+                if keep && !matches!(v, Expr::Lit(Lit::Null)) {
+                    Expr::Func(crate::eval::OF_COLLATION.into(), vec![v.clone(), Expr::Lit(Lit::Str(c.into()))])
+                } else { v.clone() }
+            })).collect();
             of = texts.iter().collect();
             of.as_slice()
         } else {

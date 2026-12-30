@@ -66,6 +66,64 @@ failing cases only. Do not apply them automatically to working queries.
 | Lists with either conversion | 1,087 | 846 |
 | **Total** | **20,445** | **17,433** |
 
+## Strict numeric conversions in write conditions
+
+The focused replay compares the SQL code of `a23504f` with the
+strict numeric repair based on `66da045`, using MySQL 8.0.45.
+It covers 8,358 distinct predicates in the numeric refusal group above.
+Repeated expressions retain their original weight of 9,104 cases in all.
+Each statement ran in a transaction. For DELETE the check read the
+surviving IDs. For UPDATE it set a separate marker and read the IDs
+still unmarked. It checked the affected count and rolled back the write.
+The protocol runs used the same SQL prepared without placeholders.
+Tests with changing parameter values are separate.
+
+| Operation | Protocol | Extra before | Extra after | Too few before / after | Both extra and missing before / after |
+|---|---|---:|---:|---:|---:|
+| DELETE | Text | 9,104 | 116 | 0 / 0 | 0 / 0 |
+| DELETE | Prepared | 9,104 | 116 | 0 / 0 | 0 / 0 |
+| UPDATE | Text | 9,104 | 116 | 0 / 0 | 0 / 0 |
+| UPDATE | Prepared | 9,104 | 116 | 0 / 0 | 0 / 0 |
+
+For each of the four paths, differences in the 307 controls fell from
+233 to 230. In another 1,804 neighboring cases they fell from 949 to
+408. No changed answer in either sample introduced a difference from
+MySQL. These counts cover only the group and samples. The full sweep
+above predates the repair.
+
+A separate replay of 48 archived expression rounds checked all 72
+reported answers against `5d622fb`. All 72 were unchanged. Of these,
+60 agreed with MySQL and 12 retained earlier differences, including
+one marked inconsistent across MySQL versions. This replay includes
+`IF(g=1,y,e) BETWEEN i AND ''` with YEAR, ENUM and INT columns.
+Although the result metadata can be text, the selected arm can still
+supply a number directly. Re-reading its formatted value as a DOUBLE
+could raise 1292 on an ENUM label and cancel the entire UPDATE.
+
+MySQL refused all 116 remaining cases with 1292. A strict write can
+still remove or change rows in these cases.
+
+| Cases | Conversion that still needs checking | Example |
+|---:|---|---|
+| 54 | DATE or DATETIME field bound causes an overflowing DOUBLE to be read as INTEGER | `d BETWEEN f AND 20240101` |
+| 14 | YEAR range converts an empty string or overflowing DOUBLE to INTEGER | `y BETWEEN '' AND 5` |
+| 11 | TIME range converts an empty string or overflowing DOUBLE to INTEGER | `tm BETWEEN f AND 5` |
+| 15 | YEAR column or YEAR function in a mixed list requests a DOUBLE | `YEAR(d) IN ('2024-02-31', d3)` |
+| 8 | Empty string converted to DECIMAL in a pair or single-member list | `m = ''` |
+| 8 | A numeric list can reach a date string even when an earlier member normally matches | `m IN (m, '2024-05-05')` |
+| 4 | A scalar date from another table is compared to numeric and text bounds | `(SELECT d FROM o) BETWEEN m AND '2024-05-05'` |
+| 2 | A scalar numeric list member triggers a DOUBLE read of date text | `CONCAT(d) IN ((SELECT 20240101), d3)` |
+
+The plan matters. On the fixture below, MySQL used a PRIMARY range for
+DELETE and UPDATE with `id=99 AND s=0`. No row reached the conversion.
+With `id=2` the same plan reached `x` and refused the write. For
+`id=99 AND d>5`, even EXPLAIN failed because the constant was invalid.
+For `y=@d`, DELETE scanned the table, UPDATE scanned the primary index
+and INSERT SELECT scanned the table. All three returned 1292. In a
+range such as `y BETWEEN @d AND 20240101`, INSERT SELECT accepted the
+variable where DELETE and UPDATE refused it. Its read keeps the usual
+range handling. INSERT SELECT was checked with focused examples only.
+
 ## Reproducing the examples
 
 Use a disposable schema with the session time zone set to UTC. The
@@ -85,6 +143,9 @@ INSERT INTO t VALUES
 (3,'2024-05-05','2001-03-02','2024-05-05 01:02:03','2024-05-05 01:02:03','00:00:00',0,20240505010203,20240505010203,101112,1e30,'10:11:12'),
 (4,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
 (5,'2030-12-31','2030-12-31','2030-12-31 23:59:59','2030-12-31 23:59:59','-01:00:00',2030,-1,-1,0,0.5,'2030-12-31 23:59:59');
+CREATE TABLE o(d DATE,d3 DATETIME,s VARCHAR(30));
+INSERT INTO o VALUES('2024-01-01','2024-05-05 01:02:03','2024-01-01 10:11:12');
+ALTER TABLE t ADD marker INT DEFAULT 0;
 SET @n=20240101, @s='x', @d='2024-01-01';
 SET sql_mode=DEFAULT;
 BEGIN;

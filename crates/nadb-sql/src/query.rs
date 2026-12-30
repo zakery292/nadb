@@ -39,6 +39,8 @@ mod join;
 mod lateral;
 #[path = "moments.rs"]
 mod moments;
+#[path = "strict.rs"]
+mod strict;
 #[path = "subkinds.rs"]
 mod subkinds;
 #[path = "params.rs"]
@@ -2374,29 +2376,9 @@ fn typed(e: &Expr, sources: &Sources, condition: bool) -> Result<Expr, String> {
     let e = bits_of(e, sources)?;
     // (WHERE tm: a condition is a number that is not 0.)
     let e = if condition { moment_number(e, sources, crate::dates::TIME_NUM) } else { e };
-    let e = as_members(&e, sources);
-    let e = if condition && STRICT_WRITE.get() { case_condition(e, sources) } else { e };
-    Ok(texts_compared(&as_dates(&as_numbers(&as_json(&e, sources), sources), sources)?, sources))
-}
-
-/// A CASE used directly as a condition asks the selected branch for
-/// a number. ENUM already supplies its index. An ordinary text column
-/// must still report a failed conversion to the write.
-fn case_condition(e: Expr, sources: &Sources) -> Expr {
-    let on = |x: Box<Expr>| Box::new(case_condition(*x, sources));
-    let read = |x: Expr| if matches!(x, Expr::Col(..)) && reads_text(&x, sources) && members_of(&x, sources).is_none() {
-        Expr::Func(crate::eval::READ_AS_DOUBLE.into(), vec![x])
-    } else { x };
-    match e {
-        Expr::Binary(o, a, b) if matches!(o.as_str(), "and" | "or" | "xor") => Expr::Binary(o, on(a), on(b)),
-        Expr::Unary("not", x) => Expr::Unary("not", on(x)),
-        Expr::Case { operand, arms, otherwise } => Expr::Case {
-            operand,
-            arms: arms.into_iter().map(|(w, v)| (w, read(v))).collect(),
-            otherwise: otherwise.map(|v| Box::new(read(*v))),
-        },
-        x => x,
-    }
+    let e = as_numbers(&as_json(&as_members(&e, sources), sources), sources);
+    let e = if condition && STRICT_WRITE.get() { strict::truth(e, sources) } else { e };
+    Ok(texts_compared(&as_dates(&e, sources)?, sources))
 }
 
 /// Digits, perhaps with a point. (Beside an INT or DECIMAL column MySQL makes
@@ -2433,7 +2415,8 @@ fn texts_compared(e: &Expr, sources: &Sources) -> Expr {
             }
         }
         let x2 = on(x);
-        if text(x) && others.iter().any(|o| number(o)) {
+        if (text(x) || STRICT_WRITE.get() && strict::text(x, sources) && !others.iter().any(|o| strict::year_bound(x, o, sources)))
+            && others.iter().any(|o| number(o) || STRICT_WRITE.get() && strict::number(o, sources)) {
             // (A constant says it once for the statement, not once a row.)
             let mut fixed = true;
             walk(x, &mut |y| fixed &= !matches!(y, Expr::Col(..) | Expr::Subquery(_) | Expr::Star));
@@ -2448,7 +2431,13 @@ fn texts_compared(e: &Expr, sources: &Sources) -> Expr {
         Expr::Binary(o, a, b) if matches!(o.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=" | "<=>") => Expr::Binary(o.clone(), Box::new(read(a, &[b])), Box::new(read(b, &[a]))),
         Expr::In { e: x, list, not } => {
             let all: Vec<&Expr> = list.iter().collect();
-            Expr::In { e: Box::new(read(x, &all)), list: list.iter().map(|l| read(l, &[x])).collect(), not: *not }
+            // A leading temporal equality can finish before a later
+            // numeric member asks a computed text for a number.
+            let first = if STRICT_WRITE.get() && !column_text(x) && strict::text(x, sources) && all.iter().any(|v| dated(v))
+                && all.iter().any(|v| strict::number(v, sources)) {
+                Expr::Func(crate::eval::READ_IN_LIST.into(), vec![on(x)])
+            } else { read(x, &all) };
+            Expr::In { e: Box::new(first), list: list.iter().map(|l| read(l, &[x])).collect(), not: *not }
         }
         Expr::Between { e: x, lo, hi, not } => Expr::Between { e: Box::new(read(x, &[lo, hi])), lo: Box::new(read(lo, &[x])), hi: Box::new(read(hi, &[x])), not: *not },
         // A text column that as_dates made a date of (s < NOW()).
@@ -2522,6 +2511,8 @@ thread_local! {
     /// The column whose comparison with a text that is no date failed: a
     /// write names it in its error (exec::compared_in_write).
     pub(crate) static COMPARED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Reading rows for an INSERT ... SELECT.
+    pub(crate) static INSERT_SELECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A strict write is running: there what is only a warning in a query
     /// (a text that is no date, in a list or a range) is an error too.
     pub(crate) static STRICT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2790,6 +2781,12 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
             };
             let operands = [&e, &lo, &hi];
             let text_and_date = operands.iter().any(|x| matches!(x, Expr::Col(..)) && text(x)) && operands.iter().any(|x| kind(x).is_some());
+            // The text-column rule below already checks the conversion
+            // and must still see the original column to pack a day.
+            if !generated && STRICT_WRITE.get() && !text_and_date {
+                strict::range(&mut e, &mut lo, &mut hi, sources);
+            }
+            let operands = [&e, &lo, &hi];
             let winner = |x: &Expr| matches!(x, Expr::Func(n, _) if n == crate::dates::GREATEST_DATE);
             let numeric = operands.iter().any(|x| !winner(x) && kind(x).is_none() && num_kind(x, sources).is_some());
             // GREATEST(date, JSON) exposes text in a text range. A numeric
