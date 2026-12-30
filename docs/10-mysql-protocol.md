@@ -804,7 +804,7 @@ as a change in MySQL, not here.) Only the types
 move: the statement means the same database as at its prepare. The
 part `kept` of `compat/compare.js` compares kept statements over random
 changes, the part `presets` what a prepared statement keeps of the session and
-what it leaves there; receipts: the `kept-` ones in `compat/receipts/steps.md`.
+what it leaves there.
 
 The types are worked out at the prepare, on the node that the client is
 connected to, from its own copy of the tables. That copy can be a moment

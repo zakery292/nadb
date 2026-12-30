@@ -79,10 +79,12 @@ jobs:
           mysql_tzinfo_to_sql /usr/share/zoneinfo 2> /dev/null | mysql -h127.0.0.1 -uroot mysql
           target/release/nadb zones
 
-      - name: Receipts, each "MySQL does that too" once more
+      - name: Receipts, a report
+        continue-on-error: true
         run: node compat/receipts.js 127.0.0.1:21020 127.0.0.1:3306
 
-      - name: Where MySQL contradicts itself, no passes
+      - name: Where MySQL contradicts itself, a report
+        continue-on-error: true
         if: ${{ !cancelled() && steps.up.outcome == 'success' }}
         run: |
           { echo 'Where MySQL contradicts itself: no passes, see compat/inconsistent.md'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

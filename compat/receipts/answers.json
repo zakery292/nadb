@@ -1,9 +1,9 @@
 {
  "kept-statement-alter": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:05Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -103,1096 +103,11 @@
    "1, 7, 1 / 2, 007, 1"
   ]
  },
- "kept-statement-new-table": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:05Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, v INT, hit INT)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 7, 0), (2, 8, 0)"
-   ],
-   [
-    "A",
-    "prepare find",
-    "SELECT id FROM t WHERE v = ? ORDER BY id"
-   ],
-   [
-    "A",
-    "prepare mark",
-    "UPDATE t SET hit = hit + 1 WHERE v = ?"
-   ],
-   [
-    "A",
-    "execute find",
-    [
-     "007"
-    ]
-   ],
-   [
-    "A",
-    "execute mark",
-    [
-     "007"
-    ]
-   ],
-   [
-    "B",
-    "UPDATE t SET hit = 0"
-   ],
-   [
-    "B",
-    "DROP TABLE t"
-   ],
-   [
-    "B",
-    "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(16), hit INT)"
-   ],
-   [
-    "B",
-    "INSERT INTO t VALUES (1, '7', 0), (2, '007', 0)"
-   ],
-   [
-    "A",
-    "execute find",
-    [
-     "007"
-    ]
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE v = '007' ORDER BY id"
-   ],
-   [
-    "A",
-    "execute mark",
-    [
-     "007"
-    ]
-   ],
-   [
-    "A",
-    "SELECT id, v, hit FROM t ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "1",
-   "ok, 1 row(s)",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ok, 2 row(s)",
-   "1 / 2",
-   "2",
-   "ok, 2 row(s)",
-   "1, 7, 1 / 2, 007, 1"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "1",
-   "ok, 1 row(s)",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ok, 2 row(s)",
-   "1 / 2",
-   "2",
-   "ok, 2 row(s)",
-   "1, 7, 1 / 2, 007, 1"
-  ]
- },
- "kept-statement-rename": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:05Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, v INT, hit INT)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 7, 0), (2, 8, 0)"
-   ],
-   [
-    "A",
-    "prepare find",
-    "SELECT id FROM t WHERE v = ? ORDER BY id"
-   ],
-   [
-    "A",
-    "prepare mark",
-    "UPDATE t SET hit = hit + 1 WHERE v = ?"
-   ],
-   [
-    "A",
-    "execute find",
-    [
-     "007"
-    ]
-   ],
-   [
-    "A",
-    "execute mark",
-    [
-     "007"
-    ]
-   ],
-   [
-    "B",
-    "UPDATE t SET hit = 0"
-   ],
-   [
-    "B",
-    "RENAME TABLE t TO away"
-   ],
-   [
-    "B",
-    "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(16), hit INT)"
-   ],
-   [
-    "B",
-    "INSERT INTO t VALUES (1, '7', 0), (2, '007', 0)"
-   ],
-   [
-    "A",
-    "execute find",
-    [
-     "007"
-    ]
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE v = '007' ORDER BY id"
-   ],
-   [
-    "A",
-    "execute mark",
-    [
-     "007"
-    ]
-   ],
-   [
-    "A",
-    "SELECT id, v, hit FROM t ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "1",
-   "ok, 1 row(s)",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ok, 2 row(s)",
-   "1 / 2",
-   "2",
-   "ok, 2 row(s)",
-   "1, 7, 1 / 2, 007, 1"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "1",
-   "ok, 1 row(s)",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ok, 2 row(s)",
-   "1 / 2",
-   "2",
-   "ok, 2 row(s)",
-   "1, 7, 1 / 2, 007, 1"
-  ]
- },
- "prepared-type-after-another-table": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:05Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, d DATE)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '2024-05-05'), (2, NULL)"
-   ],
-   [
-    "A",
-    "prepare del",
-    "DELETE FROM t WHERE COALESCE(d, ?) = '2024-05-06'"
-   ],
-   [
-    "B",
-    "CREATE TABLE u (id INT)"
-   ],
-   [
-    "A",
-    "execute del",
-    [
-     "2024-5-6"
-    ]
-   ],
-   [
-    "A",
-    "SELECT id FROM t ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ok, 1 row(s)",
-   "1"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ok, 1 row(s)",
-   "1"
-  ]
- },
- "prepared-date-after-its-table": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:05Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, d DATE)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '2024-05-05'), (2, NULL)"
-   ],
-   [
-    "A",
-    "prepare a",
-    "SELECT id, COALESCE(d, ?) x FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "prepare b",
-    "SELECT id, COALESCE(d, ?) x FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "prepare c",
-    "SELECT id, COALESCE(d, ?) x FROM t ORDER BY id"
-   ],
-   [
-    "B",
-    "ALTER TABLE t ADD COLUMN z INT"
-   ],
-   [
-    "A",
-    "execute a",
-    [
-     "2024-5-6"
-    ]
-   ],
-   [
-    "A",
-    "execute b",
-    [
-     20240506
-    ]
-   ],
-   [
-    "A",
-    "execute c",
-    [
-     "b-7"
-    ]
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ok",
-   "ok",
-   "1, 2024-05-05 / 2, 2024-05-06",
-   "1, 2024-05-05 / 2, 2024-05-06",
-   "1, 2024-05-05 / 2, b-7"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ok",
-   "ok",
-   "1, 2024-05-05 / 2, 2024-05-06",
-   "1, 2024-05-05 / 2, 2024-05-06",
-   "1, 2024-05-05 / 2, b-7"
-  ]
- },
- "prepared-date-column-made-a-text": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:05Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, d DATE, h TIME)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '2024-05-06', '01:02:03'), (2, '2024-07-01', '05:00:00')"
-   ],
-   [
-    "A",
-    "prepare find",
-    "SELECT id FROM t WHERE d = ?"
-   ],
-   [
-    "A",
-    "prepare time",
-    "SELECT id FROM t WHERE h = ?"
-   ],
-   [
-    "A",
-    "prepare del",
-    "DELETE FROM t WHERE d <> ?"
-   ],
-   [
-    "B",
-    "ALTER TABLE t MODIFY d VARCHAR(20), MODIFY h VARCHAR(20)"
-   ],
-   [
-    "A",
-    "execute find",
-    [
-     "2024-5-6"
-    ]
-   ],
-   [
-    "A",
-    "execute time",
-    [
-     "01:02:03"
-    ]
-   ],
-   [
-    "A",
-    "execute del",
-    [
-     "2024-5-6"
-    ]
-   ],
-   [
-    "A",
-    "SELECT id FROM t ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ok",
-   "ok, 2 row(s)",
-   "1",
-   "(no rows)",
-   "ok, 1 row(s)",
-   "1"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ok",
-   "ok, 2 row(s)",
-   "1",
-   "(no rows)",
-   "ok, 1 row(s)",
-   "1"
-  ]
- },
- "prepared-text-column-made-a-date": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:05Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, d VARCHAR(20))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '2024-05-06'), (2, '2024-07-01')"
-   ],
-   [
-    "A",
-    "prepare find",
-    "SELECT id FROM t WHERE d = ?"
-   ],
-   [
-    "B",
-    "ALTER TABLE t MODIFY d DATETIME"
-   ],
-   [
-    "A",
-    "execute find",
-    [
-     20240506
-    ]
-   ],
-   [
-    "A",
-    "prepare anew",
-    "SELECT id FROM t WHERE d = ?"
-   ],
-   [
-    "A",
-    "execute anew",
-    [
-     20240506
-    ]
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok, 2 row(s)",
-   "1",
-   "ok",
-   "1"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok, 2 row(s)",
-   "(no rows)",
-   "ok",
-   "1"
-  ]
- },
- "prepared-times-in-a-list": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:05Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, h TIME)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '01:02:03'), (2, '05:00:00')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE h IN ('05:00:00', '01:02:03') ORDER BY id"
-   ],
-   [
-    "A",
-    "prepare find",
-    "SELECT id FROM t WHERE h IN (?, ?) ORDER BY id"
-   ],
-   [
-    "A",
-    "execute find",
-    [
-     "05:00:00",
-     "01:02:03"
-    ]
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "1 / 2",
-   "ok",
-   "1 / 2"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "1 / 2",
-   "ok",
-   "1 / 2"
-  ]
- },
- "range-text-and-day": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:05Z",
-  "steps": [
-   [
-    "A",
-    "SET sql_mode = ''"
-   ],
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), d DATE)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1,'2024-2-3','2024-02-10'),(2,'20240211','2024-02-10'),(3,NULL,'2024-02-10')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE '2024-02-10' BETWEEN s AND d ORDER BY id"
-   ],
-   [
-    "A",
-    "prepare remove",
-    "DELETE FROM t WHERE NOT (? BETWEEN s AND d)"
-   ],
-   [
-    "A",
-    "execute remove",
-    [
-     "2024-02-10"
-    ]
-   ],
-   [
-    "A",
-    "SELECT id FROM t ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok",
-   "ok, 3 row(s)",
-   "1",
-   "ok",
-   "ok, 1 row(s)",
-   "1 / 3"
-  ],
-  "mysql": [
-   "ok",
-   "ok",
-   "ok, 3 row(s)",
-   "1",
-   "ok",
-   "ok, 1 row(s)",
-   "1 / 3"
-  ]
- },
- "check-text-range": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:05Z",
-  "steps": [
-   [
-    "A",
-    "SET sql_mode = 'STRICT_TRANS_TABLES'"
-   ],
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, d DATE, s VARCHAR(20), CHECK (d BETWEEN s AND '2024-05-13'))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1,'2024-01-01','x')"
-   ],
-   [
-    "A",
-    "SET sql_mode = ''"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (2,'2024-01-01','x')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok",
-   "ERROR 3819: Check constraint 't_chk_1' is violated.",
-   "ok",
-   "ok, 1 row(s)",
-   "2"
-  ],
-  "mysql": [
-   "ok",
-   "ok",
-   "ERROR 3819: Check constraint 't_chk_1' is violated.",
-   "ok",
-   "ok, 1 row(s)",
-   "2"
-  ]
- },
- "kept-nullif-overflow": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:05Z",
-  "steps": [
-   [
-    "A",
-    "SET sql_mode = ''"
-   ],
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, tm TIME)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1,'00:05:00'),(2,'10:00:00'),(3,NULL)"
-   ],
-   [
-    "A",
-    "prepare remove",
-    "DELETE FROM t WHERE NULLIF(tm, ?) IS NULL"
-   ],
-   [
-    "A",
-    "BEGIN"
-   ],
-   [
-    "A",
-    "execute remove",
-    [
-     8400000
-    ]
-   ],
-   [
-    "A",
-    "SELECT id FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "ROLLBACK"
-   ],
-   [
-    "A",
-    "BEGIN"
-   ],
-   [
-    "A",
-    "execute remove",
-    [
-     "2024-01-01 10:00:00"
-    ]
-   ],
-   [
-    "A",
-    "SELECT id FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "ROLLBACK"
-   ],
-   [
-    "A",
-    "ALTER TABLE t ADD COLUMN z INT"
-   ],
-   [
-    "A",
-    "BEGIN"
-   ],
-   [
-    "A",
-    "execute remove",
-    [
-     8400000
-    ]
-   ],
-   [
-    "A",
-    "SELECT id FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "ROLLBACK"
-   ],
-   [
-    "A",
-    "BEGIN"
-   ],
-   [
-    "A",
-    "execute remove",
-    [
-     "2024-01-01 10:00:00"
-    ]
-   ],
-   [
-    "A",
-    "SELECT id FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "ROLLBACK"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok",
-   "ok, 3 row(s)",
-   "ok",
-   "ok",
-   "ok, 1 row(s)",
-   "1 / 2",
-   "ok",
-   "ok",
-   "ok, 2 row(s)",
-   "1",
-   "ok",
-   "ok",
-   "ok",
-   "ok, 1 row(s)",
-   "1 / 2",
-   "ok",
-   "ok",
-   "ok, 1 row(s)",
-   "1 / 2",
-   "ok"
-  ],
-  "mysql": [
-   "ok",
-   "ok",
-   "ok, 3 row(s)",
-   "ok",
-   "ok",
-   "ok, 1 row(s)",
-   "1 / 2",
-   "ok",
-   "ok",
-   "ok, 2 row(s)",
-   "1",
-   "ok",
-   "ok",
-   "ok",
-   "ok, 1 row(s)",
-   "1 / 2",
-   "ok",
-   "ok",
-   "ok, 1 row(s)",
-   "1 / 2",
-   "ok"
-  ]
- },
- "between-with-null": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:05Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, i INT)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 7), (2, 8), (3, NULL)"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE i NOT BETWEEN NULL AND 7 ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 3 row(s)",
-   "(no rows)"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 3 row(s)",
-   "2"
-  ]
- },
- "prepared-no-date-beside-a-date": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:05Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, d DATE)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '2024-05-05'), (2, NULL)"
-   ],
-   [
-    "A",
-    "SET sql_mode = ''"
-   ],
-   [
-    "A",
-    "prepare find",
-    "SELECT id, d > ? x, d = ? y FROM t ORDER BY id"
-   ],
-   [
-    "B",
-    "ALTER TABLE t ADD COLUMN z INT"
-   ],
-   [
-    "A",
-    "execute find",
-    [
-     "b-7",
-     "b-7"
-    ]
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ok",
-   "1, null, null / 2, null, null"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ok",
-   "1, 1, 0 / 2, null, null"
-  ]
- },
- "no-date-is-null-safe-equal-to-null": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:05Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, d DATE)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '2024-05-05'), (2, NULL)"
-   ],
-   [
-    "A",
-    "SET sql_mode = ''"
-   ],
-   [
-    "A",
-    "prepare del",
-    "DELETE FROM t WHERE d <=> ?"
-   ],
-   [
-    "A",
-    "execute del",
-    [
-     "b-7"
-    ]
-   ],
-   [
-    "A",
-    "SELECT id FROM t ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ok, 1 row(s)",
-   "1"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ok",
-   "1 / 2"
-  ]
- },
- "prepared-decimal-stored-as-text": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, n DECIMAL(8,2), o VARCHAR(60))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 7.5, NULL)"
-   ],
-   [
-    "A",
-    "prepare up",
-    "UPDATE t SET o = n + ?"
-   ],
-   [
-    "A",
-    "prepare co",
-    "UPDATE t SET o = COALESCE(n, ?)"
-   ],
-   [
-    "A",
-    "execute up",
-    [
-     "1.50"
-    ]
-   ],
-   [
-    "A",
-    "SELECT o FROM t"
-   ],
-   [
-    "A",
-    "execute co",
-    [
-     "6"
-    ]
-   ],
-   [
-    "A",
-    "SELECT o FROM t"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 1 row(s)",
-   "ok",
-   "ok",
-   "ok, 1 row(s)",
-   "9.000000000000000000000000000000",
-   "ok, 1 row(s)",
-   "7.500000000000000000000000000000"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 1 row(s)",
-   "ok",
-   "ok",
-   "ok, 1 row(s)",
-   "9.00",
-   "ok, 1 row(s)",
-   "7.50"
-  ]
- },
- "prepared-date-text-for-a-decimal": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "SET sql_mode = ''"
-   ],
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, g INT, n DECIMAL(8,2))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 1, 7.5), (2, 2, 7.5)"
-   ],
-   [
-    "A",
-    "prepare find",
-    "SELECT id FROM t WHERE IF(g = 1, ?, n) = '2024-05-06' ORDER BY id"
-   ],
-   [
-    "A",
-    "execute find",
-    [
-     "2024-5-6"
-    ]
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "1"
-  ],
-  "mysql": [
-   "ok",
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "1"
-  ]
- },
- "strict-delete-by-a-computed-text": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, g INT, i INT)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 1, 7), (2, 2, 8)"
-   ],
-   [
-    "A",
-    "DELETE FROM t WHERE IF(g = 1, 'b-7', i) = 0"
-   ],
-   [
-    "A",
-    "SELECT id FROM t ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok, 1 row(s)",
-   "2"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "ERROR 1292: Truncated incorrect DOUBLE value: 'b-7'",
-   "1 / 2"
-  ]
- },
  "lost-update-default-level": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -1284,215 +199,11 @@
    "310"
   ]
  },
- "date-bound-with-a-zero-part": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "SET sql_mode = ''"
-   ],
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, v DATE, KEY (v))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '0000-00-00'), (2, '2024-00-31'), (3, '2024-05-00'), (4, '2024-05-13'), (5, '2001-03-02')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE v BETWEEN '2024-00-31' AND '2024-05-13' ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE v = '2024-05-00'"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE v < '2024-05-00' ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE v IN ('2024-05-00', '2001-03-02') ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE v > 20240231 ORDER BY id"
-   ],
-   [
-    "A",
-    "DELETE FROM t WHERE v BETWEEN '2024-05-00' AND '2024-05-13'"
-   ],
-   [
-    "A",
-    "SELECT id FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "SET sql_mode = DEFAULT"
-   ],
-   [
-    "A",
-    "DELETE FROM t WHERE v > 20240231"
-   ],
-   [
-    "A",
-    "SELECT COUNT(*) FROM t"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok",
-   "ok, 5 row(s)",
-   "1 / 2 / 3 / 4 / 5",
-   "ERROR 1525: Incorrect DATE value: '2024-05-00'",
-   "ERROR 1525: Incorrect DATE value: '2024-05-00'",
-   "3 / 5",
-   "3 / 4",
-   "ok, 5 row(s)",
-   "(no rows)",
-   "ok",
-   "ok",
-   "0"
-  ],
-  "mysql": [
-   "ok",
-   "ok",
-   "ok, 5 row(s)",
-   "2 / 3 / 4",
-   "3",
-   "1 / 2 / 5",
-   "3 / 5",
-   "3 / 4",
-   "ok, 2 row(s)",
-   "1 / 2 / 5",
-   "ok",
-   "ok",
-   "3"
-  ]
- },
- "between-from-a-day-that-is-none": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, v DATE, k DATE, KEY (k))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '2001-03-02', '2001-03-02'), (2, '2024-02-29', '2024-02-29'), (3, '2024-03-01', '2024-03-01'), (4, '2024-05-13', '2024-05-13'), (5, '2025-01-01', '2025-01-01')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE v BETWEEN '2024-02-31' AND '2024-05-13' ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE k BETWEEN '2024-02-31' AND '2024-05-13' ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE NOT (v BETWEEN '2024-02-31' AND '2024-05-13') ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE NOT (k BETWEEN '2024-02-31' AND '2024-05-13') ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE IF(v BETWEEN '2024-02-31' AND '2024-05-13', 0, 1) ORDER BY id"
-   ],
-   [
-    "A",
-    "DELETE FROM t WHERE k BETWEEN '2024-02-31' AND '2024-05-13'"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 5 row(s)",
-   "1 / 2 / 3 / 4",
-   "1 / 2 / 3 / 4",
-   "5",
-   "5",
-   "5",
-   "ERROR 1292: Incorrect date value: '2024-02-31' for column 'k' at row 1"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 5 row(s)",
-   "1 / 2 / 3 / 4",
-   "3 / 4",
-   "5",
-   "5",
-   "5",
-   "ERROR 1292: Incorrect date value: '2024-02-31' for column 'k' at row 1"
-  ]
- },
- "time-in-a-list-with-null": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, h TIME)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '10:11:12'), (2, '20:00:00')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE h IN (NULL, '10:11:12')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE h = NULL OR h = '10:11:12'"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE h IN ('', '10:11:12')"
-   ],
-   [
-    "A",
-    "SET sql_mode = ''"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE h = '' OR h = '10:11:12'"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "1",
-   "1",
-   "1",
-   "ok",
-   "1"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "1",
-   "1",
-   "1",
-   "ok",
-   "1"
-  ]
- },
  "alter-view-keeps-its-definer": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -1590,53 +301,11 @@
    "the one logged in, DEFINER, NONE, YES"
   ]
  },
- "date-into-int-error-number": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (a INT, c DATE)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (2, '2024-01-01')"
-   ],
-   [
-    "A",
-    "ALTER TABLE t MODIFY a TINYINT"
-   ],
-   [
-    "A",
-    "UPDATE t SET a = c"
-   ],
-   [
-    "A",
-    "SELECT * FROM t"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 1 row(s)",
-   "ok, 1 row(s)",
-   "ERROR 1265: Data truncated for column 'a' at row 1",
-   "2, 2024-01-01"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 1 row(s)",
-   "ok, 1 row(s)",
-   "ERROR 1264: Out of range value for column 'a' at row 1",
-   "2, 2024-01-01"
-  ]
- },
  "names-given-twice": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -1674,47 +343,11 @@
    "1"
   ]
  },
- "quotient-of-more-than-65-digits": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (y DECIMAL(38,8), b DECIMAL(65,0))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (200000000000000000000000000000, 5000000000000000000000000000000000)"
-   ],
-   [
-    "A",
-    "SELECT y * b / 1.5 FROM t"
-   ],
-   [
-    "A",
-    "SELECT y * b / 1500 FROM t"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 1 row(s)",
-   "666666666666666666666666666666666666666666666666666666666666666.666666666667",
-   "666666666666666666666666666666666666666666666666666666666666.666666666667"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 1 row(s)",
-   "666666666666666666666666666666666666666666666666666666666666666.666666666000",
-   "666666666666666666666666666666666666666666666666666666666666.666666666667"
-  ]
- },
  "date-into-bigint-refused": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -1760,9 +393,9 @@
  },
  "float-shown-with-more-digits": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -1810,9 +443,9 @@
  },
  "float-as-text": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -1858,9 +491,9 @@
  },
  "float-with-decimals-not-rounded": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -1900,9 +533,9 @@
  },
  "mysql-json-beside-an-equal-text": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -1966,9 +599,9 @@
  },
  "json-equal-through-folded-join": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -2044,9 +677,9 @@
  },
  "mysql-reads-p-key-for-q-key": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -2122,9 +755,9 @@
  },
  "mysql-text-by-key": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -2158,9 +791,9 @@
  },
  "mysql-text-by-hash": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -2212,9 +845,9 @@
  },
  "mysql-range-by-prefix-key": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -2246,77 +879,11 @@
    "1 / 2"
   ]
  },
- "mysql-range-checked-before-analyze": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, x INT, y INT, KEY (y, x)) STATS_AUTO_RECALC=0"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 0, 2), (2, NULL, 2), (3, NULL, 0), (4, 3, 3), (5, 1, 2), (6, 4, 2), (7, 3, 0), (8, 4, 3), (9, 1, 1), (10, 1, 2)"
-   ],
-   [
-    "A",
-    "SELECT o.id, (SELECT SUM(t.y) FROM t WHERE t.x IS NOT NULL AND t.y >= o.x) v FROM t o ORDER BY 1"
-   ],
-   [
-    "A",
-    "SELECT o.id, (SELECT SUM(t.y) FROM t IGNORE INDEX (y) WHERE t.x IS NOT NULL AND t.y >= o.x) v FROM t o ORDER BY 1"
-   ],
-   [
-    "A",
-    "SELECT o.id, (SELECT SUM(t.y) FROM t WHERE t.x IS NOT NULL AND t.y >= o.x) v FROM t o ORDER BY o.y, o.x"
-   ],
-   [
-    "A",
-    "SELECT o.id, (SELECT SUM(t.y) FROM t IGNORE INDEX (y) WHERE t.x IS NOT NULL AND t.y >= o.x) v FROM t o ORDER BY o.y, o.x"
-   ],
-   [
-    "A",
-    "SELECT SUM(y) FROM t WHERE x IS NOT NULL AND y >= 3"
-   ],
-   [
-    "A",
-    "FLUSH TABLE t"
-   ],
-   [
-    "A",
-    "SELECT o.id, (SELECT SUM(t.y) FROM t WHERE t.x IS NOT NULL AND t.y >= o.x) v FROM t o ORDER BY 1"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 10 row(s)",
-   "1, 15 / 2, null / 3, null / 4, 6 / 5, 15 / 6, null / 7, 6 / 8, null / 9, 15 / 10, 15",
-   "1, 15 / 2, null / 3, null / 4, 6 / 5, 15 / 6, null / 7, 6 / 8, null / 9, 15 / 10, 15",
-   "3, null / 7, 6 / 9, 15 / 2, null / 1, 15 / 5, 15 / 10, 15 / 6, null / 4, 6 / 8, null",
-   "3, null / 7, 6 / 9, 15 / 2, null / 1, 15 / 5, 15 / 10, 15 / 6, null / 4, 6 / 8, null",
-   "6",
-   "ok",
-   "1, 15 / 2, null / 3, null / 4, 6 / 5, 15 / 6, null / 7, 6 / 8, null / 9, 15 / 10, 15"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 10 row(s)",
-   "1, 15 / 2, null / 3, null / 4, 6 / 5, 15 / 6, null / 7, 6 / 8, null / 9, 15 / 10, 15",
-   "1, 15 / 2, null / 3, null / 4, 6 / 5, 15 / 6, null / 7, 6 / 8, null / 9, 15 / 10, 15",
-   "3, null / 7, 6 / 9, 15 / 2, null / 1, 15 / 5, 15 / 10, 15 / 6, null / 4, 6 / 8, null",
-   "3, null / 7, 6 / 9, 15 / 2, null / 1, 15 / 5, 15 / 10, 15 / 6, null / 4, 6 / 8, null",
-   "6",
-   "ok",
-   "1, 15 / 2, null / 3, null / 4, 6 / 5, 15 / 6, null / 7, 6 / 8, null / 9, 15 / 10, 15"
-  ]
- },
  "distinct-not-exists": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -2374,9 +941,9 @@
  },
  "mysql-min-with-null-range": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -2422,9 +989,9 @@
  },
  "spaces-in-bin-joins": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -2512,9 +1079,9 @@
  },
  "mysql-by-plan": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -2566,9 +1133,9 @@
  },
  "big-numbers-as-doubles": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -2632,9 +1199,9 @@
  },
  "mysql-year-zero-under-an-index": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -2678,65 +1245,11 @@
    "2, 0"
   ]
  },
- "mysql-between-of-a-bin-key": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, b VARCHAR(8) COLLATE utf8mb4_bin, c CHAR(4) COLLATE utf8mb4_bin, KEY (b), KEY (c))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 'a', 'a'), (2, 'A', 'A'), (3, 'b', 'b'), (4, '', '')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE b BETWEEN 'A' AND 'a' ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id FROM t IGNORE INDEX (b) WHERE b BETWEEN 'A' AND 'a' ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE b >= 'A' AND b <= 'a' ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE c BETWEEN 'A' AND 'a' ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id FROM t IGNORE INDEX (c) WHERE c BETWEEN 'A' AND 'a' ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 4 row(s)",
-   "1 / 2",
-   "1 / 2",
-   "1 / 2",
-   "1 / 2",
-   "1 / 2"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 4 row(s)",
-   "1 / 2",
-   "1 / 2",
-   "1 / 2",
-   "1 / 2",
-   "1 / 2"
-  ]
- },
  "mysql-keeps-first-outer-row-in-nested-with": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -2770,9 +1283,9 @@
  },
  "mysql-average-rounded-for-a-key": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -2876,89 +1389,11 @@
    "null"
   ]
  },
- "mysql-null-safe-row-of-a-subquery": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (x INT, z INT)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (NULL, 2)"
-   ],
-   [
-    "A",
-    "SELECT (NULL, 2) <=> (SELECT x, z FROM t)"
-   ],
-   [
-    "A",
-    "SELECT NULL <=> (SELECT x FROM t) AND 2 <=> (SELECT z FROM t)"
-   ],
-   [
-    "A",
-    "SELECT (NULL, 2) <=> (x, z) FROM t"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 1 row(s)",
-   "1",
-   "1",
-   "1"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 1 row(s)",
-   "1",
-   "1",
-   "1"
-  ]
- },
- "min-of-its-own-order": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, x INT)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 3), (2, NULL), (3, 1)"
-   ],
-   [
-    "A",
-    "SELECT id, x, MIN(x) OVER (ORDER BY x, id ROWS UNBOUNDED PRECEDING) v FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id, x, MIN(x + 0) OVER (ORDER BY x, id ROWS UNBOUNDED PRECEDING) v FROM t ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 3 row(s)",
-   "1, 3, 1 / 2, null, null / 3, 1, 1",
-   "1, 3, 1 / 2, null, null / 3, 1, 1"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 3 row(s)",
-   "1, 3, 1 / 2, null, null / 3, 1, 1",
-   "1, 3, 1 / 2, null, null / 3, 1, 1"
-  ]
- },
  "unique-value-of-two-rows": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -3040,9 +1475,9 @@
  },
  "json-last-digit": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -3064,9 +1499,9 @@
  },
  "time-between-no-time": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -3112,9 +1547,9 @@
  },
  "latin1-variable-in-like": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -3172,9 +1607,9 @@
  },
  "extreme-of-equal-texts": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -3232,9 +1667,9 @@
  },
  "children-go-first": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -3280,9 +1715,9 @@
  },
  "joined-update-count": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -3378,9 +1813,9 @@
  },
  "joined-update-reads-own-write": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -3530,9 +1965,9 @@
  },
  "by-clock-or-by-key": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -3606,119 +2041,11 @@
    "1, 1 / 1, 2 / 2, 1 / 2, 2 / 3, 3"
   ]
  },
- "other-numbers-stored-from-bytes": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, b VARBINARY(30), e ENUM('b', 'a'))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '12', 'a')"
-   ],
-   [
-    "A",
-    "CREATE TABLE u (id INT PRIMARY KEY, i INT, n DECIMAL(10,0))"
-   ],
-   [
-    "A",
-    "SET sql_mode = ''"
-   ],
-   [
-    "A",
-    "INSERT INTO u (id, i) SELECT 1, b FROM t"
-   ],
-   [
-    "A",
-    "INSERT INTO u (id, i) SELECT 2, e FROM t"
-   ],
-   [
-    "A",
-    "INSERT INTO u (id, n) SELECT 3, b FROM t"
-   ],
-   [
-    "A",
-    "SELECT * FROM u"
-   ],
-   [
-    "A",
-    "SET sql_mode = 'STRICT_TRANS_TABLES'"
-   ],
-   [
-    "A",
-    "INSERT INTO u (id, i) SELECT 4, e FROM t"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 1 row(s)",
-   "ok",
-   "ok",
-   "ok, 1 row(s)",
-   "ok, 1 row(s)",
-   "ok, 1 row(s)",
-   "1, 12594, null / 2, 0, null / 3, null, 12594",
-   "ok",
-   "ERROR 1366: Incorrect integer value: 'a' for column 'i' at row 1"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 1 row(s)",
-   "ok",
-   "ok",
-   "ok, 1 row(s)",
-   "ok, 1 row(s)",
-   "ok, 1 row(s)",
-   "1, 12, null / 2, 2, null / 3, null, 12",
-   "ok",
-   "ok, 1 row(s)"
-  ]
- },
- "number-changed-to-a-set": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, s SMALLINT)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 12)"
-   ],
-   [
-    "A",
-    "ALTER TABLE t MODIFY s SET('b', 'a', '12', 'x')"
-   ],
-   [
-    "A",
-    "SELECT s FROM t"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 1 row(s)",
-   "ok, 1 row(s)",
-   "12,x"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 1 row(s)",
-   "ok, 1 row(s)",
-   "12"
-  ]
- },
  "key-to-a-column-without-an-index": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -3794,9 +2121,9 @@
  },
  "alter-loses-a-key": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -3842,9 +2169,9 @@
  },
  "prepared-keeps-the-database": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -3924,9 +2251,9 @@
  },
  "create-table-as-types": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -4012,491 +2339,11 @@
    "v, decimal(65,30) / w, decimal(65,30)"
   ]
  },
- "deviation-of-dates-and-times": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, tm TIME, d DATE, d3 DATETIME(3))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '10:00:00', '2024-01-01', '2024-01-01 10:11:12.678'), (2, '00:05:00', '2024-01-02', '2024-01-31 23:59:59.5'), (3, '11:00:01', '2024-01-04', '2024-01-04')"
-   ],
-   [
-    "A",
-    "SELECT SUM(tm), SUM(d) FROM t"
-   ],
-   [
-    "A",
-    "SELECT ROUND(STDDEV(tm), 3), ROUND(STDDEV(d), 3) FROM t"
-   ],
-   [
-    "A",
-    "SELECT ROUND(VAR_SAMP(d), 3) FROM t"
-   ],
-   [
-    "A",
-    "SELECT BIT_AND(tm), BIT_OR(d) FROM t"
-   ],
-   [
-    "A",
-    "SELECT d & 255, d3 | 0, ~d, CAST(d3 AS SIGNED) FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE tm ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT IF(tm, 1, 0), NOT tm, tm IS TRUE FROM t WHERE id = 2"
-   ],
-   [
-    "A",
-    "SELECT id, SUM(tm) OVER (ORDER BY id) s, BIT_OR(d) OVER (ORDER BY id) b FROM t"
-   ],
-   [
-    "A",
-    "SELECT ROUND(SIN(d), 6), FORMAT(tm, 1), LEFT('abc', tm), INTERVAL(tm, 5, 1000) FROM t WHERE id = 1"
-   ],
-   [
-    "A",
-    "SELECT (SELECT MAX(tm) FROM t) + 0 v"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 3 row(s)",
-   "210501, 60720307",
-   "49430.916, 1.247",
-   "2.333",
-   "160, 20240111",
-   "229, 20240101101113, 18446744073689311514, 20240101101113 / 230, 20240201000000, 18446744073689311513, 20240201000000 / 232, 20240104000000, 18446744073689311511, 20240104000000",
-   "1 / 2 / 3",
-   "1, 0, 1",
-   "1, 100000, 20240101 / 2, 100500, 20240103 / 3, 210501, 20240111",
-   "0.697397, 100,000.0, abc, 2",
-   "110001"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 3 row(s)",
-   "210501, 60720307",
-   "49430.916, 1.247",
-   "2.333",
-   "160, 20240111",
-   "229, 20240101101113, 18446744073689311514, 20240101101113 / 230, 20240201000000, 18446744073689311513, 20240201000000 / 232, 20240104000000, 18446744073689311511, 20240104000000",
-   "1 / 2 / 3",
-   "1, 0, 1",
-   "1, 100000, 20240101 / 2, 100500, 20240103 / 3, 210501, 20240111",
-   "0.697397, 100,000.0, abc, 2",
-   "110001"
-  ]
- },
- "integer-read-from-a-text": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '2x'), (2, ' 1.9'), (3, 'x'), (4, '-1e3')"
-   ],
-   [
-    "A",
-    "SELECT LEFT('abc', s), SUBSTR('abc', s), INSERT('abcd', 1, s, 'x'), REPEAT('a', s) FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT SUBSTRING_INDEX('a.b.c', '.', s), WEEK('2023-01-01', s), MAKEDATE(2024, s), MAKETIME(s, 1, 1) FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT FROM_DAYS('738000 x'), LEFT('abc', 2.5e0)"
-   ],
-   [
-    "A",
-    "SHOW WARNINGS"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 4 row(s)",
-   "ab, bc, xcd, aa / a, abc, xbcd, a / , , xabcd,  / , c, x, ",
-   "a.b, 1, 2024-01-02, 02:01:01 / a, 0, 2024-01-01, 01:01:01 / , 1, null, 00:01:01 / c, 52, null, -01:01:01",
-   "2020-07-29, ab",
-   "Warning, 1292, Truncated incorrect INTEGER value: '738000 x'"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 4 row(s)",
-   "ab, bc, xcd, aa / a, abc, xbcd, a / , , xabcd,  / , c, x, ",
-   "a.b, 1, 2024-01-02, 02:01:01 / a, 0, 2024-01-01, 01:01:01 / , 1, null, 00:01:01 / c, 1, null, -01:01:01",
-   "2020-07-29, ab",
-   "Warning, 1292, Truncated incorrect INTEGER value: '738000 x'"
-  ]
- },
- "json-array-insert-through-an-object": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, j JSON)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '{\"a\": [1, 2]}'), (2, '[{\"a\": [1, 2]}]')"
-   ],
-   [
-    "A",
-    "SELECT id, JSON_ARRAY_INSERT(j, '$[0].a[5]', 9) v, JSON_ARRAY_INSERT(j, '$.a[0]', 9) w FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT JSON_SET(j, '$[0].a[5]', 9) v, JSON_ARRAY_APPEND(j, '$[0].a', 9) w FROM t WHERE id = 1"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "1, {\"a\": [1, 2]}, {\"a\": [9, 1, 2]} / 2, [{\"a\": [1, 2, 9]}], [{\"a\": [1, 2]}]",
-   "{\"a\": [1, 2, 9]}, {\"a\": [1, 2, 9]}"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "1, {\"a\": [1, 2]}, {\"a\": [9, 1, 2]} / 2, [{\"a\": [1, 2, 9]}], [{\"a\": [1, 2]}]",
-   "{\"a\": [1, 2, 9]}, {\"a\": [1, 2, 9]}"
-  ]
- },
- "octal-of-a-decimal": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "SELECT OCT(9.5), BIN(9.6), OCT(9.6e0), BIN(-1.5), OCT(18446744073709551616), OCT(1e20), BIN(3)"
-   ],
-   [
-    "A",
-    "SELECT CONV('', 10, 8), OCT('')"
-   ]
-  ],
-  "nadb": [
-   "11, 1001, 11, 1111111111111111111111111111111111111111111111111111111111111111, 1777777777777777777777, 1, 11",
-   "null, null"
-  ],
-  "mysql": [
-   "11, 1001, 11, 1111111111111111111111111111111111111111111111111111111111111111, 1777777777777777777777, 1, 11",
-   "null, null"
-  ]
- },
- "sum-of-distinct-texts": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, g INT, s VARCHAR(20))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 1, '2'), (2, 1, '2.0'), (3, 1, '2x'), (4, 2, '2024-01-01'), (5, 2, '2024-05-06')"
-   ],
-   [
-    "A",
-    "SELECT g, SUM(DISTINCT s), AVG(DISTINCT s), COUNT(DISTINCT s) FROM t GROUP BY g ORDER BY g"
-   ],
-   [
-    "A",
-    "SELECT SUM(CAST(s AS BINARY)) v FROM t WHERE id = 3"
-   ],
-   [
-    "A",
-    "CREATE TABLE u (v VARBINARY(9))"
-   ],
-   [
-    "A",
-    "INSERT INTO u VALUES ('a')"
-   ],
-   [
-    "A",
-    "SELECT SUM(v) v FROM u"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 5 row(s)",
-   "1, 2, 2, 3 / 2, 2024, 2024, 2",
-   "2",
-   "ok",
-   "ok, 1 row(s)",
-   "0"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 5 row(s)",
-   "1, 2, 2, 3 / 2, 2024, 2024, 2",
-   "2",
-   "ok",
-   "ok, 1 row(s)",
-   "0"
-  ]
- },
- "date-beside-a-number": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, d DATE, tm TIME)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '2024-01-01', '10:00:00'), (2, '2024-01-02', '00:05:00'), (3, '2023-01-01', '00:00:01')"
-   ],
-   [
-    "A",
-    "SELECT GREATEST(d, 5), LEAST(d, 5) FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT LAST_DAY(tm) = LAST_DAY(CURDATE()) a, CAST(tm AS YEAR) = YEAR(CURDATE()) b FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id, AVG(IF(id = 1, d, 6)) OVER () a FROM t"
-   ],
-   [
-    "A",
-    "SELECT AVG(IF(id = 1, d, 6)) a FROM t"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 3 row(s)",
-   "5, 2024-01-01 / 5, 2024-01-02 / 5, 2023-01-01",
-   "null, 0 / null, 0 / null, 0",
-   "1, 678.6666666666666 / 2, 678.6666666666666 / 3, 678.6666666666666",
-   "6746704.333333333"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 3 row(s)",
-   "2024-01-01, 2000-00-05 / 2024-01-02, 2000-00-05 / 2023-01-01, 2000-00-05",
-   "1, 1 / 1, 1 / 1, 1",
-   "1, 678.6666666666666 / 2, 678.6666666666666 / 3, 678.6666666666666",
-   "6746704.333333333"
-  ]
- },
- "year-zero-as-text": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, y YEAR)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 0), (2, 1999)"
-   ],
-   [
-    "A",
-    "SELECT y FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT CONCAT(y, 'x'), LENGTH(y), CAST(y AS CHAR) FROM t ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "0 / 1999",
-   "0x, 1, 0 / 1999x, 4, 1999"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "0 / 1999",
-   "0000x, 4, 0000 / 1999x, 4, 1999"
-  ]
- },
- "char-using-of-no-text": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "SELECT HEX(CHAR(65, 200 USING utf8mb4)) v"
-   ],
-   [
-    "A",
-    "SHOW WARNINGS"
-   ],
-   [
-    "A",
-    "SET sql_mode = ''"
-   ],
-   [
-    "A",
-    "SELECT HEX(CHAR(65, 200 USING utf8mb4)) v"
-   ]
-  ],
-  "nadb": [
-   "null",
-   "(no rows)",
-   "ok",
-   "null"
-  ],
-  "mysql": [
-   "null",
-   "Warning, 1300, Invalid utf8mb4 character string: 'C8'",
-   "ok",
-   "41"
-  ]
- },
- "minus-a-datetime": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, d DATETIME(3))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '2024-01-01 10:11:12.678'), (2, '2024-01-03 01:01:01.999')"
-   ],
-   [
-    "A",
-    "SELECT id, -d v FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id, 0 - d v FROM t ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "1, -20240101101112.678 / 2, -20240103010101.999",
-   "1, -20240101101112.678 / 2, -20240103010101.999"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "1, -20240101101112.68 / 2, -20240103010102",
-   "1, -20240101101112.678 / 2, -20240103010101.999"
-  ]
- },
- "base-of-a-constant-date": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1), (2)"
-   ],
-   [
-    "A",
-    "SELECT OCT(DATE '2024-05-06') v FROM t WHERE id = 1"
-   ],
-   [
-    "A",
-    "SELECT MAX(v) FROM (SELECT id, OCT(DATE '2024-05-06') v FROM t LIMIT 9) q"
-   ],
-   [
-    "A",
-    "SELECT MAX(v) FROM (SELECT id, OCT(DATE '2024-05-06') v FROM t WHERE id = 2 LIMIT 9) q"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "3750",
-   "3750",
-   "3750"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "3750",
-   "3750",
-   "3750"
-  ]
- },
- "date-or-datetime-in-a-sum": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, d DATE, dt DATETIME)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '2024-01-01', '2024-01-01 10:11:12'), (2, NULL, '2024-01-03 00:00:01')"
-   ],
-   [
-    "A",
-    "SELECT SUM(COALESCE(d, dt)) v FROM t"
-   ],
-   [
-    "A",
-    "SELECT SUM(COALESCE(d, dt) + 0) v FROM t"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "40480204000001",
-   "40480204000001"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "40480204000001",
-   "40480204000001"
-  ]
- },
  "sum-of-doubles": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -4558,191 +2405,11 @@
    "0"
   ]
  },
- "time-in-a-mixed-list": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, tm TIME, s VARCHAR(30))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '10:00:00', '9:30'), (2, '11:00:00', '10:0'), (3, '09:30:00', '09:30:00')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE tm IN (s, '10:0') ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE tm = s OR tm = '10:0' ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 3 row(s)",
-   "1 / 3",
-   "1 / 3"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 3 row(s)",
-   "1 / 3",
-   "1 / 3"
-  ]
- },
- "time-in-a-subquery": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, tm TIME)"
-   ],
-   [
-    "A",
-    "CREATE TABLE u (s VARCHAR(30))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '10:00:00'), (2, '09:30:00')"
-   ],
-   [
-    "A",
-    "INSERT INTO u VALUES ('10:0'), ('09:30:00')"
-   ],
-   [
-    "A",
-    "SELECT t.id FROM t JOIN u ON t.tm = u.s"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE tm IN (SELECT s FROM u) ORDER BY id"
-   ],
-   [
-    "A",
-    "DELETE FROM t WHERE tm IN (SELECT s FROM u)"
-   ],
-   [
-    "A",
-    "SELECT id FROM t"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok",
-   "ok, 2 row(s)",
-   "ok, 2 row(s)",
-   "2",
-   "2",
-   "ok, 1 row(s)",
-   "1"
-  ],
-  "mysql": [
-   "ok",
-   "ok",
-   "ok, 2 row(s)",
-   "ok, 2 row(s)",
-   "2",
-   "2",
-   "ok, 1 row(s)",
-   "1"
-  ]
- },
- "mysql-time-in-constants": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, tm TIME)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '10:00:00'), (2, '09:30:00')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE tm IN ('10:0', 'nope')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE tm = '10:0' OR tm = 'nope'"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE tm IN ('10:0', NULL)"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE tm = '10:0' OR tm = NULL"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "1",
-   "1",
-   "1",
-   "1"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "1",
-   "1",
-   "1",
-   "1"
-  ]
- },
- "text-with-a-character-set-in-a-table": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(9) DEFAULT (CONCAT(_utf8mb4'a', _utf8mb4'b')), g VARCHAR(20) GENERATED ALWAYS AS (CONCAT(id, _utf8mb4'-', s)) STORED, CHECK (s <> _utf8mb4'x'))"
-   ],
-   [
-    "A",
-    "INSERT INTO t (id) VALUES (1)"
-   ],
-   [
-    "A",
-    "INSERT INTO t (id, s) VALUES (2, 'X')"
-   ],
-   [
-    "A",
-    "SELECT * FROM t"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 1 row(s)",
-   "ERROR 3819: Check constraint 't_chk_1' is violated.",
-   "1, ab, 1-ab"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 1 row(s)",
-   "ERROR 3819: Check constraint 't_chk_1' is violated.",
-   "1, ab, 1-ab"
-  ]
- },
  "replace-with-ids-given-and-made": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -4792,59 +2459,11 @@
    "1, 1 / 2, 13 / 6, 12 / 50, 15"
   ]
  },
- "time-in-with-a-text-that-is-none": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, tm TIME, s VARCHAR(20))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '10:00:00', 'abc'), (2, '11:00:00', '11:0'), (3, '12:00:00', '1:0')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE tm IN (s, '10:0') ORDER BY id"
-   ],
-   [
-    "A",
-    "UPDATE t SET s = 'hit' WHERE tm IN (s, '10:0')"
-   ],
-   [
-    "A",
-    "DELETE FROM t WHERE tm IN (s, '10:0')"
-   ],
-   [
-    "A",
-    "SELECT * FROM t ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 3 row(s)",
-   "1 / 2",
-   "ERROR 1292: Truncated incorrect time value: 'abc'",
-   "ERROR 1292: Truncated incorrect time value: 'abc'",
-   "1, 10:00:00, abc / 2, 11:00:00, 11:0 / 3, 12:00:00, 1:0"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 3 row(s)",
-   "1 / 2",
-   "ERROR 1292: Truncated incorrect time value: 'abc'",
-   "ERROR 1292: Truncated incorrect time value: 'abc'",
-   "1, 10:00:00, abc / 2, 11:00:00, 11:0 / 3, 12:00:00, 1:0"
-  ]
- },
  "mysqldump-of-a-generated-first-column": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -4878,9 +2497,9 @@
  },
  "value-for-a-generated-column": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -4948,227 +2567,11 @@
    "2, 3"
   ]
  },
- "prepared-keeps-the-collation": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci"
-   ],
-   [
-    "A",
-    "PREPARE p FROM \"SELECT 'a' = 'A', ? = 'A', COLLATION('a')\""
-   ],
-   [
-    "A",
-    "SET @a = 'a'"
-   ],
-   [
-    "A",
-    "EXECUTE p USING @a"
-   ],
-   [
-    "A",
-    "SET NAMES utf8mb4 COLLATE utf8mb4_bin"
-   ],
-   [
-    "A",
-    "EXECUTE p USING @a"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok",
-   "ok",
-   "1, 1, utf8mb4_0900_ai_ci",
-   "ok",
-   "1, 1, utf8mb4_0900_ai_ci"
-  ],
-  "mysql": [
-   "ok",
-   "ok",
-   "ok",
-   "1, 1, utf8mb4_0900_ai_ci",
-   "ok",
-   "1, 1, utf8mb4_0900_ai_ci"
-  ]
- },
- "prefix-key-and-no-weight": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, b VARCHAR(9), KEY k (b(2)))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 'ab'), (2, CONVERT(x'61E2808D62' USING utf8mb4)), (3, 'x'), (4, 'y'), (5, 'z')"
-   ],
-   [
-    "A",
-    "SELECT id, CONCAT(b) = 'ab' FROM t WHERE id < 3 ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id FROM t FORCE INDEX (k) WHERE b = 'ab' ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT id FROM t IGNORE INDEX (k) WHERE b = 'ab' ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 5 row(s)",
-   "1, 1 / 2, 1",
-   "1",
-   "1"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 5 row(s)",
-   "1, 1 / 2, 1",
-   "1",
-   "1 / 2"
-  ]
- },
- "doubles-as-text": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, f DOUBLE, v VARCHAR(40))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, -0.0e0, NULL), (2, 9, NULL)"
-   ],
-   [
-    "A",
-    "SELECT CONCAT(f) FROM t WHERE id = 1"
-   ],
-   [
-    "A",
-    "UPDATE t SET v = f"
-   ],
-   [
-    "A",
-    "SELECT v FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "SELECT CONCAT(1e0 / 22500), CONCAT(1e0 / 3)"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "0",
-   "ok, 2 row(s)",
-   "0 / 9",
-   "0.000044444444444444447, 0.3333333333333333"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "-0",
-   "ok, 2 row(s)",
-   "-0 / 9",
-   "4.4444444444444447e-5, 0.3333333333333333"
-  ]
- },
- "union-of-times": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (a TIME, b TIME(3))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES ('10:00:00', '10:00:00.000')"
-   ],
-   [
-    "A",
-    "SELECT a FROM t UNION SELECT b FROM t"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 1 row(s)",
-   "10:00:00 / 10:00:00.000"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 1 row(s)",
-   "10:00:00.000"
-  ]
- },
- "if-of-a-date-and-a-text": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, d DATE, s VARCHAR(30), i INT)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '2024-01-02', 'nope', 0)"
-   ],
-   [
-    "A",
-    "SELECT UNIX_TIMESTAMP(IF(i > 0, d, s)) FROM t"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 1 row(s)",
-   "0"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 1 row(s)",
-   "null"
-  ]
- },
- "number-as-a-time": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "SELECT EXTRACT(MINUTE FROM COALESCE(19990731, '20240915')), HOUR('19990731')"
-   ]
-  ],
-  "nadb": [
-   "59, 838"
-  ],
-  "mysql": [
-   "0, 838"
-  ]
- },
  "seconds-with-digits": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -5202,9 +2605,9 @@
  },
  "json-type-of-a-decimal": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -5226,9 +2629,9 @@
  },
  "json-of-bytes-refused": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -5274,9 +2677,9 @@
  },
  "alter-swap-of-two-names": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -5308,99 +2711,11 @@
    "idint,bint,avarchar"
   ]
  },
- "date-above-a-variable-refused": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (d DATE)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES ('2026-01-02')"
-   ],
-   [
-    "A",
-    "SET @v = 'ab'"
-   ],
-   [
-    "A",
-    "SELECT COUNT(*) FROM t WHERE d < @v"
-   ],
-   [
-    "A",
-    "SELECT COUNT(*) FROM t WHERE d = @v"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 1 row(s)",
-   "ok",
-   "ERROR 1525: Incorrect DATE value: 'ab'",
-   "ERROR 1525: Incorrect DATE value: 'ab'"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 1 row(s)",
-   "ok",
-   "0",
-   "ERROR 1525: Incorrect DATE value: 'ab'"
-  ]
- },
- "parameter-beside-a-null-refused": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, i INT, v VARCHAR(9))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 5, 'q'), (2, NULL, 'q')"
-   ],
-   [
-    "A",
-    "prepare p",
-    "UPDATE t SET v = IFNULL(i, ?)"
-   ],
-   [
-    "A",
-    "execute p",
-    [
-     "7.9"
-    ]
-   ],
-   [
-    "A",
-    "SELECT v FROM t ORDER BY id"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ERROR 1406: Data too long for column 'v' at row 1",
-   "q / q"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok, 2 row(s)",
-   "5 / 7.9"
-  ]
- },
  "prepare-looks-up-no-names": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -5427,47 +2742,11 @@
    "ERROR 1054: Unknown column 'nope' in 'field list'"
   ]
  },
- "range-below-zero": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, u INT UNSIGNED)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 1), (2, 5)"
-   ],
-   [
-    "A",
-    "SELECT id, SUM(u) OVER (ORDER BY u RANGE 2 PRECEDING) v FROM t ORDER BY id"
-   ],
-   [
-    "A",
-    "SET sql_mode = 'NO_UNSIGNED_SUBTRACTION'"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "1, 1 / 2, 5",
-   "ERROR 1235: sql_mode NO_UNSIGNED_SUBTRACTION is not supported yet"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "ERROR 1690: BIGINT UNSIGNED value is out of range in '(<cache>(`nadb_receipt`.`t`.`u`) - 2)'",
-   "ok"
-  ]
- },
  "write-reads-its-own-table": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -5499,59 +2778,11 @@
    "1, 1 / 2, 2"
   ]
  },
- "grouped-through-an-outer-join": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE a (id INT PRIMARY KEY, v INT)"
-   ],
-   [
-    "A",
-    "CREATE TABLE b (id INT PRIMARY KEY, v INT)"
-   ],
-   [
-    "A",
-    "INSERT INTO a VALUES (1, 5)"
-   ],
-   [
-    "A",
-    "INSERT INTO b VALUES (1, 5), (2, 5)"
-   ],
-   [
-    "A",
-    "SELECT a.v, COUNT(*) FROM a RIGHT JOIN b USING (id, v) GROUP BY b.v"
-   ],
-   [
-    "A",
-    "SELECT b.v, COUNT(*) FROM a JOIN b USING (id, v) GROUP BY id, v HAVING a.v > 1"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok",
-   "ok, 1 row(s)",
-   "ok, 2 row(s)",
-   "5, 2",
-   "5, 1"
-  ],
-  "mysql": [
-   "ok",
-   "ok",
-   "ok, 1 row(s)",
-   "ok, 2 row(s)",
-   "ERROR 1055: Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'nadb_receipt.a.v' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by",
-   "ERROR 1054: Unknown column 'a.v' in 'having clause'"
-  ]
- },
  "view-as-it-was-written": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -5583,48 +2814,11 @@
    "id, int, NO, , null,  / c, bigint, NO, , 0, "
   ]
  },
- "titles-under-ansi-quotes": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (a INT)"
-   ],
-   [
-    "A",
-    "SET sql_mode = 'ANSI_QUOTES'"
-   ],
-   [
-    "A",
-    "titles",
-    "SELECT \"a\" + 1 FROM t"
-   ],
-   [
-    "A",
-    "SELECT COUNT(*) FROM (SELECT \"a\" + 1 FROM t) q WHERE `\"a\" + 1` = 2"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok",
-   "`a` + 1",
-   "ERROR 1054: Unknown column '\"a\" + 1' in 'where clause'"
-  ],
-  "mysql": [
-   "ok",
-   "ok",
-   "\"a\" + 1",
-   "0"
-  ]
- },
  "view-whose-column-is-gone": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -5712,9 +2906,9 @@
  },
  "insert-id-on-duplicate-key": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -5808,9 +3002,9 @@
  },
  "insert-id-of-the-last-row": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -5880,9 +3074,9 @@
  },
  "insert-id-of-an-ignored-duplicate": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -5970,9 +3164,9 @@
  },
  "insert-id-after-failure": {
   "claim": "same",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -6030,9 +3224,9 @@
  },
  "counter-after-failure": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -6070,269 +3264,11 @@
    "1, 1 / 4, 3"
   ]
  },
- "between-one-text-twice": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, d DATETIME)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '2026-01-01')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE d = '1'"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE d BETWEEN '1' AND '1'"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE d BETWEEN '1' AND '2'"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE d NOT BETWEEN '1' AND '1'"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE d IN ('1')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE d IN ('1', '2')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE (d, id) = ('1', 1)"
-   ],
-   [
-    "A",
-    "DELETE FROM t WHERE d BETWEEN '1' AND '2'"
-   ],
-   [
-    "A",
-    "DELETE FROM t WHERE d IN ('1', '2')"
-   ],
-   [
-    "A",
-    "SELECT * FROM t"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 1 row(s)",
-   "ERROR 1525: Incorrect DATETIME value: '1'",
-   "ERROR 1525: Incorrect DATETIME value: '1'",
-   "(no rows)",
-   "1",
-   "ERROR 1525: Incorrect DATETIME value: '1'",
-   "(no rows)",
-   "ERROR 1525: Incorrect DATETIME value: '1'",
-   "ERROR 1292: Incorrect datetime value: '1' for column 'd' at row 1",
-   "ERROR 1292: Incorrect datetime value: '1' for column 'd' at row 1",
-   "1, 2026-01-01 00:00:00"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 1 row(s)",
-   "ERROR 1525: Incorrect DATETIME value: '1'",
-   "ERROR 1525: Incorrect DATETIME value: '1'",
-   "(no rows)",
-   "1",
-   "ERROR 1525: Incorrect DATETIME value: '1'",
-   "(no rows)",
-   "ERROR 1525: Incorrect DATETIME value: '1'",
-   "ERROR 1292: Incorrect datetime value: '1' for column 'd' at row 1",
-   "ERROR 1292: Incorrect datetime value: '1' for column 'd' at row 1",
-   "1, 2026-01-01 00:00:00"
-  ]
- },
- "rows-in-list-no-date": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, d DATE)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '2026-01-01')"
-   ],
-   [
-    "A",
-    "SELECT id FROM t WHERE (d, id) IN (('1', 1), ('2026-01-01', 1))"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 1 row(s)",
-   "ERROR 1525: Incorrect DATE value: '1'"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 1 row(s)",
-   "1"
-  ]
- },
- "generation-expression-letters": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (s VARCHAR(9), g INT AS (s IN ('ü', 'a')))"
-   ],
-   [
-    "A",
-    "SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'g'"
-   ],
-   [
-    "A",
-    "SELECT REPLACE(GENERATION_EXPRESSION, CONVERT(CAST('ü' AS BINARY) USING latin1), 'ü') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'g'"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "(`s` in (_utf8mb4\\'ü\\',_utf8mb4\\'a\\'))",
-   "(`s` in (_utf8mb4\\'ü\\',_utf8mb4\\'a\\'))"
-  ],
-  "mysql": [
-   "ok",
-   "(`s` in (_utf8mb4\\'Ã¼\\',_utf8mb4\\'a\\'))",
-   "(`s` in (_utf8mb4\\'ü\\',_utf8mb4\\'a\\'))"
-  ]
- },
- "name-of-a-column-and-of-an-item": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "SET sql_mode = ''"
-   ],
-   [
-    "A",
-    "CREATE TABLE g (id INT PRIMARY KEY, a INT, x INT)"
-   ],
-   [
-    "A",
-    "INSERT INTO g VALUES (1, 10, 1), (2, 10, 2)"
-   ],
-   [
-    "A",
-    "CREATE VIEW v AS SELECT a AS x, COUNT(*) n FROM g GROUP BY x"
-   ],
-   [
-    "A",
-    "ALTER TABLE g DROP COLUMN x"
-   ],
-   [
-    "A",
-    "SELECT * FROM v"
-   ],
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, a INT)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 30), (2, 20), (3, 10)"
-   ],
-   [
-    "A",
-    "CREATE VIEW o AS SELECT id AS a, a AS b FROM t ORDER BY b"
-   ],
-   [
-    "A",
-    "SELECT * FROM o LIMIT 2"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ERROR 1356: View 'nadb_receipt.v' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them",
-   "ok",
-   "ok, 3 row(s)",
-   "ok",
-   "3, 10 / 2, 20"
-  ],
-  "mysql": [
-   "ok",
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "ok",
-   "ERROR 1356: View 'nadb_receipt.v' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them",
-   "ok",
-   "ok, 3 row(s)",
-   "ok",
-   "3, 10 / 2, 20"
-  ]
- },
- "with-query-of-the-row-before": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE o (id INT PRIMARY KEY, y INT)"
-   ],
-   [
-    "A",
-    "INSERT INTO o VALUES (1, 1), (2, 2)"
-   ],
-   [
-    "A",
-    "SELECT MAX(m) FROM (SELECT id, (WITH c AS (SELECT y + 1 n) SELECT (SELECT MAX(n) FROM c)) m FROM o) q"
-   ],
-   [
-    "A",
-    "SELECT MAX(m) FROM (SELECT id, (WITH c AS (SELECT y + 1 n) SELECT (SELECT MAX(n) FROM c)) m FROM o WHERE id = 2) q"
-   ],
-   [
-    "A",
-    "SELECT id, (WITH c AS (SELECT y + 1 n) SELECT MAX(n) FROM c) m FROM o"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "3",
-   "3",
-   "1, 2 / 2, 3"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "2",
-   "3",
-   "1, 2 / 2, 3"
-  ]
- },
  "text-by-prefix-key": {
   "claim": "differs",
-  "nadb_built_from": "9d427dd",
+  "nadb_built_from": "4f57fb6",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
+  "made": "2026-12-30T19:39Z",
   "steps": [
    [
     "A",
@@ -6368,557 +3304,6 @@
    "1",
    "2 / 3",
    "1 / 2 / 3"
-  ]
- },
- "date-between-other-values": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(12))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '2024-05-11'), (2, '2024')"
-   ],
-   [
-    "A",
-    "prepare p",
-    "SELECT id FROM t WHERE v = ? ORDER BY id"
-   ],
-   [
-    "A",
-    "execute p",
-    [
-     2024
-    ]
-   ],
-   [
-    "A",
-    "execute p",
-    [
-     "2024-05-11T00:00:00.000Z"
-    ]
-   ],
-   [
-    "A",
-    "execute p",
-    [
-     "2024-05-11"
-    ]
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "1 / 2",
-   "(no rows)",
-   "1 / 2"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 2 row(s)",
-   "ok",
-   "1 / 2",
-   "1",
-   "1"
-  ]
- },
- "number-through-a-union": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(12))"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, '7'), (2, '007'), (3, '7.0'), (4, '8')"
-   ],
-   [
-    "A",
-    "CREATE VIEW both_of AS SELECT id, v FROM t WHERE id < 3 UNION ALL SELECT id, v FROM t WHERE id > 2"
-   ],
-   [
-    "A",
-    "prepare table",
-    "SELECT id FROM t WHERE v = ? ORDER BY id"
-   ],
-   [
-    "A",
-    "execute table",
-    [
-     7
-    ]
-   ],
-   [
-    "A",
-    "SELECT id FROM both_of WHERE v = 7 ORDER BY id"
-   ],
-   [
-    "A",
-    "prepare union",
-    "SELECT id FROM both_of WHERE v = ? ORDER BY id"
-   ],
-   [
-    "A",
-    "execute union",
-    [
-     7
-    ]
-   ],
-   [
-    "A",
-    "SET optimizer_switch = 'derived_condition_pushdown=off'"
-   ],
-   [
-    "A",
-    "prepare again",
-    "SELECT id FROM both_of WHERE v = ? ORDER BY id"
-   ],
-   [
-    "A",
-    "execute again",
-    [
-     7
-    ]
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 4 row(s)",
-   "ok",
-   "ok",
-   "1 / 2 / 3",
-   "1 / 2 / 3",
-   "ok",
-   "1 / 2 / 3",
-   "ok",
-   "ok",
-   "1 / 2 / 3"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 4 row(s)",
-   "ok",
-   "ok",
-   "1 / 2 / 3",
-   "1 / 2 / 3",
-   "ok",
-   "1 / 2 / 3",
-   "ok",
-   "ok",
-   "1 / 2 / 3"
-  ]
- },
- "view-changed-by-a-later-column": {
-  "claim": "differs",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci"
-   ],
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 1, 1), (2, 0, 5), (3, 1, 0)"
-   ],
-   [
-    "A",
-    "CREATE VIEW v AS select `t`.`id` AS `id`,(`t`.`a` + `t`.`b`) AS `x` from `t` order by (`x` + 0)"
-   ],
-   [
-    "A",
-    "SHOW CREATE VIEW v"
-   ],
-   [
-    "A",
-    "SELECT * FROM v"
-   ],
-   [
-    "A",
-    "ALTER TABLE t ADD COLUMN x INT"
-   ],
-   [
-    "A",
-    "UPDATE t SET x = CASE id WHEN 1 THEN 1 WHEN 2 THEN 0 ELSE 2 END"
-   ],
-   [
-    "A",
-    "SHOW CREATE VIEW v"
-   ],
-   [
-    "A",
-    "SELECT * FROM v"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok",
-   "ok, 3 row(s)",
-   "ok",
-   "v, CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` AS select `t`.`id` AS `id`,(`t`.`a` + `t`.`b`) AS `x` from `t` order by (`x` + 0), utf8mb4, utf8mb4_0900_ai_ci",
-   "3, 1 / 1, 2 / 2, 5",
-   "ok",
-   "ok, 3 row(s)",
-   "v, CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` AS select `t`.`id` AS `id`,(`t`.`a` + `t`.`b`) AS `x` from `t` order by (`x` + 0), utf8mb4, utf8mb4_0900_ai_ci",
-   "3, 1 / 1, 2 / 2, 5"
-  ],
-  "mysql": [
-   "ok",
-   "ok",
-   "ok, 3 row(s)",
-   "ok",
-   "v, CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` AS select `t`.`id` AS `id`,(`t`.`a` + `t`.`b`) AS `x` from `t` order by (`x` + 0), utf8mb4, utf8mb4_0900_ai_ci",
-   "3, 1 / 1, 2 / 2, 5",
-   "ok",
-   "ok, 3 row(s)",
-   "v, CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` AS select `t`.`id` AS `id`,(`t`.`a` + `t`.`b`) AS `x` from `t` order by (`t`.`x` + 0), utf8mb4, utf8mb4_0900_ai_ci",
-   "2, 5 / 1, 2 / 3, 1"
-  ]
- },
- "kept-after-one-that-failed": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE p (id INT PRIMARY KEY, v VARCHAR(20))"
-   ],
-   [
-    "A",
-    "INSERT INTO p VALUES (1, '7'), (2, ''), (3, 'A')"
-   ],
-   [
-    "A",
-    "SET optimizer_switch = 'derived_condition_pushdown=off'"
-   ],
-   [
-    "A",
-    "prepare s",
-    "SELECT id FROM p WHERE v = ? ORDER BY id"
-   ],
-   [
-    "A",
-    "execute s",
-    [
-     "A"
-    ]
-   ],
-   [
-    "A",
-    "ALTER TABLE p RENAME COLUMN v TO w"
-   ],
-   [
-    "A",
-    "SELECT 1"
-   ],
-   [
-    "A",
-    "execute s",
-    [
-     "A"
-    ]
-   ],
-   [
-    "A",
-    "ALTER TABLE p RENAME COLUMN w TO v"
-   ],
-   [
-    "A",
-    "ALTER TABLE p MODIFY v VARCHAR(21)"
-   ],
-   [
-    "A",
-    "execute s",
-    [
-     7
-    ]
-   ],
-   [
-    "A",
-    "execute s",
-    [
-     "A"
-    ]
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 3 row(s)",
-   "ok",
-   "ok",
-   "3",
-   "ok",
-   "1",
-   "ERROR 1054: Unknown column 'v' in 'where clause'",
-   "ok",
-   "ok",
-   "1",
-   "2 / 3"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 3 row(s)",
-   "ok",
-   "ok",
-   "3",
-   "ok",
-   "1",
-   "ERROR 1054: Unknown column 'v' in 'where clause'",
-   "ok",
-   "ok",
-   "1",
-   "2 / 3"
-  ]
- },
- "kept-database-after-an-error": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "CREATE TABLE t (id INT PRIMARY KEY, v INT)"
-   ],
-   [
-    "A",
-    "INSERT INTO t VALUES (1, 7)"
-   ],
-   [
-    "A",
-    "DROP DATABASE IF EXISTS {db}_two"
-   ],
-   [
-    "A",
-    "CREATE DATABASE {db}_two"
-   ],
-   [
-    "A",
-    "CREATE TABLE {db}_two.t (id INT PRIMARY KEY, v INT)"
-   ],
-   [
-    "A",
-    "INSERT INTO {db}_two.t VALUES (1, 9)"
-   ],
-   [
-    "A",
-    "prepare s",
-    "UPDATE t SET v = v + 100 WHERE id = 1"
-   ],
-   [
-    "A",
-    "prepare w",
-    "UPDATE t SET v = v + ? WHERE id = 1"
-   ],
-   [
-    "A",
-    "PREPARE p FROM 'UPDATE t SET v = v + 100 WHERE id = 1'"
-   ],
-   [
-    "A",
-    "USE {db}_two"
-   ],
-   [
-    "A",
-    "DROP TABLE {db}.t"
-   ],
-   [
-    "A",
-    "execute s",
-    []
-   ],
-   [
-    "A",
-    "execute w",
-    [
-     100
-    ]
-   ],
-   [
-    "A",
-    "EXECUTE p"
-   ],
-   [
-    "A",
-    "CREATE TABLE {db}.t (id INT PRIMARY KEY, v INT)"
-   ],
-   [
-    "A",
-    "INSERT INTO {db}.t VALUES (1, 11)"
-   ],
-   [
-    "A",
-    "execute s",
-    []
-   ],
-   [
-    "A",
-    "execute w",
-    [
-     100
-    ]
-   ],
-   [
-    "A",
-    "EXECUTE p"
-   ],
-   [
-    "A",
-    "SELECT v, (SELECT v FROM {db}_two.t) other FROM {db}.t"
-   ],
-   [
-    "A",
-    "DROP DATABASE {db}_two"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok, 1 row(s)",
-   "ok",
-   "ok, 1 row(s)",
-   "ok",
-   "ok, 1 row(s)",
-   "ok",
-   "ok",
-   "ok",
-   "ok",
-   "ok",
-   "ERROR 1146: Table 'nadb_receipt.t' doesn't exist",
-   "ERROR 1146: Table 'nadb_receipt.t' doesn't exist",
-   "ERROR 1146: Table 'nadb_receipt.t' doesn't exist",
-   "ok",
-   "ok, 1 row(s)",
-   "ok, 1 row(s)",
-   "ok, 1 row(s)",
-   "ok, 1 row(s)",
-   "311, 9",
-   "ok, 1 row(s)"
-  ],
-  "mysql": [
-   "ok",
-   "ok, 1 row(s)",
-   "ok",
-   "ok, 1 row(s)",
-   "ok",
-   "ok, 1 row(s)",
-   "ok",
-   "ok",
-   "ok",
-   "ok",
-   "ok",
-   "ERROR 1146: Table 'nadb_receipt.t' doesn't exist",
-   "ERROR 1146: Table 'nadb_receipt.t' doesn't exist",
-   "ERROR 1146: Table 'nadb_receipt.t' doesn't exist",
-   "ok",
-   "ok, 1 row(s)",
-   "ok, 1 row(s)",
-   "ok, 1 row(s)",
-   "ok, 1 row(s)",
-   "311, 9",
-   "ok, 1 row(s)"
-  ]
- },
- "kept-session-after-a-set": {
-  "claim": "same",
-  "nadb_built_from": "9d427dd",
-  "mysql_version": "9.7.4",
-  "made": "2026-12-30T07:06Z",
-  "steps": [
-   [
-    "A",
-    "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci"
-   ],
-   [
-    "A",
-    "PREPARE p FROM 'SET NAMES utf8mb4 COLLATE utf8mb4_bin'"
-   ],
-   [
-    "A",
-    "EXECUTE p"
-   ],
-   [
-    "A",
-    "SELECT 'A' = 'a', @@collation_connection"
-   ],
-   [
-    "A",
-    "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci"
-   ],
-   [
-    "A",
-    "PREPARE q FROM 'SELECT COLLATION(''a''), @@collation_connection'"
-   ],
-   [
-    "A",
-    "SET collation_connection = utf8mb4_general_ci"
-   ],
-   [
-    "A",
-    "EXECUTE q"
-   ],
-   [
-    "A",
-    "prepare s",
-    "SET collation_connection = utf8mb4_bin, @a = COLLATION('a'), @b = @@collation_connection"
-   ],
-   [
-    "A",
-    "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci"
-   ],
-   [
-    "A",
-    "execute s",
-    []
-   ],
-   [
-    "A",
-    "SELECT @a, @b, @@collation_connection"
-   ]
-  ],
-  "nadb": [
-   "ok",
-   "ok",
-   "ok",
-   "0, utf8mb4_bin",
-   "ok",
-   "ok",
-   "ok",
-   "utf8mb4_0900_ai_ci, utf8mb4_general_ci",
-   "ok",
-   "ok",
-   "ok",
-   "utf8mb4_general_ci, utf8mb4_0900_ai_ci, utf8mb4_bin"
-  ],
-  "mysql": [
-   "ok",
-   "ok",
-   "ok",
-   "0, utf8mb4_bin",
-   "ok",
-   "ok",
-   "ok",
-   "utf8mb4_0900_ai_ci, utf8mb4_general_ci",
-   "ok",
-   "ok",
-   "ok",
-   "utf8mb4_general_ci, utf8mb4_0900_ai_ci, utf8mb4_bin"
   ]
  }
 }

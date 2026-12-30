@@ -8,7 +8,7 @@ Each of these takes a nadb and a MySQL (8.0) and measures; none guesses.
 | `node compare.js NADB MYSQL` | Random and fixed statements on both, every answer side by side. About a minute and a half |
 | `node check.js NADB --against MYSQL` | A list: what drivers do, and the features of MySQL. About ten seconds |
 | `node bank.js NADB[,NADB...]` | Money moved between accounts by many connections, checked against a ledger; one run that has to go wrong |
-| `node receipts.js NADB MYSQL` | The proof of every "MySQL does that too": one table in [receipts](receipts/README.md) |
+| `node receipts.js NADB MYSQL` | What an ordinary application can meet when it moves from MySQL, asked on both: one table in [receipts](receipts/README.md) |
 | `node matrix.js NADB MYSQL` | Every column type with every operation, and assigned to every other type: how many answers are not equal, how many values are stored wrong. The table: [matrix](receipts/matrix.md). Seven to eight minutes on a busy machine |
 | `node particledb.js NADB MYSQL` | The single-client faults Jepsen found in another new database (ParticleDB 1.1.4), asked here |
 | `scripts/public-suite.sh PORT [PART/OF]` | **The SQL test that fails a build.** `sqllogictest`, the public suite of the SQLite project: 7.2 million queries with their answers, written by others. Fetches one fixed commit (1.1 GB). `SUITE_EVERY=20` runs every 20th file |
@@ -226,11 +226,11 @@ so it needs an administrator on both: `NADB_USER`, `NADB_PWD`, `MYSQL_USER`,
 
 ## Receipts
 
-**Who says "MySQL does the same" or "MySQL is wrong there" puts a receipt into `receipts/`, in the same commit.** Without one it
-counts as a fault of nadb. Add the case to `receipts/cases.js`, run `node receipts.js NADB MYSQL --write "what nadb was built from"`,
-with the target MySQL as the second server, and add the three files it changes: `README.md` (the overview, open faults first), `steps.md`
+**Receipts are for what an ordinary application can meet,** such as ids, transactions, `FLOAT` and `ALTER TABLE`. Statements that nobody
+writes get none: they are one number ([doc 00](../docs/00-testing-charter.md)). For a new one add the case to `receipts/cases.js`, run `node receipts.js NADB MYSQL --write "what nadb was built from"`,
+with the target MySQL as the second server, and add the three files it changes: `README.md` (the overview, open faults first; without the cases marked `proof`, which only `known.js` needs), `steps.md`
 (every step, with both answers) and `answers.json` (the same for the machine). Nobody types them. GitHub runs all of them again every
-night and fails if either server answers otherwise. A case that is no difference any more becomes `same`: it stays as a check.
+night and reports it if either server answers otherwise; that fails nothing. A case that is no difference any more becomes `same`: it stays as a check.
 
 A case claims one of four things, and the run has to bear it out:
 

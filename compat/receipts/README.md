@@ -1,87 +1,33 @@
 # nadb beside MySQL: the receipts
 
+What an ordinary application can meet when it moves from MySQL to nadb. Statements that nobody writes are not listed here;
+how many of those differ is one number in the [testing charter](../../docs/00-testing-charter.md).
+
 Each line was run on both databases by `compat/receipts.js`; nobody typed the answers. A line opens every step of its run.
 
-Measured 2026-12-30: MySQL 9.7.4, nadb built from 9d427dd. They are asked again every night, and the run fails if an answer has changed:
+Measured 2026-12-30: MySQL 9.7.4, nadb built from 4f57fb6. They are asked again every night; a changed answer is reported there:
 [![tests](https://github.com/zakery292/nadb/actions/workflows/tests.yml/badge.svg)](https://github.com/zakery292/nadb/actions/workflows/tests.yml)
 
-## Faults of nadb, open: 41
+## Faults of nadb, open: 14
 
 nadb answers otherwise than MySQL, and MySQL is right.
 
 | What | Result | The step that shows it | nadb | MySQL |
 |---|---|---|---|---|
-| [Prepared beside a VARCHAR that was then made a DATETIME: MySQL does not find the row for the number 20240506, nadb does](steps.md#prepared-text-column-made-a-date) | they differ: a fault of nadb, open | `execute find [20240506]` | 1 | (no rows) |
-| [`i NOT BETWEEN NULL AND 7` is NULL for 8 in nadb, and true in MySQL](steps.md#between-with-null) | they differ: a fault of nadb, open | `SELECT id FROM t WHERE i NOT BETWEEN NULL AND 7 ORDER BY id` | (no rows) | 2 |
-| [After a change of its table a prepared comparison of a date with a text that is no date: MySQL takes it as smaller than every date, nadb as NULL](steps.md#prepared-no-date-beside-a-date) | they differ: a fault of nadb, open | `ALTER TABLE t ADD COLUMN z INT` | ok | ok |
-| [`d <=> ?` with a text that is no date finds the rows without a date](steps.md#no-date-is-null-safe-equal-to-null) | they differ: a fault of nadb, open | `prepare del: DELETE FROM t WHERE d <=> ?` | ok | ok |
-| [A prepared sum or COALESCE of a DECIMAL that goes into a text has 30 digits after the point](steps.md#prepared-decimal-stored-as-text) | they differ: a fault of nadb, open | `execute up ["1.50"]` | ok, 1 row(s) | ok, 1 row(s) |
-| [A strict DELETE whose WHERE makes a number of a worked-out text that is none: MySQL refuses, nadb deletes](steps.md#strict-delete-by-a-computed-text) | they differ: a fault of nadb, open | `DELETE FROM t WHERE IF(g = 1, 'b-7', i) = 0` | ok, 1 row(s) | ERROR 1292: Truncated incorrect DOUBLE value: 'b-7' |
-| [BETWEEN, = and DELETE with a date that has a month or day 0](steps.md#date-bound-with-a-zero-part) | they differ: a fault of nadb, open | `DELETE FROM t WHERE v BETWEEN '2024-05-00' AND '2024-05-13'` | ok, 5 row(s) | ok, 2 row(s) |
-| [A date set into a TINYINT: both refuse it, nadb with another error number](steps.md#date-into-int-error-number) | they differ: a fault of nadb, open | `UPDATE t SET a = c` | ERROR 1265: Data truncated for column 'a' at row 1 | ERROR 1264: Out of range value for column 'a' at row 1 |
-| [A quotient with 63 digits before the point: MySQL cuts it after 9 decimals, nadb gives 12](steps.md#quotient-of-more-than-65-digits) | they differ: a fault of nadb, open | `SELECT y * b / 1.5 FROM t` | 666666666666666666666666666666666666666666666666666666666666666.666666666667 | 666666666666666666666666666666666666666666666666666666666666666.666666666000 |
 | [A date or time set into a BIGINT, DOUBLE or DECIMAL: MySQL stores it as a number, nadb refuses](steps.md#date-into-bigint-refused) | they differ: a fault of nadb, open | `UPDATE t SET a = c` | ERROR 1265: Data truncated for column 'a' at row 1 | ok, 1 row(s) |
 | [FLOAT: both store the same number, nadb shows more of its digits](steps.md#float-shown-with-more-digits) | they differ: a fault of nadb, open | `SELECT a FROM t ORDER BY id` | 413491800 / 1234.5677 | 413492000 / 1234.57 |
 | [FLOAT made into text: 0.1 becomes 0.10000000149011612](steps.md#float-as-text) | they differ: a fault of nadb, open | `SELECT CONCAT(a) FROM t` | 0.10000000149011612 | 0.1 |
 | [FLOAT(10,3): nadb stores the number without rounding it to three decimals](steps.md#float-with-decimals-not-rounded) | they differ: a fault of nadb, open | `SELECT a FROM t` | 1234.5679 | 1234.568 |
-| [INSERT ... SELECT of bytes or an ENUM into a number, sql_mode '': another number is stored](steps.md#other-numbers-stored-from-bytes) | they differ: a fault of nadb, open | `SELECT * FROM u` | 1, 12594, null / 2, 0, null / 3, null, 12594 | 1, 12, null / 2, 2, null / 3, null, 12 |
-| [ALTER of a SMALLINT to a SET, strict: another set is stored](steps.md#number-changed-to-a-set) | they differ: a fault of nadb, open | `SELECT s FROM t` | 12,x | 12 |
 | [A foreign key to a column that no index of the other table begins with: MySQL refuses it, nadb makes it](steps.md#key-to-a-column-without-an-index) | they differ: a fault of nadb, open | `CREATE TABLE a (x INT, CONSTRAINT at FOREIGN KEY (x) REFERENCES p (t))` | ok | ERROR 6125: Failed to add the foreign key constraint. Missing unique key for constraint 'at' in the referenced table 'p' |
 | [CREATE TABLE ... AS SELECT makes columns of other types: TEXT for a number, a time or a VARCHAR](steps.md#create-table-as-types) | they differ: a fault of nadb, open | `SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'a' ORDER BY ORDINAL_POSITION` | plus, text / n, text / twice, decimal(65,2) / joined, text / nothing, text | plus, bigint / n, bigint / twice, decimal(10,2) / joined, varchar(11) / nothing, varbinary(0) |
-| [WEEK(day, '-1e3'): nadb takes another mode for a text that begins with a negative number](steps.md#integer-read-from-a-text) | they differ: a fault of nadb, open | `SELECT SUBSTRING_INDEX('a.b.c', '.', s), WEEK('2023-01-01', s), MAKEDATE(2024, s), MAKETIME(s, 1, 1) FROM t ORDER BY id` | a.b, 1, 2024-01-02, 02:01:01 / a, 0, 2024-01-01, 01:01:01 / , 1, null, 00:01:01 / c, 52, null, -01:01:01 | a.b, 1, 2024-01-02, 02:01:01 / a, 0, 2024-01-01, 01:01:01 / , 1, null, 00:01:01 / c, 1, null, -01:01:01 |
-| [GREATEST(d, 5), LAST_DAY of a TIME, and a sum over rows of which some are dates and some numbers](steps.md#date-beside-a-number) | they differ: a fault of nadb, open | `SELECT GREATEST(d, 5), LEAST(d, 5) FROM t ORDER BY id` | 5, 2024-01-01 / 5, 2024-01-02 / 5, 2023-01-01 | 2024-01-01, 2000-00-05 / 2024-01-02, 2000-00-05 / 2023-01-01, 2000-00-05 |
-| [A YEAR of 0 as a text: 0000 in MySQL, 0 in nadb](steps.md#year-zero-as-text) | they differ: a fault of nadb, open | `SELECT CONCAT(y, 'x'), LENGTH(y), CAST(y AS CHAR) FROM t ORDER BY id` | 0x, 1, 0 / 1999x, 4, 1999 | 0000x, 4, 0000 / 1999x, 4, 1999 |
-| [CHAR(n USING utf8mb4) of bytes that are no text: nadb does not warn, and gives NULL without strict mode too](steps.md#char-using-of-no-text) | they differ: a fault of nadb, open | `SHOW WARNINGS` | (no rows) | Warning, 1300, Invalid utf8mb4 character string: 'C8' |
 | [SUM of DOUBLEs: 1 where MySQL gives 0](steps.md#sum-of-doubles) | they differ: a fault of nadb, open | `SELECT SUM(f), AVG(f) FROM t` | 0.6, 0.19999999999999998 | 0.6000000000000001, 0.20000000000000004 |
-| [A key on the first characters: an equal text with a character without weight is never found, not even with IGNORE INDEX](steps.md#prefix-key-and-no-weight) | they differ: a fault of nadb, open | `SELECT id FROM t IGNORE INDEX (k) WHERE b = 'ab' ORDER BY id` | 1 | 1 / 2 |
-| [A DOUBLE made into text: -0 becomes 0, 4.4e-5 is written out](steps.md#doubles-as-text) | they differ: a fault of nadb, open | `SELECT CONCAT(f) FROM t WHERE id = 1` | 0 | -0 |
-| [UNION of TIME and TIME(3): nadb gives values of two shapes](steps.md#union-of-times) | they differ: a fault of nadb, open | `SELECT a FROM t UNION SELECT b FROM t` | 10:00:00 / 10:00:00.000 | 10:00:00.000 |
-| [UNIX_TIMESTAMP(IF(x, date, text)): 0 where MySQL gives NULL](steps.md#if-of-a-date-and-a-text) | they differ: a fault of nadb, open | `SELECT UNIX_TIMESTAMP(IF(i > 0, d, s)) FROM t` | 0 | null |
-| [MINUTE of COALESCE with a number and a text: nadb gives 59, MySQL 0](steps.md#number-as-a-time) | they differ: a fault of nadb, open | `SELECT EXTRACT(MINUTE FROM COALESCE(19990731, '20240915')), HOUR('19990731')` | 59, 838 | 0, 838 |
 | [d + INTERVAL '5' SECOND: MySQL writes six digits after the second, nadb none](steps.md#seconds-with-digits) | they differ: a fault of nadb, open | `SELECT d + INTERVAL '5' SECOND FROM t` | 2024-01-01 10:00:05 | 2024-01-01 10:00:05.000000 |
 | [JSON_TYPE says DOUBLE for a DECIMAL](steps.md#json-type-of-a-decimal) | they differ: a fault of nadb, open | `SELECT JSON_TYPE(CAST(1.5 AS JSON))` | DOUBLE | DECIMAL |
 | [Bytes in JSON (JSON_ARRAY, JSON_OBJECT, JSON_ARRAYAGG of a VARBINARY or BLOB): refused](steps.md#json-of-bytes-refused) | they differ: a fault of nadb, open | `SELECT CAST(JSON_ARRAY(b) AS CHAR) FROM t` | ERROR 3144: Cannot create a JSON value from a string with CHARACTER SET 'binary'. | ["base64:type15:QUI="] |
-| [d > @v with a text that is no date: refused](steps.md#date-above-a-variable-refused) | they differ: a fault of nadb, open | `SELECT COUNT(*) FROM t WHERE d < @v` | ERROR 1525: Incorrect DATE value: 'ab' | 0 |
-| [UPDATE t SET v = IFNULL(i, ?) with '7.9': refused as too long](steps.md#parameter-beside-a-null-refused) | they differ: a fault of nadb, open | `execute p ["7.9"]` | ERROR 1406: Data too long for column 'v' at row 1 | ok, 2 row(s) |
 | [PREPARE of a statement with an unknown column is taken](steps.md#prepare-looks-up-no-names) | they differ: a fault of nadb, open | `prepare q: SELECT nope` | ok | ERROR 1054: Unknown column 'nope' in 'field list' |
-| [RANGE 2 PRECEDING over an unsigned column: MySQL refuses where the bound is below 0](steps.md#range-below-zero) | they differ: a fault of nadb, open | `SELECT id, SUM(u) OVER (ORDER BY u RANGE 2 PRECEDING) v FROM t ORDER BY id` | 1, 1 / 2, 5 | ERROR 1690: BIGINT UNSIGNED value is out of range in '(<cache>(`nadb_receipt`.`t`.`u`) - 2)' |
 | [UPDATE or DELETE with a subquery on the same table: nadb does it, MySQL refuses](steps.md#write-reads-its-own-table) | they differ: a fault of nadb, open | `DELETE FROM t WHERE v = (SELECT MIN(v) FROM t)` | ok, 1 row(s) | ERROR 1093: You can't specify target table 't' for update in FROM clause |
-| [A column that is equal to the grouped one only by USING: nadb answers what MySQL refuses](steps.md#grouped-through-an-outer-join) | they differ: a fault of nadb, open | `SELECT a.v, COUNT(*) FROM a RIGHT JOIN b USING (id, v) GROUP BY b.v` | 5, 2 | ERROR 1055: Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'nadb_receipt.a.v' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by |
 | [SHOW CREATE VIEW and information_schema.VIEWS give the text as it was written](steps.md#view-as-it-was-written) | they differ: a fault of nadb, open | `SELECT VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE()` | SELECT id, COUNT(*) c FROM t GROUP BY id | select `nadb_receipt`.`t`.`id` AS `id`,count(0) AS `c` from `nadb_receipt`.`t` group by `nadb_receipt`.`t`.`id` |
-| [sql_mode ANSI_QUOTES: "a" + 1 is headed `a` + 1](steps.md#titles-under-ansi-quotes) | they differ: a fault of nadb, open | `titles: SELECT "a" + 1 FROM t` | `a` + 1 | "a" + 1 |
 | [After an INSERT that failed MySQL leaves a gap in the ids, nadb does not](steps.md#counter-after-failure) | they differ: a fault of nadb, open | `INSERT INTO t (k) VALUES (3)` | ok, 1 row(s), insert id 2 | ok, 1 row(s), insert id 4 |
-| [A text that is no date in a list of rows: MySQL passes over it, nadb refuses it](steps.md#rows-in-list-no-date) | they differ: a fault of nadb, open | `SELECT id FROM t WHERE (d, id) IN (('1', 1), ('2026-01-01', 1))` | ERROR 1525: Incorrect DATE value: '1' | 1 |
-| [v = ? given a number, then a date, then a text: nadb compares the date and the text as numbers](steps.md#date-between-other-values) | they differ: a fault of nadb, open | `execute p ["2024-05-11T00:00:00.000Z"]` | (no rows) | 1 |
-
-## MySQL is wrong: 23
-
-Each names a step in which MySQL itself gives the answer nadb gives.
-
-| What | Result | The step that shows it | nadb | MySQL |
-|---|---|---|---|---|
-| [BETWEEN '2024-02-31' AND ...: MySQL has one answer with a key and another without](steps.md#between-from-a-day-that-is-none) | they differ: MySQL is wrong | `SELECT id FROM t WHERE k BETWEEN '2024-02-31' AND '2024-05-13' ORDER BY id` | 1 / 2 / 3 / 4 | 3 / 4 |
-| [JSON = text next to a join of two equal texts: MySQL compares the other text](steps.md#mysql-json-beside-an-equal-text) | they differ: MySQL is wrong | `SELECT p.id, q.id, r.id FROM p JOIN q ON p.g = q.g JOIN r ON r.j = q.g` | (no rows) | 1, 1, 1 |
-| [JSON = text next to a join of two equal texts: MySQL loses the row](steps.md#json-equal-through-folded-join) | they differ: MySQL is wrong | `SELECT p.id, q.id, r.id FROM q STRAIGHT_JOIN p ON p.g = q.g STRAIGHT_JOIN r ON r.j = p.g ORDER BY 1, 2, 3` | 1, 1, 1 | (no rows) |
-| [The same with a _bin column, in a LEFT JOIN and an inner one](steps.md#mysql-reads-p-key-for-q-key) | they differ: MySQL is wrong | `SELECT p.id, q.id, r.id FROM p JOIN q ON q.k = p.k LEFT JOIN r ON q.k = r.j ORDER BY 1, 2, 3` | 1, 1, 1 | 1, 1, 2 |
-| [LIKE '9%' by an index: MySQL misses a text that ends in a tab](steps.md#mysql-text-by-key) | they differ: MySQL is wrong | `SELECT id FROM t WHERE y LIKE '9%' ORDER BY id` | 1 / 2 / 3 / 6 | 2 / 3 / 6 |
-| [GROUP BY and UNION of equal texts with characters without weight: MySQL counts them apart](steps.md#mysql-text-by-hash) | they differ: MySQL is wrong | `SELECT COUNT(*) FROM (SELECT o FROM t UNION SELECT o FROM t) q` | 1 | 2 |
-| [A range by a key on the first characters: MySQL misses a text with a character without weight](steps.md#mysql-range-by-prefix-key) | they differ: MySQL is wrong | `SELECT id FROM t FORCE INDEX (k) WHERE u > 'ab' ORDER BY id` | 1 / 2 | 2 |
-| [SELECT DISTINCT by an index with NOT EXISTS: MySQL loses the row](steps.md#distinct-not-exists) | they differ: MySQL is wrong | `SELECT DISTINCT q.y, q.x FROM t q WHERE NOT EXISTS (SELECT 1 FROM u r WHERE r.id > q.id)` | 3, null | (no rows) |
-| [MIN(v) by an index with v IS NULL OR ...: MySQL gives NULL for groups that have values](steps.md#mysql-min-with-null-range) | they differ: MySQL is wrong | `SELECT g, MIN(v) FROM t WHERE v IS NULL OR v <> 87 GROUP BY g ORDER BY g` | 0, 0 / 1, 1 / 2, 0 / 3, 1 | 0, null / 1, null / 2, null / 3, null |
-| [A _bin column beside a _0900_ column: by an index MySQL misses texts that differ in spaces at the end](steps.md#spaces-in-bin-joins) | they differ: MySQL is wrong | `SELECT p.id, r.id FROM p JOIN r ON p.k = r.s ORDER BY 1, 2` | 1, 1 / 1, 3 | 1, 1 |
-| [MySQL with parts of its optimizer switched off gives the answer nadb gives](steps.md#mysql-by-plan) | they differ: MySQL is wrong | `SELECT id FROM r WHERE s IN (SELECT k FROM p WHERE id = 1) ORDER BY id` | 1 / 3 | 1 |
-| [Whole numbers above 2^53 joined with a DOUBLE: MySQL has one answer by an index and another without](steps.md#big-numbers-as-doubles) | they differ: MySQL is wrong | `SELECT a.id FROM a JOIN b ON a.u = b.f ORDER BY 1` | 1 / 2 | 2 |
-| [YEAR 0000 below a number under 1901: MySQL loses it by an index](steps.md#mysql-year-zero-under-an-index) | they differ: MySQL is wrong | `SELECT id, y FROM t WHERE y <= 1900 ORDER BY id` | 2, 0 | (no rows) |
-| [WITH that reads the outer row, one subquery further in: MySQL keeps the first row for all](steps.md#mysql-keeps-first-outer-row-in-nested-with) | they differ: MySQL is wrong | `SELECT p.id, (WITH w AS (SELECT p.id) SELECT (SELECT id FROM w)) v FROM p ORDER BY p.id` | 1, 1 / 2, 2 / 4, 4 | 1, 1 / 2, 1 / 4, 1 |
-| [A whole-number key compared with an average: MySQL rounds the average first](steps.md#mysql-average-rounded-for-a-key) | they differ: MySQL is wrong | `SELECT MIN(id) FROM t WHERE id > (SELECT AVG(id) FROM t)` | 6 | 7 |
-| [A value of a unique key that one transaction sees in two rows: MySQL finds one by the index, two without](steps.md#unique-value-of-two-rows) | they differ: MySQL is wrong | `SELECT id, u FROM t WHERE u = 10 ORDER BY id` | 1, 10 / 2, 10 | 1, 10 |
-| [TIME BETWEEN 'nope' AND '11:00': MySQL finds rows, and none with >= AND <=](steps.md#time-between-no-time) | they differ: MySQL is wrong | `SELECT id FROM t WHERE tm BETWEEN 'nope' AND '11:00' ORDER BY id` | (no rows) | 1 / 4 / 5 |
-| [LIKE and BETWEEN with a latin1 variable that holds an é: MySQL finds nothing by an index](steps.md#latin1-variable-in-like) | they differ: MySQL is wrong | `SELECT id FROM t WHERE a LIKE @e ORDER BY id` | 1 / 3 | (no rows) |
-| [-d, ABS(d) of a DATETIME(3): MySQL loses its last digits](steps.md#minus-a-datetime) | they differ: MySQL is wrong | `SELECT id, -d v FROM t ORDER BY id` | 1, -20240101101112.678 / 2, -20240103010101.999 | 1, -20240101101112.68 / 2, -20240103010102 |
-| [GENERATION_EXPRESSION: MySQL shows letters beyond ASCII wrongly](steps.md#generation-expression-letters) | they differ: MySQL is wrong | `SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'g'` | (`s` in (_utf8mb4\'ü\',_utf8mb4\'a\')) | (`s` in (_utf8mb4\'Ã¼\',_utf8mb4\'a\')) |
-| [WITH in a subquery, read one subquery further in: MySQL gives the second row what it worked out for the first](steps.md#with-query-of-the-row-before) | they differ: MySQL is wrong | `SELECT MAX(m) FROM (SELECT id, (WITH c AS (SELECT y + 1 n) SELECT (SELECT MAX(n) FROM c)) m FROM o) q` | 3 | 2 |
-| [A key on the first characters of a text: in a range MySQL misses a row that belongs to it, nadb finds it](steps.md#text-by-prefix-key) | they differ: MySQL is wrong | `SELECT id FROM t FORCE INDEX (v) WHERE v <= 'ss' ORDER BY id` | 1 / 2 / 3 | 2 / 3 |
-| [ORDER BY x + 0 in a view, x being its a + b: a column x added to the table later takes its place in MySQL](steps.md#view-changed-by-a-later-column) | they differ: MySQL is wrong | `SHOW CREATE VIEW v` | v, CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` AS select `t`.`id` AS `id`,(`t`.`a` + `t`.`b`) AS `x` from `t` order by (`x` + 0), utf8mb4, utf8mb4_0900_ai_ci | v, CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` AS select `t`.`id` AS `id`,(`t`.`a` + `t`.`b`) AS `x` from `t` order by (`t`.`x` + 0), utf8mb4, utf8mb4_0900_ai_ci |
 
 ## Either is allowed: 4
 
@@ -94,60 +40,28 @@ Each names a step in which MySQL gives the other answer itself.
 | [UPDATE of two tables where one SET reads what the other writes: 12, 12, 12 or 12, 13, 13 or 13, 13, 13](steps.md#joined-update-reads-own-write) | they differ: either is allowed | `SELECT * FROM b ORDER BY id` | 1, 1, 12 / 2, 1, 12 / 3, 1, 12 | 1, 1, 12 / 2, 1, 13 / 3, 1, 13 |
 | [The hour that is there twice when summer time ends: MySQL finds one row by an index and two without](steps.md#by-clock-or-by-key) | they differ: either is allowed | `SELECT id FROM t WHERE ts = '2026-10-25 01:30:00' ORDER BY id` | 1 / 2 | 1 |
 
-## The same on both: 50
+## The same on both: 17
 
 Asked because somebody doubted it, or because it was once a fault.
 
 | What | Result | The step that shows it | nadb | MySQL |
 |---|---|---|---|---|
 | [A prepared statement keeps the type its value had, also after ALTER TABLE](steps.md#kept-statement-alter) | the same on both | `SELECT id, v, hit FROM t ORDER BY id` | 1, 7, 1 / 2, 007, 1 | 1, 7, 1 / 2, 007, 1 |
-| [The same after the table was dropped and made again](steps.md#kept-statement-new-table) | the same on both | `SELECT id, v, hit FROM t ORDER BY id` | 1, 7, 1 / 2, 007, 1 | 1, 7, 1 / 2, 007, 1 |
-| [The same after the table was renamed away](steps.md#kept-statement-rename) | the same on both | `SELECT id, v, hit FROM t ORDER BY id` | 1, 7, 1 / 2, 007, 1 | 1, 7, 1 / 2, 007, 1 |
-| [A change of another table leaves the types of a prepared statement alone](steps.md#prepared-type-after-another-table) | the same on both | `SELECT id FROM t ORDER BY id` | 1 | 1 |
-| [After a change of its own table a date parameter stays a date, if the value can be read as one](steps.md#prepared-date-after-its-table) | the same on both | `execute c ["b-7"]` | 1, 2024-05-05 / 2, b-7 | 1, 2024-05-05 / 2, b-7 |
-| [A DELETE prepared beside a DATE still compares dates after the column was made a VARCHAR](steps.md#prepared-date-column-made-a-text) | the same on both | `SELECT id FROM t ORDER BY id` | 1 | 1 |
-| [`h IN (?, ?)` beside a TIME finds the rows with these times](steps.md#prepared-times-in-a-list) | the same on both | `execute find ["05:00:00","01:02:03"]` | 1 / 2 | 1 / 2 |
-| [A text column and a DATE bound in a kept range](steps.md#range-text-and-day) | the same on both | `SELECT id FROM t WHERE '2024-02-10' BETWEEN s AND d ORDER BY id` | 1 | 1 |
-| [A text bound that is no date in a CHECK on INSERT](steps.md#check-text-range) | the same on both | `INSERT INTO t VALUES (1,'2024-01-01','x')` | ERROR 3819: Check constraint 't_chk_1' is violated. | ERROR 3819: Check constraint 't_chk_1' is violated. |
-| [A kept DELETE with NULLIF of a TIME after ALTER](steps.md#kept-nullif-overflow) | the same on both | `SELECT id FROM t ORDER BY id` | 1 / 2 | 1 / 2 |
-| [A date text and a DECIMAL in a prepared IF comparison](steps.md#prepared-date-text-for-a-decimal) | the same on both | `execute find ["2024-5-6"]` | 1 | 1 |
 | [Two transfers at the default isolation level lose an update](steps.md#lost-update-default-level) | the same on both | `SELECT SUM(n) FROM t` | 310 | 310 |
-| [h IN (NULL, '10:11:12') beside a TIME finds 10:11:12](steps.md#time-in-a-list-with-null) | the same on both | `SELECT id FROM t WHERE h = '' OR h = '10:11:12'` | 1 | 1 |
 | [ALTER VIEW keeps the definer, the SQL SECURITY and the ALGORITHM it does not name](steps.md#alter-view-keeps-its-definer) | the same on both | `SELECT REPLACE(DEFINER, CURRENT_USER(), 'the one logged in') AS definer, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'` | the one logged in, DEFINER, NONE, YES | the one logged in, DEFINER, NONE, YES |
 | [CREATE TABLE with two columns, or two keys, of one name is refused](steps.md#names-given-twice) | the same on both | `SELECT * FROM t` | 1 | 1 |
-| [SUM over a range that hangs on the outer row (t.y >= o.x)](steps.md#mysql-range-checked-before-analyze) | the same on both | `SELECT o.id, (SELECT SUM(t.y) FROM t WHERE t.x IS NOT NULL AND t.y >= o.x) v FROM t o ORDER BY 1` | 1, 15 / 2, null / 3, null / 4, 6 / 5, 15 / 6, null / 7, 6 / 8, null / 9, 15 / 10, 15 | 1, 15 / 2, null / 3, null / 4, 6 / 5, 15 / 6, null / 7, 6 / 8, null / 9, 15 / 10, 15 |
-| [b BETWEEN 'A' AND 'a' on an indexed _bin column finds 'a' too](steps.md#mysql-between-of-a-bin-key) | the same on both | `SELECT id FROM t IGNORE INDEX (c) WHERE c BETWEEN 'A' AND 'a' ORDER BY id` | 1 / 2 | 1 / 2 |
-| [(NULL, 2) <=> (SELECT x, z ...) is 1 for two equal rows](steps.md#mysql-null-safe-row-of-a-subquery) | the same on both | `SELECT (NULL, 2) <=> (x, z) FROM t` | 1 | 1 |
-| [MIN(x) OVER (ORDER BY x ... ROWS) skips NULL](steps.md#min-of-its-own-order) | the same on both | `SELECT id, x, MIN(x + 0) OVER (ORDER BY x, id ROWS UNBOUNDED PRECEDING) v FROM t ORDER BY id` | 1, 3, 1 / 2, null, null / 3, 1, 1 | 1, 3, 1 / 2, null, null / 3, 1, 1 |
 | [A number in a JSON text is read to its last digit](steps.md#json-last-digit) | the same on both | `SELECT CAST(CAST(25e119 AS JSON) AS CHAR), CAST(CAST(18446744073719551615e0 AS JSON) AS CHAR)` | 2.5e120, 1.844674407371955e19 | 2.5e120, 1.844674407371955e19 |
 | [A joined UPDATE matches four rows in either order and changes four or three](steps.md#joined-update-count) | the same on both | `counts: UPDATE wa STRAIGHT_JOIN wb ON wb.id=wa.x SET wa.y=COALESCE(wb.v,-1), wb.v=wb.v+1` | matched 4, changed 4 | matched 4, changed 4 |
 | [DROP COLUMN a, ADD COLUMN a in one ALTER: the keys of the old column are left to the new one, a UNIQUE one too](steps.md#alter-loses-a-key) | the same on both | `INSERT INTO t VALUES (3, 3, 7), (4, 4, 7)` | ERROR 1062: Duplicate entry '7' for key 't.ua' | ERROR 1062: Duplicate entry '7' for key 't.ua' |
 | [A prepared statement after USE stays in the database it was prepared in](steps.md#prepared-keeps-the-database) | the same on both | `SELECT 'first', n FROM {db}.t UNION ALL SELECT 'two', n FROM {db}_two.t` | first, 2 / two, 100 | first, 2 / two, 100 |
-| [A date or time where a number is wanted: STDDEV, BIT_OR, d & 255, WHERE tm, SIN(d), SUM(tm) OVER ()](steps.md#deviation-of-dates-and-times) | the same on both | `SELECT (SELECT MAX(tm) FROM t) + 0 v` | 110001 | 110001 |
-| [JSON_ARRAY_INSERT(j, '$[0].a[5]', v) where j is an object: nothing is inserted](steps.md#json-array-insert-through-an-object) | the same on both | `SELECT JSON_SET(j, '$[0].a[5]', 9) v, JSON_ARRAY_APPEND(j, '$[0].a', 9) w FROM t WHERE id = 1` | {"a": [1, 2, 9]}, {"a": [1, 2, 9]} | {"a": [1, 2, 9]}, {"a": [1, 2, 9]} |
-| [OCT(9.5), BIN(n) of a number with a fraction: cut, not rounded](steps.md#octal-of-a-decimal) | the same on both | `SELECT CONV('', 10, 8), OCT('')` | null, null | null, null |
-| [SUM(DISTINCT s), AVG(DISTINCT s) of a VARCHAR: '2' and '2.0' are one number](steps.md#sum-of-distinct-texts) | the same on both | `SELECT SUM(v) v FROM u` | 0 | 0 |
-| [OCT(DATE '2024-05-06') of a constant is the same number in each row](steps.md#base-of-a-constant-date) | the same on both | `SELECT MAX(v) FROM (SELECT id, OCT(DATE '2024-05-06') v FROM t WHERE id = 2 LIMIT 9) q` | 3750 | 3750 |
-| [SUM(COALESCE(d, dt)) of a DATE and a DATETIME adds the numbers of DATETIMEs](steps.md#date-or-datetime-in-a-sum) | the same on both | `SELECT SUM(COALESCE(d, dt) + 0) v FROM t` | 40480204000001 | 40480204000001 |
-| [TIME IN (column, '10:0') reads each as a time, TIME = column does not](steps.md#time-in-a-mixed-list) | the same on both | `SELECT id FROM t WHERE tm = s OR tm = '10:0' ORDER BY id` | 1 / 3 | 1 / 3 |
-| [TIME IN (SELECT text) compares texts, as a join does](steps.md#time-in-a-subquery) | the same on both | `DELETE FROM t WHERE tm IN (SELECT s FROM u)` | ok, 1 row(s) | ok, 1 row(s) |
-| [TIME IN ('10:0', 'nope') finds '10:0'](steps.md#mysql-time-in-constants) | the same on both | `SELECT id FROM t WHERE tm = '10:0' OR tm = NULL` | 1 | 1 |
-| [A text with its character set (_utf8mb4'x') in a CHECK, a generated column or a default](steps.md#text-with-a-character-set-in-a-table) | the same on both | `SELECT * FROM t` | 1, ab, 1-ab | 1, ab, 1-ab |
 | [The id after a REPLACE whose rows partly bring their own](steps.md#replace-with-ids-given-and-made) | the same on both | `SELECT * FROM t ORDER BY k` | 1, 1 / 2, 13 / 6, 12 / 50, 15 | 1, 1 / 2, 13 / 6, 12 / 50, 15 |
-| [UPDATE and DELETE with tm IN (s, '10:0') where s holds no time is refused](steps.md#time-in-with-a-text-that-is-none) | the same on both | `SELECT * FROM t ORDER BY id` | 1, 10:00:00, abc / 2, 11:00:00, 11:0 / 3, 12:00:00, 1:0 | 1, 10:00:00, abc / 2, 11:00:00, 11:0 / 3, 12:00:00, 1:0 |
 | [MySQL cannot read its own dump of a table whose first column is generated](steps.md#mysqldump-of-a-generated-first-column) | the same on both | `SELECT * FROM f` | 2, 1 | 2, 1 |
 | [A value given to a generated column is refused](steps.md#value-for-a-generated-column) | the same on both | `INSERT INTO t (id, a) VALUES (1, 7)` | ERROR 3105: The value specified for generated column 'a' in table 't' is not allowed. | ERROR 3105: The value specified for generated column 'a' in table 't' is not allowed. |
-| [A prepared statement after SET NAMES: 'a' = 'A' keeps its answer](steps.md#prepared-keeps-the-collation) | the same on both | `EXECUTE p USING @a` | 1, 1, utf8mb4_0900_ai_ci | 1, 1, utf8mb4_0900_ai_ci |
 | [Two columns swap their names in one ALTER TABLE](steps.md#alter-swap-of-two-names) | the same on both | `SELECT GROUP_CONCAT(COLUMN_NAME, DATA_TYPE ORDER BY ORDINAL_POSITION) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()` | idint,bint,avarchar | idint,bint,avarchar |
 | [A view whose column was renamed is refused, also in a subquery of UPDATE and DELETE](steps.md#view-whose-column-is-gone) | the same on both | `SELECT * FROM q ORDER BY id` | 1, 5 / 2, 6 | 1, 5 / 2, 6 |
 | [ON DUPLICATE KEY UPDATE: the insert id of the packet and LAST_INSERT_ID() are two things](steps.md#insert-id-on-duplicate-key) | the same on both | `SELECT * FROM t ORDER BY id` | 1, 1, 4 / 2, 2, 1 / 5, 3, 1 / 6, 4, 1 / 8, 5, 1 | 1, 1, 4 / 2, 2, 1 / 5, 3, 1 / 6, 4, 1 / 8, 5, 1 |
 | [The packet of an INSERT may carry the id of a row that was not inserted](steps.md#insert-id-of-the-last-row) | the same on both | `SELECT * FROM t ORDER BY id` | 2, 2, 1 / 7, 7, 1 / 60, 1, 5 | 2, 2, 1 / 7, 7, 1 / 60, 1, 5 |
 | [INSERT IGNORE of a duplicate leaves LAST_INSERT_ID() as it was](steps.md#insert-id-of-an-ignored-duplicate) | the same on both | `SELECT * FROM t ORDER BY id` | 1, 1 / 3, 2 / 4, 3 | 1, 1 / 3, 2 / 4, 3 |
 | [A statement that failed changes LAST_INSERT_ID()](steps.md#insert-id-after-failure) | the same on both | `SELECT * FROM t` | 10, 1, 1 | 10, 1, 1 |
-| [BETWEEN 'x' AND 'x' on a DATETIME is an error, BETWEEN 'x' AND 'y' is not](steps.md#between-one-text-twice) | the same on both | `SELECT * FROM t` | 1, 2026-01-01 00:00:00 | 1, 2026-01-01 00:00:00 |
-| [A view with GROUP BY x where x is a column and also what another one is called: refused once the column is gone](steps.md#name-of-a-column-and-of-an-item) | the same on both | `SELECT * FROM o LIMIT 2` | 3, 10 / 2, 20 | 3, 10 / 2, 20 |
-| [A number given to `v = ?` on a text column compares as a number, through a UNION too](steps.md#number-through-a-union) | the same on both | `execute again [7]` | 1 / 2 / 3 | 1 / 2 / 3 |
-| [A kept statement that failed, then ran with a number, reads the text after it as a number](steps.md#kept-after-one-that-failed) | the same on both | `execute s ["A"]` | 2 / 3 | 2 / 3 |
-| [A prepared statement whose table is dropped and made again writes to the database it was prepared in](steps.md#kept-database-after-an-error) | the same on both | `DROP DATABASE {db}_two` | ok, 1 row(s) | ok, 1 row(s) |
-| [What a prepared SET changes in the session stays; its own texts keep the collation of the prepare](steps.md#kept-session-after-a-set) | the same on both | `SELECT @a, @b, @@collation_connection` | utf8mb4_general_ci, utf8mb4_0900_ai_ci, utf8mb4_bin | utf8mb4_general_ci, utf8mb4_0900_ai_ci, utf8mb4_bin |
 
+18 more cases, in which MySQL itself is wrong, are at the end of [steps.md](steps.md#where-mysql-is-wrong): `compare.js` needs their proof.

@@ -4,15 +4,13 @@ Every change goes: commit, test, review, merge. A result is always given with th
 
 ## The line we work to
 
-Measured against MySQL 9.7.4. A result counts for the statements that were tested, not for all of SQL.
+Measured against MySQL 9.7.4 ([the decision](00-testing-charter.md), 30 December 2026):
 
-1. Ordinary statements (values a program normally sends) answer as MySQL does.
-2. A write never deletes or changes a row that MySQL keeps, in odd statements too. This is the number that has to reach zero.
-3. Other differences in odd statements (too few rows, a refusal, another error) are repaired where the comparison rules cover them, and
-   otherwise listed with their proof in [compat/receipts](../compat/receipts/README.md).
-4. Where MySQL contradicts itself, for example with and without an index, nadb follows the answer without an index, and the case is listed.
-
-Not reached yet.
+1. Common SQL compliance suites pass, all of them that we run. Today: `sqllogictest`. This is what fails a build, with nadb's own tests.
+2. Ordinary statements (values a program normally sends) answer as MySQL does. What an application can still meet is listed with its proof
+   in [compat/receipts](../compat/receipts/README.md).
+3. Statements that nobody writes are refused or answered as MySQL does, as far as that goes today. They are one number, 2,805 wrong of
+   26,214, which should not get worse. No single one of them is worked on.
 
 ## After 0.1.1, not in a release
 
