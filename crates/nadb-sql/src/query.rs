@@ -2367,7 +2367,7 @@ pub(crate) fn generated_value<'a>(e: &'a Expr, t: &TableDef) -> Result<std::borr
         Expr::Col(_, n) => t.column(n).is_some_and(|c| matches!(t.columns[c].kind, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. })),
         x => crate::binfn::is_hex(x) || date_kind(x, &none).is_some(),
     });
-    Ok(if any { std::borrow::Cow::Owned(dates_in(e, &one_source(&Arc::new(t.clone())), DateUse::Generated).map(subkinds::bare)?) } else { std::borrow::Cow::Borrowed(e) })
+    Ok(if any { std::borrow::Cow::Owned(ready(e, &one_source(&Arc::new(t.clone())), DateUse::Generated)?) } else { std::borrow::Cow::Borrowed(e) })
 }
 
 /// The value of generated column `c` of `t` in a row with the values
@@ -2472,7 +2472,7 @@ fn typed_for(e: &Expr, sources: &Sources, condition: bool, usage: DateUse) -> Re
     let e = if condition { moment_number(e, sources, crate::dates::TIME_NUM) } else { e };
     let e = as_numbers(&as_json(&as_members(&e, sources), sources), sources);
     let e = if condition && STRICT_WRITE.get() { strict::truth(e, sources) } else { e };
-    Ok(texts_compared(&dates_in(&e, sources, usage).map(subkinds::bare)?, sources))
+    Ok(texts_compared(&ready(&e, sources, usage)?, sources))
 }
 
 /// Digits, perhaps with a point. (Beside an INT or DECIMAL column MySQL makes
@@ -2624,7 +2624,38 @@ fn compared_with(x: &Expr, e: String) -> String {
 /// date's own text ('2026-1-5', '2026-01-05T10:00', 20260105), so that an
 /// index still serves it; anything else is converted row by row.
 fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
-    dates_in(e, sources, DateUse::Expression).map(subkinds::bare)
+    ready(e, sources, DateUse::Expression)
+}
+
+fn ready(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String> {
+    // (Before a number or 0x05 becomes a time: the mark of both_ends.)
+    // (A bound number beyond the times is CAST('8400000' AS TIME) here.)
+    let beyond = |x: &Expr| matches!(x, Expr::Cast { e, ty } if ty.starts_with("time(") && matches!(&**e, Expr::Lit(Lit::Str(s)) if crate::dates::store_time(&Value::Text(s.clone()), 6).is_err()));
+    let number = |x: &Expr| crate::binfn::is_hex(x) || beyond(x) || num_kind(x, sources).is_some() && date_kind(x, sources).is_none();
+    let mixed = |x: &Expr| matches!(x, Expr::Between { e, lo, hi, .. } if (number(lo) || number(hi)) && matches!(date_kind(e, sources), Some(Kind::Time { .. }))
+        && [lo, hi].iter().any(|x| !matches!(&***x, Expr::Lit(l) if !matches!(l, Lit::Null))));
+    let mut any = false;
+    walk(e, &mut |x| any |= mixed(x));
+    let marked = any.then(|| map_all(e, &|x| mixed(x).then(|| Expr::Func(crate::eval::BOTH_ENDS.into(), vec![x.clone()]))));
+    dates_in(marked.as_ref().unwrap_or(e), sources, usage).map(subkinds::bare).map(|e| both_ends(e, sources))
+}
+
+/// Marks each BETWEEN that compares a TIME with another type, if an end can be
+/// NULL (eval::BOTH_ENDS).
+fn both_ends(e: Expr, sources: &Sources) -> Expr {
+    let mut any = false;
+    walk(&e, &mut |x| any |= matches!(x, Expr::Between { .. }));
+    if !any {
+        return e;
+    }
+    let value = |x: &Expr| matches!(x, Expr::Lit(l) if !matches!(l, Lit::Null));
+    map_all(&e, &|x| {
+        let Expr::Between { e, lo, hi, .. } = x else { return None };
+        let all = [e.as_ref(), lo.as_ref(), hi.as_ref()];
+        let time = |x: &Expr| matches!(date_kind(x, sources), Some(Kind::Time { .. })) && !matches!(x, Expr::Func(n, _) if n == crate::dates::TIME_US);
+        let other = |x: &Expr| !matches!(x, Expr::Lit(Lit::Null)) && !matches!(date_kind(x, sources), Some(Kind::Time { .. }));
+        (all.into_iter().any(time) && all.into_iter().any(other) && !(value(lo) && value(hi))).then(|| Expr::Func(crate::eval::BOTH_ENDS.into(), vec![x.clone()]))
+    })
 }
 
 fn number_of(e: Expr, k: &Kind, how: &str) -> Expr {
@@ -5029,6 +5060,8 @@ impl Test {
             },
             TestOp::Between(lo, hi, not) => match (cmp(lo)?, cmp(hi)?) {
                 (Some(l), Some(h)) => (l != O::Less && h != O::Greater) != *not,
+                // (One known end can rule the value out, as in eval.)
+                (Some(O::Less), None) | (None, Some(O::Greater)) => *not,
                 _ => false,
             },
             TestOp::In(vals, not) => {
@@ -12215,6 +12248,39 @@ mod tests {
         // Join uses the inner table's index.
         let j = reads(&db, "SELECT p.title FROM users u JOIN posts p ON p.user_id = u.id WHERE u.id = 1");
         assert!(j < 10, "join through ku ({})", j);
+    }
+
+    /// One known end is enough to rule a value out, NOT or not, tested on the
+    /// stored row or evaluated.
+    #[test]
+    fn one_known_end_of_a_between_rules_a_value_out() {
+        let db = setup();
+        run(&db, "CREATE TABLE ends (id INT PRIMARY KEY, a INT, b INT, d DATE, s VARCHAR(9), n DECIMAL(5,2), z INT)").unwrap();
+        run(&db, "INSERT INTO ends VALUES (1,5,2,'2024-01-05','m',5.5,NULL),(2,-5,3,'2024-01-01','a',-5.5,NULL),(3,NULL,4,NULL,NULL,NULL,NULL),(4,50,60,'2024-02-01','z',50.5,NULL)").unwrap();
+        for (c, want) in [
+            ("0 NOT BETWEEN a AND NULL", "1, 4"), ("NOT 0 BETWEEN a AND z", "1, 4"), ("b NOT BETWEEN a AND NULL", "1"),
+            ("a NOT BETWEEN NULL AND b", "1"), ("a NOT BETWEEN NULL AND 5", "4"), ("a NOT BETWEEN z AND 5", "4"), ("a NOT BETWEEN 5 AND NULL", "2"),
+            ("d NOT BETWEEN '2024-01-05' AND NULL", "2"), ("d NOT BETWEEN NULL AND '2024-01-05'", "4"), ("s NOT BETWEEN 'm' AND NULL", "2"),
+            ("n NOT BETWEEN NULL AND 5.5", "4"), ("NOT (a BETWEEN 5 AND z)", "2"),
+            ("a BETWEEN NULL AND 5", ""), ("a NOT BETWEEN NULL AND NULL", ""), ("(a BETWEEN NULL AND 5) = 0", "4"),
+        ] {
+            let got: Vec<String> = q(&db, &format!("SELECT id FROM ends WHERE {c} ORDER BY id")).concat();
+            assert_eq!(got.join(", "), want, "{c}");
+        }
+        run(&db, "DELETE FROM ends WHERE 0 NOT BETWEEN a AND NULL").unwrap();
+        assert_eq!(q(&db, "SELECT id FROM ends ORDER BY id").concat(), ["2", "3"]);
+    }
+
+    #[test]
+    fn all_in_an_aggregate_is_the_aggregate() {
+        let db = setup();
+        run(&db, "CREATE TABLE al (id INT PRIMARY KEY, a INT)").unwrap();
+        run(&db, "INSERT INTO al VALUES (1,5),(2,5),(3,7),(4,NULL)").unwrap();
+        assert_eq!(q(&db, "SELECT SUM(ALL a), COUNT(ALL a), MIN(ALL a), MAX(ALL (a)), BIT_XOR(ALL a), COUNT(ALL *), SUM(DISTINCT ALL a), SUM(ALL - a) FROM al"), [["17", "3", "5", "7", "7", "4", "12", "-17"]]);
+        assert_eq!(q(&db, "SELECT a FROM al GROUP BY a HAVING SUM(ALL a) > 7"), [["5"]]);
+        for bad in ["SUM(ALL)", "SUM(ALL DISTINCT a)", "COUNT(ALL a, id)", "ABS(ALL a)", "GROUP_CONCAT(ALL a)"] {
+            assert!(run(&db, &format!("SELECT {bad} FROM al")).is_err(), "{bad}");
+        }
     }
 
     /// Conditions tested on the stored row against `eval` of the same

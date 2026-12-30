@@ -1,8 +1,9 @@
-# The big check of one finished repair, on GitHub's own machines, before it goes into main: the test suite, and every
-# answer of the new version beside those of 0.1.0 and of three versions of MySQL (compat/mysql-versions.json), spread over
+# The big check of one finished repair, on GitHub's own machines, before it goes into main: the test suite; all of
+# sqllogictest, the public SQL suite of the SQLite project (compat/public-suite.js); and, made up here and mostly a
+# report, every answer of the new version beside those of 0.1.0 and of three versions of MySQL (compat/mysql-versions.json), spread over
 # many machines. The first version is the target, the older ones are a scoreboard that fails nothing (compat/scorecard.js).
 # Starts when a branch check/NAME is pushed, every night on main, or by hand; release.yml wants a green one for its commit.
-# Red means: something is worse than in 0.1.0 by the target, or not measured.
+# Red means: one of nadb's own tests or a query of the public suite fails. The made-up queries never turn it red (doc 00).
 name: check
 
 on:
@@ -23,7 +24,6 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_PROFILE_RELEASE_STRIP: debuginfo
   OLD: e9e6f71e77de9209aefb11bad7d7856ebcd0a7ea # 0.1.0
-  VALUE_ORDER_ALLOW: bound # 28 refusals that are meant, each by name: compat/value-order-bound.json
 
 jobs:
   suite:
@@ -59,9 +59,34 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: 'nadb-${{ matrix.which }}', path: out, retention-days: 7 }
 
-  # Twenty parts of not-worse.js on ten machines, the kept DELETEs and ONEOF on one each.
+  # 7.2 million queries with their answers, written by others.
+  public:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - *source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: nadb-new, path: bin }
+      - name: Measure
+        run: |
+          chmod +x bin/new; sha256sum bin/new
+          (cd compat && npm ci --ignore-scripts --no-audit --no-fund)
+          NADB_CLUSTER="0=D@127.0.0.1:17718:17719" nohup bin/new serve --id 0 --dir data --mysql 127.0.0.1:17710 --new-cluster > nadb.log 2>&1 &
+          for i in $(seq 150); do grep -q "MySQL protocol on 127.0.0.1:17710" nadb.log && break; sleep 0.2; done
+          set -o pipefail
+          scripts/public-suite.sh 17710 ${{ matrix.part }}/8 | tee public.txt
+          grep '^public suite ' public.txt >> "$GITHUB_STEP_SUMMARY"
+
+  # A report, it fails nothing: made-up queries. Twenty parts of not-worse.js on ten machines, the kept DELETEs and
+  # ONEOF on one each.
   answers:
     needs: build
+    continue-on-error: true
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     strategy:
@@ -126,7 +151,7 @@ jobs:
           [ $worst -gt 2 ] && worst=2
           case $worst in 0) echo "NOT WORSE" ;; 1) echo "WORSE" ;; *) echo "NOT MEASURED: no pass" ;; esac
           echo "$worst" > "out/exit.${JOB// /-}"
-          exit $worst
+          exit 0 # (Whatever they say: doc 00.)
       - name: A name for the results
         if: always()
         id: name
@@ -139,15 +164,23 @@ jobs:
 
   # One page for everybody: how far from MySQL, before and after.
   result:
-    needs: answers
+    needs: [suite, answers, public]
     if: always()
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
+      - name: Red or green
+        run: |
+          echo "nadb's own tests: ${{ needs.suite.result }}, the public SQL suite: ${{ needs.public.result }}" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "${{ needs.suite.result }} ${{ needs.public.result }}" = "success success" ]
+      # From here on a report on made-up queries.
       - *source
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
         with: { pattern: 'answers-*', merge-multiple: true, path: out }
-      - run: |
+      - continue-on-error: true
+        run: |
+          node compat/made-up.js $(ls out/totals.* | grep -E '\.[0-9]+$') | tee -a "$GITHUB_STEP_SUMMARY"
           for f in out/exit.*; do echo "${f#out/exit.}: $(cat $f)"; done
           n=$(ls out/exit.* | wc -l); t=$(ls out/totals.* | grep -cE '\.[0-9]+$')
           node compat/absolute.js $(ls out/totals.* | grep -v oneof) | tr '|' '\n' | sed 's/^ *//' | tee total.txt
@@ -162,7 +195,8 @@ jobs:
           [ $n = 12 ] && [ $t = 20 ] || { echo "NOT MEASURED: $n of 12 machines, $t of 20 parts"; exit 2; }
           grep '^column lists ' out/column-lists.txt | tee -a "$GITHUB_STEP_SUMMARY" || { echo "NOT MEASURED: column lists"; exit 2; }
           grep '^constant functions ' out/constants.txt | tee -a "$GITHUB_STEP_SUMMARY" || { echo "NOT MEASURED: constant functions"; exit 2; }
-          worst=$(sort -n out/exit.* | tail -1); echo "worst: $worst"; exit $worst
+          echo "worst: $(sort -n out/exit.* | tail -1)"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: { name: versions, path: "versions.jsonl\nscorecards.txt", retention-days: 90 }

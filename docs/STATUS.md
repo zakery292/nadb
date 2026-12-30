@@ -32,6 +32,10 @@ MySQL 9.7.4 keeps, strict mode, measured on one machine on 30 December 2026:
 No statement of these changed a row that 0.1.1 keeps. The 12 are an older fault (a fraction of a second beside a `TIME` column in the ON of
 a LEFT JOIN, `NOT BETWEEN` with NULL). Most of the 581 compare two columns, computed values or a `YEAR`.
 
+**The public SQL suite** (`sqllogictest`) is now the SQL test that counts; the made-up lists on this page only report
+([doc 00](00-testing-charter.md)). Repaired by it: `NOT BETWEEN` with a NULL end missed rows, and `SUM(ALL x)` was refused.
+Of the 26,214 made-up strict DELETEs 2,805 differ from MySQL, 2,847 before that repair.
+
 ## Now: 0.1.1
 
 A strict `UPDATE` or `DELETE` with a value its date or time column cannot take is refused, as in MySQL. Before, it ran.

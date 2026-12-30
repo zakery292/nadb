@@ -103,7 +103,7 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
 - **A strict write still runs where MySQL refuses (1292)** when the bad value is worked out (`d <> TRUE + 0`, a `CONCAT` in a range),
   stands in a list with a column (`d NOT IN ('24-5-6', other_day)`), or is a computed text beside a number: `IF(g = 1, 'b-7', i) = 0`.
 - **Some ranges and lists of dates take too many or too few rows,** mostly a date with a month or day of zero beside a number, a text
-  with a time offset in a list, and `NOT BETWEEN` with NULL on a `TIME`. Compare a date with dates of its own kind: `'2024-01-31'`.
+  with a time offset in a list, and `NOT BETWEEN` with NULL, or a text that is no date, on a date or time. Compare a date with dates of its own kind: `'2024-01-31'`.
 - **Without strict mode more is wrong:** a prepared `DELETE FROM t WHERE d <=> ?` given a text that is no date deletes the rows
   where `d` is NULL; MySQL deletes none.
 - **nadb refuses some strict writes that MySQL runs.** Nothing is changed then. One kind: MySQL accepts the value only because the

@@ -1,0 +1,43 @@
+[
+ {
+  "reason": "CREATE TRIGGER without BEFORE or AFTER and FOR EACH ROW is SQLite's own; MySQL refuses it (nadb has no triggers).",
+  "records": [
+   "evidence/slt_lang_createtrigger.test#9",
+   "evidence/slt_lang_createtrigger.test#13",
+   "evidence/slt_lang_createtrigger.test#14",
+   "evidence/slt_lang_createtrigger.test#15",
+   "evidence/slt_lang_createtrigger.test#24",
+   "evidence/slt_lang_createtrigger.test#25",
+   "evidence/slt_lang_createtrigger.test#26",
+   "evidence/slt_lang_createtrigger.test#27",
+   "evidence/slt_lang_createtrigger.test#28",
+   "evidence/slt_lang_createtrigger.test#29",
+   "evidence/slt_lang_createtrigger.test#52",
+   "evidence/slt_lang_createtrigger.test#53",
+   "evidence/slt_lang_createtrigger.test#54",
+   "evidence/slt_lang_createtrigger.test#55",
+   "evidence/slt_lang_createtrigger.test#56",
+   "evidence/slt_lang_createtrigger.test#57",
+   "evidence/slt_lang_createtrigger.test#58",
+   "evidence/slt_lang_createtrigger.test#59",
+   "evidence/slt_lang_createtrigger.test#60",
+   "evidence/slt_lang_createtrigger.test#61",
+   "evidence/slt_lang_droptrigger.test#9",
+   "evidence/slt_lang_droptrigger.test#10",
+   "evidence/slt_lang_droptrigger.test#15"
+  ]
+ },
+ {
+  "reason": "DROP INDEX without ON is SQLite's own; MySQL refuses it.",
+  "records": [
+   "evidence/slt_lang_dropindex.test#8"
+  ]
+ },
+ {
+  "reason": "The suite wants views that cannot be written to; MySQL writes through this one, and so does nadb.",
+  "records": [
+   "evidence/slt_lang_createview.test#20",
+   "evidence/slt_lang_createview.test#23"
+  ]
+ }
+]

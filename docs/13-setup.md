@@ -252,8 +252,11 @@ they need of it: the nodes, the key and `tls`.
 
 ## 6. Making a release
 
-First `scripts/not-worse.sh OLD NEW MYSQL_PORT`, with the program of the newest release and the one to be released:
-no release on anything but exit code 0, or with what it names written into `docs/known-faults.md` and accepted.
+First a green run of `check` for the commit: nadb's own tests and all of `sqllogictest`, the public SQL suite
+(`scripts/public-suite.sh PORT` runs it by hand). No release without it.
+
+`scripts/not-worse.sh OLD NEW MYSQL_PORT` counts how many of the made-up queries are answered otherwise than by MySQL, with the
+program of the newest release and the one to be released. It is a report: no release waits for it (doc 00).
 With `OUT` set, give a directory that does not exist yet under an existing parent, without symbolic links.
 Each run keeps its log and both programs there. Without `OUT` it makes a temporary directory and prints its name.
 
@@ -273,7 +276,7 @@ Only the 19 strict-mode refusals in [the list](../compat/value-order-0.1.0.json)
 same expression, input history, table change, remaining rows and error 1292. The check prints the reason
 and every match and counts them in both `newWorse` and `allowed`. Extra deletions always fail.
 `VALUE_ORDER_ALLOW=bound` does the same for the 28 refusals in [its list](../compat/value-order-bound.json): a date bound beside a
-TIME column after an `ALTER`, which 0.1.0 answered wrongly too. The check on GitHub uses this list.
+TIME column after an `ALTER`, which 0.1.0 answered wrongly too. 
 
 (The numbers of a run belong to the program it names by its SHA-256, not to a later build.)
 

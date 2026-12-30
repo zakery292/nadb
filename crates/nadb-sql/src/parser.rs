@@ -3287,10 +3287,17 @@ impl<'a> Parser<'a> {
                     if self.eat_kw("DISTINCT") {
                         args.push(Expr::Keyword("DISTINCT".into(), None));
                     }
+                    // SUM(ALL x) is SUM(x), as in the standard. (MySQL has it for
+                    // these, and takes it after DISTINCT too.)
+                    let all = matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max" | "std" | "stddev" | "stddev_pop" | "stddev_samp"
+                        | "variance" | "var_pop" | "var_samp" | "bit_and" | "bit_or" | "bit_xor" | "json_arrayagg") && self.eat_kw("ALL");
+                    if all && matches!(self.peek(), Tok::Sym(")")) {
+                        return self.err("expected an expression");
+                    }
                     if !matches!(self.peek(), Tok::Sym(")")) {
                         loop {
                             args.push(self.expr()?);
-                            if !self.eat_sym(",") {
+                            if all || !self.eat_sym(",") {
                                 break;
                             }
                         }

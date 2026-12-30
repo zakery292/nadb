@@ -259,6 +259,28 @@ test('a meant refusal of a bound date is allowed by its exact history and all th
   assert.equal(run(name, '2367', '67', '367'), 1);
 });
 
+test('the public suite: records, answers and sorting', () => {
+  const { records, differs } = require('./public-suite');
+  const r = records('hash-threshold 8\n\nstatement ok\nCREATE TABLE t(a INT)\n\nstatement error\nSELECT\n\nskipif mysql # not here\nquery I nosort\nSELECT 1\n----\n1\n\n'
+    + 'onlyif mysql\nquery IT rowsort x-1\nSELECT a,\n  b FROM t\n----\n1\na\n2\n(empty)\n\nonlyif sqlite\nhalt\n\nquery I valuesort\nSELECT 3\n----\n3 values hashing to d6fe8fa29dc5e4efc06f1e3e8a5e4a52\n\nhalt\n\nquery I nosort\nSELECT 9\n----\n9\n');
+  assert.deepEqual(r.map(x => [x.sql, x.fails, x.types]), [['CREATE TABLE t(a INT)', false, undefined], ['SELECT', true, undefined], ['SELECT a,\n  b FROM t', undefined, 'IT'], ['SELECT 3', undefined, 'I']]);
+  assert.equal(differs(r[2], [['2', ''], [1, 'a']], {}), null);
+  assert.match(differs(r[2], [[1, 'a']], {}), /right is/);
+  assert.match(differs(r[2], [], {}), /answered nothing/);
+  assert.match(differs(r[2], [['2', ''], [1, 'a']], { 'x-1': 'other' }), /same question/);
+  const q = { types: 'RI', sort: 'nosort', want: ['1.500', '0', 'NULL', '7'] };
+  assert.equal(differs(q, [[1.5, 'text'], [null, '7x']], {}), null);
+  assert.ok(differs(r[3], [[3]], {}), 'a wrong hash');
+});
+
+test('the made-up queries give one number beside the one on file', () => {
+  const { line } = require('./made-up'), held = { queries: 10, wrong: 3 }, r = (cases, differ) => ({ 'strict d': { NEW: { cases, differ } } });
+  assert.match(line([r(4, 1), r(6, 2)], held), /3 of 10 wrong, the same as/);
+  assert.match(line([r(10, 5)], held), /2 WORSE than/);
+  assert.match(line([r(10, 1)], held), /2 better than/);
+  assert.match(line([r(9, 1)], held), /not measured/);
+});
+
 test('a kept DELETE fails for fewer rows, and allows only a named refusal with both answers', () => {
   const { verdict } = require('./value-order');
   const allow = require('./value-order-0.1.0.json');

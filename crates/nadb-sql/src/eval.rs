@@ -956,6 +956,13 @@ fn in_list(e: &Expr, list: &[Expr], ctx: &mut Ctx) -> Result<Option<Rc<InList>>,
 
 fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
     let ev = |x: &Expr, ctx: &mut Ctx| eval(x, row, ctx);
+    let (mut e, mut both_ends) = (e, false);
+    while let Expr::Func(n, a) = e {
+        if n != BOTH_ENDS {
+            break;
+        }
+        (e, both_ends) = (&a[0], true);
+    }
     if let (true, Expr::Func(f, a)) = (crate::zone::named(), e) {
         // (Of a column it is the moment that counts, not what the clock says.)
         match &a[..] {
@@ -1228,8 +1235,15 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
                 (Value::Null, Value::Text(_) | Value::Bytes(_)) | (Value::Text(_) | Value::Bytes(_), Value::Null));
             let collated = binary || matches!(v, Value::Text(_)) && (branch_text(lo) && matches!(h, Value::Text(_)) || branch_text(hi) && matches!(l, Value::Text(_)))
                 || [e.as_ref(), lo.as_ref(), hi.as_ref()].iter().all(|x| matches!(x, Expr::Func(n, _) if n == OF_COLLATION));
+            // `v >= lo AND v <= hi`: one known end is enough to rule a value
+            // out. MySQL has it so for all but a TIME beside another type, a
+            // binary string beside a date and some documents, which it may
+            // answer with NULL: for those, what follows says when.
+            let own = |x: &Expr| matches!(x, Expr::Func(n, _) if n == READ_AS_MOMENT) || json_text(x);
+            let plain = !both_ends && ![e.as_ref(), lo.as_ref(), hi.as_ref()].into_iter().any(own);
             let r = match (compare_in(&v, &l, m), compare_in(&v, &h, m)) {
                 (Some(a), Some(b)) => Some(a != Ordering::Less && b != Ordering::Greater),
+                (Some(Ordering::Less), None) | (None, Some(Ordering::Greater)) if plain => Some(false),
                 (Some(Ordering::Less), None) if branch(hi, lo) => Some(false),
                 (None, Some(Ordering::Greater)) if branch(lo, hi) => Some(false),
                 (Some(Ordering::Less), None) if text_range(hi) || collated || json_range() => Some(false),
@@ -1531,6 +1545,9 @@ pub const READ_IN_LIST: &str = "read in list";
 /// another ENUM keeps it, where a '' given is no member.
 pub const ENUM_ZERO: &str = "as enum zero";
 /// A text compared with a date or time, as it is: 1292 if it is none.
+/// Around a BETWEEN of a TIME and another type: a NULL end leaves it NULL
+/// (query::both_ends).
+pub const BOTH_ENDS: &str = "both ends";
 pub const READ_AS_MOMENT: &str = "as datetime read";
 /// The refusal of a strict write whose condition a row has reached
 /// (valid.rs): the message, and the column that was read.
