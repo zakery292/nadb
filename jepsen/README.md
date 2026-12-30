@@ -91,7 +91,7 @@ At `repeatable-read` `append`, `wr`, `closed-predicate`, `mav` and
 `nonrepeatable-read` fail: nadb does not keep there what Elle calls repeatable read.
 Two overlapping transactions can each act on what the other is changing (`G2-item`,
 `lost-update`). A program that needs protection from this uses `serializable`, or
-`SELECT ... FOR UPDATE`. Seen in each full set so far, so these are known limits, by name.
+`SELECT ... FOR UPDATE`. Each of these checks failed in every full set so far: known limits, listed by name.
 
 ## Faults (`--nemesis`, several with commas)
 

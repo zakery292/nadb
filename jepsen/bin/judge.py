@@ -41,6 +41,8 @@ for l, n, o, w in rows:
         continue
     sum_["lost"] += gone
     if gone or old or num("never-checked") or "not-looked" in w or o.get("fell", "0") != "0": bad.append(f"{n}: {w or 'no count'}, nodes that ended by themselves: {o.get('fell')}")
+    elif "NOT-SO" in o.get("level", ""): bad.append(f"{n}: a connection had another isolation level than the one asked for")
+    elif not w and re.match(r"(append|wr|set|linear)-", kind(n)): bad.append(f"{n}: its confirmed writes were not counted")
     elif o["valid"] != "true":
         if new := beyond(n, o["found"]): bad.append(f"{n}: a check failed: {' '.join(new)}: see results.edn")
         else: notes.append(f"{n}: known limit of nadb at `REPEATABLE READ`: {o['found']}")
