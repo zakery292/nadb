@@ -21,7 +21,8 @@ For the reference application the identity service issues tokens; nadb only chec
 ## 1. Principals
 
 - **User**: a name, one or more ways to authenticate, a set of roles, and
-  optional limits (max connections, allowed source networks).
+  optional limits (not built: max connections; the source network is part of the
+  account's host, §2.1).
 - **Role**: a named bundle of grants. Users get roles; roles can include
   roles (no cycles). MySQL 8 has the same model (`CREATE ROLE`, `GRANT role TO user`).
   Built as MySQL has it: a role is an account that cannot log in, active
@@ -36,7 +37,7 @@ For the reference application the identity service issues tokens; nadb only chec
 
 | Method | Used by | Notes |
 |---|---|---|
-| `caching_sha2_password` | MySQL clients and drivers (the reference application services today) | MySQL 8's default, so existing drivers work unchanged. Stored as a salted hash, never the password |
+| `mysql_native_password` | MySQL clients and drivers (the reference application services today) | A client that begins with `caching_sha2_password`, MySQL's default, is asked to switch, so existing drivers work unchanged. Stored as MySQL's hash for it (SHA-1 twice, no salt), never the password. `caching_sha2_password` itself is not built |
 | `token` (JWT) | Services that act for a user, over the MySQL port | Beside an account, not instead of one: the service logs in with its password and sends the user's token with its statements (§3.3). A login with a token alone is not built |
 | `cluster key` (built); mTLS | Node to node, nadb's own commands | The peer and client ports refuse anything else (§6) |
 
@@ -430,9 +431,7 @@ Visibility is defined once, in the database, instead of in app code
   write lands after its revoke in log order.
 - A session whose user is dropped stays open and is refused every statement.
   (Closing it is not built.)
-- **Bootstrap** (built differently for now, §6.3): the first `nadb serve --init` creates `root` with
-  `nadb_admin` and reads its password from a file or prints a one-time
-  token. There is no default password.
+- **Bootstrap**: §6.3. There is no default account and no default password.
 
 ## 6. The network side
 
