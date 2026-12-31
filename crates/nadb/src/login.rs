@@ -511,7 +511,7 @@ impl Door {
             return Err(DENIED);
         }
         let text = |k| request.get(k).and_then(J::str);
-        let source = source(ip, &a.user);
+        let source = setup_source(ip, &a.user);
         factor::ask(&self.members, &format!("setup {source}"))?;
         let session = format!("setup.{}.{bearer}", account_bytes(a));
         let answer = if let Some(ticket) = text("ticket") {
@@ -689,6 +689,10 @@ fn name_key(user: &str) -> String {
 
 fn source(ip: IpAddr, user: &str) -> String {
     format!("{ip} u{}", name_key(user))
+}
+
+fn setup_source(ip: IpAddr, user: &str) -> String {
+    format!("{ip} setup.{}", name_key(user))
 }
 
 fn code_source(ip: IpAddr, user: &str, code: &str) -> String {
@@ -893,6 +897,8 @@ mod tests {
         let app = code_source(HERE, "user", "123 456");
         assert_ne!(app, code_source(HERE, "user", "recovery"));
         assert_ne!(app, source(HERE, "user"));
+        assert_ne!(setup_source(HERE, "user"), source(HERE, "user"));
+        assert_ne!(setup_source(HERE, "user"), app);
         assert_eq!(source(HERE, "user").len(), source(HERE, &"u".repeat(10000)).len());
     }
 

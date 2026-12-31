@@ -248,6 +248,65 @@ async function check(browser) {
   await page.goto(origins[0] + '/?attempts');
   await page.getByText(/10 wrong codes.*Change it now/).waitFor({ timeout: 3000 });
   await screens('login-warning');
+  // All answers here are simulated. Exercise both dialogs and preserve
+  // the exact action through retries, cancellation and connection loss.
+  let requests = [], mode;
+  await page.route('**/api/access', route => {
+    const body = route.request().postDataJSON();
+    if (mode === 'offline' || (mode === 'lost' && body.ticket)) return route.abort();
+    if (mode === 'refuse' && body.ticket) return route.fulfill({status:409, json:{ok:false,error:'refused',detail:'Change refused.'}});
+    requests.push(JSON.parse(body.action).sql);
+    return route.fulfill({json: body.ticket ? {ok:true} : {ok:true,ticket:'fixture'}});
+  });
+  const sample = 'item\u202e\u200b\n';
+  const escaped = 'item\\u{202E}\\u{200B}\\u{A}';
+  async function review() {
+    requests = [];
+    await page.evaluate(async sample => {
+      const {ask} = await import('/js/statement.js');
+      window.result = ask({base:location.origin, title:sample, button:'Continue',
+        fields:[{name:'item', label:'Item', type:'select', options:[[sample, sample]]}],
+        sql:v => [v.item, 'next']});
+    }, sample);
+  }
+  const preview = page.locator('dialog.ask:not(.approval)');
+  const submit = preview.getByRole('button',{name:'Continue'});
+  const confirm = page.locator('dialog.approval');
+  const accept = async () => {
+    await confirm.locator('input').fill('123456');
+    await confirm.locator('input').press('Enter');
+  };
+  await review();
+  assert((await preview.innerText()).includes(escaped));
+  assert((await preview.innerText()).includes('hidden characters'));
+  mode = 'offline';
+  await submit.press('Enter');
+  await preview.getByText(/cannot connect/i).waitFor({timeout:3000});
+  assert(await submit.isEnabled());
+  assert(await preview.locator('select').isEnabled());
+  mode = 'ok';
+  await submit.press('Enter');
+  assert((await confirm.innerText()).includes(escaped));
+  await screens('escaped');
+  await accept();
+  await confirm.getByText('next;', {exact:true}).waitFor();
+  await page.keyboard.press('Escape');
+  const partial = await page.evaluate(() => window.result);
+  assert.match(partial.message, /Ran.*item.*Did not run.*next/s);
+  assert.deepEqual(requests,[sample,sample,'next']);
+  for (const failure of ['refuse','lost']) {
+    mode = 'ok';
+    await review();
+    await submit.press('Enter');
+    await accept();
+    await confirm.getByText('next;', {exact:true}).waitFor();
+    mode = failure;
+    await accept();
+    await preview.getByText(/Ran.*item/).waitFor({timeout:3000});
+    await preview.getByRole('button',{name:'Cancel'}).press('Enter');
+    const outcome = await page.evaluate(() => window.result);
+    assert.match(outcome.message, failure === 'lost' ? /Unknown.*next/s : /Did not run.*next/s);
+  }
   assert.deepEqual(errors, []);
 }
 

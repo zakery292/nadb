@@ -346,6 +346,11 @@ pub fn audit_changes(batch: &nadb_sql::exec::Batch, cat: Option<&nadb_sql::catal
     }
 }
 
+fn limits(source: &str, user: &str) -> [String; 2] {
+    let kind = user.split_once('.').map_or("password", |(kind, _)| kind);
+    [format!("{kind} {source}"), format!("user {user}")]
+}
+
 /// Only on the Peacekeeper's event loop. One uncommitted factor write
 /// at a time, independent of SQL writes. On a new term the caller waits
 /// until the store includes the leader's first committed entry.
@@ -372,9 +377,8 @@ impl Gate {
                 if args[0] == "setup" && !node.all_web_logins() {
                     return Err(error("mixed"));
                 }
-                let kind = user.split_once('.').map_or("password", |(kind, _)| kind);
                 let source = crate::login::near(ip.parse().map_err(|_| error("address"))?);
-                let names = [format!("{kind} {source}"), format!("user {user}")];
+                let names = limits(&source, user);
                 if args[0] == "allow" {
                     self.tries.forgive(&names);
                 } else if !self.tries.start(&names, Instant::now()) {
@@ -498,6 +502,22 @@ mod tests {
                 assert_eq!(step(&k.token, seed, code, now, n), Err(WRONG));
             }
             assert_eq!(step(&k.token, seed, code, time + 60, 0), Err(WRONG));
+        }
+    }
+
+    #[test]
+    fn password_limits_do_not_block_approvals() {
+        let mut tries = crate::login::Tries::default();
+        let now = Instant::now();
+        for source in ["one", "two", "three"] {
+            let login = limits(source, "u");
+            for _ in 0..10 { assert!(tries.start(&login, now)); }
+            assert!(!tries.start(&login, now));
+        }
+        assert!(!tries.start(&limits("four", "u"), now));
+        for source in ["one", "four"] {
+            assert!(tries.start(&limits(source, "app.u"), now));
+            assert!(tries.start(&limits(source, "setup.u"), now));
         }
     }
 

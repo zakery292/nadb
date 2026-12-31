@@ -3,7 +3,7 @@
 // keeps others out. All from /api/access of one node. Changes are statements
 // that are shown first and run as the account itself (statement.js).
 import { setupFactor } from './login.js';
-import { el, getJson } from './util.js';
+import { accessElement as el, getJson, visible } from './util.js';
 import { OF_COLUMNS, RIGHTS, account, ask, grantSql, ident, note, rights, same, tableSql, who, words } from './statement.js';
 
 const TIMEOUT = 10000;
@@ -45,9 +45,11 @@ export function mountAccess(root, cluster) {
   /** Ask for a statement; then show what it changed. */
   async function change(what) {
     news.hidden = true;
-    if (!await ask({ base: st.base, ...what })) return;
+    const outcome = await ask({ base: st.base, ...what });
+    if (!outcome) return;
     const besides = note();
-    news.textContent = `Done: ${what.title}.${besides ? ` But ${besides}.` : ''}`;
+    const message = outcome.complete ? visible('Done: ' + what.title + '.') : outcome.message;
+    news.textContent = message + (besides ? ' But ' + visible(besides) + '.' : '');
     news.hidden = false;
     await load();
   }

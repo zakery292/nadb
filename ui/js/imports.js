@@ -4,7 +4,7 @@
 // about every 5 s, and a second imports row when it ends (state done or
 // failed) whose report JSON names the first row ("import_id") and holds the
 // parity report. Only measured figures are shown.
-import { el, svg, getJson, num, duration } from './util.js';
+import { el, svg, getJson, num, duration, visible } from './util.js';
 
 const POLL_MS = 5000;
 const TIMEOUT_MS = 10000;
@@ -115,7 +115,7 @@ export function mountImports(root, cluster) {
     const started = i.started ? utc(i.started) : null;
     const head = el('div', { class: 'imp-head' },
       el('span', { class: 'imp-file', text: i.file || 'unnamed file' }),
-      el('span', { class: 'muted', text: `into database ${i.target || '\u2013'}` }),
+      el('span', { class: 'muted', text: `into database ${i.target && visible(i.target) || '\u2013'}` }),
       el('span', { class: 'state ' + i.state, text: state.word }),
       started ? el('span', { class: 'muted small', text: `started ${when(started)}` }) : null);
     const body = [];
@@ -301,7 +301,7 @@ function report(r) {
     el('thead', {}, el('tr', {}, ...['Table', 'Rows in the dump', 'Rows in nadb', 'Rows confirmed written', 'Content', 'Definition', 'Result', 'Note']
       .map((h, i) => el('th', { class: i >= 1 && i <= 3 ? 'num' : null, text: h })))),
     el('tbody', {}, ...per.map((p) => el('tr', {},
-      el('td', { class: 'mono', text: p.name }),
+      el('td', { class: 'mono', text: visible(p.name) }),
       el('td', { class: 'num', text: num(p.rows_in_dump) }),
       el('td', { class: 'num' + (p.rows_in_nadb !== p.rows_in_dump ? ' bad' : ''), text: p.rows_in_nadb == null ? 'could not count' : num(p.rows_in_nadb) }),
       el('td', { class: 'num', text: num(p.rows_confirmed) }),

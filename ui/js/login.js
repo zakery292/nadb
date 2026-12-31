@@ -4,7 +4,7 @@
 // login named: the members' consoles. Never to an address from a link
 // (?nodes=), a saved list or a member list a node shows, nor to another port
 // of a node's machine.
-import { el, sendJson, shortAddr } from './util.js';
+import { el, sendJson, shortAddr, visible } from './util.js';
 
 const KEY = 'nadb.console.login';
 const SAID = 'nadb.console.login.message';
@@ -210,7 +210,7 @@ export async function approve(url, data, description, timeout = 20000) {
   const action = JSON.stringify(data);
   const start = performance.now();
   const first = await sendJson(url, { action }, 10000);
-  if (!first.ok || !first.ticket) return { ok: false, error: first.error || 'This node cannot check approvals yet.' };
+  if (!first.ok || !first.ticket) return { ...first, ok: false, review: true, error: first.error || 'This node cannot check approvals yet.' };
   const info = el('p', { class: 'muted' });
   const input = el('input', { type: 'password', id: 'approve-code', required: true,
     attrs: { inputmode: 'numeric', pattern: '[0-9]{6}', autocomplete: 'one-time-code' } });
@@ -218,7 +218,7 @@ export async function approve(url, data, description, timeout = 20000) {
   const cancel = el('button', { type: 'button', text: 'Cancel', class: 'quiet' });
   const form = el('form', { method: 'post' },
     el('h1', { id: 'approve-title', text: 'Approve this change' }),
-    el('pre', { class: 'sql', text: description, tabIndex: 0 }),
+    el('pre', { class: 'sql', text: visible(description), tabIndex: 0 }),
     el('p', { text: 'Use a fresh six-digit code. If you just used one, wait for the next code.' }),
     el('label', { text: 'Authenticator code', attrs: { for: input.id } }), input, info,
     el('div', { class: 'actions' }, cancel, run));

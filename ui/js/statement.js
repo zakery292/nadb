@@ -1,7 +1,7 @@
 // Statements about accounts, roles, grants and policies: how they are
 // written, what rights are in plain words, and the dialog that shows a
 // statement before it runs, and then sends just that (POST /api/access).
-import { el } from './util.js';
+import { accessElement as el, visible } from './util.js';
 import { approve, logOut } from './login.js';
 
 /** 'text' and `name`, as SQL. */
@@ -108,8 +108,8 @@ function field(f, changed) {
   const node = el('div', { class: f.type === 'check' ? 'field check' : 'field' }, f.type === 'check' ? [input, label] : [label, input], list, help);
   return {
     node, input,
-    get: () => (f.type === 'check' ? input.checked : f.type === 'password' ? input.value : input.value.trim()),
-    suggest(v) { if (list) list.replaceChildren(...v.map((x) => el('option', { value: x }))); },
+    get: () => (f.type === 'check' ? input.checked : f.type === 'password' || f.type === 'select' ? input.value : input.value.trim()),
+    suggest(v) { if (list) list.replaceChildren(...v.map((x) => el('option', { value: x, label: visible(x) }))); },
     show(on) { node.hidden = !on; },
   };
 }
@@ -125,7 +125,7 @@ function field(f, changed) {
  *   button           what the button says
  *   base             the node to send it to
  *   mine             it ends this login: what to say at the next
- * Resolves to true if it ran.
+ * Resolves with a report of completed steps, or null if nothing ran.
  */
 export function ask({ title, text, lost, fields = [], update, sql, button, base, mine }) {
   const said = el('p', { class: 'error', attrs: { role: 'alert' } });
@@ -133,13 +133,22 @@ export function ask({ title, text, lost, fields = [], update, sql, button, base,
   const run = el('button', { type: 'submit', class: lost ? 'danger' : 'primary', text: button });
   const cancel = el('button', { type: 'button', text: 'Cancel', attrs: { autofocus: lost || !fields.length ? true : null } });
   const made = {};
-  let list = [], done = 0, busy = false;
+  let list = [], done = 0, busy = false, unknown = false;
+  function report() {
+    const describe = part => part.map(s => visible(s) + ';').join(' ');
+    const parts = [];
+    if (done) parts.push('Ran ' + describe(list.slice(0, done)));
+    if (unknown) parts.push('Unknown whether this ran. Check before retrying. ' + describe([list[done]]));
+    const rest = list.slice(done + Number(unknown));
+    if (rest.length) parts.push('Did not run ' + describe(rest));
+    return parts.join(' ');
+  }
   const values = () => Object.fromEntries(Object.entries(made).map(([k, f]) => [k, f.get()]));
   function changed() {
     if (update) update(made);
     const s = sql(values());
     list = (Array.isArray(s) ? s : [s]).filter(Boolean);
-    shown.textContent = list.length ? list.map((x) => `${x};`).join('\n') : 'Fill in the fields above to see the statement.';
+    shown.textContent = list.length ? list.map((x) => visible(x) + ';').join('\n') : 'Fill in the fields above to see the statement.';
     shown.classList.toggle('muted', !list.length);
     run.disabled = !list.length || busy;
     said.textContent = '';
@@ -162,26 +171,33 @@ export function ask({ title, text, lost, fields = [], update, sql, button, base,
   return new Promise((resolve) => {
     cancel.addEventListener('click', () => dialog.close());
     dialog.addEventListener('cancel', (e) => { if (busy) e.preventDefault(); });
-    dialog.addEventListener('close', () => { dialog.remove(); resolve(done > 0); });
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      resolve(done || unknown ? { complete: done === list.length, message: report() } : null);
+    });
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       if (busy || run.disabled) return;
       const secret = needsPassword() ? made.password.get() : null;
       if (made.password && !secret) { said.textContent = 'Give a password.'; made.password.input.focus(); return; }
       busy = true; run.disabled = true; cancel.disabled = true; said.textContent = '';
-      const all = list;
-      for (const s of all.slice(done)) {
+      // Keep the preview and the eventual report on the same inputs while
+      // a review or a submission is in flight.
+      const fields = form.querySelectorAll('input:enabled, select:enabled, textarea:enabled');
+      for (const c of fields) c.disabled = true;
+      for (const s of list.slice(done)) {
         const r = await approve(`${base}/api/access`, { sql: s, password: s.includes('?') && secret ? secret : undefined }, s + ';');
         if (r.cancelled) { busy = false; dialog.close(); return; }
         if (!r.ok) {
           busy = false; cancel.disabled = false;
           // (Refused for good: the same again gets the same answer. `changed` lets it go again.)
-          run.disabled = !r.unreachable && !['busy', 'approval', 'code', 'too_often'].includes(r.code);
+          unknown = !r.review && (r.unreachable || r.code === 'busy');
+          run.disabled = unknown || (!r.unreachable && !['busy', 'approval', 'code', 'wait_code', 'too_often'].includes(r.code));
           if (run.disabled && lost) cancel.focus();
           // (What ran is not run again: the rest goes on with these values.)
-          if (done) for (const c of form.querySelectorAll('input, select, textarea')) c.disabled = true;
-          const why = r.unreachable ? `${r.error}. It is not known whether the statement ran: look before you try again` : r.error || 'it was refused';
-          said.textContent = `${done ? `The first ${done === 1 ? 'statement' : `${done} statements`} ran, the next was refused: ` : ''}${upper(why)}${/[.!?]$/.test(why) ? '' : '.'}`;
+          if (!done && !unknown) for (const c of fields) c.disabled = false;
+          const why = r.error || 'it was refused';
+          said.textContent = (done || unknown ? report() + ' ' : '') + visible(upper(why)) + (/[.!?]$/.test(why) ? '' : '.');
           return;
         }
         done++;

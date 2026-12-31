@@ -1,6 +1,6 @@
 // Databases and tables: the catalogue from /api/tables, row counts on
 // demand (one at a time), and a paged row browser over /api/rows.
-import { el, getJson, num, indentJson, took } from './util.js';
+import { el, getJson, num, indentJson, took, visible } from './util.js';
 import { user } from './login.js';
 
 const TABLES_TIMEOUT = 10000;
@@ -91,13 +91,13 @@ export function mountTables(root, cluster) {
     list.replaceChildren(...gs.map(([db, ts]) => {
       const isOpen = first || st.filter || open.has(db) || (st.selected && st.selected.startsWith(db + '.'));
       return el('details', { open: !!isOpen, dataset: { db } },
-        el('summary', {}, el('span', { class: 'db', text: db }), el('span', { class: 'muted count', text: ts.length === 1 ? '1 table' : `${ts.length} tables` })),
+        el('summary', {}, el('span', { class: 'db', text: visible(db) }), el('span', { class: 'muted count', text: ts.length === 1 ? '1 table' : `${ts.length} tables` })),
         el('ul', {}, ts.map((t) => {
           const c = st.counts.get(t.name);
           return el('li', {}, el('a', {
             href: '#/tables/' + encodeURIComponent(t.name),
             attrs: { 'aria-current': st.selected === t.name ? 'page' : null },
-          }, el('span', { text: t.name.slice(db.length + 1) || t.name }),
+          }, el('span', { text: visible(t.name.slice(db.length + 1) || t.name) }),
           c && c.state === 'done' ? el('span', { class: 'muted count', text: num(c.rows) }) : null));
         })));
     }));
@@ -144,7 +144,7 @@ export function mountTables(root, cluster) {
     }
     const t = (st.tables || []).find((x) => x.name === name);
     const dot = name.indexOf('.');
-    const head = el('h2', { class: 'table-title' }, el('span', { class: 'muted', text: name.slice(0, dot + 1) }), name.slice(dot + 1));
+    const head = el('h2', { class: 'table-title' }, el('span', { class: 'muted', text: visible(name.slice(0, dot + 1)) }), visible(name.slice(dot + 1)));
     if (!st.tables || !t) built = { name: null, tables: null };
     if (!st.tables) { detail.replaceChildren(head, el('p', { class: 'muted', text: 'Reading the table list…' })); return; }
     if (!t) { detail.replaceChildren(head, el('p', { text: user() ? 'No table with this name that you may read. It may have been dropped, or your rights changed: reload the list, or see what you may do on the Access page.' : 'No table with this name on the node. It may have been dropped; reload the list.' })); return; }
@@ -297,8 +297,8 @@ function rowsTable(d) {
   return el('table', { class: 'rows' },
     el('thead', {}, el('tr', {}, cols.map((c, i) => el('th', {
       scope: 'col', class: kinds[i] === 'num' ? 'num' : '',
-      attrs: { title: `${c.name}: ${c.type}${c.nullable ? ', may be null' : ', never null'}${c.pk ? ', part of the primary key' : ''}` },
-    }, el('span', { class: 'col-name' }, c.pk ? el('span', { class: 'pk', text: 'PK' }) : null, c.name),
+      attrs: { title: `${visible(c.name)}: ${c.type}${c.nullable ? ', may be null' : ', never null'}${c.pk ? ', part of the primary key' : ''}` },
+    }, el('span', { class: 'col-name' }, c.pk ? el('span', { class: 'pk', text: 'PK' }) : null, visible(c.name)),
     el('span', { class: 'col-type', text: c.type + (c.nullable ? '' : ', not null') }))))),
     el('tbody', {}, d.rows.map((row) => el('tr', {}, row.map((v, i) => cell(v, cols[i], kinds[i]))))));
 }

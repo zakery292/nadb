@@ -218,6 +218,7 @@ async function test() {
   assert.ok(ticket);
   assert.equal((await approve({action: action + ' ', ticket, code: '000000'})).error, 'approval');
   assert.equal((await approve({action, ticket, code})).error, 'code');
+  assert(fs.readFileSync(dir + '/0.log', 'utf8').includes('console code refused for "root"'), 'approval refusal logged');
   const fresh = otp(setup.secret, step + 1);
   assert.equal((await approve({action, ticket, code: fresh})).error, 'approval');
   const again = await approve({action});

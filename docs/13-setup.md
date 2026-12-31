@@ -196,6 +196,8 @@ folder and nowhere else, and gets at most 80% of the machine's memory
   lost in those 30 s, writes stop for up to 30 s and an election. From then on
   every node keeps its promise on disk, and a later restart waits only its own
   election timeout.
+  Until the last 0.1.4 node is upgraded, its console still allows account
+  changes without a fresh code for accounts without an authenticator.
   While the versions are mixed, run no migrations and rely on no `GET_LOCK`:
   a new Peacekeeper with older voters refuses named locks (without a lease
   none can be given safely, docs/10), and an older Peacekeeper gives them as

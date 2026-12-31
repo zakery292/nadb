@@ -699,7 +699,14 @@ MySQL clients still follow the MySQL login and grant rules.
 2. Send the same string in `action` to the same node and path, with the
    returned `ticket` and a fresh six-digit `code`. The ticket expires in 60 seconds.
    It is bound to this login and every byte of the action, including the target.
-   A recovery code can log you in but cannot approve a change.
+   A recovery code can log you in but cannot approve a change. If the old
+   phone is lost, have root run nadb login reset NAME on a node before you
+   set up another authenticator.
+
+Check names in both dialogs. The console shows hidden characters as escapes
+and gives a warning. Letters from different alphabets can still look alike.
+Two logins to the same account in the same second can share a token and
+therefore an approval ticket. Older nodes require this token format.
 
 The cluster records the use of the code before starting the change.
 Even a wrong code recorded by the cluster ends outstanding approvals for this authenticator. If a

@@ -1,7 +1,7 @@
 // Entry point: which nodes to watch, header health line, and the screens.
 // Opened from a node, the page asks that node who the members are and shows
 // them all: no list to type. The box is for a page no node serves.
-import { SCHEME, baseUrl, bytes, el, getJson, num } from './util.js';
+import { SCHEME, baseUrl, bytes, el, getJson, num, visible } from './util.js';
 import { Cluster } from './cluster.js';
 import { mountOverview } from './overview.js';
 import { mountTables } from './tables.js';
@@ -91,7 +91,7 @@ if (wrong > 0) {
   note.hidden = false;
 }
 document.getElementById('who').hidden = !user();
-document.getElementById('who-name').textContent = user() ? `Logged in as ${user()}` : '';
+document.getElementById('who-name').textContent = user() ? `Logged in as ${visible(user())}` : '';
 document.getElementById('log-out').addEventListener('click', () => logOut());
 
 /** The screens, for as long as nothing has to be logged in to. */
