@@ -14,7 +14,7 @@ export function mountOverview(root, cluster) {
   const nodesTable = el('table', { class: 'nodes' },
     el('caption', { class: 'sr-only', text: 'Nodes in the cluster' }),
     el('thead', {}, el('tr', {},
-      th('Node'), th('Role'), th('Term', 'num'),
+      th('Node'), th('Version'), th('Role'), th('Term', 'num'),
       th('Log', 'ruler', 'Shaded: applied. Bar end: last entry received. Tick: flushed to disk. Dashed line: commit.'),
       th('Last', 'num'), th('Flushed', 'num'), th('Commit', 'num'), th('Applied', 'num'),
       th('Behind', 'num', 'Peacekeeper last index minus this node\'s applied index'),
@@ -42,7 +42,7 @@ export function mountOverview(root, cluster) {
   root.append(
     el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-nodes' } },
       el('h2', { id: 'h-nodes', text: 'Nodes' }),
-      el('div', { class: 'scroll-x' }, nodesTable)),
+      el('div', { class: 'scroll-x', tabIndex: 0, attrs: { role: 'region', 'aria-labelledby': 'h-nodes' } }, nodesTable)),
     healthSection,
     el('div', { class: 'split' },
       el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-activity' } },
@@ -136,6 +136,7 @@ function nodeRow(n, pk, lo, hi, commit) {
     const last = s ? ` Last seen as node ${s.node}, ${s.role}, term ${s.term}.` : '';
     return el('tr', { class: n.up === null ? 'node pending' : n.why === 'down' ? 'node down' : 'node' },
       el('th', { attrs: { scope: 'row' } }, s ? `Node ${s.node}` : '—', el('span', { class: 'addr', text: n.label })),
+      td('not known', 'version'),
       el('td', {}, el('span', { class: 'role ' + (n.up === null ? 'pending' : n.why === 'down' ? 'down' : 'candidate'), text: label })),
       el('td', { attrs: { colspan: 12 }, class: 'muted' }, n.up === false ? [`${n.error}${since}.${last}`, openIt(n)] : ''));
   }
@@ -143,6 +144,7 @@ function nodeRow(n, pk, lo, hi, commit) {
   const behind = pk ? pk.last - s.applied : null;
   return el('tr', { class: 'node' + (isPk ? ' keeper' : '') + (s.kind === 'witness' ? ' witness' : '') },
     el('th', { attrs: { scope: 'row' } }, `Node ${s.node}`, el('span', { class: 'addr', text: n.label })),
+    td(s.version || 'not known', 'version'),
     el('td', {}, el('span', { class: 'role ' + s.role, text: ROLE_TEXT[s.role] || s.role }),
       el('span', { class: 'kind', text: s.kind === 'witness' ? 'witness, no data' : 'data' })),
     td(num(s.term), 'num'),

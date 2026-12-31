@@ -94,7 +94,7 @@ input[type="search"], input[type="text"] { min-width: 0; }
   background: var(--surface);
   border-bottom: 1px solid var(--rule);
 }
-.brand { grid-area: brand; display: flex; align-items: baseline; gap: .4rem; }
+.brand { grid-area: brand; flex-wrap: wrap; overflow-wrap: anywhere; display: flex; align-items: baseline; gap: .4rem; }
 .wordmark { font-weight: 700; font-size: 1.25rem; letter-spacing: -.01em; }
 .health { grid-area: health; margin: 0; display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
 .state-dot { width: .7rem; height: .7rem; border-radius: 50%; background: var(--muted); flex: none; }
@@ -156,6 +156,7 @@ tbody tr + tr > * { border-top: 1px solid var(--rule); }
 
 /* Nodes */
 .nodes tbody th { font-weight: 600; white-space: nowrap; }
+.nodes .version { white-space: nowrap; font-family: var(--mono); }
 .nodes td, .nodes tbody th { vertical-align: middle; }
 .nodes tr.keeper > * { background: var(--keeper-wash); }
 .nodes tr.keeper > th:first-child { box-shadow: inset 4px 0 0 var(--keeper); }
@@ -180,7 +181,7 @@ tbody tr + tr > * { border-top: 1px solid var(--rule); }
 .r-off { fill: none; stroke: var(--warn); stroke-width: 1.5; }
 
 /* Node health cards */
-.health-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(25rem, 1fr)); gap: .75rem; }
+.health-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(25rem, 100%), 1fr)); gap: .75rem; }
 .health-card { border: 1px solid var(--rule); border-radius: var(--r-md); padding: .6rem .75rem .5rem; background: var(--paper); }
 .health-card.keeper { box-shadow: inset 4px 0 0 var(--keeper); background: var(--keeper-wash); }
 .health-card.down { box-shadow: inset 4px 0 0 var(--down); background: var(--down-wash); }
@@ -387,7 +388,9 @@ dialog.ask::backdrop { background: rgb(10 16 24 / .5); overflow: hidden; overscr
   .split, .detail-top { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 860px) {
-  .top { grid-template-columns: 1fr; grid-template-areas: "brand" "health" "form" "tabs"; }
+  .tabs { flex-wrap: wrap; }
+  .tabs a { padding-inline: .38rem; }
+  .top { padding-inline: .75rem; grid-template-columns: minmax(0, 1fr); grid-template-areas: "brand" "health" "form" "tabs"; }
   .nodes-form input { width: 100%; flex: 1; }
   .tables-layout { grid-template-columns: minmax(0, 1fr); }
   .sidebar { position: static; max-height: 22rem; }
@@ -409,6 +412,13 @@ dialog.ask::backdrop { background: rgb(10 16 24 / .5); overflow: hidden; overscr
   .rights li { flex-wrap: wrap; }
 }
 
+@media (max-width: 500px) {
+  .hc-row { grid-template-columns: minmax(0, 1fr); }
+  .hc-title, .who { flex-wrap: wrap; overflow-wrap: anywhere; }
+  .peers th, .peers td { padding-inline: .2rem; white-space: normal; overflow-wrap: anywhere; }
+  .peers { table-layout: fixed; }
+  .panel { padding-inline: .65rem; }
+}
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation: none; border-top-color: var(--rule-strong); }
 }

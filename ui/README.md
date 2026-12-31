@@ -53,7 +53,8 @@ not trust, with a link to open it; *Down* is one that is not there.
 ## What it does
 
 - **Cluster**: polls every node's `/api/status` once a second, all at once, with a
-  1.5 s timeout. It shows one row per node. Each row has a small ruler of the recent log:
+  1.5 s timeout. The header lists the versions in use. Each node’s row
+  shows its version, or “not known” when it cannot be read. A warning appears if versions differ. Each row has a small ruler of the recent log:
   applied (shaded), received (bar end), flushed (tick) and commit (dashed). Below the rows
   are the Peacekeeper's peer progress, the write rate (the change in the commit index
   between polls, about five minutes kept) and an event log. The log records nodes going

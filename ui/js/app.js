@@ -100,6 +100,8 @@ function watch() {
   };
   const openNote = document.getElementById('open-note');
   const pageNote = document.getElementById('page-note');
+  const versions = document.getElementById('versions');
+  const versionNote = document.getElementById('version-note');
   const diskNote = document.getElementById('disk-note');
   /** Which disks are nearly full; a node that went down with one probably stopped for that. */
   function noteDisks(low) {
@@ -149,7 +151,13 @@ function watch() {
     const word = s.why ? 'Not known' : s.unread ? 'Partly seen' : STATE_WORD[s.state];
     health.querySelector('.state-word').textContent = word;
     healthText.textContent = line;
-    document.title = s.asked && s.total ? `nadb: ${word.toLowerCase()}, ${line}` : 'nadb console';
+    const known = new Set(cluster.nodes.filter(n => n.up && n.status.version).map(n => n.status.version));
+    const labels = [...known];
+    if (cluster.nodes.some(n => !n.up || !n.status.version)) labels.push('not known');
+    const version = labels.join(', ');
+    versions.textContent = version ? `Version${labels.length > 1 ? 's' : ''} ${version}` : '';
+    versionNote.hidden = known.size < 2;
+    document.title = s.asked && s.total ? `nadb ${version}: ${word.toLowerCase()}, ${line}` : 'nadb console';
     tables.onCluster();
     imports.onCluster();
     access.onCluster();
