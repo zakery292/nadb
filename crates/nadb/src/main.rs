@@ -107,6 +107,7 @@ mod rowlocks;
 mod prio;
 mod rawtext;
 mod processes;
+mod quick;
 mod metrics;
 mod answer;
 mod backup;

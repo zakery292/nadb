@@ -114,6 +114,8 @@ thread_local! {
     static STOP: RefCell<Option<Stop>> = const { RefCell::new(None) };
     /// Rows this thread may still read (`within`).
     static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// And bytes, of blocks and of values.
+    static BYTES: Cell<usize> = const { Cell::new(usize::MAX) };
     /// The statement this thread works for.
     static TALLY: RefCell<Option<Arc<Tally>>> = const { RefCell::new(None) };
     /// This thread may not wait for the disk now (`no_wait`).
@@ -160,6 +162,15 @@ pub struct Tally {
     pub line_us: AtomicU64,
     /// Rows of its answer (its runner sets it).
     pub rows: AtomicU64,
+}
+
+impl Tally {
+    /// What another one counted too (not its rows).
+    pub fn add(&self, o: &Tally) {
+        for (to, n) in [(&self.visited, &o.visited), (&self.read, &o.read), (&self.wait_us, &o.wait_us), (&self.line_us, &o.line_us)] {
+            to.fetch_add(n.load(Relaxed), Relaxed);
+        }
+    }
 }
 
 /// While this lives, what this thread reads counts for `tally`.
@@ -285,21 +296,36 @@ pub fn rows(n: usize) {
 /// What `within` stops a read with.
 pub const TOO_LONG: &str = "it reads more rows than it may here";
 
+/// This thread is about to read or copy a value or a block of `n` bytes.
+pub(crate) fn bytes(n: usize) {
+    let left = BYTES.get();
+    if left != usize::MAX {
+        if left < n {
+            too_long();
+        }
+        BYTES.set(left - n);
+    }
+}
+
 fn too_long() -> ! {
     LEFT.set(usize::MAX);
+    BYTES.set(usize::MAX);
     std::panic::resume_unwind(Box::new(TOO_LONG))
 }
 
-/// `work`, which may read about `n` rows: at more it unwinds with TOO_LONG.
-pub fn within<T>(n: usize, work: impl FnOnce() -> T) -> T {
+/// `work`, which may read about `n` rows and `most` bytes: at more it unwinds
+/// with TOO_LONG, before a value too large for that is read or copied.
+pub fn within<T>(n: usize, most: usize, work: impl FnOnce() -> T) -> T {
     struct Whole;
     impl Drop for Whole {
         fn drop(&mut self) {
             LEFT.set(usize::MAX);
+            BYTES.set(usize::MAX);
         }
     }
     let _whole = Whole;
     LEFT.set(n);
+    BYTES.set(most);
     work()
 }
 

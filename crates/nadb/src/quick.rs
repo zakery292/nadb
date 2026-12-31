@@ -1,0 +1,177 @@
+//! The line of reads for a thread, and a read tried beside the long ones.
+//! When all query threads are busy, a SELECT that comes then would wait for
+//! one of them to end, even if it needs a millisecond. Two more threads try
+//! what stands in line, within a few rows, bytes and milliseconds. If it ends
+//! in those, that is its answer; else nothing of the try is left, and it has
+//! its place in the line again. (Only what a second run cannot tell from a
+//! first: nadb_sql's `light`.)
+
+use nadb_sql::catalog::{Catalog, Reader};
+use nadb_sql::eval::Ctx;
+use nadb_sql::query::{stream, ResultSet};
+use nadb_sql::exec::Session;
+use nadb_sql::value::Value;
+use nadb_store::cpu;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// One page of a table (1,000 rows): some reads take a whole one also for
+/// `LIMIT 5`.
+const ROWS: usize = 1024;
+/// A few such reads fit into any node's memory.
+const BYTES: usize = 4 << 20;
+/// Longer than any CPU it needs for so many rows: with a slow disk it may
+/// wait for a few blocks.
+const TIME: Duration = Duration::from_millis(200);
+
+pub type Whole = Box<dyn FnOnce() + Send>;
+/// Run it (false), or only try it: Some, what is left to do after that.
+pub type Fresh = Box<dyn FnOnce(bool) -> Option<Whole> + Send>;
+
+/// First come, first served, by number; `fresh` was not tried yet.
+#[derive(Default)]
+struct Waiting {
+    came: u64,
+    whole: BTreeMap<u64, Whole>,
+    fresh: BTreeMap<u64, Fresh>,
+}
+
+#[derive(Default)]
+pub struct Line {
+    waiting: Mutex<Waiting>,
+    any: Condvar,
+    fresh: Condvar,
+}
+
+impl Line {
+    fn change(&self, f: impl FnOnce(&mut Waiting)) {
+        f(&mut self.waiting.lock().unwrap_or_else(|p| p.into_inner()));
+        self.any.notify_one();
+    }
+
+    pub fn put(&self, work: Whole) {
+        self.change(|w| {
+            w.came += 1;
+            w.whole.insert(w.came, work);
+        });
+    }
+
+    /// The same for one that may be tried before its turn.
+    pub fn put_fresh(&self, work: Fresh) {
+        self.change(|w| {
+            w.came += 1;
+            w.fresh.insert(w.came, work);
+        });
+        self.fresh.notify_one();
+    }
+
+    /// Wait for the next in line.
+    pub fn next(&self) -> Whole {
+        let mut w = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            let (a, b) = (w.whole.keys().next(), w.fresh.keys().next());
+            if b.is_some_and(|b| a.is_none_or(|a| b < a)) {
+                let work = w.fresh.pop_first().unwrap().1;
+                return Box::new(move || drop(work(false)));
+            }
+            if let Some((_, work)) = w.whole.pop_first() {
+                return work;
+            }
+            w = self.any.wait(w).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    /// Wait for the next that was not tried, and try it.
+    pub fn try_next(&self) {
+        let mut w = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
+        let (came, work) = loop {
+            if let Some(x) = w.fresh.pop_first() {
+                break x;
+            }
+            w = self.fresh.wait(w).unwrap_or_else(|p| p.into_inner());
+        };
+        drop(w);
+        if let Some(left) = work(true) {
+            self.change(|w| drop(w.whole.insert(came, left)));
+        }
+    }
+}
+
+/// `work`, a try of a statement that came at `asked`. None: it did not end
+/// within the bounds, or with an error (which the run in its turn gives).
+pub fn tried(asked: Instant, due: Option<Instant>, stop: &cpu::Stop, tally: Option<&cpu::Tally>, ctx: &mut Ctx, work: impl FnOnce(&mut Ctx) -> Option<ResultSet>) -> Option<ResultSet> {
+    let began = Instant::now();
+    let end = due.map_or(began + TIME, |d| d.min(began + TIME));
+    (ctx.more.due, ctx.more.stop) = (Some(end), Some(stop.clone()));
+    let own = Arc::new(cpu::Tally::default());
+    let found = {
+        let _stop = cpu::stop_by(Some(stop.clone()));
+        let _tally = cpu::tally_by(Some(own.clone()));
+        let _due = cpu::due_by(Some(end));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cpu::within(ROWS, BYTES, || work(ctx)))).ok()??
+    };
+    if let Some(t) = tally {
+        own.line_us.fetch_add((began - asked).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        t.add(&own);
+    }
+    Some(found)
+}
+
+/// The rows of a read that would be streamed: it stops at its LIMIT, where
+/// the others read pages of 1,000 rows.
+#[derive(Default)]
+struct Kept(Option<Vec<Vec<Value>>>);
+
+impl stream::Sink for Kept {
+    fn fields(&mut self, _: &ResultSet) -> Result<(), String> {
+        self.0 = Some(Vec::new());
+        Ok(())
+    }
+    fn row(&mut self, cells: Vec<Value>) -> Result<(), String> {
+        self.0.get_or_insert_default().push(cells);
+        Ok(())
+    }
+}
+
+pub fn run(sel: &nadb_sql::ast::Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Option<ResultSet> {
+    let mut kept = Kept::default();
+    let mut rs = stream::select_to(sel, cat, rd, ctx, s, &mut kept).ok()?;
+    if let Some(rows) = kept.0 {
+        rs.rows = rows;
+    }
+    Some(rs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_given_up_has_its_place_again() {
+        let (line, ran) = (Line::default(), Arc::new(Mutex::new(Vec::new())));
+        let say = |s: &'static str| {
+            let ran = ran.clone();
+            move || ran.lock().unwrap().push(s)
+        };
+        line.put(Box::new(say("a")));
+        for (long, tried, run) in [(true, "b tried", "b"), (false, "c tried", "c"), (true, "d tried", "d")] {
+            let (tried, run) = (say(tried), say(run));
+            line.put_fresh(Box::new(move |only| {
+                if only {
+                    tried();
+                    return long.then(|| Box::new(run) as Whole);
+                }
+                run();
+                None
+            }));
+        }
+        line.put(Box::new(say("e")));
+        line.try_next();
+        line.try_next();
+        for _ in 0..4 {
+            line.next()();
+        }
+        assert_eq!(*ran.lock().unwrap(), ["b tried", "c tried", "a", "b", "d", "e"]);
+    }
+}

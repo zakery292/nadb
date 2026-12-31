@@ -421,6 +421,7 @@ pub(crate) fn unpack(block: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         return Err(corrupt("block header truncated"));
     }
     let raw_len = u32::from_le_bytes(disk[1..5].try_into().unwrap()) as usize;
+    crate::cpu::bytes(raw_len.saturating_sub(block.len()));
     let len = match disk[0] {
         RAW | RAW_FNV => {
             out.clear();
@@ -738,6 +739,7 @@ impl Table {
             }
             (n, len) = (n + 1, end);
         }
+        crate::cpu::bytes(len);
         buf.resize(len, 0);
         if crate::cpu::may_wait() {
             let read = |buf: &mut [u8]| crate::cpu::reading(|| crate::waits::TABLE_READS.time(|| self.file.read_exact_at(buf, from)));
@@ -961,6 +963,8 @@ impl Table {
         crate::cpu::visited();
         let cache = crate::cache::global();
         if let Some(b) = cache.get(self.uid, i as u32) {
+            // (One of rows costs nothing here; a large value will be copied.)
+            crate::cpu::bytes(b.bytes().saturating_sub(4 * BLOCK));
             return b;
         }
         let b = Arc::new(self.read_block(i).unwrap_or_else(|e| broken(self.id, i, &e)));

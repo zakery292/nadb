@@ -26,6 +26,7 @@ use crate::cluster::Member;
 use crate::sysinfo::{Counted, Routed, SENT_PEERS};
 use crate::codec::{decode_message, encode_message, read_frame, write_frame};
 use crate::kv;
+use crate::quick::Line;
 use std::collections::{HashMap, HashSet};
 use nadb_store::{disk, Done, Job, Store};
 use nadb_sql::access::Denied;
@@ -271,7 +272,10 @@ pub fn serve(opts: ServeOpts) -> ! {
 
     answer_pool();
     let most = crate::limits::query_threads(QUERY_THREADS);
-    let queries = (query_threads(most), query_threads(2), most);
+    let queries = (Arc::<Line>::default(), Arc::<Line>::default(), most);
+    query_threads(most, &queries.0, |l| l.next()());
+    query_threads(2, &queries.1, |l| l.next()());
+    query_threads(2, &queries.0, Line::try_next);
 
     // Outbound peer threads.
     let keep = Arc::new(Keepalive {
@@ -1414,7 +1418,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     },
                 };
                 let ahead = querying.load(std::sync::atomic::Ordering::SeqCst);
-                if ahead >= queries.2 + QUERIES_WAITING {
+                if ahead >= QUERY_THREADS + QUERIES_WAITING {
                     let _ = reply.send(format!("{{\"ok\":false,\"error\":\"busy\",\"detail\":\"{} queries are waiting; try again\"}}", QUERIES_WAITING));
                     continue;
                 }
@@ -1478,9 +1482,15 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // does one of the accounts (a MySQL connection makes them
                 // before a statement: inserts waited seconds for them).
                 let short = ahead >= queries.2 && matches!(&stmt, Stmt::Select(sel) if looked(false, || nadb_sql::query::is_point_read(sel, &cat, &opts.session(&db))));
+                // Any other SELECT is tried first beside the long ones (quick.rs),
+                // but not where a transaction logs what it reads, nor over its
+                // own writes.
+                let plain = !earlier && level != Isolation::Serializable && tx_batch.as_ref().is_none_or(|b| b.changes.is_empty());
+                let quick = ahead >= queries.2 && !short && plain && matches!(stmt, Stmt::Select(_));
                 let slot = Slot::take(&querying);
                 let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
-                let mut ctx = Ctx::new(wall, random_seed());
+                let seed = random_seed();
+                let mut ctx = Ctx::new(wall, seed);
                 let back = ev_tx.clone();
                 let asked = Instant::now();
                 // max_execution_time: a SELECT's reads end then.
@@ -1512,15 +1522,34 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     if due.is_none_or(|e| Instant::now() < e) { Ok(()) } else { Err(nadb_store::cpu::TIMED_OUT.into()) }
                 }));
-                let line = if short { &queries.1 } else { &queries.0 };
-                let _ = line.send(Box::new(move || {
+                let work = move |only_try: bool| -> Option<crate::quick::Whole> {
+                    if let (true, Stmt::Select(sel)) = (only_try, &stmt) {
+                        let (t0, at, stop, tally) = (Instant::now(), view.at, opts.stop.clone(), opts.tally.clone());
+                        let mut ctx = Ctx::new(wall, seed);
+                        let found = crate::quick::tried(asked, due, &stop, tally.as_deref(), &mut ctx, |ctx| {
+                            opts.check(&stmt, &cat, &now_cat.acl, Some(gen), &db).ok()?;
+                            let mut session = opts.session(&db);
+                            if !nadb_sql::query::light::is_light(sel, &cat, &session) {
+                                return None;
+                            }
+                            session.served = nadb_sql::session::Served { proven, applied: Some(at) };
+                            let (vr, own, none) = (ViewReader(view.clone()), Batch::default(), HashMap::new());
+                            crate::quick::run(sel, &cat, &TxReader { base: &vr, batch: &own, reserved: &none, log: None }, ctx, &session)
+                        });
+                        if let Some(rs) = found {
+                            reply.gives(rs.rows.len() as u64);
+                            let _ = reply.send(result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more));
+                            return None;
+                        }
+                    }
+                    let whole = move || {
+                        if let Some(t) = &opts.tally {
+                            t.line_us.fetch_add(asked.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
                         // (Its client has stopped waiting for the answer.)
                         if opts.stop.load(Ordering::Relaxed) {
                             let _ = reply.send(stopped_json());
                             return;
-                        }
-                        if let Some(t) = &opts.tally {
-                            t.line_us.fetch_add(asked.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
                         }
                         // A long query runs on CPU shared with the others.
                         let _cpu = nadb_store::cpu::Share::join();
@@ -1608,7 +1637,19 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Err(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)),
                         });
                         drop(slot);
-                    }));
+                    };
+                    if only_try {
+                        return Some(Box::new(whole));
+                    }
+                    whole();
+                    None
+                };
+                if quick {
+                    queries.0.put_fresh(Box::new(work));
+                } else {
+                    let line = if short { &queries.1 } else { &queries.0 };
+                    line.put(Box::new(move || drop(work(false))));
+                }
             }
             // Writes, one after another, for some milliseconds. What waits to be
             // taken in goes first, for as long: with a slice after each
@@ -2035,7 +2076,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // Nor may it wait for the disk here: with all others the
                 // heartbeats would wait too, and the messages of the peers.
                 let here = r.back.is_none() && !r.opts.on_disk && matches!(r.stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_));
-                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_the_loop(here, r.opts.tally.clone(), || nadb_store::cpu::within(most, || {
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_the_loop(here, r.opts.tally.clone(), || nadb_store::cpu::within(most, usize::MAX, || {
                 let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &*t.batch).unwrap_or(&empty_batch);
                 let rd = TxReader { base: &rd, batch: tb, reserved: &ai_reserved, log: note.then_some(&tx_log) };
                 if let Some((res, log, s)) = r.back.take() {
@@ -2947,11 +2988,8 @@ pub(crate) fn no_thread(name: &str, e: &std::io::Error) {
     }
 }
 
-/// How many reads run at once at most (limits.rs: fewer with little memory),
-/// and how many more may wait for a thread. Not a number of CPUs: most of
-/// them wait for the disk, and with 16 the short ones stood behind those
-/// (cpu.rs shares out the CPUs).
-const QUERY_THREADS: usize = 64;
+/// How many reads run at once, and how many more may wait for a thread.
+const QUERY_THREADS: usize = 16;
 const QUERIES_WAITING: usize = 1000;
 /// Base wait for writes and internal requests. Reads have no fixed lifetime.
 const SQL_WAIT: Duration = Duration::from_secs(120);
@@ -2962,17 +3000,13 @@ const SIGN: Duration = Duration::from_secs(30);
 /// address-space limit a thread per query could not always be started, and
 /// the read was refused (review of 5dd197f). With fewer than `n` the work
 /// waits its turn.
-fn query_threads(n: usize) -> mpsc::Sender<Box<dyn FnOnce() + Send>> {
-    let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
-    let rx = Arc::new(std::sync::Mutex::new(rx));
+fn query_threads(n: usize, line: &Arc<Line>, step: fn(&Line)) {
     for i in 0..n {
-        let rx = rx.clone();
+        let line = line.clone();
         let started = thread::Builder::new().name("query".into()).spawn(move || {
             crate::prio::background();
             loop {
-                let next = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
-                let Ok(work) = next else { return };
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(&line)));
             }
         });
         match started {
@@ -2984,7 +3018,6 @@ fn query_threads(n: usize) -> mpsc::Sender<Box<dyn FnOnce() + Send>> {
             }
         }
     }
-    tx
 }
 
 type AnswerWork = (usize, crate::answer::Reply, Box<dyn FnOnce() -> String + Send>);

@@ -32,6 +32,7 @@ use crate::value::*;
 pub(crate) mod window;
 #[path = "explain.rs"]
 pub mod explain;
+pub mod light;
 pub mod stream;
 #[path = "join.rs"]
 mod join;

@@ -137,10 +137,13 @@ sends one, and to match MySQL in all of them is not a goal. They are on [a page 
   - *Long reads stood behind one that waited for the disk.* On 2 CPUs one long read at a time may compute, and it
     kept its place while it waited. Being repaired.
   - *At most 16 reads run at once,* and the rest, short ones too, wait for one of them to end. The log of slow
-    statements does not say so: it shows a long time with few blocks and no wait for the disk. Being repaired.
+    statements does not say so: it shows a long time with few blocks and no wait for the disk. Repaired for most short
+    reads, not released yet (see below).
   - *`USE INDEX`, `FORCE INDEX` and `IGNORE INDEX` are read and checked, but not followed,* and with several indexes to
     choose from nadb may take one that finds far more rows than another would (it keeps no statistics). `EXPLAIN` shows
     which one it takes. Being repaired.
+- **A read of a range also loads and copies the row after its end,** which may be the first of another table. If that is a value of many MB, a short
+  read beside it is slow, and is not answered before its turn (see below). Found in the code and in a load of our own, not repaired.
 - **The listeners for clients, HTTP and MySQL and the answer threads are not watched:** if an error ends one of them, the node goes on without it.
 - **Damage to the last write, together with a power cut, is not seen.** A node that finds its log
   damaged (a flipped bit, a piece missing or in the wrong place) refuses to start, so that it cannot
@@ -216,6 +219,14 @@ sends one, and to match MySQL in all of them is not a goal. They are on [a page 
   one), and kept it while it waited: on two CPUs a slow disk let one long read run at a time. Now the place is free during the wait.
   With a slowed disk, two CPUs and a load of our own: 3.8 statements a second before, 42.8 after. The price: beside 30 such reads a short read
   takes longer, on two CPUs 2.3 ms instead of 0.8 (middle), on one CPU at worst 40 ms instead of 4 (the slowest 1 %).
+- **A short read waited until one of 16 long ones ended.** Now two more threads try it before its turn. If it needs no more than 1,024 rows,
+  4 MiB and 200 ms, it is answered at once. If not, it keeps its place in the line. On two CPUs beside 40 long reads, a `SELECT` with
+  `LIMIT 5` and a join of 21 rows took 33 s before (middle), 0.02 s now. With a slowed disk (one block in ten took 40 ms) the join took 0.07 s, but
+  1 in 300 still waited for its turn. The long reads, reads by key and writes took about as long as before. The price: what is given up is read
+  twice, and there are two more threads. 100 clients with reads of 400 rows on two CPUs got 5 % less done; that is less than two runs of the
+  same version differ on our busy machine.
+  Subqueries, `UNION`, views, tables with row security and some functions (`REGEXP`, `SHA2`, JSON) are not tried ([doc 09](09-network-and-roles.md)),
+  nor is a transaction that has written. They still wait. The log line `slow statement` now also says how long the statement stood in line.
 
 ## Fixed in 0.1.3
 

@@ -43,11 +43,9 @@ fn share(space: Option<u64>, each: u64, least: usize, most: usize) -> usize {
     space.map_or(most, |s| ((s / each) as usize).clamp(least, most))
 }
 
-/// Threads that run reads: one for 96 MiB of memory, 16 at least; fewer
-/// where the address space is limited.
+/// Threads that run reads.
 pub fn query_threads(most: usize) -> usize {
-    let most = share(memory().map(|m| m as u64), 96 << 20, most.min(16), most);
-    share(space(), GIB / 4, 2, most.min(if space().is_some() { 16 } else { most }))
+    share(space(), GIB / 4, 2, most)
 }
 
 /// MySQL connections: a third of the space, at two threads each.

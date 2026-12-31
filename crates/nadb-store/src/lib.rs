@@ -589,7 +589,10 @@ impl View {
             }
             decided = Some(i);
             let val = match at {
-                At::Mem(r) => r.val.as_deref(),
+                At::Mem(r) => {
+                    cpu::bytes(r.val.as_ref().map_or(0, |v| v.len()));
+                    r.val.as_deref()
+                }
                 At::Table(b, i) => blocks[b].val(i),
             };
             if let Some(v) = val {
@@ -1137,6 +1140,54 @@ enum Part {
 #[cfg(test)]
 mod scan_tests {
     use super::*;
+
+    /// A read with a bound in bytes (cpu::within) ends before it unpacks or
+    /// copies a value too large for that, wherever it lies.
+    #[test]
+    fn a_bounded_read_leaves_a_large_value_alone() {
+        let dir = std::env::temp_dir().join(format!("nadb-bounded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = Store::open(&dir, Options { mem_limit: 1, ..Default::default() }).unwrap();
+        let mut x = 7u64;
+        let mut noise = |n: usize| (0..n).map(|_| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (x >> 33) as u8 }).collect::<Vec<u8>>();
+        for i in 0..100 {
+            s.write(format!("a{i:03}").into_bytes(), 1, Some(noise(1000)));
+        }
+        s.write(b"b".to_vec(), 1, Some(noise(6 << 20)));
+        s.write(b"c".to_vec(), 1, Some(vec![0; 6 << 20])); // (small on disk)
+        s.set_applied(1);
+        let fits = |v: &View, bytes: usize, work: &dyn Fn(&View)| {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cpu::within(512, bytes, || work(v))));
+            r.map_err(|p| assert_eq!(p.downcast_ref::<&str>(), Some(&cpu::TOO_LONG))).is_ok()
+        };
+        for place in ["in memory", "in a table", "in the block cache"] {
+            if place == "in a table" {
+                s.run_jobs_now().unwrap();
+                assert!(s.stats().tables > 0, "{:?}", s.stats());
+            }
+            let v = s.view(1).unwrap();
+            for k in [&b"b"[..], b"c"] {
+                let end = [k, b"x"].concat();
+                let reads: [(&str, &dyn Fn(&View)); 5] = [
+                    ("get", &|v| drop(v.get(k))),
+                    ("get_sorted", &|v| drop(v.get_sorted(&[k], usize::MAX))),
+                    ("scan", &|v| drop(v.scan(k, &end, 10))),
+                    ("scan_rev", &|v| drop(v.scan_rev(k, &end, 10))),
+                    ("visit", &|v| v.visit(k, &end, |_, _| true)),
+                ];
+                for (name, read) in reads {
+                    assert!(!fits(&v, 4 << 20, read), "{name} of {k:?} {place}");
+                }
+            }
+            // (Not up to the large one: a merge has the row after the last in hand.)
+            assert!(fits(&v, 4 << 20, &|v| assert_eq!(v.scan(b"a", b"a050", 500).len(), 50)), "{place}");
+            // (And the bound ends with it.)
+            assert_eq!(v.get(b"b").map(|v| v.len()), Some(6 << 20));
+            assert!(v.get(b"c").is_some());
+        }
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// Read by several threads: the same rows in the same order as one,
     /// at old versions, with deletes and unflushed writes, and stopping.

@@ -199,3 +199,43 @@ fn a_join_does_not_start_at_a_key_that_finds_nearly_every_row() {
         assert_eq!(rows, (0..40).map(|i| 2 + 500 * i).collect::<Vec<_>>(), "{sql}");
     }
 }
+
+/// Only what may be run twice, and is quick for the rows it reads, is tried
+/// beside long reads.
+#[test]
+fn what_is_light() {
+    let mut db = Mem::default();
+    run(&mut db, "CREATE TABLE t (id INT PRIMARY KEY, a INT, s TEXT, j JSON, at DATETIME)");
+    run(&mut db, "CREATE TABLE heavy (id INT PRIMARY KEY, s TEXT, h TEXT GENERATED ALWAYS AS (SHA2(s, 512)) VIRTUAL)");
+    run(&mut db, "CREATE VIEW w AS SELECT * FROM t");
+    let is = |sql: &str| {
+        let Stmt::Select(sel) = nadb_sql::parse_script(sql).unwrap().remove(0).stmt else { panic!("{}", sql) };
+        nadb_sql::query::light::is_light(&sel, &Catalog::load(&db).unwrap(), &session())
+    };
+    for sql in [
+        "SELECT * FROM t WHERE a + 0 > 3 LIMIT 5",
+        "SELECT COUNT(DISTINCT a), MAX(s) FROM t WHERE s LIKE 'x%' AND at > NOW() - INTERVAL 1 DAY GROUP BY a HAVING COUNT(*) > 1 ORDER BY 1",
+        "SELECT x.id, IFNULL(y.s, '-') FROM t x LEFT JOIN t y ON y.id = x.a WHERE x.a IN (1, 2) ORDER BY y.a",
+        "SELECT CASE WHEN a BETWEEN 1 AND 2 THEN CAST(s AS UNSIGNED) ELSE -a END FROM t WHERE j IS NOT NULL",
+    ] {
+        assert!(is(sql), "{sql}");
+    }
+    for e in [
+        "SLEEP(1)", "BENCHMARK(9, 1)", "GET_LOCK('a', 1)", "RELEASE_LOCK('a')", "LAST_INSERT_ID(7)", "RAND()", "UUID()", "SYSDATE()", "@@nadb_term",
+        "SHA2(REPEAT(s, 2000), 512)", "REPLACE(s, 'a', s)", "RPAD(s, 9999999, 'x')", "s REGEXP '(a+)+b'", "j->'$.x'", "JSON_LENGTH(j)", "CAST(s AS JSON)", "s LIKE s",
+        "ROW_NUMBER() OVER (ORDER BY a)", "(SELECT MAX(a) FROM t)", "EXISTS (SELECT 1 FROM t)",
+    ] {
+        for sql in [format!("SELECT {e} FROM t"), format!("SELECT id FROM t WHERE IFNULL({e}, 1)"), format!("SELECT id FROM t ORDER BY {e}"), format!("SELECT x.id FROM t x JOIN t y ON y.id = {}", e.replace("(s", "(x.s").replace(" s", " x.s"))] {
+            // (Some are refused where they stand.)
+            if nadb_sql::parse_script(&sql).is_ok() {
+                assert!(!is(&sql), "{sql}");
+            }
+        }
+    }
+    for sql in [
+        "SELECT * FROM w", "SELECT * FROM (SELECT a FROM t) d", "SELECT a FROM t UNION SELECT 1", "WITH c AS (SELECT a FROM t) SELECT * FROM c",
+        "SELECT a FROM t FOR UPDATE", "SELECT table_name FROM information_schema.tables", "SELECT id FROM heavy",
+    ] {
+        assert!(!is(sql), "{sql}");
+    }
+}

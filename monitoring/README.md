@@ -34,7 +34,7 @@ line to its log for each that took a second or longer (`--slow-ms`, or
 `slow-ms` in the config file; 0: none), at most ten lines in ten seconds:
 
 ```
-nadb: slow statement: 2140 ms, 12 rows given, 91022 blocks visited, 40100 blocks read from files, 1710 ms waiting for those (all its threads added up): SELECT a, b FROM t WHERE c = ? AND d IN (?, ...)
+nadb: slow statement: 2140 ms, 12 rows given, 91022 blocks visited, 40100 blocks read from files, 1710 ms waiting for those, 12 ms in line for a thread or a CPU (all its threads added up): SELECT a, b FROM t WHERE c = ? AND d IN (?, ...)
 ```
 
 `GET /api/statements` on the console's address gives the 20 shapes that read

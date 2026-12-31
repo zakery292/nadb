@@ -236,6 +236,7 @@ impl Iterator for MemIter {
                 Some(chunk) => {
                     if let Some(r) = chunk.get(self.i) {
                         self.i += 1;
+                        crate::cpu::bytes(r.val.as_ref().map_or(0, |v| v.len()));
                         return Some(r.clone());
                     }
                     self.c += 1;
