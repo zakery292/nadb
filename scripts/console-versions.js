@@ -65,6 +65,25 @@ async function check(browser) {
   nodes[0].update.url = 'javascript:void(0)';
   await link.waitFor({ state: 'detached', timeout: 3000 });
   delete nodes[0].update;
+  const work = { name: 'table files: index for faster reads', of_files: 20, files: 8,
+    bytes: 50331648, of_bytes: 83886080, still_ms: 500, left_s: 180, failed: null, over: false };
+  nodes[0].steps = [work, { ...work, name: 'Finished', over: true }];
+  nodes[1].steps = [{ ...work, files: 5, bytes: 20971520, still_ms: 90000, left_s: null }];
+  const panel = page.getByRole('region', { name: 'Optimising existing files' });
+  await panel.waitFor({ timeout: 3000 });
+  const progress = await panel.innerText();
+  for (const label of ['Node 0', 'Node 1', work.name, '60%', '8 of 20 files', '3 min left',
+    '25%', '5 of 20 files', 'disk', 'Node 2', 'not known']) assert(progress.includes(label), label);
+  assert(!progress.includes('Finished'));
+  assert.deepEqual(await panel.locator('progress').evaluateAll(bars => bars.map(b => b.value)), [60, 25]);
+  await screens('progress');
+  nodes[0].steps = [{ ...work, over: true, failed: '<b>read failed</b>', errors: 2 }];
+  nodes[1].steps = [];
+  await panel.getByText(/<b>read failed<\/b>/).waitFor({ timeout: 3000 });
+  assert.equal(await panel.locator('b').count(), 0);
+  assert(!(await panel.innerText()).includes('3 min left'));
+  nodes[0].steps = [{ ...work, over: true }];
+  await panel.waitFor({ state: 'hidden', timeout: 3000 });
   assert.deepEqual(errors, []);
 }
 

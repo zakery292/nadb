@@ -66,6 +66,10 @@ or `no-update-check = true` in the settings file. An offline check fails silentl
   down and coming back, role and term changes, the Peacekeeper changing and how long
   the election took. The page works all of this out from the polls, so it only knows
   what happened while it was open.
+- **Optimising existing files** appears on Cluster during work after an upgrade. Each
+  node reports the step, progress by bytes, file counts and estimated time remaining.
+  After a minute without progress the page suggests where to look. Failures stay visible
+  as long as the node reports them. Successful steps disappear.
 - **Node health** (on the Cluster screen): one card per node from the `sys` block of
   STATUS (Linux `/proc` on the node: CPU and memory of the nadb process, machine memory,
   disk reads and writes of the process, free disk, data directory size) and from what

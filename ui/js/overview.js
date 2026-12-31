@@ -36,10 +36,12 @@ export function mountOverview(root, cluster) {
   const eventsList = el('ol', { class: 'events', attrs: { reversed: true } });
   const live = el('p', { class: 'sr-only', attrs: { 'aria-live': 'polite' } });
 
+  const steps = el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-steps' } });
   const healthSection = el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-health' } });
   mountHealth(healthSection, cluster);
 
   root.append(
+    steps,
     el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-nodes' } },
       el('h2', { id: 'h-nodes', text: 'Nodes' }),
       el('div', { class: 'scroll-x', tabIndex: 0, attrs: { role: 'region', 'aria-labelledby': 'h-nodes' } }, nodesTable)),
@@ -69,6 +71,8 @@ export function mountOverview(root, cluster) {
     const lowCandidates = up.map((n) => n.status.applied);
     const lo = Math.max(0, Math.min(hi - 24, ...lowCandidates) - 2);
     const commit = pk ? pk.commit : (up.length ? Math.max(...up.map((n) => n.status.commit)) : null);
+
+    showSteps(steps, cluster.nodes);
 
     // Nodes.
     nodesBody.replaceChildren(...cluster.nodes.map((n) => nodeRow(n, pk, lo, hi, commit)));
@@ -119,6 +123,54 @@ export function mountOverview(root, cluster) {
 
   cluster.on(render);
   render();
+}
+
+// Match nadb status (steps.rs). A finished step disappears unless it failed.
+function showSteps(section, nodes) {
+  const items = [], unknown = [];
+  for (const n of nodes) {
+    const s = n.status;
+    if (!n.up || !Array.isArray(s.steps)) {
+      if (s) unknown.push('Node ' + s.node);
+      continue;
+    }
+    for (const step of s.steps) {
+      if (!step || (step.over && !step.failed)) continue;
+      const name = 'Node ' + s.node + ' · ' + (step.name || 'Step not known');
+      const total = step.of_bytes || step.of_files;
+      const done = step.of_bytes ? step.bytes : step.files;
+      const percent = total ? Math.min(99, Math.floor(100 * done / total)) : null;
+      const detail = [];
+      if (step.of_files) detail.push(num(step.files) + ' of ' + num(step.of_files) + ' files');
+      if (step.of_bytes) detail.push(bytes(step.bytes) + ' of ' + bytes(step.of_bytes));
+      const stalled = !step.over && step.still_ms > 60000;
+      if (!step.over) detail.push(stalled || step.left_s == null ? 'Time left not known' : 'About ' + timeLeft(step.left_s) + ' left');
+      items.push(el('article', { class: 'step' },
+        el('h3', { text: name }),
+        el('div', { class: 'step-bar' },
+          el('progress', { attrs: { max: 100, value: percent, 'aria-label': name } }),
+          el('strong', { text: percent == null ? 'not known' : percent + '%' })),
+        el('p', { class: 'muted small', text: detail.join(' · ') }),
+        step.failed && el('p', { class: 'error', text: 'Some work failed. ' + step.failed +
+          (step.errors > 1 ? ' See the node log for all ' + num(step.errors) + ' errors.' : '') }),
+        stalled && el('p', { class: 'lagging', text: 'No progress for ' + duration(step.still_ms) +
+          '. The disk may be slow to respond. Check the disk and the node log.' })));
+    }
+  }
+  section.hidden = !items.length;
+  if (!items.length) return;
+  section.replaceChildren(
+    el('h2', { id: 'h-steps', text: 'Optimising existing files' }),
+    el('p', { text: 'You can keep using the database while nadb reads files from the previous version.' }),
+    el('div', { class: 'step-grid' }, items));
+  if (unknown.length) section.append(el('p', { class: 'muted small', text: unknown.join(', ') + ' · Progress not known' }));
+}
+
+function timeLeft(seconds) {
+  if (seconds < 90) return Math.max(1, seconds) + ' s';
+  if (seconds < 5400) return Math.round(seconds / 60) + ' min';
+  if (seconds < 172800) return Math.round(seconds / 3600) + ' h';
+  return Math.round(seconds / 86400) + ' days';
 }
 
 const MARK = { good: '▲', bad: '▼', warn: '◆', info: '•' };

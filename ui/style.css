@@ -185,6 +185,13 @@ tbody tr + tr > * { border-top: 1px solid var(--rule); }
 .r-commit { stroke: var(--keeper); stroke-width: 1.5; stroke-dasharray: 2 2; }
 .r-off { fill: none; stroke: var(--warn); stroke-width: 1.5; }
 
+/* Work after an upgrade */
+.step-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(24rem, 100%), 1fr)); gap: 1rem; }
+.step { border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
+.step h3 { margin: .6rem 0 .2rem; font-size: .95rem; }
+.step-bar { display: flex; align-items: center; gap: .75rem; margin-bottom: .25rem; color: var(--keeper); }
+.step-bar progress { flex: 1; min-width: 0; accent-color: var(--keeper); }
+
 /* Node health cards */
 .health-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(25rem, 100%), 1fr)); gap: .75rem; }
 .health-card { border: 1px solid var(--rule); border-radius: var(--r-md); padding: .6rem .75rem .5rem; background: var(--paper); }
