@@ -9,7 +9,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nadb_sql::infoschema::is_reserved;
@@ -48,22 +49,57 @@ impl Run {
     }
 }
 
+/// A statement that is over, on its way to the thread that names it.
+struct Over {
+    text: String,
+    cut: bool,
+    took: Duration,
+    tally: Arc<Tally>,
+}
+
+/// So many wait for that thread (at `TEXT` each: 4 MB).
+const QUEUE: usize = 256;
+/// Those that found no place there.
+static MISSED: AtomicU64 = AtomicU64::new(0);
+
 impl Drop for Run {
+    /// (Often on the main loop: it only hands over. The shape of a long text
+    /// takes milliseconds.)
     fn drop(&mut self) {
         let (took, limit) = (self.began.elapsed(), LIMIT.load(Relaxed));
-        let slow = limit > 0 && took.as_micros() as u64 >= limit;
-        if !slow && self.tally.read.load(Relaxed) == 0 {
+        if (limit == 0 || (took.as_micros() as u64) < limit) && self.tally.read.load(Relaxed) == 0 {
             return;
         }
-        let shape = shape(&self.text, self.cut);
-        if slow {
-            if let Some(before) = may_say(&mut lock(&SAID), Instant::now()) {
-                // (Not `eprintln!`: it panics where nobody reads the log.)
-                let _ = std::io::Write::write_all(&mut std::io::stderr(), (line(&shape, took, &self.tally) + &before + "\n").as_bytes());
-            }
-        }
-        add(&mut lock(&READERS), shape, took, &self.tally);
+        static TO: OnceLock<SyncSender<Over>> = OnceLock::new();
+        let to = TO.get_or_init(|| {
+            let (tx, rx) = sync_channel::<Over>(QUEUE);
+            // (No thread: `rx` is gone, and each counts as missed.)
+            let _ = crate::limits::thread("slow", 512 << 10, move || {
+                crate::prio::background();
+                rx.into_iter().for_each(|o| name(&o))
+            });
+            tx
+        });
+        hand_over(to, Over { text: std::mem::take(&mut self.text), cut: self.cut, took, tally: self.tally.clone() });
     }
+}
+
+/// Never waits.
+fn hand_over(to: &SyncSender<Over>, o: Over) {
+    if to.try_send(o).is_err() {
+        MISSED.fetch_add(1, Relaxed);
+    }
+}
+
+fn name(o: &Over) {
+    let (shape, limit) = (shape(&o.text, o.cut), LIMIT.load(Relaxed));
+    if limit > 0 && o.took.as_micros() as u64 >= limit {
+        if let Some(before) = may_say(&mut lock(&SAID), Instant::now()) {
+            // (Not `eprintln!`: it panics where nobody reads the log.)
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), (line(&shape, o.took, &o.tally) + &before + "\n").as_bytes());
+        }
+    }
+    add(&mut lock(&READERS), shape, o.took, &o.tally);
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -129,7 +165,7 @@ fn add(all: &mut Option<HashMap<String, Sum>>, shape: String, took: Duration, t:
 pub fn most() -> String {
     let mut all: Vec<(String, Sum)> = lock(&READERS).iter().flatten().map(|(k, s)| (k.clone(), *s)).collect();
     all.sort_by_key(|(_, s)| std::cmp::Reverse(s.read));
-    let mut o = String::from("{\"ok\":true,\"statements\":[");
+    let mut o = format!("{{\"ok\":true,\"missed\":{},\"statements\":[", MISSED.load(Relaxed));
     for (i, (shape, s)) in all.iter().take(MOST).enumerate() {
         let _ = write!(o, "{}{{\"shape\":\"{}\",\"times\":{},\"ms\":{:.1},\"longest_ms\":{:.1},\"rows\":{},\"blocks_visited\":{},\"blocks_read\":{},\"disk_wait_ms\":{:.1}}}", if i > 0 { "," } else { "" }, crate::server::esc(shape), s.times, s.ms, s.longest_ms, s.rows, s.visited, s.read, s.wait_us as f64 / 1e3);
     }
@@ -166,7 +202,9 @@ fn hidden(tokens: &[Token], cut: bool) -> Vec<bool> {
         Tok::Str(_) | Tok::Num(_) => true,
         Tok::Word(w) if w.eq_ignore_ascii_case("SQL_NO_CACHE") || w.eq_ignore_ascii_case("SQL_BUFFER_RESULT") => false,
         Tok::Sym(s) => *s == ")",
-        _ => name(i).is_some() || matches!(word(i).as_str(), "END" | "NULL" | "TRUE" | "FALSE" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "CURRENT_USER" | "LOCALTIME" | "LOCALTIMESTAMP" | "UTC_DATE" | "UTC_TIME" | "UTC_TIMESTAMP"),
+        _ => name(i).is_some() || matches!(word(i).as_str(), "END" | "NULL" | "TRUE" | "FALSE" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "CURRENT_USER" | "LOCALTIME" | "LOCALTIMESTAMP" | "UTC_DATE" | "UTC_TIME" | "UTC_TIMESTAMP"
+            | "DAY_HOUR" | "DAY_MICROSECOND" | "DAY_MINUTE" | "DAY_SECOND" | "HOUR_MICROSECOND" | "HOUR_MINUTE" | "HOUR_SECOND" | "MINUTE_MICROSECOND" | "MINUTE_SECOND" | "SECOND_MICROSECOND" | "YEAR_MONTH")
+            || (word(i) == "BINARY" && i > 0 && word(i - 1) == "COLLATE"),
     };
     let mut hide = vec![false; tokens.len()];
     let mut titles = HashSet::new();
@@ -174,8 +212,8 @@ fn hidden(tokens: &[Token], cut: bool) -> Vec<bool> {
         let after_as = word(i - 1) == "AS";
         let unit = i >= 2 && word(i - 2) == "INTERVAL" && matches!(tokens[i].tok, Tok::Word(_));
         let text = match &tokens[i].tok {
-            // (Not the value of X'1F', _utf8mb4'a' or DATE'2026-01-01'.)
-            Tok::Str(_) if matches!(&tokens[i - 1].tok, Tok::Word(w) if w.starts_with('_') || ["X", "B", "N", "DATE", "TIME", "TIMESTAMP"].iter().any(|p| p.eq_ignore_ascii_case(w))) => None,
+            // (Not the value of X'1F'. What else stands before a text may be a column: `date 'a title'`.)
+            Tok::Str(_) if tokens[i - 1].end == tokens[i].start && matches!(&tokens[i - 1].tok, Tok::Word(w) if w.eq_ignore_ascii_case("X") || w.eq_ignore_ascii_case("B")) => None,
             Tok::Str(s) => Some(s.to_ascii_lowercase()),
             Tok::Word(w) if after_as => Some(w.to_ascii_lowercase()),
             _ => name(i),
@@ -196,7 +234,8 @@ fn hidden(tokens: &[Token], cut: bool) -> Vec<bool> {
         } else {
             None
         };
-        for n in list.into_iter().flat_map(|from| (from..tokens.len()).take_while(|n| !sym(*n, ")"))) {
+        // (Names and commas only: `1 a(1 a(` read to its end at each of them.)
+        for n in list.into_iter().flat_map(|from| (from..tokens.len()).take_while(|n| name(*n).is_some() || sym(*n, ","))) {
             hide[n] |= name(n).map(|t| titles.insert(t)).is_some();
         }
     }
@@ -296,7 +335,7 @@ mod tests {
             ("SELECT a, `b` FROM t WHERE id = 5 AND n > -7 LIMIT 10", "SELECT a, b FROM t WHERE id = ? AND n > ? LIMIT ?"),
             ("select * from d.t where s in ('x','y''s',\"z\") -- hush", "select * from d.t where s in (?, ...)"),
             ("INSERT INTO t (a, b) VALUES (1,'x'), (-2,NULL), (3,'z')", "INSERT INTO t (a, b) VALUES (?, ...)"),
-            ("SELECT SUM(a) AS `Jo Bloggs`, X'41', 0x42, b'1', _utf8mb4'x' FROM t", "SELECT SUM (a) AS ?, X ?, ..., b ?, _utf8mb4 ? FROM t"),
+            ("SELECT SUM(a) AS `Jo Bloggs`, X'41', 0x42, b'1', _utf8mb4'y' FROM t", "SELECT SUM (a) AS ?, X ?, ..., b ?, _utf8mb4 ? FROM t"),
             ("SELECT sum(if(email='bob@example.com',v,0)) AS `bob@example.com`, id AS id FROM t ORDER BY id", "SELECT sum (if (email = ?, v, ?)) AS ?, id AS ? FROM t ORDER BY id"),
             ("SELECT count(*) count, a b FROM d.t WHERE b.id > 1 ORDER BY count", "SELECT count (*) ?, a ? FROM d.t WHERE ?.id > ? ORDER BY ?"),
             ("SELECT q.bob FROM (SELECT max(v) AS bob FROM t) AS q", "SELECT ?.? FROM (SELECT max (v) AS ? FROM t) AS ?"),
@@ -325,6 +364,10 @@ mod tests {
             "SELECT SUM(IF(m='SeCrEt',v,0)) AS `SeCrEt@example.com`, SUM(v) AS SeCrEt, MAX(v) SeCrEt, v `SeCrEt`, a.v \"SeCrEt\", CASE WHEN a THEN 1 END SeCrEt, NULL SeCrEt, a.order SeCrEt, `geheim.x` FROM t GROUP BY m HAVING SeCrEt > 1 ORDER BY `SeCrEt`, secret",
             "SELECT q.SeCrEt, geheim, 1 FROM (SELECT SUM(v) AS SeCrEt, 1 'geheim' FROM t) q WHERE EXTRACT(YEAR FROM geheim) = 1 ORDER BY q.`SeCrEt` DESC",
             "SELECT * FROM (SELECT 1, 2) AS q (SeCrEt, geheim) WHERE SeCrEt = 1", "WITH q (n, SeCrEt) AS (SELECT 1, 2) SELECT SeCrEt FROM q",
+            // (One title each: another of the same name would hide it.)
+            "SELECT date 'SeCrEt' FROM t ORDER BY SeCrEt", "SELECT date'SeCrEt' FROM t ORDER BY SeCrEt", "SELECT time 'SeCrEt' FROM t ORDER BY SeCrEt", "SELECT timestamp 'SeCrEt' FROM t ORDER BY SeCrEt",
+            "SELECT n 'SeCrEt' FROM t ORDER BY SeCrEt", "SELECT _id 'SeCrEt' FROM t ORDER BY SeCrEt", "SELECT x 'SeCrEt' FROM t ORDER BY SeCrEt",
+            "SELECT a + INTERVAL '1:2' DAY_MINUTE SeCrEt FROM t", "SELECT a + INTERVAL 1 YEAR_MONTH SeCrEt FROM t", "SELECT a - INTERVAL 1 DAY SeCrEt FROM t", "SELECT b COLLATE binary SeCrEt FROM t",
             "SELECT 'SeCrEt' AS SeCrEt, IF(TRUE, 7391, FALSE) AS SeCrEt FROM t AS SeCrEt JOIN u geheim ON SeCrEt.id = geheim.id",
         ];
         for text in texts {
@@ -340,7 +383,7 @@ mod tests {
             assert!(run.text.len() <= TEXT);
             let said = line(&shape(&run.text, run.cut), Duration::from_secs(2), &run.tally);
             run.tally.read.store(u64::MAX / 1000, Relaxed);
-            drop(run);
+            name(&Over { text: run.text.clone(), cut: run.cut, took: Duration::ZERO, tally: run.tally.clone() });
             assert!(secrets.iter().all(|s| !said.contains(s)) && said.contains("2000 ms"), "{said}");
         }
         let list = most();
@@ -360,6 +403,36 @@ mod tests {
         let all = all.unwrap();
         assert!(all.len() == SHAPES && all["big"].read == 1_000_000);
         assert!(shape(&format!("SELECT {} FROM t", "a, ".repeat(1300)), false).len() <= SHAPE + 4);
+    }
+
+    /// A list was read to the end of the text at each `(`: 1.2 s for this one.
+    #[test]
+    fn a_long_text_takes_one_pass() {
+        for piece in ["1 a(", "1 a(b,", "a) AS (", "(1) AS q (a,", "((", "a AS b, ", "1,", "'x' "] {
+            let text = |n: usize| piece.repeat(n / piece.len());
+            let time = |s: String| (0..3).map(|_| { let t = Instant::now(); shape(&s, true); t.elapsed() }).min().unwrap();
+            let (some, all) = (time(text(TEXT / 8)), time(text(TEXT)));
+            assert!(all < Duration::from_millis(100) && all < some * 30 + Duration::from_millis(5), "{piece:?}: {some:?}, and {all:?} for 8 times as much");
+        }
+    }
+
+    /// The main loop ends statements: that must not wait, nor make a shape.
+    #[test]
+    fn the_end_of_a_statement_only_hands_over() {
+        let (tx, rx) = sync_channel(2);
+        let over = || Over { text: String::new(), cut: false, took: Duration::ZERO, tally: Arc::default() };
+        let before = MISSED.load(Relaxed);
+        (0..5).for_each(|_| hand_over(&tx, over())); // (nobody takes them)
+        assert!(rx.try_iter().count() == 2 && MISSED.load(Relaxed) >= before + 3 && most().contains("\"missed\":"));
+        let long = "1 a(b, ".repeat(TEXT / 7);
+        let took = (0..50).map(|_| {
+            let run = Run::new(&long);
+            run.tally.read.store(1, Relaxed);
+            let t = Instant::now();
+            drop(run);
+            t.elapsed()
+        }).min().unwrap();
+        assert!(took < Duration::from_micros(200), "{took:?}");
     }
 
     #[test]

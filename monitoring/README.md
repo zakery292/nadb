@@ -40,13 +40,14 @@ nadb: slow statement: 2140 ms, 12 rows given, 91022 blocks visited, 40100 blocks
 `GET /api/statements` on the console's address gives the 20 shapes that read
 most blocks from files on that node since it started. It takes an account with
 SELECT on `*.*`. The node keeps 300 shapes; one that read little may be
-forgotten and start again from nothing.
+forgotten and start again from nothing. `missed` counts statements that are
+neither there nor in the log, as too many ended at once.
 
 Both show a statement's shape only. `?` stands for every value, `TRUE` and
 `FALSE` too; for every title (what follows `AS`, or a name given without it, of
 a column or a table), also where it is named again; and for a name in quotes
 that is not plain letters, digits, `_` or `$`. Other names of tables, columns
-and variables are shown. Of a text longer than 16 KB only the tables are, once
+and variables are shown, and those of `WITH` lists and windows. Of a text longer than 16 KB only the tables are, once
 a SELECT begins. Of anything but reading and changing rows only the first word
 is. A bare word where a value was meant (`email = bob`) is a column to SQL, and
 is shown as one.

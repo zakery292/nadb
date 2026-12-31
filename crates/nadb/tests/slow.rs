@@ -41,7 +41,11 @@ fn a_slow_statement_is_in_the_log_without_its_values() {
         said += &String::from_utf8_lossy(&o.stderr);
         assert!(o.status.success(), "{s}: {said}");
     }
-    std::thread::sleep(Duration::from_millis(100));
+    // (Another thread writes it.)
+    let until = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&log).unwrap().contains(": UPDATE") && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let _ = node.kill();
     let _ = node.wait();
     let log = std::fs::read_to_string(&log).unwrap();
