@@ -28,6 +28,7 @@ export const RIGHTS = [
   ['INDEX', 'add and drop indexes'],
   ['REFERENCES', 'point foreign keys at it'],
   ['CREATE TEMPORARY TABLES', 'make temporary tables'],
+  ['TRIGGER', 'make triggers'],
   ['CREATE USER', 'administer accounts, roles and row policies'],
   ['GRANT OPTION', 'give these rights to others'],
 ];

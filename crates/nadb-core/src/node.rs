@@ -37,6 +37,9 @@ struct Peer {
     bound_until: Micros,
     echoed: Micros,
     proven: Proven,
+    /// The marks (FEATURE_*) of its last successful answer of this term, over
+    /// the link there is now; 0: none yet.
+    features: u64,
 }
 
 /// What a voter's successful answers of this term say of its version.
@@ -436,6 +439,7 @@ impl Node {
                 // version goes with the link.)
                 if let Some(p) = self.peers.get_mut(&peer) {
                     p.proven = Proven::Unknown;
+                    p.features = 0;
                 }
             }
             Input::Write { req, payload, level } => self.on_write(req, payload, level),
@@ -820,6 +824,15 @@ impl Node {
         v
     }
 
+    /// The other data nodes that have not shown `feature` to this leader, over
+    /// the link there is now: one that is down is among them. (A witness never
+    /// leads: it is not asked.)
+    pub fn lacking(&self, feature: u64) -> Vec<NodeId> {
+        let mut v: Vec<NodeId> = self.peers.iter().filter(|(id, p)| self.kind_of(**id) == NodeKind::Data && p.features & feature == 0).map(|(id, _)| *id).collect();
+        v.sort_unstable();
+        v
+    }
+
     /// Has a majority echoed an Append sent at `since` or later, in this
     /// term? (A read-index round: start one with `round`.)
     pub fn confirmed(&self, since: Micros) -> bool {
@@ -940,7 +953,7 @@ impl Node {
         self.peers = self
             .others()
             .into_iter()
-            .map(|p| (p, Peer { next, probing: true, paused: false, match_received: 0, match_flushed: 0, last_heard: self.now, snap_sent_at: None, bound_until: 0, echoed: 0, proven: Proven::Unknown, floor: 0 }))
+            .map(|p| (p, Peer { next, probing: true, paused: false, match_received: 0, match_flushed: 0, last_heard: self.now, snap_sent_at: None, bound_until: 0, echoed: 0, proven: Proven::Unknown, features: 0, floor: 0 }))
             .collect();
         // A no-op in our term lets earlier entries commit (Raft §5.4.2).
         self.term_start = self.local_append(Vec::new());
@@ -961,7 +974,7 @@ impl Node {
         }
         let next = self.last_index() + 1;
         let Some(p) = self.peers.get_mut(&id) else { return };
-        *p = Peer { next, probing: true, paused: false, match_received: 0, match_flushed: 0, last_heard: 0, snap_sent_at: None, floor: next, bound_until: 0, echoed: 0, proven: Proven::Unknown };
+        *p = Peer { next, probing: true, paused: false, match_received: 0, match_flushed: 0, last_heard: 0, snap_sent_at: None, floor: next, bound_until: 0, echoed: 0, proven: Proven::Unknown, features: 0 };
         self.rebuilding.insert(id, (start, next));
         self.local_append(Vec::new());
         for p in self.others() {
@@ -1541,6 +1554,7 @@ impl Node {
         if success {
             let voter = self.kind_of(from) == NodeKind::Data || self.kind_of(from) == NodeKind::Witness;
             if let (true, Some(p)) = (voter, self.peers.get_mut(&from)) {
+                p.features = if rejected & MARK == 0 { 0 } else { rejected & !(MARK | PROMISE_BITS) };
                 if rejected & MARK == 0 {
                     p.proven = Proven::Old;
                 } else {

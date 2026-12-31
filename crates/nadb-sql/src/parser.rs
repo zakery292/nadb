@@ -1354,6 +1354,10 @@ impl<'a> Parser<'a> {
             let like = like(self)?;
             return Ok(Show::Tables { db, like, full });
         }
+        if self.eat_kw("TRIGGERS") {
+            let db = if self.eat_kw("FROM") || self.eat_kw("IN") { Some(self.ident()?) } else { None };
+            return Ok(Show::Triggers { db, like: like(self)? });
+        }
         if self.eat_kw("COLUMNS") || self.eat_kw("FIELDS") {
             if !(self.eat_kw("FROM") || self.eat_kw("IN")) {
                 return self.err("expected FROM");
@@ -1378,6 +1382,11 @@ impl<'a> Parser<'a> {
             self.bump();
             self.bump();
             return Ok(Show::CreateView(self.table_ref(false)?));
+        }
+        if crate::triggers::OPEN && self.is_kw("CREATE") && self.is_kw_at(1, "TRIGGER") {
+            self.bump();
+            self.bump();
+            return Ok(Show::CreateTrigger(self.table_name()?));
         }
         if self.is_kw("CREATE") && self.is_kw_at(1, "TABLE") {
             self.bump();
@@ -1446,16 +1455,34 @@ impl<'a> Parser<'a> {
             // (Read as one statement, and not run yet. If it cannot be read,
             // nothing behind it is taken for statements.)
             let at = self.p;
-            if self.create_trigger().is_err() || !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
-                self.p = at;
-                while *self.peek() != Tok::End {
-                    self.bump();
-                }
-            }
+            let read = self.create_trigger();
+            let whole = matches!(self.peek(), Tok::Sym(";") | Tok::End);
             (self.rows, self.three, self.told_db) = (0, false, false);
-            Stmt::Other("CREATE".into())
+            if crate::triggers::OPEN {
+                let t = read?;
+                if !whole {
+                    return self.err("expected the end of the statement");
+                }
+                Stmt::CreateTrigger(Box::new(t))
+            } else {
+                if read.is_err() || !whole {
+                    self.p = at;
+                    while *self.peek() != Tok::End {
+                        self.bump();
+                    }
+                }
+                Stmt::Other("CREATE".into())
+            }
         } else if (self.is_kw("CREATE") || self.is_kw("ALTER")) && self.view_next() {
             Stmt::CreateView(self.create_view()?)
+        } else if crate::triggers::OPEN && self.is_kw("DROP") && self.is_kw_at(1, "TRIGGER") {
+            self.bump();
+            self.bump();
+            let if_exists = self.eat_kw("IF");
+            if if_exists {
+                self.expect_kw("EXISTS")?;
+            }
+            Stmt::DropTrigger { name: self.table_name()?, if_exists }
         } else if self.is_kw("DROP") && self.is_kw_at(1, "VIEW") {
             self.bump();
             self.bump();
