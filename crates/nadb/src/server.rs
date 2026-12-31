@@ -328,7 +328,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     if store.checkpoint() > 0 {
         eprintln!("nadb: store checkpoint at index {} ({} tables); replaying the log above it", store.checkpoint(), store.stats().tables);
     }
-    crate::steps::old_files(&store, opts.dir.join("store"));
+    let mut old_files = crate::steps::old_files(&store, opts.dir.join("store"));
     // Two threads: flushes never wait behind a long compaction (a waiting
     // flush lets the live memtable grow without bound during a big load).
     let mut job_txs = Vec::new();
@@ -741,6 +741,8 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             Some(Ev::SnapFetched { index, result }) => match result {
                 Ok((at, term)) if node.wants_copy(at, term, store.applied()) => {
+                    // (It works in the folder that is to go.)
+                    old_files.stop();
                     install = Some(Install::Draining { index: at, term });
                 }
                 Ok((at, _)) => {
@@ -760,6 +762,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 crate::snapshot::swap(&opts.dir).unwrap_or_else(|e| die(&format!("snapshot swap: {}", e)));
                 store = Store::open(&opts.dir.join("store"), crate::order::options()).unwrap_or_else(|e| die(&format!("store after snapshot: {}", e)));
                 assert_eq!(store.checkpoint(), index, "installed store is not at the snapshot");
+                old_files = crate::steps::old_files(&store, opts.dir.join("store"));
                 tables_at = index;
                 terms = crate::rules::Terms::from(Some(term));
                 crate::snapshot::settled(&opts.dir, false).unwrap_or_else(|e| die(&format!("after a snapshot: {}", e)));
@@ -2332,7 +2335,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
         }
         if let Some(Install::Draining { index, term }) = install {
-            if !store.busy() {
+            if !store.busy() && old_files.ended() {
                 send_disk(&disk_tx, DiskOp::Install(index, term));
                 install = Some(Install::Committing);
             }

@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::cmp::Ordering as Cmp;
 use std::fs;
 use std::path::PathBuf;
 
@@ -13,7 +13,17 @@ fn folder(name: &str) -> PathBuf {
     d
 }
 
+static GO: AtomicBool = AtomicBool::new(false);
+
 const NONE: Pace = Pace { piece: 40_000, rest: 0, least: Duration::ZERO };
+
+/// (`steps` is one for all: these tests take turns.)
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn all_of(dir: &Path, tables: Vec<Weak<Table>>, say: impl FnMut(&steps::Step)) {
+    let sizes = begin(&tables);
+    work_out(dir, tables, sizes, NONE, &GO, say);
+}
 
 /// Make table `id` what nadb 0.1.2 would have written: without the bits.
 fn as_0_1_2(dir: &Path, id: u64) {
@@ -66,7 +76,7 @@ fn all_reads(t: &Arc<Table>, list: &[Rec], what: &str) {
     for &at in &vers {
         let mut spot = None;
         for k in &keys {
-            let i = list.partition_point(|r| order(&r.key, r.ver, k, at) == Ordering::Less);
+            let i = list.partition_point(|r| order(&r.key, r.ver, k, at) == Cmp::Less);
             let want = list.get(i).filter(|r| r.key == *k);
             same(t.get(k, at).map(|(ver, val)| Rec { key: k.clone(), ver, val }), want, "get", k, at);
             assert!(t.get_on(k, at, &mut spot) == want.map(|r| r.val.clone()), "{what}: get_on of {:?} at {at}", String::from_utf8_lossy(k));
@@ -98,10 +108,10 @@ fn all_reads(t: &Arc<Table>, list: &[Rec], what: &str) {
         let mut c = Keys::new(&tables, b"");
         c.next(&mut key);
         c.goto(k, 0);
-        let i = list.partition_point(|r| order(&r.key, r.ver, k, 0) == Ordering::Less);
+        let i = list.partition_point(|r| order(&r.key, r.ver, k, 0) == Cmp::Less);
         let mut found = None;
         while let Some((v, _)) = c.next(&mut key) {
-            if order(&key, v, k, 0) != Ordering::Less {
+            if order(&key, v, k, 0) != Cmp::Less {
                 found = Some((key.clone(), v));
                 break;
             }
@@ -122,7 +132,7 @@ fn in_every_form(dir: &Path, id: u64, list: &[Rec]) {
     let t = Arc::new(open_table(&dir.into(), id).unwrap());
     assert!(!t.parts_known());
     all_reads(&t, list, "old file");
-    assert!(one(dir, &t, NONE, &mut |_| ()).unwrap());
+    assert!(one(dir, &t, NONE, &GO, &mut |_| ()).ok().unwrap());
     assert_eq!(t.bits(), own, "worked out as they were written");
     all_reads(&t, list, "old file, worked out");
     let t = Arc::new(open_table(&dir.into(), id).unwrap());
@@ -194,7 +204,7 @@ fn a_row_with_a_block_of_its_own_is_one_read() {
     as_0_1_2(&d, 1);
     let t = Arc::new(open_table(&d.as_path().into(), 1).unwrap());
     assert_eq!(n(&t), (399, 133, 399));
-    one(&d, &t, NONE, &mut |_| ()).unwrap();
+    one(&d, &t, NONE, &GO, &mut |_| ()).ok().unwrap();
     assert_eq!(n(&t), (200, 67, 200));
     fs::remove_dir_all(d).unwrap();
 }
@@ -211,7 +221,7 @@ fn what_does_not_fit_the_table_is_as_none() {
     };
     let known = |id: u64| open_table(&d.as_path().into(), id).unwrap().parts_known();
     let t = table(1, &list);
-    one(&d, &t, NONE, &mut |_| ()).unwrap();
+    one(&d, &t, NONE, &GO, &mut |_| ()).ok().unwrap();
     let own = d.join(name(1));
     let good = fs::read(&own).unwrap();
     assert!(known(1));
@@ -248,6 +258,7 @@ fn what_does_not_fit_the_table_is_as_none() {
 
 #[test]
 fn it_goes_with_its_table() {
+    let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
     let d = folder("goes");
     let opts = || Options { mem_limit: 1, history: 0, ..Default::default() };
     let mut s = Store::open(&d, opts()).unwrap();
@@ -273,7 +284,7 @@ fn it_goes_with_its_table() {
     let todo = s.without_parts();
     assert_eq!(todo.len(), ids.len());
     let mut last = None;
-    work_out(&d, todo, NONE, |st| last = Some(st.clone()));
+    all_of(&d, todo, |st| last = Some(st.clone()));
     let st = last.unwrap();
     assert!(st.over && st.failed.is_none() && st.files == ids.len() as u64 && st.bytes == st.of_bytes && st.part() == 1000, "{st:?}");
     assert_eq!(beside().len(), ids.len());
@@ -297,6 +308,7 @@ fn it_goes_with_its_table() {
 
 #[test]
 fn a_damaged_block_is_told_and_the_rest_goes_on() {
+    let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
     let d = folder("bad");
     let mut r = Rng(4);
     let list: Vec<Rec> = (0..9).map(|i| rec(&format!("{i}"), 1, Some(r.bytes(17_000)))).collect();
@@ -310,11 +322,145 @@ fn a_damaged_block_is_told_and_the_rest_goes_on() {
     b[60_000] ^= 1;
     fs::write(&p, b).unwrap();
     let mut last = None;
-    work_out(&d, tables.iter().map(Arc::downgrade).collect(), NONE, |s| last = Some(s.clone()));
+    all_of(&d, tables.iter().map(Arc::downgrade).collect(), |s| last = Some(s.clone()));
     let s = last.unwrap();
     assert!(s.over && s.files == 2 && s.of_files == 3 && s.bytes < s.of_bytes, "{s:?}");
     assert!(s.failed.as_ref().unwrap().starts_with("000002.sst: block 3: "), "{s:?}");
-    assert!(s.failed.unwrap().contains("DAMAGED") && !why("x", &io::Error::other("no space")).contains("DAMAGED"));
+    assert!(s.failed.unwrap().contains("DAMAGED") && s.serious && s.errors == 1);
     assert_eq!(tables.iter().map(|t| t.parts_known()).collect::<Vec<_>>(), [true, false, true]);
+    fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn a_table_that_cannot_be_read_is_not_as_a_note_that_cannot_be_written() {
+    let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+    let d = folder("kinds");
+    let mut r = Rng(6);
+    let list: Vec<Rec> = (0..9).map(|i| rec(&format!("{i}"), 1, Some(r.bytes(17_000)))).collect();
+    let table = |id: u64| {
+        write_table(&d, id, list.iter().cloned()).unwrap();
+        as_0_1_2(&d, id);
+        Arc::new(open_table(&d.as_path().into(), id).unwrap())
+    };
+    let (no_note, cut) = (table(1), table(2));
+    let run = |t: &Arc<Table>| {
+        let mut last = None;
+        all_of(&d, vec![Arc::downgrade(t)], |s| last = Some(s.clone()));
+        last.unwrap()
+    };
+    // Its name is taken by a folder: the note cannot be written.
+    fs::create_dir(d.join("000001.apart.tmp")).unwrap();
+    let s = run(&no_note);
+    let said = s.failed.unwrap();
+    assert!(!s.serious && said.contains("could not be written") && said.contains("works as before"), "{said}");
+    assert!(no_note.parts_known(), "known all the same");
+    // The end of the file is not there: an error of the read, not damage.
+    fs::OpenOptions::new().write(true).open(table_path(&d, 2)).unwrap().set_len(50_000).unwrap();
+    let s = run(&cut);
+    let said = s.failed.unwrap();
+    assert!(s.serious && said.contains("could not READ") && said.contains("stops the node") && !said.contains("works as before"), "{said}");
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A folder with a store whose tables are all as from 0.1.2.
+fn old_store(d: &Path) {
+    let mut s = Store::open(d, Options { mem_limit: 1, history: 1 << 40, max_tables: 100, ..Default::default() }).unwrap();
+    for v in 1..=6u64 {
+        for k in 0..4u8 {
+            s.write(vec![k], v, Some(vec![v as u8; 17_000]));
+        }
+        s.set_applied(v);
+        s.run_jobs_now().unwrap();
+    }
+    let ids: Vec<u64> = s.all_tables().map(|t| t.id).collect();
+    drop(s);
+    ids.iter().for_each(|id| as_0_1_2(d, *id));
+}
+
+#[test]
+fn a_store_that_goes_while_it_is_worked_on() {
+    let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+    let d = folder("swap");
+    let (live, old, next) = (d.join("store"), d.join("store.old"), d.join("store.incoming"));
+    old_store(&d.join("one"));
+    let copy = |to: &Path| {
+        fs::create_dir(to).unwrap();
+        fs::read_dir(d.join("one")).unwrap().for_each(|f| { fs::copy(f.as_ref().unwrap().path(), to.join(f.unwrap().file_name())).unwrap(); });
+    };
+    let pace = Pace { piece: 1, rest: 1, least: Duration::from_micros(50) };
+    copy(&live);
+    let mut s = Store::open(&live, Options::default()).unwrap();
+    let (mut early, said) = (0, Arc::new(std::sync::Mutex::new(Vec::new())));
+    for round in 0..400u64 {
+        copy(&next);
+        let todo = s.without_parts();
+        assert!(!todo.is_empty());
+        let to = said.clone();
+        let work = start(&live, todo, pace, || (), move |s| to.lock().unwrap().extend(s.failed.clone())).unwrap();
+        std::thread::sleep(Duration::from_micros(round * 37 % 4_000));
+        work.stop();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !work.ended() {
+            assert!(Instant::now() < until, "it does not stop");
+            std::thread::yield_now();
+        }
+        early += usize::from(steps::list().iter().all(|s| s.name != STEP));
+        fs::rename(&live, &old).unwrap();
+        fs::rename(&next, &live).unwrap();
+        s = Store::open(&live, Options::default()).unwrap_or_else(|e| panic!("round {round}: {e}"));
+        let left: Vec<_> = fs::read_dir(&live).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).filter(|n| n.contains(ENDING)).collect();
+        assert!(left.is_empty(), "round {round}: {left:?}");
+        fs::remove_dir_all(&old).unwrap();
+    }
+    assert!(early > 100, "{early} times before it was done");
+    assert!(said.lock().unwrap().is_empty(), "{:?}", said.lock().unwrap());
+    // A store without old files: what was said of the one before goes.
+    begin(&s.without_parts());
+    assert!(start(&live, Vec::new(), pace, || (), |_| ()).unwrap().ended() && steps::list().iter().all(|s| s.name != STEP));
+    fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn a_long_rest_ends_when_it_is_stopped() {
+    let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+    let d = folder("rest");
+    old_store(&d);
+    let s = Store::open(&d, Options::default()).unwrap();
+    let told = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let to = told.clone();
+    let work = start(&d, s.without_parts(), Pace { piece: 1, rest: 1, least: Duration::from_secs(5) }, || (), move |_| { to.fetch_add(1, Ordering::Relaxed); }).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!work.ended());
+    let t = Instant::now();
+    work.stop();
+    while !work.ended() {
+        assert!(t.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(told.load(Ordering::Relaxed), 2, "its beginning and one piece, none after the stop");
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// Names that another takes away while the store is opened.
+#[test]
+fn a_leftover_that_goes_by_itself_is_no_error() {
+    let d = folder("race");
+    drop(Store::open(&d, Options::default()).unwrap());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                for i in 0..20 {
+                    let (tmp, to) = (d.join(format!("0009{i:02}.apart.tmp")), d.join(format!("0009{i:02}.apart")));
+                    let _ = fs::write(&tmp, "x");
+                    let _ = fs::rename(&tmp, &to);
+                    let _ = fs::remove_file(&to);
+                }
+            }
+        });
+        let bad = (0..1500).find_map(|n| Store::open(&d, Options::default()).err().map(|e| format!("open {n}: {e}")));
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(bad, None);
+    });
     fs::remove_dir_all(d).unwrap();
 }

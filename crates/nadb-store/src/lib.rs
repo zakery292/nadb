@@ -1459,12 +1459,14 @@ impl Store {
         // if it is the manifest that is wrong, it may be all there is: it
         // goes aside, until a later checkpoint is on the disk.
         let mut aside = Vec::new();
+        // (Not there any more is as good as removed.)
+        let gone = |r: io::Result<()>| if r.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) { Ok(()) } else { r };
         for ent in fs::read_dir(dir)? {
             let name = ent?.file_name().to_string_lossy().into_owned();
             if name.ends_with(".tmp") {
-                disk::remove_file(&dir.join(&name))?; // (never finished)
+                gone(disk::remove_file(&dir.join(&name)))?; // (never finished)
             } else if name.ends_with(apart::ENDING) && !beside.contains(&name) {
-                disk::remove_file(&dir.join(&name))?;
+                gone(disk::remove_file(&dir.join(&name)))?;
             } else if name.strip_suffix(".sst").and_then(|n| n.parse::<u64>().ok()).is_some_and(|id| !named.contains(&id)) {
                 aside.push(name);
             }
