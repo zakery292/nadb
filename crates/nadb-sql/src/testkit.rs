@@ -398,3 +398,23 @@ mod primary_index_metadata_tests {
         }
     }
 }
+
+#[test]
+fn expressions_observe_stop_and_deadline_without_another_disk_read() {
+    let db = Db::new();
+    let cat = db.cat();
+    let Stmt::Select(sel) = Db::stmt("SELECT LENGTH(REPEAT('a', 40))") else { panic!() };
+    let mut ctx = Ctx::new(NOW, 42);
+    let run = |ctx: &mut Ctx| crate::query::select(&sel, &cat, &db, ctx, &db.s).err();
+    ctx.more.stop = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+    assert_eq!(run(&mut ctx).as_deref(), Some("Query execution was interrupted"));
+    ctx.more.stop = None;
+    ctx.more.due = Some(std::time::Instant::now());
+    assert!(run(&mut ctx).is_some_and(|e| e.contains("time exceeded")));
+    let Stmt::Show(sh) = Db::stmt("SHOW TABLES WHERE LENGTH(REPEAT('a', 40))") else { panic!() };
+    let show = |ctx: &mut Ctx| crate::query::show_with_context(&sh, &cat, &db, &db.s, ctx).err();
+    assert!(show(&mut ctx).is_some_and(|e| e.contains("time exceeded")));
+    ctx.more.due = None;
+    ctx.more.stop = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+    assert_eq!(show(&mut ctx).as_deref(), Some("Query execution was interrupted"));
+}

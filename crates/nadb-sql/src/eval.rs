@@ -800,7 +800,12 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
         Expr::Binary(_, a, b) => col(a) || col(b),
         Expr::Unary(_, a) | Expr::Cast { e: a, .. } | Expr::Json { e: a, .. } | Expr::Is { e: a, .. } => col(a),
         Expr::In { e: a, .. } | Expr::Between { e: a, .. } | Expr::Like { e: a, .. } => col(a),
-        Expr::Func(_, args) => args.first().is_some_and(col),
+        // A single row can evaluate many functions without another
+        // block read. Include special forms and cached text values.
+        Expr::Func(_, args) => {
+            ctx.more.go_on()?;
+            args.first().is_some_and(col)
+        },
         _ => false,
     };
     if plain || ctx.more.serial == 0 {

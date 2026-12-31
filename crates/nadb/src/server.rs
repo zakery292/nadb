@@ -1625,7 +1625,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Stmt::Select(sel) => nadb_sql::query::select_limited(sel, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
-                            Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &rd, &session).map(|mut r| {
+                            Stmt::Show(sh) => nadb_sql::query::show_with_context(sh, &cat, &rd, &session, &mut ctx).map(|mut r| {
                                 // (A list that MySQL SELECTs: sql_select_limit cuts it too.)
                                 if !matches!(sh, nadb_sql::ast::Show::CreateTable(_) | nadb_sql::ast::Show::CreateView(_) | nadb_sql::ast::Show::CreateTrigger(_) | nadb_sql::ast::Show::CreateDatabase { .. }) {
                                     r.rows.truncate(session.select_limit.map_or(usize::MAX, |n| n as usize));

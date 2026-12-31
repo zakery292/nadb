@@ -6325,6 +6325,7 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
         let mut groups = Groups::default();
         let mut row: Row = vec![Some(Vec::new().into())];
         let mut one = |at: u64, v: &[u8]| -> Result<(), String> {
+            ctx.more.go_on()?;
             if !pick.passes(v)? {
                 return Ok(());
             }
@@ -10592,6 +10593,11 @@ fn answers(show: &Show) -> Option<&'static str> {
 }
 
 pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Result<ResultSet, String> {
+    show_with_context(sh, cat, rd, s, &mut Ctx::default())
+}
+
+/// SHOW WHERE is an expression too. Keep the request's stop and deadline.
+pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session, ctx: &mut Ctx) -> Result<ResultSet, String> {
     // (That it may ask was checked: access.rs. What is listed is what it may see.)
     let sees = |full: &str| s.access.as_ref().is_none_or(|a| full.split_once('.').is_some_and(|(d, t)| a.sees(d, t)));
     let rights = |t: &TableDef, c: &str| match (&s.access, t.name.split_once('.')) {
@@ -10741,7 +10747,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
             simple(&["Variable_name", "Value"], rows)
         }
         Show::Only { show, keep } => {
-            let mut rs = show_stmt(show, cat, rd, s)?;
+            let mut rs = show_with_context(show, cat, rd, s, ctx)?;
             let names: Vec<String> = rs.columns.iter().map(|c| c.name.clone()).collect();
             // With no row, the condition is still looked at: an unknown column
             // is an error then too.
@@ -10757,10 +10763,11 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
                 });
                 bad.map_or(Ok(()), Err)?;
             }
-            let test = |r: &[Value]| -> Result<bool, String> {
+            let mut test = |r: &[Value]| -> Result<bool, String> {
+                ctx.more.go_on()?;
                 match keep {
                     Keep::Like(p) => Ok(r[0].to_text().is_some_and(|n| like_match(&Some(p.clone()), &n))),
-                    Keep::Where(e) => eval(e, &|_, n| names.iter().position(|x| x.eq_ignore_ascii_case(n)).map(|i| r[i].clone()), &mut Ctx::default()).map(|v| truthy(&v)),
+                    Keep::Where(e) => eval(e, &|_, n| names.iter().position(|x| x.eq_ignore_ascii_case(n)).map(|i| r[i].clone()), ctx).map(|v| truthy(&v)),
                 }
             };
             if rs.rows.is_empty() {

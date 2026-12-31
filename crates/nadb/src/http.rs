@@ -213,7 +213,7 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
             *left = 0;
             let Ok(body) = String::from_utf8(body) else { return w.json(400, r#"{"ok":false,"error":"statement","detail":"the body is not UTF-8"}"#) };
             if path != "/api/access" {
-                let (status, result) = crate::console_sql::request(ev, &who, born, ip, received, &body, path == "/api/sql/stop");
+                let (status, result) = crate::console_sql::request(stream, ev, &who, born, ip, received, &body, path == "/api/sql/stop");
                 return w.json(status, &result);
             }
             return match crate::console::run(door, &who.who, &born, ip, &body) {

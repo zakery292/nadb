@@ -113,7 +113,16 @@ impl Extra {
         if self.rare.insert_id == 0 || std::mem::replace(&mut self.kept().id_used, true) { 0 } else { self.rare.insert_id }
     }
     /// An error once nobody waits for the answer any more.
+    #[inline]
     pub fn go_on(&self) -> Result<(), String> {
+        if self.stop.is_none() && self.due.is_none() {
+            return Ok(());
+        }
+        self.check_limits()
+    }
+
+    #[inline(never)]
+    fn check_limits(&self) -> Result<(), String> {
         if self.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err("Query execution was interrupted".into());
         }
