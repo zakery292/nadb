@@ -3994,6 +3994,25 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(ask("SELECT (SELECT SUM(c.g) FROM d LIMIT 1) FROM c", false).unwrap(), ["4"]);
         assert_eq!(ask("SELECT name, (SELECT SUM(c.g) FROM d LIMIT 1) FROM c", true).unwrap(), ["a,4"]);
         assert_eq!(ask("SELECT name, COUNT(*) FROM c", true).unwrap(), ["a,3"]);
+        // DISTINCT ordered by what is not selected, as WordPress reads its terms
+        // (benchmark B): refused with the mode; without it the first row of the
+        // doubles decides. What MySQL 9.7.4 gave.
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, n VARCHAR(9))").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,1,9,'z'),(2,2,5,'m'),(3,1,1,'a'),(4,3,4,'k'),(5,2,7,'y'),(6,NULL,3,'c'),(7,NULL,8,'x')").unwrap();
+        for (sql, rows) in [
+            ("SELECT DISTINCT a FROM t ORDER BY b", &["NULL", "3", "2", "1"][..]),
+            ("SELECT DISTINCT a FROM t ORDER BY b DESC", &["1", "2", "3", "NULL"]),
+            ("SELECT DISTINCT a FROM t ORDER BY n LIMIT 2", &["NULL", "3"]),
+            ("SELECT DISTINCT a, b > 4 FROM t ORDER BY b + id DESC", &["NULL,1", "1,1", "NULL,0", "3,0", "2,1", "1,0"]),
+            ("SELECT DISTINCT a FROM t GROUP BY a, b ORDER BY b", &["NULL", "3", "2", "1"]),
+            ("SELECT DISTINCT t.a FROM t JOIN t u ON u.id = t.id ORDER BY u.b", &["NULL", "3", "2", "1"]),
+            ("SELECT DISTINCT t.a, u.a FROM t JOIN t u ON u.id = t.id WHERE u.id IN (1, 2, 3) ORDER BY t.n", &["2,2", "1,1"]),
+            ("SELECT * FROM (SELECT DISTINCT a FROM t ORDER BY b LIMIT 3) q", &["NULL", "3", "2"]),
+        ] {
+            assert_eq!(ask(sql, true).unwrap(), rows, "{sql}");
+            assert!(ask(sql, false).unwrap_err().ends_with("this is incompatible with DISTINCT"), "{sql}");
+        }
+        assert!(ask("SELECT DISTINCT a FROM t ORDER BY nope", true).unwrap_err().starts_with("Unknown column 'nope'"));
         assert_eq!(ask("SELECT (SELECT SUM(c.id) OVER () FROM d LIMIT 1) FROM c ORDER BY 1", false).unwrap().len(), 3);
     }
 

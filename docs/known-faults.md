@@ -131,6 +131,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   `compat/receipts`.
 - **`nadb restore` does not make a view with a dot in its name again.** The import says so (`already exists`, NOT at parity) and ends with an error; the
   tables are restored. Make the view by hand. 0.1.3 refused such views. Found 31 December 2026.
+- **0.1.3 refuses `SELECT DISTINCT a ... ORDER BY b` (3065) also where `ONLY_FULL_GROUP_BY` is off.** WordPress sends that when it reads categories
+  and tags. Repaired from 0.1.4. [The comparison that found it](../compat/receipts/application-comparison/README.md), 31 December 2026.
 
 ## Limits
 

@@ -2,3 +2,7 @@ NADB (Not Another Database)
 Copyright 2026 Zakery Mattei-Lawson
 
 Licensed under the Apache License, Version 2.0: see LICENSE.
+
+compat/receipts/application-comparison holds SQL, tables and demo rows recorded
+from WordPress and OpenCart (GPL; their licences are in that folder). It is test
+data, and no part of the NADB program or its packages.

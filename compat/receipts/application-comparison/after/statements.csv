@@ -1,0 +1,605 @@
+application,line,phase,operation,result,MySQL error,NADB error,MySQL rows,NADB rows,target state equal,captured SQL
+wordpress,1,options,SHOW,match,,,4,4,,SHOW FULL COLUMNS FROM `wp_options`
+wordpress,2,options,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'siteurl' LIMIT 1
+wordpress,3,options,INSERT,match,,,1,1,True,"INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('siteurl', 'https://example.test', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+wordpress,4,options,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'home' LIMIT 1
+wordpress,5,options,INSERT,match,,,1,1,True,"INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('home', 'https://example.test', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+wordpress,6,options,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'blog_charset' LIMIT 1
+wordpress,7,options,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'blogname' LIMIT 1
+wordpress,8,options,INSERT,match,,,1,1,True,"INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('blogname', 'Shop&#039;s journal', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+wordpress,9,options,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'blogdescription' LIMIT 1
+wordpress,10,options,INSERT,match,,,1,1,True,"INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('blogdescription', 'News', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+wordpress,11,options,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'posts_per_page' LIMIT 1
+wordpress,12,options,INSERT,match,,,1,1,True,"INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('posts_per_page', '10', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+wordpress,13,options,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'timezone_string' LIMIT 1
+wordpress,14,options,INSERT,match,,,1,1,True,"INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('timezone_string', 'UTC', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+wordpress,15,options,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'default_category' LIMIT 1
+wordpress,16,options,INSERT,match,,,1,1,True,"INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('default_category', '1', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+wordpress,17,options,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'blogdescription' LIMIT 1
+wordpress,18,options,SELECT,match,,,1,1,,SELECT autoload FROM wp_options WHERE option_name = 'blogdescription' LIMIT 1
+wordpress,19,options,UPDATE,match,,,1,1,True,UPDATE `wp_options` SET `option_value` = 'Field notes' WHERE `option_name` = 'blogdescription'
+wordpress,20,options,SELECT,match,,,1,1,,SELECT autoload FROM wp_options WHERE option_name = 'blogdescription'
+wordpress,21,options,DELETE,match,,,1,1,True,DELETE FROM `wp_options` WHERE `option_name` = 'blogdescription'
+wordpress,22,taxonomy,SELECT,match,,,0,0,,"SELECT  t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id
+			 WHERE tt.taxonomy IN ('category') AND t.name IN ('Field notes') AND tt.parent = '0'
+			 ORDER BY t.name ASC
+			 "
+wordpress,23,taxonomy,SELECT,match,,,0,0,,"SELECT  t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id
+			 WHERE t.slug IN ('field-notes')
+			 ORDER BY t.term_id ASC
+			 LIMIT 1"
+wordpress,24,taxonomy,SELECT,match,,,0,0,,"SELECT  t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id
+			 WHERE t.name IN ('field-notes')
+			 ORDER BY t.term_id ASC
+			 LIMIT 1"
+wordpress,25,taxonomy,SHOW,match,,,4,4,,SHOW FULL COLUMNS FROM `wp_terms`
+wordpress,26,taxonomy,INSERT,match,,,1,1,True,"INSERT INTO `wp_terms` (`name`, `slug`, `term_group`) VALUES ('Field notes', 'field-notes', 0)"
+wordpress,27,taxonomy,SELECT,match,,,0,0,,SELECT tt.term_taxonomy_id FROM wp_term_taxonomy AS tt INNER JOIN wp_terms AS t ON tt.term_id = t.term_id WHERE tt.taxonomy = 'category' AND t.term_id = 1
+wordpress,28,taxonomy,SHOW,match,,,6,6,,SHOW FULL COLUMNS FROM `wp_term_taxonomy`
+wordpress,29,taxonomy,INSERT,match,,,1,1,True,"INSERT INTO `wp_term_taxonomy` (`term_id`, `taxonomy`, `description`, `parent`, `count`) VALUES (1, 'category', '', 0, 0)"
+wordpress,30,taxonomy,SELECT,match,,,0,0,,"SELECT t.term_id, t.slug, tt.term_taxonomy_id, tt.taxonomy FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON ( tt.term_id = t.term_id ) WHERE t.slug = 'field-notes' AND tt.parent = 0 AND tt.taxonomy = 'category' AND t.term_id < 1 AND tt.term_taxonomy_id != 1"
+wordpress,31,taxonomy,SELECT,match,,,0,0,,SELECT autoload FROM wp_options WHERE option_name = 'category_children'
+wordpress,32,taxonomy,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'category_children' LIMIT 1
+wordpress,33,taxonomy,SELECT,match,,,1,1,,"SELECT  t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id
+			 WHERE tt.taxonomy IN ('category')
+			 ORDER BY t.term_id ASC
+			 "
+wordpress,34,taxonomy,SELECT,match,,,1,1,,"SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (1)"
+wordpress,35,taxonomy,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'category_children' LIMIT 1
+wordpress,36,taxonomy,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'category_children' LIMIT 1
+wordpress,37,taxonomy,INSERT,match,,,1,1,True,"INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('category_children', 'a:0:{}', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+wordpress,38,taxonomy,SELECT,match,,,0,0,,"SELECT  t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id
+			 WHERE tt.taxonomy IN ('category') AND t.name IN ('News') AND tt.parent = '0'
+			 ORDER BY t.name ASC
+			 "
+wordpress,39,taxonomy,SELECT,match,,,0,0,,"SELECT  t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id
+			 WHERE t.slug IN ('news')
+			 ORDER BY t.term_id ASC
+			 LIMIT 1"
+wordpress,40,taxonomy,SELECT,match,,,0,0,,"SELECT  t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id
+			 WHERE t.name IN ('news')
+			 ORDER BY t.term_id ASC
+			 LIMIT 1"
+wordpress,41,taxonomy,INSERT,match,,,1,1,True,"INSERT INTO `wp_terms` (`name`, `slug`, `term_group`) VALUES ('News', 'news', 0)"
+wordpress,42,taxonomy,SELECT,match,,,0,0,,SELECT tt.term_taxonomy_id FROM wp_term_taxonomy AS tt INNER JOIN wp_terms AS t ON tt.term_id = t.term_id WHERE tt.taxonomy = 'category' AND t.term_id = 2
+wordpress,43,taxonomy,INSERT,match,,,1,1,True,"INSERT INTO `wp_term_taxonomy` (`term_id`, `taxonomy`, `description`, `parent`, `count`) VALUES (2, 'category', '', 0, 0)"
+wordpress,44,taxonomy,SELECT,match,,,0,0,,"SELECT t.term_id, t.slug, tt.term_taxonomy_id, tt.taxonomy FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON ( tt.term_id = t.term_id ) WHERE t.slug = 'news' AND tt.parent = 0 AND tt.taxonomy = 'category' AND t.term_id < 2 AND tt.term_taxonomy_id != 2"
+wordpress,45,taxonomy,SELECT,match,,,1,1,,SELECT autoload FROM wp_options WHERE option_name = 'category_children'
+wordpress,46,taxonomy,DELETE,match,,,1,1,True,DELETE FROM `wp_options` WHERE `option_name` = 'category_children'
+wordpress,47,taxonomy,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'category_children' LIMIT 1
+wordpress,48,taxonomy,SELECT,match,,,2,2,,"SELECT  t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id
+			 WHERE tt.taxonomy IN ('category')
+			 ORDER BY t.term_id ASC
+			 "
+wordpress,49,taxonomy,SELECT,match,,,1,1,,"SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (2)"
+wordpress,50,taxonomy,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'category_children' LIMIT 1
+wordpress,51,taxonomy,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'category_children' LIMIT 1
+wordpress,52,taxonomy,INSERT,match,,,1,1,True,"INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('category_children', 'a:0:{}', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+wordpress,53,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1
+wordpress,54,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1
+wordpress,55,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'timezone_string' LIMIT 1
+wordpress,56,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'default_comment_status' LIMIT 1
+wordpress,57,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'default_ping_status' LIMIT 1
+wordpress,58,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1
+wordpress,59,post,SELECT,match,,,0,0,,"SELECT   wp_posts.*
+					 FROM wp_posts 
+					 WHERE 1=1  AND wp_posts.post_name = 'first-sensor' AND wp_posts.ID NOT IN (0) AND wp_posts.post_type IN ('post', 'page', 'attachment') AND ((wp_posts.post_status = 'trash'))
+					 
+					 ORDER BY wp_posts.post_date DESC
+					 "
+wordpress,60,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1
+wordpress,61,post,SELECT,match,,,0,0,,SELECT post_name FROM wp_posts WHERE post_name = 'first-sensor' AND post_type = 'post' AND ID != 0 LIMIT 1
+wordpress,62,post,SHOW,match,,,23,23,,SHOW FULL COLUMNS FROM `wp_posts`
+wordpress,63,post,INSERT,match,,,1,1,True,"INSERT INTO `wp_posts` (`post_author`, `post_date`, `post_date_gmt`, `post_content`, `post_content_filtered`, `post_title`, `post_excerpt`, `post_status`, `post_type`, `comment_status`, `ping_status`, `post_password`, `post_name`, `to_ping`, `pinged`, `post_modified`, `post_modified_gmt`, `post_parent`, `menu_order`, `post_mime_type`, `guid`) VALUES (0, '2025-02-01 12:00:00', '2025-02-01 12:00:00', 'A site\'s temperature, № 1', '', 'First sensor', '', 'publish', 'post', '', '', '', 'first-sensor', '', '', '2025-02-01 12:00:00', '2025-02-01 12:00:00', 0, 0, '', '')"
+wordpress,64,post,SELECT,match,,,1,1,,SELECT * FROM wp_posts WHERE ID = 1 LIMIT 1
+wordpress,65,post,SELECT,match,,,0,0,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('category') AND tr.object_id IN (1)
+			 
+			 "
+wordpress,66,post,SELECT,match,,,1,1,,"SELECT  t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id
+			 WHERE tt.taxonomy IN ('category') AND t.term_id IN ( 1 )
+			 ORDER BY t.term_id ASC
+			 LIMIT 1"
+wordpress,67,post,SELECT,match,,,0,0,,SELECT term_taxonomy_id FROM wp_term_relationships WHERE object_id = 1 AND term_taxonomy_id = 1
+wordpress,68,post,INSERT,match,,,1,1,True,"INSERT INTO `wp_term_relationships` (`object_id`, `term_taxonomy_id`) VALUES (1, 1)"
+wordpress,69,post,SELECT,match,,,1,1,,"SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 1"
+wordpress,70,post,UPDATE,match,,,1,1,True,UPDATE `wp_term_taxonomy` SET `count` = 1 WHERE `term_taxonomy_id` = 1
+wordpress,71,post,SELECT,match,,,1,1,,"SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (1)"
+wordpress,72,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'permalink_structure' LIMIT 1
+wordpress,73,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'home' LIMIT 1
+wordpress,74,post,UPDATE,match,,,1,1,True,UPDATE `wp_posts` SET `guid` = 'https://example.test/?p=1' WHERE `ID` = 1
+wordpress,75,post,SELECT,match,,,1,1,,SELECT * FROM wp_posts WHERE ID = 1 LIMIT 1
+wordpress,76,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1
+wordpress,77,post,SELECT,match,,,1,1,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('category') AND tr.object_id IN (1)
+			 ORDER BY t.name ASC
+			 "
+wordpress,78,post,SELECT,match,,,1,1,,"SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (1)"
+wordpress,79,post,SELECT,match,,,1,1,,"SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 1"
+wordpress,80,post,UPDATE,match,,,1,1,True,UPDATE `wp_term_taxonomy` SET `count` = 1 WHERE `term_taxonomy_id` = 1
+wordpress,81,post,SELECT,match,,,1,1,,"SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (1)"
+wordpress,82,post,SELECT,match,,,0,0,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('post_tag') AND tr.object_id IN (1)
+			 ORDER BY t.name ASC
+			 "
+wordpress,83,post,SELECT,match,,,0,0,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('post_format') AND tr.object_id IN (1)
+			 ORDER BY t.name ASC
+			 "
+wordpress,84,post,SELECT,match,,,1,1,,SELECT 1 as test FROM wp_posts WHERE post_type = 'post' AND post_status = 'publish' LIMIT 1
+wordpress,85,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'wp_calendar_block_has_published_posts' LIMIT 1
+wordpress,86,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'wp_calendar_block_has_published_posts' LIMIT 1
+wordpress,87,post,INSERT,match,,,1,1,True,"INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('wp_calendar_block_has_published_posts', '1', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+wordpress,88,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'fresh_site' LIMIT 1
+wordpress,89,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'fresh_site' LIMIT 1
+wordpress,90,post,INSERT,match,,,1,1,True,"INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('fresh_site', '0', 'off') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+wordpress,91,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'default_pingback_flag' LIMIT 1
+wordpress,92,post,SELECT,match,,,1,1,,SELECT COUNT(*) FROM wp_postmeta WHERE meta_key = '_encloseme' AND post_id = 1
+wordpress,93,post,SHOW,match,,,4,4,,SHOW FULL COLUMNS FROM `wp_postmeta`
+wordpress,94,post,INSERT,match,,,1,1,True,"INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (1, '_encloseme', '1')"
+wordpress,95,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1
+wordpress,96,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1
+wordpress,97,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1
+wordpress,98,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1
+wordpress,99,post,INSERT,match,,,1,1,True,"INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('cron', 'a:2:{i:1798731579;a:1:{s:8:\""do_pings\"";a:1:{s:32:\""40cd750bba9870f18aada2478b24840a\"";a:2:{s:8:\""schedule\"";b:0;s:4:\""args\"";a:0:{}}}}s:7:\""version\"";i:2;}', 'on') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+wordpress,100,metadata,INSERT,match,,,1,1,True,"INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (1, 'reading', '10')"
+wordpress,101,metadata,INSERT,match,,,1,1,True,"INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (1, 'station', 'North')"
+wordpress,102,metadata,SELECT,match,,,3,3,,"SELECT post_id, meta_key, meta_value FROM wp_postmeta WHERE post_id IN (1) ORDER BY meta_id ASC"
+wordpress,103,metadata,SELECT,match,,,1,1,,SELECT meta_id FROM wp_postmeta WHERE meta_key = 'reading' AND post_id = 1
+wordpress,104,metadata,UPDATE,match,,,1,1,True,UPDATE `wp_postmeta` SET `meta_value` = '20' WHERE `post_id` = 1 AND `meta_key` = 'reading'
+wordpress,105,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1
+wordpress,106,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1
+wordpress,107,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'timezone_string' LIMIT 1
+wordpress,108,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'default_comment_status' LIMIT 1
+wordpress,109,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'default_ping_status' LIMIT 1
+wordpress,110,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1
+wordpress,111,post,SELECT,match,,,0,0,,"SELECT   wp_posts.*
+					 FROM wp_posts 
+					 WHERE 1=1  AND wp_posts.post_name = 'outdoor-sensor' AND wp_posts.ID NOT IN (0) AND wp_posts.post_type IN ('post', 'page', 'attachment') AND ((wp_posts.post_status = 'trash'))
+					 
+					 ORDER BY wp_posts.post_date DESC
+					 "
+wordpress,112,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1
+wordpress,113,post,SELECT,match,,,0,0,,SELECT post_name FROM wp_posts WHERE post_name = 'outdoor-sensor' AND post_type = 'post' AND ID != 0 LIMIT 1
+wordpress,114,post,INSERT,match,,,1,1,True,"INSERT INTO `wp_posts` (`post_author`, `post_date`, `post_date_gmt`, `post_content`, `post_content_filtered`, `post_title`, `post_excerpt`, `post_status`, `post_type`, `comment_status`, `ping_status`, `post_password`, `post_name`, `to_ping`, `pinged`, `post_modified`, `post_modified_gmt`, `post_parent`, `menu_order`, `post_mime_type`, `guid`) VALUES (0, '2025-02-02 12:00:00', '2025-02-02 12:00:00', 'A site\'s temperature, № 2', '', 'Outdoor sensor', '', 'publish', 'post', '', '', '', 'outdoor-sensor', '', '', '2025-02-02 12:00:00', '2025-02-02 12:00:00', 0, 0, '', '')"
+wordpress,115,post,SELECT,match,,,1,1,,SELECT * FROM wp_posts WHERE ID = 2 LIMIT 1
+wordpress,116,post,SELECT,match,,,0,0,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('category') AND tr.object_id IN (2)
+			 
+			 "
+wordpress,117,post,SELECT,match,,,1,1,,"SELECT  t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id
+			 WHERE tt.taxonomy IN ('category') AND t.term_id IN ( 2 )
+			 ORDER BY t.term_id ASC
+			 LIMIT 1"
+wordpress,118,post,SELECT,match,,,0,0,,SELECT term_taxonomy_id FROM wp_term_relationships WHERE object_id = 2 AND term_taxonomy_id = 2
+wordpress,119,post,INSERT,match,,,1,1,True,"INSERT INTO `wp_term_relationships` (`object_id`, `term_taxonomy_id`) VALUES (2, 2)"
+wordpress,120,post,SELECT,match,,,1,1,,"SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 2"
+wordpress,121,post,UPDATE,match,,,1,1,True,UPDATE `wp_term_taxonomy` SET `count` = 1 WHERE `term_taxonomy_id` = 2
+wordpress,122,post,SELECT,match,,,1,1,,"SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (2)"
+wordpress,123,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'permalink_structure' LIMIT 1
+wordpress,124,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'home' LIMIT 1
+wordpress,125,post,UPDATE,match,,,1,1,True,UPDATE `wp_posts` SET `guid` = 'https://example.test/?p=2' WHERE `ID` = 2
+wordpress,126,post,SELECT,match,,,1,1,,SELECT * FROM wp_posts WHERE ID = 2 LIMIT 1
+wordpress,127,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1
+wordpress,128,post,SELECT,match,,,1,1,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('category') AND tr.object_id IN (2)
+			 ORDER BY t.name ASC
+			 "
+wordpress,129,post,SELECT,match,,,1,1,,"SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (2)"
+wordpress,130,post,SELECT,match,,,1,1,,"SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 2"
+wordpress,131,post,UPDATE,match,,,1,1,True,UPDATE `wp_term_taxonomy` SET `count` = 1 WHERE `term_taxonomy_id` = 2
+wordpress,132,post,SELECT,match,,,1,1,,"SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (2)"
+wordpress,133,post,SELECT,match,,,0,0,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('post_tag') AND tr.object_id IN (2)
+			 ORDER BY t.name ASC
+			 "
+wordpress,134,post,SELECT,match,,,0,0,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('post_format') AND tr.object_id IN (2)
+			 ORDER BY t.name ASC
+			 "
+wordpress,135,post,SELECT,match,,,1,1,,SELECT 1 as test FROM wp_posts WHERE post_type = 'post' AND post_status = 'publish' LIMIT 1
+wordpress,136,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'wp_calendar_block_has_published_posts' LIMIT 1
+wordpress,137,post,SELECT,match,,,1,1,,SELECT autoload FROM wp_options WHERE option_name = 'wp_calendar_block_has_published_posts' LIMIT 1
+wordpress,138,post,UPDATE,match,,,1,1,True,UPDATE `wp_options` SET `option_value` = '1' WHERE `option_name` = 'wp_calendar_block_has_published_posts'
+wordpress,139,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'fresh_site' LIMIT 1
+wordpress,140,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'default_pingback_flag' LIMIT 1
+wordpress,141,post,SELECT,match,,,1,1,,SELECT COUNT(*) FROM wp_postmeta WHERE meta_key = '_encloseme' AND post_id = 2
+wordpress,142,post,INSERT,match,,,1,1,True,"INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (2, '_encloseme', '1')"
+wordpress,143,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1
+wordpress,144,metadata,INSERT,match,,,1,1,True,"INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (2, 'reading', '11')"
+wordpress,145,metadata,INSERT,match,,,1,1,True,"INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (2, 'station', 'North')"
+wordpress,146,metadata,SELECT,match,,,3,3,,"SELECT post_id, meta_key, meta_value FROM wp_postmeta WHERE post_id IN (2) ORDER BY meta_id ASC"
+wordpress,147,metadata,SELECT,match,,,1,1,,SELECT meta_id FROM wp_postmeta WHERE meta_key = 'reading' AND post_id = 2
+wordpress,148,metadata,UPDATE,match,,,1,1,True,UPDATE `wp_postmeta` SET `meta_value` = '21' WHERE `post_id` = 2 AND `meta_key` = 'reading'
+wordpress,149,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1
+wordpress,150,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1
+wordpress,151,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'timezone_string' LIMIT 1
+wordpress,152,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'default_comment_status' LIMIT 1
+wordpress,153,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'default_ping_status' LIMIT 1
+wordpress,154,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1
+wordpress,155,post,SELECT,match,,,0,0,,"SELECT   wp_posts.*
+					 FROM wp_posts 
+					 WHERE 1=1  AND wp_posts.post_name = 'weekly-notes' AND wp_posts.ID NOT IN (0) AND wp_posts.post_type IN ('post', 'page', 'attachment') AND ((wp_posts.post_status = 'trash'))
+					 
+					 ORDER BY wp_posts.post_date DESC
+					 "
+wordpress,156,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1
+wordpress,157,post,SELECT,match,,,0,0,,SELECT post_name FROM wp_posts WHERE post_name = 'weekly-notes' AND post_type = 'post' AND ID != 0 LIMIT 1
+wordpress,158,post,INSERT,match,,,1,1,True,"INSERT INTO `wp_posts` (`post_author`, `post_date`, `post_date_gmt`, `post_content`, `post_content_filtered`, `post_title`, `post_excerpt`, `post_status`, `post_type`, `comment_status`, `ping_status`, `post_password`, `post_name`, `to_ping`, `pinged`, `post_modified`, `post_modified_gmt`, `post_parent`, `menu_order`, `post_mime_type`, `guid`) VALUES (0, '2025-02-03 12:00:00', '2025-02-03 12:00:00', 'A site\'s temperature, № 3', '', 'Weekly notes', '', 'publish', 'post', '', '', '', 'weekly-notes', '', '', '2025-02-03 12:00:00', '2025-02-03 12:00:00', 0, 0, '', '')"
+wordpress,159,post,SELECT,match,,,1,1,,SELECT * FROM wp_posts WHERE ID = 3 LIMIT 1
+wordpress,160,post,SELECT,match,,,0,0,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('category') AND tr.object_id IN (3)
+			 
+			 "
+wordpress,161,post,SELECT,match,,,1,1,,"SELECT  t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id
+			 WHERE tt.taxonomy IN ('category') AND t.term_id IN ( 1 )
+			 ORDER BY t.term_id ASC
+			 LIMIT 1"
+wordpress,162,post,SELECT,match,,,1,1,,"SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (1)"
+wordpress,163,post,SELECT,match,,,0,0,,SELECT term_taxonomy_id FROM wp_term_relationships WHERE object_id = 3 AND term_taxonomy_id = 1
+wordpress,164,post,INSERT,match,,,1,1,True,"INSERT INTO `wp_term_relationships` (`object_id`, `term_taxonomy_id`) VALUES (3, 1)"
+wordpress,165,post,SELECT,match,,,1,1,,"SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 1"
+wordpress,166,post,UPDATE,match,,,1,1,True,UPDATE `wp_term_taxonomy` SET `count` = 2 WHERE `term_taxonomy_id` = 1
+wordpress,167,post,SELECT,match,,,1,1,,"SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (1)"
+wordpress,168,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'permalink_structure' LIMIT 1
+wordpress,169,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'home' LIMIT 1
+wordpress,170,post,UPDATE,match,,,1,1,True,UPDATE `wp_posts` SET `guid` = 'https://example.test/?p=3' WHERE `ID` = 3
+wordpress,171,post,SELECT,match,,,1,1,,SELECT * FROM wp_posts WHERE ID = 3 LIMIT 1
+wordpress,172,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1
+wordpress,173,post,SELECT,match,,,1,1,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('category') AND tr.object_id IN (3)
+			 ORDER BY t.name ASC
+			 "
+wordpress,174,post,SELECT,match,,,1,1,,"SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (1)"
+wordpress,175,post,SELECT,match,,,1,1,,"SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 1"
+wordpress,176,post,UPDATE,match,,,1,1,True,UPDATE `wp_term_taxonomy` SET `count` = 2 WHERE `term_taxonomy_id` = 1
+wordpress,177,post,SELECT,match,,,1,1,,"SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (1)"
+wordpress,178,post,SELECT,match,,,0,0,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('post_tag') AND tr.object_id IN (3)
+			 ORDER BY t.name ASC
+			 "
+wordpress,179,post,SELECT,match,,,0,0,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('post_format') AND tr.object_id IN (3)
+			 ORDER BY t.name ASC
+			 "
+wordpress,180,post,SELECT,match,,,1,1,,SELECT 1 as test FROM wp_posts WHERE post_type = 'post' AND post_status = 'publish' LIMIT 1
+wordpress,181,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'wp_calendar_block_has_published_posts' LIMIT 1
+wordpress,182,post,SELECT,match,,,1,1,,SELECT autoload FROM wp_options WHERE option_name = 'wp_calendar_block_has_published_posts' LIMIT 1
+wordpress,183,post,UPDATE,match,,,1,1,True,UPDATE `wp_options` SET `option_value` = '1' WHERE `option_name` = 'wp_calendar_block_has_published_posts'
+wordpress,184,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'fresh_site' LIMIT 1
+wordpress,185,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'default_pingback_flag' LIMIT 1
+wordpress,186,post,SELECT,match,,,1,1,,SELECT COUNT(*) FROM wp_postmeta WHERE meta_key = '_encloseme' AND post_id = 3
+wordpress,187,post,INSERT,match,,,1,1,True,"INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (3, '_encloseme', '1')"
+wordpress,188,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1
+wordpress,189,metadata,INSERT,match,,,1,1,True,"INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (3, 'reading', '12')"
+wordpress,190,metadata,INSERT,match,,,1,1,True,"INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (3, 'station', 'North')"
+wordpress,191,metadata,SELECT,match,,,3,3,,"SELECT post_id, meta_key, meta_value FROM wp_postmeta WHERE post_id IN (3) ORDER BY meta_id ASC"
+wordpress,192,metadata,SELECT,match,,,1,1,,SELECT meta_id FROM wp_postmeta WHERE meta_key = 'reading' AND post_id = 3
+wordpress,193,metadata,UPDATE,match,,,1,1,True,UPDATE `wp_postmeta` SET `meta_value` = '22' WHERE `post_id` = 3 AND `meta_key` = 'reading'
+wordpress,194,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1
+wordpress,195,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1
+wordpress,196,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'default_comment_status' LIMIT 1
+wordpress,197,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'default_ping_status' LIMIT 1
+wordpress,198,post,INSERT,match,,,1,1,True,"INSERT INTO `wp_posts` (`post_author`, `post_date`, `post_date_gmt`, `post_content`, `post_content_filtered`, `post_title`, `post_excerpt`, `post_status`, `post_type`, `comment_status`, `ping_status`, `post_password`, `post_name`, `to_ping`, `pinged`, `post_modified`, `post_modified_gmt`, `post_parent`, `menu_order`, `post_mime_type`, `guid`) VALUES (0, '2025-02-04 12:00:00', '0000-00-00 00:00:00', 'A site\'s temperature, № 4', '', 'Spare sensor', '', 'draft', 'post', '', '', '', '', '', '', '2025-02-04 12:00:00', '0000-00-00 00:00:00', 0, 0, '', '')"
+wordpress,199,post,SELECT,match,,,1,1,,SELECT * FROM wp_posts WHERE ID = 4 LIMIT 1
+wordpress,200,post,SELECT,match,,,0,0,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('category') AND tr.object_id IN (4)
+			 
+			 "
+wordpress,201,post,SELECT,match,,,1,1,,"SELECT  t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id
+			 WHERE tt.taxonomy IN ('category') AND t.term_id IN ( 2 )
+			 ORDER BY t.term_id ASC
+			 LIMIT 1"
+wordpress,202,post,SELECT,match,,,1,1,,"SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (2)"
+wordpress,203,post,SELECT,match,,,0,0,,SELECT term_taxonomy_id FROM wp_term_relationships WHERE object_id = 4 AND term_taxonomy_id = 2
+wordpress,204,post,INSERT,match,,,1,1,True,"INSERT INTO `wp_term_relationships` (`object_id`, `term_taxonomy_id`) VALUES (4, 2)"
+wordpress,205,post,SELECT,match,,,1,1,,"SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 2"
+wordpress,206,post,UPDATE,match,,,1,1,True,UPDATE `wp_term_taxonomy` SET `count` = 1 WHERE `term_taxonomy_id` = 2
+wordpress,207,post,SELECT,match,,,1,1,,"SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (2)"
+wordpress,208,post,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'permalink_structure' LIMIT 1
+wordpress,209,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'home' LIMIT 1
+wordpress,210,post,UPDATE,match,,,1,1,True,UPDATE `wp_posts` SET `guid` = 'https://example.test/?p=4' WHERE `ID` = 4
+wordpress,211,post,SELECT,match,,,1,1,,SELECT * FROM wp_posts WHERE ID = 4 LIMIT 1
+wordpress,212,post,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1
+wordpress,213,post,SELECT,match,,,1,1,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('category') AND tr.object_id IN (4)
+			 ORDER BY t.name ASC
+			 "
+wordpress,214,post,SELECT,match,,,1,1,,"SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (2)"
+wordpress,215,post,SELECT,match,,,1,1,,"SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 2"
+wordpress,216,post,UPDATE,match,,,1,1,True,UPDATE `wp_term_taxonomy` SET `count` = 1 WHERE `term_taxonomy_id` = 2
+wordpress,217,post,SELECT,match,,,1,1,,"SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (2)"
+wordpress,218,post,SELECT,match,,,0,0,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('post_tag') AND tr.object_id IN (4)
+			 ORDER BY t.name ASC
+			 "
+wordpress,219,post,SELECT,match,,,0,0,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('post_format') AND tr.object_id IN (4)
+			 ORDER BY t.name ASC
+			 "
+wordpress,220,metadata,INSERT,match,,,1,1,True,"INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (4, 'reading', '13')"
+wordpress,221,metadata,INSERT,match,,,1,1,True,"INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (4, 'station', 'North')"
+wordpress,222,metadata,SELECT,match,,,2,2,,"SELECT post_id, meta_key, meta_value FROM wp_postmeta WHERE post_id IN (4) ORDER BY meta_id ASC"
+wordpress,223,metadata,SELECT,match,,,1,1,,SELECT meta_id FROM wp_postmeta WHERE meta_key = 'reading' AND post_id = 4
+wordpress,224,metadata,UPDATE,match,,,1,1,True,UPDATE `wp_postmeta` SET `meta_value` = '23' WHERE `post_id` = 4 AND `meta_key` = 'reading'
+wordpress,225,search,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1
+wordpress,226,search,SELECT,match,,,2,2,,"SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID
+					 FROM wp_posts 
+					 WHERE 1=1  AND (((wp_posts.post_title LIKE '%sensor%') OR (wp_posts.post_excerpt LIKE '%sensor%') OR (wp_posts.post_content LIKE '%sensor%')))  AND (wp_posts.post_password = '')  AND wp_posts.post_type IN ('post', 'page', 'attachment') AND ((wp_posts.post_status = 'publish'))
+					 
+					 ORDER BY wp_posts.ID ASC
+					 LIMIT 0, 2"
+wordpress,227,search,SELECT,match,,,1,1,,SELECT FOUND_ROWS()
+wordpress,228,search,SELECT,match,,,6,6,,"SELECT post_id, meta_key, meta_value FROM wp_postmeta WHERE post_id IN (1,2) ORDER BY meta_id ASC"
+wordpress,229,search,SELECT,match,,,2,2,,"SELECT DISTINCT t.term_id, tr.object_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('category', 'post_tag', 'post_format') AND tr.object_id IN (1, 2)
+			 ORDER BY t.name ASC
+			 "
+wordpress,230,search,SELECT,match,,,2,2,,"SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (1,2)"
+wordpress,231,search,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1
+wordpress,232,search,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1
+wordpress,233,search,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'category_children' LIMIT 1
+wordpress,234,search,SELECT,match,,,1,1,,"SELECT  t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id
+			 WHERE tt.taxonomy IN ('category') AND t.term_id IN ( 1 )
+			 
+			 "
+wordpress,235,search,SELECT,match,,,2,2,,"SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID
+					 FROM wp_posts  LEFT JOIN wp_term_relationships ON (wp_posts.ID = wp_term_relationships.object_id)
+					 WHERE 1=1  AND ( 
+  wp_term_relationships.term_taxonomy_id IN (1)
+) AND wp_posts.post_type = 'post' AND ((wp_posts.post_status = 'publish'))
+					 GROUP BY wp_posts.ID
+					 ORDER BY wp_posts.ID ASC
+					 LIMIT 0, 2"
+wordpress,236,search,SELECT,match,,,1,1,,SELECT FOUND_ROWS()
+wordpress,237,search,SELECT,match,,,3,3,,"SELECT post_id, meta_key, meta_value FROM wp_postmeta WHERE post_id IN (3) ORDER BY meta_id ASC"
+wordpress,238,search,SELECT,match,,,1,1,,"SELECT DISTINCT t.term_id, tr.object_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('category', 'post_tag', 'post_format') AND tr.object_id IN (3)
+			 ORDER BY t.name ASC
+			 "
+wordpress,239,search,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1
+wordpress,240,search,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'show_on_front' LIMIT 1
+wordpress,241,search,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1
+wordpress,242,search,SELECT,match,,,2,2,,"SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID
+					 FROM wp_posts  INNER JOIN wp_postmeta ON ( wp_posts.ID = wp_postmeta.post_id )
+					 WHERE 1=1  AND ( 
+  ( wp_postmeta.meta_key = 'reading' AND CAST(wp_postmeta.meta_value AS SIGNED) >= '21' )
+) AND wp_posts.post_type = 'post' AND ((wp_posts.post_status = 'publish'))
+					 GROUP BY wp_posts.ID
+					 ORDER BY wp_posts.ID ASC
+					 LIMIT 0, 2"
+wordpress,243,search,SELECT,match,,,1,1,,SELECT FOUND_ROWS()
+wordpress,244,search,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1
+wordpress,245,search,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'show_on_front' LIMIT 1
+wordpress,246,search,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1
+wordpress,247,search,SELECT,match,,,2,2,,"SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID
+					 FROM wp_posts 
+					 WHERE 1=1  AND wp_posts.ID IN (1,3) AND wp_posts.post_type = 'post' AND ((wp_posts.post_status = 'publish'))
+					 
+					 ORDER BY wp_posts.ID ASC
+					 LIMIT 0, 2"
+wordpress,248,search,SELECT,match,,,1,1,,SELECT FOUND_ROWS()
+wordpress,249,search,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1
+wordpress,250,search,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'show_on_front' LIMIT 1
+wordpress,251,search,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1
+wordpress,252,search,SELECT,match,,,1,1,,"SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID
+					 FROM wp_posts 
+					 WHERE 1=1  AND wp_posts.post_type = 'post' AND ((wp_posts.post_status = 'publish'))
+					 
+					 ORDER BY wp_posts.ID ASC
+					 LIMIT 2, 2"
+wordpress,253,search,SELECT,match,,,1,1,,SELECT FOUND_ROWS()
+wordpress,254,search,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1
+wordpress,255,comments,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'timezone_string' LIMIT 1
+wordpress,256,comments,SHOW,match,,,15,15,,SHOW FULL COLUMNS FROM `wp_comments`
+wordpress,257,comments,INSERT,match,,,1,1,True,"INSERT INTO `wp_comments` (`comment_post_ID`, `comment_author_IP`, `comment_author`, `comment_author_email`, `comment_author_url`, `comment_date`, `comment_date_gmt`, `comment_content`, `comment_karma`, `comment_approved`, `comment_agent`, `comment_type`, `comment_parent`, `user_id`) VALUES (1, '', 'Example', '', '', '2025-02-02 12:00:00', '2025-02-02 12:00:00', 'Good', 0, '1', '', 'comment', 0, 0)"
+wordpress,258,comments,SELECT,match,,,1,1,,SELECT COUNT(*) FROM wp_comments WHERE comment_post_ID = 1 AND comment_approved = '1'
+wordpress,259,comments,UPDATE,match,,,1,1,True,UPDATE `wp_posts` SET `comment_count` = 1 WHERE `ID` = 1
+wordpress,260,comments,SELECT,match,,,1,1,,SELECT * FROM wp_comments WHERE comment_ID = 1 LIMIT 1
+wordpress,261,comments,SELECT,match,,,1,1,,"SELECT  wp_comments.comment_ID
+			 FROM wp_comments 
+			 WHERE ( comment_approved = '1' ) AND comment_post_ID = 1
+			 
+			 ORDER BY wp_comments.comment_date_gmt DESC
+			 "
+wordpress,262,comments,SELECT,match,,,0,0,,SELECT comment_ID FROM wp_comments WHERE comment_parent = 1
+wordpress,263,comments,SELECT,match,,,0,0,,SELECT meta_id FROM wp_commentmeta WHERE comment_id = 1
+wordpress,264,comments,DELETE,match,,,1,1,True,DELETE FROM `wp_comments` WHERE `comment_ID` = 1
+wordpress,265,comments,SELECT,match,,,1,1,,SELECT * FROM wp_posts WHERE ID = 1 LIMIT 1
+wordpress,266,comments,SELECT,match,,,1,1,,SELECT COUNT(*) FROM wp_comments WHERE comment_post_ID = 1 AND comment_approved = '1'
+wordpress,267,comments,UPDATE,match,,,1,1,True,UPDATE `wp_posts` SET `comment_count` = 0 WHERE `ID` = 1
+wordpress,268,cleanup,SELECT,match,,,1,1,,SELECT meta_id FROM wp_postmeta WHERE meta_key = 'station' AND post_id = 2
+wordpress,269,cleanup,DELETE,match,,,1,1,True,DELETE FROM wp_postmeta WHERE meta_id IN( 6 )
+wordpress,270,cleanup,SELECT,match,,,1,1,,SELECT * FROM wp_posts WHERE ID = 4
+wordpress,271,cleanup,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1
+wordpress,272,cleanup,SELECT,match,,,0,0,,SELECT meta_id FROM wp_postmeta WHERE meta_key = '_wp_trash_meta_status' AND post_id = 4
+wordpress,273,cleanup,SELECT,match,,,0,0,,SELECT meta_id FROM wp_postmeta WHERE meta_key = '_wp_trash_meta_time' AND post_id = 4
+wordpress,274,cleanup,SELECT,match,,,1,1,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('category') AND tr.object_id IN (4)
+			 ORDER BY t.name ASC
+			 "
+wordpress,275,cleanup,SELECT,match,,,1,1,,"SELECT  t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id
+			 WHERE tt.taxonomy IN ('category') AND t.term_id IN ( 2 )
+			 ORDER BY t.term_id ASC
+			 LIMIT 1"
+wordpress,276,cleanup,DELETE,match,,,1,1,True,DELETE FROM wp_term_relationships WHERE object_id = 4 AND term_taxonomy_id IN ('2')
+wordpress,277,cleanup,SELECT,match,,,1,1,,"SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 2"
+wordpress,278,cleanup,UPDATE,match,,,1,1,True,UPDATE `wp_term_taxonomy` SET `count` = 1 WHERE `term_taxonomy_id` = 2
+wordpress,279,cleanup,SELECT,match,,,1,1,,"SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (2)"
+wordpress,280,cleanup,SELECT,match,,,0,0,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('post_tag') AND tr.object_id IN (4)
+			 ORDER BY t.name ASC
+			 "
+wordpress,281,cleanup,SELECT,match,,,0,0,,"SELECT DISTINCT t.term_id
+			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+			 WHERE tt.taxonomy IN ('post_format') AND tr.object_id IN (4)
+			 ORDER BY t.name ASC
+			 "
+wordpress,282,cleanup,SELECT,match,,,0,0,,SELECT ID FROM wp_posts WHERE post_parent = 4 AND post_type = 'revision'
+wordpress,283,cleanup,UPDATE,match,,,0,0,True,UPDATE `wp_posts` SET `post_parent` = 0 WHERE `post_parent` = 4 AND `post_type` = 'attachment'
+wordpress,284,cleanup,SELECT,match,,,0,0,,SELECT comment_ID FROM wp_comments WHERE comment_post_ID = 4 ORDER BY comment_ID DESC
+wordpress,285,cleanup,SELECT,match,,,2,2,,SELECT meta_id FROM wp_postmeta WHERE post_id = 4 
+wordpress,286,cleanup,SELECT,match,,,1,1,,SELECT * FROM wp_postmeta WHERE meta_id = 10
+wordpress,287,cleanup,DELETE,match,,,1,1,True,DELETE FROM `wp_postmeta` WHERE `meta_id` = 10
+wordpress,288,cleanup,SELECT,match,,,1,1,,SELECT * FROM wp_postmeta WHERE meta_id = 11
+wordpress,289,cleanup,DELETE,match,,,1,1,True,DELETE FROM `wp_postmeta` WHERE `meta_id` = 11
+wordpress,290,cleanup,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'show_on_front' LIMIT 1
+wordpress,291,cleanup,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1
+wordpress,292,cleanup,SELECT,match,,,0,0,,"SELECT   wp_posts.*
+					 FROM wp_posts  INNER JOIN wp_postmeta ON ( wp_posts.ID = wp_postmeta.post_id )
+					 WHERE 1=1  AND ( 
+  ( wp_postmeta.meta_key = '_menu_item_object_id' AND wp_postmeta.meta_value = '4' )
+) AND wp_posts.post_type = 'nav_menu_item' AND ((wp_posts.post_status <> 'trash' AND wp_posts.post_status <> 'auto-draft'))
+					 GROUP BY wp_posts.ID
+					 ORDER BY wp_posts.post_date DESC
+					 "
+wordpress,293,cleanup,SELECT,match,,,0,0,,SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1
+wordpress,294,cleanup,DELETE,match,,,1,1,True,DELETE FROM `wp_posts` WHERE `ID` = 4
+wordpress,295,cleanup,SELECT,match,,,1,1,,SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1
+opencart,1,category,SELECT,match,,,0,0,,SELECT DISTINCT * FROM oc_category c LEFT JOIN oc_category_description cd ON (c.category_id = cd.category_id) LEFT JOIN oc_category_to_store c2s ON (c.category_id = c2s.category_id) WHERE c.category_id = '0' AND cd.language_id = '1' AND c2s.store_id = '0' AND c.status = '1'
+opencart,2,category,SELECT,match,,,8,8,,"SELECT * FROM oc_category c LEFT JOIN oc_category_description cd ON (c.category_id = cd.category_id) LEFT JOIN oc_category_to_store c2s ON (c.category_id = c2s.category_id) WHERE c.parent_id = '0' AND cd.language_id = '1' AND c2s.store_id = '0'  AND c.status = '1' ORDER BY c.sort_order, LCASE(cd.name)"
+opencart,3,category,SELECT,match,,,1,1,,SELECT DISTINCT * FROM oc_category c LEFT JOIN oc_category_description cd ON (c.category_id = cd.category_id) LEFT JOIN oc_category_to_store c2s ON (c.category_id = c2s.category_id) WHERE c.category_id = '20' AND cd.language_id = '1' AND c2s.store_id = '0' AND c.status = '1'
+opencart,4,category,SELECT,match,,,2,2,,"SELECT * FROM oc_category c LEFT JOIN oc_category_description cd ON (c.category_id = cd.category_id) LEFT JOIN oc_category_to_store c2s ON (c.category_id = c2s.category_id) WHERE c.parent_id = '20' AND cd.language_id = '1' AND c2s.store_id = '0'  AND c.status = '1' ORDER BY c.sort_order, LCASE(cd.name)"
+opencart,5,category,SELECT,match,,,1,1,,SELECT DISTINCT * FROM oc_category c LEFT JOIN oc_category_description cd ON (c.category_id = cd.category_id) LEFT JOIN oc_category_to_store c2s ON (c.category_id = c2s.category_id) WHERE c.category_id = '18' AND cd.language_id = '1' AND c2s.store_id = '0' AND c.status = '1'
+opencart,6,category,SELECT,match,,,2,2,,"SELECT * FROM oc_category c LEFT JOIN oc_category_description cd ON (c.category_id = cd.category_id) LEFT JOIN oc_category_to_store c2s ON (c.category_id = c2s.category_id) WHERE c.parent_id = '18' AND cd.language_id = '1' AND c2s.store_id = '0'  AND c.status = '1' ORDER BY c.sort_order, LCASE(cd.name)"
+opencart,7,category,SELECT,match,,,1,1,,SELECT DISTINCT * FROM oc_category c LEFT JOIN oc_category_description cd ON (c.category_id = cd.category_id) LEFT JOIN oc_category_to_store c2s ON (c.category_id = c2s.category_id) WHERE c.category_id = '25' AND cd.language_id = '1' AND c2s.store_id = '0' AND c.status = '1'
+opencart,8,category,SELECT,match,,,5,5,,"SELECT * FROM oc_category c LEFT JOIN oc_category_description cd ON (c.category_id = cd.category_id) LEFT JOIN oc_category_to_store c2s ON (c.category_id = c2s.category_id) WHERE c.parent_id = '25' AND cd.language_id = '1' AND c2s.store_id = '0'  AND c.status = '1' ORDER BY c.sort_order, LCASE(cd.name)"
+opencart,9,category,SELECT,match,,,0,0,,SELECT DISTINCT * FROM oc_category c LEFT JOIN oc_category_description cd ON (c.category_id = cd.category_id) LEFT JOIN oc_category_to_store c2s ON (c.category_id = c2s.category_id) WHERE c.category_id = '9999' AND cd.language_id = '1' AND c2s.store_id = '0' AND c.status = '1'
+opencart,10,category,SELECT,match,,,0,0,,"SELECT * FROM oc_category c LEFT JOIN oc_category_description cd ON (c.category_id = cd.category_id) LEFT JOIN oc_category_to_store c2s ON (c.category_id = c2s.category_id) WHERE c.parent_id = '9999' AND cd.language_id = '1' AND c2s.store_id = '0'  AND c.status = '1' ORDER BY c.sort_order, LCASE(cd.name)"
+opencart,11,brands,SELECT,match,,,4,4,,"SELECT * FROM oc_manufacturer m LEFT JOIN oc_manufacturer_to_store m2s ON (m.manufacturer_id = m2s.manufacturer_id) WHERE m2s.store_id = '0' ORDER BY name ASC LIMIT 0,4"
+opencart,12,brands,SELECT,match,,,1,1,,SELECT * FROM oc_manufacturer m LEFT JOIN oc_manufacturer_to_store m2s ON (m.manufacturer_id = m2s.manufacturer_id) WHERE m.manufacturer_id = '8' AND m2s.store_id = '0'
+opencart,13,catalog,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '28' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,14,catalog,SELECT,match,,,2,2,,SELECT * FROM oc_product_to_category WHERE product_id = '28'
+opencart,15,catalog,SELECT,order only,,,2,2,,SELECT * FROM oc_product_image WHERE product_id = '28' ORDER BY sort_order ASC
+opencart,16,catalog,SELECT,match,,,0,0,,"SELECT * FROM oc_product_discount WHERE product_id = '28' AND customer_group_id = '1' AND quantity > 1 AND ((date_start = '0000-00-00' OR date_start < NOW()) AND (date_end = '0000-00-00' OR date_end > NOW())) ORDER BY quantity ASC, priority ASC, price ASC"
+opencart,17,catalog,SELECT,match,,,1,1,,SELECT COUNT(*) AS total FROM oc_review r LEFT JOIN oc_product p ON (r.product_id = p.product_id) LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) WHERE p.product_id = '28' AND p.date_available <= NOW() AND p.status = '1' AND r.status = '1' AND pd.language_id = '1'
+opencart,18,catalog,SELECT,match,,,0,0,,"SELECT r.review_id, r.author, r.rating, r.text, p.product_id, pd.name, p.price, p.image, r.date_added FROM oc_review r LEFT JOIN oc_product p ON (r.product_id = p.product_id) LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) WHERE p.product_id = '28' AND p.date_available <= NOW() AND p.status = '1' AND r.status = '1' AND pd.language_id = '1' ORDER BY r.date_added DESC LIMIT 0,20"
+opencart,19,catalog,UPDATE,match,,,1,1,True,UPDATE oc_product SET viewed = (viewed + 1) WHERE product_id = '28'
+opencart,20,catalog,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '29' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,21,catalog,SELECT,match,,,2,2,,SELECT * FROM oc_product_to_category WHERE product_id = '29'
+opencart,22,catalog,SELECT,order only,,,2,2,,SELECT * FROM oc_product_image WHERE product_id = '29' ORDER BY sort_order ASC
+opencart,23,catalog,SELECT,match,,,0,0,,"SELECT * FROM oc_product_discount WHERE product_id = '29' AND customer_group_id = '1' AND quantity > 1 AND ((date_start = '0000-00-00' OR date_start < NOW()) AND (date_end = '0000-00-00' OR date_end > NOW())) ORDER BY quantity ASC, priority ASC, price ASC"
+opencart,24,catalog,SELECT,match,,,1,1,,SELECT COUNT(*) AS total FROM oc_review r LEFT JOIN oc_product p ON (r.product_id = p.product_id) LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) WHERE p.product_id = '29' AND p.date_available <= NOW() AND p.status = '1' AND r.status = '1' AND pd.language_id = '1'
+opencart,25,catalog,SELECT,match,,,0,0,,"SELECT r.review_id, r.author, r.rating, r.text, p.product_id, pd.name, p.price, p.image, r.date_added FROM oc_review r LEFT JOIN oc_product p ON (r.product_id = p.product_id) LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) WHERE p.product_id = '29' AND p.date_available <= NOW() AND p.status = '1' AND r.status = '1' AND pd.language_id = '1' ORDER BY r.date_added DESC LIMIT 0,20"
+opencart,26,catalog,UPDATE,match,,,1,1,True,UPDATE oc_product SET viewed = (viewed + 1) WHERE product_id = '29'
+opencart,27,catalog,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '40' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,28,catalog,SELECT,match,,,2,2,,SELECT * FROM oc_product_to_category WHERE product_id = '40'
+opencart,29,catalog,SELECT,order only,,,5,5,,SELECT * FROM oc_product_image WHERE product_id = '40' ORDER BY sort_order ASC
+opencart,30,catalog,SELECT,match,,,0,0,,"SELECT * FROM oc_product_discount WHERE product_id = '40' AND customer_group_id = '1' AND quantity > 1 AND ((date_start = '0000-00-00' OR date_start < NOW()) AND (date_end = '0000-00-00' OR date_end > NOW())) ORDER BY quantity ASC, priority ASC, price ASC"
+opencart,31,catalog,SELECT,match,,,1,1,,SELECT COUNT(*) AS total FROM oc_review r LEFT JOIN oc_product p ON (r.product_id = p.product_id) LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) WHERE p.product_id = '40' AND p.date_available <= NOW() AND p.status = '1' AND r.status = '1' AND pd.language_id = '1'
+opencart,32,catalog,SELECT,match,,,0,0,,"SELECT r.review_id, r.author, r.rating, r.text, p.product_id, pd.name, p.price, p.image, r.date_added FROM oc_review r LEFT JOIN oc_product p ON (r.product_id = p.product_id) LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) WHERE p.product_id = '40' AND p.date_available <= NOW() AND p.status = '1' AND r.status = '1' AND pd.language_id = '1' ORDER BY r.date_added DESC LIMIT 0,20"
+opencart,33,catalog,UPDATE,match,,,1,1,True,UPDATE oc_product SET viewed = (viewed + 1) WHERE product_id = '40'
+opencart,34,catalog,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '42' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,35,catalog,SELECT,match,,,2,2,,SELECT * FROM oc_product_to_category WHERE product_id = '42'
+opencart,36,catalog,SELECT,order only,,,5,5,,SELECT * FROM oc_product_image WHERE product_id = '42' ORDER BY sort_order ASC
+opencart,37,catalog,SELECT,match,,,3,3,,"SELECT * FROM oc_product_discount WHERE product_id = '42' AND customer_group_id = '1' AND quantity > 1 AND ((date_start = '0000-00-00' OR date_start < NOW()) AND (date_end = '0000-00-00' OR date_end > NOW())) ORDER BY quantity ASC, priority ASC, price ASC"
+opencart,38,catalog,SELECT,match,,,1,1,,SELECT COUNT(*) AS total FROM oc_review r LEFT JOIN oc_product p ON (r.product_id = p.product_id) LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) WHERE p.product_id = '42' AND p.date_available <= NOW() AND p.status = '1' AND r.status = '1' AND pd.language_id = '1'
+opencart,39,catalog,SELECT,match,,,0,0,,"SELECT r.review_id, r.author, r.rating, r.text, p.product_id, pd.name, p.price, p.image, r.date_added FROM oc_review r LEFT JOIN oc_product p ON (r.product_id = p.product_id) LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) WHERE p.product_id = '42' AND p.date_available <= NOW() AND p.status = '1' AND r.status = '1' AND pd.language_id = '1' ORDER BY r.date_added DESC LIMIT 0,20"
+opencart,40,catalog,UPDATE,match,,,1,1,True,UPDATE oc_product SET viewed = (viewed + 1) WHERE product_id = '42'
+opencart,41,catalog,SELECT,match,,,0,0,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '9999' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,42,catalog,SELECT,match,,,0,0,,SELECT * FROM oc_product_to_category WHERE product_id = '9999'
+opencart,43,catalog,SELECT,match,,,0,0,,SELECT * FROM oc_product_image WHERE product_id = '9999' ORDER BY sort_order ASC
+opencart,44,catalog,SELECT,match,,,0,0,,"SELECT * FROM oc_product_discount WHERE product_id = '9999' AND customer_group_id = '1' AND quantity > 1 AND ((date_start = '0000-00-00' OR date_start < NOW()) AND (date_end = '0000-00-00' OR date_end > NOW())) ORDER BY quantity ASC, priority ASC, price ASC"
+opencart,45,catalog,SELECT,match,,,1,1,,SELECT COUNT(*) AS total FROM oc_review r LEFT JOIN oc_product p ON (r.product_id = p.product_id) LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) WHERE p.product_id = '9999' AND p.date_available <= NOW() AND p.status = '1' AND r.status = '1' AND pd.language_id = '1'
+opencart,46,catalog,SELECT,match,,,0,0,,"SELECT r.review_id, r.author, r.rating, r.text, p.product_id, pd.name, p.price, p.image, r.date_added FROM oc_review r LEFT JOIN oc_product p ON (r.product_id = p.product_id) LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) WHERE p.product_id = '9999' AND p.date_available <= NOW() AND p.status = '1' AND r.status = '1' AND pd.language_id = '1' ORDER BY r.date_added DESC LIMIT 0,20"
+opencart,47,catalog,UPDATE,match,,,0,0,True,UPDATE oc_product SET viewed = (viewed + 1) WHERE product_id = '9999'
+opencart,48,search,SELECT,match,,,4,4,,"SELECT p.product_id, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) WHERE pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0' AND ( pd.name LIKE '%Mac%' OR LCASE(p.model) = 'mac' OR LCASE(p.sku) = 'mac' OR LCASE(p.upc) = 'mac' OR LCASE(p.ean) = 'mac' OR LCASE(p.jan) = 'mac' OR LCASE(p.isbn) = 'mac' OR LCASE(p.mpn) = 'mac') GROUP BY p.product_id ORDER BY p.sort_order ASC, LCASE(pd.name) ASC LIMIT 0,4"
+opencart,49,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '41' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,50,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '43' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,51,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '44' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,52,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '45' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,53,search,SELECT,match,,,1,1,,SELECT COUNT(DISTINCT p.product_id) AS total FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) WHERE pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0' AND ( pd.name LIKE '%Mac%' OR LCASE(p.model) = 'mac' OR LCASE(p.sku) = 'mac' OR LCASE(p.upc) = 'mac' OR LCASE(p.ean) = 'mac' OR LCASE(p.jan) = 'mac' OR LCASE(p.isbn) = 'mac' OR LCASE(p.mpn) = 'mac')
+opencart,54,search,SELECT,match,,,4,4,,"SELECT p.product_id, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special FROM oc_product_to_category p2c LEFT JOIN oc_product p ON (p2c.product_id = p.product_id) LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) WHERE pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0' AND p2c.category_id = '20' GROUP BY p.product_id ORDER BY p.sort_order ASC, LCASE(pd.name) ASC LIMIT 0,4"
+opencart,55,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '42' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,56,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '30' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,57,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '47' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,58,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '28' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,59,search,SELECT,match,,,1,1,,SELECT COUNT(DISTINCT p.product_id) AS total FROM oc_product_to_category p2c LEFT JOIN oc_product p ON (p2c.product_id = p.product_id) LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) WHERE pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0' AND p2c.category_id = '20'
+opencart,60,search,SELECT,match,,,4,4,,"SELECT p.product_id, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) WHERE pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0' AND p.manufacturer_id = '8' GROUP BY p.product_id ORDER BY p.sort_order ASC, LCASE(pd.name) ASC LIMIT 0,4"
+opencart,61,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '42' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,62,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '41' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,63,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '40' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,64,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '48' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,65,search,SELECT,match,,,1,1,,SELECT COUNT(DISTINCT p.product_id) AS total FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) WHERE pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0' AND p.manufacturer_id = '8'
+opencart,66,search,SELECT,match,,,0,0,,"SELECT p.product_id, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) WHERE pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0' AND ( pd.name LIKE '%zzzz%' OR LCASE(p.model) = 'zzzz' OR LCASE(p.sku) = 'zzzz' OR LCASE(p.upc) = 'zzzz' OR LCASE(p.ean) = 'zzzz' OR LCASE(p.jan) = 'zzzz' OR LCASE(p.isbn) = 'zzzz' OR LCASE(p.mpn) = 'zzzz') GROUP BY p.product_id ORDER BY p.sort_order ASC, LCASE(pd.name) ASC LIMIT 0,4"
+opencart,67,search,SELECT,match,,,1,1,,SELECT COUNT(DISTINCT p.product_id) AS total FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) WHERE pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0' AND ( pd.name LIKE '%zzzz%' OR LCASE(p.model) = 'zzzz' OR LCASE(p.sku) = 'zzzz' OR LCASE(p.upc) = 'zzzz' OR LCASE(p.ean) = 'zzzz' OR LCASE(p.jan) = 'zzzz' OR LCASE(p.isbn) = 'zzzz' OR LCASE(p.mpn) = 'zzzz')
+opencart,68,search,SELECT,match,,,4,4,,"SELECT p.product_id, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) WHERE pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0' GROUP BY p.product_id ORDER BY (CASE WHEN special IS NOT NULL THEN special WHEN discount IS NOT NULL THEN discount ELSE p.price END) DESC, LCASE(pd.name) DESC LIMIT 0,4"
+opencart,69,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '45' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,70,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '46' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,71,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '44' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,72,search,SELECT,match,,,1,1,,"SELECT DISTINCT *, pd.name AS name, p.image, m.name AS manufacturer, (SELECT price FROM oc_product_discount pd2 WHERE pd2.product_id = p.product_id AND pd2.customer_group_id = '1' AND pd2.quantity = '1' AND ((pd2.date_start = '0000-00-00' OR pd2.date_start < NOW()) AND (pd2.date_end = '0000-00-00' OR pd2.date_end > NOW())) ORDER BY pd2.priority ASC, pd2.price ASC LIMIT 1) AS discount, (SELECT price FROM oc_product_special ps WHERE ps.product_id = p.product_id AND ps.customer_group_id = '1' AND ((ps.date_start = '0000-00-00' OR ps.date_start < NOW()) AND (ps.date_end = '0000-00-00' OR ps.date_end > NOW())) ORDER BY ps.priority ASC, ps.price ASC LIMIT 1) AS special, (SELECT points FROM oc_product_reward pr WHERE pr.product_id = p.product_id AND pr.customer_group_id = '1') AS reward, (SELECT ss.name FROM oc_stock_status ss WHERE ss.stock_status_id = p.stock_status_id AND ss.language_id = '1') AS stock_status, (SELECT wcd.unit FROM oc_weight_class_description wcd WHERE p.weight_class_id = wcd.weight_class_id AND wcd.language_id = '1') AS weight_class, (SELECT lcd.unit FROM oc_length_class_description lcd WHERE p.length_class_id = lcd.length_class_id AND lcd.language_id = '1') AS length_class, (SELECT AVG(rating) AS total FROM oc_review r1 WHERE r1.product_id = p.product_id AND r1.status = '1' GROUP BY r1.product_id) AS rating, (SELECT COUNT(*) AS total FROM oc_review r2 WHERE r2.product_id = p.product_id AND r2.status = '1' GROUP BY r2.product_id) AS reviews, p.sort_order FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) LEFT JOIN oc_manufacturer m ON (p.manufacturer_id = m.manufacturer_id) WHERE p.product_id = '43' AND pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'"
+opencart,73,search,SELECT,match,,,1,1,,SELECT COUNT(DISTINCT p.product_id) AS total FROM oc_product p LEFT JOIN oc_product_description pd ON (p.product_id = pd.product_id) LEFT JOIN oc_product_to_store p2s ON (p.product_id = p2s.product_id) WHERE pd.language_id = '1' AND p.status = '1' AND p.date_available <= NOW() AND p2s.store_id = '0'
+opencart,74,wishlist,DELETE,match,,,0,0,True,DELETE FROM oc_customer_wishlist WHERE customer_id = '11' AND product_id = '28'
+opencart,75,wishlist,INSERT,match,,,1,1,True,"INSERT INTO oc_customer_wishlist SET customer_id = '11', product_id = '28', date_added = NOW()"
+opencart,76,wishlist,DELETE,match,,,0,0,True,DELETE FROM oc_customer_wishlist WHERE customer_id = '11' AND product_id = '40'
+opencart,77,wishlist,INSERT,match,,,1,1,True,"INSERT INTO oc_customer_wishlist SET customer_id = '11', product_id = '40', date_added = NOW()"
+opencart,78,wishlist,DELETE,match,,,1,1,True,DELETE FROM oc_customer_wishlist WHERE customer_id = '11' AND product_id = '28'
+opencart,79,wishlist,INSERT,match,,,1,1,True,"INSERT INTO oc_customer_wishlist SET customer_id = '11', product_id = '28', date_added = NOW()"
+opencart,80,wishlist,DELETE,match,,,0,0,True,DELETE FROM oc_customer_wishlist WHERE customer_id = '11' AND product_id = '42'
+opencart,81,wishlist,INSERT,match,,,1,1,True,"INSERT INTO oc_customer_wishlist SET customer_id = '11', product_id = '42', date_added = NOW()"
+opencart,82,wishlist,SELECT,match,,,3,3,,SELECT * FROM oc_customer_wishlist WHERE customer_id = '11'
+opencart,83,wishlist,SELECT,match,,,1,1,,SELECT COUNT(*) AS total FROM oc_customer_wishlist WHERE customer_id = '11'
+opencart,84,wishlist,DELETE,match,,,0,0,True,DELETE FROM oc_customer_wishlist WHERE customer_id = '22' AND product_id = '28'
+opencart,85,wishlist,INSERT,match,,,1,1,True,"INSERT INTO oc_customer_wishlist SET customer_id = '22', product_id = '28', date_added = NOW()"
+opencart,86,wishlist,DELETE,match,,,0,0,True,DELETE FROM oc_customer_wishlist WHERE customer_id = '22' AND product_id = '40'
+opencart,87,wishlist,INSERT,match,,,1,1,True,"INSERT INTO oc_customer_wishlist SET customer_id = '22', product_id = '40', date_added = NOW()"
+opencart,88,wishlist,DELETE,match,,,1,1,True,DELETE FROM oc_customer_wishlist WHERE customer_id = '22' AND product_id = '28'
+opencart,89,wishlist,INSERT,match,,,1,1,True,"INSERT INTO oc_customer_wishlist SET customer_id = '22', product_id = '28', date_added = NOW()"
+opencart,90,wishlist,DELETE,match,,,0,0,True,DELETE FROM oc_customer_wishlist WHERE customer_id = '22' AND product_id = '42'
+opencart,91,wishlist,INSERT,match,,,1,1,True,"INSERT INTO oc_customer_wishlist SET customer_id = '22', product_id = '42', date_added = NOW()"
+opencart,92,wishlist,SELECT,match,,,3,3,,SELECT * FROM oc_customer_wishlist WHERE customer_id = '22'
+opencart,93,wishlist,SELECT,match,,,1,1,,SELECT COUNT(*) AS total FROM oc_customer_wishlist WHERE customer_id = '22'
+opencart,94,wishlist,DELETE,match,,,1,1,True,DELETE FROM oc_customer_wishlist WHERE customer_id = '11' AND product_id = '40'
+opencart,95,wishlist,DELETE,match,,,0,0,True,DELETE FROM oc_customer_wishlist WHERE customer_id = '11' AND product_id = '9999'
+opencart,96,wishlist,SELECT,match,,,2,2,,SELECT * FROM oc_customer_wishlist WHERE customer_id = '11'
+opencart,97,wishlist,SELECT,match,,,3,3,,SELECT * FROM oc_customer_wishlist WHERE customer_id = '22'
+opencart,98,address,INSERT,match,,,1,1,True,"INSERT INTO oc_address SET customer_id = '11', firstname = 'Ana', lastname = 'O\'Neil', company = '', address_1 = '5 Test Street', address_2 = '', postcode = '101', city = 'Dublin', zone_id = '1', country_id = '1', custom_field = ''"
+opencart,99,address,INSERT,match,,,1,1,True,"INSERT INTO oc_address SET customer_id = '22', firstname = 'Ana', lastname = 'O\'Neil', company = '', address_1 = '5 Test Street', address_2 = '', postcode = '101', city = 'Dublin', zone_id = '1', country_id = '1', custom_field = ''"
+opencart,100,address,SELECT,match,,,1,1,,SELECT DISTINCT * FROM oc_address WHERE address_id = '1' AND customer_id = '11'
+opencart,101,address,SELECT,match,,,0,0,,SELECT * FROM `oc_country` WHERE country_id = '1'
+opencart,102,address,SELECT,match,,,0,0,,SELECT * FROM `oc_zone` WHERE zone_id = '1'
+opencart,103,address,SELECT,match,,,1,1,,SELECT COUNT(*) AS total FROM oc_address WHERE customer_id = '11'
+opencart,104,address,UPDATE,match,,,1,1,True,"UPDATE oc_address SET firstname = 'Ana', lastname = 'O\'Neil', company = '', address_1 = '5 Test Street', address_2 = '', postcode = '101', city = 'Cork', zone_id = '1', country_id = '1', custom_field = '' WHERE address_id  = '1' AND customer_id = '11'"
+opencart,105,address,UPDATE,match,,,0,0,True,"UPDATE oc_address SET firstname = 'Ana', lastname = 'O\'Neil', company = '', address_1 = '5 Test Street', address_2 = '', postcode = '101', city = 'Cork', zone_id = '1', country_id = '1', custom_field = '' WHERE address_id  = '2' AND customer_id = '11'"
+opencart,106,address,DELETE,match,,,0,0,True,DELETE FROM oc_address WHERE address_id = '2' AND customer_id = '11'
+opencart,107,address,SELECT,match,,,0,0,,SELECT address_id FROM oc_customer WHERE address_id = '2' AND customer_id = '11'
+opencart,108,address,DELETE,match,,,1,1,True,DELETE FROM oc_address WHERE address_id = '1' AND customer_id = '11'
+opencart,109,address,SELECT,match,,,0,0,,SELECT address_id FROM oc_customer WHERE address_id = '1' AND customer_id = '11'
+opencart,110,address,SELECT,match,,,1,1,,SELECT DISTINCT * FROM oc_address WHERE address_id = '2' AND customer_id = '22'
+opencart,111,address,SELECT,match,,,0,0,,SELECT * FROM `oc_country` WHERE country_id = '1'
+opencart,112,address,SELECT,match,,,0,0,,SELECT * FROM `oc_zone` WHERE zone_id = '1'
+opencart,113,address,SELECT,match,,,1,1,,SELECT COUNT(*) AS total FROM oc_address WHERE customer_id = '22'
