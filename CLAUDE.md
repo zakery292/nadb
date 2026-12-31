@@ -21,7 +21,7 @@ ui/                web console (plain JS modules, served by `--ui ui`)
 viewer/            simulator trace viewer
 docs/ROADMAP.md    what is done and what is next: update its row in the same commit
 docs/00-10         design docs: read the relevant one before changing an area
-scripts/           break-in.py (run it after touching link.rs, tls.rs, login.rs or http.rs), console-test.js (after ui/js/login.js, cluster.js or util.js), local-cluster.sh, hosts-cluster.sh, reload.sh, seeds.sh, mutants.sh, store-mutants.sh, power.sh, power-mutants.sh
+scripts/           break-in.py (run it after touching link.rs, tls.rs, login.rs or http.rs), console-test.js (after ui/js/login.js, cluster.js or util.js), local-cluster.sh, hosts-cluster.sh, reload.sh, upgrade-command-test.js and upgrade-deb-test.sh (after touching upgrade.rs or fetch.rs), seeds.sh, mutants.sh, store-mutants.sh, power.sh, power-mutants.sh
 ```
 
 ## Rules

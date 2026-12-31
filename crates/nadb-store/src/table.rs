@@ -49,7 +49,7 @@ pub fn fnv64(data: &[u8]) -> u64 {
 pub static BLOCKS_READ: AtomicU64 = AtomicU64::new(0);
 pub static BLOCK_BYTES_READ: AtomicU64 = AtomicU64::new(0);
 
-const MAGIC: u64 = u64::from_le_bytes(*b"NADBSST2");
+pub(crate) const MAGIC: u64 = u64::from_le_bytes(*b"NADBSST2");
 const OLD_MAGIC: u64 = u64::from_le_bytes(*b"NADBSST1");
 const FOOTER: u64 = 80;
 /// Raw bytes per block before compression.

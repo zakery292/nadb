@@ -745,7 +745,7 @@ pub fn upgrade_order(me: u64, nodes: &[Seen]) -> Result<(), String> {
 
 /// One install or uninstall at a time: one whose ssh was cut off still runs,
 /// and its undo has to come after it. Until this is dropped.
-fn alone(at: &str, wait: Duration) -> Result<std::fs::File, String> {
+pub(crate) fn alone(at: &str, wait: Duration) -> Result<std::fs::File, String> {
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(at).map_err(|e| format!("{}: {}", at, e))?;
     let until = Instant::now() + wait;
     while f.try_lock().is_err() {
@@ -757,8 +757,8 @@ fn alone(at: &str, wait: Duration) -> Result<std::fs::File, String> {
     Ok(f)
 }
 
-const LOCK: &str = "/run/nadb-install.lock";
-const WAIT: Duration = Duration::from_secs(90);
+pub(crate) const LOCK: &str = "/run/nadb-install.lock";
+pub(crate) const WAIT: Duration = Duration::from_secs(90);
 
 /// The run's cluster is in use. (An undo is before this or after it, and then
 /// it finds nothing or refuses.)
@@ -918,7 +918,7 @@ fn look(m: &Machine, ask: &Ask, file: &str) -> Said {
     (c.iter().map(|c| c.line() + "\n").collect(), j)
 }
 
-fn kind(m: &Member) -> &'static str {
+pub(crate) fn kind(m: &Member) -> &'static str {
     if m.kind == nadb_core::NodeKind::Data { "data" } else { "witness" }
 }
 
@@ -975,6 +975,11 @@ fn unplan(m: &Machine, data: bool) -> Result<Vec<Step>, String> {
         steps.push(run_step("systemctl daemon-reload"));
         if u.contains(&format!("ExecStart={} ", PROGRAM)) {
             steps.push(Step::Remove(PROGRAM.into()));
+            // (What nadb upgrade kept.)
+            let old = format!("{}{}", PROGRAM, crate::upgrade::OLD);
+            if m.at(&old).exists() {
+                steps.push(Step::Remove(old));
+            }
         }
     }
     if data {

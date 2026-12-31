@@ -4026,8 +4026,10 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"start\":{},\"term\":{},\"retained_files\":{retained_files},\"retained_bytes\":{retained_bytes},\"answer_bytes\":{answer_bytes},\"select_streams\":{select_streams},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"memory\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
+        "{{\"ok\":true,\"node\":{},\"version\":\"{}\",\"kind\":\"{}\",\"role\":\"{}\",\"start\":{},\"term\":{},\"retained_files\":{retained_files},\"retained_bytes\":{retained_bytes},\"answer_bytes\":{answer_bytes},\"select_streams\":{select_streams},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"memory\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
         n.id(),
+        // (For the order of an upgrade; 0.1.2 and before do not say it.)
+        env!("CARGO_PKG_VERSION"),
         if n.kind() == NodeKind::Data { "data" } else { "witness" },
         role_name(n),
         crate::goon::start(),

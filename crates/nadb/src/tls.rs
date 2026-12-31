@@ -373,6 +373,11 @@ pub fn call(sock: Arc<TcpStream>, addr: &str, until: Instant) -> io::Result<Stre
     shake(ClientConnection::new(cfg.clone(), name).map_err(io::Error::other)?.into(), sock, until)
 }
 
+/// Call a server whose certificate `cfg` checks (fetch.rs).
+pub fn dial(cfg: Arc<ClientConfig>, name: ServerName<'static>, sock: Arc<TcpStream>, until: Instant) -> io::Result<Stream> {
+    shake(ClientConnection::new(cfg, name).map_err(io::Error::other)?.into(), sock, until)
+}
+
 // ---------- settings ----------
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -448,7 +453,7 @@ pub fn server() -> Option<&'static Server> {
 /// The library would start with P-384, which takes twenty times as long here:
 /// 2.5 ms of a handshake. So nodes only use X25519, and others P-384 last.
 #[allow(deprecated)]
-fn crypto(nodes: bool) -> Arc<CryptoProvider> {
+pub fn crypto(nodes: bool) -> Arc<CryptoProvider> {
     use provider::kx_group::{SECP256R1, SECP384R1, X25519};
     let kx_groups = if nodes { vec![X25519] } else { vec![X25519, SECP256R1, SECP384R1] };
     Arc::new(CryptoProvider { kx_groups, ..provider::default_provider() })
