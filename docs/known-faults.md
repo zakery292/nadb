@@ -225,9 +225,11 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
 
 - **With a slow disk and a cold cache the leader could lose the lead over one statement.** A write by key, an `INSERT` with values or a small
   `UPDATE` or `DELETE` read its blocks on the thread that also answers the other nodes. With 25 ms a read, one `UPDATE` of 80 rows held it
-  for 2 seconds, and the others elected a new leader. Now a statement (also the check at `COMMIT`) that needs a block from the disk goes to a
+  for 2 seconds, and the others elected a new leader. Now such a statement (also the check at `COMMIT`) that needs a block from the disk goes to a
   thread of its own. The log line `slow loop turn` now also tells the kind of statement and its table, and how long it ran, waited for a
   processor and read. A leader that gets too little processor time can still be slow: this does not change that.
+  `ALTER` and some other kinds of statement still read on that thread. A bulk `INSERT` that meets other writes three times runs alone, and
+  small writes wait for it: up to 4 seconds in a test with slowed reads.
 
 ## Fixed in 0.1.2
 
