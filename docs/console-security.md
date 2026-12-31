@@ -12,11 +12,21 @@ Show the setup secret once and confirm a code. Accept the current 30-second step
 
 **FIDO2 key or passkey.** Require browser-trusted HTTPS and a stable DNS name across failover. An IP literal cannot serve as the relying party ID. Use the name as that ID. Check the exact origin including port, challenge, signature, user presence and verification. Use maintained libraries. See [WebAuthn](https://www.w3.org/TR/webauthn-3/#rp-id).
 
-Replicate policy, public keys, credential IDs, encrypted TOTP secrets, salted recovery-code hashes and counters outside SQL access. Only the verifier may decrypt secrets. Keep its wrapping key separate from cluster keys and backups. A compromised verifier could still read secrets. Passkey private keys stay with authenticators.
+### Where the setup secret lives
+
+The phone and the verifier need the same random 20 bytes. During setup the browser sees those bytes as text and a QR code. Make the QR here, send nothing to a QR service, and keep the secret out of URLs, browser storage and caches. Anyone with a copy can make valid codes. Do not keep a screenshot.
+
+Give each enrolment a random identifier. The account holds a marker and that identifier. Older consoles cannot match a password against the marked value. Store the factor separately under a private binary key outside the SQL tables. Seal the seed, last accepted time step and hashes of the ten random recovery codes together with AES-256-GCM. Use a fresh random 96-bit nonce on each write and bind the record to the account and enrolment. The log, data files and backups carry only the sealed record. Keep the seed and submitted codes out of SQL, diagnostics, metrics and audit messages.
+
+Derive a dedicated encryption key from the cluster key with HKDF-SHA-256 and its own label. Store the cluster key apart from backups. The owner of any node can read that key or inspect memory and recover the seeds. A stolen node calls for new cluster keys and fresh enrolments. Passkey private keys stay on the authenticator.
+
+During key rotation keep the old key until all factors have been sealed again under the new key. A missing key or bad record blocks login. Restoring a backup can also bring back spent recovery codes. Keep the console isolated until factors have been reset and enrolled again.
+
+### Attempts and recovery
 
 Have the Peacekeeper reserve each attempt against shared account and source limits, including recovery and approvals. After five failures in five minutes delay retries progressively. Commit single use before granting access. Refuse without quorum or current policy. Revoke sessions on policy changes.
 
-**Lost phone.** Offer a spare factor and printable recovery codes at setup. A password and one unused recovery code allow replacement only. Without either fallback, one operator runs the proposed `nadb account reset-factor <account>` locally as root on a node. Root already controls that machine. Revoke old factors, recovery codes, sessions and approvals cluster-wide. Keep the factor requirement. Give root a single-use, short-lived enrolment invitation. Log the account, node, time and operator identity where available. Show the reset on the console and notify the account owner. Never log secrets. After restoring old state, invalidate sessions, approvals and recovery codes and require re-enrolment.
+**Lost phone.** Offer a spare factor and printable recovery codes at setup. A password and one unused recovery code allow replacement only. Without either fallback, one operator runs `nadb login reset NAME` locally as root on a node. Root already controls that machine. Revoke old factors, recovery codes, sessions and approvals cluster-wide. This removes the factor. Protect the password and enrol again immediately. Log the account, node, time and operator identity where available. Show the reset on the console and notify the account owner. Never log secrets. After restoring old state, invalidate sessions, approvals and recovery codes and require re-enrolment.
 
 **Policy.** An administrator with fresh approval can require a factor per account or cluster, including future accounts. Verify identity separately before issuing enrolment invitations. Require all nodes to enforce policy before enabling it.
 
