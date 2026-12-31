@@ -15,7 +15,11 @@ pub(super) fn bind(sources: &Sources, filter: &[Expr], ctx: &mut Ctx) -> Result<
     let [Expr::Col(q, n), term] = args else { return Err(UNSUPPORTED.into()) };
     let (si, col) = locate(sources, q.as_deref(), n).ok_or(UNSUPPORTED)?;
     let src = &sources[si];
-    if !src.def.indexes.iter().any(|ix| ix.fulltext && ix.parts[0].col == col) {
+    if src.db == DERIVED_DB {
+        return Err(UNSUPPORTED.into());
+    }
+    let named = src.hints[0].allowed.as_ref().filter(|keys| !keys.is_empty());
+    if !src.def.indexes.iter().enumerate().any(|(i, ix)| ix.fulltext && ix.parts[0].col == col && named.is_none_or(|keys| keys.contains(&Some(i)))) {
         return Err("Can't find FULLTEXT index matching the column list".into());
     }
     if src.policy.is_some() || src.outer {

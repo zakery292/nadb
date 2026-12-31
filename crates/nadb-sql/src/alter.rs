@@ -1584,17 +1584,35 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
                 // with ordinary keys. Bound both the work and the batch
                 // that the event loop will apply before its next turn.
                 let words = new.indexes.iter().any(|i| i.fulltext);
+                let fixed_rows = TEST_CHUNK_ROWS.with(|n| n.get() != 0);
                 let budget = std::time::Duration::from_millis(if words { 4 } else { 50 });
                 let (page, more) = rd.scan_page(&c.at, &end, copy_rows(&new), false);
                 let mut seen = HashSet::new();
                 let mut bytes = 0;
                 let mut stopped = None;
-                for (k, v) in &page {
+                // Size of the copy marker without its variable resume key.
+                let mut encoded = if words { 9 + key.len() + c.encode().len() - c.at.len() } else { 0 };
+                for (i, (k, v)) in page.iter().enumerate() {
+                    let rng = ctx.rng;
                     let vals = convert(&old, &new, &c.from, v, (c.rows as usize, c.by_copy), &mut ctx)?;
-                    put_row(&new, &vals, &mut batch, &mut seen, Some(rd))?;
+                    if words {
+                        // A wide PK repeats for every word. Keep the next row
+                        // separate until we know that it fits with the others.
+                        let mut row = Batch::default();
+                        put_row(&new, &vals, &mut row, &mut seen, Some(rd))?;
+                        encoded += row.encoded_len() - 5;
+                        if i > 0 && encoded + 5 + k.len() + 1 > MAX_COPY_ENTRY {
+                            ctx.rng = rng;
+                            stopped = Some([page[i - 1].0.as_slice(), &[0]].concat());
+                            break;
+                        }
+                        batch.changes.append(&mut row.changes);
+                    } else {
+                        put_row(&new, &vals, &mut batch, &mut seen, Some(rd))?;
+                    }
                     c.rows += 1;
                     bytes += v.len();
-                    if (words && batch.changes.len() >= 2048) || bytes >= CHUNK_BYTES || began.elapsed() >= budget {
+                    if !fixed_rows && ((words && batch.changes.len() >= 2048) || bytes >= CHUNK_BYTES || began.elapsed() >= budget) {
                         stopped = Some([k.as_slice(), &[0]].concat());
                         break;
                     }

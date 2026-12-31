@@ -146,6 +146,8 @@ pub struct Search {
 impl Search {
     pub fn parse(input: &str) -> Result<Self, String> {
         let text = input.split('\0').next().unwrap().trim_end_matches(|c: char| c.is_ascii_whitespace());
+        // MySQL accepts punctuation after the final wildcard.
+        let text = text.trim_end_matches(['.', ',', '%']).trim_end_matches([' ', '\n']);
         let stem = text.strip_suffix('*');
         let rest = stem.unwrap_or(text);
         if text == "*" || text.contains("**") {
@@ -154,8 +156,8 @@ impl Search {
         if rest.contains(['*', '+', '-', '~', '@', '<', '>', '(', ')', '"']) {
             return Err("This full-text Boolean operator is not supported yet".into());
         }
-        let mut words = rest.split_ascii_whitespace().flat_map(|unit| {
-            // A space starts a fresh term. Punctuation continues this one:
+        let mut words = rest.split([' ', '\n', '%']).flat_map(|unit| {
+            // Other separators continue this term, including tab and CR:
             // "foo.b*" prefixes foo, while "foo b*" prefixes b.
             parts(unit).enumerate().filter_map(|(i, w)| (i == 0 || w.chars().count() >= 3).then_some(w))
         }).collect::<Vec<_>>();
@@ -233,6 +235,19 @@ mod tests {
     }
 
     #[test]
+    fn boolean_separators_and_trailing_punctuation() {
+        for sep in [' ', '\n', '%', '\t', '\r', '\x0b', '\x0c'] {
+            let q = Search::parse(&format!("red{sep}fo*")).unwrap();
+            let fresh = matches!(sep, ' ' | '\n' | '%');
+            assert_eq!(q.matches("fox"), fresh, "{sep:?}");
+            assert_eq!(q.matches("reddish"), !fresh, "{sep:?}");
+        }
+        for s in ["re*.", "re*,", "re*%"] {
+            assert!(Search::parse(s).unwrap().matches("red"));
+        }
+    }
+
+    #[test]
     fn refuse_operators_instead_of_ignoring_them() {
         for s in ["*", "last**"] {
             assert!(Search::parse(s).unwrap_err().starts_with("You have an error in your SQL syntax"));
@@ -301,6 +316,34 @@ mod maintenance {
         assert!(d.err("SELECT id FROM m WHERE MATCH(b) AGAINST('red')").contains("not supported"));
         assert!(d.q("SELECT id FROM m WHERE MATCH(b) AGAINST('+red' IN BOOLEAN MODE)").contains("not supported"));
         assert!(d.q("SELECT id FROM m WHERE MATCH(b) AGAINST('foo**' IN BOOLEAN MODE)").contains("syntax"));
+    }
+
+    #[test]
+    fn fulltext_hints() {
+        let d = Db::new();
+        d.ok("CREATE TABLE m(id INT PRIMARY KEY,b TEXT,FULLTEXT f(b))");
+        d.ok("INSERT INTO m VALUES(1,'red'),(2,'blue')");
+        let matching = " WHERE MATCH(b) AGAINST('red' IN BOOLEAN MODE)";
+        for hint in ["USE INDEX(f)", "FORCE INDEX(f)", "IGNORE INDEX(f)", "IGNORE INDEX(PRIMARY)", "IGNORE INDEX FOR ORDER BY(f)"] {
+            let q = format!("SELECT id FROM m {hint}");
+            assert_eq!(d.q(&format!("{q} ORDER BY id")), "1, 2");
+            let result = d.q(&format!("{q}{matching}"));
+            if hint == "IGNORE INDEX(f)" {
+                assert!(result.contains("FULLTEXT index"), "{result}");
+            } else {
+                assert_eq!(result, "1", "{hint}");
+            }
+        }
+    }
+
+    #[test]
+    fn fulltext_derived_is_unsupported() {
+        let d = Db::new();
+        d.ok("CREATE TABLE m(id INT PRIMARY KEY,b TEXT,FULLTEXT f(b))");
+        for q in ["SELECT b FROM (SELECT b FROM m) x", "WITH x AS (SELECT b FROM m) SELECT b FROM x"] {
+            let result = d.q(&format!("{q} WHERE MATCH(b) AGAINST('red' IN BOOLEAN MODE)"));
+            assert!(result.contains("not supported"), "{result}");
+        }
     }
 
     #[test]
@@ -374,6 +417,46 @@ mod maintenance {
         assert_eq!(delta("UPDATE m SET b=NULL WHERE id=1"), 2);
         assert_eq!(delta("UPDATE m SET b='fox' WHERE id=1"), 1);
         assert_eq!(delta("DELETE FROM m WHERE id=1"), 1);
+    }
+
+    #[test]
+    fn fixed_test_chunk_ignores_elapsed_time() {
+        use crate::alter::{step, Step, TEST_CHUNK_ROWS};
+        struct Delayed(Db);
+        impl Reader for Delayed {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k) }
+            fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                std::thread::sleep(std::time::Duration::from_millis(55));
+                self.0.scan(start, end, limit)
+            }
+        }
+        let d = Delayed(Db::new());
+        d.0.ok("CREATE TABLE m(id INT PRIMARY KEY, b TEXT)");
+        d.0.ok("INSERT INTO m VALUES(1,'red'),(2,'blue'),(3,'green')");
+        TEST_CHUNK_ROWS.with(|n| n.set(2));
+        d.0.ok("ALTER TABLE m ADD FULLTEXT f(b)");
+        let first = step(&d.0.cat(), &d).unwrap();
+        TEST_CHUNK_ROWS.with(|n| n.set(0));
+        assert!(matches!(first, Step::Chunk { rows: 2, .. }));
+    }
+
+    #[test]
+    fn copy_splits_before_wide_row() {
+        use crate::alter::{step, Step, TEST_CHUNK_ROWS, MAX_COPY_ENTRY};
+        let d = Db::new();
+        d.ok("CREATE TABLE m(id VARBINARY(3000) PRIMARY KEY, b TEXT)");
+        let text = (0..10200).map(|i| format!("{i:04x} ")).collect::<String>();
+        let pk = "00".repeat(2999);
+        d.ok(&format!("INSERT INTO m VALUES (X'00{pk}','{}'),(X'01{pk}','{text}'),(X'02',NULL)", &text[..5000]));
+        TEST_CHUNK_ROWS.with(|n| n.set(2));
+        d.ok("ALTER TABLE m ADD FULLTEXT f(b)");
+        let first = step(&d.cat(), &d).unwrap();
+        TEST_CHUNK_ROWS.with(|n| n.set(0));
+        let Step::Chunk { batch, rows: 1, .. } = first else { panic!("the first row fits alone") };
+        assert!(batch.encoded_len() <= MAX_COPY_ENTRY);
+        d.apply(&batch);
+        let Step::Chunk { batch, rows: 2, .. } = step(&d.cat(), &d).unwrap() else { panic!("the second row fits alone") };
+        assert!(batch.encoded_len() <= MAX_COPY_ENTRY);
     }
 
     #[test]

@@ -62,7 +62,7 @@ async function run(port, password, local) {
           LEFT JOIN people p ON p.id=m.author WHERE m.org=? AND m.deleted_at IS NULL
           AND MATCH(m.txt) AGAINST(? IN BOOLEAN MODE)` + (channel === null ? '' : ' AND m.channel=?');
         const execute = async (c, q, args) => (await (bound ? c.execute(q, args) : c.query(q, args)))[0];
-        for (const term of ['node.js*', 'fox b*', 'the fr*', 'red foo f*', 'ab']) {
+        for (const term of ['node.js*', 'fox b*', 'the fr*', 'red foo f*', 'ab', null, 'red\tfo*', 'foo%re*', 're*.']) {
           const args = [7, 1, term];
           if (channel !== null) args.push(channel);
           rows.push(await Promise.all([

@@ -335,7 +335,7 @@ fn scope_slot(scope: IndexHintScope) -> usize {
 }
 
 fn all_indexes(def: &TableDef) -> HashSet<Option<usize>> {
-    std::iter::once(None).chain(def.seen().map(|(i, _)| Some(i))).collect()
+    std::iter::once(None).chain(def.indexes.iter().enumerate().filter(|(_, ix)| !ix.invisible).map(|(i, _)| Some(i))).collect()
 }
 
 fn unrestricted(_def: &TableDef) -> [HintRule; 3] {
@@ -605,7 +605,7 @@ fn shared_columns(list: &mut [Source]) -> Result<(), String> {
 /// Does an index of the table go by this name, or by one that begins so?
 fn hinted(t: &TableRef, def: &TableDef) -> Result<[HintRule; 3], String> {
     if t.hints.is_empty() { return Ok(unrestricted(def)); }
-    let names: Vec<(Option<usize>, &str)> = def.seen().map(|(i, ix)| (Some(i), ix.name.as_str()))
+    let names: Vec<(Option<usize>, &str)> = def.indexes.iter().enumerate().filter(|(_, ix)| !ix.invisible).map(|(i, ix)| (Some(i), ix.name.as_str()))
         .chain((!def.pk.is_empty() && !def.hidden_key()).then_some((None, "PRIMARY"))).collect();
     let resolved: Vec<Vec<Option<usize>>> = t.hints.iter().map(|hint| hint.names.iter().map(|h| {
         let found = names.iter().find(|(_, n)| n.eq_ignore_ascii_case(h)).copied().or_else(|| {
