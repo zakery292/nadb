@@ -393,6 +393,22 @@ impl Service {
     }
 }
 
+/// The program that a process runs, opened once. A process can become another
+/// one at any moment, so /proc/PID/exe is not asked again: what is checked, run
+/// and kept is this one file.
+struct Running(std::fs::File);
+
+impl Running {
+    fn open(pid: u64) -> std::io::Result<Running> {
+        std::fs::File::open(format!("/proc/{}/exe", pid)).map(Running)
+    }
+    /// To run it or to copy it, by this process and those it starts: always
+    /// the open file, whatever has its name by now.
+    fn path(&self) -> PathBuf {
+        format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&self.0)).into()
+    }
+}
+
 /// The node of this machine, from the program that runs now.
 struct Node {
     me: Member,
@@ -402,7 +418,7 @@ struct Node {
     /// What the service starts, links followed.
     program: PathBuf,
     /// The program that runs, also if its file was replaced since.
-    running: PathBuf,
+    running: Running,
     /// From a package: then its manager puts the file there.
     package: bool,
 }
@@ -413,7 +429,7 @@ fn from(cwd: &Path, p: &str) -> String {
 }
 
 /// Is what the service starts nadb itself? A script or another program that
-/// starts nadb must not be replaced by it. `running`: /proc/PID/exe.
+/// starts nadb must not be replaced by it. `running`: `Running::path`.
 fn its_own(named: &Path, program: &Path, running: &Path) -> Result<(), String> {
     let err = |p: &Path, e: std::io::Error| format!("{}: {}", p.display(), e);
     let (a, b) = (std::fs::metadata(program).map_err(|e| err(program, e))?, std::fs::metadata(running).map_err(|e| err(running, e))?);
@@ -455,8 +471,7 @@ fn node(s: &Service) -> Result<Node, String> {
         return Err(format!("the service {} does not run. Start it first ({}), and wait until nadb status shows every node", s.name, s.typed("start")));
     }
     let err = |e: std::io::Error| if e.kind() == std::io::ErrorKind::PermissionDenied { "this needs root: sudo nadb upgrade (also with --check: the cluster key is readable for the service only)".into() } else { format!("process {}: {}", pid, e) };
-    let running = PathBuf::from(format!("/proc/{}/exe", pid));
-    std::fs::read_link(&running).map_err(err)?;
+    let running = Running::open(pid).map_err(err)?;
     let cwd = std::fs::read_link(format!("/proc/{}/cwd", pid)).map_err(err)?;
     let line = std::fs::read(format!("/proc/{}/cmdline", pid)).map_err(err)?;
     let mut args: Vec<String> = line.split(|b| *b == 0).filter(|a| !a.is_empty()).skip(1).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
@@ -478,11 +493,11 @@ fn node(s: &Service) -> Result<Node, String> {
     crate::tls::set_mode(get("--tls").as_deref())?;
     let file = shown.program().ok_or("systemctl does not say which program the service starts")?;
     let program = file.canonicalize().map_err(|e| format!("{}: {}", file.display(), e))?;
-    its_own(&file, &program, &running)?;
+    its_own(&file, &program, &running.path())?;
     // (Both are started by this command.)
     if std::fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid() == 0 {
         only_roots(&program)?;
-        only_roots_file(&program, &std::fs::metadata(&running).map_err(err)?)?;
+        only_roots_file(&program, &running.0.metadata().map_err(err)?)?;
     }
     let package = Command::new("dpkg").arg("-S").arg(&program).output().is_ok_and(|o| o.status.success());
     let dir = get("--dir").ok_or("the service names no --dir")?;
@@ -662,7 +677,7 @@ pub fn run(ask: &Ask) -> Result<(), String> {
         (_, false) => Some(alone(LOCK, WAIT)?),
         (_, true) => Some(alone(&format!("{}/nadb-upgrade.lock", std::env::var("XDG_RUNTIME_DIR").map_err(|_| "$XDG_RUNTIME_DIR is not set")?), WAIT)?),
     };
-    let old = ask_program(&node.running)?;
+    let old = ask_program(&node.running.path())?;
     tell!("This machine is node {} ({}) and runs nadb {}. Its data is in {} and stays there.", node.me.id, kind(&node.me), old.version, node.dir.display());
 
     let stage = if ask.check && ask.file.is_none() { None } else { Some(Stage::new()?) };
@@ -758,7 +773,7 @@ fn change(s: &Service, node: &Node, old: &About, new: &New, seen: &[Seen]) -> Re
     let mut kept = node.program.as_os_str().to_owned();
     kept.push(OLD);
     let kept = PathBuf::from(kept);
-    put(&node.running, &kept).map_err(|e| format!("{}. Nothing was changed", e))?;
+    put(&node.running.path(), &kept).map_err(|e| format!("{}. Nothing was changed", e))?;
     tell!("The old program is kept as {}.", kept.display());
     let leads = seen.iter().any(|n| n.id == node.id() && role(n) == "peacekeeper");
     if leads {
@@ -1134,6 +1149,30 @@ mod tests {
         assert!(its_own(&p, &p, &exe).is_err());
         runs.kill().unwrap();
         runs.wait().unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A process that becomes another program after it was looked at: the first
+    /// one is run and kept, not what it is by then.
+    #[test]
+    fn a_process_that_changes_itself_changes_nothing() {
+        let d = std::env::temp_dir().join(format!("nadb-upgrade-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut p = Command::new("/bin/bash").args(["-c", "read x; exec /bin/sleep 30"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let exe = PathBuf::from(format!("/proc/{}/exe", p.id()));
+        let (bash, sleep) = (std::fs::metadata("/bin/bash").unwrap(), std::fs::metadata("/bin/sleep").unwrap());
+        let is = |m: &std::fs::Metadata| std::fs::metadata(&exe).is_ok_and(|e| (e.dev(), e.ino()) == (m.dev(), m.ino()));
+        let until = |m| while !is(m) { std::thread::sleep(Duration::from_millis(5)) };
+        until(&bash);
+        let r = Running::open(p.id().into()).unwrap();
+        p.stdin.take().unwrap().write_all(b"now\n").unwrap();
+        until(&sleep);
+        let out = Command::new(r.path()).args(["-c", "echo $BASH_VERSION"]).output().unwrap();
+        assert!(out.status.success() && out.stdout.len() > 2, "{:?}", out);
+        put(&r.path(), &d.join("kept")).unwrap();
+        assert_eq!(std::fs::read(d.join("kept")).unwrap(), std::fs::read("/bin/bash").unwrap());
+        p.kill().unwrap();
+        p.wait().unwrap();
         std::fs::remove_dir_all(d).unwrap();
     }
 

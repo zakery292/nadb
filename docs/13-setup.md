@@ -302,7 +302,9 @@ that right. `apt` alone works too: it replaces the program and restarts nothing;
 
 **What it does not replace:** a script or another program that the service starts and that starts nadb in turn. Then it changes
 nothing and says so. As root it also runs no nadb that somebody other than root could have written:
-the file and every folder above it have to be root's.
+the file and every folder above it have to be root's. A `/usr/local/bin` that a group may write to (some
+older systems) is refused too: `sudo chmod go-w /usr/local /usr/local/bin`, then again. If the file of the program was replaced while it
+ran, only its path is compared with that of the service, as the old file is gone.
 
 **Not kept apart:** two people who upgrade to different versions at the same moment, on two machines. And if the
 command is killed (`kill -9`), the fetched file stays in `/var/tmp/nadb-upgrade-...`; delete it.
