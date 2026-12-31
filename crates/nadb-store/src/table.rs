@@ -2,6 +2,9 @@
 //!
 //! File: data blocks, then the block index, then the bloom filter, then the
 //! table's last key, then an 80-byte footer.
+//! Behind the last entry of the index, one bit for each block: the block
+//! before it ends with another key (`apart.rs`). Files of nadb 0.1.2 and
+//! before have none, and that nadb reads over them.
 //! Block on disk: u8 codec (raw or LZ4, and which checksum), u32 raw length,
 //! payload, then a u64 checksum of everything before it in the block.
 //! Records inside a raw block: u32 klen, key, u64 version, u8 flag
@@ -18,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtOrd};
 use std::sync::{Arc, Mutex};
 
-use crate::disk;
+use crate::{apart, disk};
 use crate::still::Still;
 
 pub type Version = u64;
@@ -51,7 +54,7 @@ pub static BLOCK_BYTES_READ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) const MAGIC: u64 = u64::from_le_bytes(*b"NADBSST2");
 const OLD_MAGIC: u64 = u64::from_le_bytes(*b"NADBSST1");
-const FOOTER: u64 = 80;
+pub(crate) const FOOTER: u64 = 80;
 /// Raw bytes per block before compression.
 const BLOCK: usize = 16 << 10;
 const BLOOM_K: u64 = 7;
@@ -102,6 +105,10 @@ pub struct Table {
     uid: u64,
     file: File,
     index: Vec<IdxEntry>,
+    /// See `apart.rs`; empty: not known (yet).
+    apart: std::sync::OnceLock<Vec<u64>>,
+    /// As in the file: no other table has the same.
+    foot: [u8; FOOTER as usize],
     bloom: Vec<u64>,
     pub count: u64,
     pub min_ver: Version,
@@ -145,6 +152,9 @@ pub struct TableWriter {
     block: Vec<u8>,
     first: Option<(Vec<u8>, Version)>,
     index: Vec<IdxEntry>,
+    /// Of the open block: another key than the last one before it?
+    parts: bool,
+    apart: Vec<u64>,
     hashes: Vec<u64>,
     last_key: Option<Vec<u8>>,
     prev_ver: Version,
@@ -166,6 +176,8 @@ impl TableWriter {
             block: Vec::with_capacity(BLOCK + 512),
             first: None,
             index: Vec::new(),
+            parts: false,
+            apart: Vec::new(),
             hashes: Vec::new(),
             last_key: None,
             prev_ver: 0,
@@ -191,6 +203,7 @@ impl TableWriter {
         }
         if self.first.is_none() {
             self.first = Some((r.key.clone(), r.ver));
+            self.parts = self.last_key.as_deref() != Some(&r.key[..]);
         }
         if self.last_key.as_deref() != Some(&r.key[..]) {
             self.hashes.push(fnv64(&r.key));
@@ -235,6 +248,7 @@ impl TableWriter {
         self.w.write_all(&disk)?;
         self.w.write_all(&sum64(&disk).to_le_bytes())?;
         let (key, ver) = self.first.take().expect("block without a first record");
+        apart::note(&mut self.apart, self.index.len(), self.parts);
         self.index.push(IdxEntry { key, ver, off: self.off, len: disk.len() as u32 });
         self.off += disk.len() as u64 + 8;
         self.block.clear();
@@ -270,6 +284,7 @@ impl TableWriter {
             meta.extend_from_slice(&e.off.to_le_bytes());
             meta.extend_from_slice(&e.len.to_le_bytes());
         }
+        apart::put(&mut meta, &self.apart);
         let index_len = meta.len() as u64;
         for word in &bloom {
             meta.extend_from_slice(&word.to_le_bytes());
@@ -381,6 +396,7 @@ pub fn open_table(dir: &Still, id: u64) -> io::Result<Table> {
     if index.is_empty() {
         return Err(corrupt("table has no blocks"));
     }
+    let known = apart::take(&meta[p..index_len as usize], n).or_else(|| apart::beside(dir, id, &foot, n));
     let b0 = index_len as usize;
     let bloom = meta[b0..b0 + bloom_len as usize].chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
     let last_key = meta[b0 + bloom_len as usize..].to_vec();
@@ -388,11 +404,11 @@ pub fn open_table(dir: &Still, id: u64) -> io::Result<Table> {
     if last_key < first_key {
         return Err(corrupt("table key range is inverted"));
     }
-    Ok(Table { id, unlinked: Default::default(), uid: crate::cache::next_table_uid(), file, index, bloom, count, min_ver, max_ver, size, first_key, last_key })
+    Ok(Table { id, unlinked: Default::default(), uid: crate::cache::next_table_uid(), file, index, apart: known.map(Into::into).unwrap_or_default(), foot, bloom, count, min_ver, max_ver, size, first_key, last_key })
 }
 
 /// Check a block as read from disk and unpack it into `out`.
-fn unpack(block: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+pub(crate) fn unpack(block: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     let (disk, sum) = block.split_at(block.len() - 8);
     let want = match disk.first() {
         Some(&(RAW_FNV | LZ4_FNV)) => fnv64(disk),
@@ -442,6 +458,15 @@ fn record<'a>(data: &'a [u8], p: &mut usize) -> io::Result<(&'a [u8], Version, O
         _ => return Err(corrupt("bad record flag")),
     };
     Ok((key, ver, val))
+}
+
+/// The key of a block's last record.
+pub(crate) fn last_key_in(data: &[u8]) -> io::Result<&[u8]> {
+    let (mut p, mut key) = (0, None);
+    while p < data.len() {
+        key = Some(record(data, &mut p)?.0);
+    }
+    key.ok_or_else(|| corrupt("block is empty"))
 }
 
 static STOP: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
@@ -764,8 +789,67 @@ impl Table {
         Page::new(self.block_data(i)?)
     }
 
+    /// The block to begin in for the first record at or after (key, version).
     fn block_at(&self, key: &[u8], ver: Version) -> usize {
-        self.index.partition_point(|e| order(&e.key, e.ver, key, ver) != Ordering::Greater).saturating_sub(1)
+        self.begin(self.index.partition_point(|e| order(&e.key, e.ver, key, ver) != Ordering::Greater), key)
+    }
+
+    /// The same, `next` being the first block that begins after (key,
+    /// version). What is looked for may be in the block before that. Not if
+    /// `next` begins with this key and the block before surely ends with
+    /// another. (Rows of 64 KB have a block each: without this every read of
+    /// one read two.)
+    fn begin(&self, next: usize, key: &[u8]) -> usize {
+        let here = self.index.get(next).is_some_and(|e| e.key == key) && self.apart.get().is_some_and(|a| apart::is(a, next));
+        if here { next } else { next.saturating_sub(1) }
+    }
+
+    pub(crate) fn blocks(&self) -> usize {
+        self.index.len()
+    }
+
+    pub(crate) fn begins(&self, i: usize) -> &[u8] {
+        &self.index[i].key
+    }
+
+    pub(crate) fn on_disk(&self, i: usize) -> usize {
+        self.index[i].len as usize + 8
+    }
+
+    pub(crate) fn foot(&self) -> &[u8] {
+        &self.foot
+    }
+
+    pub(crate) fn is_gone(&self) -> bool {
+        self.unlinked.load(AtOrd::Acquire)
+    }
+
+    pub(crate) fn set_apart(&self, bits: Vec<u64>) {
+        let _ = self.apart.set(bits);
+    }
+
+    /// Blocks from `i` on as they are on disk, about `most` bytes of them;
+    /// gives how many. Past the cache, and not counted as a read of a query.
+    pub(crate) fn piece(&self, i: usize, most: usize, buf: &mut Vec<u8>) -> io::Result<usize> {
+        let from = self.index[i].off;
+        let mut n = 0;
+        while n == 0 || self.index.get(i + n).is_some_and(|e| ((e.off - from) as usize + e.len as usize) < most) {
+            n += 1;
+        }
+        let last = &self.index[i + n - 1];
+        buf.resize((last.off - from) as usize + last.len as usize + 8, 0);
+        self.file.read_exact_at(buf, from)?;
+        Ok(n)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bits(&self) -> Option<Vec<u64>> {
+        self.apart.get().cloned()
+    }
+
+    /// Is it known which blocks part two keys?
+    pub(crate) fn parts_known(&self) -> bool {
+        self.apart.get().is_some()
     }
 
     /// Iterate from the first record at or after (key, version) in engine
@@ -840,7 +924,7 @@ impl Table {
                 return None;
             }
             let from = last.as_ref().map_or(0, |s| s.i);
-            let i = from + first_not(&self.index[from..], |e| order(&e.key, e.ver, key, at) != Ordering::Greater).saturating_sub(1);
+            let i = self.begin(from + first_not(&self.index[from..], |e| order(&e.key, e.ver, key, at) != Ordering::Greater), key);
             last = Some(Spot { uid: self.uid, i, blk: self.load(i, Fill::Yes), pos: 0 });
         }
         let mut s = last?;
@@ -908,7 +992,8 @@ pub fn back(tables: Vec<Arc<Table>>, end: &[u8]) -> impl Iterator<Item = Rec> {
         while i == 0 {
             if blocks == 0 {
                 left = left.checked_sub(1)?;
-                blocks = tables[left].block_at(&end, Version::MAX) + 1;
+                // (Of those that begin below `end`; `block_at` may give the next.)
+                blocks = tables[left].index.partition_point(|e| e.key < end).max(1);
             }
             blocks -= 1;
             blk = tables[left].load(blocks, fill);

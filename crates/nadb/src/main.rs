@@ -63,6 +63,7 @@ mod tls;
 mod login;
 mod logtool;
 mod server;
+mod steps;
 mod stream;
 mod direct;
 mod ansi;

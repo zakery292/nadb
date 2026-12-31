@@ -209,6 +209,26 @@ pub fn page(status: &J, (open, busy): (usize, usize)) -> String {
             let _ = writeln!(p.0, "nadb_loop_seconds_total{{step=\"{}\"}} {}", crate::server::esc(step), ms / 1000.0);
         }
     }
+    if let Some(J::Arr(steps)) = at("steps").filter(|j| matches!(j, J::Arr(a) if !a.is_empty())) {
+        for (field, name, help) in [
+            ("files", "nadb_step_files_done", "Work beside normal use, such as after an upgrade: files done since this node started."),
+            ("of_files", "nadb_step_files", "Files that this work had to do at the start."),
+            ("bytes", "nadb_step_bytes_done", "Bytes of these files done."),
+            ("of_bytes", "nadb_step_bytes", "Bytes of these files."),
+            ("over", "nadb_step_over", "1 once this work has ended."),
+            ("failed", "nadb_step_failed", "1 if a part of it could not be done: the log and nadb status say why."),
+        ] {
+            p.head(name, "gauge", help);
+            for x in steps {
+                let v = match (field, x.get(field).and_then(J::str)) {
+                    ("over", _) => if matches!(x.get(field), Some(J::Bool(true))) { "1" } else { "0" },
+                    ("failed", v) => if v.is_some() { "1" } else { "0" },
+                    (_, v) => v.unwrap_or("0"),
+                };
+                let _ = writeln!(p.0, "{name}{{step=\"{}\"}} {v}", crate::server::esc(x.get("name").and_then(J::str).unwrap_or("")));
+            }
+        }
+    }
     p.histogram("nadb_loop_turn_seconds", "Turns of the main loop that did something, and how long they took.", &TURNS);
     p.one("nadb_loop_longest_turn_seconds", "gauge", "The longest of them in the last 45 to 60 seconds.", Some(&(longest(&LONGEST, NOW_MS.load(Relaxed)) as f64 / 1e6).to_string()));
     let ns = |i: usize| (crate::sysinfo::LOOP_NS[i].load(Relaxed) as f64 / 1e9).to_string();
@@ -306,9 +326,9 @@ mod tests {
         ran("SELECT 1", Duration::from_micros(300));
         ran("SELECT 1", Duration::from_secs(60));
         failed(1062);
-        let j = crate::mysql::parse_json(r#"{"node":1,"kind":"data","role":"peacekeeper","leader":1,"term":7,"peers":[{"id":0,"received":5,"flushed":4}],"loop":{"flush done":{"ms":1500,"turns":2}},"sys":{"cpu_seconds":2.5,"load1":null}}"#).unwrap();
+        let j = crate::mysql::parse_json(r#"{"node":1,"kind":"data","role":"peacekeeper","leader":1,"term":7,"peers":[{"id":0,"received":5,"flushed":4}],"loop":{"flush done":{"ms":1500,"turns":2}},"sys":{"cpu_seconds":2.5,"load1":null},"steps":[{"name":"old: files","files":3,"of_files":9,"bytes":5,"of_bytes":8,"over":false,"failed":null},{"name":"b","over":true,"failed":"x"}]}"#).unwrap();
         let p = page(&j, (3, 1));
-        for line in ["nadb_info{node=\"1\",kind=\"data\",role=\"peacekeeper\"} 1", "nadb_peacekeeper 1", "nadb_term 7", "nadb_peer_flushed{peer=\"0\"} 4", "nadb_loop_seconds_total{step=\"flush done\"} 1.5", "nadb_cpu_seconds_total 2.5", "nadb_connections 3", "nadb_connections_running 1"] {
+        for line in ["nadb_info{node=\"1\",kind=\"data\",role=\"peacekeeper\"} 1", "nadb_peacekeeper 1", "nadb_term 7", "nadb_peer_flushed{peer=\"0\"} 4", "nadb_loop_seconds_total{step=\"flush done\"} 1.5", "nadb_cpu_seconds_total 2.5", "nadb_connections 3", "nadb_step_files_done{step=\"old: files\"} 3", "nadb_step_bytes{step=\"old: files\"} 8", "nadb_step_over{step=\"old: files\"} 0", "nadb_step_failed{step=\"old: files\"} 0", "nadb_step_over{step=\"b\"} 1", "nadb_step_failed{step=\"b\"} 1", "nadb_connections_running 1"] {
             assert!(p.lines().any(|l| l == line), "{line}\n{p}");
         }
         assert!(!p.contains("load1") && p.contains("nadb_errors_total{code=\"1062\"}"));
