@@ -85,7 +85,9 @@ pub fn is_long(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session, most: 
     // (A join may begin at any of its tables.)
     sources.iter().enumerate().all(|(i, src)| {
         let whole = prefix(src.def.id, 0);
-        let plan = plan_worth(src, i, &conds, &sources, &bound, rd, &mut ctx);
+        // (What another table's row must say is not known yet.)
+        let own: Vec<Expr> = conds.iter().filter(|e| refs(e, &sources).is_some_and(|r| r.iter().all(|&t| t == i))).cloned().collect();
+        let plan = plan_worth(src, i, &own, &sources, &bound, rd, &mut ctx);
         // (An entry of an index leads to a row elsewhere: `plan_worth`.)
         let each = if plan.as_ref().is_some_and(|p| p.index.is_some()) { 5 } else { 1 };
         let ranges = plan.map_or_else(|| vec![(whole.clone(), prefix_end(&whole))], |p| merge_ranges(&p.ranges));
