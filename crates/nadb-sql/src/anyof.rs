@@ -328,9 +328,12 @@ pub(super) fn follows(sources: &Sources, conds: &[Expr], rd: &dyn Reader, ctx: &
     }
     let rows = rd.scan(&start, &prefix_end(&start), FIRST + 1);
     let Some((_, first)) = rows.first().filter(|_| rows.len() <= FIRST) else { return false };
-    let Ok(first) = Pick::new(0, std::iter::empty(), sources, ctx).0.decode(first, t.columns.len()) else { return false };
+    let mut vals = Vec::new();
+    if Pick::new(0, std::iter::empty(), sources, ctx).0.decode_into(first, t.columns.len(), &mut vals).is_err() {
+        return false;
+    }
     let mut row: Row = vec![None; sources.len()];
-    row[0] = Some(first.into());
+    row[0] = Some(vals.into());
     inner(&sources[1], 1, conds, sources, &row, rd, ctx).is_some()
 }
 
@@ -385,7 +388,7 @@ impl AnyOf {
 
 /// `f` for each row that comes after the last one: ranges that are apart give
 /// rows in rising order, and if they were not, no row comes twice.
-fn rising<'f>(f: &'f mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> impl FnMut(&[u8], Vec<Value>) -> Result<bool, String> + 'f {
+fn rising<'f>(f: &'f mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> impl FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String> + 'f {
     let mut last: Option<Vec<u8>> = None;
     move |pk, vals| {
         match &mut last {
@@ -403,7 +406,7 @@ fn rising<'f>(f: &'f mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -
 impl Found {
     /// `rows`, holding one at a time: for a client that may be slow to take
     /// them.
-    pub fn one_by_one(&self, t: &TableDef, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
+    pub fn one_by_one(&self, t: &TableDef, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
         let ranges = match self {
             Found::Ranges(p) => &p.ranges,
             Found::Keys(keys, _) => {
@@ -433,7 +436,7 @@ impl Found {
     }
 
     /// `scan_rows` of what was found.
-    pub fn rows(&self, t: &TableDef, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
+    pub fn rows(&self, t: &TableDef, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
         let keys = match self {
             Found::Ranges(p) => return scan_rows(t, Some(p), pick, rd, &mut rising(f)),
             Found::Keys(keys, _) => keys,
@@ -459,7 +462,7 @@ impl Found {
 }
 
 /// The rows `found` by the arms of an OR, or those of one plan, or all.
-pub(super) fn read(t: &TableDef, plan: Option<&Plan>, found: Option<&Found>, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
+pub(super) fn read(t: &TableDef, plan: Option<&Plan>, found: Option<&Found>, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
     match found {
         Some(x) => x.rows(t, pick, rd, f),
         None => scan_rows(t, plan, pick, rd, f),
