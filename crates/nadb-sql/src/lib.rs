@@ -35,6 +35,7 @@ pub mod json;
 pub mod jsonfn;
 pub mod lexer;
 pub mod load;
+mod packet;
 pub mod parser;
 pub mod placed;
 mod names;

@@ -192,6 +192,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Upgrading
 
+- In the upgrade test on the minimal Ubuntu image, `dpkg --verify nadb` reported a missing `/usr/share/doc/nadb/NOTICE` but exited successfully. The package includes the file.
 - **Since 0.1.4 new database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.
   Existing databases work as in 0.1.3 and share table names with the database before the dot, so `` `m.n`.`t` `` and `` `m`.`n.t` `` name the same table.
   During the upgrade, quote both parts separately when writing to these tables, since a new node reads `` `n.t` `` as one table name in the current database.
@@ -222,6 +223,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   node ends as soon as it should lead, and writes stop until a node of 0.1.5 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
 ## Fixed since 0.1.4, not released yet
+
+- A string function such as `REPLACE` could run a node out of memory by expanding a small input. Results over `max_allowed_packet` (64 MiB) now give NULL and warning 1301.
 
 - **A view with `||` in `sql_mode` `PIPES_AS_CONCAT` or `ANSI` was kept with a byte of nadb's own** if its `CREATE` stood in a comment with a version, as
   mysqldump writes it (`/*!50001 CREATE*/ ... VIEW`): it answered right, but no dump with it could be loaded. It is refused now, as without the comment: write

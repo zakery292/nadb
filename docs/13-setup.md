@@ -261,6 +261,7 @@ it changes no data, gives way to queries, and goes on after a restart. At a term
 a bar of how far this node is; Ctrl+C stops the bar, not the work. In a script, or with `--yes`, it says so in
 one line and ends. `nadb status` has a line for each node that is still at it, the metrics have `nadb_step_*`, and if it
 stands still or something could not be done, all of them say so. The next node need not wait for it.
+The change to the 64 MiB limit on function results also means that the cluster checks indexes on expressions again after this upgrade.
 
 **How long writes wait.** Not at all for a node that does not lead, but for the moment in which a client
 that was connected to it connects anew. The Peacekeeper gives up the lead as it
@@ -322,9 +323,10 @@ command is killed (`kill -9`), the fetched file stays in `/var/tmp/nadb-upgrade-
 the nodes yourself, in the same order, the next one once `nadb status` shows every node without
 `behind by` and `votes in`.
 
-**Nothing of this runs by itself.** There are no automatic upgrades, and no node asks for new versions. The one
-connection to the outside is made when a person starts this command. It asks for the files and
-says nothing about who asks: no version, no name, no count.
+**There are no automatic checks or upgrades.** Only the *Check for updates* button on
+Cluster and the command `nadb upgrade` ask GitHub for releases. The button needs a login.
+The node serving the page asks once, sends no cluster details and saves no result.
+Follow the release link to read the notes. Run the command on the machine to upgrade.
 
 **What the check of the download is worth.** `SHA256SUMS` comes from the same place as the program. It finds a file that was
 damaged on the way. It does not find a forged release: whoever can change the program there can change

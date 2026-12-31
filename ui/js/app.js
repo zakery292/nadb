@@ -6,6 +6,7 @@ import { Cluster } from './cluster.js';
 import { mountOverview } from './overview.js';
 import { mountTables } from './tables.js';
 import { mountImports } from './imports.js';
+import { mountSql } from './sql.js';
 import { mountAccess } from './access.js';
 import { logOut, mountLogin, user } from './login.js';
 
@@ -36,7 +37,7 @@ const nodesInput = document.getElementById('nodes');
 const nodesForm = document.getElementById('nodes-form');
 const health = document.getElementById('health');
 const healthText = document.getElementById('health-text');
-const screens = { cluster: document.getElementById('screen-cluster'), tables: document.getElementById('screen-tables'), imports: document.getElementById('screen-imports'), access: document.getElementById('screen-access') };
+const screens = { cluster: document.getElementById('screen-cluster'), tables: document.getElementById('screen-tables'), imports: document.getElementById('screen-imports'), sql: document.getElementById('screen-sql'), access: document.getElementById('screen-access') };
 const tabs = [...document.querySelectorAll('[data-screen-link]')];
 
 let text = initialNodes();
@@ -91,6 +92,7 @@ function watch() {
   mountOverview(screens.cluster, cluster);
   const tables = mountTables(screens.tables, cluster);
   const imports = mountImports(screens.imports, cluster);
+  const sql = mountSql(screens.sql, cluster);
   const access = mountAccess(screens.access, cluster);
 
   const STATE_WORD = { good: 'Healthy', warn: 'Degraded', bad: 'Not serving', wait: 'Connecting' };
@@ -100,6 +102,19 @@ function watch() {
   };
   const openNote = document.getElementById('open-note');
   const pageNote = document.getElementById('page-note');
+  const versions = document.getElementById('versions');
+  const versionNote = document.getElementById('version-note');
+  const warnings = document.getElementById('warnings');
+  let seenWarnings = '';
+  function noteWarnings() {
+    const messages = cluster.report?.warnings ?? (cluster.nodes.some(n => n.up && !n.status.open)
+      ? ['Warnings are not known. Check nadb status on a machine in the cluster.'] : []);
+    const key = JSON.stringify(messages);
+    if (key === seenWarnings) return;
+    seenWarnings = key;
+    warnings.hidden = !messages.length;
+    warnings.querySelector('ul').replaceChildren(...messages.map(text => el('li', { text })));
+  }
   const diskNote = document.getElementById('disk-note');
   /** Which disks are nearly full; a node that went down with one probably stopped for that. */
   function noteDisks(low) {
@@ -145,13 +160,23 @@ function watch() {
       line = parts.join(', ');
     }
     notePage(s.why);
-    noteDisks(s.low);
-    const word = s.why ? 'Not known' : s.unread ? 'Partly seen' : STATE_WORD[s.state];
+    noteWarnings();
+    // Keep the last disk reading if a nearly full node stops answering.
+    noteDisks(s.low.filter(n => !cluster.report || !n.up));
+    const word = s.why ? 'Not known' : s.unread ? 'Partly seen' : s.state === 'open' ? 'All nodes answering'
+      : !cluster.report && s.up === s.total && s.pk && !s.low.length ? 'Partly seen' : STATE_WORD[s.state];
     health.querySelector('.state-word').textContent = word;
     healthText.textContent = line;
-    document.title = s.asked && s.total ? `nadb: ${word.toLowerCase()}, ${line}` : 'nadb console';
+    const known = new Set(cluster.nodes.filter(n => n.up && n.status.version).map(n => n.status.version));
+    const labels = [...known];
+    if (cluster.nodes.some(n => !n.up || !n.status.version)) labels.push('not known');
+    const version = labels.join(', ');
+    versions.textContent = version ? `Version${labels.length > 1 ? 's' : ''} ${version}` : '';
+    versionNote.hidden = known.size < 2;
+    document.title = s.asked && s.total ? `nadb ${version}: ${word.toLowerCase()}, ${line}` : 'nadb console';
     tables.onCluster();
     imports.onCluster();
+    sql.onCluster();
     access.onCluster();
   });
 

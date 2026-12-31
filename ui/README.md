@@ -42,24 +42,48 @@ A browser does not tell a page why a node cannot be read. The page finds out as 
 (`--http-origin`); *No answer* is one that is not reachable or whose certificate the browser does
 not trust, with a link to open it; *Down* is one that is not there.
 
+After login, *Check for updates* on Cluster asks the node serving this page to
+check GitHub once. Only that button and `nadb upgrade` check for releases.
+The result groups older nodes by version and supplies the upgrade checklist.
+Nothing is installed. Reloading the page forgets the result.
+
 ## Query string and storage
 
 - `nodes`: comma-separated HTTP addresses (`host:port` or full URLs) to start from. Needed
   only when no node serves the page, or when several nodes run on one machine (the members'
   addresses do not tell their console ports). Without a node behind the page, the Nodes field
   in the header edits the list and Watch saves it in this browser (`nadb.console.nodes`).
-- `#/cluster` (the default), `#/tables/<database.table>` and `#/imports` link straight to a screen.
+- `#/cluster` (the default), `#/tables/<database.table>` `#/imports` and `#/sql` link straight to a screen.
 
 ## What it does
 
 - **Cluster**: polls every node's `/api/status` once a second, all at once, with a
-  1.5 s timeout. It shows one row per node. Each row has a small ruler of the recent log:
+  1.5 s timeout. The header lists the versions in use. Each node’s row
+  shows its version, or “not known” when it cannot be read. A warning appears if versions differ. Each row has a small ruler of the recent log:
   applied (shaded), received (bar end), flushed (tick) and commit (dashed). Below the rows
   are the Peacekeeper's peer progress, the write rate (the change in the commit index
   between polls, about five minutes kept) and an event log. The log records nodes going
   down and coming back, role and term changes, the Peacekeeper changing and how long
   the election took. The page works all of this out from the polls, so it only knows
   what happened while it was open.
+- **Cluster warnings** come first. One logged-in node asks the configured members for
+  their status and uses the same warnings as `nadb status`, including those from nodes
+  without an HTTP port. The page cannot say Healthy while any warning is present or when
+  no node can supply this check. `votes in` appears only while a restarted node is waiting to vote.
+- **Upgrade checklist** on Cluster shows the command's order for the release found by
+  *Check for updates*. Without a release number it assumes a future version newer than all nodes.
+  Now marks the first machine. Wait shows the order, Done means no change is needed
+  and No explains what must be fixed before starting. The command can wait for
+  catch-up and checks the machine again. The page cannot perform an upgrade.
+- **Optimising existing files** appears on Cluster during work after an upgrade. Each
+  node reports the step, progress by bytes, file counts and estimated time remaining.
+  After a minute without progress the page suggests where to look. Failures stay visible
+  as long as the node reports them. Successful steps disappear.
+- **SQL** runs one read-only statement on the Peacekeeper with the logged-in
+  account's permissions and row policies. Enter the database and a SELECT, SHOW,
+  EXPLAIN SELECT or DESCRIBE. Use Run query or Ctrl+Enter. Stop asks the same
+  node to cancel the query. The server allows 10 seconds, 1,000 rows, 4 MiB,
+  one query per account and three per node. See [HTTP access](../docs/06-access-control.md#64-logins-on-the-http-api-and-the-console).
 - **Node health** (on the Cluster screen): one card per node from the `sys` block of
   STATUS (Linux `/proc` on the node: CPU and memory of the nadb process, machine memory,
   disk reads and writes of the process, free disk, data directory size) and from what

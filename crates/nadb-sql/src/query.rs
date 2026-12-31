@@ -36,6 +36,7 @@ pub(crate) mod window;
 pub mod explain;
 pub mod light;
 pub mod stream;
+pub mod console;
 #[path = "join.rs"]
 mod join;
 #[path = "lateral.rs"]
@@ -149,8 +150,15 @@ pub fn set_result_limit(bytes: usize) {
 }
 
 /// Bytes charged to the result pool; given back on drop.
-#[derive(Debug, Default)]
-pub struct Charge(AtomicUsize);
+#[derive(Debug)]
+pub struct Charge(AtomicUsize, usize);
+
+impl std::default::Default for Charge {
+    fn default() -> Self {
+        // The same cap follows this buffer onto parallel join threads.
+        Charge(AtomicUsize::new(0), console::BUFFER_LIMIT.get())
+    }
+}
 
 impl PartialEq for Charge {
     fn eq(&self, _: &Charge) -> bool {
@@ -173,6 +181,10 @@ impl Charge {
         // place in it first, but never publish refused bytes to other
         // queries, even while the failed statement is unwinding.
         let held = self.0.fetch_add(n, Ordering::AcqRel);
+        if held.saturating_add(n) > self.1 {
+            self.0.fetch_sub(n, Ordering::AcqRel);
+            return Err("Too much data to hold for the console. Select fewer rows or smaller columns.".into());
+        }
         let cap = if held.saturating_add(n) <= 16 << 10 { limit } else { limit - reserve };
         if RESULT_LIVE.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
             used.checked_add(n).filter(|&next| next <= cap)
@@ -1393,7 +1405,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "character_set_system" => t("utf8mb3"),
         "collation_connection" | "collation_server" | "collation_database" | "default_collation_for_utf8mb4" => t("utf8mb4_0900_ai_ci"),
         "autocommit" => i(1),
-        "max_allowed_packet" => u(64 << 20),
+        "max_allowed_packet" => u(crate::packet::MAX as u64),
         "transaction_isolation" | "tx_isolation" => t(crate::session::Isolation::default().name()),
         "transaction_read_only" | "tx_read_only" | "read_only" | "super_read_only" => i(0),
         "time_zone" => t("SYSTEM"),
@@ -6313,6 +6325,7 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
         let mut groups = Groups::default();
         let mut row: Row = vec![Some(Vec::new().into())];
         let mut one = |at: u64, v: &[u8]| -> Result<(), String> {
+            ctx.more.go_on()?;
             if !pick.passes(v)? {
                 return Ok(());
             }
@@ -7435,7 +7448,7 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
     let mut met: Vec<Option<Met>> = first.columns.iter().enumerate().map(|(i, c)| met_by(c, &head, i, n)).collect();
     let mut columns = first.columns;
     let mut rows = first.rows;
-    let charge = Arc::new(Charge(AtomicUsize::new(0)));
+    let charge = Arc::new(Charge::default());
     charge.add(rows.iter().map(|r| row_bytes(r)).sum())?;
     drop(first.charge);
     // Rows up to here are told apart: once every member's types are known, as
@@ -8795,7 +8808,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         }).collect();
         let out_at: Vec<_> = exprs.iter().map(|e| cell_of(e, &sources)).collect();
         let key_at: Vec<_> = order_exprs.iter().map(|o| o.as_ref().err().and_then(|e| cell_of(e, &sources))).collect();
-        let make = |sources: &Sources, row: &Row, ctx: &mut Ctx| -> Result<Vec<Value>, String> { exprs.iter().zip(&out_at).map(|(e, at)| value_at(e, *at, sources, row, ctx)).collect() };
+        let make = |sources: &Sources, row: &Row, ctx: &mut Ctx| -> Result<Vec<Value>, String> { crate::packet::row(exprs.iter().zip(&out_at).map(|(e, at)| value_at(e, *at, sources, row, ctx))) };
         let make_keys = |vals: &[Value], sources: &Sources, row: &Row, ctx: &mut Ctx| -> Result<Vec<Value>, String> {
             order_exprs
                 .iter()
@@ -9003,7 +9016,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                 }
                 lookup(&sources, &row, q, n)
             };
-            let vals: Vec<Value> = lifted.iter().map(|e| if gone.contains(e) { Ok(Value::Null) } else { eval(e, &look, ctx) }).collect::<Result<_, _>>()?;
+            let vals = crate::packet::row(lifted.iter().map(|e| if gone.contains(e) { Ok(Value::Null) } else { eval(e, &look, ctx) }))?;
             if let Some(h) = &having {
                 // HAVING may name select aliases.
                 let hv = eval(h, &|q, n| if q.is_none() { cols.iter().position(|c| c.name.eq_ignore_ascii_case(n)).map(|i| vals[i].clone()).or_else(|| look(q, n)) } else { look(q, n) }, ctx)?;
@@ -9186,7 +9199,7 @@ enum AggState {
     /// JSON_ARRAYAGG and JSON_OBJECTAGG: (name, value's text).
     Json { parts: Vec<(Option<String>, String)> },
     /// `keys`: with DISTINCT, each part's key (for merging).
-    Concat { parts: Vec<(Vec<Value>, Value)>, distinct: Option<std::collections::HashSet<String>>, keys: Vec<String>, desc: Vec<bool>, sep: String, modes: Vec<Option<TextMode>> },
+    Concat { overflow: bool, parts: Vec<(Vec<Value>, Value)>, distinct: Option<std::collections::HashSet<String>>, keys: Vec<String>, desc: Vec<bool>, sep: String, modes: Vec<Option<TextMode>> },
     /// STD/STDDEV/VARIANCE and their _POP/_SAMP forms (Welford: count,
     /// mean, sum of squared differences; parts merge with Chan's formula).
     Var { n: u64, mean: f64, m2: f64, sample: bool, root: bool },
@@ -9285,7 +9298,7 @@ impl AggState {
                     return Err(e);
                 }
                 let (_, order, sep) = concat_args(args);
-                AggState::Concat { parts: Vec::new(), modes: Vec::new(), distinct: set(), keys: Vec::new(), desc: order.iter().map(|(_, d)| *d).collect(), sep: sep.unwrap_or_else(|| ",".into()) }
+                AggState::Concat { overflow: false, parts: Vec::new(), modes: Vec::new(), distinct: set(), keys: Vec::new(), desc: order.iter().map(|(_, d)| *d).collect(), sep: sep.unwrap_or_else(|| ",".into()) }
             }
             "std" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp" => {
                 if distinct {
@@ -9395,12 +9408,17 @@ impl AggState {
                     self.take(v, at, charge)?;
                 }
             }
-            AggState::Concat { parts, distinct, keys: part_keys, modes, .. } => {
+            AggState::Concat { overflow, parts, distinct, keys: part_keys, modes, .. } => {
+                if *overflow { return Ok(()); }
                 if modes.is_empty() {
                     *modes = order.iter().map(|(k, _)| crate::eval::expr_mode(k, ctx)).collect();
                 }
                 if let Some(k) = if any_null { None } else { first_seen(distinct)? } {
                     part_keys.extend(k);
+                    if crate::packet::joined(vals.iter(), 0, false) > crate::packet::MAX {
+                        *overflow = true;
+                        return Ok(());
+                    }
                     let part = crate::binfn::joined(vals.iter(), "");
                     let keys: Vec<Value> = order.iter().map(|(k, _)| eval(k, row, ctx)).collect::<Result<_, _>>()?;
                     // The part and its copy in the joined result (a DISTINCT key
@@ -9507,7 +9525,9 @@ impl AggState {
                     }
                 }
             }
-            (AggState::Concat { parts, distinct, keys, modes, .. }, AggState::Concat { parts: more, keys: more_keys, modes: by, .. }) => {
+            (AggState::Concat { overflow, parts, distinct, keys, modes, .. }, AggState::Concat { overflow: other, parts: more, keys: more_keys, modes: by, .. }) => {
+                *overflow |= other;
+                if *overflow { return Ok(()); }
                 if modes.is_empty() {
                     *modes = by;
                 }
@@ -9591,9 +9611,10 @@ impl AggState {
                     Value::Float(if root { var.sqrt() } else { var })
                 }
             }
-            AggState::Json { parts } => jsonfn::gathered(parts),
+            AggState::Json { parts } => jsonfn::gathered(parts, ctx),
             AggState::Bits { op, bytes: Some((w, b)), .. } => Value::Bytes(b.unwrap_or_else(|| vec![if op == "&" { 255 } else { 0 }; w])),
             AggState::Bits { n, .. } => Value::UInt(n),
+            AggState::Concat { overflow: true, .. } => crate::packet::overflow(ctx, "group_concat"),
             AggState::Concat { mut parts, desc, sep, modes, .. } => {
                 if parts.is_empty() {
                     Value::Null
@@ -9622,7 +9643,11 @@ impl AggState {
                             std::cmp::Ordering::Equal
                         });
                     }
-                    cut(crate::binfn::joined(parts.iter().map(|(_, p)| p), &sep), parts.iter().map(|(_, p)| p), sep.len(), rows, ctx)
+                    let vals = parts.iter().map(|(_, p)| p);
+                    if crate::packet::joined(vals.clone(), sep.len(), false) > crate::packet::MAX {
+                        return crate::packet::overflow(ctx, "group_concat");
+                    }
+                    cut(crate::binfn::joined(vals.clone(), &sep), vals, sep.len(), rows, ctx)
                 }
             }
         }
@@ -10580,6 +10605,11 @@ fn answers(show: &Show) -> Option<&'static str> {
 }
 
 pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Result<ResultSet, String> {
+    show_with_context(sh, cat, rd, s, &mut Ctx::default())
+}
+
+/// SHOW WHERE is an expression too. Keep the request's stop and deadline.
+pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session, ctx: &mut Ctx) -> Result<ResultSet, String> {
     // (That it may ask was checked: access.rs. What is listed is what it may see.)
     let sees = |full: &str| s.access.as_ref().is_none_or(|a| full.split_once('.').is_some_and(|(d, t)| a.sees(d, t)));
     let rights = |t: &TableDef, c: &str| match (&s.access, t.name.split_once('.')) {
@@ -10729,7 +10759,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
             simple(&["Variable_name", "Value"], rows)
         }
         Show::Only { show, keep } => {
-            let mut rs = show_stmt(show, cat, rd, s)?;
+            let mut rs = show_with_context(show, cat, rd, s, ctx)?;
             let names: Vec<String> = rs.columns.iter().map(|c| c.name.clone()).collect();
             // With no row, the condition is still looked at: an unknown column
             // is an error then too.
@@ -10745,10 +10775,11 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
                 });
                 bad.map_or(Ok(()), Err)?;
             }
-            let test = |r: &[Value]| -> Result<bool, String> {
+            let mut test = |r: &[Value]| -> Result<bool, String> {
+                ctx.more.go_on()?;
                 match keep {
                     Keep::Like(p) => Ok(r[0].to_text().is_some_and(|n| like_match(&Some(p.clone()), &n))),
-                    Keep::Where(e) => eval(e, &|_, n| names.iter().position(|x| x.eq_ignore_ascii_case(n)).map(|i| r[i].clone()), &mut Ctx::default()).map(|v| truthy(&v)),
+                    Keep::Where(e) => eval(e, &|_, n| names.iter().position(|x| x.eq_ignore_ascii_case(n)).map(|i| r[i].clone()), ctx).map(|v| truthy(&v)),
                 }
             };
             if rs.rows.is_empty() {
@@ -12275,7 +12306,18 @@ mod tests {
         assert_eq!(q(&db, "SELECT POSITION('a' IN 'banana'), POSITION('n', 'banana'), POSITION('z' IN CONCAT('a', 'z'))"), vec![vec!["2", "3", "2"]]);
         assert_eq!(q(&db, "SELECT SUBSTRING('abc', 2, 9223372036854775807), INSERT('abc', 2, 9223372036854775807, 'x')"), vec![vec!["bc", "ax"]]);
         assert_eq!(q(&db, "SELECT STRCMP('é', 'e'), LOCATE('e', 'café'), LOCATE('É', 'xcafé'), RPAD('ab', 3, '')"), vec![vec!["0", "0", "5", ""]]);
-        assert_eq!(q(&db, "SELECT LPAD('x', 5000000, '🙂') IS NULL, LPAD('x', 4000000, 'é') IS NULL"), vec![vec!["1", "0"]]);
+        // The old 16 MiB test disagreed with @@max_allowed_packet.
+        // Count UTF-8 bytes, including the extra byte of the second case.
+        for pad in ["LPAD", "RPAD"] {
+            let n = crate::packet::MAX / 4;
+            let sql = format!("SELECT LENGTH({pad}('', {n}, '🙂')), {pad}('x', {}, '🙂') IS NULL", n + 1);
+            let Stmt::Select(sel) = crate::parse_script(&sql).unwrap().remove(0).stmt else { panic!() };
+            let mut ctx = Ctx::default();
+            let result = select(&sel, &cat, &db, &mut ctx, &sess()).unwrap();
+            assert_eq!(result.rows[0][0].as_i128(), Some(crate::packet::MAX as i128));
+            assert_eq!(result.rows[0][1].as_i128(), Some(1));
+            assert!(ctx.more.warned().list.iter().any(|w| w.code == 1301));
+        }
     }
 
     #[test]

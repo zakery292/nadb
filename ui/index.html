@@ -2,6 +2,7 @@
 <html lang="en-GB">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="x-dns-prefetch-control" content="off">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>nadb console</title>
@@ -15,6 +16,7 @@
   <div class="brand">
     <span class="wordmark">nadb</span>
     <span class="muted">console</span>
+    <span id="versions" class="mono"></span>
   </div>
   <p id="health" class="health" data-state="wait" role="status">
     <span class="state-dot" aria-hidden="true"></span>
@@ -38,17 +40,24 @@
     <a href="#/cluster" data-screen-link="cluster">Cluster</a>
     <a href="#/tables" data-screen-link="tables">Databases</a>
     <a href="#/imports" data-screen-link="imports">Imports</a>
+    <a href="#/sql" data-screen-link="sql">SQL</a>
     <a href="#/access" data-screen-link="access">Access</a>
   </nav>
 </header>
 <main id="main" tabindex="-1">
+  <section id="warnings" class="notice" aria-labelledby="h-warnings" hidden>
+    <h2 id="h-warnings">Cluster warnings</h2>
+    <ul></ul>
+  </section>
   <div id="page-note" class="notice" role="status" hidden></div>
+  <p id="version-note" class="notice" role="status" hidden>Nodes are running different versions of nadb. Wait until they match before changing table definitions.</p>
   <p id="disk-note" class="notice" role="alert" hidden></p>
   <p id="open-note" class="notice" role="status" hidden></p>
   <div id="screen-login" class="screen" hidden></div>
   <div id="screen-cluster" class="screen"></div>
   <div id="screen-tables" class="screen" hidden></div>
   <div id="screen-imports" class="screen" hidden></div>
+  <div id="screen-sql" class="screen" hidden></div>
   <div id="screen-access" class="screen" hidden></div>
 </main>
 <noscript><p class="panel">This console needs JavaScript to poll the nodes.</p></noscript>

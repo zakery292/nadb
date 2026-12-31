@@ -52,6 +52,7 @@
 //! what stands on the command line wins. Every command that talks to a cluster takes it.
 
 mod cluster;
+mod cluster_status;
 mod conf;
 mod copies;
 mod codec;
@@ -81,6 +82,7 @@ mod http;
 mod mysql;
 mod accounts;
 mod console;
+mod console_sql;
 mod hosts;
 mod install;
 mod room;
@@ -118,6 +120,7 @@ mod dumptrig;
 mod check_beside;
 mod check_page;
 mod upgrade;
+mod updates;
 mod uservars;
 mod waiting;
 mod goon;
@@ -684,12 +687,11 @@ fn glance(c: &[Member], wait: Duration) -> Vec<(Member, std::io::Result<String>)
         let (tx, rx) = std::sync::mpsc::channel();
         let named = std::sync::Arc::new(AtomicBool::new(false));
         let (addr, found) = (m.client_addr(), named.clone());
-        nadb_store::threads::detached(std::thread::Builder::new(), move || {
+        let _ = limits::thread("status", server::SMALL_STACK * 2, move || {
             let known = std::net::ToSocketAddrs::to_socket_addrs(&addr).map(drop);
             found.store(true, Ordering::Relaxed);
             let _ = tx.send(known.and_then(|_| request_wait(&addr, "STATUS", wait)));
-        })
-        .expect("start a thread");
+        }); // If no thread can start, a closed receiver reports no answer.
         (m.clone(), named, rx)
     };
     let asked: Vec<_> = c.iter().map(ask).collect();
@@ -708,59 +710,23 @@ fn glance(c: &[Member], wait: Duration) -> Vec<(Member, std::io::Result<String>)
 
 fn status(c: &[Member]) {
     println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}", "node", "kind", "role", "term", "buffer", "on-disk", "commit", "applied", "tables", "address");
-    let mut leader_last = None;
     let rows = glance(c, GLANCE);
-    let (mut notes, mut went_on, mut works): (Vec<String>, Vec<_>, Vec<String>) = Default::default();
-    for (m, r) in &rows {
-        if let Ok(r) = r {
-            if let Some(w) = field(r, "waits").filter(|w| !w.is_empty() && !notes.iter().any(|n| n == w)) {
-                notes.push(w.to_string());
-            }
-            if let Some(w) = field(r, "one_copy_says").filter(|w| !w.is_empty()) {
-                notes.push(w.to_string());
-            }
-            let n = |k| field(r, k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-            if let Some(error) = field(r, "went_on_error").filter(|e| !e.is_empty()) {
-                notes.push(format!("node {}: {error}", m.id));
-            }
-            for s in steps::read(r).iter().flatten().filter_map(steps::Shown::line) {
-                works.push(format!("node {}: {s}", m.id));
-            }
-            if n("went_on") > 0 {
-                went_on.push((m.id, n("went_on"), n("went_on_times").max(1)));
-            }
-            if field(r, "role") == Some("peacekeeper") {
-                leader_last = field(r, "last").and_then(|v| v.parse::<u64>().ok());
-            }
-        }
-    }
+    let report = cluster_status::Report::read(&rows);
     for (m, r) in rows {
         match r {
             Ok(r) => {
                 let f = |k| field(&r, k).unwrap_or("-").to_string();
-                let lag = match (leader_last, field(&r, "applied").and_then(|v| v.parse::<u64>().ok())) {
-                    (Some(l), Some(a)) if l > a && field(&r, "kind") == Some("data") => format!("  (behind by {})", l - a),
-                    _ => String::new(),
-                };
-                // (An upgrade restarts the next node only once this is gone.)
-                let lag = match field(&r, "votes_in_ms").and_then(|v| v.parse::<u64>().ok()) {
-                    Some(ms) if ms > 0 => format!("{}  (votes in {:.1} s)", lag, ms as f64 / 1000.0),
-                    _ => lag,
-                };
-                let lag = match () {
-                    _ if f("kind") == "data" && c.iter().filter(|m| m.kind == nadb_core::NodeKind::Data).count() == 1 => format!("{lag}  (one copy)"),
-                    _ if f("role") == "peacekeeper" && f("one_copy") == "null" => format!("{lag}  (not known yet if there are two copies)"),
-                    _ => lag,
-                };
+                let lag = report.suffix(m.id);
                 println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}{}", m.id, f("kind"), f("role"), f("term"), f("last"), f("flushed"), f("commit"), f("applied"), f("tables"), m.client_addr(), lag);
             }
             Err(e) => println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}  ({})", m.id, if m.kind == nadb_core::NodeKind::Data { "data" } else { "witness" }, "DOWN", "-", "-", "-", "-", "-", "-", m.client_addr(), e),
         }
     }
-    for said in notes.into_iter().chain(waiting::told_by(&went_on)) {
+    for said in report.notes {
         println!("\n{said}");
     }
-    if !works.is_empty() {
+    if !report.work.is_empty() {
+        let works: Vec<_> = report.work.into_iter().map(|w| w.0).collect();
         println!("\nBeside normal use:\n{}", works.join("\n"));
     }
 }
