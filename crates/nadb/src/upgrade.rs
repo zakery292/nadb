@@ -295,20 +295,28 @@ fn put(from: &Path, to: &Path) -> Result<(), String> {
     })
 }
 
-/// Every file in a node's folder: which one it is, how long, and when it was
+/// Everything in a node's folder: which file it is, how long, and when it was
 /// last written or changed. Two that are equal: nothing was written between.
-type Print = BTreeMap<PathBuf, (u64, u64, i64, i64, i64, i64)>;
+type Print = BTreeMap<PathBuf, Vec<i64>>;
 
+/// Links are followed, also out of the folder: a node writes through them. An
+/// error for what cannot be read or judged; that counts as changed.
 fn print_of(dir: &Path) -> std::io::Result<Print> {
-    let (mut out, mut todo) = (Print::new(), vec![dir.to_path_buf()]);
-    while let Some(d) = todo.pop() {
-        for f in std::fs::read_dir(&d)? {
-            let f = f?;
-            let m = f.metadata()?;
-            if m.is_dir() {
-                todo.push(f.path());
+    let what = |m: &std::fs::Metadata| vec![m.dev() as i64, m.ino() as i64, m.len() as i64, m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()];
+    let (mut out, mut todo, mut been) = (Print::new(), vec![dir.to_path_buf()], std::collections::BTreeSet::new());
+    while let Some(p) = todo.pop() {
+        // (The link itself, and what it leads to.)
+        let (own, m) = (std::fs::symlink_metadata(&p)?, std::fs::metadata(&p)?);
+        out.insert(p.clone(), [what(&own), what(&m)].concat());
+        if m.is_dir() {
+            // (A folder that is reached twice is looked at once.)
+            if been.insert((m.dev(), m.ino())) {
+                for f in std::fs::read_dir(&p)? {
+                    todo.push(f?.path());
+                }
             }
-            out.insert(f.path(), (m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()));
+        } else if !m.is_file() {
+            return Err(std::io::Error::other(format!("{} is neither a file nor a folder", p.display())));
         }
     }
     Ok(out)
@@ -404,6 +412,39 @@ fn from(cwd: &Path, p: &str) -> String {
     cwd.join(p).to_string_lossy().into_owned()
 }
 
+/// Is what the service starts nadb itself? A script or another program that
+/// starts nadb must not be replaced by it. `running`: /proc/PID/exe.
+fn its_own(named: &Path, program: &Path, running: &Path) -> Result<(), String> {
+    let err = |p: &Path, e: std::io::Error| format!("{}: {}", p.display(), e);
+    let (a, b) = (std::fs::metadata(program).map_err(|e| err(program, e))?, std::fs::metadata(running).map_err(|e| err(running, e))?);
+    if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+        return Ok(());
+    }
+    // Its file was replaced while it ran (by a package, say): then the system
+    // says so behind the name, and what is there now has to be a program too.
+    let is = std::fs::read_link(running).map_err(|e| err(running, e))?;
+    let mut gone = program.as_os_str().to_owned();
+    gone.push(" (deleted)");
+    let mut head = [0; 4];
+    if is.as_os_str() == gone && std::fs::File::open(program).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head == *b"\x7fELF" {
+        return Ok(());
+    }
+    Err(format!("the service starts {}, and that is not the program that runs now ({}). A script or another program that starts nadb is not replaced by this command. By hand: put the new nadb in the place of the old one and restart the service, one node at a time, in the order of docs/13-setup.md, section 4a. Nothing was changed", named.display(), is.display()))
+}
+
+/// Could somebody other than root have written this file?
+fn only_roots_file(p: &Path, m: &std::fs::Metadata) -> Result<(), String> {
+    if m.uid() == 0 && m.mode() & 0o002 == 0 && (m.gid() == 0 || m.mode() & 0o020 == 0) {
+        return Ok(());
+    }
+    Err(format!("{} belongs to, or can be written by, somebody other than root, so root does not run what is there. If you know it to be right: chown root {} and chmod go-w {}, then again. Nothing was changed", p.display(), p.display(), p.display()))
+}
+
+/// The same for a path without links: the file and every folder on the way.
+fn only_roots(p: &Path) -> Result<(), String> {
+    p.ancestors().try_for_each(|a| only_roots_file(a, &std::fs::metadata(a).map_err(|e| format!("{}: {}", a.display(), e))?))
+}
+
 fn node(s: &Service) -> Result<Node, String> {
     let shown = s.shown().map_err(|e| format!("{}. This command is for a node that runs as a systemd service. Anything else (nadb try, a container, a script of your own): replace the program and restart the nodes one by one, docs/13-setup.md, section 4a", e))?;
     if shown.get("LoadState") != "loaded" {
@@ -437,6 +478,12 @@ fn node(s: &Service) -> Result<Node, String> {
     crate::tls::set_mode(get("--tls").as_deref())?;
     let file = shown.program().ok_or("systemctl does not say which program the service starts")?;
     let program = file.canonicalize().map_err(|e| format!("{}: {}", file.display(), e))?;
+    its_own(&file, &program, &running)?;
+    // (Both are started by this command.)
+    if std::fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid() == 0 {
+        only_roots(&program)?;
+        only_roots_file(&program, &std::fs::metadata(&running).map_err(err)?)?;
+    }
     let package = Command::new("dpkg").arg("-S").arg(&program).output().is_ok_and(|o| o.status.success());
     let dir = get("--dir").ok_or("the service names no --dir")?;
     Ok(Node { me, members, dir: from(&cwd, &dir).into(), min_free: crate::min_free(get("--min-free-mb"))?, program, running, package })
@@ -572,6 +619,7 @@ fn brought(stage: &Stage, node: &Node, path: &str) -> Result<New, String> {
             let name = compare(&at, &list, None, path)?;
             tell!("{} is as in {} ({}).", path, beside.display(), name);
         }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{} is there and cannot be read: {}. Nothing was changed", beside.display(), e)),
         Err(_) => tell!("There is no SHA256SUMS beside {}: whether the file is whole was NOT compared.", path),
     }
     try_it(stage, at, deb)
@@ -1033,6 +1081,73 @@ mod tests {
         std::fs::write(d.join("wal/a"), "y").unwrap();
         assert_ne!(print_of(&d).unwrap(), had, "as long as before");
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_change_behind_a_link_is_seen() {
+        use std::os::unix::fs::symlink;
+        let d = std::env::temp_dir().join(format!("nadb-upgrade-links-{}", std::process::id()));
+        for x in ["data", "far", "file"] {
+            std::fs::create_dir_all(d.join(x)).unwrap();
+        }
+        let data = d.join("data");
+        std::fs::write(d.join("far/a"), "x").unwrap();
+        std::fs::write(d.join("file/b"), "x").unwrap();
+        symlink(d.join("far"), data.join("store")).unwrap();
+        symlink(d.join("file/b"), data.join("vote")).unwrap();
+        symlink(&data, data.join("round")).unwrap();
+        for f in ["far/a", "file/b"] {
+            let had = print_of(&data).unwrap();
+            assert_eq!(print_of(&data).unwrap(), had);
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::write(d.join(f), "y").unwrap();
+            assert_ne!(print_of(&data).unwrap(), had, "{}", f);
+        }
+        // What cannot be judged is no "nothing was changed".
+        symlink(d.join("nowhere"), data.join("lost")).unwrap();
+        assert!(print_of(&data).is_err());
+        std::fs::remove_file(data.join("lost")).unwrap();
+        let _s = std::os::unix::net::UnixListener::bind(data.join("s")).unwrap();
+        assert!(print_of(&data).is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn only_nadb_itself_is_replaced() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("nadb-upgrade-own-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (p, script) = (d.join("nadb"), d.join("start-nadb"));
+        std::fs::copy("/bin/sleep", &p).unwrap();
+        std::fs::write(&script, "#!/bin/sh\nexec nadb").unwrap();
+        let mut runs = Command::new(&p).arg("30").spawn().unwrap();
+        let exe = PathBuf::from(format!("/proc/{}/exe", runs.id()));
+        its_own(&p, &p, &exe).unwrap();
+        for other in [script.as_path(), Path::new("/bin/sh")] {
+            let e = its_own(other, &other.canonicalize().unwrap(), &exe).unwrap_err();
+            assert!(e.contains(other.to_str().unwrap()) && e.contains("By hand"), "{}", e);
+        }
+        // Replaced while it runs: by a program, and by a script.
+        put(Path::new("/bin/ls"), &p).unwrap();
+        its_own(&p, &p, &exe).unwrap();
+        assert!(its_own(&script, &script, &exe).is_err());
+        put(&script, &p).unwrap();
+        assert!(its_own(&p, &p, &exe).is_err());
+        runs.kill().unwrap();
+        runs.wait().unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn root_runs_only_what_root_alone_could_write() {
+        only_roots(&Path::new("/bin/sleep").canonicalize().unwrap()).unwrap();
+        // (/tmp can be written by all, whoever owns what is in it.)
+        let f = std::env::temp_dir().join(format!("nadb-upgrade-root-{}", std::process::id()));
+        std::fs::write(&f, "").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(only_roots_file(&f, &f.metadata().unwrap()).is_err());
+        assert!(only_roots(&f).is_err());
+        assert!(only_roots_file(Path::new("/tmp"), &std::fs::metadata("/tmp").unwrap()).is_err());
+        std::fs::remove_file(f).unwrap();
     }
 
     #[test]

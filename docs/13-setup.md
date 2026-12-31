@@ -300,6 +300,13 @@ old program is in place, but dpkg still lists the new version: install the old p
 that right. `apt` alone works too: it replaces the program and restarts nothing; then
 `sudo systemctl restart nadb`, one node at a time in the order above.
 
+**What it does not replace:** a script or another program that the service starts and that starts nadb in turn. Then it changes
+nothing and says so. As root it also runs no nadb that somebody other than root could have written:
+the file and every folder above it have to be root's.
+
+**Not kept apart:** two people who upgrade to different versions at the same moment, on two machines. And if the
+command is killed (`kill -9`), the fetched file stays in `/var/tmp/nadb-upgrade-...`; delete it.
+
 **Not a systemd service** (`nadb try`, a container, a script of your own): replace the program and restart
 the nodes yourself, in the same order, the next one once `nadb status` shows every node without
 `behind by` and `votes in`.

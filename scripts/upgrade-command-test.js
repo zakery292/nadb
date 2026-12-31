@@ -192,6 +192,21 @@ if (!process.env.RELEASE_AT) (async () => {
     ctl('start', unit(other));
     await settled('back');
 
+    // A script that starts nadb: it is not replaced.
+    const file = path.join(units, `${unit(2)}.service`), plain = fs.readFileSync(file, 'utf8'), script = at('2', 'start-nadb');
+    const restarted = async (text) => { ctl('stop', unit(2)); fs.writeFileSync(file, text); ctl('daemon-reload'); ctl('start', unit(2)); await settled('restarted'); };
+    fs.writeFileSync(script, `#!/bin/bash\nexec ${at('2', 'nadb')} "$@"\n`, { mode: 0o755 });
+    const text = sha(script);
+    await restarted(plain.replace(/ExecStart=\S+/, `ExecStart=${script}`));
+    await refused('a service that starts a script, --check', 2, ['--check'], 'is not the program that runs now');
+    await refused('a service that starts a script', 2, [], 'is not the program that runs now');
+    say(sha(script) === text && !fs.existsSync(`${script}.old`), 'the script is as it was');
+    await restarted(plain);
+    // Sums that are there and cannot be read.
+    fs.mkdirSync(at('brought', 'SHA256SUMS'), { recursive: true });
+    fs.copyFileSync(NEW, at('brought', 'nadb'));
+    await refused('--file with a SHA256SUMS that cannot be read', 2, ['--file', at('brought', 'nadb')], 'cannot be read');
+
     // New programs that do not start.
     r = await measured('a program that ends at once', () => upgrade(2, ['--file', fake('ends', vNew, format, 'echo "no such library" >&2; exit 1')]));
     s = await settled('led back');
@@ -206,6 +221,20 @@ if (!process.env.RELEASE_AT) (async () => {
     // (Here it is known what was written: nothing of nadb's.)
     fs.rmSync(at('2', 'data', 'other'));
     fs.renameSync(at('2', 'nadb.old'), at('2', 'nadb'));
+    // The same with the log behind a link to another place.
+    fs.renameSync(at('2', 'data', 'wal'), at('2', 'far'));
+    fs.symlinkSync(at('2', 'far'), at('2', 'data', 'wal'));
+    ctl('start', unit(2));
+    await settled('with a link');
+    r = await upgrade(2, ['--file', fake('format', vNew, `2 ${format}`, `echo y > ${at('2', 'far')}/other; exit 1`)]);
+    say(r.code === 1 && r.out.includes('going back is NOT safe') && pid(2) === '0', 'and one that wrote behind a link: not back either');
+    if (pid(2) !== '0') ctl('stop', unit(2));
+    fs.rmSync(at('2', 'far', 'other'));
+    fs.unlinkSync(at('2', 'data', 'wal'));
+    fs.renameSync(at('2', 'far'), at('2', 'data', 'wal'));
+    fs.copyFileSync(OLD, at('2', 'was'));
+    fs.chmodSync(at('2', 'was'), 0o755);
+    fs.renameSync(at('2', 'was'), at('2', 'nadb'));
     ctl('start', unit(2));
     await settled('by hand');
 

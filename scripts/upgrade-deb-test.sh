@@ -63,6 +63,10 @@ systemctl start
 
 up() { /usr/local/bin/other upgrade "$@" 2>&1 | tee /out | sed 's/^/      | /'; r=${PIPESTATUS[0]}; }
 is() { dpkg-query -W -f '${Version}' nadb; }
+chmod o+w /usr/bin/nadb
+up --check --file /in/nadb_${new}_*.deb
+ok 'root runs no program that others could have written' '[ $r = 1 ] && grep -q "somebody other than root" /out'
+chmod o-w /usr/bin/nadb
 up --file /in/new
 ok 'the bare program for a node from a package: refused' '[ $r = 1 ] && grep -q "the .deb of the new version" /out && [ "$(is)" = $old ]'
 up --file /in/broken/nadb_${new}_*.deb
