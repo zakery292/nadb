@@ -1,24 +1,8 @@
-# The AI-generated queries: not a benchmark
+# The AI-generated queries: how to run them
 
-**This set of queries is AI-generated randomness, to see how nadb performs.**
-
-**It is not a benchmark but a question. It is not independently validated.** We get 2,805 wrong:
-
-| 26,214 strict `DELETE`s | Answered otherwise than MySQL 9.7.4 |
-|---|---:|
-| MySQL 9.7.4 | 0, because its answers are what counts as right here |
-| nadb | **2,805** |
-
-Measured on one machine on 30 December 2026.
-
-**Any change we make aims not to make this number any worse.** But the SQL inside is obscure, and it is unlikely that anyone would ever
-write SQL like this:
-
-```sql
-DELETE FROM p WHERE d NOT BETWEEN 20240101101112 AND IF(1, 'x', '2024-01-01');
-```
-
-Is a date outside the range from the number 20240101101112 to the letter x? MySQL has an answer. Nobody has the question.
+26,214 `DELETE`s that an AI made up to be difficult (`not-worse.txt`). **They are not a benchmark, and to answer all of them as MySQL does is not a
+goal.** What they are, the result (nadb 0.1.3: 2,805 not as MySQL) and why it stays so: [unusual statements](../docs/unusual-statements.md).
+They are kept for one thing: a change should not make that number worse without our knowing.
 
 ## How to run it
 

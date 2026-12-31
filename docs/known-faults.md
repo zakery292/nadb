@@ -91,8 +91,8 @@ attached to each release.
 
 ### Not a fault but a limitation: statements that nobody writes
 
-A generator of ours makes up statements to be as difficult as possible, and in some of them nadb is not as MySQL. We know of no program that
-sends one, and to match MySQL in all of them is not a goal. They are on [a page of their own](unusual-statements.md).
+Of 26,214 `DELETE`s that an AI made up to be difficult nadb answers 2,805 otherwise than MySQL, and in 1,408 it deletes a row that MySQL keeps. We
+know of no program that sends one, other databases differ more, and to match MySQL in all of them is not a goal: [a page of their own](unusual-statements.md).
 
 ### Other differences
 
@@ -124,7 +124,7 @@ sends one, and to match MySQL in all of them is not a goal. They are on [a page 
   error and names the table (NOT CREATED). MySQL's client does the same. Load into an empty database, or keep a backup.
 - **Differences from MySQL that an application can meet are listed with their proof** in [compat/receipts](../compat/receipts/README.md),
   beside the answers of MySQL 9.7.4. Rare ones are not listed one by one: dates with a day of zero, texts that are no date, comparisons
-  of unlike types. In such statements a DELETE can remove rows that MySQL keeps ([how many, and examples](../compat/AI-GENERATED-QUERIES.md)).
+  of unlike types. In such statements a DELETE can remove rows that MySQL keeps ([how many, and examples](unusual-statements.md)).
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
   without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. In work; see

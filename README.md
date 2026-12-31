@@ -107,10 +107,17 @@ could answer with old data; prepared statements could write other rows after a t
   `nadb status`, the log and client errors identify the crashed and missing nodes. Keep every node’s files for recovery.
 - If `nadb restore` ends early, the old table can be gone. Restore into an empty database.
 
-**A limitation, not a fault:** in statements that a generator made up to be difficult (`d <> TRUE + 0`) nadb is not always as MySQL. We know of no
-program that sends one: [what they are, and why it stays so](docs/unusual-statements.md).
+**A limitation, not a fault: statements that nobody writes.** An AI made up 26,214 `DELETE`s to be as difficult as possible, such as a date
+compared with `TRUE + 0`. How many are answered otherwise than by MySQL 9.7.4:
 
-**The whole list, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md).** Read it before you rely on anything here. In every setup, keep backups.
+| nadb 0.1.3 | TiDB 8.5.3 | MariaDB 11.8.10 |
+|---:|---:|---:|
+| 2,805 | 5,411 | 17,667 |
+
+In 1,408 of its 2,805 nadb deletes a row that MySQL keeps. We know of no program that sends such statements, and to match MySQL in all of them is not
+a goal. We used this list while we built nadb, the others did not. [What they are, how it was measured, and why it stays so](docs/unusual-statements.md).
+
+**All known faults, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md).** Read it before you rely on anything here. In every setup, keep backups.
 
 ## Trying to break it
 
