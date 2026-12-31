@@ -119,11 +119,57 @@ pub fn finish(members: &[Member], account: &str, session: &str, ticket: &str, co
     Ok((format!("~{id}"), format!(r#"{{"ok":true,"recovery":[{}]}}"#, codes.join(","))))
 }
 
-pub fn verify(members: &[Member], account: &str, mark: &str, code: &str, now: u64) -> Result<(), No> {
+const APPROVAL: No = (409, "approval", "This approval changed, expired or was used. Review the action again.");
+
+/// Bind an approval to the node, authenticated session, route and every
+/// byte of the proposed action. Do not retain the action (possibly a
+/// password) or a list of pending approvals. The factor's committed
+/// version makes every outstanding ticket obsolete on its next use.
+pub struct Approval<'a> {
+    pub session: &'a str,
+    pub route: &'a str,
+    pub action: &'a str,
+    pub node: u64,
+}
+
+impl Approval<'_> {
+    fn purpose(&self) -> String {
+        let sum = digest::digest(&digest::SHA256, self.action.as_bytes());
+        format!("approve.{}.{}.{}.{}", self.node, self.route, hex(sum.as_ref()), self.session)
+    }
+
+    fn ticket(&self, key: &Key, version: u64, now: u64) -> Result<String, No> {
+        let bytes = [version.to_be_bytes(), now.to_be_bytes()].concat();
+        Ok(hex(&seal(key, self.purpose().as_bytes(), bytes)?))
+    }
+
+    fn check(&self, keys: &[Key], ticket: &str, version: u64, now: u64) -> Result<(), No> {
+        let bytes = open(keys, self.purpose().as_bytes(), &unhex(ticket).ok_or(APPROVAL)?).map_err(|_| APPROVAL)?;
+        if bytes.len() != 16 || bytes[..8] != version.to_be_bytes() {
+            return Err(APPROVAL);
+        }
+        let start = u64::from_be_bytes(bytes[8..].try_into().unwrap());
+        if now < start || now - start >= 60 { return Err(APPROVAL); }
+        Ok(())
+    }
+
+    pub fn issue(&self, members: &[Member], mark: &str, now: u64) -> Result<String, No> {
+        let read = ask(members, &format!("read {}", &mark[1..]))?;
+        let version = crate::field(&read, "version").and_then(|v| v.parse().ok()).ok_or(UNAVAILABLE)?;
+        self.ticket(keys().first().ok_or(UNAVAILABLE)?, version, now)
+    }
+}
+
+pub fn verify(members: &[Member], account: &str, mark: &str, code: &str, now: u64, pending: Option<(&Approval, &str)>) -> Result<(), No> {
     let id = &mark[1..];
     let key = keys().first().ok_or(UNAVAILABLE)?;
     let read = ask(members, &format!("read {id}"))?;
     let version = crate::field(&read, "version").ok_or(UNAVAILABLE)?;
+    if let Some((approval, ticket)) = pending {
+        approval.check(keys(), ticket, version.parse().map_err(|_| UNAVAILABLE)?, now)?;
+        // Recovery codes restore access to the console only.
+        if code.len() != 6 { return Err(WRONG); }
+    }
     let data = crate::field(&read, "sealed").and_then(unhex).ok_or(UNAVAILABLE)?;
     let aad = binding(account, id);
     let mut state = open(keys(), aad.as_bytes(), &data)?;
@@ -228,6 +274,23 @@ mod tests {
             }
             assert_eq!(step(&k.token, seed, code, time + 60, 0), Err(WRONG));
         }
+    }
+
+    #[test]
+    fn approval_is_for_one_session_node_route_payload_and_version_for_one_minute() {
+        let keys = [Key::new(&[2; 32])];
+        let a = Approval { node: 1, route: "/api/access", session: "current", action: "one" };
+        let ticket = a.ticket(&keys[0], 7, 100).unwrap();
+        assert_eq!(a.check(&keys, &ticket, 7, 159), Ok(()));
+        for other in [
+            Approval { node: 2, ..a }, Approval { route: "/api/factor", ..a },
+            Approval { session: "other", ..a }, Approval { action: "two", ..a },
+        ] {
+            assert_eq!(other.check(&keys, &ticket, 7, 100), Err(APPROVAL));
+        }
+        assert_eq!(a.check(&keys, &ticket, 8, 100), Err(APPROVAL));
+        assert_eq!(a.check(&keys, &ticket, 7, 160), Err(APPROVAL));
+        assert_eq!(a.check(&keys, &ticket, 7, 99), Err(APPROVAL));
     }
 
     #[test]

@@ -147,6 +147,8 @@ async function test() {
     assert.notEqual(result.status, 0);
     assert(String(result.stderr).includes('run nadb login as root'));
   }
+  const inaccessible = await request(0, 'access', {}, token);
+  assert.equal(inaccessible.error, 'factor_required', 'no changes without a factor');
   const enrol = (i, data) => request(i, 'factor', data, token);
   assert.equal((await request(0, 'factor', { password })).error, 'login');
   assert.equal((await enrol(1, {password: ''})).error, 'denied');
@@ -186,6 +188,17 @@ async function test() {
   const accepted = await login(0, code);
   assert.ok(accepted.token, accepted.error);
   assert.equal((await request(0, 'access', null, accepted.token)).me.factor, true);
+  const action = JSON.stringify({sql: 'CREATE ROLE reporting'});
+  const approve = body => request(0, 'access', body, accepted.token);
+  const { ticket } = await approve({ action });
+  assert.ok(ticket);
+  assert.equal((await approve({action: action + ' ', ticket, code: '000000'})).error, 'approval');
+  assert.equal((await approve({action, ticket, code})).error, 'code');
+  const fresh = otp(setup.secret, step + 1);
+  const approved = await approve({action, ticket, code: fresh});
+  assert.ok(approved.ok, approved.error);
+  assert.equal((await approve({action, ticket, code: fresh})).error, 'approval');
+  console.log('Only the exact action ran with a fresh code, once');
   const status = await Promise.all(ids.map(i => request(i, 'status', null, accepted.token)));
   const leader = status.findIndex(s => s.role === 'peacekeeper');
   assert.ok(leader >= 0);

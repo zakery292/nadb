@@ -679,9 +679,31 @@ MySQL port.
 No password hash, key or token is in it. (SELECT on `nadb_system.users` itself
 does show the hashes, as MySQL's `mysql.user`.)
 
-`POST /api/access` with `{"sql": ..., "password": ...}` runs one statement, as
-the account that is logged in, with the rights it has at that moment and by the
-same code as the MySQL port. It writes, so it takes less than that port:
+#### Approving one change
+
+Changing an account, role or policy through `POST /api/access` requires an
+authenticator and HTTPS. The server checks the login and the account’s rights.
+MySQL clients still follow the MySQL login and grant rules.
+
+1. Send `{"action": ...}`. The value is a string containing the exact JSON
+   for one statement, `{"sql": ..., "password": ...}`. Omit the password
+   for a statement that needs none. This step returns a ticket and changes nothing.
+2. Send the same string in `action` to the same node and path, with the
+   returned `ticket` and a fresh six-digit `code`. The ticket expires in 60 seconds.
+   It is bound to this login and every byte of the action, including the target.
+   A recovery code can log you in but cannot approve a change.
+
+The cluster records the use of the code before starting the change.
+This also ends any other outstanding approvals for this authenticator. If a
+change fails or the answer is lost, check the current state before starting
+again. A spent code stays spent even if the statement fails.
+
+Replacing an authenticator through `POST /api/factor` uses the same approval
+steps. First give the password again for a new setup key. The action contains
+the new setup ticket and a code from the new app. Approve it with the old app.
+Initial setup only needs the password and a code from the new app.
+
+The following rules apply to account statements.
 
 - JSON only, 32 KiB at most, and the origin rule of `/api/login`. The login is
   looked at before the statement is read.
@@ -704,6 +726,8 @@ same code as the MySQL port. It writes, so it takes less than that port:
 | 401 | no login, or it ended |
 | 403 `origin` | a page from elsewhere |
 | 409 `refused` | what the MySQL port would answer: its number in `mysql`, its text in `detail` |
+| 403 `factor_required` | set up an authenticator first |
+| 409 `approval` | review the change again and get a new ticket |
 | 409 `last_administrator` | see above |
 | 503 `busy` | no Peacekeeper, or the outcome is not known: look before trying again |
 

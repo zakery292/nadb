@@ -111,6 +111,11 @@ impl Who {
 }
 
 /// Why not: the HTTP status, a word for programs, a sentence for people.
+pub enum Action {
+    Review(String),
+    Approved(String),
+}
+
 pub type No = (u16, &'static str, &'static str);
 
 const LOGIN: No = (401, "login", "log in first (POST /api/login)");
@@ -290,7 +295,7 @@ impl Door {
                     if code.is_empty() {
                         return Err(factor::REQUIRED);
                     }
-                    factor::verify(&self.members, &identity(a), prefix, code, unix_now())?;
+                    factor::verify(&self.members, &identity(a), prefix, code, unix_now(), None)?;
                     let _ = factor::ask(&self.members, &format!("allow {attempt}"));
                 }
                 self.tries().forgive(&names);
@@ -435,17 +440,52 @@ impl Door {
         }
     }
 
+    /// Issue or spend a one-action approval. Use only the returned bytes
+    /// for the change, never other fields from the envelope.
+    pub fn approve(&self, ip: IpAddr, bearer: &str, route: &str, body: &str) -> Result<Action, No> {
+        let a = self.current(ip, bearer)?;
+        let Some((mark, _)) = crate::auth::web_mark(&a.hash).filter(|m| m.0.starts_with('~')) else {
+            return Err((403, "factor_required", "Set up an authenticator under Access before making changes."));
+        };
+        let invalid = (400, "action", "Review the action before approving it.");
+        let request = parse_json(body).ok_or(invalid)?;
+        let text = |k| request.get(k).and_then(J::str);
+        let action = text("action").ok_or(invalid)?;
+        let approval = factor::Approval { node: self.me.into(), session: bearer, route, action };
+        if request.get("ticket").is_none() && request.get("code").is_none() {
+            let ticket = approval.issue(&self.members, mark, unix_now())?;
+            return Ok(Action::Review(format!(r#"{{"ok":true,"ticket":"{ticket}","seconds":60}}"#)));
+        }
+        let ticket = text("ticket").ok_or(invalid)?;
+        let code = text("code").ok_or(invalid)?;
+        let source = format!("{ip} u{}", hex(a.user.as_bytes()));
+        factor::ask(&self.members, &format!("try {source}"))?;
+        factor::verify(&self.members, &identity(&a), mark, code, unix_now(), Some((&approval, ticket)))?;
+        let _ = factor::ask(&self.members, &format!("allow {source}"));
+        self.who_now(ip, Some(bearer))?;
+        Ok(Action::Approved(action.to_string()))
+    }
+
+    fn current(&self, ip: IpAddr, bearer: &str) -> Result<Account, No> {
+        let (Some(known), true) = self.accounts(Some(Instant::now()), Duration::from_secs(3)) else { return Err(UNKNOWN) };
+        let Who::Account(access) = judge(crate::link::keys(), Some(&known), false, Some(bearer), ip, unix_now())? else { return Err(OPEN) };
+        known.iter().find(|a| (&a.user, &a.host) == (&access.who.0, &access.who.1)).cloned().ok_or(ENDED)
+    }
+
     /// The session is rechecked on both requests. The first requires the
     /// password, the second a ticket tied to this exact session.
     pub fn enrol(&self, ip: IpAddr, bearer: &str, body: &str) -> Result<String, No> {
-        let (access, _) = self.who_now(ip, Some(bearer))?;
-        let (Some(known), true) = self.accounts(Some(Instant::now()), Duration::from_secs(3)) else { return Err(UNKNOWN) };
-        judge(crate::link::keys(), Some(&known), false, Some(bearer), ip, unix_now())?;
-        let a = known.iter().find(|a| (&a.user, &a.host) == (&access.who.0, &access.who.1)).ok_or(ENDED)?;
-        if crate::auth::web_mark(&a.hash).is_some() {
-            return Err((409, "enabled", "This account already has a second factor."));
+        let a = &self.current(ip, bearer)?;
+        let mark = crate::auth::web_mark(&a.hash);
+        let mut request = parse_json(body).ok_or(DENIED)?;
+        if mark.is_some() && request.get("password").is_none() {
+            match self.approve(ip, bearer, "/api/factor", body)? {
+                Action::Review(r) => return Ok(r),
+                Action::Approved(inner) => request = parse_json(&inner).ok_or(DENIED)?,
+            }
+        } else if mark.is_some() && request.get("ticket").is_some() {
+            return Err(DENIED);
         }
-        let request = parse_json(body).ok_or(DENIED)?;
         let text = |k| request.get(k).and_then(J::str);
         let source = format!("{ip} u{}", hex(a.user.as_bytes()));
         factor::ask(&self.members, &format!("setup {source}"))?;
@@ -455,7 +495,7 @@ impl Door {
             change_mark(&mut self.sql(), a, &mark)?;
             answer
         } else {
-            let want = hmac::sign(&self.blind, a.hash.as_bytes());
+            let want = hmac::sign(&self.blind, mark.map_or(a.hash.as_str(), |m| m.1).as_bytes());
             hmac::verify(&self.blind, native_hash(text("password").ok_or(DENIED)?).as_bytes(), want.as_ref()).map_err(|_| DENIED)?;
             factor::start(&a.user, &session, unix_now())?
         };

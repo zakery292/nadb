@@ -230,7 +230,15 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
                 let (status, result) = crate::console_sql::request(stream, ev, &who, born, ip, received, &body, path == "/api/sql/stop");
                 return w.json(status, &result);
             }
-            return match crate::console::run(door, &who.who, &born, ip, &body) {
+            if !stream.is_tls() {
+                return w.no(crate::factor::HTTPS);
+            }
+            let action = match door.approve(ip, h.bearer.as_deref().unwrap_or(""), path, &body) {
+                Ok(crate::login::Action::Review(answer)) => return w.json(200, &answer),
+                Ok(crate::login::Action::Approved(data)) => data,
+                Err(no) => return w.no(no),
+            };
+            return match crate::console::run(door, &who.who, &born, ip, &action) {
                 Ok(note) => w.json(200, &format!("{{\"ok\":true,\"note\":{}}}", note.map_or("null".into(), |n| format!("\"{}\"", esc(&n))))),
                 Err((status, word, code, why)) => w.json(status, &format!("{{\"ok\":false,\"error\":\"{}\",\"mysql\":{},\"detail\":\"{}\"}}", word, code, esc(&why))),
             };
