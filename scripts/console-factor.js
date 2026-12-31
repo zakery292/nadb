@@ -47,7 +47,7 @@ function request(i, api, body, token) {
       method: body ? 'POST' : 'GET', agent: false, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) } }, res => {
       let data = '';
       res.on('data', part => { data += part; });
-      res.on('end', () => { try { resolve(JSON.parse(data)); } catch { resolve({error:'json'}); } });
+      res.on('end', () => { try { resolve({...JSON.parse(data), httpStatus:res.statusCode}); } catch { resolve({error:'json'}); } });
     });
     req.on('error', () => resolve({error:'connection'}));
     req.setTimeout(9000, () => req.destroy());
@@ -124,6 +124,19 @@ async function browserLogin() {
     assert.deepEqual(errors, []);
     console.log('Browser confirmed setup and recovery on the node certificate');
   } finally { await browser.close(); }
+}
+
+// The disposable monitoring account first authenticates with a majority.
+function metrics(i) {
+  return new Promise((resolve, reject) => {
+    const req = https.get({hostname:'127.0.0.1', port:p+20+i, path:'/metrics',
+      rejectUnauthorized:false, auth:'maint:' + password}, res => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    });
+    req.on('error', reject);
+    req.setTimeout(9000, () => req.destroy());
+  });
 }
 
 async function test() {
@@ -212,10 +225,20 @@ async function test() {
     const log = fs.readFileSync(dir + '/' + i + '.log');
     for (const s of [setup.secret, ...confirmed.recovery]) assert.ok(!log.includes(s));
   }
+  if (old) assert.equal(await metrics(a), 200);
   await stop(b);
-  assert.ok(!(await login(a, confirmed.recovery[1])).token);
+  const offline = await login(a, confirmed.recovery[1]);
+  const attempts = [offline];
+  if (old) attempts.push(await request(a, 'login', {user:'maint', password}));
+  for (const answer of attempts) {
+    assert.equal(answer.httpStatus, 503);
+    assert.ok(!answer.token);
+    assert.match(answer.detail, /Peacekeeper.*nadb status/);
+  }
+  assert.ok((await request(a, 'status', null, accepted.token)).ok);
+  if (old) assert.equal(await metrics(a), 200);
   await stop(a);
-  console.log('No quorum refuses login');
+  console.log('No quorum refuses new login and keeps status and monitoring available');
   if (old) {
     for (const i of ids) start(i, old, false);
     await until(async () => (await login(a)).error === 'denied');

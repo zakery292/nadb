@@ -544,6 +544,10 @@ and password with each request (HTTP Basic); nothing else does, as a browser
 sends those by itself. Use a separate restricted monitoring account. Basic cannot
 supply an authenticator code or use an account barred from the web.
 
+A new login needs a Peacekeeper. During an outage an existing session or an
+already authenticated monitoring client can still check status. On a machine
+in the cluster, run `nadb status` to see what is happening.
+
 #### Adding an authenticator
 
 Open **Access → You → Set up authenticator** on a node over HTTPS. All nodes,

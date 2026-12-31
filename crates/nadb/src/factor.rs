@@ -11,7 +11,7 @@ use crate::login::No;
 use crate::server::{hex, unhex};
 
 pub const PREFIX: &[u8] = b"\0\0\0\0\xfftotp";
-pub const UNAVAILABLE: No = (503, "factor", "Cannot check the code now. Check the Peacekeeper and the cluster key, then try again.");
+pub const UNAVAILABLE: No = (503, "factor", "Cannot finish authentication now. Check the Peacekeeper with nadb status on a cluster machine and verify the cluster key, then try again.");
 pub const MIXED: No = (409, "versions", "All nodes must be up and support authenticator codes before setup.");
 pub const WRONG: No = (401, "code", "The code is wrong or already used. Check the clocks on your phone and the node, then try a new code.");
 pub const BLOCKED: No = (403, "no_web", "This account cannot use the web console.");
