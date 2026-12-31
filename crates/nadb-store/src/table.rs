@@ -740,7 +740,14 @@ impl Table {
         }
         buf.resize(len, 0);
         if crate::cpu::may_wait() {
-            crate::cpu::reading(|| crate::waits::TABLE_READS.time(|| self.file.read_exact_at(buf, from)))?;
+            let read = |buf: &mut [u8]| crate::cpu::reading(|| crate::waits::TABLE_READS.time(|| self.file.read_exact_at(buf, from)));
+            // Not with a slot for long reads in hand: on two CPUs there is
+            // one, and all others stood behind whoever waited for the disk.
+            if !crate::cpu::has_slot() {
+                read(buf)?;
+            } else if !crate::cpu::reading(|| self.try_read(buf, from)) {
+                crate::cpu::blocking(|| read(buf))?;
+            }
         } else if !self.try_read(buf, from) {
             crate::cpu::would_wait();
         }

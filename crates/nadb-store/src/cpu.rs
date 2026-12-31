@@ -229,6 +229,11 @@ pub(crate) fn shares() -> bool {
     STATE.get() != State::Exempt
 }
 
+/// This thread has a slot now, which others may be waiting for.
+pub(crate) fn has_slot() -> bool {
+    STATE.get() == State::Running
+}
+
 /// Wait for a slot, unless this thread has one or needs none.
 pub(crate) fn run() {
     if STATE.get() == State::Idle {
@@ -413,5 +418,37 @@ mod tests {
             g.give();
         });
         assert_eq!(*order.lock().unwrap(), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_read_that_waits_for_the_disk_gives_its_slot_to_the_next() {
+        let all = slots();
+        let (waits, done) = (std::sync::Barrier::new(all + 1), std::sync::Barrier::new(all + 1));
+        std::thread::scope(|s| {
+            for _ in 0..all {
+                s.spawn(|| {
+                    let _share = Share::join();
+                    rows(LONG);
+                    assert!(has_slot());
+                    blocking(|| {
+                        assert!(!has_slot());
+                        waits.wait();
+                        done.wait();
+                    });
+                    assert!(has_slot());
+                });
+            }
+            // All slots' holders wait: another long read goes on.
+            waits.wait();
+            let (tell, told) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                let _share = Share::join();
+                rows(LONG);
+                tell.send(has_slot()).unwrap();
+            });
+            let got = told.recv_timeout(std::time::Duration::from_secs(20));
+            done.wait();
+            assert_eq!(got, Ok(true));
+        });
     }
 }
