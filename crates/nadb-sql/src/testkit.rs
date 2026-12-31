@@ -218,4 +218,15 @@ mod primary_index_metadata_tests {
             assert_eq!(db.q(&sql), "0", "{table} after");
         }
     }
+    #[test]
+    fn internal_account_table_does_not_look_like_an_application_constraint() {
+        let db = Db::new();
+        db.ok("CREATE TABLE nadb_system.users (user VARCHAR(80), host VARCHAR(255), plugin VARCHAR(64), auth_string VARCHAR(64), created DATETIME, id VARCHAR(32), PRIMARY KEY (user, host))");
+        db.ok("CREATE TABLE users (id INT PRIMARY KEY)");
+        db.ok("ALTER TABLE users DROP CONSTRAINT `PRIMARY`");
+        for table in ["TABLE_CONSTRAINTS", "KEY_COLUMN_USAGE", "STATISTICS"] {
+            let sql = format!("SELECT TABLE_SCHEMA FROM information_schema.{table} WHERE TABLE_NAME = 'users' AND {} = 'PRIMARY'", if table == "STATISTICS" { "INDEX_NAME" } else { "CONSTRAINT_NAME" });
+            assert_eq!(db.q(&sql), "", "{table} exposed an unrelated internal users table");
+        }
+    }
 }
