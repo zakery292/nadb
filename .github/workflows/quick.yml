@@ -1,0 +1,71 @@
+# The small check of one change, on GitHub's own fresh machines, before the code is reviewed and goes into main. Meant to take
+# minutes: nadb's own tests, an eighth of the public SQL suite (another eighth each time) and simulated clusters with new seeds.
+# Starts when a branch check/NAME is pushed. What is NOT in it runs every night on main and before a release: the whole public
+# suite (check.yml), more seeds and three real nodes (tests.yml), and Jepsen (jepsen.yml).
+name: Small check of a change
+
+on:
+  push:
+    branches: ['check/**']
+    paths-ignore: ['**/*.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quick-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_RELEASE_STRIP: debuginfo
+
+jobs:
+  tests:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - &source
+        name: The source of this commit
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q --force FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "nadb's own tests on commit $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - run: cargo test --release --locked --workspace
+      - run: cd compat && npm ci --ignore-scripts --no-audit --no-fund && npm test
+
+  sql:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - *source
+      - name: Build
+        run: |
+          cargo build --release --locked -p nadb
+          (cd compat && npm ci --ignore-scripts --no-audit --no-fund)
+      - name: An eighth of the public SQL suite
+        run: |
+          NADB_CLUSTER="0=D@127.0.0.1:17718:17719" nohup target/release/nadb serve --id 0 --dir data --mysql 127.0.0.1:17710 --new-cluster > nadb.log 2>&1 &
+          for i in $(seq 150); do grep -q "MySQL protocol on 127.0.0.1:17710" nadb.log && break; sleep 0.2; done
+          set -o pipefail
+          scripts/public-suite.sh 17710 $((GITHUB_RUN_NUMBER % 8))/8 | tee public.txt
+          grep '^public suite ' public.txt >> "$GITHUB_STEP_SUMMARY"
+
+  clusters:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - *source
+      - name: Simulated clusters, 100 new seeds for each of five set-ups
+        run: |
+          cargo build --release --locked -p nadb-sim
+          from=$((GITHUB_RUN_NUMBER * 1000 + 50000000)); echo "seeds from $from"
+          for how in "" "--topology 3d" "--topology 4d1w" "--mode chaos" "--mode chaos --topology 3d"; do
+            for s in $(seq $from $((from + 99))); do
+              timeout 60 target/release/nadb-sim --seed $s $how > sim.out 2>&1 && grep -q ": OK" sim.out || { echo "seed $s $how"; tail -20 sim.out; exit 1; }
+            done
+            echo "ok: 100 seeds $how" | tee -a "$GITHUB_STEP_SUMMARY"
+          done

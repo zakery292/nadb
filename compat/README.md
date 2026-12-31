@@ -93,7 +93,7 @@ target moves, nadb goes red, and is repaired.
 
 `mysql-versions.json` pins the exact versions, `scripts/mysql-refs.sh start` starts them. `not-worse.js`, `value-order.js` and
 `oneof-check.js` take the target's port alone, or all three (`3306,3307,3308`); `scorecard.js` makes the scoreboard. It is made every
-night on `main` and for each finished repair (`.github/workflows/check.yml`), and a release needs a green run for its very commit.
+night on `main` and before a release (`.github/workflows/check.yml`), and a release needs a green run for its very commit.
 Where the target's answer depends on how it is asked: [inconsistent.md](inconsistent.md).
 
 ## compare.js
