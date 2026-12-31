@@ -1606,7 +1606,11 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
                             stopped = Some([page[i - 1].0.as_slice(), &[0]].concat());
                             break;
                         }
-                        batch.changes.append(&mut row.changes);
+                        if batch.is_empty() {
+                            batch = row;
+                        } else {
+                            batch.changes.extend(row.changes);
+                        }
                     } else {
                         put_row(&new, &vals, &mut batch, &mut seen, Some(rd))?;
                     }

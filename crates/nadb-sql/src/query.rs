@@ -9903,6 +9903,7 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     let set: Vec<usize> = targets.iter().map(|(c, _)| *c).collect();
     // (A row a CHECK refuses under IGNORE is not counted, as MySQL.)
     let mut unseen = 0;
+    w.batch.collect_words(&t, cat, u.ignore);
     for (n, (old_pk, old)) in rows.into_iter().enumerate() {
         let n = n - unseen;
         let mut vals = old.clone();
@@ -10050,6 +10051,7 @@ impl Rewrites<'_> {
     }
 
     fn finish(mut self) -> (Batch, Outcome) {
+        self.batch.finish_words();
         for (id, max) in self.ai {
             let key = catalog_autoinc_key(id);
             let cur = (Layered { base: self.rd, batch: &self.batch }).get(&key).map(|v| u64::from_le_bytes(v[..8].try_into().unwrap())).unwrap_or(0);
@@ -10573,9 +10575,11 @@ fn delete_inner(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     let mut batch = Batch::default();
     let mut out = Outcome::default();
     let fires = if cat.triggers.is_empty() { None } else { crate::fire::Fires::of(&t, &[Event::Delete], cat, s)? };
+    batch.collect_words(&t, cat, d.ignore);
     for (pk, vals) in rows {
         out.affected += delete_row(cat, &t, fires.as_ref(), &pk, &vals, rd, &mut batch, ctx, s, d.ignore)?;
     }
+    batch.finish_words();
     Ok((batch, out))
 }
 

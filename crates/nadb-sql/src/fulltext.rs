@@ -5,7 +5,7 @@ use crate::ast::Expr;
 use crate::catalog::{prefix, IdxDef, TableDef};
 use crate::collate::Coll;
 use crate::value::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 pub(crate) const MATCH: &str = "\u{1}match";
 pub const UNSUPPORTED: &str = "This use of MATCH is not supported yet";
@@ -137,14 +137,19 @@ pub(crate) fn update(t: &TableDef, ix: &IdxDef, old: &[Value], old_pk: &[u8], ne
     if old_pk == pk && old[i] == new[i] {
         return;
     }
-    let was: BTreeSet<_> = postings(t, ix, old, old_pk).collect();
-    let now: BTreeSet<_> = postings(t, ix, new, pk).collect();
-    for k in was.difference(&now) {
-        batch.del(k.clone());
+    // The escaped word preserves sort order, with a fixed PK on
+    // each side. Merge the two streams without cloning either set.
+    let mut was = postings(t, ix, old, old_pk).peekable();
+    let mut now = postings(t, ix, new, pk).peekable();
+    while let (Some(a), Some(b)) = (was.peek(), now.peek()) {
+        match a.cmp(b) {
+            std::cmp::Ordering::Less => batch.word(was.next().unwrap(), None),
+            std::cmp::Ordering::Greater => batch.word(now.next().unwrap(), Some(Vec::new())),
+            std::cmp::Ordering::Equal => { was.next(); now.next(); }
+        }
     }
-    for k in now.difference(&was) {
-        batch.put(k.clone(), Vec::new());
-    }
+    for k in was { batch.word(k, None); }
+    for k in now { batch.word(k, Some(Vec::new())); }
 }
 
 fn parts(s: &str) -> impl Iterator<Item = &str> {
@@ -168,11 +173,10 @@ fn stop(w: &str) -> bool {
 /// InnoDB collects distinct words within a document before consulting its
 /// stoplist. The first spelling wins, including for "the thé" vs "thé the".
 pub fn stored(text: &str) -> impl Iterator<Item = String> {
-    let mut words = BTreeMap::new();
-    for w in parts(text).filter(|w| (3..=84).contains(&w.chars().count())) {
-        words.entry(Coll::Ai.form(w)).or_insert_with(|| !stop(w));
-    }
-    words.into_iter().filter_map(|(w, keep)| keep.then_some(w))
+    let mut words: Vec<_> = parts(text).filter(|w| (3..=84).contains(&w.chars().count())).map(|w| (Coll::Ai.form(w), !stop(w))).collect();
+    words.sort_by(|a, b| a.0.cmp(&b.0));
+    words.dedup_by(|a, b| a.0 == b.0);
+    words.into_iter().filter_map(|(word, keep)| keep.then_some(word))
 }
 
 /// Optional terms in Boolean mode. The prefix, if any, applies to one word.
