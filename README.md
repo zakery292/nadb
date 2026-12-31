@@ -159,6 +159,19 @@ For Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12). What `setup` does,
 undo it, and the same by hand with `nadb install`:
 [`docs/13-setup.md`](docs/13-setup.md).
 
+### Upgrading
+
+```bash
+sudo nadb upgrade --check               # which version runs, which is the newest, whose turn it is; changes nothing
+sudo nadb upgrade                       # does it, and says when all is well
+```
+
+On each machine, one after the other: the witness first, then the data node that does not lead, the leader last. On the wrong one it
+changes nothing and says where to go first. **The data stays where it is**; only the program is replaced, and the old one is kept beside it.
+If the new version does not start, the old one is put back when that is safe, and you are told. Nothing upgrades by itself.
+From 0.1.2 or older, which do not have this command: download the new file as above and run `sudo ./nadb upgrade` with that.
+Details: [doc 13](docs/13-setup.md), section 4a.
+
 ## Layout
 
 | Path | What |

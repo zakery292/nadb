@@ -49,6 +49,8 @@ set -e
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
   systemctl disable --now nadb.service >/dev/null 2>&1 || true
 fi
+# (What nadb upgrade kept.)
+[ "$1" != remove ] || rm -f /usr/bin/nadb.old
 END
 chmod 755 "$d/DEBIAN/postinst" "$d/DEBIAN/prerm"
 dpkg-deb --build --root-owner-group "$d" "$4/nadb_$2_$arch.deb"

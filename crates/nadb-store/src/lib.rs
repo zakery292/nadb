@@ -73,6 +73,11 @@ pub(crate) fn unknown_format(what: &str, got: Option<u64>, ours: u64) -> io::Err
     })
 }
 
+/// The marks of the formats that this store writes, of the MANIFEST and of a table.
+pub fn formats() -> [String; 2] {
+    [MANIFEST_MAGIC, table::MAGIC].map(|m| String::from_utf8_lossy(&m.to_le_bytes()).into_owned())
+}
+
 /// The order of the keys in the store at `dir`; None without a MANIFEST.
 /// Reads only.
 pub fn order_of(dir: impl Into<Still>) -> io::Result<Option<u32>> {
