@@ -12260,7 +12260,7 @@ mod tests {
     #[test]
     fn scalar_key_types_match_a_scan() {
         // MySQL 9.7.4 returns just 24 with and without IGNORE INDEX.
-        // Here hints only check names, so remove the index for the scan.
+        // The index is removed for the scan: no hint is needed then.
         for (ty, a, b, narrowed) in [
             ("INT", "1", "2", true),
             ("BIGINT UNSIGNED", "1", "2", true),
