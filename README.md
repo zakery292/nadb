@@ -327,6 +327,7 @@ scans at the same index before and after.
 - **No old answers:** a machine that was cut off or frozen must prove that it still leads before it answers ([doc 16](docs/16-read-lease.md), with its limits).
 - **A machine that lost its files** gets a whole copy from the leader and catches up.
 - **After several failures at once** `nadb status` says why nobody leads, and `nadb go-on` shows what would be lost by going on without a machine.
+- **While only one copy of new data is written,** because the other machine with data is away, `nadb status`, the log and the metrics say so.
 - **Not yet:** adding or removing a machine while the cluster runs.
 
 **How well do our own tests see faults?** On 29 December 2026 we put 40 faults into copies of the code on purpose, to test the tests. They were never in

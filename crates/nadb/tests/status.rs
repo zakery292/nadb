@@ -94,6 +94,43 @@ fn a_frozen_node_is_named(name: &str, key: bool) {
     assert!(took < Duration::from_secs(1) && last.contains("DOWN") && last.contains("refused"), "{:?}\n{}", took, said);
 }
 
+/// A data node dies: the group goes on, and says that new data has one copy.
+/// Then the one that leads dies, and the new Peacekeeper says it too.
+#[test]
+fn one_copy_is_told_until_both_are_complete() {
+    let mut c = Cluster::start("copies", false);
+    let leads = |said: &str| said.lines().find(|l| l.contains("peacekeeper")).and_then(|l| l[..1].parse::<usize>().ok());
+    let wait = |c: &Cluster, what: &str, ok: &dyn Fn(&str) -> bool| {
+        let until = Instant::now() + Duration::from_secs(40);
+        loop {
+            let (said, _) = c.status();
+            if ok(&said) {
+                return said;
+            }
+            assert!(Instant::now() < until, "{what}:\n{said}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let warns = "Only one copy of new data since";
+    let said = wait(&c, "known", &|s| leads(s).is_some() && !s.contains("not known yet"));
+    assert!(!said.contains(warns), "{said}");
+    let mut first = leads(&said).unwrap();
+    for gone in [1 - first, first] {
+        c.nodes[gone].kill().unwrap();
+        c.nodes[gone].wait().unwrap();
+        let stays = 1 - gone;
+        let said = wait(&c, "one copy", &|s| s.contains(warns));
+        assert!(leads(&said) == Some(stays) && said.contains(&format!("node {gone} is away")) && said.contains(&format!("do not switch off or empty node {stays}")), "{said}");
+        let log = std::fs::OpenOptions::new().append(true).open(c.dir.join(format!("{gone}.log"))).unwrap();
+        c.nodes[gone] = c.nadb(&["serve", "--id", &gone.to_string(), "--dir"]).arg(c.dir.join(gone.to_string())).stdout(Stdio::null()).stderr(log).spawn().unwrap();
+        wait(&c, "complete", &|s| leads(s).is_some() && !s.contains("DOWN") && !s.contains(warns) && !s.contains("not known yet"));
+        let log = std::fs::read_to_string(c.dir.join(format!("{stays}.log"))).unwrap();
+        assert_eq!((log.matches(warns).count(), log.matches("New data has two copies again").count()), (1, 1), "{log}");
+        first = stays;
+    }
+    assert!(first < 2);
+}
+
 #[test]
 fn status_names_a_frozen_node() {
     a_frozen_node_is_named("open", false);
