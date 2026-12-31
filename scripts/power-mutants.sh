@@ -50,11 +50,12 @@ spare "reading the vote file, just before in start.rs, syncs the same directory"
 try "mark: nor by the reading of the vote file" nadb power_cut_upgrade $W "        // middle of its first save and then a power cut there was neither.)
         disk::sync_dir(dir)?;" "" "        sync_if_there(&hard_state_path(dir))?;
         disk::sync_dir(dir)?;" "        sync_if_there(&hard_state_path(dir))?;"
-try "log: a sync does not sync the segment" nadb power_cut_log $W "        self.file.get_ref().sync_data()?;
-" ""
-try "log: a sync forgets the segments before" nadb power_cut_log $W "        for f in self.unsynced.drain(..) {
-            f.sync_data()?;
-        }" "        self.unsynced.clear();"
+try "log: a sync does not sync the segment" nadb power_cut_log $W "            self.file.get_ref().sync_data()
+" "            io::Result::Ok(())
+"
+try "log: a sync forgets the segments before" nadb power_cut_log $W "            for f in self.unsynced.drain(..) {
+                f.sync_data()?;
+            }" "            self.unsynced.clear();"
 try "log: a new segment's name is not synced" nadb power_cut_log $W "        if self.dir_dirty {" "        if false {"
 try "log: a record's checksum is not tested" nadb power_cut_log $W "if fnv64(body) != sum {" "if false {"
 try "log: a cut is not synced before the next write" nadb power_cut_log $W "        // would be read as part of the log.
@@ -89,11 +90,11 @@ try "two slots: the first file is renamed before its sync" nadb power_cut_log $W
     disk::rename(&tmp, path)?;"
 try "vote: a start does not sync what it read" nadb power_cut_log $W "        sync_if_there(&hard_state_path(dir))?;
 " ""
-try "log: an error of a sync is ignored" nadb disk_errors_log $W "        self.file.get_ref().sync_data()?;
-" "        let _ = self.file.get_ref().sync_data();
+try "log: an error of a sync is ignored" nadb disk_errors_log $W "            self.file.get_ref().sync_data()
+" "            self.file.get_ref().sync_data().or(io::Result::Ok(()))
 "
 # The store.
-try "store: a table is renamed before its sync" nadb-store power_cut_store $B "        self.w.get_ref().sync_all()?;
+try "store: a table is renamed before its sync" nadb-store power_cut_store $B "        crate::waits::TABLE_SYNCS.time(|| self.w.get_ref().sync_all())?;
 " ""
 try "store: a table's name is not synced" nadb-store power_cut_store $B "        disk::sync_dir(&self.dir)?;
 " ""
@@ -102,8 +103,8 @@ try "store: the MANIFEST is not synced" nadb-store power_cut_store $L "         
 try "store: the MANIFEST's name is not synced" nadb-store power_cut_store $L "            disk::sync_dir(dir)?;
             *w = seq;" "            *w = seq;"
 try "store: replaced tables go before the MANIFEST" nadb-store power_cut_store $L "    {
-        let mut w = written" "    for id in delete {
-        let _ = disk::remove_file(&table_path(dir, *id));
+        let mut w = written" "    for (id, _) in delete {
+        let _ = apart::remove_table(dir, *id);
     }
     {
         let mut w = written"
@@ -116,7 +117,7 @@ try "store: a start does not sync the names it read" nadb-store power_cut_store 
         let mut s = Store {" "        let mut s = Store {"
 try "store: a rollback forgets a MANIFEST job" nadb-store power_cut_store $L "        self.pending.retain(|j| matches!(j, Job::Manifest { .. }));" "        self.pending.clear();"
 try "store: the horizon passes the checkpoint" nadb-store power_cut_store $L "saturating_sub(self.opts.history).min(self.checkpoint);" "saturating_sub(self.opts.history);"
-try "store: an error of a table's sync is ignored" nadb-store disk_errors_store $B "        self.w.get_ref().sync_all()?;
+try "store: an error of a table's sync is ignored" nadb-store disk_errors_store $B "        crate::waits::TABLE_SYNCS.time(|| self.w.get_ref().sync_all())?;
 " "        let _ = self.w.get_ref().sync_all();
 "
 # Snapshots.
@@ -155,7 +156,9 @@ try "parts: the old log goes before the new one is there" nadb power_cut_install
             disk::sync_dir(&self.wdir())?;" "            let f = File::create(&path)?;"
 # (Equivalent: "the vote file says it before the name of node is synced": reading the vote file, just before, syncs the directory too.)
 try "parts: a new directory counts before it is whole" nadb power_cut_first_start $B2 "    begin(dir)?;
+    drop_file(dir, crate::waiting::FILE)?; // (of a cluster before)
     crate::order::claim(dir).map_err(io::Error::other)?;" "    clear(dir)?;
+    drop_file(dir, crate::waiting::FILE)?;
     crate::order::claim(dir).map_err(io::Error::other)?;"
 try "nodes: the store runs ahead of what a majority has" nadb power_cut_all_nodes $L "if *applied > durable)" "if *applied == 0 && durable == 0)"
 try "nodes: jobs go on while the store is swapped" nadb power_cut_all_nodes $T "matches!(up.install, Some(Install::Committing))" "false"
