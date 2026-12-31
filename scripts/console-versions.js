@@ -56,14 +56,29 @@ async function check(browser) {
   const link = page.getByRole('link', { name: 'nadb 0.1.5' });
   await link.waitFor({ timeout: 3000 });
   assert.equal(await link.getAttribute('href'), url);
-  assert.match(await page.innerText('main'), /nadb upgrade/);
+  const notice = page.locator('#update-note');
+  assert((await notice.innerText()).startsWith('nadb 0.1.5 is available. Nodes 0 and 1 run 0.1.3. Run nadb upgrade'));
   await page.locator('[data-screen-link=access]').focus();
   await page.keyboard.press('Tab');
   await page.waitForTimeout(1100); // A poll must not lose keyboard focus.
   assert(await link.evaluate(a => a === document.activeElement));
   await screens('update');
+  // Another node checked more recently. Use its release for the whole cluster.
+  const latest = '0.1.10';
+  nodes[1].update = { version: latest, url: url.replace('0.1.5', latest) };
+  nodes[1].version = '0.1.10-rc.2';
+  nodes[2].version = latest;
+  await notice.getByText('nadb ' + latest, { exact: true }).waitFor({ timeout: 3000 });
+  assert.equal(await notice.locator('a').count(), 1);
+  assert((await notice.innerText()).startsWith('nadb 0.1.10 is available. Node 0 runs 0.1.3. Node 1 runs 0.1.10-rc.2. Run'));
+  nodes[2].version = '0.1.11';
+  await page.getByText('0.1.11', { exact: true }).first().waitFor({ timeout: 3000 });
+  assert(!(await notice.innerText()).includes('Node 2'));
+  delete nodes[1].update;
+  nodes[1].version = nodes[0].version;
+  delete nodes[2].version;
   nodes[0].update.url = 'javascript:void(0)';
-  await link.waitFor({ state: 'detached', timeout: 3000 });
+  await notice.waitFor({ state: 'hidden', timeout: 3000 });
   delete nodes[0].update;
   const work = { name: 'table files: index for faster reads', of_files: 20, files: 8,
     bytes: 50331648, of_bytes: 83886080, still_ms: 500, left_s: 180, failed: null, over: false };

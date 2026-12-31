@@ -86,6 +86,26 @@ document.getElementById('who').hidden = !user();
 document.getElementById('who-name').textContent = user() ? `Logged in as ${user()}` : '';
 document.getElementById('log-out').addEventListener('click', () => logOut());
 
+// Same order as upgrade.rs. Compare numeric parts as numbers, and put
+// pre-releases before the final release with the same three numbers.
+function versionParts(text) {
+  if (typeof text !== 'string' || text.length > 40) return null;
+  const match = text.match(/^(\d+\.\d+\.\d+)(?:-([a-zA-Z0-9.]+))?$/);
+  if (!match) return null;
+  const parts = match[1].split('.').map(BigInt);
+  if (!match[2]) return [...parts, 1];
+  return [...parts, 0, ...match[2].split('.').map(p => /^\d+$/.test(p) ? BigInt(p) : p)];
+}
+
+function older(a, b) {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] === b[i]) continue;
+    if (typeof a[i] !== typeof b[i]) return typeof a[i] === 'bigint';
+    return a[i] < b[i];
+  }
+  return a.length < b.length;
+}
+
 /** The screens, for as long as nothing has to be logged in to. */
 function watch() {
   mountOverview(screens.cluster, cluster);
@@ -102,30 +122,41 @@ function watch() {
   const pageNote = document.getElementById('page-note');
   // Keep the same link across polls so a keyboard user can follow it.
   const updateNote = document.getElementById('update-note');
-  let shownUpdates = '';
+  const list = new Intl.ListFormat('en-GB');
+  let shownUpdate = '';
   function noteUpdates() {
-    const releases = new Map();
+    // Nodes check at different times. Use the newest valid report once,
+    // including older nodes that could not check for themselves.
+    let latest;
     for (const n of cluster.nodes) {
       if (!n.up || !user() || n.status.open || !n.status.update) continue;
       const { version, url } = n.status.update;
+      const parts = versionParts(version);
       // Only a GitHub release page, never a free-form link from a node.
-      if (typeof version !== 'string' || !/^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$/.test(version)) continue;
       const tag = typeof url === 'string' && url.match(/^https:\/\/github\.com\/[\w-]+\/nadb\/releases\/tag\/v([\w.-]+)$/);
-      if (!tag || tag[1] !== version) continue;
-      if (!releases.has(url)) releases.set(url, { version, nodes: [] });
-      releases.get(url).nodes.push(n.status.node);
+      if (!parts || !tag || tag[1] !== version) continue;
+      if (!latest || older(latest.parts, parts)) latest = { version, url, parts };
     }
-    const key = JSON.stringify([...releases]);
-    if (key === shownUpdates) return;
-    shownUpdates = key;
-    updateNote.hidden = !releases.size;
+    const groups = new Map();
+    const live = latest ? cluster.nodes.filter(n => n.up).map(n => n.status) : [];
+    for (const { version, node } of live.sort((a, b) => a.node - b.node)) {
+      const parts = versionParts(version);
+      if (!parts || !older(parts, latest.parts)) continue;
+      if (!groups.has(version)) groups.set(version, new Set());
+      groups.get(version).add(String(node));
+    }
+    const running = [...groups].map(([version, nodes]) => nodes.size === 1
+      ? 'Node ' + list.format(nodes) + ' runs ' + version + '.'
+      : 'Nodes ' + list.format(nodes) + ' run ' + version + '.').join(' ');
+    const key = running ? latest.url + ' ' + running : '';
+    if (key === shownUpdate) return;
+    shownUpdate = key;
+    updateNote.hidden = !running;
     updateNote.replaceChildren();
-    for (const [url, { version, nodes }] of releases) {
-      updateNote.append(el('div', {},
-        el('strong', {}, el('a', { text: 'nadb ' + version, href: url, target: '_blank', rel: 'noopener noreferrer' }),
-          ' is available for ' + (nodes.length === 1 ? 'node ' : 'nodes ') + nodes.join(', ') + '. '),
-        'Run ', el('code', { text: 'nadb upgrade' }), ' as an administrator on one machine at a time.'));
-    }
+    if (running) updateNote.append(
+      el('strong', {}, el('a', { text: 'nadb ' + latest.version, href: latest.url, target: '_blank', rel: 'noopener noreferrer' }),
+        ' is available. '), running, ' Run ', el('code', { text: 'nadb upgrade' }),
+      ' as an administrator on one machine at a time.');
   }
   const versions = document.getElementById('versions');
   const versionNote = document.getElementById('version-note');

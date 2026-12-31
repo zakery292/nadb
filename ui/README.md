@@ -42,7 +42,8 @@ A browser does not tell a page why a node cannot be read. The page finds out as 
 (`--http-origin`); *No answer* is one that is not reachable or whose certificate the browser does
 not trust, with a link to open it; *Down* is one that is not there.
 
-When logged in, a notice above the screens names any nodes that found a newer release.
+When you log in, one notice lists all nodes known to be running an older version than
+the newest release reported by any node. It groups them by their current version.
 Follow the link to read about it or run `nadb upgrade` on the machine. Only the node checks
 for releases, once a day at most. To disable the check use `nadb serve --no-update-check`
 or `no-update-check = true` in the settings file. An offline check fails silently.
