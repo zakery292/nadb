@@ -133,13 +133,13 @@ function drawQr(bits) {
   return canvas;
 }
 
-export function setupFactor() {
+export function setupFactor(replacing = false) {
   const base = location.origin;
   if (location.protocol !== 'https:' || !tokenFor(base)) return;
-  const title = el('h1', { id: 'setup-title', text: 'Set up an authenticator' });
+  const title = el('h1', { id: 'setup-title', text: replacing ? 'Change your authenticator' : 'Set up an authenticator' });
   const box = el('dialog', { class: 'ask factor', attrs: { 'aria-labelledby': title.id } });
   const info = el('div', {}, el('p', { text: safety }),
-    el('p', { text: 'This adds a code to your console login. MySQL will still accept your password alone.' }));
+    el('p', { text: replacing ? 'You will need both apps. Replacing the key also replaces all recovery codes.' : 'This adds a code to your console login. MySQL will still accept your password alone.' }));
   const label = el('label', { text: 'Enter your password again', attrs: { for: 'setup-input' } });
   const input = el('input', { type: 'password', id: 'setup-input', attrs: { autocomplete: 'current-password' } });
   const error = el('p', { class: 'error', attrs: { role: 'alert' } });
@@ -161,12 +161,14 @@ export function setupFactor() {
     confirming = cancel.disabled = !!ticket;
     const data = ticket ? { ticket, code: input.value.trim() } : { password: input.value };
     input.value = '';
-    const result = await sendJson(base + '/api/factor', data, 20000);
+    const result = replacing && ticket
+      ? await approve(base + '/api/factor', data, 'Replace your authenticator and all recovery codes. Use the old app to approve this.')
+      : await sendJson(base + '/api/factor', data, 20000);
     confirming = cancel.disabled = next.disabled = false;
     if (!box.open) return;
     if (!result.ok) {
       if (pendingLogout) return logOut(pendingLogout);
-      error.textContent = result.error || 'Setup failed. Start again.';
+      error.textContent = result.cancelled ? 'No change was made.' : result.error || 'Setup failed. Start again.';
       input.focus();
       return;
     }
@@ -175,11 +177,11 @@ export function setupFactor() {
       info.replaceChildren(el('p', { text: 'Scan this with your authenticator app or enter the key below. Keep it private.' }),
         drawQr(result.qr), el('code', { text: result.secret }),
         el('p', { text: 'Enter the six digits from the app within five minutes. This will end your console logins.' }));
-      label.textContent = 'Code from the app';
+      label.textContent = replacing ? 'Code from the new app' : 'Code from the app';
       input.autocomplete = 'one-time-code';
       input.inputMode = 'numeric';
       input.required = true;
-      next.textContent = 'Turn on codes';
+      next.textContent = replacing ? 'Review change' : 'Turn on codes';
       input.focus();
       box.scrollTop = 0;
       return;
@@ -198,4 +200,48 @@ export function setupFactor() {
   };
   box.showModal();
   input.focus();
+}
+
+// Keep the exact action fixed while the user reads and confirms it.
+// The description is text for the reader. The server binds all arguments.
+export async function approve(url, data, description, timeout = 20000) {
+  if (!url.startsWith('https://') || !tokenFor(url)) return { ok: false, error: 'Open a node over HTTPS and log in again.' };
+  const action = JSON.stringify(data);
+  const start = performance.now();
+  const first = await sendJson(url, { action }, 10000);
+  if (!first.ok || !first.ticket) return { ok: false, error: first.error || 'This node cannot check approvals yet.' };
+  const info = el('p', { class: 'muted' });
+  const input = el('input', { type: 'password', id: 'approve-code', required: true,
+    attrs: { inputmode: 'numeric', pattern: '[0-9]{6}', autocomplete: 'one-time-code' } });
+  const run = el('button', { type: 'submit', text: 'Approve once' });
+  const cancel = el('button', { type: 'button', text: 'Cancel', class: 'quiet' });
+  const form = el('form', { method: 'post' },
+    el('h1', { id: 'approve-title', text: 'Approve this change' }),
+    el('pre', { class: 'sql', text: description, tabIndex: 0 }),
+    el('p', { text: 'Use a fresh six-digit code. If you just used one, wait for the next code.' }),
+    el('label', { text: 'Authenticator code', attrs: { for: input.id } }), input, info,
+    el('div', { class: 'actions' }, cancel, run));
+  const dialog = el('dialog', { class: 'ask factor approval', attrs: { 'aria-labelledby': 'approve-title' } }, form);
+  document.body.append(dialog);
+  const code = await new Promise(resolve => {
+    const tick = () => {
+      const left = Math.ceil(60 - (performance.now() - start) / 1000);
+      info.textContent = left > 0 ? left + ' s left' : 'Time is up. Cancel and review the action again.';
+      run.disabled = left <= 0;
+    };
+    const timer = setInterval(tick, 500);
+    tick();
+    cancel.onclick = () => dialog.close();
+    form.onsubmit = e => { e.preventDefault(); if (!run.disabled) dialog.close('approved'); };
+    dialog.onclose = () => {
+      clearInterval(timer);
+      resolve(dialog.returnValue === 'approved' ? input.value : '');
+      input.value = '';
+      dialog.remove();
+    };
+    dialog.showModal();
+    input.focus();
+  });
+  if (!code) return { ok: false, cancelled: true };
+  return sendJson(url, { action, ticket: first.ticket, code }, timeout);
 }

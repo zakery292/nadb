@@ -2,7 +2,7 @@
 // NADB_BIN=... [NADB_OLD=.../0.1.4] node scripts/console-factor.js
 'use strict';
 const { spawn, execFileSync, spawnSync } = require('node:child_process');
-const { createHmac, randomBytes } = require('node:crypto');
+const { randomBytes } = require('node:crypto');
 const { once } = require('node:events');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path'), https = require('node:https');
@@ -55,15 +55,7 @@ function request(i, api, body, token) {
   });
 }
 const login = (i, code) => request(i, 'login', { user, password, code });
-function otp(secret, step) {
-  let bits = '';
-  for (const c of secret) bits += 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c).toString(2).padStart(5, '0');
-  const seed = Buffer.from(bits.match(/.{8}/g).map(x => parseInt(x, 2)));
-  const t = Buffer.alloc(8);
-  t.writeBigUInt64BE(BigInt(step));
-  const h = createHmac('sha1', seed).update(t).digest();
-  return String((h.readUInt32BE(h[19] & 15) & 0x7fffffff) % 1000000).padStart(6, '0');
-}
+const otp = require('./console-otp');
 // Optional real browser. Mask the private parts before taking any pictures.
 async function browserLogin() {
   const { chromium } = require('playwright-core');
@@ -96,6 +88,8 @@ async function browserLogin() {
     await pictures('login');
     await signIn('');
     const setup = page.getByRole('button', {name: 'Set up authenticator…'});
+    await setup.waitFor();
+    assert.equal(await page.getByText('Change my password…').count(), 0);
     await setup.press('Enter');
     await page.keyboard.press('Escape');
     await dialog.waitFor({state: 'hidden'});
@@ -121,6 +115,33 @@ async function browserLogin() {
     await signIn(codes[0]);
     await page.getByText(/Authenticator codes are on/).waitFor();
     assert.equal(await setup.count(), 0);
+    const replace = page.getByRole('button', { name: 'Change authenticator…' });
+    await replace.press('Enter');
+    await input.fill(password);
+    await input.press('Enter');
+    await dialog.locator('canvas').waitFor();
+    const next = await dialog.locator('code').innerText();
+    assert(next !== seed);
+    await input.fill(otp(next, Math.floor(Date.now() / 30000)));
+    await input.press('Enter');
+    const approve = page.locator('dialog.approval');
+    await approve.waitFor();
+    assert(await approve.locator('#approve-code').evaluate(i => document.activeElement === i));
+    for (const width of [1600, 360]) {
+      await page.setViewportSize({width, height: 960});
+      assert(await approve.evaluate(d => d.scrollWidth <= d.clientWidth));
+      if (process.env.SCREENSHOTS) await approve.screenshot({path: path.join(process.env.SCREENSHOTS, 'approval-' + width + '.png')});
+    }
+    await approve.locator('input').fill(otp(seed, Math.floor(Date.now() / 30000) + 1));
+    await page.keyboard.press('Enter');
+    await dialog.getByText('Save these recovery codes').waitFor();
+    const updated = await dialog.locator('li code').allTextContents();
+    assert.equal(updated.length, 10);
+    assert(updated.every(code => !codes.includes(code)));
+    await dialog.getByRole('button').press('Enter');
+    await signIn(updated[0]);
+    await replace.waitFor();
+    console.log('Replacement required both the new and old authenticator');
     assert.deepEqual(errors, []);
     console.log('Browser confirmed setup and recovery on the node certificate');
   } finally { await browser.close(); }

@@ -123,8 +123,11 @@ Nothing is installed. Reloading the page forgets the result.
   and what that account may do. *Accounts*, *Roles*, *Row policies* (and the keys tokens are signed
   with, by name) and *Nodes* (cluster key and TLS); a warning stands on every one of these pages
   while a node runs without either. A page that the account may not see says which right it takes.
-  Every change opens a dialog with the SQL statement as it will run; it runs as the account that is
-  logged in. A password goes apart and is shown as `?`. What takes something away names what is lost.
+  To change access, set up an authenticator on **You**. Read each SQL statement
+  and approve it with a fresh six-digit code within 60 seconds. Each statement
+  runs with your account’s rights. Passwords go separately and appear as `?`.
+  To replace your authenticator, confirm the new app and approve the change
+  with the old one. Save the replacement recovery codes.
 
 Values are shown exactly as the API sends them. Large integers and decimals arrive as
 strings and are never converted to JavaScript numbers. JSON is re-indented as text, so

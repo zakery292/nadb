@@ -1,8 +1,8 @@
 // Statements about accounts, roles, grants and policies: how they are
 // written, what rights are in plain words, and the dialog that shows a
 // statement before it runs, and then sends just that (POST /api/access).
-import { el, sendJson } from './util.js';
-import { logOut } from './login.js';
+import { el } from './util.js';
+import { approve, logOut } from './login.js';
 
 /** 'text' and `name`, as SQL. */
 export const quote = (s) => `'${s.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
@@ -171,11 +171,12 @@ export function ask({ title, text, lost, fields = [], update, sql, button, base,
       busy = true; run.disabled = true; cancel.disabled = true; said.textContent = '';
       const all = list;
       for (const s of all.slice(done)) {
-        const r = await sendJson(`${base}/api/access`, { sql: s, password: s.includes('?') && secret ? secret : undefined }, 20000);
+        const r = await approve(`${base}/api/access`, { sql: s, password: s.includes('?') && secret ? secret : undefined }, s + ';');
+        if (r.cancelled) { busy = false; dialog.close(); return; }
         if (!r.ok) {
           busy = false; cancel.disabled = false;
           // (Refused for good: the same again gets the same answer. `changed` lets it go again.)
-          run.disabled = !r.unreachable && r.code !== 'busy';
+          run.disabled = !r.unreachable && !['busy', 'approval', 'code', 'too_often'].includes(r.code);
           if (run.disabled && lost) cancel.focus();
           // (What ran is not run again: the rest goes on with these values.)
           if (done) for (const c of form.querySelectorAll('input, select, textarea')) c.disabled = true;

@@ -1,6 +1,6 @@
 # Console security and sensitive jobs
 
-**Authenticator login is implemented on this branch.** FIDO2, mandatory enrolment, fresh approvals and the jobs below are proposals only. See [current logins](06-access-control.md#64-logins-on-the-http-api-and-the-console), [backups](11-backup.md) and [upgrades](13-setup.md#4a-upgrading-nadb-upgrade).
+**Authenticator login and single-use approval for Access changes are implemented on this branch.** FIDO2, mandatory enrolment and the jobs below are proposals only. See [current logins](06-access-control.md#64-logins-on-the-http-api-and-the-console), [backups](11-backup.md) and [upgrades](13-setup.md#4a-upgrading-nadb-upgrade).
 
 ## 1. A second factor at login
 
@@ -34,7 +34,9 @@ Have the Peacekeeper reserve each attempt against shared account and source limi
 
 ## 2. Approving one action
 
-Show the exact job and consequences. Require a fresh factor even in an open session, including for remote factor and privilege changes. Bind a random challenge to the account, session, cluster, action, target and immutable parameters. Expire it after 60 seconds. Verify a new assertion or unused code. Recheck rights and state, then consume the challenge and queue one job in a single replicated transaction. Reject edits and repeats. On uncertain completion look up the job ID. Record decisions and outcomes off-node. A code alone cannot prove what the user saw.
+Access changes and authenticator replacement require an unused six-digit code. Each ticket binds the signed-in session, node, path and exact action for 60 seconds. A committed change of the factor record invalidates the ticket. A failed operation can spend a code. Check the result before retrying. See [HTTP access](06-access-control.md#approving-one-change).
+
+For future jobs, show the exact job and consequences. Require a fresh factor even in an open session, including for remote factor and privilege changes. Bind a random challenge to the account, session, cluster, action, target and immutable parameters. Expire it after 60 seconds. Verify a new assertion or unused code. Recheck rights and state, then consume the challenge and queue one job in a single replicated transaction. Reject edits and repeats. On uncertain completion look up the job ID. Record decisions and outcomes off-node. A code alone cannot prove what the user saw.
 
 ### Smallest safe first versions
 
