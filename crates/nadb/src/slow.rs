@@ -6,19 +6,20 @@
 //! what is a value is not guessed anew, and only what is surely a name or a
 //! word of the language is kept.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nadb_sql::lexer::{tokenize, Tok};
+use nadb_sql::infoschema::is_reserved;
+use nadb_sql::lexer::{tokenize, Tok, Token};
 use nadb_store::cpu::Tally;
 
 /// Longer than this is written to the log, in microseconds; 0: nothing is (`--slow-ms`).
 pub static LIMIT: AtomicU64 = AtomicU64::new(1_000_000);
 /// Of a statement's text, what its shape is made from.
-const TEXT: usize = 4096;
+const TEXT: usize = 16 << 10;
 /// Of a shape, what is kept.
 const SHAPE: usize = 1000;
 /// Shapes kept for `most`, and how many it gives.
@@ -32,8 +33,9 @@ const LINES: (u64, Duration) = (10, Duration::from_secs(10));
 pub struct Run {
     pub tally: Arc<Tally>,
     began: Instant,
-    /// The beginning of its text.
+    /// Its text, or (true) the beginning of it.
     text: String,
+    cut: bool,
 }
 
 impl Run {
@@ -42,7 +44,7 @@ impl Run {
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        Run { tally: Arc::default(), began: Instant::now(), text: text[..end].to_string() }
+        Run { tally: Arc::default(), began: Instant::now(), text: text[..end].to_string(), cut: end < text.len() }
     }
 }
 
@@ -53,7 +55,7 @@ impl Drop for Run {
         if !slow && self.tally.read.load(Relaxed) == 0 {
             return;
         }
-        let shape = shape(&self.text);
+        let shape = shape(&self.text, self.cut);
         if slow {
             if let Some(before) = may_say(&mut lock(&SAID), Instant::now()) {
                 // (Not `eprintln!`: it panics where nobody reads the log.)
@@ -134,26 +136,108 @@ pub fn most() -> String {
     o + "]}"
 }
 
-/// A name or word that is nothing else: letters of ASCII first.
+/// A name that is only that: letters of ASCII, digits, `_` and `$`.
 fn plain(w: &str) -> bool {
-    !w.starts_with(|c: char| c.is_ascii_digit()) && w.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'@' | b'.'))
+    !w.starts_with(|c: char| c.is_ascii_digit()) && w.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
 }
 
-/// `sql` with `?` for each value, and one for a list of them.
-pub fn shape(sql: &str) -> String {
+/// A variable, which is written bare: @a, @@b.c.
+fn variable(w: &str) -> bool {
+    w.starts_with('@') && w.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'@' | b'.'))
+}
+
+/// Which of the tokens are never shown: titles (a pivot makes them from data)
+/// where they are given, with AS or without, and wherever they are named.
+/// `cut`: the text goes on, and may give titles that are named before.
+fn hidden(tokens: &[Token], cut: bool) -> Vec<bool> {
+    let sym = |i: usize, s: &str| matches!(tokens.get(i).map(|t| &t.tok), Some(Tok::Sym(x)) if *x == s);
+    let dotted = |i: usize| i > 0 && sym(i - 1, ".");
+    // A word of the language, where it stands as one.
+    let word = |i: usize| match tokens.get(i).map(|t| &t.tok) {
+        Some(Tok::Word(w)) if !dotted(i) && (is_reserved(w) || w.eq_ignore_ascii_case("OFFSET") || w.eq_ignore_ascii_case("AGAINST")) => w.to_ascii_uppercase(),
+        _ => String::new(),
+    };
+    let name = |i: usize| match tokens.get(i).map(|t| &t.tok) {
+        Some(Tok::Word(w) | Tok::Quoted(w)) if word(i).is_empty() => Some(w.to_ascii_lowercase()),
+        _ => None,
+    };
+    // Something that can have a title ends here.
+    let ends = |i: usize| match &tokens[i].tok {
+        Tok::Str(_) | Tok::Num(_) => true,
+        Tok::Word(w) if w.eq_ignore_ascii_case("SQL_NO_CACHE") || w.eq_ignore_ascii_case("SQL_BUFFER_RESULT") => false,
+        Tok::Sym(s) => *s == ")",
+        _ => name(i).is_some() || matches!(word(i).as_str(), "END" | "NULL" | "TRUE" | "FALSE" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "CURRENT_USER" | "LOCALTIME" | "LOCALTIMESTAMP" | "UTC_DATE" | "UTC_TIME" | "UTC_TIMESTAMP"),
+    };
+    let mut hide = vec![false; tokens.len()];
+    let mut titles = HashSet::new();
+    for i in 1..tokens.len() {
+        let after_as = word(i - 1) == "AS";
+        let unit = i >= 2 && word(i - 2) == "INTERVAL" && matches!(tokens[i].tok, Tok::Word(_));
+        let text = match &tokens[i].tok {
+            // (Not the value of X'1F', _utf8mb4'a' or DATE'2026-01-01'.)
+            Tok::Str(_) if matches!(&tokens[i - 1].tok, Tok::Word(w) if w.starts_with('_') || ["X", "B", "N", "DATE", "TIME", "TIMESTAMP"].iter().any(|p| p.eq_ignore_ascii_case(w))) => None,
+            Tok::Str(s) => Some(s.to_ascii_lowercase()),
+            Tok::Word(w) if after_as => Some(w.to_ascii_lowercase()),
+            _ => name(i),
+        };
+        if let Some(t) = text.filter(|_| after_as || (ends(i - 1) && !unit)) {
+            hide[i] = true;
+            // (`id AS id` tells nothing that is not there already.)
+            let of = i.checked_sub(if after_as { 2 } else { 1 }).and_then(name);
+            if of.as_ref() != Some(&t) {
+                titles.insert(t);
+            }
+        }
+        // Titles of columns: (SELECT ...) AS q (a, b), and WITH q (a, b) AS (SELECT ...).
+        let list = if hide[i] && sym(i + 1, "(") {
+            Some(i + 2)
+        } else if word(i) == "AS" && sym(i - 1, ")") && sym(i + 1, "(") {
+            (0..i).rev().find(|n| sym(*n, "(")).map(|n| n + 1)
+        } else {
+            None
+        };
+        for n in list.into_iter().flat_map(|from| (from..tokens.len()).take_while(|n| !sym(*n, ")"))) {
+            hide[n] |= name(n).map(|t| titles.insert(t)).is_some();
+        }
+    }
+    let mut selects = false;
+    // For each open parenthesis: is it a query's own? (Not that of EXTRACT(YEAR FROM a).)
+    let mut open = vec![true];
+    for i in 0..tokens.len() {
+        selects |= word(i) == "SELECT" || word(i) == "WITH";
+        if sym(i, "(") {
+            open.push(matches!(word(i + 1).as_str(), "SELECT" | "WITH") || sym(i + 1, "("));
+        } else if sym(i, ")") {
+            open.pop();
+        }
+        let Some(t) = name(i).filter(|_| !sym(i + 1, "(")) else { continue };
+        let of_table = |i: usize| i > 0 && match word(i - 1).as_str() {
+            "FROM" => open.last() != Some(&false),
+            "JOIN" | "INTO" | "UPDATE" | "STRAIGHT_JOIN" => true,
+            _ => false,
+        };
+        hide[i] |= titles.contains(&t) || (cut && selects && !of_table(i) && !(dotted(i) && i >= 2 && of_table(i - 2)));
+    }
+    hide
+}
+
+/// `sql` with `?` for each value, and one for a list of them. `cut`: it is
+/// only the beginning of the statement.
+fn shape(sql: &str, cut: bool) -> String {
     let (tokens, cut) = match tokenize(sql) {
-        Ok(t) => (t, sql.len() >= TEXT - 3),
+        Ok(t) => (t, cut),
         // (Cut within a text or a comment: up to where that begins.)
         Err(e) => (sql.get(..e.pos).and_then(|s| tokenize(s).ok()).unwrap_or_default(), true),
     };
+    let hide = hidden(&tokens, cut);
     let mut out: Vec<String> = Vec::new();
-    for t in tokens {
+    for (t, hide) in tokens.into_iter().zip(hide) {
         match t.tok {
             Tok::End => break,
             Tok::Word(w) if w.eq_ignore_ascii_case("NULL") && matches!(out.last().map(String::as_str), Some("(" | ",")) => value(&mut out),
-            Tok::Word(w) if plain(&w) => out.push(w),
-            // (A name that is not a plain one may be made from data, as the columns of a pivot are.)
-            Tok::Quoted(w) if !w.is_empty() && plain(&w) => out.push(w),
+            Tok::Word(w) if w.eq_ignore_ascii_case("TRUE") || w.eq_ignore_ascii_case("FALSE") => value(&mut out),
+            Tok::Word(w) if !hide && (plain(&w) || variable(&w)) => out.push(w),
+            Tok::Quoted(w) if !hide && !w.is_empty() && plain(&w) => out.push(w),
             Tok::Word(_) | Tok::Quoted(_) => out.push("?".into()),
             Tok::Str(_) | Tok::Num(_) => value(&mut out),
             Tok::Sym(s) => {
@@ -213,12 +297,17 @@ mod tests {
             ("select * from d.t where s in ('x','y''s',\"z\") -- hush", "select * from d.t where s in (?, ...)"),
             ("INSERT INTO t (a, b) VALUES (1,'x'), (-2,NULL), (3,'z')", "INSERT INTO t (a, b) VALUES (?, ...)"),
             ("SELECT SUM(a) AS `Jo Bloggs`, X'41', 0x42, b'1', _utf8mb4'x' FROM t", "SELECT SUM (a) AS ?, X ?, ..., b ?, _utf8mb4 ? FROM t"),
+            ("SELECT sum(if(email='bob@example.com',v,0)) AS `bob@example.com`, id AS id FROM t ORDER BY id", "SELECT sum (if (email = ?, v, ?)) AS ?, id AS ? FROM t ORDER BY id"),
+            ("SELECT count(*) count, a b FROM d.t WHERE b.id > 1 ORDER BY count", "SELECT count (*) ?, a ? FROM d.t WHERE ?.id > ? ORDER BY ?"),
+            ("SELECT q.bob FROM (SELECT max(v) AS bob FROM t) AS q", "SELECT ?.? FROM (SELECT max (v) AS ? FROM t) AS ?"),
+            ("SELECT `a@b`, `a.b`, `a_1$`, @a, @@session.sql_mode FROM t WHERE x IS TRUE AND y = false", "SELECT ?, ?, a_1$, @a, @@session.sql_mode FROM t WHERE x IS ? AND y = ?"),
+            ("SELECT a FROM t JOIN u ON t.id = u.id LEFT JOIN w USING (id) WHERE d > NOW() - INTERVAL 1 DAY GROUP BY a LIMIT 5 OFFSET 6", "SELECT a FROM t JOIN u ON t.id = u.id LEFT JOIN w USING (id) WHERE d > NOW () - INTERVAL ? DAY GROUP BY a LIMIT ? OFFSET ?"),
             ("CREATE USER jo IDENTIFIED BY 'x'", "CREATE ..."),
             ("SET PASSWORD = 'x'", "SET ..."),
             ("", "..."),
             ("'x'", "..."),
         ] {
-            assert_eq!(shape(sql), is, "{sql}");
+            assert_eq!(shape(sql, false), is, "{sql}");
         }
     }
 
@@ -233,25 +322,29 @@ mod tests {
             "UPDATE t SET a='SeCrEt', b=7391 WHERE `SeCrEt x`=1 AND c IN (7391,7391) LIMIT 7391",
             "/*!40101 SELECT 'SeCrEt' */ ", "WITH q AS (SELECT 7391 AS n) SELECT 'SeCrEt' FROM q", "SELECT 1 AS 'SeCrEt', 1 'SeCrEt', 1 AS `SeCrEt \u{e9}`",
             "CREATE USER 'SeCrEt'@'7391' IDENTIFIED BY 'geheim'", "SET PASSWORD FOR SeCrEt = 'geheim'", "GRANT ALL ON a.* TO SeCrEt", "PREPARE s FROM 'SELECT 7391'", "LOAD DATA INFILE 'SeCrEt' INTO TABLE t", "SELECT 7391SeCrEt, 'x' 'SeCrEt'",
+            "SELECT SUM(IF(m='SeCrEt',v,0)) AS `SeCrEt@example.com`, SUM(v) AS SeCrEt, MAX(v) SeCrEt, v `SeCrEt`, a.v \"SeCrEt\", CASE WHEN a THEN 1 END SeCrEt, NULL SeCrEt, a.order SeCrEt, `geheim.x` FROM t GROUP BY m HAVING SeCrEt > 1 ORDER BY `SeCrEt`, secret",
+            "SELECT q.SeCrEt, geheim, 1 FROM (SELECT SUM(v) AS SeCrEt, 1 'geheim' FROM t) q WHERE EXTRACT(YEAR FROM geheim) = 1 ORDER BY q.`SeCrEt` DESC",
+            "SELECT * FROM (SELECT 1, 2) AS q (SeCrEt, geheim) WHERE SeCrEt = 1", "WITH q (n, SeCrEt) AS (SELECT 1, 2) SELECT SeCrEt FROM q",
+            "SELECT 'SeCrEt' AS SeCrEt, IF(TRUE, 7391, FALSE) AS SeCrEt FROM t AS SeCrEt JOIN u geheim ON SeCrEt.id = geheim.id",
         ];
         for text in texts {
             for end in (0..=text.len()).filter(|e| text.is_char_boundary(*e)) {
-                let s = shape(&text[..end]);
+                let s = shape(&text[..end], end < text.len());
                 for bad in secrets.iter().chain(&["739", "4a4"]) {
-                    assert!(!s.contains(bad), "{bad} of {:?} is in {s:?}", &text[..end]);
+                    assert!(!s.to_lowercase().contains(&bad.to_lowercase()), "{bad} of {:?} is in {s:?}", &text[..end]);
                 }
             }
             // The same for one cut because it is long, in the line and in the list.
-            let long = format!("SELECT {} {text}", "'SeCrEt', 7391, ".repeat(400));
+            let long = format!("SELECT {} {text}", "'SeCrEt', 7391, ".repeat(1200));
             let run = Run::new(&long);
             assert!(run.text.len() <= TEXT);
-            let said = line(&shape(&run.text), Duration::from_secs(2), &run.tally);
+            let said = line(&shape(&run.text, run.cut), Duration::from_secs(2), &run.tally);
             run.tally.read.store(u64::MAX / 1000, Relaxed);
             drop(run);
             assert!(secrets.iter().all(|s| !said.contains(s)) && said.contains("2000 ms"), "{said}");
         }
         let list = most();
-        assert!(secrets.iter().all(|s| !list.contains(s)) && list.contains("SELECT ?, ..."), "{list}");
+        assert!(secrets.iter().all(|s| !list.contains(s)) && list.contains("SELECT ?, ...") && !list.to_lowercase().contains("secret"), "{list}");
     }
 
     #[test]
@@ -266,7 +359,7 @@ mod tests {
         }
         let all = all.unwrap();
         assert!(all.len() == SHAPES && all["big"].read == 1_000_000);
-        assert!(shape(&format!("SELECT {} FROM t", "a, ".repeat(1300))).len() <= SHAPE + 4);
+        assert!(shape(&format!("SELECT {} FROM t", "a, ".repeat(1300)), false).len() <= SHAPE + 4);
     }
 
     #[test]

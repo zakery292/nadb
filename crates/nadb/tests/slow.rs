@@ -33,6 +33,7 @@ fn a_slow_statement_is_in_the_log_without_its_values() {
     let mut said = String::new();
     for s in [
         &format!("INSERT INTO t VALUES {}", (4000..8000).map(|i| format!("({i}, 'SeCrEt')")).collect::<Vec<_>>().join(",")),
+        "SELECT COUNT(IF(s='SeCrEt',1,NULL)) AS `SeCrEt@example.com`, MAX(s) AS SeCrEt, SLEEP(0.06) FROM t ORDER BY SeCrEt",
         "SELECT s, 'SeCrEt', 7391 FROM t WHERE id = 7391 AND s = 'SeCrEt' AND SLEEP(0.06) = 0",
         "UPDATE t SET s = 'SeCrEt too' WHERE id <> 7391 AND s = 'SeCrEt'",
     ] {
