@@ -1,4 +1,4 @@
-RULES 9
+RULES 10
 d = '2024-05-00'	E|E|E|E|E|E|E	=	-
 d < '2024-05-00'	E|E|E|E|E|E|E	=	-
 d >= '2024-05-00'	E|E|E|E|E|E|E	=	-
@@ -3085,7 +3085,7 @@ UPPER(d)	'2024-01-01'|'2024-01-02'|NULL|'2023-05-06'|'0000-00-00'|'0000-00-00'|'
 TRIM(d)	'2024-01-01'|'2024-01-02'|NULL|'2023-05-06'|'0000-00-00'|'0000-00-00'|'2024-02-29'	'2024-01-01'|'2024-01-02'|NULL|'2023-05-06'|E|E|'2024-02-29'	-
 REVERSE(d)	'10-10-4202'|'20-10-4202'|NULL|'60-50-3202'|'00-00-0000'|'00-00-0000'|'92-20-4202'	'10-10-4202'|'20-10-4202'|NULL|'60-50-3202'|E|E|'92-20-4202'	-
 QUOTE(d)	'\'2024-01-01\''|'\'2024-01-02\''|'NULL'|'\'2023-05-06\''|'\'0000-00-00\''|'\'0000-00-00\''|'\'2024-02-29\''	'\'2024-01-01\''|'\'2024-01-02\''|'NULL'|'\'2023-05-06\''|E|E|'\'2024-02-29\''	-
-SPACE(d)	NULL|NULL|NULL|NULL|''|''|NULL	NULL|NULL|NULL|NULL|E|E|NULL	-
+SPACE(d)	'                                                                                                                                                                                                                                                               '|'                                                                                                                                                                                                                                                               '|NULL|'                                                                                                                                                                                                                                                               '|''|''|'                                                                                                                                                                                                                                                               '	'                                                                                                                                                                                                                                                               '|'                                                                                                                                                                                                                                                               '|NULL|'                                                                                                                                                                                                                                                               '|E|E|'                                                                                                                                                                                                                                                               '	-
 SOUNDEX(d)	''|''|NULL|''|''|''|''	''|''|NULL|''|E|E|''	-
 MD5(d)	'f867f4b1ba30bf4bbed342c32b89110c'|'ae354a0c189267ef9fa0638a19f3b7d4'|NULL|'ac8c3ae320fdc971eb367e3608c51b59'|'21818ea7c95e62897f2739dd05578c8d'|'21818ea7c95e62897f2739dd05578c8d'|'d8ee23aa5ffa8f08568918e00a31d3ff'	'f867f4b1ba30bf4bbed342c32b89110c'|'ae354a0c189267ef9fa0638a19f3b7d4'|NULL|'ac8c3ae320fdc971eb367e3608c51b59'|E|E|'d8ee23aa5ffa8f08568918e00a31d3ff'	-
 YEAR(d)	'2024'|'2024'|NULL|'2023'|'0'|'0'|'2024'	'2024'|'2024'|NULL|'2023'|E|E|'2024'	-
@@ -3155,7 +3155,7 @@ d REGEXP '^2'	'1'|'1'|NULL|'1'|'0'|'0'|'1'	'1'|'1'|NULL|'1'|E|E|'1'	yyyyEEy
 IFNULL(d, 5) + 0	'2024'|'2024'|'5'|'2023'|'0'|'0'|'2024'	E|E|'5'|E|E|E|E	-
 COALESCE(d, 'z')	'2024-01-01'|'2024-01-02'|'z'|'2023-05-06'|'0000-00-00'|'0000-00-00'|'2024-02-29'	'2024-01-01'|'2024-01-02'|'z'|'2023-05-06'|E|E|'2024-02-29'	-
 LEFT('abcdef', d)	'abcdef'|'abcdef'|NULL|'abcdef'|''|''|'abcdef'	'abcdef'|'abcdef'|NULL|'abcdef'|E|E|'abcdef'	-
-REPEAT('a', d)	NULL|NULL|NULL|NULL|''|''|NULL	NULL|NULL|NULL|NULL|E|E|NULL	-
+REPEAT('a', d)	'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'|'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'|NULL|'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'|''|''|'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'	E|E|NULL|E|E|E|E	-
 ROUND(1.234, d)	'1.234'|'1.234'|NULL|'1.234'|'1'|'1'|'1.234'	'1.234'|'1.234'|NULL|'1.234'|E|E|'1.234'	-
 FORMAT(d, 1)	'20,240,101.0'|'20,240,102.0'|NULL|'20,230,506.0'|'0.0'|'0.0'|'20,240,229.0'	'20,240,101.0'|'20,240,102.0'|NULL|'20,230,506.0'|E|E|'20,240,229.0'	-
 LPAD(d, 5, '*')	'2024-'|'2024-'|NULL|'2023-'|'0000-'|'0000-'|'2024-'	'2024-'|'2024-'|NULL|'2023-'|E|E|'2024-'	-
@@ -3610,7 +3610,7 @@ UPPER(i)	'7'|'0'|NULL|'20240101'|'-5'|'5'|'1'	'7'|'0'|NULL|'20240101'|E|E|'1'	-
 TRIM(i)	'7'|'0'|NULL|'20240101'|'-5'|'5'|'1'	'7'|'0'|NULL|'20240101'|E|E|'1'	-
 REVERSE(i)	'7'|'0'|NULL|'10104202'|'5-'|'5'|'1'	'7'|'0'|NULL|'10104202'|E|E|'1'	-
 QUOTE(i)	'\'7\''|'\'0\''|'NULL'|'\'20240101\''|'\'-5\''|'\'5\''|'\'1\''	'\'7\''|'\'0\''|'NULL'|'\'20240101\''|E|E|'\'1\''	-
-SPACE(i)	'       '|''|NULL|NULL|''|'     '|' '	'       '|''|NULL|NULL|E|E|' '	-
+SPACE(i)	'       '|''|NULL|'                                                                                                                                                                                                                                                               '|''|'     '|' '	'       '|''|NULL|'                                                                                                                                                                                                                                                               '|E|E|' '	-
 SOUNDEX(i)	''|''|NULL|''|''|''|''	''|''|NULL|''|E|E|''	-
 MD5(i)	'8f14e45fceea167a5a36dedd4bea2543'|'cfcd208495d565ef66e7dff9f98764da'|NULL|'8696f8389f115a3bbb8208946b990cc1'|'47c1b025fa18ea96c33fbb6718688c0f'|'e4da3b7fbbce2345d7772b0674a318d5'|'c4ca4238a0b923820dcc509a6f75849b'	'8f14e45fceea167a5a36dedd4bea2543'|'cfcd208495d565ef66e7dff9f98764da'|NULL|'8696f8389f115a3bbb8208946b990cc1'|E|E|'c4ca4238a0b923820dcc509a6f75849b'	-
 YEAR(i)	NULL|NULL|NULL|'2024'|NULL|NULL|NULL	NULL|NULL|NULL|'2024'|E|E|NULL	-
@@ -3680,7 +3680,7 @@ i REGEXP '^2'	'0'|'0'|NULL|'1'|'0'|'0'|'0'	'0'|'0'|NULL|'1'|E|E|'0'	EEyyEEE
 IFNULL(i, 5) + 0	'7'|'0'|'5'|'20240101'|'-5'|'5'|'1'	'7'|'0'|'5'|'20240101'|E|E|'1'	-
 COALESCE(i, 'z')	'7'|'0'|'z'|'20240101'|'-5'|'5'|'1'	'7'|'0'|'z'|'20240101'|E|E|'1'	-
 LEFT('abcdef', i)	'abcdef'|''|NULL|'abcdef'|''|'abcde'|'a'	'abcdef'|''|NULL|'abcdef'|E|E|'a'	-
-REPEAT('a', i)	'aaaaaaa'|''|NULL|NULL|''|'aaaaa'|'a'	'aaaaaaa'|''|NULL|NULL|E|E|'a'	-
+REPEAT('a', i)	'aaaaaaa'|''|NULL|'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'|''|'aaaaa'|'a'	'aaaaaaa'|''|NULL|E|E|E|'a'	-
 ROUND(1.234, i)	'1.234'|'1'|NULL|'1.234'|'0'|'1.234'|'1.2'	'1.234'|'1'|NULL|'1.234'|E|E|'1.2'	-
 FORMAT(i, 1)	'7.0'|'0.0'|NULL|'20,240,101.0'|'-5.0'|'5.0'|'1.0'	'7.0'|'0.0'|NULL|'20,240,101.0'|E|E|'1.0'	-
 LPAD(i, 5, '*')	'****7'|'****0'|NULL|'20240'|'***-5'|'****5'|'****1'	'****7'|'****0'|NULL|'20240'|E|E|'****1'	-

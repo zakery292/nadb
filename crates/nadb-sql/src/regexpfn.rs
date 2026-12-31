@@ -147,6 +147,33 @@ fn icu_replacement(rep: &str, groups: usize) -> Result<String, String> {
     Ok(out)
 }
 
+/// The replacement was normalized above to literals, $$ and dollar
+/// references in braces. A single reference can copy the entire input.
+fn append(out: &mut String, piece: &str) -> Result<(), String> {
+    if piece.len() > crate::packet::MAX.saturating_sub(out.len()) {
+        return Err(crate::packet::TOO_BIG.into());
+    }
+    out.push_str(piece);
+    Ok(())
+}
+
+fn expand(out: &mut String, mut rep: &str, c: &regex::Captures) -> Result<(), String> {
+    while let Some((before, after)) = rep.split_once('$') {
+        append(out, before)?;
+        if let Some(rest) = after.strip_prefix('$') {
+            append(out, "$")?;
+            rep = rest;
+        } else {
+            let (key, rest) = after.strip_prefix('{').and_then(|t| t.split_once('}')).ok_or("Invalid capture group")?;
+            if let Some(m) = key.parse().map_or_else(|_| c.name(key), |i| c.get(i)) {
+                append(out, m.as_str())?;
+            }
+            rep = rest;
+        }
+    }
+    append(out, rep)
+}
+
 /// An ICU pattern in the regex crate's syntax: POSIX classes are Unicode
 /// (`[[:alpha:]]` is \p{Alphabetic}, also outside brackets), `~~` in a
 /// set is two tildes (the crate's symmetric difference). Possessive
@@ -318,8 +345,8 @@ pub fn call(name: &str, a: &[Value], mode: Option<TextMode>) -> Result<Value, St
                     break;
                 }
                 if occ == 0 || k == occ.max(1) as usize {
-                    out.push_str(&t[done..m.start()]);
-                    c.expand(&rep, &mut out);
+                    append(&mut out, &t[done..m.start()])?;
+                    expand(&mut out, &rep, &c)?;
                     done = m.end();
                     if occ != 0 {
                         break;
@@ -327,7 +354,7 @@ pub fn call(name: &str, a: &[Value], mode: Option<TextMode>) -> Result<Value, St
                 }
                 at = if m.end() > m.start() { m.end() } else { t[m.end()..].chars().next().map_or(t.len() + 1, |ch| m.end() + ch.len_utf8()) };
             }
-            out.push_str(&t[done..]);
+            append(&mut out, &t[done..])?;
             Ok(Value::Text(out))
         }
         _ => Err(format!("function {}() is not supported yet", name)),

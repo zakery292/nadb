@@ -221,6 +221,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.4, not released yet
 
+- A string function such as `REPLACE` could run a node out of memory by expanding a small input. Results over `max_allowed_packet` (64 MiB) now give NULL and warning 1301.
+
 - **`CREATE TRIGGER` was refused.** Triggers run now, but for `SIGNAL`, `FOLLOWS` and `PRECEDES`; `nadb restore` does not make those of a dump yet
   ([docs/14](14-triggers.md)).
 

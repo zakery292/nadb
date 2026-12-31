@@ -341,6 +341,11 @@ fn format(x: &Dt, f: &str, locale: u8) -> Option<String> {
     let (h, mi, s) = (x.t / 3_600_000_000, x.t / 60_000_000 % 60, x.t / 1_000_000 % 60);
     let h12 = (h + 11) % 12 + 1;
     while let Some(c) = it.next() {
+        // Stop at the first overflowing field. The caller turns it into
+        // warning 1301, even if millions of format fields remain.
+        if o.len() > crate::packet::MAX {
+            return Some(o);
+        }
         if c != '%' {
             o.push(c);
             continue;

@@ -261,6 +261,7 @@ it changes no data, gives way to queries, and goes on after a restart. At a term
 a bar of how far this node is; Ctrl+C stops the bar, not the work. In a script, or with `--yes`, it says so in
 one line and ends. `nadb status` has a line for each node that is still at it, the metrics have `nadb_step_*`, and if it
 stands still or something could not be done, all of them say so. The next node need not wait for it.
+The change to the 64 MiB limit on function results also means that the cluster checks indexes on expressions again after this upgrade.
 
 **How long writes wait.** Not at all for a node that does not lead, but for the moment in which a client
 that was connected to it connects anew. The Peacekeeper gives up the lead as it

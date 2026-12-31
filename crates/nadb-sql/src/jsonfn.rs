@@ -184,8 +184,34 @@ pub fn depth(t: &str) -> usize {
     most.max(1)
 }
 
+/// Exact size including quotes, escapes and optional indentation.
+/// Measuring the tree avoids allocating its serialized form twice.
+fn size(j: &J, indent: Option<usize>) -> usize {
+    let next = indent.map(|n| n + 1);
+    let line = |n: usize| 1 + n * 2;
+    let list = |count: usize| {
+        let punctuation = 2 + count.saturating_sub(1);
+        match indent {
+            Some(n) if count > 0 => punctuation + count * line(n + 1) + line(n),
+            _ => punctuation + count.saturating_sub(1),
+        }
+    };
+    match j {
+        J::Null | J::Bool(true) => 4,
+        J::Bool(false) => 5,
+        J::Num(n) => n.len(),
+        J::Str(s) => crate::packet::quoted(s),
+        J::Arr(a) => list(a.len()) + a.iter().map(|v| size(v, next)).sum::<usize>(),
+        J::Obj(m) => list(m.len()) + m.iter().map(|(k, v)| crate::packet::quoted(k) + 2 + size(v, next)).sum::<usize>(),
+    }
+}
+
 fn made(j: &J) -> Result<Value, String> {
-    let mut s = String::new();
+    let n = size(j, None);
+    if n > crate::packet::MAX {
+        return Err(crate::packet::TOO_BIG.into());
+    }
+    let mut s = String::with_capacity(n);
     write(j, &mut s);
     if depth(&s) > MAX_DEPTH + 1 {
         return Err(TOO_DEEP.into());
@@ -638,6 +664,9 @@ fn extract(t: &str, paths: &[Vec<Leg>]) -> Result<Value, String> {
     let mut any = false;
     for p in paths {
         for j in seek(&root, p, true) {
+            if s.len() + size(j, None) + if any { 3 } else { 1 } > crate::packet::MAX {
+                return Err(crate::packet::TOO_BIG.into());
+            }
             if any {
                 s.push_str(", ");
             }
@@ -1025,7 +1054,11 @@ fn run(f: &str, a: &[Value]) -> Result<Value, String> {
         "json_quote" => match &a[0] {
             Value::Null => Ok(Value::Null),
             Value::Text(t) => {
-                let mut s = String::new();
+                let n = crate::packet::quoted(t);
+                if n > crate::packet::MAX {
+                    return Err(crate::packet::TOO_BIG.into());
+                }
+                let mut s = String::with_capacity(n);
                 escaped(t, &mut s);
                 Ok(Value::Text(s))
             }
@@ -1063,7 +1096,11 @@ fn run(f: &str, a: &[Value]) -> Result<Value, String> {
         "json_depth" => Ok(Value::Int(depth(&need!(doc(a, 0, f)?)) as i64)),
         "json_pretty" => {
             let mut s = String::new();
-            pretty(&parse(&need!(doc(a, 0, f)?)), 0, &mut s);
+            let root = parse(&need!(doc(a, 0, f)?));
+            if size(&root, Some(0)) > crate::packet::MAX {
+                return Err(crate::packet::TOO_BIG.into());
+            }
+            pretty(&root, 0, &mut s);
             Ok(Value::Text(s))
         }
         "json_length" | "json_keys" => {
@@ -1298,15 +1335,21 @@ pub fn member_name(v: &Value) -> Result<String, String> {
 }
 
 /// JSON_ARRAYAGG's or JSON_OBJECTAGG's result from its parts' JSON texts.
-pub fn gathered(parts: Vec<(Option<String>, String)>) -> Value {
+pub fn gathered(parts: Vec<(Option<String>, String)>, ctx: &crate::eval::Ctx) -> Value {
     if parts.is_empty() {
         return Value::Null;
     }
     if parts[0].0.is_none() {
+        if parts.iter().map(|p| p.1.len() + 2).sum::<usize>() > crate::packet::MAX {
+            return crate::packet::overflow(ctx, "json_arrayagg");
+        }
         return Value::Json(format!("[{}]", parts.into_iter().map(|(_, v)| v).collect::<Vec<_>>().join(", ")));
     }
     // (Of a repeated name the last is kept.)
     let m: std::collections::BTreeMap<(usize, String), String> = parts.into_iter().map(|(k, v)| (k.unwrap_or_default(), v)).map(|(k, v)| ((k.len(), k), v)).collect();
+    if m.iter().map(|((_, k), v)| crate::packet::quoted(k) + 4 + v.len()).sum::<usize>() > crate::packet::MAX {
+        return crate::packet::overflow(ctx, "json_objectagg");
+    }
     let mut s = String::from("{");
     for (i, ((_, k), v)) in m.iter().enumerate() {
         if i > 0 {

@@ -418,3 +418,15 @@ fn expressions_observe_stop_and_deadline_without_another_disk_read() {
     ctx.more.stop = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
     assert_eq!(show(&mut ctx).as_deref(), Some("Query execution was interrupted"));
 }
+
+#[test]
+fn a_function_cannot_grow_past_the_packet_limit() {
+    let db = Db::new();
+    let cat = db.cat();
+    let mut ctx = Ctx::new(NOW, 42);
+    let Stmt::Select(q) = Db::stmt("SELECT REPEAT('a', 67108865)") else { panic!() };
+    let r = crate::query::select(&q, &cat, &db, &mut ctx, &db.s).unwrap();
+    assert!(r.rows[0][0].is_null());
+    let warnings = ctx.more.warned();
+    assert!(warnings.list.iter().any(|w| w.code == 1301), "{warnings:?}");
+}
