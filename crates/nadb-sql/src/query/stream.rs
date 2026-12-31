@@ -67,22 +67,27 @@ pub(super) fn walk(sink: &mut dyn Sink, sel: &Select, cat: &Catalog, rd: &dyn Re
     sink.fields(&meta)?;
     let (mut skip, mut left) = (sel.offset, sel.limit.unwrap_or(u64::MAX));
     let mut row: Row = vec![None];
-    let mut give = |ctx: &mut Ctx, vals: Vec<Value>, left: &mut u64| {
-        row[0] = Some(vals.into());
-        for c in &filter[tested..] {
-            if !truthy(&eval(c, &|q, n| lookup(sources, &row, q, n), ctx)?) {
+    let mut give = |ctx: &mut Ctx, lent: &mut Vec<Value>, left: &mut u64| {
+        lend_to(&mut row[0], lent);
+        let mut look = || {
+            for c in &filter[tested..] {
+                if !truthy(&eval(c, &|q, n| lookup(sources, &row, q, n), ctx)?) {
+                    return Ok(true);
+                }
+            }
+            if skip > 0 {
+                skip -= 1;
                 return Ok(true);
             }
-        }
-        if skip > 0 {
-            skip -= 1;
-            return Ok(true);
-        }
-        let mut vals = exprs.iter().zip(&at).map(|(e, pos)| value_at(e, *pos, sources, &row, ctx)).collect::<Result<Vec<_>, _>>()?;
-        convert(&mut vals, &meta.columns, exprs, sources);
-        sink.row(vals)?;
-        *left -= 1;
-        Ok(*left != 0)
+            let mut vals = exprs.iter().zip(&at).map(|(e, pos)| value_at(e, *pos, sources, &row, ctx)).collect::<Result<Vec<_>, _>>()?;
+            convert(&mut vals, &meta.columns, exprs, sources);
+            sink.row(vals)?;
+            *left -= 1;
+            Ok(*left != 0)
+        };
+        let go = look();
+        take_back(&mut row[0], lent);
+        go
     };
     if let Some(found) = any {
         if left > 0 {
