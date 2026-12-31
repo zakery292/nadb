@@ -1474,6 +1474,9 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
             _ => return false,
         }
     };
+    if ctx.more.search.is_some() && super::search::prefer_sort(&s, &f, rd, ctx, *want) {
+        return false;
+    }
     let mine = own(0, &f, &s);
     let by_col = conditions(0, &mine, &s, &none, ctx);
     let cols: Vec<(usize, bool)> = cols.iter().map(|((_, c), desc)| (*c, *desc)).collect();

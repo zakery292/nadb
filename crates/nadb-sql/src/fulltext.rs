@@ -1,10 +1,22 @@
 //! InnoDB default-parser word rules for utf8mb4_0900_ai_ci (doc 19).
 //! The measured character set and the collation form are both part of the key.
 
+use crate::ast::Expr;
 use crate::catalog::{prefix, IdxDef, TableDef};
 use crate::collate::Coll;
 use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) const MATCH: &str = "\u{1}match";
+pub const UNSUPPORTED: &str = "This use of MATCH is not supported yet";
+
+pub(crate) fn predicate(e: &Expr) -> bool {
+    match e {
+        Expr::Func(n, _) => n == MATCH,
+        Expr::Binary(op, a, b) if op == "and" => predicate(a) || predicate(b),
+        _ => false,
+    }
+}
 
 pub const VERSION: u8 = 1;
 const WORD: &[u8; 8192] = include_bytes!("weights/fulltext-v1.bin");
@@ -119,7 +131,26 @@ impl Search {
     }
 
     pub fn matches(&self, text: &str) -> bool {
-        stored(text).any(|w| self.exact.contains(&w) || self.prefix.as_ref().is_some_and(|p| w.starts_with(p)))
+        let hit = |w: &str| self.exact.contains(w) || self.prefix.as_ref().is_some_and(|p| w.starts_with(p));
+        // Only a non-ASCII spelling could collide with an accented
+        // stopword. For ASCII we may decide on the first matching token.
+        if text.is_ascii() {
+            let weights = Coll::ascii_ai();
+            let mut buf = [0u8; 84];
+            for word in parts(text).filter(|w| (3..=84).contains(&w.len()) && !stop(w)) {
+                let form = &mut buf[..word.len()];
+                for (b, &c) in form.iter_mut().zip(word.as_bytes()) {
+                    *b = weights[c as usize];
+                }
+                if form.iter().any(|&b| b == 0 || b >= 128) {
+                    if hit(&Coll::Ai.form(word)) { return true; }
+                } else if hit(std::str::from_utf8(form).expect("ASCII weights")) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        stored(text).any(|w| hit(&w))
     }
 }
 
@@ -189,6 +220,52 @@ mod maintenance {
         let t = cat.get("app.m").unwrap();
         let index = t.indexes.iter().find(|i| i.name == "f").unwrap();
         d.scan(&prefix(t.id, index.id), &prefix(t.id, index.id + 1), usize::MAX)
+    }
+
+    #[test]
+    fn trigger_body_writes_words() {
+        let d = Db::new();
+        d.ok("CREATE TABLE m(id INT PRIMARY KEY, b TEXT, FULLTEXT f(b))");
+        d.ok("CREATE TABLE c(id INT PRIMARY KEY, b TEXT)");
+        d.ok("CREATE TRIGGER ci AFTER INSERT ON c FOR EACH ROW INSERT INTO m VALUES (NEW.id,NEW.b)");
+        d.ok("INSERT INTO c VALUES(1,'red fox red'),(2,'the quick fox')");
+        assert_eq!(entries(&d).len(), 4);
+        assert_eq!(d.show_check("m"), "status|OK");
+    }
+
+    #[test]
+    fn cascade_moves_and_removes_words() {
+        let d = Db::new();
+        d.ok("CREATE TABLE p(id INT PRIMARY KEY)");
+        d.ok("CREATE TABLE m(id INT PRIMARY KEY, b TEXT, FULLTEXT f(b), FOREIGN KEY(id) REFERENCES p(id) ON UPDATE CASCADE ON DELETE CASCADE)");
+        d.ok("INSERT INTO p VALUES (1),(2)");
+        d.ok("INSERT INTO m VALUES(1,'red fox'),(2,'the quick fox')");
+        let old = entries(&d);
+        d.ok("UPDATE p SET id=3 WHERE id=1");
+        assert_ne!(old, entries(&d));
+        assert_eq!(d.show_check("m"), "status|OK");
+        d.ok("DELETE FROM p WHERE id=3");
+        assert_eq!(entries(&d).len(), 2);
+        assert_eq!(d.show_check("m"), "status|OK");
+    }
+
+    #[test]
+    fn where_only() {
+        let d = Db::new();
+        d.ok("CREATE TABLE m(id INT PRIMARY KEY, b TEXT, FULLTEXT f(b))");
+        d.ok("INSERT INTO m VALUES (1,'red fox red'),(2,'red quick fox'),(3,'fox blue'),(4,'fox red'),(5,''),(6,NULL)");
+        assert_eq!(d.q("SELECT id FROM m WHERE MATCH(b) AGAINST('red' IN BOOLEAN MODE) ORDER BY id"), "1, 2, 4");
+        let stmt = Db::stmt("SELECT id FROM m WHERE MATCH(b) AGAINST('red' IN BOOLEAN MODE)");
+        let rs = crate::query::explain::explain(&stmt, None, &d.cat(), &d, &mut crate::eval::Ctx::new(1, 1), &d.s).unwrap();
+        assert_eq!(rs.rows[0][4].to_text().unwrap(), "fulltext");
+        assert_eq!(d.q("SELECT id FROM m WHERE MATCH(m.b) AGAINST('red f*' IN BOOLEAN MODE) ORDER BY id"), "1, 2, 3, 4");
+        assert_eq!(d.q("SELECT COUNT(*) FROM m WHERE id>1 AND MATCH(b) AGAINST('red q*' IN BOOLEAN MODE)"), "2");
+        assert_eq!(d.q("SELECT COUNT(*) FROM m WHERE MATCH(b) AGAINST(NULL IN BOOLEAN MODE)"), "0");
+        assert!(d.q("SELECT id FROM m WHERE MATCH(id) AGAINST('foo' IN BOOLEAN MODE)").contains("FULLTEXT index"));
+        assert!(d.err("SELECT MATCH(b) AGAINST('red' IN BOOLEAN MODE) FROM m").contains("not supported"));
+        assert!(d.err("SELECT id FROM m WHERE MATCH(b) AGAINST('red')").contains("not supported"));
+        assert!(d.q("SELECT id FROM m WHERE MATCH(b) AGAINST('+red' IN BOOLEAN MODE)").contains("not supported"));
+        assert!(d.q("SELECT id FROM m WHERE MATCH(b) AGAINST('foo**' IN BOOLEAN MODE)").contains("syntax"));
     }
 
     #[test]

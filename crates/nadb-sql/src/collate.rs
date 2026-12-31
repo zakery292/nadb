@@ -104,6 +104,12 @@ impl Coll {
         TABLES[i].get_or_init(|| Table::read(text, self))
     }
 
+    /// ASCII weights for checking many short words without allocating a
+    /// String for each one. A zero or non-ASCII weight needs the full form.
+    pub(crate) fn ascii_ai() -> &'static [u8] {
+        &Coll::Ai.table().ascii
+    }
+
     /// The form of `s`: see above.
     pub fn form(self, s: &str) -> String {
         if self == Coll::Latin1Bin {

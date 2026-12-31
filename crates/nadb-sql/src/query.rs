@@ -34,6 +34,7 @@ use crate::value::*;
 pub(crate) mod window;
 #[path = "explain.rs"]
 pub mod explain;
+mod search;
 pub mod light;
 pub mod stream;
 #[path = "join.rs"]
@@ -4733,10 +4734,15 @@ fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &
 
 fn plan_for_cost(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
     let by_col = conditions(si, conds, sources, bound, ctx);
-    if src.hints[0].hinted {
+    let usual = if src.hints[0].hinted {
         plan_from_allowed(&src.def, &by_col, |i| src.hints[0].allows(i))
     } else {
         plan_from_allowed_cost(&src.def, &by_col, rd)
+    };
+    if si == 0 && ctx.more.search.is_some() {
+        search::choose(src, conds, sources, rd, ctx, usual)
+    } else {
+        usual
     }
 }
 
@@ -4771,6 +4777,7 @@ fn finds_few(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
 /// Does the plan read so much of an index that the table is read sooner?
 fn too_wide(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
     let Some(ix) = p.index.map(|i| &t.indexes[i]) else { return false };
+    if ix.fulltext { return false; } // costed against ordinary plans in search::choose
     let all = |id| {
         let start = prefix(t.id, id);
         rd.about(&start, &prefix_end(&start))
@@ -5082,6 +5089,7 @@ struct Test {
 }
 
 enum TestOp {
+    Match(Arc<crate::fulltext::Search>),
     /// Which of less, equal, greater pass.
     Cmp([bool; 3], Value),
     Between(Value, Value, bool),
@@ -5107,6 +5115,7 @@ impl Test {
             e => fixed(e, &sources[si].def.columns[c].kind, sources, ctx),
         };
         let (col, op) = match c {
+            Expr::Func(n, a) if n == crate::fulltext::MATCH => (col(a.first()?)?, TestOp::Match(ctx.more.search.clone()?)),
             Expr::Binary(op, a, b) => {
                 let mut pass = match op.as_str() {
                     "=" => [false, true, false],
@@ -5182,6 +5191,10 @@ impl Test {
             Ok(crate::eval::compare_in(whole.as_ref().unwrap(), to, self.mode))
         };
         Ok(match &self.op {
+            TestOp::Match(q) => match cell {
+                Raw::Text(t) => q.matches(std::str::from_utf8(t).map_err(|_| "corrupt row")?),
+                _ => return Err("corrupt full-text column".into()),
+            },
             TestOp::Null(want) => !want,
             TestOp::Cmp(pass, v) => match cmp(v)? {
                 Some(o) => pass[(o as i8 + 1) as usize],
@@ -5480,6 +5493,9 @@ fn scan_bound(t: &TableDef, plan: Option<&Plan>, found: Option<&anyof::Found>, o
         (Some(p), Some((back, want))) => scan_ordered(t, p, back, want, pick, rd, f),
         _ => anyof::read(t, plan, found, pick, rd, f),
     };
+    if plan.and_then(|p| p.index).is_some_and(|i| t.indexes[i].fulltext) {
+        return read(plan, f);
+    }
     let Some(late) = late.filter(|_| found.is_none() && plan.is_none_or(|p| p.ranges.len() == 1 && !p.score.2)) else { return read(plan, f) };
     let index = plan.and_then(|p| p.index);
     let (mut lo, mut hi) = plan.map_or_else(|| (prefix(t.id, 0), prefix(t.id, 1)), |p| p.ranges[0].clone());
@@ -5652,6 +5668,9 @@ fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f:
         Some(p) => (p.index, merge_ranges(&p.ranges)),
         None => (None, vec![(prefix(t.id, 0), prefix(t.id, 1))]),
     };
+    if let Some(i) = index.filter(|&i| t.indexes[i].fulltext) {
+        return search::read(t, i, &ranges, pick, rd, f);
+    }
     let mut ahead = 0;
     for (start, end) in &ranges {
         let mut from = start.clone();
@@ -8688,12 +8707,13 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
     if let Some(f) = &sel.filter {
         conjuncts(f, &mut filter);
     }
+    let matching = search::bind(&sources, &filter, ctx)?;
     // Stop early when nothing needs every row.
     let want = sel.limit.map(|l| l.saturating_add(sel.offset));
     let early = !grouped && sel.order_by.is_empty() && !sel.distinct;
 
     let charge = std::sync::Arc::new(Charge::default());
-    let sink = sink.filter(|_| !grouped && !subquery && sources.len() == 1
+    let sink = sink.filter(|_| !matching && !grouped && !subquery && sources.len() == 1
         && cols.iter().all(|c| c.kind.is_some() || c.whole.is_some()));
     if sel.limit == Some(0) && plain && sink.is_none() {
         // Nothing to read, and nothing for a transaction to depend on.
@@ -8767,6 +8787,9 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
     }
     if let (false, false, [src], Some(w), true) = (grouped, sel.distinct, &sources[..], want, sel.order_by.is_empty()) {
         ordered = anyof::along(src, &filter, &sources, w, rd, ctx).filter(|_| plan_worth(src, 0, &filter, &sources, &vec![None], rd, ctx).is_none()).map(|p| (p, false, w));
+    }
+    if matching && ordered.is_some() && search::prefer_sort(&sources, &filter, rd, ctx, want.unwrap_or(u64::MAX)) {
+        ordered = None;
     }
     if let Some(sink) = sink.filter(|_| sel.order_by.is_empty() || ordered.is_some()) {
         return stream::walk(sink, sel, cat, rd, ctx, &sources, cols, &exprs, &filter, ordered);

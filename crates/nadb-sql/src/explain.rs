@@ -486,6 +486,10 @@ fn table_name(sources: &Sources, j: usize) -> String {
 /// The line of a table read by a plan.
 fn access(sources: &Sources, j: usize, conds: &[Expr], plan: &super::Plan, row: &Row, ctx: &mut Ctx) -> Line {
     let t = &sources[j].def;
+    if let Some(ix) = plan.index.map(|i| &t.indexes[i]).filter(|ix| ix.fulltext) {
+        return Line { table: Some(table_name(sources, j)), how: Some("fulltext"), key: Some(ix.name.clone()),
+            possible: vec![ix.name.clone()], key_len: Some("0".into()), refs: Some("const".into()), ..Line::default() };
+    }
     let (_, name, parts) = keys(t).into_iter().find(|k| k.0 == plan.index).unwrap();
     let (eqs, range, unique) = plan.score;
     let ranges = points(plan);

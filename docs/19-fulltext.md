@@ -1,4 +1,4 @@
-Word splitting and index maintenance are built behind the `fulltext` test feature. MATCH is pending.
+Boolean WHERE and index maintenance are under test behind the `fulltext` feature.
 
 # 19. Full-text search for 0.1.5
 

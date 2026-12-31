@@ -1081,6 +1081,12 @@ fn statement_due(sql: &str, session: u64) -> (Option<u64>, bool) {
 
 pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     let d = detail.to_ascii_lowercase();
+    if d.contains("this use of match is not supported yet") {
+        return (1235, "42000");
+    }
+    if d.starts_with("can't find fulltext index matching the column list") {
+        return (1191, "HY000");
+    }
     if d.starts_with("multi-statement transaction required more than") {
         return (1197, "HY000");
     }
@@ -2093,6 +2099,7 @@ impl Conn {
             // come with the protocol's own command.)
             Err(_) if crate::auth::parse(&filled).or_else(|| crate::auth::parse_grant(&filled)).is_some() => Vec::new(),
             Err(_) if !named && !matches!(first.as_str(), "SELECT" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE" | "WITH") => Vec::new(),
+            Err(e) if e.msg.starts_with(nadb_sql::fulltext::UNSUPPORTED) => return Err((1235, "42000", e.to_string())),
             Err(e) => return Err((1064, "42000", format!("You have an error in your SQL syntax: {}", e))),
         };
         for q in asks {
