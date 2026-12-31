@@ -377,6 +377,35 @@ mod maintenance {
     }
 
     #[test]
+    fn oversized_copy_releases_table() {
+        use crate::alter::{step, Step, TEST_CHUNK_ROWS};
+        let d = Db::new();
+        d.ok("CREATE TABLE m(id VARBINARY(3000) PRIMARY KEY, b TEXT)");
+        // Binary zeroes are escaped in the key and repeated for every word.
+        let text = (0..12000).map(|i| format!("{i:04x} ")).collect::<String>();
+        d.ok(&format!("INSERT INTO m VALUES (X'{}','{text}'),(X'01',NULL)", "00".repeat(3000)));
+        TEST_CHUNK_ROWS.with(|n| n.set(1));
+        let result = d.run("ALTER TABLE m ADD FULLTEXT f(b)");
+        TEST_CHUNK_ROWS.with(|n| n.set(0));
+        result.unwrap();
+        let marker = copy_key(d.cat().get("app.m").unwrap().id);
+        assert!(d.get(&marker).is_some());
+        match step(&d.cat(), &d).unwrap() {
+            Step::Failed { error, batch, .. } => {
+                assert!(error.starts_with("Multi-statement transaction required more than"), "{error}");
+                d.apply(&batch);
+            }
+            Step::Chunk { batch, .. } => panic!("oversized chunk of {} bytes", batch.encode().len()),
+            Step::Done { .. } => panic!("oversized copy succeeded"),
+        }
+        assert!(d.get(&marker).is_none());
+        assert!(step(&d.cat(), &d).is_none());
+        d.ok("INSERT INTO m VALUES (X'02','blue')");
+        assert_eq!(d.q("SELECT COUNT(*) FROM m"), "3");
+        assert_eq!(d.show_check("m"), "status|OK");
+    }
+
+    #[test]
     fn copy_metadata_and_catalog_version() {
         use crate::alter::{step, Step, TEST_CHUNK_ROWS};
         use crate::catalog::{catalog_table_key, Catalog};

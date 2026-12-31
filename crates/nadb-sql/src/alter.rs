@@ -1290,6 +1290,8 @@ fn put_row(new: &TableDef, vals: &[Value], batch: &mut Batch, seen: &mut HashSet
 /// Rows and bytes one step copies at most.
 pub const CHUNK_ROWS: usize = 5_000;
 pub const CHUNK_BYTES: usize = 1 << 20;
+/// The server checks this against codec::MAX_ENTRY at compile time.
+pub const MAX_COPY_ENTRY: usize = 63 << 20;
 
 /// Outcome.note of an ALTER whose copy goes on in steps: its client is
 /// answered by the step that ends it.
@@ -1673,7 +1675,16 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
         }
         return Some(Step::Done { batch, table: c.name, rows: if c.by_copy { c.rows } else { 0 } });
     }
-    batch.put(key, c.encode());
+    batch.put(key.clone(), c.encode());
+    // One TEXT can repeat a wide primary key thousands of times. If the
+    // server refuses the internal step, it retries the same copy forever.
+    // End the ALTER through the normal failure path while the old table
+    // is still intact, so its caller gets 1197 and writers can resume.
+    if new.indexes.iter().any(|i| i.fulltext) && batch.encoded_len() > MAX_COPY_ENTRY {
+        return Some(fail(c.name, c.new_id, format!(
+            "Multi-statement transaction required more than {} MiB of storage for a FULLTEXT copy step", MAX_COPY_ENTRY >> 20
+        )));
+    }
     Some(Step::Chunk { batch, table: c.name.clone(), rows: c.rows })
 }
 
