@@ -314,6 +314,7 @@ fn a_damaged_block_is_told_and_the_rest_goes_on() {
     let s = last.unwrap();
     assert!(s.over && s.files == 2 && s.of_files == 3 && s.bytes < s.of_bytes, "{s:?}");
     assert!(s.failed.as_ref().unwrap().starts_with("000002.sst: block 3: "), "{s:?}");
+    assert!(s.failed.unwrap().contains("DAMAGED") && !why("x", &io::Error::other("no space")).contains("DAMAGED"));
     assert_eq!(tables.iter().map(|t| t.parts_known()).collect::<Vec<_>>(), [true, false, true]);
     fs::remove_dir_all(d).unwrap();
 }

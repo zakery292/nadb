@@ -4,7 +4,7 @@
 //!   nadb setup  [--plan FILE] [--yes | --check | --undo] [--user NAME] [--password-file FILE] [--json]   a cluster on machines that ssh reaches: asks, looks, shows the plan, does it (docs/13-setup.md)
 //!   nadb setup  --web [PORT] [--plan FILE] [--user NAME]   the same as a page in a browser on this machine
 //!   nadb install --id N --config FILE [--new-cluster] [--key-file FILE] [--dry-run | --check] [--json]   this machine as node N: a systemd service (--new-cluster: there is no data yet on any node; docs/13-setup.md)
-//!   nadb upgrade [--check] [--version X | --file FILE]   this machine's node on the newest release, its data where it is (also: nadb --upgrade; docs/13-setup.md, 5)
+//!   nadb upgrade [--check] [--yes] [--version X | --file FILE]   this machine's node on the newest release, its data where it is (also: nadb --upgrade; docs/13-setup.md, 5)
 //!   nadb uninstall [--data] [--dry-run]      the service away again; with --data its data too
 //!   nadb serve  --id N --dir PATH --cluster SPEC
 //!   nadb status [--cluster SPEC]
@@ -183,7 +183,7 @@ fn real_main() {
             Some("bench") => &["--config", "--cluster", "--key-file", "--tls", "--n", "--conc", "--level", "--size", "--verify"],
             Some("try") => &["--dir", "--port", "--stop"],
             Some("install") => &["--new-cluster", "--id", "--config", "--key-file", "--key-stdin", "--dry-run", "--check", "--json", "--run", "--finish"],
-            Some("upgrade") => &["--check", "--version", "--file", "--from", "--service", "--user-service"],
+            Some("upgrade") => &["--check", "--version", "--file", "--from", "--service", "--user-service", "--yes"],
             Some("setup") => &["--plan", "--yes", "--check", "--undo", "--user", "--password-file", "--json", "--web"],
             Some("reach") => &["--config", "--cluster", "--key-file", "--tls", "--id", "--run", "--listen", "--json"],
             Some("log") => &["--config", "--cluster", "--key-file", "--tls", "--dir", "--drop"],
@@ -342,7 +342,7 @@ fn real_main() {
                 (_, Some(s)) => upgrade::Service { name: s, user: true },
                 (s, None) => upgrade::Service { name: s.unwrap_or_else(|| "nadb".into()), user: false },
             };
-            upgrade::run(&upgrade::Ask { check: flag("--check"), version: get("--version"), file: get("--file"), from: get("--from"), service }).unwrap_or_else(|e| die(&e));
+            upgrade::run(&upgrade::Ask { check: flag("--check"), yes: flag("--yes"), version: get("--version"), file: get("--file"), from: get("--from"), service }).unwrap_or_else(|e| die(&e));
         }
         // (What nadb upgrade asks the old and the new program.)
         Some("version" | "--version") if flag("--data") => println!("nadb {} ({})\ndata {}", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH, upgrade::data_format()),
@@ -708,7 +708,7 @@ fn status(c: &[Member]) {
     println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}", "node", "kind", "role", "term", "buffer", "on-disk", "commit", "applied", "tables", "address");
     let mut leader_last = None;
     let rows = glance(c, GLANCE);
-    let (mut notes, mut went_on): (Vec<String>, Vec<_>) = Default::default();
+    let (mut notes, mut went_on, mut works): (Vec<String>, Vec<_>, Vec<String>) = Default::default();
     for (m, r) in &rows {
         if let Ok(r) = r {
             if let Some(w) = field(r, "waits").filter(|w| !w.is_empty() && !notes.iter().any(|n| n == w)) {
@@ -717,6 +717,9 @@ fn status(c: &[Member]) {
             let n = |k| field(r, k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
             if let Some(error) = field(r, "went_on_error").filter(|e| !e.is_empty()) {
                 notes.push(format!("node {}: {error}", m.id));
+            }
+            for s in steps::read(r).iter().filter_map(steps::Shown::line) {
+                works.push(format!("node {}: {s}", m.id));
             }
             if n("went_on") > 0 {
                 went_on.push((m.id, n("went_on"), n("went_on_times").max(1)));
@@ -746,6 +749,9 @@ fn status(c: &[Member]) {
     }
     for said in notes.into_iter().chain(waiting::told_by(&went_on)) {
         println!("\n{said}");
+    }
+    if !works.is_empty() {
+        println!("\nBeside normal use:\n{}", works.join("\n"));
     }
 }
 

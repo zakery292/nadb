@@ -118,7 +118,8 @@ impl Default for Pace {
 
 impl Pace {
     fn rest(&self, took: Duration, read: &mut u64) {
-        let rest = (took * self.rest).max(self.least);
+        // (Not longer: who looks shall see that it goes on.)
+        let rest = (took * self.rest).clamp(self.least, Duration::from_secs(5));
         std::thread::sleep(rest);
         let now = BLOCKS_READ.load(std::sync::atomic::Ordering::Relaxed);
         if now != std::mem::replace(read, now) {
@@ -158,6 +159,14 @@ fn one(dir: &Path, t: &Arc<Table>, pace: Pace, done: &mut dyn FnMut(u64)) -> io:
     kept.map(|()| true)
 }
 
+/// What a person has to know of it.
+fn why(file: &str, e: &io::Error) -> String {
+    if e.kind() == io::ErrorKind::InvalidData {
+        return format!("{file}: {e}. This file is DAMAGED: a query that needs this part of it stops the node. Look at the disk, and let this node copy its data anew from the others (docs/13-setup.md, 4a)");
+    }
+    format!("{file}: {e}. The database works as before, only slower with this file; it is tried again at the next start of the node")
+}
+
 /// Do so for `tables`, one after the other, and tell `steps` how far it is.
 /// Ended early, it goes on with the next file at the next start.
 pub fn work_out(dir: &Path, tables: Vec<Weak<Table>>, pace: Pace, mut say: impl FnMut(&steps::Step)) {
@@ -181,7 +190,7 @@ pub fn work_out(dir: &Path, tables: Vec<Weak<Table>>, pace: Pace, mut say: impl 
             Some(t) => one(dir, &t, pace, &mut |n| {
                 read += n;
                 tell(&mut |s| s.bytes += n);
-            }).map_err(|e| format!("{}: {e}", table::table_name(t.id))),
+            }).map_err(|e| why(&table::table_name(t.id), &e)),
         };
         // (Its index and what was not read count as well.)
         tell(&mut |s| {
