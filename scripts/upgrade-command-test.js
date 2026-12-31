@@ -79,7 +79,9 @@ function make() {
     fs.chmodSync(at(`${i}`, 'nadb'), 0o755);
     const nodes = [0, 1, 2].map((n) => `node.${n} = ${n === 2 ? 'witness' : 'data'} 127.0.0.1:${P + n}:${P + 3 + n}`).join('\n');
     fs.writeFileSync(at(`${i}`, 'nadb.conf'), `${nodes}\nid = ${i}\ndir = ${at(`${i}`, 'data')}\nkey-file = ${at('cluster.key')}\ncache-mb = 64\n${i < 2 ? `mysql = 127.0.0.1:${P + 6 + i}\n` : ''}`);
-    fs.writeFileSync(path.join(units, `${unit(i)}.service`), `[Service]\nExecStart=${at(`${i}`, 'nadb')} serve --config ${at(`${i}`, 'nadb.conf')}\nRestart=on-failure\nRestartSec=1\nTimeoutStopSec=60\nMemoryMax=900M\nMemorySwapMax=0\nCPUQuota=100%\n`);
+    // Node 1 has no settings file: options, and the rest from its environment.
+    const line = `--id 1 --dir ${at('1', 'data')} --cache-mb 64 --mysql 127.0.0.1:${P + 7}\nEnvironment=NADB_CLUSTER=${[0, 1, 2].map((n) => `${n}=${n === 2 ? 'W' : 'D'}@127.0.0.1:${P + n}:${P + 3 + n}`).join(',')} NADB_KEY_FILE=${at('cluster.key')}`;
+    fs.writeFileSync(path.join(units, `${unit(i)}.service`), `[Service]\nExecStart=${at(`${i}`, 'nadb')} serve ${i === 1 ? line : `--config ${at(`${i}`, 'nadb.conf')}`}\nRestart=on-failure\nRestartSec=1\nTimeoutStopSec=60\nMemoryMax=900M\nMemorySwapMax=0\nCPUQuota=100%\n`);
   }
   ctl('daemon-reload');
   for (const i of [0, 1, 2]) ctl('start', unit(i));
