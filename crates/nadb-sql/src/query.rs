@@ -33,6 +33,7 @@ pub(crate) mod window;
 #[path = "explain.rs"]
 pub mod explain;
 pub mod stream;
+pub mod console;
 #[path = "join.rs"]
 mod join;
 #[path = "lateral.rs"]
@@ -146,8 +147,15 @@ pub fn set_result_limit(bytes: usize) {
 }
 
 /// Bytes charged to the result pool; given back on drop.
-#[derive(Debug, Default)]
-pub struct Charge(AtomicUsize);
+#[derive(Debug)]
+pub struct Charge(AtomicUsize, usize);
+
+impl std::default::Default for Charge {
+    fn default() -> Self {
+        // The same cap follows this buffer onto parallel join threads.
+        Charge(AtomicUsize::new(0), console::BUFFER_LIMIT.get())
+    }
+}
 
 impl PartialEq for Charge {
     fn eq(&self, _: &Charge) -> bool {
@@ -170,6 +178,10 @@ impl Charge {
         // place in it first, but never publish refused bytes to other
         // queries, even while the failed statement is unwinding.
         let held = self.0.fetch_add(n, Ordering::AcqRel);
+        if held.saturating_add(n) > self.1 {
+            self.0.fetch_sub(n, Ordering::AcqRel);
+            return Err("Too much data to hold for the console. Select fewer rows or smaller columns.".into());
+        }
         let cap = if held.saturating_add(n) <= 16 << 10 { limit } else { limit - reserve };
         if RESULT_LIVE.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
             used.checked_add(n).filter(|&next| next <= cap)
@@ -7414,7 +7426,7 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
     let mut met: Vec<Option<Met>> = first.columns.iter().enumerate().map(|(i, c)| met_by(c, &head, i, n)).collect();
     let mut columns = first.columns;
     let mut rows = first.rows;
-    let charge = Arc::new(Charge(AtomicUsize::new(0)));
+    let charge = Arc::new(Charge::default());
     charge.add(rows.iter().map(|r| row_bytes(r)).sum())?;
     drop(first.charge);
     // Rows up to here are told apart: once every member's types are known, as

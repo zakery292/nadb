@@ -103,6 +103,9 @@ async function browser() {
   ok('no token', got.length > 0 && stolen().length === 0, `${got.length} requests, ${stolen().length} with it`);
   ok('still the nodes and nobody else', [...sent].sort().join() === [me, other].sort().join(), [...sent].join(' '));
 
+  step('read-only SQL on the Peacekeeper');
+  await require('./console-sql-test')(HTTP, t => sql(t, 'root-pw'), ok);
+
   step('changing accounts on the Access page');
   got.length = 0; sent.clear();
   const posts = [];

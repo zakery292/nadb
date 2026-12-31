@@ -7,6 +7,8 @@
 //!   GET /api/count?table=db.t                    exact row count (paged on the node, never stalls it)
 //!   GET /api/rows?table=db.t&limit=50&after=HEX  one page of rows in key order; `next` continues
 //!   GET /api/access                              who the account is, what it may do; accounts, roles, policies as far as it may see them (console.rs)
+//!   POST /api/sql    {"sql":..,"id":..,"db":..} a single read-only transaction, on the Peacekeeper
+//!   POST /api/sql/stop {"id":..}                stop this account's query on this node
 //!   POST /api/access {"sql":..,"password":..}    one statement about accounts, roles, grants or policies, as the account
 //!   GET /api/health                              {"ok":true} while the process answers
 //!   GET /...                                     the console (index.html at /), or the files in --ui DIR
@@ -16,9 +18,7 @@
 //! open (login.rs, `Who::Open`). HTTPS and HTTP come in on the same port, told
 //! apart by the first byte; with `--tls require` only health is answered over
 //! HTTP. A console served by one node may read the
-//! others (CORS). Nothing but POST /api/access writes. Each other request is
-//! turned into the same line command the TCP client protocol uses and answered
-//! by the event loop.
+//! others (CORS). Nothing but POST /api/access writes. SQL reads use the same query workers as MySQL.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -187,8 +187,9 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
                 Err(no) => w.no(no),
             };
         }
-        ("POST", "/api/access") if h.origin.is_some() && ours.is_none() => return w.json(403, r#"{"ok":false,"error":"origin","detail":"this page may not change anything here (--http-origin)"}"#),
-        ("POST", "/api/access") => {
+        ("POST", "/api/access" | "/api/sql" | "/api/sql/stop") if h.origin.is_some() && ours.is_none() => return w.json(403, r#"{"ok":false,"error":"origin","detail":"this page may not change anything here (--http-origin)"}"#),
+        ("POST", "/api/access" | "/api/sql" | "/api/sql/stop") => {
+            let received = Instant::now();
             // (Nothing of it is read before the login was looked at.)
             let ip = ip_of(stream.sock());
             let (who, born) = match door.who_now(ip, h.bearer.as_deref()) {
@@ -202,12 +203,19 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
             }
             let _slot = slot;
             if !h.json || !query.is_empty() || h.length > MAX_STATEMENT {
+                if path != "/api/access" {
+                    return w.json(400, r#"{"ok":false,"error":"Use a JSON body of at most 32 KiB and leave the address unchanged."}"#);
+                }
                 return w.json(400, r#"{"ok":false,"error":"statement","detail":"need a JSON body of at most 32 KiB: {\"sql\":\"...\",\"password\":\"...\"}, and nothing in the address"}"#);
             }
             let mut body = vec![0u8; h.length];
             r.read_exact(&mut body)?;
             *left = 0;
             let Ok(body) = String::from_utf8(body) else { return w.json(400, r#"{"ok":false,"error":"statement","detail":"the body is not UTF-8"}"#) };
+            if path != "/api/access" {
+                let (status, result) = crate::console_sql::request(ev, &who, born, ip, received, &body, path == "/api/sql/stop");
+                return w.json(status, &result);
+            }
             return match crate::console::run(door, &who.who, &born, ip, &body) {
                 Ok(note) => w.json(200, &format!("{{\"ok\":true,\"note\":{}}}", note.map_or("null".into(), |n| format!("\"{}\"", esc(&n))))),
                 Err((status, word, code, why)) => w.json(status, &format!("{{\"ok\":false,\"error\":\"{}\",\"mysql\":{},\"detail\":\"{}\"}}", word, code, esc(&why))),
@@ -318,7 +326,7 @@ fn with_access(body: &str, who: &Who, update: impl FnOnce() -> Option<crate::upg
     let what = match who {
         Who::Open(why) => format!("\"open\":\"{}\"", why),
         Who::Account(a) => {
-            let mut fields = format!(r#""user":"{}","cluster_checks":true"#, esc(&a.who.0));
+            let mut fields = format!(r#""user":"{}","cluster_checks":true,"read_sql":true"#, esc(&a.who.0));
             if let Some(v) = update() {
                 // Use only the parsed version, never the redirect URL.
                 let base = crate::upgrade::RELEASES;
@@ -365,7 +373,7 @@ fn valid_name(t: &str) -> bool {
 macro_rules! console {
     ($($f:literal)*) => { &[$(($f, include_str!(concat!("../../../ui/", $f)))),*] };
 }
-const CONSOLE: &[(&str, &str)] = console!("index.html" "style.css" "js/access.js" "js/app.js" "js/cluster.js" "js/health.js" "js/imports.js" "js/login.js" "js/overview.js" "js/statement.js" "js/tables.js" "js/util.js");
+const CONSOLE: &[(&str, &str)] = console!("index.html" "style.css" "js/access.js" "js/app.js" "js/cluster.js" "js/health.js" "js/imports.js" "js/login.js" "js/overview.js" "js/sql.js" "js/statement.js" "js/tables.js" "js/util.js");
 
 fn static_file(w: &mut Out, ui: Option<&Path>, path: &str) -> std::io::Result<()> {
     let rel = unescape(path.trim_start_matches('/'));

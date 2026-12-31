@@ -54,7 +54,7 @@ or `no-update-check = true` in the settings file. An offline check fails silentl
   only when no node serves the page, or when several nodes run on one machine (the members'
   addresses do not tell their console ports). Without a node behind the page, the Nodes field
   in the header edits the list and Watch saves it in this browser (`nadb.console.nodes`).
-- `#/cluster` (the default), `#/tables/<database.table>` and `#/imports` link straight to a screen.
+- `#/cluster` (the default), `#/tables/<database.table>` `#/imports` and `#/sql` link straight to a screen.
 
 ## What it does
 
@@ -79,6 +79,11 @@ or `no-update-check = true` in the settings file. An offline check fails silentl
   node reports the step, progress by bytes, file counts and estimated time remaining.
   After a minute without progress the page suggests where to look. Failures stay visible
   as long as the node reports them. Successful steps disappear.
+- **SQL** runs one read-only statement on the Peacekeeper with the logged-in
+  account's permissions and row policies. Enter the database and a SELECT, SHOW,
+  EXPLAIN SELECT or DESCRIBE. Use Run query or Ctrl+Enter. Stop asks the same
+  node to cancel the query. The server allows 10 seconds, 1,000 rows, 4 MiB,
+  one query per account and three per node. See [HTTP access](../docs/06-access-control.md#64-logins-on-the-http-api-and-the-console).
 - **Node health** (on the Cluster screen): one card per node from the `sys` block of
   STATUS (Linux `/proc` on the node: CPU and memory of the nadb process, machine memory,
   disk reads and writes of the process, free disk, data directory size) and from what

@@ -6,6 +6,7 @@ import { Cluster, versionParts, older } from './cluster.js';
 import { mountOverview } from './overview.js';
 import { mountTables } from './tables.js';
 import { mountImports } from './imports.js';
+import { mountSql } from './sql.js';
 import { mountAccess } from './access.js';
 import { logOut, mountLogin, user } from './login.js';
 
@@ -36,7 +37,7 @@ const nodesInput = document.getElementById('nodes');
 const nodesForm = document.getElementById('nodes-form');
 const health = document.getElementById('health');
 const healthText = document.getElementById('health-text');
-const screens = { cluster: document.getElementById('screen-cluster'), tables: document.getElementById('screen-tables'), imports: document.getElementById('screen-imports'), access: document.getElementById('screen-access') };
+const screens = { cluster: document.getElementById('screen-cluster'), tables: document.getElementById('screen-tables'), imports: document.getElementById('screen-imports'), sql: document.getElementById('screen-sql'), access: document.getElementById('screen-access') };
 const tabs = [...document.querySelectorAll('[data-screen-link]')];
 
 let text = initialNodes();
@@ -91,6 +92,7 @@ function watch() {
   mountOverview(screens.cluster, cluster);
   const tables = mountTables(screens.tables, cluster);
   const imports = mountImports(screens.imports, cluster);
+  const sql = mountSql(screens.sql, cluster);
   const access = mountAccess(screens.access, cluster);
 
   const STATE_WORD = { good: 'Healthy', warn: 'Degraded', bad: 'Not serving', wait: 'Connecting' };
@@ -201,6 +203,7 @@ function watch() {
     document.title = s.asked && s.total ? `nadb ${version}: ${word.toLowerCase()}, ${line}` : 'nadb console';
     tables.onCluster();
     imports.onCluster();
+    sql.onCluster();
     access.onCluster();
   });
 

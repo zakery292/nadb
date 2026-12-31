@@ -11,7 +11,7 @@ async function check(browser) {
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   const nodes = ['0.1.3', '0.1.4', undefined].map((version, node) => ({
-    ok: true, cluster_checks: true, node, version, kind: node === 2 ? 'witness' : 'data',
+    ok: true, cluster_checks: true, read_sql: true, node, version, kind: node === 2 ? 'witness' : 'data',
     role: ['peacekeeper', 'follower', 'witness'][node], term: 5, leader: 0,
     last: 4260, flushed: 4260, commit: 4260, applied: 4260, tables: 0,
     table_bytes: 0, mem_bytes: 0, checkpoint: 0, horizon: 0, steps: [],
@@ -25,7 +25,7 @@ async function check(browser) {
       user: 'operator', token: 'fixture', until: Date.now() + 60000, base: origins[0], origins,
     });
   }, origins);
-  let target;
+  let target, pending, waitForStop = false;
   const report = { ok: true, warnings: [] };
   await page.route('**/*', route => {
     const { origin, pathname } = new URL(route.request().url());
@@ -34,6 +34,22 @@ async function check(browser) {
     if (pathname === '/api/cluster') {
       target = new URL(route.request().url()).searchParams.get('to');
       return route.fulfill({ json: report });
+    }
+    if (pathname === '/api/sql') {
+      assert.equal(origin, origins[0]);
+      assert.equal(route.request().method(), 'POST');
+      assert.equal(route.request().postDataJSON().sql, 'SELECT id, n FROM shop.items');
+      if (waitForStop) {
+        pending = route;
+        return;
+      }
+      return route.fulfill({ json: { ok: true, ms: 2, columns: ['id', 'n'],
+        rows: [['1', 'a real row'], ['2', '<b>sample</b>'], ['3', null]] } });
+    }
+    if (pathname === '/api/sql/stop') {
+      assert.equal(route.request().postDataJSON().id, pending.request().postDataJSON().id);
+      pending.fulfill({ json: { ok: false, detail: 'Query stopped.' } });
+      return route.fulfill({ json: { ok: true, found: true } });
     }
     if (pathname === '/api/status') return route.fulfill({
       json: nodes[i], headers: { 'Access-Control-Allow-Origin': '*' },
@@ -147,6 +163,31 @@ async function check(browser) {
   report.ok = false;
   await warnings.waitFor({ timeout: 3000 });
   assert.notEqual(await state.innerText(), 'Healthy');
+  report.ok = true;
+  delete nodes[0].update;
+  await warnings.waitFor({ state: 'hidden', timeout: 3000 });
+  await page.locator('[data-screen-link=sql]').click({ timeout: 3000 });
+  const input = page.getByLabel('SQL statement');
+  await input.fill('SELECT id, n FROM shop.items');
+  await input.press('Control+Enter');
+  const output = page.locator('.query-results');
+  await output.getByText('<b>sample</b>').waitFor({ timeout: 3000 });
+  assert.equal(await output.locator('b').count(), 0);
+  assert.equal(await output.locator('td.null').innerText(), 'NULL');
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await screens('sql');
+  waitForStop = true;
+  const run = page.getByRole('button', { name: 'Run query' });
+  await Promise.all([page.waitForRequest('**/api/sql'), run.click()]);
+  assert(await run.isDisabled());
+  const stop = page.getByRole('button', { name: 'Stop', exact: true });
+  assert(await stop.evaluate(b => b === document.activeElement));
+  await stop.press('Enter');
+  await page.getByText('Query stopped.').waitFor({ timeout: 3000 });
+  assert(await run.isEnabled());
+  delete nodes[0].read_sql;
+  await page.getByText(/SQL support .*not known/).waitFor({ timeout: 3000 });
+  assert(await run.isDisabled());
   assert.deepEqual(errors, []);
 }
 

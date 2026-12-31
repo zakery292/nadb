@@ -600,6 +600,24 @@ The same report includes the upgrade order and what each node must wait for. Wit
 `?to=0.1.5` the order is for that release. Without a target, it assumes a release
 newer than every node. Neither request downloads anything or starts an upgrade.
 
+#### Read-only SQL
+
+A logged-in account can send `POST /api/sql` to the Peacekeeper. The JSON body
+contains `sql`, a unique request `id` and optionally `db` (default `main`). The
+page uses only an origin named by the login. An open cluster cannot run this.
+
+The server parses one SELECT, SHOW, EXPLAIN SELECT or DESCRIBE. It refuses
+locking reads, maintenance, connection-only commands, waits and named locks.
+Each request is its own read-only transaction, using the current account, its
+login roles, grants and row policies. No SQL session is kept between requests.
+Results are text or null, with binary values shown in hex.
+
+The limits are 32 KiB of input, 10 seconds including queuing, 1,000 rows and
+4 MiB of result. The server refuses larger answers. A query that needs a large
+intermediate result may also be refused. Only one query per account and three
+per node may run at once. `POST /api/sql/stop` with the same `id` on the same
+node asks the query worker to stop. The slot remains held until it exits.
+
 #### Which statements read most
 
 `GET /api/statements` (monitoring/README.md) names tables of any database, so it

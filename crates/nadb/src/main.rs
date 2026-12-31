@@ -84,6 +84,7 @@ mod http;
 mod mysql;
 mod accounts;
 mod console;
+mod console_sql;
 mod hosts;
 mod install;
 mod room;
