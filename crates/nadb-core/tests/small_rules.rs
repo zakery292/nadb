@@ -1,7 +1,7 @@
 //! Rules that the simulator does not see broken: it looks for lost writes, not
 //! for a wrong word to a client or a wait without need.
 
-use nadb_core::{Config, Durability, Input, Node, NodeId, NodeKind, Output};
+use nadb_core::{Config, Durability, Input, Message, Node, NodeId, NodeKind, Output};
 
 /// `fast` promises the Peacekeeper's memory and no more, so no copy is missing:
 /// its answer never says `degraded`, also when nobody else is there.
@@ -25,6 +25,35 @@ fn a_fast_write_is_never_called_degraded() {
         _ => None,
     }).collect();
     assert_eq!(said, [(1, Durability::Fast, false)]);
+}
+
+/// Who leads knows what the other data node has on disk, and leaves the witness out.
+#[test]
+fn what_the_other_data_node_has() {
+    let members = vec![(0, NodeKind::Data), (1, NodeKind::Data), (2, NodeKind::Witness)];
+    let mut n = Node::new(0, members, Config::default(), 0, 3);
+    assert!(n.data_copies().is_empty());
+    let mut now = 0;
+    while !n.is_leader() {
+        now += 1_000;
+        assert!(now < 5_000_000, "the witness votes for it");
+        let mut out = n.step(now, Input::Tick);
+        while let Some(o) = out.pop() {
+            let msg = match o {
+                Output::Send { to: 2, msg: Message::PreVote { term, .. } } => Message::PreVoteResp { term, granted: true, current: 0 },
+                Output::Send { to: 2, msg: Message::RequestVote { term, .. } } => Message::Vote { term, granted: true },
+                _ => continue,
+            };
+            out.extend(n.step(now, Input::Receive { from: 2, msg }));
+        }
+    }
+    assert_eq!(n.data_copies(), [(1, 0, now)]);
+    let (term, last, later) = (n.term(), n.last_index(), now + 5_000);
+    n.step(later, Input::Receive { from: 1, msg: Message::AppendResp { term, success: true, received: last, flushed: last, rejected: 0, echo: None } });
+    assert_eq!(n.data_copies(), [(1, last, later)]);
+    // It comes without its files: nothing it had counts.
+    n.step(later, Input::Rebuild { node: 1, start: 9 });
+    assert_eq!(n.data_copies(), [(1, 0, 0)]);
 }
 
 /// Up to three members: one answer is enough, or a node without files waits for

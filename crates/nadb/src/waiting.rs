@@ -173,7 +173,7 @@ fn save(dir: &Path, k: &WentOn) -> io::Result<()> {
     disk::sync_dir(dir)
 }
 
-fn unix_now() -> u64 {
+pub fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs())
 }
 
@@ -212,7 +212,7 @@ pub fn seen(dir: &Path) -> io::Result<()> {
     update(dir, Change::Seen)
 }
 
-fn when(secs: u64) -> String {
+pub fn when(secs: u64) -> String {
     nadb_sql::eval::format_utc(secs * 1_000_000)[..19].to_string()
 }
 

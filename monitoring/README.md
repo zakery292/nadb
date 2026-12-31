@@ -56,4 +56,12 @@ time tells.
 
 Worth an alert: `up == 0`; `sum(nadb_peacekeeper) == 0` for a minute (nobody
 leads); `nadb_filesystem_free_bytes / nadb_filesystem_bytes < 0.15`;
-`increase(nadb_term[15m]) > 3`.
+`increase(nadb_term[15m]) > 3`; `max(nadb_one_copy) == 1` (new data is on one
+machine only: if its disk dies now, what was written since is gone. Bring the
+other data node back, and do not switch off or empty the one that leads).
+
+`nadb_writes_confirmed_one_copy_total` counts those writes, by level. It also
+goes up under load when all is well: a write may be confirmed some milliseconds
+before the second copy is there (6 to 11 of 100 in two tests). So the alert is on `nadb_one_copy`, which only
+the node that leads has, and which is 0 where the cluster has one data node by
+design.

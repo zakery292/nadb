@@ -69,6 +69,8 @@ pub static LEFT_LOOP: AtomicU64 = AtomicU64::new(0);
 pub static SENT_OFF_WAITING: AtomicU64 = AtomicU64::new(0);
 pub static ON_THREADS: AtomicU64 = AtomicU64::new(0);
 static ELECTIONS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Writes confirmed with one data copy: at `default`, at `instant`.
+static ONE_COPY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// When it last began to lead, ms since 1970; 0: it has not.
 static LEAD_BEGAN: AtomicU64 = AtomicU64::new(0);
 
@@ -105,6 +107,13 @@ pub fn elections(e: nadb_core::Elections, ago: u64) {
     }
     for (at, n) in ELECTIONS.iter().zip([e.stood, e.won, e.ended]) {
         at.store(n, Relaxed);
+    }
+}
+
+/// A write was confirmed; `degraded`: a second data node should have had it.
+pub fn confirmed(level: nadb_core::Durability, degraded: bool) {
+    if degraded {
+        ONE_COPY[(level == nadb_core::Durability::Instant) as usize].fetch_add(1, Relaxed);
     }
 }
 
@@ -156,6 +165,7 @@ pub fn page(status: &J, (open, busy): (usize, usize)) -> String {
         ("flushed", "nadb_log_flushed", "gauge", "Newest log entry on this node's disk."),
         ("commit", "nadb_log_commit", "gauge", "Newest log entry known to be committed."),
         ("applied", "nadb_log_applied", "gauge", "Newest log entry in this node's tables."),
+        ("one_copy", "nadb_one_copy", "gauge", "1 while new data has one copy and should have two: another data node is away or lacks data for 5 s or longer. Only on the node that leads, once it knows."),
         ("tables", "nadb_tables", "gauge", "Tables."),
         ("table_bytes", "nadb_table_bytes", "gauge", "Bytes of table files."),
         ("mem_bytes", "nadb_memtable_bytes", "gauge", "Bytes of rows not yet in a table file."),
@@ -247,6 +257,10 @@ pub fn page(status: &J, (open, busy): (usize, usize)) -> String {
     ] {
         p.one(name, kind, help, Some(&v.load(Relaxed).to_string()));
     }
+    p.head("nadb_writes_confirmed_one_copy_total", "counter", "Writes confirmed when one data node had them and two should, by level. Under load many are normal: the second copy is then milliseconds late. It is missing while nadb_one_copy is 1. Not counted: fast, which waits for no copy, and groups with one data node.");
+    for (level, n) in ["default", "instant"].iter().zip(&ONE_COPY) {
+        let _ = writeln!(p.0, "nadb_writes_confirmed_one_copy_total{{level=\"{level}\"}} {}", n.load(Relaxed));
+    }
     let began = LEAD_BEGAN.load(Relaxed);
     p.one("nadb_lead_began_timestamp_seconds", "gauge", "When this node last began to lead, in seconds since 1970; not there if it has not since its start.", (began > 0).then(|| (began as f64 / 1e3).to_string()).as_deref());
     p.one("nadb_memory_limit_bytes", "gauge", "Memory this process may use: its group's limit or the machine's.", crate::limits::memory().map(|b| b.to_string()).as_deref());
@@ -319,6 +333,19 @@ mod tests {
         assert!(value("nadb_table_read_seconds_sum") >= 0.012 && value("nadb_table_read_seconds_bucket{le=\"+Inf\"}") == value("nadb_table_read_seconds_count"));
         assert_eq!([value("nadb_elections_stood_total"), value("nadb_leads_won_total"), value("nadb_leads_ended_total")], [3.0, 2.0, 1.0]);
         assert!(value("nadb_memory_limit_bytes") > 1e6 && p.contains("# TYPE nadb_log_sync_seconds histogram"));
+    }
+
+    #[test]
+    fn writes_with_one_copy() {
+        use nadb_core::Durability::*;
+        for (level, degraded) in [(Default, true), (Instant, true), (Instant, true), (Instant, false), (Fast, false)] {
+            confirmed(level, degraded);
+        }
+        let on = page(&crate::mysql::parse_json(r#"{"one_copy":1}"#).unwrap(), (0, 0));
+        for l in ["nadb_one_copy 1", "nadb_writes_confirmed_one_copy_total{level=\"default\"} 1", "nadb_writes_confirmed_one_copy_total{level=\"instant\"} 2"] {
+            assert!(on.lines().any(|x| x == l), "{l}");
+        }
+        assert!(!page(&crate::mysql::parse_json(r#"{"one_copy":null}"#).unwrap(), (0, 0)).contains("# TYPE nadb_one_copy "));
     }
 
     #[test]
