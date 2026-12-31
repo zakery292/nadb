@@ -23,8 +23,8 @@ fn short_of(full: &str) -> &str {
     full.split_once('.').map(|(_, t)| t).unwrap_or(full)
 }
 
-fn quoted(full: &str) -> String {
-    format!("`{}`.`{}`", db_of(full), short_of(full))
+pub fn quoted(full: &str) -> String {
+    full.split_once('.').map_or_else(|| qi(full), |(db, table)| format!("{}.{}", qi(db), qi(table)))
 }
 
 /// The rows and index entries of table `id` go later, a few at a time
@@ -109,11 +109,43 @@ pub fn truncate(name: &str, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
     Ok((batch, Outcome::default()))
 }
 
-/// The table names after REFERENCES in `sql` (a CREATE TABLE of a table in
-/// database `old_db`), each mapped by `map` from its full name, written
-/// back relative to `new_db`: short when in that database, else qualified.
-/// Only the name tokens change; the rest of the text is kept as written.
-fn rewrite_refs(sql: &str, old_db: &str, new_db: &str, map: &dyn Fn(&str) -> String) -> Result<String, String> {
+/// The parser marks a single quoted dotted parent. Both the REFERENCES
+/// grant and the stored constraint must resolve it in the child's database.
+pub(crate) fn ref_parts<'a>(name: &'a str, child_db: &'a str) -> (&'a str, &'a str) {
+    if let Some(table) = name.strip_prefix('\u{2}') {
+        (child_db, table)
+    } else {
+        name.split_once('.').unwrap_or((child_db, name))
+    }
+}
+
+pub(crate) fn ref_target(name: &str, child_db: &str) -> String {
+    let (db, table) = ref_parts(name, child_db);
+    format!("{}.{}", db, table)
+}
+
+/// Turn each REFERENCES target into `db`.`table` in stored CREATE text.
+/// The one-quoted dotted form in a definition from 0.1.3 is legacy SQL:
+/// there it meant `db`.`table`, not a table with a dot in the child's db.
+pub(crate) fn qualify_refs(sql: &str, db: &str, legacy: bool) -> Result<String, String> {
+    mapped_refs(sql, db, legacy, &|name| name.to_string(), None)
+}
+
+/// SHOW CREATE and dumps omit the database for a parent in this table's db.
+pub(crate) fn shown_refs(sql: &str, db: &str) -> Result<String, String> {
+    mapped_refs(sql, db, false, &|name| name.to_string(), Some(db))
+}
+
+/// Rewrite reference targets when a table is renamed. The catalog's text is
+/// already qualified by `qualify_refs`; only name tokens change here.
+fn rewrite_refs(sql: &str, old_db: &str, _new_db: &str, map: &dyn Fn(&str) -> String) -> Result<String, String> {
+    mapped_refs(sql, old_db, false, map, None)
+}
+
+fn mapped_refs(sql: &str, old_db: &str, legacy: bool, map: &dyn Fn(&str) -> String, shown_db: Option<&str>) -> Result<String, String> {
+    if !sql.as_bytes().windows(10).any(|w| w.eq_ignore_ascii_case(b"REFERENCES")) {
+        return Ok(sql.to_string());
+    }
     let toks = tokenize(sql).map_err(|e| format!("{:?}", e))?;
     let name = |i: usize| match toks.get(i).map(|t| &t.tok) {
         Some(Tok::Word(w) | Tok::Quoted(w)) => Some(w.clone()),
@@ -129,14 +161,18 @@ fn rewrite_refs(sql: &str, old_db: &str, new_db: &str, map: &dyn Fn(&str) -> Str
                     Some(b) => (format!("{}.{}", a, b), i + 3),
                     None => break,
                 }
+            } else if legacy && matches!(toks.get(i + 1).map(|t| &t.tok), Some(Tok::Quoted(n)) if n.contains('.')) {
+                (a, i + 1)
             } else {
                 (format!("{}.{}", old_db, a), i + 1)
             };
             let to = map(&full);
-            if to != full || old_db != new_db {
-                let text = if db_of(&to) == new_db { qi(short_of(&to)) } else { format!("{}.{}", qi(db_of(&to)), qi(short_of(&to))) };
-                cuts.push((toks[i + 1].start, toks[last].end, text));
-            }
+            let text = if shown_db.is_some_and(|db| db == db_of(&to)) {
+                qi(short_of(&to))
+            } else {
+                format!("{}.{}", qi(db_of(&to)), qi(short_of(&to)))
+            };
+            cuts.push((toks[i + 1].start, toks[last].end, text));
             i = last + 1;
         } else {
             i += 1;

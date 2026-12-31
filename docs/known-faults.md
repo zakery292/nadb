@@ -129,9 +129,17 @@ know of no program that sends one, other databases differ more, and to match MyS
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
   without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. In work; see
   `compat/receipts`.
+- **`nadb restore` does not make a view with a dot in its name again.** The import says so (`already exists`, NOT at parity) and ends with an error; the
+  tables are restored. Make the view by hand. 0.1.3 refused such views. Found 31 December 2026.
 
 ## Limits
 
+- **Sequelize 6's MySQL integration suite has five remaining difference kinds** ([paired results](sequelize-v6-integration.md)).
+  FULLTEXT indexes do not have MySQL's FULLTEXT behavior or metadata yet; that feature comes as a whole later. A MyISAM
+  table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
+  are not planned, so their setup also blocks tests that follow. Stored procedures are not supported yet. SERIALIZABLE
+  checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
+  the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
 - **Many clients on few CPUs with a slow disk (0.1.3).** Three things made statements wait for each other, found
   with 400 users on 2 CPUs, where most requests failed in the end:
   - *Long reads stood behind one that waited for the disk.* On 2 CPUs one long read at a time may compute, and it
@@ -184,6 +192,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Upgrading
 
+- **New database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.
+  Existing databases work as in 0.1.3 and share table names with the database before the dot, so `` `m.n`.`t` `` and `` `m`.`n.t` `` name the same table.
+  During the upgrade, quote both parts separately when writing to these tables, since a new node reads `` `n.t` `` as one table name in the current database.
 - **Do not use what was built from `main` on 29 December 2026 from 09:25 UTC until 0.1.0 was put there** (commits 1353653 to 2271498). It can
   delete rows that every other version and MySQL keep: `DELETE ... WHERE DATE(d) = 20240101101112` took every row of that day. The
   change that did it is taken out; it is in no release.

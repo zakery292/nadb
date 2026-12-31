@@ -3,6 +3,7 @@
 [![SQL and full tests](https://github.com/zakery292/nadb/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/zakery292/nadb/actions/workflows/check.yml?query=branch%3Amain)
 [![Jepsen](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml/badge.svg?branch=main)](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml?query=branch%3Amain)
 [![Nightly cluster tests](https://github.com/zakery292/nadb/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/zakery292/nadb/actions/workflows/tests.yml?query=branch%3Amain)
+[![Sequelize integration results](https://raw.githubusercontent.com/zakery292/nadb/results/sequelize.svg)](https://github.com/zakery292/nadb/blob/results/sequelize-report.md)
 
 A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
 speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.3, experimental.
@@ -14,6 +15,8 @@ queries with their right answers, written by others. It is a general SQL suite a
 fails 62 of its statements too: 26 are SQLite's own SQL, and 36 join more than 61 tables. nadb fails the same ones; they are
 [listed](compat/public-suite-known.json) and not counted as wrong.
 Run it yourself: `scripts/public-suite.sh PORT`.
+
+Sequelize's [paired MySQL 9.7.4 integration comparison](docs/sequelize-v6-integration.md) lists the passing, failing, skipped, and hook-blocked tests. The badge above shows the last nightly run.
 
 ## 1. Can I drop it in and replace MySQL?
 

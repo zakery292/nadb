@@ -82,7 +82,8 @@ impl Db {
         // (A seed of its own for each statement, as the server gives: the
         // hidden ids of rows without a primary key come from it.)
         self.seed.set(self.seed.get() + 2);
-        let (mut b, o) = execute(&Db::stmt(sql), sql, &cat, self, &mut Ctx::new(NOW, 40 + self.seed.get()), s)?;
+        let stmt = crate::parse_in(sql, &s.database).map_err(|e| e.to_string())?.remove(0).stmt;
+        let (mut b, o) = execute(&stmt, sql, &cat, self, &mut Ctx::new(NOW, 40 + self.seed.get()), s)?;
         crate::acl::mark(&mut b, &cat.acl);
         self.apply(&Batch::decode(&b.encode()).unwrap()); // through the log format
         Ok(o)
@@ -105,7 +106,8 @@ impl Db {
         self.ask(sql, &self.s)
     }
     pub fn ask(&self, sql: &str, s: &Session) -> String {
-        let r = match Db::stmt(sql) {
+        let stmt = crate::parse_in(sql, &s.database).unwrap_or_else(|e| panic!("{}: {}", sql, e)).remove(0).stmt;
+        let r = match stmt {
             Stmt::Select(sel) => crate::query::select(&sel, &self.cat_of(s), self, &mut Ctx::new(NOW, 42), s),
             Stmt::Show(sh) => crate::query::show_stmt(&sh, &self.cat_of(s), self, s),
             other => panic!("not a query: {:?}", other),
@@ -113,6 +115,286 @@ impl Db {
         match r {
             Err(e) => format!("ERR {}", e),
             Ok(r) => r.rows.iter().map(|r| r.iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect::<Vec<_>>().join("|")).collect::<Vec<_>>().join(", "),
+        }
+    }
+}
+
+#[cfg(test)]
+mod dotted_table_tests {
+    use super::*;
+
+    #[test]
+    fn quoted_dot_is_one_table_and_stays_in_its_database() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `archive`.`users` (id INT PRIMARY KEY, v INT)");
+        db.ok("CREATE TABLE `archive.users` (id INT PRIMARY KEY, v INT)");
+        db.ok("INSERT INTO `archive`.`users` VALUES (1, 11)");
+        db.ok("INSERT INTO `archive.users` VALUES (1, 22)");
+        assert_eq!(db.q("SELECT v FROM `archive`.`users`"), "11");
+        assert_eq!(db.q("SELECT v FROM `archive.users`"), "22");
+        assert!(db.cat().get("archive.users").is_some());
+        assert!(db.cat().get("app.archive.users").is_some());
+
+        assert!(db.q("SHOW INDEX FROM `archive.users`").contains("PRIMARY"));
+        assert!(db.q("SHOW FULL COLUMNS FROM `archive.users`").contains("v|"));
+        assert!(db.q("DESCRIBE `archive.users`").contains("v|"));
+        assert!(db.q("SHOW CREATE TABLE `archive.users`").contains("`archive.users`"));
+        db.ok("ALTER TABLE `archive.users` ADD COLUMN extra INT");
+        let cat = db.cat();
+        let rebuilt = crate::describe::create_table(&cat, cat.get("app.archive.users").unwrap());
+        assert!(rebuilt.contains("`archive.users`"), "{rebuilt}");
+        Db::new().ok(&rebuilt);
+        assert_eq!(db.q("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'app' AND TABLE_NAME = 'archive.users'"), "archive.users");
+        db.ok("CREATE INDEX ix_extra ON `archive.users` (extra)");
+        assert!(db.q("SHOW INDEX FROM `archive.users`").contains("ix_extra"));
+        db.ok("DROP INDEX ix_extra ON `archive.users`");
+        db.ok("TRUNCATE TABLE `archive.users`");
+        assert_eq!(db.q("SELECT COUNT(*) FROM `archive.users`"), "0");
+        assert_eq!(db.q("SELECT v FROM `archive`.`users`"), "11");
+        db.ok("RENAME TABLE `archive.users` TO `archive.people`");
+        assert!(db.cat().get("app.archive.people").is_some());
+        let cat = db.cat();
+        let renamed = crate::describe::create_table(&cat, cat.get("app.archive.people").unwrap());
+        assert!(renamed.contains("`archive.people`"), "{renamed}");
+        db.ok("DROP TABLE `archive.people`");
+        assert!(db.cat().get("app.archive.people").is_none());
+        assert!(db.cat().get("archive.users").is_some());
+    }
+
+    #[test]
+    fn a_foreign_key_to_a_dotted_table_uses_the_one_quoted_name() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `archive`.`users` (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE `archive.users` (id INT PRIMARY KEY)");
+        db.ok("INSERT INTO `archive`.`users` VALUES (2)");
+        db.ok("INSERT INTO `archive.users` VALUES (1)");
+        db.ok("CREATE TABLE child (id INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES `archive.users` (id))");
+        db.ok("INSERT INTO child VALUES (1, 1)");
+        assert!(db.err("INSERT INTO child VALUES (2, 2)").contains("foreign key"));
+        let cat = db.cat();
+        let sql = crate::describe::create_table(&cat, cat.get("app.child").unwrap());
+        assert!(sql.contains("REFERENCES `archive.users`"), "{sql}");
+    }
+
+    #[test]
+    fn indexed_child_of_quoted_dotted_parent_survives_catalog_reload_and_alter() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `a.b` (id INT PRIMARY KEY, v INT)");
+        db.ok("CREATE TABLE c1 (id INT PRIMARY KEY, p INT, KEY kp(p), CONSTRAINT f1 FOREIGN KEY (p) REFERENCES `a.b` (id) ON DELETE CASCADE ON UPDATE CASCADE)");
+        db.ok("INSERT INTO `a.b` VALUES (1, 1)");
+        db.ok("INSERT INTO c1 VALUES (1, 1)");
+        db.ok("ALTER TABLE c1 ADD w INT");
+        db.ok("UPDATE `a.b` SET id=2 WHERE id=1");
+        assert_eq!(db.q("SELECT p FROM c1"), "2");
+        let shown = db.q("SHOW CREATE TABLE c1");
+        assert!(shown.contains("REFERENCES `a.b`"), "{shown}");
+        assert!(!shown.contains("REFERENCES `app`"), "{shown}");
+        assert_eq!(db.q("SELECT REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA='app' AND TABLE_NAME='c1' AND CONSTRAINT_NAME='f1'"), "app|a.b");
+        db.ok("DELETE FROM `a.b` WHERE id=2");
+        assert_eq!(db.q("SELECT COUNT(*) FROM c1"), "0");
+    }
+
+    #[test]
+    fn legacy_013_reference_keeps_its_database_and_cascades() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `archive`.`users` (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE `archive`.`posts` (id INT PRIMARY KEY, p INT, KEY kp(p), CONSTRAINT fk FOREIGN KEY(p) REFERENCES `archive`.`users`(id) ON DELETE CASCADE)");
+        let key = crate::catalog::catalog_table_key("archive.posts");
+        let mut entry = db.get(&key).unwrap();
+        entry.truncate(4);
+        entry.extend_from_slice(b"CREATE TABLE `posts` (id INT PRIMARY KEY, p INT, KEY kp(p), CONSTRAINT fk FOREIGN KEY(p) REFERENCES `archive.users`(id) ON DELETE CASCADE)");
+        db.put(key, entry);
+        let cat = db.cat();
+        assert!(cat.create_sql["archive.posts"].contains("REFERENCES `archive`.`users`"));
+        db.ok("INSERT INTO `archive`.`users` VALUES (1)");
+        db.ok("INSERT INTO `archive`.`posts` VALUES (1,1)");
+        db.ok("DELETE FROM `archive`.`users` WHERE id=1");
+        assert_eq!(db.q("SELECT COUNT(*) FROM `archive`.`posts`"), "0");
+    }
+
+    #[test]
+    fn self_and_cross_database_references_keep_their_boundaries() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `a.b` (id INT PRIMARY KEY, p INT, KEY kp(p), FOREIGN KEY(p) REFERENCES `a.b`(id) ON DELETE CASCADE)");
+        db.ok("INSERT INTO `a.b` VALUES (1,NULL), (2,1)");
+        db.ok("DELETE FROM `a.b` WHERE id=1");
+        assert_eq!(db.q("SELECT COUNT(*) FROM `a.b`"), "0");
+        db.ok("CREATE TABLE `other`.`p.q` (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE child2 (id INT PRIMARY KEY, p INT, KEY kp(p), FOREIGN KEY(p) REFERENCES `other`.`p.q`(id) ON DELETE CASCADE)");
+        db.ok("INSERT INTO `other`.`p.q` VALUES (1)");
+        db.ok("INSERT INTO child2 VALUES (1,1)");
+        assert!(db.q("SHOW CREATE TABLE child2").contains("REFERENCES `other`.`p.q`"));
+        db.ok("DELETE FROM `other`.`p.q` WHERE id=1");
+        assert_eq!(db.q("SELECT COUNT(*) FROM child2"), "0");
+    }
+
+    #[test]
+    fn alter_add_foreign_key_to_a_quoted_dotted_parent_is_persisted() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `a.b` (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE c3 (id INT PRIMARY KEY, p INT, KEY kp(p))");
+        db.ok("ALTER TABLE c3 ADD CONSTRAINT f3 FOREIGN KEY(p) REFERENCES `a.b`(id) ON DELETE CASCADE");
+        assert!(db.cat().create_sql["app.c3"].contains("REFERENCES `app`.`a.b`"));
+        db.ok("INSERT INTO `a.b` VALUES (1)");
+        db.ok("INSERT INTO c3 VALUES (1,1)");
+        db.ok("DELETE FROM `a.b` WHERE id=1");
+        assert_eq!(db.q("SELECT COUNT(*) FROM c3"), "0");
+    }
+
+    #[test]
+    fn shown_definitions_of_dotted_tables_load_in_another_database() {
+        let source = Db::new();
+        source.ok("CREATE TABLE `a.p` (id INT PRIMARY KEY)");
+        source.ok("CREATE TABLE child (id INT PRIMARY KEY, p INT, KEY kp(p), FOREIGN KEY(p) REFERENCES `a.p`(id) ON DELETE CASCADE)");
+        let cat = source.cat();
+        let parent = crate::describe::create_table(&cat, cat.get("app.a.p").unwrap());
+        let child = crate::describe::create_table(&cat, cat.get("app.child").unwrap());
+        assert!(child.contains("REFERENCES `a.p`"), "{child}");
+        let mut target = Db::new();
+        target.s.database = "r2".into();
+        target.ok(&parent);
+        target.ok(&child);
+        target.ok("INSERT INTO `a.p` VALUES (1)");
+        target.ok("INSERT INTO child VALUES (1,1)");
+        target.ok("DELETE FROM `a.p` WHERE id=1");
+        assert_eq!(target.q("SELECT COUNT(*) FROM child"), "0");
+    }
+
+    #[test]
+    fn rename_of_dotted_parent_rewrites_the_stored_target() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `a.p` (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE child4 (id INT PRIMARY KEY, p INT, KEY kp(p), FOREIGN KEY(p) REFERENCES `a.p`(id) ON DELETE CASCADE)");
+        db.ok("RENAME TABLE `a.p` TO `a.q`");
+        assert!(db.cat().create_sql["app.child4"].contains("REFERENCES `app`.`a.q`"));
+        db.ok("INSERT INTO `a.q` VALUES (1)");
+        db.ok("INSERT INTO child4 VALUES (1,1)");
+        db.ok("DELETE FROM `a.q` WHERE id=1");
+        assert_eq!(db.q("SELECT COUNT(*) FROM child4"), "0");
+    }
+
+    #[test]
+    fn a_parent_in_a_database_differing_only_by_case_keeps_its_qualifier() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `App`.`parent` (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE child5 (id INT PRIMARY KEY, p INT, KEY kp(p), FOREIGN KEY(p) REFERENCES `App`.`parent`(id))");
+        let shown = db.q("SHOW CREATE TABLE child5");
+        assert!(shown.contains("REFERENCES `App`.`parent`"), "{shown}");
+    }
+
+    #[test]
+    fn legacy_dotted_keys_load_even_when_the_create_text_lost_the_boundary() {
+        let db = Db::new();
+        // 0.1.3 rewrote the name to the last component on ALTER and CREATE INDEX.
+        for (id, name, sql) in [
+            (1u32, "m.n.alt", "CREATE TABLE `alt` (id INT PRIMARY KEY, extra INT)"),
+            (2, "m.n.idx", "CREATE TABLE `idx` (id INT PRIMARY KEY, v INT, KEY ix(v))"),
+            (3, "m.n.one", "CREATE TABLE `m.n.one` (id INT PRIMARY KEY)"),
+        ] {
+            let mut entry = id.to_be_bytes().to_vec();
+            entry.extend_from_slice(sql.as_bytes());
+            db.put(crate::catalog::catalog_table_key(name), entry);
+        }
+        let before = db.data();
+        assert_eq!(db.q("SHOW TABLES FROM m"), "n.alt, n.idx, n.one");
+        assert_eq!(db.data(), before);
+        db.ok("INSERT INTO m.`n.alt` VALUES (1,2)");
+        db.ok("CREATE VIEW m.`n.v` AS SELECT * FROM m.`n.alt`");
+        assert_eq!(db.q("SELECT extra FROM m.`n.v`"), "2");
+        assert!(db.q("SHOW INDEX FROM m.`n.idx`").contains("ix"));
+        assert!(db.err("CREATE TABLE m.`n.one` (id INT PRIMARY KEY)").contains("already exists"));
+    }
+
+    #[test]
+    fn legacy_view_reloads_with_a_dotted_database_in_its_select() {
+        let mut db = Db::new();
+        db.s.database = "my.db".into();
+        db.ok("CREATE TABLE t (id INT PRIMARY KEY)");
+        db.ok("INSERT INTO t VALUES (1)");
+        db.ok("CREATE VIEW ok.v AS SELECT * FROM `my.db`.t");
+        assert_eq!(db.q("SELECT * FROM ok.v"), "1");
+        assert_eq!(db.q("SHOW TABLES FROM `my.db`"), "t");
+        assert_eq!(db.q("SELECT * FROM t"), "1");
+    }
+
+    #[test]
+    fn references_grant_is_checked_on_the_dotted_parent_in_the_child_database() {
+        let db = Db::new();
+        let cat = db.cat();
+        let create = Db::stmt("CREATE TABLE other.child (id INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES `archive.users`(id))");
+        let alter = Db::stmt("ALTER TABLE other.child ADD FOREIGN KEY(p) REFERENCES `archive.users`(id)");
+        for (schema, table, allowed) in [("other", "archive.users", true), ("app", "archive.users", false), ("archive", "users", false)] {
+            let rights = crate::acl::Access {
+                grants: vec![
+                    ("other".into(), "child".into(), vec!["CREATE".into(), "ALTER".into()]),
+                    (schema.into(), table.into(), vec!["REFERENCES".into()]),
+                ],
+                ..Default::default()
+            };
+            for st in [&create, &alter] {
+                assert_eq!(crate::access::check(st, &cat, &cat.acl, &db.s, &rights).is_ok(), allowed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_grant_on_the_quoted_dot_never_opens_the_other_database() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `archive`.`users` (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE `archive.users` (id INT PRIMARY KEY)");
+        let rights = crate::acl::Access { grants: vec![("app".into(), "archive.users".into(), vec!["SELECT".into()])], ..Default::default() };
+        let cat = db.cat();
+        let own = Db::stmt("SELECT id FROM `archive.users`");
+        let other = Db::stmt("SELECT id FROM `archive`.`users`");
+        assert!(crate::access::check(&own, &cat, &cat.acl, &db.s, &rights).is_ok());
+        assert!(crate::access::check(&other, &cat, &cat.acl, &db.s, &rights).is_err());
+        assert!(rights.sees("app", "archive.users"));
+        assert!(!rights.sees("archive", "users"));
+    }
+}
+
+#[cfg(test)]
+mod primary_index_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn dropping_primary_removes_it_from_all_metadata_tables() {
+        let db = Db::new();
+        db.ok("CREATE TABLE users (id INT NOT NULL PRIMARY KEY, v INT)");
+        for table in ["TABLE_CONSTRAINTS", "KEY_COLUMN_USAGE", "STATISTICS"] {
+            let sql = format!("SELECT COUNT(*) FROM information_schema.{table} WHERE TABLE_SCHEMA = 'app' AND TABLE_NAME = 'users' AND {} = 'PRIMARY'", if table == "STATISTICS" { "INDEX_NAME" } else { "CONSTRAINT_NAME" });
+            assert_eq!(db.q(&sql), "1", "{table} before");
+        }
+        db.ok("DROP INDEX `PRIMARY` ON `users`");
+        for table in ["TABLE_CONSTRAINTS", "KEY_COLUMN_USAGE", "STATISTICS"] {
+            let sql = format!("SELECT COUNT(*) FROM information_schema.{table} WHERE TABLE_SCHEMA = 'app' AND TABLE_NAME = 'users' AND {} = 'PRIMARY'", if table == "STATISTICS" { "INDEX_NAME" } else { "CONSTRAINT_NAME" });
+            assert_eq!(db.q(&sql), "0", "{table} after");
+        }
+    }
+
+    #[test]
+    fn drop_constraint_primary_after_adding_it_removes_all_metadata() {
+        let db = Db::new();
+        db.ok("CREATE TABLE users (id INT NOT NULL PRIMARY KEY, username VARCHAR(32))");
+        db.ok("ALTER TABLE users DROP COLUMN id");
+        db.ok("ALTER TABLE users MODIFY username VARCHAR(32) NOT NULL");
+        db.ok("ALTER TABLE users ADD CONSTRAINT PRIMARY KEY (username)");
+        db.ok("ALTER TABLE users DROP CONSTRAINT `PRIMARY`");
+        for table in ["TABLE_CONSTRAINTS", "KEY_COLUMN_USAGE", "STATISTICS"] {
+            let sql = format!("SELECT COUNT(*) FROM information_schema.{table} WHERE TABLE_SCHEMA = 'app' AND TABLE_NAME = 'users' AND {} = 'PRIMARY'", if table == "STATISTICS" { "INDEX_NAME" } else { "CONSTRAINT_NAME" });
+            assert_eq!(db.q(&sql), "0", "{table} after");
+        }
+    }
+
+    #[test]
+    fn internal_account_table_does_not_look_like_an_application_constraint() {
+        let db = Db::new();
+        db.ok("CREATE TABLE nadb_system.users (user VARCHAR(80), host VARCHAR(255), plugin VARCHAR(64), auth_string VARCHAR(64), created DATETIME, id VARCHAR(32), PRIMARY KEY (user, host))");
+        db.ok("CREATE TABLE users (id INT PRIMARY KEY)");
+        db.ok("ALTER TABLE users DROP CONSTRAINT `PRIMARY`");
+        for table in ["TABLE_CONSTRAINTS", "KEY_COLUMN_USAGE", "STATISTICS"] {
+            let sql = format!("SELECT TABLE_SCHEMA FROM information_schema.{table} WHERE TABLE_NAME = 'users' AND {} = 'PRIMARY'", if table == "STATISTICS" { "INDEX_NAME" } else { "CONSTRAINT_NAME" });
+            assert_eq!(db.q(&sql), "", "{table} exposed an unrelated internal users table");
         }
     }
 }

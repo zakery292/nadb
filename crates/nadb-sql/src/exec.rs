@@ -234,6 +234,9 @@ pub struct Session {
 }
 
 pub fn qualify(s: &Session, name: &str) -> String {
+    if let Some(name) = name.strip_prefix('\u{2}') {
+        return format!("{}.{}", s.database, name);
+    }
     if name.contains('.') {
         name.to_string()
     } else {
@@ -531,6 +534,18 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
                 return Err(format!("table {} already exists", name));
             }
             let id = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
+            let mut stored = crate::alter::unmarked(sql.trim()).into_owned();
+            let normalized_ct = if ct.foreign_keys.is_empty() {
+                None
+            } else {
+                let db = name.split_once('.').map_or("", |(db, _)| db);
+                stored = crate::ddl::qualify_refs(&stored, db, false)?;
+                match crate::parse_script(&stored).map_err(|e| e.to_string())?.remove(0).stmt {
+                    Stmt::CreateTable(ct) => Some(ct),
+                    _ => return Err("CREATE TABLE with qualified foreign keys did not read back".into()),
+                }
+            };
+            let ct = normalized_ct.as_ref().unwrap_or(ct);
             names_once(ct)?;
             crate::catalog::check_column_exprs(ct)?;
             let (def, fk_sql) = as_made(ct, id, &name)?; // validate before writing
@@ -545,7 +560,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
                 crate::fk::check_create(cat, &def)?;
             }
             let mut v = id.to_be_bytes().to_vec();
-            v.extend_from_slice(fk_sql.as_deref().unwrap_or(&crate::alter::unmarked(sql.trim())).as_bytes());
+            v.extend_from_slice(fk_sql.as_deref().unwrap_or(&stored).as_bytes());
             batch.put(catalog_table_key(&name), v);
             batch.put(catalog_next_id_key(), (id + 1).to_le_bytes().to_vec());
             if !ct.temporary {
@@ -2295,7 +2310,7 @@ mod tests {
         assert!(Catalog::load(&db).unwrap().get("app.s").is_some());
         // Foreign keys follow a renamed parent, and a renamed child keeps its parent.
         run(&db, "RENAME TABLE p TO p2").unwrap();
-        assert!(sql_of("app.c").contains("REFERENCES `p2`"), "{}", sql_of("app.c"));
+        assert!(sql_of("app.c").contains("REFERENCES `app`.`p2`"), "{}", sql_of("app.c"));
         assert!(run(&db, "INSERT INTO c VALUES (11, 3)").is_err());
         run(&db, "INSERT INTO c VALUES (11, 2)").unwrap();
         run(&db, "ALTER TABLE c RENAME TO c2").unwrap();

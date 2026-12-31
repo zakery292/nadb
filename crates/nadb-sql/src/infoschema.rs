@@ -183,7 +183,10 @@ pub const ALL: &str = "select,insert,update,references";
 /// `access`: the tables and columns it has a right to only (None: all).
 pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl::Access>) -> InfoSchema<'a> {
     let access = access.filter(|a| !a.all);
-    let sees = |full: &str| access.is_none_or(|a| full.split_once('.').is_some_and(|(d, t)| a.sees(d, t)));
+    // Internal account tables are not application tables. In particular,
+    // nadb_system.users must not appear in a client's unqualified lookup of
+    // a users constraint from information_schema.
+    let sees = |full: &str| full.split_once('.').is_some_and(|(d, t)| d != crate::acl::SYSTEM_DB && access.is_none_or(|a| a.sees(d, t)));
     let mut out = InfoSchema { cat: cat.clone(), rows: BTreeMap::new(), base };
     let cat = &*crate::temporary::without(cat);
     let s = |x: &str| Value::Text(x.to_string());
