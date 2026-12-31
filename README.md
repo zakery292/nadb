@@ -14,9 +14,9 @@ The number is written by the nightly test, not by hand. `sqllogictest` is the pu
 queries with their right answers, written by others. It is a general SQL suite and belongs to no version of MySQL. MySQL 9.7.4
 fails 62 of its statements too: 26 are SQLite's own SQL, and 36 join more than 61 tables. nadb fails the same ones; they are
 [listed](compat/public-suite-known.json) and not counted as wrong.
-Run it yourself: `scripts/public-suite.sh PORT`.
+Run it yourself: `scripts/public-suite.sh PORT`. How to repeat every test of ours: [doc 18](docs/18-repeat-the-tests.md).
 
-Sequelize's [paired MySQL 9.7.4 integration comparison](docs/sequelize-v6-integration.md) lists the passing, failing, skipped, and hook-blocked tests. The badge above shows the last nightly run.
+Sequelize's [paired MySQL integration comparison](docs/sequelize-v6-integration.md) lists the passing, failing, skipped, and hook-blocked tests. The badge above shows the last nightly run.
 
 ## 1. Can I drop it in and replace MySQL?
 
@@ -43,7 +43,7 @@ gives a score for each version of MySQL.
 
 | Yes | No |
 |---|---|
-| Transactions, savepoints, row locks, `GET_LOCK`, `LOCK TABLES` | Triggers, stored procedures and functions, events |
+| Transactions, savepoints, row locks, `GET_LOCK` | Triggers, stored procedures and functions, events |
 | Joins, subqueries, `WITH RECURSIVE`, window functions | Full-text search, spatial types |
 | JSON columns and functions | `JSON_TABLE` |
 | Foreign keys, `CHECK`, generated columns, views, temporary tables | Partitions |
@@ -51,7 +51,8 @@ gives a score for each version of MySQL.
 | Accounts and rights, TLS, web console | Feeding a MySQL replica (binary log) |
 | Switches over by itself when a machine dies; backup and restore | One table spread over many machines |
 
-What is on the "No" list is refused with an error that says what to do instead. Details: [doc 10](docs/10-mysql-protocol.md).
+What is on the "No" list is refused with an error, mostly one that says what to do instead. Two things are taken and do less than in MySQL:
+`LOCK TABLES` locks nothing, and `ALTER TABLE ... ADD FULLTEXT INDEX` makes an ordinary index (a search with `MATCH` is refused). Details: [doc 10](docs/10-mysql-protocol.md).
 
 ## 4. Jepsen's tests
 
@@ -62,9 +63,11 @@ this is not a review by the Jepsen company.**
 |---|---|---:|---:|---:|---:|
 | 0.1.0 | 29 December 2026 | 56 | 566,035 | **0** | **0** |
 | 0.1.2 | [30 December 2026](https://github.com/zakery292/nadb/actions/runs/52843112243) | 56 | 569,683 | **0** | **0** |
+| 0.1.3 | [31 December 2026](https://github.com/zakery292/nadb/actions/runs/52897607679) | 56 | 603,517 | **0** | **0** |
 
 - At the isolation level `REPEATABLE READ` six runs of each version failed Jepsen's check. At that level two overlapping transactions can each act on what the other
   is changing. A program that needs protection from this uses `SERIALIZABLE` or `SELECT ... FOR UPDATE`.
+- One run kills all machines at once. In that of 0.1.3 34 confirmed `default` writes were gone, which this level allows. They are not in the table.
 - In one run of 0.1.0 two nodes refused to start right after they were killed. The test now waits for the old process to end; the table has the repeat, which passed.
 - Not tested: power cuts, wrong clocks, slow networks, nodes on separate machines.
 
@@ -72,7 +75,7 @@ The tests are in [`jepsen/`](jepsen/README.md) and run on [GitHub's machines](ht
 
 ## 5. How fast is it beside MySQL?
 
-**No numbers yet.** They come from a run of 48 hours that is not finished. They will stand here with all of this:
+**No numbers yet.** They will come from a run of 48 hours, which has not been completed yet. They will stand here with all of this:
 
 | | |
 |---|---|
@@ -83,7 +86,7 @@ The tests are in [`jepsen/`](jepsen/README.md) and run on [GitHub's machines](ht
 
 ---
 
-**What is done and what is next: [`docs/ROADMAP.md`](docs/ROADMAP.md). All numbers: [`docs/STATUS.md`](docs/STATUS.md).** Design: `docs/00` to `13`; start with
+**What is done and what is next: [`docs/ROADMAP.md`](docs/ROADMAP.md). All numbers: [`docs/STATUS.md`](docs/STATUS.md).** Design: `docs/00` to `17`; start with
 `00-testing-charter.md` and `02-write-path.md`.
 
 Do not keep data in it that you cannot lose, and do not expose it to an
@@ -131,7 +134,7 @@ Please do. A fault that you can show helps more than praise.
   so that you can kill, stop, cut off or empty one. `scripts/local-cluster.sh` starts three on one machine.
 - **What counts most:** a confirmed write that is gone; an old answer after a new one; rows too many or too few, above all in an
   `UPDATE` or `DELETE`; somebody who reads or writes what they have no right to; a node that takes damaged files for good ones.
-  Then: standing still when it should go on, a crash, another answer than MySQL 9.7.4.
+  Then: standing still when it should go on, a crash, another answer than MySQL.
 - **What it promises:** `default` survives one failure, `instant` a power cut of all nodes, `fast` nothing (docs/02). With several
   failures at once say which level you wrote with.
 - **What is known** is in "Known faults" above and, with proof on both servers, in [compat/receipts](compat/receipts/README.md).
@@ -150,6 +153,8 @@ Please do. A fault that you can show helps more than praise.
 | `check` on `main` | every night, and by hand | Yes |
 | `quick` on a `check/...` branch | when a change is tried before it goes into `main`: some minutes | Only then may the change go in. Red means it did not. |
 | `release` | when a version is tagged | Yes |
+| `jepsen` | when a version is published, and by hand | Yes |
+| `sequelize` on `main` | every night, and by hand | Yes: the failures we know are listed and do not turn it red |
 
 `tests` simulates clusters with new random faults each night. It can turn red from a fault that is on the
 [known list](docs/known-faults.md); it stays red until that is repaired.
@@ -192,8 +197,9 @@ Details: [doc 13](docs/13-setup.md), section 4a.
 | `crates/nadb-sim` | Deterministic simulator and checkers (charter T1 + T2). |
 | `crates/nadb-store` | The storage engine. |
 | `crates/nadb-sql` | Parser, catalog, planner and executor. |
+| `crates/nadb-power` | What a power cut or a disk error leaves of the files, for the tests. |
 | `crates/nadb` | The server and the command line. |
-| `ui`, `compat` | The web console; the MySQL driver checks. |
+| `ui`, `compat` | The web console; the comparisons with MySQL. |
 | `jepsen` | Jepsen's tests on nadb, under their own licence (EPL 2.0); nothing of it is in the program. |
 | `scripts/seeds.sh` | Run seeds one at a time with a wall-clock cap. |
 | `scripts/power.sh`, `scripts/power-mutants.sh` | Power cuts and disk errors on the real files, and the planted bugs they must catch. |
@@ -209,7 +215,7 @@ Details: [doc 13](docs/13-setup.md), section 4a.
 
 ```bash
 LIM="systemd-run --user --scope -q -p MemoryMax=3G -p MemorySwapMax=0 -p CPUQuota=300%"
-$LIM cargo test --release                                   # PR gate, a few seconds
+$LIM cargo test --release                                   # some minutes, and more the first time, to build
 $LIM ./target/release/nadb-sim --seeds 1000 --threads 3   # batch (ask before long runs)
 ./target/release/nadb-sim --seed 42 --verbose --mode chaos # replay one seed exactly
 ```
@@ -224,15 +230,15 @@ Topologies include `2d1w` (two data nodes and a witness), `3d` and `4d1w`.
 
 ### Confirmed writes lost in simulation
 
-We ran each scenario on the same 2,000 seeds.
+We ran each scenario on the same 2,000 seeds with the simulator of 0.1.3 (31 December 2026; the same seeds always give the same counts).
 Each cell gives **lost / confirmed** at that level, with losses per 1,000 in parentheses.
 
 | Scenario | Default | Instant | Fast |
 |---|---:|---:|---:|
-| `2d1w` chaos | 66 / 3,990,553 (0.017) | 0 / 1,327,355 (0) | 940 / 1,337,559 (0.703) |
-| `2d1w` chaos with `--again` | 0 / 3,607,856 (0) | 0 / 1,200,601 (0) | 1,225 / 1,206,466 (1.015) |
+| `2d1w` chaos | 76 / 3,994,408 (0.019) | 0 / 1,328,058 (0) | 901 / 1,337,219 (0.674) |
+| `2d1w` chaos with `--again` | 0 / 3,607,707 (0) | 0 / 1,200,581 (0) | 1,225 / 1,206,479 (1.015) |
 | `2d1w` chaos with `--again --wipes` | 710,238 / 913,088 (777.842) | 236,047 / 303,373 (778.075) | 240,047 / 308,174 (778.933) |
-| `3d` chaos with `--again` | 3,656 / 4,402,077 (0.831) | 0 / 1,462,614 (0) | 2,694 / 1,469,947 (1.833) |
+| `3d` chaos with `--again` | 3,656 / 4,401,200 (0.831) | 0 / 1,462,330 (0) | 2,685 / 1,469,655 (1.827) |
 
 Run `$LIM ./target/release/nadb-sim --mode chaos --topology 2d1w --start 100000 --seeds 2000 --threads 3`
 with the flags in each row. Use `--topology 3d` for the last row.
@@ -241,6 +247,9 @@ crashes one data node and erases another node’s files. In `2d1w` it erases the
 a data node. Adding `--wipes` lets other crashes erase disks too. The third row includes runs that erase
 **both** data disks. These figures describe the injected faults and workload. They cannot predict
 how often a running installation loses a write.
+
+With `--again` about one seed in twenty is reported as failed (1,987 of the 2,000 with `--wipes`). In `2d1w` the cluster only stands still at the end, a
+[known fault](docs/known-faults.md#open-the-cluster); in `3d` 67 of the 106 have lost `default` writes, the ones in the table.
 
 Read the loss counts even when a run passes. A destroyed sole copy is counted even when the cluster correctly
 waits for an operator. A write still on disk but unreadable is reported separately. The simulator fails unexplained
@@ -301,7 +310,7 @@ Flushes and compactions run on a background thread.
 ```bash
 nadb get job:17 --at 2          # time travel, back to the history horizon
 nadb scan job: --limit 50       # prefix scan; '*' for everything
-scripts/store-mutants.sh        # planted engine bugs the model test must catch (4/4)
+scripts/store-mutants.sh        # planted engine bugs the model test must catch
 ```
 
 Model test: 200 seeds × 600 random steps (writes, deletes, flushes,

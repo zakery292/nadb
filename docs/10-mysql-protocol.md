@@ -14,7 +14,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 |---|---|
 | Handshake | protocol 10, `mysql_native_password` advertised, checked against the accounts below; while there are none, anyone may connect |
 | TLS | 1.2 and 1.3, for clients that ask for it; `--tls require` refuses the others (3159), `--tls off` does not offer it (doc 06 §6.5) |
-| COM_QUERY | text result sets; several statements per query, also for a client that did not ask for them (MULTI_STATEMENTS; MySQL: 1064) |
+| COM_QUERY | text result sets; several statements per query for a client that asked for them (CLIENT_MULTI_STATEMENTS at login, or COM_SET_OPTION); else 1064, as MySQL, and what is behind the `;` never runs. (0.1.3 runs them for every client.) |
 | Prepared statements | COM_STMT_PREPARE / EXECUTE / CLOSE / RESET / SEND_LONG_DATA; parameters have types as in MySQL ("Parameters" below) and are bound into the text as literals of them, rows answer in the binary format |
 | COM_PING, COM_INIT_DB, COM_QUIT, COM_RESET_CONNECTION | yes |
 | COM_CHANGE_USER | refused |
@@ -31,13 +31,13 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `USING`, `NATURAL` | `NATURAL [LEFT \| RIGHT] JOIN`; `SELECT *` gives each shared column once, first |
 | `LATERAL` | A derived table that names columns of the tables before it. Run once for each different set of values they have, and held with them as the key: many different values mean many runs. In a `LEFT JOIN` too. `EXPLAIN` of one that names such columns is refused (1235), and one inside brackets that names a table outside them |
 | Index hints | `USE`, `FORCE`, `IGNORE INDEX \| KEY [FOR JOIN \| ORDER BY \| GROUP BY]` are checked (1176, 1221) and, from 0.1.4, constrain key choice for reads, joins, UPDATE and DELETE (0.1.3 only checks them); `PRIMARY` can be named. `EXPLAIN` shows the chosen key. Known differences: `FORCE INDEX FOR ORDER BY` without LIMIT, or with WHERE on another column; `FOR GROUP BY` with `COUNT(*)`; `USE INDEX ()` beside `USE INDEX (k)` (MySQL lets the empty list win); `FOR JOIN` / `FOR GROUP BY` with MIN per group. |
-| `TABLE`, `VALUES` | `TABLE t`, `VALUES ROW(...), ...` wherever a query may stand, with `ORDER BY` and `LIMIT`. As MySQL 8.0.45, a `VALUES` statement by itself ignores its `ORDER BY` |
+| `TABLE`, `VALUES` | `TABLE t`, `VALUES ROW(...), ...` wherever a query may stand, with `ORDER BY` and `LIMIT`. As in MySQL, a `VALUES` statement by itself ignores its `ORDER BY` |
 | `INSERT ... SET` | Also `REPLACE`, `ON DUPLICATE KEY UPDATE`, and values that name columns set before |
 | `ON DUPLICATE KEY UPDATE` | Its values see the table and, in `INSERT ... SELECT`, the tables of the SELECT (a name both have: 1052; none after GROUP BY, an aggregate or UNION: 1054), the row's alias (`AS new`, `AS new(a, b)`), subqueries over all of them, and `database.table.column`. Names are checked also if no row is there twice |
 | Subqueries in `VALUES` | `INSERT INTO t VALUES (1, (SELECT ...))`; one that reads `t` itself is 1093 |
 | Duplicate keys | 1062 `Duplicate entry '1-a' for key 't.uk'`, character for character as MySQL's (prefixes, `\x` for bytes, 64 bytes at most). The key named is the one MySQL meets first: the primary key, then unique keys without NULLs, then the other unique ones |
 | UNION | `UNION [ALL | DISTINCT]`, parenthesized members, ORDER BY / LIMIT on the union (names and positions of its result columns), in subqueries and derived tables. Names come from the first member; a DISTINCT member removes duplicates from everything before it. DISTINCT compares values exactly (case and accents count, unlike a `_ci` column) |
-| String functions | `SUBSTRING`/`SUBSTR`/`MID` (also `FROM ... FOR ...`, negative positions), `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REPEAT`, `SPACE`, `LOCATE`, `INSTR`, `POSITION`, `REPLACE`, `INSERT`, `REVERSE`, `TRIM` (`BOTH`/`LEADING`/`TRAILING ... FROM`), `LTRIM`, `RTRIM`, `CONCAT_WS`, `ASCII`, `STRCMP`: 44 expressions answered as MySQL 8.0 does (compared on a MySQL server). `GROUP_CONCAT(... ORDER BY ... SEPARATOR '...')` likewise (7 of 7) |
+| String functions | `SUBSTRING`/`SUBSTR`/`MID` (also `FROM ... FOR ...`, negative positions), `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REPEAT`, `SPACE`, `LOCATE`, `INSTR`, `POSITION`, `REPLACE`, `INSERT`, `REVERSE`, `TRIM` (`BOTH`/`LEADING`/`TRAILING ... FROM`), `LTRIM`, `RTRIM`, `CONCAT_WS`, `ASCII`, `STRCMP`: 44 expressions answered as MySQL does (compared on a MySQL server). `GROUP_CONCAT(... ORDER BY ... SEPARATOR '...')` likewise (7 of 7) |
 | Bits | `&`, `\|`, `^`, `~`, `<<`, `>>` over numbers and over binary strings of one length (3513 otherwise), `BIT_COUNT`, `BIT_LENGTH`; `BIT_AND`, `BIT_OR`, `BIT_XOR`, also as window functions over numbers |
 | Codes and addresses | `ORD`, `CHAR(... USING cs)`, `HEX`, `QUOTE`, `SOUNDEX`, `SOUNDS LIKE`, `MAKE_SET`, `EXPORT_SET`, `INTERVAL()`, `INET_ATON` / `INET_NTOA` / `INET6_ATON` / `INET6_NTOA`, `IS_IPV4`, `IS_IPV6`, `IS_IPV4_COMPAT`, `IS_IPV4_MAPPED`, `UUID_TO_BIN` / `BIN_TO_UUID` / `IS_UUID` with the swap flag, `UUID_SHORT`, `RANDOM_BYTES`, `UNCOMPRESS`, `FORMAT_BYTES`, `FORMAT_PICO_TIME` |
 | `AES_ENCRYPT`, `AES_DECRYPT` | Modes ecb and cbc with keys of 128, 192 and 256 bits, by `block_encryption_mode`. The modes cfb and ofb, and a key derivation function, are refused |
@@ -58,11 +58,11 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `CHAR(n)` | Keeps no spaces at the end of a value: gone on write (also from too long a text, without a word), in keys, comparisons, `LENGTH` and `CONCAT`; the members of an ENUM and a SET the same. What it is compared with keeps its own: `c = 'a '` finds nothing in a `_0900_` collation (NO PAD) and 'a' in the others. A VARCHAR or TEXT keeps its spaces; those too many are cut with note 1265 (ALTER: error 1265). `BINARY(n)` keeps its zero bytes. `sql_mode` PAD_CHAR_TO_FULL_LENGTH is refused. Rows written before nadb did this: see below |
 | `YEAR` | 1 to 69 are 2001 to 2069, 70 to 99 are 1970 to 1999, `'0'` is 2000, 0 and `'0000'` are 0; a constant beside a YEAR column is read the same way (`y = 5` finds 2005), not one of a list of numbers |
 | Too large | Whole numbers past 64 bits, and decimals past 81 digits (nine groups of nine, as MySQL reckons; a column has up to 65, 30 of them behind the point), are error 1690, never a wrong number. Where MySQL puts an answer into a type without room for it (`MAX(a * b)`, a `UNION` of `DECIMAL(65,0)` and `DECIMAL(65,30)`) it gives that type's largest number, nadb the answer |
-| Decimals | Exact, with the digits of MySQL 8.0: `AVG(int)` has 4, `/` adds 4, `(1/3)*3` is 1.0000 (MySQL 9.7.4 rounds the quotient first: 0.9999). A text in a sum is the number it starts with |
+| Decimals | Exact, with the digits of MySQL: `AVG(int)` has 4, `/` adds 4, `(1/3)*3` is 1.0000 (MySQL rounds the quotient first: 0.9999). A text in a sum is the number it starts with |
 | Sums of DOUBLEs | `SUM` and `AVG` of DOUBLE values are added without the rounding of each addition; MySQL adds one by one. The answers differ, and not only in the last digit: 1e16, 1, -1e16 add up to 1, in MySQL to 0, and `SUM(f) = 0.6e0` can be true here and false there. A known fault ([receipt](../compat/receipts/steps.md#sum-of-doubles)). DECIMAL sums are MySQL's to the digit, a GROUP BY that MySQL runs through a temporary table included (its running sum is held at the argument's digits) |
 | Column flags | A result's column definitions (text protocol, prepared EXECUTE) carry MySQL's flags: of a table's column, also through an alias, a view or a derived table, its keys (PRI_KEY, UNIQUE_KEY, MULTIPLE_KEY, PART_KEY), AUTO_INCREMENT, NO_DEFAULT_VALUE, TIMESTAMP and ON_UPDATE_NOW and its type's; of a computed one NOT_NULL as MySQL works it out and BINARY for numbers and dates; never NUM_FLAG, as MySQL. A derived table MySQL works out first (LIMIT, GROUP BY, DISTINCT, UNION) and a query with a window function lose the key flags, as there. The PREPARE answer sends no columns (they come with each EXECUTE) |
 | Order of a joined UPDATE | `UPDATE a JOIN b ... SET a.x = b.v, b.v = ...` where several rows of a join one row of b: which rows read the new value turns on the order of the tables, in MySQL on its plan too. MySQL promises no order; do not write one statement that needs it ([receipt](../compat/receipts/steps.md#joined-update-reads-own-write)) |
-| ONLY_FULL_GROUP_BY | On in the default sql_mode, as MySQL 8.0: in a query that groups or aggregates, the select list, ORDER BY and the windows' PARTITION BY and ORDER BY may show only what is grouped, aggregated or fixed by the groups: a GROUP BY column, a column WHERE (or an inner join's ON) sets equal to a constant or to a fixed column, all columns of a table whose primary key, or unique key of NOT NULL columns (or columns an equality fixes), is fixed, also through a merged derived table; a LEFT JOIN's ON fixes only its own table. 1140 without GROUP BY, 1055 with it, 1054 for a HAVING column that is neither selected nor grouped, 3065 for DISTINCT with an ORDER BY column not selected. An aggregate in a subquery that names only the outer query's columns is the outer query's (`SELECT (SELECT SUM(c.g) FROM d LIMIT 1) FROM c` is one row). Without the mode, ungrouped columns show their group's first row, and DISTINCT may be ordered by what is not selected: the first row of the doubles decides. Which of them MySQL takes depends on its plan (with `ORDER BY id DESC LIMIT n` it can be the last one), so for "the latest first" write `GROUP BY author ORDER BY MAX(id) DESC`: that is the same everywhere. Where nadb cannot tell (deeper subqueries, a named window) it lets the query run |
+| ONLY_FULL_GROUP_BY | On in the default sql_mode, as in MySQL: in a query that groups or aggregates, the select list, ORDER BY and the windows' PARTITION BY and ORDER BY may show only what is grouped, aggregated or fixed by the groups: a GROUP BY column, a column WHERE (or an inner join's ON) sets equal to a constant or to a fixed column, all columns of a table whose primary key, or unique key of NOT NULL columns (or columns an equality fixes), is fixed, also through a merged derived table; a LEFT JOIN's ON fixes only its own table. 1140 without GROUP BY, 1055 with it, 1054 for a HAVING column that is neither selected nor grouped, 3065 for DISTINCT with an ORDER BY column not selected. An aggregate in a subquery that names only the outer query's columns is the outer query's (`SELECT (SELECT SUM(c.g) FROM d LIMIT 1) FROM c` is one row). Without the mode, ungrouped columns show their group's first row, and DISTINCT may be ordered by what is not selected: the first row of the doubles decides. Which of them MySQL takes depends on its plan (with `ORDER BY id DESC LIMIT n` it can be the last one), so for "the latest first" write `GROUP BY author ORDER BY MAX(id) DESC`: that is the same everywhere. Where nadb cannot tell (deeper subqueries, a named window) it lets the query run |
 | `COLLATE` in a query | Decides the comparison or the order; no index then. A collation of another character set than the text's is 1253 |
 | User variables | At most 16 MiB in one connection. A text keeps the collation of what it is given, as strong as a column's (`u = @v` is 1267 where the two differ). `SET @x = <expression without a subquery>`, read in any statement. `SELECT @a := ...`: in a SELECT that reads no table, item by item; in one that reads tables where the variable stands nowhere else and it is certain which row MySQL assigns last (one row, or an `ORDER BY` of columns over one table). All else is refused (1235): counters over rows (use a window function), `:=` inside an expression or a write |
 | `CAST` | All types, with MySQL's rounding, limits and column types |
@@ -95,8 +95,8 @@ So a value of a unique key can be seen in two rows, the one that had it then
 and the one this transaction gave it to: nadb always finds both, MySQL only
 the older one when it looks up that one value (P245).
 `WITH CONSISTENT SNAPSHOT` takes the moment at once, and `ROLLBACK TO` a
-savepoint set before the first read gives a new one. Checked beside MySQL
-8.0.45: the parts `isolation` and `locks` of `compare.js`.
+savepoint set before the first read gives a new one. Checked beside MySQL on
+31 December 2026, no difference: the parts `isolation` and `locks` of `compare.js`.
 
 At SERIALIZABLE every read of shared state inside
 the transaction (point reads with the value seen, scanned pages with a hash)
@@ -329,7 +329,7 @@ it (1044). A view's text is shown to who may SELECT from it: nadb has no SHOW
 VIEW privilege. The tables of rights (`USER_`, `SCHEMA_`, `TABLE_`,
 `COLUMN_PRIVILEGES`, `ENABLED_ROLES`, `APPLICABLE_ROLES`) are there.
 
-**Roles** are MySQL 8.0's: `CREATE ROLE`, `DROP ROLE`, `GRANT role, ... TO acct,
+**Roles** are MySQL's: `CREATE ROLE`, `DROP ROLE`, `GRANT role, ... TO acct,
 ... [WITH ADMIN OPTION]`, `REVOKE role FROM acct`, `SET ROLE {DEFAULT | NONE |
 ALL [EXCEPT ...] | role, ...}`, `SET DEFAULT ROLE ... TO acct`, `ALTER USER acct
 DEFAULT ROLE ...`, `CURRENT_ROLE()`, and the global settings
@@ -854,8 +854,9 @@ What a select item with a `?` or a user variable is called goes into the text as
 A column whose name begins with `@` is still taken for a variable and read as NULL: give
 `@x` in a derived table a name (`SELECT q.x FROM (SELECT @x AS x) q`).
 
-Measured against MySQL 8.0.45 with 60,000 random statements (`compat`, part
-`params`). Not the same:
+Measured beside MySQL 9.7.4 on 31 December 2026 with 397,290 random statements (`compare.js`,
+part `params`): 2,642 differ, 2,006 of them only in the type of a column. The list below was
+made beside an older MySQL. Not the same:
 
 - `? / 3` shows more true digits (MySQL cuts at the 9th), `ROUND(x, ?)` no zeros at the
   end. `CASE`, `IF`, `NULLIF` with a parameter beside a DECIMAL: the column has the digits of the
@@ -952,71 +953,70 @@ would refuse to create today (MySQL would have too) stays off, and
 
 ## Measured compatibility
 
-`compat/check.js` runs a fixed list of things applications do through mysql2
-and Sequelize (`npm install` in `compat/`, then
-`node check.js HOST:PORT [--json out.json] [--against MYSQL_HOST:PORT --user U]`).
-With `--against`, each check must also give the same result as a real MySQL.
-The percentages cover only the checks on the list.
+Main of 31 December 2026 beside MySQL 9.7.4. Both ran on one machine, nadb as two data nodes and a witness.
+How to repeat it: [doc 18](18-repeat-the-tests.md).
 
-First run, 2026-12-27, local 2-data + witness cluster:
+**Drivers.** `compat/check.js` does what applications do through two drivers of Node.js, and wants the same result from both servers:
 
 | Group | Passed |
 |---|---|
-| mysql2 | 26 / 27 (96.3 %) |
-| Sequelize | 20 / 23 (87.0 %) |
+| mysql2 | 37 / 38 |
+| Sequelize | 23 / 23 |
 
-Same day, after transactions, `ON DUPLICATE KEY UPDATE`, foreign keys and
-the review fixes (the list grew by 6 checks):
+The one that fails is a plain `EXPLAIN`: MySQL answers with a tree in one column, nadb with the table of older versions.
+Sequelize's own tests, 1,812 of them, are on [their page](sequelize-v6-integration.md).
 
-| Group | Passed |
-|---|---|
-| mysql2 | 31 / 31 (100 %) |
-| Sequelize | 22 / 23 (95.7 %) |
-
-Latest, 2026-12-28, also with `--against` a MySQL 8.0.45: mysql2 37 / 37,
-Sequelize 23 / 23 (100 % of this list, which is not all of MySQL).
-
-`check.js` also runs the features of MySQL listed in `compat/features.js`, a
-few statements each, on both servers. 2026-12-28, against MySQL 8.0.45:
+**Features.** The same program goes through `compat/features.js`, a few statements for each feature:
 
 | Features | Same answer | Different | Refused |
-|---|---|---|---|
+|---|---:|---:|---:|
 | Queries | 31 | 0 | 4 |
 | Joins | 15 | 0 | 0 |
 | Subqueries and sets | 19 | 0 | 0 |
 | Window functions | 19 | 0 | 0 |
 | JSON | 33 | 0 | 4 |
 | Numbers | 61 | 0 | 0 |
-| Text | 66 | 0 | 12 |
+| Text | 71 | 0 | 9 |
 | Dates and times | 69 | 0 | 1 |
-| Writes | 34 | 0 | 5 |
+| Writes | 35 | 0 | 4 |
 | Transactions and locks | 13 | 1 | 0 |
-| Schema | 46 | 4 | 26 |
-| Session and information | 79 | 4 | 46 |
+| Schema | 49 | 4 | 26 |
+| Session and information | 85 | 9 | 37 |
 | Comparing and deciding | 42 | 0 | 0 |
 | Aggregates | 19 | 0 | 0 |
-| Information and others | 35 | 0 | 6 |
+| Information and others | 42 | 1 | 5 |
 | Types | 39 | 1 | 0 |
 | Partitions | 0 | 0 | 5 |
 | Programs in the server | 0 | 0 | 8 |
-| All 767 | 620 | 10 | 117 |
+| **All 785** | 642 | 16 | 103 |
 
-Of the other 20, 3 are never to come (spatial, XA, being a replication source),
-16 are not asked (most of them accounts) and 1 is one this MySQL cannot do itself.
-Different: `LOCK TABLES` holds nothing back, every `ENGINE` is nadb's own, `FLOAT(7,3)` does not round, a named `CHECK` is shown as it
-was written, `SHOW INDEX` has no `Cardinality`, `SHOW OPEN TABLES` is empty and
-`OPTIMIZE TABLE` words its note differently.
+The other 24: 3 will never come (spatial, XA, being a replication source), 16 are not asked (most of them accounts), and 5 this MySQL does not have itself.
 
-The list has a line for every function, statement, type and clause that we know
-of in MySQL 8.0, or a reason why not (`check.js --coverage` goes through the
-topics of MySQL's own help and names those without a line). They weigh the same, common or rare, so 620 of 767 is no measure of how many applications run:
-for that ask `nadb check` about your own dump and code (`12-check.md`).
+The 16 that differ:
 
-`compat/compare.js` asks both servers the same random and fixed statements
-(joins, nesting, numbers, dates, JSON, windows, `UNION`, views, `GROUP BY`,
-writes, row locks). Seed 1, 2026-12-27: 75,281 statements in 82 s, 1,931
-answered differently: 1,879 by the 15 open causes in `compat/known.js` (1,805
-of them only in the type of a column) and 52 by accepted ones. How to run both: `compat/README.md`.
+- `LOCK TABLES` is taken and holds nothing back. Use `SELECT ... FOR UPDATE` or `GET_LOCK`.
+- Every `ENGINE` is taken and is nadb's own: a MEMORY table is kept, and a BLACKHOLE table holds its rows (3 lines of the list).
+- `FLOAT(7,3)` does not round to three digits.
+- `EXPLAIN`, of a query and of a write, is a table and not a tree.
+- `SHOW INDEX` and `SHOW KEYS` have no `Cardinality`, `SHOW OPEN TABLES` is empty, `SHOW PROCEDURE STATUS` and `SHOW FUNCTION STATUS` lack the
+  column `Language`, and `information_schema.PARTITIONS` has other columns.
+- A named `CHECK` is shown as it was written, `OPTIMIZE TABLE` words its note differently, and `VERSION()` begins with 8.0.
+
+The list has a line for every function, statement, type and clause of MySQL that we know of, or a reason why not (`check.js --coverage` goes through the
+topics of MySQL's own help and names those without a line). Each line weighs the same, common or rare, so 642 of 785 is no measure of how many applications run:
+for that ask `nadb check` about your own dump and code ([doc 12](12-check.md)).
+
+**Random statements.** `compat/compare.js` asks both servers the same random and fixed statements: joins, nesting, numbers, dates, JSON, windows, `UNION`,
+views, `GROUP BY`, writes, row locks. 366,379 statements (seed 1, 220 seconds):
+
+| | Statements |
+|---|---:|
+| Answered differently, by one of 36 faults listed in `compat/known.js` | 2,292 |
+| Answered differently, not looked at yet | 803 |
+| Answered differently, and either answer is allowed | 714 |
+
+Of 644 such differences from the parts that had any, two in three are changes of MySQL itself since 8.0
+([sorted](known-faults.md#other-differences)).
 
 ## CHAR rows of an older version
 
@@ -1079,7 +1079,7 @@ node cannot tell. It does **not** hold for a generated column named by a stateme
 
 ## Collations
 
-Texts compare, sort, group and are unique as in MySQL 8.0, for every character,
+Texts compare, sort, group and are unique as in MySQL, for every character,
 under these collations:
 
 | Collation | Spaces at the end |
@@ -1242,7 +1242,7 @@ Other than MySQL:
 - A statement whose client is gone is stopped within about a second, also a long
   UPDATE, DELETE or INSERT ... SELECT, and nothing of it is kept (MySQL goes on
   with it). COMMIT, ALTER TABLE and other DDL go on.
-- JSON functions follow MySQL 8.0: `->`, `->>`, `JSON_EXTRACT` with every path
+- JSON functions follow MySQL: `->`, `->>`, `JSON_EXTRACT` with every path
   form (`[last]`, `[1 to 3]`, `*`, `**`), `_SET`, `_INSERT`, `_REPLACE`,
   `_REMOVE`, `_ARRAY_APPEND`, `_ARRAY_INSERT`, `_CONTAINS`, `_CONTAINS_PATH`,
   `_OVERLAPS`, `MEMBER OF`, `_SEARCH`, `_LENGTH`, `_KEYS`, `_DEPTH`, `_TYPE`,

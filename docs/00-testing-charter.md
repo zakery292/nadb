@@ -1,6 +1,6 @@
 # 00 — Testing charter
 
-Status: in force. T1, T2 and the engine's crash tests run; T4 runs on the real files (below; cutting the power of a virtual machine is still to do); T5 runs (`sqllogictest`, all of it, on every `check/` branch and every night); T3 is run by hand (kills, load, thread shortage); T6, T7, T8, T9 and T11 are not built. Status of the work: `ROADMAP.md`. This charter comes **before** the design, because it changes how the code must be written.
+Status: in force. T1, T2 and the engine's crash tests run; T4 runs on the real files (below; cutting the power of a virtual machine is still to do); T5 runs (`sqllogictest`: an eighth of it on every `check/` branch, all of it every night and before a release); of T3 Jepsen's tests run on GitHub for every published release and by hand (`jepsen/`: kills, freezes, network cuts), the rest by hand (load, thread shortage), and `tc netem`, clock skew and a full disk not at all; T6, T7, T8, T9 and T11 are not built. Status of the work: `ROADMAP.md`. This charter comes **before** the design, because it changes how the code must be written.
 
 The owner's bar: test the way SQLite does. SQLite is trusted because:
 - it has three independent test harnesses, including TH3 with 100% MC/DC branch coverage
@@ -31,7 +31,7 @@ Retrofitting this later is close to impossible, which is why it is rule zero.
 ## What may fail a build, and what may not (30 December 2026, the owner's decision)
 
 **Only common SQL compliance suites are failing tests for SQL**, next to nadb's own unit and fault tests. Today that is
-`sqllogictest`, the public suite of the SQLite project: 5.7 million queries for MySQL with their answers, written by others
+`sqllogictest`, the public suite of the SQLite project: 5.7 million queries with their answers, written by others
 (`scripts/public-suite.sh`; all of it in `.github/workflows/check.yml`). Nobody measures a database by queries it made up itself.
 
 **The AI-generated queries are not a benchmark but a question.** What they are, what nadb gets, and how to run them:
@@ -47,7 +47,7 @@ makes another list like it.
 | T2 | **Correctness checkers** | Wrong answers that do not crash anything | Every simulated run records the client history and checks it: linearizability for single keys (Porcupine-style), transaction isolation anomalies (Elle-style: G0, G1, G2 cycles), and "no confirmed write lost". Invariants are asserted after every step: one leader per term, logs agree up to the commit index, the commit index never goes back. | Runs inside every T1 and T3 run. |
 | T3 | **Real-cluster fault tests** (Jepsen-style) | Bugs in the real I/O layer that the simulator abstracts away | Real processes in containers. `tc netem` delay and loss, iptables partitions, `kill -9`, `SIGSTOP` pauses, libfaketime clock skew, disk filled to ENOSPC, cgroup I/O throttling. Includes a UK–USA latency profile (75–140 ms RTT). | Nightly, and before every release. |
 | T4 | **Storage fault injection** | Silent corruption, fsync that lies, disk-full handling | A checksum on every log entry and every page; a bit flip anywhere must be detected, never applied. Fault-injecting file layer: EIO, ENOSPC, short writes, torn sectors, fsync failure. Crash at every write point, then a recovery check (SQLite's crash test, made systematic). | Every PR (simulated), nightly (real files). |
-| T5 | **SQL conformance against MySQL as the oracle** | Different answers from MySQL | `sqllogictest` runs against nadb, and every answer must be the one in the suite (26 statements that only SQLite takes are named in `compat/public-suite-known.json`). Also: all the reference application migrations apply cleanly, and recorded dev query traffic is replayed and diffed. | Every PR. |
+| T5 | **SQL conformance against MySQL as the oracle** | Different answers from MySQL | `sqllogictest` runs against nadb, and every answer must be the one in the suite (62 that MySQL 9.7.4 does not answer that way either are named in `compat/public-suite-known.json`). Also: all the reference application migrations apply cleanly, and recorded dev query traffic is replayed and diffed. | Every PR. |
 | T6 | **Fuzzing** | Crashes and panics on hostile or odd input | `cargo-fuzz` targets: MySQL wire packets, SQL parser, log entry decode, snapshot decode, network message decode. They look for crashes, panics and hangs only. Generated SQL is not compared with MySQL: see the owner's decision above. | Continuous on a separate build box; the corpus is kept in the repo. |
 | T7 | **Protocol model** | Design errors, before code | A TLA+ spec of our Raft variant: witness, leases, membership change, region groups. Checked with TLC. The Rust state machine mirrors the spec's actions, and the simulator checks the same invariants. | Before any protocol change merges. |
 | T8 | **Concurrency** | Data races and lock bugs inside one node | `loom` on every lock-free or multi-threaded structure; Miri on `unsafe` code (target: no `unsafe` in core). | Every PR. |

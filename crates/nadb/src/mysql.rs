@@ -1493,6 +1493,8 @@ struct Conn {
     lock_watch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The client asked for CLIENT_FOUND_ROWS: UPDATE reports rows matched.
     found_rows: bool,
+    /// It asked for several statements in one packet (at login, or COM_SET_OPTION).
+    several: bool,
     stmts: HashMap<u32, Prepared>,
     next_stmt: u32,
     /// PREPARE name FROM '...', by lower-case name.
@@ -1754,6 +1756,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     vars_held: Default::default(),
                     lock_watch: None,
                     found_rows: false,
+                    several: false,
                     stmts: HashMap::new(),
                     next_stmt: 1,
                     named: HashMap::new(),
@@ -2348,7 +2351,12 @@ impl Conn {
         lenenc(&mut p, insert_id);
         p.extend_from_slice(&(self.status() | if more { ST_MORE_RESULTS } else { 0 }).to_le_bytes());
         p.extend_from_slice(&self.warnings().to_le_bytes());
-        p.extend_from_slice(info.as_bytes());
+        // (With its length, whatever the manual says of string<EOF>: MySQL sends
+        // it so to every client, and Connector/J fails at an UPDATE without.)
+        if !info.is_empty() {
+            lenenc(&mut p, info.len() as u64);
+            p.extend_from_slice(info.as_bytes());
+        }
         self.io.put(&p);
     }
 
@@ -2463,6 +2471,7 @@ impl Conn {
             return Err(std::io::Error::other("client without TLS"));
         }
         self.found_rows = caps(&r)? & 0x2 != 0;
+        self.several = caps(&r)? & 0x0001_0000 != 0;
         // (Not at the gate from here on: with no Peacekeeper the accounts
         // take a while to read, and a whole pool of honest clients waits.)
         let mut place = self.place()?;
@@ -3055,6 +3064,14 @@ impl Conn {
                     }
                     self.ok(0, 0, false, "");
                 }
+                // COM_SET_OPTION: several statements in one packet, on or off.
+                0x1b => match body {
+                    [on @ (0 | 1), 0] => {
+                        self.several = *on == 0;
+                        self.eof(false);
+                    }
+                    _ => self.err(1047, "08S01", "Unknown command"),
+                },
                 0x11 => self.err(1047, "08S01", "COM_CHANGE_USER is not supported yet"),
                 other => self.err(1047, "08S01", &format!("command 0x{:02x} is not supported", other)),
             }
@@ -3072,10 +3089,25 @@ impl Conn {
     /// Run a COM_QUERY text (possibly several statements). `binary` = answer
     /// result sets in the prepared-statement row format.
     fn query(&mut self, text: &str, binary: Option<()>) {
-        let stmts: Vec<&str> = nadb_sql::split::split_str(text);
+        let mut stmts: Vec<&str> = nadb_sql::split::split_str(text);
         if stmts.is_empty() {
             self.err(1065, "42000", "Query was empty");
             return;
+        }
+        // (A comment after the last `;` is an answer of its own only to a
+        // client that may get several, and never of a prepared statement.)
+        while stmts.len() > 1 && (binary.is_some() || !self.several) && nadb_sql::parse_script(stmts[stmts.len() - 1]).is_ok_and(|s| s.is_empty()) {
+            stmts.pop();
+        }
+        // (As MySQL, before the first one runs: what is put into a query by an
+        // injection must not become a statement of its own.)
+        if let (false, Some(second)) = (self.several, stmts.get(1)) {
+            // (A routine's body is no second statement: say that there are none.)
+            if let Some(e) = crate::refusal::told(stmts[0]) {
+                return self.err(1235, "42000", &e);
+            }
+            let near: String = second.trim_start().chars().take(80).collect();
+            return self.err(1064, "42000", &format!("You have an error in your SQL syntax near '{near}': this connection did not ask for several statements in one query (CLIENT_MULTI_STATEMENTS)"));
         }
         let n = stmts.len();
         for (k, s) in stmts.iter().enumerate() {
