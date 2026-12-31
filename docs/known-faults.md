@@ -68,6 +68,7 @@ Jepsen's tests are run by us; this is not a review by the Jepsen company. The re
 
 ## Open: SQL and restore
 
+- `/*!80000 a /*!80000 b */ */`, one executable comment within another, runs. MySQL refuses it (1064).
 - MySQL 9.7.4 rejects nested executable comments (1064) when mysqldump wraps a trigger containing `/*!90704 … */` in `/*!50003 … */`. For MySQL, dump with `--skip-triggers` and run the triggers’ SHOW CREATE statements separately after loading the rows.
 
 ### Not a fault but a limitation: statements that nobody writes
