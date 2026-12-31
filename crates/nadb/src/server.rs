@@ -521,6 +521,9 @@ pub fn serve(opts: ServeOpts) -> ! {
     }
     let mut turn = Instant::now();
     let mut what = "idle";
+    // What a slow turn waited for, and the statement that took longest in it.
+    let mut sched = crate::sysinfo::Sched::new();
+    let mut longest: Option<(Duration, String)> = None;
     // Time spent per loop step since start (busy turns only): where a load's
     // time goes, in STATUS as "loop".
     let mut spent: BTreeMap<&'static str, (u128, u64)> = BTreeMap::new();
@@ -565,9 +568,14 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         let ms = us / 1000;
         if ms >= 50 {
-            eprintln!("nadb: slow loop turn: {} ms, last step: {} (an election can start after {} ms)", ms, what, opts.election_ms);
+            let read = nadb_store::cpu::read_us() / 1000;
+            let longest = longest.take().map(|(t, of)| format!(", longest statement: {} ({} ms)", of, t.as_millis())).unwrap_or_default();
+            eprintln!("nadb: slow loop turn: {} ms, last step: {}{}; {}{} ms reading table files (an election can start after {} ms)", ms, what, longest, sched.since(), read, opts.election_ms);
         }
         turn = Instant::now();
+        sched.mark();
+        nadb_store::cpu::read_us();
+        longest = None;
         what = "idle";
         keep.loop_ms.store(keep.since.elapsed().as_millis() as u64, Ordering::Relaxed);
         keep.leader_term.store(if node.role() == Role::Leader { node.term() } else { 0 }, Ordering::Relaxed);
@@ -1622,7 +1630,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                             }
                         }
                         if again {
-                            sql_queue.push_front((r.db, r.text, r.stmt, None, r.reply, SqlOpts { tries: r.opts.tries + 1, ..r.opts }));
+                            // (Its blocks are in the cache now: here again, if it was here.)
+                            sql_queue.push_front((r.db, r.text, r.stmt, None, r.reply, SqlOpts { tries: r.opts.tries + 1, on_disk: false, ..r.opts }));
                         } else {
                             sql_running = Some(r);
                         }
@@ -1638,8 +1647,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let first = sql_queue.iter().position(&mut may);
                     // A small one goes past INSERTs of many rows, or it waits for
                     // those of all other connections at each of its statements
-                    // (P270). Some, then the first.
-                    let small = first.filter(|&i| ahead_of_bulk < AHEAD_OF_BULK && is_bulk(&sql_queue[i].2)).and_then(|i| sql_queue.iter().enumerate().skip(i + 1).take(256).find(|(_, q)| may(q) && !is_bulk(&q.2)).map(|(j, _)| j));
+                    // (P270). Some, then the first. (Not past one that goes to
+                    // a thread: it holds up nobody, and with slow reads small
+                    // ones went past it for as long as they came.)
+                    let small = first.filter(|&i| ahead_of_bulk < AHEAD_OF_BULK && is_bulk(&sql_queue[i].2) && !sql_queue[i].5.on_disk).and_then(|i| sql_queue.iter().enumerate().skip(i + 1).take(256).find(|(_, q)| may(q) && !is_bulk(&q.2)).map(|(j, _)| j));
                     ahead_of_bulk = if small.is_some() { ahead_of_bulk + 1 } else { 0 };
                     small.or(first)
                 };
@@ -1789,9 +1800,21 @@ pub fn serve(opts: ServeOpts) -> ! {
                             if let Some(t) = txs.get_mut(&id) {
                                 t.used = Instant::now();
                             }
-                            sql_running = Some(Running { db, text, stmt, prep: None, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: Some(id), skip: None });
+                            sql_running = Some(Running { db, text, stmt, prep: None, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), log: TxLog::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: Some(id), skip: None });
                         }
-                        (Stmt::Commit, Some(id)) => match txs.remove(&id) {
+                        (Stmt::Commit, Some(id)) => {
+                        // (Its look at what it read must not wait for the disk
+                        // here: then as a long one.)
+                        let now_cat = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
+                        let found = match txs.get(&id).map(|t| without_disk(|| t.conflict(&rd, current, now_cat.as_deref()))) {
+                            Some(None) => {
+                                let i = turn_for_disk(sql_queue.iter().map(|q| &q.5), opts.conn);
+                                sql_queue.insert(i, (db, text, stmt, None, reply, SqlOpts { on_disk: true, ..opts }));
+                                continue;
+                            }
+                            found => found.flatten().flatten(),
+                        };
+                        match txs.remove(&id) {
                             None => {
                                 let _ = reply.send(tx_lost(&mut tx_dropped, id));
                             }
@@ -1800,8 +1823,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 // so it starts only then): check what the transaction's
                                 // writes read is still so, then write it all as one entry.
                                 relook = true;
-                                let now_cat = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
-                                match t.conflict(&rd, current, now_cat.as_deref()) {
+                                match found {
                                     Some(why) => {
                                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"conflict\",\"detail\":\"{}\"}}", esc(&why)));
                                     }
@@ -1811,12 +1833,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                                             let _ = reply.send(outcome_json(&exec::Outcome::default(), None));
                                         } else {
                                             // Proposed by the statement path below, like any batch.
-                                            sql_running = Some(Running { db, text, stmt: Stmt::Commit, prep: None, next_row: 0, batch: b, out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts: SqlOpts { conn: opts.conn, ..SqlOpts::default() }, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
+                                            sql_running = Some(Running { db, text, stmt: Stmt::Commit, prep: None, next_row: 0, batch: b, out: exec::Outcome::default(), log: TxLog::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts: SqlOpts { conn: opts.conn, ..SqlOpts::default() }, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
                                         }
                                     }
                                 }
                             }
-                        },
+                        }
+                        }
                         (Stmt::Begin | Stmt::Commit | Stmt::Rollback, None) => {
                             let _ = reply.send(outcome_json(&exec::Outcome::default(), None));
                         }
@@ -1837,7 +1860,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 }
                                 t.writes_as(&opts, &stmt, cat, &db);
                             }
-                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
+                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), log: TxLog::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
                         }
                     }
                 }
@@ -1988,7 +2011,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // (review of 56dc6bc: an overflow in SUBSTRING killed a thread).
                 let trial = r.back.is_none() && matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) && !looked(true, || nadb_sql::query::is_point_write(&r.stmt, cat, &session));
                 let most = if trial && tried_here(&r.stmt, cat, &r.opts, &session) { TRIAL_ROWS } else { usize::MAX };
-                let step: Result<bool, String> = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_store::cpu::within(most, || {
+                // Nor may it wait for the disk here: with all others the
+                // heartbeats would wait too, and the messages of the peers.
+                let here = r.back.is_none() && !r.opts.on_disk && matches!(r.stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_));
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_the_loop(here, || nadb_store::cpu::within(most, || {
                 let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &*t.batch).unwrap_or(&empty_batch);
                 let rd = TxReader { base: &rd, batch: tb, reserved: &ai_reserved, log: note.then_some(&tx_log) };
                 if let Some((res, log, s)) = r.back.take() {
@@ -2070,10 +2096,23 @@ pub fn serve(opts: ServeOpts) -> ! {
                         true
                     }),
                 }
-                }))) {
+                }))));
+                // (For the line about a slow turn: never its values.)
+                let took = budget.elapsed();
+                if took >= Duration::from_millis(5) && longest.as_ref().is_none_or(|l| l.0 < took) {
+                    longest = Some((took, kind_and_table(&r.stmt)));
+                }
+                let step: Result<bool, String> = match done {
                     Ok(x) => x,
                     Err(p) if p.downcast_ref::<&str>() == Some(&nadb_store::cpu::TOO_LONG) => {
                         sql_queue.push_front((r.db, r.text, r.stmt, None, r.reply, SqlOpts { long: true, ..r.opts }));
+                        continue;
+                    }
+                    // From its start, on a thread. (Rows of an INSERT that were
+                    // prepared, or in place already, are made again.)
+                    Err(p) if p.downcast_ref::<&str>() == Some(&nadb_store::cpu::WOULD_WAIT) => {
+                        let i = turn_for_disk(sql_queue.iter().map(|q| &q.5), r.opts.conn);
+                        sql_queue.insert(i, (r.db, r.text, r.stmt, None, r.reply, SqlOpts { on_disk: true, ..r.opts }));
                         continue;
                     }
                     Err(p) => Err(panic_detail(p)),
@@ -2164,7 +2203,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         } else {
                             // (An ALTER waits for the table, as MySQL's.)
                             let since = r.opts.waits_from(matches!(r.stmt, Stmt::AlterTable(_)));
-                            waiting.push(Waiting { db: r.db, text: r.text, stmt: r.stmt, reply: r.reply, opts: SqlOpts { woken: false, tries: 0, waits_since: Some(since), ..r.opts }, behind: blockers(&txs, &want, r.tx), want, altering: false });
+                            waiting.push(Waiting { db: r.db, text: r.text, stmt: r.stmt, reply: r.reply, opts: SqlOpts { woken: false, on_disk: false, tries: 0, waits_since: Some(since), ..r.opts }, behind: blockers(&txs, &want, r.tx), want, altering: false });
                         }
                     }
                     Err(e) if held && matches!(r.stmt, Stmt::Commit) => {
@@ -2172,7 +2211,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     Err(_) if held && waiting.len() < QUERIES_WAITING => {
                         let since = r.opts.waits_from(true);
-                        waiting.push(Waiting { db: r.db, text: r.text, stmt: r.stmt, reply: r.reply, opts: SqlOpts { woken: false, tries: 0, waits_since: Some(since), ..r.opts }, behind: Vec::new(), want, altering: true });
+                        waiting.push(Waiting { db: r.db, text: r.text, stmt: r.stmt, reply: r.reply, opts: SqlOpts { woken: false, on_disk: false, tries: 0, waits_since: Some(since), ..r.opts }, behind: Vec::new(), want, altering: true });
                     }
                     Err(e) => {
                         // What it said before it failed goes with it, as MySQL's
@@ -2182,10 +2221,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"{}{}}}", esc(&e), r.ctx.more.id_after().map(|n| format!(",\"said_id\":{}", n)).unwrap_or_default(), crate::warnings::json(&said)), &mut deferred, &mut proving);
                     }
                     Ok(false) => {
-                        if let Some(t) = r.tx.and_then(|id| txs.get_mut(&id)) {
-                            t.log.absorb(tx_log.take());
+                        if r.tx.is_some() {
+                            r.log.absorb(tx_log.take());
                         }
-                        if r.tx.is_some() && tx_held(&txs) > crate::answer::budget() {
+                        if r.tx.is_some() && tx_held(&txs) + r.log.bytes > crate::answer::budget() {
                             // What it read is past the budget: the transaction goes.
                             txs.remove(&r.tx.unwrap());
                             answer(&r.reply, tx_too_large(), &mut deferred, &mut proving);
@@ -2193,7 +2232,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             sql_running = Some(r); // more slices next turn
                         }
                     }
-                    Ok(true) if r.tx.is_some() && tx_over_budget(&txs, r.tx.unwrap(), &r.batch, tx_log.borrow().bytes) => {
+                    Ok(true) if r.tx.is_some() && tx_over_budget(&txs, r.tx.unwrap(), &r.batch, r.log.bytes + tx_log.borrow().bytes) => {
                         // The statement is undone; the transaction stays open.
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"Multi-statement transaction required more than {} MiB of storage (open transactions of this node together); COMMIT sooner or write less in one transaction\"}}", crate::answer::budget() >> 20), &mut deferred, &mut proving);
                     }
@@ -2208,6 +2247,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 }
                             }
                             t.absorb(std::mem::take(&mut r.batch.changes));
+                            t.log.absorb(std::mem::take(&mut r.log));
                             t.log.absorb(tx_log.take());
                             t.locks.absorb(want);
                             t.used = Instant::now();
@@ -4222,6 +4262,37 @@ fn searches_beside(st: &Stmt, opts: &SqlOpts, cat: Option<&Catalog>, db: &str) -
     opts.tries < SEARCH_TRIES && opts.temp().is_none() && !st.is_ddl() && !st.of_temporary() && cat.is_some_and(|c| on_a_thread(st, c, opts, &opts.session(db)))
 }
 
+/// `work` of a statement on the loop: with `here` it does not wait for the disk.
+fn on_the_loop<T>(here: bool, work: impl FnOnce() -> T) -> T {
+    if here { nadb_store::cpu::no_wait(work) } else { work() }
+}
+
+/// Where in the queue a statement goes that must wait for the disk: behind
+/// those that do already (only `SEARCHES` do so at once, and in front of
+/// them the newest always went first: one waited for 20 s), but before
+/// what its connection sent after it.
+fn turn_for_disk<'a>(queue: impl Iterator<Item = &'a SqlOpts>, conn: u64) -> usize {
+    let mut at = 0;
+    for (i, o) in queue.enumerate() {
+        if o.conn == conn {
+            break;
+        }
+        if o.on_disk {
+            at = i + 1;
+        }
+    }
+    at
+}
+
+/// None: it would have to wait for the disk.
+fn without_disk<T>(work: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_store::cpu::no_wait(work))) {
+        Ok(x) => Some(x),
+        Err(p) if p.downcast_ref::<&str>() == Some(&nadb_store::cpu::WOULD_WAIT) => None,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
 /// Rows that a write of one table may read here, on the loop. Only one that
 /// reads more goes to a thread: another write may take its row meanwhile, and
 /// then it looks again (32 workers of a queue: P273).
@@ -4229,6 +4300,24 @@ const TRIAL_ROWS: usize = 512;
 
 fn tried_here(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> bool {
     !opts.long && opts.temp().is_none() && looked(false, || nadb_sql::query::is_plain_write(st, cat, session))
+}
+
+/// What the log says of a statement: its kind and table, never its values.
+fn kind_and_table(st: &Stmt) -> String {
+    let of = |kind: &str, t: Option<&nadb_sql::ast::TableRef>| match t {
+        Some(t) if t.sub.is_none() => format!("{} of {}", kind, t.name),
+        _ => kind.to_string(),
+    };
+    match st {
+        Stmt::Insert(i) => format!("{} into {}", if i.replace { "REPLACE" } else { "INSERT" }, i.table),
+        Stmt::Update(u) => of("UPDATE", Some(&u.table)),
+        Stmt::Delete(d) => of("DELETE", Some(&d.table)),
+        Stmt::Select(s) => of("locking SELECT", s.from.as_ref()),
+        Stmt::Commit => "COMMIT".into(),
+        Stmt::AlterTable(a) => format!("ALTER TABLE of {}", a.name),
+        st if st.is_ddl() => "a change of tables".into(),
+        _ => "another statement".into(),
+    }
 }
 
 /// CLOCK_BOOTTIME in µs: monotonic, and counting while suspended.
@@ -4307,13 +4396,16 @@ fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> b
         Stmt::AlterStep => true,
         _ => false,
     };
+    if opts.on_disk && matches!(st, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) {
+        return true;
+    }
     looks && !looked(true, || nadb_sql::query::is_point_write(st, cat, session)) && !tried_here(st, cat, opts, session)
 }
 
 /// Is this the COMMIT of a transaction that wrote, and read so much that a
-/// second look at it takes more than a few milliseconds?
+/// second look at it takes more than a few milliseconds, or waits for the disk?
 fn long_commit(st: &Stmt, opts: &SqlOpts, txs: &HashMap<u64, Tx>) -> bool {
-    matches!(st, Stmt::Commit) && opts.tx.and_then(|id| txs.get(&id)).is_some_and(|t| t.wrote && t.log.long())
+    matches!(st, Stmt::Commit) && opts.tx.and_then(|id| txs.get(&id)).is_some_and(|t| t.wrote && (opts.on_disk || t.log.long()))
 }
 
 struct StoreReader<'a> {
@@ -4407,6 +4499,9 @@ struct Running {
     next_row: usize,
     batch: Batch,
     out: exec::Outcome,
+    /// What its slices read so far, for its transaction once it is done. (It
+    /// may have to begin anew, and then reads other values.)
+    log: TxLog,
     ctx: Ctx,
     reply: crate::answer::Reply,
     tx: Option<u64>,
@@ -4567,6 +4662,8 @@ pub(crate) struct SqlOpts {
     woken: bool,
     /// It read more rows than a write may here (`tried_here`).
     long: bool,
+    /// It has to wait for the disk (`no_wait`): not on the loop.
+    on_disk: bool,
     /// It looked for its rows on a thread this often, and they changed.
     tries: u8,
     /// A SELECT of the client's: how long it may run (max_execution_time).
@@ -5829,6 +5926,37 @@ mod display_tests {
 #[cfg(test)]
 mod count_tests {
     use super::*;
+
+    /// A statement that would wait for the disk on the loop runs on a thread,
+    /// whatever it is, and so does the look of a COMMIT; those that wait for
+    /// a thread keep their order, and each connection its own.
+    #[test]
+    fn what_waits_for_the_disk_leaves_the_loop() {
+        struct Nothing;
+        impl Reader for Nothing {
+            fn get(&self, _: &[u8]) -> Option<Vec<u8>> { None }
+            fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> { vec![] }
+        }
+        let cat = Catalog::load(&Nothing).unwrap();
+        let parsed = |sql: &str| nadb_sql::parse_script(sql).unwrap().remove(0).stmt;
+        let (here, disk) = (SqlOpts::default(), SqlOpts { on_disk: true, ..Default::default() });
+        for sql in ["INSERT INTO t VALUES (1), (2)", "UPDATE t SET a = 1 WHERE id = 1", "DELETE FROM t WHERE id = 1"] {
+            let st = parsed(sql);
+            assert!(on_a_thread(&st, &cat, &disk, &disk.session("d")), "{sql}");
+            assert!(searches_beside(&st, &disk, Some(&cat), "d"), "{sql}");
+        }
+        let st = parsed("INSERT INTO t VALUES (1), (2)");
+        assert!(!on_a_thread(&st, &cat, &here, &here.session("d")));
+        assert_eq!(kind_and_table(&st), "INSERT into t");
+        assert!(without_disk(|| 1) == Some(1) && without_disk(|| std::panic::resume_unwind(Box::new(nadb_store::cpu::WOULD_WAIT))).is_none_or(|()| false));
+
+        let q = |l: &[(u64, bool)]| l.iter().map(|&(conn, on_disk)| SqlOpts { conn, on_disk, ..Default::default() }).collect::<Vec<_>>();
+        let at = |l: &[(u64, bool)], conn| turn_for_disk(q(l).iter(), conn);
+        assert_eq!(at(&[], 9), 0);
+        assert_eq!(at(&[(1, false), (2, false)], 9), 0);
+        assert_eq!(at(&[(1, true), (2, false), (3, true), (4, false)], 9), 3);
+        assert_eq!(at(&[(1, true), (9, false), (3, true)], 9), 1);
+    }
 
     #[test]
     fn a_look_that_fails_gives_the_careful_answer() {
