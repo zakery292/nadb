@@ -856,7 +856,7 @@ A column whose name begins with `@` is still taken for a variable and read as NU
 
 Measured beside MySQL 9.7.4 on 31 December 2026 with 397,290 random statements (`compare.js`,
 part `params`): 2,642 differ, 2,006 of them only in the type of a column. The list below was
-made beside an older MySQL; the other 636 are being sorted, and it will follow. Not the same:
+made beside an older MySQL. Not the same:
 
 - `? / 3` shows more true digits (MySQL cuts at the 9th), `ROUND(x, ?)` no zeros at the
   end. `CASE`, `IF`, `NULLIF` with a parameter beside a DECIMAL: the column has the digits of the
@@ -1015,7 +1015,8 @@ views, `GROUP BY`, writes, row locks. 366,379 statements (seed 1, 220 seconds):
 | Answered differently, not looked at yet | 803 |
 | Answered differently, and either answer is allowed | 714 |
 
-The 803 are being sorted. Some are changes of MySQL itself: it no longer has `MD5()`, for example, and nadb does.
+Of 644 such differences from the parts that had any, two in three are changes of MySQL itself since 8.0
+([sorted](known-faults.md#other-differences)).
 
 ## CHAR rows of an older version
 

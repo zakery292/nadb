@@ -103,6 +103,12 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Differences from MySQL that an application can meet are listed with their proof** in [compat/receipts](../compat/receipts/README.md),
   beside the answers of MySQL 9.7.4. Rare ones are not listed one by one: dates with a day of zero, texts that are no date, comparisons
   of unlike types. In such statements a DELETE can remove rows that MySQL keeps ([how many, and examples](unusual-statements.md)).
+- **Random statements answered otherwise than by MySQL 9.7.4, sorted on 31 December 2026** (`compat/compare.js`, 28 parts, 644 differences
+  that were in no list). In 427 nadb answers as MySQL 8.0.46 did and MySQL has changed since; in 158 both versions of MySQL agree against nadb;
+  52 are between the two, and 7 come from the test. What changes data is mostly a statement that MySQL refuses and nadb carries out: a joined `UPDATE` that reads
+  its own target in a subquery (1093 in MySQL), and in strict mode a condition that mixes dates and numbers in one `COALESCE`, `IF` or `CASE` (1292). What a program
+  can notice of the changes in MySQL: it has no `MD5()` any more (nadb has), `YEAR()` is typed YEAR and not INT, a foreign key wants a unique parent key (6125),
+  `INSTR` finds é for E by the collation, and some warnings have other numbers or words. None of it is repaired for 0.1.4.
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
   without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. In work; see
