@@ -254,6 +254,13 @@ to go first.
    one step (a rename), and restarts the service: a clean stop, then a start.
 4. It waits until the node answers, has caught up, votes, and has stayed so for three seconds. Then it says so, and who is next.
 
+**After it.** The upgrade is over then, and the database is in use. A new version may still have to read the files of the
+old one once, to be faster with them (doc 07, "One block for a row, not two"). The node does that by itself beside normal use:
+it changes no data, gives way to queries, and goes on after a restart. At a terminal the command shows
+a bar of how far this node is; Ctrl+C stops the bar, not the work. In a script, or with `--yes`, it says so in
+one line and ends. `nadb status` has a line for each node that is still at it, the metrics have `nadb_step_*`, and if it
+stands still or something could not be done, all of them say so. The next node need not wait for it.
+
 **How long writes wait.** Not at all for a node that does not lead, but for the moment in which a client
 that was connected to it connects anew. The Peacekeeper gives up the lead as it
 stops, so that another can be elected at once; the command says after how long that
@@ -264,6 +271,7 @@ writes all the time).
 |---|---|
 | `--version X` | that release, not the newest |
 | `--file FILE` | a machine without internet: the file, brought by hand. With `SHA256SUMS` beside it it is compared; without, the command says that it was not |
+| `--yes` | nobody looks: no bar at the end |
 | `--from URL` | releases from a mirror with the layout of GitHub's (`URL/latest`, `URL/download/vX/FILE`), https only |
 | `--service NAME` | the systemd service, if it is not `nadb` |
 | `--user-service NAME` | the same for a service of this user (`systemctl --user`) |

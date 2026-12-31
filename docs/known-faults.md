@@ -81,6 +81,8 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 
 Jepsen's tests are run by us; this is not a review by the Jepsen company. The records will be
 attached to each release.
+- **A gap in a check, not a fault seen:** `scripts/power-mutants.sh` plants "a start does not sync the names it read" in the
+  store, and the power cut tests do not notice it (300 seeds, 31 December 2026). The sync itself is there.
 
 ## Open: SQL and restore
 

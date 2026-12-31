@@ -256,6 +256,38 @@ unpacked), read 1.1 s, checksum 2.6 s, unpack 4.2 s; the new sum takes
 written before keep their codec byte and sum and are read as they are; a
 merge rewrites them. An older binary cannot read the new blocks.
 
+## One block for a row, not two
+
+The index of a table has the first key and version of each block. A read
+wants the newest version it may see; where a block begins with the wanted
+key, a newer version may be the last record of the block before, so both were
+read. Rows of 20 to 64 KB have a block each: every read of one was two.
+
+One bit for each block now says that the block before it ends with ANOTHER
+key (`apart.rs`). Only then the read goes straight to the block. A bit that is
+not set, or not there, says nothing, and both are read: a guess would give an
+old row.
+
+- **New files** have the bits behind the last entry of the index, under the
+  table's checksum. nadb 0.1.2 reads as many entries as the index says and
+  steps over the rest, so the format has the same number and going back works.
+- **Files from before** may stay for months. After a start the node reads each
+  of them once, one after the other, on a thread of low priority, and writes
+  the bits into `000123.apart` beside `000123.sst`: with the table's number, a
+  copy of its footer (which has the checksum of its index, filter and last
+  key) and a checksum. A file that does not fit or is damaged is as none.
+  0.1.2 looks at no such name. It is removed with its table, and at a start if
+  the table is gone.
+- It gives way: 256 KB, then a rest of nine times as long as that took, and
+  three times that while others read. On a disk that takes 25 ms for each read
+  the slowest small read got about 15 ms slower (it may wait for one such
+  piece), the 99th percentile and writes did not change; 467 MB took 12 s on
+  a quick disk, and would take about 40 minutes on that slow and busy one.
+- A copy for another node and a backup are rows, not files: the bits never
+  travel.
+
+The log, `nadb status` and `nadb_step_*` in the metrics say how far it is.
+
 ## Stretches without a live row
 
 A delete leaves a marker until a compaction, and so does an index entry of a

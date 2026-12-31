@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -66,6 +66,8 @@ pub struct Service {
 
 pub struct Ask {
     pub check: bool,
+    /// Nobody looks: no bar at the end.
+    pub yes: bool,
     pub version: Option<String>,
     pub file: Option<String>,
     pub from: Option<String>,
@@ -665,6 +667,34 @@ fn newest(web: &Web, base: &str) -> Result<Version, String> {
 // ---------- the work ----------
 
 pub fn run(ask: &Ask) -> Result<(), String> {
+    if let Some(node) = upgrade(ask)? {
+        // (The lock is free and the fetched file gone: the upgrade is over.)
+        beside(ask, &node);
+    }
+    Ok(())
+}
+
+/// What the new version still does with the files of the old one: said, and
+/// shown to a person at a terminal. No outcome of it is one of the upgrade.
+fn beside(ask: &Ask, node: &Node) {
+    let addr = node.me.client_addr();
+    let Ok(s) = crate::request_wait(&addr, "STATUS", Duration::from_secs(5)) else { return };
+    let lines: Vec<String> = crate::steps::read(&s).iter().filter_map(|s| s.line()).collect();
+    if lines.is_empty() {
+        return;
+    }
+    tell!("\nThis node is upgraded, and the database is in use. Beside that, the node now reads its older files once, to be faster with them. It changes no data, gives way to queries, and goes on after a restart.");
+    if ask.yes || !std::io::stdout().is_terminal() {
+        tell!("{}. nadb status shows how far it is.", lines.join(". "));
+        return;
+    }
+    tell!("Nothing has to wait for it: go on with the next node, or stop this display with Ctrl+C. That stops only the display, not the work.\n");
+    let end = crate::steps::show(&addr, crate::check::on_stop(), &mut std::io::stdout());
+    tell!("{}", end);
+}
+
+/// The node, once it runs what was asked for.
+fn upgrade(ask: &Ask) -> Result<Option<Node>, String> {
     if ask.file.is_some() && (ask.version.is_some() || ask.from.is_some()) {
         return Err("--file is the new program itself: without --version and --from".into());
     }
@@ -698,7 +728,7 @@ pub fn run(ask: &Ask) -> Result<(), String> {
     }
     if to == old.version {
         tell!("This node runs {} already: nothing to do here.{}", to, if silent(&to) { String::new() } else { next(&node, &seen, &to) });
-        return Ok(());
+        return Ok((!ask.check).then_some(node));
     }
     if silent(&to) {
         return Err(format!("nadb {} does not tell the other nodes which version it is, so whose turn it is could not be seen. Upgrade to a later one. Nothing was changed", to));
@@ -709,7 +739,7 @@ pub fn run(ask: &Ask) -> Result<(), String> {
     if ask.check {
         let what = [("--version", &ask.version), ("--file", &ask.file), ("--from", &ask.from)].into_iter().filter_map(|(n, v)| Some(format!(" {} {}", n, v.as_ref()?))).collect::<String>();
         tell!("An upgrade of this node is possible now: {} upgrade{}{}", if s.user { "nadb" } else { "sudo nadb" }, s.option(), what);
-        return Ok(());
+        return Ok(None);
     }
     let new = match (new.take(), &web, &stage) {
         (Some(n), ..) => n,
@@ -727,7 +757,7 @@ pub fn run(ask: &Ask) -> Result<(), String> {
     change(s, &node, &old, &new, &seen)?;
     let seen = node.look();
     tell!("\n{}All is well: node {} runs nadb {}, has caught up and votes.{}", table(&node, &seen, &to, &to), node.me.id, to, next(&node, &seen, &to));
-    Ok(())
+    Ok(Some(node))
 }
 
 /// Who is to go now.

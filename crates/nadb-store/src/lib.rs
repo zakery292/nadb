@@ -17,11 +17,13 @@
 //! (newer level-0 tables newer than older ones), which are newer than those in
 //! level 1, and so on down. Reads rely on it to stop at the first hit.
 
+pub mod apart;
 pub mod cache;
 pub mod cpu;
 pub mod disk;
 mod gaps;
 mod mem;
+pub mod steps;
 pub mod still;
 mod table;
 pub mod threads;
@@ -38,7 +40,7 @@ use std::sync::{Arc, Mutex};
 pub use mem::Mem;
 pub use table::{order, stop_with, Rec, Table, Version, BLOCKS_READ, BLOCK_BYTES_READ};
 use still::Still;
-use table::{fnv64, open_table, table_name, table_path, write_table, write_tables, LevelIter};
+use table::{fnv64, open_table, table_name, write_table, write_tables, LevelIter};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -1450,6 +1452,8 @@ impl Store {
             None => s.write_manifest()?,
         }
         let named: Vec<u64> = s.l0.iter().chain(s.levels.iter().flatten()).map(|t| t.id).collect();
+        // (What is beside a table that is gone goes too.)
+        let beside: Vec<String> = s.all_tables().map(|t| apart::name(t.id)).collect();
         // A table the manifest does not name is a leftover of a crash (it was
         // written, and the manifest was not yet; the log has its rows). But
         // if it is the manifest that is wrong, it may be all there is: it
@@ -1459,6 +1463,8 @@ impl Store {
             let name = ent?.file_name().to_string_lossy().into_owned();
             if name.ends_with(".tmp") {
                 disk::remove_file(&dir.join(&name))?; // (never finished)
+            } else if name.ends_with(apart::ENDING) && !beside.contains(&name) {
+                disk::remove_file(&dir.join(&name))?;
             } else if name.strip_suffix(".sst").and_then(|n| n.parse::<u64>().ok()).is_some_and(|id| !named.contains(&id)) {
                 aside.push(name);
             }
@@ -1520,6 +1526,12 @@ impl Store {
         let aside = self.aside && self.checkpoint > self.durable_ckpt;
         self.aside &= !aside;
         self.pending.push(Job::Manifest { seq: self.manifest_seq, bytes: self.manifest_bytes(), delete, aside, written: self.manifest_written.clone() });
+    }
+
+    /// The tables for `apart::work_out`, the lowest levels first: they are
+    /// rewritten last.
+    pub fn without_parts(&self) -> Vec<std::sync::Weak<Table>> {
+        self.levels.iter().rev().flatten().chain(&self.l0).filter(|t| !t.parts_known()).map(Arc::downgrade).collect()
     }
 
     pub fn dir(&self) -> &Path {
@@ -1769,7 +1781,7 @@ impl Store {
         match done {
             Done::Flushed { gen, id, applied, table } => {
                 if gen != self.gen {
-                    let _ = disk::remove_file(&table_path(&self.dir, id));
+                    let _ = apart::remove_table(&self.dir, id);
                     return Ok(());
                 }
                 if let Some(t) = table? {
@@ -1801,7 +1813,7 @@ impl Store {
                 };
                 if gen != self.gen || input_ids.is_empty() || !input_ids.iter().all(present) || target > self.levels.len() {
                     for t in &tables {
-                        let _ = disk::remove_file(&table_path(&self.dir, t.id));
+                        let _ = apart::remove_table(&self.dir, t.id);
                     }
                     self.schedule();
                     return Ok(());
@@ -2008,7 +2020,7 @@ impl Store {
         self.next_file.fetch_add(1, AtOrd::SeqCst);
         self.write_manifest()?;
         for id in removed {
-            let _ = disk::remove_file(&table_path(&self.dir, id));
+            let _ = apart::remove_table(&self.dir, id);
         }
         Ok(())
     }
@@ -2033,7 +2045,7 @@ fn install_manifest(dir: &Path, seq: u64, bytes: &[u8], delete: &[(u64, Marker)]
         }
     }
     for (id, marker) in delete {
-        if disk::remove_file(&table_path(dir, *id)).is_ok() {
+        if apart::remove_table(dir, *id).is_ok() {
             if let Some(m) = marker.upgrade() {
                 m.store(true, AtOrd::Release);
             }
