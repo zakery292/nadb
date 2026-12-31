@@ -212,6 +212,10 @@ sends one, and to match MySQL in all of them is not a goal. They are on [a page 
 - **`nadb upgrade` of 0.1.3 stops at a service that has its nodes from the environment** (`NADB_CLUSTER`): "the service names its nodes neither
   in a settings file nor with --cluster". Nothing is changed. The same holds for `NADB_KEY_FILE` and `NADB_TLS`: it does not see them. Write them as
   `--cluster`, `--key-file` and `--tls` in the service's command, restart the nodes one by one, then upgrade.
+- **Long reads held each other up while they waited for the disk.** A read past 512 rows needs one of a few places (the machine's CPUs less
+  one), and kept it while it waited: on two CPUs a slow disk let one long read run at a time. Now the place is free during the wait.
+  With a slowed disk, two CPUs and a load of our own: 3.8 statements a second before, 42.8 after. The price: beside 30 such reads a short read
+  takes longer, on two CPUs 2.3 ms instead of 0.8 (middle), on one CPU at worst 40 ms instead of 4 (the slowest 1 %).
 
 ## Fixed in 0.1.3
 
