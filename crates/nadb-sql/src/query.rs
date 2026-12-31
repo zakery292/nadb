@@ -6946,9 +6946,6 @@ pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
 }
 
 fn select_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, sink: Option<&mut dyn stream::Sink>) -> Result<ResultSet, String> {
-    if s.database.contains('.') {
-        return Err("database names containing a dot are not supported".into());
-    }
     ctx.more.session(s);
     let _digits = crate::rare::Digits::of(s);
     // A statement's WITH results live while its outermost SELECT runs.
@@ -10199,9 +10196,6 @@ fn answers(show: &Show) -> Option<&'static str> {
 }
 
 pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Result<ResultSet, String> {
-    if s.database.contains('.') {
-        return Err("database names containing a dot are not supported".into());
-    }
     // (That it may ask was checked: access.rs. What is listed is what it may see.)
     let sees = |full: &str| s.access.as_ref().is_none_or(|a| full.split_once('.').is_some_and(|(d, t)| a.sees(d, t)));
     let rights = |t: &TableDef, c: &str| match (&s.access, t.name.split_once('.')) {

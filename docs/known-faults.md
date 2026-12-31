@@ -204,12 +204,9 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
 
 ## Upgrading
 
-- **Quoted dotted table names change meaning after 0.1.3.** In 0.1.3, `` `archive.users` `` named table `users` in database
-  `archive`; after this repair it names one table called `archive.users` in the current database. Use `` `archive`.`users` `` for the old
-  table. Stored foreign keys from 0.1.3 retain their old target when a new node reads the catalog. Do not change tables while old and
-  new nodes run together. Database names containing a dot are refused; old tables in such databases are hidden because their flat
-  catalog keys can collide with a quoted dotted table in another database. Move them before upgrading. Views with dotted names are
-  also hidden or refused until their catalog keys record the name boundary.
+- **New database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.
+  Existing databases work as in 0.1.3 and share table names with the database before the dot, so `` `m.n`.`t` `` and `` `m`.`n.t` `` name the same table.
+  During the upgrade, quote both parts separately when writing to these tables, since a new node reads `` `n.t` `` as one table name in the current database.
 - **Do not use what was built from `main` on 29 December 2026 from 09:25 UTC until 0.1.0 was put there** (commits 1353653 to 2271498). It can
   delete rows that every other version and MySQL keep: `DELETE ... WHERE DATE(d) = 20240101101112` took every row of that day. The
   change that did it is taken out; it is in no release.

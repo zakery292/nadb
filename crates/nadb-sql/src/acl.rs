@@ -515,7 +515,6 @@ impl Access {
         Catalog {
             temporary: cat.temporary.clone(),
             tables: Arc::new(cat.tables.iter().filter(|(n, _)| sees(n)).map(|(n, t)| (n.clone(), t.clone())).collect()),
-            blocked_names: cat.blocked_names.clone(),
             create_sql: Arc::new(cat.create_sql.iter().filter(|(n, _)| sees(n)).map(|(n, t)| (n.clone(), t.clone())).collect()),
             views: Arc::new(cat.views.iter().filter(|(n, _)| sees(n)).map(|(n, t)| (n.clone(), t.clone())).collect()),
             unfinished: cat.unfinished.clone(),

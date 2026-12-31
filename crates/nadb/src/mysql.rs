@@ -2712,9 +2712,6 @@ impl Conn {
 
     /// May it make this database its own? Any right in it will do.
     fn may_use(&mut self, db: &str) -> Result<(), (u16, String)> {
-        if db.contains('.') {
-            return Err((1105, "database names containing a dot are not supported".into()));
-        }
         if self.open_login {
             return Ok(());
         }

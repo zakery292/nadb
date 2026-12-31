@@ -349,20 +349,12 @@ impl<'a> Parser<'a> {
         }
         self.ident()
     }
-    fn database_name(&mut self) -> R<String> {
-        let name = self.ident()?;
-        if name.contains('.') { return self.err("database names containing a dot are not supported"); }
-        Ok(name)
-    }
     /// `name` or `db`.`name` (kept as "db.name": the statement then
     /// names that database, whatever the session's is).
     fn table_name(&mut self) -> R<String> {
         let dotted_one_name = matches!(self.peek(), Tok::Quoted(n) if n.contains('.'));
         let n = self.table()?;
         if self.eat_sym(".") {
-            if n.contains('.') {
-                return self.err("database names containing a dot are not supported");
-            }
             return Ok(format!("{}.{}", n, self.table()?));
         }
         if dotted_one_name {
@@ -410,9 +402,6 @@ impl<'a> Parser<'a> {
         let mut db = None;
         let mut name = self.table()?;
         if self.eat_sym(".") {
-            if name.contains('.') {
-                return self.err("database names containing a dot are not supported");
-            }
             db = Some(name);
             name = self.table()?;
         }
@@ -1288,7 +1277,6 @@ impl<'a> Parser<'a> {
             let (mut db, mut name) = (None, self.ident()?);
             for _ in 0..2 {
                 if self.eat_sym(".") && !self.eat_sym("*") {
-                    if name.contains('.') { return self.err("database names containing a dot are not supported"); }
                     db = Some(std::mem::replace(&mut name, self.ident()?));
                 }
             }
@@ -1364,7 +1352,7 @@ impl<'a> Parser<'a> {
             return Ok(Show::Databases);
         }
         if self.eat_kw("TABLES") {
-            let db = if self.eat_kw("FROM") || self.eat_kw("IN") { Some(self.database_name()?) } else { None };
+            let db = if self.eat_kw("FROM") || self.eat_kw("IN") { Some(self.ident()?) } else { None };
             let like = like(self)?;
             return Ok(Show::Tables { db, like, full });
         }
@@ -1374,7 +1362,7 @@ impl<'a> Parser<'a> {
             }
             let mut table = self.table_ref(false)?;
             if self.eat_kw("FROM") || self.eat_kw("IN") {
-                table.db = Some(self.database_name()?);
+                table.db = Some(self.ident()?);
             }
             return Ok(Show::Columns { table, full });
         }
@@ -1386,7 +1374,7 @@ impl<'a> Parser<'a> {
                 self.expect_kw("NOT")?;
                 self.expect_kw("EXISTS")?;
             }
-            return Ok(Show::CreateDatabase { name: self.database_name()?, if_not_exists });
+            return Ok(Show::CreateDatabase { name: self.ident()?, if_not_exists });
         }
         if self.is_kw("CREATE") && self.is_kw_at(1, "VIEW") {
             self.bump();
@@ -1404,7 +1392,7 @@ impl<'a> Parser<'a> {
             }
             let mut table = self.table_ref(false)?;
             if self.eat_kw("FROM") || self.eat_kw("IN") {
-                table.db = Some(self.database_name()?);
+                table.db = Some(self.ident()?);
             }
             return Ok(Show::Index(table));
         }
@@ -1497,9 +1485,7 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
-            let name = self.table()?;
-            if name.contains('.') { return self.err("database names containing a dot are not supported"); }
-            Stmt::DropDatabase { name, if_exists }
+            Stmt::DropDatabase { name: self.table()?, if_exists }
         } else if self.is_kw("ALTER") && self.is_kw_at(1, "TABLE") {
             let at = self.p;
             self.bump();
@@ -1576,8 +1562,7 @@ impl<'a> Parser<'a> {
             Stmt::Rollback
         } else if self.is_kw("USE") {
             self.bump();
-            let db = self.database_name()?;
-            Stmt::Use(db)
+            Stmt::Use(self.ident()?)
         } else {
             let w = match self.peek() {
                 Tok::Word(w) => w.to_ascii_uppercase(),
@@ -1633,10 +1618,7 @@ impl<'a> Parser<'a> {
         let mut tables = Vec::new();
         loop {
             let first = self.ident()?;
-            let (db, name) = if self.eat_sym(".") {
-                if first.contains('.') { return self.err("database names containing a dot are not supported"); }
-                (Some(first), self.ident()?)
-            } else { (None, first) };
+            let (db, name) = if self.eat_sym(".") { (Some(first), self.ident()?) } else { (None, first) };
             tables.push(TableRef { db, name, alias: None, sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() });
             if !self.eat_sym(",") {
                 break;
@@ -1697,7 +1679,7 @@ impl<'a> Parser<'a> {
     /// `SHOW TABLE STATUS [FROM db] [LIKE 'x' | WHERE ...]`.
     fn table_status(&mut self) -> R<crate::showstatus::TableStatus> {
         (0..3).for_each(|_| { self.bump(); });
-        let db = if self.eat_kw("FROM") || self.eat_kw("IN") { Some(self.database_name()?) } else { None };
+        let db = if self.eat_kw("FROM") || self.eat_kw("IN") { Some(self.ident()?) } else { None };
         let like = if self.eat_kw("LIKE") { Some(self.string()?) } else { None };
         let mut cond = None;
         if like.is_none() && self.eat_kw("WHERE") {

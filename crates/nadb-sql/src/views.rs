@@ -795,9 +795,6 @@ pub fn needs(reads: &[&TableRef], cat: &Catalog, s: &Session) -> Vec<Need> {
 /// CREATE [OR REPLACE] VIEW, ALTER VIEW.
 pub fn create(cv: &CreateView, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let name = crate::exec::qualify(s, &cv.name);
-    if name.matches('.').count() > 1 || cat.blocked_names.contains(&name) {
-        return Err("view names containing a dot are not supported".into());
-    }
     if cat.get(&name).is_some() {
         return Err(if cv.replace { format!("'{}' is not VIEW", name) } else { format!("table {} already exists", name) });
     }
@@ -906,7 +903,7 @@ pub fn drop(names: &[String], if_exists: bool, cat: &Catalog, ctx: &Ctx, s: &Ses
 }
 
 /// Load every view of the catalog.
-pub fn load(rd: &dyn Reader, blocked: &mut std::collections::BTreeSet<String>) -> Result<BTreeMap<String, Arc<View>>, String> {
+pub fn load(rd: &dyn Reader) -> Result<BTreeMap<String, Arc<View>>, String> {
     let start = view_key("");
     let end = crate::catalog::prefix_end(&start);
     let (mut out, mut from) = (BTreeMap::new(), start.clone());
@@ -914,10 +911,6 @@ pub fn load(rd: &dyn Reader, blocked: &mut std::collections::BTreeSet<String>) -
         let page = rd.scan(&from, &end, 1000);
         for (k, v) in &page {
             let name = String::from_utf8_lossy(&k[start.len()..]).into_owned();
-            if name.matches('.').count() > 1 {
-                blocked.insert(name);
-                continue;
-            }
             out.insert(name.clone(), Arc::new(View::decode(&name, v)?));
         }
         match page.last() {

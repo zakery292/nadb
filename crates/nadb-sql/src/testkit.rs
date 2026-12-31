@@ -283,40 +283,58 @@ mod dotted_table_tests {
     }
 
     #[test]
-    fn legacy_dotted_database_cannot_be_reached_or_overwritten_from_another_database() {
+    fn legacy_dotted_keys_load_even_when_the_create_text_lost_the_boundary() {
         let db = Db::new();
-        let mut entry = 1u32.to_be_bytes().to_vec();
-        entry.extend_from_slice(b"CREATE TABLE `t` (id INT PRIMARY KEY)");
-        db.put(crate::catalog::catalog_table_key("m.n.t"), entry);
+        // 0.1.3 rewrote the name to the last component on ALTER and CREATE INDEX.
+        for (id, name, sql) in [
+            (1u32, "m.n.alt", "CREATE TABLE `alt` (id INT PRIMARY KEY, extra INT)"),
+            (2, "m.n.idx", "CREATE TABLE `idx` (id INT PRIMARY KEY, v INT, KEY ix(v))"),
+            (3, "m.n.one", "CREATE TABLE `m.n.one` (id INT PRIMARY KEY)"),
+        ] {
+            let mut entry = id.to_be_bytes().to_vec();
+            entry.extend_from_slice(sql.as_bytes());
+            db.put(crate::catalog::catalog_table_key(name), entry);
+        }
+        let before = db.data();
+        assert_eq!(db.q("SHOW TABLES FROM m"), "n.alt, n.idx, n.one");
+        assert_eq!(db.data(), before);
+        db.ok("INSERT INTO m.`n.alt` VALUES (1,2)");
+        db.ok("CREATE VIEW m.`n.v` AS SELECT * FROM m.`n.alt`");
+        assert_eq!(db.q("SELECT extra FROM m.`n.v`"), "2");
+        assert!(db.q("SHOW INDEX FROM m.`n.idx`").contains("ix"));
+        assert!(db.err("CREATE TABLE m.`n.one` (id INT PRIMARY KEY)").contains("already exists"));
+    }
+
+    #[test]
+    fn legacy_view_reloads_with_a_dotted_database_in_its_select() {
+        let mut db = Db::new();
+        db.s.database = "my.db".into();
+        db.ok("CREATE TABLE t (id INT PRIMARY KEY)");
+        db.ok("INSERT INTO t VALUES (1)");
+        db.ok("CREATE VIEW ok.v AS SELECT * FROM `my.db`.t");
+        assert_eq!(db.q("SELECT * FROM ok.v"), "1");
+        assert_eq!(db.q("SHOW TABLES FROM `my.db`"), "t");
+        assert_eq!(db.q("SELECT * FROM t"), "1");
+    }
+
+    #[test]
+    fn references_grant_is_checked_on_the_dotted_parent_in_the_child_database() {
+        let db = Db::new();
         let cat = db.cat();
-        assert!(cat.blocked_names.contains("m.n.t"));
-        assert!(cat.get("m.n.t").is_none());
-        let mut s = db.s.clone();
-        s.database = "m".into();
-        assert!(db.ask("SELECT * FROM `n.t`", &s).starts_with("ERR"));
-        assert!(db.run_as("INSERT INTO `n.t` VALUES (1)", &s).is_err());
-        assert!(db.run_as("DROP TABLE `n.t`", &s).is_err());
-        assert!(db.run_as("CREATE TABLE `n.t` (id INT PRIMARY KEY)", &s).is_err());
-        let mut rights = s.clone();
-        rights.access = Some(std::sync::Arc::new(crate::acl::Access { grants: vec![("m".into(), "*".into(), vec!["SELECT".into()])], ..Default::default() }));
-        assert!(db.ask("SELECT * FROM `n.t`", &rights).starts_with("ERR"));
-        db.run_as("DROP DATABASE m", &s).unwrap();
-        assert!(crate::parse_in("USE `m.n`", "m").is_err());
-        assert!(crate::parse_in("SELECT * FROM `m.n`.`t`", "m").is_err());
-        assert!(crate::parse_in("SHOW TABLES FROM `m.n`", "m").is_err());
-        assert!(crate::parse_in("SHOW INDEX FROM t FROM `m.n`", "m").is_err());
-        assert!(db.get(&crate::catalog::catalog_table_key("m.n.t")).is_some());
-        db.put(crate::views::view_key("m.n.v"), vec![0]);
-        assert!(db.cat().blocked_names.contains("m.n.v"));
-        assert!(db.run_as("CREATE VIEW `n.v` AS SELECT 1 AS x", &s).is_err());
-        let clean = Db::new();
-        let mut m = clean.s.clone();
-        m.database = "m".into();
-        clean.run_as("CREATE TABLE `n.t` (id INT PRIMARY KEY)", &m).unwrap();
-        let mut dotted_db = clean.s.clone();
-        dotted_db.database = "m.n".into();
-        assert!(clean.ask("SELECT * FROM t", &dotted_db).starts_with("ERR database names"));
-        assert!(clean.run_as("INSERT INTO t VALUES (1)", &dotted_db).is_err());
+        let create = Db::stmt("CREATE TABLE other.child (id INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES `archive.users`(id))");
+        let alter = Db::stmt("ALTER TABLE other.child ADD FOREIGN KEY(p) REFERENCES `archive.users`(id)");
+        for (schema, table, allowed) in [("other", "archive.users", true), ("app", "archive.users", false), ("archive", "users", false)] {
+            let rights = crate::acl::Access {
+                grants: vec![
+                    ("other".into(), "child".into(), vec!["CREATE".into(), "ALTER".into()]),
+                    (schema.into(), table.into(), vec!["REFERENCES".into()]),
+                ],
+                ..Default::default()
+            };
+            for st in [&create, &alter] {
+                assert_eq!(crate::access::check(st, &cat, &cat.acl, &db.s, &rights).is_ok(), allowed);
+            }
+        }
     }
 
     #[test]

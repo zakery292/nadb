@@ -16,6 +16,10 @@ pub fn prefix(table: u32, index: u16) -> Vec<u8> {
     k
 }
 
+// 0.1.3 stored both `m`.`n.t` and `m.n`.`t` as m.n.t. ALTER (including
+// CREATE INDEX) could rewrite either definition as CREATE TABLE `t`.
+// A view stores its SELECT without its own name. The split is lost in
+// both cases, so load the flat key as is, even when it has several dots.
 pub fn catalog_table_key(name: &str) -> Vec<u8> {
     let mut k = prefix(0, 0);
     k.push(b'T');
@@ -668,9 +672,6 @@ pub fn count_range(t: &TableDef) -> (Vec<u8>, Vec<u8>) {
 #[derive(Default, Clone)]
 pub struct Catalog {
     pub tables: Arc<BTreeMap<String, Arc<TableDef>>>,
-    /// Old tables whose database name contains a dot collide with a quoted
-    /// dotted table in the database before it. Never expose or overwrite them.
-    pub blocked_names: Arc<std::collections::BTreeSet<String>>,
     /// The CREATE TABLE each table was made with (SHOW CREATE TABLE).
     pub create_sql: Arc<BTreeMap<String, String>>,
     pub views: Arc<BTreeMap<String, Arc<crate::views::View>>>,
@@ -713,10 +714,6 @@ impl Catalog {
                 }
                 let id = u32::from_be_bytes(v[..4].try_into().unwrap());
                 let raw = String::from_utf8_lossy(&v[4..]);
-                if name.matches('.').count() > 1 && !stored_in_first_database(&raw, &name) {
-                    Arc::make_mut(&mut cat.blocked_names).insert(name);
-                    continue;
-                }
                 let db = name.split_once('.').map_or("", |(db, _)| db);
                 let sql = crate::ddl::qualify_refs(&raw, db, true).map_err(|e| format!("catalog entry for {}: {}", name, e))?;
                 let parsed = crate::parse_script(&sql).map_err(|e| format!("catalog entry for {}: {}", name, e))?;
@@ -734,9 +731,7 @@ impl Catalog {
                 _ => break,
             }
         }
-        // A view key has no recorded database/name boundary either. Refuse
-        // ambiguous old keys before decoding their definition.
-        cat.views = Arc::new(crate::views::load(rd, Arc::make_mut(&mut cat.blocked_names))?);
+        cat.views = Arc::new(crate::views::load(rd)?);
         cat.acl = Arc::new(crate::acl::Acl::load(rd, &cat)?);
         Ok(cat)
     }
@@ -751,28 +746,5 @@ impl Catalog {
     /// Every table, temporary ones too.
     pub fn all(&self) -> impl Iterator<Item = &Arc<TableDef>> {
         self.temporary.values().chain(self.tables.values())
-    }
-}
-
-/// A flat catalog key cannot distinguish `m`.`n.t` from `m.n`.`t`.
-/// Only load a multi-dot key when its stored CREATE proves the former.
-fn stored_in_first_database(sql: &str, key: &str) -> bool {
-    use crate::lexer::Tok;
-    let Some((db, table)) = key.split_once('.') else { return false };
-    let Ok(toks) = crate::lexer::tokenize(sql) else { return false };
-    let Some(mut i) = toks.iter().position(|t| matches!(&t.tok, Tok::Word(w) if w.eq_ignore_ascii_case("TABLE"))) else { return false };
-    i += 1;
-    if matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("IF")) {
-        i += 3; // IF NOT EXISTS
-    }
-    let ident = |i: usize| match toks.get(i).map(|t| &t.tok) {
-        Some(Tok::Word(w) | Tok::Quoted(w)) => Some(w.as_str()),
-        _ => None,
-    };
-    let Some(first) = ident(i) else { return false };
-    if matches!(toks.get(i + 1).map(|t| &t.tok), Some(Tok::Sym("."))) {
-        first == db && ident(i + 2) == Some(table)
-    } else {
-        first == table
     }
 }

@@ -100,16 +100,19 @@ pub fn truncate(name: &str, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
     Ok((batch, Outcome::default()))
 }
 
-/// The full catalog name of a newly parsed foreign-key target. A marked name
-/// was one quoted identifier with a dot, and belongs to the child's database.
-pub(crate) fn ref_target(name: &str, child_db: &str) -> String {
+/// The parser marks a single quoted dotted parent. Both the REFERENCES
+/// grant and the stored constraint must resolve it in the child's database.
+pub(crate) fn ref_parts<'a>(name: &'a str, child_db: &'a str) -> (&'a str, &'a str) {
     if let Some(table) = name.strip_prefix('\u{2}') {
-        format!("{}.{}", child_db, table)
-    } else if name.contains('.') {
-        name.to_string()
+        (child_db, table)
     } else {
-        format!("{}.{}", child_db, name)
+        name.split_once('.').unwrap_or((child_db, name))
     }
+}
+
+pub(crate) fn ref_target(name: &str, child_db: &str) -> String {
+    let (db, table) = ref_parts(name, child_db);
+    format!("{}.{}", db, table)
 }
 
 /// Turn each REFERENCES target into `db`.`table` in stored CREATE text.
@@ -207,7 +210,7 @@ pub fn rename(pairs: &[(String, String)], cat: &Catalog, s: &Session) -> Result<
         if cat.views.contains_key(&f) {
             return Err(format!("RENAME TABLE of view {} is not supported yet: CREATE OR REPLACE the view under the new name and DROP VIEW the old", f));
         }
-        if state.contains_key(&t) || cat.views.contains_key(&t) || cat.blocked_names.contains(&t) {
+        if state.contains_key(&t) || cat.views.contains_key(&t) {
             return Err(format!("Table '{}' already exists", short_of(&t)));
         }
         let Some((id, sql)) = state.remove(&f) else {
@@ -248,9 +251,6 @@ pub fn rename(pairs: &[(String, String)], cat: &Catalog, s: &Session) -> Result<
 /// exist in nadb by having tables, so one with none drops nothing and is
 /// no error. Refused when a table elsewhere has a foreign key into it.
 pub fn drop_database(name: &str, cat: &Catalog, s: &Session) -> Result<(Batch, Outcome), String> {
-    if name.contains('.') {
-        return Err("database names containing a dot are not supported".into());
-    }
     if SYSTEM_DBS.iter().any(|d| d.eq_ignore_ascii_case(name)) {
         return Err(format!("Access denied for user to database '{}'", name));
     }

@@ -407,9 +407,6 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
 
 /// Execute one write statement. Returns the batch to replicate and the result.
 pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
-    if s.database.contains('.') {
-        return Err("database names containing a dot are not supported".into());
-    }
     if let Some(r) = crate::temporary::execute(stmt, sql, cat, rd, ctx, s) {
         return r;
     }
@@ -527,9 +524,6 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::CreateTable(ct) => {
             crate::alter::charsets(ct)?;
             let name = qualify(s, &ct.name);
-            if !ct.temporary && cat.blocked_names.contains(&name) {
-                return Err(format!("table {} belongs to an older database name with a dot and cannot be replaced", name));
-            }
             if !ct.temporary && (cat.get(&name).is_some() || cat.views.contains_key(&name)) {
                 if ct.if_not_exists {
                     ctx.more.note(1050, format!("Table '{}' already exists", ct.name.rsplit('.').next().unwrap_or("")));
@@ -1503,9 +1497,6 @@ fn create_like(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut 
 
 fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let name = qualify(s, &ct.name);
-    if !ct.temporary && cat.blocked_names.contains(&name) {
-        return Err(format!("table {} belongs to an older database name with a dot and cannot be replaced", name));
-    }
     if !ct.temporary && cat.get(&name).is_some() {
         if ct.if_not_exists {
             ctx.more.note(1050, format!("Table '{}' already exists", ct.name.rsplit('.').next().unwrap_or("")));
