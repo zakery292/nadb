@@ -3,6 +3,7 @@
 [![SQL and full tests](https://github.com/zakery292/nadb/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/zakery292/nadb/actions/workflows/check.yml?query=branch%3Amain)
 [![Jepsen](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml/badge.svg?branch=main)](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml?query=branch%3Amain)
 [![Nightly cluster tests](https://github.com/zakery292/nadb/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/zakery292/nadb/actions/workflows/tests.yml?query=branch%3Amain)
+[![Sequelize v6 MySQL parity, last measured 31 December 2026](docs/badges/sequelize.svg)](docs/sequelize-v6-integration.md)
 
 A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
 speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.3, experimental.
@@ -14,6 +15,8 @@ queries with their right answers, written by others. It is a general SQL suite a
 fails 62 of its statements too: 26 are SQLite's own SQL, and 36 join more than 61 tables. nadb fails the same ones; they are
 [listed](compat/public-suite-known.json) and not counted as wrong.
 Run it yourself: `scripts/public-suite.sh PORT`.
+
+The Sequelize badge is the dated result of its [first full comparison](docs/sequelize-v6-integration.md): tests that pass on MySQL 9.7.4 and also pass on nadb, out of all tests that pass on MySQL. Its nightly workflow is pending review.
 
 ## 1. Can I drop it in and replace MySQL?
 

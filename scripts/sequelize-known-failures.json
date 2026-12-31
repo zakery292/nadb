@@ -1,0 +1,426 @@
+{
+  "schema_version": 1,
+  "sequelize_commit": "cb7f99ad05de56137672ab95586359ff6ceba004",
+  "mysql_expected_total": 1815,
+  "known_nadb_failures": [
+    {
+      "id": "test/integration/associations/belongs-to.test.js\u0000[MYSQL] BelongsTo getAssociation supports schemas\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.archive.UserXYZs' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `archive.UserXYZs`"
+      }
+    },
+    {
+      "id": "test/integration/associations/belongs-to.test.js\u0000[MYSQL] BelongsTo getAssociation supports schemas when defining custom foreign key attribute #9029\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.archive.UserXYZs' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `archive.UserXYZs`"
+      }
+    },
+    {
+      "id": "test/integration/associations/has-many.test.js\u0000[MYSQL] HasMany get multiple supports schemas\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.work.Users' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `work.Users`"
+      }
+    },
+    {
+      "id": "test/integration/associations/has-one.test.js\u0000[MYSQL] HasOne getAssociation supports schemas\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.admin.Groups' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `admin.Groups`"
+      }
+    },
+    {
+      "id": "test/integration/data-types.test.js\u0000[MYSQL] DataTypes calls parse and bindParam for GEOMETRY\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "spatial types and functions are not supported yet by nadb. nadb has no spatial types: keep latitude and longitude as two DOUBLE or DECIMAL columns.",
+        "code": "ER_NOT_SUPPORTED_YET",
+        "sql": "CREATE TABLE IF NOT EXISTS `users` (`id` INTEGER NOT NULL auto_increment , `field` GEOMETRY, PRIMARY KEY (`id`)) ENGINE=InnoDB;"
+      }
+    },
+    {
+      "id": "test/integration/data-types.test.js\u0000[MYSQL] DataTypes should parse null GEOMETRY field\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "spatial types and functions are not supported yet by nadb. nadb has no spatial types: keep latitude and longitude as two DOUBLE or DECIMAL columns.",
+        "code": "ER_NOT_SUPPORTED_YET",
+        "sql": "CREATE TABLE IF NOT EXISTS `users` (`id` INTEGER NOT NULL auto_increment , `field` GEOMETRY, PRIMARY KEY (`id`)) ENGINE=InnoDB;"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should support an include with multiple different association types\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.AccUsers' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.AccUsers`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should support many levels of belongsTo\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.hs' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.hs`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should support ordering with only belongsTo includes\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.Items' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.Items`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should include attributes from through models\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.Products' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.Products`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should support a required belongsTo include\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.Groups' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.Groups`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should be possible to extend the on clause with a where option on a belongsTo include\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.Groups' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.Groups`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should be possible to extend the on clause with a where option on a belongsTo include\u00001",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.Groups' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.Groups`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should be possible to define a belongsTo include as required with child hasMany with limit\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.Groups' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.Groups`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should be possible to define a belongsTo include as required with child hasMany with limit and aliases\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.Groups' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.Groups`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should be possible to define a belongsTo include as required with child hasMany which is not required with limit\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.Groups' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.Groups`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should be possible to extend the on clause with a where option on a hasOne include\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.Users' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.Users`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should be possible to extend the on clause with a where option on a hasMany include with a through model\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.Products' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.Products`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should be possible to extend the on clause with a where option on nested includes\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.Users' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.Users`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should be possible to use limit and a where with a belongsTo include\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.Groups' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.Groups`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should be possible use limit, attributes and a where on a belongsTo with additional hasMany includes\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.AccUsers' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.AccUsers`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should be possible to use limit and a where on a hasMany with additional includes\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.AccUsers' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.AccUsers`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should be possible to use limit and a where on a hasMany with a through model with additional includes\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.AccUsers' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.AccUsers`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findAll should support including date fields, with the correct timezone\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.account.users' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `account.users`"
+      }
+    },
+    {
+      "id": "test/integration/include/schema.test.js\u0000[MYSQL] Includes with schemas findOne should work with schemas\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.hero.User' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `hero.User`"
+      }
+    },
+    {
+      "id": "test/integration/include/separate.test.js\u0000[MYSQL] Include separate should work with two schema models in a hasMany association\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.archive.Users' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `archive.Users`"
+      }
+    },
+    {
+      "id": "test/integration/model.test.js\u0000[MYSQL] Model constructor should allow the user to specify indexes in options\u00000",
+      "fingerprint": {
+        "name": "AssertionError",
+        "message": "expected 'BTREE' to equal 'FULLTEXT'",
+        "code": null,
+        "sql": null
+      }
+    },
+    {
+      "id": "test/integration/model.test.js\u0000[MYSQL] Model constructor descending indices (MySQL 8 specific) complains about missing support for descending indexes\u00000",
+      "fingerprint": {
+        "name": "AssertionError",
+        "message": "expected 'expect.fail()' to equal 'The storage engine for the table does…'",
+        "code": null,
+        "sql": null
+      }
+    },
+    {
+      "id": "test/integration/model.test.js\u0000[MYSQL] Model destroy supports table schema/prefix\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.prefix.Users' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `prefix.Users`"
+      }
+    },
+    {
+      "id": "test/integration/model/bulk-create.test.js\u0000[MYSQL] Model bulkCreate should support schemas\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.space1.Dummy' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `space1.Dummy`"
+      }
+    },
+    {
+      "id": "test/integration/model/sync.test.js\u0000[MYSQL] Model sync supports creating two identically named tables in different schemas\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.custom_schema.a' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `custom_schema.a`"
+      }
+    },
+    {
+      "id": "test/integration/query-interface.test.js\u0000[MYSQL] QueryInterface indexes works with schemas\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.schema.table' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `schema.table`"
+      }
+    },
+    {
+      "id": "test/integration/query-interface.test.js\u0000[MYSQL] QueryInterface renameColumn works with schemas\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.archive.Users' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `archive.Users`"
+      }
+    },
+    {
+      "id": "test/integration/query-interface.test.js\u0000[MYSQL] QueryInterface addColumn should work with schemas\u00000",
+      "fingerprint": {
+        "name": "Error",
+        "message": "No description found for \"users\" table. Check the table name and schema; remember, they _are_ case sensitive.",
+        "code": null,
+        "sql": null
+      }
+    },
+    {
+      "id": "test/integration/query-interface.test.js\u0000[MYSQL] QueryInterface constraints primary key should add, read & remove primary key constraint\u00000",
+      "fingerprint": {
+        "name": "AssertionError",
+        "message": "expected [ 'PRIMARY', 'PRIMARY', …(3) ] to not include 'PRIMARY'",
+        "code": null,
+        "sql": null
+      }
+    },
+    {
+      "id": "test/integration/query-interface/changeColumn.test.js\u0000[MYSQL] QueryInterface changeColumn should support schemas\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Unknown column 'currency' in 'users'",
+        "code": "ER_BAD_FIELD_ERROR",
+        "sql": "ALTER TABLE `archive.users` CHANGE `currency` `currency` FLOAT;"
+      }
+    },
+    {
+      "id": "test/integration/query-interface/changeColumn.test.js\u0000[MYSQL] QueryInterface changeColumn should work with enums with schemas\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Unknown column 'firstName' in 'users'",
+        "code": "ER_BAD_FIELD_ERROR",
+        "sql": "ALTER TABLE `archive.users` CHANGE `firstName` `firstName` ENUM('value1', 'value2', 'value3');"
+      }
+    },
+    {
+      "id": "test/integration/query-interface/createTable.test.js\u0000[MYSQL] QueryInterface createTable enums should work with enums (4)\u00000",
+      "fingerprint": {
+        "name": "Error",
+        "message": "No description found for \"SomeTable\" table. Check the table name and schema; remember, they _are_ case sensitive.",
+        "code": null,
+        "sql": null
+      }
+    },
+    {
+      "id": "test/integration/query-interface/describeTable.test.js\u0000[MYSQL] QueryInterface describeTable should correctly return the columns when the table contains a dot in the name\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.my.user' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `my.user`"
+      }
+    },
+    {
+      "id": "test/integration/query-interface/removeColumn.test.js\u0000[MYSQL] QueryInterface removeColumn (with a schema) [Flaky] should be able to remove a column with a default value\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Can't DROP 'firstName'; check that column/key exists",
+        "code": "ER_CANT_DROP_FIELD_OR_KEY",
+        "sql": "ALTER TABLE `archive.users` DROP `firstName`;"
+      }
+    },
+    {
+      "id": "test/integration/query-interface/removeColumn.test.js\u0000[MYSQL] QueryInterface removeColumn (with a schema) should be able to remove a column without default value\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Can't DROP 'lastName'; check that column/key exists",
+        "code": "ER_CANT_DROP_FIELD_OR_KEY",
+        "sql": "ALTER TABLE `archive.users` DROP `lastName`;"
+      }
+    },
+    {
+      "id": "test/integration/query-interface/removeColumn.test.js\u0000[MYSQL] QueryInterface removeColumn (with a schema) should be able to remove a column with primaryKey\u00000",
+      "fingerprint": {
+        "name": "Error",
+        "message": "No description found for \"users\" table. Check the table name and schema; remember, they _are_ case sensitive.",
+        "code": null,
+        "sql": null
+      }
+    },
+    {
+      "id": "test/integration/query-interface/removeColumn.test.js\u0000[MYSQL] QueryInterface removeColumn (with a schema) should be able to remove a column with unique contraint\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Can't DROP 'email'; check that column/key exists",
+        "code": "ER_CANT_DROP_FIELD_OR_KEY",
+        "sql": "ALTER TABLE `archive.users` DROP `email`;"
+      }
+    },
+    {
+      "id": "test/integration/sequelize/drop.test.js\u0000Sequelize#drop with schemas supports schemas when dropping foreign keys for a table\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "Table 'test.schemaA.A' doesn't exist",
+        "code": "ER_NO_SUCH_TABLE",
+        "sql": "SHOW INDEX FROM `schemaA.A`"
+      }
+    },
+    {
+      "id": "test/integration/sequelize/query.test.js\u0000[MYSQL] Sequelize query executes stored procedures\u00000",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "a stored routine is not supported yet by nadb. nadb runs no stored routines. Send the statements from the application, in one transaction.",
+        "code": "ER_NOT_SUPPORTED_YET",
+        "sql": "CREATE PROCEDURE foo()\nSELECT * FROM Users;"
+      }
+    },
+    {
+      "id": "test/integration/transaction.test.js\u0000[MYSQL] Transaction isolation levels should block updates after reading a row using SERIALIZABLE\u00000",
+      "fingerprint": {
+        "name": "AssertionError",
+        "message": "expected spy to have been called at least once, but it was never called",
+        "code": null,
+        "sql": null
+      }
+    }
+  ],
+  "expected_mysql_pending": [
+    "test/integration/transaction.test.js\u0000[MYSQL] Transaction deadlock handling should treat deadlocked transaction as rollback\u00000",
+    "test/integration/transaction.test.js\u0000[MYSQL] Transaction deadlock handling should release the connection for a deadlocked transaction (1/2)\u00000",
+    "test/integration/transaction.test.js\u0000[MYSQL] Transaction deadlock handling should release the connection for a deadlocked transaction (2/2)\u00000"
+  ]
+}

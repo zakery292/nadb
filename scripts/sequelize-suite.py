@@ -9,6 +9,8 @@ NADB runs `nadb try` on loopback. The script stops only the instances it starts.
 
 import argparse
 import collections
+import datetime
+import html
 import json
 import os
 import pathlib
@@ -23,8 +25,16 @@ TAG = 'v6.37.8'
 COMMIT = 'cb7f99ad05de56137672ab95586359ff6ceba004'
 ORIGIN = 'https://github.com/sequelize/sequelize.git'
 IMAGE = 'mysql:9.7.4'
-CAP = ['systemd-run', '--user', '--scope', '-q', '-p', 'MemoryMax=3G',
-       '-p', 'MemorySwapMax=0', '-p', 'CPUQuota=300%']
+# GitHub's hosted runners have no user systemd session. Local work on the
+# shared NADB machine keeps the required memory and CPU cap.
+CAP = [] if os.environ.get('GITHUB_ACTIONS') == 'true' else [
+    'systemd-run', '--user', '--scope', '-q', '-p', 'MemoryMax=3G',
+    '-p', 'MemorySwapMax=0', '-p', 'CPUQuota=300%']
+RUN_FOLDER = None
+
+
+class IncompleteRun(RuntimeError):
+    pass
 
 
 def command(args, *, cwd=None, env=None, log=None, check=True):
@@ -102,15 +112,52 @@ def suite(source, report_dir, name, port, password):
                   cwd=source, env=env, log=log, check=False)
     print(f'{name}: exit {run.returncode}, {time.monotonic() - started:.1f}s, {result}', flush=True)
     if not result.exists():
-        raise RuntimeError(f'{name} produced no result file; see {log}')
+        raise IncompleteRun(f'{name} produced no result file; see {log}')
     return run.returncode, json.loads(result.read_text())
 
 
-def comparison(mysql, nadb, folder):
+def fingerprint(test):
+    error = test['error']
+    main = error['error']
+    parent = error.get('parent') or {}
+    return dict(name=main.get('name'), message=main.get('message'),
+                code=parent.get('code'), sql=parent.get('sql') or main.get('sql'))
+
+
+def write_status(folder, counts):
+    (folder / 'counts.json').write_text(json.dumps(counts, indent=2) + '\n')
+    numerator = counts.get('nadb_passed_of_mysql_passed')
+    denominator = counts.get('mysql_passed')
+    measured = numerator is not None and denominator is not None and denominator > 0
+    fraction = f'{numerator}/{denominator}' if measured else 'not measured'
+    complete = counts.get('status') == 'complete'
+    message = fraction if complete else f'{fraction} · {counts.get("status", "incomplete")}'
+    color = '#1a7f37' if complete and numerator == denominator else '#b42318'
+    revision = counts.get('nadb_commit') or command(['git', 'rev-parse', '--short=7', 'HEAD'], cwd=ROOT).stdout.strip()
+    day = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
+    label = 'Sequelize MySQL parity'
+    badge = dict(schemaVersion=1, label=label, message=f'{message} · {day} · {revision}',
+                 color='brightgreen' if color == '#1a7f37' else 'red')
+    (folder / 'badge.json').write_text(json.dumps(badge, indent=2) + '\n')
+    left = round(len(label) * 6.6 + 16)
+    right_text = badge['message']
+    right = round(len(right_text) * 6.6 + 16)
+    title = html.escape(f'{label}: {right_text}')
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{left + right}" height="22" role="img" aria-label="{title}">'
+           f'<title>{title}</title><rect width="{left}" height="22" fill="#444"/>'
+           f'<rect x="{left}" width="{right}" height="22" fill="{color}"/>'
+           f'<g fill="#fff" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11">'
+           f'<text x="8" y="15" textLength="{left - 16}">{html.escape(label)}</text>'
+           f'<text x="{left + 8}" y="15" textLength="{right - 16}">{html.escape(right_text)}</text>'
+           f'</g></svg>\n')
+    (folder / 'badge.svg').write_text(svg)
+
+
+def comparison(mysql, nadb, folder, mysql_exit, nadb_exit, elapsed_seconds=None):
     left = {test['id']: test for test in mysql['tests']}
     right = {test['id']: test for test in nadb['tests']}
     if left.keys() != right.keys():
-        raise RuntimeError('MySQL and NADB did not register the same upstream tests')
+        raise IncompleteRun('MySQL and NADB did not register the same upstream tests')
     pairs = []
     counts = collections.Counter()
     for key, a in left.items():
@@ -155,9 +202,49 @@ def comparison(mysql, nadb, folder):
     (folder / 'summary.md').write_text('\n'.join(lines))
     print('\n'.join(lines[:lines.index('## failed only on nadb')] if '## failed only on nadb' in lines else lines[:11]), flush=True)
     print(f'Full per-test comparison: {folder / "comparison.json"}', flush=True)
+    known_file = json.loads((ROOT / 'scripts/sequelize-known-failures.json').read_text())
+    if known_file['sequelize_commit'] != COMMIT:
+        raise RuntimeError('known-failure list is for another Sequelize commit')
+    known = {case['id']: case['fingerprint'] for case in known_file['known_nadb_failures']}
+    unknown = [item['id'] for item in pairs if item['nadb']['status'] == 'fail' and
+               (item['id'] not in known or fingerprint(item['nadb']) != known[item['id']]) and
+               item['mysql']['status'] != 'fail']
+    mysql_passed = sum(test['status'] == 'pass' for test in mysql['tests'])
+    nadb_of_mysql = counts['passed on both']
+    planned = known_file['mysql_expected_total']
+    expected_pending = set(known_file['expected_mysql_pending'])
+    incomplete = (len(pairs) != planned or mysql['planned'] != planned or nadb['planned'] != planned or
+                  {key for key, test in left.items() if test['status'] == 'pending'} != expected_pending or
+                  any(test['status'] == 'unrun' for test in mysql['tests'] + nadb['tests']) or
+                  bool(mysql['hooks']) or bool(nadb['hooks']) or
+                  any(a['status'] == 'pending' and right[key]['status'] != 'pending' or
+                      right[key]['status'] == 'pending' and a['status'] != 'pending'
+                      for key, a in left.items()) or
+                  nadb_exit != min(255, sum(test['status'] == 'fail' for test in nadb['tests']) + len(nadb['hooks'])))
+    baseline_changed = mysql_exit != 0 or any(test['status'] == 'fail' for test in mysql['tests'])
+    exit_code = 2 if incomplete else 1 if unknown or baseline_changed else 0
+    counts_json = dict(schema_version=1, sequelize_version=TAG.removeprefix('v'),
+                       sequelize_commit=COMMIT, mysql_version='9.7.4',
+                       nadb_commit=command(['git', 'rev-parse', '--short=7', 'HEAD'], cwd=ROOT).stdout.strip(),
+                       total_registered=len(pairs), passed_both=counts['passed on both'],
+                       failed_only_nadb=counts['failed only on nadb'],
+                       failed_both=counts['failed on both'], skipped=counts['skipped'],
+                       blocked_only_nadb=counts['not reached after a hook failure'],
+                       failed_only_mysql=counts['failed only on MySQL'],
+                       mysql_passed=mysql_passed, nadb_passed_of_mysql_passed=nadb_of_mysql,
+                       unknown_nadb_failures=len(unknown), baseline_changed=baseline_changed,
+                       status='incomplete' if incomplete else 'unexpected-failure' if exit_code else 'complete',
+                       mysql_suite_exit=mysql_exit, nadb_suite_exit=nadb_exit,
+                       elapsed_seconds=round(elapsed_seconds, 1) if elapsed_seconds is not None else None,
+                       exit_code=exit_code)
+    write_status(folder, counts_json)
+    print(f'Nightly gate: exit {exit_code}; {nadb_of_mysql}/{mysql_passed} MySQL-passing tests also pass NADB; {len(unknown)} unknown NADB failures', flush=True)
+    return exit_code
 
 
 def main():
+    global RUN_FOLDER
+    started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=pathlib.Path, help='already installed, unmodified official v6.37.8 checkout')
     parser.add_argument('--run-dir', type=pathlib.Path, help='new empty report folder (default: private /tmp folder)')
@@ -167,8 +254,11 @@ def main():
         folder.mkdir(mode=0o700)
     else:
         folder = pathlib.Path(tempfile.mkdtemp(prefix='nadb-sequelize-'))
+    RUN_FOLDER = folder
     os.chmod(folder, 0o700)
     print(f'Run folder: {folder}', flush=True)
+    if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
+        raise RuntimeError('GitHub run must use a GitHub-hosted VM')
     source = args.source.resolve() if args.source else folder / 'sequelize'
     if not args.source:
         command(CAP + ['git', 'clone', '--depth', '1', '--branch', TAG, ORIGIN, str(source)], log=folder / 'clone.log')
@@ -182,8 +272,11 @@ def main():
         command(CAP + ['npm', 'install', '--ignore-scripts', '--no-audit', '--no-fund',
                        '--registry=https://registry.npmjs.org/'], cwd=source, log=folder / 'npm.log')
     command(CAP + ['npm', 'run', 'build'], cwd=source, log=folder / 'sequelize-build.log')
-    command(CAP + ['cargo', 'build', '--locked', '--offline', '--release', '-j', '3', '-p', 'nadb',
-                   '--target-dir', 'target'], cwd=ROOT, log=folder / 'nadb-build.log')
+    cargo_args = ['cargo', 'build', '--locked']
+    if os.environ.get('GITHUB_ACTIONS') != 'true':
+        cargo_args.append('--offline')
+    command(CAP + cargo_args + ['--release', '-j', '3', '-p', 'nadb', '--target-dir', 'target'],
+            cwd=ROOT, log=folder / 'nadb-build.log')
     binary = ROOT / 'target/release/nadb'
     image = command(['docker', 'image', 'inspect', IMAGE], check=False)
     if image.returncode:
@@ -221,8 +314,10 @@ def main():
         wait_for('MySQL 9.7.4', lambda: probe(source, mysql_port, password))
         mysql_exit, mysql = suite(source, folder, 'mysql', mysql_port, password)
         nadb_exit, nadb = suite(source, folder, 'nadb', nadb_port, password)
-        comparison(mysql, nadb, folder)
+        exit_code = comparison(mysql, nadb, folder, mysql_exit, nadb_exit,
+                               time.monotonic() - started)
         print(f'Suite exits: MySQL {mysql_exit}; NADB {nadb_exit}', flush=True)
+        return exit_code
     finally:
         if mysql_started:
             command(CAP + ['docker', 'stop', container], log=folder / 'mysql-stop.log', check=False)
@@ -239,7 +334,16 @@ def main():
 
 if __name__ == '__main__':
     try:
-        main()
+        sys.exit(main())
+    except IncompleteRun as error:
+        if RUN_FOLDER and not (RUN_FOLDER / 'counts.json').exists():
+            write_status(RUN_FOLDER, dict(schema_version=1, status='incomplete',
+                                          reason=str(error), exit_code=2))
+        print(f'sequelize-suite: incomplete run: {error}', file=sys.stderr)
+        sys.exit(2)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-        print(f'sequelize-suite: {error}', file=sys.stderr)
-        sys.exit(1)
+        if RUN_FOLDER and not (RUN_FOLDER / 'counts.json').exists():
+            write_status(RUN_FOLDER, dict(schema_version=1, status='incomplete',
+                                          reason=str(error), exit_code=3))
+        print(f'sequelize-suite: setup or infrastructure error: {error}', file=sys.stderr)
+        sys.exit(3)
