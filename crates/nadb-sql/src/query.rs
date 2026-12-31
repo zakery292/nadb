@@ -5850,7 +5850,9 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         heads.dedup();
     }
     let single = heads.is_empty();
-    if single && (value.is_none() || !filter.iter().all(|e| Test::new(e, 0, sources, ctx).is_some())) {
+    // A list of points already has a cheap scan. Avoid even constructing
+    // its ranges a second time, let alone seeking both ends of each.
+    if single && (value.is_none() || filter.iter().any(|e| matches!(e, Expr::In { .. }) || Test::new(e, 0, sources, ctx).is_none())) {
         return None;
     }
     let exact = |p: &Part| {
@@ -5858,8 +5860,27 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         p.prefix.is_none() && orders(kind) && !matches!(kind, Kind::Float { .. } | Kind::Text { .. })
     };
     let by_col = conditions(0, filter, sources, &vec![None], ctx);
+    // Only call the table optimized away if the key covers the entire
+    // filter. A residual test (NOT BETWEEN, for example) can reject every
+    // candidate. plan_from uses one equality or one lower and upper bound.
+    if single && (src.policy.is_some() || by_col.values().map(Vec::len).sum::<usize>() != filter.len()
+        || !by_col.values().all(|cs| match cs.as_slice() {
+            [_] => true,
+            [Cond::Range { lo: a, hi: b }, Cond::Range { lo: c, hi: d }] =>
+                (a.is_none() || c.is_none()) && (b.is_none() || d.is_none()),
+            _ => false,
+        })) {
+        return None;
+    }
     let (which, mut ranges, fixed) = match plan_from(t, &by_col) {
-        Some(plan) => (Some(plan.index), plan.ranges, plan.score.0),
+        Some(plan) => {
+            let (eqs, range, unique) = plan.score;
+            if single && (unique || plan.ranges.len() != 1 || eqs + usize::from(range) != by_col.len()) {
+                return None;
+            }
+            (Some(plan.index), plan.ranges, eqs)
+        }
+        None if single && !filter.is_empty() => return None,
         None => (None, Vec::new(), 0),
     };
     let fits = |parts: &[Part]| {
@@ -11885,6 +11906,39 @@ mod tests {
         run(&db, "DELETE FROM events WHERE (SELECT MIN(id)+3 FROM events) > id").unwrap();
         assert_eq!(q(&db, "SELECT MIN(id) FROM events"), [["3"]]);
         assert!(counts.iter().all(|n| *n < 20));
+    }
+
+    #[test]
+    fn endpoint_seeks_do_not_multiply_for_in_lists() {
+        #[derive(Default)]
+        struct Seeks(Mem, std::cell::Cell<usize>, std::cell::Cell<usize>);
+        impl Reader for Seeks {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k) }
+            fn scan(&self, s: &[u8], e: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                self.1.set(self.1.get() + 1);
+                self.0.scan(s, e, n)
+            }
+            fn scan_rev(&self, s: &[u8], e: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                self.2.set(self.2.get() + 1);
+                self.0.0.borrow().range(s.to_vec()..e.to_vec()).rev().take(n).map(|(k,v)| (k.clone(), v.clone())).collect()
+            }
+        }
+        let db = Seeks::default();
+        run(&db.0, "CREATE TABLE b (id INT PRIMARY KEY, g INT, v INT, KEY gv(g,v))").unwrap();
+        let rows = (0..2700).map(|i| format!("({i},{},{i})", i % 900)).collect::<Vec<_>>();
+        run(&db.0, &format!("INSERT INTO b VALUES {}", rows.join(","))).unwrap();
+        let cat = Catalog::load(&db.0).unwrap();
+        let count = |sql: &str| {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            select(&sel, &cat, &db, &mut Ctx::default(), &sess()).unwrap();
+            (db.1.replace(0), db.2.replace(0))
+        };
+        let list = (0..900).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let ids = count(&format!("SELECT MIN(id),MAX(id) FROM b WHERE id IN ({list})"));
+        let groups = count(&format!("SELECT MIN(v),MAX(v) FROM b WHERE g IN ({list})"));
+        let point = count("SELECT MIN(id),MAX(id) FROM b WHERE id=42");
+        eprintln!("(forward, backward) seeks for ids {ids:?}, groups {groups:?}, point {point:?}");
+        assert!(ids.0 + ids.1 <= 900 && groups.0 + groups.1 <= 900 && point.0 + point.1 <= 1);
     }
 
     #[test]

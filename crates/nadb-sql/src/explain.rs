@@ -924,6 +924,16 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_explain_requires_a_single_covered_range() {
+        let db = setup();
+        let plan = |cond: &str| short(&db, &format!("SELECT MAX(id) FROM a WHERE {cond}")).remove(0);
+        assert!(plan("id < 20").ends_with("Select tables optimized away"));
+        assert!(plan("id IN (1,2,3)").contains("|range|PRIMARY|"));
+        assert!(!plan("id NOT BETWEEN 5 AND 900000").contains("optimized away"));
+        assert!(!plan("id > 1 AND id <> 15").contains("optimized away"));
+    }
+
+    #[test]
     fn plans_are_told() {
         let db = setup();
         for (sql, want) in [

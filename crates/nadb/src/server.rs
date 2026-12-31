@@ -5698,8 +5698,9 @@ impl TxReader<'_> {
     /// Merge references, so a large batch is never copied into a tiny page.
     fn bounded(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
         let (mut lo, mut hi) = (start.to_vec(), end.to_vec());
+        let mut ask = limit;
         while lo < hi && limit > 0 {
-            let (page, full) = self.base.scan_page(&lo, &hi, limit, back);
+            let (page, full) = self.base.scan_page(&lo, &hi, ask, back);
             let mut from = lo.clone();
             let mut to = hi.clone();
             if let Some((k, _)) = page.last().filter(|_| full) {
@@ -5747,6 +5748,10 @@ impl TxReader<'_> {
                 log.note_scan(from.clone(), to.clone(), seen.len() + 1, page_hash(&seen), to.clone(), n);
             }
             if !out.is_empty() || !more { return (out, more); }
+            // The whole shared page was deleted here. Grow the next one
+            // even for LIMIT 1, keeping the output limit and the exact
+            // window above. Adjacent windows join in TxLog::ranges.
+            ask = ask.saturating_mul(8).min(4096).max(limit);
             if back { hi = from; } else { lo = to; }
         }
         (Vec::new(), false)
@@ -6149,6 +6154,50 @@ mod count_tests {
             assert_eq!(page.len(), 2);
             assert!(more);
             assert_eq!(page[1].0, [if back { 7 } else { 2 }]);
+        }
+    }
+
+    /// MAX and ORDER BY ... LIMIT 1 ask for a single row. Crossing an
+    /// end deleted by this transaction must cost pages, not one seek per key.
+    #[test]
+    fn endpoint_after_own_deletes() {
+        struct Map(BTreeMap<Vec<u8>, Vec<u8>>, std::cell::Cell<usize>);
+        impl Reader for Map {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k).cloned() }
+            fn scan(&self, s: &[u8], e: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                self.scan_page(s, e, n, false).0
+            }
+            fn scan_page(&self, s: &[u8], e: &[u8], n: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+                self.1.set(self.1.get() + 1);
+                let rows = self.0.range(s.to_vec()..e.to_vec()).map(|(k,v)| (k.clone(),v.clone()));
+                let page: Vec<_> = if back { rows.rev().take(n).collect() } else { rows.take(n).collect() };
+                let more = page.len() == n;
+                (page, more)
+            }
+        }
+        let key = |i: u32| i.to_be_bytes().to_vec();
+        let reserved = HashMap::new();
+        for back in [true, false] {
+            let mut base = Map((0..10000).map(|i| (key(i), vec![1])).collect(), Default::default());
+            let mut batch = Batch::default();
+            let visible = if back { 999 } else { 9000 };
+            for i in if back { 1000..10000 } else { 0..9000 } {
+                batch.del(key(i));
+            }
+            let log = std::cell::RefCell::new(TxLog::default());
+            let rd = TxReader { base: &base, batch: &batch, reserved: &reserved, log: Some(&log) };
+            let (rows, more) = rd.scan_page(&key(0), &key(10000), 1, back);
+            assert!(more);
+            assert_eq!(rows, [(key(visible), vec![1])]);
+            let (seeks, intervals) = (base.1.get(), log.borrow().scans.len());
+            eprintln!("back={back}: {seeks} seeks, {intervals} intervals");
+            assert!(seeks < 20 && intervals < 20);
+            // A larger shared page may have read past the visible row.
+            // COMMIT must ignore changes there, but catch a new row in the gap.
+            base.0.insert(key(if back { 998 } else { 9001 }), vec![2]);
+            assert!(log.borrow().changed(&base).is_none());
+            base.0.insert([key(5000), vec![0]].concat(), vec![2]);
+            assert!(log.borrow().changed(&base).is_some());
         }
     }
 
