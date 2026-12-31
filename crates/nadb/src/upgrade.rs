@@ -1157,6 +1157,14 @@ mod tests {
         std::fs::remove_dir_all(d).unwrap();
     }
 
+    /// For a moment a new process can still be this test program.
+    fn started(exe: &Path) {
+        let own = std::fs::canonicalize("/proc/self/exe").unwrap();
+        while std::fs::read_link(exe).unwrap() == own {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn only_nadb_itself_is_replaced() {
         let d = std::env::temp_dir().canonicalize().unwrap().join(format!("nadb-upgrade-own-{}", std::process::id()));
@@ -1166,6 +1174,7 @@ mod tests {
         std::fs::write(&script, "#!/bin/sh\nexec nadb").unwrap();
         let mut runs = Command::new(&p).arg("30").spawn().unwrap();
         let exe = PathBuf::from(format!("/proc/{}/exe", runs.id()));
+        started(&exe);
         its_own(&p, &p, &exe).unwrap();
         for other in [script.as_path(), Path::new("/bin/sh")] {
             let e = its_own(other, &other.canonicalize().unwrap(), &exe).unwrap_err();
@@ -1227,6 +1236,7 @@ mod tests {
         std::fs::copy("/bin/sleep", &p).unwrap();
         let mut runs = Command::new(&p).arg("30").spawn().unwrap();
         let exe = PathBuf::from(format!("/proc/{}/exe", runs.id()));
+        started(&exe);
         std::fs::write(d.join("new"), "new").unwrap();
         put(&d.join("new"), &p).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"new");
