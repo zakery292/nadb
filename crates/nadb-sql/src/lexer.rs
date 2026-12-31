@@ -57,7 +57,10 @@ pub fn executable(b: &[u8]) -> Option<usize> {
 
 pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
     let mut out = Vec::new();
-    lex(src, usize::MAX, &mut out)?;
+    // Trigger bodies keep their guards for SHOW CREATE. Other stored
+    // definitions had guards resolved on input or predate version checks
+    // and ran every comment. Do not reinterpret them on a catalog reload.
+    lex_text(src, usize::MAX, &mut out, crate::parser::trigger::begins(src))?;
     Ok(out)
 }
 
@@ -65,6 +68,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
 /// them is looked at; `Tok::End` only where the text ends (true then). An
 /// error leaves those in front of it.
 pub(crate) fn lex(src: &str, most: usize, out: &mut Vec<Token>) -> Result<bool, LexError> {
+    // The trigger splitter sees the client's bytes before ansi::read.
+    lex_text(src, most, out, true)
+}
+
+fn lex_text(src: &str, most: usize, out: &mut Vec<Token>, guards: bool) -> Result<bool, LexError> {
     let b = src.as_bytes();
     let mut i = 0;
     // Depth of open versioned comments: their closing */ is skipped.
@@ -85,7 +93,7 @@ pub(crate) fn lex(src: &str, most: usize, out: &mut Vec<Token>) -> Result<bool, 
             continue;
         }
         if c == b'/' && b.get(i + 1) == Some(&b'*') {
-            if b.get(i + 2) == Some(&b'!') {
+            if b.get(i + 2) == Some(&b'!') && (!guards || executable(&b[i..]).is_some()) {
                 i += 3;
                 while i < b.len() && b[i].is_ascii_digit() {
                     i += 1;

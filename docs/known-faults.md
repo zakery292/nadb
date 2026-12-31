@@ -68,6 +68,8 @@ Jepsen's tests are run by us; this is not a review by the Jepsen company. The re
 
 ## Open: SQL and restore
 
+- MySQL 9.7.4 rejects nested executable comments (1064) when mysqldump wraps a trigger containing `/*!90704 … */` in `/*!50003 … */`. For MySQL, dump with `--skip-triggers` and run the triggers’ SHOW CREATE statements separately after loading the rows.
+
 ### Not a fault but a limitation: statements that nobody writes
 
 Of 26,214 `DELETE`s that an AI made up to be difficult nadb answers 2,805 otherwise than MySQL, and in 1,408 it deletes a row that MySQL keeps. We

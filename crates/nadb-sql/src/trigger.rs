@@ -260,7 +260,22 @@ impl Parser<'_> {
     /// The body from token `first` up to here as the client wrote it, whose
     /// sql_mode may have had it read in another way (ansi.rs).
     fn as_sent(&self, first: usize) -> String {
-        let (mut out, mut at) = (String::new(), self.toks[first].start);
+        let (mut at, mut end) = (self.toks[first].start, self.toks[self.p - 1].end);
+        // A guard can enclose the first or last token, or contain no
+        // tokens at all. Keep it whole, excluding a dump's outer wrapper.
+        let head = self.toks[first - 1].end;
+        let body = &self.src[head..self.pos()];
+        if body.contains("/*!") {
+            at = self.pos() - body.trim_start().len();
+            let mut text = body.trim_end();
+            if let Some(inner) = text.strip_suffix("*/") {
+                if closes(&format!("{} */", &self.src[..head])) {
+                    text = inner.trim_end();
+                }
+            }
+            end = head + text.len();
+        }
+        let mut out = String::new();
         for t in &self.toks[first..self.p] {
             let (word, end) = match crate::ansi::sent(&self.src[t.end..]) {
                 Some((word, n)) => (word, t.end + n),
@@ -271,7 +286,7 @@ impl Parser<'_> {
             out += &word;
             at = end;
         }
-        out + self.src.get(at..self.toks[self.p - 1].end).unwrap_or("")
+        out + self.src.get(at..end).unwrap_or("")
     }
 
     /// What can stand anywhere in the body, in a subquery too: NEW and OLD,

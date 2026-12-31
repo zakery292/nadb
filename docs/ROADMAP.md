@@ -34,7 +34,7 @@ Decided on 31 December 2026. 0.1.4 held repairs only.
 | 0.1.5 | Triggers | M5.4 |
 | | Databases created, dropped and switched between as in MySQL, also empty ones | M3.5 |
 | | The greeting and SQL report `9.7.4-nadb`, matching the [MySQL target](../compat/mysql-versions.json) | |
-| | Web console: versions, a notice of a new release, progress after an upgrade, every warning of `nadb status`, a checklist before an upgrade, SQL that only reads, a second factor at the login, and after that the upgrade from the page | B8 |
+| | Web console: versions, a “Check for updates” button, progress after an upgrade, every warning of `nadb status`, a checklist before an upgrade, SQL that only reads, a second factor at the login, and after that the upgrade from the page | B8 |
 | | Full-text search; its design first | M5.5 |
 | | What still holds others up: an `ALTER` that reads its table on the main loop, a `DELETE` of very many rows at once. The memory that very long texts put together take | P10, P12 |
 | | The main loop in parts that can be read alone | R13 |
@@ -57,7 +57,7 @@ Decided on 31 December 2026. 0.1.4 held repairs only.
 | ✅ B5 | MySQL protocol, prepared statements, transactions (MySQL's REPEATABLE READ unless one asks for another level; SERIALIZABLE checks all that was read), `ALTER TABLE` (main forms) | 10 |
 | ✅ B6 | Accounts, password login and table grants on the MySQL port | 06, 10 |
 | ✅ B7 | Scans, filters and grouping on several threads within a CPU budget; memory budgets; a node outlives a shortage of threads | 08 |
-| ✅ B8 | Web console with the warnings of `nadb status`, versions per node, an optional cluster-wide release notice, read-only upgrade checklist, progress after an upgrade and read-only SQL, `nadb top`, driver check (`compat/check.js`) | 10 |
+| ✅ B8 | Web console with the warnings of `nadb status`, versions per node, a “Check for updates” button, read-only upgrade checklist, progress after an upgrade and read-only SQL, `nadb top`, driver check (`compat/check.js`) | 10 |
 
 ## M — Finish MySQL
 

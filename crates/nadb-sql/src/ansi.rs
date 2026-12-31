@@ -99,7 +99,9 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
                     i += 2 + b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len() - i - 2, |n| n + 2);
                     let at = out.len();
                     out.extend(&b[from..i]);
-                    if b.get(from + 2) == Some(&b'!') {
+                    // The trigger lexer checks the guard itself. Keep the
+                    // original bytes for SHOW CREATE and the next catalog load.
+                    if !trigger && b.get(from + 2) == Some(&b'!') {
                         out[at + 2] = b' ';
                     }
                 }
@@ -157,7 +159,9 @@ mod tests {
         let stored = "CREATE TABLE t(a INT /*!99999 NO DEFAULT */)";
         assert_eq!(read(stored, None).unwrap(), stored);
         assert_eq!(read("SELECT /*!1234 + */ 1", None).unwrap(), "SELECT /*! 1234 + */ 1");
-        assert!(crate::parse_script(&read("/*!90705 SET x=1 */", None).unwrap()).unwrap().is_empty());
+        for sql in ["/*!90705 SET x=1 */", "/*!90705 CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1 */"] {
+            assert!(crate::parse_script(&read(sql, None).unwrap()).unwrap().is_empty(), "{sql}");
+        }
     }
 
     #[test]
