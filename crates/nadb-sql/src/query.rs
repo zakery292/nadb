@@ -313,6 +313,7 @@ struct HintRule {
     /// None means all keys, without allocating a set for an unhinted table.
     allowed: Option<HashSet<Option<usize>>>,
     force: bool,
+    hinted: bool,
 }
 
 impl HintRule {
@@ -334,7 +335,7 @@ fn all_indexes(def: &TableDef) -> HashSet<Option<usize>> {
 }
 
 fn unrestricted(_def: &TableDef) -> [HintRule; 3] {
-    std::array::from_fn(|_| HintRule { allowed: None, force: false })
+    std::array::from_fn(|_| HintRule { allowed: None, force: false, hinted: false })
 }
 
 /// The tables of a FROM, remembering where each name was found: a scan asks
@@ -614,6 +615,7 @@ fn hinted(t: &TableRef, def: &TableDef) -> Result<[HintRule; 3], String> {
     for scope in [IndexHintScope::Join, IndexHintScope::Order, IndexHintScope::Group] {
         let rule = &mut rules[scope_slot(scope)];
         let applies = |h: &IndexHint| h.scope.is_none() || h.scope == Some(scope);
+        rule.hinted = t.hints.iter().any(applies);
         if t.hints.iter().any(|h| applies(h) && h.kind != IndexHintKind::Ignore) {
             rule.allowed = Some(HashSet::new());
             for (hint, names) in t.hints.iter().zip(&resolved) {
@@ -4338,6 +4340,7 @@ fn time_pair(eq: bool, a: Expr, fsp: u8, b: Expr, kb: Option<Kind>, sources: &So
 
 /// A narrowed read: byte ranges of the primary key (index None) or of one
 /// index. Unnarrowed = the whole primary key range.
+#[derive(Clone)]
 struct Plan {
     index: Option<usize>,
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
@@ -4714,11 +4717,20 @@ fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &
     plan_from_allowed(&src.def, &conditions(si, conds, sources, bound, ctx), |i| src.hints[0].allows(i))
 }
 
+fn plan_for_cost(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
+    let by_col = conditions(si, conds, sources, bound, ctx);
+    if src.hints[0].hinted {
+        plan_from_allowed(&src.def, &by_col, |i| src.hints[0].allows(i))
+    } else {
+        plan_from_allowed_cost(&src.def, &by_col, rd)
+    }
+}
+
 /// `plan_for`, but None where the plan would read so much of an index that
 /// reading the rows as they lie costs less: each entry leads to a row
 /// elsewhere, some four times the work of a row read in passing.
 fn plan_worth(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
-    plan_for(src, si, conds, sources, bound, ctx).filter(|p| src.hints[0].force || !too_wide(&src.def, p, rd))
+    plan_for_cost(src, si, conds, sources, bound, rd, ctx).filter(|p| src.hints[0].force || !too_wide(&src.def, p, rd))
 }
 
 /// An index of fewer bytes is read either way in no time (some 20,000
@@ -4769,11 +4781,20 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
 }
 
 fn plan_from_allowed(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: impl Fn(Option<usize>) -> bool) -> Option<Plan> {
+    plan_from_allowed_with(t, by_col, allows, None)
+}
+
+fn plan_from_allowed_cost(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, rd: &dyn Reader) -> Option<Plan> {
+    plan_from_allowed_with(t, by_col, |_| true, Some(rd))
+}
+
+fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: impl Fn(Option<usize>) -> bool, rd: Option<&dyn Reader>) -> Option<Plan> {
     if by_col.is_empty() {
         return None;
     }
     // Candidate keys: primary key (None), then each index.
     let mut best: Option<(usize, bool, bool, Plan)> = None; // (eq parts, range, unique full, plan)
+    let mut choices = Vec::new();
     let keys: Vec<(Option<usize>, &[Part], bool)> = std::iter::once((None, t.pk.as_slice(), true)).chain(t.seen().map(|(i, ix)| (Some(i), ix.parts.as_slice(), ix.unique))).collect();
     'keys: for (which, parts, unique) in keys {
         if !allows(which) { continue; }
@@ -4973,11 +4994,34 @@ fn plan_from_allowed(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: i
             None => true,
             Some((e, r, u, _)) => (score.2 && !*u) || (score.2 == *u && (score.0, score.1) > (*e, *r)),
         };
-        if better {
-            best = Some((eqs, range.is_some(), full_unique, Plan { index: which, ranges, score: (eqs, range.is_some() && !spaces, full_unique) }));
-        }
+        let plan = Plan { index: which, ranges, score: (eqs, range.is_some() && !spaces, full_unique) };
+        if rd.is_some() { choices.push(plan.clone()); }
+        if better { best = Some((eqs, range.is_some(), full_unique, plan)); }
     }
-    best.map(|b| b.3)
+    let old = best.map(|b| b.3)?;
+    let Some(rd) = rd.filter(|_| !old.score.2 && choices.len() > 1) else { return Some(old) };
+    // Only in-memory block indexes are consulted here. A missing estimate
+    // keeps the old choice. What a transaction wrote itself is not in it.
+    let cost = |p: &Plan| -> Option<f64> {
+        let base = prefix(t.id, p.index.map_or(0, |i| t.indexes[i].id));
+        let total = rd.rough(&base, &prefix_end(&base))?;
+        if total == 0 { return None; }
+        let read = if let [(a, b)] = &p.ranges[..] { rd.rough(a, b)? } else {
+            merge_ranges(&p.ranges).iter().try_fold(0u64, |sum, (a, b)| rd.rough(a, b).map(|n| sum.saturating_add(n)))?
+        };
+        // Secondary entries require a separate row lookup. Fractions make
+        // different key widths comparable; the table bytes cancel out. (The
+        // same for every reader, or EXPLAIN would name another key than a write takes.)
+        Some(read as f64 / total as f64 * if p.index.is_some() { 12.0 } else { 1.0 })
+    };
+    let Some(old_cost) = cost(&old) else { return Some(old) };
+    let mut winner = (old_cost, old.clone());
+    for p in choices {
+        if p.index == old.index { continue; }
+        let Some(c) = cost(&p) else { return Some(old) };
+        if c < winner.0 { winner = (c, p); }
+    }
+    Some(winner.1)
 }
 
 /// The primary key bytes inside an index entry.
@@ -9477,7 +9521,7 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
         explain::written(&sources, &conds, order_by, rd, ctx)?;
         return Ok((def, Vec::new()));
     }
-    let plan = plan_for(&sources[0], 0, &conds, &sources, &vec![None], ctx);
+    let plan = plan_for_cost(&sources[0], 0, &conds, &sources, &vec![None], rd, ctx);
     let any = if plan.is_none() { anyof::plan(&sources[0], 0, &conds, &sources, &vec![None], rd, ctx) } else { None };
     if s.safe_updates && limit.is_none() && plan.is_none() && !any.as_ref().is_some_and(|a| a.arms.len() == 1) {
         return Err(UNSAFE.into());
@@ -10552,6 +10596,101 @@ mod tests {
             let r = self.0.scan_rev(s, e, limit);
             self.1.set(self.1.get() + r.len());
             r
+        }
+    }
+
+    /// Exact in-memory range sizes for a small planner test. Production uses
+    /// the store's coarser block-index estimate, without opening a block.
+    struct Costing<'a>(&'a Mem, std::cell::Cell<usize>, std::cell::Cell<usize>);
+    impl Reader for Costing<'_> {
+        fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k) }
+        fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+            let rows = self.0.scan(s, e, limit);
+            self.2.set(self.2.get() + rows.len());
+            rows
+        }
+        fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
+            self.1.set(self.1.get() + 1);
+            Some(self.0.0.borrow().range(s.to_vec()..e.to_vec()).map(|(k, v)| (k.len() + v.len()) as u64).sum())
+        }
+    }
+
+    #[test]
+    fn chooses_narrow_owner_range_over_common_status() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE cost_rows (id INT PRIMARY KEY, owner_id INT, status VARCHAR(12), KEY ks(status), KEY ko(owner_id))").unwrap();
+        for first in (1..=500).step_by(100) {
+            let values = (first..first + 100).map(|id| format!("({id},{id},'{}')", if id <= 400 { "active" } else { "idle" })).collect::<Vec<_>>().join(",");
+            run(&db, &format!("INSERT INTO cost_rows VALUES {values}")).unwrap();
+        }
+        let ids = (1..=60).map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT id FROM cost_rows WHERE owner_id IN ({ids}) AND status='active'");
+        let Stmt::Select(sel) = crate::parse_script(&sql).unwrap().remove(0).stmt else { panic!() };
+        let cat = Catalog::load(&db).unwrap();
+        let costing = Costing(&db, 0.into(), 0.into());
+        let mut rows = select(&sel, &cat, &costing, &mut Ctx::default(), &sess()).unwrap().rows;
+        let forced = format!("SELECT id FROM cost_rows FORCE INDEX (ko) WHERE owner_id IN ({ids}) AND status='active'");
+        let Stmt::Select(sel) = crate::parse_script(&forced).unwrap().remove(0).stmt else { panic!() };
+        let mut expected = select(&sel, &cat, &db, &mut Ctx::default(), &sess()).unwrap().rows;
+        rows.sort_by_key(|r| format!("{:?}", r));
+        expected.sort_by_key(|r| format!("{:?}", r));
+        assert_eq!(rows, expected);
+        assert!(costing.2.get() < 100, "read {} entries", costing.2.get());
+        for key in ["ks", "ko", "PRIMARY"] {
+            let mut forced = q(&db, &format!("SELECT id FROM cost_rows FORCE INDEX ({key}) WHERE owner_id IN ({ids}) AND status='active'"));
+            forced.sort();
+            let mut chosen = q(&db, &sql);
+            chosen.sort();
+            assert_eq!(chosen, forced, "{key}");
+        }
+        let stmt = crate::parse_script(&sql).unwrap().remove(0).stmt;
+        let plan = explain::explain(&stmt, None, &cat, &costing, &mut Ctx::default(), &sess()).unwrap();
+        let key = plan.columns.iter().position(|c| c.name == "key").unwrap();
+        assert_eq!(plan.rows[0][key].to_text().as_deref(), Some("ko"));
+        assert!(costing.1.get() > 0);
+
+        // A whole unique key and an explicit hint do no costing lookups.
+        for one in ["SELECT id FROM cost_rows WHERE id=10", "SELECT id FROM cost_rows FORCE INDEX (ko) WHERE owner_id=10"] {
+            costing.1.set(0);
+            let Stmt::Select(sel) = crate::parse_script(one).unwrap().remove(0).stmt else { panic!() };
+            let _ = select(&sel, &cat, &costing, &mut Ctx::default(), &sess()).unwrap();
+            assert_eq!(costing.1.get(), 0, "{one}");
+        }
+        let one = "SELECT id FROM cost_rows WHERE owner_id BETWEEN 10 AND 20";
+        let Stmt::Select(sel) = crate::parse_script(one).unwrap().remove(0).stmt else { panic!() };
+        let sources = resolve_sources(sel.from.as_ref().unwrap(), &sel.joins, &cat, &sess()).unwrap();
+        let mut conds = Vec::new();
+        conjuncts(sel.filter.as_ref().unwrap(), &mut conds);
+        costing.1.set(0);
+        assert!(plan_for_cost(&sources[0], 0, &conds, &sources, &vec![None], &costing, &mut Ctx::default()).is_some());
+        assert_eq!(costing.1.get(), 0, "one candidate needs no estimate");
+
+        // A write, whose reader records what it reads, chooses the same key.
+        struct Recording<'a>(Costing<'a>);
+        impl Reader for Recording<'_> {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k) }
+            fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> { self.0.scan(s, e, limit) }
+            fn rough(&self, s: &[u8], e: &[u8]) -> Option<u64> { self.0.about(s, e) }
+        }
+        let rec = Recording(Costing(&db, 0.into(), 0.into()));
+        let Stmt::Update(u) = crate::parse_script("UPDATE cost_rows SET status='x' WHERE owner_id=77 AND status='active'").unwrap().remove(0).stmt else { panic!() };
+        let (_, found) = matching(&u.table, policy::Use::Update, &u.filter, &[], None, &cat, &rec, &mut Ctx::default(), &sess()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(rec.0.2.get() < 10, "read {} entries", rec.0.2.get());
+
+        // A fifth of the primary key beside a seventh of a key that needs a
+        // lookup for each entry: the primary key, for a write as for a read.
+        run(&db, "CREATE TABLE tenants (tenant INT, id INT, k INT, PRIMARY KEY(tenant,id), KEY kk(k))").unwrap();
+        let values = (1..=490).map(|id| format!("({},{id},{})", id % 5, id % 7)).collect::<Vec<_>>().join(",");
+        run(&db, &format!("INSERT INTO tenants VALUES {values}")).unwrap();
+        let cat = Catalog::load(&db).unwrap();
+        let Stmt::Select(sel) = crate::parse_script("SELECT id FROM tenants WHERE tenant=3 AND k=2").unwrap().remove(0).stmt else { panic!() };
+        let sources = resolve_sources(sel.from.as_ref().unwrap(), &sel.joins, &cat, &sess()).unwrap();
+        let mut conds = Vec::new();
+        conjuncts(sel.filter.as_ref().unwrap(), &mut conds);
+        for rd in [&rec as &dyn Reader, &costing] {
+            let p = plan_for_cost(&sources[0], 0, &conds, &sources, &vec![None], rd, &mut Ctx::default()).unwrap();
+            assert_eq!(p.index, None);
         }
     }
 
