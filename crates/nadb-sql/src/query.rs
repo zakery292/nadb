@@ -14,7 +14,7 @@
 //! held in memory and several threads: join.rs.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -284,6 +284,7 @@ pub const MAX_RESULT_ROWS: usize = 5_000_000;
 #[derive(Clone)]
 pub(crate) struct Source {
     def: Arc<TableDef>,
+    hints: [HintRule; 3],
     /// Alias or table name, lower case.
     binding: String,
     db: String,
@@ -305,6 +306,35 @@ pub(crate) struct Source {
     need: Option<Vec<bool>>,
     /// It is under row policies: what they ask of its columns.
     policy: Option<Vec<Expr>>,
+}
+
+#[derive(Clone)]
+struct HintRule {
+    /// None means all keys, without allocating a set for an unhinted table.
+    allowed: Option<HashSet<Option<usize>>>,
+    force: bool,
+}
+
+impl HintRule {
+    fn allows(&self, index: Option<usize>) -> bool {
+        self.allowed.as_ref().is_none_or(|allowed| allowed.contains(&index))
+    }
+}
+
+fn scope_slot(scope: IndexHintScope) -> usize {
+    match scope {
+        IndexHintScope::Join => 0,
+        IndexHintScope::Order => 1,
+        IndexHintScope::Group => 2,
+    }
+}
+
+fn all_indexes(def: &TableDef) -> HashSet<Option<usize>> {
+    std::iter::once(None).chain(def.seen().map(|(i, _)| Some(i))).collect()
+}
+
+fn unrestricted(_def: &TableDef) -> [HintRule; 3] {
+    std::array::from_fn(|_| HintRule { allowed: None, force: false })
 }
 
 /// The tables of a FROM, remembering where each name was found: a scan asks
@@ -438,9 +468,9 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
         if out.iter().any(|x| x.binding == binding && x.db.eq_ignore_ascii_case(&db)) {
             return Err(format!("Not unique table/alias: '{}'", shown(self::binding(t))));
         }
-        hinted(t, &def)?;
+        let hints = hinted(t, &def)?;
         let real = def.clone();
-        out.push(Source { def, binding, using: Vec::new(), db, short: t.name.clone(), left, on, groups: Vec::new(), outer: left, narrow: Vec::new(), need: None, policy: None });
+        out.push(Source { def, hints, binding, using: Vec::new(), db, short: t.name.clone(), left, on, groups: Vec::new(), outer: left, narrow: Vec::new(), need: None, policy: None });
         let src = out.last_mut().unwrap();
         policy::narrow(src, policy::Use::Read, cat, s)?;
         // (One under policies has them from `narrow`.)
@@ -568,15 +598,39 @@ fn shared_columns(list: &mut [Source]) -> Result<(), String> {
 }
 
 /// Does an index of the table go by this name, or by one that begins so?
-fn hinted(t: &TableRef, def: &TableDef) -> Result<(), String> {
-    let names: Vec<&str> = def.seen().map(|(_, i)| i.name.as_str()).chain((!def.pk.is_empty() && !def.hidden_key()).then_some("PRIMARY")).collect();
-    for h in &t.hints {
-        let begins = names.iter().filter(|n| n.get(..h.len()).is_some_and(|b| b.eq_ignore_ascii_case(h))).count();
-        if begins != 1 && !names.iter().any(|n| n.eq_ignore_ascii_case(h)) {
-            return Err(format!("Key '{}' doesn't exist in table '{}'", h, shown(binding(t))));
+fn hinted(t: &TableRef, def: &TableDef) -> Result<[HintRule; 3], String> {
+    if t.hints.is_empty() { return Ok(unrestricted(def)); }
+    let names: Vec<(Option<usize>, &str)> = def.seen().map(|(i, ix)| (Some(i), ix.name.as_str()))
+        .chain((!def.pk.is_empty() && !def.hidden_key()).then_some((None, "PRIMARY"))).collect();
+    let resolved: Vec<Vec<Option<usize>>> = t.hints.iter().map(|hint| hint.names.iter().map(|h| {
+        let found = names.iter().find(|(_, n)| n.eq_ignore_ascii_case(h)).copied().or_else(|| {
+            let mut matches = names.iter().filter(|(_, n)| n.get(..h.len()).is_some_and(|b| b.eq_ignore_ascii_case(h)));
+            let first = matches.next().copied();
+            first.filter(|_| matches.next().is_none())
+        });
+        found.map(|(i, _)| i).ok_or_else(|| format!("Key '{}' doesn't exist in table '{}'", h, shown(binding(t))))
+    }).collect::<Result<_, _>>()).collect::<Result<_, _>>()?;
+    let mut rules = unrestricted(def);
+    for scope in [IndexHintScope::Join, IndexHintScope::Order, IndexHintScope::Group] {
+        let rule = &mut rules[scope_slot(scope)];
+        let applies = |h: &IndexHint| h.scope.is_none() || h.scope == Some(scope);
+        if t.hints.iter().any(|h| applies(h) && h.kind != IndexHintKind::Ignore) {
+            rule.allowed = Some(HashSet::new());
+            for (hint, names) in t.hints.iter().zip(&resolved) {
+                if applies(hint) && hint.kind != IndexHintKind::Ignore {
+                    rule.allowed.as_mut().expect("set for USE or FORCE").extend(names);
+                    rule.force |= hint.kind == IndexHintKind::Force;
+                }
+            }
+        }
+        for (hint, names) in t.hints.iter().zip(&resolved) {
+            if applies(hint) && hint.kind == IndexHintKind::Ignore {
+                let allowed = rule.allowed.get_or_insert_with(|| all_indexes(def));
+                for name in names { allowed.remove(name); }
+            }
         }
     }
-    Ok(())
+    Ok(rules)
 }
 
 /// A column no query names: a hidden row id, the key of a held LATERAL.
@@ -2440,7 +2494,7 @@ pub(crate) fn for_values<'a>(e: &'a Expr, kind: &Kind, s: &Session) -> Result<st
 
 fn one_source(t: &Arc<TableDef>) -> Sources {
     let (db, short) = t.name.split_once('.').unwrap_or(("", &t.name));
-    let src = Source { def: t.clone(), binding: short.to_ascii_lowercase(), db: db.into(), short: short.into(), left: false, on: None, groups: Vec::new(), outer: false, narrow: Vec::new(), using: Vec::new(), need: None, policy: None };
+    let src = Source { def: t.clone(), hints: unrestricted(t), binding: short.to_ascii_lowercase(), db: db.into(), short: short.into(), left: false, on: None, groups: Vec::new(), outer: false, narrow: Vec::new(), using: Vec::new(), need: None, policy: None };
     Sources { list: vec![src], found: Vec::new().into() }
 }
 
@@ -4550,9 +4604,10 @@ fn orders(kind: &Kind) -> bool {
 /// whether descending), so a LIMIT can stop reading: its leading parts fixed
 /// by equality, then the ORDER BY columns. Returns the plan, reading
 /// backwards if true.
-fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usize, bool)], filtered: bool, usual: Option<&Plan>, rd: &dyn Reader) -> Option<(Plan, bool)> {
+fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usize, bool)], filtered: bool, usual: Option<&Plan>, rd: &dyn Reader, rule: &HintRule) -> Option<(Plan, bool)> {
     let mut best: Option<(Plan, bool)> = None;
     'keys: for which in std::iter::once(None).chain(t.seen().map(|(i, _)| Some(i))) {
+        if !rule.allows(which) { continue; }
         let (mut pre, mut parts) = match which {
             None => (prefix(t.id, 0), t.pk.clone()),
             Some(i) => (prefix(t.id, t.indexes[i].id), t.indexes[i].parts.clone()),
@@ -4654,14 +4709,14 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
 }
 
 fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &mut Ctx) -> Option<Plan> {
-    plan_from(&src.def, &conditions(si, conds, sources, bound, ctx))
+    plan_from_allowed(&src.def, &conditions(si, conds, sources, bound, ctx), |i| src.hints[0].allows(i))
 }
 
 /// `plan_for`, but None where the plan would read so much of an index that
 /// reading the rows as they lie costs less: each entry leads to a row
 /// elsewhere, some four times the work of a row read in passing.
 fn plan_worth(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
-    plan_for(src, si, conds, sources, bound, ctx).filter(|p| !too_wide(&src.def, p, rd))
+    plan_for(src, si, conds, sources, bound, ctx).filter(|p| src.hints[0].force || !too_wide(&src.def, p, rd))
 }
 
 /// An index of fewer bytes is read either way in no time (some 20,000
@@ -4708,6 +4763,10 @@ fn too_wide(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
 }
 
 fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
+    plan_from_allowed(t, by_col, |_| true)
+}
+
+fn plan_from_allowed(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: impl Fn(Option<usize>) -> bool) -> Option<Plan> {
     if by_col.is_empty() {
         return None;
     }
@@ -4715,6 +4774,7 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
     let mut best: Option<(usize, bool, bool, Plan)> = None; // (eq parts, range, unique full, plan)
     let keys: Vec<(Option<usize>, &[Part], bool)> = std::iter::once((None, t.pk.as_slice(), true)).chain(t.seen().map(|(i, ix)| (Some(i), ix.parts.as_slice(), ix.unique))).collect();
     'keys: for (which, parts, unique) in keys {
+        if !allows(which) { continue; }
         let base = match which {
             None => prefix(t.id, 0),
             Some(i) => prefix(t.id, t.indexes[i].id),
@@ -5729,12 +5789,12 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
             && value.is_none_or(|v| parts[n].col == v && exact(&parts[n]))
     };
     let by_col = conditions(0, filter, sources, &vec![None], ctx);
-    let (which, mut ranges) = match plan_from(t, &by_col) {
+    let (which, mut ranges) = match plan_from_allowed(t, &by_col, |i| src.hints[0].allows(i)) {
         Some(plan) => (Some(plan.index), plan.ranges),
         None => (None, Vec::new()),
     };
     let mut keys = std::iter::once((None, &t.pk)).chain(t.seen().map(|(i, ix)| (Some(i), &ix.parts)));
-    let (index, parts) = keys.find(|(i, parts)| which.is_none_or(|w| w == *i) && fits(parts))?;
+    let (index, parts) = keys.find(|(i, parts)| src.hints[2].allows(*i) && which.is_none_or(|w| w == *i) && fits(parts))?;
     let index = index.map(|i| &t.indexes[i]);
     let id = index.map_or(0, |ix| ix.id);
     let mut lo = prefix(t.id, id);
@@ -7065,7 +7125,7 @@ fn count_whole_table(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session) 
     let rows = if sel.offset > 0 || sel.limit == Some(0) {
         Vec::new()
     } else {
-        let (from, end) = count_range(&src[0].def);
+        let (from, end) = count_range(&src[0].def, |i| src[0].hints[0].allows(i), src[0].hints[0].force);
         explain::counts(&src, &from);
         vec![vec![Value::Int(rd.count(&from, &end) as i64)]]
     };
@@ -8393,22 +8453,22 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             .collect();
         if let Some(order) = order {
             let mut by_col = conditions(0, &filter, &sources, &vec![None], ctx);
-            let usual = plan_from(&src.def, &by_col);
+            let usual = plan_from_allowed(&src.def, &by_col, |i| src.hints[0].allows(i));
             // A wider primary scan can replace a sort only if the plans
             // differ in cost alone. A truncated text key can select a
             // different set of matches under the column collation.
             let prefix = usual.as_ref().and_then(|p| p.index)
                 .is_some_and(|i| src.def.indexes[i].parts.iter().any(|p| p.prefix.is_some()));
-            ordered = ordered_plan(&src.def, &by_col, &order, !filter.is_empty(), usual.as_ref(), rd)
+            ordered = ordered_plan(&src.def, &by_col, &order, !filter.is_empty(), usual.as_ref(), rd, &src.hints[1])
                 .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
-                .or_else(|| sink.as_ref().filter(|_| !prefix && !usual.as_ref().is_some_and(|p| finds_few(&src.def, p, rd))).and_then(|_| ordered_plan(&src.def, &by_col, &order, true, None, rd)))
+                .or_else(|| sink.as_ref().filter(|_| !prefix && !usual.as_ref().is_some_and(|p| finds_few(&src.def, p, rd))).and_then(|_| ordered_plan(&src.def, &by_col, &order, true, None, rd, &src.hints[1])))
                 .map(|(p, back)| (p, back, w));
             // (With what the arms of an OR bound together, if that is better.)
             let hull = if prefix { Vec::new() } else { anyof::hull(&filter, &sources, ctx) };
             if !hull.is_empty() {
                 hull.into_iter().for_each(|(c, x)| by_col.entry(c).or_default().push(x));
-                let usual = plan_from(&src.def, &by_col);
-                ordered = ordered_plan(&src.def, &by_col, &order, true, usual.as_ref(), rd)
+                let usual = plan_from_allowed(&src.def, &by_col, |i| src.hints[0].allows(i));
+                ordered = ordered_plan(&src.def, &by_col, &order, true, usual.as_ref(), rd, &src.hints[1])
                     .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
                     .filter(|(p, _)| p.score.1 && (p.score.0 > 0 || w <= PAGE as u64) && ordered.as_ref().is_none_or(|(o, ..)| p.score > o.score))
                     .map(|(p, back)| (p, back, w))
@@ -10514,6 +10574,109 @@ mod tests {
         }
         .unwrap_or_else(|e| panic!("{}: {}", sql, e));
         rs.rows.into_iter().map(|r| r.into_iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect()).collect()
+    }
+
+    #[test]
+    fn index_hints_preserve_rows_counts_groups_joins_and_writes() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE hint_rows (id INT PRIMARY KEY, owner_id INT, beneficiary_id INT, status VARCHAR(12), name VARCHAR(30), country CHAR(2), op INT, KEY ko(owner_id), KEY kb(beneficiary_id), KEY ks(status), KEY ksn(status,name), KEY ksop(status,op,name))").unwrap();
+        run(&db, "INSERT INTO hint_rows VALUES (1,10,NULL,'active','c','US',1),(2,20,9,'active','b','GB',1),(3,30,8,'active','a','GB',2),(4,99,NULL,'active','d','US',2),(5,10,NULL,'inactive','e','US',1),(6,77,NULL,'active','f','GB',1)").unwrap();
+        let where_clause = "(p.owner_id=10 OR (p.owner_id IN (20,30) AND p.beneficiary_id=9) OR p.id IN (6)) AND p.status='active'";
+        let forms = ["", "USE INDEX (ko,kb,PRIMARY)", "FORCE INDEX (ko,kb,PRIMARY)", "IGNORE INDEX (ks,ksn,ksop)", "USE INDEX ()", "FORCE INDEX FOR JOIN (ko,kb,PRIMARY) IGNORE INDEX FOR ORDER BY (ksn)"];
+        let cases = ["SELECT p.id FROM hint_rows p {hint} WHERE {where_clause} ORDER BY p.name,p.id LIMIT 20", "SELECT COUNT(*) FROM hint_rows p {hint} WHERE {where_clause}", "SELECT p.country,p.op,COUNT(*) FROM hint_rows p {hint} WHERE {where_clause} GROUP BY p.country,p.op ORDER BY p.country,p.op"];
+        for case in cases {
+            let baseline = q(&db, &case.replace("{hint}", "").replace("{where_clause}", where_clause));
+            for hint in forms {
+                let sql = case.replace("{hint}", hint).replace("{where_clause}", where_clause);
+                assert_eq!(q(&db, &sql), baseline, "{sql}");
+            }
+        }
+        assert_eq!(q(&db, "SELECT p.id FROM hint_rows p FORCE INDEX (ko,kb,PRIMARY) WHERE (p.owner_id=10 OR (p.owner_id IN (20,30) AND p.beneficiary_id=9) OR p.id IN (6)) AND p.status='active' ORDER BY p.name,p.id LIMIT 20"), vec![vec!["2".to_string()], vec!["1".to_string()], vec!["6".to_string()]]);
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM hint_rows p FORCE INDEX (ko,kb,PRIMARY) WHERE (p.owner_id=10 OR (p.owner_id IN (20,30) AND p.beneficiary_id=9) OR p.id IN (6)) AND p.status='active'"), vec![vec!["3".to_string()]]);
+        assert_eq!(q(&db, "SELECT p.country,p.op,COUNT(*) FROM hint_rows p FORCE INDEX (ko,kb,PRIMARY) WHERE (p.owner_id=10 OR (p.owner_id IN (20,30) AND p.beneficiary_id=9) OR p.id IN (6)) AND p.status='active' GROUP BY p.country,p.op ORDER BY p.country,p.op"), vec![vec!["GB".to_string(), "1".to_string(), "2".to_string()], vec!["US".to_string(), "1".to_string(), "1".to_string()]]);
+        run(&db, "CREATE TABLE hint_match (id INT PRIMARY KEY, v INT, KEY kv(v))").unwrap();
+        run(&db, "INSERT INTO hint_match VALUES (1,10),(2,20),(3,30)").unwrap();
+        let base_join = q(&db, "SELECT p.id FROM hint_rows p JOIN hint_match m ON m.v=p.owner_id WHERE p.status='active' ORDER BY p.id");
+        assert_eq!(q(&db, "SELECT p.id FROM hint_rows p FORCE INDEX (ko) JOIN hint_match m FORCE INDEX (kv) ON m.v=p.owner_id WHERE p.status='active' ORDER BY p.id"), base_join);
+        run(&db, "UPDATE hint_rows FORCE INDEX (ko) SET name='z' WHERE owner_id=99").unwrap();
+        assert_eq!(q(&db, "SELECT name FROM hint_rows WHERE id=4"), vec![vec!["z".to_string()]]);
+        run(&db, "DELETE p FROM hint_rows p FORCE INDEX (kb) WHERE p.beneficiary_id=8").unwrap();
+        assert!(q(&db, "SELECT id FROM hint_rows WHERE id=3").is_empty());
+    }
+
+    #[test]
+    fn unhinted_tables_keep_no_allowed_key_sets() {
+        let db = Mem::default();
+        let keys = (0..30).map(|i| format!("c{i} INT, KEY k{i}(c{i})")).collect::<Vec<_>>().join(",");
+        run(&db, &format!("CREATE TABLE many_keys (id INT PRIMARY KEY,{keys})")).unwrap();
+        let cat = Catalog::load(&db).unwrap();
+        let source = |sql: &str| {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            sources_of(&sel, &cat, &sess()).unwrap()
+        };
+        let plain = source("SELECT id FROM many_keys");
+        assert!(plain[0].hints.iter().all(|rule| rule.allowed.is_none()));
+        let forced = source("SELECT id FROM many_keys FORCE INDEX (k1)");
+        assert!(forced[0].hints[0].allowed.as_ref().is_some_and(|keys| keys.len() == 1));
+    }
+
+    #[test]
+    fn forced_join_key_keeps_fast_lookup_path() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE f (id INT PRIMARY KEY, tid INT)").unwrap();
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, x INT, y INT, KEY kxy(x,y))").unwrap();
+        run(&db, "INSERT INTO f VALUES (1,1),(2,2),(3,3)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,1,4),(2,2,5),(3,3,6)").unwrap();
+        let cat = Catalog::load(&db).unwrap();
+        let sql = "SELECT f.id FROM f JOIN t FORCE INDEX (kxy) ON t.id=f.tid AND t.x=f.tid%2000";
+        let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+        let mut sources = sources_of(&sel, &cat, &sess()).unwrap();
+        typed_ons(&mut sources, &cat, &sess()).unwrap();
+        let kxy = sources[1].def.indexes.iter().position(|ix| ix.name == "kxy").unwrap();
+        let steps = join::steps(&sources, &[], &mut Ctx::default());
+        assert_eq!(steps[1].fast_index(), Some(Some(kxy)));
+        let mut rows = q(&db, sql);
+        let mut full = q(&db, "SELECT f.id FROM f JOIN t USE INDEX () ON t.id=f.tid AND t.x=f.tid%2000");
+        rows.sort();
+        full.sort();
+        assert_eq!(rows, full);
+    }
+
+    /// Run explicitly to compare the planner's work on the 8,900-row case.
+    #[test]
+    #[ignore]
+    fn index_hints_8900_row_read_cost() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t (id CHAR(36) PRIMARY KEY, owner_id CHAR(36), beneficiary_id CHAR(36), status VARCHAR(12), name VARCHAR(30), country CHAR(2), op INT, wide VARCHAR(220), KEY ks(status), KEY ksn(status,name), KEY ksop(status,op,name), KEY ko(owner_id), KEY kb(beneficiary_id))").unwrap();
+        for first in (1..=8900).step_by(100) {
+            let values = (first..=(first + 99).min(8900)).map(|id| {
+                let owner = format!("{id:036}");
+                let beneficiary = if id == 2 { "'000000000000000000000000000000000009'" } else { "NULL" };
+                let status = if id <= 691 { "active" } else { "idle" };
+                format!("('{owner}','{owner}',{beneficiary},'{status}','n{id:05}','GB',1,'{}')", "w".repeat(180))
+            }).collect::<Vec<_>>().join(",");
+            run(&db, &format!("INSERT INTO t VALUES {values}")).unwrap();
+        }
+        let ids = (2..=61).map(|i| format!("'{i:036}'")).collect::<Vec<_>>().join(",");
+        let where_clause = format!("(p.owner_id='{one:036}' OR (p.owner_id IN ({ids}) AND p.beneficiary_id='{nine:036}') OR p.id IN ('{three:036}')) AND p.status='active'", one = 1, nine = 9, three = 3);
+        let cases = [
+            format!("SELECT p.id FROM t p {{hint}} WHERE {where_clause} ORDER BY p.name,p.id LIMIT 20"),
+            format!("SELECT COUNT(*) FROM t p {{hint}} WHERE {where_clause}"),
+            format!("SELECT p.country,p.op,COUNT(*) FROM t p {{hint}} WHERE {where_clause} GROUP BY p.country,p.op"),
+        ];
+        let cat = Catalog::load(&db).unwrap();
+        for sql in cases {
+            let mut baseline = None;
+            for hint in ["", "FORCE INDEX (ko,kb,PRIMARY)"] {
+                let stmt = crate::parse_script(&sql.replace("{hint}", hint)).unwrap().remove(0).stmt;
+                let Stmt::Select(sel) = stmt else { panic!() };
+                let counted = Counting(&db, std::cell::Cell::new(0));
+                let start = std::time::Instant::now();
+                let rows = select(&sel, &cat, &counted, &mut Ctx::default(), &sess()).unwrap().rows;
+                eprintln!("{} {}: {} reads, {} us", sql.split_whitespace().take(2).collect::<Vec<_>>().join(" "), if hint.is_empty() { "unhinted" } else { "forced" }, counted.1.get(), start.elapsed().as_micros());
+                if let Some(ref expected) = baseline { assert_eq!(&rows, expected); } else { baseline = Some(rows); }
+            }
+        }
     }
 
     /// Reads long ranges on three threads, a few rows at a time.

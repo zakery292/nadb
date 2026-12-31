@@ -650,7 +650,7 @@ pub fn count_by_scan<R: Reader + ?Sized>(r: &R, start: &[u8], end: &[u8]) -> usi
 /// every index (doc 08 §3), so the narrowest index gives the exact count
 /// with the fewest bytes read, as MySQL counts by its smallest index. The
 /// rows when there is none.
-pub fn count_range(t: &TableDef) -> (Vec<u8>, Vec<u8>) {
+pub fn count_range(t: &TableDef, allows: impl Fn(Option<usize>) -> bool, force: bool) -> (Vec<u8>, Vec<u8>) {
     let width = |k: &Kind| -> u64 {
         match k {
             Kind::Int { bits, .. } => *bits as u64 / 8 + 1,
@@ -666,9 +666,10 @@ pub fn count_range(t: &TableDef) -> (Vec<u8>, Vec<u8>) {
     let row: u64 = pk + t.columns.iter().map(|c| width(&c.kind)).sum::<u64>();
     let best = t
         .indexes
-        .iter()
-        .map(|ix| (ix.parts.iter().map(|p| width(&t.columns[p.col].kind)).sum::<u64>() + pk, ix.id))
-        .filter(|(w, _)| *w < row)
+        .iter().enumerate()
+        .filter(|(i, _)| allows(Some(*i)))
+        .map(|(_, ix)| (ix.parts.iter().map(|p| width(&t.columns[p.col].kind)).sum::<u64>() + pk, ix.id))
+        .filter(|(w, _)| force || !allows(None) || *w < row)
         .min();
     let ix = best.map_or(0, |(_, id)| id);
     let from = prefix(t.id, ix);

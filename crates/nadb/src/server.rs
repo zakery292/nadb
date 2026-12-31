@@ -2626,7 +2626,7 @@ fn checksum_json(t: &nadb_sql::catalog::TableDef, idx: &[usize], view: nadb_stor
 }
 
 fn count_range(t: &nadb_sql::catalog::TableDef) -> (Vec<u8>, Vec<u8>) {
-    nadb_sql::catalog::count_range(t)
+    nadb_sql::catalog::count_range(t, |_| true, false)
 }
 
 /// Threads for preparing one INSERT: the cores but one (the loop's).

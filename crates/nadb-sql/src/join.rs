@@ -200,6 +200,7 @@ impl Fast {
         }
         let mut best: Option<Fast> = None;
         for (index, parts, unique) in std::iter::once((None, &t.pk, true)).chain(t.seen().map(|(i, ix)| (Some(i), &ix.parts, ix.unique))) {
+            if !sources[j].hints[0].allows(index) { continue; }
             let mut got = Vec::new();
             let (mut spaces, mut down) = (false, false);
             for p in parts {
@@ -379,6 +380,13 @@ pub(super) struct Step {
     ask: Cell<usize>,
     turned: Cell<bool>,
     spare: OnceCell<Option<Arc<Buffer>>>,
+}
+
+#[cfg(test)]
+impl Step {
+    pub(super) fn fast_index(&self) -> Option<Option<usize>> {
+        self.fast.as_ref().map(|f| f.index)
+    }
 }
 
 /// A WHERE condition can be checked as soon as every table it reads is
@@ -1466,7 +1474,8 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
     let by_col = conditions(0, &mine, &s, &none, ctx);
     let cols: Vec<(usize, bool)> = cols.iter().map(|((_, c), desc)| (*c, *desc)).collect();
     // (`filtered` false: rows it refuses count against `most`.)
-    let Some((p, back)) = ordered_plan(&s[0].def, &by_col, &cols, false, plan_from(&s[0].def, &by_col).as_ref(), rd) else { return false };
+    let usual = plan_from_allowed(&s[0].def, &by_col, |i| s[0].hints[0].allows(i));
+    let Some((p, back)) = ordered_plan(&s[0].def, &by_col, &cols, false, usual.as_ref(), rd, &s[0].hints[1]) else { return false };
     let most = (*want).saturating_mul(50).min(10 * TRY as u64).max(TRY as u64) as usize;
     let from = From0 { ordered: Some((p, back, *want)), most, read: Cell::new(0) };
     if attempt(&order, &s, &f, &from, rd, ctx, &mut |r| emit(Some(r), true)) {
