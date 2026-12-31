@@ -156,6 +156,8 @@ pub struct Tally {
     pub read: AtomicU64,
     /// How long it waited for those.
     pub wait_us: AtomicU64,
+    /// How long it stood in line, for a thread to run on and for a slot.
+    pub line_us: AtomicU64,
     /// Rows of its answer (its runner sets it).
     pub rows: AtomicU64,
 }
@@ -237,7 +239,9 @@ pub(crate) fn has_slot() -> bool {
 /// Wait for a slot, unless this thread has one or needs none.
 pub(crate) fn run() {
     if STATE.get() == State::Idle {
+        let began = std::time::Instant::now();
         gate().take();
+        TALLY.with_borrow(|t| t.as_ref().map(|t| t.line_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed)));
         STATE.set(State::Running);
     }
 }

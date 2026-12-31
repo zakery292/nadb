@@ -107,7 +107,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn line(shape: &str, took: Duration, t: &Tally) -> String {
-    format!("nadb: slow statement: {} ms, {} rows given, {} blocks visited, {} blocks read from files, {} ms waiting for those (all its threads added up): {}", took.as_millis(), t.rows.load(Relaxed), t.visited.load(Relaxed), t.read.load(Relaxed), t.wait_us.load(Relaxed) / 1000, shape)
+    format!("nadb: slow statement: {} ms, {} rows given, {} blocks visited, {} blocks read from files, {} ms waiting for those, {} ms in line for a thread or a CPU (all its threads added up): {}", took.as_millis(), t.rows.load(Relaxed), t.visited.load(Relaxed), t.read.load(Relaxed), t.wait_us.load(Relaxed) / 1000, t.line_us.load(Relaxed) / 1000, shape)
 }
 
 /// Since when, lines since then, and slow ones without a line.

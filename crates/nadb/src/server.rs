@@ -1414,7 +1414,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     },
                 };
                 let ahead = querying.load(std::sync::atomic::Ordering::SeqCst);
-                if ahead >= QUERY_THREADS + QUERIES_WAITING {
+                if ahead >= queries.2 + QUERIES_WAITING {
                     let _ = reply.send(format!("{{\"ok\":false,\"error\":\"busy\",\"detail\":\"{} queries are waiting; try again\"}}", QUERIES_WAITING));
                     continue;
                 }
@@ -1518,6 +1518,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         if opts.stop.load(Ordering::Relaxed) {
                             let _ = reply.send(stopped_json());
                             return;
+                        }
+                        if let Some(t) = &opts.tally {
+                            t.line_us.fetch_add(asked.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
                         }
                         // A long query runs on CPU shared with the others.
                         let _cpu = nadb_store::cpu::Share::join();
@@ -2944,8 +2947,11 @@ pub(crate) fn no_thread(name: &str, e: &std::io::Error) {
     }
 }
 
-/// How many reads run at once, and how many more may wait for a thread.
-const QUERY_THREADS: usize = 16;
+/// How many reads run at once at most (limits.rs: fewer with little memory),
+/// and how many more may wait for a thread. Not a number of CPUs: most of
+/// them wait for the disk, and with 16 the short ones stood behind those
+/// (cpu.rs shares out the CPUs).
+const QUERY_THREADS: usize = 64;
 const QUERIES_WAITING: usize = 1000;
 /// Base wait for writes and internal requests. Reads have no fixed lifetime.
 const SQL_WAIT: Duration = Duration::from_secs(120);
