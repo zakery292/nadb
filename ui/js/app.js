@@ -1,14 +1,14 @@
 // Entry point: which nodes to watch, header health line, and the screens.
 // Opened from a node, the page asks that node who the members are and shows
 // them all: no list to type. The box is for a page no node serves.
-import { SCHEME, baseUrl, bytes, el, getJson, num } from './util.js';
+import { SCHEME, baseUrl, bytes, el, getJson, num, visible } from './util.js';
 import { Cluster } from './cluster.js';
 import { mountOverview } from './overview.js';
 import { mountTables } from './tables.js';
 import { mountImports } from './imports.js';
 import { mountSql } from './sql.js';
 import { mountAccess } from './access.js';
-import { logOut, mountLogin, user } from './login.js';
+import { logOut, mountLogin, user, wrongCodes } from './login.js';
 
 const STORE_KEY = 'nadb.console.nodes';
 
@@ -83,8 +83,15 @@ nodesForm.addEventListener('submit', (e) => {
   location.reload(); // it may be another cluster, with a login of its own
 });
 
+const wrong = wrongCodes();
+if (wrong > 0) {
+  const note = document.getElementById('login-note');
+  note.textContent = `${wrong} wrong ${wrong === 1 ? "code" : "codes"} since your last login.`
+    + (wrong >= 10 ? ' Somebody knows your password. Change it now.' : '');
+  note.hidden = false;
+}
 document.getElementById('who').hidden = !user();
-document.getElementById('who-name').textContent = user() ? `Logged in as ${user()}` : '';
+document.getElementById('who-name').textContent = user() ? `Logged in as ${visible(user())}` : '';
 document.getElementById('log-out').addEventListener('click', () => logOut());
 
 /** The screens, for as long as nothing has to be logged in to. */

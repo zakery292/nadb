@@ -424,7 +424,7 @@ fn without_temporary<'a>(page: &'a [u8], ids: &mut HashSet<[u8; 4]>) -> io::Resu
         if entry {
             ids.extend(v.first_chunk::<4>());
         }
-        if entry || nadb_sql::rules::is_mark(k) || k.first_chunk::<4>().is_some_and(|id| ids.contains(id)) {
+        if entry || k.starts_with(crate::factor::PREFIX) || nadb_sql::rules::is_mark(k) || k.first_chunk::<4>().is_some_and(|id| ids.contains(id)) {
             left_out = true;
         } else {
             n += 1;
@@ -789,6 +789,13 @@ mod tests {
 
     fn page(rows: &[(&[u8], &[u8])]) -> Vec<u8> {
         crate::snapshot::page(&rows.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect::<Vec<_>>())[1..].to_vec()
+    }
+
+    #[test]
+    fn backup_leaves_out_console_factors() {
+        let private = b"\0\0\0\0\xfftotp0123456789abcdef";
+        let p = page(&[(private, b"sealed"), (b"public", b"kept")]);
+        assert_eq!(&*without_temporary(&p, &mut HashSet::new()).unwrap(), page(&[(b"public", b"kept")]));
     }
 
     fn file(pages: &[Vec<u8>]) -> Vec<u8> {

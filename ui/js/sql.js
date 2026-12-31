@@ -1,6 +1,6 @@
 // Only the Peacekeeper named by the login sees the query. Never store its
 // text or result in the address bar, history or browser storage.
-import { el, sendJson } from './util.js';
+import { el, sendJson, visible } from './util.js';
 import { user, tokenFor } from './login.js';
 
 export function mountSql(root, cluster) {
@@ -95,7 +95,7 @@ function show(root, { columns, rows }) {
   const next = el('button', { text: 'Next' });
   const count = el('span', { attrs: { role: 'status' } });
   const scroll = el('div', { class: 'scroll-x', tabIndex: 0, attrs: { role: 'region', 'aria-label': 'Query results' } },
-    el('table', {}, el('thead', {}, el('tr', {}, columns.map(text => el('th', { text, scope: 'col' })))), body));
+    el('table', {}, el('thead', {}, el('tr', {}, columns.map(text => el('th', { text: visible(text), scope: 'col' })))), body));
   // Keep wide results from creating thousands of cells at once.
   const size = Math.max(1, Math.min(50, Math.floor(2000 / Math.max(1, columns.length))));
   let start = 0;

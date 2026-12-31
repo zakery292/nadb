@@ -535,13 +535,63 @@ account first.)
 
 ### 6.4 Logins on the HTTP API and the console
 
-`POST /api/login` with `{"user": ..., "password": ...}` of a MySQL account
+`POST /api/login` with a MySQL account’s `user` and `password` and, if set up, `code` as JSON strings
 gives a token for `Authorization: Bearer`. It is good for an hour, on every
 node, because one page shows them all. No cookie, so no other page can use
 it. Only `/api/health`, the login and the console's files work without one.
 `/metrics` (for Prometheus, `monitoring/README.md`) also takes an account's name
 and password with each request (HTTP Basic); nothing else does, as a browser
-sends those by itself.
+sends those by itself. Use a separate restricted monitoring account. Basic cannot
+supply an authenticator code or use an account barred from the web.
+
+A new login needs a Peacekeeper. During an outage an existing session or an
+already authenticated monitoring client can still check status. On a machine
+in the cluster, run `nadb status` to see what is happening.
+
+#### Adding an authenticator
+
+Open **Access → You → Set up authenticator** on a node over HTTPS. All nodes,
+including witnesses, must be online and support this feature. Enter your password
+again and scan the QR code or type the key into an authenticator app. Keep the
+key private. You have five minutes to enter the six digits from the app. Only
+then do codes take effect. This ends your console logins. Save the ten recovery
+codes away from your phone. The console shows them once.
+
+**A code cannot protect you on a false page.** You can use an IP address and
+accept the node’s own certificate. Verify its fingerprint independently first.
+Someone on the network can otherwise relay your password and code immediately
+or read the setup key. Prefer HTTPS with a certificate your browser trusts.
+
+For the next login enter a new code or one recovery code with the password.
+Each works once across all nodes. The cluster needs a majority to record its use.
+Codes change every 30 seconds. The node accepts one interval either side,
+but never a step at or before one already accepted. Check both clocks if a
+fresh code fails. Recovery codes accept lower case and spaces.
+
+After ten wrong authenticator codes with the right password, wait one minute. Each further
+failure doubles the wait up to an hour. Recovery codes never wait.
+Wrong ones are only limited to 10 a minute from one address, so tries from
+elsewhere cannot keep you from using yours.
+The count and spent codes survive a restart or a change of Peacekeeper.
+A successful login shows the number of wrong authenticator codes and clears
+it. A new password also clears it. Wrong recovery codes are in the node's log. If you see attempts you did not make, change your password.
+
+The MySQL port still takes the password alone. Limit who can reach it.
+An SQL administrator can remove the factor by changing nadb_system.users
+or create a different account. The node logs factor removal.
+Run these commands as root on a node. Give NAME@HOST if several accounts
+share a name. Each command ends the account’s console sessions and reports
+the real user ID to the system log. Anyone holding the cluster key has the
+same power over the cluster.
+
+- `nadb login reset NAME` removes the factor after a lost phone or restore. Enrol again promptly.
+- `nadb login block NAME` bars an account without a factor from the console.
+- `nadb login allow NAME` removes that block.
+
+A node owner with the cluster key can read the sealed secrets. Backups omit
+them. See [storage and recovery](console-security.md#where-the-setup-secret-lives).
+
+#### The login token
 
     nadb1.<expires, unix seconds>.<user>.<host>.<stamp>.<mac>
 
@@ -565,9 +615,8 @@ out makes the browser forget its own.
 - There is no way yet to send an app's token (§3.3) with a request: policies
   that ask for `session('...')` show nothing there, and an account with
   `REQUIRE NADB TOKEN` is refused.
-- A wrong password and an unknown user get the same answer after the same
-  work. After 10 failures from one address, or 30 for one name, in a minute,
-  logins are refused until it is over. (So somebody can keep a name out of
+- A wrong password and an unknown user get the same answer. After 10 failures from one address, or 30 for one name, in a minute,
+  logins are refused until it is over. The node and the Peacekeeper each keep these password limits in memory. (So somebody can keep a name out of
   the console by guessing; tokens already given go on working.)
 - A change of accounts, roles, grants or policies counts from when it is
   applied, not after some time: each node counts such changes, and what it
@@ -644,9 +693,38 @@ MySQL port.
 No password hash, key or token is in it. (SELECT on `nadb_system.users` itself
 does show the hashes, as MySQL's `mysql.user`.)
 
-`POST /api/access` with `{"sql": ..., "password": ...}` runs one statement, as
-the account that is logged in, with the rights it has at that moment and by the
-same code as the MySQL port. It writes, so it takes less than that port:
+#### Approving one change
+
+Changing an account, role or policy through `POST /api/access` requires an
+authenticator and HTTPS. The server checks the login and the account’s rights.
+MySQL clients still follow the MySQL login and grant rules.
+
+1. Send `{"action": ...}`. The value is a string containing the exact JSON
+   for one statement, `{"sql": ..., "password": ...}`. Omit the password
+   for a statement that needs none. This step returns a ticket and changes nothing.
+2. Send the same string in `action` to the same node and path, with the
+   returned `ticket` and a fresh six-digit `code`. The ticket expires in 60 seconds.
+   It is bound to this login and every byte of the action, including the target.
+   A recovery code can log you in but cannot approve a change. If the old
+   phone is lost, have root run nadb login reset NAME on a node before you
+   set up another authenticator.
+
+Check names in both dialogs. The console shows hidden characters as escapes
+and gives a warning. Letters from different alphabets can still look alike.
+Two logins to the same account in the same second can share a token and
+therefore an approval ticket. Older nodes require this token format.
+
+The cluster records the use of the code before starting the change.
+Even a wrong code recorded by the cluster ends outstanding approvals for this authenticator. If a
+change fails or the answer is lost, check the current state before starting
+again. A spent code stays spent even if the statement fails.
+
+Replacing an authenticator through `POST /api/factor` uses the same approval
+steps. First give the password again for a new setup key. The action contains
+the new setup ticket and a code from the new app. Approve it with the old app.
+Initial setup only needs the password and a code from the new app.
+
+The following rules apply to account statements.
 
 - JSON only, 32 KiB at most, and the origin rule of `/api/login`. The login is
   looked at before the statement is read.
@@ -669,6 +747,8 @@ same code as the MySQL port. It writes, so it takes less than that port:
 | 401 | no login, or it ended |
 | 403 `origin` | a page from elsewhere |
 | 409 `refused` | what the MySQL port would answer: its number in `mysql`, its text in `detail` |
+| 403 `factor_required` | set up an authenticator first |
+| 409 `approval` | review the change again and get a new ticket |
 | 409 `last_administrator` | see above |
 | 503 `busy` | no Peacekeeper, or the outcome is not known: look before trying again |
 

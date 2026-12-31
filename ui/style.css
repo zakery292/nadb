@@ -456,3 +456,15 @@ dialog.ask::backdrop { background: rgb(10 16 24 / .5); overflow: hidden; overscr
 @media (forced-colors: active) {
   .state-dot, .r-applied, .r-recv { forced-color-adjust: none; }
 }
+
+dialog.factor { width: min(29rem, calc(100vw - 1.5rem)); }
+.factor canvas { display: block; margin: .7rem auto; max-width: 100%; height: auto; image-rendering: pixelated; }
+.factor code { overflow-wrap: anywhere; user-select: all; }
+.factor label, .factor input { display: block; width: 100%; margin: .4rem 0; }
+.factor .actions { display: flex; gap: .5rem; flex-wrap: wrap; }
+.factor li { padding-block: .2rem; }
+@media (max-width: 30rem) {
+  .login form { grid-template-columns: minmax(0, 1fr); }
+  .login form button { grid-column: 1; }
+  .factor ol { padding-left: 1.4rem; font-size: .85rem; }
+}
