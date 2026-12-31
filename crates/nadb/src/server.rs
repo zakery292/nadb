@@ -390,6 +390,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Who asked as one that crashed (waiting.rs).
     let mut crashed: BTreeMap<NodeId, Instant> = BTreeMap::new();
     let (mut told, mut went_on) = (crate::waiting::Told::default(), false);
+    let mut copies = crate::copies::Copies::new(opts.election_ms);
     // SQL statements proposed and not yet confirmed (req, reply when confirmed,
     // reply channel), oldest first; and their batches, kept until applied so
     // the next INSERT's duplicate checks see them (pipelining, doc 08 §4b).
@@ -1080,7 +1081,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         crate::metrics::ON_THREADS.store(searching.len() as u64, Ordering::Relaxed);
                         crate::metrics::elections(node.elections(), now().saturating_sub(node.leader_since()));
                         let s = status_json(&node, &store, &client_addr, opts.http.as_deref(), &spent, &opts.dir, tx_held(&txs));
-                        let _ = reply.send(s.replacen("{\"ok\":true,", &format!("{{\"ok\":true,\"proven\":{},", proven), 1));
+                        let _ = reply.send(s.replacen("{\"ok\":true,", &format!("{{\"ok\":true,\"proven\":{},{},", proven, copies.json(now(), &crate::copies::View::of(&node))), 1));
                     }
                     Cmd::Rebuild { id, start } => {
                         if node.is_leader() && node.rebuild_ready(id, start).is_none() {
@@ -2401,6 +2402,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }
                 told.waits(&crate::waiting::Seen { me: node.id(), members: &members, heard: new(&heard), crashed: down });
             }
+            if let Some(line) = copies.look(now(), crate::waiting::unix_now(), &crate::copies::View::of(&node)) {
+                eprintln!("nadb: {line}");
+            }
             if !went_on && node.went_on() {
                 went_on = true;
                 crate::waiting::went_on(&opts.dir);
@@ -2438,7 +2442,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                 Output::AppendLog { entries } => send_disk(&disk_tx, DiskOp::Append(entries)),
                 Output::TruncateLog { from } => send_disk(&disk_tx, DiskOp::Truncate(from)),
                 Output::Flush { seq } => send_disk(&disk_tx, DiskOp::Flush(seq)),
-                Output::Ack { req, index, .. } if sql_inflight.iter().any(|f| f.0 == req) => {
+                Output::Ack { req, index, level, degraded } if sql_inflight.iter().any(|f| f.0 == req) => {
+                    crate::metrics::confirmed(level, degraded);
                     let i = sql_inflight.iter().position(|f| f.0 == req).unwrap();
                     let (_, ok, reply) = sql_inflight.remove(i).unwrap();
                     acked = if acked == u64::MAX { acked } else { acked.max(index) };
@@ -2467,6 +2472,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let _ = reply.send("{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed before the statement was confirmed; it may or may not have committed\"}".into());
                 }
                 Output::Ack { req, index, level, degraded } => {
+                    crate::metrics::confirmed(level, degraded);
                     acked = if acked == u64::MAX { acked } else { acked.max(index) };
                     if let Some(r) = pending.remove(&req) {
                         let _ = r.send(format!(
