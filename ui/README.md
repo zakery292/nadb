@@ -24,6 +24,13 @@ then open `http://localhost:8790/?nodes=10.0.0.1:7300,10.0.0.2:7300,10.0.0.3:730
 
 ## Logging in
 
+For an optional second factor, open **Access → You → Set up authenticator**
+over HTTPS. Enter your password again, scan the QR on the page and enter a
+code. Save the ten single-use recovery codes somewhere safe. Use a new code
+or one recovery code at the next login. MySQL still takes the password alone.
+A code cannot protect you on a false page. Verify the certificate first.
+See [recovery and storage](../docs/console-security.md).
+
 If the cluster has a key and accounts, the page asks for a MySQL account's name and
 password (docs/06-access-control.md, section 6). The login is good for an hour on every
 node, and ends when the password changes. It is kept for this tab only

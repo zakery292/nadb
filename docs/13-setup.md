@@ -303,6 +303,10 @@ for damage. Then there are two ways:
 
 Going back by hand later, when the new version has run for a while, is safe only if both say the same
 format, and only while no table was made or changed with something that the older version does not know.
+Before going back to 0.1.4, plan for accounts with an authenticator or web block.
+Older nodes refuse those accounts on **both** ports. Keep an independent operator
+account or use the newer program to remove the restrictions locally first.
+Removing a restriction permits password-only web access.
 
 **From the `.deb`:** the command sees that the program belongs to the package, fetches the `.deb` of the new
 version, checks it the same way and gives it to `dpkg -i`; `--file` takes the `.deb` then. If it goes back, the

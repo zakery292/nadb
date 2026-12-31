@@ -189,6 +189,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Upgrading
 
+- **Going back to 0.1.4** blocks accounts marked for authenticator codes or denied web access on both HTTP and MySQL. See [going back](13-setup.md#4a-upgrading-nadb-upgrade).
+
 - In the upgrade test on the minimal Ubuntu image, `dpkg --verify nadb` reported a missing `/usr/share/doc/nadb/NOTICE` but exited successfully. The package includes the file.
 - **Since 0.1.4 new database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.
   Existing databases work as in 0.1.3 and share table names with the database before the dot, so `` `m.n`.`t` `` and `` `m`.`n.t` `` name the same table.

@@ -409,10 +409,10 @@ impl Door {
         }).collect()
     }
 
-    /// Accounts as they are now, and when each was made.
-    pub fn all(&self) -> Option<(Arc<Acl>, Vec<(nadb_sql::acl::Who, String)>)> {
+    /// Accounts as they are now, when each was made and whether it has a factor.
+    pub fn all(&self) -> Option<(Arc<Acl>, Vec<(nadb_sql::acl::Who, String, bool)>)> {
         let known = self.accounts(None, Duration::from_secs(2)).0?;
-        Some((self.look().acl.clone(), known.iter().map(|a| ((a.user.clone(), a.host.clone()), a.created.clone())).collect()))
+        Some((self.look().acl.clone(), known.iter().map(|a| ((a.user.clone(), a.host.clone()), a.created.clone(), a.hash.starts_with('~'))).collect()))
     }
 
     /// For a request that changes something: who asks, by the accounts as
@@ -636,7 +636,8 @@ fn change_mark(sql: &mut SqlConn, a: &Account, mark: &str) -> Result<(), No> {
     let plugin = if mark.is_empty() { "mysql_native_password" } else { "nadb_web" };
     let hash = format!("{mark}{}", old.map_or(a.hash.as_str(), |m| m.1));
     let fresh = hex(&crate::link::random::<16>().map_err(|_| UNKNOWN)?);
-    let id = if a.id.len() == 32 { format!("{}{}", &a.id[..16], &fresh[16..]) } else { fresh };
+    // An account predating ids must keep its empty birth prefix too.
+    let id = rotate_id(&a.id, &fresh);
     let q = format!("UPDATE users SET auth_string = {}, plugin = '{}', id = {} WHERE user = {} AND host = {} AND id = {} AND auth_string = {} AND created = {}",
         lit(&hash), plugin, lit(&id), lit(&a.user), lit(&a.host), lit(&a.id), lit(&a.hash), lit(&a.created));
     let r = sql.run(SYSTEM_DB, &q);
@@ -644,6 +645,11 @@ fn change_mark(sql: &mut SqlConn, a: &Account, mark: &str) -> Result<(), No> {
         return Err((409, "changed", "Cannot confirm the account change. Log in again and check the account."));
     }
     Ok(())
+}
+
+fn rotate_id(old: &str, fresh: &str) -> String {
+    let born = if old.len() == 32 { old.get(..16).unwrap_or("") } else { "" };
+    format!("{born}{}", &fresh[16..])
 }
 
 /// Local operator only. No HTTP path accepts an account name to reset.
@@ -745,6 +751,18 @@ mod tests {
 
     fn account(user: &str, password: &str) -> Account {
         Account { user: user.into(), host: "%".into(), hash: native_hash(password), created: "2026-01-01 00:00:00".into(), id: String::new(), locked: false, access: may(user, &[]) }
+    }
+
+    #[test]
+    fn rotating_the_session_keeps_the_factor_binding_even_on_legacy_accounts() {
+        for old in ["", "0123456789abcdef", "0123456789abcdef1234567890abcdef"] {
+            let mut a = account("user", "");
+            a.id = old.into();
+            let bound = identity(&a);
+            a.id = rotate_id(old, &"f".repeat(32));
+            assert_eq!(bound, identity(&a));
+            assert_ne!(old, a.id);
+        }
     }
 
     fn word(r: Result<Who, No>) -> &'static str {

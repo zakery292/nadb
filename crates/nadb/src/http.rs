@@ -1,6 +1,6 @@
 //! Read-only HTTP JSON API for consoles and dashboards (`nadb serve --http ADDR`).
 //!
-//!   POST /api/login  {"user":..,"password":..}   a token (login.rs), and the origins that may be sent it
+//!   POST /api/login  {"user":..,"password":..,"code":..}   a token (login.rs), and the origins that may be sent it
 //!   GET /api/status                              this node: role, term, log, store, peers
 //!   POST /api/updates                           ask for the latest release once (logged-in accounts only)
 //!   GET /api/cluster                             warnings and upgrade order (logged-in accounts only)
@@ -19,7 +19,7 @@
 //! open (login.rs, `Who::Open`). HTTPS and HTTP come in on the same port, told
 //! apart by the first byte; with `--tls require` only health is answered over
 //! HTTP. A console served by one node may read the
-//! others (CORS). Nothing but POST /api/access writes. SQL reads use the same query workers as MySQL.
+//! others (CORS). Access changes and one-time codes write through the Peacekeeper. SQL reads use the same query workers as MySQL.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;

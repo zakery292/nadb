@@ -209,3 +209,48 @@ impl Gate {
         Ok(b.encode())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authenticator_windows_and_once_only() {
+        // RFC 6238, Appendix B, SHA-1 vectors reduced to six digits.
+        let seed = b"12345678901234567890";
+        let k = Key::new(&[1; 32]);
+        for (time, code) in [(59, "287082"), (1111111109, "081804"), (20000000000, "353130")] {
+            let n = time / 30;
+            assert_eq!(digits(seed, n), code);
+            for now in [time - 30, time, time + 30] {
+                assert_eq!(step(&k.token, seed, code, now, 0), Ok(n));
+                assert_eq!(step(&k.token, seed, code, now, n), Err(WRONG));
+            }
+            assert_eq!(step(&k.token, seed, code, time + 60, 0), Err(WRONG));
+        }
+    }
+
+    #[test]
+    fn sealed_codes_belong_only_to_this_enrolment() {
+        let key = Key::new(&[4; 32]);
+        let mut state = random::<20>().unwrap().to_vec();
+        state.extend_from_slice(&0u64.to_be_bytes());
+        let codes: Vec<_> = (0..10).map(|_| BASE32_NOPAD.encode(&random::<16>().unwrap())).collect();
+        for code in &codes {
+            state.extend_from_slice(digest::digest(&digest::SHA256, code.as_bytes()).as_ref());
+        }
+        let record = seal(&key, b"one", state.clone()).unwrap();
+        assert_ne!(record, seal(&key, b"one", state.clone()).unwrap());
+        assert!(!record.windows(20).any(|b| b == &state[..20]));
+        assert!(open(&[Key::new(&[5; 32])], b"one", &record).is_err());
+        assert!(open(std::slice::from_ref(&key), b"two", &record).is_err());
+        let mut decoded = open(std::slice::from_ref(&key), b"one", &record).unwrap();
+        assert_eq!(decoded, state);
+        for code in &codes {
+            assert!(!state.windows(code.len()).any(|b| b == code.as_bytes()));
+            consume(&key.token, &mut decoded, code, 100).unwrap();
+            assert_eq!(consume(&key.token, &mut decoded, code, 100), Err(WRONG));
+        }
+        assert_eq!(decoded, state[..28]);
+    }
+}

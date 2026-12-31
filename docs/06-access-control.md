@@ -535,13 +535,49 @@ account first.)
 
 ### 6.4 Logins on the HTTP API and the console
 
-`POST /api/login` with `{"user": ..., "password": ...}` of a MySQL account
+`POST /api/login` with a MySQL account’s `user` and `password` and, if set up, `code` as JSON strings
 gives a token for `Authorization: Bearer`. It is good for an hour, on every
 node, because one page shows them all. No cookie, so no other page can use
 it. Only `/api/health`, the login and the console's files work without one.
 `/metrics` (for Prometheus, `monitoring/README.md`) also takes an account's name
 and password with each request (HTTP Basic); nothing else does, as a browser
-sends those by itself.
+sends those by itself. Use a separate restricted monitoring account. Basic cannot
+supply an authenticator code or use an account barred from the web.
+
+#### Adding an authenticator
+
+Open **Access → You → Set up authenticator** on a node over HTTPS. All nodes,
+including witnesses, must be online and support this feature. Enter your password
+again and scan the QR code or type the key into an authenticator app. Keep the
+key private. You have five minutes to enter the six digits from the app. Only
+then do codes take effect. This ends your console logins. Save the ten recovery
+codes away from your phone. The console shows them once.
+
+**A code cannot protect you on a false page.** You can use an IP address and
+accept the node’s own certificate. Verify its fingerprint independently first.
+Someone on the network can otherwise relay your password and code immediately
+or read the setup key. Prefer HTTPS with a certificate your browser trusts.
+
+For the next login enter a new code or one recovery code with the password.
+Each works once across all nodes. The cluster needs a majority to record its use.
+Codes change every 30 seconds. The node accepts one interval either side,
+but never a step at or before one already accepted. Check both clocks if a
+fresh code fails. The Peacekeeper counts failed attempts for setup and protected
+logins across nodes, with the limits below. Its counters restart on a new
+Peacekeeper. Used codes stay spent.
+
+The MySQL port still takes the password alone. Limit who can reach it.
+Root on a node can run these commands for a unique account name.
+Each ends the account’s console sessions and reports the change to the system log.
+
+- `nadb login reset NAME` removes the factor after a lost phone or restore. Enrol again promptly.
+- `nadb login block NAME` bars an account without a factor from the console.
+- `nadb login allow NAME` removes that block.
+
+A node owner with the cluster key can read the sealed secrets. Backups omit
+them. See [storage and recovery](console-security.md#where-the-setup-secret-lives).
+
+#### The login token
 
     nadb1.<expires, unix seconds>.<user>.<host>.<stamp>.<mac>
 
@@ -565,8 +601,7 @@ out makes the browser forget its own.
 - There is no way yet to send an app's token (§3.3) with a request: policies
   that ask for `session('...')` show nothing there, and an account with
   `REQUIRE NADB TOKEN` is refused.
-- A wrong password and an unknown user get the same answer after the same
-  work. After 10 failures from one address, or 30 for one name, in a minute,
+- A wrong password and an unknown user normally get the same answer. After 10 failures from one address, or 30 for one name, in a minute,
   logins are refused until it is over. (So somebody can keep a name out of
   the console by guessing; tokens already given go on working.)
 - A change of accounts, roles, grants or policies counts from when it is

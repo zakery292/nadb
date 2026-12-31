@@ -12,14 +12,18 @@ scripts/backup-drill.sh                # all of this proved, in about a minute
 
 ## 1. What a backup is
 
-One file with every key and value the cluster holds at one log index: rows,
+One file with the cluster data at one log index, including rows,
 index entries, table definitions, views, AUTO_INCREMENT counters, accounts and
 grants, and the notes of dropped tables whose rows are not cleared yet. Not in
 it: older versions of rows (time travel starts anew), the log, the
 cluster's own settings (members, start options), and which tables were found
 clean (doc 10): a restored table is looked through anew.
 
-**The file holds everything, also the accounts' password hashes.** It is made
+The backup omits console authenticator secrets and recovery codes. Account
+markers remain. After restoring, root must run `nadb login reset NAME` on a node
+for each protected account before the owner can enrol again.
+
+**The file holds the accounts' password hashes.** It is made
 with mode 600 and is not encrypted: keep it where only its owner can read it,
 and encrypt it before it leaves the machine. A checksum finds damage; it does
 not show that somebody changed the file on purpose. On the wire it is

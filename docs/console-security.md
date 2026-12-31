@@ -1,6 +1,6 @@
 # Console security and sensitive jobs
 
-**Design only. None of this is built.** See [current logins](06-access-control.md#64-logins-on-the-http-api-and-the-console), [backups](11-backup.md) and [upgrades](13-setup.md#4a-upgrading-nadb-upgrade).
+**Authenticator login is implemented on this branch.** FIDO2, mandatory enrolment, fresh approvals and the jobs below are proposals only. See [current logins](06-access-control.md#64-logins-on-the-http-api-and-the-console), [backups](11-backup.md) and [upgrades](13-setup.md#4a-upgrading-nadb-upgrade).
 
 ## 1. A second factor at login
 
@@ -8,7 +8,7 @@ Start with authenticator codes. Add FIDO2 as an option. Require HTTPS and a clus
 
 **Authenticator app (TOTP).** Allow the node's own certificate and an IP address once the user accepts the browser warning. No private CA is required. Recommend trusted HTTPS. Without verifying the certificate, someone on the network can impersonate the node and relay both password and code in real time. They could also see the setup secret during enrolment. Compare the certificate fingerprint with the one on the machine through a separate trusted channel, especially if it changes.
 
-Show the setup secret once and confirm a code. Accept the current 30-second step or either neighbour. Atomically record the highest accepted step per factor across all nodes, including enrolment and approvals. Reject it and earlier steps. If clocks drift, correct them or use another factor. Refuse codes on an unsynchronised server. See [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238#section-5) and [NIST on one-time passwords](https://pages.nist.gov/800-63-4/sp800-63b.html#sec3).
+Show the setup secret once and confirm a code. Accept the current 30-second step or either neighbour. Atomically record the highest accepted step per factor across all nodes, including enrolment and approvals. Reject it and earlier steps. If clocks drift, correct them or use another factor. A node with a wrong clock may reject a fresh code. See [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238#section-5) and [NIST on one-time passwords](https://pages.nist.gov/800-63-4/sp800-63b.html#sec3).
 
 **FIDO2 key or passkey.** Require browser-trusted HTTPS and a stable DNS name across failover. An IP literal cannot serve as the relying party ID. Use the name as that ID. Check the exact origin including port, challenge, signature, user presence and verification. Use maintained libraries. See [WebAuthn](https://www.w3.org/TR/webauthn-3/#rp-id).
 
@@ -24,9 +24,9 @@ After a restore the marker still requires a factor and the record is absent. Log
 
 ### Attempts and recovery
 
-Have the Peacekeeper reserve each attempt against shared account and source limits, including recovery and approvals. After five failures in five minutes delay retries progressively. Commit single use before granting access. Refuse without quorum or current policy. Revoke sessions on policy changes.
+Have the Peacekeeper reserve each attempt against shared account and source limits, including recovery and approvals. Limit failures to 10 per source and 30 per account name per minute. Counters live in the leader’s memory. A change of leader starts a new window. Commit single use before granting access. Refuse without quorum or current policy. Revoke sessions on policy changes.
 
-**Lost phone.** Offer a spare factor and printable recovery codes at setup. A password and one unused recovery code allow replacement only. Without either fallback, one operator runs `nadb login reset NAME` locally as root on a node. Root already controls that machine. Revoke old factors, recovery codes, sessions and approvals cluster-wide. This removes the factor. Protect the password and enrol again immediately. Log the account, node, time and operator identity where available. Show the reset on the console and notify the account owner. Never log secrets. After restoring old state, invalidate sessions, approvals and recovery codes and require re-enrolment.
+**Lost phone.** Store the ten recovery codes away from the phone. A password and one unused recovery code grant a normal login. Without either fallback, one operator runs `nadb login reset NAME` locally as root on a node. Root already controls that machine. Revoke old factors, recovery codes, sessions and approvals cluster-wide. This removes the factor. Protect the password and enrol again immediately. Log the account, node, time and operator identity where available. A future version should show the reset on the console and notify the account owner. Never log secrets. After restoring old state, invalidate sessions, approvals and recovery codes and require re-enrolment.
 
 **Policy.** An administrator with fresh approval can require a factor per account or cluster, including future accounts. Verify identity separately before issuing enrolment invitations. Require all nodes to enforce policy before enabling it.
 

@@ -2,6 +2,7 @@
 // and what makes a token good, as far as it may see them; and how each node
 // keeps others out. All from /api/access of one node. Changes are statements
 // that are shown first and run as the account itself (statement.js).
+import { setupFactor } from './login.js';
 import { el, getJson } from './util.js';
 import { OF_COLUMNS, RIGHTS, account, ask, grantSql, ident, note, rights, same, tableSql, who, words } from './statement.js';
 
@@ -312,14 +313,18 @@ export function mountAccess(root, cluster) {
     if (!m) {
       return [panel('Nobody has to log in', null, el('p', { text: st.data.nodes.some((n) => n.keys === 0) ? 'This cluster runs without a cluster key, so the console cannot tell who you are: whoever reaches this page sees everything. It changes nothing here: use a MySQL client, or give every node a key.' : 'This cluster has no accounts yet: whoever reaches the MySQL port can change everything. Create the first account there, with CREATE USER. It gets every right, and from then on everybody has to log in.' }))];
     }
+    const here = cluster.nodes.some(n => n.base === location.origin && n.up && !n.status.open);
+    const setup = m.factor === false && here && location.protocol === 'https:';
     const by = [
+      m.factor ? 'Authenticator codes are on for the console. MySQL still uses your password alone.' :
+        (m.factor === false && !setup ? 'Open the console on a node over HTTPS to set up authenticator codes.' : null),
       m.all || m.admin ? 'You administer accounts, roles and row policies.' : m.may_grant ? 'You can give rights you have to others, but not make accounts.' : 'You cannot change what others may do.',
       m.sees_accounts ? null : 'You cannot see other accounts.',
       m.bypass ? 'Row policies do not hold for you: you see all rows.' : null,
       m.needs_token ? 'Tables with row policies want a token with each statement, which the console cannot send: they show nothing here.' : null,
     ].filter(Boolean);
     return [
-      panel(`You are ${who(m)}`, [button('Change my password…', () => password(m)), m.may_grant && !m.sees_accounts ? button('Give an account a right…', () => give(null)) : null],
+      panel(`You are ${who(m)}`, [setup ? button('Set up authenticator…', setupFactor) : null, button('Change my password…', () => password(m)), m.may_grant && !m.sees_accounts ? button('Give an account a right…', () => give(null)) : null],
         el('p', { text: `${m.host === '%' ? 'You may connect from any address' : `You may connect from ${m.host}`}. ${m.roles.length ? `Active ${m.roles.length === 1 ? 'role' : 'roles'}: ${m.roles.map(who).join(', ')}.` : 'You have no active role.'}` }),
         el('ul', { class: 'plain' }, by.map((t) => el('li', { text: t })))),
       panel('What you may do', null,
