@@ -5326,7 +5326,7 @@ impl<'a> Late<'a> {
         let t = &src.def;
         let mut keys = std::iter::once(&t.pk).chain(t.seen().map(|(_, i)| &i.parts));
         if operands.is_empty() || explain::on() || t.columns[c].stamp && crate::zone::offset() != 0 || crate::zone::named() && crate::zone::has_stamp(t)
-            || !matches!(t.columns[c].kind, Kind::Int { .. } | Kind::Dec { .. } | Kind::Date | Kind::DateTime { .. } | Kind::Text { members: None, .. })
+            || !matches!(t.columns[c].kind, Kind::Int { .. } | Kind::Date | Kind::DateTime { .. })
             || !keys.any(|p| p.first().is_some_and(|k| k.col == c && k.prefix.is_none())) {
             return None;
         }
@@ -5339,10 +5339,8 @@ impl<'a> Late<'a> {
     fn plan(mut self, values: Vec<(Value, Option<Kind>)>) -> Option<Plan> {
         let kind = &self.sources[0].def.columns[self.column].kind;
         let safe = |v: &Value, ty: Option<&Kind>| match (kind, v) {
-            (Kind::Int { .. } | Kind::Dec { .. }, Value::Int(_) | Value::UInt(_)) => true,
-            (Kind::Dec { .. }, Value::Dec(..) | Value::Big(_)) => true,
+            (Kind::Int { .. }, Value::Int(_) | Value::UInt(_)) => true,
             (Kind::Date | Kind::DateTime { .. }, Value::Text(_)) => ty == Some(kind),
-            (Kind::Text { mode, members: None, .. }, Value::Text(_)) => matches!(ty, Some(Kind::Text { mode: other, members: None, .. }) if mode == other),
             _ => false,
         };
         if !values.iter().all(|(v, ty)| safe(v, ty.as_ref())) {
@@ -6482,7 +6480,7 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
             *h.borrow_mut() = rs.columns.clone();
         }
         if key.is_some() {
-            if let [Column { kind: Some(kind), .. }] = rs.columns.as_slice() {
+            if let [Column { kind: Some(kind @ (Kind::Date | Kind::DateTime { .. })), .. }] = rs.columns.as_slice() {
                 crate::eval::scalar_kind(asked, kind);
             }
         }
@@ -11926,6 +11924,51 @@ mod tests {
         run(&db, "CREATE TABLE ids (id BIGINT PRIMARY KEY)").unwrap();
         run(&db, "INSERT INTO ids VALUES (1),(9007199254740992),(9007199254740993)").unwrap();
         assert_eq!(q(&db, "SELECT id FROM ids WHERE id=(SELECT 9007199254740992e0)"), [["9007199254740992"], ["9007199254740993"]]);
+    }
+
+    #[test]
+    fn scalar_key_types_match_a_scan() {
+        // MySQL 9.7.4 returns just 24 with and without IGNORE INDEX.
+        // Here hints only check names, so remove the index for the scan.
+        for (ty, a, b, narrowed) in [
+            ("INT", "1", "2", true),
+            ("BIGINT UNSIGNED", "1", "2", true),
+            ("DATE", "'2026-06-14'", "'2026-06-15'", true),
+            ("DATETIME(3)", "'2026-06-15 01:00:00.001'", "'2026-06-15 01:00:00.002'", true),
+            ("TIMESTAMP", "'2026-06-14 08:00:00'", "'2026-06-15 08:00:00'", true),
+            ("TIME", "'-03:00:00'", "'100:00:00'", false),
+            ("DOUBLE", "1.25", "2.75", false),
+            ("FLOAT", "1.25", "2.75", false),
+            ("DECIMAL(9,2)", "1.25", "2.75", false),
+            ("VARCHAR(20)", "'a'", "'B'", false),
+            ("VARBINARY(20)", "'a'", "'B'", false),
+            ("YEAR", "2025", "2026", false),
+            ("BIT(2)", "1", "2", false),
+            ("ENUM('a','b')", "'a'", "'b'", false),
+            ("SET('a','b')", "'a'", "'b'", false),
+        ] {
+            let db = Mem::default();
+            run(&db, &format!("CREATE TABLE ledger (id INT PRIMARY KEY, k {ty}, KEY by_k(k))")).unwrap();
+            let rows = (1..=24).map(|i| format!("({i},{})", if i == 24 { b } else { a })).collect::<Vec<_>>();
+            run(&db, &format!("INSERT INTO ledger VALUES {}", rows.join(","))).unwrap();
+            let sql = "SELECT id FROM ledger WHERE k=(SELECT k FROM ledger WHERE id=24)";
+            let indexed = q(&db, sql);
+            let count = reads(&db, sql);
+            run(&db, "DROP INDEX by_k ON ledger").unwrap();
+            assert_eq!(indexed, [["24"]], "{ty}");
+            assert_eq!(indexed, q(&db, sql), "{ty}");
+            let scan = reads(&db, sql);
+            eprintln!("{ty}: {count} reads with key, {scan} without");
+            assert_eq!(count < scan, narrowed, "{ty}");
+        }
+        // MySQL does not allow a JSON key. Test JSON as the scalar instead.
+        let db = Mem::default();
+        run(&db, "CREATE TABLE ledger (id INT PRIMARY KEY, k INT, doc JSON, KEY by_k(k))").unwrap();
+        run(&db, "INSERT INTO ledger VALUES (1,1,'1'),(2,2,'2')").unwrap();
+        let sql = "SELECT id FROM ledger WHERE k=(SELECT doc FROM ledger WHERE id=2)";
+        assert_eq!(q(&db, sql), [["2"]]);
+        run(&db, "DROP INDEX by_k ON ledger").unwrap();
+        assert_eq!(q(&db, sql), [["2"]]);
     }
 
     #[test]
