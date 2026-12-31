@@ -117,7 +117,15 @@ pub fn split_str(text: &str) -> Vec<&str> {
         if c == b';' && st == St::Code && crate::parser::trigger::begins(&text[start..i]) {
             i = start + crate::parser::trigger::length(&text[start..]);
             out.push(text[start..i].trim());
-            (start, i, prev) = ((i + 1).min(b.len()), i + 1, 0);
+            // (A dump's /*!50003 ... END; */: the mark behind the `;` ends it.)
+            let mut next = (i + 1).min(b.len());
+            while let Some(at) = text[next..].trim_start().strip_prefix("*/").map(|r| b.len() - r.len()) {
+                if !crate::parser::trigger::closes(&text[start..at]) {
+                    break;
+                }
+                next = at;
+            }
+            (start, i, prev) = (next, next, 0);
             continue;
         }
         let next = b.get(i + 1).copied();
@@ -193,6 +201,12 @@ mod split_str_tests {
             let t = head.clone() + body;
             assert_eq!(super::split_str(&format!("{};SELECT 2", t)), [t.as_str(), "SELECT 2"], "{:.80}", head);
         }
+        // As a dump writes it, whole or in parts; one mark too many is told.
+        for t in [format!("/*!50003 CREATE {}", body), format!("/*!50003 CREATE*/ /*!50017 DEFINER=`a`@`%`*/ /*!50003 {}", body)] {
+            assert_eq!(super::split_str(&format!("{}; */;\nSELECT 2", t)), [t.as_str(), "SELECT 2"]);
+            assert_eq!(super::split_str(&format!("{}; */ */;SELECT 2", t)), [t.as_str(), "*/", "SELECT 2"]);
+        }
+        assert_eq!(super::split_str(&format!("CREATE {}; */ SELECT 2", body)), [format!("CREATE {}", body).as_str(), "*/ SELECT 2"]);
         // Behind one of many tokens, and before what cannot be read.
         let long = format!("CREATE {}", body.replace("END", &"UPDATE u SET a = 1; ".repeat(500))) + "END";
         assert_eq!(super::split_str(&format!("{};{};SELECT 2 : 3", long, long)), [long.as_str(), &long, "SELECT 2 : 3"]);

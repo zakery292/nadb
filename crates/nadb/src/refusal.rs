@@ -23,8 +23,8 @@ const SERVERS: &str = "Leave it out: it is about how a MySQL server is run, and 
 const ACCOUNTS: &str = "Give each account its rights by GRANT, by hand.";
 
 const LIST: &[(&str, &str, &str)] = &[
-    ("=CREATE TRIGGER", "CREATE TRIGGER", "nadb runs no triggers, so what this one does would not happen. Do it in the application, in the same transaction as the write; for a value worked out from the row use a generated column or a DEFAULT, to refuse a row a CHECK."),
-    ("=DROP TRIGGER", "DROP TRIGGER", "There are none: leave it out, or write DROP TRIGGER IF EXISTS."),
+    ("=CREATE TRIGGER", "CREATE TRIGGER", "nadb runs triggers, but not all that MySQL's may hold (docs/14-triggers.md). Write the body without it, or do it in the application, in the same transaction as the write; for a value worked out from the row use a generated column or a DEFAULT, to refuse a row a CHECK."),
+    ("=DROP TRIGGER", "DROP TRIGGER", "There is none of this name: leave it out, or write DROP TRIGGER IF EXISTS."),
     ("=CREATE PROCEDURE|=CREATE FUNCTION|=ALTER PROCEDURE|=ALTER FUNCTION|=CALL|=SIGNAL|=RESIGNAL", "a stored routine", ROUTINES),
     ("=DROP PROCEDURE|=DROP FUNCTION|=DROP EVENT", "a stored routine or event", "There are none: leave it out, or write IF EXISTS."),
     ("=CREATE EVENT|=ALTER EVENT", "an event", "nadb has no event scheduler. Run it from cron or the application's own scheduler, from one place at a time."),
@@ -48,7 +48,7 @@ const LIST: &[(&str, &str, &str)] = &[
     ("=RESET", "RESET PERSIST", "Leave it out: nadb keeps no settings of SET PERSIST."),
     ("=SHOW: SHOW CREATE DATABASE|=SHOW: SHOW CREATE SCHEMA", "a database without tables", "nadb knows a database by its tables: make one first."),
     ("SHOW ENGINE|SHOW PROFILE|SHOW EXTENDED|SHOW PARSE_TREE|SHOW CODE", "this SHOW statement", "nadb has its own page of numbers: open its console, or ask GET /status."),
-    ("SHOW CREATE PROCEDURE|SHOW CREATE FUNCTION|SHOW CREATE TRIGGER|SHOW CREATE EVENT|SHOW PROCEDURE CODE|SHOW FUNCTION CODE", "a stored routine, trigger or event", "There are none of these on nadb: leave it out."),
+    ("SHOW CREATE PROCEDURE|SHOW CREATE FUNCTION|SHOW CREATE EVENT|SHOW PROCEDURE CODE|SHOW FUNCTION CODE", "a stored routine or event", "There are none of these on nadb: leave it out."),
     ("=CHECKSUM", "CHECKSUM TABLE", "Compare two tables by COUNT(*) and the sum of a CRC32() of their columns."),
     ("ANALYZE TABLE .. HISTOGRAM", "a histogram", "Leave it out: it changes no answer."),
     ("=HELP", "HELP", "Read the manual of MySQL 8.0: nadb takes the same SQL."),

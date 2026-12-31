@@ -110,21 +110,6 @@ fn an_older_version_cannot_pass_over_one() {
     }
 }
 
-#[test]
-fn nothing_is_written_past_one() {
-    let d = db();
-    d.ok("INSERT INTO t VALUES (1, 1)");
-    d.ok("INSERT INTO u VALUES (1, 1)");
-    d.ok("CREATE VIEW v AS SELECT id, a FROM t");
-    d.ok("CREATE TRIGGER g AFTER UPDATE ON t FOR EACH ROW UPDATE u SET a = 1");
-    let was = d.data();
-    for sql in ["INSERT INTO t VALUES (2, 2)", "REPLACE INTO t VALUES (1, 2)", "INSERT INTO v VALUES (2, 2)", "INSERT INTO t SELECT id + 1, a FROM u", "UPDATE t SET a = 2", "UPDATE v SET a = 2", "UPDATE u JOIN t ON u.id = t.id SET t.a = 5", "DELETE FROM t", "DELETE t FROM t JOIN u ON u.id = t.id", "DELETE FROM v"] {
-        assert_eq!(d.err(sql), "table app.t has triggers, and nadb does not run them yet", "{}", sql);
-    }
-    assert!(was == d.data());
-    d.ok("UPDATE u SET a = 7");
-}
-
 /// (MySQL: 1465. After one on `grants` every GRANT failed.)
 #[test]
 fn none_on_a_system_table() {
