@@ -220,6 +220,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.3, not released yet
 
+- **Java: every UPDATE failed in MySQL Connector/J 9.5** ("Buffer length is less than expected payload length"), after the server had done it. The text
+  "Rows matched: ..." went out without its length before it. Repaired from 0.1.4. Found 31 December 2026.
 - **A second statement in a query ran for every client.** MySQL runs `a; b` only for a client that asked for several statements; that keeps what an
   SQL injection puts behind a `;` from running. nadb ran both. From 0.1.4 it answers 1064 and runs neither. A program that sends several statements in
   one query must ask for it, as with MySQL (`multipleStatements` in mysql2, `allowMultiQueries` in JDBC). Found 31 December 2026.

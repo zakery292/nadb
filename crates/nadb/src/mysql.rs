@@ -2351,7 +2351,12 @@ impl Conn {
         lenenc(&mut p, insert_id);
         p.extend_from_slice(&(self.status() | if more { ST_MORE_RESULTS } else { 0 }).to_le_bytes());
         p.extend_from_slice(&self.warnings().to_le_bytes());
-        p.extend_from_slice(info.as_bytes());
+        // (With its length, whatever the manual says of string<EOF>: MySQL sends
+        // it so to every client, and Connector/J fails at an UPDATE without.)
+        if !info.is_empty() {
+            lenenc(&mut p, info.len() as u64);
+            p.extend_from_slice(info.as_bytes());
+        }
         self.io.put(&p);
     }
 
@@ -3097,6 +3102,10 @@ impl Conn {
         // (As MySQL, before the first one runs: what is put into a query by an
         // injection must not become a statement of its own.)
         if let (false, Some(second)) = (self.several, stmts.get(1)) {
+            // (A routine's body is no second statement: say that there are none.)
+            if let Some(e) = crate::refusal::told(stmts[0]) {
+                return self.err(1235, "42000", &e);
+            }
             let near: String = second.trim_start().chars().take(80).collect();
             return self.err(1064, "42000", &format!("You have an error in your SQL syntax near '{near}': this connection did not ask for several statements in one query (CLIENT_MULTI_STATEMENTS)"));
         }

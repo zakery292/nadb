@@ -14,7 +14,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 |---|---|
 | Handshake | protocol 10, `mysql_native_password` advertised, checked against the accounts below; while there are none, anyone may connect |
 | TLS | 1.2 and 1.3, for clients that ask for it; `--tls require` refuses the others (3159), `--tls off` does not offer it (doc 06 §6.5) |
-| COM_QUERY | text result sets; several statements per query for a client that asked for them (CLIENT_MULTI_STATEMENTS at login, or COM_SET_OPTION); else 1064 and none runs, as MySQL. (0.1.3 runs them for every client.) |
+| COM_QUERY | text result sets; several statements per query for a client that asked for them (CLIENT_MULTI_STATEMENTS at login, or COM_SET_OPTION); else 1064, as MySQL, and what is behind the `;` never runs. (0.1.3 runs them for every client.) |
 | Prepared statements | COM_STMT_PREPARE / EXECUTE / CLOSE / RESET / SEND_LONG_DATA; parameters have types as in MySQL ("Parameters" below) and are bound into the text as literals of them, rows answer in the binary format |
 | COM_PING, COM_INIT_DB, COM_QUIT, COM_RESET_CONNECTION | yes |
 | COM_CHANGE_USER | refused |
