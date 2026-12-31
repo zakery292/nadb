@@ -353,3 +353,91 @@ fn a_dot_in_a_name_and_a_hint() {
     d.ok("CREATE TRIGGER g AFTER INSERT ON `k.id` FOR EACH ROW DELETE FROM `k.id` WHERE id = 1");
     assert!(d.err("INSERT INTO `k.id` VALUES (4, 0)").starts_with("Can't update table 'k.id'"));
 }
+
+/// A cascade out of a body may not reach a row that a statement outside has
+/// read: the UPDATE wrote it back over the cascade, and the key pointed at
+/// nothing (review of 271c962).
+#[test]
+fn a_cascade_does_not_reach_into_the_statement() {
+    const USED: &str = "Can't update table 'c' in stored function/trigger";
+    let made = |action: &str, body: &str| db(&["CREATE TABLE p (id INT PRIMARY KEY)", "CREATE TABLE o (id INT PRIMARY KEY, v INT)", &format!("CREATE TABLE c (id INT PRIMARY KEY, pid INT, v INT, FOREIGN KEY (pid) REFERENCES p (id) {})", action), "INSERT INTO p VALUES (1), (2)", "INSERT INTO o VALUES (1, 5)", "INSERT INTO c VALUES (1, 1, 0), (2, 1, 0)", body]);
+    for (action, body) in [
+        ("ON DELETE SET NULL", "DELETE FROM p WHERE id = OLD.pid"),
+        ("ON DELETE CASCADE", "DELETE FROM p WHERE id = OLD.pid"),
+        ("ON UPDATE CASCADE", "UPDATE p SET id = id + 10 WHERE id = OLD.pid"),
+    ] {
+        for time in ["BEFORE", "AFTER"] {
+            let mut d = made(action, &format!("CREATE TRIGGER g {} UPDATE ON c FOR EACH ROW {}", time, body));
+            for sql in ["UPDATE c SET v = 1", "UPDATE c JOIN o ON o.id = c.id SET c.v = o.v", "INSERT INTO c VALUES (1, 2, 0) ON DUPLICATE KEY UPDATE v = 5"] {
+                assert!(d.err(sql).starts_with(USED), "{} {} {}", action, time, sql);
+            }
+            assert_eq!(d.q("SELECT * FROM c"), "1|1|0, 2|1|0");
+            assert_eq!(d.q("SELECT * FROM p"), "1, 2");
+        }
+        let mut d = made(action, &format!("CREATE TRIGGER g BEFORE DELETE ON c FOR EACH ROW {}", body));
+        assert!(d.err("DELETE FROM c WHERE id = 1").starts_with(USED));
+        assert!(d.err("REPLACE INTO c VALUES (1, 2, 0)").starts_with(USED));
+        // One that reaches no row of it is none; nor is the body's own, in
+        // a table that nothing outside uses.
+        d.ok("DROP TRIGGER g");
+        d.ok("CREATE TRIGGER g AFTER UPDATE ON c FOR EACH ROW DELETE FROM p WHERE id = 2");
+        d.ok("UPDATE c SET v = 7");
+        d.ok("CREATE TRIGGER h AFTER UPDATE ON o FOR EACH ROW BEGIN DELETE FROM p WHERE id = 1; UPDATE p SET id = 3; END");
+        assert_eq!(d.q("SELECT COUNT(*) FROM c WHERE pid = 1"), "2");
+        if action.starts_with("ON DELETE") {
+            d.ok("UPDATE o SET v = 1");
+            assert_eq!(d.q("SELECT COUNT(*) FROM c WHERE pid = 1"), "0");
+        }
+    }
+}
+
+/// A NOT NULL column left out or given NULL is NULL to a BEFORE trigger in
+/// every mode, and what no trigger set is then as without triggers.
+#[test]
+fn null_for_a_not_null_column_in_every_mode() {
+    let told = |o: &crate::exec::Outcome| o.warned.list.iter().map(|w| w.code).collect::<Vec<_>>();
+    for lax in [false, true] {
+        let with = |body: &str| {
+            let mut d = db(&["CREATE TABLE a (id INT PRIMARY KEY, x INT NOT NULL, s VARCHAR(20))"]);
+            for e in ["INSERT", "UPDATE"] {
+                d.ok(&format!("CREATE TRIGGER g{} BEFORE {} ON a FOR EACH ROW {}", e, e, body));
+            }
+            d.s.lax = lax;
+            d
+        };
+        let ig = if lax { "" } else { "IGNORE " };
+        let mut d = with("BEGIN SET NEW.s = IFNULL(NEW.x, 'null'); IF NEW.x IS NULL THEN SET NEW.x = 7; END IF; END");
+        for sql in ["INSERT _ INTO a (id) VALUES (1)", "INSERT _ INTO a (id) VALUES (2), (3)", "INSERT _ INTO a (id) SELECT id + 3 FROM a", "INSERT _ INTO a (id, x) VALUES (7, NULL), (8, NULL)"] {
+            assert_eq!(told(&d.ok(&sql.replace("_ ", ig))), [0u16; 0], "{}", sql);
+        }
+        assert_eq!(d.q("SELECT COUNT(*) FROM a WHERE x = 7 AND s = 'null'"), "8");
+        let mut d = with("SET NEW.s = IFNULL(NEW.x, 'null')");
+        assert_eq!(told(&d.ok(&format!("INSERT {}INTO a (id) VALUES (1), (2)", ig))), [1364]);
+        assert_eq!(told(&d.ok(&format!("INSERT {}INTO a VALUES (3, 1, ''), (4, NULL, ''), (5, 1, '')", ig))), [1048]);
+        assert_eq!(d.q("SELECT id, x, s FROM a"), "1|0|null, 2|0|null, 3|1|1, 4|0|null, 5|1|1");
+        assert_eq!(told(&d.ok(&format!("UPDATE {}a SET x = NULL WHERE id > 2", ig))), [1048; 3]);
+        assert_eq!(told(&d.ok(&format!("INSERT {}INTO a VALUES (1, 3, ''), (2, 3, '') ON DUPLICATE KEY UPDATE x = NULL", ig))), [1048]);
+        assert_eq!(d.q("SELECT id, x, s FROM a"), "1|0|null, 2|0|null, 3|0|null, 4|0|null, 5|0|null");
+        if lax {
+            assert_eq!(d.err("INSERT INTO a VALUES (9, NULL, '')"), "Column 'x' cannot be null");
+        }
+        // Set by the trigger itself it is an error in every mode.
+        let mut d = with("SET NEW.x = NULL");
+        for sql in ["INSERT _ INTO a VALUES (1, 1, ''), (2, 1, '')", "INSERT _ INTO a (id) VALUES (1), (2)"] {
+            assert_eq!(d.err(&sql.replace("_ ", ig)), "Column 'x' cannot be null");
+        }
+    }
+}
+
+/// ... and one that asks in a view or in a default is not run either.
+#[test]
+fn a_body_that_asks_through_a_view() {
+    for (ask, sees) in [("CONNECTION_ID()", "7"), ("USER()", "ann@10.0.0.9"), ("LAST_INSERT_ID()", "5"), ("@@autocommit", "0")] {
+        let mut d = db(&["CREATE TABLE t (id INT PRIMARY KEY)", "CREATE TABLE l (c VARCHAR(80))", &format!("CREATE VIEW me AS SELECT {} c", ask), "CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW INSERT INTO l SELECT c FROM me"]);
+        d.s.untold = true;
+        assert_eq!(d.err("INSERT INTO t VALUES (1)"), crate::triggers::UNTOLD, "{}", ask);
+        (d.s.untold, d.s.user, d.s.from, d.s.connection_id, d.s.last_insert_id, d.s.manual_commit) = (false, "ann".into(), "10.0.0.9".into(), 7, 5, true);
+        d.ok("INSERT INTO t VALUES (1)");
+        assert_eq!(d.q("SELECT c FROM l"), sees, "{}", ask);
+    }
+}

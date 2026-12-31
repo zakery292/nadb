@@ -816,7 +816,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             }
             if let Err(e) = omitted_required(c) {
                 // (A BEFORE trigger may give it one.)
-                if fire_first && !ins.ignore && !s.lax {
+                if fire_first {
                     lacking.push((ci, e));
                     continue;
                 }
@@ -851,11 +851,26 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             let mut seen = Rows { old: None, new: Some(&mut new), set: Vec::new() };
             f.run(Event::Insert, true, &mut seen, at, rd, batch, ctx)?;
             let set = seen.set;
-            for ci in set {
+            for &ci in &set {
                 vals[ci] = Some(new[ci].clone());
             }
-            if let Some((_, e)) = lacking.into_iter().find(|(ci, _)| vals[*ci].is_none()) {
-                return Err(e);
+            // What no trigger gave a value is as without triggers, column by
+            // column.
+            for (ci, c) in t.columns.iter().enumerate().filter(|(ci, c)| !c.nullable && c.generated.is_none() && !set.contains(ci)) {
+                if let Some((_, e)) = lacking.iter().find(|(i, _)| *i == ci) {
+                    if !ins.ignore && !s.lax {
+                        return Err(e.clone());
+                    }
+                    if ctx.more.first_null(e) {
+                        ctx.more.warn(1364, e.clone());
+                    }
+                    vals[ci] = Some(crate::adjust::implicit(c)?);
+                } else if !c.auto_increment && vals[ci].as_ref().is_some_and(|v| v.is_null()) {
+                    if !ins.ignore && !s.lax {
+                        return Err(format!("Column '{}' cannot be null", c.name));
+                    }
+                    vals[ci] = Some(crate::adjust::written(Value::Null, c, At { row: at, ignore: ins.ignore, insert: true, single: ins.select.is_none() && ins.rows.len() == 1, mend: false }, ctx, s)?);
+                }
             }
         }
         let (mut own_id, mut made) = (None, 0);
@@ -948,7 +963,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 let mut set: Vec<usize> = upsert.sets.iter().map(|(c, _)| *c).collect();
                 if let Some(f) = &fires {
                     let was = std::mem::replace(&mut ctx.writes, crate::eval::Writes { row: at, ..crate::eval::Writes::of(s, ins.ignore) });
-                    let all = f.before_update(&old, &mut new, &set, at, rd, batch, ctx);
+                    let all = f.before_update(&old, &mut new, &set, (at, ins.ignore, Some(ins.select.is_none() && ins.rows.len() == 1)), rd, batch, ctx, s);
                     ctx.writes = was;
                     set = all?;
                 }

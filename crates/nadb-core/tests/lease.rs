@@ -196,8 +196,8 @@ fn a_feature_counts_only_when_every_data_node_shows_it() {
         drive(n, now, Input::Receive { from, msg: Message::AppendResp { term, success, received: last, flushed: last, rejected, echo: None } });
     };
     assert_eq!(lacks(&n), [1], "silent: not the witness, it never leads");
-    // 0.1.2 marks nothing, 0.1.3 the lease only.
-    for older in [0, MARK | FEATURE_LEASE | ET] {
+    // 0.1.2 marks nothing, 0.1.3 the lease only, 0.1.4 that it knows of them.
+    for older in [0, MARK | FEATURE_LEASE | ET, MARK | FEATURE_LEASE | 1 << 49 | ET] {
         says(&mut n, 1, true, older);
         assert_eq!(lacks(&n), [1]);
     }
@@ -207,7 +207,7 @@ fn a_feature_counts_only_when_every_data_node_shows_it() {
     says(&mut n, 2, true, mark(ET));
     assert_eq!(lacks(&n), [1], "the witness's word is not the data node's");
     says(&mut n, 1, true, mark(ET));
-    assert!(lacks(&n).is_empty() && n.lacking(1 << 50) == [1]);
+    assert!(lacks(&n).is_empty() && n.lacking(1 << 51) == [1]);
     // Another program may come up under its name.
     drive(&mut n, now, Input::LinkReset { peer: 1 });
     assert_eq!(lacks(&n), [1]);

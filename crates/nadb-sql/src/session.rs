@@ -208,6 +208,9 @@ pub fn variable(name: &str, s: &Session) -> Option<Value> {
         return Some(v);
     }
     let n = n.strip_prefix("session.").or_else(|| n.strip_prefix("local.")).unwrap_or(&n);
+    if s.untold && s.caller.is_some() {
+        crate::fire::asked();
+    }
     Some(match n {
         "autocommit" => Value::Int(!s.manual_commit as i64),
         "foreign_key_checks" => Value::Int(!s.no_fk_checks as i64),

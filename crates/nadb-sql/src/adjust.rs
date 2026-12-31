@@ -55,9 +55,10 @@ pub(crate) struct At {
     /// An INSERT of one row of VALUES: without STRICT its NULL for a NOT
     /// NULL column is still 1048, where more rows take the implicit value.
     pub single: bool,
-    /// A BEFORE trigger is still to see it: NULL stays NULL, and is an error
-    /// if it is still there afterwards, with IGNORE too. (MySQL then ends the
-    /// statement at that row with a warning, without the rows behind it.)
+    /// A BEFORE trigger is still to see it: NULL stays NULL. Asked again
+    /// afterwards, unless a trigger set the column: a NULL of its own is an
+    /// error, with IGNORE too. (MySQL then ends the statement at that row
+    /// with a warning, without the rows behind it.)
     pub mend: bool,
 }
 

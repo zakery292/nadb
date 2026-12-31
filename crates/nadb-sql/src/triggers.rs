@@ -26,7 +26,8 @@ use crate::views::view_key;
 const SEP: char = '\u{1}';
 /// The first byte of an entry (a view's is its version: 2, 3), and what
 /// follows is of this form.
-const TAG: [u8; 2] = [b'T', 1];
+/// (1: what 0.1.4 reads, which runs none.)
+const TAG: [u8; 2] = [b'T', 2];
 
 #[derive(Debug)]
 pub struct Trigger {
@@ -42,9 +43,6 @@ pub struct Trigger {
     /// Of two for the same time and event the lower runs first.
     pub order: u32,
     pub made: CreateTrigger,
-    /// The body asks of the connection that writes: USER(), CONNECTION_ID(),
-    /// LAST_INSERT_ID().
-    pub asks: bool,
     /// Its entry.
     raw: Vec<u8>,
 }
@@ -167,7 +165,7 @@ impl Trigger {
         let [definer, mode, created, text] = texts;
         let (db, short) = cut(table);
         let made = read(&format!("CREATE {}{}", Trigger::head(name, *before == 1, on, short), text), db).map_err(|e| bad(&e.to_string()))?;
-        Ok(Trigger { name: name.into(), table: table.into(), definer, mode, created, order: u32::from_be_bytes([*a, *b, *c, *d]), asks: asks(&made.text), made, raw: raw.into() })
+        Ok(Trigger { name: name.into(), table: table.into(), definer, mode, created, order: u32::from_be_bytes([*a, *b, *c, *d]), made, raw: raw.into() })
     }
 }
 
@@ -249,12 +247,6 @@ pub fn create(ct: &CreateTrigger, cat: &Catalog, ctx: &Ctx, s: &Session) -> Resu
 /// What a statement fails with, before it writes anything, if a trigger asks
 /// of its connection and nothing was said of that: it is to be sent again.
 pub const UNTOLD: &str = "a trigger asks who writes, and that was not said";
-
-fn asks(text: &str) -> bool {
-    use crate::lexer::Tok;
-    let toks = crate::lexer::tokenize(text).unwrap_or_default();
-    toks.windows(2).any(|w| matches!((&w[0].tok, &w[1].tok), (Tok::Word(f), Tok::Sym("(")) if ["user", "session_user", "system_user", "connection_id", "last_insert_id"].iter().any(|x| f.eq_ignore_ascii_case(x))))
-}
 
 fn signals(l: &[Step]) -> bool {
     l.iter().any(|s| match s {

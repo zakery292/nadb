@@ -1264,6 +1264,9 @@ fn sort_form(x: &Expr, sources: &Sources) -> Expr {
 
 /// Session functions and literals evaluated here (DATABASE(), USER(), ...).
 fn session_value(name: &str, args: &[Expr], s: &Session) -> Option<Value> {
+    if s.untold && s.caller.is_some() && args.is_empty() && matches!(name, "last_insert_id" | "connection_id" | "user" | "session_user" | "system_user" | "found_rows" | "row_count") {
+        crate::fire::asked();
+    }
     match (name, args.len()) {
         ("database" | "schema", 0) => Some(if s.database.is_empty() || s.no_database { Value::Null } else { Value::Text(s.database.clone()) }),
         ("last_insert_id", 0) => Some(Value::UInt(s.last_insert_id)),
@@ -9708,7 +9711,7 @@ impl Rewrites<'_> {
         let set = match fires {
             None => set,
             Some(f) => {
-                all = f.before_update(&old, &mut vals, set, row, self.rd, &mut self.batch, ctx)?;
+                all = f.before_update(&old, &mut vals, set, (row, self.ignore, None), self.rd, &mut self.batch, ctx, self.s)?;
                 &all
             }
         };

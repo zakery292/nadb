@@ -26,6 +26,25 @@ const list = [
     'DELETE FROM child WHERE parent_id = 1', 'DELETE FROM parent WHERE id = 2', 'DELETE c FROM child c WHERE c.id > 3',
     'BEGIN', "INSERT INTO child (id, parent_id, v) VALUES (70,1,'t')", 'SAVEPOINT s', "INSERT INTO child (id, parent_id, v) VALUES (71,3,'t')", 'ROLLBACK TO s', "UPDATE child SET v = 'u'", 'COMMIT',
     'BEGIN', "INSERT INTO child (id, parent_id, v) VALUES (72,1,'gone')", 'ROLLBACK']],
+  // (First of those that ask who writes: from then on the connection says it at once.)
+  ['who writes, asked through a view', [
+    'CREATE TABLE t (id INT PRIMARY KEY, v INT)', 'CREATE TABLE l (n INT AUTO_INCREMENT PRIMARY KEY, u VARCHAR(80), c INT)', 'CREATE VIEW me AS SELECT USER() u, CONNECTION_ID() c',
+    "CREATE TRIGGER a AFTER INSERT ON t FOR EACH ROW INSERT INTO l (u, c) SELECT SUBSTRING_INDEX(u, '@', 1), c > 0 FROM me"], [
+    'INSERT INTO t VALUES (1,1)', 'INSERT INTO t VALUES (2,1),(3,1)']],
+  ...[['', ''], ['IGNORE ', ''], ['', 'NO_ENGINE_SUBSTITUTION']].map(([ig, mode]) => [`NULL for a NOT NULL column (${ig || mode || 'strict'})`, [
+    'CREATE TABLE a (id INT PRIMARY KEY, x INT NOT NULL, s VARCHAR(20))', 'CREATE TABLE b (id INT PRIMARY KEY, x INT NOT NULL, y VARCHAR(5) NOT NULL, s VARCHAR(20))',
+    ...['INSERT', 'UPDATE'].flatMap(e => [
+      `CREATE TRIGGER a${e} BEFORE ${e} ON a FOR EACH ROW BEGIN SET NEW.s = IFNULL(NEW.x, 'null'); IF NEW.x IS NULL THEN SET NEW.x = 7; END IF; END`,
+      `CREATE TRIGGER b${e} BEFORE ${e} ON b FOR EACH ROW SET NEW.s = CONCAT(IFNULL(NEW.x, 'null'), IFNULL(NEW.y, 'null'))`]),
+    ...(mode ? [`SET SESSION sql_mode = '${mode}'`] : [])], ['a', 'b'].flatMap(t => [
+    `INSERT ${ig}INTO ${t} (id) VALUES (1)`, `INSERT ${ig}INTO ${t} (id) VALUES (2),(3)`, `REPLACE INTO ${t} (id) VALUES (3),(4)`, `INSERT ${ig}INTO ${t} (id) SELECT id + 10 FROM ${t}`,
+    `INSERT ${ig}INTO ${t} (id, x) VALUES (5,NULL)`, `INSERT ${ig}INTO ${t} (id, x) VALUES (6,1),(7,NULL),(8,1)`, `INSERT ${ig}INTO ${t} (id, x) SELECT id + 100, NULL FROM ${t}`,
+    `UPDATE ${ig}${t} SET x = NULL WHERE id < 4`, `UPDATE ${ig}${t} JOIN (SELECT 5 AS i) j ON j.i = id SET x = NULL`, `UPDATE ${t} SET x = 9`, `INSERT ${ig}INTO ${t} (id, x) VALUES (1,3),(2,3) ON DUPLICATE KEY UPDATE x = NULL`, `UPDATE ${t} SET x = 9`, `INSERT ${ig}INTO ${t} (id, x) VALUES (1,3) ON DUPLICATE KEY UPDATE x = NULL`])]),
+  // (nadb refuses what MySQL does here: docs/14 section 9, 6.)
+  ...[['ON DELETE SET NULL', 'DELETE FROM p WHERE id = OLD.pid'], ['ON DELETE CASCADE', 'DELETE FROM p WHERE id = OLD.pid'], ['ON UPDATE CASCADE', 'UPDATE p SET id = id + 10 WHERE id = OLD.pid']].map(([action, body]) => [`a cascade back into the statement, ${action}`, [
+    'CREATE TABLE p (id INT PRIMARY KEY, v INT)', `CREATE TABLE c (id INT PRIMARY KEY, pid INT, v INT, FOREIGN KEY (pid) REFERENCES p (id) ${action})`, 'INSERT INTO p (id) VALUES (1),(2)', 'INSERT INTO c VALUES (1,1,0),(2,NULL,0)',
+    `CREATE TRIGGER u BEFORE UPDATE ON c FOR EACH ROW ${body}`], [
+    { refused: 'UPDATE c SET v = 1' }, { refused: 'UPDATE c JOIN (SELECT 1 AS i) j ON j.i = c.id SET v = 1' }, { refused: 'INSERT INTO c VALUES (1,2,0) ON DUPLICATE KEY UPDATE v = 5' }, 'UPDATE c SET v = 3 WHERE id = 2']]),
   ['a log of every change', [
     'CREATE TABLE stock (id INT AUTO_INCREMENT PRIMARY KEY, sku VARCHAR(10) UNIQUE, qty INT NOT NULL DEFAULT 0, half INT AS (qty / 2), twice INT AS (qty * 2) STORED, changed TIMESTAMP DEFAULT \'2001-01-01\' ON UPDATE CURRENT_TIMESTAMP)',
     'CREATE TABLE log (n INT AUTO_INCREMENT PRIMARY KEY, what VARCHAR(10), id INT, before_qty INT, after_qty INT, twice INT, moved INT)',
@@ -73,14 +92,15 @@ const text = v => JSON.stringify(v, (k, x) => typeof x === 'bigint' ? String(x) 
   const [nadb, my] = process.argv.slice(2, 4).map(Number);
   if (!nadb || !my) { console.error('node compat/triggers.js NADB_PORT MYSQL_PORT'); process.exit(2); }
   const con = await Promise.all([nadb, my].map(port => mysql.createConnection({ host: '127.0.0.1', port, user: 'root', dateStrings: true, supportBigNumbers: true, bigNumberStrings: true, multipleStatements: false })));
-  for (const c of con) await c.query("SET SESSION time_zone='+00:00', sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'");
+  const MODE = "SET SESSION time_zone='+00:00', sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'";
   let asked = 0, bad = 0;
+  // (mysql2 leaves the length before `info` standing where a server has no session tracking.)
   const run = async (c, sql, how) => {
     try {
       const [r] = await c[how](sql);
       if (Array.isArray(r)) return { rows: r };
       const [w] = await c.query('SHOW WARNINGS');
-      return { affected: r.affectedRows, id: r.insertId, info: /^(CREATE|DROP|ALTER|RENAME)/.test(sql) ? '' : r.info, warnings: w.map(x => `${x.Code} ${x.Message}`) };
+      return { affected: r.affectedRows, id: r.insertId, info: /^(CREATE|DROP|ALTER|RENAME)/.test(sql) ? '' : r.info.replace(/^.(?=Rows|Records)/, ''), warnings: w.map(x => `${x.Code} ${x.Message}`) };
     } catch (e) {
       return { error: `${e.errno} ${e.sqlState} ${e.sqlMessage}` };
     }
@@ -94,8 +114,16 @@ const text = v => JSON.stringify(v, (k, x) => typeof x === 'bigint' ? String(x) 
     return out;
   };
   for (const [name, setup, writes] of list) for (const how of ['query', 'execute']) {
-    for (const c of con) { await c.query(`DROP DATABASE IF EXISTS ${DB}`); await c.query(`CREATE DATABASE ${DB} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`); await c.query(`USE ${DB}`); for (const s of setup) await c.query(s); }
-    for (const sql of writes) {
+    for (const c of con) { await c.query(MODE); await c.query(`DROP DATABASE IF EXISTS ${DB}`); await c.query(`CREATE DATABASE ${DB} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`); await c.query(`USE ${DB}`); for (const s of setup) await c.query(s); }
+    let before = text(await state(con[0]));
+    for (const w of writes) {
+      if (w.refused) {
+        asked++;
+        const got = text(await run(con[0], w.refused, how)), now = text(await state(con[0]));
+        if (!got.includes('"error":"1442 ') || now !== before) { bad++; console.log(`${name} (${how}): ${w.refused}\n  nadb  ${got}\n  not refused with 1442, or something is written: ${now}`); break; }
+        continue;
+      }
+      const sql = w;
       const plain = /^(BEGIN|SAVEPOINT|ROLLBACK|COMMIT|CREATE|DROP|ALTER|RENAME|TRUNCATE|SET)/.test(sql);
       // (The same clock for both, a second on with every other write: whether a
       // time moved would else hang on who is over a second's end first.)
@@ -109,6 +137,7 @@ const text = v => JSON.stringify(v, (k, x) => typeof x === 'bigint' ? String(x) 
         const i = [...Array(1e4).keys()].find(i => text((a[t] || [])[i]) !== text((b[t] || [])[i]));
         said.push([`${t}, row ${i}: ${text((a[t] || [])[i])}`, `${t}, row ${i}: ${text((b[t] || [])[i])}`]);
       }
+      before = got[0][1];
       if (!said.length) continue;
       bad++;
       console.log(`${name} (${how}): ${sql.slice(0, 160)}` + said.map(([x, y]) => `\n  nadb  ${x}\n  mysql ${y}`).join(''));

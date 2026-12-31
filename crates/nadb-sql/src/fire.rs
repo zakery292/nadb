@@ -6,7 +6,7 @@
 //! of (`query::of_outer`, as for the outer row of a subquery); then it is a
 //! statement like any other, with the rights of the definer.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -26,6 +26,35 @@ const DEEPEST: u32 = 16;
 thread_local! {
     /// The tables of each statement that is running, the outermost first.
     static USED: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
+    /// How many of them are of statements outside the body that is running.
+    static OUTSIDE: Cell<usize> = const { Cell::new(0) };
+    /// A body asked for something of the connection that writes, and that was
+    /// not said (triggers::UNTOLD).
+    static ASKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// USER() and what else is the connection's was asked for in a body, by
+/// itself, in a view or in a column's default.
+#[cold]
+#[inline(never)]
+pub(crate) fn asked() {
+    ASKED.set(true);
+}
+
+fn in_use(t: &str) -> String {
+    format!("Can't update table '{}' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.", t.split_once('.').map_or(t, |x| x.1))
+}
+
+/// A foreign key is about to change rows of `table`. Not from within a body
+/// if a statement outside it uses the table: that one has read its rows
+/// already, and would write them back over what the cascade did.
+#[cold]
+#[inline(never)]
+pub(crate) fn may_cascade(table: &str) -> Result<(), String> {
+    match USED.with(|u| u.borrow()[..OUTSIDE.get()].iter().any(|l| l.iter().any(|n| n == table))) {
+        true => Err(in_use(table)),
+        false => Ok(()),
+    }
 }
 
 /// While it lives, no trigger may write to the tables of a statement.
@@ -184,7 +213,11 @@ impl Fires {
             let mut c = ctx.clone();
             c.body.depth += 1;
             let mut f = Frame { ready, on: self, rows: &mut *rows, scopes: Vec::new(), s: ready.s.clone(), rd, batch: &mut *batch, row };
+            let outside = OUTSIDE.replace(USED.with(|u| u.borrow().len()));
             let r = f.steps(&ready.trigger.made.body, &mut c);
+            OUTSIDE.set(outside);
+            // (Whatever came of it: it may have gone by a USER() that was none.)
+            let r = if ASKED.take() { Err(crate::triggers::UNTOLD.into()) } else { r };
             // What goes on through the whole statement: random numbers, and
             // which hidden ids are taken.
             (ctx.rng, ctx.row_salt, ctx.body.begun) = (c.rng, c.row_salt, c.body.begun);
@@ -195,11 +228,12 @@ impl Fires {
 
     /// The part of an UPDATE's row that comes before it is written: its
     /// generated and ON UPDATE columns, then the BEFORE triggers. What
-    /// `rewrite_row` is then to take as set.
+    /// `rewrite_row` is then to take as set. `single`: of an INSERT ... ON
+    /// DUPLICATE KEY UPDATE, as adjust::At.
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn before_update(&self, old: &[Value], vals: &mut Vec<Value>, set: &[usize], row: usize, rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx) -> Result<Vec<usize>, String> {
+    pub(crate) fn before_update(&self, old: &[Value], vals: &mut Vec<Value>, set: &[usize], (row, ignore, single): (usize, bool, Option<bool>), rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx, s: &Session) -> Result<Vec<usize>, String> {
         if !self.has(Event::Update, true) {
             return Ok(set.to_vec());
         }
@@ -218,7 +252,15 @@ impl Fires {
         }
         let mut rows = Rows { old: Some(old), new: Some(vals), set: Vec::new() };
         self.run(Event::Update, true, &mut rows, row, rd, batch, ctx)?;
-        all.extend(rows.set.into_iter().filter(|c| !set.contains(c)));
+        let given = rows.set;
+        // (A NULL of the statement's own that no trigger touched is what it
+        // is without triggers: with IGNORE or without STRICT a warning.)
+        for &ci in set.iter().filter(|c| !given.contains(c)) {
+            if vals[ci].is_null() && !t.columns[ci].nullable && t.columns[ci].generated.is_none() {
+                vals[ci] = crate::adjust::written(Value::Null, &t.columns[ci], crate::adjust::At { row, ignore, insert: single.is_some(), single: single == Some(true), mend: false }, ctx, s)?;
+            }
+        }
+        all.extend(given.into_iter().filter(|c| !set.contains(c)));
         Ok(all)
     }
 
@@ -260,9 +302,6 @@ fn session_of(tr: &Trigger, t: &TableDef, cat: &Catalog, s: &Session) -> Result<
         if let Some(c) = tr.made.sets.iter().find(|c| !access.allows("UPDATE", db, Some(short)) && !access.column("UPDATE", db, short, c)) {
             return Err(column("UPDATE", c));
         }
-    }
-    if s.untold && tr.asks {
-        return Err(crate::triggers::UNTOLD.into());
     }
     let caller = s.caller.clone().unwrap_or_else(|| {
         let at = [&s.from, &s.host].into_iter().find(|x| !x.is_empty()).map_or("%", |x| x);
@@ -431,7 +470,7 @@ impl Frame<'_, '_> {
         let cat = &self.on.cat;
         for t in under(written(&st, &self.s), cat) {
             if USED.with(|u| u.borrow().iter().any(|l| l.contains(&t))) {
-                return Err(format!("Can't update table '{}' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.", t.split_once('.').map_or(t.as_str(), |x| x.1)));
+                return Err(in_use(&t));
             }
         }
         self.may(&st)?;

@@ -1,6 +1,6 @@
 # 14. Triggers
 
-Status: being built for 0.1.4, in the steps of section 8. Done: steps 1 to 3. Triggers run; `SIGNAL`, `FOLLOWS` and `PRECEDES` are still refused, and `nadb restore` does not make a dump's triggers yet. Triggers only: no procedures, functions or events.
+Status: being built for 0.1.5, in the steps of section 8. Done: steps 1 to 3. Triggers run; `SIGNAL`, `FOLLOWS` and `PRECEDES` are still refused, and `nadb restore` does not make a dump's triggers yet. Triggers only: no procedures, functions or events.
 
 What is said of MySQL here was tried on 9.7.4 on 31 December 2026, unless it says "not tried".
 
@@ -54,7 +54,9 @@ For each row:
 4. The row is written, with its indexes and cascades.
 5. AFTER triggers run.
 
-So a BEFORE trigger can mend a NULL in a `NOT NULL` column. If it is still NULL afterwards that is error 1048, with `IGNORE` and without strict mode too. In BEFORE INSERT an id that is not made yet reads as 0, and a
+So a BEFORE trigger can mend a NULL in a `NOT NULL` column. What no trigger set
+is then as without triggers: an error in strict mode, and with `IGNORE` or without strict mode the type's own value and a warning. If a trigger itself
+sets it to NULL that is error 1048 in every mode. In BEFORE INSERT an id that is not made yet reads as 0, and a
 generated column as its value from the row as sent.
 
 | Case | What happens (as MySQL) |
@@ -71,14 +73,14 @@ generated column as its value from the row as sent.
 
 **Where nadb differs from MySQL on purpose:**
 
-- A NULL left in a `NOT NULL` column under `INSERT IGNORE`: MySQL gives a warning and ends the statement there, and the rows behind it are lost
+- A NULL that a trigger sets in a `NOT NULL` column, under `INSERT IGNORE`: MySQL gives a warning and ends the statement there, and the rows behind it are lost
   without a word. nadb gives the error and writes nothing.
 - An id that a failed statement had drawn: MySQL leaves a gap, nadb uses it again.
 - `NEW.t > '9:00:00'` with a `TIME` column: MySQL compares these as text in a trigger (and as times elsewhere), nadb always as times.
 - A definer whose reads a row policy limits: the write is refused (1235). MySQL has no row policies.
 
 **Who writes.** `USER()`, `CONNECTION_ID()` and `LAST_INSERT_ID()` in a body are those of the connection that writes, `CURRENT_USER()` is the definer.
-A node sends these to the Peacekeeper only when they are asked for. If a body asks and they were not sent, the write is turned back before
+A node sends these to the Peacekeeper only when they are asked for. If a body asks, by itself, in a view or in a default, and they were not sent, the write is turned back before
 anything is written and sent once more with them; from then on that connection sends them with each write.
 
 **A statement that runs anew.** If a lock is in its way, or a row it read has changed meanwhile, nadb throws the statement's batch away
@@ -145,6 +147,10 @@ So a data node that is down also holds up `CREATE TRIGGER`. Existing triggers go
 can have and with a version number that 0.1.3 and before do not know. These versions load the whole catalog before they run any statement. They
 fail on that entry, and the node ends with an error instead of running the write. A node does this when it begins to lead, at the latest.
 
+**0.1.4 counts as a version without triggers.** It has the code that keeps them, closed, and says so with a bit of its own (49). 0.1.5 asks for
+another bit (50) and writes entries of another version, so what is said here of 0.1.3 holds for 0.1.4 too. (Tried live with 0.1.3 only; for 0.1.4 a
+unit test of the bit.)
+
 **Tried on 31 December 2026** with the released 0.1.3 and an entry made in that way (by a program built only for this). Two data nodes and a witness:
 
 - With the newer node leading, 0.1.3 follows, takes its rows, and passes statements of its clients on to the leader.
@@ -166,17 +172,17 @@ What follows from it:
 
 | Situation | What happens |
 |---|---|
-| Nodes of 0.1.3 and 0.1.4 together, no trigger yet | All as today. `CREATE TRIGGER` is refused. |
-| All on 0.1.4, a trigger made, then one node put back to 0.1.3 by hand | It follows as long as another leads. If it is elected it ends at once, and writes stop until a 0.1.4 leads. With two data nodes and a witness it cannot stand in for the other. Nothing is written without its trigger. |
-| All put back to 0.1.3 | None can lead, so no statement runs. Go to 0.1.4 again, or drop all triggers **before** going back. |
+| Nodes of 0.1.3 or 0.1.4 and of 0.1.5 together, no trigger yet | All as today. `CREATE TRIGGER` is refused. |
+| All on 0.1.5, a trigger made, then one node put back to 0.1.3 by hand | It follows as long as another leads. If it is elected it ends at once, and writes stop until a 0.1.5 leads. With two data nodes and a witness it cannot stand in for the other. Nothing is written without its trigger. |
+| All put back to 0.1.3 | None can lead, so no statement runs. Go to 0.1.5 again, or drop all triggers **before** going back. |
 | All triggers dropped, then back to 0.1.3 | Works: the entries are gone. |
 | A backup with triggers, put back with 0.1.3 | Refused before anything is written. |
 
-`nadb upgrade` needs no change: while it runs not all nodes are on 0.1.4, so there can be no trigger yet.
+`nadb upgrade` needs no change: while it runs not all nodes are on 0.1.5, so there can be no trigger yet.
 
 That an account has everything at a level but `TRIGGER` is kept as a mark, `NO TRIGGER`, in its row of `grants`. A node of 0.1.3 that leads and rewrites
 that row (a `GRANT` or `REVOKE` for the same account and level) drops the mark, and the account has `TRIGGER` there again: give and take such rights
-when all nodes are on 0.1.4.
+when all nodes are on 0.1.5.
 
 ## 6. Cost without triggers
 
@@ -193,7 +199,7 @@ Measured in two ways, before each merge:
    mode are compared, since two starts of one version differ by more than what is looked for.
 
    Step 3, three starts on a busy machine: INSERT +5 %, UPDATE +4 %, DELETE 0 %, 1000 rows in one INSERT +2 %. For an INSERT that is 0.2 millionths of a
-   second, of about 280 that the whole statement takes on one node. The cluster comparison is made before 0.1.4 goes out.
+   second, of about 280 that the whole statement takes on one node. These were taken before the review; the cluster comparison is made before 0.1.5 goes out.
 
 With triggers the cost is told and not promised. One client, one node, INSERTs of one row a second: 3,580 without a trigger, 2,950 with a `SET NEW`,
 2,780 with one UPDATE of a parent row in the body, 1,200 when the client sends that UPDATE itself in a transaction. 10,000 rows in one INSERT: 42 ms without, 640 ms with
