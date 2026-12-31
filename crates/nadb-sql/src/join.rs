@@ -1178,6 +1178,10 @@ impl<'b> Joins<'b> {
             Some(Key::Bytes(_)) if step.agreed.get() == Some(true) && !step.seen.borrow().off => Some(Vec::new()),
             _ => None,
         };
+        let late = match step.checks.get(step.tested) {
+            Some(Check::Any(e)) if sources.len() == 1 && self.from.is_none() => Late::new(sources, Some(e), ctx),
+            _ => None,
+        };
         let mut each = |_: &[u8], vals: &mut Vec<Value>| {
             if let Some(f) = self.from {
                 f.read.set(f.read.get() + 1);
@@ -1228,7 +1232,7 @@ impl<'b> Joins<'b> {
                     }
                 }
             }
-            _ => anyof::read(&src.def, plan.as_ref(), any.as_ref(), &step.pick, self.rd, &mut each)?,
+            _ => scan_bound(&src.def, plan.as_ref(), any.as_ref(), None, late, &step.pick, self.rd, &mut each)?,
         }
         if let Some(e) = err {
             return Err(e);

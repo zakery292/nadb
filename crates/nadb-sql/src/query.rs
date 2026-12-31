@@ -4424,9 +4424,13 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
 /// clock (moments.rs tells the hours apart only where all must be true), so
 /// a key looks for both moments of a time that is there twice.
 fn conditions_of<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &Sources, bound: &Row, arm: bool, ctx: &mut Ctx) -> HashMap<usize, Vec<Cond>> {
+    conditions_with(si, conds, sources, bound, arm, ctx, |_| None)
+}
+
+fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &Sources, bound: &Row, arm: bool, ctx: &mut Ctx, scalar: impl Fn(&Expr) -> Option<&'v Value>) -> HashMap<usize, Vec<Cond>> {
     let mut by_col: HashMap<usize, Vec<Cond>> = HashMap::new();
     // (RAND() and UUID() have another value for each row: no key.)
-    let known = |e: &Expr| join::pure(e) && refs(e, sources).is_some_and(|r| r.iter().all(|&x| x < si));
+    let known = |e: &Expr| scalar(e).is_some() || join::pure(e) && refs(e, sources).is_some_and(|r| r.iter().all(|&x| x < si));
     // A column, or the expression a key on an expression holds
     // (WHERE LOWER(v) = 'a' reads KEY ((LOWER(v)))).
     let colof = |e: &Expr| match e {
@@ -4437,6 +4441,9 @@ fn conditions_of<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: 
     };
     let look = |q: Option<&str>, n: &str| value_in(sources, bound, q, n);
     let val = |e: &Expr, ctx: &mut Ctx| {
+        if let Some(v) = scalar(e) {
+            return Some(v.clone());
+        }
         let of = |ctx: &mut Ctx| eval(e, &|q, n| value_in(sources, bound, q, n).or_else(|| n.starts_with("@@").then(|| system_variable(n)).flatten()), ctx);
         // (Of no row: said once, as the scan's tests say it. Of an outer
         // row: for each.)
@@ -5287,6 +5294,134 @@ const PAGE: usize = 1000;
 const WIDEST: usize = 32_000;
 /// Fewer are far from each other: one by one (P308).
 const TOGETHER: usize = 200;
+
+/// The first condition after the simple tests. Earlier tests cannot
+/// raise a deferred subquery error. Later conditions stay in place.
+struct Late<'a> {
+    sources: &'a Sources,
+    comparison: &'a Expr,
+    operands: Vec<&'a Expr>,
+    column: usize,
+    ctx: Ctx,
+}
+
+impl<'a> Late<'a> {
+    fn new(sources: &'a Sources, comparison: Option<&'a Expr>, ctx: &Ctx) -> Option<Self> {
+        let [src] = &sources[..] else { return None };
+        let comparison = comparison?;
+        let mut operands = Vec::new();
+        let mut side = |e: &'a Expr| match e {
+            Expr::Subquery(q) if select_exprs(q).into_iter().all(join::pure) => { operands.push(e); true }
+            Expr::Lit(_) => true,
+            _ => false,
+        };
+        let col = match comparison {
+            Expr::Binary(op, a, b) if matches!(op.as_str(), "=" | "<" | "<=" | ">" | ">=") => {
+                if matches!(**a, Expr::Subquery(_)) && side(a) { b } else if side(b) { a } else { return None }
+            }
+            Expr::Between { e, lo, hi, not: false } if side(lo) && side(hi) => e,
+            _ => return None,
+        };
+        let (_, c) = cell_of(col, sources)?;
+        let t = &src.def;
+        let mut keys = std::iter::once(&t.pk).chain(t.seen().map(|(_, i)| &i.parts));
+        if operands.is_empty() || explain::on() || t.columns[c].stamp || crate::zone::named() && crate::zone::has_stamp(t)
+            || !keys.any(|p| p.first().is_some_and(|k| k.col == c && k.prefix.is_none())) {
+            return None;
+        }
+        Some(Self { sources, comparison, operands, column: c, ctx: ctx.clone() })
+    }
+
+    // Feed the values to the usual lossless key conversions. Every row
+    // returned is still checked against the original expression.
+    fn plan(mut self, values: Vec<Value>) -> Option<Plan> {
+        let known = |e: &Expr| self.operands.iter().position(|&x| std::ptr::eq(e, x)).map(|i| &values[i]);
+        let by_col = conditions_with(0, std::iter::once(self.comparison), self.sources, &vec![None], false, &mut self.ctx, known);
+        plan_from(&self.sources[0].def, &by_col)
+    }
+}
+
+/// Visit the first candidate in the original order. A kept value can
+/// move the lower or upper end of the unread interval, never widen it.
+#[allow(clippy::too_many_arguments)]
+fn scan_bound(t: &TableDef, plan: Option<&Plan>, found: Option<&anyof::Found>, order: Option<(bool, u64)>, late: Option<Late>, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
+    let read = |plan: Option<&Plan>, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>| match (plan, order) {
+        (Some(p), Some((back, want))) => scan_ordered(t, p, back, want, pick, rd, f),
+        _ => anyof::read(t, plan, found, pick, rd, f),
+    };
+    let Some(late) = late.filter(|_| found.is_none() && plan.is_none_or(|p| p.ranges.len() == 1 && !p.score.2)) else { return read(plan, f) };
+    let index = plan.and_then(|p| p.index);
+    let (mut lo, mut hi) = plan.map_or_else(|| (prefix(t.id, 0), prefix(t.id, 1)), |p| p.ranges[0].clone());
+    let back = order.is_some_and(|o| o.0);
+    let (mut size, mut ahead) = (1, 0);
+    while lo < hi {
+        let (page, more) = rd.scan_page(&lo, &hi, size, back);
+        let mut reached = false;
+        let (go, values) = crate::eval::observe(&late.operands, || {
+            visit_page(t, index, &page, pick, rd, &mut ahead, &mut |pk, row| {
+                // BETWEEN with a NULL probe never evaluates either bound.
+                reached |= !matches!(late.comparison, Expr::Between { .. }) || !row[late.column].is_null();
+                f(pk, row)
+            })
+        });
+        if !go? || !more { return Ok(()) }
+        let Some((last, _)) = page.last() else { return Ok(()) };
+        if back {
+            hi.clone_from(last);
+        } else {
+            lo.clone_from(last);
+            lo.push(0);
+        }
+        if !reached {
+            size = (size * 4).min(PAGE);
+            continue;
+        }
+        if let Some(p) = values.and_then(|v| late.plan(v)) {
+            if p.ranges.is_empty() { return Ok(()) }
+            if let [(a, b)] = &p.ranges[..] {
+                if a >= b { return Ok(()) }
+                if p.index == index {
+                    lo = lo.max(a.clone());
+                    hi = hi.min(b.clone());
+                } else if plan.is_some_and(|old| old.score.0 != 0) || !finds_few(t, &p, rd) {
+                    // Keep a selective lookup and avoid probing wide ranges.
+                } else if let (Some(i), None) = (index, p.index) {
+                    // An earlier condition chose an index. A short run of
+                    // primary rows can be put in that same index order.
+                    let (rows, more) = rd.scan_page(a, b, PAGE, false);
+                    if !more {
+                        let mut page = Vec::new();
+                        for (key, v) in rows {
+                            let vals = row_decode(&v, t.columns.len())?;
+                            let (k, v, _) = index_entry(t, &t.indexes[i], &vals, &key[6..]);
+                            if k >= lo && k < hi { page.push((k, v)); }
+                        }
+                        page.sort_unstable();
+                        if back { page.reverse(); }
+                        visit_page(t, index, &page, pick, rd, &mut ahead, f)?;
+                        return Ok(());
+                    }
+                } else if let (None, None, Some(i)) = (plan, order, p.index) {
+                    // A short secondary range in primary order, excluding
+                    // the part already visited. A wide one is no saving.
+                    let (entries, more) = rd.scan_page(a, b, PAGE, false);
+                    if !more {
+                        let mut keys = Vec::new();
+                        for (k, v) in entries {
+                            let key = row_key(t, &pk_of_entry(t, &t.indexes[i], &k, &v).ok_or("index entry is unreadable")?);
+                            if key >= lo { keys.push(key); }
+                        }
+                        keys.sort_unstable();
+                        return anyof::Found::Keys(keys, Charge::default()).rows(t, pick, rd, f);
+                    }
+                }
+            }
+        }
+        if lo >= hi { return Ok(()) }
+        return read(Some(&Plan { index, ranges: vec![(lo, hi)], score: (0, true, false) }), f);
+    }
+    Ok(())
+}
 
 /// Visit the rows of a table in the order of an `ordered_plan`, reading
 /// about `want` entries first and more only as rows are refused.
@@ -8549,7 +8684,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             if let Some((plan, back, w)) = &ordered {
                 let mut row: Row = vec![None];
                 let (pick, tested) = Pick::new(0, filter.iter(), &sources, ctx);
-                scan_ordered(&sources[0].def, plan, *back, *w, &pick, rd, &mut |_, vals| {
+                scan_bound(&sources[0].def, Some(plan), None, Some((*back, *w)), Late::new(&sources, filter.get(tested), ctx), &pick, rd, &mut |_, vals| {
                     lend_to(&mut row[0], vals);
                     let mut look = || {
                         for c in &filter[tested..] {
@@ -9463,7 +9598,7 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
     let (pick, tested) = Pick::new(0, conds.iter(), &sources, ctx);
     let found = any.map(|a| a.find(&sources[0].def, rd, ctx)).transpose()?.flatten();
     let mut row: Row = vec![None];
-    anyof::read(&sources[0].def, plan.as_ref(), found.as_ref(), &pick, rd, &mut |pk, vals| {
+    scan_bound(&sources[0].def, plan.as_ref(), found.as_ref(), None, Late::new(&sources, conds.get(tested), ctx), &pick, rd, &mut |pk, vals| {
         lend_to(&mut row[0], vals);
         let r = (|| -> Result<Option<Vec<Value>>, String> {
             for c in &conds[tested..] {
@@ -11719,6 +11854,37 @@ mod tests {
         assert_eq!(q(&db, "SELECT SUBSTRING('abc', 2, 9223372036854775807), INSERT('abc', 2, 9223372036854775807, 'x')"), vec![vec!["bc", "ax"]]);
         assert_eq!(q(&db, "SELECT STRCMP('é', 'e'), LOCATE('e', 'café'), LOCATE('É', 'xcafé'), RPAD('ab', 3, '')"), vec![vec!["0", "0", "5", ""]]);
         assert_eq!(q(&db, "SELECT LPAD('x', 5000000, '🙂') IS NULL, LPAD('x', 4000000, 'é') IS NULL"), vec![vec!["1", "0"]]);
+    }
+
+    #[test]
+    fn scalar_bounds_follow_the_first_row() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE events (id INT PRIMARY KEY, k INT, KEY k(k DESC))").unwrap();
+        run(&db, "CREATE TABLE empty_events (id INT PRIMARY KEY)").unwrap();
+        let rows = (0..5000).map(|i| if i == 0 { "(0,NULL)".into() } else { format!("({i},{i})") }).collect::<Vec<_>>();
+        run(&db, &format!("INSERT INTO events VALUES {}", rows.join(","))).unwrap();
+        let tail = "SELECT id FROM events WHERE id > (SELECT MAX(id)-3 FROM events) AND k>0 ORDER BY id";
+        let desc = "SELECT id FROM events WHERE id > (SELECT MAX(id)-3 FROM events) ORDER BY id DESC LIMIT 10";
+        let asc = "SELECT id FROM events WHERE id > (SELECT MAX(id)-3 FROM events) ORDER BY id LIMIT 10";
+        let range = "SELECT id FROM events WHERE k BETWEEN (SELECT MAX(k)-2 FROM events) AND (SELECT MAX(k) FROM events) ORDER BY id";
+        let counts = [tail, asc, desc, range].map(|sql| reads(&db, sql));
+        eprintln!("scalar bounds, plain, ascending, descending, secondary: {counts:?}");
+        for sql in [tail, asc, range] {
+            assert_eq!(q(&db, sql), [["4997"], ["4998"], ["4999"]]);
+        }
+        assert_eq!(q(&db, desc), [["4999"], ["4998"], ["4997"]]);
+        assert_eq!(reads(&db, "SELECT id FROM events WHERE id=(SELECT MAX(id) FROM events)"), 3);
+        assert!(q_err(&db, "SELECT id FROM events WHERE id=(SELECT id FROM events)").contains("more than 1 row"));
+        assert!(q_err(&db, "SELECT id FROM events WHERE id=(SELECT id FROM events) LIMIT 0").contains("more than 1 row"));
+        assert_eq!(reads(&db, "SELECT id FROM empty_events WHERE id=(SELECT id FROM events)"), 0);
+        assert!(q(&db, "SELECT id FROM events WHERE FALSE AND id=(SELECT id FROM events)").is_empty());
+        assert!(q(&db, "SELECT id FROM events WHERE id=(SELECT MAX(id) FROM empty_events)").is_empty());
+        assert_eq!(q(&db, "SELECT id FROM events e WHERE id=(SELECT MAX(id) FROM events WHERE id<=e.id) LIMIT 2"), [["0"], ["1"]]);
+        run(&db, "UPDATE events SET k=0 WHERE id >= (SELECT MAX(k)-2 FROM events)").unwrap();
+        assert_eq!(q(&db, "SELECT MAX(k) FROM events"), [["4996"]]);
+        run(&db, "DELETE FROM events WHERE (SELECT MIN(id)+3 FROM events) > id").unwrap();
+        assert_eq!(q(&db, "SELECT MIN(id) FROM events"), [["3"]]);
+        assert!(counts.iter().all(|n| *n < 20));
     }
 
     #[test]
