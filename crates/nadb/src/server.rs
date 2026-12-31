@@ -6140,7 +6140,7 @@ mod count_tests {
             ("visit", &|| rd.visit(&from, &to, &mut |_, _| true)),
         ];
         for (name, way) in ways {
-            let given_up = |most| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_store::cpu::within(most, way))).is_err();
+            let given_up = |most| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_store::cpu::within(most, usize::MAX, way))).is_err();
             assert!(given_up(TRIAL_ROWS) && !given_up(100_000), "{}", name);
         }
         drop(store);

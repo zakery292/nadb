@@ -339,7 +339,7 @@ fn a_body_that_asks_who_writes() {
 /// A table with a dot in its name, on both sides, and an index hint in a body.
 #[test]
 fn a_dot_in_a_name_and_a_hint() {
-    let mut d = db(&["CREATE TABLE `k.id` (id INT PRIMARY KEY, p INT)", "CREATE TABLE `dad.id` (id INT PRIMARY KEY, n INT, KEY n (n))", "INSERT INTO `dad.id` VALUES (1, 0)", "CREATE TRIGGER g AFTER INSERT ON `k.id` FOR EACH ROW UPDATE `dad.id` FORCE INDEX (PRIMARY) SET n = n + 1 WHERE id = NEW.p"]);
+    let d = db(&["CREATE TABLE `k.id` (id INT PRIMARY KEY, p INT)", "CREATE TABLE `dad.id` (id INT PRIMARY KEY, n INT, KEY n (n))", "INSERT INTO `dad.id` VALUES (1, 0)", "CREATE TRIGGER g AFTER INSERT ON `k.id` FOR EACH ROW UPDATE `dad.id` FORCE INDEX (PRIMARY) SET n = n + 1 WHERE id = NEW.p"]);
     d.ok("INSERT INTO `k.id` VALUES (1, 1), (2, 1)");
     assert_eq!(d.q("SELECT n FROM `dad.id`"), "2");
     assert!(d.err("INSERT INTO `k.id` SELECT id + 5, id FROM `dad.id`").starts_with("Can't update table 'dad.id'"));
