@@ -442,6 +442,9 @@ pub(crate) fn parent_changes(cat: &Catalog, t: &TableDef, old: &[Value], new: Op
         if restrict {
             return Err(format!("Cannot delete or update a parent row: a foreign key constraint fails ({})", l.sql()));
         }
+        if !cat.triggers.is_empty() {
+            crate::fire::may_cascade(&l.child.name)?;
+        }
         for (pk, row) in children {
             match (action, &after) {
                 (FkAction::Cascade, None) => {

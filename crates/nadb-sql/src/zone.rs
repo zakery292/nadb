@@ -830,12 +830,73 @@ impl Reader for Over<'_> {
         crate::exec::Layered { base: self.rd, batch: self.batch }.get(key)
     }
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        if start >= end {
-            return Vec::new();
+        // (Page by page: the whole range for each page read a large table
+        // once for every 1,000 of its rows.)
+        let (mut out, mut from) = (Vec::new(), start.to_vec());
+        while from.as_slice() < end && out.len() < limit {
+            let page = self.rd.scan(&from, end, limit);
+            let to = match page.last() {
+                Some((k, _)) if page.len() >= limit => [k.as_slice(), &[0]].concat(),
+                _ => end.to_vec(),
+            };
+            let mut own = self.batch.changes.range(from..to.clone()).peekable();
+            for (k, v) in page {
+                while let Some((ok, ov)) = own.next_if(|(ok, _)| **ok < k) {
+                    out.extend(ov.clone().map(|v| (ok.clone(), v)));
+                }
+                match own.next_if(|(ok, _)| **ok == k) {
+                    Some((_, ov)) => out.extend(ov.clone().map(|v| (k, v))),
+                    None => out.push((k, v)),
+                }
+            }
+            out.extend(own.filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v))));
+            from = to;
         }
-        let mut r = crate::fk::merged_scan(self.rd, self.batch, start, end);
-        r.truncate(limit);
-        r
+        out.truncate(limit);
+        out
+    }
+    fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let (mut out, mut to) = (Vec::new(), end.to_vec());
+        while start < to.as_slice() && out.len() < limit {
+            let page = self.rd.scan_rev(start, &to, limit);
+            let from = match page.last() {
+                Some((k, _)) if page.len() >= limit => k.clone(),
+                _ => start.to_vec(),
+            };
+            let mut own = self.batch.changes.range(from.clone()..to).rev().peekable();
+            for (k, v) in page {
+                while let Some((ok, ov)) = own.next_if(|(ok, _)| **ok > k) {
+                    out.extend(ov.clone().map(|v| (ok.clone(), v)));
+                }
+                match own.next_if(|(ok, _)| **ok == k) {
+                    Some((_, ov)) => out.extend(ov.clone().map(|v| (k, v))),
+                    None => out.push((k, v)),
+                }
+            }
+            out.extend(own.filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v))));
+            to = from;
+        }
+        out.truncate(limit);
+        out
+    }
+    fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        if self.own(start, end) { crate::catalog::visit_by_scan(self, start, end, f) } else { self.rd.visit(start, end, f) }
+    }
+    fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        if self.own(start, end) { self.visit(start, end, &mut |k, v| !keep(v) || f(k, v)) } else { self.rd.visit_where(start, end, keep, f) }
+    }
+    fn count(&self, start: &[u8], end: &[u8]) -> usize {
+        if self.own(start, end) { crate::catalog::count_by_scan(self, start, end) } else { self.rd.count(start, end) }
+    }
+    fn rough(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        self.rd.rough(start, end)
+    }
+}
+
+impl Over<'_> {
+    /// Has the batch anything in it?
+    fn own(&self, start: &[u8], end: &[u8]) -> bool {
+        start < end && self.batch.changes.range::<[u8], _>((std::ops::Bound::Included(start), std::ops::Bound::Excluded(end))).next().is_some()
     }
 }
 
@@ -843,6 +904,58 @@ impl Reader for Over<'_> {
 mod tests {
     use super::*;
     use crate::testkit::Db;
+
+    /// `Over` beside the plain merge, and a large range is read once.
+    #[test]
+    fn a_batch_over_a_reader() {
+        struct Base(std::collections::BTreeMap<Vec<u8>, Vec<u8>>, std::cell::Cell<usize>);
+        impl Reader for Base {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+                self.0.get(k).cloned()
+            }
+            fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                let r: Vec<_> = self.0.range(start.to_vec()..end.to_vec()).take(limit).map(|(k, v)| (k.clone(), v.clone())).collect();
+                self.1.set(self.1.get() + r.len());
+                r
+            }
+        }
+        let mut seed = 7u64;
+        let mut some = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..3000 {
+            let (mut base, mut batch) = (Base(Default::default(), Default::default()), Batch::default());
+            (0..some(12)).for_each(|_| _ = base.0.insert(vec![some(9) as u8, some(3) as u8], vec![1]));
+            for _ in 0..some(12) {
+                let k = vec![some(9) as u8, some(3) as u8];
+                if some(2) == 0 { batch.del(k) } else { batch.put(k, vec![2]) }
+            }
+            let (from, to, limit) = (vec![some(9) as u8], vec![some(10) as u8], 1 + some(6) as usize);
+            if from >= to {
+                continue;
+            }
+            let all = crate::fk::merged_scan(&base, &batch, &from, &to);
+            let over = Over { rd: &base, batch: &batch };
+            assert_eq!(over.scan(&from, &to, limit), all.iter().take(limit).cloned().collect::<Vec<_>>());
+            assert_eq!(over.scan_rev(&from, &to, limit), all.iter().rev().take(limit).cloned().collect::<Vec<_>>());
+            let mut seen = Vec::new();
+            over.visit(&from, &to, &mut |k, v| {
+                seen.push((k.to_vec(), v.to_vec()));
+                true
+            });
+            assert_eq!((seen, over.count(&from, &to)), (all.clone(), all.len()));
+        }
+        let (mut base, mut batch) = (Base(Default::default(), Default::default()), Batch::default());
+        (0..50_000u32).for_each(|i| _ = base.0.insert(i.to_be_bytes().to_vec(), vec![1]));
+        batch.put(7u32.to_be_bytes().to_vec(), vec![2]);
+        let mut n = 0;
+        Over { rd: &base, batch: &batch }.visit(&[0], &[255], &mut |_, _| {
+            n += 1;
+            true
+        });
+        assert!(n == 50_000 && base.1.get() < 60_000, "{} rows read for {}", base.1.get(), n);
+    }
 
     #[test]
     fn minutes_move_dates_and_nothing_else() {

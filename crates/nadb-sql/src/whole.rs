@@ -219,7 +219,7 @@ pub(super) fn settled(e: &Expr) -> Expr {
 }
 
 /// Is there an IF, CASE, COALESCE, IFNULL or NULLIF in it?
-pub(super) fn any(e: &Expr) -> bool {
+pub(crate) fn any(e: &Expr) -> bool {
     let mut any = false;
     walk(e, &mut |x| any |= values(x).is_some() || matches!(x, Expr::Func(n, _) if n == "nullif"));
     any

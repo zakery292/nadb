@@ -10,7 +10,5 @@ license.workspace = true
 regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }
 
 [features]
-# Test tool: CREATE TRIGGER is carried out before triggers run (src/triggers.rs).
-triggers = []
 # Test full-text writes during development, before cluster negotiation.
 fulltext = []

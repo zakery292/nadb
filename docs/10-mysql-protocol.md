@@ -267,8 +267,7 @@ a login is for, and when a connection ends with it: docs/06, 2.1.
 [WITH GRANT OPTION]`, `REVOKE priv [(col, ...)], ... ON level FROM acct`,
 `REVOKE ALL PRIVILEGES, GRANT OPTION FROM acct`, `SHOW GRANTS [FOR acct [USING
 role, ...]]`. Privileges checked: SELECT, INSERT, UPDATE, DELETE, CREATE, DROP,
-ALTER, INDEX, REFERENCES, TRIGGER (since 0.1.4; triggers themselves are still refused: doc
-14), CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
+ALTER, INDEX, REFERENCES, TRIGGER (since 0.1.4, doc 14), CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
 `ALL [PRIVILEGES]` is all but GRANT OPTION. SELECT, INSERT, UPDATE and REFERENCES can be given on
 columns. Rows of `nadb_system.grants` (db and tbl `*` = every) and
 `column_grants`.

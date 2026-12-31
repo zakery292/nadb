@@ -30,6 +30,4 @@ path = "src/main.rs"
 alloc-trace = []
 # Test tool: write down every change to the files (see crates/nadb-power).
 power = ["dep:nadb-power"]
-# Test tool: triggers can be made before they run (docs/14-triggers.md).
-triggers = ["nadb-sql/triggers"]
 fulltext = ["nadb-sql/fulltext"]

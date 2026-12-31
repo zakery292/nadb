@@ -54,6 +54,7 @@ mod testkit;
 pub mod upkeep;
 pub mod value;
 pub mod triggers;
+mod fire;
 pub mod views;
 pub mod warn;
 mod zone;
