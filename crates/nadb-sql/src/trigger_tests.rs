@@ -152,3 +152,30 @@ fn it_has_to_fit_its_table() {
         assert_eq!(fits(head, b).unwrap_err(), why);
     }
 }
+
+/// As written before there were triggers here (review of 65c08b9): a view
+/// may be called or read a `trigger`, and what follows is not its body.
+#[test]
+fn a_view_of_a_definer_is_a_view() {
+    for v in ["CREATE DEFINER=CURRENT_USER VIEW v AS SELECT t.trigger FROM t", "CREATE DEFINER=CURRENT_USER() VIEW d.trigger AS SELECT 1", "CREATE DEFINER=a@localhost SQL SECURITY INVOKER VIEW v AS SELECT 1 trigger", "CREATE DEFINER='a'@'%' VIEW v AS SELECT 1 AS `trigger`"] {
+        let l = crate::parse_script(&format!("{}; DELETE FROM t", v)).unwrap();
+        assert!(l.len() == 2 && matches!(l[0].stmt, Stmt::CreateView(_)) && matches!(l[1].stmt, Stmt::Delete(_)), "{}: {:?}", v, l);
+    }
+}
+
+/// Eight times the names take about eight times as long, not 64 times.
+#[test]
+fn many_names_in_one_body() {
+    let of = |n: usize| {
+        let each = |f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>();
+        let sql = format!("CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW BEGIN DECLARE {} INT; {} {} END", each(&|i| format!("v{}", i)).join(", "), each(&|i| format!("SET NEW.c{} = OLD.c{};", i, i)).concat(), each(&|i| format!("SET v{} = 1;", i)).concat());
+        (0..3).map(|_| {
+            let at = std::time::Instant::now();
+            let t = read(&sql, "d").unwrap();
+            assert_eq!((t.names.len(), t.sets.len()), (2 * n, n));
+            at.elapsed()
+        }).min().unwrap()
+    };
+    let (one, eight) = (of(1500), of(12_000));
+    assert!(eight < one * 24, "{:?}, eight times as many {:?}", one, eight);
+}

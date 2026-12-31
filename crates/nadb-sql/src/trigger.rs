@@ -5,6 +5,8 @@
 use super::*;
 use crate::catalog::Catalog;
 use crate::exec::Session;
+use crate::lexer::lex;
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Event {
@@ -89,33 +91,103 @@ pub fn read(sql: &str, db: &str) -> Result<CreateTrigger, ParseError> {
     Ok(t)
 }
 
-/// If a CREATE TRIGGER begins this text: how far it goes, `;` within its body
-/// and all. One that cannot be read takes the whole text along: what follows
-/// could be the inside of its body, and must not run as statements.
-pub(crate) fn length(sql: &str) -> Option<usize> {
-    let Ok(mut p) = Parser::new(sql) else { return looks_like_one(sql).then_some(sql.len()) };
-    if !p.trigger_next() {
-        return None;
+/// Do these tokens begin a CREATE [DEFINER = account] TRIGGER? By the words
+/// at their places: a view of the same definer may be called or read a
+/// `trigger`. The parser and the splitter (`begins`) both ask this.
+fn head(toks: &[Token]) -> bool {
+    let word = |i: usize, w: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Word(x)) if x.eq_ignore_ascii_case(w));
+    let sym = |i: usize, s: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Sym(x)) if *x == s);
+    if !word(0, "CREATE") {
+        return false;
     }
-    match p.create_trigger() {
+    if !word(1, "DEFINER") {
+        return word(1, "TRIGGER");
+    }
+    // The account, as `Parser::definer` reads it.
+    let mut i = 4;
+    if word(3, "CURRENT_USER") {
+        if sym(4, "(") {
+            i = 6;
+        }
+    } else if let Some(Tok::Word(h)) = toks.get(4).map(|t| &t.tok) {
+        i += match h.strip_prefix('@') {
+            Some("") => 2,
+            Some(_) => 1,
+            None => 0,
+        };
+    }
+    sym(2, "=") && word(i, "TRIGGER")
+}
+/// So many tokens tell.
+const HEAD: usize = 7;
+
+/// Is this statement a CREATE TRIGGER? Reads its first words only.
+pub(crate) fn begins(sql: &str) -> bool {
+    // (Most of a long text are none, and end here.)
+    if !matches!(sql.trim_ascii_start().as_bytes(), [b'c' | b'C' | b'/' | b'#' | b'-', ..]) {
+        return false;
+    }
+    let mut toks = Vec::new();
+    // (An error behind them is told when it is read as a whole.)
+    let _ = lex(sql, 1, &mut toks);
+    if !matches!(toks.first().map(|t| &t.tok), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("CREATE")) {
+        return false;
+    }
+    toks.clear();
+    let _ = lex(sql, HEAD, &mut toks);
+    head(&toks)
+}
+
+/// How far the CREATE TRIGGER goes that begins this text (`begins`), `;`
+/// within its body and all. One that cannot be read takes the whole text
+/// along: what follows could be the inside of its body, and must not run as
+/// statements.
+pub(crate) fn length(sql: &str) -> usize {
+    // Of the rest only as much as it needs: twice as much each time.
+    let mut most = 128;
+    loop {
+        let mut toks = Vec::new();
+        let all = lex(sql, most, &mut toks).unwrap_or(true);
+        if !matches!(toks.last(), Some(Token { tok: Tok::End, .. })) {
+            let at = toks.last().map_or(0, |t| t.end);
+            toks.push(Token { tok: Tok::End, start: at, end: at });
+        }
+        let mut p = Parser::of(sql, toks);
         // (The `*/` of a dump's /*!50003 ... */ belongs to it.)
-        Ok(_) if matches!(p.peek(), Tok::Sym(";") | Tok::End) => Some(p.pos()),
-        _ => Some(sql.len()),
+        if p.create_trigger().is_ok() && matches!(p.peek(), Tok::Sym(";")) {
+            return p.pos();
+        }
+        if all {
+            return sql.len();
+        }
+        most *= 2;
     }
 }
 
-/// The same question of a text that the lexer cannot read.
-fn looks_like_one(sql: &str) -> bool {
-    let mut words = sql.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty() && !w.bytes().all(|b| b.is_ascii_digit()));
-    words.next().is_some_and(|w| w.eq_ignore_ascii_case("CREATE")) && words.take(12).any(|w| w.eq_ignore_ascii_case("TRIGGER"))
+/// Names, each once, whatever their case.
+#[derive(Default)]
+struct Names(HashSet<String>);
+
+impl Names {
+    /// Was it not there yet?
+    fn add(&mut self, n: &str) -> bool {
+        self.0.insert(n.to_ascii_lowercase())
+    }
+    fn has(&self, n: &str) -> bool {
+        self.0.contains(&n.to_ascii_lowercase())
+    }
+}
+
+/// The columns that SET NEW.x gives a value, in their order.
+#[derive(Default)]
+struct Sets {
+    list: Vec<String>,
+    seen: Names,
 }
 
 impl Parser<'_> {
     pub(super) fn trigger_next(&self) -> bool {
-        // (A bracket ends the search, but for the one of CURRENT_USER().)
-        self.is_kw("CREATE")
-            && (self.is_kw_at(1, "TRIGGER") || self.is_kw_at(1, "DEFINER"))
-            && (1..16).take_while(|i| !matches!(self.peek_at(*i), Tok::End | Tok::Sym(";" | "(")) || self.is_kw_at(*i - 1, "CURRENT_USER")).any(|i| self.is_kw_at(i, "TRIGGER"))
+        head(&self.toks[self.p..self.toks.len().min(self.p + HEAD)])
     }
 
     pub(super) fn create_trigger(&mut self) -> R<CreateTrigger> {
@@ -164,9 +236,10 @@ impl Parser<'_> {
         // (Names without a database are of the trigger's.)
         let own = name.split_once('.').map(|(d, _)| d.to_string());
         let outer = own.map(|d| self.db.replace(d));
-        let mut known = Vec::new();
+        let (mut known, mut sets) = (Vec::new(), Sets::default());
         let mut t = CreateTrigger { name, table, if_not_exists, before, event, definer, order, text: String::new(), body: Vec::new(), names: Vec::new(), sets: Vec::new() };
-        t.body = vec![self.step(&mut known, &mut t.sets)?];
+        t.body = vec![self.step(&mut known, &mut sets)?];
+        t.sets = sets.list;
         if let Some(outer) = outer {
             self.db = outer;
         }
@@ -178,6 +251,7 @@ impl Parser<'_> {
     /// What can stand anywhere in the body, in a subquery too: NEW and OLD,
     /// variables of the connection, functions that are not for here.
     fn look_through(&self, first: usize, t: &mut CreateTrigger) -> R<()> {
+        let mut seen = [Names::default(), Names::default()];
         for i in first..self.p {
             let sym = |i: usize, s: &str| matches!(&self.toks[i].tok, Tok::Sym(x) if *x == s);
             let (Tok::Word(w) | Tok::Quoted(w)) = &self.toks[i].tok else { continue };
@@ -203,7 +277,7 @@ impl Parser<'_> {
                 if t.event == if new { Event::Delete } else { Event::Insert } {
                     return told(format!("There is no {} row in on {} trigger", if new { "NEW" } else { "OLD" }, t.event.word()));
                 }
-                if !t.names.iter().any(|(n, x)| *n == new && x.eq_ignore_ascii_case(c)) {
+                if seen[usize::from(new)].add(c) {
                     t.names.push((new, c.clone()));
                 }
             }
@@ -215,7 +289,7 @@ impl Parser<'_> {
     }
 
     /// Statements up to one of `ends`, each with its `;`.
-    fn steps(&mut self, ends: &[&str], known: &mut Vec<Vec<String>>, sets: &mut Vec<String>) -> R<Vec<Step>> {
+    fn steps(&mut self, ends: &[&str], known: &mut Vec<Names>, sets: &mut Sets) -> R<Vec<Step>> {
         let mut out = Vec::new();
         while !ends.iter().any(|e| self.is_kw(e)) {
             if matches!(self.peek(), Tok::End) {
@@ -227,17 +301,17 @@ impl Parser<'_> {
         Ok(out)
     }
 
-    fn step(&mut self, known: &mut Vec<Vec<String>>, sets: &mut Vec<String>) -> R<Step> {
+    fn step(&mut self, known: &mut Vec<Names>, sets: &mut Sets) -> R<Step> {
         self.nested(|p| p.step_here(known, sets))
     }
 
-    fn step_here(&mut self, known: &mut Vec<Vec<String>>, sets: &mut Vec<String>) -> R<Step> {
+    fn step_here(&mut self, known: &mut Vec<Names>, sets: &mut Sets) -> R<Step> {
         let Tok::Word(w) = self.peek().clone() else { return self.err("expected a statement of the trigger") };
         let w = w.to_ascii_uppercase();
         match w.as_str() {
             "BEGIN" => {
                 self.bump();
-                known.push(Vec::new());
+                known.push(Names::default());
                 let mut out = Vec::new();
                 while self.is_kw("DECLARE") {
                     out.push(self.declare(known)?);
@@ -283,7 +357,7 @@ impl Parser<'_> {
     }
 
     /// (THEN and ELSE want at least one, as MySQL.)
-    fn some_steps(&mut self, ends: &[&str], known: &mut Vec<Vec<String>>, sets: &mut Vec<String>) -> R<Vec<Step>> {
+    fn some_steps(&mut self, ends: &[&str], known: &mut Vec<Names>, sets: &mut Sets) -> R<Vec<Step>> {
         let out = self.steps(ends, known, sets)?;
         if out.is_empty() { self.err("expected a statement of the trigger") } else { Ok(out) }
     }
@@ -310,7 +384,7 @@ impl Parser<'_> {
         }
     }
 
-    fn select_into(&mut self, known: &[Vec<String>]) -> R<Step> {
+    fn select_into(&mut self, known: &[Names]) -> R<Step> {
         (self.begin, self.calc, self.rows) = (self.p, false, 0);
         (self.three, self.told_db, self.own) = (false, false, false);
         self.into = Some(Vec::new());
@@ -346,7 +420,7 @@ impl Parser<'_> {
         }
     }
 
-    fn declare(&mut self, known: &mut [Vec<String>]) -> R<Step> {
+    fn declare(&mut self, known: &mut [Names]) -> R<Step> {
         self.expect_kw("DECLARE")?;
         if ["CONTINUE", "EXIT", "UNDO"].iter().any(|k| self.is_kw(k)) && self.is_kw_at(1, "HANDLER") {
             return not_yet("DECLARE ... HANDLER");
@@ -362,10 +436,9 @@ impl Parser<'_> {
         }
         let here = known.last_mut().expect("in a block");
         for n in &names {
-            if here.iter().any(|k| k.eq_ignore_ascii_case(n)) {
+            if !here.add(n) {
                 return told(format!("Duplicate variable: {}", n));
             }
-            here.push(n.clone());
         }
         let ty = self.data_type()?;
         let (mut charset, mut collate, mut default) = (None, None, None);
@@ -388,7 +461,7 @@ impl Parser<'_> {
     }
 
     /// SET a = 1, NEW.b = 2: one step for each, in a block if several.
-    fn assign(&mut self, known: &[Vec<String>], sets: &mut Vec<String>) -> R<Step> {
+    fn assign(&mut self, known: &[Names], sets: &mut Sets) -> R<Step> {
         self.expect_kw("SET")?;
         let mut out = Vec::new();
         loop {
@@ -408,8 +481,8 @@ impl Parser<'_> {
             let value = self.value()?;
             out.push(match column {
                 Some(c) if first.eq_ignore_ascii_case("NEW") => {
-                    if !sets.iter().any(|s| s.eq_ignore_ascii_case(&c)) {
-                        sets.push(c.clone());
+                    if sets.seen.add(&c) {
+                        sets.list.push(c.clone());
                     }
                     Step::New(c, value)
                 }
@@ -457,8 +530,8 @@ impl Parser<'_> {
     }
 }
 
-fn is_known(known: &[Vec<String>], name: &str) -> bool {
-    known.iter().flatten().any(|k| k.eq_ignore_ascii_case(name))
+fn is_known(known: &[Names], name: &str) -> bool {
+    known.iter().any(|k| k.has(name))
 }
 
 impl CreateTrigger {

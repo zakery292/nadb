@@ -195,7 +195,12 @@ type R<T> = Result<T, ParseError>;
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
-        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, db: None, three: false, told_db: false, own: false, ctes: Vec::new(), asked: 0, begin: 0, calc: false, said_id: false, params: &[], variables: &[], titles: Vec::new(), into: None })
+        Ok(Parser::of(src, toks))
+    }
+
+    /// Of a text whose tokens are at hand (the last is `Tok::End`).
+    fn of(src: &'a str, toks: Vec<Token>) -> Self {
+        Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, db: None, three: false, told_db: false, own: false, ctes: Vec::new(), asked: 0, begin: 0, calc: false, said_id: false, params: &[], variables: &[], titles: Vec::new(), into: None }
     }
 
     /// Its statements are read for a session whose database is `db` ("": none).

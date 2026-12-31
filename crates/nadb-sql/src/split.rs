@@ -113,19 +113,12 @@ pub fn split_str(text: &str) -> Vec<&str> {
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
-        // (Before the first `;` of a CREATE TRIGGER: it has others within.)
-        if c == b';' && st == St::Code && makes_a_trigger(&text[start..i]) {
-            if let Some(n) = crate::parser::trigger::length(&text[start..]).filter(|n| start + n > i) {
-                i = start + n;
-                prev = 0;
-                if i == b.len() {
-                    break;
-                }
-                out.push(text[start..i].trim());
-                start = i + 1;
-                i = start;
-                continue;
-            }
+        // (The first `;` of a CREATE TRIGGER: it may have others within.)
+        if c == b';' && st == St::Code && crate::parser::trigger::begins(&text[start..i]) {
+            i = start + crate::parser::trigger::length(&text[start..]);
+            out.push(text[start..i].trim());
+            (start, i, prev) = ((i + 1).min(b.len()), i + 1, 0);
+            continue;
         }
         let next = b.get(i + 1).copied();
         i += 1;
@@ -178,24 +171,6 @@ pub fn split_str(text: &str) -> Vec<&str> {
     out
 }
 
-/// Can this be the beginning of a CREATE TRIGGER? (Asked of every statement
-/// of a text with several: cheap, and right only with `trigger::length`.)
-fn makes_a_trigger(s: &str) -> bool {
-    let mut words = s.as_bytes();
-    // Comments in front, and the marks of /*!50003 ... */.
-    loop {
-        words = words.trim_ascii_start();
-        let skip = match words {
-            [b'/', b'*', b'!', rest @ ..] => 3 + rest.iter().take_while(|c| c.is_ascii_digit()).count(),
-            [b'/', b'*', rest @ ..] => rest.windows(2).position(|w| w == b"*/").map_or(words.len(), |n| n + 4),
-            [b'#', ..] | [b'-', b'-', ..] => words.iter().position(|c| *c == b'\n').map_or(words.len(), |n| n + 1),
-            _ => break,
-        };
-        words = &words[skip..];
-    }
-    words.get(..6).is_some_and(|w| w.eq_ignore_ascii_case(b"CREATE")) && words.windows(7).take(1000).any(|w| w.eq_ignore_ascii_case(b"TRIGGER"))
-}
-
 #[cfg(test)]
 mod split_str_tests {
     /// A driver sends a trigger as one query, `;` within it and all.
@@ -212,9 +187,49 @@ mod split_str_tests {
         for bad in ["CREATE TRIGGER x AFTER INSERT ON t FOR EACH ROW BEGIN WHILE 1 DO DELETE FROM u; END WHILE; END; DELETE FROM t", "CREATE TRIGGER x AFTER INSERT ON t FOR EACH ROW l: BEGIN DELETE FROM u; END; DELETE FROM t"] {
             assert_eq!(super::split_str(bad), [bad]);
         }
-        // Not one, whatever is in it.
-        assert_eq!(super::split_str("CREATE TABLE `trigger` (a INT); SELECT 2"), ["CREATE TABLE `trigger` (a INT)", "SELECT 2"]);
-        assert_eq!(super::split_str("CREATE VIEW v AS SELECT 'trigger'; DELETE FROM t"), ["CREATE VIEW v AS SELECT 'trigger'", "DELETE FROM t"]);
+        // However far its second word is, and whatever stands in front.
+        let body = "TRIGGER x AFTER INSERT ON t FOR EACH ROW BEGIN DELETE FROM u; DELETE FROM w; END";
+        for head in [format!("CREATE /*{}*/ ", " ".repeat(3000)), "/*!50003 */ CREATE ".into(), "/*/ */ CREATE ".into(), "-- c;\n# d;\nCREATE\n".into(), format!("CREATE {} DEFINER=CURRENT_USER ( ) ", "/*!50003 */".repeat(40)), "CREATE DEFINER='a' @ 'b' ".into(), "CREATE DEFINER=a@localhost ".into(), "CREATE DEFINER=a ".into()] {
+            let t = head.clone() + body;
+            assert_eq!(super::split_str(&format!("{};SELECT 2", t)), [t.as_str(), "SELECT 2"], "{:.80}", head);
+        }
+        // Behind one of many tokens, and before what cannot be read.
+        let long = format!("CREATE {}", body.replace("END", &"UPDATE u SET a = 1; ".repeat(500))) + "END";
+        assert_eq!(super::split_str(&format!("{};{};SELECT 2 : 3", long, long)), [long.as_str(), &long, "SELECT 2 : 3"]);
+    }
+
+    /// Not one, whatever is in it or behind it (review of 65c08b9).
+    #[test]
+    fn what_is_no_trigger_is_split_as_ever() {
+        for one in [
+            "CREATE TABLE `trigger` (a INT)", "CREATE TABLE ev (id INT PRIMARY KEY, `trigger` INT)", "CREATE TABLE t (a INT) COMMENT='trigger'", "CREATE VIEW v AS SELECT 'trigger'", "CREATE INDEX trigger ON t (a)",
+            "CREATE DEFINER=CURRENT_USER VIEW v AS SELECT t.trigger FROM t", "CREATE DEFINER=CURRENT_USER() VIEW d.trigger AS SELECT 1", "CREATE DEFINER=`a`@`%` VIEW v AS SELECT 1 trigger", "CREATE DEFINER=trigger VIEW v AS SELECT 1", "CREATE DEFINER=a@trigger VIEW v AS SELECT 1",
+        ] {
+            for behind in ["INSERT INTO ev VALUES (1, 2)", "SELECT 2 : 3", "SELECT 'x", "SELECT 1 /* open"] {
+                assert_eq!(super::split_str(&format!("{}; DELETE FROM t; {}", one, behind)), [one, "DELETE FROM t", behind]);
+            }
+        }
+    }
+
+    /// Eight times the text takes about eight times as long, not 64 times.
+    #[test]
+    fn a_long_text_takes_as_long_as_it_is() {
+        let time = |text: String, n: usize| {
+            (0..3).map(|_| {
+                let t = std::time::Instant::now();
+                assert_eq!(super::split_str(&text).len(), n);
+                t.elapsed()
+            }).min().unwrap()
+        };
+        let trigger = |i: usize| format!("CREATE TRIGGER g{} AFTER INSERT ON t FOR EACH ROW BEGIN UPDATE u SET a = 1; END;", i);
+        let named = |i: usize| format!("CREATE TABLE trigger_log{} (id INT PRIMARY KEY, a VARCHAR(20), b INT);", i);
+        let unread = |i: usize| if i == 0 { "CREATE TABLE trigger_log (a INT);".repeat(20) } else { "INSERT INTO t VALUES (1,'abc',2.5);".into() };
+        let kinds: [(&dyn Fn(usize) -> String, usize); 3] = [(&trigger, 0), (&named, 0), (&unread, 19)];
+        for (k, (of, more)) in kinds.into_iter().enumerate() {
+            let text = |n: usize| (0..n).map(of).collect::<String>();
+            let (one, eight) = (time(text(1000), 1000 + more), time(text(8000), 8000 + more));
+            assert!(eight < one * 24, "text {}: {:?}, eight times as long {:?}", k, one, eight);
+        }
     }
 
     #[test]
