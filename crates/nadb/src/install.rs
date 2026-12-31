@@ -498,6 +498,7 @@ pub fn good_settings(settings: &[(String, String)], file: &str, here: bool) -> R
         crate::durability(own("durability"))?;
         crate::election_ms(own("election-ms"))?;
         crate::min_free(own("min-free-mb"))?;
+        crate::slow_us(own("slow-ms"))?;
         // (Of the memory that the unit gives it.)
         get("cache-mb").map(|c| crate::cache_bytes(c, crate::limits::memory().filter(|_| here).map(|m| m / 5 * 4))).transpose()?;
         if get("tls").is_some_and(|t| !matches!(t, "on" | "require" | "off")) {

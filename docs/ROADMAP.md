@@ -144,6 +144,7 @@ is refused with a clear error, never answered wrongly.
 | ✅ A3 | `SHOW` and `information_schema` show only what an account may see; roles; column grants | 06, 10 |
 | ✅ A4 | Row policies (`CREATE POLICY`, `ENABLE ROW SECURITY`) and signed tokens per statement, transaction or session, on the MySQL port; `/api/rows` and `/api/count` are held to them too (no app token over HTTP yet) | 06, 10 |
 | ✅ A6 | `/metrics` for Prometheus on every node, and a Grafana dashboard (`monitoring/`) | 06 |
+| ✅ A7 | Why was a node slow: disk waits, the main loop's turns, elections and leads in `/metrics`, a row for them in the dashboard; slow statements in the log by their shape, never a value (`--slow-ms`); `GET /api/statements`, the shapes that read most (`monitoring/README.md`) | 06 |
 | ✅ A5 | The console manages access: accounts, roles, grants, policies, and which node has a key and TLS | 06 |
 
 ## R — Survive real life

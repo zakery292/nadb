@@ -13,7 +13,7 @@
 //! and the like it wins, as an option does.)
 
 /// Those that take a value.
-const VALUED: &[&str] = &["id", "dir", "cluster", "key-file", "tls", "tls-cert", "tls-key", "http-origin", "durability", "cache-mb", "min-free-mb", "election-ms", "http", "ui", "mysql"];
+const VALUED: &[&str] = &["id", "dir", "cluster", "key-file", "tls", "tls-cert", "tls-key", "http-origin", "durability", "cache-mb", "min-free-mb", "election-ms", "slow-ms", "http", "ui", "mysql"];
 /// Those that are given alone; here `= true` or `= false`.
 const FLAGS: &[&str] = &["insecure-lan"];
 /// What a command that only talks to a cluster needs of it.

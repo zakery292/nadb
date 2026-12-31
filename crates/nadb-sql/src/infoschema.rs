@@ -114,6 +114,12 @@ pub fn with_processes<R>(rows: Vec<Vec<Value>>, body: impl FnOnce() -> R) -> R {
 /// MySQL's words; those with a star are reserved.
 const KEYWORDS: &str = include_str!("keywords.txt");
 
+/// Is it a word that cannot be a name without quotes?
+pub fn is_reserved(w: &str) -> bool {
+    static WORDS: std::sync::OnceLock<std::collections::HashSet<&str>> = std::sync::OnceLock::new();
+    WORDS.get_or_init(|| KEYWORDS.split_ascii_whitespace().filter_map(|w| w.strip_suffix('*')).collect()).contains(w.to_ascii_uppercase().as_str())
+}
+
 /// Is this database name information_schema?
 pub fn is_info_schema(db: &str) -> bool {
     db.eq_ignore_ascii_case("information_schema")

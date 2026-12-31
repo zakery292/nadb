@@ -87,9 +87,21 @@ impl From<String> for Answer {
 /// The sending side of one request's answer. `send` takes the text as
 /// before; a large text that would go over the budget is replaced by BUSY.
 #[derive(Clone)]
-pub struct Reply(mpsc::Sender<Answer>);
+pub struct Reply(mpsc::Sender<Answer>, Option<std::sync::Arc<crate::slow::Run>>);
 
 impl Reply {
+    /// For one statement: it is over when nobody holds this any more.
+    pub fn of(&self, run: crate::slow::Run) -> Reply {
+        Reply(self.0.clone(), Some(std::sync::Arc::new(run)))
+    }
+
+    /// The answer has so many rows.
+    pub fn gives(&self, rows: u64) {
+        if let Some(r) = &self.1 {
+            r.tally.rows.store(rows, Ordering::Relaxed);
+        }
+    }
+
     pub fn stream(&self, input: crate::stream::Input) -> Result<(), String> {
         let mut a = Answer::new(crate::stream::TAG.into());
         a.stream = Some(input);
@@ -104,7 +116,7 @@ impl Reply {
 
 pub fn channel() -> (Reply, mpsc::Receiver<Answer>) {
     let (tx, rx) = mpsc::channel();
-    (Reply(tx), rx)
+    (Reply(tx, None), rx)
 }
 
 #[cfg(test)]
