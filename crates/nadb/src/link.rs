@@ -48,13 +48,15 @@ pub struct Key {
     link: hmac::Key,
     /// Signs the console's tokens (login.rs).
     pub token: hmac::Key,
+    pub factor: ring::aead::LessSafeKey,
 }
 
 impl Key {
     pub fn new(secret: &[u8]) -> Key {
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, b"nadb cluster key 1").extract(secret);
         let sub = |what: &[u8]| hmac::Key::from(prk.expand(&[what], hmac::HMAC_SHA256).expect("32 bytes of HKDF"));
-        Key { link: sub(b"link"), token: sub(b"token") }
+        let key = prk.expand(&[b"console factor 1"], &ring::aead::AES_256_GCM).expect("32 bytes of HKDF");
+        Key { link: sub(b"link"), token: sub(b"token"), factor: ring::aead::LessSafeKey::new(key.into()) }
     }
 }
 

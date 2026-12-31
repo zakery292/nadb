@@ -104,9 +104,18 @@ fn unhex40(s: &str) -> Option<[u8; 20]> {
     Some(out)
 }
 
+/// A web restriction is part of the stored value. With an older binary
+/// neither its exact HTTP comparison nor its MySQL decoder accepts it.
+/// The next 22 characters hold a random 128-bit enrolment id, base64url.
+pub fn web_mark(stored: &str) -> Option<(&str, &str)> {
+    let (mark, hash) = stored.split_at_checked(23)?;
+    (mark.starts_with(['~', '#']) && data_encoding::BASE64URL_NOPAD.decode(mark[1..].as_bytes()).is_ok()).then_some((mark, hash))
+}
+
 /// mysql_native_password: the client sends SHA1(pw) XOR SHA1(scramble +
 /// SHA1(SHA1(pw))). Knowing SHA1(SHA1(pw)), recover SHA1(pw) and hash it.
 pub fn verify(scramble: &[u8], response: &[u8], stored: &str) -> bool {
+    let stored = web_mark(stored).map_or(stored, |m| m.1);
     if stored.is_empty() {
         return response.is_empty();
     }
@@ -766,6 +775,19 @@ mod tests {
         assert_eq!(hex(&sha1(&[b'a'; 1_000])), "291e9a6c66994949b57ba5e650361e98fc36b1ba");
         // MySQL: SELECT PASSWORD('secret') in 5.7 = *14E65567ABDB5135D0CFD9A70B3032C179A49EE7
         assert_eq!(native_hash("secret"), "*14E65567ABDB5135D0CFD9A70B3032C179A49EE7");
+    }
+
+    #[test]
+    fn marked_accounts_keep_their_mysql_password() {
+        let scramble = [3; 20];
+        let response = scramble_response(&scramble, "sample");
+        for prefix in ["~", "#"] {
+            let marked = format!("{}{}{}", prefix, "A".repeat(22), native_hash("sample"));
+            assert_eq!(marked.len(), 64);
+            assert_ne!(marked, native_hash("sample"));
+            assert!(verify(&scramble, &response, &marked));
+            assert!(!verify(&scramble, &[], &marked));
+        }
     }
 
     #[test]

@@ -177,7 +177,7 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
             let (Some(user), Some(password)) = (text("user"), text("password")) else {
                 return w.json(400, r#"{"ok":false,"error":"need a small JSON body: {\"user\":...,\"password\":...}"}"#);
             };
-            return match door.login(ip_of(stream.sock()), &user, &password) {
+            return match door.login(ip_of(stream.sock()), &user, &password, text("code").as_deref().unwrap_or(""), stream.is_tls()) {
                 Ok(t) => {
                     door.ask_consoles(true);
                     let scheme = if stream.is_tls() { "https" } else { "http" };
@@ -187,8 +187,8 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
                 Err(no) => w.no(no),
             };
         }
-        ("POST", "/api/access" | "/api/sql" | "/api/sql/stop") if h.origin.is_some() && ours.is_none() => return w.json(403, r#"{"ok":false,"error":"origin","detail":"this page may not change anything here (--http-origin)"}"#),
-        ("POST", "/api/access" | "/api/sql" | "/api/sql/stop") => {
+        ("POST", "/api/factor" | "/api/access" | "/api/sql" | "/api/sql/stop") if h.origin.is_some() && ours.is_none() => return w.json(403, r#"{"ok":false,"error":"origin","detail":"this page may not change anything here (--http-origin)"}"#),
+        ("POST", "/api/factor" | "/api/access" | "/api/sql" | "/api/sql/stop") => {
             let received = Instant::now();
             // (Nothing of it is read before the login was looked at.)
             let ip = ip_of(stream.sock());
@@ -212,6 +212,15 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
             r.read_exact(&mut body)?;
             *left = 0;
             let Ok(body) = String::from_utf8(body) else { return w.json(400, r#"{"ok":false,"error":"statement","detail":"the body is not UTF-8"}"#) };
+            if path == "/api/factor" {
+                if !stream.is_tls() {
+                    return w.no(crate::factor::HTTPS);
+                }
+                return match door.enrol(ip, h.bearer.as_deref().unwrap_or(""), &body) {
+                    Ok(data) => w.json(200, &data),
+                    Err(no) => w.no(no),
+                };
+            }
             if path != "/api/access" {
                 let (status, result) = crate::console_sql::request(ev, &who, born, ip, received, &body, path == "/api/sql/stop");
                 return w.json(status, &result);

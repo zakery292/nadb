@@ -372,7 +372,9 @@ impl Plan<'_> {
         }
         // (It stays the same account: acl::born.)
         let id = format!("CONCAT(IF(LENGTH(id) = 32, LEFT(id, 16), ''), {})", lit(&new_id()?[..16]));
-        Ok(format!("UPDATE users SET auth_string = {}, id = {} WHERE {}", lit(&native_hash(password)), id, of(w)))
+        // The web policy belongs to the account across password changes.
+        let hash = lit(&native_hash(password));
+        Ok(format!("UPDATE users SET auth_string = IF(plugin = 'nadb_web', CONCAT(LEFT(auth_string, 23), {hash}), {hash}), id = {id} WHERE {}", of(w)))
     }
 
     /// All or nothing, as MySQL. What they were given goes with them, and

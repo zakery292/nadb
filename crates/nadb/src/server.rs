@@ -361,6 +361,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     }
 
     // Event loop.
+    let mut web = crate::factor::Gate::default();
     let mut pending: BTreeMap<u64, crate::answer::Reply> = BTreeMap::new();
     let mut next_req: u64 = 1;
     #[allow(clippy::type_complexity)]
@@ -889,6 +890,22 @@ pub fn serve(opts: ServeOpts) -> ! {
                             next_req += 1;
                             pending.insert(req, reply);
                             outs = node.step(now(), Input::Write { req, payload, level });
+                        }
+                    }
+                    Cmd::Web(op) => {
+                        if terms.last != Some(node.term()) || !node.is_leader() {
+                            let _ = reply.send(not_leader_json(&node, &client_addr));
+                        } else {
+                            match web.request(&op, &node, &store) {
+                                Err(answer) => { let _ = reply.send(answer); }
+                                Ok(payload) => {
+                                    let req = next_req;
+                                    next_req += 1;
+                                    pending.insert(req, reply);
+                                    outs = node.step(now(), Input::Write { req, payload, level: Durability::Instant });
+                                    web.proposed(&node);
+                                }
+                            }
                         }
                     }
                     Cmd::Barrier => {
@@ -3982,6 +3999,7 @@ struct Held {
 }
 
 enum Cmd {
+    Web(String),
     Write { op: kv::Op, level: Durability },
     Barrier,
     Get { key: String, at: Option<u64> },
@@ -4022,6 +4040,7 @@ fn parse_command(line: &str) -> Cmd {
                 _ => Cmd::Bad("usage: PUT <fast|default|instant> <key> <value>".into()),
             }
         }
+        "WEBLOGIN" => Cmd::Web(line.trim().get(8..).unwrap_or("").into()),
         "BARRIER" => Cmd::Barrier,
         "DEL" => match (level(it.next()), it.next()) {
             (Ok(level), Some(k)) => Cmd::Write { op: kv::Op::Del(k.into()), level },
