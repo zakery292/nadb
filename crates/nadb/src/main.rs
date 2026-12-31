@@ -66,6 +66,7 @@ mod direct;
 mod ansi;
 mod settings;
 mod skip;
+mod slow;
 mod top;
 mod reach;
 mod remote;
@@ -163,7 +164,7 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write", "--new-cluster", "--into-existing", "--seen"];
-    const VALUED: &[&str] = &["--drop", "--at", "--beside", "--cache-mb", "--cluster", "--code", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--give-up-node", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--web"];
+    const VALUED: &[&str] = &["--drop", "--at", "--beside", "--cache-mb", "--cluster", "--code", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--slow-ms", "--from", "--give-up-node", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--web"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -182,7 +183,7 @@ fn real_main() {
             Some("wait") => &["--config", "--cluster", "--key-file", "--tls", "--secs", "--write", "--json"],
             Some("account") => &["--config", "--user", "--password-stdin", "--json"],
             Some("uninstall") => &["--data", "--undo", "--yes", "--dry-run", "--json"],
-            Some("serve") => &["--new-cluster", "--config", "--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--http", "--ui", "--mysql"],
+            Some("serve") => &["--new-cluster", "--config", "--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--slow-ms", "--http", "--ui", "--mysql"],
             _ => &[],
         };
         let mut i = 1;
@@ -264,6 +265,7 @@ fn real_main() {
             if let Some(mb) = get("--cache-mb") {
                 nadb_store::cache::global().set_capacity(cache_bytes(&mb, limits::memory()).unwrap_or_else(|e| die(&e)));
             }
+            crate::slow::LIMIT.store(slow_us(get("--slow-ms")).unwrap_or_else(|e| die(&e)), std::sync::atomic::Ordering::Relaxed);
             server::serve(server::ServeOpts { id, min_free: min_free(get("--min-free-mb")).unwrap_or_else(|e| die(&e)), dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")).unwrap_or_else(|e| die(&e)), durability: durability(get("--durability")).unwrap_or_else(|e| die(&e)), http: get("--http"), insecure_lan: flag("--insecure-lan"), new_cluster: flag("--new-cluster"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
         }
         Some("try") => {
@@ -471,6 +473,12 @@ fn durability(given: Option<String>) -> Result<nadb_core::Durability, String> {
         Some("instant") => Ok(nadb_core::Durability::Instant),
         Some(_) => Err("--durability takes default (two data nodes have the write in memory) or instant (a majority has it on disk)".into()),
     }
+}
+
+/// From where a statement is slow (`--slow-ms`), in microseconds.
+fn slow_us(given: Option<String>) -> Result<u64, String> {
+    let Some(g) = given else { return Ok(1_000_000) };
+    g.parse::<u64>().ok().filter(|n| *n <= 86_400_000).map(|n| n * 1000).ok_or_else(|| "--slow-ms takes a number of milliseconds (0: no slow statement is written to the log)".into())
 }
 
 /// Bytes of the disk that stay free (`--min-free-mb`).

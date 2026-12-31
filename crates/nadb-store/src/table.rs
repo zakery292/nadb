@@ -218,7 +218,7 @@ impl TableWriter {
             // every fsync on the machine (the Raft hard state included) wait behind it.
             if self.off - self.synced >= 8 << 20 {
                 self.w.flush()?;
-                self.w.get_ref().sync_data()?;
+                crate::waits::TABLE_SYNCS.time(|| self.w.get_ref().sync_data())?;
                 self.synced = self.off;
             }
         }
@@ -283,7 +283,7 @@ impl TableWriter {
             self.w.write_all(&v.to_le_bytes())?;
         }
         self.w.flush()?;
-        self.w.get_ref().sync_all()?;
+        crate::waits::TABLE_SYNCS.time(|| self.w.get_ref().sync_all())?;
         drop(self.w);
         disk::rename(&self.tmp, &table_path(&self.dir, self.id))?;
         disk::sync_dir(&self.dir)?;
@@ -631,6 +631,7 @@ impl<'a> Keys<'a> {
                 self.ahead_end = 0;
                 continue;
             }
+            crate::cpu::visited();
             let read = if self.block == self.ahead_end {
                 self.ahead_pos = 0;
                 t.read_blocks(self.block, self.more, &mut self.ahead).map(|n| {
@@ -714,10 +715,11 @@ impl Table {
         }
         buf.resize(len, 0);
         if crate::cpu::may_wait() {
-            crate::cpu::reading(|| self.file.read_exact_at(buf, from))?;
+            crate::cpu::reading(|| crate::waits::TABLE_READS.time(|| self.file.read_exact_at(buf, from)))?;
         } else if !self.try_read(buf, from) {
             crate::cpu::would_wait();
         }
+        crate::cpu::has_read(n);
         BLOCKS_READ.fetch_add(n as u64, AtOrd::Relaxed);
         BLOCK_BYTES_READ.fetch_add(len as u64, AtOrd::Relaxed);
         Ok(n)
@@ -861,6 +863,7 @@ impl Table {
         if i >= self.index.len() {
             return Arc::default();
         }
+        crate::cpu::visited();
         let cache = crate::cache::global();
         if let Some(b) = cache.get(self.uid, i as u32) {
             return b;

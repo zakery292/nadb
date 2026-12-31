@@ -253,6 +253,7 @@ impl<'a> Output<'a> {
     /// The producer calls this only after it handed back the transaction's
     /// read set. A missing terminal event is a failed statement.
     pub fn finish(mut self, result: Result<ResultSet, String>, extra: &nadb_sql::funcs::Extra) {
+        self.reply.gives(self.count);
         let terminal = match result {
             Ok(mut rs) => {
                 if self.flush().is_err() { return; }

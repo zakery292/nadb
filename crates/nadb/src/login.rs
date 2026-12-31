@@ -80,6 +80,15 @@ pub enum Who {
 }
 
 impl Who {
+    /// May it read every table?
+    pub fn may_read_all(&self) -> bool {
+        match self {
+            Who::Open(_) => true,
+            Who::Account(a) => a.allows("SELECT", "*", None),
+            Who::StatusOnly => false,
+        }
+    }
+
     /// Whose rights count where rows are read; None: everything.
     pub fn account(&self) -> Option<nadb_sql::acl::Who> {
         if let Who::Account(a) = self { Some(a.who.clone()) } else { None }

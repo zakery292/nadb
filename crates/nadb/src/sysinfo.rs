@@ -303,6 +303,9 @@ fn parse_df(s: &str) -> Option<(u64, u64)> {
     Some((avail * 1024, total * 1024))
 }
 
+/// Nanoseconds the main loop ran on a processor and waited for one (`publish`).
+pub static LOOP_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// What the thread that made it did with its time, as Linux counts it: on a
 /// processor, and ready to run without one (other programs had it, or the
 /// group's quota was used up).
@@ -332,6 +335,14 @@ impl Sched {
     pub fn mark(&mut self) {
         if self.at.elapsed() >= std::time::Duration::from_millis(5) {
             (self.at, self.then) = (std::time::Instant::now(), self.now());
+        }
+    }
+
+    /// All of this thread so far, for the figures: only the thread itself can ask.
+    pub fn publish(&self) {
+        if let Some([ran, waited]) = self.now() {
+            LOOP_NS[0].store(ran, Ordering::Relaxed);
+            LOOP_NS[1].store(waited, Ordering::Relaxed);
         }
     }
 

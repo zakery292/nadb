@@ -22,7 +22,31 @@ scrape_configs:
       - targets: ['node0:7300', 'node1:7300', 'node2:7300']
 ```
 
-`grafana-nadb.json` is a dashboard to import.
+`grafana-nadb.json` is a dashboard to import. Its row "Why was it slow?" shows
+for each node how long it waited for the disk, the longest turn of its main
+loop, how long that had no processor, and its memory, with a line where another
+node began to lead.
+
+## Which statement was it?
+
+The node that runs a statement (reads and writes: the one that leads) writes a
+line to its log for each that took a second or longer (`--slow-ms`, or
+`slow-ms` in the config file; 0: none), at most ten lines in ten seconds:
+
+```
+nadb: slow statement: 2140 ms, 12 rows given, 91022 blocks visited, 40100 blocks read from files, 1710 ms waiting for those (all its threads added up): SELECT a, b FROM t WHERE c = ? AND d IN (?, ...)
+```
+
+`GET /api/statements` on the console's address gives the 20 shapes that read
+most blocks from files on that node since it started. It takes an account with
+SELECT on `*.*`. The node keeps 300 shapes; one that read little may be
+forgotten and start again from nothing.
+
+Both show a statement's shape only: `?` stands for every value, and for a name
+that is not plain letters, digits, `_`, `$`, `@` or `.`. Names of tables and columns are
+shown. Of anything but reading and changing rows only the first word is.
+Blocks are read ahead, so more may be read than visited. "Read from files" may still have come from the system's memory: the waiting
+time tells.
 
 Worth an alert: `up == 0`; `sum(nadb_peacekeeper) == 0` for a minute (nobody
 leads); `nadb_filesystem_free_bytes / nadb_filesystem_bytes < 0.15`;

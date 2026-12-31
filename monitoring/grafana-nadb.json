@@ -331,6 +331,414 @@
    "id": 6
   },
   {
+   "type": "row",
+   "title": "Why was it slow?",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "x": 0,
+    "y": 4,
+    "w": 24,
+    "h": 1
+   },
+   "id": 30
+  },
+  {
+   "type": "timeseries",
+   "title": "Waiting for the disk: reading table files",
+   "description": "How long one read of a table file took, from the disk or the system's memory. What the block cache holds is not in it. Vertical lines: another node began to lead.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${source}"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 5,
+    "w": 8,
+    "h": 8
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "histogram_quantile(0.99, sum by (instance, le) (rate(nadb_table_read_seconds_bucket{job=\"$job\"}[$__rate_interval])))",
+     "legendFormat": "{{instance}}, slowest 1 %",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${source}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "histogram_quantile(0.5, sum by (instance, le) (rate(nadb_table_read_seconds_bucket{job=\"$job\"}[$__rate_interval])))",
+     "legendFormat": "{{instance}}, median",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${source}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never"
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "/median/"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          6,
+          6
+         ]
+        }
+       },
+       {
+        "id": "custom.lineWidth",
+        "value": 1
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    },
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    }
+   },
+   "id": 31
+  },
+  {
+   "type": "timeseries",
+   "title": "Waiting for the disk: writing the log",
+   "description": "How long it took to make the log durable. A write at default or instant waits for this.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${source}"
+   },
+   "gridPos": {
+    "x": 8,
+    "y": 5,
+    "w": 8,
+    "h": 8
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "histogram_quantile(0.99, sum by (instance, le) (rate(nadb_log_sync_seconds_bucket{job=\"$job\"}[$__rate_interval])))",
+     "legendFormat": "{{instance}}, slowest 1 %",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${source}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "histogram_quantile(0.5, sum by (instance, le) (rate(nadb_log_sync_seconds_bucket{job=\"$job\"}[$__rate_interval])))",
+     "legendFormat": "{{instance}}, median",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${source}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never"
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "/median/"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          6,
+          6
+         ]
+        }
+       },
+       {
+        "id": "custom.lineWidth",
+        "value": 1
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    },
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    }
+   },
+   "id": 32
+  },
+  {
+   "type": "timeseries",
+   "title": "Reads that wait now, and since when",
+   "description": "Threads that wait for a table file, and (dashed) for how long the first of them has. Only what is so at the moment Prometheus asks.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${source}"
+   },
+   "gridPos": {
+    "x": 16,
+    "y": 5,
+    "w": 8,
+    "h": 8
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "nadb_table_read_waiting{job=\"$job\"}",
+     "legendFormat": "{{instance}}, waiting",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${source}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "nadb_table_read_oldest_wait_seconds{job=\"$job\"}",
+     "legendFormat": "{{instance}}, the first since",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${source}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never"
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "/since/"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "s"
+       },
+       {
+        "id": "custom.axisPlacement",
+        "value": "right"
+       },
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          6,
+          6
+         ]
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    },
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    }
+   },
+   "id": 33
+  },
+  {
+   "type": "timeseries",
+   "title": "Longest turn of the main loop",
+   "description": "In the last minute. While a turn lasts, the node answers nobody; an election can start after the election time (300 ms unless set).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${source}"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 13,
+    "w": 8,
+    "h": 8
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "nadb_loop_longest_turn_seconds{job=\"$job\"}",
+     "legendFormat": "{{instance}}",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${source}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never"
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    },
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    }
+   },
+   "id": 34
+  },
+  {
+   "type": "timeseries",
+   "title": "Main loop: ready, but no processor",
+   "description": "Share of the time. Other programs had the processors, or the group's quota was used up.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${source}"
+   },
+   "gridPos": {
+    "x": 8,
+    "y": 13,
+    "w": 8,
+    "h": 8
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "rate(nadb_loop_cpu_wait_seconds_total{job=\"$job\"}[$__rate_interval])",
+     "legendFormat": "{{instance}}",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${source}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never"
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    },
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    }
+   },
+   "id": 35
+  },
+  {
+   "type": "timeseries",
+   "title": "Memory, share of what the node may use",
+   "description": "At 100 % the machine kills it. The limit is the group's (systemd, container) or the machine's.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${source}"
+   },
+   "gridPos": {
+    "x": 16,
+    "y": 13,
+    "w": 8,
+    "h": 8
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "nadb_resident_bytes{job=\"$job\"} / nadb_memory_limit_bytes{job=\"$job\"}",
+     "legendFormat": "{{instance}}",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${source}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never"
+     },
+     "max": 1
+    },
+    "overrides": []
+   },
+   "options": {
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    },
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    }
+   },
+   "id": 36
+  },
+  {
    "type": "timeseries",
    "title": "Memory of nadb against the limit",
    "description": "nadb_resident_bytes per node, from nadb itself. The limit of the trial machines is written into this panel; nadb does not report it. At the limit the machine kills nadb.",
@@ -340,7 +748,7 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 4,
+    "y": 21,
     "w": 12,
     "h": 8
    },
@@ -429,7 +837,7 @@
    },
    "gridPos": {
     "x": 12,
-    "y": 4,
+    "y": 21,
     "w": 8,
     "h": 8
    },
@@ -494,7 +902,7 @@
    },
    "gridPos": {
     "x": 20,
-    "y": 4,
+    "y": 21,
     "w": 4,
     "h": 8
    },
@@ -552,7 +960,7 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 12,
+    "y": 29,
     "w": 8,
     "h": 7
    },
@@ -601,7 +1009,7 @@
    },
    "gridPos": {
     "x": 8,
-    "y": 12,
+    "y": 29,
     "w": 8,
     "h": 7
    },
@@ -677,7 +1085,7 @@
    },
    "gridPos": {
     "x": 16,
-    "y": 12,
+    "y": 29,
     "w": 8,
     "h": 7
    },
@@ -726,7 +1134,7 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 19,
+    "y": 36,
     "w": 12,
     "h": 7
    },
@@ -775,7 +1183,7 @@
    },
    "gridPos": {
     "x": 12,
-    "y": 19,
+    "y": 36,
     "w": 12,
     "h": 7
    },
@@ -824,7 +1232,7 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 26,
+    "y": 43,
     "w": 12,
     "h": 7
    },
@@ -873,7 +1281,7 @@
    },
    "gridPos": {
     "x": 12,
-    "y": 26,
+    "y": 43,
     "w": 12,
     "h": 7
    },
@@ -931,7 +1339,7 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 33,
+    "y": 50,
     "w": 12,
     "h": 7
    },
@@ -980,7 +1388,7 @@
    },
    "gridPos": {
     "x": 12,
-    "y": 33,
+    "y": 50,
     "w": 12,
     "h": 7
    },
@@ -1029,7 +1437,7 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 40,
+    "y": 57,
     "w": 8,
     "h": 7
    },
@@ -1078,7 +1486,7 @@
    },
    "gridPos": {
     "x": 8,
-    "y": 40,
+    "y": 57,
     "w": 8,
     "h": 7
    },
@@ -1127,7 +1535,7 @@
    },
    "gridPos": {
     "x": 16,
-    "y": 40,
+    "y": 57,
     "w": 8,
     "h": 7
    },
@@ -1177,7 +1585,7 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 47,
+    "y": 64,
     "w": 8,
     "h": 7
    },
@@ -1226,7 +1634,7 @@
    },
    "gridPos": {
     "x": 8,
-    "y": 47,
+    "y": 64,
     "w": 8,
     "h": 7
    },
@@ -1275,7 +1683,7 @@
    },
    "gridPos": {
     "x": 16,
-    "y": 47,
+    "y": 64,
     "w": 8,
     "h": 7
    },
@@ -1324,7 +1732,7 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 54,
+    "y": 71,
     "w": 24,
     "h": 7
    },
@@ -1387,6 +1795,25 @@
     "refresh": 2,
     "sort": 2,
     "definition": "label_values(up{job=~\"nadb.*\"}, job)"
+   }
+  ]
+ },
+ "annotations": {
+  "list": [
+   {
+    "name": "Another node leads",
+    "enable": true,
+    "iconColor": "red",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "${source}"
+    },
+    "expr": "nadb_lead_began_timestamp_seconds{job=\"$job\"} * 1000",
+    "step": "",
+    "titleFormat": "Another node leads",
+    "textFormat": "{{instance}}",
+    "useValueForTime": true,
+    "tagKeys": ""
    }
   ]
  }

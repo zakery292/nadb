@@ -729,10 +729,12 @@ impl Wal {
         slow_disk();
         self.file.flush()?;
         self.make_room();
-        for f in self.unsynced.drain(..) {
-            f.sync_data()?;
-        }
-        self.file.get_ref().sync_data()?;
+        nadb_store::waits::LOG_SYNCS.time(|| {
+            for f in self.unsynced.drain(..) {
+                f.sync_data()?;
+            }
+            self.file.get_ref().sync_data()
+        })?;
         if self.dir_dirty {
             disk::sync_dir(&self.wdir())?;
             self.dir_dirty = false;

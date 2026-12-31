@@ -25,6 +25,7 @@ mod mem;
 pub mod still;
 mod table;
 pub mod threads;
+pub mod waits;
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
@@ -902,7 +903,7 @@ impl View {
         edges.push(end);
         edges.dedup(); // versions of one key can start several blocks
         let (edges, n) = (&edges, helpers.0);
-        let (stop_by, due) = (cpu::stopper(), cpu::due());
+        let (stop_by, due, tally) = (cpu::stopper(), cpu::due(), cpu::tally());
         let shares = cpu::shares(); // helpers wait for CPU only if this thread does
         let read = std::thread::scope(|s| {
             // Leaving here waits for the workers, who may need the slot.
@@ -914,10 +915,11 @@ impl View {
             let from: std::io::Result<Vec<_>> = (0..n)
                 .map(|w| {
                     let (tx, rx) = std::sync::mpsc::sync_channel::<Part>(2);
-                    let stop_by = stop_by.clone();
+                    let (stop_by, tally) = (stop_by.clone(), tally.clone());
                     threads::helper(s, move || {
                         let _cpu = shares.then(cpu::Share::join);
                         let _stop = cpu::stop_by(stop_by);
+                        let _tally = cpu::tally_by(tally);
                         let _due = cpu::due_by(due);
                         let read = std::panic::AssertUnwindSafe(|| {
                             for e in edges.windows(2).skip(w).step_by(n) {
@@ -1057,7 +1059,7 @@ struct Helpers(usize);
 impl Helpers {
     /// Run `run` on this thread and each helper; back when all are done.
     fn with(&self, run: &(dyn Fn() + Sync)) {
-        let (shares, stop_by, due) = (cpu::shares(), cpu::stopper(), cpu::due());
+        let (shares, stop_by, due, tally) = (cpu::shares(), cpu::stopper(), cpu::due(), cpu::tally());
         std::thread::scope(|s| {
             // Leaving here waits for the helpers, who may need the slot.
             let _pause = cpu::PauseOnDrop;
@@ -1066,6 +1068,7 @@ impl Helpers {
                 let help = threads::helper(s, || {
                     let _cpu = shares.then(cpu::Share::join);
                     let _stop = cpu::stop_by(stop_by.clone());
+                    let _tally = cpu::tally_by(tally.clone());
                     let _due = cpu::due_by(due);
                     run()
                 });
@@ -1241,6 +1244,31 @@ mod scan_tests {
                 assert_eq!(p.downcast_ref::<&str>(), Some(&cpu::STOPPED));
             }
             assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.parallel_with(b"a", b"z", &|rows| rows(&mut |_, _, _| true), 3, 2))).is_err());
+        }
+        // What it reads counts for its statement, on every thread it has, and
+        // for nobody afterwards.
+        let visited = |read: &dyn Fn()| {
+            let t = std::sync::Arc::new(cpu::Tally::default());
+            {
+                let _tally = cpu::tally_by(Some(t.clone()));
+                read();
+            }
+            read();
+            t.visited.load(AtOrd::Relaxed)
+        };
+        // (Each part of the range begins with a search of its own.)
+        let alone = visited(&|| {
+            v.visit_with(b"a", b"z", &keep, |_, _| true, 1, 2);
+        });
+        assert!(alone > 10, "{alone}");
+        for threads in [2, 3] {
+            let one = visited(&|| {
+                v.visit_with(b"a", b"z", &keep, |_, _| true, threads, 2);
+            });
+            let other = visited(&|| {
+                v.parallel_with(b"a", b"z", &|rows| rows(&mut |_, _, _| true), threads, 2);
+            });
+            assert!((alone..alone * 4).contains(&one) && (alone..alone * 4).contains(&other), "{alone} blocks alone, {one} and {other} on {threads} threads");
         }
         assert!(v.get(b"a").is_none());
         assert_eq!(HELPERS.load(AtOrd::Acquire), 0);

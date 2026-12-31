@@ -106,7 +106,17 @@ struct Pending {
     level: Durability,
 }
 
+/// Elections a node stood in, and leads it won and gave up or lost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Elections {
+    pub stood: u64,
+    pub won: u64,
+    pub ended: u64,
+}
+
 pub struct Node {
+    /// For whoever watches: decides nothing.
+    elections: Elections,
     id: NodeId,
     kind: NodeKind,
     members: Vec<(NodeId, NodeKind)>,
@@ -303,6 +313,7 @@ impl Node {
             last_tick: 0,
             quorum_skipped: false,
             votes: BTreeSet::new(),
+            elections: Elections::default(),
             led: 0,
             read_led: BTreeSet::new(),
             prevotes: None,
@@ -566,6 +577,7 @@ impl Node {
             }
             self.peers.clear();
             self.rebuilding.clear();
+            self.elections.ended += 1;
         }
         self.role = Role::Follower;
         self.leader_hint = leader;
@@ -762,6 +774,16 @@ impl Node {
         self.last_sent.filter(|(t, _)| *t == self.term).map(|(_, s)| s)
     }
 
+    /// Since it started.
+    pub fn elections(&self) -> Elections {
+        self.elections
+    }
+
+    /// When it last began to lead, by the clock it is given.
+    pub fn leader_since(&self) -> Micros {
+        self.leader_since
+    }
+
     /// Others needed beside us for a majority of voters.
     fn others_needed(&self) -> usize {
         self.majority().saturating_sub(1)
@@ -884,6 +906,7 @@ impl Node {
             self.reset_election_timer();
             return;
         }
+        self.elections.stood += 1;
         self.term += 1;
         self.voted_for = Some(self.id);
         self.save_hard_state();
@@ -902,6 +925,7 @@ impl Node {
 
     fn become_leader(&mut self) {
         debug_assert_eq!(self.kind, NodeKind::Data);
+        self.elections.won += 1;
         self.role = Role::Leader;
         self.led = self.term;
         self.leader_hint = Some(self.id);

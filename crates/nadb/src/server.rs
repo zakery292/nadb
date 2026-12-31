@@ -572,12 +572,17 @@ pub fn serve(opts: ServeOpts) -> ! {
             let longest = longest.take().map(|(t, of)| format!(", longest statement: {} ({} ms)", of, t.as_millis())).unwrap_or_default();
             eprintln!("nadb: slow loop turn: {} ms, last step: {}{}; {}{} ms reading table files (an election can start after {} ms)", ms, what, longest, sched.since(), read, opts.election_ms);
         }
+        let busy = what != "idle";
         turn = Instant::now();
         sched.mark();
         nadb_store::cpu::read_us();
         longest = None;
         what = "idle";
-        keep.loop_ms.store(keep.since.elapsed().as_millis() as u64, Ordering::Relaxed);
+        let at = keep.since.elapsed().as_millis() as u64;
+        keep.loop_ms.store(at, Ordering::Relaxed);
+        if busy {
+            crate::metrics::turn(us as u64, at);
+        }
         keep.leader_term.store(if node.role() == Role::Leader { node.term() } else { 0 }, Ordering::Relaxed);
         // (A deadline: one of an earlier turn is earlier, never wrong.)
         let proof = (node.role() == Role::Leader).then(|| node.read_proof(now()));
@@ -1066,6 +1071,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // (proven: its commit is the cluster's now, as for a
                         // read; what a backup counts on, P482.)
                         let proven = node.role() == Role::Leader && !matches!(node.read_proof(now()), nadb_core::ReadProof::Round);
+                        sched.publish();
+                        crate::metrics::SENT_OFF_WAITING.store(sql_queue.iter().filter(|q| q.5.on_disk || q.5.long).count() as u64, Ordering::Relaxed);
+                        crate::metrics::ON_THREADS.store(searching.len() as u64, Ordering::Relaxed);
+                        crate::metrics::elections(node.elections(), now().saturating_sub(node.leader_since()));
                         let s = status_json(&node, &store, &client_addr, opts.http.as_deref(), &spent, &opts.dir, tx_held(&txs));
                         let _ = reply.send(s.replacen("{\"ok\":true,", &format!("{{\"ok\":true,\"proven\":{},", proven), 1));
                     }
@@ -1509,6 +1518,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // A long query runs on CPU shared with the others.
                         let _cpu = nadb_store::cpu::Share::join();
                         let _stop = nadb_store::cpu::stop_by(Some(opts.stop.clone()));
+                        let _tally = nadb_store::cpu::tally_by(opts.tally.clone());
                         let _due = nadb_store::cpu::due_by(due);
                         ctx.more.stop = Some(opts.stop.clone());
                         let t0 = Instant::now();
@@ -1585,6 +1595,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             out.finish(res, &ctx.more);
                             return;
                         }
+                        reply.gives(res.as_ref().map_or(0, |rs| rs.rows.len() as u64));
                         let _ = reply.send(match res {
                             Ok(rs) => result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more),
                             Err(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)),
@@ -1808,6 +1819,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let now_cat = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
                         let found = match txs.get(&id).map(|t| without_disk(|| t.conflict(&rd, current, now_cat.as_deref()))) {
                             Some(None) => {
+                                crate::metrics::LEFT_LOOP.fetch_add(1, Ordering::Relaxed);
                                 let i = turn_for_disk(sql_queue.iter().map(|q| &q.5), opts.conn);
                                 sql_queue.insert(i, (db, text, stmt, None, reply, SqlOpts { on_disk: true, ..opts }));
                                 continue;
@@ -1954,11 +1966,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // (An ALTER goes on without its client.)
                         let stop = (!stmt.is_ddl() && !matches!(stmt, Stmt::AlterStep)).then(|| r.opts.stop.clone());
                         ctx.more.stop = stop.clone();
+                        let tally = r.opts.tally.clone();
                         let told = r.ctx.more.clone();
                         let started = crate::limits::thread("write", crate::STACK, move || {
                             crate::prio::background();
                             let _cpu = nadb_store::cpu::Share::join();
                             let _stop = nadb_store::cpu::stop_by(stop);
+                            let _tally = nadb_store::cpu::tally_by(tally);
                             let log = std::cell::RefCell::new(TxLog::default());
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let none = Batch::default();
@@ -2014,7 +2028,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // Nor may it wait for the disk here: with all others the
                 // heartbeats would wait too, and the messages of the peers.
                 let here = r.back.is_none() && !r.opts.on_disk && matches!(r.stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_));
-                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_the_loop(here, || nadb_store::cpu::within(most, || {
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_the_loop(here, r.opts.tally.clone(), || nadb_store::cpu::within(most, || {
                 let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &*t.batch).unwrap_or(&empty_batch);
                 let rd = TxReader { base: &rd, batch: tb, reserved: &ai_reserved, log: note.then_some(&tx_log) };
                 if let Some((res, log, s)) = r.back.take() {
@@ -2111,6 +2125,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     // From its start, on a thread. (Rows of an INSERT that were
                     // prepared, or in place already, are made again.)
                     Err(p) if p.downcast_ref::<&str>() == Some(&nadb_store::cpu::WOULD_WAIT) => {
+                        crate::metrics::LEFT_LOOP.fetch_add(1, Ordering::Relaxed);
                         let i = turn_for_disk(sql_queue.iter().map(|q| &q.5), r.opts.conn);
                         sql_queue.insert(i, (r.db, r.text, r.stmt, None, r.reply, SqlOpts { on_disk: true, ..r.opts }));
                         continue;
@@ -3620,7 +3635,9 @@ impl Asker {
                 }
                 _ => Wait::Limited(SQL_WAIT),
             };
-            (Some(Ev::Sql { db, text, stmt, prep, reply: reply.clone(), tx }), wait)
+            let run = crate::slow::Run::new(&text);
+            tx.tally = Some(run.tally.clone());
+            (Some(Ev::Sql { db, text, stmt, prep, reply: reply.of(run), tx }), wait)
         } else {
             return Asked::Else;
         };
@@ -4263,7 +4280,8 @@ fn searches_beside(st: &Stmt, opts: &SqlOpts, cat: Option<&Catalog>, db: &str) -
 }
 
 /// `work` of a statement on the loop: with `here` it does not wait for the disk.
-fn on_the_loop<T>(here: bool, work: impl FnOnce() -> T) -> T {
+fn on_the_loop<T>(here: bool, tally: Option<std::sync::Arc<nadb_store::cpu::Tally>>, work: impl FnOnce() -> T) -> T {
+    let _tally = nadb_store::cpu::tally_by(tally);
     if here { nadb_store::cpu::no_wait(work) } else { work() }
 }
 
@@ -4629,6 +4647,8 @@ pub(crate) struct SqlOpts {
     conn: u64,
     /// Set when nobody waits for its answer any more.
     stop: nadb_store::cpu::Stop,
+    /// What it reads (slow.rs).
+    tally: Option<std::sync::Arc<nadb_store::cpu::Tally>>,
     /// The account it is run for, and its active roles as CURRENT_ROLE()
     /// says them. None: the cluster's own, which may do everything.
     acts: Option<Box<(nadb_sql::acl::Who, String)>>,

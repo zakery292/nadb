@@ -8,6 +8,6 @@ pub mod node;
 pub mod rng;
 pub mod types;
 
-pub use node::{still_recovers, Node, Proven, ReadProof, Role, READS_LED};
+pub use node::{still_recovers, Elections, Node, Proven, ReadProof, Role, READS_LED};
 pub use rng::SmallRng;
 pub use types::*;
