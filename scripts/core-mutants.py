@@ -3,6 +3,7 @@
 chose, and asks the tests whether they notice (P558).
 
   core-mutants.py list  SEED N        the N places that SEED picks, with each change; runs nothing
+  core-mutants.py list-answer SEED N  N sites in client answers and read gates, for a seeded regression exam
   core-mutants.py run   LIST OUT      each change of LIST: (a) the unit tests of its crate, (b) for nadb-core the
                                       simulator on the five set-ups of CI, SIM_SEEDS seeds each from SIM_START; a line
                                       of JSON in OUT for each. Those already in OUT are not run again.
@@ -30,6 +31,15 @@ GROUPS = [
                    ("crates/nadb/src/server.rs", (r"^fn leave\b", r"^fn parse_command\b"))]),
     ("wal", 6, [("crates/nadb/src/wal.rs", None)]),
 ]
+# Client answers and read gates for the answer-rule regression exam. Keep the
+# original list command's historical scope unchanged.
+ANSWER_EXAM = [("answer", 12, [
+    ("crates/nadb/src/server.rs", (r"^            Some\(Ev::Client \{", r"^            Some\(Ev::Stopped\b")),
+    ("crates/nadb/src/server.rs", (r"^            // Reads \(SELECT, SHOW\)", r"^            while applied \{")),
+    ("crates/nadb/src/server.rs", (r"^                let depends_on =", r"^                // Rows it wants")),
+    ("crates/nadb/src/server.rs", (r"^ +Output::Ack \{ req, index, \.\. \} if", r"^ +Output::Apply \{ entry \} =>")),
+    ("crates/nadb/src/server.rs", (r"^fn leave\b", r"^struct Proving\b")),
+])]
 KINDS = ["edge", "turn", "logic", "if-true", "if-false", "drop", "by-one", "constant"]
 SETUPS = [[], ["--topology", "3d"], ["--topology", "4d1w"], ["--mode", "chaos"], ["--mode", "chaos", "--topology", "3d"]]
 JOBS = os.environ.get("JOBS", "2")
@@ -223,8 +233,14 @@ def show(p, r):
 
 def main():
     a = sys.argv[1:]
-    if not a or a[0] not in ("list", "run", "one", "score"):
+    if not a or a[0] not in ("list", "list-answer", "run", "one", "score"):
         sys.exit(__doc__)
+    if a[0] == "list-answer":
+        global GROUPS
+        GROUPS = ANSWER_EXAM
+        for p in pick(int(a[1]), int(a[2])):
+            print(json.dumps(p))
+        return
     if a[0] == "list":
         for p in pick(int(a[1]), int(a[2])):
             print(json.dumps(p))
