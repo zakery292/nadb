@@ -15,9 +15,7 @@ WHERE m.org=? AND m.deleted_at IS NULL
 * `SELECT m.id,m.txt,p.name` … `ORDER BY m.created_at DESC LIMIT 20 OFFSET n` (also 50).
 * `SELECT COUNT(*)` with the same joins and filters, unpaged.
 
-Repeat with bound text, unique times, overlaps, absent people, former members and concurrent edits.
-
-**Joined timings.** 1M rows, both SQL ports, nine warm page/count pairs. Median ms for NADB vs MySQL were 1.375/1.750 vs 0.871/0.879 for 20 hits, 1.76/7.91 vs 2,140/2,135 in a 1,000-row channel and 3.89/1,810 vs 1,791/2,832 for `ma*` (275,757 hits). All answers agreed.
+Repeat with bound text, unique times, overlaps, absent people, former members and concurrent edits. See §3 for timings. A query with 200,000 absent words took 519 ms to stop after requesting a 50 ms timeout.
 
 **[MySQL 9.7.4](../compat/mysql-versions.json) measurements** (InnoDB, default parser, all stages). [Public test inputs](https://github.com/mysql/mysql-server/tree/4573da3722ad8cb3395b032b06f990226dd2db4d/mysql-test/suite/innodb_fts/t) number rows by insertion. **B(q)** = `MATCH(columns) AGAINST(q IN BOOLEAN MODE)`, **N(q)** omits `IN BOOLEAN MODE`. IDs use `SELECT id FROM t WHERE B(?)`.
 
@@ -83,7 +81,7 @@ Match red exactly and random scores to one binary32 step (~7 significant digits)
 
 **Rolling upgrade.** At `9de6dae` inline CREATE returned 1235. Both ALTER ADD and CREATE FULLTEXT INDEX stored ordinary BTREE keys because `alter::index_sql` prints KEY. Their original intent is lost. Keep them ordinary until an explicit `ALTER TABLE t DROP INDEX f, ADD FULLTEXT f(b)` rebuilds them.
 
-Follow [14 §5](14-triggers.md) with bit 51 on each current data connection (exclude witnesses). A 0.1.5 leader returns 1235 before FULLTEXT creation, copy or restore if any data peer is old or absent. Existing indexes keep working. A 0.1.4 leader can still strip the kind, so issue no new FULLTEXT DDL during rollout. Old readers reject the pending copy marker and the final FULLTEXT definition. Finish copies and drop these indexes before downgrade.
+[14 §5](14-triggers.md) applies with bit 51. Creation, copy and restore require every data peer current and connected (1235 otherwise). Avoid FULLTEXT DDL during rollout. A 0.1.4 node elected with a FULLTEXT table exits. Data survived when 0.1.5 returned. Finish copies and drop FULLTEXT indexes before downgrade.
 
 <div style="break-before: page"></div>
 
@@ -93,23 +91,29 @@ Follow [14 §5](14-triggers.md) with bit 51 on each current data connection (exc
 
 **Words.** [Generator](../compat/fulltext-words.py) measured `qqq<c>zzz` on 9.7.4 for all 63,488 BMP scalars. [Table v1](../crates/nadb-sql/src/weights/fulltext-v1.bin) has 48,109 word characters, including 603/1065 Mn and 149/260 Mc marks, ² and Ⅷ. U+0371 and sampled supplementary letters split them. Treat all above U+FFFF as separators. Record version 1 in the catalog when creating the index. On storage, count 3–84 raw characters. Of equivalent words the first spelling decides the case-only stoplist test. Query `the` matches `thé`, `ab` matches a + U+0301 + b.
 
-Split at spaces first. Keep the first word, discard later parts shorter than three characters and star the last retained part. `node.js*` finds node and nodes, excludes json. `foo.b*` finds foo and food. `bar.foo.b*` adds bar. Standalone short prefixes survive, including one letter. `foo b*` finds foo, bar and barrel. NUL ends input. `last *` means `last*`. Return 1064 for `last**` or lone `*`, 1191 for missing index, 1235 for `*last`, `foo* bar`, other deferred operators (`+ - ~ @ < > ( )`), double quotes, projected or ordered scores, natural mode or unsafe policies. Never strip operators on the server.
+Space, LF and `%` separate terms. Tab, CR, FF and VT stay inside. Keep the first word, skip later parts shorter than three characters and star the last retained part. `node.js*` finds node and nodes. `foo.b*` finds foo and food. `foo b*` finds foo, bar and barrel. NUL ends input. `last *` and `last*.` mean `last*`. Lone `*` and `last**` give 1064. Missing or excluded index gives 1191. Empty `USE INDEX()` still answers here (MySQL 1191). Return 1235 for derived tables, CTEs, `*last`, `foo* bar`, `+ - ~ @ < > ( )`, double quotes, scores, natural mode or unsafe policies.
 
 **Writes.** Preserve FULLTEXT in `IdxDef` and DDL, keeping old fingerprints. One empty value per distinct word and row. For 200 ASCII characters and 20 six-byte words each key takes 6 table/index + 1 type + 6 escaped weights + 2 terminator + 9 integer PK = 24 bytes. INSERT adds 20 puts (660 framed bytes), DELETE 20 tombstones (580). Edit only differences, move all on PK change, none on soft delete.
 
-Use `index_entries` for writes, cascades, triggers, restore and ALTER copies. Rebuild on kind changes. CHECK verifies keys and totals. Exclude from ordinary ranges, ordering, FK and row counts. Tokenize on workers. The row’s [batch](02-write-path.md) and [log](07-storage-engine.md) preserve transactions, replication and backup. Reject over 63 MiB atomically (1197).
+Cascades, triggers, restore and ALTER use the same postings. CHECK verifies keys and totals. Keep them out of ordinary plans, FK and row counts. Retry heavy writes on a worker and recheck conflicts. One atomic [batch](02-write-path.md) per [log entry](07-storage-engine.md), 63 MiB limit (1197). Applying a large entry can still delay heartbeats.
 
 **Storage cost.** At 1M rows, writing prebuilt keys before logging took 33 µs/message foreground, 209 µs including background work (~4,800/s on one core). `KEY(txt(100))` took 4.37 and 28.55 µs. Keep one key per word and row for step 1. Later, grouping many row IDs under one word key could reduce compaction writes.
 
-**Plans.** Cost page and count separately in `plan_for_cost` and `join::first`. Estimate unions via `Reader::about` or `rough` if None. Include fetches, joins, parsing, sort and OFFSET + LIMIT. Show plans in EXPLAIN.
+**Plans.** Cost page and count separately with `Reader::about` or `rough`. Union posting ranges, deduplicate PKs and recheck visible text. For broad prefixes scan by org, optional channel, deletion and time. Preserve join multiplicity. Stop an ordered page after OFFSET + LIMIT hits. COUNT must finish. At 1M messages one hit each means 24 MB of keys, up to 1M fetches and 3M probes. Scanning reads 200 MB of text, or 0.2 MB in one 1,000-row channel.
 
-* Union exact and `form_start` prefix ranges, deduplicate PKs before joins and recheck visible text. Track SERIALIZABLE reads. At the memory cap restart with a scan before emitting rows.
-* For broad prefixes try `(org,channel,deleted_at,created_at)` or its channel-free variant backwards. Test each text. Preserve LEFT JOIN and multiplicity. Stop after enough ordered, filtered, joined rows. Otherwise sort with bounded top-k or spill.
-* COUNT finishes all joins. At 1M messages, one matching word each means 24 MB of keys, up to 1M fetches and 3M unique probes. All 20 matching means 480 MB. Scanning reads 200 MB of text or 0.2 MB for 1,000 channel rows, plus overhead.
+**Joined timings.** 1M rows through both SQL ports, 100 warm pairs after `775ef01`. Nine samples were unstable. Answers agreed. Only the rare page missed the 2× median target.
 
-**Limits.** Warm page and COUNT each ≤2× MySQL’s median. Durable FULLTEXT autocommits over the MySQL port for ≥60 s on the same disk must reach ≥½ its rate and ≤2× its p99 at 1 and 32 clients.
+    Median / p99 (ms)     NADB                  MySQL 9.7.4
+    Rare page             1.734 / 4.989         0.657 / 4.041
+    Rare count (20)       1.319 / 4.678         0.988 / 4.018
+    Channel page          1.979 / 5.919      2321.313 / 2418.438
+    Channel count (334)   9.263 / 13.794     2226.160 / 2397.621
+    ma* page              3.681 / 10.708     1998.020 / 2309.010
+    ma* count (275757) 1400.900 / 1858.453   2910.097 / 2995.162
 
-**Prototypes.** 1M distinct 198-character texts, weighted vocabulary. NADB used bare storage (postings, fetch, sort) without SQL or joins. MySQL 9.7.4 ran SQL through its full server. Page/count medians (ms, nine runs) were 0.06/0.06 vs 0.87/0.52 rare, 275/267 vs 1,455/1,367 common in a 1,000-row channel and 345/320 vs 1,353/1,302 global prefix. IDs and counts agreed.
+First rare page/count after ADD FULLTEXT took 8.906/7.450 ms vs 12.607/12.282. That ALTER took 131.6 s vs 67.3 s. Earlier mixed-version and 1M-row ALTER trials preceded `775ef01`. ADD FULLTEXT then took 113 s vs 23 s for ADD KEY. Worst unrelated write was 69.5 vs 66.3 ms. Parity remains unproven.
+
+**Prototypes.** Early searches used bare storage without SQL or joins against MySQL’s full server. Durable insert targets were at least half MySQL’s rate and at most twice its p99 on the same disk.
 
 At 1/32 clients for 65 s, the 20-key ASCII prototype (one byte less per key) reached 3,673/5,579 inserts/s vs MySQL’s 2,205/5,349. P99 was 0.675/35.436 vs 0.711/67.405 ms. Disk bytes/message through shutdown were 8,659/5,384 vs 20,725/17,518. MySQL also wrote its binlog (`sync_binlog=1`). After 10 s idle NADB had flushed all commits with 814/458 entries awaiting checkpoint. MySQL cached 49,840/600 postings.
 
