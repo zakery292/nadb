@@ -2294,4 +2294,32 @@ mod gap_tests {
         drop(st);
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// `no_wait`: a block that is on the disk only stops the read, one in the
+    /// cache does not, and afterwards the thread may wait again.
+    #[test]
+    fn a_read_that_may_not_wait_stops_at_the_disk() {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn posix_fadvise(fd: i32, from: i64, len: i64, advice: i32) -> i32;
+        }
+        let dir = std::env::temp_dir().join(format!("nadb-no-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = |i: u32| format!("k{i:06}").into_bytes();
+        let recs = (0..20_000).map(|i| table::Rec { key: key(i), ver: 1, val: Some(vec![i as u8; 50]) });
+        let t = std::sync::Arc::new(table::write_table(&dir, 1, recs).unwrap().unwrap());
+        // (4: POSIX_FADV_DONTNEED, out of the system's memory too.)
+        let f = std::fs::File::open(table::table_path(&dir, 1)).unwrap();
+        f.sync_all().unwrap();
+        assert_eq!(unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, 4) }, 0);
+        let get = |i: u32| t.get(&key(i), 9).and_then(|x| x.1);
+        let here = |i: u32| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cpu::no_wait(|| get(i))));
+        let stopped = here(10_000).expect_err("it waited for the disk");
+        assert_eq!(stopped.downcast_ref::<&str>(), Some(&cpu::WOULD_WAIT));
+        let there = Some(vec![10_000u32 as u8; 50]);
+        assert_eq!(get(10_000), there, "it may wait again");
+        assert_eq!(here(10_000).unwrap(), there, "it is in the cache now");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
