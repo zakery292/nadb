@@ -222,6 +222,11 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 - **`SELECT DISTINCT a ... ORDER BY b` was refused (3065) also where `ONLY_FULL_GROUP_BY` is off.** WordPress sends that when it reads categories and
   tags: 17 of 295 recorded statements. [The comparison that found it](../compat/receipts/application-comparison/README.md), 31 December 2026.
+- **Java: every UPDATE failed in MySQL Connector/J 9.5** ("Buffer length is less than expected payload length"), after the server had done it. The text
+  "Rows matched: ..." went out without its length before it. Repaired from 0.1.4. Found 31 December 2026.
+- **A second statement in a query ran for every client.** MySQL runs `a; b` only for a client that asked for several statements; that keeps what an
+  SQL injection puts behind a `;` from running. nadb ran both. From 0.1.4 it answers 1064 and runs neither. A program that sends several statements in
+  one query must ask for it, as with MySQL (`multipleStatements` in mysql2, `allowMultiQueries` in JDBC). Found 31 December 2026.
 - **After `DROP TABLE`, `TRUNCATE` or an `ALTER` that copied a large table, 0.1.3 can stand still for seconds** (32 s seen on a slow disk),
   and another node takes over; a node that takes over goes on with the same work and can stand still too. It clears away the old rows on
   its main loop, and before the first one it reads past all that were deleted earlier. Nothing is lost. Until 0.1.4: do such a change
