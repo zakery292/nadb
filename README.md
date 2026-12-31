@@ -3,7 +3,7 @@
 [![SQL and full tests](https://github.com/zakery292/nadb/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/zakery292/nadb/actions/workflows/check.yml?query=branch%3Amain)
 [![Jepsen](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml/badge.svg?branch=main)](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml?query=branch%3Amain)
 [![Nightly cluster tests](https://github.com/zakery292/nadb/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/zakery292/nadb/actions/workflows/tests.yml?query=branch%3Amain)
-[![Sequelize tests, last measured 31 December 2026](docs/badges/sequelize.svg)](docs/sequelize-v6-integration.md)
+[![Sequelize 6.37.8: 98% passed (1,791 of 1,812), measured 31 December 2026](docs/badges/sequelize.svg)](docs/sequelize-v6-integration.md)
 
 A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
 speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.3, experimental.
@@ -16,7 +16,7 @@ fails 62 of its statements too: 26 are SQLite's own SQL, and 36 join more than 6
 [listed](compat/public-suite-known.json) and not counted as wrong.
 Run it yourself: `scripts/public-suite.sh PORT`.
 
-The Sequelize badge shows **98% (1,791 of 1,812)** from its [latest local paired comparison](docs/sequelize-v6-integration.md): tests MySQL 9.7.4 passes that NADB also passes. The percentage is rounded down. Fifteen test bodies blocked by known spatial setup failures count as not passed. Its results-branch nightly workflow is pending review.
+The Sequelize 6.37.8 badge shows **98% passed** from its [latest local paired comparison](docs/sequelize-v6-integration.md): **1,791 of 1,812** tests MySQL 9.7.4 passes also pass NADB. The percentage is rounded down. Fifteen test bodies blocked by known spatial setup failures count as not passed. Its results-branch nightly workflow is pending review.
 
 ## 1. Can I drop it in and replace MySQL?
 

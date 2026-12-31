@@ -134,30 +134,38 @@ def write_status(folder, counts):
     denominator = counts.get('mysql_passed')
     measured = isinstance(numerator, int) and isinstance(denominator, int) and denominator > 0 and 0 <= numerator <= denominator
     percent = numerator * 100 // denominator if measured else None
-    figure = f'{percent}% ({numerator:,} of {denominator:,})' if measured else 'not measured'
+    figure = f'{percent}% passed' if measured else 'not measured'
     incomplete = counts.get('status') == 'incomplete' or not measured
     message = f'{figure} · incomplete' if incomplete else figure
-    # The public SQL badge uses these green and red endpoints. Amber marks
-    # figures between them; a run without a figure is neutral.
-    color, badge_color = ('#6e7781', 'lightgrey') if percent is None else (
-        ('#1a7f37', 'green') if percent >= 95 else
-        ('#9a6700', 'orange') if percent >= 80 else
-        ('#b42318', 'red'))
+    # Compare exact fractions: a rounded-down 98% can already exceed 99%.
+    if percent is None:
+        color, badge_color = '#6e7781', 'lightgrey'
+    elif numerator * 100 < denominator * 90:
+        color, badge_color = '#b42318', 'red'
+    elif numerator * 100 < denominator * 95:
+        color, badge_color = '#bc4c00', 'orange'
+    elif numerator * 100 < denominator * 99:
+        color, badge_color = '#b78900', 'yellow'
+    else:
+        color, badge_color = '#1a7f37', 'green'
     revision = counts.get('nadb_commit') or command(['git', 'rev-parse', '--short=7', 'HEAD'], cwd=ROOT).stdout.strip()
     day = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
-    label = 'Sequelize tests'
+    version = counts.get('sequelize_version')
+    label = f'Sequelize {version}' if version else 'Sequelize'
     badge = dict(schemaVersion=1, label=label, message=message, color=badge_color)
     (folder / 'badge.json').write_text(json.dumps(badge, indent=2) + '\n')
     left = round(len(label) * 6.6 + 16)
     right_text = badge['message']
     right = round(len(right_text) * 6.6 + 16)
-    title = html.escape(f'{label}: {right_text} · {day} · {revision}')
+    right_ink = '#111' if badge_color == 'yellow' else '#fff'
+    counts_text = f' ({numerator:,} of {denominator:,})' if measured else ''
+    title = html.escape(f'{label}: {right_text}{counts_text} · {day} · {revision}')
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{left + right}" height="22" role="img" aria-label="{title}">'
            f'<title>{title}</title><rect width="{left}" height="22" fill="#444"/>'
            f'<rect x="{left}" width="{right}" height="22" fill="{color}"/>'
            f'<g fill="#fff" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11">'
            f'<text x="8" y="15" textLength="{left - 16}">{html.escape(label)}</text>'
-           f'<text x="{left + 8}" y="15" textLength="{right - 16}">{html.escape(right_text)}</text>'
+           f'<text x="{left + 8}" y="15" textLength="{right - 16}" fill="{right_ink}">{html.escape(right_text)}</text>'
            f'</g></svg>\n')
     (folder / 'badge.svg').write_text(svg)
 

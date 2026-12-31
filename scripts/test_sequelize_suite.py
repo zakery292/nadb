@@ -66,7 +66,7 @@ class GateTest(unittest.TestCase):
         self.assertEqual(self.compare(), 0)
         self.assertEqual(self.counts()['status'], 'complete')
         self.assertEqual(self.counts()['blocked_only_nadb'], 1)
-        self.assertEqual(json.loads((self.run_dir / 'badge.json').read_text())['message'], '33% (1 of 3)')
+        self.assertEqual(json.loads((self.run_dir / 'badge.json').read_text())['message'], '33% passed')
 
     def test_known_failure_now_passing_requires_list_update(self):
         self.nadb['tests'][1] = self.record('b', 'pass')
@@ -101,10 +101,23 @@ class GateTest(unittest.TestCase):
                          'not measured · incomplete')
 
     def test_percentage_rounds_down(self):
-        RUNNER.write_status(self.run_dir, {'status': 'complete', 'mysql_passed': 1812,
+        RUNNER.write_status(self.run_dir, {'status': 'complete', 'sequelize_version': '6.37.8', 'mysql_passed': 1812,
                                            'nadb_passed_of_mysql_passed': 1743})
-        self.assertEqual(json.loads((self.run_dir / 'badge.json').read_text())['message'],
-                         '96% (1,743 of 1,812)')
+        badge = json.loads((self.run_dir / 'badge.json').read_text())
+        self.assertEqual((badge['label'], badge['message'], badge['color']),
+                         ('Sequelize 6.37.8', '96% passed', 'yellow'))
+        self.assertIn('1,743 of 1,812', (self.run_dir / 'badge.svg').read_text())
+
+    def test_color_thresholds_use_exact_fraction(self):
+        cases = [(8999, 'red'), (9000, 'orange'), (9499, 'orange'),
+                 (9500, 'yellow'), (9899, 'yellow'), (9900, 'green')]
+        for numerator, expected_color in cases:
+            with self.subTest(numerator=numerator):
+                RUNNER.write_status(self.run_dir, {'status': 'complete', 'sequelize_version': '6.37.8',
+                                                   'mysql_passed': 10000,
+                                                   'nadb_passed_of_mysql_passed': numerator})
+                badge = json.loads((self.run_dir / 'badge.json').read_text())
+                self.assertEqual(badge['color'], expected_color)
 
 
 if __name__ == '__main__':
