@@ -35,7 +35,7 @@ Decided on 31 December 2026. 0.1.4 held repairs only.
 | | Databases created, dropped and switched between as in MySQL, also empty ones | M3.5 |
 | | The server names itself 9.7.4, the version it is measured by (today 8.0.36) | |
 | | Web console: versions, a notice of a new release, progress after an upgrade, every warning of `nadb status`, a checklist before an upgrade, SQL that only reads, a second factor at the login, and after that the upgrade from the page | B8 |
-| | [Full-text search](19-fulltext.md) · Word table measured. The first storage design exceeded the insert budget. | M5.5 |
+| | [Full-text search](19-fulltext.md) · Word splitting tested against MySQL. Index maintenance next. | M5.5 |
 | | What still holds others up: an `ALTER` that reads its table on the main loop, a `DELETE` of very many rows at once. The memory that very long texts put together take | P10, P12 |
 | | The main loop in parts that can be read alone | R13 |
 | 0.1.6 | Stored procedures, stored functions, events | M5.4 |
