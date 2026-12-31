@@ -1193,20 +1193,21 @@ pub fn row_cells<'a>(b: &'a [u8], f: &mut impl FnMut(usize, Raw<'a>) -> Result<b
 }
 
 pub fn row_decode(b: &[u8], ncols: usize) -> Result<Vec<Value>, String> {
-    row_decode_some(b, ncols, None)
-}
-
-/// Only the columns `need` marks (all without it); the others read as NULL.
-pub fn row_decode_some(b: &[u8], ncols: usize, need: Option<&[bool]>) -> Result<Vec<Value>, String> {
     let mut vals = Vec::new();
-    row_decode_into(b, ncols, need, &mut vals)?;
+    row_decode_into(b, ncols, None, &mut vals)?;
     Ok(vals)
 }
 
-/// `row_decode_some` over the row decoded into `vals` before (with the same
-/// `ncols` and `need`), so a scan makes one row, not one per row.
+#[cfg(test)]
+thread_local!(pub(crate) static ROWS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// Only the columns `need` marks (all without it); the others read as NULL.
+/// Over the row decoded into `vals` before (with the same `need`; or an empty
+/// one), so a scan makes one row, not one per row.
 pub fn row_decode_into(b: &[u8], ncols: usize, need: Option<&[bool]>, vals: &mut Vec<Value>) -> Result<(), String> {
     if vals.len() != ncols {
+        #[cfg(test)]
+        ROWS_MADE.set(ROWS_MADE.get() + 1);
         *vals = vec![Value::Null; ncols];
     } else {
         for (i, v) in vals.iter_mut().enumerate() {

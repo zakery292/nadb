@@ -295,7 +295,7 @@ impl Fast {
     }
 
     /// Show `f` the rows of a key.
-    fn read(&self, t: &TableDef, k: Vec<u8>, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
+    fn read(&self, t: &TableDef, k: Vec<u8>, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
         if !self.full || self.spaces {
             return scan_rows(t, Some(&Plan { index: self.index, ranges: vec![self.range(k)], score: (0, false, false) }), pick, rd, f);
         }
@@ -306,8 +306,11 @@ impl Fast {
                 None => return Ok(()),
             },
         };
-        if let Some(vals) = rd.get(&k).map(|b| pick.row(&b, t.columns.len())).transpose()?.flatten() {
-            f(&k[6..], vals)?;
+        if let Some(b) = rd.get(&k).map(|b| pick.passes(&b).map(|p| p.then_some(b))).transpose()?.flatten() {
+            pick.lend(|row| {
+                pick.decode_into(&b, t.columns.len(), row)?;
+                f(&k[6..], row)
+            })?;
         }
         Ok(())
     }
@@ -920,69 +923,74 @@ impl Buffer {
         let mut nums: Vec<(u64, u32)> = Vec::new();
         let mut fits = true;
         scan_rows(&sources[j].def, plan.as_ref(), &pick, rd, &mut |_, vals| {
-            row[j] = Some(vals.into());
-            for c in &own[tested..] {
-                if !truthy(&eval(c, &|q, n| lookup(sources, &row, q, n), ctx)?) {
-                    return Ok(true);
-                }
-            }
-            let mut key = Vec::with_capacity(mine.len());
-            for (i, (e, at)) in mine.iter().enumerate() {
-                let made;
-                let v = match at {
-                    Some(at) => cell(&row, *at),
-                    None => {
-                        made = value_at(e, None, sources, &row, ctx)?;
-                        &made
+            lend_to(&mut row[j], vals);
+            let mut keep = || {
+                for c in &own[tested..] {
+                    if !truthy(&eval(c, &|q, n| lookup(sources, &row, q, n), ctx)?) {
+                        return Ok(true);
                     }
-                };
-                if v.is_null() {
-                    if every.is_none() {
-                        return Ok(true); // equals nothing
-                    }
-                    key.clear();
-                    break;
                 }
-                let Some((k, kind)) = join_key(v, b.modes[i]) else {
+                let mut key = Vec::with_capacity(mine.len());
+                for (i, (e, at)) in mine.iter().enumerate() {
+                    let made;
+                    let v = match at {
+                        Some(at) => cell(&row, *at),
+                        None => {
+                            made = value_at(e, None, sources, &row, ctx)?;
+                            &made
+                        }
+                    };
+                    if v.is_null() {
+                        if every.is_none() {
+                            return Ok(true); // equals nothing
+                        }
+                        key.clear();
+                        break;
+                    }
+                    let Some((k, kind)) = join_key(v, b.modes[i]) else {
+                        fits = false;
+                        return Ok(false);
+                    };
+                    b.like[i] = b.like[i].and(kind);
+                    key.push(k);
+                }
+                let vals = row[j].take().unwrap().into_own();
+                let k = if key.is_empty() { 0 } else if let [JoinKey::Num(_)] = key[..] { 32 } else { 64 + key.iter().map(|k| 32 + if let JoinKey::Text(t) = k { t.len() } else { 0 }).sum::<usize>() };
+                if b.rows.len() >= END as usize || !b.like.iter().all(|k| k.ok()) {
                     fits = false;
                     return Ok(false);
-                };
-                b.like[i] = b.like[i].and(kind);
-                key.push(k);
-            }
-            let vals = row[j].take().unwrap().into_own();
-            let k = if key.is_empty() { 0 } else if let [JoinKey::Num(_)] = key[..] { 32 } else { 64 + key.iter().map(|k| 32 + if let JoinKey::Text(t) = k { t.len() } else { 0 }).sum::<usize>() };
-            if b.rows.len() >= END as usize || !b.like.iter().all(|k| k.ok()) {
-                fits = false;
-                return Ok(false);
-            }
-            let at = b.rows.len() as u32;
-            if let (Index::One(_), Some(&JoinKey::Num(n))) = (&b.by_key, key.first()) {
-                nums.push((n, at));
-            } else if !key.is_empty() {
-                let ends = match &mut b.by_key {
-                    Index::Many(m) => m.entry(key).or_insert((at, at)),
-                    Index::One(m) => m.entry(key.pop().unwrap()).or_insert((at, at)),
-                    _ => unreachable!("made when all rows are here"),
-                };
-                if ends.1 != at {
-                    b.next[ends.1 as usize] = at;
-                    ends.1 = at;
                 }
-            }
-            b.next.push(END);
-            let n = b.rows.push(vals);
-            (held, keys) = (held + n, keys + k);
-            fits = b._charge.add(n + k).is_ok();
-            // (A second of two equal hours is marked by the read only.)
-            if fits && held + keys > if cfg!(test) { 3000 } else { limit / 4 } && !b.rows.plain.is_empty() && pick.seconds.is_empty() {
-                let n = b.rows.pack();
-                b._charge.sub(held);
-                held = n;
-                fits = b._charge.add(n).is_ok();
-            }
-            fits &= held + keys <= if b.rows.plain.is_empty() { limit * 2 } else { limit };
-            Ok(fits)
+                let at = b.rows.len() as u32;
+                if let (Index::One(_), Some(&JoinKey::Num(n))) = (&b.by_key, key.first()) {
+                    nums.push((n, at));
+                } else if !key.is_empty() {
+                    let ends = match &mut b.by_key {
+                        Index::Many(m) => m.entry(key).or_insert((at, at)),
+                        Index::One(m) => m.entry(key.pop().unwrap()).or_insert((at, at)),
+                        _ => unreachable!("made when all rows are here"),
+                    };
+                    if ends.1 != at {
+                        b.next[ends.1 as usize] = at;
+                        ends.1 = at;
+                    }
+                }
+                b.next.push(END);
+                let n = b.rows.push(vals);
+                (held, keys) = (held + n, keys + k);
+                fits = b._charge.add(n + k).is_ok();
+                // (A second of two equal hours is marked by the read only.)
+                if fits && held + keys > if cfg!(test) { 3000 } else { limit / 4 } && !b.rows.plain.is_empty() && pick.seconds.is_empty() {
+                    let n = b.rows.pack();
+                    b._charge.sub(held);
+                    held = n;
+                    fits = b._charge.add(n).is_ok();
+                }
+                fits &= held + keys <= if b.rows.plain.is_empty() { limit * 2 } else { limit };
+                Ok(fits)
+            };
+            let go = keep();
+            take_back(&mut row[j], vals);
+            go
         })
         .ok()?;
         if !nums.is_empty() {
@@ -1170,7 +1178,7 @@ impl<'b> Joins<'b> {
             Some(Key::Bytes(_)) if step.agreed.get() == Some(true) && !step.seen.borrow().off => Some(Vec::new()),
             _ => None,
         };
-        let mut each = |_: &[u8], vals: Vec<Value>| {
+        let mut each = |_: &[u8], vals: &mut Vec<Value>| {
             if let Some(f) = self.from {
                 f.read.set(f.read.get() + 1);
                 if f.read.get() > f.most {
@@ -1180,15 +1188,17 @@ impl<'b> Joins<'b> {
             step.found.set(step.found.get() + 1);
             row[j] = Some(match &mut list {
                 Some(l) if l.len() < FEW => {
-                    l.push(Arc::new(vals));
+                    l.push(Arc::new(std::mem::take(vals)));
                     Cells::Shared(l[l.len() - 1].clone())
                 }
                 l => {
                     *l = None;
-                    vals.into()
+                    std::mem::take(vals).into()
                 }
             });
-            match self.bound(j, stop, row, ctx, then, &mut matched) {
+            let bound = self.bound(j, stop, row, ctx, then, &mut matched);
+            take_back(&mut row[j], vals);
+            match bound {
                 Ok(go) => {
                     keep_going = go;
                     Ok(go)

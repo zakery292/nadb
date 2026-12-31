@@ -5206,6 +5206,21 @@ struct Pick {
     tests: Vec<Test>,
     /// Rows it may still look at (None: any number); the next is an error.
     most: Option<AtomicUsize>,
+    /// The row that the last one was read into, for the next: one of a wide
+    /// table took longer to make than to fill.
+    spare: std::sync::Mutex<Vec<Value>>,
+}
+
+/// A row that was lent goes into `slot` for what looks at it there ...
+fn lend_to<'b>(slot: &mut Option<Cells<'b>>, vals: &mut Vec<Value>) {
+    *slot = Some(Cells::Own(std::mem::take(vals)));
+}
+
+/// ... and back, to be read over, unless somebody has kept it.
+fn take_back(slot: &mut Option<Cells>, vals: &mut Vec<Value>) {
+    if let Some(Cells::Own(v)) = slot.take() {
+        *vals = v;
+    }
 }
 
 impl Pick {
@@ -5216,20 +5231,22 @@ impl Pick {
         let mut tests: Vec<Test> = conds.map_while(|c| Test::new(c, si, sources, ctx)).collect();
         let n = tests.len();
         tests.sort_by_key(|t| t.col);
-        (Pick { need: sources[si].need.clone(), tests, most: None, seconds: crate::zone::seconds_in(&sources[si].def) }, n)
+        (Pick { need: sources[si].need.clone(), tests, most: None, spare: std::sync::Mutex::new(Vec::new()), seconds: crate::zone::seconds_in(&sources[si].def) }, n)
     }
 
-    fn row(&self, b: &[u8], ncols: usize) -> Result<Option<Vec<Value>>, String> {
-        if self.passes(b)? { self.decode(b, ncols).map(Some) } else { Ok(None) }
+    /// `work` with the row to read into. What it is shown to may take it, to
+    /// keep it; the next is a new one then.
+    fn lend<T>(&self, work: impl FnOnce(&mut Vec<Value>) -> T) -> T {
+        // (Read again within this read, it finds none, and makes its own.)
+        let mut row = self.spare.try_lock().map(|mut r| std::mem::take(&mut *r)).unwrap_or_default();
+        let done = work(&mut row);
+        if let Ok(mut r) = self.spare.try_lock() {
+            *r = row;
+        }
+        done
     }
 
-    fn decode(&self, b: &[u8], ncols: usize) -> Result<Vec<Value>, String> {
-        let mut row = row_decode_some(b, ncols, self.need.as_deref())?;
-        crate::zone::unmark(&self.seconds, &mut row);
-        Ok(row)
-    }
-
-    /// The same into the row that another was read into.
+    /// Into the row that another was read into (or an empty one).
     fn decode_into(&self, b: &[u8], ncols: usize, row: &mut Vec<Value>) -> Result<(), String> {
         crate::value::row_decode_into(b, ncols, self.need.as_deref(), row)?;
         crate::zone::unmark(&self.seconds, row);
@@ -5273,7 +5290,7 @@ const TOGETHER: usize = 200;
 
 /// Visit the rows of a table in the order of an `ordered_plan`, reading
 /// about `want` entries first and more only as rows are refused.
-fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
+fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
     let (mut lo, mut hi) = plan.ranges[0].clone();
     let mut size = want.clamp(1, PAGE as u64) as usize;
     let mut ahead = size / 4;
@@ -5301,17 +5318,23 @@ fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, r
 /// Give `f` the row of each entry (of the primary key or of an index).
 /// `ahead`: how many rows of an index to look up in one go, more each time
 /// (0 at the start of a read): few are for nothing when `f` stops early.
-fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], pick: &Pick, rd: &dyn Reader, ahead: &mut usize, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<bool, String> {
+fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], pick: &Pick, rd: &dyn Reader, ahead: &mut usize, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<bool, String> {
+    pick.lend(|row| visit_into(t, index, page, pick, rd, ahead, row, f))
+}
+
+fn visit_into(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], pick: &Pick, rd: &dyn Reader, ahead: &mut usize, row: &mut Vec<Value>, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<bool, String> {
+    let ncols = t.columns.len();
+    let mut show = |key: &[u8], pk: &[u8], bytes: &[u8]| {
+        if !pick.passes(bytes)? {
+            rd.refused(key);
+            return Ok(true);
+        }
+        pick.decode_into(bytes, ncols, row)?;
+        f(pk, row)
+    };
     let Some(i) = index else {
         for (k, v) in page {
-            let go = match pick.row(v, t.columns.len())? {
-                Some(vals) => f(&k[6..], vals)?,
-                None => {
-                    rd.refused(k);
-                    true
-                }
-            };
-            if !go {
+            if !show(k, &k[6..], v)? {
                 return Ok(false);
             }
         }
@@ -5345,16 +5368,9 @@ fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], p
                 *ahead = (*ahead).min(PAGE / 4); // nothing is gained by more
             }
         }
-        for ((key, pk), row) in keys.iter().zip(found) {
-            let Some(bytes) = row.unwrap_or_else(|| rd.get(key)) else { continue };
-            let go = match pick.row(&bytes, t.columns.len())? {
-                Some(vals) => f(pk, vals)?,
-                None => {
-                    rd.refused(key);
-                    true
-                }
-            };
-            if !go {
+        for ((key, pk), found) in keys.iter().zip(found) {
+            let Some(bytes) = found.unwrap_or_else(|| rd.get(key)) else { continue };
+            if !show(key, pk, &bytes)? {
                 return Ok(false);
             }
         }
@@ -5363,7 +5379,7 @@ fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], p
 }
 
 /// Visit the rows of a table (optionally narrowed); `f` returns false to stop.
-fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
+fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
     let (index, ranges) = match plan {
         Some(p) => (p.index, merge_ranges(&p.ranges)),
         None => (None, vec![(prefix(t.id, 0), prefix(t.id, 1))]),
@@ -5394,15 +5410,19 @@ fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f:
                         true // its error is raised below, in its turn
                     })
                 };
-                rd.visit_where(&from, end, &keep, &mut |k, v| {
-                    let row = if bad.load(Ordering::Acquire) { pick.row(v, t.columns.len()) } else { pick.decode(v, t.columns.len()).map(Some) };
-                    go = match row {
-                        Ok(None) => Ok(true),
-                        Ok(Some(vals)) => f(&k[6..], vals),
-                        Err(e) => Err(e),
+                pick.lend(|row| rd.visit_where(&from, end, &keep, &mut |k, v| {
+                    let passes = !bad.load(Ordering::Acquire) || match pick.passes(v) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            go = Err(e);
+                            return false;
+                        }
                     };
+                    if passes {
+                        go = pick.decode_into(v, t.columns.len(), row).and_then(|()| f(&k[6..], row));
+                    }
                     matches!(go, Ok(true))
-                });
+                }));
                 if !go? {
                     return Ok(());
                 }
@@ -5740,10 +5760,15 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
     });
     let ctx2 = std::cell::RefCell::new(ctx);
     let passes = |row: &Row, conds: &[&Expr]| conds.iter().try_fold(true, |ok, c| Some(ok && truthy(&eval(c, &|q, n| lookup(sources, row, q, n), &mut ctx2.borrow_mut()).ok()?)));
+    // (One row for all: whoever is done with it puts it back.)
+    let spare = std::cell::Cell::new(Vec::new());
+    let seconds = crate::zone::seconds_in(t);
     let row_of = |key: &[u8], bytes: Vec<u8>| -> Option<Row> {
         if covering {
             let mut at = base;
-            let mut vals = vec![Value::Null; t.columns.len()];
+            // (All that is ever set in it is set again.)
+            let mut vals: Vec<Value> = spare.take();
+            vals.resize(t.columns.len(), Value::Null);
             for p in &parts[..n + value.iter().len()] {
                 let unsigned = matches!(t.columns[p.col].kind, Kind::Int { unsigned: true, .. });
                 let (v, len) = key_integer(key.get(at..)?, p.desc, unsigned)?;
@@ -5756,9 +5781,15 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
             Some(ix) => rd.get(&row_key(t, &pk_of_entry(t, ix, key, &bytes)?))?,
             None => bytes,
         };
-        let mut row = row_decode_some(&b, t.columns.len(), src.need.as_deref()).ok()?;
-        crate::zone::unmark(&crate::zone::seconds_in(t), &mut row);
+        let mut row = spare.take();
+        crate::value::row_decode_into(&b, t.columns.len(), src.need.as_deref(), &mut row).ok()?;
+        crate::zone::unmark(&seconds, &mut row);
         Some(vec![Some(row.into())])
+    };
+    let done = |mut row: Row| {
+        let mut vals = Vec::new();
+        take_back(&mut row[0], &mut vals);
+        spare.set(vals);
     };
     // A range on the column after the groups' (`v`, if there is one) narrows
     // inside each group: its bounds are the same in all.
@@ -5806,6 +5837,7 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
                 if passes(&row, &of_row)? {
                     return Some(Some(row));
                 }
+                done(row);
                 *refused += 1;
                 if *refused > 64 + 16 * kept {
                     return None;
@@ -5851,14 +5883,18 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
             let from = Some(std::mem::replace(&mut lo, end)).filter(|l| l.starts_with(&group)).unwrap_or_else(|| group.clone());
             let kept = groups.list.len();
             let had = page.swap_remove(0);
-            if !of_group.is_empty() && !passes(&row_of(&had.0, had.1.clone())?, &of_group)? {
+            if !of_group.is_empty() && !row_of(&had.0, had.1.clone()).and_then(|row| { let ok = passes(&row, &of_group); done(row); ok })? {
                 refused += 1;
                 if refused > 256 + 16 * kept {
                     return None;
                 }
                 continue;
             }
-            let mut feed = |row: Row| groups.feed(how, sources, &row, 0, &mut ctx2.borrow_mut(), charge).ok();
+            let mut feed = |row: Row| {
+                let fed = groups.feed(how, sources, &row, 0, &mut ctx2.borrow_mut(), charge).ok();
+                done(row);
+                fed
+            };
             if value.is_none() {
                 let (mut from, mut to) = (from, to);
                 if let Some((l, h)) = &within {
@@ -8477,13 +8513,18 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                 let mut row: Row = vec![None];
                 let (pick, tested) = Pick::new(0, filter.iter(), &sources, ctx);
                 scan_ordered(&sources[0].def, plan, *back, *w, &pick, rd, &mut |_, vals| {
-                    row[0] = Some(vals.into());
-                    for c in &filter[tested..] {
-                        if !truthy(&eval(c, &|q, n| lookup(&sources, &row, q, n), ctx)?) {
-                            return Ok(true);
+                    lend_to(&mut row[0], vals);
+                    let mut look = || {
+                        for c in &filter[tested..] {
+                            if !truthy(&eval(c, &|q, n| lookup(&sources, &row, q, n), ctx)?) {
+                                return Ok(true);
+                            }
                         }
-                    }
-                    emit(Some(&row), early, &mut c2)
+                        emit(Some(&row), early, &mut c2)
+                    };
+                    let go = look();
+                    take_back(&mut row[0], vals);
+                    go
                 })?;
             } else {
                 let calm = exprs.iter().chain(sel.order_by.iter().map(|(e, _)| e)).all(join::pure);
@@ -9384,8 +9425,9 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
     let early = order_by.is_empty();
     let (pick, tested) = Pick::new(0, conds.iter(), &sources, ctx);
     let found = any.map(|a| a.find(&sources[0].def, rd, ctx)).transpose()?.flatten();
+    let mut row: Row = vec![None];
     anyof::read(&sources[0].def, plan.as_ref(), found.as_ref(), &pick, rd, &mut |pk, vals| {
-        let row: Row = vec![Some(vals.into())];
+        lend_to(&mut row[0], vals);
         let r = (|| -> Result<Option<Vec<Value>>, String> {
             for c in &conds[tested..] {
                 if !truthy(&eval(c, &|q, n| lookup(&sources, &row, q, n), ctx)?) {
@@ -9396,10 +9438,13 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
         })();
         match r {
             Ok(Some(keys)) => {
-                out.push((pk.to_vec(), crate::zone::mark(&sources[0].def, row.into_iter().next().unwrap().unwrap().into_own(), &[]), keys));
+                out.push((pk.to_vec(), crate::zone::mark(&sources[0].def, row[0].take().unwrap().into_own(), &[]), keys));
                 Ok(!(early && limit.is_some_and(|l| out.len() as u64 >= l)))
             }
-            Ok(None) => Ok(true),
+            Ok(None) => {
+                take_back(&mut row[0], vals);
+                Ok(true)
+            }
             Err(e) => {
                 err = Some(e);
                 Ok(false)
@@ -13569,3 +13614,7 @@ mod tests {
         assert_eq!(ids(&db), BTreeMap::from([(3, 2)]));
     }
 }
+
+#[cfg(test)]
+#[path = "reuse_tests.rs"]
+mod reuse_tests;
