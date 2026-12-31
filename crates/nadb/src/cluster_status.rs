@@ -103,7 +103,7 @@ impl Report {
 
 // Many tabs should cost one round of requests. This runs only on HTTP
 // workers. A missing member cannot hold the event loop or any status poll.
-pub fn page(members: &[Member]) -> String {
+pub fn page(members: &[Member], target: Option<&str>) -> String {
     use crate::json::{obj, J};
     static LAST: Mutex<Option<(Instant, Arc<Vec<Row>>)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
@@ -114,7 +114,11 @@ pub fn page(members: &[Member]) -> String {
     let rows = last.as_ref().unwrap().1.clone();
     drop(last);
     let warnings: Vec<J> = Report::read(&rows).warnings().into_iter().map(J::from).collect();
-    obj([("ok", true.into()), ("warnings", warnings.into())]).to_string()
+    let nodes: Vec<_> = rows.iter().map(|(m, r)| crate::install::Seen {
+        id: m.id.into(), data: m.kind == NodeKind::Data, status: r.as_ref().ok().filter(|s| crate::field(s, "ok") == Some("true")).cloned(),
+    }).collect();
+    let upgrade = crate::upgrade::checklist(&nodes, target);
+    obj([("ok", true.into()), ("warnings", warnings.into()), ("upgrade", upgrade)]).to_string()
 }
 
 #[cfg(test)]

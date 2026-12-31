@@ -2,7 +2,7 @@
 //!
 //!   POST /api/login  {"user":..,"password":..}   a token (login.rs), and the origins that may be sent it
 //!   GET /api/status                              this node: role, term, log, store, peers
-//!   GET /api/cluster                             warnings from nadb status (logged-in accounts only)
+//!   GET /api/cluster                             warnings and upgrade order (logged-in accounts only)
 //!   GET /api/tables                              every table the account may read, and what it uses
 //!   GET /api/count?table=db.t                    exact row count (paged on the node, never stalls it)
 //!   GET /api/rows?table=db.t&limit=50&after=HEX  one page of rows in key order; `next` continues
@@ -255,7 +255,7 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
         "/api/status" | "/metrics" => "STATUS".to_string(),
         _ if matches!(who, Who::StatusOnly) => return w.json(503, r#"{"ok":false,"error":"accounts","detail":"the accounts cannot be read now (no Peacekeeper to ask), and until then this node shows only its status"}"#),
         "/api/cluster" if !matches!(who, Who::Account(_)) => return w.json(403, r#"{"ok":false,"error":"denied","detail":"cluster checks need a login"}"#),
-        "/api/cluster" => return w.json(200, &crate::cluster_status::page(door.members())),
+        "/api/cluster" => return w.json(200, &crate::cluster_status::page(door.members(), q("to").as_deref())),
         // Which statements read most: names of any table are in it.
         "/api/statements" if !who.may_read_all() => return w.json(403, r#"{"ok":false,"error":"denied","detail":"this takes an account with SELECT on *.*"}"#),
         "/api/statements" => return w.json(200, &crate::slow::most()),

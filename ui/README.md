@@ -71,6 +71,10 @@ or `no-update-check = true` in the settings file. An offline check fails silentl
   their status and uses the same warnings as `nadb status`, including those from nodes
   without an HTTP port. The page cannot say Healthy while any warning is present or when
   no node can supply this check. `votes in` shows the remaining wait after a restart.
+- **Upgrade checklist** on Cluster shows the command's order for the release in the
+  notice. Without a release number it assumes a future version newer than all nodes.
+  It shows who can go first and why others must wait. The command can wait for
+  catch-up and checks the machine again. The page cannot perform an upgrade.
 - **Optimising existing files** appears on Cluster during work after an upgrade. Each
   node reports the step, progress by bytes, file counts and estimated time remaining.
   After a minute without progress the page suggests where to look. Failures stay visible

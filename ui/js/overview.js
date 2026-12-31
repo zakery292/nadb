@@ -36,12 +36,16 @@ export function mountOverview(root, cluster) {
   const eventsList = el('ol', { class: 'events', attrs: { reversed: true } });
   const live = el('p', { class: 'sr-only', attrs: { 'aria-live': 'polite' } });
 
+  const plan = el('div');
+  const checklist = el('details', { class: 'panel checklist' },
+    el('summary', { text: 'Upgrade checklist' }), plan);
   const steps = el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-steps' } });
   const healthSection = el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-health' } });
   mountHealth(healthSection, cluster);
 
   root.append(
     steps,
+    checklist,
     el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-nodes' } },
       el('h2', { id: 'h-nodes', text: 'Nodes' }),
       el('div', { class: 'scroll-x', tabIndex: 0, attrs: { role: 'region', 'aria-labelledby': 'h-nodes' } }, nodesTable)),
@@ -73,6 +77,7 @@ export function mountOverview(root, cluster) {
     const commit = pk ? pk.commit : (up.length ? Math.max(...up.map((n) => n.status.commit)) : null);
 
     showSteps(steps, cluster.nodes);
+    showChecklist(plan, cluster.report?.upgrade);
 
     // Nodes.
     nodesBody.replaceChildren(...cluster.nodes.map((n) => nodeRow(n, pk, lo, hi, commit)));
@@ -123,6 +128,27 @@ export function mountOverview(root, cluster) {
 
   cluster.on(render);
   render();
+}
+
+function showChecklist(plan, upgrade) {
+  const nodes = upgrade?.nodes;
+  if (!Array.isArray(nodes) || !nodes.length) {
+    plan.replaceChildren(el('p', { text: 'Upgrade order not known. Check with nadb upgrade --check on a machine in the cluster.' }));
+    return;
+  }
+  const target = upgrade.target ? 'nadb ' + upgrade.target : 'a future release newer than every node';
+  const first = nodes.find(n => n.ready === true);
+  function reason(n) {
+    const text = String(n.reason || 'Reason not known.');
+    return text[0].toUpperCase() + text.slice(1) + (/[.!?]$/.test(text) ? '' : '.');
+  }
+  plan.replaceChildren(
+    el('p', {}, el('strong', { text: first ? 'Yes, start with node ' + first.node + '. ' : 'No node to upgrade now. ' }),
+      'Order for ' + target + '. Check again after each node.'),
+    el('ol', {}, nodes.map(n => el('li', {},
+      el('strong', { text: 'Node ' + n.node + ' · ' + (ROLE_TEXT[n.role] || 'Role not known') }),
+      el('div', {}, el('strong', { class: n.ready === true ? 'keeper' : '', text: n.ready === true ? 'Yes. ' : 'No. ' }), reason(n))))),
+    el('p', { class: 'small muted' }, 'The service, files and free space on the machine are checked when you run ', el('code', { text: 'nadb upgrade' }), '.'));
 }
 
 // Match nadb status (steps.rs). A finished step disappears unless it failed.

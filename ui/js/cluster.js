@@ -1,7 +1,7 @@
 // Polls every node's /api/status and keeps a client-side picture of the
 // cluster: per-node state, the write-rate history and an event log.
 import { SCHEME, bytes, getJson, reachable, shortAddr } from './util.js';
-import { logOut, stranger, tokenFor } from './login.js';
+import { user, logOut, stranger, tokenFor } from './login.js';
 
 const POLL_MS = 1000;
 const TIMEOUT_MS = 1500;
@@ -9,6 +9,42 @@ const PROBE_MS = 5000; // how often to look again why a node cannot be read
 const HISTORY = 300;   // samples kept for the write-rate graph (about five minutes)
 const MAX_EVENTS = 300;
 const NODE_HISTORY = 120; // per-node samples for the health sparklines (about two minutes)
+
+// Same order as upgrade.rs. Compare numeric parts as numbers, and put
+// pre-releases before the final release with the same three numbers.
+export function versionParts(text) {
+  if (typeof text !== 'string' || text.length > 40) return null;
+  const match = text.match(/^(\d+\.\d+\.\d+)(?:-([a-zA-Z0-9.]+))?$/);
+  if (!match) return null;
+  const parts = match[1].split('.').map(BigInt);
+  if (!match[2]) return [...parts, 1];
+  return [...parts, 0, ...match[2].split('.').map(p => /^\d+$/.test(p) ? BigInt(p) : p)];
+}
+
+export function older(a, b) {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] === b[i]) continue;
+    if (typeof a[i] !== typeof b[i]) return typeof a[i] === 'bigint';
+    return a[i] < b[i];
+  }
+  return a.length < b.length;
+}
+
+function release(nodes) {
+  // Nodes check at different times. Use the newest valid report once,
+  // including older nodes that could not check for themselves.
+  let latest;
+  for (const n of nodes) {
+    if (!n.up || !user() || n.status.open || !n.status.update) continue;
+    const { version, url } = n.status.update;
+    const parts = versionParts(version);
+    // Only a GitHub release page, never a free-form link from a node.
+    const tag = typeof url === 'string' && url.match(/^https:\/\/github\.com\/[\w-]+\/nadb\/releases\/tag\/v([\w.-]+)$/);
+    if (!parts || !tag || tag[1] !== version) continue;
+    if (!latest || older(latest.parts, parts)) latest = { version, url, parts };
+  }
+  return latest;
+}
 
 export class Cluster {
   constructor(bases) {
@@ -39,7 +75,7 @@ export class Cluster {
       lastSeen: null,
       samples: [],      // per-node health readings, oldest first (see sample())
     }));
-    this.report = null;
+    this.report = this.latest = null;
     this.round = 0;
   }
 
@@ -72,7 +108,9 @@ export class Cluster {
     if (nodes !== this.nodes) return this.emit(); // the list was changed: asked again next round
     // Only a node the login named can supply the cluster-wide reading.
     const source = nodes.find(n => n.up && n.status.cluster_checks && tokenFor(n.base));
-    const report = source && await getJson(source.base + '/api/cluster', 3000);
+    this.latest = release(nodes);
+    const target = this.latest ? '?to=' + encodeURIComponent(this.latest.version) : '';
+    const report = source && await getJson(source.base + '/api/cluster' + target, 3000);
     if (nodes !== this.nodes) return;
     this.report = report?.ok && Array.isArray(report.warnings) ? report : null;
     this.derive(now);

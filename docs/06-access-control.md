@@ -596,6 +596,9 @@ out makes the browser forget its own.
 
 `GET /api/cluster` needs a logged-in account. The server asks only its configured members
 for STATUS and returns the warnings of `nadb status`. It does not acknowledge a warning.
+The same report includes the upgrade order and what each node must wait for. With
+`?to=0.1.5` the order is for that release. Without a target, it assumes a release
+newer than every node. Neither request downloads anything or starts an upgrade.
 
 #### Which statements read most
 

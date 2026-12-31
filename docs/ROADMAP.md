@@ -39,7 +39,7 @@ environment before H is complete. Speed (P) is good enough for S and goes on bes
 | ✅ B5 | MySQL protocol, prepared statements, transactions (MySQL's REPEATABLE READ unless one asks for another level; SERIALIZABLE checks all that was read), `ALTER TABLE` (main forms) | 10 |
 | ✅ B6 | Accounts, password login and table grants on the MySQL port | 06, 10 |
 | ✅ B7 | Scans, filters and grouping on several threads within a CPU budget; memory budgets; a node outlives a shortage of threads | 08 |
-| ✅ B8 | Web console with the warnings of `nadb status`, versions per node, an optional cluster-wide release notice and progress after an upgrade, `nadb top`, driver check (`compat/check.js`) | 10 |
+| ✅ B8 | Web console with the warnings of `nadb status`, versions per node, an optional cluster-wide release notice, read-only upgrade checklist and progress after an upgrade, `nadb top`, driver check (`compat/check.js`) | 10 |
 
 ## M — Finish MySQL
 

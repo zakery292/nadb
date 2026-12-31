@@ -25,12 +25,16 @@ async function check(browser) {
       user: 'operator', token: 'fixture', until: Date.now() + 60000, base: origins[0], origins,
     });
   }, origins);
+  let target;
   const report = { ok: true, warnings: [] };
   await page.route('**/*', route => {
     const { origin, pathname } = new URL(route.request().url());
     const i = origins.indexOf(origin);
     if (i < 0) { errors.push('unexpected request ' + origin); return route.abort(); }
-    if (pathname === '/api/cluster') return route.fulfill({ json: report });
+    if (pathname === '/api/cluster') {
+      target = new URL(route.request().url()).searchParams.get('to');
+      return route.fulfill({ json: report });
+    }
     if (pathname === '/api/status') return route.fulfill({
       json: nodes[i], headers: { 'Access-Control-Allow-Origin': '*' },
     });
@@ -40,6 +44,7 @@ async function check(browser) {
   async function screens(name) {
     for (const width of [1600, 360]) {
       await page.setViewportSize({ width, height: width === 360 ? 1040 : 900 });
+      if (name === 'checklist') await page.locator('.checklist').evaluate(e => e.scrollIntoView({ block: 'start' }));
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'fits ' + width);
       if (process.env.SCREENSHOTS) await page.screenshot({ path: path.join(process.env.SCREENSHOTS, name + '-' + width + '.png') });
     }
@@ -118,6 +123,27 @@ async function check(browser) {
   report.warnings = [];
   await warnings.waitFor({ state: 'hidden', timeout: 3000 });
   assert.equal(await state.innerText(), 'Healthy');
+  nodes[0].update = { version: '0.1.5', url };
+  report.upgrade = { target: '0.1.5', nodes: [
+    { node: 2, role: 'witness', ready: true, reason: 'First in line. All nodes are ready and caught up.' },
+    { node: 1, role: 'follower', ready: false, reason: "it is not this node's turn: first node 2, the witness. Run the same command on its machine, then come back" },
+    { node: 0, role: 'peacekeeper', ready: false, reason: "it is not this node's turn: first node 2, the witness. Run the same command on its machine, then come back" },
+  ] };
+  const checklist = page.locator('.checklist');
+  await checklist.waitFor({ timeout: 3000 });
+  await checklist.locator('summary').focus();
+  await page.keyboard.press('Enter');
+  await checklist.getByText(/Yes, start with node 2/).waitFor({ timeout: 3000 });
+  assert.equal(target, '0.1.5');
+  assert.equal(await checklist.locator('li').count(), 3);
+  assert.equal(await checklist.locator('button').count(), 0);
+  await screens('checklist');
+  report.upgrade.nodes[0] = { node: 2, ready: false, reason: '<b>Wait</b>' };
+  await checklist.getByText(/<b>Wait<\/b>/).waitFor({ timeout: 3000 });
+  assert.equal(await checklist.locator('b').count(), 0);
+  assert.match(await checklist.innerText(), /No node to upgrade now/);
+  delete report.upgrade;
+  await checklist.getByText(/Upgrade order not known/).waitFor({ timeout: 3000 });
   report.ok = false;
   await warnings.waitFor({ timeout: 3000 });
   assert.notEqual(await state.innerText(), 'Healthy');

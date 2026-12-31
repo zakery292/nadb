@@ -171,7 +171,13 @@ fn number(n: &Seen, what: &str) -> u64 {
 /// The nodes that do not run `to` yet, as they are to go: the witnesses, the
 /// data nodes, whoever leads last.
 fn queue(nodes: &[Seen], to: &Version) -> Vec<u64> {
-    let mut q: Vec<&Seen> = nodes.iter().filter(|n| runs(n).is_none_or(|v| v < *to)).collect();
+    order(nodes, Some(to))
+}
+
+// Without a release number, show the order for a release newer than
+// everything running now. This never looks for or fetches a release.
+fn order(nodes: &[Seen], to: Option<&Version>) -> Vec<u64> {
+    let mut q: Vec<&Seen> = nodes.iter().filter(|n| to.is_none_or(|t| runs(n).is_none_or(|v| v < *t))).collect();
     q.sort_by_key(|n| (role(n) == "peacekeeper", n.data, n.id));
     q.iter().map(|n| n.id).collect()
 }
@@ -213,15 +219,65 @@ fn behind(nodes: &[Seen], commit: u64) -> Option<&Seen> {
 
 /// Is it node `me`'s turn?
 fn turn(me: u64, nodes: &[Seen], to: &Version) -> Result<(), String> {
+    check_turn(me, nodes, &queue(nodes, to))
+}
+
+fn check_turn(me: u64, nodes: &[Seen], pending: &[u64]) -> Result<(), String> {
     well(nodes)?;
     upgrade_order(me, nodes)?;
-    match queue(nodes, to).first() {
+    match pending.first() {
         Some(first) if *first != me => {
             let n = nodes.iter().find(|n| n.id == *first).expect("one of them");
             Err(format!("it is not this node's turn: first {}. Run the same command on its machine, then come back", named(n)))
         }
         _ => Ok(()),
     }
+}
+
+fn confirmed(nodes: &[Seen]) -> u64 {
+    nodes.iter().map(|n| number(n, "commit")).max().unwrap_or(0)
+}
+
+fn data_reserve(least: u64) -> u64 {
+    least.max(64 * MIB)
+}
+
+/// Snapshot only. The command may wait for catch-up and must re-check
+/// everything, including local files, before making any change.
+pub(crate) fn checklist(nodes: &[Seen], target: Option<&str>) -> crate::json::J {
+    use crate::json::obj;
+    let to = target.and_then(Version::read);
+    let pending = order(nodes, to.as_ref());
+    let check = |n: &Seen| -> Result<(), String> {
+        if let Some(to) = &to {
+            if runs(n).is_some_and(|v| v >= *to) {
+                return Err(format!("Already running {to} or newer."));
+            }
+            if silent(to) {
+                return Err("Choose a newer release that can report its version.".into());
+            }
+        }
+        check_turn(n.id, nodes, &pending)?;
+        if let Some(slow) = behind(nodes, confirmed(nodes)) {
+            return Err(format!("Wait for node {} to catch up with confirmed changes.", slow.id));
+        }
+        let least = data_reserve(number(n, "disk_least_bytes"));
+        if let Some(free) = field(n.status.as_deref().unwrap_or_default(), "fs_free_bytes").and_then(|s| s.parse::<u64>().ok()) {
+            if free < least {
+                return Err(format!("Make room on the data disk. {} MiB free, {} MiB needed.", free / MIB, least / MIB));
+            }
+        }
+        Ok(())
+    };
+    let mut sorted: Vec<_> = nodes.iter().collect();
+    sorted.sort_by_key(|n| pending.iter().position(|id| *id == n.id).unwrap_or(usize::MAX));
+    let rows: Vec<_> = sorted.into_iter().map(|n| {
+        let reason = check(n).err();
+        obj([("node", n.id.into()), ("role", role(n).into()),
+             ("ready", reason.is_none().into()),
+             ("reason", reason.unwrap_or_else(|| "First in line. All nodes are ready and caught up.".into()).into())])
+    }).collect();
+    obj([("target", to.map(|v| v.to_string()).into()), ("nodes", rows.into())])
 }
 
 // ---------- files ----------
@@ -534,7 +590,7 @@ impl Node {
     fn turn(&self, to: &Version) -> Result<Vec<Seen>, String> {
         let mut seen = self.look();
         turn(self.id(), &seen, to)?;
-        let commit = seen.iter().map(|n| number(n, "commit")).max().unwrap_or(0);
+        let commit = confirmed(&seen);
         let until = Instant::now() + Duration::from_secs(20);
         while let Some(n) = behind(&seen, commit) {
             if Instant::now() > until {
@@ -555,7 +611,7 @@ impl Node {
         }
         if let Some((free, total)) = crate::room::room(&self.dir) {
             // (Where the node itself would take no more rows.)
-            let least = self.min_free.unwrap_or((total / 20).min(1 << 30)).max(64 * MIB);
+            let least = data_reserve(self.min_free.unwrap_or((total / 20).min(1 << 30)));
             if free < least {
                 return Err(format!("the disk of the data ({}) is nearly full: {} MiB free, {} are to stay free. Make room first", self.dir.display(), free / MIB, least / MIB));
             }
@@ -1081,6 +1137,33 @@ mod tests {
     fn three(runs: [Option<&str>; 3]) -> Vec<Seen> {
         let role = ["peacekeeper", "follower", "witness"];
         (0..3).map(|i| Seen { id: i as u64, data: i != 2, status: Some(format!("{{\"ok\":true,{}\"role\":\"{}\",\"votes_in_ms\":0,\"leader\":0,\"flushed\":9,\"applied\":{},\"commit\":9}}", runs[i].map_or(String::new(), |v| format!("\"version\":\"{}\",", v)), role[i], if i == 2 { 0 } else { 9 })) }).collect()
+    }
+
+    #[test]
+    fn checklist_uses_the_commands_turn_and_catch_up_checks() {
+        let mut nodes = three([Some("0.1.3"); 3]);
+        let plan = checklist(&nodes, None);
+        let order: Vec<_> = plan.list("nodes").iter().map(|n| (n.num("node").unwrap() as u64, n.yes("ready"))).collect();
+        assert_eq!(order, [(2, true), (1, false), (0, false)]);
+        nodes[2] = three([Some("0.1.4"); 3]).remove(2);
+        let next = |nodes: &[Seen]| checklist(nodes, Some("0.1.4")).list("nodes")[0].clone();
+        assert_eq!(next(&nodes).num("node"), Some(1.0));
+        assert!(next(&nodes).yes("ready"));
+        for (old, new, message) in [
+            ("flushed\":9", "flushed\":8", "catch up"),
+            ("votes_in_ms\":0", "votes_in_ms\":10", "votes"),
+            ("leader\":0", "leader\":2", "follow"),
+            ("commit\":9", "commit\":9,\"fs_free_bytes\":100", "Make room"),
+        ] {
+            let original = nodes[1].status.take().unwrap();
+            nodes[1].status = Some(original.replace(old, new));
+            assert!(next(&nodes).text("reason").contains(message));
+            assert!(!next(&nodes).yes("ready"));
+            nodes[1].status = Some(original);
+        }
+        nodes[0].status = None;
+        assert!(next(&nodes).text("reason").contains("does not answer"));
+        assert!(checklist(&three([Some("0.1.5"); 3]), Some("0.1.4")).list("nodes").iter().all(|n| !n.yes("ready")));
     }
 
     #[test]

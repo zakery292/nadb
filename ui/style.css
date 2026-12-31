@@ -189,6 +189,12 @@ tbody tr + tr > * { border-top: 1px solid var(--rule); }
 .r-off { fill: none; stroke: var(--warn); stroke-width: 1.5; }
 
 /* Work after an upgrade */
+.checklist summary { cursor: pointer; font-weight: 600; color: var(--keeper); }
+.checklist[open] summary { margin-bottom: .65rem; }
+.checklist code { white-space: nowrap; }
+.checklist { overflow-wrap: anywhere; }
+.checklist ol { padding-left: 1.4rem; }
+.checklist li { margin-bottom: .55rem; }
 .step-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(24rem, 100%), 1fr)); gap: 1rem; }
 .step { border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
 .step h3 { margin: .6rem 0 .2rem; font-size: .95rem; }

@@ -2,7 +2,7 @@
 // Opened from a node, the page asks that node who the members are and shows
 // them all: no list to type. The box is for a page no node serves.
 import { SCHEME, baseUrl, bytes, el, getJson, num } from './util.js';
-import { Cluster } from './cluster.js';
+import { Cluster, versionParts, older } from './cluster.js';
 import { mountOverview } from './overview.js';
 import { mountTables } from './tables.js';
 import { mountImports } from './imports.js';
@@ -86,26 +86,6 @@ document.getElementById('who').hidden = !user();
 document.getElementById('who-name').textContent = user() ? `Logged in as ${user()}` : '';
 document.getElementById('log-out').addEventListener('click', () => logOut());
 
-// Same order as upgrade.rs. Compare numeric parts as numbers, and put
-// pre-releases before the final release with the same three numbers.
-function versionParts(text) {
-  if (typeof text !== 'string' || text.length > 40) return null;
-  const match = text.match(/^(\d+\.\d+\.\d+)(?:-([a-zA-Z0-9.]+))?$/);
-  if (!match) return null;
-  const parts = match[1].split('.').map(BigInt);
-  if (!match[2]) return [...parts, 1];
-  return [...parts, 0, ...match[2].split('.').map(p => /^\d+$/.test(p) ? BigInt(p) : p)];
-}
-
-function older(a, b) {
-  for (let i = 0; i < Math.min(a.length, b.length); i++) {
-    if (a[i] === b[i]) continue;
-    if (typeof a[i] !== typeof b[i]) return typeof a[i] === 'bigint';
-    return a[i] < b[i];
-  }
-  return a.length < b.length;
-}
-
 /** The screens, for as long as nothing has to be logged in to. */
 function watch() {
   mountOverview(screens.cluster, cluster);
@@ -125,18 +105,7 @@ function watch() {
   const list = new Intl.ListFormat('en-GB');
   let shownUpdate = '';
   function noteUpdates() {
-    // Nodes check at different times. Use the newest valid report once,
-    // including older nodes that could not check for themselves.
-    let latest;
-    for (const n of cluster.nodes) {
-      if (!n.up || !user() || n.status.open || !n.status.update) continue;
-      const { version, url } = n.status.update;
-      const parts = versionParts(version);
-      // Only a GitHub release page, never a free-form link from a node.
-      const tag = typeof url === 'string' && url.match(/^https:\/\/github\.com\/[\w-]+\/nadb\/releases\/tag\/v([\w.-]+)$/);
-      if (!parts || !tag || tag[1] !== version) continue;
-      if (!latest || older(latest.parts, parts)) latest = { version, url, parts };
-    }
+    const latest = cluster.latest;
     const groups = new Map();
     const live = latest ? cluster.nodes.filter(n => n.up).map(n => n.status) : [];
     for (const { version, node } of live.sort((a, b) => a.node - b.node)) {
