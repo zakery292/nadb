@@ -889,7 +889,7 @@ impl Buffer {
         let conds = &step.conds;
         let own: Vec<Expr> = every.unwrap_or(conds).iter().filter(|c| reads(c).is_some_and(|r| r.iter().all(|&x| x == j))).cloned().collect();
         let alone: Row = vec![None; sources.len()];
-        let plan = plan_for(&sources[j], j, &own, sources, &alone, ctx);
+        let plan = plan_for_cost(&sources[j], j, &own, sources, &alone, rd, ctx);
         // The rows before it narrow it further than its own conditions do.
         if by_index.is_some_and(|p| plan.as_ref().is_none_or(|q| p.score > q.score)) {
             return None;
@@ -1151,7 +1151,7 @@ impl<'b> Joins<'b> {
             step.probed.set(step.probed.get() + 1);
         }
         let settled = matches!((&key, step.agreed.get()), (Some(Key::Bytes(_)), Some(true)));
-        let plan = if settled && !(first && j > 0 && step.probed.get() == 2) { None } else if j == 0 { plan_worth(src, j, &step.conds, sources, row, self.rd, ctx) } else { plan_for(src, j, &step.conds, sources, row, ctx) };
+        let plan = if settled && !(first && j > 0 && step.probed.get() == 2) { None } else if j == 0 { plan_worth(src, j, &step.conds, sources, row, self.rd, ctx) } else { plan_for_cost(src, j, &step.conds, sources, row, self.rd, ctx) };
         // (No one key: one for each arm of an OR?)
         let any = match &plan {
             None if j == 0 && self.from.is_none_or(|f| f.ordered.is_none()) => anyof::plan(src, j, &step.conds, sources, row, self.rd, ctx),
@@ -1184,6 +1184,10 @@ impl<'b> Joins<'b> {
         // The rows of this key, kept in case it comes again.
         let mut list = match &key {
             Some(Key::Bytes(_)) if step.agreed.get() == Some(true) && !step.seen.borrow().off => Some(Vec::new()),
+            _ => None,
+        };
+        let late = match step.checks.get(step.tested) {
+            Some(Check::Any(e)) if sources.len() == 1 && self.from.is_none() => Late::new(sources, Some(e), ctx),
             _ => None,
         };
         let mut each = |_: &[u8], vals: &mut Vec<Value>| {
@@ -1236,7 +1240,7 @@ impl<'b> Joins<'b> {
                     }
                 }
             }
-            _ => anyof::read(&src.def, plan.as_ref(), any.as_ref(), &step.pick, self.rd, &mut each)?,
+            _ => scan_bound(&src.def, plan.as_ref(), any.as_ref(), None, late, &step.pick, self.rd, &mut each)?,
         }
         if let Some(e) = err {
             return Err(e);
@@ -1418,7 +1422,7 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
     let mut conds = Vec::new();
     sources[..movable(sources)].iter().filter_map(|s| s.on.as_ref()).for_each(|on| conjuncts(on, &mut conds));
     conds.extend(filter.iter().cloned());
-    let plan = |j: usize, ctx: &mut Ctx| plan_for(&sources[j], j, &own(j, &conds, sources), sources, &none, ctx);
+    let plan = |j: usize, ctx: &mut Ctx| plan_for_cost(&sources[j], j, &own(j, &conds, sources), sources, &none, rd, ctx);
     // (A key that finds nearly every row is not used in the end: as none.)
     let bare = plan_worth(&sources[0], 0, &own(0, &conds, sources), sources, &none, rd, ctx).is_none();
     // Does the written order multiply tables that nothing ties to those before?

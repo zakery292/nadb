@@ -1,0 +1,105 @@
+{
+  "wordpress": {
+    "total": 295,
+    "operations": {
+      "SHOW": 6,
+      "SELECT": 222,
+      "INSERT": 36,
+      "UPDATE": 23,
+      "DELETE": 8
+    },
+    "outcomes": {
+      "match": 278,
+      "refused": 17
+    },
+    "target_checks": 67,
+    "errors": {
+      "3065": 17
+    },
+    "state_differences": 0,
+    "checked_tables": 12,
+    "repeat_differences": 0,
+    "SELECT": {
+      "samples": 1025,
+      "mysql": [
+        1.405,
+        5.189,
+        8.936
+      ],
+      "nadb": [
+        2.041,
+        7.029,
+        11.291
+      ]
+    },
+    "write": {
+      "samples": 335,
+      "mysql": [
+        3.295,
+        10.451,
+        18.644
+      ],
+      "nadb": [
+        3.022,
+        7.57,
+        29.361
+      ]
+    }
+  },
+  "opencart": {
+    "total": 113,
+    "operations": {
+      "SELECT": 84,
+      "UPDATE": 7,
+      "DELETE": 12,
+      "INSERT": 10
+    },
+    "outcomes": {
+      "match": 109,
+      "order only": 4
+    },
+    "target_checks": 29,
+    "errors": {},
+    "state_differences": 0,
+    "checked_tables": 25,
+    "repeat_differences": 0,
+    "SELECT": {
+      "samples": 420,
+      "mysql": [
+        2.093,
+        6.694,
+        9.067
+      ],
+      "nadb": [
+        3.43,
+        12.243,
+        18.698
+      ]
+    },
+    "write": {
+      "samples": 145,
+      "mysql": [
+        1.737,
+        7.727,
+        18.729
+      ],
+      "nadb": [
+        3.362,
+        22.153,
+        112.825
+      ]
+    }
+  },
+  "controls": {
+    "transaction_assertions": [
+      10,
+      10
+    ],
+    "same_errors": [
+      "duplicate key",
+      "missing column",
+      "missing table"
+    ],
+    "image_tiebreaker": true
+  }
+}

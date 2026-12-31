@@ -1397,7 +1397,7 @@ impl<'a> Parser<'a> {
             self.bump();
             return Ok(Show::CreateView(self.table_ref(false)?));
         }
-        if crate::triggers::OPEN && self.is_kw("CREATE") && self.is_kw_at(1, "TRIGGER") {
+        if self.is_kw("CREATE") && self.is_kw_at(1, "TRIGGER") {
             self.bump();
             self.bump();
             return Ok(Show::CreateTrigger(self.table_name()?));
@@ -1466,30 +1466,15 @@ impl<'a> Parser<'a> {
             let _ = self.eat_kw("RESTRICT") || self.eat_kw("CASCADE");
             Stmt::DropTable { names, if_exists, temporary }
         } else if self.trigger_next() {
-            // (Read as one statement, and not run yet. If it cannot be read,
-            // nothing behind it is taken for statements.)
-            let at = self.p;
-            let read = self.create_trigger();
-            let whole = matches!(self.peek(), Tok::Sym(";") | Tok::End);
+            let t = self.create_trigger()?;
             (self.rows, self.three, self.told_db) = (0, false, false);
-            if crate::triggers::OPEN {
-                let t = read?;
-                if !whole {
-                    return self.err("expected the end of the statement");
-                }
-                Stmt::CreateTrigger(Box::new(t))
-            } else {
-                if read.is_err() || !whole {
-                    self.p = at;
-                    while *self.peek() != Tok::End {
-                        self.bump();
-                    }
-                }
-                Stmt::Other("CREATE".into())
+            if !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
+                return self.err("expected the end of the statement");
             }
+            Stmt::CreateTrigger(Box::new(t))
         } else if (self.is_kw("CREATE") || self.is_kw("ALTER")) && self.view_next() {
             Stmt::CreateView(self.create_view()?)
-        } else if crate::triggers::OPEN && self.is_kw("DROP") && self.is_kw_at(1, "TRIGGER") {
+        } else if self.is_kw("DROP") && self.is_kw_at(1, "TRIGGER") {
             self.bump();
             self.bump();
             let if_exists = self.eat_kw("IF");

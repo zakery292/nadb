@@ -359,7 +359,7 @@ pub(super) fn joins(sources: &Sources, filter: &[Expr], steps: &[Step], tried: O
         let rounds = if j == 0 { 1 } else { SAMPLES.len() };
         let rows: Vec<Row> = (0..rounds).map(|r| sample_row(sources, j, r)).collect();
         // (A sample that gives NULL says nothing of the others.)
-        let plans: Vec<(&Row, Option<super::Plan>)> = rows.iter().map(|r| (r, super::plan_for(src, j, conds, sources, r, ctx).filter(|p| j > 0 || targets.is_some() || src.hints[0].force || !super::too_wide(&src.def, p, rd)))).filter(|(_, p)| p.as_ref().is_none_or(|p| p.score.0 != usize::MAX)).collect();
+        let plans: Vec<(&Row, Option<super::Plan>)> = rows.iter().map(|r| (r, super::plan_for_cost(src, j, conds, sources, r, rd, ctx).filter(|p| j > 0 || targets.is_some() || src.hints[0].force || !super::too_wide(&src.def, p, rd)))).filter(|(_, p)| p.as_ref().is_none_or(|p| p.score.0 != usize::MAX)).collect();
         let same = |a: &Option<super::Plan>, b: &Option<super::Plan>| a.as_ref().map(|p| (p.index, p.score, p.ranges.len())) == b.as_ref().map(|p| (p.index, p.score, p.ranges.len()));
         let mut unique = false;
         let mut l;
@@ -925,6 +925,16 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_explain_requires_a_single_covered_range() {
+        let db = setup();
+        let plan = |cond: &str| short(&db, &format!("SELECT MAX(id) FROM a WHERE {cond}")).remove(0);
+        assert!(plan("id < 20").ends_with("Select tables optimized away"));
+        assert!(plan("id IN (1,2,3)").contains("|range|PRIMARY|"));
+        assert!(!plan("id NOT BETWEEN 5 AND 900000").contains("optimized away"));
+        assert!(!plan("id > 1 AND id <> 15").contains("optimized away"));
+    }
+
+    #[test]
     fn plans_are_told() {
         let db = setup();
         for (sql, want) in [
@@ -960,7 +970,7 @@ mod tests {
             ("SELECT * FROM a WHERE x = 1 OR u = 3 OR id = 4", vec!["SIMPLE|a|index_merge|kx,ku,PRIMARY|5,9,4|-|Using union(kx,ku,PRIMARY); Using where"]),
             ("SELECT * FROM a WHERE x = 1 OR y = 3", vec!["SIMPLE|a|ALL|-|-|-|Using where"]),
             ("DELETE FROM a WHERE x = 1 OR u = 3", vec!["DELETE|a|index_merge|kx,ku|5,9|-|Using union(kx,ku); Using where"]),
-            ("UPDATE a SET y = (SELECT MAX(x) FROM b) WHERE id > 4", vec!["UPDATE|a|range|PRIMARY|4|-|Using where", "SUBQUERY|b|ALL|-|-|-|-"]),
+            ("UPDATE a SET y = (SELECT MAX(x) FROM b) WHERE id > 4", vec!["UPDATE|a|range|PRIMARY|4|-|Using where", "SUBQUERY|-|-|-|-|-|Select tables optimized away"]),
             ("UPDATE a JOIN b ON b.g = a.id SET b.x = 1 WHERE a.id = 2", vec!["SIMPLE|a|const|PRIMARY|4|const|-", "UPDATE|b|ref|PRIMARY|4|app.a.id|-"]),
             ("DELETE FROM a WHERE u = 4", vec!["DELETE|a|const|ku|9|const|-"]),
             ("INSERT INTO a (id, d) SELECT g + 100, d FROM b WHERE x = 1", vec!["INSERT|a|ALL|-|-|-|-", "SIMPLE|b|ref|kx|5|const|-"]),

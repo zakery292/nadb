@@ -9,12 +9,12 @@ function headline(texts, parts, commit, day) {
   const whole = got.length === parts && new Set(got.map((x) => x.part)).size === parts, wrong = sum('wrong');
   return { good: whole && !wrong, text: `${!whole ? `not measured (${got.length} of ${parts} machines)` : `${n(sum('queries'))} queries, ${n(wrong)} wrong`} · ${day} · ${commit.slice(0, 7)}` };
 }
-function svg({ good, text }) {
-  const label = 'Public SQL suite (sqllogictest)', w = (s) => Math.round(s.length * 6.6 + 16), a = w(label), b = w(text);
-  const say = (x, len, s) => `<text x="${x}" y="15" textLength="${len}">${s}</text>`;
+function svg({ good, text, label = 'Public SQL suite (sqllogictest)', color = good ? '#1a7f37' : '#b42318' }) {
+  const w = (s) => Math.round(s.length * 6.6 + 16), a = w(label), b = w(text);
+  const say = (x, len, s, dark = false) => `<text x="${x}" y="15" textLength="${len}"${dark ? ' fill="#111"' : ''}>${s}</text>`;
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${a + b}" height="22" role="img" aria-label="${label}: ${text}"><title>${label}: ${text}</title>` +
-    `<rect width="${a}" height="22" fill="#444"/><rect x="${a}" width="${b}" height="22" fill="${good ? '#1a7f37' : '#b42318'}"/>` +
-    `<g fill="#fff" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11">${say(8, a - 16, label)}${say(a + 8, b - 16, text)}</g></svg>\n`;
+    `<rect width="${a}" height="22" fill="#444"/><rect x="${a}" width="${b}" height="22" fill="${color}"/>` +
+    `<g fill="#fff" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11">${say(8, a - 16, label)}${say(a + 8, b - 16, text, color === '#b78900')}</g></svg>\n`;
 }
 
 module.exports = { headline, svg };

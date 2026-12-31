@@ -2,6 +2,13 @@
 
 Status: research, finished 2026-12-26. Research document; it decides nothing on its own. The replication design (doc 02) builds on it.
 
+What was built differs from this page in some places; the other documents are right then:
+
+- **R1 and L1 hold for `instant` only.** At `default` a write is confirmed once a majority has it in memory, not on disk (doc 02, section 2).
+- **L5:** a node that needs a copy gets all of it, not only what changed (`snapshot.rs`).
+- **L9:** a cluster is made with `nadb setup` (doc 13). There is no `nadb init` or `nadb join`, and adding a node to a running cluster is not built.
+- **Section 4:** the parser is our own, and window functions, `WITH RECURSIVE`, `REPLACE INTO` and `SKIP LOCKED` are built (doc 10).
+
 ## 1. What we need (the yardstick)
 
 | # | Requirement | What it means in practice |
@@ -40,7 +47,7 @@ replication, log-based catch-up, and the MySQL wire protocol with a measured dia
 
 Drivers: `mysql2` in 10 services and Sequelize in 9 (Node), plus `go-sql-driver/mysql` in mqtt-go. Both drivers use the MySQL wire protocol and prepared statements, and Sequelize also runs `SHOW` and `information_schema` queries for migrations (to be confirmed).
 
-These are rough grep counts over `services/*` (`.js`, `.ts` and `.go`, excluding tests). A count is an upper bound and needs a per-query audit before we design anything on it.
+These are rough grep counts over `services/*` (`.js`, `.ts` and `.go`, excluding tests). A count is an upper bound and needs a per-query audit before we design anything on it. "Out of scope" is what this first survey said; what is built since and what comes when is in the [roadmap](ROADMAP.md#next).
 
 | Feature | Approx. uses | Design impact |
 |---|---|---|

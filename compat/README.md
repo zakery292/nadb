@@ -1,11 +1,11 @@
 # compat: nadb next to MySQL
 
-Each of these takes a nadb and a MySQL (8.0) and measures; none guesses.
+Each of these takes a nadb and a MySQL ([which one](#which-mysql)) and measures; none guesses.
 `npm install` here first (Node 20 or later).
 
 | | |
 |---|---|
-| `node compare.js NADB MYSQL` | Random and fixed statements on both, every answer side by side. About a minute and a half |
+| `node compare.js NADB MYSQL` | Random and fixed statements on both, every answer side by side. About six minutes on two processors. [It does not end green today](#comparejs) |
 | `node check.js NADB --against MYSQL` | A list: what drivers do, and the features of MySQL. About ten seconds |
 | `node bank.js NADB[,NADB...]` | Money moved between accounts by many connections, checked against a ledger; one run that has to go wrong |
 | `node receipts.js NADB MYSQL` | What an ordinary application can meet when it moves from MySQL, asked on both: one table in [receipts](receipts/README.md) |
@@ -22,6 +22,7 @@ Each of these takes a nadb and a MySQL (8.0) and measures; none guesses.
 | `node column-lists.js OLD_PORT NEW_PORT MYSQL_PORT` | Compares temporal columns in IN and NOT IN with a second column, literals, expressions and bound values before and after ALTER. Also checks strict comparisons with NULLIF and calendar extrema. Checks selected keys, affected counts and the rows left or updated. MORE flags new changes to protected keys even when both versions differ from MySQL. The GitHub value-order job runs it against MySQL 9.7.4. |
 | `node oneof-check.js OLD_PORT NEW_PORT MYSQL_PORT` | Runs all ONEOF types for seeds 1234, 1235 and 1236. Checks 21,000 rounds per seed, including the rows after each write. Replays each regression on OLD, including answers where OLD already differed. |
 | `node inconsistent.js NADB_PORT MYSQL_PORT` | Statements to which MySQL itself has more than one answer: [the list](inconsistent.md). No passes; red if MySQL answers otherwise than on file or is another version, or if nadb writes any but the expected rows |
+| `node triggers.js NADB_PORT MYSQL_PORT` | A fixed list of triggers and writes, as text and prepared: rows, errors, counts and ids have to be MySQL's ([docs/14](../docs/14-triggers.md)). Not part of an automatic run yet. A few seconds |
 | `node access.js NADB MYSQL` | Accounts, roles and grants: who may do and see what. About ten seconds |
 | `node rows.js NADB` | Row policies and signed tokens: each way a token comes, attacks on it, pools, and every form of a query, rights that change under an open transaction, and a large table against one with only the allowed rows. `--http HOST:PORT[,HOST:PORT]`: the HTTP API of these nodes too. About a minute |
 | `npm test` | Tests of the tools themselves; needs no server |
@@ -101,6 +102,10 @@ Where the target's answer depends on how it is asked: [inconsistent.md](inconsis
 `parts/` makes the statements, `fixed/*.sql` are written by hand. All tables
 and rows are made up. `node compare.js --list` shows the parts and the known
 differences; `--help` shows the options.
+
+**It is a tool for finding differences, not a gate, and it ends with 1 today.** Its list of known differences was made beside MySQL 8.0 and is
+behind. 0.1.3 on 31 December 2026: beside 9.7.4, 195,001 statements, 556 differences in no list and 1,648 of known faults; beside 8.0.46, 158,531
+statements, 246 in no list and 1,270 of known faults. Some of those beside 9.7.4 are changes between the two versions of MySQL.
 
 The driver returns BIGINT and DECIMAL as strings in text and prepared
 answers. The comparison keeps their digits. Whole numbers and text have
@@ -194,7 +199,7 @@ Each feature in `features.js` has a small set of statements and one result:
 `same`, `different`, `refused` (nadb does not run it), or `no mysql` (MySQL
 refuses it itself). `same` means: same for these statements. For `SHOW` and
 `EXPLAIN` only the titles of the columns are compared. Two more: `never`
-(refused, and nadb is not going to have it) and `not asked` (it would change
+(refused, and in no plan: spatial types come only when somebody asks for them) and `not asked` (it would change
 all of the reference server, so only nadb was asked). Without `--against` it
 can only say `answered` or `refused`. `--only features` leaves out the drivers.
 

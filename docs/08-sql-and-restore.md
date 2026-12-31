@@ -78,7 +78,7 @@ From `mysqldump --no-data` of 9 dev service databases (auth not reached):
 | Generated columns | 12 (STORED and VIRTUAL: arithmetic, `IN`, `coalesce`, `crc32`) | Stage 1 |
 | Collations | utf8mb4_unicode_ci 478, utf8mb4_bin 89, utf8mb4_0900_ai_ci 69, utf8mb3_unicode_ci 18 | §5 |
 | Views | 1 | Built |
-| Triggers, procedures, functions, events, FULLTEXT, SPATIAL, partitions | 0 | Not needed |
+| Triggers, procedures, functions, events, FULLTEXT, SPATIAL, partitions | 0 | Not needed by this schema. What comes when: [roadmap](ROADMAP.md#next) |
 
 The dump file itself adds: `/*!40101 ... */` conditional comments, `SET`
 statements, `LOCK TABLES` / `UNLOCK TABLES`, `ALTER TABLE ... DISABLE KEYS`,
@@ -241,7 +241,7 @@ since: doc 10.
 - **CPU budget.** Long queries, their helpers included, run on at most the
   CPUs less one at any moment. A query asks for a slot after reading
   512 rows, all its reads together, so lookups never queue; slots go round in order every few thousand rows and
-  are never held while waiting for another thread, nor, from 0.1.4, for the
+  are never held while waiting for another thread, nor, since 0.1.4, for the
   disk. (4 CPUs, 12 full scans at once: 3.98 cores
   before, 2.74 after; one-row reads beside them p95 6.2 → 3.7 ms, writes
   7.3 → 5.4 ms; the scans take 1.5 times as long.) Not covered: what an
@@ -295,7 +295,7 @@ since: doc 10.
     rows they meet.
 - **Joins in brackets** (`a LEFT JOIN (b JOIN c ON ...) ON ...`) join as one:
   when no combination of the group matches, all its tables are NULL. Checked
-  against MySQL 8.0 with 30,000 random join trees, no difference.
+  against MySQL with random join trees (`compare.js`, parts `joins`, `jointypes` and `nesting`), no difference.
 - **Nesting limits.** Parsing and running a statement recurse, and a stack
   that overflows ends the process, so depth is bounded: 200 levels of
   brackets, functions, subqueries and prefix operators (a subquery in
@@ -308,7 +308,12 @@ since: doc 10.
   may be errors) or the FROM has a derived table (it is still built).
 - **Planner** (simple, honest): primary-key or index point/range when the
   `WHERE` allows it, one for each arm of an OR (see "OR by keys"), otherwise a
-  full scan. `EXPLAIN` tells which (doc 10).
+  full scan. `EXPLAIN` tells which (doc 10). Of several keys that fit, a whole
+  unique one comes first. For the others (since 0.1.4) the block index in memory says
+  roughly what share of each key would be read; a share of a secondary key counts twelve
+  times, as its rows are looked up one by one, and the smallest is taken. Reads and writes
+  reckon the same. Without an estimate a fixed rule decides: the most columns with `=`, then
+  a range. An index hint goes before all of it. nadb keeps no statistics.
 - **Access**: `nadb sql` (native protocol) for loading and tests first;
   the MySQL wire protocol (doc 10), so the `mysql` client, mysqldump replay and
   the reference application services' drivers connect unchanged. Grants and policies (doc 06)

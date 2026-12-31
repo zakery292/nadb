@@ -421,6 +421,7 @@ pub(crate) fn unpack(block: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         return Err(corrupt("block header truncated"));
     }
     let raw_len = u32::from_le_bytes(disk[1..5].try_into().unwrap()) as usize;
+    crate::cpu::bytes(raw_len.saturating_sub(block.len()));
     let len = match disk[0] {
         RAW | RAW_FNV => {
             out.clear();
@@ -700,6 +701,13 @@ impl Table {
         (blocks as u128 * self.size as u128 / self.index.len().max(1) as u128) as u64
     }
 
+    /// How many records are in [start, end), without the blocks at its ends.
+    pub(super) fn at_least(&self, start: &[u8], end: &[u8]) -> usize {
+        let at = |key: &[u8]| self.index.partition_point(|e| e.key.as_slice() < key);
+        let blocks = at(end).saturating_sub(at(start) + 1);
+        (blocks as u128 * self.count as u128 / self.index.len().max(1) as u128) as usize
+    }
+
     pub fn may_contain(&self, key: &[u8]) -> bool {
         let nbits = self.bloom.len() as u64 * 64;
         let h = fnv64(key);
@@ -738,6 +746,7 @@ impl Table {
             }
             (n, len) = (n + 1, end);
         }
+        crate::cpu::bytes(len);
         buf.resize(len, 0);
         if crate::cpu::may_wait() {
             let read = |buf: &mut [u8]| crate::cpu::reading(|| crate::waits::TABLE_READS.time(|| self.file.read_exact_at(buf, from)));
@@ -961,6 +970,8 @@ impl Table {
         crate::cpu::visited();
         let cache = crate::cache::global();
         if let Some(b) = cache.get(self.uid, i as u32) {
+            // (One of rows costs nothing here; a large value will be copied.)
+            crate::cpu::bytes(b.bytes().saturating_sub(4 * BLOCK));
             return b;
         }
         let b = Arc::new(self.read_block(i).unwrap_or_else(|e| broken(self.id, i, &e)));

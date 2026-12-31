@@ -113,6 +113,7 @@ async function main() {
     fs.writeFileSync(opt.json, JSON.stringify({
       at: new Date().toISOString(), seed: run.seed, seconds: run.seconds, closeFloats, known: seen, open, new: fresh,
       ...(run.plant && { excused }),
+      ...(tallies.some(t => t.incomplete) && { incomplete: true }),
       after: tallies.flatMap(t => t.after.map(x => ({ part: t.part.name, ...x }))),
       parts: tallies.map((t) => ({ part: t.part.name, statements: t.statements, refused_by_both: t.refusedByBoth, new: t.fresh.length, ms: t.ms })),
     }, null, 2));
@@ -149,5 +150,5 @@ async function schedule(chosen, jobs, visit) {
   await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, worker));
 }
 
-module.exports = { exitCode, schedule };
+module.exports = { exitCode, schedule, parts };
 if (require.main === module) main().then((code) => process.exit(code), (e) => { console.error('could not run:', e.code || '', e.message); process.exit(2); });

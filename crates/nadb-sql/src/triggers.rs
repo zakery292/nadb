@@ -17,19 +17,17 @@ use crate::acl::Access;
 use crate::catalog::{prefix_end, Catalog, Reader};
 use crate::eval::Ctx;
 use crate::exec::{qualify, Batch, Outcome, Session};
-use crate::parser::trigger::{read, CreateTrigger, Event};
+use crate::ast::Stmt;
+use crate::parser::trigger::{read, CreateTrigger, Event, Step};
 use crate::value::Value;
 use crate::views::view_key;
-
-/// Can triggers be made? Not in what is released, until they also run (docs/14
-/// section 8, step 3). The feature `triggers` is for tests of the guard only.
-pub const OPEN: bool = cfg!(any(test, feature = "triggers"));
 
 /// What no name of a table can hold (parser.rs), in the keys.
 const SEP: char = '\u{1}';
 /// The first byte of an entry (a view's is its version: 2, 3), and what
 /// follows is of this form.
-const TAG: [u8; 2] = [b'T', 1];
+/// (1: what 0.1.4 reads, which runs none.)
+const TAG: [u8; 2] = [b'T', 2];
 
 #[derive(Debug)]
 pub struct Trigger {
@@ -213,6 +211,9 @@ pub fn create(ct: &CreateTrigger, cat: &Catalog, ctx: &Ctx, s: &Session) -> Resu
     if ct.order.is_some() {
         return Err("nadb does not run FOLLOWS and PRECEDES in a trigger yet".into());
     }
+    if signals(&ct.body) {
+        return Err("nadb does not run SIGNAL in a trigger yet".into());
+    }
     let full = qualify(s, &ct.name);
     let (db, name) = cut(&full);
     if let Some(was) = find_in(&full, cat) {
@@ -241,6 +242,25 @@ pub fn create(ct: &CreateTrigger, cat: &Catalog, ctx: &Ctx, s: &Session) -> Resu
     let mut batch = Batch::default();
     batch.put(key(&table, name), raw);
     Ok((batch, Outcome::default()))
+}
+
+/// What a statement fails with, before it writes anything, if a trigger asks
+/// of its connection and nothing was said of that: it is to be sent again.
+pub const UNTOLD: &str = "a trigger asks who writes, and that was not said";
+
+fn signals(l: &[Step]) -> bool {
+    l.iter().any(|s| match s {
+        Step::Signal { .. } => true,
+        Step::Block(l) => signals(l),
+        Step::If(arms, other) => arms.iter().any(|(_, l)| signals(l)) || signals(other),
+        _ => false,
+    })
+}
+
+/// Does this INSERT, UPDATE or DELETE write to a table that has triggers?
+#[inline]
+pub fn sets_off(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
+    !cat.triggers.is_empty() && crate::fire::sets_off(st, cat, s)
 }
 
 /// DROP TRIGGER.
@@ -282,16 +302,6 @@ pub(crate) fn follow(pairs: &[(String, String)], cat: &Catalog, batch: &mut Batc
     moved().for_each(|(_, t)| batch.del(key(&t.table, &t.name)));
     moved().for_each(|(n, t)| batch.put(key(n, &t.name), t.raw.clone()));
     Ok(())
-}
-
-/// Until they run, nothing is written that would set one off.
-#[cold]
-#[inline(never)]
-pub(crate) fn refuse(tables: &[String], cat: &Catalog) -> Result<(), String> {
-    match tables.iter().find(|t| cat.triggers.contains_key(*t)) {
-        Some(t) => Err(format!("table {} has triggers, and nadb does not run them yet", t)),
-        None => Ok(()),
-    }
 }
 
 // ---------- shown ----------

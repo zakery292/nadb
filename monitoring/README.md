@@ -34,7 +34,7 @@ line to its log for each that took a second or longer (`--slow-ms`, or
 `slow-ms` in the config file; 0: none), at most ten lines in ten seconds:
 
 ```
-nadb: slow statement: 2140 ms, 12 rows given, 91022 blocks visited, 40100 blocks read from files, 1710 ms waiting for those (all its threads added up): SELECT a, b FROM t WHERE c = ? AND d IN (?, ...)
+nadb: slow statement: 2140 ms, 12 rows given, 91022 blocks visited, 40100 blocks read from files, 1710 ms waiting for those, 12 ms in line for a thread or a CPU (all its threads added up): SELECT a, b FROM t WHERE c = ? AND d IN (?, ...)
 ```
 
 `GET /api/statements` on the console's address gives the 20 shapes that read
@@ -56,4 +56,12 @@ time tells.
 
 Worth an alert: `up == 0`; `sum(nadb_peacekeeper) == 0` for a minute (nobody
 leads); `nadb_filesystem_free_bytes / nadb_filesystem_bytes < 0.15`;
-`increase(nadb_term[15m]) > 3`.
+`increase(nadb_term[15m]) > 3`; `max(nadb_one_copy) == 1` (new data is on one
+machine only: if its disk dies now, what was written since is gone. `nadb
+status` says which machine that is, and what to do).
+
+`nadb_writes_confirmed_one_copy_total` counts those writes, by level. It also
+rises while all is well, when a write is confirmed some milliseconds
+before the second copy is there. So the alert is on `nadb_one_copy`. Only the
+node that leads has it, and not while it does not know; it is 0 where the
+cluster has one data node by design.

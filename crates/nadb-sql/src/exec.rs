@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use crate::fire::Rows;
+use crate::parser::trigger::Event;
 use crate::adjust::At;
 use crate::ast::{self, Default as Dflt, Expr, Stmt};
 use crate::query::upsert::{Side, Upsert};
@@ -179,6 +181,10 @@ pub struct Session {
     pub host: String,
     /// Where it really is, for USER().
     pub from: String,
+    /// What USER() says in the body of a trigger, whose `user` is its definer.
+    pub caller: Option<String>,
+    /// Of the connection only what every statement needs was said.
+    pub untold: bool,
     /// SET FOREIGN_KEY_CHECKS = 0 on this connection.
     pub no_fk_checks: bool,
     /// A CREATE takes the place of what has its name: of a table, of a view
@@ -453,6 +459,7 @@ pub(crate) fn execute_made(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reade
 
 fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let _digits = crate::rare::Digits::of(s);
+    let _using = crate::fire::Using::of(stmt, cat, s);
     let ignore = matches!(stmt, Stmt::Insert(ast::Insert { ignore: true, .. }) | Stmt::Update(ast::Update { ignore: true, .. }) | Stmt::Delete(ast::Delete { ignore: true, .. }));
     let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
     crate::query::COMPARED.with(|c| c.borrow_mut().take());
@@ -685,6 +692,7 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
 #[allow(clippy::too_many_arguments)]
 fn insert_beside(ins: &ast::Insert, rows: &[Vec<Expr>], mut side: Side, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
     // The server enters here directly for a VALUES insert.
+    let _using = crate::fire::Using::insert(ins, cat, s);
     let strict = !ins.ignore && crate::session::is_strict(s);
     let _strict = StrictWrite::set(strict);
     crate::query::COMPARED.with(|c| c.borrow_mut().take());
@@ -729,9 +737,6 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
         return Err(format!("The target table {} of the INSERT is not insertable-into", name.rsplit('.').next().unwrap_or(&name)));
     }
     let t = cat.get(&name).ok_or_else(|| format!("table {} does not exist", name))?.clone();
-    if !cat.triggers.is_empty() && !t.temporary {
-        crate::triggers::refuse(&[name.clone()], cat)?;
-    }
     let targets: Vec<usize> = match &ins.columns {
         Some(cols) => {
             if let Some((_, c)) = cols.iter().enumerate().find(|(i, c)| cols[..*i].iter().any(|x| x.eq_ignore_ascii_case(c))) {
@@ -787,6 +792,14 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
     let gate = Gate::new(&t, Use::Inserted, cat, s)?;
     let met = Gate::new(&t, if ins.replace { Use::Delete } else { Use::Update }, cat, s)?;
     let changed = Gate::new(&t, Use::Updated, cat, s)?;
+    let fires = if cat.triggers.is_empty() { None } else { crate::fire::Fires::of_insert(&t, ins, cat, s)? };
+    let has = |e: Event, before: bool| fires.as_ref().is_some_and(|f| f.has(e, before));
+    let (fire_first, fire_last) = (has(Event::Insert, true), has(Event::Insert, false));
+    let (in_place, referred) = match has(Event::Delete, true) || has(Event::Delete, false) {
+        // (REPLACE then deletes each row, as MySQL.)
+        true => (false, true),
+        false => (in_place, referred),
+    };
     let first = ctx.rows_before;
     // (A row a CHECK refuses under IGNORE is not counted: MySQL's next row
     // has its number.)
@@ -818,9 +831,10 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 None => eval(crate::query::for_values(expr, &c.kind, s)?.as_ref(), &|_, _| None, ctx)?,
             };
             let single = ins.select.is_none() && ins.rows.len() == 1;
-            vals[ci] = Some(crate::adjust::written(v, c, At { row: at, ignore: ins.ignore, insert: true, single }, ctx, s)?);
+            vals[ci] = Some(crate::adjust::written(v, c, At { row: at, ignore: ins.ignore, insert: true, single, mend: fire_first }, ctx, s)?);
         }
         // Defaults, auto-increment.
+        let mut lacking: Vec<(usize, Option<String>)> = Vec::new();
         for (ci, c) in t.columns.iter().enumerate() {
             if vals[ci].is_some() || c.generated.is_some() {
                 continue;
@@ -830,6 +844,11 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 continue;
             }
             if let Err(e) = omitted_required(c) {
+                // (A BEFORE trigger may give it one.)
+                if fire_first {
+                    lacking.push((ci, Some(e)));
+                    continue;
+                }
                 // (Without STRICT too: MySQL's 1364 is then a warning.)
                 if !ins.ignore && !s.lax {
                     return Err(e);
@@ -840,7 +859,59 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 vals[ci] = Some(crate::adjust::implicit(c)?);
                 continue;
             }
+            // (An ENUM's first member comes after the triggers, unless DEFAULT asks for it.)
+            if fire_first && c.default.is_none() && !c.nullable && crate::describe::is_enum(&c.kind) && !targets.contains(&ci) {
+                lacking.push((ci, None));
+                continue;
+            }
             vals[ci] = Some(default_value(c, ctx).map_err(|e| format!("column {}: {}", c.name, e))?);
+        }
+        if let Some(f) = fires.as_ref().filter(|_| fire_first) {
+            // NEW: an id that is not made yet is 0, a value left out is NULL
+            // (and to a generated column what its type has for none).
+            let mut new: Vec<Value> = vals.iter().map(|v| v.clone().unwrap_or(Value::Null)).collect();
+            if let Some(ai) = ai_col.filter(|&ai| given_id(&new[ai], s).is_none()) {
+                new[ai] = Value::Int(0).coerce(&t.columns[ai].kind)?;
+            }
+            let mut whole = new.clone();
+            for (ci, _) in &lacking {
+                whole[*ci] = crate::adjust::implicit(&t.columns[*ci])?;
+            }
+            let was = std::mem::replace(&mut ctx.writes, crate::eval::Writes::inserting(s, ins.ignore, ins.select.is_none() && ins.rows.len() == 1));
+            let r = f.generate(&mut whole, at, ctx);
+            ctx.writes = was;
+            r?;
+            t.columns.iter().enumerate().filter(|(_, c)| c.generated.is_some()).for_each(|(ci, _)| new[ci] = whole[ci].clone());
+            let mut seen = Rows { old: None, new: Some(&mut new), set: Vec::new() };
+            // (The row an upsert will change counts as in hand already: MySQL
+            // refuses a cascade to it too.)
+            let held = (!ins.on_duplicate.is_empty()).then(|| crate::fire::Held::row_of(&t.name));
+            f.run(Event::Insert, true, &mut seen, at, rd, batch, ctx)?;
+            drop(held);
+            let set = seen.set;
+            for &ci in &set {
+                vals[ci] = Some(new[ci].clone());
+            }
+            // What no trigger gave a value is as without triggers, column by
+            // column.
+            for (ci, c) in t.columns.iter().enumerate().filter(|(ci, c)| !c.nullable && c.generated.is_none() && !set.contains(ci)) {
+                if let Some((_, e)) = lacking.iter().find(|(i, _)| *i == ci) {
+                    if let Some(e) = e {
+                        if !ins.ignore && !s.lax {
+                            return Err(e.clone());
+                        }
+                        if ctx.more.first_null(e) {
+                            ctx.more.warn(1364, e.clone());
+                        }
+                    }
+                    vals[ci] = Some(crate::adjust::implicit(c)?);
+                } else if !c.auto_increment && vals[ci].as_ref().is_some_and(|v| v.is_null()) {
+                    if !ins.ignore && !s.lax {
+                        return Err(format!("Column '{}' cannot be null", c.name));
+                    }
+                    vals[ci] = Some(crate::adjust::written(Value::Null, c, At { row: at, ignore: ins.ignore, insert: true, single: ins.select.is_none() && ins.rows.len() == 1, mend: false }, ctx, s)?);
+                }
+            }
         }
         let (mut own_id, mut made) = (None, 0);
         let before = (counter, ids);
@@ -928,8 +999,14 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 let old = row_decode(&bytes, t.columns.len())?;
                 met.old_row(&old)?;
                 let mut new = old.clone();
-                upsert.assign(&mut new, &vals, side.rows.get(rn - first).map_or(&[], |r| r), ctx, s, At { row: at, ignore: ins.ignore, insert: true, single: ins.select.is_none() && ins.rows.len() == 1 })?;
-                let set: Vec<usize> = upsert.sets.iter().map(|(c, _)| *c).collect();
+                upsert.assign(&mut new, &vals, side.rows.get(rn - first).map_or(&[], |r| r), ctx, s, At { row: at, ignore: ins.ignore, insert: true, single: ins.select.is_none() && ins.rows.len() == 1, mend: has(Event::Update, true) })?;
+                let mut set: Vec<usize> = upsert.sets.iter().map(|(c, _)| *c).collect();
+                if let Some(f) = &fires {
+                    let was = std::mem::replace(&mut ctx.writes, crate::eval::Writes { row: at, ..crate::eval::Writes::of(s, ins.ignore) });
+                    let all = f.before_update(&old, &mut new, &set, (at, ins.ignore, Some(ins.select.is_none() && ins.rows.len() == 1)), rd, batch, ctx, s);
+                    ctx.writes = was;
+                    set = all?;
+                }
                 out.insert_id = id_of(&new);
                 if made > 0 && ai_col.is_some_and(|ai| set.contains(&ai)) {
                     match id_of(&new) {
@@ -953,6 +1030,10 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                     out.matched += 1; // (as a row that stays as it was)
                     continue;
                 };
+                if let Some(f) = &fires {
+                    let mut new = written.clone().unwrap_or_else(|| old.clone());
+                    f.run(Event::Update, false, &mut Rows { old: Some(&old), new: Some(&mut new), set: Vec::new() }, at, rd, batch, ctx)?;
+                }
                 match written {
                     Some(written) => {
                         out.affected += 2;
@@ -1025,6 +1106,13 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             }
             let same = in_place && (Layered { base: rd, batch }).get(&rk).is_some_and(|b| b == row_encode(&vals));
             for g in gone {
+                let going = match &fires {
+                    Some(_) => (Layered { base: rd, batch }).get(&g).map(|b| row_decode(&b, t.columns.len())).transpose()?,
+                    None => None,
+                };
+                if let (Some(f), Some(old)) = (&fires, &going) {
+                    f.run(Event::Delete, true, &mut Rows { old: Some(old), new: None, set: Vec::new() }, at, rd, batch, ctx)?;
+                }
                 if !met.is_open() {
                     if let Some(b) = (Layered { base: rd, batch }).get(&g) {
                         met.old_row(&row_decode(&b, t.columns.len())?)?;
@@ -1037,7 +1125,11 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                         crate::fk::parent_changes(cat, &t, &old, None, rd, batch, ctx, 0)?;
                     }
                 }
-                out.affected += (remove_row(&t, &g, rd, batch)? && !same) as u64;
+                // (Gone by a cascade that its own trigger set off counts too.)
+                out.affected += ((remove_row(&t, &g, rd, batch)? || going.is_some()) && !same) as u64;
+                if let (Some(f), Some(old)) = (&fires, &going) {
+                    f.run(Event::Delete, false, &mut Rows { old: Some(old), new: None, set: Vec::new() }, at, rd, batch, ctx)?;
+                }
             }
         }
         if !s.no_fk_checks {
@@ -1060,6 +1152,9 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             out.last_insert_id = made;
         }
         ctx.more.inserted(made);
+        if let Some(f) = fires.as_ref().filter(|_| fire_last) {
+            f.run(Event::Insert, false, &mut Rows { old: None, new: Some(&mut vals), set: Vec::new() }, at, rd, batch, ctx)?;
+        }
     }
     if ai_col.is_some() {
         batch.put(ai_key, counter.to_le_bytes().to_vec());
@@ -1291,7 +1386,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
             continue;
         }
         let v = eval(crate::query::for_values(expr, &c.kind, s)?.as_ref(), &|_, _| None, ctx)?;
-        vals[ci] = Some(crate::adjust::written(v, c, At { row: rn + 1, ignore: ins_ignore, insert: true, single: false }, ctx, s)?);
+        vals[ci] = Some(crate::adjust::written(v, c, At { row: rn + 1, ignore: ins_ignore, insert: true, single: false, mend: false }, ctx, s)?);
     }
     for (ci, c) in t.columns.iter().enumerate() {
         if vals[ci].is_some() || c.generated.is_some() {
@@ -4023,6 +4118,26 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(ask("SELECT (SELECT SUM(c.g) FROM d LIMIT 1) FROM c", false).unwrap(), ["4"]);
         assert_eq!(ask("SELECT name, (SELECT SUM(c.g) FROM d LIMIT 1) FROM c", true).unwrap(), ["a,4"]);
         assert_eq!(ask("SELECT name, COUNT(*) FROM c", true).unwrap(), ["a,3"]);
+        // DISTINCT ordered by what is not selected, as WordPress reads its terms
+        // (benchmark B): refused with the mode; without it the first row of the
+        // doubles decides. What MySQL 9.7.4 gave for
+        // this table; with other keys it may take another of the doubles.
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, n VARCHAR(9))").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,1,9,'z'),(2,2,5,'m'),(3,1,1,'a'),(4,3,4,'k'),(5,2,7,'y'),(6,NULL,3,'c'),(7,NULL,8,'x')").unwrap();
+        for (sql, rows) in [
+            ("SELECT DISTINCT a FROM t ORDER BY b", &["NULL", "3", "2", "1"][..]),
+            ("SELECT DISTINCT a FROM t ORDER BY b DESC", &["1", "2", "3", "NULL"]),
+            ("SELECT DISTINCT a FROM t ORDER BY n LIMIT 2", &["NULL", "3"]),
+            ("SELECT DISTINCT a, b > 4 FROM t ORDER BY b + id DESC", &["NULL,1", "1,1", "NULL,0", "3,0", "2,1", "1,0"]),
+            ("SELECT DISTINCT a FROM t GROUP BY a, b ORDER BY b", &["NULL", "3", "2", "1"]),
+            ("SELECT DISTINCT t.a FROM t JOIN t u ON u.id = t.id ORDER BY u.b", &["NULL", "3", "2", "1"]),
+            ("SELECT DISTINCT t.a, u.a FROM t JOIN t u ON u.id = t.id WHERE u.id IN (1, 2, 3) ORDER BY t.n", &["2,2", "1,1"]),
+            ("SELECT * FROM (SELECT DISTINCT a FROM t ORDER BY b LIMIT 3) q", &["NULL", "3", "2"]),
+        ] {
+            assert_eq!(ask(sql, true).unwrap(), rows, "{sql}");
+            assert!(ask(sql, false).unwrap_err().ends_with("this is incompatible with DISTINCT"), "{sql}");
+        }
+        assert!(ask("SELECT DISTINCT a FROM t ORDER BY nope", true).unwrap_err().starts_with("Unknown column 'nope'"));
         assert_eq!(ask("SELECT (SELECT SUM(c.id) OVER () FROM d LIMIT 1) FROM c ORDER BY 1", false).unwrap().len(), 3);
     }
 
