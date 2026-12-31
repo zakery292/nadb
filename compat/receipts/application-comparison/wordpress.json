@@ -1,0 +1,1199 @@
+{
+    "setup": [
+        "CREATE TABLE `wp_commentmeta` (\n  `meta_id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `comment_id` bigint unsigned NOT NULL DEFAULT '0',\n  `meta_key` varchar(255) COLLATE utf8mb4_unicode_520_ci DEFAULT NULL,\n  `meta_value` longtext COLLATE utf8mb4_unicode_520_ci,\n  PRIMARY KEY (`meta_id`),\n  KEY `comment_id` (`comment_id`),\n  KEY `meta_key` (`meta_key`(191))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci",
+        "CREATE TABLE `wp_comments` (\n  `comment_ID` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `comment_post_ID` bigint unsigned NOT NULL DEFAULT '0',\n  `comment_author` tinytext COLLATE utf8mb4_unicode_520_ci NOT NULL,\n  `comment_author_email` varchar(100) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `comment_author_url` varchar(200) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `comment_author_IP` varchar(100) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `comment_date` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',\n  `comment_date_gmt` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',\n  `comment_content` text COLLATE utf8mb4_unicode_520_ci NOT NULL,\n  `comment_karma` int NOT NULL DEFAULT '0',\n  `comment_approved` varchar(20) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '1',\n  `comment_agent` varchar(255) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `comment_type` varchar(20) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT 'comment',\n  `comment_parent` bigint unsigned NOT NULL DEFAULT '0',\n  `user_id` bigint unsigned NOT NULL DEFAULT '0',\n  PRIMARY KEY (`comment_ID`),\n  KEY `comment_post_ID` (`comment_post_ID`),\n  KEY `comment_approved_date_gmt` (`comment_approved`,`comment_date_gmt`),\n  KEY `comment_date_gmt` (`comment_date_gmt`),\n  KEY `comment_parent` (`comment_parent`),\n  KEY `comment_author_email` (`comment_author_email`(10))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci",
+        "CREATE TABLE `wp_links` (\n  `link_id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `link_url` varchar(255) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `link_name` varchar(255) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `link_image` varchar(255) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `link_target` varchar(25) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `link_description` varchar(255) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `link_visible` varchar(20) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT 'Y',\n  `link_owner` bigint unsigned NOT NULL DEFAULT '1',\n  `link_rating` int NOT NULL DEFAULT '0',\n  `link_updated` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',\n  `link_rel` varchar(255) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `link_notes` mediumtext COLLATE utf8mb4_unicode_520_ci NOT NULL,\n  `link_rss` varchar(255) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  PRIMARY KEY (`link_id`),\n  KEY `link_visible` (`link_visible`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci",
+        "CREATE TABLE `wp_options` (\n  `option_id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `option_name` varchar(191) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `option_value` longtext COLLATE utf8mb4_unicode_520_ci NOT NULL,\n  `autoload` varchar(20) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT 'yes',\n  PRIMARY KEY (`option_id`),\n  UNIQUE KEY `option_name` (`option_name`),\n  KEY `autoload` (`autoload`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci",
+        "CREATE TABLE `wp_postmeta` (\n  `meta_id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `post_id` bigint unsigned NOT NULL DEFAULT '0',\n  `meta_key` varchar(255) COLLATE utf8mb4_unicode_520_ci DEFAULT NULL,\n  `meta_value` longtext COLLATE utf8mb4_unicode_520_ci,\n  PRIMARY KEY (`meta_id`),\n  KEY `post_id` (`post_id`),\n  KEY `meta_key` (`meta_key`(191))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci",
+        "CREATE TABLE `wp_posts` (\n  `ID` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `post_author` bigint unsigned NOT NULL DEFAULT '0',\n  `post_date` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',\n  `post_date_gmt` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',\n  `post_content` longtext COLLATE utf8mb4_unicode_520_ci NOT NULL,\n  `post_title` text COLLATE utf8mb4_unicode_520_ci NOT NULL,\n  `post_excerpt` text COLLATE utf8mb4_unicode_520_ci NOT NULL,\n  `post_status` varchar(20) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT 'publish',\n  `comment_status` varchar(20) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT 'open',\n  `ping_status` varchar(20) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT 'open',\n  `post_password` varchar(255) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `post_name` varchar(200) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `to_ping` text COLLATE utf8mb4_unicode_520_ci NOT NULL,\n  `pinged` text COLLATE utf8mb4_unicode_520_ci NOT NULL,\n  `post_modified` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',\n  `post_modified_gmt` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',\n  `post_content_filtered` longtext COLLATE utf8mb4_unicode_520_ci NOT NULL,\n  `post_parent` bigint unsigned NOT NULL DEFAULT '0',\n  `guid` varchar(255) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `menu_order` int NOT NULL DEFAULT '0',\n  `post_type` varchar(20) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT 'post',\n  `post_mime_type` varchar(100) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `comment_count` bigint NOT NULL DEFAULT '0',\n  PRIMARY KEY (`ID`),\n  KEY `post_name` (`post_name`(191)),\n  KEY `type_status_date` (`post_type`,`post_status`,`post_date`,`ID`),\n  KEY `post_parent` (`post_parent`),\n  KEY `post_author` (`post_author`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci",
+        "CREATE TABLE `wp_term_relationships` (\n  `object_id` bigint unsigned NOT NULL DEFAULT '0',\n  `term_taxonomy_id` bigint unsigned NOT NULL DEFAULT '0',\n  `term_order` int NOT NULL DEFAULT '0',\n  PRIMARY KEY (`object_id`,`term_taxonomy_id`),\n  KEY `term_taxonomy_id` (`term_taxonomy_id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci",
+        "CREATE TABLE `wp_term_taxonomy` (\n  `term_taxonomy_id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `term_id` bigint unsigned NOT NULL DEFAULT '0',\n  `taxonomy` varchar(32) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `description` longtext COLLATE utf8mb4_unicode_520_ci NOT NULL,\n  `parent` bigint unsigned NOT NULL DEFAULT '0',\n  `count` bigint NOT NULL DEFAULT '0',\n  PRIMARY KEY (`term_taxonomy_id`),\n  UNIQUE KEY `term_id_taxonomy` (`term_id`,`taxonomy`),\n  KEY `taxonomy` (`taxonomy`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci",
+        "CREATE TABLE `wp_termmeta` (\n  `meta_id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `term_id` bigint unsigned NOT NULL DEFAULT '0',\n  `meta_key` varchar(255) COLLATE utf8mb4_unicode_520_ci DEFAULT NULL,\n  `meta_value` longtext COLLATE utf8mb4_unicode_520_ci,\n  PRIMARY KEY (`meta_id`),\n  KEY `term_id` (`term_id`),\n  KEY `meta_key` (`meta_key`(191))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci",
+        "CREATE TABLE `wp_terms` (\n  `term_id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(200) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `slug` varchar(200) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `term_group` bigint NOT NULL DEFAULT '0',\n  PRIMARY KEY (`term_id`),\n  KEY `slug` (`slug`(191)),\n  KEY `name` (`name`(191))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci",
+        "CREATE TABLE `wp_usermeta` (\n  `umeta_id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `user_id` bigint unsigned NOT NULL DEFAULT '0',\n  `meta_key` varchar(255) COLLATE utf8mb4_unicode_520_ci DEFAULT NULL,\n  `meta_value` longtext COLLATE utf8mb4_unicode_520_ci,\n  PRIMARY KEY (`umeta_id`),\n  KEY `user_id` (`user_id`),\n  KEY `meta_key` (`meta_key`(191))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci",
+        "CREATE TABLE `wp_users` (\n  `ID` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `user_login` varchar(60) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `user_pass` varchar(255) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `user_nicename` varchar(50) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `user_email` varchar(100) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `user_url` varchar(100) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `user_registered` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',\n  `user_activation_key` varchar(255) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  `user_status` int NOT NULL DEFAULT '0',\n  `display_name` varchar(250) COLLATE utf8mb4_unicode_520_ci NOT NULL DEFAULT '',\n  PRIMARY KEY (`ID`),\n  KEY `user_login_key` (`user_login`),\n  KEY `user_nicename` (`user_nicename`),\n  KEY `user_email` (`user_email`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci"
+    ],
+    "mode": "NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION",
+    "trace": [
+        [
+            "options",
+            "SHOW FULL COLUMNS FROM `wp_options`"
+        ],
+        [
+            "options",
+            "SELECT option_value FROM wp_options WHERE option_name = 'siteurl' LIMIT 1"
+        ],
+        [
+            "options",
+            "INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('siteurl', 'https:\/\/example.test', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+        ],
+        [
+            "options",
+            "SELECT option_value FROM wp_options WHERE option_name = 'home' LIMIT 1"
+        ],
+        [
+            "options",
+            "INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('home', 'https:\/\/example.test', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+        ],
+        [
+            "options",
+            "SELECT option_value FROM wp_options WHERE option_name = 'blog_charset' LIMIT 1"
+        ],
+        [
+            "options",
+            "SELECT option_value FROM wp_options WHERE option_name = 'blogname' LIMIT 1"
+        ],
+        [
+            "options",
+            "INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('blogname', 'Shop&#039;s journal', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+        ],
+        [
+            "options",
+            "SELECT option_value FROM wp_options WHERE option_name = 'blogdescription' LIMIT 1"
+        ],
+        [
+            "options",
+            "INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('blogdescription', 'News', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+        ],
+        [
+            "options",
+            "SELECT option_value FROM wp_options WHERE option_name = 'posts_per_page' LIMIT 1"
+        ],
+        [
+            "options",
+            "INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('posts_per_page', '10', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+        ],
+        [
+            "options",
+            "SELECT option_value FROM wp_options WHERE option_name = 'timezone_string' LIMIT 1"
+        ],
+        [
+            "options",
+            "INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('timezone_string', 'UTC', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+        ],
+        [
+            "options",
+            "SELECT option_value FROM wp_options WHERE option_name = 'default_category' LIMIT 1"
+        ],
+        [
+            "options",
+            "INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('default_category', '1', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+        ],
+        [
+            "options",
+            "SELECT option_value FROM wp_options WHERE option_name = 'blogdescription' LIMIT 1"
+        ],
+        [
+            "options",
+            "SELECT autoload FROM wp_options WHERE option_name = 'blogdescription' LIMIT 1"
+        ],
+        [
+            "options",
+            "UPDATE `wp_options` SET `option_value` = 'Field notes' WHERE `option_name` = 'blogdescription'"
+        ],
+        [
+            "options",
+            "SELECT autoload FROM wp_options WHERE option_name = 'blogdescription'"
+        ],
+        [
+            "options",
+            "DELETE FROM `wp_options` WHERE `option_name` = 'blogdescription'"
+        ],
+        [
+            "taxonomy",
+            "SELECT  t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND t.name IN ('Field notes') AND tt.parent = '0'\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "taxonomy",
+            "SELECT  t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n\t\t\t WHERE t.slug IN ('field-notes')\n\t\t\t ORDER BY t.term_id ASC\n\t\t\t LIMIT 1"
+        ],
+        [
+            "taxonomy",
+            "SELECT  t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n\t\t\t WHERE t.name IN ('field-notes')\n\t\t\t ORDER BY t.term_id ASC\n\t\t\t LIMIT 1"
+        ],
+        [
+            "taxonomy",
+            "SHOW FULL COLUMNS FROM `wp_terms`"
+        ],
+        [
+            "taxonomy",
+            "INSERT INTO `wp_terms` (`name`, `slug`, `term_group`) VALUES ('Field notes', 'field-notes', 0)"
+        ],
+        [
+            "taxonomy",
+            "SELECT tt.term_taxonomy_id FROM wp_term_taxonomy AS tt INNER JOIN wp_terms AS t ON tt.term_id = t.term_id WHERE tt.taxonomy = 'category' AND t.term_id = 1"
+        ],
+        [
+            "taxonomy",
+            "SHOW FULL COLUMNS FROM `wp_term_taxonomy`"
+        ],
+        [
+            "taxonomy",
+            "INSERT INTO `wp_term_taxonomy` (`term_id`, `taxonomy`, `description`, `parent`, `count`) VALUES (1, 'category', '', 0, 0)"
+        ],
+        [
+            "taxonomy",
+            "SELECT t.term_id, t.slug, tt.term_taxonomy_id, tt.taxonomy FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON ( tt.term_id = t.term_id ) WHERE t.slug = 'field-notes' AND tt.parent = 0 AND tt.taxonomy = 'category' AND t.term_id < 1 AND tt.term_taxonomy_id != 1"
+        ],
+        [
+            "taxonomy",
+            "SELECT autoload FROM wp_options WHERE option_name = 'category_children'"
+        ],
+        [
+            "taxonomy",
+            "SELECT option_value FROM wp_options WHERE option_name = 'category_children' LIMIT 1"
+        ],
+        [
+            "taxonomy",
+            "SELECT  t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n\t\t\t WHERE tt.taxonomy IN ('category')\n\t\t\t ORDER BY t.term_id ASC\n\t\t\t "
+        ],
+        [
+            "taxonomy",
+            "SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (1)"
+        ],
+        [
+            "taxonomy",
+            "SELECT option_value FROM wp_options WHERE option_name = 'category_children' LIMIT 1"
+        ],
+        [
+            "taxonomy",
+            "SELECT option_value FROM wp_options WHERE option_name = 'category_children' LIMIT 1"
+        ],
+        [
+            "taxonomy",
+            "INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('category_children', 'a:0:{}', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+        ],
+        [
+            "taxonomy",
+            "SELECT  t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND t.name IN ('News') AND tt.parent = '0'\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "taxonomy",
+            "SELECT  t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n\t\t\t WHERE t.slug IN ('news')\n\t\t\t ORDER BY t.term_id ASC\n\t\t\t LIMIT 1"
+        ],
+        [
+            "taxonomy",
+            "SELECT  t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n\t\t\t WHERE t.name IN ('news')\n\t\t\t ORDER BY t.term_id ASC\n\t\t\t LIMIT 1"
+        ],
+        [
+            "taxonomy",
+            "INSERT INTO `wp_terms` (`name`, `slug`, `term_group`) VALUES ('News', 'news', 0)"
+        ],
+        [
+            "taxonomy",
+            "SELECT tt.term_taxonomy_id FROM wp_term_taxonomy AS tt INNER JOIN wp_terms AS t ON tt.term_id = t.term_id WHERE tt.taxonomy = 'category' AND t.term_id = 2"
+        ],
+        [
+            "taxonomy",
+            "INSERT INTO `wp_term_taxonomy` (`term_id`, `taxonomy`, `description`, `parent`, `count`) VALUES (2, 'category', '', 0, 0)"
+        ],
+        [
+            "taxonomy",
+            "SELECT t.term_id, t.slug, tt.term_taxonomy_id, tt.taxonomy FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON ( tt.term_id = t.term_id ) WHERE t.slug = 'news' AND tt.parent = 0 AND tt.taxonomy = 'category' AND t.term_id < 2 AND tt.term_taxonomy_id != 2"
+        ],
+        [
+            "taxonomy",
+            "SELECT autoload FROM wp_options WHERE option_name = 'category_children'"
+        ],
+        [
+            "taxonomy",
+            "DELETE FROM `wp_options` WHERE `option_name` = 'category_children'"
+        ],
+        [
+            "taxonomy",
+            "SELECT option_value FROM wp_options WHERE option_name = 'category_children' LIMIT 1"
+        ],
+        [
+            "taxonomy",
+            "SELECT  t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n\t\t\t WHERE tt.taxonomy IN ('category')\n\t\t\t ORDER BY t.term_id ASC\n\t\t\t "
+        ],
+        [
+            "taxonomy",
+            "SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (2)"
+        ],
+        [
+            "taxonomy",
+            "SELECT option_value FROM wp_options WHERE option_name = 'category_children' LIMIT 1"
+        ],
+        [
+            "taxonomy",
+            "SELECT option_value FROM wp_options WHERE option_name = 'category_children' LIMIT 1"
+        ],
+        [
+            "taxonomy",
+            "INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('category_children', 'a:0:{}', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'timezone_string' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'default_comment_status' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'default_ping_status' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT   wp_posts.*\n\t\t\t\t\t FROM wp_posts \n\t\t\t\t\t WHERE 1=1  AND wp_posts.post_name = 'first-sensor' AND wp_posts.ID NOT IN (0) AND wp_posts.post_type IN ('post', 'page', 'attachment') AND ((wp_posts.post_status = 'trash'))\n\t\t\t\t\t \n\t\t\t\t\t ORDER BY wp_posts.post_date DESC\n\t\t\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT post_name FROM wp_posts WHERE post_name = 'first-sensor' AND post_type = 'post' AND ID != 0 LIMIT 1"
+        ],
+        [
+            "post",
+            "SHOW FULL COLUMNS FROM `wp_posts`"
+        ],
+        [
+            "post",
+            "INSERT INTO `wp_posts` (`post_author`, `post_date`, `post_date_gmt`, `post_content`, `post_content_filtered`, `post_title`, `post_excerpt`, `post_status`, `post_type`, `comment_status`, `ping_status`, `post_password`, `post_name`, `to_ping`, `pinged`, `post_modified`, `post_modified_gmt`, `post_parent`, `menu_order`, `post_mime_type`, `guid`) VALUES (0, '2025-02-01 12:00:00', '2025-02-01 12:00:00', 'A site\\'s temperature, \u2116 1', '', 'First sensor', '', 'publish', 'post', '', '', '', 'first-sensor', '', '', '2025-02-01 12:00:00', '2025-02-01 12:00:00', 0, 0, '', '')"
+        ],
+        [
+            "post",
+            "SELECT * FROM wp_posts WHERE ID = 1 LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND tr.object_id IN (1)\n\t\t\t \n\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT  t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND t.term_id IN ( 1 )\n\t\t\t ORDER BY t.term_id ASC\n\t\t\t LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT term_taxonomy_id FROM wp_term_relationships WHERE object_id = 1 AND term_taxonomy_id = 1"
+        ],
+        [
+            "post",
+            "INSERT INTO `wp_term_relationships` (`object_id`, `term_taxonomy_id`) VALUES (1, 1)"
+        ],
+        [
+            "post",
+            "SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 1"
+        ],
+        [
+            "post",
+            "UPDATE `wp_term_taxonomy` SET `count` = 1 WHERE `term_taxonomy_id` = 1"
+        ],
+        [
+            "post",
+            "SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (1)"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'permalink_structure' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'home' LIMIT 1"
+        ],
+        [
+            "post",
+            "UPDATE `wp_posts` SET `guid` = 'https:\/\/example.test\/?p=1' WHERE `ID` = 1"
+        ],
+        [
+            "post",
+            "SELECT * FROM wp_posts WHERE ID = 1 LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND tr.object_id IN (1)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (1)"
+        ],
+        [
+            "post",
+            "SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 1"
+        ],
+        [
+            "post",
+            "UPDATE `wp_term_taxonomy` SET `count` = 1 WHERE `term_taxonomy_id` = 1"
+        ],
+        [
+            "post",
+            "SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (1)"
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('post_tag') AND tr.object_id IN (1)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('post_format') AND tr.object_id IN (1)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT 1 as test FROM wp_posts WHERE post_type = 'post' AND post_status = 'publish' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'wp_calendar_block_has_published_posts' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'wp_calendar_block_has_published_posts' LIMIT 1"
+        ],
+        [
+            "post",
+            "INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('wp_calendar_block_has_published_posts', '1', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'fresh_site' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'fresh_site' LIMIT 1"
+        ],
+        [
+            "post",
+            "INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('fresh_site', '0', 'off') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'default_pingback_flag' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT COUNT(*) FROM wp_postmeta WHERE meta_key = '_encloseme' AND post_id = 1"
+        ],
+        [
+            "post",
+            "SHOW FULL COLUMNS FROM `wp_postmeta`"
+        ],
+        [
+            "post",
+            "INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (1, '_encloseme', '1')"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1"
+        ],
+        [
+            "post",
+            "INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('cron', 'a:2:{i:1798731579;a:1:{s:8:\\\"do_pings\\\";a:1:{s:32:\\\"40cd750bba9870f18aada2478b24840a\\\";a:2:{s:8:\\\"schedule\\\";b:0;s:4:\\\"args\\\";a:0:{}}}}s:7:\\\"version\\\";i:2;}', 'on') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)"
+        ],
+        [
+            "metadata",
+            "INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (1, 'reading', '10')"
+        ],
+        [
+            "metadata",
+            "INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (1, 'station', 'North')"
+        ],
+        [
+            "metadata",
+            "SELECT post_id, meta_key, meta_value FROM wp_postmeta WHERE post_id IN (1) ORDER BY meta_id ASC"
+        ],
+        [
+            "metadata",
+            "SELECT meta_id FROM wp_postmeta WHERE meta_key = 'reading' AND post_id = 1"
+        ],
+        [
+            "metadata",
+            "UPDATE `wp_postmeta` SET `meta_value` = '20' WHERE `post_id` = 1 AND `meta_key` = 'reading'"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'timezone_string' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'default_comment_status' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'default_ping_status' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT   wp_posts.*\n\t\t\t\t\t FROM wp_posts \n\t\t\t\t\t WHERE 1=1  AND wp_posts.post_name = 'outdoor-sensor' AND wp_posts.ID NOT IN (0) AND wp_posts.post_type IN ('post', 'page', 'attachment') AND ((wp_posts.post_status = 'trash'))\n\t\t\t\t\t \n\t\t\t\t\t ORDER BY wp_posts.post_date DESC\n\t\t\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT post_name FROM wp_posts WHERE post_name = 'outdoor-sensor' AND post_type = 'post' AND ID != 0 LIMIT 1"
+        ],
+        [
+            "post",
+            "INSERT INTO `wp_posts` (`post_author`, `post_date`, `post_date_gmt`, `post_content`, `post_content_filtered`, `post_title`, `post_excerpt`, `post_status`, `post_type`, `comment_status`, `ping_status`, `post_password`, `post_name`, `to_ping`, `pinged`, `post_modified`, `post_modified_gmt`, `post_parent`, `menu_order`, `post_mime_type`, `guid`) VALUES (0, '2025-02-02 12:00:00', '2025-02-02 12:00:00', 'A site\\'s temperature, \u2116 2', '', 'Outdoor sensor', '', 'publish', 'post', '', '', '', 'outdoor-sensor', '', '', '2025-02-02 12:00:00', '2025-02-02 12:00:00', 0, 0, '', '')"
+        ],
+        [
+            "post",
+            "SELECT * FROM wp_posts WHERE ID = 2 LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND tr.object_id IN (2)\n\t\t\t \n\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT  t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND t.term_id IN ( 2 )\n\t\t\t ORDER BY t.term_id ASC\n\t\t\t LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT term_taxonomy_id FROM wp_term_relationships WHERE object_id = 2 AND term_taxonomy_id = 2"
+        ],
+        [
+            "post",
+            "INSERT INTO `wp_term_relationships` (`object_id`, `term_taxonomy_id`) VALUES (2, 2)"
+        ],
+        [
+            "post",
+            "SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 2"
+        ],
+        [
+            "post",
+            "UPDATE `wp_term_taxonomy` SET `count` = 1 WHERE `term_taxonomy_id` = 2"
+        ],
+        [
+            "post",
+            "SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (2)"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'permalink_structure' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'home' LIMIT 1"
+        ],
+        [
+            "post",
+            "UPDATE `wp_posts` SET `guid` = 'https:\/\/example.test\/?p=2' WHERE `ID` = 2"
+        ],
+        [
+            "post",
+            "SELECT * FROM wp_posts WHERE ID = 2 LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND tr.object_id IN (2)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (2)"
+        ],
+        [
+            "post",
+            "SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 2"
+        ],
+        [
+            "post",
+            "UPDATE `wp_term_taxonomy` SET `count` = 1 WHERE `term_taxonomy_id` = 2"
+        ],
+        [
+            "post",
+            "SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (2)"
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('post_tag') AND tr.object_id IN (2)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('post_format') AND tr.object_id IN (2)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT 1 as test FROM wp_posts WHERE post_type = 'post' AND post_status = 'publish' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'wp_calendar_block_has_published_posts' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT autoload FROM wp_options WHERE option_name = 'wp_calendar_block_has_published_posts' LIMIT 1"
+        ],
+        [
+            "post",
+            "UPDATE `wp_options` SET `option_value` = '1' WHERE `option_name` = 'wp_calendar_block_has_published_posts'"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'fresh_site' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'default_pingback_flag' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT COUNT(*) FROM wp_postmeta WHERE meta_key = '_encloseme' AND post_id = 2"
+        ],
+        [
+            "post",
+            "INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (2, '_encloseme', '1')"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1"
+        ],
+        [
+            "metadata",
+            "INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (2, 'reading', '11')"
+        ],
+        [
+            "metadata",
+            "INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (2, 'station', 'North')"
+        ],
+        [
+            "metadata",
+            "SELECT post_id, meta_key, meta_value FROM wp_postmeta WHERE post_id IN (2) ORDER BY meta_id ASC"
+        ],
+        [
+            "metadata",
+            "SELECT meta_id FROM wp_postmeta WHERE meta_key = 'reading' AND post_id = 2"
+        ],
+        [
+            "metadata",
+            "UPDATE `wp_postmeta` SET `meta_value` = '21' WHERE `post_id` = 2 AND `meta_key` = 'reading'"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'timezone_string' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'default_comment_status' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'default_ping_status' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT   wp_posts.*\n\t\t\t\t\t FROM wp_posts \n\t\t\t\t\t WHERE 1=1  AND wp_posts.post_name = 'weekly-notes' AND wp_posts.ID NOT IN (0) AND wp_posts.post_type IN ('post', 'page', 'attachment') AND ((wp_posts.post_status = 'trash'))\n\t\t\t\t\t \n\t\t\t\t\t ORDER BY wp_posts.post_date DESC\n\t\t\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT post_name FROM wp_posts WHERE post_name = 'weekly-notes' AND post_type = 'post' AND ID != 0 LIMIT 1"
+        ],
+        [
+            "post",
+            "INSERT INTO `wp_posts` (`post_author`, `post_date`, `post_date_gmt`, `post_content`, `post_content_filtered`, `post_title`, `post_excerpt`, `post_status`, `post_type`, `comment_status`, `ping_status`, `post_password`, `post_name`, `to_ping`, `pinged`, `post_modified`, `post_modified_gmt`, `post_parent`, `menu_order`, `post_mime_type`, `guid`) VALUES (0, '2025-02-03 12:00:00', '2025-02-03 12:00:00', 'A site\\'s temperature, \u2116 3', '', 'Weekly notes', '', 'publish', 'post', '', '', '', 'weekly-notes', '', '', '2025-02-03 12:00:00', '2025-02-03 12:00:00', 0, 0, '', '')"
+        ],
+        [
+            "post",
+            "SELECT * FROM wp_posts WHERE ID = 3 LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND tr.object_id IN (3)\n\t\t\t \n\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT  t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND t.term_id IN ( 1 )\n\t\t\t ORDER BY t.term_id ASC\n\t\t\t LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (1)"
+        ],
+        [
+            "post",
+            "SELECT term_taxonomy_id FROM wp_term_relationships WHERE object_id = 3 AND term_taxonomy_id = 1"
+        ],
+        [
+            "post",
+            "INSERT INTO `wp_term_relationships` (`object_id`, `term_taxonomy_id`) VALUES (3, 1)"
+        ],
+        [
+            "post",
+            "SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 1"
+        ],
+        [
+            "post",
+            "UPDATE `wp_term_taxonomy` SET `count` = 2 WHERE `term_taxonomy_id` = 1"
+        ],
+        [
+            "post",
+            "SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (1)"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'permalink_structure' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'home' LIMIT 1"
+        ],
+        [
+            "post",
+            "UPDATE `wp_posts` SET `guid` = 'https:\/\/example.test\/?p=3' WHERE `ID` = 3"
+        ],
+        [
+            "post",
+            "SELECT * FROM wp_posts WHERE ID = 3 LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND tr.object_id IN (3)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (1)"
+        ],
+        [
+            "post",
+            "SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 1"
+        ],
+        [
+            "post",
+            "UPDATE `wp_term_taxonomy` SET `count` = 2 WHERE `term_taxonomy_id` = 1"
+        ],
+        [
+            "post",
+            "SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (1)"
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('post_tag') AND tr.object_id IN (3)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('post_format') AND tr.object_id IN (3)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT 1 as test FROM wp_posts WHERE post_type = 'post' AND post_status = 'publish' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'wp_calendar_block_has_published_posts' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT autoload FROM wp_options WHERE option_name = 'wp_calendar_block_has_published_posts' LIMIT 1"
+        ],
+        [
+            "post",
+            "UPDATE `wp_options` SET `option_value` = '1' WHERE `option_name` = 'wp_calendar_block_has_published_posts'"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'fresh_site' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'default_pingback_flag' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT COUNT(*) FROM wp_postmeta WHERE meta_key = '_encloseme' AND post_id = 3"
+        ],
+        [
+            "post",
+            "INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (3, '_encloseme', '1')"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1"
+        ],
+        [
+            "metadata",
+            "INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (3, 'reading', '12')"
+        ],
+        [
+            "metadata",
+            "INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (3, 'station', 'North')"
+        ],
+        [
+            "metadata",
+            "SELECT post_id, meta_key, meta_value FROM wp_postmeta WHERE post_id IN (3) ORDER BY meta_id ASC"
+        ],
+        [
+            "metadata",
+            "SELECT meta_id FROM wp_postmeta WHERE meta_key = 'reading' AND post_id = 3"
+        ],
+        [
+            "metadata",
+            "UPDATE `wp_postmeta` SET `meta_value` = '22' WHERE `post_id` = 3 AND `meta_key` = 'reading'"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'use_balanceTags' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'default_comment_status' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'default_ping_status' LIMIT 1"
+        ],
+        [
+            "post",
+            "INSERT INTO `wp_posts` (`post_author`, `post_date`, `post_date_gmt`, `post_content`, `post_content_filtered`, `post_title`, `post_excerpt`, `post_status`, `post_type`, `comment_status`, `ping_status`, `post_password`, `post_name`, `to_ping`, `pinged`, `post_modified`, `post_modified_gmt`, `post_parent`, `menu_order`, `post_mime_type`, `guid`) VALUES (0, '2025-02-04 12:00:00', '0000-00-00 00:00:00', 'A site\\'s temperature, \u2116 4', '', 'Spare sensor', '', 'draft', 'post', '', '', '', '', '', '', '2025-02-04 12:00:00', '0000-00-00 00:00:00', 0, 0, '', '')"
+        ],
+        [
+            "post",
+            "SELECT * FROM wp_posts WHERE ID = 4 LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND tr.object_id IN (4)\n\t\t\t \n\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT  t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND t.term_id IN ( 2 )\n\t\t\t ORDER BY t.term_id ASC\n\t\t\t LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (2)"
+        ],
+        [
+            "post",
+            "SELECT term_taxonomy_id FROM wp_term_relationships WHERE object_id = 4 AND term_taxonomy_id = 2"
+        ],
+        [
+            "post",
+            "INSERT INTO `wp_term_relationships` (`object_id`, `term_taxonomy_id`) VALUES (4, 2)"
+        ],
+        [
+            "post",
+            "SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 2"
+        ],
+        [
+            "post",
+            "UPDATE `wp_term_taxonomy` SET `count` = 1 WHERE `term_taxonomy_id` = 2"
+        ],
+        [
+            "post",
+            "SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (2)"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'permalink_structure' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'home' LIMIT 1"
+        ],
+        [
+            "post",
+            "UPDATE `wp_posts` SET `guid` = 'https:\/\/example.test\/?p=4' WHERE `ID` = 4"
+        ],
+        [
+            "post",
+            "SELECT * FROM wp_posts WHERE ID = 4 LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1"
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND tr.object_id IN (4)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (2)"
+        ],
+        [
+            "post",
+            "SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 2"
+        ],
+        [
+            "post",
+            "UPDATE `wp_term_taxonomy` SET `count` = 1 WHERE `term_taxonomy_id` = 2"
+        ],
+        [
+            "post",
+            "SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (2)"
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('post_tag') AND tr.object_id IN (4)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "post",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('post_format') AND tr.object_id IN (4)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "metadata",
+            "INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (4, 'reading', '13')"
+        ],
+        [
+            "metadata",
+            "INSERT INTO `wp_postmeta` (`post_id`, `meta_key`, `meta_value`) VALUES (4, 'station', 'North')"
+        ],
+        [
+            "metadata",
+            "SELECT post_id, meta_key, meta_value FROM wp_postmeta WHERE post_id IN (4) ORDER BY meta_id ASC"
+        ],
+        [
+            "metadata",
+            "SELECT meta_id FROM wp_postmeta WHERE meta_key = 'reading' AND post_id = 4"
+        ],
+        [
+            "metadata",
+            "UPDATE `wp_postmeta` SET `meta_value` = '23' WHERE `post_id` = 4 AND `meta_key` = 'reading'"
+        ],
+        [
+            "search",
+            "SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1"
+        ],
+        [
+            "search",
+            "SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID\n\t\t\t\t\t FROM wp_posts \n\t\t\t\t\t WHERE 1=1  AND (((wp_posts.post_title LIKE '%sensor%') OR (wp_posts.post_excerpt LIKE '%sensor%') OR (wp_posts.post_content LIKE '%sensor%')))  AND (wp_posts.post_password = '')  AND wp_posts.post_type IN ('post', 'page', 'attachment') AND ((wp_posts.post_status = 'publish'))\n\t\t\t\t\t \n\t\t\t\t\t ORDER BY wp_posts.ID ASC\n\t\t\t\t\t LIMIT 0, 2"
+        ],
+        [
+            "search",
+            "SELECT FOUND_ROWS()"
+        ],
+        [
+            "search",
+            "SELECT post_id, meta_key, meta_value FROM wp_postmeta WHERE post_id IN (1,2) ORDER BY meta_id ASC"
+        ],
+        [
+            "search",
+            "SELECT DISTINCT t.term_id, tr.object_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('category', 'post_tag', 'post_format') AND tr.object_id IN (1, 2)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "search",
+            "SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (1,2)"
+        ],
+        [
+            "search",
+            "SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1"
+        ],
+        [
+            "search",
+            "SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1"
+        ],
+        [
+            "search",
+            "SELECT option_value FROM wp_options WHERE option_name = 'category_children' LIMIT 1"
+        ],
+        [
+            "search",
+            "SELECT  t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND t.term_id IN ( 1 )\n\t\t\t \n\t\t\t "
+        ],
+        [
+            "search",
+            "SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID\n\t\t\t\t\t FROM wp_posts  LEFT JOIN wp_term_relationships ON (wp_posts.ID = wp_term_relationships.object_id)\n\t\t\t\t\t WHERE 1=1  AND ( \n  wp_term_relationships.term_taxonomy_id IN (1)\n) AND wp_posts.post_type = 'post' AND ((wp_posts.post_status = 'publish'))\n\t\t\t\t\t GROUP BY wp_posts.ID\n\t\t\t\t\t ORDER BY wp_posts.ID ASC\n\t\t\t\t\t LIMIT 0, 2"
+        ],
+        [
+            "search",
+            "SELECT FOUND_ROWS()"
+        ],
+        [
+            "search",
+            "SELECT post_id, meta_key, meta_value FROM wp_postmeta WHERE post_id IN (3) ORDER BY meta_id ASC"
+        ],
+        [
+            "search",
+            "SELECT DISTINCT t.term_id, tr.object_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('category', 'post_tag', 'post_format') AND tr.object_id IN (3)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "search",
+            "SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1"
+        ],
+        [
+            "search",
+            "SELECT option_value FROM wp_options WHERE option_name = 'show_on_front' LIMIT 1"
+        ],
+        [
+            "search",
+            "SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1"
+        ],
+        [
+            "search",
+            "SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID\n\t\t\t\t\t FROM wp_posts  INNER JOIN wp_postmeta ON ( wp_posts.ID = wp_postmeta.post_id )\n\t\t\t\t\t WHERE 1=1  AND ( \n  ( wp_postmeta.meta_key = 'reading' AND CAST(wp_postmeta.meta_value AS SIGNED) >= '21' )\n) AND wp_posts.post_type = 'post' AND ((wp_posts.post_status = 'publish'))\n\t\t\t\t\t GROUP BY wp_posts.ID\n\t\t\t\t\t ORDER BY wp_posts.ID ASC\n\t\t\t\t\t LIMIT 0, 2"
+        ],
+        [
+            "search",
+            "SELECT FOUND_ROWS()"
+        ],
+        [
+            "search",
+            "SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1"
+        ],
+        [
+            "search",
+            "SELECT option_value FROM wp_options WHERE option_name = 'show_on_front' LIMIT 1"
+        ],
+        [
+            "search",
+            "SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1"
+        ],
+        [
+            "search",
+            "SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID\n\t\t\t\t\t FROM wp_posts \n\t\t\t\t\t WHERE 1=1  AND wp_posts.ID IN (1,3) AND wp_posts.post_type = 'post' AND ((wp_posts.post_status = 'publish'))\n\t\t\t\t\t \n\t\t\t\t\t ORDER BY wp_posts.ID ASC\n\t\t\t\t\t LIMIT 0, 2"
+        ],
+        [
+            "search",
+            "SELECT FOUND_ROWS()"
+        ],
+        [
+            "search",
+            "SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1"
+        ],
+        [
+            "search",
+            "SELECT option_value FROM wp_options WHERE option_name = 'show_on_front' LIMIT 1"
+        ],
+        [
+            "search",
+            "SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1"
+        ],
+        [
+            "search",
+            "SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID\n\t\t\t\t\t FROM wp_posts \n\t\t\t\t\t WHERE 1=1  AND wp_posts.post_type = 'post' AND ((wp_posts.post_status = 'publish'))\n\t\t\t\t\t \n\t\t\t\t\t ORDER BY wp_posts.ID ASC\n\t\t\t\t\t LIMIT 2, 2"
+        ],
+        [
+            "search",
+            "SELECT FOUND_ROWS()"
+        ],
+        [
+            "search",
+            "SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1"
+        ],
+        [
+            "comments",
+            "SELECT option_value FROM wp_options WHERE option_name = 'timezone_string' LIMIT 1"
+        ],
+        [
+            "comments",
+            "SHOW FULL COLUMNS FROM `wp_comments`"
+        ],
+        [
+            "comments",
+            "INSERT INTO `wp_comments` (`comment_post_ID`, `comment_author_IP`, `comment_author`, `comment_author_email`, `comment_author_url`, `comment_date`, `comment_date_gmt`, `comment_content`, `comment_karma`, `comment_approved`, `comment_agent`, `comment_type`, `comment_parent`, `user_id`) VALUES (1, '', 'Example', '', '', '2025-02-02 12:00:00', '2025-02-02 12:00:00', 'Good', 0, '1', '', 'comment', 0, 0)"
+        ],
+        [
+            "comments",
+            "SELECT COUNT(*) FROM wp_comments WHERE comment_post_ID = 1 AND comment_approved = '1'"
+        ],
+        [
+            "comments",
+            "UPDATE `wp_posts` SET `comment_count` = 1 WHERE `ID` = 1"
+        ],
+        [
+            "comments",
+            "SELECT * FROM wp_comments WHERE comment_ID = 1 LIMIT 1"
+        ],
+        [
+            "comments",
+            "SELECT  wp_comments.comment_ID\n\t\t\t FROM wp_comments \n\t\t\t WHERE ( comment_approved = '1' ) AND comment_post_ID = 1\n\t\t\t \n\t\t\t ORDER BY wp_comments.comment_date_gmt DESC\n\t\t\t "
+        ],
+        [
+            "comments",
+            "SELECT comment_ID FROM wp_comments WHERE comment_parent = 1"
+        ],
+        [
+            "comments",
+            "SELECT meta_id FROM wp_commentmeta WHERE comment_id = 1"
+        ],
+        [
+            "comments",
+            "DELETE FROM `wp_comments` WHERE `comment_ID` = 1"
+        ],
+        [
+            "comments",
+            "SELECT * FROM wp_posts WHERE ID = 1 LIMIT 1"
+        ],
+        [
+            "comments",
+            "SELECT COUNT(*) FROM wp_comments WHERE comment_post_ID = 1 AND comment_approved = '1'"
+        ],
+        [
+            "comments",
+            "UPDATE `wp_posts` SET `comment_count` = 0 WHERE `ID` = 1"
+        ],
+        [
+            "cleanup",
+            "SELECT meta_id FROM wp_postmeta WHERE meta_key = 'station' AND post_id = 2"
+        ],
+        [
+            "cleanup",
+            "DELETE FROM wp_postmeta WHERE meta_id IN( 6 )"
+        ],
+        [
+            "cleanup",
+            "SELECT * FROM wp_posts WHERE ID = 4"
+        ],
+        [
+            "cleanup",
+            "SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1"
+        ],
+        [
+            "cleanup",
+            "SELECT meta_id FROM wp_postmeta WHERE meta_key = '_wp_trash_meta_status' AND post_id = 4"
+        ],
+        [
+            "cleanup",
+            "SELECT meta_id FROM wp_postmeta WHERE meta_key = '_wp_trash_meta_time' AND post_id = 4"
+        ],
+        [
+            "cleanup",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND tr.object_id IN (4)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "cleanup",
+            "SELECT  t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND t.term_id IN ( 2 )\n\t\t\t ORDER BY t.term_id ASC\n\t\t\t LIMIT 1"
+        ],
+        [
+            "cleanup",
+            "DELETE FROM wp_term_relationships WHERE object_id = 4 AND term_taxonomy_id IN ('2')"
+        ],
+        [
+            "cleanup",
+            "SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 2"
+        ],
+        [
+            "cleanup",
+            "UPDATE `wp_term_taxonomy` SET `count` = 1 WHERE `term_taxonomy_id` = 2"
+        ],
+        [
+            "cleanup",
+            "SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (2)"
+        ],
+        [
+            "cleanup",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('post_tag') AND tr.object_id IN (4)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "cleanup",
+            "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('post_format') AND tr.object_id IN (4)\n\t\t\t ORDER BY t.name ASC\n\t\t\t "
+        ],
+        [
+            "cleanup",
+            "SELECT ID FROM wp_posts WHERE post_parent = 4 AND post_type = 'revision'"
+        ],
+        [
+            "cleanup",
+            "UPDATE `wp_posts` SET `post_parent` = 0 WHERE `post_parent` = 4 AND `post_type` = 'attachment'"
+        ],
+        [
+            "cleanup",
+            "SELECT comment_ID FROM wp_comments WHERE comment_post_ID = 4 ORDER BY comment_ID DESC"
+        ],
+        [
+            "cleanup",
+            "SELECT meta_id FROM wp_postmeta WHERE post_id = 4 "
+        ],
+        [
+            "cleanup",
+            "SELECT * FROM wp_postmeta WHERE meta_id = 10"
+        ],
+        [
+            "cleanup",
+            "DELETE FROM `wp_postmeta` WHERE `meta_id` = 10"
+        ],
+        [
+            "cleanup",
+            "SELECT * FROM wp_postmeta WHERE meta_id = 11"
+        ],
+        [
+            "cleanup",
+            "DELETE FROM `wp_postmeta` WHERE `meta_id` = 11"
+        ],
+        [
+            "cleanup",
+            "SELECT option_value FROM wp_options WHERE option_name = 'show_on_front' LIMIT 1"
+        ],
+        [
+            "cleanup",
+            "SELECT option_value FROM wp_options WHERE option_name = 'comments_per_page' LIMIT 1"
+        ],
+        [
+            "cleanup",
+            "SELECT   wp_posts.*\n\t\t\t\t\t FROM wp_posts  INNER JOIN wp_postmeta ON ( wp_posts.ID = wp_postmeta.post_id )\n\t\t\t\t\t WHERE 1=1  AND ( \n  ( wp_postmeta.meta_key = '_menu_item_object_id' AND wp_postmeta.meta_value = '4' )\n) AND wp_posts.post_type = 'nav_menu_item' AND ((wp_posts.post_status <> 'trash' AND wp_posts.post_status <> 'auto-draft'))\n\t\t\t\t\t GROUP BY wp_posts.ID\n\t\t\t\t\t ORDER BY wp_posts.post_date DESC\n\t\t\t\t\t "
+        ],
+        [
+            "cleanup",
+            "SELECT option_value FROM wp_options WHERE option_name = 'sticky_posts' LIMIT 1"
+        ],
+        [
+            "cleanup",
+            "DELETE FROM `wp_posts` WHERE `ID` = 4"
+        ],
+        [
+            "cleanup",
+            "SELECT option_value FROM wp_options WHERE option_name = 'cron' LIMIT 1"
+        ]
+    ]
+}

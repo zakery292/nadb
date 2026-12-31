@@ -1,0 +1,866 @@
+[
+  [
+    {
+      "label": "mode NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION",
+      "sql": "SELECT DISTINCT t.term_id FROM wp_terms AS t ORDER BY t.name ASC",
+      "got": [],
+      "expected": [],
+      "pass": true
+    },
+    {
+      "label": "mode NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION",
+      "sql": "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND tr.object_id IN (1)\n\t\t\t ORDER BY t.name ASC\n\t\t\t ",
+      "got": [],
+      "expected": [],
+      "pass": true
+    },
+    {
+      "label": "mode NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,ONLY_FULL_GROUP_BY",
+      "sql": "SELECT DISTINCT t.term_id FROM wp_terms AS t ORDER BY t.name ASC",
+      "got": 3065,
+      "state": "HY000",
+      "expected": 3065,
+      "pass": true
+    },
+    {
+      "label": "mode NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,ONLY_FULL_GROUP_BY",
+      "sql": "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND tr.object_id IN (1)\n\t\t\t ORDER BY t.name ASC\n\t\t\t ",
+      "got": 3065,
+      "state": "HY000",
+      "expected": 3065,
+      "pass": true
+    },
+    {
+      "label": "write",
+      "sql": "UPDATE wp_options SET option_value='pending' WHERE option_name='test'",
+      "got": 1,
+      "expected": 1,
+      "pass": true
+    },
+    {
+      "label": "own write",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "pending"
+        ]
+      ],
+      "expected": [
+        [
+          "pending"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "other connection before commit",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "start"
+        ]
+      ],
+      "expected": [
+        [
+          "start"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "temporary delete",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [],
+      "expected": [],
+      "pass": true
+    },
+    {
+      "label": "savepoint restored",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "pending"
+        ]
+      ],
+      "expected": [
+        [
+          "pending"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "visible after commit",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "pending"
+        ]
+      ],
+      "expected": [
+        [
+          "pending"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "rollback",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "pending"
+        ]
+      ],
+      "expected": [
+        [
+          "pending"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "snapshot before",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "pending"
+        ]
+      ],
+      "expected": [
+        [
+          "pending"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "repeatable read",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "pending"
+        ]
+      ],
+      "expected": [
+        [
+          "pending"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "fresh read",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "second"
+        ]
+      ],
+      "expected": [
+        [
+          "second"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "duplicate key",
+      "sql": "INSERT INTO wp_options (option_name,option_value) VALUES ('test','start')",
+      "got": 1062,
+      "state": "23000",
+      "expected": 1062,
+      "pass": true
+    },
+    {
+      "label": "after duplicate",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "second"
+        ]
+      ],
+      "expected": [
+        [
+          "second"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "missing column",
+      "sql": "SELECT unknown_field FROM wp_options",
+      "got": 1054,
+      "state": "42S22",
+      "expected": 1054,
+      "pass": true
+    },
+    {
+      "label": "missing table",
+      "sql": "SELECT * FROM absent_table",
+      "got": 1146,
+      "state": "42S02",
+      "expected": 1146,
+      "pass": true
+    },
+    {
+      "label": "invalid SQL",
+      "sql": "SELECT FROM wp_options",
+      "got": 1064,
+      "state": "42000",
+      "expected": 1064,
+      "pass": true
+    },
+    {
+      "label": "after errors",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "second"
+        ]
+      ],
+      "expected": [
+        [
+          "second"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "image order",
+      "sql": "SELECT * FROM oc_product_image WHERE product_id = '28' ORDER BY sort_order ASC",
+      "rows": [
+        [
+          2035,
+          28,
+          "catalog/demo/htc_touch_hd_2.jpg",
+          0
+        ],
+        [
+          2034,
+          28,
+          "catalog/demo/htc_touch_hd_3.jpg",
+          0
+        ]
+      ],
+      "sorted": true,
+      "tieBreak": [
+        [
+          2034,
+          28,
+          "catalog/demo/htc_touch_hd_3.jpg",
+          0
+        ],
+        [
+          2035,
+          28,
+          "catalog/demo/htc_touch_hd_2.jpg",
+          0
+        ]
+      ]
+    },
+    {
+      "label": "image order",
+      "sql": "SELECT * FROM oc_product_image WHERE product_id = '29' ORDER BY sort_order ASC",
+      "rows": [
+        [
+          1988,
+          29,
+          "catalog/demo/palm_treo_pro_3.jpg",
+          0
+        ],
+        [
+          1987,
+          29,
+          "catalog/demo/palm_treo_pro_2.jpg",
+          0
+        ]
+      ],
+      "sorted": true,
+      "tieBreak": [
+        [
+          1987,
+          29,
+          "catalog/demo/palm_treo_pro_2.jpg",
+          0
+        ],
+        [
+          1988,
+          29,
+          "catalog/demo/palm_treo_pro_3.jpg",
+          0
+        ]
+      ]
+    },
+    {
+      "label": "image order",
+      "sql": "SELECT * FROM oc_product_image WHERE product_id = '40' ORDER BY sort_order ASC",
+      "rows": [
+        [
+          1982,
+          40,
+          "catalog/demo/iphone_6.jpg",
+          0
+        ],
+        [
+          1981,
+          40,
+          "catalog/demo/iphone_2.jpg",
+          0
+        ],
+        [
+          1980,
+          40,
+          "catalog/demo/iphone_5.jpg",
+          0
+        ],
+        [
+          1979,
+          40,
+          "catalog/demo/iphone_3.jpg",
+          0
+        ],
+        [
+          1978,
+          40,
+          "catalog/demo/iphone_4.jpg",
+          0
+        ]
+      ],
+      "sorted": true,
+      "tieBreak": [
+        [
+          1978,
+          40,
+          "catalog/demo/iphone_4.jpg",
+          0
+        ],
+        [
+          1979,
+          40,
+          "catalog/demo/iphone_3.jpg",
+          0
+        ],
+        [
+          1980,
+          40,
+          "catalog/demo/iphone_5.jpg",
+          0
+        ],
+        [
+          1981,
+          40,
+          "catalog/demo/iphone_2.jpg",
+          0
+        ],
+        [
+          1982,
+          40,
+          "catalog/demo/iphone_6.jpg",
+          0
+        ]
+      ]
+    },
+    {
+      "label": "image order",
+      "sql": "SELECT * FROM oc_product_image WHERE product_id = '42' ORDER BY sort_order ASC",
+      "rows": [
+        [
+          2317,
+          42,
+          "catalog/demo/canon_logo.jpg",
+          0
+        ],
+        [
+          2316,
+          42,
+          "catalog/demo/hp_1.jpg",
+          0
+        ],
+        [
+          2315,
+          42,
+          "catalog/demo/compaq_presario.jpg",
+          0
+        ],
+        [
+          2314,
+          42,
+          "catalog/demo/canon_eos_5d_1.jpg",
+          0
+        ],
+        [
+          2313,
+          42,
+          "catalog/demo/canon_eos_5d_2.jpg",
+          0
+        ]
+      ],
+      "sorted": true,
+      "tieBreak": [
+        [
+          2313,
+          42,
+          "catalog/demo/canon_eos_5d_2.jpg",
+          0
+        ],
+        [
+          2314,
+          42,
+          "catalog/demo/canon_eos_5d_1.jpg",
+          0
+        ],
+        [
+          2315,
+          42,
+          "catalog/demo/compaq_presario.jpg",
+          0
+        ],
+        [
+          2316,
+          42,
+          "catalog/demo/hp_1.jpg",
+          0
+        ],
+        [
+          2317,
+          42,
+          "catalog/demo/canon_logo.jpg",
+          0
+        ]
+      ]
+    }
+  ],
+  [
+    {
+      "label": "mode NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION",
+      "sql": "SELECT DISTINCT t.term_id FROM wp_terms AS t ORDER BY t.name ASC",
+      "got": [],
+      "expected": [],
+      "pass": true
+    },
+    {
+      "label": "mode NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION",
+      "sql": "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND tr.object_id IN (1)\n\t\t\t ORDER BY t.name ASC\n\t\t\t ",
+      "got": [],
+      "expected": [],
+      "pass": true
+    },
+    {
+      "label": "mode NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,ONLY_FULL_GROUP_BY",
+      "sql": "SELECT DISTINCT t.term_id FROM wp_terms AS t ORDER BY t.name ASC",
+      "got": 3065,
+      "state": "HY000",
+      "expected": 3065,
+      "pass": true
+    },
+    {
+      "label": "mode NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,ONLY_FULL_GROUP_BY",
+      "sql": "SELECT DISTINCT t.term_id\n\t\t\t FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n\t\t\t WHERE tt.taxonomy IN ('category') AND tr.object_id IN (1)\n\t\t\t ORDER BY t.name ASC\n\t\t\t ",
+      "got": 3065,
+      "state": "HY000",
+      "expected": 3065,
+      "pass": true
+    },
+    {
+      "label": "write",
+      "sql": "UPDATE wp_options SET option_value='pending' WHERE option_name='test'",
+      "got": 1,
+      "expected": 1,
+      "pass": true
+    },
+    {
+      "label": "own write",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "pending"
+        ]
+      ],
+      "expected": [
+        [
+          "pending"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "other connection before commit",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "start"
+        ]
+      ],
+      "expected": [
+        [
+          "start"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "temporary delete",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [],
+      "expected": [],
+      "pass": true
+    },
+    {
+      "label": "savepoint restored",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "pending"
+        ]
+      ],
+      "expected": [
+        [
+          "pending"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "visible after commit",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "pending"
+        ]
+      ],
+      "expected": [
+        [
+          "pending"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "rollback",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "pending"
+        ]
+      ],
+      "expected": [
+        [
+          "pending"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "snapshot before",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "pending"
+        ]
+      ],
+      "expected": [
+        [
+          "pending"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "repeatable read",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "pending"
+        ]
+      ],
+      "expected": [
+        [
+          "pending"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "fresh read",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "second"
+        ]
+      ],
+      "expected": [
+        [
+          "second"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "duplicate key",
+      "sql": "INSERT INTO wp_options (option_name,option_value) VALUES ('test','start')",
+      "got": 1062,
+      "state": "23000",
+      "expected": 1062,
+      "pass": true
+    },
+    {
+      "label": "after duplicate",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "second"
+        ]
+      ],
+      "expected": [
+        [
+          "second"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "missing column",
+      "sql": "SELECT unknown_field FROM wp_options",
+      "got": 1054,
+      "state": "42S22",
+      "expected": 1054,
+      "pass": true
+    },
+    {
+      "label": "missing table",
+      "sql": "SELECT * FROM absent_table",
+      "got": 1146,
+      "state": "42S02",
+      "expected": 1146,
+      "pass": true
+    },
+    {
+      "label": "invalid SQL",
+      "sql": "SELECT FROM wp_options",
+      "got": 1054,
+      "state": "42S22",
+      "expected": 1064,
+      "pass": false
+    },
+    {
+      "label": "after errors",
+      "sql": "SELECT option_value FROM wp_options WHERE option_name='test'",
+      "got": [
+        [
+          "second"
+        ]
+      ],
+      "expected": [
+        [
+          "second"
+        ]
+      ],
+      "pass": true
+    },
+    {
+      "label": "image order",
+      "sql": "SELECT * FROM oc_product_image WHERE product_id = '28' ORDER BY sort_order ASC",
+      "rows": [
+        [
+          2034,
+          28,
+          "catalog/demo/htc_touch_hd_3.jpg",
+          0
+        ],
+        [
+          2035,
+          28,
+          "catalog/demo/htc_touch_hd_2.jpg",
+          0
+        ]
+      ],
+      "sorted": true,
+      "tieBreak": [
+        [
+          2034,
+          28,
+          "catalog/demo/htc_touch_hd_3.jpg",
+          0
+        ],
+        [
+          2035,
+          28,
+          "catalog/demo/htc_touch_hd_2.jpg",
+          0
+        ]
+      ]
+    },
+    {
+      "label": "image order",
+      "sql": "SELECT * FROM oc_product_image WHERE product_id = '29' ORDER BY sort_order ASC",
+      "rows": [
+        [
+          1987,
+          29,
+          "catalog/demo/palm_treo_pro_2.jpg",
+          0
+        ],
+        [
+          1988,
+          29,
+          "catalog/demo/palm_treo_pro_3.jpg",
+          0
+        ]
+      ],
+      "sorted": true,
+      "tieBreak": [
+        [
+          1987,
+          29,
+          "catalog/demo/palm_treo_pro_2.jpg",
+          0
+        ],
+        [
+          1988,
+          29,
+          "catalog/demo/palm_treo_pro_3.jpg",
+          0
+        ]
+      ]
+    },
+    {
+      "label": "image order",
+      "sql": "SELECT * FROM oc_product_image WHERE product_id = '40' ORDER BY sort_order ASC",
+      "rows": [
+        [
+          1978,
+          40,
+          "catalog/demo/iphone_4.jpg",
+          0
+        ],
+        [
+          1979,
+          40,
+          "catalog/demo/iphone_3.jpg",
+          0
+        ],
+        [
+          1980,
+          40,
+          "catalog/demo/iphone_5.jpg",
+          0
+        ],
+        [
+          1981,
+          40,
+          "catalog/demo/iphone_2.jpg",
+          0
+        ],
+        [
+          1982,
+          40,
+          "catalog/demo/iphone_6.jpg",
+          0
+        ]
+      ],
+      "sorted": true,
+      "tieBreak": [
+        [
+          1978,
+          40,
+          "catalog/demo/iphone_4.jpg",
+          0
+        ],
+        [
+          1979,
+          40,
+          "catalog/demo/iphone_3.jpg",
+          0
+        ],
+        [
+          1980,
+          40,
+          "catalog/demo/iphone_5.jpg",
+          0
+        ],
+        [
+          1981,
+          40,
+          "catalog/demo/iphone_2.jpg",
+          0
+        ],
+        [
+          1982,
+          40,
+          "catalog/demo/iphone_6.jpg",
+          0
+        ]
+      ]
+    },
+    {
+      "label": "image order",
+      "sql": "SELECT * FROM oc_product_image WHERE product_id = '42' ORDER BY sort_order ASC",
+      "rows": [
+        [
+          2313,
+          42,
+          "catalog/demo/canon_eos_5d_2.jpg",
+          0
+        ],
+        [
+          2314,
+          42,
+          "catalog/demo/canon_eos_5d_1.jpg",
+          0
+        ],
+        [
+          2315,
+          42,
+          "catalog/demo/compaq_presario.jpg",
+          0
+        ],
+        [
+          2316,
+          42,
+          "catalog/demo/hp_1.jpg",
+          0
+        ],
+        [
+          2317,
+          42,
+          "catalog/demo/canon_logo.jpg",
+          0
+        ]
+      ],
+      "sorted": true,
+      "tieBreak": [
+        [
+          2313,
+          42,
+          "catalog/demo/canon_eos_5d_2.jpg",
+          0
+        ],
+        [
+          2314,
+          42,
+          "catalog/demo/canon_eos_5d_1.jpg",
+          0
+        ],
+        [
+          2315,
+          42,
+          "catalog/demo/compaq_presario.jpg",
+          0
+        ],
+        [
+          2316,
+          42,
+          "catalog/demo/hp_1.jpg",
+          0
+        ],
+        [
+          2317,
+          42,
+          "catalog/demo/canon_logo.jpg",
+          0
+        ]
+      ]
+    }
+  ]
+]

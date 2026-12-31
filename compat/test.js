@@ -197,6 +197,39 @@ test('what is excused has a receipt that says so', () => {
   }
 });
 
+// The version we are measured by is written down once, in mysql-versions.json. A page that names another
+// one is out of date, unless it is here with the reason. What was measured keeps the version it was measured on.
+test('README and docs name no other MySQL than the target', () => {
+  const root = path.join(__dirname, '..'), target = require('./mysql-versions.json')[0].version;
+  const older = {
+    'README.md': ['MySQL 5.6.51, the oldest one tried', 'MySQL 5.7.44, 8.0.46, 8.4.13 | Yes'], // dumps that load
+    'compat/README.md': ['8.4.13 and 8.0.46 are a', 'made beside MySQL 8.0 and is', 'beside 8.0.46, 158,531'], // the scoreboard, and a measurement
+    'docs/06-access-control.md': ['on MySQL 8.0.45, `crates/nadb/src/hosts.rs`'], // measured
+    'docs/08-sql-and-restore.md': ['dumps of mysqldump 8.0.46', 'each from MySQL 5.6, 5.7 and 8.4'], // dumps tried
+    'docs/10-mysql-protocol.md': ['MySQL 8.4 beside it'], // measured
+    'docs/11-backup.md': ['mysqldump 8.0.46 dumps nothing'], // a fault of that version
+    'docs/known-faults.md': ['nadb answers as MySQL 8.0.46 did'], // measured
+    'docs/ROADMAP.md': ['on nadb and on MySQL 8.0, and', 'binds tighter, as MySQL 8.0.31', 'as on MySQL 8.0; a second run'], // measured, and since when MySQL has it
+  };
+  const named = /(?:MySQL|mysqldump)(?:'s)?\s+(\d+\.\d+(?:\.\d+)?)(?! s\b)|(?<!TiDB )\b([89]\.\d+\.\d+)\b/g;
+  const pages = ['README.md', 'compat/README.md', ...fs.readdirSync(path.join(root, 'docs')).filter(f => f.endsWith('.md')).map(f => 'docs/' + f)];
+  const wrong = [];
+  let seen = 0;
+  for (const page of pages) {
+    let text = fs.readFileSync(path.join(root, page), 'utf8');
+    for (const known of older[page] || []) {
+      if (!text.includes(known)) wrong.push(`${page}: "${known}" is no longer there, take it out of this list`);
+      text = text.replace(known, known.replace(/\d/g, '_'));
+    }
+    for (const m of text.matchAll(named)) {
+      if ((m[1] || m[2]) === target) seen++;
+      else wrong.push(`${page}:${text.slice(0, m.index).split('\n').length}: ${m[0]}, the target is ${target}`);
+    }
+  }
+  assert.deepEqual(wrong, []);
+  assert.ok(seen, 'no page names the target');
+});
+
 test('a claim that the answers do not bear out is noticed', () => {
   const says = (one, nadb, mysql) => faults(one, { nadb, mysql }).out.length > 0;
   assert.equal(says({ claim: 'same' }, ['1', '2'], ['1', '2']), false);
@@ -1240,4 +1273,38 @@ test('the headline is whole or says that it was not measured', () => {
   assert.deepEqual(headline([of('0/2', 0), of('1/2', 3)], 2, 'abcdef0123', 'D'), { good: false, text: '2,000 queries, 3 wrong · D · abcdef0' });
   for (const some of [[of('0/2', 0)], [of('0/2', 0), of('0/2', 0)], []]) assert.match(JSON.stringify(headline(some, 2, 'abc', 'D')), /false.*not measured/);
   assert.match(svg({ good: false, text: 'x' }), /#b42318/);
+});
+
+test('same answers counts allowed results and rounds down even one short of perfect', () => {
+  const { counts, badge } = require('./same-answers');
+  const report = { parts: [{ part: 'a', statements: 500, new: 1 }, { part: 'b', statements: 501, new: 0 }],
+    new: [{}], open: { fault: { count: 8 } }, known: { allowed: { count: 10 } } };
+  const measured = counts(report, ['b', 'a']);
+  assert.deepEqual(measured, { same: 992, total: 1001 });
+  assert.match(badge(measured), /99\.1 % of 1,001 random statements/);
+  assert.match(badge({ same: 99999, total: 100000 }), /99\.9 %/);
+  assert.match(badge({ same: 1, total: 1 }), /100\.0 %/);
+  for (const [same, color] of [[89, '#b42318'], [90, '#bc4c00'], [95, '#b78900'], [99, '#1a7f37']])
+    assert.ok(badge({ same, total: 100 }).includes(color));
+});
+
+test('an unfinished comparison or a missing or repeated part gives no figure', () => {
+  const { counts, badge } = require('./same-answers');
+  const a = { part: 'a', statements: 100, new: 0 }, b = { ...a, part: 'b' };
+  const full = { parts: [a, b], new: [], open: {} };
+  for (const patch of [{ incomplete: true }, { parts: [a] }, { parts: [a, a] }, { parts: [a, { ...b, statements: 0 }] },
+    { parts: [a, { ...b, part: 'c' }] }, { new: [{}] }, { open: { missing: {} } }, { open: null }])
+    assert.match(badge(counts({ ...full, ...patch }, ['a', 'b'])), /not measured/);
+  assert.match(badge(), /not measured/);
+});
+
+test('a part that stops during setup is incomplete even when it counted statements', async t => {
+  const { Server } = require('./lib/server');
+  t.mock.method(Server.prototype, 'open', async function () { return this; });
+  t.mock.method(Server.prototype, 'ask', async function () {
+    return this.name === 'nadb' ? { error: 1105 } : { done: 'ok' };
+  });
+  const tally = await require('./lib/run').runPart(require('./parts/dates'), { db: 'sample', seed: '1', seconds: 1 });
+  assert.ok(tally.statements > 0);
+  assert.strictEqual(tally.incomplete, true);
 });

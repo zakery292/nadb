@@ -200,6 +200,7 @@ impl Fast {
         }
         let mut best: Option<Fast> = None;
         for (index, parts, unique) in std::iter::once((None, &t.pk, true)).chain(t.seen().map(|(i, ix)| (Some(i), &ix.parts, ix.unique))) {
+            if !sources[j].hints[0].allows(index) { continue; }
             let mut got = Vec::new();
             let (mut spaces, mut down) = (false, false);
             for p in parts {
@@ -379,6 +380,13 @@ pub(super) struct Step {
     ask: Cell<usize>,
     turned: Cell<bool>,
     spare: OnceCell<Option<Arc<Buffer>>>,
+}
+
+#[cfg(test)]
+impl Step {
+    pub(super) fn fast_index(&self) -> Option<Option<usize>> {
+        self.fast.as_ref().map(|f| f.index)
+    }
 }
 
 /// A WHERE condition can be checked as soon as every table it reads is
@@ -881,7 +889,7 @@ impl Buffer {
         let conds = &step.conds;
         let own: Vec<Expr> = every.unwrap_or(conds).iter().filter(|c| reads(c).is_some_and(|r| r.iter().all(|&x| x == j))).cloned().collect();
         let alone: Row = vec![None; sources.len()];
-        let plan = plan_for(&sources[j], j, &own, sources, &alone, ctx);
+        let plan = plan_for_cost(&sources[j], j, &own, sources, &alone, rd, ctx);
         // The rows before it narrow it further than its own conditions do.
         if by_index.is_some_and(|p| plan.as_ref().is_none_or(|q| p.score > q.score)) {
             return None;
@@ -1143,7 +1151,7 @@ impl<'b> Joins<'b> {
             step.probed.set(step.probed.get() + 1);
         }
         let settled = matches!((&key, step.agreed.get()), (Some(Key::Bytes(_)), Some(true)));
-        let plan = if settled && !(first && j > 0 && step.probed.get() == 2) { None } else if j == 0 { plan_worth(src, j, &step.conds, sources, row, self.rd, ctx) } else { plan_for(src, j, &step.conds, sources, row, ctx) };
+        let plan = if settled && !(first && j > 0 && step.probed.get() == 2) { None } else if j == 0 { plan_worth(src, j, &step.conds, sources, row, self.rd, ctx) } else { plan_for_cost(src, j, &step.conds, sources, row, self.rd, ctx) };
         // (No one key: one for each arm of an OR?)
         let any = match &plan {
             None if j == 0 && self.from.is_none_or(|f| f.ordered.is_none()) => anyof::plan(src, j, &step.conds, sources, row, self.rd, ctx),
@@ -1414,7 +1422,7 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
     let mut conds = Vec::new();
     sources[..movable(sources)].iter().filter_map(|s| s.on.as_ref()).for_each(|on| conjuncts(on, &mut conds));
     conds.extend(filter.iter().cloned());
-    let plan = |j: usize, ctx: &mut Ctx| plan_for(&sources[j], j, &own(j, &conds, sources), sources, &none, ctx);
+    let plan = |j: usize, ctx: &mut Ctx| plan_for_cost(&sources[j], j, &own(j, &conds, sources), sources, &none, rd, ctx);
     // (A key that finds nearly every row is not used in the end: as none.)
     let bare = plan_worth(&sources[0], 0, &own(0, &conds, sources), sources, &none, rd, ctx).is_none();
     // Does the written order multiply tables that nothing ties to those before?
@@ -1470,7 +1478,8 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
     let by_col = conditions(0, &mine, &s, &none, ctx);
     let cols: Vec<(usize, bool)> = cols.iter().map(|((_, c), desc)| (*c, *desc)).collect();
     // (`filtered` false: rows it refuses count against `most`.)
-    let Some((p, back)) = ordered_plan(&s[0].def, &by_col, &cols, false, plan_from(&s[0].def, &by_col).as_ref(), rd) else { return false };
+    let usual = plan_from_allowed(&s[0].def, &by_col, |i| s[0].hints[0].allows(i));
+    let Some((p, back)) = ordered_plan(&s[0].def, &by_col, &cols, false, usual.as_ref(), rd, &s[0].hints[1]) else { return false };
     let most = (*want).saturating_mul(50).min(10 * TRY as u64).max(TRY as u64) as usize;
     let from = From0 { ordered: Some((p, back, *want)), most, read: Cell::new(0) };
     if attempt(&order, &s, &f, &from, rd, ctx, &mut |r| emit(Some(r), true)) {

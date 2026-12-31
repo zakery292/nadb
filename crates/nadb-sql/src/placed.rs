@@ -9,7 +9,7 @@ use crate::query::tables_of_stmt;
 /// Does it name a table without its database, or need one in another way?
 /// (MySQL's 1046 when none is chosen.)
 pub fn needs_database(st: &Stmt) -> bool {
-    let bare = |n: &String| !n.contains('.');
+    let bare = |n: &String| n.starts_with('\u{2}') || !n.contains('.');
     let of = |t: &TableRef| t.db.is_none();
     let own = match st {
         Stmt::CreateTable(c) => bare(&c.name) || c.like.as_ref().is_some_and(bare),
@@ -39,7 +39,7 @@ pub fn needs_database(st: &Stmt) -> bool {
 /// that it reads and writes. What makes, changes or drops a table finds out
 /// when it runs.
 pub fn must_be_there<'a>(st: &'a Stmt, db: &'a str) -> Vec<(&'a str, &'a str)> {
-    let full = |n: &'a str| n.split_once('.').unwrap_or((db, n));
+    let full = |n: &'a str| n.strip_prefix('\u{2}').map(|n| (db, n)).unwrap_or_else(|| n.split_once('.').unwrap_or((db, n)));
     let mut out: Vec<_> = match st {
         Stmt::Show(Show::Explain { stmt, .. }) => return must_be_there(stmt, db),
         Stmt::Insert(i) => vec![full(&i.table)],
@@ -78,5 +78,14 @@ mod tests {
             ("SELECT * FROM information_schema.tables", ""), ("WITH RECURSIVE q AS (SELECT 1 a UNION ALL SELECT a + 1 FROM q WHERE a < 3) SELECT * FROM q", "")] {
             assert_eq!(of(q), want, "{}", q);
         }
+    }
+
+    #[test]
+    fn a_dot_inside_one_quoted_name_still_needs_a_default_database() {
+        assert!(needs_database(&read("CREATE TABLE `archive.users` (id INT)")));
+        assert!(needs_database(&read("INSERT INTO `archive.users` VALUES (1)")));
+        assert!(!needs_database(&read("CREATE TABLE `archive`.`users` (id INT)")));
+        let st = read("INSERT INTO `archive.users` VALUES (1)");
+        assert_eq!(must_be_there(&st, "app"), vec![("app", "archive.users")]);
     }
 }

@@ -359,7 +359,7 @@ pub(super) fn joins(sources: &Sources, filter: &[Expr], steps: &[Step], tried: O
         let rounds = if j == 0 { 1 } else { SAMPLES.len() };
         let rows: Vec<Row> = (0..rounds).map(|r| sample_row(sources, j, r)).collect();
         // (A sample that gives NULL says nothing of the others.)
-        let plans: Vec<(&Row, Option<super::Plan>)> = rows.iter().map(|r| (r, super::plan_for(src, j, conds, sources, r, ctx).filter(|p| j > 0 || targets.is_some() || !super::too_wide(&src.def, p, rd)))).filter(|(_, p)| p.as_ref().is_none_or(|p| p.score.0 != usize::MAX)).collect();
+        let plans: Vec<(&Row, Option<super::Plan>)> = rows.iter().map(|r| (r, super::plan_for_cost(src, j, conds, sources, r, rd, ctx).filter(|p| j > 0 || targets.is_some() || src.hints[0].force || !super::too_wide(&src.def, p, rd)))).filter(|(_, p)| p.as_ref().is_none_or(|p| p.score.0 != usize::MAX)).collect();
         let same = |a: &Option<super::Plan>, b: &Option<super::Plan>| a.as_ref().map(|p| (p.index, p.score, p.ranges.len())) == b.as_ref().map(|p| (p.index, p.score, p.ranges.len()));
         let mut unique = false;
         let mut l;
@@ -567,6 +567,7 @@ fn possible(sources: &Sources, j: usize, conds: &[Expr], row: &Row, ctx: &mut Ct
     let by_col = conditions(j, conds, sources, row, ctx);
     let mut out = Vec::new();
     for (i, name, _) in keys(t) {
+        if !sources[j].hints[0].allows(i) { continue; }
         let mut only = TableDef { indexes: i.map(|i| t.indexes[i].clone()).into_iter().collect(), ..(**t).clone() };
         if i.is_some() {
             only.pk.clear();
@@ -996,6 +997,34 @@ mod tests {
             let told = short(&db, sql);
             assert!(told[0].contains(key), "{}: {:?}", sql, told);
         }
+    }
+
+    #[test]
+    fn index_hints_restrict_possible_and_chosen_keys_in_every_read_path() {
+        let db = setup();
+        let plan = |sql: &str| tell(&db, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let first = |sql: &str| plan(sql).remove(0);
+        let forced = first("SELECT id FROM a FORCE INDEX (kx) WHERE x=1 AND id=1");
+        assert_eq!((&forced[5][..], &forced[6][..]), ("kx", "kx"));
+        let empty = first("SELECT id FROM a USE INDEX () WHERE x=1");
+        assert_eq!((&empty[5][..], &empty[6][..]), ("-", "-"));
+        let ignored = first("SELECT id FROM a IGNORE INDEX (PRIMARY) WHERE x=1 AND id=1");
+        assert_eq!((&ignored[5][..], &ignored[6][..]), ("kx", "kx"));
+        assert!(tell(&db, "SELECT id FROM a FORCE INDEX (k) WHERE x=1").unwrap_err().contains("doesn't exist"));
+        let abbreviated = first("SELECT id FROM a FORCE INDEX (PRIM) WHERE id=1");
+        assert_eq!((&abbreviated[5][..], &abbreviated[6][..]), ("PRIMARY", "PRIMARY"));
+        let scoped = first("SELECT id FROM a FORCE INDEX FOR JOIN (kx) FORCE INDEX FOR ORDER BY (ks) WHERE x=1 ORDER BY id LIMIT 2");
+        assert_eq!((&scoped[5][..], &scoped[6][..]), ("kx", "kx"));
+        assert!(scoped[11].contains("filesort"));
+        let merged = first("SELECT id FROM a FORCE INDEX (kx,ku,PRIMARY) WHERE x=1 OR u=4 OR id=3");
+        assert_eq!(merged[4], "index_merge");
+        assert_eq!(merged[6], "kx,ku,PRIMARY");
+        let update = first("UPDATE a FORCE INDEX (kx) SET y=1 WHERE x=1");
+        assert_eq!((&update[5][..], &update[6][..]), ("kx", "kx"));
+        let delete = first("DELETE a FROM a FORCE INDEX (kx) WHERE x=1");
+        assert_eq!((&delete[5][..], &delete[6][..]), ("kx", "kx"));
+        let grouped = first("SELECT x, MIN(d) FROM a IGNORE INDEX FOR GROUP BY (kx) GROUP BY x");
+        assert!(!grouped[11].contains("Using index for group-by"));
     }
 
     /// A number written as a text finds the key that the number finds.

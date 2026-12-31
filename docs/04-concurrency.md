@@ -7,7 +7,7 @@ Status: built in a different form: transactions have MySQL's isolation levels, R
 | Problem | What fixes it | Where it lives in nadb |
 |---|---|---|
 | **Availability**: a node dies, leaves or restarts | Replication: the log is copied to other nodes, a node catches up from the log, and the Peacekeeper fails over | The replication core (docs 02, 03). Built and simulated. |
-| **Concurrency**: many clients writing at once on one node | The storage engine's locking design | The engine (this doc). Not built yet. |
+| **Concurrency**: many clients writing at once on one node | The storage engine's locking design | The engine (this doc). Built, see the status above. |
 
 Catching up on the log solves the first problem, not the second. A database could replicate perfectly and still allow only one writer at a time. To beat SQLite on concurrency we must build the engine differently, not only replicate it.
 
@@ -26,9 +26,9 @@ Catching up on the log solves the first problem, not the second. A database coul
 3. **Group commit**: one replication round trip and one fsync cover every transaction that committed in that window, so throughput grows with load instead of being capped at one write per fsync.
 4. **Replicas apply the log in order.** Each entry is already the result of a resolved transaction, so applying it is mechanical. No conflict is possible there.
 
-**Foreign keys are always on.** They are checked in the engine at write time on the Peacekeeper, as InnoDB does. There is no pragma and no per-connection switch. Types are strict.
+**Foreign keys are on by default.** They are checked at write time on the Peacekeeper, as InnoDB does. As in MySQL, `SET FOREIGN_KEY_CHECKS = 0` turns them off for one connection (doc 10). Types are strict unless `sql_mode` says otherwise.
 
-**The trade we keep:** all writes for one group go through its Peacekeeper. On one machine that is the same limit as any single-primary database (MySQL, Postgres), and it removes multi-writer conflicts entirely. Read capacity scales with replicas (doc 02 §4). Write capacity scales by placing different databases in different groups (doc 03).
+**The trade we keep:** all writes for one group go through its Peacekeeper. On one machine that is the same limit as any single-primary database (MySQL, Postgres), and it removes multi-writer conflicts entirely. Read capacity is to scale with replicas (doc 02 §4, not built: reads go to the Peacekeeper too). Write capacity scales by placing different databases in different groups (doc 03).
 
 ## 4. Where SQLite still wins
 

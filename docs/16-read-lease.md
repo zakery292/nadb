@@ -178,7 +178,7 @@ A voter is proven old once it has answered an Append of this term on its
 present link without the mark. It is proven new once marked. Otherwise it is
 unknown: fail closed. With fewer than majority − 1 voters that are not proven
 old, reads go on as before the lease. They are as safe as before, no more:
-the counter `nadb_reads_unproven`, one log line per term. Only during a
+one log line per term says so. Only during a
 rolling upgrade.
 
 - A new Peacekeeper whose only reachable voters run an older version can

@@ -257,11 +257,15 @@ pub fn create_table_now(cat: &Catalog, t: &TableDef, rd: &dyn crate::catalog::Re
 fn create_table_of(cat: &Catalog, t: &TableDef) -> String {
     let kept = cat.create_sql.get(&t.name).cloned().unwrap_or_default();
     let text = declaration(cat, t).and_then(|ct| written(t, &ct));
-    let same = |s: &String| match crate::parse_script(s).ok().and_then(|mut l| l.pop()).map(|p| p.stmt) {
-        Some(Stmt::CreateTable(ct)) => TableDef::new(&ct, t.id, &t.name).is_ok_and(|d| plain(&d) == plain(t)),
-        _ => false,
-    };
-    text.filter(same).unwrap_or(kept)
+    let db = t.name.split_once('.').map_or("", |(db, _)| db);
+    let same = |s: &String| crate::ddl::qualify_refs(s, db, false).ok()
+        .and_then(|sql| crate::parse_script(&sql).ok())
+        .and_then(|mut l| l.pop()).is_some_and(|p| match p.stmt {
+            Stmt::CreateTable(ct) => TableDef::new(&ct, t.id, &t.name).is_ok_and(|d| plain(&d) == plain(t)),
+            _ => false,
+        });
+    let sql = text.filter(same).unwrap_or(kept);
+    crate::ddl::shown_refs(&sql, db).unwrap_or(sql)
 }
 
 /// The table without what is only another way to write the same.

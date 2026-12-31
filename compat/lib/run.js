@@ -193,7 +193,7 @@ async function runPart(part, opt) {
         if (write(sql)) {
           await inspect([target(sql)], both, (look, x, y) => tally.read(`${sql}; ${look}`, look, x, y, `${round}.0`, random('setup', look)));
         }
-        if (!good) return; // no use going on without the tables
+        if (!good) { tally.incomplete = true; return; } // no use going on without the tables
       }
       for (let i = 0; i < part.perRound && (opt.at ? i <= opt.at[1] : Date.now() < end); i++) {
         const r = random(opt.seed, part.name, round, i);
@@ -230,7 +230,7 @@ async function runPart(part, opt) {
           });
           if (!same) break;
         }
-        if (a.error === 'no answer' && ++lost >= 3) return;
+        if (a.error === 'no answer' && ++lost >= 3) { tally.incomplete = true; return; }
         if (a.error && q.ends) break;
         if (!good && q.after) break; // the tables are no longer the same: next round
       }

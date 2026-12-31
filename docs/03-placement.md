@@ -46,8 +46,8 @@ A node can play a different role in different groups. For example, a US node can
 
 | Group `uk` (UK data) | Role |
 |---|---|
-| `.205` | data |
-| `.206` | data |
+| UK node A | data |
+| UK node B | data |
 | US node | witness (votes, no rows) |
 
 | Group `us` (US partner data) | Role |

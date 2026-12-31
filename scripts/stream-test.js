@@ -1,6 +1,7 @@
 // node scripts/stream-test.js SERVER LOOPBACK FIRST_PORT [SECOND_SERVER [--mixed]]
 // --tls exercises timed writes to encrypted client links. --timers runs
 // stalled clients and long computations. See long-read-test.py for slow delivery.
+// --serializable-only stops after the dependent-write COMMIT proof.
 // --mixed expects a buffered answer when only one server supports streams.
 // Requires the same mysql2 installation as who-served-test.js. Starts
 // disposable data nodes and a witness if SECOND_SERVER is supplied.
@@ -236,6 +237,18 @@ async function main(){
   await b.query('UPDATE s.t SET b=40 WHERE id=2');
   await assert.rejects(a.query('COMMIT'));
   console.log('own changes, concurrent serializable conflict');
+  // The value read decides a later write. If that read becomes stale, the
+  // dependent write must not commit even though it changes a different row.
+  const priorB=(await b.query('SELECT b FROM s.t WHERE id=1'))[0][0].b;
+  await a.query('SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; START TRANSACTION');
+  const seen=(await a.query('SELECT b FROM s.t WHERE id=2'))[0][0].b;
+  await b.query('UPDATE s.t SET b=b+1 WHERE id=2');
+  await a.query('UPDATE s.t SET b=? WHERE id=1',[seen+1]);
+  await assert.rejects(a.query('COMMIT'),e=>e.errno===1213);
+  assert.equal((await b.query('SELECT b FROM s.t WHERE id=1'))[0][0].b,priorB);
+  await b.query('UPDATE s.t SET b=? WHERE id=2',[seen]);
+  console.log('dependent serializable write refused at COMMIT');
+  if(process.argv.includes('--serializable-only')) return;
   await late(a);
   if(mixed) return;
   await ordered(a,b);

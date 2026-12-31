@@ -61,24 +61,22 @@ A strict `UPDATE` or `DELETE` with a value its date or time column cannot take i
 | Difficult statements on dates, times and ordinary columns | Tested | nadb before (`23450f3`) | nadb 0.1.1 |
 |---|---:|---:|---:|
 | DELETE, values in the SQL | 28,830 | 3,387 | **243** |
-| DELETE, prepared | 26,646 | 1,982 | 1,982 (not repaired yet) |
+| DELETE, prepared | 26,646 | 1,982 | 1,982 (repaired in 0.1.2, above) |
 | A second set, values the repair was not made from, default mode | 48,048 | 5,902 | **1,008** |
 | The second set without strict mode | 48,048 | 2,166 | 2,166 (not changed) |
 
 Measured on one machine on 30 December 2026.
 
-**The check in this repository** (`compat/not-worse.txt`, 26,214 strict DELETEs): 5,224 unlike MySQL before, 2,862 now; 2,362 better, none
-worse. Of the 2,862, 374 take too many rows, 514 too few, 144 are refused and 1,830 run where MySQL refuses. All parts of the check
+**The check in this repository** (`compat/not-worse.txt`, 26,214 strict DELETEs): 5,224 unlike MySQL before, 2,862 with 0.1.1; 2,362 better, none
+worse. (0.1.3: 2,805.) Of the 2,862, 374 take too many rows, 514 too few, 144 are refused and 1,830 run where MySQL refuses. All parts of the check
 on GitHub's machines: [runs of `check`](https://github.com/zakery292/nadb/actions/workflows/check.yml).
 
 **Known to be worse than before:** 8 statements of the first set and 12 of the second are refused where MySQL runs them, all because the
 column has an index; without the index MySQL refuses them too.
 
-**Next:** the same rule for prepared statements.
-
 ## How we got here
 
-All against MySQL 9.7.4 by `check.yml`; 195,648 difficult DELETEs. 0.1.0 (`e9e6f71`) had 39,228 unlike MySQL
+Up to 0.1.1. All against MySQL 9.7.4 by `check.yml`; 195,648 difficult DELETEs. 0.1.0 (`e9e6f71`) had 39,228 unlike MySQL
 ([baseline](https://github.com/zakery292/nadb/actions/runs/52656776513)).
 
 | Commit | What it is for | DELETEs unlike MySQL | Test | In main |

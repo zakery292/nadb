@@ -1,6 +1,6 @@
 # Once a night, and by hand after a batch of changes: the whole test suite, simulated clusters and a comparison
 # with MySQL, on GitHub's own machines, for anybody to read.
-# What this does NOT run: Jepsen, kills of real nodes, planted bugs, the long random comparison (compat/, scripts/).
+# What this does NOT run: Jepsen, kills of real nodes, planted bugs.
 name: Nightly cluster tests
 
 on:
@@ -46,6 +46,8 @@ jobs:
 
   # Three nodes and the MySQL that nadb is measured by (compat/mysql-versions.json), asked the same.
   beside-mysql:
+    outputs:
+      counts: ${{ steps.answers.outputs.counts }}
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
@@ -53,7 +55,8 @@ jobs:
       MYSQL_USER: root
       NADB_CLUSTER: 0=D@127.0.0.1:21000:21010,1=D@127.0.0.1:21001:21011,2=W@127.0.0.1:21002:21012
     steps:
-      - name: The source of this commit
+      - &source
+        name: The source of this commit
         run: |
           git init -q .
           git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
@@ -88,6 +91,16 @@ jobs:
           mysql_tzinfo_to_sql /usr/share/zoneinfo 2> /dev/null | mysql -h127.0.0.1 -uroot mysql
           target/release/nadb zones
 
+      - name: Same answers on random statements
+        id: answers
+        run: |
+          code=0
+          timeout 15m node compat/compare.js 127.0.0.1:21020 127.0.0.1:3306 --db badge1 --seed 1 --json compare.json || code=$?
+          case "$code" in
+            0|1|3) node compat/same-answers.js compare.json >> "$GITHUB_OUTPUT" ;;
+            *) echo "::warning::Comparison unfinished (exit $code)" ;;
+          esac
+
       - name: Receipts, a report
         continue-on-error: true
         run: node compat/receipts.js 127.0.0.1:21020 127.0.0.1:3306
@@ -109,3 +122,21 @@ jobs:
         run: |
           node compat/bank.js 127.0.0.1:21020,127.0.0.1:21021
           node compat/bank.js 127.0.0.1:3306
+
+  publish-same-answers:
+    needs: beside-mysql
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - *source
+      - name: Publish only the same-answers badge
+        env:
+          COUNTS: ${{ needs.beside-mysql.outputs.counts }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p results
+          node compat/same-answers.js > results/same-answers.svg
+          scripts/publish-results.sh results same-answers.svg

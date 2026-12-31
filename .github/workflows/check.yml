@@ -83,7 +83,8 @@ jobs:
         if: always()
         with: { name: 'public-${{ matrix.part }}', path: public.txt, retention-days: 30 }
 
-  # The headline of README.md. A branch of its own, `results`, holds nothing but this picture, so that main stays as people wrote it.
+  # The headline of README.md. The results branch also holds framework badges;
+  # the publisher updates this file without replacing those results.
   headline:
     needs: public
     if: always() && github.ref == 'refs/heads/main'
@@ -100,9 +101,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p results; node compat/headline.js "$GITHUB_SHA" results/public-suite.svg 8 $(ls got/*/public.txt) | tee -a "$GITHUB_STEP_SUMMARY"
-          cd results; git init -q -b results .; git add public-suite.svg
-          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -q -m "Public suite on $GITHUB_SHA"
-          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push -q --force "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" results
+          scripts/publish-results.sh results public-suite.svg
 
   # A report, it fails nothing: made-up queries. Twenty parts of not-worse.js on ten machines, the kept DELETEs and
   # ONEOF on one each.
