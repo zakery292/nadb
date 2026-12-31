@@ -158,6 +158,15 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
 
 ## Limits
 
+- **Many clients on few CPUs with a slow disk (0.1.3).** Three things made statements wait for each other, found
+  with 400 users on 2 CPUs, where most requests failed in the end:
+  - *Long reads stood behind one that waited for the disk.* On 2 CPUs one long read at a time may compute, and it
+    kept its place while it waited. Being repaired.
+  - *At most 16 reads run at once,* and the rest, short ones too, wait for one of them to end. The log of slow
+    statements does not say so: it shows a long time with few blocks and no wait for the disk. Being repaired.
+  - *`USE INDEX`, `FORCE INDEX` and `IGNORE INDEX` are read and checked, but not followed,* and with several indexes to
+    choose from nadb may take one that finds far more rows than another would (it keeps no statistics). `EXPLAIN` shows
+    which one it takes. Being repaired.
 - **The listeners for clients, HTTP and MySQL and the answer threads are not watched:** if an error ends one of them, the node goes on without it.
 - **Damage to the last write, together with a power cut, is not seen.** A node that finds its log
   damaged (a flipped bit, a piece missing or in the wrong place) refuses to start, so that it cannot
