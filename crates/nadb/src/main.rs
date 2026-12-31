@@ -53,6 +53,7 @@
 
 mod cluster;
 mod conf;
+mod copies;
 mod codec;
 mod fetch;
 mod json;
@@ -715,6 +716,9 @@ fn status(c: &[Member]) {
             if let Some(w) = field(r, "waits").filter(|w| !w.is_empty() && !notes.iter().any(|n| n == w)) {
                 notes.push(w.to_string());
             }
+            if let Some(w) = field(r, "one_copy_says").filter(|w| !w.is_empty()) {
+                notes.push(w.to_string());
+            }
             let n = |k| field(r, k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
             if let Some(error) = field(r, "went_on_error").filter(|e| !e.is_empty()) {
                 notes.push(format!("node {}: {error}", m.id));
@@ -741,6 +745,11 @@ fn status(c: &[Member]) {
                 // (An upgrade restarts the next node only once this is gone.)
                 let lag = match field(&r, "votes_in_ms").and_then(|v| v.parse::<u64>().ok()) {
                     Some(ms) if ms > 0 => format!("{}  (votes in {:.1} s)", lag, ms as f64 / 1000.0),
+                    _ => lag,
+                };
+                let lag = match () {
+                    _ if f("kind") == "data" && c.iter().filter(|m| m.kind == nadb_core::NodeKind::Data).count() == 1 => format!("{lag}  (one copy)"),
+                    _ if f("role") == "peacekeeper" && f("one_copy") == "null" => format!("{lag}  (not known yet if there are two copies)"),
                     _ => lag,
                 };
                 println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}{}", m.id, f("kind"), f("role"), f("term"), f("last"), f("flushed"), f("commit"), f("applied"), f("tables"), m.client_addr(), lag);

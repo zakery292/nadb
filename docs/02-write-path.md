@@ -1,6 +1,6 @@
 # 02 — The write path: buffer, Peacekeeper, durability levels
 
-Status: built, except leases, reads from followers, voter priority and membership changes. Status of the work: `ROADMAP.md`. Agreed with the owner: the buffer design plus corrections 1–6 (conversation 2026-12-26).
+Status: built, the read lease too (doc 16), except reads from followers, voter priority and membership changes. Status of the work: `ROADMAP.md`. Agreed with the owner: the buffer design plus corrections 1–6 (conversation 2026-12-26).
 
 ## 1. Shape
 
@@ -22,23 +22,23 @@ Rules:
 - **The order never changes.** `--instant` skips the *wait*, not the queue: it waits until everything up to and including its position is flushed on a majority. One fsync covers every entry queued behind it (group commit), so this stays cheap under load.
 - **Two crashes can precede the confirmation.** In a group of three, one node can be down when a second receives the write in memory and sends its reply. If the second crashes before flushing it, the reply can still reach the Peacekeeper. The client can then hear success with only one copy left. If the two restart and elect a Peacekeeper without that copy, the write can be lost. This exceeds the one-failure guarantee of `default`. Use `instant` to wait for a majority on disk.
 - **No silent downgrade.** If a majority cannot be reached, default and `--instant` writes stall and then fail with a clear error. They never quietly become `fast` (flaw L1 in doc 01).
-- **Degraded mode.** In a group with two data nodes and a witness, one data node can be down or behind while the other and the witness form a majority. The witness stores no rows. Both `default` and `instant` can confirm a write with just **one data copy**. The data node flushes it to disk before confirming it. A power cut leaves that copy on disk. Erasing that disk before the other data node catches up loses the write, even at `instant`. Every write reports which state it committed in.
+- **Degraded mode.** In a group with two data nodes and a witness, one data node can be down or behind while the other and the witness form a majority. The witness stores no rows. Both `default` and `instant` can confirm a write with just **one data copy**. The data node flushes it to disk before confirming it. A power cut leaves that copy on disk. Erasing that disk before the other data node catches up loses the write, even at `instant`. Nothing is blocked and the SQL client is not told, but the operator is: once the second copy has been missing for 5 s, the Peacekeeper's log and `nadb status` say since when there is only one copy, which node is away (or that the leading node's own disk hangs) and what to do, and the metric `nadb_one_copy` is 1. That ends when the other data node has everything on disk and has kept up for 5 s, not when it is merely back. After a change of Peacekeeper the new one finds this out for itself; if it cannot know when it began, it says "or earlier". `nadb_writes_confirmed_one_copy_total` counts the writes. (`crates/nadb/src/copies.rs`)
 - For SQL the level is the server's: `nadb serve --durability instant`, the same on every node. (Not built: `SET nadb_durability` for one connection or statement.)
 
 ## 3. Peacekeeper election (correction 4)
 
 - Only a majority of voters can elect a Peacekeeper. Each election increases the **term**.
 - Every entry and every message carries the term, so a node refuses anything from an older term. An old Peacekeeper cut off by a network split can still *accept* writes into its buffer, but it can never get them acknowledged by a majority, so no client is ever told "success" for them, and they are thrown away when it rejoins.
-- **Lease.** The Peacekeeper holds a time-limited lease, renewed by majority heartbeats. It stops serving fresh reads the moment the lease could have expired. Leases use monotonic clocks plus a margin for clock drift (tested in T1 and T3).
-- Voters can have a **priority**, so the Peacekeeper role prefers nodes close to the writers. This is placement, not regions: the operator sets it.
+- **Lease** (built, doc 16). The Peacekeeper holds a time-limited lease, renewed by the answers of a majority. Once it could have expired, a read waits for a round to a majority. Leases use a clock that goes on in a suspend, plus a margin for clock drift (tested in T1 and T3).
+- (Not built.) Voters can have a **priority**, so the Peacekeeper role prefers nodes close to the writers. This is placement, not regions: the operator sets it.
 
 ## 4. Reads (correction 6)
 
 - A read on the Peacekeeper sees everything confirmed: the engine plus any confirmed buffer entries not yet applied.
-- A read on another node can ask for **fresh** (forwarded to the Peacekeeper, or a read-index check), **at-least-position** (wait until this node has applied the position the session last wrote; read-your-writes), or **bounded-stale** (local, at most N ms behind).
+- (Not built: today every read goes to the Peacekeeper.) A read on another node can ask for **fresh** (forwarded to the Peacekeeper, or a read-index check), **at-least-position** (wait until this node has applied the position the session last wrote; read-your-writes), or **bounded-stale** (local, at most N ms behind).
 - A node that executes statements itself must have applied every CREATE, ALTER, DROP and RENAME that was confirmed anywhere, not only those made through its own port. (Statements run on the Peacekeeper today; where a node uses its own copy of the tables, to type the parameters of a prepared statement, it asks for the index first: `10-mysql-protocol.md`, "Parameters".)
 - **What was read can be taken back as little, or as much, as what was written.** At `default` a read sees what a majority has in memory. If the power of all nodes goes at once, the last of it can be gone, and it may have been read, confirmed or not. At `instant` that must not happen, but today a plain `SELECT` can see a row a moment before a majority has it on disk, and before its writer is told; writes and `SELECT ... FOR UPDATE` wait. (MySQL does the same without its binary log.) `docs/ROADMAP.md`, R10.
-- Each commit returns its position to the session, so read-your-writes works across nodes with no extra setup.
+- (Not built, as reads on other nodes.) Each commit returns its position to the session, so read-your-writes works across nodes with no extra setup.
 
 ## 5. Recovery
 

@@ -1,6 +1,6 @@
 # 09 — Network, encryption and node roles
 
-Status: design, not built except the cluster key and TLS (§1) and §7 item 3. Status of the work: `ROADMAP.md`. The owner's question: two local nodes and one on a
+Status: design, not built except the cluster key and TLS (§1), §4a, §7 item 3 and "A node that says nothing". Status of the work: `ROADMAP.md`. The owner's question: two local nodes and one on a
 VPS (offsite backup and storage), and the same in the cloud: do we build
 tunnels between them, is data encrypted in flight?
 

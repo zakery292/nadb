@@ -234,6 +234,9 @@ pub struct Session {
 }
 
 pub fn qualify(s: &Session, name: &str) -> String {
+    if let Some(name) = name.strip_prefix('\u{2}') {
+        return format!("{}.{}", s.database, name);
+    }
     if name.contains('.') {
         name.to_string()
     } else {
@@ -531,6 +534,18 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
                 return Err(format!("table {} already exists", name));
             }
             let id = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
+            let mut stored = crate::alter::unmarked(sql.trim()).into_owned();
+            let normalized_ct = if ct.foreign_keys.is_empty() {
+                None
+            } else {
+                let db = name.split_once('.').map_or("", |(db, _)| db);
+                stored = crate::ddl::qualify_refs(&stored, db, false)?;
+                match crate::parse_script(&stored).map_err(|e| e.to_string())?.remove(0).stmt {
+                    Stmt::CreateTable(ct) => Some(ct),
+                    _ => return Err("CREATE TABLE with qualified foreign keys did not read back".into()),
+                }
+            };
+            let ct = normalized_ct.as_ref().unwrap_or(ct);
             names_once(ct)?;
             crate::catalog::check_column_exprs(ct)?;
             let (def, fk_sql) = as_made(ct, id, &name)?; // validate before writing
@@ -545,7 +560,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
                 crate::fk::check_create(cat, &def)?;
             }
             let mut v = id.to_be_bytes().to_vec();
-            v.extend_from_slice(fk_sql.as_deref().unwrap_or(&crate::alter::unmarked(sql.trim())).as_bytes());
+            v.extend_from_slice(fk_sql.as_deref().unwrap_or(&stored).as_bytes());
             batch.put(catalog_table_key(&name), v);
             batch.put(catalog_next_id_key(), (id + 1).to_le_bytes().to_vec());
             if !ct.temporary {
@@ -2295,7 +2310,7 @@ mod tests {
         assert!(Catalog::load(&db).unwrap().get("app.s").is_some());
         // Foreign keys follow a renamed parent, and a renamed child keeps its parent.
         run(&db, "RENAME TABLE p TO p2").unwrap();
-        assert!(sql_of("app.c").contains("REFERENCES `p2`"), "{}", sql_of("app.c"));
+        assert!(sql_of("app.c").contains("REFERENCES `app`.`p2`"), "{}", sql_of("app.c"));
         assert!(run(&db, "INSERT INTO c VALUES (11, 3)").is_err());
         run(&db, "INSERT INTO c VALUES (11, 2)").unwrap();
         run(&db, "ALTER TABLE c RENAME TO c2").unwrap();
@@ -3979,6 +3994,26 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(ask("SELECT (SELECT SUM(c.g) FROM d LIMIT 1) FROM c", false).unwrap(), ["4"]);
         assert_eq!(ask("SELECT name, (SELECT SUM(c.g) FROM d LIMIT 1) FROM c", true).unwrap(), ["a,4"]);
         assert_eq!(ask("SELECT name, COUNT(*) FROM c", true).unwrap(), ["a,3"]);
+        // DISTINCT ordered by what is not selected, as WordPress reads its terms
+        // (benchmark B): refused with the mode; without it the first row of the
+        // doubles decides. What MySQL 9.7.4 gave for
+        // this table; with other keys it may take another of the doubles.
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, n VARCHAR(9))").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,1,9,'z'),(2,2,5,'m'),(3,1,1,'a'),(4,3,4,'k'),(5,2,7,'y'),(6,NULL,3,'c'),(7,NULL,8,'x')").unwrap();
+        for (sql, rows) in [
+            ("SELECT DISTINCT a FROM t ORDER BY b", &["NULL", "3", "2", "1"][..]),
+            ("SELECT DISTINCT a FROM t ORDER BY b DESC", &["1", "2", "3", "NULL"]),
+            ("SELECT DISTINCT a FROM t ORDER BY n LIMIT 2", &["NULL", "3"]),
+            ("SELECT DISTINCT a, b > 4 FROM t ORDER BY b + id DESC", &["NULL,1", "1,1", "NULL,0", "3,0", "2,1", "1,0"]),
+            ("SELECT DISTINCT a FROM t GROUP BY a, b ORDER BY b", &["NULL", "3", "2", "1"]),
+            ("SELECT DISTINCT t.a FROM t JOIN t u ON u.id = t.id ORDER BY u.b", &["NULL", "3", "2", "1"]),
+            ("SELECT DISTINCT t.a, u.a FROM t JOIN t u ON u.id = t.id WHERE u.id IN (1, 2, 3) ORDER BY t.n", &["2,2", "1,1"]),
+            ("SELECT * FROM (SELECT DISTINCT a FROM t ORDER BY b LIMIT 3) q", &["NULL", "3", "2"]),
+        ] {
+            assert_eq!(ask(sql, true).unwrap(), rows, "{sql}");
+            assert!(ask(sql, false).unwrap_err().ends_with("this is incompatible with DISTINCT"), "{sql}");
+        }
+        assert!(ask("SELECT DISTINCT a FROM t ORDER BY nope", true).unwrap_err().starts_with("Unknown column 'nope'"));
         assert_eq!(ask("SELECT (SELECT SUM(c.id) OVER () FROM d LIMIT 1) FROM c ORDER BY 1", false).unwrap().len(), 3);
     }
 

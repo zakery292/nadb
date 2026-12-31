@@ -36,7 +36,7 @@ pub fn run(op: Upkeep, tables: &[TableRef], cat: &Catalog, rd: &dyn Reader, ctx:
                     continue;
                 }
                 // Can it be read at all? (What it reads may have gone.)
-                let quoted = name.split('.').map(|p| format!("`{}`", p.replace('`', "``"))).collect::<Vec<_>>().join(".");
+                let quoted = crate::ddl::quoted(&name);
                 let read = crate::parse_script(&format!("SELECT * FROM {} LIMIT 0", quoted)).map_err(|e| e.msg).and_then(|mut p| match p.remove(0).stmt {
                     crate::ast::Stmt::Select(sel) => crate::query::select(&sel, cat, rd, ctx, s).map(|_| ()),
                     _ => Ok(()),
@@ -109,7 +109,7 @@ pub fn holds_spaces(t: &TableDef, row: &[u8]) -> bool {
 
 /// What the log and CHECK TABLE say of them.
 pub fn spaces_told(t: &TableDef, rows: u64) -> String {
-    let name = t.name.split('.').map(|p| format!("`{}`", p.replace('`', "``"))).collect::<Vec<_>>().join(".");
+    let name = crate::ddl::quoted(&t.name);
     format!("{} rows hold CHAR, ENUM or SET values with spaces at the end, written by an older version of nadb: ALTER TABLE {} FORCE writes them again as MySQL has them", rows, name)
 }
 

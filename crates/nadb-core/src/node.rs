@@ -414,6 +414,11 @@ impl Node {
     pub fn peer_progress(&self) -> Vec<(NodeId, Index, Index)> {
         self.peers.iter().map(|(id, p)| (*id, p.match_received, p.match_flushed)).collect()
     }
+    /// Peacekeeper only: the other data nodes, what each has on disk, and when
+    /// it last confirmed anything in this term (0: it came without files).
+    pub fn data_copies(&self) -> Vec<(NodeId, Index, Micros)> {
+        self.peers.iter().filter(|(id, _)| self.kind_of(**id) == NodeKind::Data).map(|(id, p)| (*id, p.match_flushed, p.last_heard)).collect()
+    }
     pub fn members(&self) -> &[(NodeId, NodeKind)] {
         &self.members
     }

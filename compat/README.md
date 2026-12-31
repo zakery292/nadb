@@ -1,11 +1,11 @@
 # compat: nadb next to MySQL
 
-Each of these takes a nadb and a MySQL (8.0) and measures; none guesses.
+Each of these takes a nadb and a MySQL ([which one](#which-mysql)) and measures; none guesses.
 `npm install` here first (Node 20 or later).
 
 | | |
 |---|---|
-| `node compare.js NADB MYSQL` | Random and fixed statements on both, every answer side by side. About a minute and a half |
+| `node compare.js NADB MYSQL` | Random and fixed statements on both, every answer side by side. About six minutes on two processors. [It does not end green today](#comparejs) |
 | `node check.js NADB --against MYSQL` | A list: what drivers do, and the features of MySQL. About ten seconds |
 | `node bank.js NADB[,NADB...]` | Money moved between accounts by many connections, checked against a ledger; one run that has to go wrong |
 | `node receipts.js NADB MYSQL` | What an ordinary application can meet when it moves from MySQL, asked on both: one table in [receipts](receipts/README.md) |
@@ -101,6 +101,10 @@ Where the target's answer depends on how it is asked: [inconsistent.md](inconsis
 `parts/` makes the statements, `fixed/*.sql` are written by hand. All tables
 and rows are made up. `node compare.js --list` shows the parts and the known
 differences; `--help` shows the options.
+
+**It is a tool for finding differences, not a gate, and it ends with 1 today.** Its list of known differences was made beside MySQL 8.0 and is
+behind. 0.1.3 on 31 December 2026: beside 9.7.4, 195,001 statements, 556 differences in no list and 1,648 of known faults; beside 8.0.46, 158,531
+statements, 246 in no list and 1,270 of known faults. Some of those beside 9.7.4 are changes between the two versions of MySQL.
 
 The driver returns BIGINT and DECIMAL as strings in text and prepared
 answers. The comparison keeps their digits. Whole numbers and text have

@@ -679,7 +679,7 @@ impl<'c> Check<'c> {
     /// database, not the session's.)
     fn parents(&self, db: &str, keys: &[ForeignKey]) -> R {
         keys.iter().try_for_each(|fk| {
-            let t = fk.ref_table.split_once('.').unwrap_or((db, &fk.ref_table));
+            let t = crate::ddl::ref_parts(&fk.ref_table, db);
             self.write("REFERENCES", t, Some(fk.ref_columns.iter().map(|c| c.as_str())))
         })
     }

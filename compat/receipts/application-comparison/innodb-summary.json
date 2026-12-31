@@ -1,0 +1,57 @@
+{
+  "opencart": {
+    "total": 113,
+    "operations": {
+      "SELECT": 84,
+      "UPDATE": 7,
+      "DELETE": 12,
+      "INSERT": 10
+    },
+    "outcomes": {
+      "match": 113
+    },
+    "target_checks": 29,
+    "errors": {},
+    "state_differences": 0,
+    "checked_tables": 25,
+    "repeat_differences": 0,
+    "SELECT": {
+      "samples": 420,
+      "mysql": [
+        1.998,
+        5.873,
+        10.936
+      ],
+      "nadb": [
+        3.062,
+        11.275,
+        19.544
+      ]
+    },
+    "write": {
+      "samples": 145,
+      "mysql": [
+        2.675,
+        7.106,
+        9.349
+      ],
+      "nadb": [
+        2.867,
+        7.469,
+        11.507
+      ]
+    }
+  },
+  "controls": {
+    "transaction_assertions": [
+      10,
+      10
+    ],
+    "same_errors": [
+      "duplicate key",
+      "missing column",
+      "missing table"
+    ],
+    "image_tiebreaker": true
+  }
+}

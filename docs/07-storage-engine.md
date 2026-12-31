@@ -113,13 +113,14 @@ yielding the newest version ≤ at per key, skipping tombstones. Ordered by
 key, so prefix and range queries (and later, indexes) come from the same code.
 
 The server reads at its applied index. A read at the Peacekeeper's applied
-index sees every committed write it has applied (doc 02 §6, reads see the
-buffer once leases exist).
+index sees every committed write it has applied; that it still leads is proven
+for each read (doc 16).
 
 ## 5. Crash safety
 
 - A table is visible only once the manifest names it, and the manifest is
-  replaced atomically. A crash mid-flush leaves a stray file, deleted on open.
+  replaced atomically. A crash mid-flush leaves a stray file, put
+  in `store/unnamed` on open and deleted after the next checkpoint (doc 02 §5).
 - On open: read the manifest, check every named table's footer checksum,
   rebuild the memtable by replaying log entries **above the checkpoint**.
 - The log can therefore be cut below the checkpoint (log compaction, §6).
@@ -130,7 +131,7 @@ buffer once leases exist).
   log again, so a table with such a write would keep it, and hide the new one.
 - The GC horizon never passes the checkpoint: a store that is behind its own
   horizon could not be read after a cut.
-- On open, the directory is synced before a stray file is deleted. After a
+- On open, the directory is synced before a stray file is moved. After a
   killed process the new MANIFEST may be in the kernel's memory only.
 
 ## 6. Log compaction and snapshots (stage 2, built)
