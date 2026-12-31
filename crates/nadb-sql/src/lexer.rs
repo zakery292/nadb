@@ -35,6 +35,26 @@ const SYMS: [&str; 33] = [
     "->>", "<=>", "->", "<>", "!=", ">=", "<=", "||", "|\u{1}", "&&", "<<", ">>", ":=", "(", ")", ",", ";", ".", "=", ">", "<", "+", "-", "*", "/", "%", "^", "&", "|", "~", "!", "{", "}",
 ];
 
+/// Bytes before the SQL in an executable comment, or None for an
+/// ordinary comment or a future version. MySQL takes five digits, or
+/// six when followed by whitespace. A shorter number is itself SQL.
+pub fn executable(b: &[u8]) -> Option<usize> {
+    let body = b.strip_prefix(b"/*!")?;
+    // Private marker emitted by SHOW CREATE for a nullable column
+    // after DROP DEFAULT. Dumps must retain its meaning on restore.
+    if body.starts_with(b"99999 NO DEFAULT */") {
+        return Some(8);
+    }
+    let digits = body.iter().take(6).take_while(|c| c.is_ascii_digit()).count();
+    if digits < 5 {
+        return Some(3);
+    }
+    let n = if digits == 6 && body.get(6).is_some_and(u8::is_ascii_whitespace) { 6 } else { 5 };
+    let wanted = body[..n].iter().fold(0u32, |v, &c| v * 10 + u32::from(c - b'0'));
+    let ours = crate::query::SERVER_VERSION.split(['.', '-']).take(3).fold(0u32, |v, part| v * 100 + part.parse::<u32>().unwrap());
+    (wanted <= ours).then_some(3 + n)
+}
+
 pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
     let mut out = Vec::new();
     lex(src, usize::MAX, &mut out)?;

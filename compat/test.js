@@ -241,6 +241,12 @@ test('no page promises something for a version that is done', () => {
   assert.deepEqual(stalePromises('Status: being built for 0.1.5. In 0.1.4 it is refused.', '0.1.4'), []);
 });
 
+test('the greeting and SQL server version follow the MySQL target', () => {
+  const target = require('./mysql-versions.json').find(v => v.role === 'target');
+  const declared = pageOf('crates/nadb-sql/src/query.rs').match(/pub const SERVER_VERSION: &str = "([^"]+)";/);
+  assert.equal(declared[1], target.version + '-nadb');
+});
+
 // The version we are measured by is written down once, in mysql-versions.json. A page that names another
 // one is out of date, unless it is here with the reason. What was measured keeps the version it was measured on.
 test('README and docs name no other MySQL than the target', () => {
@@ -252,8 +258,8 @@ test('README and docs name no other MySQL than the target', () => {
     'docs/08-sql-and-restore.md': ['dumps of mysqldump 8.0.46', 'each from MySQL 5.6, 5.7 and 8.4'], // dumps tried
     'docs/10-mysql-protocol.md': ['MySQL 8.4 beside it'], // measured
     'docs/11-backup.md': ['mysqldump 8.0.46 dumps nothing'], // a fault of that version
-    'docs/known-faults.md': ['nadb answers as MySQL 8.0.46 did', 'names itself `8.0.36-nadb`'], // measured, and what VERSION() says
-    'docs/ROADMAP.md': ['on nadb and on MySQL 8.0, and', 'binds tighter, as MySQL 8.0.31', 'as on MySQL 8.0; a second run', '(today 8.0.36)'], // measured, what VERSION() says, and since when MySQL has it
+    'docs/known-faults.md': ['nadb answers as MySQL 8.0.46 did'], // measured
+    'docs/ROADMAP.md': ['on nadb and on MySQL 8.0, and', 'binds tighter, as MySQL 8.0.31', 'as on MySQL 8.0; a second run'], // measured, and since when MySQL has it
   };
   const named = /(?:MySQL|mysqldump)(?:'s)?\s+(\d+\.\d+(?:\.\d+)?)(?! s\b)|(?<!TiDB )\b([89]\.\d+\.\d+)\b/g;
   const pages = ['README.md', 'compat/README.md', ...fs.readdirSync(path.join(root, 'docs')).filter(f => f.endsWith('.md')).map(f => 'docs/' + f)];

@@ -11,11 +11,11 @@ const JOINS: &[u8] = b"|\x01";
 pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String> {
     let has = |n: &str| mode.is_some_and(|m| m.split(',').any(|w| w == n));
     let (quotes, pipes, real) = (has("ANSI_QUOTES"), has("PIPES_AS_CONCAT"), has("REAL_AS_FLOAT"));
-    if !(quotes || pipes || real) {
+    if !(quotes || pipes || real || sql.contains("/*!")) {
         return Ok(sql.into());
     }
     // (What is written for || cannot be the user's.)
-    if sql.contains("|\u{1}") && nadb_sql::lexer::tokenize(sql).is_ok_and(|t| t.iter().any(|t| sql[t.start..t.end] == *"|\u{1}")) {
+    if (quotes || pipes || real) && sql.contains("|\u{1}") && nadb_sql::lexer::tokenize(sql).is_ok_and(|t| t.iter().any(|t| sql[t.start..t.end] == *"|\u{1}")) {
         return Err("a character 1 after | is no operator".into());
     }
     let b = sql.as_bytes();
@@ -62,9 +62,25 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
                 i += b[i..].iter().position(|c| *c == b'\n').unwrap_or(b.len() - i);
                 out.extend(&b[from..i]);
             }
-            b'/' if b.get(i + 1) == Some(&b'*') && b.get(i + 2) != Some(&b'!') => {
-                i += 2 + b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len() - i - 2, |n| n + 2);
-                out.extend(&b[from..i]);
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                // Decide once on input, before parsing or storing a definition.
+                // Older catalogs ran every versioned comment. Reinterpreting
+                // one on reload could change the columns of an existing table.
+                if let Some(n) = nadb_sql::lexer::executable(&b[i..]) {
+                    i += n;
+                    out.extend(&b[from..i]);
+                    // Keep a number belonging to the SQL apart from the guard.
+                    if b.get(i).is_some_and(u8::is_ascii_digit) {
+                        out.push(b' ');
+                    }
+                } else {
+                    i += 2 + b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len() - i - 2, |n| n + 2);
+                    let at = out.len();
+                    out.extend(&b[from..i]);
+                    if b.get(from + 2) == Some(&b'!') {
+                        out[at + 2] = b' ';
+                    }
+                }
             }
             b'|' if pipes && b.get(i + 1) == Some(&b'|') => {
                 out.extend(JOINS);
@@ -99,6 +115,23 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mysql_version_comments() {
+        let sql = "SELECT 1 /*!80000 +2 */ /*!90000 +4 */ /*!90704 +8 */ /*!90705 +16 */ /*!100000 +32 */ /*!090704 +64 */";
+        let t = read(sql, None).unwrap();
+        let nums = nadb_sql::lexer::tokenize(&t).unwrap().into_iter().filter_map(|t| match t.tok {
+            nadb_sql::lexer::Tok::Num(n) => Some(n),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(nums, ["1", "2", "4", "8", "64"]);
+        let keep = "SELECT '/*!90705 foo */', `/*!99999 bar */` /* normal */";
+        assert_eq!(read(keep, None).unwrap(), keep);
+        let stored = "CREATE TABLE t(a INT /*!99999 NO DEFAULT */)";
+        assert_eq!(read(stored, None).unwrap(), stored);
+        assert_eq!(read("SELECT /*!1234 + */ 1", None).unwrap(), "SELECT /*! 1234 + */ 1");
+        assert!(nadb_sql::parse_script(&read("/*!90705 SET x=1 */", None).unwrap()).unwrap().is_empty());
+    }
 
     #[test]
     fn statements_are_read_as_their_mode_says() {

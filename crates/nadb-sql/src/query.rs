@@ -1387,7 +1387,7 @@ pub fn literal_text(v: &Value) -> String {
     }
 }
 
-pub const SERVER_VERSION: &str = "8.0.36-nadb";
+pub const SERVER_VERSION: &str = "9.7.4-nadb";
 
 /// Server variables drivers read (`SELECT @@x`, SHOW VARIABLES).
 pub fn system_variable(name: &str) -> Option<Value> {
@@ -13074,6 +13074,13 @@ mod tests {
         run(&db, "INSERT INTO users (email, name, age) VALUES ('a@x', 'Ann', 30), ('b@x', 'Bob', 25), ('c@x', 'Cy', NULL), ('d@x', 'Di', 30)").unwrap();
         run(&db, "INSERT INTO posts (user_id, title, score) VALUES (1, 'p1', 1.50), (1, 'p2', 2.25), (2, 'p3', 4.00), (9, 'orphan', 0.10)").unwrap();
         db
+    }
+
+    #[test]
+    fn sql_reports_the_greeting_version() {
+        let db = setup();
+        assert_eq!(q(&db, "SELECT VERSION(), @@version, @@global.version"), vec![vec![SERVER_VERSION; 3]]);
+        assert_eq!(q(&db, "SELECT VERSION FROM information_schema.tables WHERE table_schema='app' AND table_name='users'"), vec![vec!["10"]]);
     }
 
     #[test]

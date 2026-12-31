@@ -33,7 +33,7 @@ Decided on 31 December 2026. 0.1.4 held repairs only.
 |---|---|---|
 | 0.1.5 | Triggers | M5.4 |
 | | Databases created, dropped and switched between as in MySQL, also empty ones | M3.5 |
-| | The server names itself 9.7.4, the version it is measured by (today 8.0.36) | |
+| | The greeting and SQL report `9.7.4-nadb`, matching the [MySQL target](../compat/mysql-versions.json) | |
 | | Web console: versions, a notice of a new release, progress after an upgrade, every warning of `nadb status`, a checklist before an upgrade, SQL that only reads, a second factor at the login, and after that the upgrade from the page | B8 |
 | | Full-text search; its design first | M5.5 |
 | | What still holds others up: an `ALTER` that reads its table on the main loop, a `DELETE` of very many rows at once. The memory that very long texts put together take | P10, P12 |

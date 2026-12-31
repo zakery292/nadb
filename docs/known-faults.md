@@ -137,8 +137,6 @@ know of no program that sends one, other databases differ more, and to match MyS
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
 - **A database exists by its tables.** `CREATE DATABASE` is taken and makes nothing, so `SHOW DATABASES` does not list a database without tables, and
   `USE` or `DROP DATABASE` of one that is not there is no error. For 0.1.5 ([roadmap](ROADMAP.md#next)).
-- **The server names itself `8.0.36-nadb`,** though its answers are measured by MySQL 9.7.4. A program that goes by the version may use another way of
-  asking than it would there. For 0.1.5.
 - **Many clients on few CPUs with a slow disk.** 0.1.3 had three faults that made statements wait for each other, found with 400 users on 2 CPUs,
   where most requests failed in the end. They are [repaired in 0.1.4](#fixed-in-014). What is left: subqueries, `UNION`, views and some others still wait
   for one of 16 places when that many long reads run.
@@ -220,6 +218,9 @@ know of no program that sends one, other databases differ more, and to match MyS
   node ends as soon as it should lead, and writes stop until a node of 0.1.5 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
 ## Fixed since 0.1.4, not released yet
+
+- **Clients saw an older MySQL version.** The greeting and SQL now report `9.7.4-nadb`. On input, executable comments for
+  newer versions are skipped. Existing table definitions retain their meaning ([doc 10](10-mysql-protocol.md)).
 
 - A string function such as `REPLACE` could run a node out of memory by expanding a small input. Results over `max_allowed_packet` (64 MiB) now give NULL and warning 1301.
 

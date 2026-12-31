@@ -389,8 +389,8 @@ impl<R: BufRead> Statements<R> {
                     St::Code => match c {
                         b'#' => st = St::Line,
                         b'-' if next == Some(b'-') && self.line.get(self.pos + 1).is_none_or(|x| x.is_ascii_whitespace()) => st = St::Line,
-                        // (/*! and /*+: what is in them is read as the rest.)
-                        b'/' if next == Some(b'*') && !matches!(self.line.get(self.pos + 1), Some(b'!' | b'+')) => {
+                        // Only active version comments and hints contain SQL.
+                        b'/' if next == Some(b'*') && self.line.get(self.pos + 1) != Some(&b'+') && crate::lexer::executable(&self.line[self.pos - 1..]).is_none() => {
                             st = St::Block;
                             out.text.extend_from_slice(b"/*");
                             self.pos += 1;
@@ -477,6 +477,11 @@ mod tests {
         assert!(p.open && p.last && p.line == 1);
         let p = Statements::new(&b"SELECT 1 -- x"[..]).next().unwrap().unwrap();
         assert!(!p.open && p.last);
+    }
+
+    #[test]
+    fn future_comment_does_not_split_a_dump() {
+        assert_eq!(texts(b"SELECT 1 /*!90705 ; SELECT 2 */; SELECT 3;"), ["SELECT 1 /*!90705 ; SELECT 2 */", "SELECT 3"]);
     }
 
     #[test]

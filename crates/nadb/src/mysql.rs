@@ -619,6 +619,10 @@ pub fn placeholders(sql: &str) -> Vec<usize> {
                 }
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
+                if let Some(n) = nadb_sql::lexer::executable(&b[i..]) {
+                    i += n;
+                    continue;
+                }
                 i += 2;
                 while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
                     i += 1;
@@ -1025,8 +1029,8 @@ fn patience(s: &Stream, stop: nadb_store::cpu::Stop, due: Option<std::time::Inst
 pub(crate) fn past_comments(mut sql: &str) -> &str {
     loop {
         sql = sql.trim_start();
-        sql = if let Some(r) = sql.strip_prefix("/*!") {
-            r.trim_start_matches(|c: char| c.is_ascii_digit())
+        sql = if let Some(n) = nadb_sql::lexer::executable(sql.as_bytes()) {
+            &sql[n..]
         } else if let Some(r) = sql.strip_prefix("*/") {
             r // (the end of such a one: /*!40101 */ SELECT 1)
         } else if let Some(r) = sql.strip_prefix("/*") {
@@ -4346,6 +4350,9 @@ mod tests {
 
     #[test]
     fn placeholders_skip_quotes_and_comments() {
+        let guarded = "SELECT /*!90000 ? + */ 1 /*!90705 + ? */";
+        assert_eq!(placeholders(guarded), [guarded.find('?').unwrap()]);
+        assert_eq!(past_comments("/*!90705 SET x=2 */ SELECT 1"), "SELECT 1");
         let sql = "SELECT '?', `a?`, \"?\" -- ?\n, ? /* ? */ FROM t WHERE x = ? AND y = 'it\\'s ?'";
         let at = placeholders(sql);
         assert_eq!(at.len(), 2);
