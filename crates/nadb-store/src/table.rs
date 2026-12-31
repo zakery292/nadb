@@ -316,7 +316,10 @@ impl TableWriter {
         crate::waits::TABLE_SYNCS.time(|| self.w.get_ref().sync_all())?;
         drop(self.w);
         disk::rename(&self.tmp, &self.dir.join(&self.name))?;
-        disk::sync_dir(&self.dir)?;
+        // (A companion may as well not be there.)
+        if tail.is_empty() {
+            disk::sync_dir(&self.dir)?;
+        }
         Ok(true)
     }
 }

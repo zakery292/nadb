@@ -24,9 +24,8 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Instant;
 
-use crate::apart::{Pace, Work};
+use crate::apart::{Pace, Share, Work};
 use crate::still::Still;
 use crate::table::{self, fnv64, table_path, Rec, Table, TableWriter, FOOTER};
 use crate::disk;
@@ -47,6 +46,9 @@ pub(crate) fn name(id: u64) -> String {
 /// None: it has none, it stays as it is.
 pub type Shorten = fn(&[u8], &[u8], &mut dyn FnMut(usize)) -> Option<Vec<u8>>;
 static SHORTEN: OnceLock<Shorten> = OnceLock::new();
+
+/// The disk is nearly full: none are made.
+pub static HOLD: AtomicBool = AtomicBool::new(false);
 
 /// To be said once, before a store is opened. Without it there are no companions.
 pub fn shorten_with(f: Shorten) {
@@ -192,6 +194,9 @@ impl Beside {
 
     /// For a table that is being written.
     pub fn of_new(dir: &Path, id: u64) -> Option<Beside> {
+        if HOLD.load(Ordering::Relaxed) {
+            return None;
+        }
         #[cfg(test)]
         if tests::NOT_AT_ONCE.get() {
             return None;
@@ -246,17 +251,17 @@ impl Beside {
 
 /// Make the companion of one table, or note that it is not worth it. False:
 /// the table is not in use any more, or `stop`.
-fn one(dir: &Path, t: &Arc<Table>, short: Shorten, pace: Pace, stop: &AtomicBool) -> io::Result<bool> {
+fn one(dir: &Path, t: &Arc<Table>, short: Shorten, pace: Pace, stop: &AtomicBool, done: &mut dyn FnMut(u64)) -> io::Result<bool> {
     let mut made = None;
     if !plain(t, short)? {
         let mut out = Beside { short, out: Some(TableWriter::named(dir, t.id, name(t.id))?), cuts: Cuts::new() };
-        let (mut buf, mut data, mut i, mut read) = (Vec::new(), Vec::new(), 0, 0);
+        let (mut buf, mut data, mut i) = (Vec::new(), Vec::new(), 0);
         while i < t.blocks() && out.out.is_some() {
             if t.is_gone() || stop.load(Ordering::Acquire) {
                 out.give_up();
                 return Ok(false);
             }
-            let began = Instant::now();
+            let share = Share::begin();
             let got = t.piece(i, pace.piece, &mut buf)?;
             let mut at = 0;
             for b in i..i + got {
@@ -265,7 +270,8 @@ fn one(dir: &Path, t: &Arc<Table>, short: Shorten, pace: Pace, stop: &AtomicBool
                 table::each_record(&data, &mut |r| out.add(&r, t.size))?;
             }
             i += got;
-            pace.rest(began.elapsed(), &mut read, stop);
+            done(at as u64);
+            share.rest(pace, stop);
         }
         made = out.seal(dir, t)?;
     }
@@ -281,21 +287,32 @@ fn one(dir: &Path, t: &Arc<Table>, short: Shorten, pace: Pace, stop: &AtomicBool
     Ok(true)
 }
 
+const STEP: &str = "rows without long values";
+
 /// Make those of `tables`, one after the other. `first` is done on the new
-/// thread before all else; `say` is told of what failed (it is tried again
-/// when it is asked for again).
-pub fn start(dir: &Path, tables: Vec<Weak<Table>>, pace: Pace, first: fn(), say: impl Fn(String) + Send + 'static) -> io::Result<Work> {
+/// thread before all else. `told`: `steps` and `say` hear how far it is
+/// (for the files from before; those of one that just runs are few), else
+/// only `failed` of what went wrong. That is left until the next start.
+pub fn start(dir: &Path, tables: Vec<Weak<Table>>, pace: Pace, first: fn(), told: bool, say: impl FnMut(&crate::steps::Step) + Send + 'static, failed: fn(String)) -> io::Result<Work> {
     let Some(short) = SHORTEN.get().copied().filter(|_| !tables.is_empty()) else { return Ok(Work::default()) };
     let dir = dir.to_path_buf();
     Work::on_a_thread("slim-files", move |stop| {
         first();
+        let mut work = |t: &Arc<Table>, done: &mut dyn FnMut(u64)| {
+            one(&dir, t, short, pace, stop, done).map_err(|e| {
+                t.set_slim(None);
+                (false, format!("{}: no short rows beside it, reads of it go on as before: {e}", table::table_name(t.id)))
+            })
+        };
+        if told {
+            return crate::apart::told(STEP, tables, stop, say, &mut work);
+        }
         for t in tables.iter().filter_map(Weak::upgrade) {
             if stop.load(Ordering::Acquire) {
                 return;
             }
-            if let Err(e) = one(&dir, &t, short, pace, stop) {
-                t.set_slim(None); // (until the next start)
-                say(format!("{}: no short rows beside it, reads of it go on as before: {e}", table::table_name(t.id)));
+            if let Err((_, e)) = work(&t, &mut |_| ()) {
+                failed(e);
             }
         }
     })
@@ -304,7 +321,7 @@ pub fn start(dir: &Path, tables: Vec<Weak<Table>>, pace: Pace, first: fn(), say:
 #[cfg(test)]
 pub(crate) fn now(dir: &Path, t: &Arc<Table>) -> io::Result<bool> {
     let pace = Pace { piece: 40_000, rest: 0, least: std::time::Duration::ZERO };
-    one(dir, t, *SHORTEN.get().unwrap(), pace, &AtomicBool::new(false))
+    one(dir, t, *SHORTEN.get().unwrap(), pace, &AtomicBool::new(false), &mut |_| ())
 }
 
 #[cfg(test)]

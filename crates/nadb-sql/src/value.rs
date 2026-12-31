@@ -1154,17 +1154,15 @@ impl Raw<'_> {
 /// The first byte of a row as `row_encode` writes it, and of a short one.
 const WHOLE: u8 = 1;
 const SHORT: u8 = 2;
-/// The tag of a value that was cut: then its own tag, its length (u32) and
-/// the SHA-256 of its bytes: a transaction's COMMIT may tell by it whether
-/// the row is still the same, so no two values may be made to agree.
+/// The tag of a value that was cut: then its own tag and its length (u32).
+/// No more: nothing may ever be decided on it, not even whether two rows
+/// are the same.
 const CUT_TAG: u8 = 8;
 /// From this length on a value is left out of a short row.
 pub const LONG: usize = 1 << 10;
 
 /// A row without its long values, and `cut` is told their columns. None:
-/// there are none (or it is no whole row), it stays as it is. The same row
-/// always has the same short form, and rows that differ, however long the
-/// value, have different ones.
+/// there are none (or it is no whole row), it stays as it is.
 pub fn shorten(b: &[u8], cut: &mut dyn FnMut(usize)) -> Option<Vec<u8>> {
     if b.len() < LONG { None } else { shorten_by(b, &|_, len| len >= LONG, cut) }
 }
@@ -1185,7 +1183,6 @@ pub(crate) fn shorten_by(b: &[u8], long: &dyn Fn(usize, usize) -> bool, cut: &mu
                 o.extend_from_slice(&b[from..at - 5]);
                 o.push(CUT_TAG);
                 o.extend_from_slice(&b[at - 5..at]);
-                o.extend_from_slice(&crate::hashfn::sha256(s));
                 from = at + s.len();
                 cut(i);
             }
@@ -1245,7 +1242,7 @@ pub fn row_cells<'a>(b: &'a [u8], f: &mut impl FnMut(usize, Raw<'a>) -> Result<b
                 if t == 5 { Raw::Text(s) } else { Raw::Bytes(s) }
             }
             CUT_TAG if short => {
-                take::<37>(&mut b)?;
+                take::<5>(&mut b)?;
                 Raw::Cut
             }
             _ => return Err(bad()),
@@ -1375,17 +1372,6 @@ mod tests {
         assert!(shorten(&row_encode(&[long('x', LONG)]), &mut |_| ()).is_some());
         // Neither a short row nor anything else is made shorter.
         assert!(shorten(&short, &mut |_| ()).is_none() && shorten(&[7; 5000], &mut |_| ()).is_none() && shorten(&[], &mut |_| ()).is_none());
-        // Rows that differ only within a long value, or in its kind, differ.
-        let of = |v: Value| shorten(&row_encode(&row(v)), &mut |_| ()).unwrap();
-        let mut other = "x".repeat(70_000);
-        for at in [0, 35_001, 69_999] {
-            other.replace_range(at..at + 1, "y");
-            assert_ne!(of(Value::Text(other.clone())), short);
-            other.replace_range(at..at + 1, "x");
-        }
-        assert_eq!(of(Value::Text(other)), short);
-        assert_ne!(of(Value::Bytes(vec![b'x'; 70_000])), short);
-        assert_ne!(of(long('x', 70_001)), short);
         // A cut value in a row that says it is whole is damage.
         let mut odd = short.clone();
         odd[0] = WHOLE;

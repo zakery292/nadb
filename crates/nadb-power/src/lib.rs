@@ -492,6 +492,16 @@ impl Recorder {
         self.seen().failed.clone()
     }
 
+    /// The file it was given to (None: another kind of change, or no error).
+    pub fn failed_file(&self) -> Option<PathBuf> {
+        let s = self.seen();
+        let (Op::Write { file: id, .. } | Op::SetLen { file: id, .. } | Op::Sync { file: id } | Op::SyncFailed { file: id }) = s.failed.as_ref()? else { return None };
+        s.ops.iter().rev().find_map(|op| match op {
+            Op::Open { file, path, .. } if file == id => Some(path.clone()),
+            _ => None,
+        })
+    }
+
     pub fn stop(&self) -> Vec<Op> {
         disk::watch(&self.root, None);
         std::mem::take(&mut self.seen().ops)

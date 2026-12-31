@@ -267,14 +267,16 @@ fn made_beside_the_use_of_the_store() {
     let told = Arc::new(Mutex::new(Vec::new()));
     let run = |pace: Pace| {
         let told = told.clone();
-        start(&dir, s.without_slim(), pace, || (), move |e| told.lock().unwrap().push(e)).unwrap()
+        start(&dir, s.without_slim(), pace, || (), true, move |s| told.lock().unwrap().push(s.clone()), |e| panic!("{e}")).unwrap()
     };
     let w = run(Pace { piece: 1, rest: 0, least: std::time::Duration::from_secs(60) });
     w.stop();
     let ended = |w: &Work| (0..2000).any(|_| { std::thread::sleep(std::time::Duration::from_millis(5)); w.ended() });
     assert!(ended(&w) && !s.without_slim().is_empty());
     let w = run(Pace { piece: 256 << 10, rest: 0, least: std::time::Duration::ZERO });
-    assert!(ended(&w) && s.without_slim().is_empty() && told.lock().unwrap().is_empty());
+    assert!(ended(&w) && s.without_slim().is_empty());
+    let last = told.lock().unwrap().last().unwrap().clone();
+    assert!(last.over && last.errors == 0 && last.bytes == last.of_bytes && last.files == s.all_tables().count() as u64, "{last:?}");
     compare(&s.view(30).unwrap(), &mut r, "made by the thread");
     drop(s);
     fs::remove_dir_all(&dir).unwrap();

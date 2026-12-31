@@ -333,7 +333,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         eprintln!("nadb: store checkpoint at index {} ({} tables); replaying the log above it", store.checkpoint(), store.stats().tables);
     }
     let mut old_files = crate::steps::old_files(&store, opts.dir.join("store"));
-    let mut slim_files = nadb_store::apart::Work::default();
+    let (mut slim_files, mut slim_first) = (nadb_store::apart::Work::default(), true);
     // Two threads: flushes never wait behind a long compaction (a waiting
     // flush lets the live memtable grow without bound during a big load).
     let mut job_txs = Vec::new();
@@ -770,6 +770,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 store = Store::open(&opts.dir.join("store"), crate::order::options()).unwrap_or_else(|e| die(&format!("store after snapshot: {}", e)));
                 assert_eq!(store.checkpoint(), index, "installed store is not at the snapshot");
                 old_files = crate::steps::old_files(&store, opts.dir.join("store"));
+                slim_first = true;
                 tables_at = index;
                 terms = crate::rules::Terms::from(Some(term));
                 crate::snapshot::settled(&opts.dir, false).unwrap_or_else(|e| die(&format!("after a snapshot: {}", e)));
@@ -2427,8 +2428,15 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         if last_tx_sweep.elapsed() >= Duration::from_secs(1) {
             last_tx_sweep = Instant::now();
-            if install.is_none() && old_files.ended() && slim_files.ended() {
-                slim_files = crate::steps::slim_files(&store, opts.dir.join("store"));
+            let low = crate::room::here().is_some_and(|(_, _, low)| low);
+            nadb_store::slim::HOLD.store(low, Ordering::Relaxed);
+            if low {
+                if !slim_files.ended() {
+                    slim_files.stop();
+                    slim_first = true;
+                }
+            } else if install.is_none() && old_files.ended() && slim_files.ended() {
+                slim_files = crate::steps::slim_files(&store, opts.dir.join("store"), std::mem::take(&mut slim_first));
             }
             // A transaction idle for 10 minutes is rolled back (its client is gone).
             if let Some((free, least, _)) = crate::room::here() {

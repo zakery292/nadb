@@ -43,11 +43,18 @@ pub fn shorten(key: &[u8], val: &[u8], cut: &mut dyn FnMut(usize)) -> Option<Vec
     nadb_sql::value::shorten(val, cut)
 }
 
-/// Companions for the table files that have none yet (`nadb_store::slim`),
-/// as `old_files`. To be asked again and again: flushes and compactions make
-/// new files.
-pub fn slim_files(store: &Store, dir: PathBuf) -> apart::Work {
-    nadb_store::slim::start(&dir, store.without_slim(), Pace::default(), crate::prio::background, |said| eprintln!("nadb: {said}")).unwrap_or_else(|e| {
+/// Companions for the table files that have none (`nadb_store::slim`), a
+/// tenth of the time however busy the node is. To be asked again and again:
+/// some new files get theirs only here. `first`: since the store was opened;
+/// then it is told how far it is, as for `old_files`.
+pub fn slim_files(store: &Store, dir: PathBuf, first: bool) -> apart::Work {
+    let mut told = None;
+    let say = move |s: &Step| {
+        if let Some(line) = line(s, &mut told) {
+            eprintln!("nadb: {line}");
+        }
+    };
+    nadb_store::slim::start(&dir, store.without_slim(), Pace::default(), crate::prio::background, first, say, |said| eprintln!("nadb: {said}")).unwrap_or_else(|e| {
         crate::server::no_thread("slim-files", &e);
         apart::Work::default()
     })
