@@ -124,25 +124,34 @@ def fingerprint(test):
                 code=parent.get('code'), sql=parent.get('sql') or main.get('sql'))
 
 
+def hook_identity(hook):
+    return hook['title'], json.dumps(fingerprint(hook), sort_keys=True)
+
+
 def write_status(folder, counts):
     (folder / 'counts.json').write_text(json.dumps(counts, indent=2) + '\n')
     numerator = counts.get('nadb_passed_of_mysql_passed')
     denominator = counts.get('mysql_passed')
-    measured = numerator is not None and denominator is not None and denominator > 0
-    fraction = f'{numerator}/{denominator}' if measured else 'not measured'
-    complete = counts.get('status') == 'complete'
-    message = fraction if complete else f'{fraction} · {counts.get("status", "incomplete")}'
-    color = '#1a7f37' if complete and numerator == denominator else '#b42318'
+    measured = isinstance(numerator, int) and isinstance(denominator, int) and denominator > 0 and 0 <= numerator <= denominator
+    percent = numerator * 100 // denominator if measured else None
+    figure = f'{percent}% ({numerator:,} of {denominator:,})' if measured else 'not measured'
+    incomplete = counts.get('status') == 'incomplete' or not measured
+    message = f'{figure} · incomplete' if incomplete else figure
+    # The public SQL badge uses these green and red endpoints. Amber marks
+    # figures between them; a run without a figure is neutral.
+    color, badge_color = ('#6e7781', 'lightgrey') if percent is None else (
+        ('#1a7f37', 'green') if percent >= 95 else
+        ('#9a6700', 'orange') if percent >= 80 else
+        ('#b42318', 'red'))
     revision = counts.get('nadb_commit') or command(['git', 'rev-parse', '--short=7', 'HEAD'], cwd=ROOT).stdout.strip()
     day = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
-    label = 'Sequelize MySQL parity'
-    badge = dict(schemaVersion=1, label=label, message=f'{message} · {day} · {revision}',
-                 color='brightgreen' if color == '#1a7f37' else 'red')
+    label = 'Sequelize tests'
+    badge = dict(schemaVersion=1, label=label, message=message, color=badge_color)
     (folder / 'badge.json').write_text(json.dumps(badge, indent=2) + '\n')
     left = round(len(label) * 6.6 + 16)
     right_text = badge['message']
     right = round(len(right_text) * 6.6 + 16)
-    title = html.escape(f'{label}: {right_text}')
+    title = html.escape(f'{label}: {right_text} · {day} · {revision}')
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{left + right}" height="22" role="img" aria-label="{title}">'
            f'<title>{title}</title><rect width="{left}" height="22" fill="#444"/>'
            f'<rect x="{left}" width="{right}" height="22" fill="{color}"/>'
@@ -206,23 +215,37 @@ def comparison(mysql, nadb, folder, mysql_exit, nadb_exit, elapsed_seconds=None)
     if known_file['sequelize_commit'] != COMMIT:
         raise RuntimeError('known-failure list is for another Sequelize commit')
     known = {case['id']: case['fingerprint'] for case in known_file['known_nadb_failures']}
+    blocked_to_hook = {case['id']: case['hook_title']
+                       for case in known_file['known_blocked_by_hook']}
     unknown = [item['id'] for item in pairs if item['nadb']['status'] == 'fail' and
                (item['id'] not in known or fingerprint(item['nadb']) != known[item['id']]) and
                item['mysql']['status'] != 'fail']
+    stale_known = sorted(key for key in known.keys() | blocked_to_hook.keys()
+                         if key not in right or right[key]['status'] == 'pass')
+    known_hooks = collections.Counter(
+        (hook['title'], json.dumps(hook['fingerprint'], sort_keys=True))
+        for hook in known_file['known_nadb_hooks'])
+    unrecognized_hooks = collections.Counter(map(hook_identity, nadb['hooks'])) - known_hooks
+    matched_hook_titles = {hook['title'] for hook in nadb['hooks']
+                           if hook_identity(hook) in known_hooks}
+    unexpected_unrun = {key for key, test in right.items()
+                        if test['status'] == 'unrun' and
+                        blocked_to_hook.get(key) not in matched_hook_titles}
     mysql_passed = sum(test['status'] == 'pass' for test in mysql['tests'])
     nadb_of_mysql = counts['passed on both']
     planned = known_file['mysql_expected_total']
     expected_pending = set(known_file['expected_mysql_pending'])
     incomplete = (len(pairs) != planned or mysql['planned'] != planned or nadb['planned'] != planned or
                   {key for key, test in left.items() if test['status'] == 'pending'} != expected_pending or
-                  any(test['status'] == 'unrun' for test in mysql['tests'] + nadb['tests']) or
-                  bool(mysql['hooks']) or bool(nadb['hooks']) or
+                  any(test['status'] == 'unrun' for test in mysql['tests']) or
+                  bool(unexpected_unrun) or bool(unrecognized_hooks) or
+                  bool(mysql['hooks']) or
                   any(a['status'] == 'pending' and right[key]['status'] != 'pending' or
                       right[key]['status'] == 'pending' and a['status'] != 'pending'
                       for key, a in left.items()) or
                   nadb_exit != min(255, sum(test['status'] == 'fail' for test in nadb['tests']) + len(nadb['hooks'])))
     baseline_changed = mysql_exit != 0 or any(test['status'] == 'fail' for test in mysql['tests'])
-    exit_code = 2 if incomplete else 1 if unknown or baseline_changed else 0
+    exit_code = 2 if incomplete else 1 if unknown or stale_known or baseline_changed else 0
     counts_json = dict(schema_version=1, sequelize_version=TAG.removeprefix('v'),
                        sequelize_commit=COMMIT, mysql_version='9.7.4',
                        nadb_commit=command(['git', 'rev-parse', '--short=7', 'HEAD'], cwd=ROOT).stdout.strip(),
@@ -232,13 +255,15 @@ def comparison(mysql, nadb, folder, mysql_exit, nadb_exit, elapsed_seconds=None)
                        blocked_only_nadb=counts['not reached after a hook failure'],
                        failed_only_mysql=counts['failed only on MySQL'],
                        mysql_passed=mysql_passed, nadb_passed_of_mysql_passed=nadb_of_mysql,
-                       unknown_nadb_failures=len(unknown), baseline_changed=baseline_changed,
+                       unknown_nadb_failures=len(unknown), stale_known_entries=len(stale_known),
+                       unrecognized_nadb_hooks=sum(unrecognized_hooks.values()),
+                       baseline_changed=baseline_changed,
                        status='incomplete' if incomplete else 'unexpected-failure' if exit_code else 'complete',
                        mysql_suite_exit=mysql_exit, nadb_suite_exit=nadb_exit,
                        elapsed_seconds=round(elapsed_seconds, 1) if elapsed_seconds is not None else None,
                        exit_code=exit_code)
     write_status(folder, counts_json)
-    print(f'Nightly gate: exit {exit_code}; {nadb_of_mysql}/{mysql_passed} MySQL-passing tests also pass NADB; {len(unknown)} unknown NADB failures', flush=True)
+    print(f'Nightly gate: exit {exit_code}; {nadb_of_mysql}/{mysql_passed} MySQL-passing tests also pass NADB; {len(unknown)} unknown failures, {len(stale_known)} stale known entries', flush=True)
     return exit_code
 
 

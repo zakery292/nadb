@@ -37,7 +37,7 @@
       "id": "test/integration/model.test.js\u0000[MYSQL] Model constructor descending indices (MySQL 8 specific) complains about missing support for descending indexes\u00000",
       "fingerprint": {
         "name": "AssertionError",
-        "message": "expected 'expect.fail()' to equal 'The storage engine for the table does…'",
+        "message": "expected 'expect.fail()' to equal 'The storage engine for the table does\u2026'",
         "code": null,
         "sql": null
       },
@@ -72,63 +72,130 @@
   "known_blocked_by_hook": [
     {
       "id": "test/integration/model/geometry.test.js\u0000[MYSQL] Model GEOMETRY works with aliases fields\u00000",
-      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached."
+      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached.",
+      "hook_title": "[MYSQL] Model GEOMETRY \"before each\" hook for \"works with aliases fields\""
     },
     {
       "id": "test/integration/model/geometry.test.js\u0000[MYSQL] Model GEOMETRY should create a geometry object\u00000",
-      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached."
+      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached.",
+      "hook_title": "[MYSQL] Model GEOMETRY \"before each\" hook for \"works with aliases fields\""
     },
     {
       "id": "test/integration/model/geometry.test.js\u0000[MYSQL] Model GEOMETRY should update a geometry object\u00000",
-      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached."
+      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached.",
+      "hook_title": "[MYSQL] Model GEOMETRY \"before each\" hook for \"works with aliases fields\""
     },
     {
       "id": "test/integration/model/geometry.test.js\u0000[MYSQL] Model GEOMETRY works with crs field\u00000",
-      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached."
+      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached.",
+      "hook_title": "[MYSQL] Model GEOMETRY \"before each\" hook for \"works with aliases fields\""
     },
     {
       "id": "test/integration/model/geometry.test.js\u0000[MYSQL] Model GEOMETRY(POINT) should create a geometry object\u00000",
-      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached."
+      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached.",
+      "hook_title": "[MYSQL] Model GEOMETRY(POINT) \"before each\" hook for \"should create a geometry object\""
     },
     {
       "id": "test/integration/model/geometry.test.js\u0000[MYSQL] Model GEOMETRY(POINT) should update a geometry object\u00000",
-      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached."
+      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached.",
+      "hook_title": "[MYSQL] Model GEOMETRY(POINT) \"before each\" hook for \"should create a geometry object\""
     },
     {
       "id": "test/integration/model/geometry.test.js\u0000[MYSQL] Model GEOMETRY(POINT) works with crs field\u00000",
-      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached."
+      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached.",
+      "hook_title": "[MYSQL] Model GEOMETRY(POINT) \"before each\" hook for \"should create a geometry object\""
     },
     {
       "id": "test/integration/model/geometry.test.js\u0000[MYSQL] Model GEOMETRY(LINESTRING) should create a geometry object\u00000",
-      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached."
+      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached.",
+      "hook_title": "[MYSQL] Model GEOMETRY(LINESTRING) \"before each\" hook for \"should create a geometry object\""
     },
     {
       "id": "test/integration/model/geometry.test.js\u0000[MYSQL] Model GEOMETRY(LINESTRING) should update a geometry object\u00000",
-      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached."
+      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached.",
+      "hook_title": "[MYSQL] Model GEOMETRY(LINESTRING) \"before each\" hook for \"should create a geometry object\""
     },
     {
       "id": "test/integration/model/geometry.test.js\u0000[MYSQL] Model GEOMETRY(LINESTRING) works with crs field\u00000",
-      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached."
+      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached.",
+      "hook_title": "[MYSQL] Model GEOMETRY(LINESTRING) \"before each\" hook for \"should create a geometry object\""
     },
     {
       "id": "test/integration/model/geometry.test.js\u0000[MYSQL] Model GEOMETRY(POLYGON) should create a geometry object\u00000",
-      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached."
+      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached.",
+      "hook_title": "[MYSQL] Model GEOMETRY(POLYGON) \"before each\" hook for \"should create a geometry object\""
     },
     {
       "id": "test/integration/model/geometry.test.js\u0000[MYSQL] Model GEOMETRY(POLYGON) works with crs field\u00000",
-      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached."
+      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached.",
+      "hook_title": "[MYSQL] Model GEOMETRY(POLYGON) \"before each\" hook for \"should create a geometry object\""
     },
     {
       "id": "test/integration/model/geometry.test.js\u0000[MYSQL] Model GEOMETRY(POLYGON) should update a geometry object\u00000",
-      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached."
+      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached.",
+      "hook_title": "[MYSQL] Model GEOMETRY(POLYGON) \"before each\" hook for \"should create a geometry object\""
     },
     {
       "id": "test/integration/model/geometry.test.js\u0000[MYSQL] Model sql injection attacks should properly escape the single quotes\u00000",
-      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached."
+      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached.",
+      "hook_title": "[MYSQL] Model sql injection attacks \"before each\" hook for \"should properly escape the single quotes\""
     },
     {
       "id": "test/integration/model/geometry.test.js\u0000[MYSQL] Model sql injection attacks should properly escape the single quotes in coordinates\u00000",
-      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached."
+      "reason": "Spatial CREATE TABLE in the upstream setup hook is refused; the test body is not reached.",
+      "hook_title": "[MYSQL] Model sql injection attacks \"before each\" hook for \"should properly escape the single quotes\""
+    }
+  ],
+  "known_nadb_hooks": [
+    {
+      "title": "[MYSQL] Model GEOMETRY \"before each\" hook for \"works with aliases fields\"",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "spatial types and functions are not supported yet by nadb. nadb has no spatial types: keep latitude and longitude as two DOUBLE or DECIMAL columns.",
+        "code": "ER_NOT_SUPPORTED_YET",
+        "sql": "CREATE TABLE IF NOT EXISTS `Users` (`id` INTEGER NOT NULL auto_increment , `username` VARCHAR(255), `geometry` GEOMETRY, `createdAt` DATETIME NOT NULL, `updatedAt` DATETIME NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB;"
+      },
+      "reason": "Spatial CREATE TABLE is refused by NADB; the upstream setup hook cannot complete."
+    },
+    {
+      "title": "[MYSQL] Model GEOMETRY(POINT) \"before each\" hook for \"should create a geometry object\"",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "spatial types and functions are not supported yet by nadb. nadb has no spatial types: keep latitude and longitude as two DOUBLE or DECIMAL columns.",
+        "code": "ER_NOT_SUPPORTED_YET",
+        "sql": "CREATE TABLE IF NOT EXISTS `Users` (`id` INTEGER NOT NULL auto_increment , `username` VARCHAR(255), `geometry` POINT, `createdAt` DATETIME NOT NULL, `updatedAt` DATETIME NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB;"
+      },
+      "reason": "Spatial CREATE TABLE is refused by NADB; the upstream setup hook cannot complete."
+    },
+    {
+      "title": "[MYSQL] Model GEOMETRY(LINESTRING) \"before each\" hook for \"should create a geometry object\"",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "spatial types and functions are not supported yet by nadb. nadb has no spatial types: keep latitude and longitude as two DOUBLE or DECIMAL columns.",
+        "code": "ER_NOT_SUPPORTED_YET",
+        "sql": "CREATE TABLE IF NOT EXISTS `Users` (`id` INTEGER NOT NULL auto_increment , `username` VARCHAR(255), `geometry` LINESTRING, `createdAt` DATETIME NOT NULL, `updatedAt` DATETIME NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB;"
+      },
+      "reason": "Spatial CREATE TABLE is refused by NADB; the upstream setup hook cannot complete."
+    },
+    {
+      "title": "[MYSQL] Model GEOMETRY(POLYGON) \"before each\" hook for \"should create a geometry object\"",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "spatial types and functions are not supported yet by nadb. nadb has no spatial types: keep latitude and longitude as two DOUBLE or DECIMAL columns.",
+        "code": "ER_NOT_SUPPORTED_YET",
+        "sql": "CREATE TABLE IF NOT EXISTS `Users` (`id` INTEGER NOT NULL auto_increment , `username` VARCHAR(255), `geometry` POLYGON, `createdAt` DATETIME NOT NULL, `updatedAt` DATETIME NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB;"
+      },
+      "reason": "Spatial CREATE TABLE is refused by NADB; the upstream setup hook cannot complete."
+    },
+    {
+      "title": "[MYSQL] Model sql injection attacks \"before each\" hook for \"should properly escape the single quotes\"",
+      "fingerprint": {
+        "name": "SequelizeDatabaseError",
+        "message": "spatial types and functions are not supported yet by nadb. nadb has no spatial types: keep latitude and longitude as two DOUBLE or DECIMAL columns.",
+        "code": "ER_NOT_SUPPORTED_YET",
+        "sql": "CREATE TABLE IF NOT EXISTS `Models` (`id` INTEGER NOT NULL auto_increment , `location` GEOMETRY, `createdAt` DATETIME NOT NULL, `updatedAt` DATETIME NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB;"
+      },
+      "reason": "Spatial CREATE TABLE is refused by NADB; the upstream setup hook cannot complete."
     }
   ]
 }
