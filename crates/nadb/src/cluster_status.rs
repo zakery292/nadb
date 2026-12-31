@@ -18,17 +18,25 @@ pub struct Report {
     // Keep the command's table machine-readable, including "votes in" and
     // "behind by" which other commands and scripts look for.
     row: BTreeMap<NodeId, Vec<String>>,
+    votes_in: BTreeMap<NodeId, f64>,
 }
 
 impl Report {
     pub fn suffix(&self, id: NodeId) -> String {
-        self.row.get(&id).into_iter().flatten().map(|s| format!("  ({s})")).collect()
+        let mut suffix: String = self.row.get(&id).into_iter().flatten().map(|s| format!("  ({s})")).collect();
+        if let Some(seconds) = self.votes_in.get(&id) {
+            suffix.push_str(&format!("  (votes in {seconds:.1} s)"));
+        }
+        suffix
     }
 
     fn warnings(&self) -> Vec<String> {
         let mut warnings = self.notes.clone();
         for (id, words) in &self.row {
             warnings.push(format!("Node {id}: {}", words.join(", ")));
+        }
+        for (id, seconds) in &self.votes_in {
+            warnings.push(format!("Node {id} has just started and may vote again in {seconds} s. If another node fails now, nobody may be able to lead."));
         }
         warnings.extend(self.work.iter().filter(|w| w.1).map(|w| w.0.clone()));
         warnings
@@ -77,10 +85,8 @@ impl Report {
                 }
             }
             if let Some(ms) = number("votes_in_ms").filter(|ms| *ms > 0) {
-                warn(format!("votes in {:.1} s", (ms as f64 / 1000.0).max(0.1)));
-                if let Some(age) = sys.and_then(|s| s.get("up_seconds")).and_then(J::str) {
-                    warn(format!("started {age} s ago"));
-                }
+                // A positive wait must never be displayed as zero.
+                out.votes_in.insert(id, ms.div_ceil(100) as f64 / 10.0);
             }
             if member.kind == NodeKind::Data && one_data {
                 warn("one copy".into());
@@ -137,11 +143,24 @@ mod tests {
         let other = r#"{"ok":true,"role":"follower","applied":31,"votes_in_ms":3200,"sys":{"up_seconds":4,"disk_low":true,"fs_free_bytes":1048576,"disk_least_bytes":4194304},"went_on":30,"went_on_error":"not saved","steps":[{"name":"index","still_ms":60001},{"name":"other","failed":"read failed","over":true}]}"#;
         let r = Report::read(&rows(leader, other));
         let all = r.warnings().join("\n");
-        assert_eq!(r.suffix(1), "  (behind by 9)  (votes in 3.2 s)  (started 4 s ago)");
-        for word in ["Only one copy", "waiting for a majority", "not saved", "2 times", "status --seen", "behind by 9", "votes in 3.2 s", "disk nearly full", "stands still", "read failed"] {
+        assert_eq!(r.suffix(1), "  (behind by 9)  (votes in 3.2 s)");
+        for word in ["Only one copy", "waiting for a majority", "not saved", "2 times", "status --seen", "behind by 9", "may vote again in 3.2 s", "disk nearly full", "stands still", "read failed"] {
             assert!(all.contains(word), "{word} missing in {all}");
         }
         assert_eq!(all.matches("status --seen").count(), 1);
+    }
+
+    #[test]
+    fn only_a_running_vote_countdown_is_a_warning() {
+        let steady = r#"{"ok":true,"role":"peacekeeper","one_copy":0}"#;
+        let read = |ms| Report::read(&rows(steady, &format!(r#"{{"ok":true,"role":"follower","votes_in_ms":{ms},"sys":{{"up_seconds":7}}}}"#)));
+        let running = read(2300);
+        assert_eq!(running.suffix(1), "  (votes in 2.3 s)");
+        assert_eq!(running.warnings(), ["Node 1 has just started and may vote again in 2.3 s. If another node fails now, nobody may be able to lead."]);
+        assert!(read(1).warnings()[0].contains("in 0.1 s."));
+        assert!(read(12000).warnings()[0].contains("in 12 s."));
+        assert!(read(0).warnings().is_empty());
+        assert!(read(0).suffix(1).is_empty());
     }
 
     #[test]

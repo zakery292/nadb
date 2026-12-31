@@ -124,7 +124,7 @@ async function check(browser) {
   await panel.waitFor({ state: 'hidden', timeout: 3000 });
   report.warnings = ['Only one copy of new data. Keep node 0 running.',
     'The cluster went on after a majority crashed. Check the log.',
-    'Node 1: votes in 2.3 s, started 1 s ago', 'Node 1: disk nearly full.',
+    'Node 1 has just started and may vote again in 2.3 s. If another node fails now, nobody may be able to lead.', 'Node 1: disk nearly full.',
     'Node 0: index for faster reads stands still. Check the disk.'];
   const warnings = page.locator('#warnings');
   await warnings.waitFor({ timeout: 3000 });

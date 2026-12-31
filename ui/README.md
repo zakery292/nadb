@@ -70,7 +70,7 @@ or `no-update-check = true` in the settings file. An offline check fails silentl
 - **Cluster warnings** come first. One logged-in node asks the configured members for
   their status and uses the same warnings as `nadb status`, including those from nodes
   without an HTTP port. The page cannot say Healthy while any warning is present or when
-  no node can supply this check. `votes in` shows the remaining wait after a restart.
+  no node can supply this check. `votes in` appears only while a restarted node is waiting to vote.
 - **Upgrade checklist** on Cluster shows the command's order for the release in the
   notice. Without a release number it assumes a future version newer than all nodes.
   It shows who can go first and why others must wait. The command can wait for
