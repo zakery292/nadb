@@ -149,6 +149,7 @@ type Source = (*const Catalog, *const dyn Reader);
 thread_local! {
     static KNOWN: RefCell<Known> = RefCell::new(HashMap::new());
     static FROM: Cell<Option<Source>> = const { Cell::new(None) };
+    static LOOKUP: Cell<bool> = const { Cell::new(false) };
 }
 
 /// What a statement's other threads take along (they read no tables).
@@ -180,6 +181,12 @@ pub(crate) fn reading<T>(cat: &Catalog, rd: &dyn Reader, f: impl FnOnce() -> T) 
     f()
 }
 
+/// Reads made to resolve a zone take shared locks even in a FOR UPDATE.
+/// An explicit read of the same tables follows the usual locking clause.
+pub fn looking_up() -> bool {
+    LOOKUP.get()
+}
+
 /// The zone called `name`; None if there is none.
 pub(crate) fn find(name: &str) -> Result<Option<i32>, String> {
     if let Some(z) = KNOWN.with(|k| k.borrow().get(name).copied()) {
@@ -187,6 +194,13 @@ pub(crate) fn find(name: &str) -> Result<Option<i32>, String> {
     }
     // (A thread of a parallel read: the statement starts again on one.)
     let Some((cat, rd)) = FROM.get() else { return Err(format!("time zone '{}' cannot be looked up here", name)) };
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOOKUP.set(self.0);
+        }
+    }
+    let _restore = Restore(LOOKUP.replace(true));
     // SAFETY: see `reading`.
     let z = unsafe { load(name, &*cat, &*rd) }?;
     KNOWN.with(|k| k.borrow_mut().insert(name.to_string(), z));

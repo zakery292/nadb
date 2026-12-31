@@ -1,14 +1,13 @@
 # Known faults of nadb
 
-Everything we know to be wrong, with what to do about it. The newest release is 0.1.3. What is repaired in `main` and comes with 0.1.4 is under
-[Fixed since 0.1.3](#fixed-since-013-not-released-yet).
+Everything we know to be wrong, with what to do about it. The newest release is 0.1.4. What it repairs is under [Fixed in 0.1.4](#fixed-in-014).
 Each repair has a test. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
 
 - [Open: the cluster](#open-the-cluster)
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
-- [Fixed since 0.1.3, not released yet](#fixed-since-013-not-released-yet)
+- [Fixed in 0.1.4](#fixed-in-014)
 - [Fixed in 0.1.3](#fixed-in-013)
 - [Fixed in 0.1.2](#fixed-in-012)
 - [Fixed in 0.1.1](#fixed-in-011)
@@ -85,7 +84,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   In a kept `TIMEDIFF(c, ?)`, with a TIME column, sending a datetime and then a time can give a
   difference where MySQL gives NULL. A text parameter in a nested CASE can also take the wrong WHEN arm.
 - **Turning one type into another can store a wrong value.** Of 45,570 such writes and `ALTER`s in strict mode, every
-  type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
+  type into every type, 719 stored something else than MySQL, and 3,681 were refused. Without strict mode: 2,130 and
   9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
   into their own type were equal in 310 of 312. All numbers: [compat/receipts/matrix.md](../compat/receipts/matrix.md).
 - **Through a node that has lost its leader, a prepared statement answers late and with the wrong error.** After 3 seconds it says 1205, `this node does
@@ -95,12 +94,9 @@ know of no program that sends one, other databases differ more, and to match MyS
   transaction stays open, send the statement again. The node waits for the last change of any table, not only of its
   own. With up to 50 changes a second none of 97,000 statements was refused (on a node that follows the slowest 1 % took
   up to 101 ms); with about 400 a second most were, on that node. Load a schema first, then start the programs.
-- **`nadb restore` takes the row security off a table that it makes again.** The file drops the table, and its policies go
-  with it: the new one is open to everyone who has a grant on it, and the report does not say so. Set the policies again
-  before you let accounts in. Found 29 December 2026; it is going to refuse such a table.
-- **`nadb restore` can leave you without the old table.** A file drops a table and makes it again; if the new one is
-  refused only because of a foreign key to a table that is not there, the old one is gone already. The import ends with an
-  error and names the table (NOT CREATED). MySQL's client does the same. Load into an empty database, or keep a backup.
+- **`nadb restore` can leave you without the old rows.** A file drops a table and makes it again. Once the new table is made the old rows are
+  gone, also if the file's rows are refused after that or the import is broken off. Load into an empty database, or keep a backup. (If the
+  new table itself is refused, the old one stays, since 0.1.1.)
 - **Differences from MySQL that an application can meet are listed with their proof** in [compat/receipts](../compat/receipts/README.md),
   beside the answers of MySQL 9.7.4. Rare ones are not listed one by one: dates with a day of zero, texts that are no date, comparisons
   of unlike types. In such statements a DELETE can remove rows that MySQL keeps ([how many, and examples](unusual-statements.md)).
@@ -112,28 +108,30 @@ know of no program that sends one, other databases differ more, and to match MyS
   `INSTR` finds é for E by the collation, and some warnings have other numbers or words. None of it is repaired for 0.1.4.
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
-  without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. In work; see
-  `compat/receipts`.
+  without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. Not
+  repaired; see `compat/receipts`.
 - **`nadb restore` does not make a view with a dot in its name again.** The import says so (`already exists`, NOT at parity) and ends with an error; the
-  tables are restored. Make the view by hand. (In `main`; the `nadb restore` of 0.1.3 loads no table or view with such a name.) Found 31 December 2026.
+  tables are restored. Make the view by hand. (The `nadb restore` of 0.1.3 loads no table or view with such a name.) Found 31 December 2026.
 
 ## Limits
 
 - **Sequelize 6's MySQL integration suite has five remaining difference kinds** ([paired results](sequelize-v6-integration.md)).
-  FULLTEXT indexes do not have MySQL's FULLTEXT behavior or metadata yet; that feature comes as a whole later. A MyISAM
+  FULLTEXT indexes do not have MySQL's FULLTEXT behavior or metadata yet; that feature comes as a whole ([roadmap](ROADMAP.md#next)). A MyISAM
   table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
-  are not planned, so their setup also blocks tests that follow. Stored procedures are not supported yet. SERIALIZABLE
+  come only when somebody asks for them, so their setup also blocks tests that follow. Stored procedures are not supported yet. SERIALIZABLE
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
-- **Many clients on few CPUs with a slow disk (0.1.3).** Three things made statements wait for each other, found
-  with 400 users on 2 CPUs, where most requests failed in the end:
-  - *Long reads stood behind one that waited for the disk.* On 2 CPUs one long read at a time may compute, and it
-    kept its place while it waited. Repaired, comes with 0.1.4.
-  - *At most 16 reads run at once,* and the rest, short ones too, wait for one of them to end. The log of slow
-    statements does not say so: it shows a long time with few blocks and no wait for the disk. Being repaired.
-  - *`USE INDEX`, `FORCE INDEX` and `IGNORE INDEX` are read and checked, but not followed.* From 0.1.4 on they are.
-    With several indexes to choose from nadb may take one that finds far more rows than another would (it keeps no statistics); `EXPLAIN` shows
-    which one it takes.
+- **A database exists by its tables.** `CREATE DATABASE` is taken and makes nothing, so `SHOW DATABASES` does not list a database without tables, and
+  `USE` or `DROP DATABASE` of one that is not there is no error. For 0.1.5 ([roadmap](ROADMAP.md#next)).
+- **The server names itself `8.0.36-nadb`,** though its answers are measured by MySQL 9.7.4. A program that goes by the version may use another way of
+  asking than it would there. For 0.1.5.
+- **Many clients on few CPUs with a slow disk.** 0.1.3 had three faults that made statements wait for each other, found with 400 users on 2 CPUs,
+  where most requests failed in the end. They are [repaired in 0.1.4](#fixed-in-014). What is left: subqueries, `UNION`, views and some others still wait
+  for one of 16 places when that many long reads run.
+- **Of several indexes nadb can still take the worse one.** It keeps no statistics. Since 0.1.4 it estimates from the index in memory how much each would
+  read; the estimate is rough and leaves out what the transaction itself has written. `EXPLAIN` shows which one it takes, `FORCE INDEX` names another.
+- **A read of a range also loads and copies the row after its end,** which may be the first of another table. If that is a value of many MB, a short
+  read beside it is slow, and is not answered before its turn (see below). Found in the code and in a load of our own, not repaired.
 - **The listeners for clients, HTTP and MySQL and the answer threads are not watched:** if an error ends one of them, the node goes on without it.
 - **Damage to the last write, together with a power cut, is not seen.** A node that finds its log
   damaged (a flipped bit, a piece missing or in the wrong place) refuses to start, so that it cannot
@@ -178,7 +176,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 ## Upgrading
 
 - In the upgrade test on the minimal Ubuntu image, `dpkg --verify nadb` reported a missing `/usr/share/doc/nadb/NOTICE` but exited successfully. The package includes the file.
-- **From 0.1.4 on new database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.
+- **Since 0.1.4 new database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.
   Existing databases work as in 0.1.3 and share table names with the database before the dot, so `` `m.n`.`t` `` and `` `m`.`n.t` `` name the same table.
   During the upgrade, quote both parts separately when writing to these tables, since a new node reads `` `n.t` `` as one table name in the current database.
 - **Do not use what was built from `main` on 29 December 2026 from 09:25 UTC until 0.1.0 was put there** (commits 1353653 to 2271498). It can
@@ -204,33 +202,56 @@ know of no program that sends one, other databases differ more, and to match MyS
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
 
-## Fixed since 0.1.3, not released yet
+## Fixed in 0.1.4
+
+Version 0.1.3 and older have these faults, unless it says otherwise.
 
 - **`SELECT DISTINCT a ... ORDER BY b` was refused (3065) also where `ONLY_FULL_GROUP_BY` is off.** WordPress sends that when it reads categories and
   tags: 17 of 295 recorded statements. [The comparison that found it](../compat/receipts/application-comparison/README.md), 31 December 2026.
 - **Java: every UPDATE failed in MySQL Connector/J 9.5** ("Buffer length is less than expected payload length"), after the server had done it. The text
-  "Rows matched: ..." went out without its length before it. Repaired from 0.1.4. Found 31 December 2026.
+  "Rows matched: ..." went out without its length before it. Found 31 December 2026. The
+  node also says at the login that it sends the length (SESSION_TRACK), or mysql2 for Node shows it as a character
+  before the text ("(Rows matched: ..."). It reports no change of the session itself.
 - **A second statement in a query ran for every client.** MySQL runs `a; b` only for a client that asked for several statements; that keeps what an
-  SQL injection puts behind a `;` from running. nadb ran both. From 0.1.4 it answers 1064 and runs neither. A program that sends several statements in
+  SQL injection puts behind a `;` from running. nadb ran both. Now it answers 1064 and runs neither. A program that sends several statements in
   one query must ask for it, as with MySQL (`multipleStatements` in mysql2, `allowMultiQueries` in JDBC). Found 31 December 2026.
 - **After `DROP TABLE`, `TRUNCATE` or an `ALTER` that copied a large table, 0.1.3 can stand still for seconds** (32 s seen on a slow disk),
   and another node takes over; a node that takes over goes on with the same work and can stand still too. It clears away the old rows on
-  its main loop, and before the first one it reads past all that were deleted earlier. Nothing is lost. Until 0.1.4: do such a change
+  its main loop, and before the first one it reads past all that were deleted earlier. Nothing is lost. In 0.1.3: do such a change
   when little goes on, and let the node with the fastest disk be the Peacekeeper until it is done.
-  From 0.1.4 on it is done beside everything else, in pieces of 50 ms: with a disk of 20 ms a read no write waited 300 ms, before 9 s. The
+  Since 0.1.4 it is done beside everything else, in pieces of 50 ms: with a disk of 20 ms a read no write waited 300 ms, before 9 s. The
   price: the clearing itself takes longer (20 s instead of 14 there), and very long where the system keeps none of the pages just read.
 
 - **`nadb upgrade` of 0.1.3 stops at a service that has its nodes from the environment** (`NADB_CLUSTER`): "the service names its nodes neither
-  in a settings file nor with --cluster". Nothing is changed. The same holds for `NADB_KEY_FILE` and `NADB_TLS`: it does not see them. Write them as
-  `--cluster`, `--key-file` and `--tls` in the service's command, restart the nodes one by one, then upgrade.
+  in a settings file nor with --cluster". Nothing is changed. The same holds for `NADB_KEY_FILE` and `NADB_TLS`: it does not see them. The
+  program that does the work is the one you start, so download the new file and run `sudo ./nadb upgrade` with that ([doc 13](13-setup.md), section 4a).
 - **Long reads held each other up while they waited for the disk.** A read past 512 rows needs one of a few places (the machine's CPUs less
   one), and kept it while it waited: on two CPUs a slow disk let one long read run at a time. Now the place is free during the wait.
   With a slowed disk, two CPUs and a load of our own: 3.8 statements a second before, 42.8 after. The price: beside 30 such reads a short read
   takes longer, on two CPUs 2.3 ms instead of 0.8 (middle), on one CPU at worst 40 ms instead of 4 (the slowest 1 %).
+- **A short read waited until one of 16 long ones ended.** Now two more threads try it before its turn. If it needs no more than 1,024 rows,
+  4 MiB and 200 ms, it is answered at once. If not, it keeps its place in the line. On two CPUs beside 40 long reads, a `SELECT` with
+  `LIMIT 5` and a join of 21 rows took 33 s before (middle), 0.02 s now. With a slowed disk (one block in ten took 40 ms) the join took 0.07 s, but
+  1 in 300 still waited for its turn. The long reads, reads by key and writes took about as long as before. A read that is clearly longer
+  (known from the index in memory, without a read) is not tried, and tries that come to nothing may take 1 % of the time of one CPU
+  (more only if each computes for more than 20 ms). For up to 2 s after such a try short reads wait for their turn. So does a short read
+  of wide rows (10 rows of 20 KB) whose table shares its file with many small rows: it is taken for a longer one.
+  Without these two bounds 100 clients with reads of 1,500 rows on two CPUs got 37 % less done. With them
+  the loss with reads of 400 to 5,000 rows is within what we can measure there: 3 to 5 % at most.
+  Subqueries, `UNION`, views, tables with row policies for the one who asks and some functions (`REGEXP`, `SHA2`, JSON) are not tried ([doc 09](09-network-and-roles.md)),
+  nor is a transaction that has written. They still wait. The log line `slow statement` now also says how long the statement stood in line.
 - **`USE INDEX`, `FORCE INDEX` and `IGNORE INDEX` were checked but not followed.** Now they are ([doc 10](10-mysql-protocol.md), "Index hints").
 - **A table name with a dot in it, in one pair of quotes, was taken for a database and a table:** `` `archive.users` `` for `` `archive`.`users` ``. So `SHOW INDEX`,
   `SHOW COLUMNS` and `ALTER TABLE` did not find such a table. Found by [Sequelize's tests](sequelize-v6-integration.md), as were the next two.
 - **`ALTER TABLE ... DROP CONSTRAINT PRIMARY` was refused,** and `information_schema` showed nadb's own table of accounts among those of the application.
+- **Of several indexes that fit, the first by a fixed rule was taken,** also if it found far more rows than another. Now nadb estimates what each would read
+  and takes the cheapest, in reads and writes ([doc 08](08-sql-and-restore.md), "Planner").
+- **`id > (SELECT MAX(id) - 100 FROM t)` read the whole table,** and `MIN` or `MAX` without `GROUP BY` every row of its range. Now both read by the key: they seek the
+  end of the range, and the range is narrowed once a row has asked for the subquery's value, if both are whole numbers or of the same `DATE` or `DATETIME` type.
+- **`SELECT ... FOR UPDATE` locked the name of the session's time zone,** if that is a named one. A write in another database, by a session with the same
+  zone, then waited until the transaction ended. Now that lookup is shared.
+- **New data with only one copy was not told.** Now `nadb status`, the log and the metrics say so once it has lasted 5 s, and which machine to keep. How
+  writes are confirmed has not changed.
 
 ## Fixed in 0.1.3
 
@@ -277,6 +298,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 Version 0.1.0 has these faults. Upgrading cannot undo a write: check rows already changed.
 
+- **`nadb restore` could take the old table away and the row security with it.** If the new table was refused for a foreign key to a table that is
+  not there, the old one was gone already; and a table with row security was made again without it, open to everyone with a grant. Now the old
+  table stays until the new one is made, and one with row security or policies is not replaced: the report names it.
 - **A data node needed much more memory than its cache, and the system could kill it at its limit.** Once the block cache is
   full and old blocks make way for new ones, 0.1.0 takes about 1.6 times what it counts for the cache. Seen in a test with a real
   application: 4 GB of memory, `--cache-mb 2048` (nadb allows up to three quarters without a word), and the leading node was killed

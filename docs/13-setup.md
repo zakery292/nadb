@@ -231,7 +231,8 @@ which version runs, which is the newest, whether this node can be upgraded now a
 order the nodes go, and changes nothing.
 
 **The first time, from 0.1.2 or older**, the program that is installed does not know the
-command. Fetch the new one by hand, and let that do it:
+command. The one of 0.1.3 does, but stops at a service that has its nodes from `NADB_CLUSTER` in the environment
+([known faults](known-faults.md#fixed-in-014)). In both cases fetch the new one by hand, and let that do it:
 
     curl -LO https://github.com/zakery292/nadb/releases/download/vVERSION/nadb-VERSION-linux-x86_64
     curl -LO https://github.com/zakery292/nadb/releases/download/vVERSION/SHA256SUMS

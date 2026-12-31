@@ -199,3 +199,90 @@ fn a_join_does_not_start_at_a_key_that_finds_nearly_every_row() {
         assert_eq!(rows, (0..40).map(|i| 2 + 500 * i).collect::<Vec<_>>(), "{sql}");
     }
 }
+
+/// Only what may be run twice, and is quick for the rows it reads, is tried
+/// beside long reads.
+#[test]
+fn what_is_light() {
+    let mut db = Mem::default();
+    run(&mut db, "CREATE TABLE t (id INT PRIMARY KEY, a INT, s TEXT, j JSON, at DATETIME)");
+    run(&mut db, "CREATE TABLE heavy (id INT PRIMARY KEY, s TEXT, h TEXT GENERATED ALWAYS AS (SHA2(s, 512)) VIRTUAL)");
+    run(&mut db, "CREATE VIEW w AS SELECT * FROM t");
+    let is = |sql: &str| {
+        let Stmt::Select(sel) = nadb_sql::parse_script(sql).unwrap().remove(0).stmt else { panic!("{}", sql) };
+        nadb_sql::query::light::is_light(&sel, &Catalog::load(&db).unwrap(), &session())
+    };
+    for sql in [
+        "SELECT * FROM t WHERE a + 0 > 3 LIMIT 5",
+        "SELECT COUNT(DISTINCT a), MAX(s) FROM t WHERE s LIKE 'x%' AND at > NOW() - INTERVAL 1 DAY GROUP BY a HAVING COUNT(*) > 1 ORDER BY 1",
+        "SELECT x.id, IFNULL(y.s, '-') FROM t x LEFT JOIN t y ON y.id = x.a WHERE x.a IN (1, 2) ORDER BY y.a",
+        "SELECT CASE WHEN a BETWEEN 1 AND 2 THEN CAST(s AS UNSIGNED) ELSE -a END FROM t WHERE j IS NOT NULL",
+    ] {
+        assert!(is(sql), "{sql}");
+    }
+    for e in [
+        "SLEEP(1)", "BENCHMARK(9, 1)", "GET_LOCK('a', 1)", "RELEASE_LOCK('a')", "LAST_INSERT_ID(7)", "RAND()", "UUID()", "SYSDATE()", "@@nadb_term",
+        "SHA2(REPEAT(s, 2000), 512)", "REPLACE(s, 'a', s)", "RPAD(s, 9999999, 'x')", "s REGEXP '(a+)+b'", "j->'$.x'", "JSON_LENGTH(j)", "CAST(s AS JSON)", "s LIKE s",
+        "ROW_NUMBER() OVER (ORDER BY a)", "(SELECT MAX(a) FROM t)", "EXISTS (SELECT 1 FROM t)",
+    ] {
+        for sql in [format!("SELECT {e} FROM t"), format!("SELECT id FROM t WHERE IFNULL({e}, 1)"), format!("SELECT id FROM t ORDER BY {e}"), format!("SELECT x.id FROM t x JOIN t y ON y.id = {}", e.replace("(s", "(x.s").replace(" s", " x.s"))] {
+            // (Some are refused where they stand.)
+            if nadb_sql::parse_script(&sql).is_ok() {
+                assert!(!is(&sql), "{sql}");
+            }
+        }
+    }
+    for sql in [
+        "SELECT * FROM w", "SELECT * FROM (SELECT a FROM t) d", "SELECT a FROM t UNION SELECT 1", "WITH c AS (SELECT a FROM t) SELECT * FROM c",
+        "SELECT a FROM t FOR UPDATE", "SELECT table_name FROM information_schema.tables", "SELECT id FROM heavy",
+    ] {
+        assert!(!is(sql), "{sql}");
+    }
+}
+
+#[test]
+fn what_is_clearly_long_is_not_tried() {
+    let mut db = Mem::default();
+    run(&mut db, "CREATE TABLE t (id INT PRIMARY KEY, a INT, n INT, KEY ka (a, n))");
+    run(&mut db, "CREATE TABLE few (id INT PRIMARY KEY, n INT)");
+    let rows = |to: i32| (0..to).map(|i| format!("({i}, {}, {})", i % 100, i % 7)).collect::<Vec<_>>().join(", ");
+    run(&mut db, &format!("INSERT INTO t VALUES {}", rows(5000)));
+    run(&mut db, "INSERT INTO few VALUES (1, 1), (2, 2)");
+    let cat = Catalog::load(&db).unwrap();
+    let long = |sql: &str| {
+        let Stmt::Select(sel) = nadb_sql::parse_script(sql).unwrap().remove(0).stmt else { panic!("{}", sql) };
+        assert!(nadb_sql::query::light::is_light(&sel, &cat, &session()), "{sql}");
+        nadb_sql::query::light::is_long(&sel, &cat, &db, &session(), 1000, &|a, b| db.scan(a, b, 2000).len())
+    };
+    for sql in [
+        "SELECT COUNT(*), SUM(n) FROM t",
+        "SELECT * FROM t WHERE n = 3",
+        "SELECT SUM(n) FROM t WHERE id BETWEEN 100 AND 1600",
+        "SELECT n, COUNT(*) FROM t WHERE id < 1500 GROUP BY n ORDER BY 2 LIMIT 5",
+        "SELECT * FROM t ORDER BY n LIMIT 5",
+        "SELECT * FROM t LIMIT 3000",
+        "SELECT DISTINCT n FROM t LIMIT 100",
+        "SELECT MAX(id) FROM t WHERE n = 3",
+        // (Each leads to a row elsewhere.)
+        "SELECT SUM(id) FROM t WHERE a < 6",
+        "SELECT x.id FROM t x JOIN t y ON y.id = x.a",
+    ] {
+        assert!(long(sql), "{sql}");
+    }
+    for sql in [
+        "SELECT * FROM t LIMIT 5",
+        "SELECT * FROM t WHERE n + 0 > 3 LIMIT 5",
+        "SELECT * FROM t ORDER BY id DESC LIMIT 5",
+        "SELECT * FROM t WHERE a = 7 ORDER BY n LIMIT 5",
+        "SELECT SUM(n) FROM t WHERE id BETWEEN 100 AND 1000",
+        "SELECT SUM(n) FROM t WHERE id IN (1, 2, 3000)",
+        "SELECT * FROM t WHERE a = 7 ORDER BY id",
+        "SELECT * FROM t WHERE id = 1 OR id = 4000",
+        "SELECT MIN(id), MAX(id) FROM t",
+        "SELECT x.id FROM t x JOIN t y ON y.id = x.a WHERE x.id < 20",
+        "SELECT x.id FROM t x JOIN t y ON y.id = x.a AND y.id = 4",
+        "SELECT t.id FROM t JOIN few ON few.id = t.id",
+    ] {
+        assert!(!long(sql), "{sql}");
+    }
+}

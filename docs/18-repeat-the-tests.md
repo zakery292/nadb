@@ -7,7 +7,7 @@ For anybody who wants to check what we say, without knowing the project. Every t
 
 ```bash
 git clone https://github.com/zakery292/nadb && cd nadb
-git checkout v0.1.3                      # what you test; leave it out for main
+git checkout v0.1.4                      # what you test; leave it out for main
 cargo build --release -p nadb -p nadb-sim
 (cd compat && npm ci)                    # the MySQL driver, for the comparisons
 ```
@@ -16,7 +16,6 @@ cargo build --release -p nadb -p nadb-sim
 - About 4 GB of free memory and 10 GB of disk. The first build takes about five minutes on two processors.
 - On a machine that does other work, put this before a command, so that it cannot take all the memory:
   `systemd-run --user --scope -q -p MemoryMax=3G -p MemorySwapMax=0 -p CPUQuota=200%`
-- Some tests are newer than 0.1.3 and are only in `main`: they are marked.
 
 **A nadb and a MySQL to compare.** The commands below that name the ports 7810 and 3306 need these two. Only this machine reaches them, and they have no password:
 
@@ -52,13 +51,13 @@ To test the published program instead of your own build, download it (below) and
 | Money moved by many clients at once: is any lost? | `node compat/bank.js 127.0.0.1:7810` | nadb | 40 seconds | [every night](https://github.com/zakery292/nadb/actions/workflows/tests.yml) |
 | **The public SQL suite** (`sqllogictest`), every 20th file | `SUITE_EVERY=20 scripts/public-suite.sh 7810` | nadb, 1.2 GB for the suite | 5 minutes with the download | |
 | The public SQL suite, all of it | `scripts/public-suite.sh 7810` | the same | about 30 minutes of one machine (on GitHub: eight parts of 3 to 6 minutes) | [badge and `check`, every night](https://github.com/zakery292/nadb/actions/workflows/check.yml) |
-| **26,214 made-up DELETEs** (in `main`): nadb, TiDB, MariaDB and PostgreSQL beside MySQL | [below](#the-comparison-of-the-deletes) | Docker, Node.js, python3 | 10 minutes | [delete-comparison](../compat/receipts/delete-comparison/README.md), with every raw answer |
-| **Statements of WordPress and OpenCart** beside MySQL (in `main`) | on [its page](../compat/receipts/application-comparison/README.md), "Repeat it" | Docker, Node.js, python3 | 2 minutes (as its own page says) | [application-comparison](../compat/receipts/application-comparison/README.md) |
-| **Sequelize's own MySQL tests**, unchanged, on nadb and on MySQL (in `main`) | `python3 scripts/sequelize-suite.py` | Docker, Node.js, systemd, 6 GB; build nadb first, as it builds without the network | 8 minutes | [the comparison](sequelize-v6-integration.md) |
-| **Jepsen's tests**: three nodes killed, frozen and cut off while clients write | `cd jepsen && LISTS=smoke bin/all.sh v0.1.3`, and without `LISTS=smoke` for all of it | x86_64, sudo without a password, systemd, iptables, 5 GB of memory, 10 GB of disk ([list](../jepsen/README.md)) | some minutes, all of it two and a half hours (as its own page says) | [README](../README.md#4-jepsens-tests), [the runs](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml) |
+| **26,214 made-up DELETEs**: nadb, TiDB, MariaDB and PostgreSQL beside MySQL | [below](#the-comparison-of-the-deletes) | Docker, Node.js, python3 | 10 minutes | [delete-comparison](../compat/receipts/delete-comparison/README.md), with every raw answer |
+| **Statements of WordPress and OpenCart** beside MySQL | on [its page](../compat/receipts/application-comparison/README.md), "Repeat it" | Docker, Node.js, python3 | 2 minutes (as its own page says) | [application-comparison](../compat/receipts/application-comparison/README.md) |
+| **Sequelize's own MySQL tests**, unchanged, on nadb and on MySQL | `python3 scripts/sequelize-suite.py` | Docker, Node.js, systemd, 6 GB; build nadb first, as it builds without the network | 8 minutes | [the comparison](sequelize-v6-integration.md) |
+| **Jepsen's tests**: three nodes killed, frozen and cut off while clients write | `cd jepsen && LISTS=smoke bin/all.sh v0.1.4`, and without `LISTS=smoke` for all of it | x86_64, sudo without a password, systemd, iptables, 5 GB of memory, 10 GB of disk ([list](../jepsen/README.md)) | some minutes, all of it two and a half hours (as its own page says) | [README](../README.md#4-jepsens-tests), [the runs](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml) |
 | **Upgrade**: one node after the other, and each data node killed after every step | `node scripts/upgrade-order-test.js NEW OLD` | two programs of nadb | 15 seconds | none kept |
 | Upgrade while clients read and write; the voters go back to the old version | `node scripts/mixed-version-test.js NEW OLD` | the same | 1 minute | none kept |
-| **Upgrade and downgrade** with the data in place (in `main`) | `node scripts/dotted-names-upgrade-test.js NEW OLD` | the same; OLD is 0.1.3 | 10 seconds | [Sequelize page](sequelize-v6-integration.md#review-follow-up-foreign-keys-and-older-catalogs) |
+| **Upgrade and downgrade** with the data in place | `node scripts/dotted-names-upgrade-test.js NEW OLD` | the same; OLD is 0.1.3 | 10 seconds | [Sequelize page](sequelize-v6-integration.md#review-follow-up-foreign-keys-and-older-catalogs) |
 | `nadb upgrade`, the command, with everything that can go wrong | `node scripts/upgrade-command-test.js NEW OLD` | the same, NEW with a later version number in `Cargo.toml`; systemd, openssl | 1 minute, and the build | [STATUS](STATUS.md) |
 | **Speed for one client**, writes | `NADB_CLUSTER="0=D@127.0.0.1:7818:7819" target/release/nadb bench --n 5000 --conc 1` | nadb | 3 seconds | none kept |
 | Speed for one client, a `SELECT` by key | [below](#the-speed-of-a-select-for-one-client) | both servers | 15 seconds | none kept |
@@ -100,10 +99,10 @@ does not wait for the disk, so do not compare writes with it. The program with w
 ## Is the download the published file?
 
 ```bash
-curl -LO https://github.com/zakery292/nadb/releases/download/v0.1.3/nadb-0.1.3-linux-x86_64
-curl -LO https://github.com/zakery292/nadb/releases/download/v0.1.3/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS       # nadb-0.1.3-linux-x86_64: OK
-chmod +x nadb-0.1.3-linux-x86_64 && ./nadb-0.1.3-linux-x86_64 --version
+curl -LO https://github.com/zakery292/nadb/releases/download/v0.1.4/nadb-0.1.4-linux-x86_64
+curl -LO https://github.com/zakery292/nadb/releases/download/v0.1.4/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS       # nadb-0.1.4-linux-x86_64: OK
+chmod +x nadb-0.1.4-linux-x86_64 && ./nadb-0.1.4-linux-x86_64 --version
 ```
 
 This finds a file that was damaged on the way. It does not find a forged release, as the list comes from the same place ([doc 13](13-setup.md), section 4a). GitHub builds the

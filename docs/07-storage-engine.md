@@ -54,7 +54,7 @@ data/store/
   and changed pages (up to 128 record references each). The records are
   immutable. Reads still filter by snapshot version, including when
   versions of one key span several pages. A long read keeps the memtables
-  it started with in memory after they are flushed: up to 16 reads at once,
+  it started with in memory after they are flushed: up to 16 long reads at once,
   each about the flush limit or more under heavy writes. `mem_bytes` does
   not include them.
 - **Flush**: when the memtable passes a size limit, it is written as a new

@@ -26,13 +26,14 @@ use crate::cluster::Member;
 use crate::sysinfo::{Counted, Routed, SENT_PEERS};
 use crate::codec::{decode_message, encode_message, read_frame, write_frame};
 use crate::kv;
+use crate::quick::Line;
 use std::collections::{HashMap, HashSet};
 use nadb_store::{disk, Done, Job, Store};
 use nadb_sql::access::Denied;
 use nadb_sql::ast::Stmt;
 use nadb_sql::catalog::{Catalog, Reader};
 use nadb_sql::eval::Ctx;
-use crate::overlay::{Overlay, OverlayReader, Recent, Watched};
+use crate::overlay::{Overlay, OverlayReader, ReadRanges, Recent, Watched};
 use nadb_sql::session::Isolation;
 use crate::rowlocks::Locks;
 use nadb_sql::exec::{self, Batch, Session};
@@ -272,7 +273,10 @@ pub fn serve(opts: ServeOpts) -> ! {
 
     answer_pool();
     let most = crate::limits::query_threads(QUERY_THREADS);
-    let queries = (query_threads(most), query_threads(2), most);
+    let queries = (Arc::<Line>::default(), Arc::<Line>::default(), most);
+    query_threads(most, &queries.0, |l| l.next()());
+    query_threads(2, &queries.1, |l| l.next()());
+    query_threads(2, &queries.0, Line::try_next);
 
     // Outbound peer threads.
     let keep = Arc::new(Keepalive {
@@ -1486,9 +1490,15 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // does one of the accounts (a MySQL connection makes them
                 // before a statement: inserts waited seconds for them).
                 let short = ahead >= queries.2 && matches!(&stmt, Stmt::Select(sel) if looked(false, || nadb_sql::query::is_point_read(sel, &cat, &opts.session(&db))));
+                // Any other SELECT is tried first beside the long ones (quick.rs),
+                // but not where a transaction logs what it reads, nor over its
+                // own writes.
+                let plain = !earlier && level != Isolation::Serializable && tx_batch.as_ref().is_none_or(|b| b.changes.is_empty());
+                let quick = ahead >= queries.2 && !short && plain && matches!(stmt, Stmt::Select(_));
                 let slot = Slot::take(&querying);
                 let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
-                let mut ctx = Ctx::new(wall, random_seed());
+                let seed = random_seed();
+                let mut ctx = Ctx::new(wall, seed);
                 let back = ev_tx.clone();
                 let asked = Instant::now();
                 // max_execution_time: a SELECT's reads end then.
@@ -1523,8 +1533,37 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     if due.is_none_or(|e| Instant::now() < e) { Ok(()) } else { Err(nadb_store::cpu::TIMED_OUT.into()) }
                 }));
-                let line = if short { &queries.1 } else { &queries.0 };
-                let _ = line.send(Box::new(move || {
+                let work = move |only_try: bool| -> Option<crate::quick::Left> {
+                    let mut lost = Duration::ZERO;
+                    if let (true, Stmt::Select(sel)) = (only_try, &stmt) {
+                        let (t0, at, stop, tally) = (Instant::now(), view.at, opts.stop.clone(), opts.tally.clone());
+                        let mut ctx = Ctx::new(wall, seed);
+                        let spent = crate::quick::Spent::from_now();
+                        let found = crate::quick::tried(asked, due, &stop, tally.as_deref(), &mut ctx, |ctx| {
+                            opts.check(&stmt, &cat, &now_cat.acl, Some(gen), &db).ok()?;
+                            let mut session = opts.session(&db);
+                            if !nadb_sql::query::light::is_light(sel, &cat, &session) {
+                                return None;
+                            }
+                            session.served = nadb_sql::session::Served { proven, applied: Some(at) };
+                            let (vr, own, none) = (ViewReader(view.clone()), Batch::default(), HashMap::new());
+                            let most = crate::quick::ROWS;
+                            if nadb_sql::query::light::is_long(sel, &cat, &vr, &session, most, &|a, b| view.at_least(a, b, most)) {
+                                return None;
+                            }
+                            crate::quick::run(sel, &cat, &TxReader { base: &vr, batch: &own, reserved: &none, log: None }, ctx, &session)
+                        });
+                        if let Some(rs) = found {
+                            reply.gives(rs.rows.len() as u64);
+                            let _ = reply.send(result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more));
+                            return None;
+                        }
+                        lost = spent.so_far();
+                    }
+                    let whole = move || {
+                        if let Some(t) = &opts.tally {
+                            t.line_us.fetch_add(asked.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
                         // (Its client has stopped waiting for the answer.)
                         if opts.stop.load(Ordering::Relaxed) {
                             let _ = reply.send(stopped_json());
@@ -1628,7 +1667,19 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Err(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)),
                         });
                         drop(slot);
-                    }));
+                    };
+                    if only_try {
+                        return Some((Box::new(whole), lost));
+                    }
+                    whole();
+                    None
+                };
+                if quick {
+                    queries.0.put_fresh(Box::new(work));
+                } else {
+                    let line = if short { &queries.1 } else { &queries.0 };
+                    line.put(Box::new(move || drop(work(false))));
+                }
             }
             // Writes, one after another, for some milliseconds. What waits to be
             // taken in goes first, for as long: with a slice after each
@@ -1919,7 +1970,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let _cpu = nadb_store::cpu::Share::join();
                             let vr = ViewReader(view);
                             let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| log.changed(&vr))).unwrap_or(Some("the check of what this transaction read failed; it was rolled back, try it again"));
-                            let seen = log.ranges();
+                            let seen = ReadRanges { rows: log.ranges(), ..Default::default() };
                             let _ = back.send(Ev::Wrote { seq, done: (found.map_or(Ok(Default::default()), |why| Err(why.to_string())), log, seen) });
                         });
                         if let Err(e) = started {
@@ -2047,7 +2098,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let tx_log = std::cell::RefCell::new(TxLog::default());
                 let empty_batch = Batch::default();
                 let note = notes_reads(&r, &txs);
-                let mut seen = crate::rowlocks::Ranges::default();
+                let mut seen = ReadRanges::default();
                 // A panic in a statement fails that statement, not the loop
                 // (review of 56dc6bc: an overflow in SUBSTRING killed a thread).
                 let trial = r.back.is_none() && matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) && !looked(true, || nadb_sql::query::is_point_write(&r.stmt, cat, &session));
@@ -2055,7 +2106,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // Nor may it wait for the disk here: with all others the
                 // heartbeats would wait too, and the messages of the peers.
                 let here = r.back.is_none() && !r.opts.on_disk && matches!(r.stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_));
-                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_the_loop(here, r.opts.tally.clone(), || nadb_store::cpu::within(most, || {
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_the_loop(here, r.opts.tally.clone(), || nadb_store::cpu::within(most, usize::MAX, || {
                 let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &*t.batch).unwrap_or(&empty_batch);
                 let rd = TxReader { base: &rd, batch: tb, reserved: &ai_reserved, log: note.then_some(&tx_log) };
                 if let Some((res, log, s)) = r.back.take() {
@@ -2184,7 +2235,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                         want = Locks::default(); // the rows it was given
                     }
                     if r.tx.is_none() || r.skip.is_some() {
-                        want.read(&seen, locks_exclusive(&r.stmt));
+                        want.read(&seen.rows, locks_exclusive(&r.stmt));
+                        want.read(&seen.zones, false);
                     }
                 }
                 // A table being copied takes no writes: a row written now would
@@ -2990,17 +3042,13 @@ const SIGN: Duration = Duration::from_secs(30);
 /// address-space limit a thread per query could not always be started, and
 /// the read was refused (review of 5dd197f). With fewer than `n` the work
 /// waits its turn.
-fn query_threads(n: usize) -> mpsc::Sender<Box<dyn FnOnce() + Send>> {
-    let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
-    let rx = Arc::new(std::sync::Mutex::new(rx));
+fn query_threads(n: usize, line: &Arc<Line>, step: fn(&Line)) {
     for i in 0..n {
-        let rx = rx.clone();
+        let line = line.clone();
         let started = thread::Builder::new().name("query".into()).spawn(move || {
             crate::prio::background();
             loop {
-                let next = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
-                let Ok(work) = next else { return };
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(&line)));
             }
         });
         match started {
@@ -3012,7 +3060,6 @@ fn query_threads(n: usize) -> mpsc::Sender<Box<dyn FnOnce() + Send>> {
             }
         }
     }
-    tx
 }
 
 type AnswerWork = (usize, crate::answer::Reply, Box<dyn FnOnce() -> String + Send>);
@@ -4390,6 +4437,15 @@ fn kind_and_table(st: &Stmt) -> String {
 
 /// CLOCK_BOOTTIME in µs: monotonic, and counting while suspended.
 pub(crate) fn boot_us() -> u64 {
+    clock_us(7)
+}
+
+/// CLOCK_THREAD_CPUTIME_ID in µs: what this thread has computed so far.
+pub(crate) fn thread_us() -> u64 {
+    clock_us(3)
+}
+
+fn clock_us(clock: i32) -> u64 {
     #[repr(C)]
     struct Timespec {
         s: i64,
@@ -4399,9 +4455,8 @@ pub(crate) fn boot_us() -> u64 {
         fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32;
     }
     let mut ts = Timespec { s: 0, ns: 0 };
-    // (7: CLOCK_BOOTTIME.)
-    if unsafe { clock_gettime(7, &mut ts) } != 0 {
-        die("CLOCK_BOOTTIME cannot be read");
+    if unsafe { clock_gettime(clock, &mut ts) } != 0 {
+        die("the clocks of the system cannot be read");
     }
     ts.s as u64 * 1_000_000 + ts.ns as u64 / 1_000
 }
@@ -4562,7 +4617,7 @@ fn tables_json(c: &Catalog) -> String {
 
 /// A write statement being executed in slices on the Peacekeeper.
 /// What an UPDATE or DELETE does, and what it read.
-type Written = (Result<(Batch, exec::Outcome, Option<String>), String>, TxLog, crate::rowlocks::Ranges);
+type Written = (Result<(Batch, exec::Outcome, Option<String>), String>, TxLog, ReadRanges);
 
 struct Running {
     db: String,
@@ -4646,8 +4701,8 @@ fn wanted(r: &Running, log: &TxLog) -> Locks {
     let mut want = Locks::default();
     r.batch.changes.keys().for_each(|k| want.key(k, true));
     let exclusive = locks_exclusive(&r.stmt);
-    log.gets.keys().for_each(|k| want.key(k, exclusive));
-    log.scans.iter().for_each(|((from, _, _), (_, to, _))| want.add(from, to, exclusive));
+    log.gets.iter().for_each(|(k, (_, zone))| want.key(k, exclusive && !zone));
+    log.scans.iter().for_each(|((from, _, _), (_, to, _, zone))| want.add(from, to, exclusive && !zone));
     want
 }
 
@@ -4662,7 +4717,7 @@ fn carry_out(st: &Stmt, text: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
 
 /// `carry_out` of a SELECT ... SKIP LOCKED, and the rows it was given (which
 /// `noted` then has read, for COMMIT).
-fn pass_over<T>(skip: &crate::skip::Skip, plain: &dyn Reader, noted: &dyn Reader, run: impl FnOnce(&dyn Reader) -> T) -> (T, crate::rowlocks::Ranges) {
+fn pass_over<T>(skip: &crate::skip::Skip, plain: &dyn Reader, noted: &dyn Reader, run: impl FnOnce(&dyn Reader) -> T) -> (T, ReadRanges) {
     let rd = crate::skip::SkipReader { skip, plain, noted, took: Default::default() };
     let res = run(&rd);
     let mut took = crate::rowlocks::Ranges::default();
@@ -4670,7 +4725,7 @@ fn pass_over<T>(skip: &crate::skip::Skip, plain: &dyn Reader, noted: &dyn Reader
         noted.get(&k);
         took.note(&k, &[k.as_slice(), &[0]].concat());
     }
-    (res, took)
+    (res, ReadRanges { rows: took, ..Default::default() })
 }
 
 const TX_LOST: &str = "{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\"the transaction is no longer open (the Peacekeeper changed, it was idle for 10 minutes, or it never began); it was rolled back\"}";
@@ -5246,10 +5301,12 @@ pub(crate) struct TxLog {
     /// Key -> hash of the value read (None: absent). Once per key (review
     /// of e51ef46: every repeated read kept a full copy of a 4 MiB row, 166
     /// reads OOM'd a 768 MiB leader).
-    gets: HashMap<Vec<u8>, Option<u64>>,
+    /// The last bool here and in scans is true only for reads made solely
+    /// to resolve a zone. It matters until the statement takes its locks.
+    gets: HashMap<Vec<u8>, (Option<u64>, bool)>,
     /// (start, end, limit) -> hash of the page read.
     /// ... and where that page ended.
-    scans: HashMap<(Vec<u8>, Vec<u8>, usize), (u64, Vec<u8>, usize)>,
+    scans: HashMap<(Vec<u8>, Vec<u8>, usize), (u64, Vec<u8>, usize, bool)>,
     /// Two reads of one key or page saw different contents: COMMIT fails.
     stale: bool,
     /// Bytes the log holds (charged to the open-transaction budget).
@@ -5279,10 +5336,10 @@ impl TxLog {
     fn absorb(&mut self, o: TxLog) {
         self.stale |= o.stale;
         self.read += o.read;
-        for (k, v) in o.gets {
+        for (k, (v, _)) in o.gets {
             self.note_get(k, v);
         }
-        for ((st, e, l), (h, to, bytes)) in o.scans {
+        for ((st, e, l), (h, to, bytes, _)) in o.scans {
             self.note_scan(st, e, l, h, to, bytes);
         }
     }
@@ -5302,13 +5359,13 @@ impl TxLog {
     fn ranges(&self) -> crate::rowlocks::Ranges {
         let mut all = crate::rowlocks::Ranges::default();
         self.gets.keys().for_each(|k| all.note(k, &[k.as_slice(), &[0]].concat()));
-        self.scans.iter().for_each(|((from, ..), (_, to, _))| all.note(from, to));
+        self.scans.iter().for_each(|((from, ..), (_, to, ..))| all.note(from, to));
         all
     }
 
     /// Is any of it no longer so?
     fn changed(&self, now: &dyn Reader) -> Option<&'static str> {
-        if self.gets.iter().any(|(k, v)| now.get(k).map(|x| value_hash(&x)) != *v) {
+        if self.gets.iter().any(|(k, (v, _))| now.get(k).map(|x| value_hash(&x)) != *v) {
             return Some("a row this transaction read was changed by another transaction that committed first; it was rolled back, try it again");
         }
         // Long ones without a copy: COMMIT copied all that was read again, and
@@ -5325,18 +5382,21 @@ impl TxLog {
             });
             h.0
         };
-        if self.scans.iter().any(|((s, e, limit), (h, _, bytes))| again(s, e, *limit, *bytes) != *h) {
+        if self.scans.iter().any(|((s, e, limit), (h, _, bytes, _))| again(s, e, *limit, *bytes) != *h) {
             return Some("rows this transaction scanned were changed by another transaction that committed first; it was rolled back, try it again");
         }
         None
     }
 
     fn note_get(&mut self, k: Vec<u8>, v: Option<u64>) {
-        match self.gets.get(&k) {
-            Some(old) => self.stale |= *old != v,
+        match self.gets.get_mut(&k) {
+            Some((old, zone)) => {
+                self.stale |= *old != v;
+                *zone &= nadb_sql::tz::looking_up();
+            }
             None => {
                 self.bytes += k.len() + 64;
-                self.gets.insert(k, v);
+                self.gets.insert(k, (v, nadb_sql::tz::looking_up()));
                 self.check_size();
             }
         }
@@ -5344,11 +5404,14 @@ impl TxLog {
 
     fn note_scan(&mut self, st: Vec<u8>, e: Vec<u8>, l: usize, h: u64, to: Vec<u8>, bytes: usize) {
         let key = (st, e, l);
-        match self.scans.get(&key) {
-            Some(old) => self.stale |= old.0 != h,
+        match self.scans.get_mut(&key) {
+            Some((old, _, _, zone)) => {
+                self.stale |= *old != h;
+                *zone &= nadb_sql::tz::looking_up();
+            }
             None => {
                 self.bytes += key.0.len() + key.1.len() + to.len() + 104;
-                self.scans.insert(key, (h, to, bytes));
+                self.scans.insert(key, (h, to, bytes, nadb_sql::tz::looking_up()));
                 self.check_size();
             }
         }
