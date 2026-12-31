@@ -12,7 +12,18 @@ Measured against MySQL 9.7.4 ([the decision](00-testing-charter.md), 30 December
 3. AI-generated queries that nobody would write are [a question, not a benchmark](../compat/AI-GENERATED-QUERIES.md). Changes aim not to make
    their number worse; no single one of them is worked on.
 
-## Now: 0.1.3
+## Now: 0.1.4
+
+Repairs only: fewer statements wait for others ([list](known-faults.md#fixed-in-014)). Each measured on one machine; "beside" is a load of our own.
+
+| | 0.1.3 | 0.1.4 |
+|---|---|---|
+| `SELECT` with `LIMIT 5` and a join of 21 rows, beside 40 long reads on two CPUs (middle) | 33 s | 0.02 s |
+| Longest wait of a write while a dropped table is cleared, 20 ms for each read of the disk | 9 s | under 300 ms |
+| Reads by key, joins of 20 rows, sums of 2,000 rows, upserts; 32 connections on two CPUs, both versions built alike | | within 4 % |
+| The slowest 1 % of joins of 20 rows in that load | 44 ms | 64 ms |
+
+## 0.1.3
 
 Safer on a slow disk, easier to upgrade, and easier to see why something was slow.
 

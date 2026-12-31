@@ -4,7 +4,7 @@ The one place that says what is done and what comes next. The numbered docs
 hold the design; when a doc and this page disagree about status, this page is
 right. Update the row in the same commit as the work.
 
-Status: ✅ done · 🔨 in progress · ◐ partly done · ⬜ to do · ⏸ parked. Done means in `main`; the newest release is 0.1.3, and what 0.1.4 repairs is listed in
+Status: ✅ done · 🔨 in progress · ◐ partly done · ⬜ to do · ⏸ parked. Done means in `main`; the newest release is 0.1.4; what it repairs is listed in
 [known faults](known-faults.md#fixed-in-014). Last reviewed 2026-12-31; numbers against MySQL: [STATUS](STATUS.md).
 
 ## Where it stands
@@ -27,7 +27,7 @@ environment before H is complete. Speed (P) is good enough for S and goes on bes
 
 ## Next
 
-Decided on 31 December 2026. 0.1.4 holds repairs only.
+Decided on 31 December 2026. 0.1.4 held repairs only.
 
 | Version | What | Rows |
 |---|---|---|

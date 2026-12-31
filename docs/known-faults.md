@@ -1,6 +1,6 @@
 # Known faults of nadb
 
-Everything we know to be wrong, with what to do about it. The newest release is 0.1.3. What 0.1.4 repairs is under [Fixed in 0.1.4](#fixed-in-014).
+Everything we know to be wrong, with what to do about it. The newest release is 0.1.4. What it repairs is under [Fixed in 0.1.4](#fixed-in-014).
 Each repair has a test. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
 
 - [Open: the cluster](#open-the-cluster)

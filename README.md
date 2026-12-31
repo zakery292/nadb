@@ -7,7 +7,7 @@
 [![Same answers as MySQL on random statements](https://raw.githubusercontent.com/zakery292/nadb/results/same-answers.svg)](docs/10-mysql-protocol.md#measured-compatibility)
 
 A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
-speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.3, experimental.
+speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.4, experimental.
 
 [![Public SQL suite: the result of the last nightly run](https://raw.githubusercontent.com/zakery292/nadb/results/public-suite.svg)](https://github.com/zakery292/nadb/actions/workflows/check.yml)
 
@@ -65,10 +65,11 @@ this is not a review by the Jepsen company.**
 | 0.1.0 | 29 December 2026 | 56 | 566,035 | **0** | **0** |
 | 0.1.2 | [30 December 2026](https://github.com/zakery292/nadb/actions/runs/52843112243) | 56 | 569,683 | **0** | **0** |
 | 0.1.3 | [31 December 2026](https://github.com/zakery292/nadb/actions/runs/52897607679) | 56 | 603,517 | **0** | **0** |
+| 0.1.4 | [31 December 2026](https://github.com/zakery292/nadb/actions/runs/53022697809) | 56 | 620,895 | **0** | **0** |
 
 - At the isolation level `REPEATABLE READ` six runs of each version failed Jepsen's check. At that level two overlapping transactions can each act on what the other
   is changing. A program that needs protection from this uses `SERIALIZABLE` or `SELECT ... FOR UPDATE`.
-- One run kills all machines at once. In that of 0.1.3 34 confirmed `default` writes were gone, which this level allows. They are not in the table.
+- One run kills all machines at once. In that of 0.1.4 28 confirmed `default` writes were gone (0.1.3: 34), which this level allows. They are not in the table.
 - In one run of 0.1.0 two nodes refused to start right after they were killed. The test now waits for the old process to end; the table has the repeat, which passed.
 - Not tested: power cuts, wrong clocks, slow networks, nodes on separate machines.
 
