@@ -281,3 +281,38 @@ fn made_beside_the_use_of_the_store() {
     drop(s);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Any byte of its end turned: it is as none. (What was left out of which
+/// column stands there: a read would take a wrong value for right.) And each
+/// block made again from the table is the block that was there, to the byte.
+#[test]
+fn its_end_is_whole_or_it_is_none_and_blocks_are_made_again_the_same() {
+    let (dir, mut r) = (folder("end"), Rng(7));
+    fs::create_dir_all(&dir).unwrap();
+    // (Several versions of a key, across blocks too.)
+    let recs: Vec<Rec> = (0..600u64).flat_map(|i| (1..=1 + i % 5).rev().map(move |ver| (i, ver))).map(|(i, ver)| Rec { key: key(T, 0, i), ver, val: (i % 7 > 0).then(|| r.row(if i % 3 == 0 { 9_000 } else { 200 })) }).collect();
+    let t = Arc::new(table::write_table(&dir, 1, recs.into_iter()).unwrap().unwrap());
+    assert!(now(&dir, &t).unwrap());
+    let s = t.slim().unwrap().clone();
+    s.rows.whole.get_or_init(|| Arc::downgrade(&t));
+    assert!(s.rows.blocks() > 5);
+    let (mut buf, mut data) = (Vec::new(), Vec::new());
+    for i in 0..s.rows.blocks() {
+        s.rows.piece(i, 0, &mut buf).unwrap();
+        table::unpack(&buf, &mut data).unwrap();
+        assert!(again(&s.rows, i).unwrap() == data, "block {i}");
+    }
+    let p = dir.join(name(1));
+    let good = fs::read(&p).unwrap();
+    let known = || table::open_table(&(&dir).into(), 1).unwrap().slim_known();
+    assert!(known());
+    for at in s.rows.size as usize..good.len() {
+        for bit in [1, 0x80] {
+            let mut b = good.clone();
+            b[at] ^= bit;
+            fs::write(&p, &b).unwrap();
+            assert!(!known(), "byte {at} of {}", good.len());
+        }
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
