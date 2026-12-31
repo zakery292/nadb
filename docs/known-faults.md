@@ -109,6 +109,9 @@ know of no program that sends one, other databases differ more, and to match MyS
   `CONNECTION_ID()`): "a trigger asks who writes, and that was not said". Nothing is written. It is gone when all nodes are upgraded.
 - **A trigger's write is refused (1442) if a foreign key would carry it back to the row that is being updated:** a BEFORE UPDATE trigger of a child that
   deletes or renumbers its parent, with `ON DELETE CASCADE | SET NULL` or `ON UPDATE CASCADE`. MySQL takes it. Do it in an AFTER UPDATE trigger.
+- **`SHOW TRIGGERS` and `information_schema.TRIGGERS` show a trigger's body as it was written.** MySQL shows `'it''s'` in it as `'it's'`, which is no
+  SQL any more. `SHOW CREATE TRIGGER`, which mysqldump reads, is the same on both.
+- **A `SIGNAL` text of more than 128 characters is cut, outside STRICT, without MySQL's warning 1647** in `SHOW WARNINGS`. The error itself is the same.
 - **An upsert that a trigger brings back to the row as it was counts 1 row, in MySQL 2.** The row is the same.
 - **A column's default that asks for `CONNECTION_ID()` or `USER()`** (`c INT DEFAULT (CONNECTION_ID())`) gets 0 or `root@%`, with a trigger or without.
   Give the value in the statement. Older than triggers. Found 31 December 2026.
@@ -220,7 +223,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.4, not released yet
 
-- **`CREATE TRIGGER` was refused.** Triggers run now, but for `SIGNAL`, `FOLLOWS` and `PRECEDES`; `nadb restore` does not make those of a dump yet
+- **`CREATE TRIGGER` was refused.** Triggers run now, and `nadb restore` makes those of a dump
   ([docs/14](14-triggers.md)).
 
 ## Fixed in 0.1.4

@@ -80,6 +80,9 @@ impl Reading {
     pub fn autocommit(&self) -> bool {
         self.now["autocommit"] == "1"
     }
+    pub fn mode(&self) -> &str {
+        &self.now["sql_mode"]
+    }
     /// The words of the mode for each statement sent.
     pub fn opts(&self) -> String {
         let m = &self.now["sql_mode"];
@@ -92,7 +95,7 @@ impl Reading {
     }
     /// Why nothing may be run as it stands: a mode or time zone that would
     /// store something else. (Not told at the SET: mysqldump sets both around
-    /// a trigger or event, which is not run.)
+    /// an event, which is not run.)
     pub fn refused(&self) -> Option<String> {
         let mode = self.now["sql_mode"].split(',').find(|m| *m != "NO_BACKSLASH_ESCAPES" && session::sql_mode(m).is_err());
         if let Some(m) = mode {

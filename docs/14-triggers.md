@@ -1,6 +1,6 @@
 # 14. Triggers
 
-Status: being built for 0.1.5, in the steps of section 8. Done: steps 1 to 3 (1 and 2 are in 0.1.4: accounts can hold the right `TRIGGER`, and `CREATE TRIGGER` is refused there). Triggers run; `SIGNAL`, `FOLLOWS` and `PRECEDES` are still refused, and `nadb restore` does not make a dump's triggers yet. Triggers only: no procedures, functions or events.
+Status: being built for 0.1.5, in the steps of section 8. Done: all five (1 and 2 are in 0.1.4: accounts can hold the right `TRIGGER`, and `CREATE TRIGGER` is refused there). Triggers run, and `nadb restore` makes those of a dump. Triggers only: no procedures, functions or events.
 
 What is said of MySQL here was tried on 9.7.4 on 31 December 2026, unless it says "not tried".
 
@@ -234,9 +234,9 @@ Each can be merged by itself. Until its step is there, a trigger is refused at `
 2. ✅ **Kept and guarded** (`crates/nadb-sql/src/triggers.rs`): catalog entry, feature bit, rights, `SHOW`, `DROP`, rename. Still closed. The bit is part of the consensus messages, so
    the simulator's seeds and `scripts/mutants.sh` run.
 3. ✅ **Change tracking** (`crates/nadb-sql/src/fire.rs`): BEFORE and AFTER for every kind of write, `SET NEW`, `IF`, `DECLARE`, `SELECT ... INTO`, `UPDATE` of another
-   table, several triggers for one time and event in the order they were made, chains, 1442, the way through the loop. `INSERT`, `REPLACE` and `DELETE` in a body run too. Open for all but `SIGNAL`, `FOLLOWS` and `PRECEDES`.
-4. **Restore, `mysqldump`, `nadb check`**, so that a database with such triggers moves over whole.
-5. **The rest of the list**: `SIGNAL`, `FOLLOWS` and `PRECEDES`.
+   table, several triggers for one time and event in the order they were made, chains, 1442, the way through the loop. `INSERT`, `REPLACE` and `DELETE` in a body run too.
+4. ✅ **Restore, `mysqldump`, `nadb check`** (`crates/nadb/src/dumptrig.rs`, `scripts/dump-drill.sh`): a database with such triggers moves over whole ([doc 08](08-sql-and-restore.md)). `nadb restore` makes them after the rows and reads each back.
+5. ✅ **The rest of the list**: `SIGNAL` (its text and number go through the server as a word of their own, so none of nadb's checks for an error text can meet it), `FOLLOWS` and `PRECEDES` (the triggers after it move one on).
 
 ## 9. Decided (31 December 2026)
 

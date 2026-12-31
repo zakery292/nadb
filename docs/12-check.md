@@ -33,7 +33,7 @@ Leave out `--no-data` when you can: rows that nadb would refuse are found too.
 | Not known | not tried, or refused for a reason MySQL would have too (a table that is in no file, `?` without its value, accounts). Never counted as good |
 | Ran | it was not refused. That is all it means |
 
-A definer that a view names (`DEFINER=a@b`) is left out here, since the
+A definer that a view or trigger names (`DEFINER=a@b`) is left out here, since the
 accounts of the other server are not there. On nadb, as in MySQL, that account
 has to exist: make it before the dump is restored.
 

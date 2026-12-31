@@ -115,6 +115,7 @@ mod backup;
 mod check;
 mod cut;
 mod dumpset;
+mod dumptrig;
 mod check_beside;
 mod check_page;
 mod upgrade;

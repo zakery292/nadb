@@ -79,11 +79,16 @@ fn a_dump_with_a_routine_a_trigger_and_partitions() {
         std::fs::write(&file, bytes).unwrap();
         let (ok, said) = run(&["restore", file.to_str().unwrap(), "--db", "a"]);
         assert!(!ok, "{}", said);
-        for want in ["1 procedure of the dump not loaded, nadb has none: pc", "2 triggers of the dump not loaded, nadb has none: trg (BEFORE INSERT on log), noted (AFTER UPDATE on log)", "NOT CREATED: partitions are not supported", "1 of 3 tables restored"] {
+        for want in ["1 procedure of the dump not loaded, nadb has none: pc", "trigger noted (AFTER UPDATE on log) of the dump not made: Explicit or implicit commit is not allowed", "1 triggers ", "NOT CREATED: partitions are not supported", "1 of 3 tables restored"] {
             assert!(said.contains(want), "{}: {}", want, said);
         }
         assert!(said.lines().any(|l| l.starts_with("odd ") && l.contains(" NO ") && l.contains("1 failed statement")), "{}", said);
         assert!(said.lines().any(|l| l.starts_with("Parts ") && l.contains("NOT CREATED")), "{}", said);
+        // (The one that could be made runs from now on, and not for the dump's own row.)
+        run(&["sql", "INSERT INTO log (id) VALUES (3)", "--db", "a"]);
+        let (_, rows) = run(&["sql", "SELECT id, s FROM log ORDER BY id", "--db", "a"]);
+        assert!(rows.contains("\"real\"") && rows.contains("\"b\""), "{}", rows);
+        run(&["sql", "DROP TRIGGER trg", "--db", "a"]);
         run(&["sql", "INSERT INTO log (id) VALUES (2)", "--db", "a"]);
         let (_, rows) = run(&["sql", "SELECT id, HEX(s) FROM log ORDER BY id", "--db", "a"]);
         assert!(rows.contains("C3A9") && !rows.contains("98") && !rows.contains("99"), "{}", rows);
@@ -93,6 +98,44 @@ fn a_dump_with_a_routine_a_trigger_and_partitions() {
         std::fs::write(&file, b"/*!50503 SET NAMES latin1 */;\nCREATE TABLE l (a INT PRIMARY KEY, s TEXT);\nINSERT INTO l VALUES (1,'\xe9');\n").unwrap();
         let (ok, said) = run(&["restore", file.to_str().unwrap(), "--db", "b"]);
         assert!(!ok && said.contains("--default-character-set=utf8mb4"), "{}", said);
+    });
+}
+
+/// The triggers of a dump are made after its rows, each in its own sql_mode and
+/// in the order of the file; one that cannot be as in the dump is told.
+#[test]
+fn the_triggers_of_a_dump() {
+    let made = "DROP TABLE IF EXISTS m;\nCREATE TABLE m (a INT PRIMARY KEY, v VARCHAR(9));\nINSERT INTO m VALUES (1,'x');\n";
+    let t = |name: &str, rest: &str| format!("/*!50032 DROP TRIGGER IF EXISTS {name} */;;\n/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`%`*/ /*!50003 TRIGGER `{name}` BEFORE INSERT ON `m` FOR EACH ROW {rest} */;;\n");
+    let add = |c: &str| format!("SET NEW.v = CONCAT(NEW.v, '{c}')");
+    let two = format!("{made}DELIMITER ;;\nSET sql_mode='NO_ENGINE_SUBSTITUTION';;\n{}SET sql_mode='';;\n{}DELIMITER ;\n", t("z", &add("1")), t("b", &add("2")));
+    with_node("triggers", |run, dir| {
+        for args in [&[][..], &[], &["--verify-only"]] {
+            let (ok, out) = restore(run, dir, two.as_bytes(), args);
+            assert!(ok && out.contains("    2 triggers "), "{out}");
+        }
+        let modes = run(&["sql", "SELECT TRIGGER_NAME, SQL_MODE FROM information_schema.TRIGGERS ORDER BY ACTION_ORDER", "--db", "a"]).1;
+        assert!(modes.contains(r#"[["z","NO_ENGINE_SUBSTITUTION"],["b",""]]"#), "{modes}");
+        run(&["sql", "INSERT INTO m VALUES (2,'y')", "--db", "a"]);
+        assert!(is(run, "1:x,2:y12"), "{}", rows(run));
+        // One gone, then with another sql_mode.
+        run(&["sql", "DELETE FROM m WHERE a = 2", "--db", "a"]);
+        run(&["sql", "DROP TRIGGER z", "--db", "a"]);
+        let (ok, out) = restore(run, dir, two.as_bytes(), &["--verify-only"]);
+        assert!(!ok && out.contains("trigger z on m: it is not there"), "{out}");
+        run(&["sql", "CREATE TRIGGER z BEFORE INSERT ON m FOR EACH ROW SET NEW.v = CONCAT(NEW.v, '1')", "--db", "a"]);
+        let (ok, out) = restore(run, dir, two.as_bytes(), &["--verify-only"]);
+        assert!(!ok && out.contains("trigger z on m: it is not the one the dump defines"), "its sql_mode: {out}");
+        let cases = [
+            (format!("{two}INSERT INTO m VALUES (3,'late');\n"), "rows of m come after a trigger of it"),
+            (format!("{made}DELIMITER ;;\n{}DELIMITER ;\n", t("w", "BEGIN WHILE 1 DO SET NEW.v = 1; END WHILE; END")), "trigger w (BEFORE INSERT on m) of the dump not made: nadb does not run WHILE"),
+            (format!("{made}DELIMITER ;;\n{}DELIMITER ;\n", t("n", "SET NEW.nope = 1")), "trigger n on m: Unknown column 'nope' in 'NEW'"),
+            (format!("{made}DELIMITER ;;\nSET sql_mode='NO_BACKSLASH_ESCAPES';;\n{}DELIMITER ;\n", t("e", &add("e"))), "NO_BACKSLASH_ESCAPES, which nadb does not run"),
+        ];
+        for (sql, said) in cases {
+            let (ok, out) = restore(run, dir, sql.as_bytes(), &[]);
+            assert!(!ok && out.contains(said), "{said}: {out}");
+        }
     });
 }
 

@@ -1102,6 +1102,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("invalid json text in argument", 3141, "22032"),
         ("invalid json path expression", 3143, "42000"),
         ("you can't specify target table '", 1093, "HY000"),
+        ("referenced trigger '", 3011, "HY000"),
+        ("data too long for condition item '", 1648, "HY000"),
         ("auto-increment value in update conflicts", 1869, "HY000"),
         ("failed to read auto-increment value", 1467, "HY000"),
         ("invalid data type for json data in argument", 3146, "22032"),
@@ -4049,7 +4051,10 @@ impl Conn {
                 Some(c) if c > 0 => (c as u16, state_of(c as u16)),
                 _ => error_code(&kind, &detail),
             };
-            if matches!(code, 1062 | 1452 | 3819) {
+            // (Of a SIGNAL.)
+            let own = j.get("state").and_then(|s| s.str());
+            let state = own.unwrap_or(state);
+            if own.is_none() && matches!(code, 1062 | 1452 | 3819) {
                 self.insert_id_used();
             }
             if let Some(n) = j.get("said_id") {

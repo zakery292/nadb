@@ -54,7 +54,6 @@ fn a_name_is_taken_once_in_a_database() {
     d.ok("CREATE TRIGGER G AFTER UPDATE ON t FOR EACH ROW UPDATE u SET a = 1");
     d.ok("CREATE TRIGGER other.g AFTER UPDATE ON t FOR EACH ROW UPDATE u SET a = 1");
     assert_eq!(names(&d), ["app.t g", "app.t G", "other.t g"]);
-    assert_eq!(d.err("CREATE TRIGGER h AFTER UPDATE ON t FOR EACH ROW FOLLOWS g UPDATE u SET a = 1"), "nadb does not run FOLLOWS and PRECEDES in a trigger yet");
     assert_eq!(d.err("CREATE TRIGGER h AFTER UPDATE ON t FOR EACH ROW UPDATE u SET a = NEW.nope"), "Unknown column 'nope' in 'NEW'");
     assert_eq!(d.err("DROP TRIGGER nope"), "Trigger does not exist");
     d.ok("DROP TRIGGER IF EXISTS nope");
@@ -143,4 +142,20 @@ fn who_may_make_and_see_them() {
     let other = "CREATE DEFINER=root@`%` TRIGGER h AFTER UPDATE ON t FOR EACH ROW UPDATE u SET a = 1";
     assert_eq!(ask(&may, other).unwrap_err().0, 1227, "another's rights");
     assert_eq!(ask(&access(&[("app", "t", "TRIGGER"), ("*", "*", "CREATE USER")]), other), Ok(()));
+}
+
+/// FOLLOWS and PRECEDES: next to the other, and the rest keep their order.
+#[test]
+fn a_trigger_takes_the_place_it_names() {
+    let d = db();
+    let make = |n: &str, when: &str, place: &str| format!("CREATE TRIGGER {n} {when} UPDATE ON t FOR EACH ROW {place} UPDATE u SET a = 1");
+    for (n, place) in [("a", ""), ("b", ""), ("c", "PRECEDES a"), ("e", "FOLLOWS A"), ("f", "FOLLOWS b"), ("g", "")] {
+        d.ok(&make(n, "AFTER", place));
+    }
+    d.ok(&make("first", "BEFORE", ""));
+    d.ok(&make("h", "AFTER", "PRECEDES c"));
+    assert_eq!(names(&d), ["app.t first", "app.t h", "app.t c", "app.t a", "app.t e", "app.t b", "app.t f", "app.t g"]);
+    for (when, other) in [("AFTER", "nope"), ("AFTER", "first"), ("BEFORE", "a")] {
+        assert_eq!(d.err(&make("x", when, &format!("FOLLOWS {other}"))), format!("Referenced trigger '{other}' for the given action time and event type does not exist."));
+    }
 }

@@ -40,6 +40,21 @@ const list = [
     `INSERT ${ig}INTO ${t} (id) VALUES (1)`, `INSERT ${ig}INTO ${t} (id) VALUES (2),(3)`, `REPLACE INTO ${t} (id) VALUES (3),(4)`, `INSERT ${ig}INTO ${t} (id) SELECT id + 10 FROM ${t}`,
     `INSERT ${ig}INTO ${t} (id, x) VALUES (5,NULL)`, `INSERT ${ig}INTO ${t} (id, x) VALUES (6,1),(7,NULL),(8,1)`, `INSERT ${ig}INTO ${t} (id, x) SELECT id + 100, NULL FROM ${t}`,
     `UPDATE ${ig}${t} SET x = NULL WHERE id < 4`, `UPDATE ${ig}${t} JOIN (SELECT 5 AS i) j ON j.i = id SET x = NULL`, `UPDATE ${t} SET x = 9`, `INSERT ${ig}INTO ${t} (id, x) VALUES (1,3),(2,3) ON DUPLICATE KEY UPDATE x = NULL`, `UPDATE ${t} SET x = 9`, `INSERT ${ig}INTO ${t} (id, x) VALUES (1,3) ON DUPLICATE KEY UPDATE x = NULL`])]),
+  ...['', 'NO_ENGINE_SUBSTITUTION'].map(mode => [`SIGNAL (${mode || 'strict'})`, [
+    'CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(300), n INT)', 'CREATE TABLE l (n INT PRIMARY KEY, x INT)', "INSERT INTO t VALUES (100,'old',1),(101,'old',2)",
+    ...(mode ? [`SET SESSION sql_mode = '${mode}'`] : []),
+    `CREATE TRIGGER i BEFORE INSERT ON t FOR EACH ROW BEGIN DECLARE m VARCHAR(300) DEFAULT CONCAT('no: ', NEW.v); INSERT INTO l (n) VALUES (NEW.id);
+       IF NEW.id = 1 THEN SIGNAL SQLSTATE '45000'; END IF; IF NEW.id = 2 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = m; END IF;
+       IF NEW.id = 3 THEN SIGNAL SQLSTATE VALUE '23000' SET MESSAGE_TEXT = NEW.v, MYSQL_ERRNO = 1062; END IF; IF NEW.id = 4 THEN SIGNAL SQLSTATE '01000' SET MESSAGE_TEXT = 'only a warning'; END IF;
+       IF NEW.id = 5 THEN SIGNAL SQLSTATE '02000'; END IF; IF NEW.id = 6 THEN SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = NEW.n, MESSAGE_TEXT = 5; END IF; END`,
+    "CREATE TRIGGER d AFTER DELETE ON t FOR EACH ROW IF OLD.id = 101 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'stays'; END IF", "CREATE TRIGGER u AFTER UPDATE ON t FOR EACH ROW IF NEW.n > 5 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'too many'; END IF"], [
+    "INSERT INTO t VALUES (1,'a',1)", "INSERT INTO t VALUES (2,'ž \"x\" \\\\ y',1)", "INSERT INTO t VALUES (10,'a',1),(3,'Duplicate entry',1)", "INSERT IGNORE INTO t VALUES (10,'a',1),(3,'Duplicate entry',1)", "INSERT INTO t VALUES (3,'a trigger asks who writes, and that was not said',1)",
+    "INSERT INTO t VALUES (4,'a',1)", "INSERT INTO t VALUES (5,'a',1)", ...['4000', '0', '-1', '65535', '65536', 'NULL'].map(n => `INSERT INTO t VALUES (6,'a',${n})`), "INSERT INTO t VALUES (2,'',1)", 'INSERT INTO t VALUES (2,NULL,1)', "REPLACE INTO t VALUES (3,'Deadlock found when trying to get lock',1)",
+    "INSERT INTO t VALUES (3,REPEAT('é',128),1)", "INSERT INTO t VALUES (3,REPEAT('é',129),1)", 'INSERT INTO t SELECT id - 97, v, n FROM t WHERE id = 100', 'DELETE FROM t WHERE id > 50', 'DELETE IGNORE FROM t WHERE id > 50', 'UPDATE t SET n = n + 4', 'UPDATE IGNORE t SET n = n + 4',
+    'BEGIN', "INSERT INTO t VALUES (20,'kept',1)", "INSERT INTO t VALUES (2,'undone',1)", "INSERT INTO t VALUES (21,'kept',1)", 'COMMIT']]),
+  ['FOLLOWS and PRECEDES', [
+    'CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(40))', ...[['a', ''], ['b', ''], ['c', 'PRECEDES a'], ['e', 'FOLLOWS A'], ['f', 'FOLLOWS b'], ['g', ''], ['h', 'PRECEDES c']].map(([n, p]) => `CREATE TRIGGER ${n} BEFORE INSERT ON t FOR EACH ROW ${p} SET NEW.v = CONCAT(NEW.v, '${n}')`)], [
+    "INSERT INTO t VALUES (1,''),(2,'-')", "CREATE TRIGGER x BEFORE INSERT ON t FOR EACH ROW FOLLOWS nope SET NEW.v = ''", "CREATE TRIGGER x AFTER INSERT ON t FOR EACH ROW FOLLOWS a DELETE FROM t WHERE id = 9", 'DROP TRIGGER c', "CREATE TRIGGER c BEFORE INSERT ON t FOR EACH ROW PRECEDES g SET NEW.v = CONCAT(NEW.v, 'c')", "INSERT INTO t VALUES (3,'')"]],
   ['an ENUM and a SET left out', [
     "CREATE TABLE a (id INT PRIMARY KEY, e ENUM('new','old') NOT NULL, st SET('p','q') NOT NULL, e2 ENUM('new','old'), e3 ENUM('new','old') NOT NULL DEFAULT 'old', seen VARCHAR(60))", "CREATE TABLE b (id INT PRIMARY KEY, e ENUM('new','old') NOT NULL)",
     "CREATE TRIGGER a BEFORE INSERT ON a FOR EACH ROW SET NEW.seen = CONCAT_WS(',', IFNULL(NEW.e,'null'), IFNULL(NEW.st,'null'), IFNULL(NEW.e2,'null'), IFNULL(NEW.e3,'null'))", "CREATE TRIGGER b BEFORE INSERT ON b FOR EACH ROW SET NEW.e = IFNULL(NEW.e, 'old')"], [

@@ -18,7 +18,7 @@ use crate::catalog::{prefix_end, Catalog, Reader};
 use crate::eval::Ctx;
 use crate::exec::{qualify, Batch, Outcome, Session};
 use crate::ast::Stmt;
-use crate::parser::trigger::{read, CreateTrigger, Event, Step};
+use crate::parser::trigger::{read, CreateTrigger, Event};
 use crate::value::Value;
 use crate::views::view_key;
 
@@ -28,6 +28,8 @@ const SEP: char = '\u{1}';
 /// follows is of this form.
 /// (1: what 0.1.4 reads, which runs none.)
 const TAG: [u8; 2] = [b'T', 2];
+/// Where the order stands in an entry.
+const ORDER_AT: usize = TAG.len() + 2;
 
 #[derive(Debug)]
 pub struct Trigger {
@@ -129,7 +131,7 @@ impl Trigger {
         format!("CREATE DEFINER={}@{} {}{}", q(user), q(host), Trigger::head(&self.name, self.made.before, self.made.event, cut(&self.table).1), self.made.text)
     }
 
-    /// The tag, when it runs (3 bytes), its order, then texts by length:
+    /// The tag, when it runs (2 bytes), its order (ORDER_AT), then texts by length:
     /// definer, sql_mode, time, body.
     fn encode(made: &CreateTrigger, definer: &str, mode: &str, created: &str, order: u32) -> Vec<u8> {
         let mut o = TAG.to_vec();
@@ -208,12 +210,6 @@ pub(crate) fn find_in<'c>(full: &str, cat: &'c Catalog) -> Option<&'c Arc<Trigge
 pub fn create(ct: &CreateTrigger, cat: &Catalog, ctx: &Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let table = ct.table_of(s);
     ct.fits(cat, s)?;
-    if ct.order.is_some() {
-        return Err("nadb does not run FOLLOWS and PRECEDES in a trigger yet".into());
-    }
-    if signals(&ct.body) {
-        return Err("nadb does not run SIGNAL in a trigger yet".into());
-    }
     let full = qualify(s, &ct.name);
     let (db, name) = cut(&full);
     if let Some(was) = find_in(&full, cat) {
@@ -232,7 +228,14 @@ pub fn create(ct: &CreateTrigger, cat: &Catalog, ctx: &Ctx, s: &Session) -> Resu
     if cat.acl.limited && cat.acl.account(&who).is_none() {
         ctx.more.note(1449, format!("The user specified as a definer ('{}'@'{}') does not exist", who.0, who.1));
     }
-    let order = cat.triggers.get(&table).into_iter().flatten().map(|t| t.order).max().unwrap_or(0) + 1;
+    let all: &[Arc<Trigger>] = cat.triggers.get(&table).map_or(&[], |l| l);
+    let order = match &ct.order {
+        None => all.iter().map(|t| t.order).max().unwrap_or(0) + 1,
+        Some((follows, other)) => {
+            let o = all.iter().find(|t| t.when() == (ct.event, ct.before) && t.name.eq_ignore_ascii_case(other)).ok_or_else(|| format!("Referenced trigger '{}' for the given action time and event type does not exist.", other))?;
+            o.order + u32::from(*follows)
+        }
+    };
     let raw = Trigger::encode(ct, &definer, s.sql_mode.as_deref().unwrap_or(crate::session::DEFAULT_SQL_MODE), ctx.wall.as_ref().unwrap_or(&ctx.now), order);
     // Read back as it will load, before anything is written.
     let t = Trigger::decode(&table, name, &raw)?;
@@ -241,6 +244,12 @@ pub fn create(ct: &CreateTrigger, cat: &Catalog, ctx: &Ctx, s: &Session) -> Resu
     }
     let mut batch = Batch::default();
     batch.put(key(&table, name), raw);
+    // (Those that come after it make room.)
+    for t in all.iter().filter(|t| ct.order.is_some() && t.order >= order) {
+        let mut raw = t.raw.to_vec();
+        raw[ORDER_AT..ORDER_AT + 4].copy_from_slice(&(t.order + 1).to_be_bytes());
+        batch.put(key(&table, &t.name), raw);
+    }
     Ok((batch, Outcome::default()))
 }
 
@@ -248,13 +257,22 @@ pub fn create(ct: &CreateTrigger, cat: &Catalog, ctx: &Ctx, s: &Session) -> Resu
 /// of its connection and nothing was said of that: it is to be sent again.
 pub const UNTOLD: &str = "a trigger asks who writes, and that was not said";
 
-fn signals(l: &[Step]) -> bool {
-    l.iter().any(|s| match s {
-        Step::Signal { .. } => true,
-        Step::Block(l) => signals(l),
-        Step::If(arms, other) => arms.iter().any(|(_, l)| signals(l)) || signals(other),
-        _ => false,
-    })
+/// What SIGNAL stops a statement with, until it is told to the client: its text
+/// is the user's, and may look like any of nadb's own that something asks for
+/// ("Duplicate entry"). So it goes as hex.
+const SIGNAL: &str = "\u{1}signal ";
+
+pub(crate) fn signal(state: &str, errno: u16, text: &str) -> String {
+    let hex: String = text.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("{SIGNAL}{state} {errno} {hex}")
+}
+
+/// SQLSTATE, number and text, if `e` is one.
+pub fn signalled(e: &str) -> Option<(&str, u16, String)> {
+    let mut w = e.strip_prefix(SIGNAL)?.split(' ');
+    let (state, errno, hex) = (w.next()?, w.next()?.parse().ok()?, w.next()?);
+    let text = (0..hex.len() / 2).map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()?;
+    Some((state, errno, String::from_utf8(text).ok()?))
 }
 
 /// Does this INSERT, UPDATE or DELETE write to a table that has triggers?

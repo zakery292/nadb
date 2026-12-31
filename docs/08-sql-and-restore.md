@@ -328,15 +328,23 @@ mysqldump's `SET FOREIGN_KEY_CHECKS=0` is followed; rows without their parent
 are counted at the end ("Rows without their parent" below).
 
 What a dump holds beside tables, views and rows is told of, by name, and the
-exit code is 1: triggers, procedures, functions and events (`DELIMITER` is
+exit code is 1: procedures, functions and events (`DELIMITER` is
 followed, nothing inside them is run), tables with partitions, spatial types or
 full-text keys. A table's `TABLESPACE` is left out without a word: it says only
 where MySQL keeps its file. The dump must be in UTF-8, as mysqldump 8 writes it;
 one with `SET NAMES latin1` stops at the first character that is not ASCII.
 A file in UTF-16 (`>` in PowerShell writes that) is refused by its name.
 
-**What is run** is a short list: `CREATE TABLE`, `INSERT` of values, `CREATE VIEW`,
-and the `DROP` of a table or view that the same file makes again. Rows go only
+**Triggers** are made when every row is in, in the order of the file, so none runs for
+the rows of the dump: what it did is in them already. Each is read back and compared: table, time,
+event, body, definer, `sql_mode` and order. One that nadb does not run yet
+([doc 14](14-triggers.md)) is named with the reason, and the exit code is 1. A definer without an
+account is told as a remark: until it is made, a write that sets the trigger off is refused (1449).
+Rows that come after a trigger of their own table are an error, since MySQL would run it for them;
+mysqldump writes them before it.
+
+**What is run** is a short list: `CREATE TABLE`, `CREATE TRIGGER`, `INSERT` of values, `CREATE VIEW`,
+and the `DROP` of a table, view or trigger that the same file makes again. Rows go only
 into tables that the file makes; `--into-existing` lets them into others too, for
 a dump taken with `--no-create-info`. Everything else is named and not run.
 
