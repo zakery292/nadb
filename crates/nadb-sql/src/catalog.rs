@@ -16,6 +16,10 @@ pub fn prefix(table: u32, index: u16) -> Vec<u8> {
     k
 }
 
+// 0.1.3 stored both `m`.`n.t` and `m.n`.`t` as m.n.t. ALTER (including
+// CREATE INDEX) could rewrite either definition as CREATE TABLE `t`.
+// A view stores its SELECT without its own name. The split is lost in
+// both cases, so load the flat key as is, even when it has several dots.
 pub fn catalog_table_key(name: &str) -> Vec<u8> {
     let mut k = prefix(0, 0);
     k.push(b'T');
@@ -444,7 +448,16 @@ impl TableDef {
             columns,
             pk,
             indexes,
-            foreign_keys: ct.foreign_keys.clone(),
+            // Stored CREATE text always qualifies the target. Keep the old
+            // in-memory short form for a simple parent in the same database;
+            // a quoted dotted table must retain the boundary to its database.
+            foreign_keys: ct.foreign_keys.iter().cloned().map(|mut fk| {
+                let db = full_name.split_once('.').map_or("", |(db, _)| db);
+                if let Some(table) = fk.ref_table.strip_prefix(&format!("{}.", db)).filter(|table| !table.contains('.')) {
+                    fk.ref_table = table.to_string();
+                }
+                fk
+            }).collect(),
             checks: Vec::new(),
             comment: ct.option("COMMENT").map(String::from),
             auto_increment_start: ct.option("AUTO_INCREMENT").and_then(|v| v.parse().ok()),
@@ -637,7 +650,7 @@ pub fn count_by_scan<R: Reader + ?Sized>(r: &R, start: &[u8], end: &[u8]) -> usi
 /// every index (doc 08 §3), so the narrowest index gives the exact count
 /// with the fewest bytes read, as MySQL counts by its smallest index. The
 /// rows when there is none.
-pub fn count_range(t: &TableDef) -> (Vec<u8>, Vec<u8>) {
+pub fn count_range(t: &TableDef, allows: impl Fn(Option<usize>) -> bool, force: bool) -> (Vec<u8>, Vec<u8>) {
     let width = |k: &Kind| -> u64 {
         match k {
             Kind::Int { bits, .. } => *bits as u64 / 8 + 1,
@@ -653,9 +666,10 @@ pub fn count_range(t: &TableDef) -> (Vec<u8>, Vec<u8>) {
     let row: u64 = pk + t.columns.iter().map(|c| width(&c.kind)).sum::<u64>();
     let best = t
         .indexes
-        .iter()
-        .map(|ix| (ix.parts.iter().map(|p| width(&t.columns[p.col].kind)).sum::<u64>() + pk, ix.id))
-        .filter(|(w, _)| *w < row)
+        .iter().enumerate()
+        .filter(|(i, _)| allows(Some(*i)))
+        .map(|(_, ix)| (ix.parts.iter().map(|p| width(&t.columns[p.col].kind)).sum::<u64>() + pk, ix.id))
+        .filter(|(w, _)| force || !allows(None) || *w < row)
         .min();
     let ix = best.map_or(0, |(_, id)| id);
     let from = prefix(t.id, ix);
@@ -708,7 +722,9 @@ impl Catalog {
                     return Err(format!("catalog entry for {} is corrupt", name));
                 }
                 let id = u32::from_be_bytes(v[..4].try_into().unwrap());
-                let sql = String::from_utf8_lossy(&v[4..]);
+                let raw = String::from_utf8_lossy(&v[4..]);
+                let db = name.split_once('.').map_or("", |(db, _)| db);
+                let sql = crate::ddl::qualify_refs(&raw, db, true).map_err(|e| format!("catalog entry for {}: {}", name, e))?;
                 let parsed = crate::parse_script(&sql).map_err(|e| format!("catalog entry for {}: {}", name, e))?;
                 let Some(Stmt::CreateTable(ct)) = parsed.into_iter().next().map(|p| p.stmt) else {
                     return Err(format!("catalog entry for {} is not a CREATE TABLE", name));

@@ -256,7 +256,7 @@ impl Upsert {
         // Every table under a name of its own: the target may be read too.
         let name = |i: usize| format!("\u{2}{}", i);
         let sources = Sources {
-            list: tables.iter().enumerate().map(|(i, x)| Source { def: x.def.clone(), binding: name(i), using: Vec::new(), db: x.db.clone(), short: x.binding.clone(), left: false, on: None, groups: Vec::new(), outer: i > 0, narrow: Vec::new(), need: None, policy: None }).collect(),
+            list: tables.iter().enumerate().map(|(i, x)| Source { def: x.def.clone(), hints: unrestricted(&x.def), binding: name(i), using: Vec::new(), db: x.db.clone(), short: x.binding.clone(), left: false, on: None, groups: Vec::new(), outer: i > 0, narrow: Vec::new(), need: None, policy: None }).collect(),
             found: Vec::new().into(),
         };
         let scope = Scope(Arc::new(tables));

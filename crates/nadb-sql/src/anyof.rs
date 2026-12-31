@@ -168,7 +168,7 @@ impl Search<'_> {
             self.all.entry(col).or_default().splice(..0, cs);
             (col, n)
         }).collect();
-        let found = match plan_from(&self.src.def, &self.all) {
+        let found = match plan_from_allowed(&self.src.def, &self.all, |i| self.src.hints[0].allows(i)) {
             Some(p) => {
                 self.out.push(p);
                 (self.out.len() <= ARMS).then_some(())
@@ -256,13 +256,13 @@ fn look(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row,
     if rd.takes() && (!by_rows || turns(t, &t.pk)) && arms.iter().any(|a| a.index.is_none()) {
         return None;
     }
-    if known && !noted && arms.iter().any(|a| too_wide(t, a, rd)) {
+    if known && !noted && !src.hints[0].force && arms.iter().any(|a| too_wide(t, a, rd)) {
         return None;
     }
     // (Ranges of the rows themselves: up to a quarter, as all threads read
     // the table; noted, they are read by one either way.)
     let wide = |s: &Size| s.part * match (by_rows, noted) { (true, true) => 0.0, (true, false) => 4.0, (false, true) => 3.0, (false, false) => 12.0 } > 1.0;
-    if known && size.as_ref().is_some_and(wide) {
+    if known && !src.hints[0].force && size.as_ref().is_some_and(wide) {
         return None;
     }
     Some(AnyOf { arms, size })
@@ -341,6 +341,7 @@ pub(super) fn follows(sources: &Sources, conds: &[Expr], rd: &dyn Reader, ctx: &
 /// are there sooner than all the keys are read. (A key costs half a row on
 /// the way; 8 times as above.)
 pub(super) fn along(src: &Source, conds: &[Expr], sources: &Sources, want: u64, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
+    if src.hints[0].force { return None; }
     let id = src.def.id;
     plan(src, 0, conds, sources, &vec![None], rd, ctx)?.size.filter(|s| 0.5 * s.part * s.rows > 8.0 * want as f64)?;
     Some(Plan { index: None, ranges: vec![(prefix(id, 0), prefix(id, 1))], score: (0, false, false) })

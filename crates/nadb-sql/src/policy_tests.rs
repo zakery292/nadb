@@ -46,6 +46,22 @@ fn who(d: &Db, user: &str, roles: Option<&str>, claims: &[(&str, &str)]) -> Sess
 }
 
 #[test]
+fn legacy_dotted_database_row_policy_survives_catalog_reload() {
+    let d = db();
+    // This is the catalog key written by 0.1.3 for a table in `my.db`.
+    let mut entry = 1_000_000u32.to_be_bytes().to_vec();
+    entry.extend_from_slice(b"CREATE TABLE t (id INT PRIMARY KEY)");
+    d.put(crate::catalog::catalog_table_key("my.db.t"), entry);
+    d.ok("INSERT INTO `my.db`.t VALUES (1), (2)");
+    sys(&d, "INSERT INTO grants VALUES ('u', '%', 'my.db', 't', 'SELECT')");
+    sys(&d, "INSERT INTO row_security VALUES ('my.db', 't', 1, 0)");
+    sys(&d, "INSERT INTO row_policies VALUES ('my.db', 't', 'first', 'SELECT', 0, '', 'id = 1', '')");
+
+    assert_eq!(d.q("SELECT id FROM `my.db`.t ORDER BY id"), "1, 2");
+    assert_eq!(d.ask("SELECT id FROM `my.db`.t ORDER BY id", &who(&d, "u", None, &[])), "1");
+}
+
+#[test]
 fn who_sees_and_writes_what() {
     let d = db();
     d.ok("CREATE TABLE t (id INT PRIMARY KEY, owner VARCHAR(20), n INT, UNIQUE KEY un (n))");
