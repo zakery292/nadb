@@ -74,7 +74,7 @@ impl Batch {
     }
 
     /// Size of encode() without a second copy of a large batch.
-    pub(crate) fn encoded_len(&self) -> usize {
+    pub fn encoded_len(&self) -> usize {
         5 + self.changes.iter().map(|(k, v)| 5 + k.len() + v.as_ref().map_or(0, |v| 4 + v.len())).sum::<usize>()
     }
 

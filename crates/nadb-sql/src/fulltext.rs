@@ -73,6 +73,43 @@ pub(crate) fn unversioned<'a>(t: &TableDef, sql: &'a str) -> Result<&'a str, Str
     Ok(sql)
 }
 
+// A single TEXT can have over 13,000 keys. As with a long scan, abandon
+// the trial and redo the entire statement on a write thread. Count inside
+// the row, and charge the input before splitting a very large text.
+#[derive(Clone, Copy)]
+struct Budget {
+    start: std::time::Instant,
+    keys: usize,
+    bytes: usize,
+}
+
+thread_local! {
+    static TRIAL: std::cell::Cell<Option<Budget>> = const { std::cell::Cell::new(None) };
+}
+
+pub struct ManyWords;
+
+pub fn trial<T>(already: usize, run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Budget>);
+    impl Drop for Reset {
+        fn drop(&mut self) { TRIAL.set(self.0); }
+    }
+    let _reset = Reset(TRIAL.replace(Some(Budget { start: std::time::Instant::now(), keys: already, bytes: 0 })));
+    run()
+}
+
+fn charge(keys: usize, bytes: usize) {
+    let Some(mut b) = TRIAL.get() else { return };
+    b.keys += keys;
+    b.bytes += bytes;
+    if b.keys >= 4096 || b.bytes >= 512 * 1024 || (keys == 0 && bytes > 32768)
+        || (keys != 0 && b.keys % 2048 == 0 && b.start.elapsed() >= std::time::Duration::from_millis(4))
+    {
+        std::panic::resume_unwind(Box::new(ManyWords));
+    }
+    TRIAL.set(Some(b));
+}
+
 // Use the ordinary non-NULL text encoding so PK decoding and time-zone
 // conversion see the same layout as for any other nonunique index.
 pub(crate) fn postings<'a>(t: &TableDef, ix: &IdxDef, vals: &[Value], pk: &'a [u8]) -> impl Iterator<Item = Vec<u8>> + 'a {
@@ -80,6 +117,7 @@ pub(crate) fn postings<'a>(t: &TableDef, ix: &IdxDef, vals: &[Value], pk: &'a [u
         Value::Text(s) => s.as_str(),
         _ => "",
     };
+    charge(0, text.len());
     let start = prefix(t.id, ix.id);
     stored(text).map(move |word| {
         let mut k = Vec::with_capacity(start.len() + word.len() + 3 + pk.len());
@@ -87,6 +125,7 @@ pub(crate) fn postings<'a>(t: &TableDef, ix: &IdxDef, vals: &[Value], pk: &'a [u
         k.push(1);
         crate::value::push_escaped(&mut k, word.as_bytes());
         k.extend_from_slice(pk);
+        charge(1, 9 + k.len());
         k
     })
 }
