@@ -5,6 +5,11 @@ use std::sync::Mutex;
 use super::*;
 use crate::{Options, Store, View};
 
+thread_local! {
+    /// Tables of this thread get theirs later, as files from before.
+    pub static NOT_AT_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Rows of these tests: 1, eight bytes (column 0), then column 1.
 fn short(k: &[u8], v: &[u8], cut: &mut dyn FnMut(usize)) -> Option<Vec<u8>> {
     if k.get(4..6) != Some(&[0, 0]) || v.first() != Some(&1) || v.len() < 1024 {
@@ -28,6 +33,7 @@ impl Rng {
 }
 
 fn folder(name: &str) -> PathBuf {
+    NOT_AT_ONCE.set(true);
     shorten_with(short);
     let d = std::env::temp_dir().join(format!("nadb-slim-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
@@ -154,6 +160,28 @@ fn reads_by_companions_give_the_same_rows() {
         fs::remove_dir_all(&dir).unwrap();
     }
     assert!(mixed);
+}
+
+/// Flushes and compactions write it with the table: the same file as the
+/// thread would make later.
+#[test]
+fn a_new_table_has_it_at_once() {
+    for seed in 1..=4 {
+        let (dir, mut r) = (folder("once"), Rng(seed));
+        NOT_AT_ONCE.set(false);
+        let s = filled(&dir, &mut r, 40);
+        let with: Vec<Arc<Table>> = s.all_tables().filter(|t| t.slim().is_some()).cloned().collect();
+        assert!(with.len() * 2 > s.all_tables().count(), "{} of {}", with.len(), s.all_tables().count());
+        for at in [40, 21] {
+            assert!(compare(&s.view(at).unwrap(), &mut r, "at once") > 0);
+        }
+        for t in with {
+            let p = dir.join(name(t.id));
+            let first = fs::read(&p).unwrap();
+            assert!(now(&dir, &t).unwrap() && fs::read(&p).unwrap() == first, "seed {seed}, table {}", t.id);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 /// A companion that is damaged anywhere, cut off, or another file's: every

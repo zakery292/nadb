@@ -359,11 +359,39 @@ pub(crate) fn each_record(data: &[u8], f: &mut dyn FnMut(Rec)) -> io::Result<()>
 /// Write records (already in engine order) as table `id`. Returns None if
 /// there were no records (no file is left behind).
 pub fn write_table(dir: &Path, id: u64, recs: impl Iterator<Item = Rec>) -> io::Result<Option<Table>> {
-    let mut w = TableWriter::new(dir, id)?;
+    let mut w = Both::new(dir, id)?;
     for r in recs {
         w.add(&r)?;
     }
     w.finish()
+}
+
+/// A table and its companion (`slim.rs`).
+struct Both {
+    t: TableWriter,
+    beside: Option<crate::slim::Beside>,
+}
+
+impl Both {
+    fn new(dir: &Path, id: u64) -> io::Result<Both> {
+        Ok(Both { t: TableWriter::new(dir, id)?, beside: crate::slim::Beside::of_new(dir, id) })
+    }
+    fn add(&mut self, r: &Rec) -> io::Result<()> {
+        self.t.add(r)?;
+        if let Some(b) = &mut self.beside {
+            b.add(r, self.t.bytes());
+        }
+        Ok(())
+    }
+    fn finish(mut self) -> io::Result<Option<Table>> {
+        let dir = self.t.dir.clone();
+        let t = self.t.finish();
+        match (&t, self.beside.take()) {
+            (Ok(Some(t)), Some(b)) => b.finish(&dir, t),
+            (_, b) => b.into_iter().for_each(|mut b| b.give_up()),
+        }
+        t
+    }
 }
 
 /// Write records (engine order) as a run of tables of about `target` bytes
@@ -371,17 +399,17 @@ pub fn write_table(dir: &Path, id: u64, recs: impl Iterator<Item = Rec>) -> io::
 /// files have disjoint key ranges.
 pub fn write_tables(dir: &Path, ids: &AtomicU64, recs: impl Iterator<Item = Rec>, target: u64) -> io::Result<Vec<Table>> {
     let mut out = Vec::new();
-    let mut w: Option<TableWriter> = None;
+    let mut w: Option<Both> = None;
     for r in recs {
         if let Some(cur) = &w {
-            if cur.bytes() >= target && cur.last_key() != Some(&r.key[..]) {
+            if cur.t.bytes() >= target && cur.t.last_key() != Some(&r.key[..]) {
                 if let Some(t) = w.take().unwrap().finish()? {
                     out.push(t);
                 }
             }
         }
         if w.is_none() {
-            w = Some(TableWriter::new(dir, ids.fetch_add(1, AtOrd::SeqCst))?);
+            w = Some(Both::new(dir, ids.fetch_add(1, AtOrd::SeqCst))?);
         }
         w.as_mut().unwrap().add(&r)?;
     }

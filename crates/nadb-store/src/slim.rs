@@ -15,8 +15,9 @@
 //! from the file. It is never needed: nadb before 0.1.5 removes it at the
 //! start (it knows the ending, not the name), and then it is made again.
 //!
-//! They are made by one thread beside all else, a file after the other, so
-//! that no flush or compaction waits for it.
+//! A flush and a compaction write it with the table: the rows are at hand. For
+//! the files from before, one thread makes them beside all else, one after the
+//! other, and gives way.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -172,15 +173,85 @@ fn plain(t: &Table, short: Shorten) -> io::Result<bool> {
     Ok((0..n).all(|i| t.on_disk(i) < 24 << 10))
 }
 
+/// A companion while its records come. Nothing that goes wrong with it is
+/// an error of the table: then there is none.
+pub(crate) struct Beside {
+    short: Shorten,
+    out: Option<TableWriter>,
+    cuts: Cuts,
+}
+
+/// After so much of a table it is told whether its companion stays small.
+const ENOUGH: u64 = 256 << 10;
+
+impl Beside {
+    fn new(dir: &Path, id: u64) -> Option<Beside> {
+        let short = *SHORTEN.get()?;
+        Some(Beside { short, out: TableWriter::named(dir, id, name(id)).ok(), cuts: Cuts::new() })
+    }
+
+    /// For a table that is being written.
+    pub fn of_new(dir: &Path, id: u64) -> Option<Beside> {
+        #[cfg(test)]
+        if tests::NOT_AT_ONCE.get() {
+            return None;
+        }
+        Beside::new(dir, id)
+    }
+
+    /// `far`: how long the table is up to here.
+    pub fn add(&mut self, r: &Rec, far: u64) {
+        let Some(out) = &mut self.out else { return };
+        let mut cut = |c: usize| {
+            let cols = self.cuts.entry(r.key.first_chunk::<4>().map_or(0, |k| u32::from_be_bytes(*k))).or_default();
+            if cols.len() <= c {
+                cols.resize(c + 1, 0);
+            }
+            cols[c] += 1;
+        };
+        let short = r.val.as_deref().and_then(|v| (self.short)(&r.key, v, &mut cut));
+        let done = match short {
+            Some(s) => out.add(&Rec { key: r.key.clone(), ver: r.ver, val: Some(s) }),
+            None => out.add(r),
+        };
+        if done.is_err() || far > ENOUGH && out.bytes() > far / PART {
+            self.give_up();
+        }
+    }
+
+    pub fn give_up(&mut self) {
+        if let Some(out) = self.out.take() {
+            out.give_up();
+        }
+    }
+
+    /// The table `t` is whole. None: there is none that is worth it.
+    fn seal(mut self, dir: &Path, t: &Table) -> io::Result<Option<Arc<Slim>>> {
+        if self.cuts.is_empty() || self.out.as_ref().is_some_and(|o| o.bytes() > t.size / PART) {
+            self.give_up();
+        }
+        let Some(out) = self.out.take() else { return Ok(None) };
+        out.seal(&tail(&self.cuts, t.id, t.foot()))?;
+        beside(&dir.into(), t.id, t.foot().try_into().unwrap()).flatten().map(Some).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "it does not read as it was written"))
+    }
+
+    /// (Without one the thread looks at the whole table again: a part of it
+    /// may be worth it.)
+    pub fn finish(self, dir: &Path, t: &Table) {
+        if let Ok(Some(s)) = self.seal(dir, t) {
+            t.set_slim(Some(s));
+        }
+    }
+}
+
 /// Make the companion of one table, or note that it is not worth it. False:
 /// the table is not in use any more, or `stop`.
 fn one(dir: &Path, t: &Arc<Table>, short: Shorten, pace: Pace, stop: &AtomicBool) -> io::Result<bool> {
-    let mut cuts = Cuts::new();
-    let mut w = None;
+    let mut made = None;
     if !plain(t, short)? {
-        let mut out = TableWriter::named(dir, t.id, name(t.id))?;
+        let mut out = Beside { short, out: Some(TableWriter::named(dir, t.id, name(t.id))?), cuts: Cuts::new() };
         let (mut buf, mut data, mut i, mut read) = (Vec::new(), Vec::new(), 0, 0);
-        while i < t.blocks() && out.bytes() <= t.size / PART {
+        while i < t.blocks() && out.out.is_some() {
             if t.is_gone() || stop.load(Ordering::Acquire) {
                 out.give_up();
                 return Ok(false);
@@ -191,43 +262,21 @@ fn one(dir: &Path, t: &Arc<Table>, short: Shorten, pace: Pace, stop: &AtomicBool
             for b in i..i + got {
                 table::unpack(&buf[at..at + t.on_disk(b)], &mut data)?;
                 at += t.on_disk(b);
-                let mut bad = Ok(());
-                table::each_record(&data, &mut |r| {
-                    let table = r.key.first_chunk::<4>().map_or(0, |k| u32::from_be_bytes(*k));
-                    let r = shorter(r, short, &mut |c| {
-                        let cols = cuts.entry(table).or_default();
-                        if cols.len() <= c {
-                            cols.resize(c + 1, 0);
-                        }
-                        cols[c] += 1;
-                    });
-                    if bad.is_ok() {
-                        bad = out.add(&r);
-                    }
-                })?;
-                bad?;
+                table::each_record(&data, &mut |r| out.add(&r, t.size))?;
             }
             i += got;
             pace.rest(began.elapsed(), &mut read, stop);
         }
-        if i == t.blocks() && out.bytes() <= t.size / PART && !cuts.is_empty() {
-            w = Some(out);
-        } else {
-            out.give_up();
-            cuts.clear();
-        }
+        made = out.seal(dir, t)?;
     }
-    let tail = tail(&cuts, t.id, t.foot());
-    match w {
-        Some(w) => w.seal(&tail)?,
-        None => table::write_whole(dir, &name(t.id), &tail)?,
-    };
+    if made.is_none() {
+        table::write_whole(dir, &name(t.id), &tail(&Cuts::new(), t.id, t.foot()))?;
+    }
     // The table may have been removed meanwhile, before this had its name.
     if !table_path(dir, t.id).exists() {
         let _ = disk::remove_file(&dir.join(name(t.id)));
         return Ok(false);
     }
-    let made = beside(&dir.into(), t.id, t.foot().try_into().unwrap()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "it does not read as it was written"))?;
     t.set_slim(made);
     Ok(true)
 }
