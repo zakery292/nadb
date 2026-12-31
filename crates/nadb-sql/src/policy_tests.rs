@@ -1121,3 +1121,24 @@ fn a_restore_does_not_open_a_table() {
     d.ok("INSERT INTO t VALUES (4, 'bob')");
     assert_eq!(v(&d), "4");
 }
+
+/// A read is tried beside the long ones (light.rs) unless one of its own
+/// tables has policies for this session.
+#[test]
+fn only_a_table_with_policies_is_not_tried() {
+    let d = db();
+    d.ok("CREATE TABLE t (id INT PRIMARY KEY, owner VARCHAR(20))");
+    d.ok("CREATE TABLE free (id INT PRIMARY KEY)");
+    protect(&d, "t", false);
+    let cat = d.cat();
+    let is = |sql: &str, s: &Session| {
+        let crate::ast::Stmt::Select(sel) = Db::stmt(sql) else { panic!() };
+        crate::query::light::is_light(&sel, &cat, s)
+    };
+    let (u, boss) = (who(&d, "u", None, &[]), who(&d, "boss", None, &[]));
+    for sql in ["SELECT id FROM t", "SELECT f.id FROM free f LEFT JOIN t ON t.id = f.id"] {
+        assert!(!is(sql, &u), "{sql}");
+        assert!(is(sql, &boss), "{sql}");
+    }
+    assert!(is("SELECT id FROM free", &u));
+}

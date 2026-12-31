@@ -345,7 +345,11 @@ const CAPS: u32 = 0x0000_0001 // LONG_PASSWORD
     | 0x0004_0000 // PS_MULTI_RESULTS
     | 0x0008_0000 // PLUGIN_AUTH
     | 0x0010_0000 // CONNECT_ATTRS
-    | 0x0020_0000; // PLUGIN_AUTH_LENENC_CLIENT_DATA
+    | 0x0020_0000 // PLUGIN_AUTH_LENENC_CLIENT_DATA
+    // SESSION_TRACK. No change is ever reported (the status never says that
+    // there is one), but mysql2 for Node takes the length before the text of an
+    // OK answer for a part of the text when it is not offered.
+    | 0x0080_0000;
 
 // ---------- column types ----------
 

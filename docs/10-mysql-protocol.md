@@ -19,6 +19,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | COM_PING, COM_INIT_DB, COM_QUIT, COM_RESET_CONNECTION | yes |
 | COM_CHANGE_USER | refused |
 | Errors | MySQL codes and SQLSTATEs for the cases drivers branch on: 1062 duplicate key, 1146 no table, 1054 no column, 1048 NOT NULL, 1064 syntax, 1235 not supported |
+| Text of an answer | `Rows matched: ...` with its length before it, and SESSION_TRACK told at the login; no change of the session is ever reported. (0.1.3 sent it without the length: every UPDATE failed in Connector/J 9.5.) |
 | FOUND_ROWS | honoured: UPDATE reports rows matched when the client asks |
 | Session | `USE`, `SET` (assignments read token by token: `autocommit`, `foreign_key_checks`, `sql_mode`, `time_zone`, `transaction_read_only` and more are kept per connection, some are refused: see "Settings of a connection"; all others are accepted and ignored), `LAST_INSERT_ID()`, `DATABASE()`, `@@variables` answered on the connection (those with an effect with its own values) |
 | Transactions | real: see below. `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO [SAVEPOINT]`, `RELEASE SAVEPOINT`, `SET autocommit = 0/1`; `READ ONLY` (1792 for a write) |
@@ -30,7 +31,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `database.table.column` | In every clause of a SELECT, INSERT, REPLACE, UPDATE, DELETE and CREATE VIEW, and `database.table.*`; the names of a database and a table match exactly (1054 otherwise). Two tables of one name in two databases can stand in one FROM: `t.c` is then the one that has the column, 1052 if both have it, and after USING or NATURAL the last one, as in MySQL. In CHECK, generated columns and defaults what stands before a column is not looked at (as MySQL). Not in `SHOW ... WHERE` (1235) |
 | `USING`, `NATURAL` | `NATURAL [LEFT \| RIGHT] JOIN`; `SELECT *` gives each shared column once, first |
 | `LATERAL` | A derived table that names columns of the tables before it. Run once for each different set of values they have, and held with them as the key: many different values mean many runs. In a `LEFT JOIN` too. `EXPLAIN` of one that names such columns is refused (1235), and one inside brackets that names a table outside them |
-| Index hints | `USE`, `FORCE`, `IGNORE INDEX \| KEY [FOR JOIN \| ORDER BY \| GROUP BY]` are checked (1176, 1221) and, from 0.1.4, constrain key choice for reads, joins, UPDATE and DELETE (0.1.3 only checks them); `PRIMARY` can be named. `EXPLAIN` shows the chosen key. Known differences: `FORCE INDEX FOR ORDER BY` without LIMIT, or with WHERE on another column; `FOR GROUP BY` with `COUNT(*)`; `USE INDEX ()` beside `USE INDEX (k)` (MySQL lets the empty list win); `FOR JOIN` / `FOR GROUP BY` with MIN per group. |
+| Index hints | `USE`, `FORCE`, `IGNORE INDEX \| KEY [FOR JOIN \| ORDER BY \| GROUP BY]` are checked (1176, 1221) and, since 0.1.4, constrain key choice for reads, joins, UPDATE and DELETE (0.1.3 only checks them); `PRIMARY` can be named. `EXPLAIN` shows the chosen key. Known differences: `FORCE INDEX FOR ORDER BY` without LIMIT, or with WHERE on another column; `FOR GROUP BY` with `COUNT(*)`; `USE INDEX ()` beside `USE INDEX (k)` (MySQL lets the empty list win); `FOR JOIN` / `FOR GROUP BY` with MIN per group. |
 | `TABLE`, `VALUES` | `TABLE t`, `VALUES ROW(...), ...` wherever a query may stand, with `ORDER BY` and `LIMIT`. As in MySQL, a `VALUES` statement by itself ignores its `ORDER BY` |
 | `INSERT ... SET` | Also `REPLACE`, `ON DUPLICATE KEY UPDATE`, and values that name columns set before |
 | `ON DUPLICATE KEY UPDATE` | Its values see the table and, in `INSERT ... SELECT`, the tables of the SELECT (a name both have: 1052; none after GROUP BY, an aggregate or UNION: 1054), the row's alias (`AS new`, `AS new(a, b)`), subqueries over all of them, and `database.table.column`. Names are checked also if no row is there twice |
@@ -266,7 +267,7 @@ a login is for, and when a connection ends with it: docs/06, 2.1.
 [WITH GRANT OPTION]`, `REVOKE priv [(col, ...)], ... ON level FROM acct`,
 `REVOKE ALL PRIVILEGES, GRANT OPTION FROM acct`, `SHOW GRANTS [FOR acct [USING
 role, ...]]`. Privileges checked: SELECT, INSERT, UPDATE, DELETE, CREATE, DROP,
-ALTER, INDEX, REFERENCES, TRIGGER (from 0.1.4, doc 14), CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
+ALTER, INDEX, REFERENCES, TRIGGER (since 0.1.4, doc 14), CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
 `ALL [PRIVILEGES]` is all but GRANT OPTION. SELECT, INSERT, UPDATE and REFERENCES can be given on
 columns. Rows of `nadb_system.grants` (db and tbl `*` = every) and
 `column_grants`.
@@ -989,7 +990,7 @@ Sequelize's own tests, 1,812 of them, are on [their page](sequelize-v6-integrati
 | Programs in the server | 0 | 0 | 8 |
 | **All 785** | 642 | 16 | 103 |
 
-The other 24: 3 will never come (spatial, XA, being a replication source), 16 are not asked (most of them accounts), and 5 this MySQL does not have itself.
+The other 24: 3 the list marks `never` (spatial types, which come only when somebody asks for them; XA; being a replication source), 16 are not asked (most of them accounts), and 5 this MySQL does not have itself.
 
 The 16 that differ:
 
@@ -1264,7 +1265,7 @@ Other than MySQL:
 - `VALUES ... INTO @a` is refused.
 - A variable read in arithmetic keeps its own digits (`@n + 1` is `4.00`;
   MySQL pads to 30), and one set to a NULL of a number is a text.
-- Whole features that are missing: `ROADMAP.md` M2 and M3.
+- Whole features that are missing, and what comes when: [roadmap](ROADMAP.md#next), and M5 there.
 - A plain SELECT of one table (no grouping, DISTINCT, join, subquery, view, window
   or lock; ORDER BY only if a key has that order) is sent as it is read
   ([doc 17](17-streaming-select.md)). Every other result is built in memory

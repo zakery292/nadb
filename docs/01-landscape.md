@@ -47,7 +47,7 @@ replication, log-based catch-up, and the MySQL wire protocol with a measured dia
 
 Drivers: `mysql2` in 10 services and Sequelize in 9 (Node), plus `go-sql-driver/mysql` in mqtt-go. Both drivers use the MySQL wire protocol and prepared statements, and Sequelize also runs `SHOW` and `information_schema` queries for migrations (to be confirmed).
 
-These are rough grep counts over `services/*` (`.js`, `.ts` and `.go`, excluding tests). A count is an upper bound and needs a per-query audit before we design anything on it.
+These are rough grep counts over `services/*` (`.js`, `.ts` and `.go`, excluding tests). A count is an upper bound and needs a per-query audit before we design anything on it. "Out of scope" is what this first survey said; what is built since and what comes when is in the [roadmap](ROADMAP.md#next).
 
 | Feature | Approx. uses | Design impact |
 |---|---|---|

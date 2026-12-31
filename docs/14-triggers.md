@@ -1,6 +1,6 @@
 # 14. Triggers
 
-Status: being built for 0.1.5, in the steps of section 8. Done: steps 1 to 3. Triggers run; `SIGNAL`, `FOLLOWS` and `PRECEDES` are still refused, and `nadb restore` does not make a dump's triggers yet. Triggers only: no procedures, functions or events.
+Status: being built for 0.1.5, in the steps of section 8. Done: steps 1 to 3 (1 and 2 are in 0.1.4: accounts can hold the right `TRIGGER`, and `CREATE TRIGGER` is refused there). Triggers run; `SIGNAL`, `FOLLOWS` and `PRECEDES` are still refused, and `nadb restore` does not make a dump's triggers yet. Triggers only: no procedures, functions or events.
 
 What is said of MySQL here was tried on 9.7.4 on 31 December 2026, unless it says "not tried".
 
@@ -142,6 +142,9 @@ The danger is a node that knows no triggers, leads, and writes rows without runn
 one more feature bit in `AppendResp` (`FEATURE_TRIGGERS`), as the read lease has. 0.1.3 passes over bits it does not know. `CREATE TRIGGER` is refused while
 the Peacekeeper has not had that bit from every other data node over its present link. The error names the nodes. A witness does not count: it never leads.
 So a data node that is down also holds up `CREATE TRIGGER`. Existing triggers go on.
+
+**0.1.4 counts as a version without triggers,** though it sends a bit for them already (49), because its code keeps triggers and runs none. 0.1.5 therefore has to ask
+for a bit of its own and to write entries of another version, which 0.1.4 refuses as 0.1.3 does. Not tried yet with a 0.1.4.
 
 **Second: an older node cannot read the catalog once there is a trigger.** Its entry stands among those of the views (`V`), under a name no view
 can have and with a version number that 0.1.3 and before do not know. These versions load the whole catalog before they run any statement. They

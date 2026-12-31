@@ -280,8 +280,8 @@ impl Recent {
     }
 
     /// Did an entry past `at` write a key in `seen`, or one of `own`?
-    pub fn changed(&self, at: u64, seen: &Ranges, own: &Batch) -> bool {
-        self.lost > at || self.entries.iter().filter(|e| e.0 > at).any(|e| e.1.iter().any(|k| seen.has(k) || own.changes.contains_key(k)))
+    pub fn changed(&self, at: u64, seen: &ReadRanges, own: &Batch) -> bool {
+        self.lost > at || self.entries.iter().filter(|e| e.0 > at).any(|e| e.1.iter().any(|k| seen.rows.has(k) || seen.zones.has(k) || own.changes.contains_key(k)))
     }
 }
 
@@ -334,15 +334,25 @@ impl Reader for Paused<'_> {
     }
 }
 
+/// Both count when checking for changes. Only the first can be locked
+/// exclusively by a SELECT in autocommit.
+#[derive(Default)]
+pub struct ReadRanges {
+    pub rows: Ranges,
+    pub zones: Ranges,
+}
+
 /// Notes the ranges read through it, whatever was found there.
 pub struct Watched<'a> {
     pub base: &'a dyn Reader,
-    pub seen: std::cell::RefCell<Ranges>,
+    pub seen: std::cell::RefCell<ReadRanges>,
 }
 
 impl Watched<'_> {
     fn note(&self, start: &[u8], end: &[u8]) {
-        self.seen.borrow_mut().note(start, end);
+        let mut seen = self.seen.borrow_mut();
+        let ranges = if nadb_sql::tz::looking_up() { &mut seen.zones } else { &mut seen.rows };
+        ranges.note(start, end);
     }
 }
 
