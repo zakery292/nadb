@@ -21,7 +21,12 @@ Safer on a slow disk, easier to upgrade, and easier to see why something was slo
 | Longest turn of the main loop, each read from the disk slowed to 25 ms | 2,112 ms, five changes of leader | under 50 ms, none |
 | Median of a small `SELECT` by key through the MySQL port | 1.27 ms | 0.22 ms |
 | Writes, same machine | | 1 to 3 % slower |
-@@READS@@
+| History: 1,440 wide rows by an index, 4 of 222 columns wanted | 9.3 ms | 6.5 ms |
+| The newest of many rows with 64 KB of JSON each | 20.3 ms, 629 blocks | 12.2 ms, 235 blocks |
+
+The reads were measured on one machine, with a cache far smaller than the data. A query that reads a whole table is as fast as before, one other
+(2,688 rows, each in a block of its own) 2 % slower. After an upgrade the files of the old version are read once in the background; until a file is done, it is
+read as before ([doc 07](07-storage-engine.md), "One block for a row, not two"). On a slow and busy disk that can take long, and the slowest small reads get about 15 ms slower meanwhile.
 
 `nadb upgrade`: three nodes on one machine, with a client that writes all the time: over 13,000 confirmed rows, none missing, the longest pause 1.1 s.
 Not tried: ARM, and nodes on separate machines.

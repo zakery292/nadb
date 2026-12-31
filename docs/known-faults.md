@@ -235,6 +235,11 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
   `ALTER` and some other kinds of statement still read on that thread. A bulk `INSERT` that meets other writes three times runs alone, and
   small writes wait for it: up to 4 seconds in a test with slowed reads.
 
+- **A row of 20 KB or more took two reads from the disk, one of them for nothing.** nadb looked into the block before it too, for a newer version. Now it does so only if there can be
+  one. And a query over many rows made a new empty row of all columns for each; now it uses one.
+
+- **`GRANT USAGE` and `REVOKE USAGE` were refused.** They are taken now, and change no right, as in MySQL.
+
 ## Fixed in 0.1.2
 
 - **0.1.1 and older: a confirmed `default` write could be lost after one crash, if the leader was cut off soon after.** A node confirmed a
