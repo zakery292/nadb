@@ -209,6 +209,13 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.3, not released yet
 
+- **After `DROP TABLE`, `TRUNCATE` or an `ALTER` that copied a large table, 0.1.3 can stand still for seconds** (32 s seen on a slow disk),
+  and another node takes over; a node that takes over goes on with the same work and can stand still too. It clears away the old rows on
+  its main loop, and before the first one it reads past all that were deleted earlier. Nothing is lost. Until 0.1.4: do such a change
+  when little goes on, and let the node with the fastest disk be the Peacekeeper until it is done.
+  Now it is done beside everything else, in pieces of 50 ms: with a disk of 20 ms a read no write waited 300 ms, before 9 s. The
+  price: the clearing itself takes longer (20 s instead of 14 there), and very long where the system keeps none of the pages just read.
+
 - **`nadb upgrade` of 0.1.3 stops at a service that has its nodes from the environment** (`NADB_CLUSTER`): "the service names its nodes neither
   in a settings file nor with --cluster". Nothing is changed. The same holds for `NADB_KEY_FILE` and `NADB_TLS`: it does not see them. Write them as
   `--cluster`, `--key-file` and `--tls` in the service's command, restart the nodes one by one, then upgrade.

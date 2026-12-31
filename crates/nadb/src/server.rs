@@ -4134,6 +4134,9 @@ impl Reader for ViewReader {
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         self.0.visit(start, end, f)
     }
+    fn visit_until(&self, start: &[u8], end: &[u8], until: Instant, f: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> Option<Vec<u8>> {
+        self.0.visit_until(start, end, Some(until), f)
+    }
     fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         self.0.visit_where(start, end, keep, f)
     }
@@ -4346,6 +4349,8 @@ fn kind_and_table(st: &Stmt) -> String {
         Stmt::Select(s) => of("locking SELECT", s.from.as_ref()),
         Stmt::Commit => "COMMIT".into(),
         Stmt::AlterTable(a) => format!("ALTER TABLE of {}", a.name),
+        Stmt::Sweep => "clearing a dropped table's rows".into(),
+        Stmt::AlterStep => "a step of ALTER TABLE".into(),
         st if st.is_ddl() => "a change of tables".into(),
         _ => "another statement".into(),
     }
@@ -4424,7 +4429,9 @@ fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> b
         Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_) | Stmt::CreateView(_) => true,
         Stmt::Insert(i) => i.select.is_some() || i.subqueries,
         Stmt::CreateTable(c) => c.select.is_some(),
-        Stmt::AlterStep => true,
+        // (Before the first row that is left it passes all that were deleted
+        // and are still in the files: on the loop that took 32 s once.)
+        Stmt::AlterStep | Stmt::Sweep => true,
         _ => false,
     };
     if opts.on_disk && matches!(st, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) {
@@ -4458,6 +4465,9 @@ impl Reader for StoreReader<'_> {
         if let Ok(view) = self.store.view(self.at) {
             view.visit(start, end, f)
         }
+    }
+    fn visit_until(&self, start: &[u8], end: &[u8], until: Instant, f: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> Option<Vec<u8>> {
+        self.store.view(self.at).ok()?.visit_until(start, end, Some(until), f)
     }
 }
 
@@ -5578,6 +5588,14 @@ impl Reader for TxReader<'_> {
         self.base.rough(start, end)
     }
 
+    fn visit_until(&self, start: &[u8], end: &[u8], until: Instant, f: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> Option<Vec<u8>> {
+        if self.batch.is_empty() && self.log.is_none() {
+            return self.base.visit_until(start, end, until, f);
+        }
+        self.visit(start, end, f);
+        None
+    }
+
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         if self.batch.is_empty() && self.log.is_none() {
             return self.base.visit(start, end, f);
@@ -5959,6 +5977,31 @@ mod display_tests {
 #[cfg(test)]
 mod count_tests {
     use super::*;
+
+    /// On the loop it read for 32 s, and no other write may wait for it.
+    #[test]
+    fn a_dropped_tables_rows_are_cleared_beside_the_writes() {
+        let (cat, opts) = (Catalog::default(), SqlOpts { conn: u64::MAX, ..Default::default() });
+        assert!(on_a_thread(&Stmt::Sweep, &cat, &opts, &opts.session("main")));
+        assert!(searches_beside(&Stmt::Sweep, &opts, Some(&cat), "main"));
+        assert_eq!(kind_and_table(&Stmt::Sweep), "clearing a dropped table's rows");
+        // On its thread it reads through these, and each hands its time limit
+        // on: one that did not let it read for 9 s in one go.
+        struct Asked(std::cell::Cell<bool>);
+        impl Reader for Asked {
+            fn get(&self, _: &[u8]) -> Option<Vec<u8>> { None }
+            fn scan(&self, start: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> { vec![([start, &9u32.to_be_bytes()].concat(), vec![])] }
+            fn visit_until(&self, start: &[u8], _: &[u8], _: Instant, _: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> Option<Vec<u8>> {
+                self.0.set(true);
+                Some([start, &[7]].concat())
+            }
+        }
+        let store = Asked(Default::default());
+        let (none, reserved) = (Batch::default(), Default::default());
+        let vr = crate::overlay::Watched { base: &store, seen: Default::default() };
+        let (batch, done) = nadb_sql::ddl::sweep(&TxReader { base: &vr, batch: &none, reserved: &reserved, log: None });
+        assert!(store.0.get() && done.affected == 1 && batch.changes.len() == 1, "it was not asked to stop");
+    }
 
     /// A statement that would wait for the disk on the loop runs on a thread,
     /// whatever it is, and so does the look of a COMMIT; those that wait for

@@ -35,12 +35,14 @@ pub(crate) fn leave_rows(id: u32, batch: &mut Batch) {
     batch.put(catalog_dropped_key(id), Vec::new());
 }
 
-/// How much one `sweep` clears at most: keys, bytes read, time.
+/// How much one `sweep` clears at most: keys, bytes read, time (it runs on
+/// a thread of its own; its deletes are applied like any others).
 const SWEEP_KEYS: usize = 2_000;
 const SWEEP_BYTES: usize = 4 << 20;
-const SWEEP_TIME: std::time::Duration = std::time::Duration::from_millis(5);
+const SWEEP_TIME: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Clear the next keys of a dropped table; `affected`: how many. Row by row,
+/// Clear the next keys of a dropped table; `affected`: how many, 1 if it only
+/// got further. Row by row,
 /// each looked at before the next is read: 2,000 rows of 4 MiB at once took
 /// all memory, and held the loop for 13 s after the restart (review of
 /// dd9ecf8); a page as long as the rows so far allow went wrong where small
@@ -55,7 +57,7 @@ pub fn sweep(rd: &dyn Reader) -> (Batch, Outcome) {
     let end = prefix_end(&start);
     let mut from = if next.is_empty() { start } else { next };
     let (mut keys, mut bytes, mut done) = (0, 0, true);
-    rd.visit(&from.clone(), &end, &mut |k, v| {
+    let stopped = rd.visit_until(&from.clone(), &end, began + SWEEP_TIME, &mut |k, v| {
         keys += 1;
         bytes += k.len() + v.len();
         batch.del(k.to_vec());
@@ -65,12 +67,19 @@ pub fn sweep(rd: &dyn Reader) -> (Batch, Outcome) {
         }
         done
     });
+    // Its time was over among rows deleted long ago: on from there. (These
+    // took 32 s in one go on a slow disk, for not one row.)
+    if let Some(at) = stopped {
+        from = at;
+        done = false;
+    }
     if done {
         batch.del(k);
     } else {
         batch.put(k, from);
     }
-    (batch, Outcome { affected: keys as u64, ..Default::default() })
+    // (Not 0 while there is more: the caller asks again at once.)
+    (batch, Outcome { affected: if done { keys as u64 } else { keys.max(1) as u64 }, ..Default::default() })
 }
 
 /// TRUNCATE [TABLE] t: every row goes, the definition stays and the
