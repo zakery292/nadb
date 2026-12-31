@@ -5010,10 +5010,9 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
             merge_ranges(&p.ranges).iter().try_fold(0u64, |sum, (a, b)| rd.rough(a, b).map(|n| sum.saturating_add(n)))?
         };
         // Secondary entries require a separate row lookup. Fractions make
-        // different key widths comparable; the table bytes cancel out. (To
-        // one that records what it reads, few rows matter most.)
-        let lookup = p.index.is_some() && rd.about(&base, &base).is_some();
-        Some(read as f64 / total as f64 * if lookup { 12.0 } else { 1.0 })
+        // different key widths comparable; the table bytes cancel out. (The
+        // same for every reader, or EXPLAIN would name another key than a write takes.)
+        Some(read as f64 / total as f64 * if p.index.is_some() { 12.0 } else { 1.0 })
     };
     let Some(old_cost) = cost(&old) else { return Some(old) };
     let mut winner = (old_cost, old.clone());
@@ -10678,6 +10677,21 @@ mod tests {
         let (_, found) = matching(&u.table, policy::Use::Update, &u.filter, &[], None, &cat, &rec, &mut Ctx::default(), &sess()).unwrap();
         assert_eq!(found.len(), 1);
         assert!(rec.0.2.get() < 10, "read {} entries", rec.0.2.get());
+
+        // A fifth of the primary key beside a seventh of a key that needs a
+        // lookup for each entry: the primary key, for a write as for a read.
+        run(&db, "CREATE TABLE tenants (tenant INT, id INT, k INT, PRIMARY KEY(tenant,id), KEY kk(k))").unwrap();
+        let values = (1..=490).map(|id| format!("({},{id},{})", id % 5, id % 7)).collect::<Vec<_>>().join(",");
+        run(&db, &format!("INSERT INTO tenants VALUES {values}")).unwrap();
+        let cat = Catalog::load(&db).unwrap();
+        let Stmt::Select(sel) = crate::parse_script("SELECT id FROM tenants WHERE tenant=3 AND k=2").unwrap().remove(0).stmt else { panic!() };
+        let sources = resolve_sources(sel.from.as_ref().unwrap(), &sel.joins, &cat, &sess()).unwrap();
+        let mut conds = Vec::new();
+        conjuncts(sel.filter.as_ref().unwrap(), &mut conds);
+        for rd in [&rec as &dyn Reader, &costing] {
+            let p = plan_for_cost(&sources[0], 0, &conds, &sources, &vec![None], rd, &mut Ctx::default()).unwrap();
+            assert_eq!(p.index, None);
+        }
     }
 
     fn q_err(db: &Mem, sql: &str) -> String {
