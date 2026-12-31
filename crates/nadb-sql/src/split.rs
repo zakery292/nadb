@@ -113,6 +113,20 @@ pub fn split_str(text: &str) -> Vec<&str> {
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
+        // (Before the first `;` of a CREATE TRIGGER: it has others within.)
+        if c == b';' && st == St::Code && makes_a_trigger(&text[start..i]) {
+            if let Some(n) = crate::parser::trigger::length(&text[start..]).filter(|n| start + n > i) {
+                i = start + n;
+                prev = 0;
+                if i == b.len() {
+                    break;
+                }
+                out.push(text[start..i].trim());
+                start = i + 1;
+                i = start;
+                continue;
+            }
+        }
         let next = b.get(i + 1).copied();
         i += 1;
         match st {
@@ -164,8 +178,45 @@ pub fn split_str(text: &str) -> Vec<&str> {
     out
 }
 
+/// Can this be the beginning of a CREATE TRIGGER? (Asked of every statement
+/// of a text with several: cheap, and right only with `trigger::length`.)
+fn makes_a_trigger(s: &str) -> bool {
+    let mut words = s.as_bytes();
+    // Comments in front, and the marks of /*!50003 ... */.
+    loop {
+        words = words.trim_ascii_start();
+        let skip = match words {
+            [b'/', b'*', b'!', rest @ ..] => 3 + rest.iter().take_while(|c| c.is_ascii_digit()).count(),
+            [b'/', b'*', rest @ ..] => rest.windows(2).position(|w| w == b"*/").map_or(words.len(), |n| n + 4),
+            [b'#', ..] | [b'-', b'-', ..] => words.iter().position(|c| *c == b'\n').map_or(words.len(), |n| n + 1),
+            _ => break,
+        };
+        words = &words[skip..];
+    }
+    words.get(..6).is_some_and(|w| w.eq_ignore_ascii_case(b"CREATE")) && words.windows(7).take(1000).any(|w| w.eq_ignore_ascii_case(b"TRIGGER"))
+}
+
 #[cfg(test)]
 mod split_str_tests {
+    /// A driver sends a trigger as one query, `;` within it and all.
+    #[test]
+    fn a_trigger_is_one_statement() {
+        let t = "CREATE TRIGGER x AFTER INSERT ON t FOR EACH ROW BEGIN\n -- a; b\n IF NEW.a > 1 THEN UPDATE u SET b = ';' WHERE id = NEW.a; END IF; END";
+        assert_eq!(super::split_str(t), [t]);
+        assert_eq!(super::split_str(&format!("SELECT 1; {};\n SELECT 2;", t)), ["SELECT 1", t, "SELECT 2"]);
+        let one = "/* a; */ CREATE DEFINER=`a`@`%` TRIGGER x BEFORE UPDATE ON t FOR EACH ROW SET NEW.a = 1";
+        assert_eq!(super::split_str(&format!("{};SELECT 2", one)), [one, "SELECT 2"]);
+        let dumped = "/*!50003 CREATE*/ /*!50017 DEFINER=`a`@`%`*/ /*!50003 TRIGGER x BEFORE UPDATE ON t FOR EACH ROW BEGIN SET NEW.a = 1; SET NEW.b = 2; END */";
+        assert_eq!(super::split_str(&format!("{};SELECT 2", dumped)), [dumped, "SELECT 2"]);
+        // Not read: all that follows could be of its body.
+        for bad in ["CREATE TRIGGER x AFTER INSERT ON t FOR EACH ROW BEGIN WHILE 1 DO DELETE FROM u; END WHILE; END; DELETE FROM t", "CREATE TRIGGER x AFTER INSERT ON t FOR EACH ROW l: BEGIN DELETE FROM u; END; DELETE FROM t"] {
+            assert_eq!(super::split_str(bad), [bad]);
+        }
+        // Not one, whatever is in it.
+        assert_eq!(super::split_str("CREATE TABLE `trigger` (a INT); SELECT 2"), ["CREATE TABLE `trigger` (a INT)", "SELECT 2"]);
+        assert_eq!(super::split_str("CREATE VIEW v AS SELECT 'trigger'; DELETE FROM t"), ["CREATE VIEW v AS SELECT 'trigger'", "DELETE FROM t"]);
+    }
+
     #[test]
     fn same_statements_as_the_streaming_splitter() {
         let cases = [

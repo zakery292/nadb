@@ -1,6 +1,6 @@
 # 14. Triggers
 
-Status: a design, nothing of it is built. Planned for 0.1.4. Triggers only: no procedures, functions or events.
+Status: being built for 0.1.4, in the steps of section 8. Done: step 1. `CREATE TRIGGER` is still refused. Triggers only: no procedures, functions or events.
 
 What is said of MySQL here was tried on 9.7.4 on 31 December 2026, unless it says "not tried".
 
@@ -33,7 +33,7 @@ trigger does so for its own row if a column really changed (`<=>`), and the pare
 `DECLARE ... HANDLER` and `CONDITION`, `RESIGNAL`, `PREPARE`, reading or setting `@variables`, `ROW_COUNT()`, named locks and
 `SLEEP`, temporary tables. What MySQL refuses too, with its numbers: `COMMIT` and all DDL (1422), a `SELECT` that would send rows to the
 client (1415), `NEW` or `OLD` where there is none (1363), setting them where that has no effect (1362), an unknown column
-(1054), a trigger on a view (1347) or a temporary table (1361), a name that is taken (1359).
+(1054), a trigger on a view (1347) or a temporary table (1361), a name that is taken (1359). A label (`name: BEGIN`) is a syntax error.
 
 A table that the body names and that does not exist is an error at the write (1146), as in MySQL.
 
@@ -91,6 +91,8 @@ today: past a number of rows read, or where it would wait for the disk, it is gi
 - A body's write runs the triggers of its table, and so on.
 - **A body may not write to a table that the outer statement uses, for reading or writing: 1442.** It may read it, and
   sees the rows written so far. So no trigger can set itself off, directly or in a ring.
+  What counts is what the statement names. A parent row that is only looked up for a foreign key is no use of its table: a new child whose trigger
+  marks its parent is the main case.
 - A chain is at most 16 deep, then the statement fails with an error. MySQL has no number for that; its limit is the thread's stack.
 - All that one statement and its triggers write has to fit into one log entry. If not, the statement fails, as a large one does today.
 
@@ -170,9 +172,13 @@ With triggers the cost is told and not promised: writes with a `SET NEW`, and wi
 - **Undone as a whole**: an error in the last of many rows, in a chain of three, inside a transaction with savepoints: nothing left.
 - **Run anew**: writers that wait for each other's locks, with a trigger that counts. The count has to be the number of rows.
 - **A Peacekeeper that dies** under writes with an audit trigger: each confirmed row has exactly one audit row, on every node.
-- **Upgrade**: with the released 0.1.3: each line of the table in section 5.
+- **Upgrade**: with the released 0.1.3: each line of the table in section 5. Also an older node that is elected, ends, and is started again each time by
+  systemd: it must not keep a newer one from leading; how long writes stand still is told.
 - **Change tracking**, on tables made up for it: a chain of four, 1,000 child rows of one parent in one INSERT, a parent deleted with its
-  children by a cascade (no trigger), two writers to children of one parent.
+  children by a cascade (no trigger), two writers to children of one parent. Beside MySQL: a child
+  with a foreign key to the parent its trigger marks, `INSERT ... SELECT` from the parent, `UPDATE` of child and parent joined.
+- **Under load**: 32 writers to children of 8 parents, beside the same work sent by the client, with the retries and the longest wait. The parent row is
+  where they meet.
 - **The loop**: a body that reads a large table while heartbeats and other reads go on.
 - Each of these is seen to fail when the part it is for is taken out.
 
@@ -180,22 +186,22 @@ With triggers the cost is told and not promised: writes with a `SET NEW`, and wi
 
 Each can be merged by itself. Until its step is there, a trigger is refused at `CREATE`, so none is ever kept that does not run.
 
-1. **The language**: parser and all checks at `CREATE`. A body with `;` and comments in it arrives whole when a driver sends it as one query. Nothing can be made yet.
+1. ✅ **The language** (`crates/nadb-sql/src/trigger.rs`): parser and all checks at `CREATE`. A body with `;` and comments in it arrives whole when a driver sends it as one query. Nothing can be made yet.
 2. **Kept and guarded**: catalog entry, feature bit, rights, `SHOW`, `DROP`, rename. Still closed. The bit is part of the consensus messages, so
    the simulator's seeds and `scripts/mutants.sh` run.
 3. **Change tracking**: BEFORE and AFTER for every kind of write, `SET NEW`, `IF`, `DECLARE`, `SELECT ... INTO`, `UPDATE` of another
-   table, chains, 1442, the way through the loop. Open for these from here on.
+   table, several triggers for one time and event in the order they were made, chains, 1442, the way through the loop. Open for these from here on.
 4. **Restore, `mysqldump`, `nadb check`**, so that a database with such triggers moves over whole.
-5. **The rest of the list**: `INSERT`, `REPLACE` and `DELETE` in a body with their ids, `SIGNAL`, `FOLLOWS` and `PRECEDES`. A second trigger for the
-   same time and event of a table waits for this step too.
+5. **The rest of the list**: `INSERT`, `REPLACE` and `DELETE` in a body with their ids, `SIGNAL`, `FOLLOWS` and `PRECEDES`.
 
-## 9. Open questions
+## 9. Decided (31 December 2026)
 
-1. `@variables` in a body: refused? (Change tracking needs none.)
-2. A data node that is down holds up `CREATE TRIGGER`: right, or should an operator be able to say "go on"? The second guard would still hold.
-3. `nadb restore --into-existing` into a table that has triggers: MySQL's client would run them for each row, and then rows and checksums need not
-   match the dump. Proposal: refuse and name the table.
-4. Accounts from before 0.1.4 that hold every privilege at a level: do they get `TRIGGER` there? Proposal: yes, nobody else.
-5. A dump whose definer does not exist here: MySQL makes the trigger, and then every write to the table fails. Proposal: the restore makes it with the account that restores as its definer, and
-   the report says so.
-6. A cascade from a write in a body that reaches a table the outer statement uses: MySQL lets it through. Proposal: refuse it (1442) at first.
+1. `@variables` in a body are refused, with the variable named.
+2. A data node that is down holds up `CREATE TRIGGER`. There is no switch to go on without it.
+3. `nadb restore --into-existing` into a table with triggers is refused and names the table: MySQL's client would run them for each row, and rows and
+   checksums would not match the dump.
+4. Accounts from before 0.1.4 that hold `ALL` at a level get `TRIGGER` there, nobody else. What `SHOW GRANTS` says of them does not change.
+5. A dump whose definer does not exist here: the account that restores becomes the definer, and the report says so for each trigger. **The body then
+   has that account's rights, whoever writes to the table.** Where that is too much, make the account first, or make the trigger again with another definer.
+6. A cascade from a write in a body that reaches a table the outer statement uses is refused with 1442 (MySQL lets it through): only when it really
+   reaches one at that write, not because a foreign key could.
