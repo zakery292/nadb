@@ -701,6 +701,13 @@ impl Table {
         (blocks as u128 * self.size as u128 / self.index.len().max(1) as u128) as u64
     }
 
+    /// How many records are in [start, end), without the blocks at its ends.
+    pub(super) fn at_least(&self, start: &[u8], end: &[u8]) -> usize {
+        let at = |key: &[u8]| self.index.partition_point(|e| e.key.as_slice() < key);
+        let blocks = at(end).saturating_sub(at(start) + 1);
+        (blocks as u128 * self.count as u128 / self.index.len().max(1) as u128) as usize
+    }
+
     pub fn may_contain(&self, key: &[u8]) -> bool {
         let nbits = self.bloom.len() as u64 * 64;
         let h = fnv64(key);

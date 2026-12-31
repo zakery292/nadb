@@ -239,3 +239,50 @@ fn what_is_light() {
         assert!(!is(sql), "{sql}");
     }
 }
+
+#[test]
+fn what_is_clearly_long_is_not_tried() {
+    let mut db = Mem::default();
+    run(&mut db, "CREATE TABLE t (id INT PRIMARY KEY, a INT, n INT, KEY ka (a, n))");
+    run(&mut db, "CREATE TABLE few (id INT PRIMARY KEY, n INT)");
+    let rows = |to: i32| (0..to).map(|i| format!("({i}, {}, {})", i % 100, i % 7)).collect::<Vec<_>>().join(", ");
+    run(&mut db, &format!("INSERT INTO t VALUES {}", rows(5000)));
+    run(&mut db, "INSERT INTO few VALUES (1, 1), (2, 2)");
+    let cat = Catalog::load(&db).unwrap();
+    let long = |sql: &str| {
+        let Stmt::Select(sel) = nadb_sql::parse_script(sql).unwrap().remove(0).stmt else { panic!("{}", sql) };
+        assert!(nadb_sql::query::light::is_light(&sel, &cat, &session()), "{sql}");
+        nadb_sql::query::light::is_long(&sel, &cat, &db, &session(), 1000, &|a, b| db.scan(a, b, 2000).len())
+    };
+    for sql in [
+        "SELECT COUNT(*), SUM(n) FROM t",
+        "SELECT * FROM t WHERE n = 3",
+        "SELECT SUM(n) FROM t WHERE id BETWEEN 100 AND 1600",
+        "SELECT n, COUNT(*) FROM t WHERE id < 1500 GROUP BY n ORDER BY 2 LIMIT 5",
+        "SELECT * FROM t ORDER BY n LIMIT 5",
+        "SELECT * FROM t LIMIT 3000",
+        "SELECT DISTINCT n FROM t LIMIT 100",
+        "SELECT MAX(id) FROM t WHERE n = 3",
+        // (Each leads to a row elsewhere.)
+        "SELECT SUM(id) FROM t WHERE a < 6",
+        "SELECT x.id FROM t x JOIN t y ON y.id = x.a",
+    ] {
+        assert!(long(sql), "{sql}");
+    }
+    for sql in [
+        "SELECT * FROM t LIMIT 5",
+        "SELECT * FROM t WHERE n + 0 > 3 LIMIT 5",
+        "SELECT * FROM t ORDER BY id DESC LIMIT 5",
+        "SELECT * FROM t WHERE a = 7 ORDER BY n LIMIT 5",
+        "SELECT SUM(n) FROM t WHERE id BETWEEN 100 AND 1000",
+        "SELECT SUM(n) FROM t WHERE id IN (1, 2, 3000)",
+        "SELECT * FROM t WHERE a = 7 ORDER BY id",
+        "SELECT * FROM t WHERE id = 1 OR id = 4000",
+        "SELECT MIN(id), MAX(id) FROM t",
+        "SELECT x.id FROM t x JOIN t y ON y.id = x.a WHERE x.id < 20",
+        "SELECT x.id FROM t x JOIN t y ON y.id = x.a AND y.id = 4",
+        "SELECT t.id FROM t JOIN few ON few.id = t.id",
+    ] {
+        assert!(!long(sql), "{sql}");
+    }
+}

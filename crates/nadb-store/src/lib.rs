@@ -703,6 +703,13 @@ impl View {
         levels.chain(mems).chain(self.l0.iter().map(|t| t.about(start, end))).sum()
     }
 
+    /// So many records, old versions too, are in [start, end) at least, or
+    /// about `most`. From what is in memory: of files, whole blocks.
+    pub fn at_least(&self, start: &[u8], end: &[u8], most: usize) -> usize {
+        let disk = self.levels.iter().flatten().chain(&self.l0).filter(|t| t.first_key.as_slice() < end && t.last_key.as_slice() >= start);
+        self.mems.iter().map(|m| m.at_least(start, end, most)).sum::<usize>() + disk.map(|t| t.at_least(start, end)).sum::<usize>()
+    }
+
     /// Exact live-key count for [start, end).
     pub fn count_range(&self, start: &[u8], end: &[u8]) -> usize {
         let total = std::sync::atomic::AtomicUsize::new(0);
@@ -1206,6 +1213,34 @@ mod scan_tests {
             // (And the bound ends with it.)
             assert_eq!(v.get(b"b").map(|v| v.len()), Some(6 << 20));
             assert!(v.get(b"c").is_some());
+        }
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `at_least` never says more than there is, and little less.
+    #[test]
+    fn at_least_so_many_records() {
+        let dir = std::env::temp_dir().join(format!("nadb-at-least-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = Store::open(&dir, Options { mem_limit: 1, ..Default::default() }).unwrap();
+        for i in 0..9000 {
+            s.write(format!("k{i:05}").into_bytes(), 1, Some(format!("{i:0100}").into_bytes()));
+        }
+        s.set_applied(1);
+        for place in ["in memory", "in a table"] {
+            if place == "in a table" {
+                s.run_jobs_now().unwrap();
+                assert!(s.stats().tables > 0);
+            }
+            let v = s.view(1).unwrap();
+            for (from, n) in [(0, 9000), (10, 1), (3000, 300), (3000, 1500), (4001, 4000), (9500, 5)] {
+                let there = (from + n).min(9000usize).saturating_sub(from);
+                let said = v.at_least(format!("k{from:05}").as_bytes(), format!("k{:05}", from + n).as_bytes(), 20_000);
+                assert!(said <= there && said + 400 >= there, "{said} of {there} from {from} {place}");
+            }
+            // (Counted no further than asked.)
+            assert!((1000..9000).contains(&v.at_least(b"k", b"l", 1000)) || place == "in a table");
         }
         drop(s);
         let _ = fs::remove_dir_all(&dir);

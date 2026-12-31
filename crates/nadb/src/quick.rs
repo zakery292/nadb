@@ -18,16 +18,24 @@ use std::time::{Duration, Instant};
 
 /// One page of a table (1,000 rows): some reads take a whole one also for
 /// `LIMIT 5`.
-const ROWS: usize = 1024;
+pub const ROWS: usize = 1024;
 /// A few such reads fit into any node's memory.
 const BYTES: usize = 4 << 20;
 /// Longer than any CPU it needs for so many rows: with a slow disk it may
 /// wait for a few blocks.
 const TIME: Duration = Duration::from_millis(200);
+/// Of the time gone by, one part in so many may go to tries that came to
+/// nothing (CPU and waits for the disk): after one, there is none for so many
+/// times what it took.
+const WASTE: u32 = 100;
+/// What was not used of that is kept for so long.
+const SAVED: Duration = Duration::from_secs(2);
 
 pub type Whole = Box<dyn FnOnce() + Send>;
-/// Run it (false), or only try it: Some, what is left to do after that.
-pub type Fresh = Box<dyn FnOnce(bool) -> Option<Whole> + Send>;
+/// What is left to do after a try, and what the try took for nothing.
+pub type Left = (Whole, Duration);
+/// Run it (false), or only try it: Some, if that was not all.
+pub type Fresh = Box<dyn FnOnce(bool) -> Option<Left> + Send>;
 
 /// First come, first served, by number; `fresh` was not tried yet.
 #[derive(Default)]
@@ -35,6 +43,16 @@ struct Waiting {
     came: u64,
     whole: BTreeMap<u64, Whole>,
     fresh: BTreeMap<u64, Fresh>,
+    /// No try before this moment.
+    from: Option<Instant>,
+}
+
+impl Waiting {
+    /// A try came to nothing after `took`.
+    fn wasted(&mut self, now: Instant, took: Duration) {
+        let least = now.checked_sub(SAVED);
+        self.from = Some(self.from.max(least).unwrap_or(now) + took * WASTE);
+    }
 }
 
 #[derive(Default)]
@@ -59,11 +77,16 @@ impl Line {
 
     /// The same for one that may be tried before its turn.
     pub fn put_fresh(&self, work: Fresh) {
+        let mut paused = false;
         self.change(|w| {
             w.came += 1;
             w.fresh.insert(w.came, work);
+            paused = w.from.is_some_and(|t| t > Instant::now());
         });
-        self.fresh.notify_one();
+        // (In a pause nobody looks; who made it wakes up at its end.)
+        if !paused {
+            self.fresh.notify_one();
+        }
     }
 
     /// Wait for the next in line.
@@ -86,15 +109,37 @@ impl Line {
     pub fn try_next(&self) {
         let mut w = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
         let (came, work) = loop {
-            if let Some(x) = w.fresh.pop_first() {
+            let pause = w.from.map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()));
+            if !pause.is_zero() {
+                w = self.fresh.wait_timeout(w, pause).unwrap_or_else(|p| p.into_inner()).0;
+            } else if let Some(x) = w.fresh.pop_first() {
                 break x;
+            } else {
+                w = self.fresh.wait(w).unwrap_or_else(|p| p.into_inner());
             }
-            w = self.fresh.wait(w).unwrap_or_else(|p| p.into_inner());
         };
         drop(w);
-        if let Some(left) = work(true) {
-            self.change(|w| drop(w.whole.insert(came, left)));
+        if let Some((left, took)) = work(true) {
+            self.change(|w| {
+                w.wasted(Instant::now(), took);
+                w.whole.insert(came, left);
+            });
         }
+    }
+}
+
+/// What this thread has computed and waited for the disk since then. (Not the
+/// time by the clock: with many threads on few CPUs that is many times what
+/// the others lose.)
+pub struct Spent(u64);
+
+impl Spent {
+    pub fn from_now() -> Spent {
+        cpu::read_us();
+        Spent(crate::server::thread_us())
+    }
+    pub fn so_far(&self) -> Duration {
+        Duration::from_micros(crate::server::thread_us() - self.0 + cpu::read_us())
     }
 }
 
@@ -147,6 +192,33 @@ pub fn run(sel: &nadb_sql::ast::Select, cat: &Catalog, rd: &dyn Reader, ctx: &mu
 mod tests {
     use super::*;
 
+    /// However many are given up, they take one part in a hundred of the time and
+    /// what was saved before; then others are tried again.
+    #[test]
+    fn what_is_given_up_does_not_add_up() {
+        let line = Arc::new(Line::default());
+        let (tries, took) = (Arc::new(std::sync::atomic::AtomicU32::new(0)), Duration::from_millis(5));
+        for _ in 0..1000 {
+            let tries = tries.clone();
+            line.put_fresh(Box::new(move |_| {
+                tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some((Box::new(|| ()), took))
+            }));
+        }
+        let began = Instant::now();
+        for _ in 0..2 {
+            let line = line.clone();
+            std::thread::spawn(move || loop {
+                line.try_next();
+            });
+        }
+        std::thread::sleep(Duration::from_millis(1800));
+        let n = tries.load(std::sync::atomic::Ordering::Relaxed);
+        // (One more for each thread: they may have begun together.)
+        let most = (began.elapsed() + SAVED).as_millis() / (took * WASTE).as_millis() + 3;
+        assert!(n >= 4 && n as u128 <= most, "{n} tries, at most {most}");
+    }
+
     #[test]
     fn what_is_given_up_has_its_place_again() {
         let (line, ran) = (Line::default(), Arc::new(Mutex::new(Vec::new())));
@@ -160,7 +232,7 @@ mod tests {
             line.put_fresh(Box::new(move |only| {
                 if only {
                     tried();
-                    return long.then(|| Box::new(run) as Whole);
+                    return long.then(|| (Box::new(run) as Whole, Duration::ZERO));
                 }
                 run();
                 None

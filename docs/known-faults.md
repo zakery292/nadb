@@ -229,10 +229,10 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **A short read waited until one of 16 long ones ended.** Now two more threads try it before its turn. If it needs no more than 1,024 rows,
   4 MiB and 200 ms, it is answered at once. If not, it keeps its place in the line. On two CPUs beside 40 long reads, a `SELECT` with
   `LIMIT 5` and a join of 21 rows took 33 s before (middle), 0.02 s now. With a slowed disk (one block in ten took 40 ms) the join took 0.07 s, but
-  1 in 300 still waited for its turn. The long reads, reads by key and writes took about as long as before. The price: what is given up is read
-  twice, and there are two more threads. 100 clients with reads of 400 rows on two CPUs got 5 % less done; that is less than two runs of the
-  same version differ on our busy machine.
-  Subqueries, `UNION`, views, tables with row security and some functions (`REGEXP`, `SHA2`, JSON) are not tried ([doc 09](09-network-and-roles.md)),
+  1 in 300 still waited for its turn. The long reads, reads by key and writes took about as long as before. A read that is clearly longer
+  (known from the index in memory, without a read) is not tried, and tries that come to nothing may take 1 % of the time of one CPU.
+  Without these two bounds 100 clients with reads of 1,500 rows on two CPUs got 37 % less done; @FIG@
+  Subqueries, `UNION`, views, tables with row policies for the one who asks and some functions (`REGEXP`, `SHA2`, JSON) are not tried ([doc 09](09-network-and-roles.md)),
   nor is a transaction that has written. They still wait. The log line `slow statement` now also says how long the statement stood in line.
 
 ## Fixed in 0.1.3

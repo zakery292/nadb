@@ -1522,10 +1522,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     if due.is_none_or(|e| Instant::now() < e) { Ok(()) } else { Err(nadb_store::cpu::TIMED_OUT.into()) }
                 }));
-                let work = move |only_try: bool| -> Option<crate::quick::Whole> {
+                let work = move |only_try: bool| -> Option<crate::quick::Left> {
+                    let mut lost = Duration::ZERO;
                     if let (true, Stmt::Select(sel)) = (only_try, &stmt) {
                         let (t0, at, stop, tally) = (Instant::now(), view.at, opts.stop.clone(), opts.tally.clone());
                         let mut ctx = Ctx::new(wall, seed);
+                        let spent = crate::quick::Spent::from_now();
                         let found = crate::quick::tried(asked, due, &stop, tally.as_deref(), &mut ctx, |ctx| {
                             opts.check(&stmt, &cat, &now_cat.acl, Some(gen), &db).ok()?;
                             let mut session = opts.session(&db);
@@ -1534,6 +1536,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                             }
                             session.served = nadb_sql::session::Served { proven, applied: Some(at) };
                             let (vr, own, none) = (ViewReader(view.clone()), Batch::default(), HashMap::new());
+                            let most = crate::quick::ROWS;
+                            if nadb_sql::query::light::is_long(sel, &cat, &vr, &session, most, &|a, b| view.at_least(a, b, most)) {
+                                return None;
+                            }
                             crate::quick::run(sel, &cat, &TxReader { base: &vr, batch: &own, reserved: &none, log: None }, ctx, &session)
                         });
                         if let Some(rs) = found {
@@ -1541,6 +1547,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let _ = reply.send(result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more));
                             return None;
                         }
+                        lost = spent.so_far();
                     }
                     let whole = move || {
                         if let Some(t) = &opts.tally {
@@ -1639,7 +1646,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         drop(slot);
                     };
                     if only_try {
-                        return Some(Box::new(whole));
+                        return Some((Box::new(whole), lost));
                     }
                     whole();
                     None
@@ -4397,6 +4404,15 @@ fn kind_and_table(st: &Stmt) -> String {
 
 /// CLOCK_BOOTTIME in µs: monotonic, and counting while suspended.
 pub(crate) fn boot_us() -> u64 {
+    clock_us(7)
+}
+
+/// CLOCK_THREAD_CPUTIME_ID in µs: what this thread has computed so far.
+pub(crate) fn thread_us() -> u64 {
+    clock_us(3)
+}
+
+fn clock_us(clock: i32) -> u64 {
     #[repr(C)]
     struct Timespec {
         s: i64,
@@ -4406,9 +4422,8 @@ pub(crate) fn boot_us() -> u64 {
         fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32;
     }
     let mut ts = Timespec { s: 0, ns: 0 };
-    // (7: CLOCK_BOOTTIME.)
-    if unsafe { clock_gettime(7, &mut ts) } != 0 {
-        die("CLOCK_BOOTTIME cannot be read");
+    if unsafe { clock_gettime(clock, &mut ts) } != 0 {
+        die("the clocks of the system cannot be read");
     }
     ts.s as u64 * 1_000_000 + ts.ns as u64 / 1_000
 }

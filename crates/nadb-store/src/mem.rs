@@ -48,6 +48,20 @@ impl Mem {
         (chunks as u128 * self.bytes as u128 / all as u128) as u64
     }
 
+    /// How many records are in [start, end); counted up to about `most`.
+    pub fn at_least(&self, start: &[u8], end: &[u8], most: usize) -> usize {
+        let first = self.nodes.partition_point(|n| n[0][0].key.as_slice() < start).saturating_sub(1);
+        let mut n = 0;
+        for c in self.nodes.iter().skip(first).flat_map(|x| x.iter()) {
+            if c[0].key.as_slice() >= end || n > most {
+                break;
+            }
+            let from = c.partition_point(|r| r.key.as_slice() < start);
+            n += c.partition_point(|r| r.key.as_slice() < end).saturating_sub(from);
+        }
+        n
+    }
+
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }

@@ -135,9 +135,11 @@ healthy `prefer`/`normal` node exists; it is never a reason to be unavailable.
   when all 16 are busy, so an insert does not wait for a long scan. Two more
   try the other `SELECT`s that stand in line then: up to 1,024 rows, 4 MiB
   and 200 ms. What ends within that is answered; the rest is given up and
-  keeps its place in the line. Not tried: what must not run twice or can take
+  keeps its place in the line. Not tried: what clearly reads more (known from
+  the index in memory), anything for a while after tries that came to nothing
+  (they may take 1 % of one CPU's time), what must not run twice or can take
   long for few rows (`nadb-sql/src/query/light.rs` has the list), subqueries,
-  `UNION`, views, tables with row security, and in a transaction what follows
+  `UNION`, views, tables with row policies for the one who asks, and in a transaction what follows
   a write of its own or reads as `SERIALIZABLE`.
 - Under an address-space limit (`ulimit -v`) a node starts fewer threads,
   takes fewer MySQL connections and gives the allocator fewer arenas, so that

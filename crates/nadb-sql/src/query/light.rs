@@ -45,8 +45,54 @@ pub fn is_light(sel: &Select, cat: &Catalog, s: &Session) -> bool {
     let mut all = items.chain(&sel.filter).chain(&sel.group_by).chain(&sel.having).chain(sel.order_by.iter().map(|(e, _)| e)).chain(sel.joins.iter().flat_map(|j| j.ons()));
     sel.union.is_empty() && sel.lock.is_none() && !has_derived(sel) && all.all(light)
         && !crate::views::named(sel, cat, s)
-        && matches!(policy::planning(cat, s), std::borrow::Cow::Borrowed(_))
+        // (An error for a table with row security for this session.)
         && resolve_sources(from, &sel.joins, cat, s).is_ok_and(|t| {
             t.iter().all(|t| !crate::infoschema::is_info_schema(&t.db) && t.def.columns.iter().all(|c| c.generated.as_ref().is_none_or(|(e, stored)| *stored || light(e))))
         })
+}
+
+/// Is it clear, before a row is read, that such a SELECT reads more than
+/// `most` rows? `rows`: how many are in a range of keys at least. No, if it may
+/// end early (a LIMIT) or has a way that is not looked at here (an OR, the
+/// ends of an index for MIN and MAX).
+pub fn is_long(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session, most: usize, rows: &dyn Fn(&[u8], &[u8]) -> usize) -> bool {
+    let Some(sources) = sel.from.as_ref().and_then(|from| resolve_sources(from, &sel.joins, cat, s).ok()) else { return false };
+    let mut conds = Vec::new();
+    for f in sel.filter.iter().chain(sel.joins.iter().flat_map(|j| j.ons())) {
+        let Ok(f) = typed(&with_session(f, s), &sources, true) else { return false };
+        conjuncts(&f, &mut conds);
+    }
+    let mut ctx = Ctx::looking(modes_for(&sources));
+    let bound = vec![None; sources.len()];
+    let items = || sel.items.iter().filter_map(|i| if let SelItem::Expr(e, _) = i { Some(e) } else { None });
+    let grouped = !sel.group_by.is_empty() || items().chain(&sel.having).chain(sel.order_by.iter().map(|(e, _)| e)).any(has_agg);
+    let mut counts = false;
+    items().for_each(|e| walk(e, &mut |x| counts |= is_agg(x) && !matches!(x, Expr::Func(n, _) if n == "min" || n == "max")));
+    let ends = grouped && !counts && sel.filter.is_none();
+    let short = sel.limit.or(s.select_limit).is_some_and(|n| n.saturating_add(sel.offset) <= most as u64);
+    let early = short && !grouped && !sel.distinct && (sel.order_by.is_empty() || {
+        // (A place or a title: it may be a column with a key.)
+        let order: Option<Vec<_>> = sel.order_by.iter().map(|(e, d)| if let Expr::Col(q, n) = e { locate(&sources, q.as_deref(), n).map(|(t, c)| (t, (c, *d))) } else { None }).collect();
+        order.is_none_or(|o| o.iter().all(|(t, _)| *t == 0) && {
+            let usual = plan_for(&sources[0], 0, &conds, &sources, &bound, &mut ctx);
+            let (by_col, order) = (super::conditions(0, &conds, &sources, &bound, &mut ctx), o.into_iter().map(|x| x.1).collect::<Vec<_>>());
+            ordered_plan(&sources[0].def, &by_col, &order, !conds.is_empty(), usual.as_ref(), rd).is_some()
+        })
+    });
+    if early || ends || conds.iter().any(|e| matches!(e, Expr::Binary(op, ..) if op == "or")) {
+        return false;
+    }
+    // (A join may begin at any of its tables.)
+    sources.iter().enumerate().all(|(i, src)| {
+        let whole = prefix(src.def.id, 0);
+        let plan = plan_worth(src, i, &conds, &sources, &bound, rd, &mut ctx);
+        // (An entry of an index leads to a row elsewhere: `plan_worth`.)
+        let each = if plan.as_ref().is_some_and(|p| p.index.is_some()) { 5 } else { 1 };
+        let ranges = plan.map_or_else(|| vec![(whole.clone(), prefix_end(&whole))], |p| merge_ranges(&p.ranges));
+        let mut n = 0;
+        ranges.iter().any(|(a, b)| {
+            n += rows(a, b).max(1) * each;
+            n > most
+        })
+    })
 }
