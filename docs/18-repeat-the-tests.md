@@ -16,7 +16,7 @@ cargo build --release -p nadb -p nadb-sim
 - About 4 GB of free memory and 10 GB of disk. The first build takes about five minutes on two processors.
 - On a machine that does other work, put this before a command, so that it cannot take all the memory:
   `systemd-run --user --scope -q -p MemoryMax=3G -p MemorySwapMax=0 -p CPUQuota=200%`
-- Some tests are newer than 0.1.3 and are only in `main`: they are marked.
+- Some tests are newer than 0.1.3: they are marked "in `main`".
 
 **A nadb and a MySQL to compare.** The commands below that name the ports 7810 and 3306 need these two. Only this machine reaches them, and they have no password:
 
