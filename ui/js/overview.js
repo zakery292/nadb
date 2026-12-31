@@ -136,11 +136,12 @@ function showChecklist(plan, upgrade) {
     plan.replaceChildren(el('p', { text: 'Upgrade order not known. Check with nadb upgrade --check on a machine in the cluster.' }));
     return;
   }
-  const target = upgrade.target ? 'nadb ' + upgrade.target : 'a future release newer than every node';
+  const target = upgrade.target ? 'nadb ' + upgrade.target : 'the next upgrade';
   const first = nodes.find(n => n.ready === true);
-  const heading = first ? 'Ready to upgrade. Start with node ' + first.node + '.'
+  const heading = !upgrade.target ? 'No newer version is known.' : first ? 'Ready to upgrade. Start with node ' + first.node + '.'
     : nodes.every(n => n.state === 'done') ? 'All nodes are up to date.' : 'The upgrade must wait.';
   function instruction(n) {
+    if (n.ready === true && !upgrade.target) return el('div', { text: 'First in the order.' });
     if (n.ready === true) {
       return el('div', {}, el('strong', { text: 'Now' }), ' · On this machine run ', el('code', { text: 'sudo nadb upgrade' }));
     }

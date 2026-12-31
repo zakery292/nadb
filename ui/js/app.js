@@ -134,7 +134,7 @@ function watch() {
   const warnings = document.getElementById('warnings');
   let seenWarnings = '';
   function noteWarnings() {
-    const messages = cluster.report?.warnings ?? (cluster.nodes.some(n => n.up)
+    const messages = cluster.report?.warnings ?? (cluster.nodes.some(n => n.up && !n.status.open)
       ? ['Warnings are not known. Check nadb status on a machine in the cluster.'] : []);
     const key = JSON.stringify(messages);
     if (key === seenWarnings) return;
@@ -191,7 +191,8 @@ function watch() {
     // Keep the last disk reading if a nearly full node stops answering.
     noteDisks(s.low.filter(n => !cluster.report || !n.up));
     noteUpdates();
-    const word = s.why ? 'Not known' : s.unread || (!cluster.report && s.up && s.pk) ? 'Partly seen' : STATE_WORD[s.state];
+    const word = s.why ? 'Not known' : s.unread ? 'Partly seen' : s.state === 'open' ? 'All nodes answering'
+      : !cluster.report && s.up === s.total && s.pk && !s.low.length ? 'Partly seen' : STATE_WORD[s.state];
     health.querySelector('.state-word').textContent = word;
     healthText.textContent = line;
     const known = new Set(cluster.nodes.filter(n => n.up && n.status.version).map(n => n.status.version));

@@ -104,16 +104,21 @@ export class Cluster {
     const now = Date.now();
     this.round++;
     results.forEach((r, i) => this.absorb(nodes[i], r, now));
+    // A failed node must change the page before discovery or the
+    // cluster-wide checks wait for that same node a second time.
+    this.latest = release(nodes);
+    if (!nodes.some(n => n.up && n.status.cluster_checks && tokenFor(n.base))) this.report = null;
+    this.derive(now);
+    this.emit();
     await this.follow(now);
     if (nodes !== this.nodes) return this.emit(); // the list was changed: asked again next round
     // Only a node the login named can supply the cluster-wide reading.
     const source = nodes.find(n => n.up && n.status.cluster_checks && tokenFor(n.base));
-    this.latest = release(nodes);
+    if (!source) return;
     const target = this.latest ? '?to=' + encodeURIComponent(this.latest.version) : '';
-    const report = source && await getJson(source.base + '/api/cluster' + target, 3000);
+    const report = await getJson(source.base + '/api/cluster' + target, 3000);
     if (nodes !== this.nodes) return;
     this.report = report?.ok && Array.isArray(report.warnings) ? report : null;
-    this.derive(now);
     this.emit();
   }
 
@@ -300,6 +305,7 @@ export class Cluster {
     else if (up === 0) state = 'bad';
     else if (!pkNode && !unread) state = 'bad';
     else if (up < total || this.nodes.some((n) => n.up && (n.status.role === 'recovering' || n.low))) state = 'warn';
+    else if (!this.report && this.nodes.every(n => n.status.open)) state = 'open';
     else if (!this.report || this.report.warnings.length) state = 'warn';
     else state = 'good';
     const why = up ? null : ['refused', 'unsure'].find((w) => this.nodes.some((n) => n.why === w)) || null;

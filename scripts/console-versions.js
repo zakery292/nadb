@@ -25,13 +25,14 @@ async function check(browser) {
       user: 'operator', token: 'fixture', until: Date.now() + 60000, base: origins[0], origins,
     });
   }, origins);
-  let target, pending, waitForStop = false;
+  let target, pending, holdReport, follower = false, waitForStop = false;
   const report = { ok: true, warnings: [] };
   await page.route('**/*', route => {
     const { origin, pathname } = new URL(route.request().url());
     const i = origins.indexOf(origin);
     if (i < 0) { errors.push('unexpected request ' + origin); return route.abort(); }
     if (pathname === '/api/cluster') {
+      if (holdReport) { holdReport(route); return; }
       target = new URL(route.request().url()).searchParams.get('to');
       return route.fulfill({ json: report });
     }
@@ -39,6 +40,7 @@ async function check(browser) {
       assert.equal(origin, origins[0]);
       assert.equal(route.request().method(), 'POST');
       assert.equal(route.request().postDataJSON().sql, 'SELECT id, n FROM shop.items');
+      if (follower) return route.fulfill({ json: { ok: false, error: 'not_leader' } });
       if (waitForStop) {
         pending = route;
         return;
@@ -158,6 +160,12 @@ async function check(browser) {
   assert.equal(await checklist.locator('li').count(), 3);
   assert.equal(await checklist.locator('button').count(), 0);
   await screens('checklist');
+  report.upgrade.target = null;
+  delete nodes[0].update;
+  await checklist.getByText('No newer version is known.').waitFor({ timeout: 3000 });
+  assert.doesNotMatch(await checklist.innerText(), /Start with node|sudo nadb upgrade/);
+  report.upgrade.target = '0.1.5';
+  nodes[0].update = { version: '0.1.5', url };
   report.upgrade.nodes[0] = { node: 2, role: 'witness', ready: false, state: 'blocked',
     reason: 'Make room on the data disk. 12 MiB free, 64 MiB needed.' };
   await checklist.getByText(/Make room on the data disk/).waitFor({ timeout: 3000 });
@@ -185,6 +193,10 @@ async function check(browser) {
   assert.equal(await output.locator('td.null').innerText(), 'NULL');
   await page.evaluate(() => window.scrollTo(0, 0));
   await screens('sql');
+  follower = true;
+  await input.press('Control+Enter');
+  await page.getByText(/This node no longer leads/).waitFor({ timeout: 3000 });
+  follower = false;
   waitForStop = true;
   const run = page.getByRole('button', { name: 'Run query' });
   await Promise.all([page.waitForRequest('**/api/sql'), run.click()]);
@@ -197,6 +209,17 @@ async function check(browser) {
   delete nodes[0].read_sql;
   await page.getByText(/SQL support .*not known/).waitFor({ timeout: 3000 });
   assert(await run.isDisabled());
+  // An outstanding report cannot keep an old Healthy label on screen.
+  await page.locator('[data-screen-link=cluster]').click();
+  nodes[1].role = 'recovering';
+  const held = await new Promise(resolve => { holdReport = resolve; });
+  assert.notEqual(await state.innerText(), 'Healthy');
+  holdReport = null;
+  await held.fulfill({ json: report });
+  nodes[1].role = 'follower';
+  for (const node of nodes) { node.open = 'no_key'; delete node.cluster_checks; }
+  await page.getByText('All nodes answering', { exact: true }).waitFor({ timeout: 3000 });
+  assert.equal(await warnings.isVisible(), false);
   assert.deepEqual(errors, []);
 }
 

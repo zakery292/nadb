@@ -59,7 +59,9 @@ export function mountSql(root, cluster) {
     if (focus && !root.hidden) run.focus();
     if (!r.ok || !Array.isArray(r.columns) || !Array.isArray(r.rows)) {
       status.className = 'error';
-      status.textContent = r.detail || r.error || 'No result. Check the Peacekeeper and try again.';
+      status.textContent = (r.code || r.error) === 'not_leader'
+        ? 'This node no longer leads. Wait for the Peacekeeper to appear on the Cluster screen, then run the query again.'
+        : r.detail || r.error || 'No result. Check the Peacekeeper and try again.';
       return;
     }
     status.textContent = r.rows.length + (r.rows.length === 1 ? ' row' : ' rows') + ' in ' + r.ms + ' ms.';
