@@ -104,16 +104,23 @@ could answer with old data; prepared statements could write other rows after a t
 
 **Still open, the ones to know before you try it:**
 
-- A strict `UPDATE` or `DELETE` can still run where MySQL refuses if the bad date is worked out, stands in a list with a column, or in a subquery's own `WHERE`.
-- `BETWEEN` and `IN` of a date with a number, a time of day or `NULL` can still answer differently. Compare dates with dates, written
-  as `'2024-01-31'`.
 - At `default`, two crashes within moments can cost the last confirmed writes. With two data nodes and a witness, erasing the sole
   data copy while the other node is behind can lose even an `instant` write. See [the simulator counts](#confirmed-writes-lost-in-simulation).
 - After several failures at once the cluster can stand still although nothing is lost. Since 0.1.1
   `nadb status`, the log and client errors identify the crashed and missing nodes. Keep every node’s files for recovery.
 - If `nadb restore` ends early, the old table can be gone. Restore into an empty database.
 
-**The whole list, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md).** Read it before you rely on anything here. In every setup, keep backups.
+**A limitation, not a fault: statements that nobody writes.** An AI made up 26,214 `DELETE`s to be as difficult as possible, such as a date
+compared with `TRUE + 0`. How many are answered otherwise than by MySQL 9.7.4:
+
+| nadb 0.1.3 | TiDB 8.5.3 | MariaDB 11.8.10 |
+|---:|---:|---:|
+| 2,805 | 5,411 | 17,667 |
+
+In 1,408 of its 2,805 nadb deletes a row that MySQL keeps. We know of no program that sends such statements, and to match MySQL in all of them is not
+a goal. We used this list while we built nadb, the others did not. [What they are, how it was measured, and why it stays so](docs/unusual-statements.md).
+
+**All known faults, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md).** Read it before you rely on anything here. In every setup, keep backups.
 
 ## Trying to break it
 
@@ -335,3 +342,7 @@ All writes go through one machine, so one cluster writes as fast as that machine
 | One table spread over many machines | Not planned soon: years of work |
 
 If you need that today, nadb is not the right choice. What is done and what is next: [the roadmap](docs/ROADMAP.md).
+
+## Licence
+
+Copyright 2026 Zakery Mattei-Lawson. nadb is free to use, change and pass on under the [Apache License 2.0](LICENSE); keep the [notice](NOTICE) with it.

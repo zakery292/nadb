@@ -463,6 +463,20 @@ fn only_roots(p: &Path) -> Result<(), String> {
     p.ancestors().try_for_each(|a| only_roots_file(a, &std::fs::metadata(a).map_err(|e| format!("{}: {}", a.display(), e))?))
 }
 
+/// What the node takes from its environment (`/proc/PID/environ`) where neither
+/// its command line nor its settings file says it, as `main` does.
+fn from_environment(args: &mut Vec<String>, environ: &[u8]) {
+    for (name, option) in [("NADB_CLUSTER", "--cluster"), ("NADB_KEY_FILE", "--key-file"), ("NADB_TLS", "--tls")] {
+        let value = environ.split(|b| *b == 0).find_map(|v| v.strip_prefix(name.as_bytes())?.strip_prefix(b"="));
+        let Some(value) = value.filter(|_| !args.iter().any(|a| a == option)) else { continue };
+        let value = String::from_utf8_lossy(value);
+        let several = option == "--key-file";
+        for one in value.split(|c| several && c == ',').map(|v| if several { v.trim() } else { v }).filter(|v| !v.is_empty()) {
+            args.extend([option.to_string(), one.to_string()]);
+        }
+    }
+}
+
 fn node(s: &Service) -> Result<Node, String> {
     let shown = s.shown().map_err(|e| format!("{}. This command is for a node that runs as a systemd service. Anything else (nadb try, a container, a script of your own): replace the program and restart the nodes one by one, docs/13-setup.md, section 4a", e))?;
     if shown.get("LoadState") != "loaded" {
@@ -484,9 +498,10 @@ fn node(s: &Service) -> Result<Node, String> {
         args[i + 1] = from(&cwd, &args[i + 1]);
     }
     conf::into_args(&mut args).map_err(|e| if e.contains("ermission denied") { format!("{} (this needs root: sudo nadb upgrade)", e) } else { e })?;
+    from_environment(&mut args, &std::fs::read(format!("/proc/{}/environ", pid)).map_err(err)?);
     let all = |n: &str| args.iter().zip(args.iter().skip(1)).filter(|x| x.0 == n).map(|x| x.1.clone()).collect::<Vec<_>>();
     let get = |n: &str| all(n).into_iter().next();
-    let members = crate::cluster::parse(&get("--cluster").ok_or("the service names its nodes neither in a settings file nor with --cluster")?)?;
+    let members = crate::cluster::parse(&get("--cluster").ok_or("the service names its nodes neither in a settings file, nor with --cluster, nor in $NADB_CLUSTER")?)?;
     let id = get("--id").unwrap_or_default();
     let me = members.iter().find(|m| m.id.to_string() == id).cloned().ok_or_else(|| format!("there is no node '{}' in its settings", id))?;
     let keys: Vec<String> = all("--key-file").iter().map(|k| from(&cwd, k)).collect();
@@ -1038,6 +1053,21 @@ mod tests {
         assert_eq!(about("nadb 0.1.2 (x86_64)\n").unwrap().data.as_deref(), Some(OF_0_1_2));
         assert_eq!(about("nadb 0.1.1 (x86_64)\n").unwrap().data, None);
         assert!(about("bash: no such thing").is_none());
+    }
+
+    #[test]
+    fn a_service_can_have_its_settings_in_the_environment() {
+        let read = |line: &[&str], environ: &[u8]| {
+            let mut args: Vec<String> = line.iter().map(|a| a.to_string()).collect();
+            from_environment(&mut args, environ);
+            args.join(" ")
+        };
+        let environ = b"PATH=/bin\0NADB_CLUSTER=0=D@h:1:2,1=W@h:3:4\0NADB_KEY_FILE=/k/new, /k/old\0NADB_TLS=require\0NADB_CLUSTERS=x\0";
+        assert_eq!(read(&["serve", "--id", "0"], environ), "serve --id 0 --cluster 0=D@h:1:2,1=W@h:3:4 --key-file /k/new --key-file /k/old --tls require");
+        // What the command line or the settings file says stays.
+        let line = ["serve", "--cluster", "a", "--key-file", "b", "--tls", "off"];
+        assert_eq!(read(&line, environ), line.join(" "));
+        assert_eq!(read(&["serve"], b"NADB_CLUSTERS=x\0NADB_KEY_FILE=\0"), "serve");
     }
 
     /// If this fails, a format changed: `WRITES` and its comment. (The line

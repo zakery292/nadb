@@ -196,6 +196,13 @@ impl Reader for OverlayReader<'_> {
         let waiting = self.overlay.top.range::<[u8], _>((std::ops::Bound::Included(start), std::ops::Bound::Excluded(end)));
         visit_over(self.base, waiting.map(|(k, &i)| (k.as_slice(), self.overlay.value(k, i).map(|v| v.as_slice()))), start, end, &mut |_, _| (), f);
     }
+    /// (Where it stopped for the time, `f` has seen the waiting writes after
+    /// that key too, but not what the store holds there.)
+    fn visit_until(&self, start: &[u8], end: &[u8], until: std::time::Instant, f: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> Option<Vec<u8>> {
+        let base = Paused { base: self.base, until, at: Default::default() };
+        OverlayReader { base: &base, overlay: self.overlay }.visit(start, end, f);
+        base.at.into_inner()
+    }
 }
 
 impl OverlayReader<'_> {
@@ -308,6 +315,25 @@ pub fn visit_over<'a>(base: &dyn Reader, own: impl Iterator<Item = (&'a [u8], Op
     stop
 }
 
+/// `base`, whose `visit` ends at `until`; `at`: where it did.
+struct Paused<'a> {
+    base: &'a dyn Reader,
+    until: std::time::Instant,
+    at: std::cell::RefCell<Option<Vec<u8>>>,
+}
+
+impl Reader for Paused<'_> {
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.base.get(key)
+    }
+    fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.base.scan(start, end, limit)
+    }
+    fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        *self.at.borrow_mut() = self.base.visit_until(start, end, self.until, f);
+    }
+}
+
 /// Notes the ranges read through it, whatever was found there.
 pub struct Watched<'a> {
     pub base: &'a dyn Reader,
@@ -357,6 +383,10 @@ impl Reader for Watched<'_> {
         self.note(start, end);
         self.base.visit(start, end, f)
     }
+    fn visit_until(&self, start: &[u8], end: &[u8], until: std::time::Instant, f: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> Option<Vec<u8>> {
+        self.note(start, end);
+        self.base.visit_until(start, end, until, f)
+    }
     fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         self.note(start, end);
         self.base.visit_where(start, end, keep, f)
@@ -393,6 +423,67 @@ mod tests {
         fn scan(&self, s: &[u8], e: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
             self.0.range(s.to_vec()..e.to_vec()).take(n).map(|(k, v)| (k.clone(), v.clone())).collect()
         }
+    }
+
+    /// Its store stops for the time after two keys, also where the last sweep
+    /// is not applied yet: the rows of a dropped table all go, none is left.
+    #[test]
+    fn a_sweep_that_is_stopped_for_the_time_leaves_nothing() {
+        struct Slow(Plain, std::cell::Cell<usize>);
+        impl Reader for Slow {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+                self.0.get(k)
+            }
+            fn scan(&self, s: &[u8], e: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                self.0.scan(s, e, n)
+            }
+            fn visit_until(&self, s: &[u8], e: &[u8], _: std::time::Instant, f: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> Option<Vec<u8>> {
+                let mut rows = self.0.scan(s, e, 3).into_iter();
+                for (k, v) in rows.by_ref().take(2) {
+                    if !f(&k, &v) {
+                        return None;
+                    }
+                }
+                self.1.set(self.1.get() + 1);
+                rows.next().map(|(k, _)| k)
+            }
+        }
+        let note = [&[0u8; 6][..], b"G", &9u32.to_be_bytes()].concat();
+        let row = |i: u8| [&9u32.to_be_bytes()[..], &[0, 0, i]].concat();
+        let other = [&10u32.to_be_bytes()[..], &[0, 0, 1]].concat();
+        let mut store = Slow(Plain((0..40).map(|i| (row(i), vec![i])).chain([(note, vec![]), (other.clone(), vec![1])]).collect()), Default::default());
+        // Rows written just before the DROP, not in the store yet.
+        let (mut over, mut waiting, mut n) = (Overlay::default(), VecDeque::new(), 1);
+        let mut late = Batch::default();
+        late.put(row(33), vec![9]);
+        late.put(row(200), vec![9]);
+        over.push(n, 1, n, late.clone());
+        waiting.push_back(late);
+        loop {
+            let rd = OverlayReader { base: &store, overlay: &over };
+            let seen = Watched { base: &rd, seen: Default::default() };
+            let (b, o) = nadb_sql::ddl::sweep(&seen);
+            if o.affected == 0 && b.changes.is_empty() {
+                break;
+            }
+            n += 1;
+            over.push(n, 1, n, b.clone());
+            waiting.push_back(b);
+            if waiting.len() > 3 {
+                let b = over.take(n - 3, 1).unwrap();
+                waiting.pop_front();
+                for (k, v) in b.changes {
+                    match v {
+                        Some(v) => drop(store.0 .0.insert(k, v)),
+                        None => drop(store.0 .0.remove(&k)),
+                    }
+                }
+            }
+            assert!(n < 200, "it does not end");
+        }
+        let rd = OverlayReader { base: &store, overlay: &over };
+        assert_eq!(rd.scan(&[], &[255; 8], 99), [(other, vec![1])]);
+        assert!(store.1.get() > 10, "it was not stopped");
     }
 
     /// Reads through it are those of a store that has applied everything,

@@ -157,8 +157,9 @@ pub enum UserStmt {
     SetPassword { user: Option<(String, String)>, password: String },
     /// GRANT privs ON level TO accounts [WITH GRANT OPTION]. `db`/`tbl`
     /// None = the session's database / '*'. `cols`: privileges on columns.
-    Grant { privs: Vec<String>, cols: Vec<(String, Vec<String>)>, db: Option<String>, tbl: String, users: Vec<Who> },
-    Revoke { privs: Vec<String>, cols: Vec<(String, Vec<String>)>, db: Option<String>, tbl: String, users: Vec<Who> },
+    /// `all`: TRIGGER is among them through ALL, not by its name.
+    Grant { all: bool, privs: Vec<String>, cols: Vec<(String, Vec<String>)>, db: Option<String>, tbl: String, users: Vec<Who> },
+    Revoke { all: bool, privs: Vec<String>, cols: Vec<(String, Vec<String>)>, db: Option<String>, tbl: String, users: Vec<Who> },
     /// SHOW GRANTS [FOR account [USING roles]]; None = the connected user.
     ShowGrants(Option<Who>, Vec<Who>),
     CreateRole { roles: Vec<Who>, if_not_exists: bool },
@@ -695,7 +696,7 @@ pub fn parse_grant(sql: &str) -> Option<Result<UserStmt, String>> {
         if !p.end() {
             return Some(Err("REVOKE: unexpected text".into()));
         }
-        return Some(Ok(UserStmt::Revoke { privs, cols, db: Some("\u{0}all".into()), tbl: "*".into(), users }));
+        return Some(Ok(UserStmt::Revoke { all: true, privs, cols, db: Some("\u{0}all".into()), tbl: "*".into(), users }));
     }
     if grant && !p.kw("ON") {
         return Some(Err("nadb does not run GRANT PROXY yet".into()));
@@ -734,7 +735,8 @@ pub fn parse_grant(sql: &str) -> Option<Result<UserStmt, String>> {
     if db.as_deref() == Some("*") && tbl != "*" {
         return Some(Err("expected *.* (a table needs its database)".into()));
     }
-    Some(Ok(if grant { UserStmt::Grant { privs, cols, db, tbl, users } } else { UserStmt::Revoke { privs, cols, db, tbl, users } }))
+    let all = !named.contains(&nadb_sql::acl::TRIGGER) && privs.iter().any(|x| x == nadb_sql::acl::TRIGGER);
+    Some(Ok(if grant { UserStmt::Grant { all, privs, cols, db, tbl, users } } else { UserStmt::Revoke { all, privs, cols, db, tbl, users } }))
 }
 
 /// A string literal for SQL sent to the cluster.
@@ -814,7 +816,7 @@ mod tests {
         assert_eq!(parse("CREATE TABLE t (a INT)"), None);
         assert_eq!(
             parse_grant("GRANT SELECT, insert ON app.* TO 'bob'@'%', carol WITH GRANT OPTION"),
-            Some(Ok(UserStmt::Grant { privs: vec!["SELECT".into(), "INSERT".into(), "GRANT OPTION".into()], cols: vec![], db: Some("app".into()), tbl: "*".into(), users: vec![("bob".into(), "%".into()), ("carol".into(), "%".into())] }))
+            Some(Ok(UserStmt::Grant { all: false, privs: vec!["SELECT".into(), "INSERT".into(), "GRANT OPTION".into()], cols: vec![], db: Some("app".into()), tbl: "*".into(), users: vec![("bob".into(), "%".into()), ("carol".into(), "%".into())] }))
         );
         assert!(matches!(parse_grant("GRANT ALL PRIVILEGES ON *.* TO a"), Some(Ok(UserStmt::Grant { ref privs, .. })) if privs.len() == PRIVS.len() - 1));
         assert!(matches!(parse_grant("GRANT CREATE USER ON app.* TO a"), Some(Err(_))));

@@ -307,6 +307,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
             ]);
         }
     }
+    data.insert("triggers", crate::triggers::rows(cat, access));
     for (table, row) in cat.acl.tables_of_rights(access) {
         data.entry(table).or_default().push(row.iter().map(|x| s(x)).collect());
     }

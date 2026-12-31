@@ -47,7 +47,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | The insert id | Two values, as in MySQL (`compat/parts/insertids.js` asks for both after every kind of write). `LAST_INSERT_ID()`: the first id made for a row that was then inserted, not for one that updated another row or that IGNORE left out; without one it stays. The packet (a driver's `insertId`): the same id; without one what `LAST_INSERT_ID(n)` said; else, if any row changed, the id the last row of the statement has. Ids are set aside for a statement as InnoDB does it (`autoinc.rs`), so rows get the same ids and leave the same gaps |
 | `GROUPING`, `ANY_VALUE` | `GROUPING` in SELECT, HAVING and ORDER BY of a `WITH ROLLUP`; `ANY_VALUE` gives the first row's |
 | Dates | `DATE`, `TIME`, `TIMESTAMP`, the parts (`YEAR` ... `MICROSECOND`, `EXTRACT`), `DAYOFWEEK`, `WEEKDAY`, `DAYOFYEAR`, `WEEK`/`YEARWEEK` (all modes), `DAYNAME`, `MONTHNAME`, `LAST_DAY`, `DATE_ADD`/`DATE_SUB` and `+`/`- INTERVAL` (all units), `TIMESTAMPADD`, `TIMESTAMPDIFF`, `DATEDIFF`, `TIMEDIFF`, `ADDTIME`, `DATE_FORMAT`, `STR_TO_DATE`, `UNIX_TIMESTAMP`, `FROM_UNIXTIME`, `CONVERT_TZ` (offsets, and names once the zones are loaded: see "Named time zones"; NULL until then, as MySQL without its zone tables), `MAKEDATE`, `MAKETIME`, `TO_DAYS`, `FROM_DAYS`, `TO_SECONDS`, `SEC_TO_TIME`, `TIME_TO_SEC`, `TIME_FORMAT`, `GET_FORMAT`, `PERIOD_ADD`, `PERIOD_DIFF`. Their columns are typed DATE, TIME or DATETIME, so drivers give dates |
-| One of several values | `IFNULL`, `COALESCE`, `IF` and `CASE` take one result type from their alternatives. With a text and a number, `IFNULL(name, 0) = 'x'` compares texts even when the name is NULL. In arithmetic `IF` and `CASE` can supply the selected value as a number. `NULLIF` compares dates and times as for `=`. See [known faults](known-faults.md#open-sql-and-restore) for strict writes and invalid inputs. |
+| One of several values | `IFNULL`, `COALESCE`, `IF` and `CASE` take one result type from their alternatives. With a text and a number, `IFNULL(name, 0) = 'x'` compares texts even when the name is NULL. In arithmetic `IF` and `CASE` can supply the selected value as a number. `NULLIF` compares dates and times as for `=`. See [unusual statements](unusual-statements.md) for strict writes and invalid inputs. |
 | Comparing dates | What is compared with a date column is read as a date: `'2026-1-5'`, `'2026-01-05T10:00'`, `20260105`. An index still serves it. A text that is no date is refused (1525) by `=`, `<`, `IN` of one, `BETWEEN` a text and the same text, as in MySQL; so is `'0000-00-00'` with NO_ZERO_DATE. In a longer list or another range it fits nothing, but a strict UPDATE or DELETE fails with it (1292). The time zone is UTC |
 | `TIME` columns | Compared and sorted as times (`'9:30'`, negative, 100 hours and more); with a number as hhmmss; with a date as today at that time; with a text column as texts, `tm IN (SELECT s ...)` too. In a list of more than one, `tm IN (s, '10:0')`, and in `CASE tm WHEN`, each is read as a time, with a date in the list all as dates. `tm BETWEEN` with a bound that is no time or a column, and a UNION of different precisions differ from MySQL |
 | A date or time where a number is wanted | `d & 255`, `STDDEV(d)`, `BIT_OR(tm)`, `SIN(d)`, `WHERE tm`, `SUM(tm) OVER ()`, `LEFT(s, tm)`: the number is 20240101, 100000 or 20240101101112.678, as in MySQL, by the type of the expression; a text `'2024-01-01'` stays 2024. Where nadb and MySQL still differ: receipts `date-beside-a-number` and `year-zero-as-text` (ours), `minus-a-datetime`, `date-or-datetime-in-a-sum`, `base-of-a-constant-date` (MySQL's). |
@@ -266,7 +266,8 @@ a login is for, and when a connection ends with it: docs/06, 2.1.
 [WITH GRANT OPTION]`, `REVOKE priv [(col, ...)], ... ON level FROM acct`,
 `REVOKE ALL PRIVILEGES, GRANT OPTION FROM acct`, `SHOW GRANTS [FOR acct [USING
 role, ...]]`. Privileges checked: SELECT, INSERT, UPDATE, DELETE, CREATE, DROP,
-ALTER, INDEX, REFERENCES, CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
+ALTER, INDEX, REFERENCES, TRIGGER (triggers themselves are still refused: doc
+14), CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
 `ALL [PRIVILEGES]` is all but GRANT OPTION. SELECT, INSERT, UPDATE and REFERENCES can be given on
 columns. Rows of `nadb_system.grants` (db and tbl `*` = every) and
 `column_grants`.
@@ -306,7 +307,8 @@ row policy of a table of its name counts for it. What it hides keeps them: a
 view reads and writes the table under it for whom the view is run, `DROP
 TEMPORARY TABLE` needs no right and touches nothing else, and giving it a new
 name takes CREATE and INSERT there. Grants of a version before column grants
-get CREATE TEMPORARY TABLES where they have CREATE, which stood for it. SHOW
+get CREATE TEMPORARY TABLES where they have CREATE, which stood for it; those of
+a version before TRIGGER get it where they have all other rights of their level. SHOW
 COLUMNS lists all of its columns (MySQL lists those the grants on the table of
 its name allow).
 
@@ -1217,7 +1219,7 @@ Other than MySQL:
   every pair of column types, those that differ compare whole numbers above 2^53
   with a `DOUBLE`, or a `_bin` with a `_0900_` column where only trailing spaces
   differ.
-- Grants: no `EXECUTE`/`TRIGGER`/`EVENT`/`PROCESS`/`SHOW VIEW`...; `CREATE`
+- Grants: no `EXECUTE`/`EVENT`/`PROCESS`/`SHOW VIEW`...; `CREATE`
   stands for `CREATE VIEW`. The internal client port takes the cluster key
   instead of a login; the HTTP API takes these accounts (doc 06 §6).
 - `REQUIRE SSL` on an account is not there. `@@have_ssl`, `@@ssl_cert`,

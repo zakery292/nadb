@@ -8,6 +8,8 @@ use crate::lexer::{tokenize, Tok, Token};
 
 #[path = "rows.rs"]
 pub(crate) mod rows;
+#[path = "trigger.rs"]
+pub mod trigger;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
@@ -82,6 +84,8 @@ pub struct Parser<'a> {
     /// changes: where each ends.
     variables: &'a [usize],
     titles: Vec<(usize, String)>,
+    /// The SELECT of a trigger's body is read, and may say INTO: what follows it.
+    into: Option<Vec<String>>,
 }
 
 /// What MySQL leaves out at the front of a column's name.
@@ -191,7 +195,12 @@ type R<T> = Result<T, ParseError>;
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
-        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, db: None, three: false, told_db: false, own: false, ctes: Vec::new(), asked: 0, begin: 0, calc: false, said_id: false, params: &[], variables: &[], titles: Vec::new() })
+        Ok(Parser::of(src, toks))
+    }
+
+    /// Of a text whose tokens are at hand (the last is `Tok::End`).
+    fn of(src: &'a str, toks: Vec<Token>) -> Self {
+        Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, db: None, three: false, told_db: false, own: false, ctes: Vec::new(), asked: 0, begin: 0, calc: false, said_id: false, params: &[], variables: &[], titles: Vec::new(), into: None }
     }
 
     /// Its statements are read for a session whose database is `db` ("": none).
@@ -1015,6 +1024,8 @@ impl<'a> Parser<'a> {
 
     fn select_one(&mut self) -> R<Select> {
         self.expect_kw("SELECT")?;
+        // (Of the outermost only.)
+        let into = self.into.take();
         let outer = std::mem::take(&mut self.windows);
         let mut distinct = false;
         loop {
@@ -1093,6 +1104,7 @@ impl<'a> Parser<'a> {
             }
         }
         let mut sel = Select { distinct, items, ..Select::nothing() };
+        let vars = if into.is_some() && self.eat_kw("INTO") { Some(self.variables_named()?) } else { None };
         if self.eat_kw("FROM") {
             if self.is_kw("DUAL") {
                 self.bump();
@@ -1183,6 +1195,7 @@ impl<'a> Parser<'a> {
             self.expect_kw("MODE")?;
             sel.lock = Some(RowLock { share: true, nowait: false, skip: false });
         }
+        self.into = vars;
         Ok(sel)
     }
 
@@ -1356,6 +1369,10 @@ impl<'a> Parser<'a> {
             let like = like(self)?;
             return Ok(Show::Tables { db, like, full });
         }
+        if self.eat_kw("TRIGGERS") {
+            let db = if self.eat_kw("FROM") || self.eat_kw("IN") { Some(self.ident()?) } else { None };
+            return Ok(Show::Triggers { db, like: like(self)? });
+        }
         if self.eat_kw("COLUMNS") || self.eat_kw("FIELDS") {
             if !(self.eat_kw("FROM") || self.eat_kw("IN")) {
                 return self.err("expected FROM");
@@ -1380,6 +1397,11 @@ impl<'a> Parser<'a> {
             self.bump();
             self.bump();
             return Ok(Show::CreateView(self.table_ref(false)?));
+        }
+        if crate::triggers::OPEN && self.is_kw("CREATE") && self.is_kw_at(1, "TRIGGER") {
+            self.bump();
+            self.bump();
+            return Ok(Show::CreateTrigger(self.table_name()?));
         }
         if self.is_kw("CREATE") && self.is_kw_at(1, "TABLE") {
             self.bump();
@@ -1444,8 +1466,38 @@ impl<'a> Parser<'a> {
             }
             let _ = self.eat_kw("RESTRICT") || self.eat_kw("CASCADE");
             Stmt::DropTable { names, if_exists, temporary }
+        } else if self.trigger_next() {
+            // (Read as one statement, and not run yet. If it cannot be read,
+            // nothing behind it is taken for statements.)
+            let at = self.p;
+            let read = self.create_trigger();
+            let whole = matches!(self.peek(), Tok::Sym(";") | Tok::End);
+            (self.rows, self.three, self.told_db) = (0, false, false);
+            if crate::triggers::OPEN {
+                let t = read?;
+                if !whole {
+                    return self.err("expected the end of the statement");
+                }
+                Stmt::CreateTrigger(Box::new(t))
+            } else {
+                if read.is_err() || !whole {
+                    self.p = at;
+                    while *self.peek() != Tok::End {
+                        self.bump();
+                    }
+                }
+                Stmt::Other("CREATE".into())
+            }
         } else if (self.is_kw("CREATE") || self.is_kw("ALTER")) && self.view_next() {
             Stmt::CreateView(self.create_view()?)
+        } else if crate::triggers::OPEN && self.is_kw("DROP") && self.is_kw_at(1, "TRIGGER") {
+            self.bump();
+            self.bump();
+            let if_exists = self.eat_kw("IF");
+            if if_exists {
+                self.expect_kw("EXISTS")?;
+            }
+            Stmt::DropTrigger { name: self.table_name()?, if_exists }
         } else if self.is_kw("DROP") && self.is_kw_at(1, "VIEW") {
             self.bump();
             self.bump();
@@ -1575,13 +1627,20 @@ impl<'a> Parser<'a> {
         if !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
             return self.err("expected ';' after the statement");
         }
+        self.settle(&mut stmt)?;
+        Ok(Some(Parsed { stmt, start, end }))
+    }
+
+    /// A statement was read to its end: no row is left over, and its names of
+    /// three parts are resolved.
+    fn settle(&mut self, stmt: &mut Stmt) -> R<()> {
         self.rows_read()?;
         if self.three || self.told_db {
-            fullname::resolve(&mut stmt, self.db.as_deref(), self.three).map_err(|msg| ParseError { pos: NOWHERE, msg })?;
+            fullname::resolve(stmt, self.db.as_deref(), self.three).map_err(|msg| ParseError { pos: NOWHERE, msg })?;
             // (EXPLAIN reads its statement by itself.)
             (self.three, self.told_db) = (false, false);
         }
-        Ok(Some(Parsed { stmt, start, end }))
+        Ok(())
     }
 
     /// WITH ... before an UPDATE (true) or a DELETE?

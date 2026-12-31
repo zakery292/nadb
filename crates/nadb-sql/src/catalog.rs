@@ -570,6 +570,13 @@ pub trait Reader {
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         visit_by_scan(self, start, end, f)
     }
+    /// `visit` that also stops at `until`. Some: it stopped for that, and
+    /// everything before this key is done. Readers over a store stop among
+    /// deleted rows too, others go to the end.
+    fn visit_until(&self, start: &[u8], end: &[u8], _until: std::time::Instant, f: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> Option<Vec<u8>> {
+        self.visit(start, end, f);
+        None
+    }
     /// `visit` of the rows whose value passes `keep`; a store may test a long
     /// range on several threads.
     fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
@@ -675,6 +682,7 @@ pub struct Catalog {
     /// The CREATE TABLE each table was made with (SHOW CREATE TABLE).
     pub create_sql: Arc<BTreeMap<String, String>>,
     pub views: Arc<BTreeMap<String, Arc<crate::views::View>>>,
+    pub triggers: Arc<crate::triggers::Triggers>,
     /// The connection's temporary tables (temporary::catalog): they hide
     /// those of their names; SHOW TABLES and information_schema read
     /// `tables` only, as MySQL.
@@ -732,6 +740,7 @@ impl Catalog {
             }
         }
         cat.views = Arc::new(crate::views::load(rd)?);
+        cat.triggers = Arc::new(crate::triggers::load(rd)?);
         cat.acl = Arc::new(crate::acl::Acl::load(rd, &cat)?);
         Ok(cat)
     }

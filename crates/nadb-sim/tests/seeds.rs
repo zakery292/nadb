@@ -150,6 +150,18 @@ fn a_third_node_that_answered_once() {
     assert!(r.ok(), "{:?}", r.violations);
 }
 
+/// The witness and one of two data nodes crash within 100 ms. With the
+/// server's wait (10 s for a node that says nothing, crates/nadb) nothing is
+/// lost; the simulator's own shorter wait lost 3 `default` writes here, which
+/// shows that this seed still tests it (31 December 2026).
+#[test]
+fn two_crash_at_once_with_the_servers_wait() {
+    let cfg = |ask_silent| SimConfig { ask_silent, ..SimConfig::new(22004, Mode::Chaos, parse_topology("2d1w").unwrap()) };
+    let r = run_seed(cfg(Some(10_000_000)));
+    assert!(r.ok(), "{:?}", r.violations);
+    assert!(run_seed(cfg(None)).violations.iter().any(|v| v.contains("LOST")), "seed 22004 no longer has this case: find another");
+}
+
 /// The words for a write that no store has. 199: the `instant` ones are on the
 /// disk of a node that waits. With a disk that only
 /// says that it has flushed they are LOST, and nothing else is said of them.

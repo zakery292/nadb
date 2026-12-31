@@ -33,11 +33,11 @@ jobs:
       - name: Tests that are known to fail or need something, by name
         run: grep -rnE -A3 '#\[ignore' crates --include=*.rs || true
 
-      - name: Simulated clusters, 500 new seeds for each of five set-ups
+      - name: Simulated clusters, 500 new seeds for each of six set-ups
         run: |
           cargo build --release --locked -p nadb-sim
           from=$((GITHUB_RUN_NUMBER * 1000)); echo "seeds from $from"
-          for how in "" "--topology 3d" "--topology 4d1w" "--mode chaos" "--mode chaos --topology 3d"; do
+          for how in "" "--topology 3d" "--topology 4d1w" "--mode chaos" "--mode chaos --topology 3d" "--mode chaos --ask-silent-ms 10000"; do
             for s in $(seq $from $((from + 499))); do
               timeout 60 target/release/nadb-sim --seed $s $how > sim.out 2>&1 && grep -q ": OK" sim.out || { echo "seed $s $how"; tail -20 sim.out; exit 1; }
             done

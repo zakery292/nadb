@@ -36,12 +36,23 @@ const SYMS: [&str; 33] = [
 ];
 
 pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
-    let b = src.as_bytes();
     let mut out = Vec::new();
+    lex(src, usize::MAX, &mut out)?;
+    Ok(out)
+}
+
+/// The first `most` tokens of a text into `out` (empty), and nothing behind
+/// them is looked at; `Tok::End` only where the text ends (true then). An
+/// error leaves those in front of it.
+pub(crate) fn lex(src: &str, most: usize, out: &mut Vec<Token>) -> Result<bool, LexError> {
+    let b = src.as_bytes();
     let mut i = 0;
     // Depth of open versioned comments: their closing */ is skipped.
     let mut versioned = 0usize;
     while i < b.len() {
+        if out.len() >= most {
+            return Ok(false);
+        }
         let c = b[i];
         if c.is_ascii_whitespace() {
             i += 1;
@@ -236,7 +247,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
         }
     }
     out.push(Token { tok: Tok::End, start: b.len(), end: b.len() });
-    Ok(out)
+    Ok(true)
 }
 
 #[cfg(test)]

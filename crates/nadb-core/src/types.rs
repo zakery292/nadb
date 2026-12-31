@@ -94,10 +94,12 @@ pub struct HardState {
 /// bits its promise in µs. Later features add bits, not fields.
 pub const MARK: u64 = 1 << 63;
 pub const FEATURE_LEASE: u64 = 1 << 48;
+/// It runs the triggers of the tables it writes when it leads (docs/14-triggers.md).
+pub const FEATURE_TRIGGERS: u64 = 1 << 49;
 pub const PROMISE_BITS: u64 = (1 << 48) - 1;
 
 pub fn mark(promise: Micros) -> u64 {
-    MARK | FEATURE_LEASE | promise.min(PROMISE_BITS)
+    MARK | FEATURE_LEASE | FEATURE_TRIGGERS | promise.min(PROMISE_BITS)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

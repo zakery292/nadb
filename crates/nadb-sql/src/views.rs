@@ -911,7 +911,9 @@ pub fn load(rd: &dyn Reader) -> Result<BTreeMap<String, Arc<View>>, String> {
         let page = rd.scan(&from, &end, 1000);
         for (k, v) in &page {
             let name = String::from_utf8_lossy(&k[start.len()..]).into_owned();
-            out.insert(name.clone(), Arc::new(View::decode(&name, v)?));
+            if !crate::triggers::is_one(&name) {
+                out.insert(name.clone(), Arc::new(View::decode(&name, v)?));
+            }
         }
         match page.last() {
             Some((k, _)) if page.len() == 1000 => {

@@ -605,6 +605,23 @@ impl<'c> Check<'c> {
                 let depth = self.depth + usize::from(t.0 != self.db);
                 Check { cat: self.cat, acl: self.acl, db: t.0, a: self.a, depth, asked: &[], exists: None }.select(&v.select)
             }
+            Stmt::CreateTrigger(ct) => {
+                let t = ct.table_of(&Session { database: self.db.into(), ..Session::default() });
+                let t = t.split_once('.').unwrap_or(("", &t));
+                // (It would see, and could change, every row that is written.)
+                self.need_there("TRIGGER", t)?;
+                self.whole_table("TRIGGER", t)?;
+                // Another account's rights are not one's own to give.
+                if ct.definer.as_ref().and_then(|d| d.as_ref()).is_some_and(|d| *d != format!("{}@{}", self.a.who.0, self.a.who.1)) && !self.a.allows("CREATE USER", "*", None) {
+                    return Err(global("CREATE USER"));
+                }
+                Ok(())
+            }
+            // (One that is not there is told when it runs, as MySQL.)
+            Stmt::DropTrigger { name, .. } => match self.trigger(name) {
+                Some(t) => self.need_there("TRIGGER", t).and_then(|()| self.whole_table("TRIGGER", t)),
+                None => Ok(()),
+            },
             Stmt::DropTable { temporary: true, .. } => Ok(()),
             Stmt::DropView { names, .. } => names.iter().try_for_each(|n| self.need_there("DROP", self.split(n))),
             Stmt::DropTable { names, .. } => names.iter().map(|n| self.split(n)).filter(|t| !self.own(t.0, t.1)).try_for_each(|t| self.need("DROP", t).and_then(|()| self.whole_table("DROP", t))),
@@ -637,6 +654,12 @@ impl<'c> Check<'c> {
             Stmt::Show(sh) => self.show(sh),
             _ => Ok(()),
         }
+    }
+
+    /// The table of the trigger of that name.
+    fn trigger(&self, name: &str) -> Option<(&'c str, &'c str)> {
+        let full = if name.contains('.') { name.to_string() } else { format!("{}.{}", self.db, name) };
+        crate::triggers::find_in(&full, self.cat).and_then(|t| t.table.split_once('.'))
     }
 
     /// As MySQL: ALTER and DROP on the old name, CREATE and INSERT on the new.
@@ -799,7 +822,11 @@ impl<'c> Check<'c> {
                 }
                 Ok(())
             }
-            Show::Tables { db, .. } => {
+            Show::CreateTrigger(n) => match self.trigger(n) {
+                Some((db, t)) if !self.a.allows("TRIGGER", db, Some(t)) => Err(global("TRIGGER")),
+                _ => Ok(()),
+            },
+            Show::Tables { db, .. } | Show::Triggers { db, .. } => {
                 let db = db.as_deref().unwrap_or(self.db);
                 if db.is_empty() || self.a.sees_db(db) { Ok(()) } else { Err(self.on_db(db)) }
             }

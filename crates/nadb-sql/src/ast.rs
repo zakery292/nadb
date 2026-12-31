@@ -388,6 +388,8 @@ pub enum Stmt {
     /// CREATE [OR REPLACE] VIEW, ALTER VIEW.
     CreateView(CreateView),
     DropView { names: Vec<String>, if_exists: bool },
+    CreateTrigger(Box<crate::parser::trigger::CreateTrigger>),
+    DropTrigger { name: String, if_exists: bool },
 }
 
 impl Stmt {
@@ -397,6 +399,17 @@ impl Stmt {
         matches!(self, Stmt::CreateTable(c) if c.temporary) || matches!(self, Stmt::DropTable { temporary: true, .. } | Stmt::EndTemporary { .. })
     }
 
+    /// The table whose open transactions it waits for, as MySQL's metadata
+    /// lock: an ALTER, or a change of its triggers.
+    pub fn waits_for(&self, cat: &crate::catalog::Catalog, s: &crate::exec::Session) -> Option<String> {
+        match self {
+            Stmt::AlterTable(a) => Some(crate::exec::qualify(s, &a.name)),
+            Stmt::CreateTrigger(t) => Some(t.table_of(s)),
+            Stmt::DropTrigger { name, .. } => crate::triggers::find(name, cat, s).map(|t| t.table.clone()),
+            _ => None,
+        }
+    }
+
     /// Does it change what tables or views there are?
     pub fn is_ddl(&self) -> bool {
         // (A temporary table is no DDL: of one connection, no implicit
@@ -404,7 +417,7 @@ impl Stmt {
         if matches!(self, Stmt::CreateTable(c) if c.temporary) || matches!(self, Stmt::DropTable { temporary: true, .. }) {
             return false;
         }
-        matches!(self, Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_) | Stmt::CreateView(_) | Stmt::DropView { .. } | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. }) || matches!(self, Stmt::Load(l) if l.alone())
+        matches!(self, Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_) | Stmt::CreateView(_) | Stmt::DropView { .. } | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. }) || matches!(self, Stmt::Load(l) if l.alone())
     }
 }
 
@@ -664,6 +677,10 @@ pub enum Show {
     CreateDatabase { name: String, if_not_exists: bool },
     /// SHOW CREATE VIEW.
     CreateView(TableRef),
+    /// SHOW TRIGGERS: FROM database, LIKE pattern (of the table).
+    Triggers { db: Option<String>, like: Option<String> },
+    /// SHOW CREATE TRIGGER.
+    CreateTrigger(String),
     Index(TableRef),
     Variables { like: Option<String>, global: bool },
     /// SHOW [FULL] PROCESSLIST: the MySQL port answers it.
