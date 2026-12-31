@@ -253,6 +253,9 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
     let line = match path {
         "/api/status" | "/metrics" => "STATUS".to_string(),
         _ if matches!(who, Who::StatusOnly) => return w.json(503, r#"{"ok":false,"error":"accounts","detail":"the accounts cannot be read now (no Peacekeeper to ask), and until then this node shows only its status"}"#),
+        // Which statements read most: names of any table are in it.
+        "/api/statements" if !who.may_read_all() => return w.json(403, r#"{"ok":false,"error":"denied","detail":"this takes an account with SELECT on *.*"}"#),
+        "/api/statements" => return w.json(200, &crate::slow::most()),
         "/api/access" => {
             let Some((acl, made)) = door.all() else { return w.no(crate::login::UNKNOWN) };
             let me = match &who {

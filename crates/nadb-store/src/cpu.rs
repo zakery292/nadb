@@ -8,7 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
 
@@ -114,6 +114,12 @@ thread_local! {
     static STOP: RefCell<Option<Stop>> = const { RefCell::new(None) };
     /// Rows this thread may still read (`within`).
     static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// The statement this thread works for.
+    static TALLY: RefCell<Option<Arc<Tally>>> = const { RefCell::new(None) };
+    /// This thread may not wait for the disk now (`no_wait`).
+    static NO_WAIT: Cell<bool> = const { Cell::new(false) };
+    /// Microseconds this thread waited for blocks of table files.
+    static READ: Cell<u64> = const { Cell::new(0) };
     /// When the statement's reads must end (max_execution_time).
     static DUE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
@@ -139,6 +145,45 @@ impl Drop for Stoppable {
 /// For a thread that helps this one.
 pub(crate) fn stopper() -> Option<Stop> {
     STOP.with_borrow(Clone::clone)
+}
+
+/// What one statement's reads took, all its threads together.
+#[derive(Default, Debug)]
+pub struct Tally {
+    /// Blocks of table files it looked into, from the cache or not.
+    pub visited: AtomicU64,
+    /// Of these, read from files (the system may have had them in memory).
+    pub read: AtomicU64,
+    /// How long it waited for those.
+    pub wait_us: AtomicU64,
+    /// Rows of its answer (its runner sets it).
+    pub rows: AtomicU64,
+}
+
+/// While this lives, what this thread reads counts for `tally`.
+pub struct Tallied(Option<Arc<Tally>>);
+
+pub fn tally_by(tally: Option<Arc<Tally>>) -> Tallied {
+    Tallied(TALLY.replace(tally))
+}
+
+impl Drop for Tallied {
+    fn drop(&mut self) {
+        TALLY.set(self.0.take());
+    }
+}
+
+/// For a thread that helps this one.
+pub(crate) fn tally() -> Option<Arc<Tally>> {
+    TALLY.with_borrow(Clone::clone)
+}
+
+pub(crate) fn visited() {
+    TALLY.with_borrow(|t| t.as_ref().map(|t| t.visited.fetch_add(1, Relaxed)));
+}
+
+pub(crate) fn has_read(blocks: usize) {
+    TALLY.with_borrow(|t| t.as_ref().map(|t| t.read.fetch_add(blocks as u64, Relaxed)));
 }
 
 /// What a read past its statement's time unwinds with (MySQL's 3024).
@@ -249,8 +294,52 @@ pub fn within<T>(n: usize, work: impl FnOnce() -> T) -> T {
     work()
 }
 
+/// What `no_wait` stops a read with.
+pub const WOULD_WAIT: &str = "it has to wait for the disk";
+
+/// `work`, which may not wait for the disk: where a block is neither in the
+/// cache nor in the system's memory it unwinds with WOULD_WAIT.
+pub fn no_wait<T>(work: impl FnOnce() -> T) -> T {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            NO_WAIT.set(self.0);
+        }
+    }
+    let _before = Before(NO_WAIT.replace(true));
+    work()
+}
+
+pub(crate) fn may_wait() -> bool {
+    !NO_WAIT.get()
+}
+
+pub(crate) fn would_wait() -> ! {
+    std::panic::resume_unwind(Box::new(WOULD_WAIT))
+}
+
+/// How long this thread waited for blocks of table files since it asked
+/// last, in microseconds.
+pub fn read_us() -> u64 {
+    READ.take()
+}
+
+/// `read`, one read of a table's file: its time counts for `read_us`.
+pub(crate) fn reading<T>(read: impl FnOnce() -> T) -> T {
+    let began = std::time::Instant::now();
+    let r = read();
+    let us = began.elapsed().as_micros() as u64;
+    READ.set(READ.get() + us);
+    TALLY.with_borrow(|t| t.as_ref().map(|t| t.wait_us.fetch_add(us, Relaxed)));
+    r
+}
+
 /// A read of a range so long that threads share it.
 pub(crate) fn long() {
+    // (This thread would wait for the others, and they for the disk.)
+    if NO_WAIT.get() {
+        would_wait();
+    }
     if LEFT.get() != usize::MAX {
         too_long();
     }

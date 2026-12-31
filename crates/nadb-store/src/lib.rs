@@ -25,6 +25,7 @@ mod mem;
 pub mod still;
 mod table;
 pub mod threads;
+pub mod waits;
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
@@ -71,6 +72,11 @@ pub(crate) fn unknown_format(what: &str, got: Option<u64>, ours: u64) -> io::Err
         }
         _ => format!("{} is corrupt", what),
     })
+}
+
+/// The marks of the formats that this store writes, of the MANIFEST and of a table.
+pub fn formats() -> [String; 2] {
+    [MANIFEST_MAGIC, table::MAGIC].map(|m| String::from_utf8_lossy(&m.to_le_bytes()).into_owned())
 }
 
 /// The order of the keys in the store at `dir`; None without a MANIFEST.
@@ -902,7 +908,7 @@ impl View {
         edges.push(end);
         edges.dedup(); // versions of one key can start several blocks
         let (edges, n) = (&edges, helpers.0);
-        let (stop_by, due) = (cpu::stopper(), cpu::due());
+        let (stop_by, due, tally) = (cpu::stopper(), cpu::due(), cpu::tally());
         let shares = cpu::shares(); // helpers wait for CPU only if this thread does
         let read = std::thread::scope(|s| {
             // Leaving here waits for the workers, who may need the slot.
@@ -914,10 +920,11 @@ impl View {
             let from: std::io::Result<Vec<_>> = (0..n)
                 .map(|w| {
                     let (tx, rx) = std::sync::mpsc::sync_channel::<Part>(2);
-                    let stop_by = stop_by.clone();
+                    let (stop_by, tally) = (stop_by.clone(), tally.clone());
                     threads::helper(s, move || {
                         let _cpu = shares.then(cpu::Share::join);
                         let _stop = cpu::stop_by(stop_by);
+                        let _tally = cpu::tally_by(tally);
                         let _due = cpu::due_by(due);
                         let read = std::panic::AssertUnwindSafe(|| {
                             for e in edges.windows(2).skip(w).step_by(n) {
@@ -1057,7 +1064,7 @@ struct Helpers(usize);
 impl Helpers {
     /// Run `run` on this thread and each helper; back when all are done.
     fn with(&self, run: &(dyn Fn() + Sync)) {
-        let (shares, stop_by, due) = (cpu::shares(), cpu::stopper(), cpu::due());
+        let (shares, stop_by, due, tally) = (cpu::shares(), cpu::stopper(), cpu::due(), cpu::tally());
         std::thread::scope(|s| {
             // Leaving here waits for the helpers, who may need the slot.
             let _pause = cpu::PauseOnDrop;
@@ -1066,6 +1073,7 @@ impl Helpers {
                 let help = threads::helper(s, || {
                     let _cpu = shares.then(cpu::Share::join);
                     let _stop = cpu::stop_by(stop_by.clone());
+                    let _tally = cpu::tally_by(tally.clone());
                     let _due = cpu::due_by(due);
                     run()
                 });
@@ -1241,6 +1249,31 @@ mod scan_tests {
                 assert_eq!(p.downcast_ref::<&str>(), Some(&cpu::STOPPED));
             }
             assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.parallel_with(b"a", b"z", &|rows| rows(&mut |_, _, _| true), 3, 2))).is_err());
+        }
+        // What it reads counts for its statement, on every thread it has, and
+        // for nobody afterwards.
+        let visited = |read: &dyn Fn()| {
+            let t = std::sync::Arc::new(cpu::Tally::default());
+            {
+                let _tally = cpu::tally_by(Some(t.clone()));
+                read();
+            }
+            read();
+            t.visited.load(AtOrd::Relaxed)
+        };
+        // (Each part of the range begins with a search of its own.)
+        let alone = visited(&|| {
+            v.visit_with(b"a", b"z", &keep, |_, _| true, 1, 2);
+        });
+        assert!(alone > 10, "{alone}");
+        for threads in [2, 3] {
+            let one = visited(&|| {
+                v.visit_with(b"a", b"z", &keep, |_, _| true, threads, 2);
+            });
+            let other = visited(&|| {
+                v.parallel_with(b"a", b"z", &|rows| rows(&mut |_, _, _| true), threads, 2);
+            });
+            assert!((alone..alone * 4).contains(&one) && (alone..alone * 4).contains(&other), "{alone} blocks alone, {one} and {other} on {threads} threads");
         }
         assert!(v.get(b"a").is_none());
         assert_eq!(HELPERS.load(AtOrd::Acquire), 0);
@@ -2293,5 +2326,33 @@ mod gap_tests {
         kept("rolled back");
         drop(st);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `no_wait`: a block that is on the disk only stops the read, one in the
+    /// cache does not, and afterwards the thread may wait again.
+    #[test]
+    fn a_read_that_may_not_wait_stops_at_the_disk() {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn posix_fadvise(fd: i32, from: i64, len: i64, advice: i32) -> i32;
+        }
+        let dir = std::env::temp_dir().join(format!("nadb-no-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = |i: u32| format!("k{i:06}").into_bytes();
+        let recs = (0..20_000).map(|i| table::Rec { key: key(i), ver: 1, val: Some(vec![i as u8; 50]) });
+        let t = std::sync::Arc::new(table::write_table(&dir, 1, recs).unwrap().unwrap());
+        // (4: POSIX_FADV_DONTNEED, out of the system's memory too.)
+        let f = std::fs::File::open(table::table_path(&dir, 1)).unwrap();
+        f.sync_all().unwrap();
+        assert_eq!(unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, 4) }, 0);
+        let get = |i: u32| t.get(&key(i), 9).and_then(|x| x.1);
+        let here = |i: u32| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cpu::no_wait(|| get(i))));
+        let stopped = here(10_000).expect_err("it waited for the disk");
+        assert_eq!(stopped.downcast_ref::<&str>(), Some(&cpu::WOULD_WAIT));
+        let there = Some(vec![10_000u32 as u8; 50]);
+        assert_eq!(get(10_000), there, "it may wait again");
+        assert_eq!(here(10_000).unwrap(), there, "it is in the cache now");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

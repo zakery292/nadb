@@ -593,6 +593,12 @@ out makes the browser forget its own.
   if you open the console by a DNS name that is not in `--cluster`: the other
   nodes refuse that page otherwise.
 
+#### Which statements read most
+
+`GET /api/statements` (monitoring/README.md) names tables of any database, so it
+takes an account with `SELECT` on `*.*`; others get 403. It holds no value of a
+statement, and neither does the line in the log for a slow one.
+
 #### Seeing and changing accounts over HTTP
 
 `GET /api/access` is what the console's Access page shows: who the login is and

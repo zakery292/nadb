@@ -556,7 +556,7 @@ ok("an account made again with the same password is another one", change("SET PA
 ok("what was there is there again", [change(k, root)[0] for k in ("DROP USER odd", "DROP ROLE r1")] == [200, 200] and re.sub(r"\S+\t%\tchanged.*\n?", "", all_accounts()).strip() == re.sub(r"\S+\t%\tchanged.*\n?", "", before).strip())
 
 step("the HTTP API")
-for path in ("/api/status", "/api/tables", "/api/count?table=shop.items", "/api/rows?table=shop.items"):
+for path in ("/api/status", "/api/tables", "/api/statements", "/api/count?table=shop.items", "/api/rows?table=shop.items"):
     ok(f"{path} without a login", web(path)[0] == 401)
 ok("health and the page need none", web("/api/health")[0] == 200 and web("/")[0] == 200)
 a, b = web("/api/login", body={"user": "root", "password": "x"}), web("/api/login", body={"user": "nobody", "password": "x"})
@@ -567,6 +567,7 @@ ok("both nodes take a login given by one", web("/api/status", root)[0] == 200 an
 for t in ("wages", "items", "nothing"):
     ok(f"an account without grants reads shop.{t}", (web(f"/api/rows?table=shop.{t}", app)[0], web(f"/api/count?table=shop.{t}", app)[0]) == (403, 403), "403")
 ok("nor the password hashes", web("/api/rows?table=nadb_system.users", reader)[0] == 403)
+ok("nor does it, or one with SELECT on one table, see which statements read most; one that may read all does", [web("/api/statements", t)[0] for t in (app, reader, root)] == [403, 403, 200])
 ok("its list of tables is empty", web("/api/tables", app)[1]["tables"] == [])
 ok("one with SELECT on a table sees that one", [t["name"] for t in web("/api/tables", reader)[1]["tables"]] == ["shop.items"] and len(web("/api/rows?table=shop.items", reader)[1]["rows"]) == 2 and web("/api/count?table=shop.items", reader)[1]["rows"] == 2 and web("/api/rows?table=shop.wages", reader)[0] == 403)
 for odd in ("shop.items%20", "SHOP.wages", "shop.items%0aSTATUS", "%60shop%60.wages"): ok(f"nor by an odd name ({odd})", web(f"/api/rows?table={odd}", reader)[0] in (400, 403))

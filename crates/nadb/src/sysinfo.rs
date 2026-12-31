@@ -303,6 +303,57 @@ fn parse_df(s: &str) -> Option<(u64, u64)> {
     Some((avail * 1024, total * 1024))
 }
 
+/// Nanoseconds the main loop ran on a processor and waited for one (`publish`).
+pub static LOOP_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What the thread that made it did with its time, as Linux counts it: on a
+/// processor, and ready to run without one (other programs had it, or the
+/// group's quota was used up).
+pub struct Sched {
+    file: Option<std::fs::File>,
+    at: std::time::Instant,
+    then: Option<[u64; 2]>,
+}
+
+impl Sched {
+    pub fn new() -> Sched {
+        let file = std::fs::File::open("/proc/thread-self/schedstat").ok();
+        let mut s = Sched { file, at: std::time::Instant::now(), then: None };
+        s.then = s.now();
+        s
+    }
+
+    fn now(&self) -> Option<[u64; 2]> {
+        let mut b = [0; 80];
+        let n = std::os::unix::fs::FileExt::read_at(self.file.as_ref()?, &mut b, 0).ok()?;
+        let mut of = std::str::from_utf8(&b[..n]).ok()?.split_whitespace().map(|x| x.parse().ok());
+        Some([of.next()??, of.next()??])
+    }
+
+    /// Count from here. (Each look costs about a microsecond: one in 5 ms, so
+    /// `since` may tell of up to 5 ms more.)
+    pub fn mark(&mut self) {
+        if self.at.elapsed() >= std::time::Duration::from_millis(5) {
+            (self.at, self.then) = (std::time::Instant::now(), self.now());
+        }
+    }
+
+    /// All of this thread so far, for the figures: only the thread itself can ask.
+    pub fn publish(&self) {
+        if let Some([ran, waited]) = self.now() {
+            LOOP_NS[0].store(ran, Ordering::Relaxed);
+            LOOP_NS[1].store(waited, Ordering::Relaxed);
+        }
+    }
+
+    /// For the log; nothing where the system does not count it.
+    pub fn since(&self) -> String {
+        let (Some(a), Some(b)) = (self.then, self.now()) else { return String::new() };
+        let ms = |i: usize| b[i].saturating_sub(a[i]) / 1_000_000;
+        format!("{} ms of it on a processor, {} ms waiting for one, ", ms(0), ms(1))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
