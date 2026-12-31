@@ -68,7 +68,7 @@ jobs:
 
   publish:
     needs: compare
-    if: always()
+    if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
