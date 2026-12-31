@@ -1,14 +1,12 @@
-# The big check of one finished repair, on GitHub's own machines, before it goes into main: the test suite; all of
+# The big check, on GitHub's own machines, every night and before a release: the test suite; all of
 # sqllogictest, the public SQL suite of the SQLite project (compat/public-suite.js); and, made up here and mostly a
 # report, every answer of the new version beside those of 0.1.0 and of three versions of MySQL (compat/mysql-versions.json), spread over
 # many machines. The first version is the target, the older ones are a scoreboard that fails nothing (compat/scorecard.js).
-# Starts when a branch check/NAME is pushed, every night on main, or by hand; release.yml wants a green one for its commit.
+# Starts every night on main, or by hand (a single change gets the small one, quick.yml); release.yml wants a green one for its commit.
 # Red means: one of nadb's own tests or a query of the public suite fails. The made-up queries never turn it red (doc 00).
 name: SQL and full tests
 
 on:
-  push:
-    branches: ['check/**']
   schedule:
     - cron: '17 4 * * *'
   workflow_dispatch:

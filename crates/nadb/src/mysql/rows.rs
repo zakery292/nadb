@@ -145,7 +145,7 @@ impl Delivery {
             if !self.progress.allowed(self.delivery, false) { return Err(STALL); }
             let f = if let Some(input) = input {
                 input.control.check()?;
-                match input.rx.recv_timeout(POLL) {
+                match input.next(POLL) {
                     Ok(f) => f,
                     Err(RecvTimeoutError::Timeout) if !c.io.w.gone() => {
                         input.control.waiting()?;

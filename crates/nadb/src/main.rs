@@ -260,10 +260,7 @@ fn real_main() {
                 nadb_power::trace::Tracer::start(dir.as_ref(), to.as_ref(), fault.as_deref(), Duration::from_millis(sync)).unwrap_or_else(|e| die(&format!("{to}: {e}")));
             }
             // A node whose tables cannot be read stops: another one has them.
-            nadb_store::stop_with(|said| {
-                eprintln!("{}", said);
-                std::process::abort()
-            });
+            nadb_store::stop_with(|said| abort(said));
             if let Some(mb) = get("--cache-mb") {
                 nadb_store::cache::global().set_capacity(cache_bytes(&mb, limits::memory()).unwrap_or_else(|e| die(&e)));
             }
@@ -848,6 +845,12 @@ pub fn die(msg: &str) -> ! {
     std::process::exit(1)
 }
 
+/// The same with SIGABRT, for tables that cannot be read.
+fn abort(said: &str) -> ! {
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{said}\n").as_bytes());
+    std::process::abort()
+}
+
 /// Pretty-print a SCAN reply: rows are ["key","value",version].
 fn print_scan(r: &str) {
     let Some(start) = r.find("\"rows\":[") else { return println!("{}", r) };
@@ -1349,6 +1352,25 @@ pub fn slow_request(c: &[Member], line: &str, wait: Duration) -> Option<String> 
 
 #[cfg(test)]
 mod tests {
+    /// In a process of its own, whose stderr nobody reads any more.
+    #[test]
+    fn unreadable_tables_stop_a_node_that_cannot_say_so() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+        const CHILD: &str = "NADB_TEST_ABORT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let _ = std::thread::spawn(|| super::abort("made on purpose")).join();
+            std::process::exit(42);
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "tests::unreadable_tables_stop_a_node_that_cannot_say_so"])
+            .env(CHILD, "1").stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+        drop(child.stderr.take());
+        let end = child.wait().unwrap();
+        assert_eq!((end.signal(), end.code()), (Some(6), None));
+    }
+
     #[test]
     fn the_cache_leaves_room_for_the_rest() {
         let f = |g| super::cache_bytes(g, Some(8 << 30));

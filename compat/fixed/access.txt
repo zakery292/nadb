@@ -17,6 +17,21 @@ root> DROP ROLE IF EXISTS w_r9
 root> DROP ROLE w_r9, w_r1
 root> SHOW GRANTS FOR w_r1
 root> SHOW GRANTS FOR w_nosuch
+root> GRANT USAGE ON *.* TO w_a
+root> GRANT USAGE ON w_rows.* TO w_a
+root> GRANT USAGE ON w_rows.t TO w_a
+root> GRANT USAGE ON w_rows.nosuch TO w_a
+root> GRANT USAGE ON *.* TO w_nosuch
+root> SHOW GRANTS FOR w_a
+root> REVOKE USAGE ON *.* FROM w_a
+root> REVOKE USAGE ON w_rows.* FROM w_a
+root> REVOKE USAGE ON *.* FROM w_nosuch
+root> GRANT INSERT, USAGE ON w_rows.* TO w_a
+root> REVOKE USAGE ON w_rows.* FROM w_a
+root> REVOKE INSERT, GRANT OPTION FROM w_a
+root> SHOW GRANTS FOR w_a
+root> REVOKE INSERT ON w_rows.* FROM w_a
+root> SHOW GRANTS FOR w_a
 root> GRANT SELECT ON w_rows.t TO w_r1
 root> GRANT INSERT, DELETE ON w_rows.* TO w_r2
 root> GRANT UPDATE (nosuch, b), SELECT (x) ON w_rows.u TO w_r3

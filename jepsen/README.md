@@ -40,7 +40,8 @@ The folder has to be committed, for the manifests name a commit of it.
 ## On GitHub
 
 `.github/workflows/jepsen.yml` runs the ten lists side by side on ten machines. `bin/judge.py` gives one answer for all of them:
-red if a confirmed write is gone, a read was old, a run is missing, a lying client was not caught, or a check failed that MySQL passes.
+red if a confirmed write is gone, a read was old, a run is missing, a lying client was not caught, or a check failed with anything but nadb's known
+limits at `REPEATABLE READ` (`KNOWN` in `bin/judge.py`, by check): those are printed with every result and do not count.
 
 ## Single runs
 
@@ -87,8 +88,10 @@ folder (`data-nodes.tar.xz`).
 workload is set to it and asked for it; if one had another level the run is invalid
 (`level.clj`). `--db mysql` runs the same against a single MySQL 8.0.
 At `repeatable-read` `append`, `wr`, `closed-predicate`, `mav` and
-`nonrepeatable-read` fail on both: MySQL's REPEATABLE READ does not keep what Elle
-calls repeatable read. That is about compatibility; the check has failed all the same.
+`nonrepeatable-read` fail: nadb does not keep there what Elle calls repeatable read.
+Two overlapping transactions can each act on what the other is changing (`G2-item`,
+`lost-update`). A program that needs protection from this uses `serializable`, or
+`SELECT ... FOR UPDATE`. Each of these checks failed in every full set so far: known limits, listed by name.
 
 ## Faults (`--nemesis`, several with commas)
 

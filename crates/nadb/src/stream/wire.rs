@@ -49,7 +49,7 @@ fn pump(w: &mut crate::sysinfo::Routed<crate::tls::Stream>, input: &Input) -> io
     use mpsc::RecvTimeoutError;
     let mut beat = Instant::now();
     loop {
-        let f = match input.rx.recv_timeout(POLL) {
+        let f = match input.next(POLL) {
             Ok(f) => f,
             Err(RecvTimeoutError::Timeout) if input.control.waiting().is_ok() => {
                 if beat.elapsed() >= Duration::from_secs(1) {

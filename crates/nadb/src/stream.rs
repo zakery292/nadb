@@ -176,11 +176,21 @@ impl Frame {
 }
 
 pub struct Input {
-    pub rx: Receiver<Frame>,
+    rx: Receiver<Frame>,
+    /// The thread that fills the one slot.
+    producer: std::thread::Thread,
     pub control: Arc<Control>,
 }
 
 impl Input {
+    /// The next frame. A producer that waits for the slot goes on at once:
+    /// even a single row is three frames, and it slept 1 ms after the first.
+    pub fn next(&self, wait: Duration) -> Result<Frame, mpsc::RecvTimeoutError> {
+        let f = self.rx.recv_timeout(wait);
+        if f.is_ok() { self.producer.unpark(); }
+        f
+    }
+
     /// On interruption a transaction can issue COMMIT immediately on the
     /// very same link. Wait for the worker to report the reads it made
     /// before that is possible. Never wait from Drop or the node loop.
@@ -223,7 +233,9 @@ impl<'a> Output<'a> {
                 Err(TrySendError::Disconnected(_)) => return Err(cpu::STOPPED.into()),
                 Err(TrySendError::Full(back)) => {
                     f = back;
-                    cpu::blocking(|| std::thread::sleep(Duration::from_millis(1)));
+                    // Until `Input::next` took one. (Not without an end: a
+                    // stop, a deadline and a full disk wake nobody.)
+                    cpu::blocking(|| std::thread::park_timeout(Duration::from_millis(1)));
                 }
             }
         }
@@ -276,7 +288,7 @@ impl Sink for Output<'_> {
         self.kinds = rs.columns.iter().map(|c| c.kind.clone()).collect();
         let header = Frame::text(b'F', crate::server::result_json(rs, self.at, 0, &Default::default()))?;
         let (tx, rx) = mpsc::sync_channel(1);
-        self.reply.stream(Input { rx, control: self.control.clone() })?;
+        self.reply.stream(Input { rx, producer: std::thread::current(), control: self.control.clone() })?;
         self.send = Some(tx);
         STARTED.fetch_add(1, Ordering::Relaxed);
         self.put(header)
