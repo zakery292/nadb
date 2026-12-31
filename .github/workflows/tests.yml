@@ -60,11 +60,20 @@ jobs:
           git checkout -q --force FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
-      - name: Build, and start both
-        id: up
+      - name: Build the server and install the test client
         run: |
           cargo build --release --locked -p nadb
           (cd compat && npm ci --ignore-scripts --no-audit --no-fund)
+
+      - name: Client answers during failover, delay and refusals
+        run: node scripts/answer-rules-test.js target/release/nadb 28000
+
+      - name: MySQL statements without a majority
+        run: node scripts/no-majority-test.js target/release/nadb 28100
+
+      - name: Start both
+        id: up
+        run: |
           scripts/mysql-refs.sh start 3306 target
           for i in 0 1 2; do
             [ $i = 2 ] || port="--mysql 127.0.0.1:2102$i"
