@@ -26,6 +26,7 @@ let confirming = false;
 let pendingLogout;
 const safety = 'A code cannot protect you on a false page. Check the certificate before entering your password or a code. Use trusted HTTPS if possible.';
 
+export const wrongCodes = () => session?.wrong || 0;
 export const user = () => session && session.user;
 
 /** The token for a request to `url`, if that node may see it. */
@@ -96,13 +97,13 @@ export function mountLogin(root, base, said) {
     code.value = '';
     if (r.ok) {
       const origins = [...new Set([base, ...(r.consoles || [])].map((u) => new URL(u).origin))];
-      const kept = store.set(KEY, JSON.stringify({ token: r.token, user: r.user, until: Date.now() + r.expires_in * 1000, base, origins }));
+      const kept = store.set(KEY, JSON.stringify({ token: r.token, user: r.user, wrong: r.wrong_codes, until: Date.now() + r.expires_in * 1000, base, origins }));
       if (kept) { location.reload(); return; }
       r.detail = 'this browser keeps nothing for this page (session storage is off), so the login is lost';
     }
     button.disabled = false;
     error.textContent = sentence(r.detail || r.error || 'the login failed');
-    if (r.error === 'code') { code.focus(); return; }
+    if (r.error === 'code' || r.error === 'wait_code') { code.focus(); return; }
     password.select();
     password.focus();
   });

@@ -118,7 +118,7 @@ async function browserLogin() {
     assert([password,seed,...codes].every(value => !saved.includes(value)));
     await pictures('recovery');
     await dialog.getByRole('button').press('Enter');
-    await signIn(codes[0]);
+    await signIn(codes[0].toLowerCase().replace(/(.{4})/g, '$1 '));
     await page.getByText(/Authenticator codes are on/).waitFor();
     assert.equal(await setup.count(), 0);
     assert.deepEqual(errors, []);
@@ -134,6 +134,8 @@ async function test() {
   if (process.env.CHROMIUM) {
     assert.equal(mysql(0, "CREATE USER operator IDENTIFIED BY '" + password + "'").status, 0);
     await browserLogin();
+    assert.equal(mysql(0, 'DROP USER operator').status, 0);
+    await until(() => ids.some(i => fs.readFileSync(dir + '/' + i + '.log', 'utf8').includes('console factor removed from "operator"')));
   }
   if (old) {
     const admin = mysql(0, "CREATE USER maint IDENTIFIED BY '" + password + "'; GRANT CREATE USER ON *.* TO maint");
@@ -185,6 +187,7 @@ async function test() {
   const code = otp(setup.secret, step);
   const accepted = await login(0, code);
   assert.ok(accepted.token, accepted.error);
+  assert.equal(accepted.wrong_codes, 0);
   assert.equal((await request(0, 'access', null, accepted.token)).me.factor, true);
   const status = await Promise.all(ids.map(i => request(i, 'status', null, accepted.token)));
   const leader = status.findIndex(s => s.role === 'peacekeeper');
@@ -198,8 +201,13 @@ async function test() {
   console.log('A committed step stays spent after losing the Peacekeeper');
   const first = await Promise.all([login(a, confirmed.recovery[0]), login(b, confirmed.recovery[0])]);
   assert.equal(first.filter(r => r.ok).length, 1);
+  assert.equal(first.find(r => r.ok).wrong_codes, 1);
   assert.equal((await login(a, confirmed.recovery[0])).error, 'code');
   console.log('Concurrent recovery uses succeeded exactly once');
+  const both = await Promise.all([login(a, confirmed.recovery[2]), login(b, confirmed.recovery[3])]);
+  assert.ok(both.every(r => r.ok), 'two different recovery codes can both be spent');
+  const events = ids.map(i => fs.readFileSync(dir + '/' + i + '.log', 'utf8')).join();
+  for (const event of ['console factor set up', 'recovery code used', 'console code refused']) assert(events.includes(event));
   for (const i of ids) {
     const log = fs.readFileSync(dir + '/' + i + '.log');
     for (const s of [setup.secret, ...confirmed.recovery]) assert.ok(!log.includes(s));

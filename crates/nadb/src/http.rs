@@ -179,11 +179,11 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
                 return w.json(400, r#"{"ok":false,"error":"need a small JSON body: {\"user\":...,\"password\":...}"}"#);
             };
             return match door.login(ip_of(stream.sock()), &user, &password, text("code").as_deref().unwrap_or(""), stream.is_tls()) {
-                Ok(t) => {
+                Ok((t, previous)) => {
                     door.ask_consoles(true);
                     let scheme = if stream.is_tls() { "https" } else { "http" };
                     let at = door.consoles().iter().map(|(h, p)| format!("\"{}://{}:{}\"", scheme, esc(h), p)).collect::<Vec<_>>().join(",");
-                    w.json(200, &format!("{{\"ok\":true,\"token\":\"{}\",\"user\":\"{}\",\"expires_in\":{},\"consoles\":[{}]}}", t, esc(&user), TOKEN_SECS, at))
+                    w.json(200, &format!("{{\"ok\":true,\"token\":\"{}\",\"user\":\"{}\",\"wrong_codes\":{previous},\"expires_in\":{},\"consoles\":[{}]}}", t, esc(&user), TOKEN_SECS, at))
                 }
                 Err(no) => w.no(no),
             };

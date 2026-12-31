@@ -31,7 +31,7 @@
 //!   nadb log compare                         how far every node's log goes, and who has the rows
 //!   nadb log cut --dir DIR --drop FROM..TO   a stopped node gives up entries that nobody has any more (docs/02-write-path.md, 5)
 //!   nadb wait   --config FILE [--secs N] [--write]   until all nodes answer and one leads
-//!   nadb login reset|block|allow NAME [--config FILE]    web login, as root on this node
+//!   nadb login reset|block|allow NAME[@HOST] [--config FILE]    web login, as root on this node
 //!   nadb account new --user NAME --password-stdin --config FILE   the first account, on a node's own machine
 //!   nadb key new FILE                        a new cluster key
 //!   nadb version
@@ -320,7 +320,7 @@ fn real_main() {
             say(reach::wait(&cluster(), secs, flag("--write")), flag("--json"));
         }
         Some("login") => {
-            let [action, name] = positional[..] else { die("usage: nadb login reset|block|allow NAME [--config FILE]") };
+            let [action, name] = positional[..] else { die("usage: nadb login reset|block|allow NAME[@HOST] [--config FILE]") };
             login::manage(cluster(), action, name).unwrap_or_else(|e| die(e));
         }
         Some("account") => {

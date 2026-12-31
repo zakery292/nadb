@@ -11,7 +11,7 @@ use crate::login::No;
 use crate::server::{hex, unhex};
 
 pub const PREFIX: &[u8] = b"\0\0\0\0\xfftotp";
-pub const UNAVAILABLE: No = (503, "factor", "Cannot check the code now. Check the Peacekeeper and the cluster key. After a restore, ask root to reset your login.");
+pub const UNAVAILABLE: No = (503, "factor", "Cannot check the code now. Check the Peacekeeper and the cluster key, then try again.");
 pub const MIXED: No = (409, "versions", "All nodes must be up and support authenticator codes before setup.");
 pub const WRONG: No = (401, "code", "The code is wrong or already used. Check the clocks on your phone and the node, then try a new code.");
 pub const BLOCKED: No = (403, "no_web", "This account cannot use the web console.");
@@ -119,18 +119,103 @@ pub fn finish(members: &[Member], account: &str, session: &str, ticket: &str, co
     Ok((format!("~{id}"), format!(r#"{{"ok":true,"recovery":[{}]}}"#, codes.join(","))))
 }
 
-pub fn verify(members: &[Member], account: &str, mark: &str, code: &str, now: u64) -> Result<(), No> {
+// A distinct length modulo 32 keeps records written before counters readable.
+// The password stamp changes even when the same password is set again.
+const TRAILER: usize = 32 + 2 * 12;
+const RETRY: No = (503, "busy", "Another code is being checked. Please try again.");
+const MISSING: No = (503, "missing", "The authenticator record is missing. After a restore, ask root to reset this login.");
+
+fn wait(seconds: u64) -> No {
+    static MESSAGES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let messages = MESSAGES.get_or_init(|| (1..=60).map(|n| {
+        let unit = if n == 1 { "minute" } else { "minutes" };
+        format!("Too many wrong codes. Wait up to {n} {unit} before trying this kind of code again.")
+    }).collect());
+    (429, "wait_code", &messages[seconds.div_ceil(60).clamp(1,60) as usize - 1])
+}
+
+#[derive(Default, Clone, Copy)]
+struct Failures {
+    count: u32,
+    until: u64,
+}
+
+impl Failures {
+    fn wrong(&mut self, now: u64) {
+        self.count = self.count.saturating_add(1);
+        if self.count >= 10 {
+            self.until = now.saturating_add(60 * (1u64 << (self.count - 10).min(6)).min(60));
+        }
+    }
+}
+
+pub(crate) fn clean(code: &str) -> String {
+    code.chars().filter(|c| !c.is_ascii_whitespace()).map(|c| c.to_ascii_uppercase()).collect()
+}
+
+// Outer error = no write. Both acceptance and refusal in the inner result
+// must wait for the same conditional, instant write to commit.
+fn check(key: &hmac::Key, state: &mut Vec<u8>, stamp: &str, code: &str, now: u64) -> Result<Result<u32, No>, No> {
+    let stamp = digest::digest(&digest::SHA256, stamp.as_bytes());
+    let mut tries = [Failures::default(); 2];
+    if state.len() >= 28 + TRAILER && (state.len() - 28 - TRAILER) % 32 == 0 {
+        let suffix = state.split_off(state.len() - TRAILER);
+        if matches(key, stamp.as_ref(), &suffix[..32]) {
+            for (t, bytes) in tries.iter_mut().zip(suffix[32..].chunks_exact(12)) {
+                t.count = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+                t.until = u64::from_be_bytes(bytes[4..].try_into().unwrap());
+            }
+        }
+    }
+    let code = clean(code);
+    let t = &mut tries[usize::from(code.len() != 6)];
+    if now < t.until {
+        return Err(wait(t.until - now));
+    }
+    let result = match consume(key, state, &code, now) {
+        Ok(()) => {
+            let previous = tries[0].count.saturating_add(tries[1].count);
+            tries = [Failures::default(); 2];
+            Ok(previous)
+        }
+        Err(WRONG) => {
+            t.wrong(now);
+            Err(if now < t.until { wait(t.until - now) } else { WRONG })
+        }
+        Err(e) => return Err(e),
+    };
+    state.extend_from_slice(stamp.as_ref());
+    for t in tries {
+        state.extend_from_slice(&t.count.to_be_bytes());
+        state.extend_from_slice(&t.until.to_be_bytes());
+    }
+    Ok(result)
+}
+
+fn retry<T>(mut attempt: impl FnMut() -> Result<T, No>) -> Result<T, No> {
+    match attempt() {
+        Err(RETRY) => {
+            std::thread::sleep(Duration::from_millis(30));
+            attempt()
+        }
+        other => other,
+    }
+}
+
+pub fn verify(members: &[Member], account: &str, mark: &str, stamp: &str, code: &str, now: u64) -> Result<u32, No> {
     let id = &mark[1..];
     let key = keys().first().ok_or(UNAVAILABLE)?;
-    let read = ask(members, &format!("read {id}"))?;
-    let version = crate::field(&read, "version").ok_or(UNAVAILABLE)?;
-    let data = crate::field(&read, "sealed").and_then(unhex).ok_or(UNAVAILABLE)?;
     let aad = binding(account, id);
-    let mut state = open(keys(), aad.as_bytes(), &data)?;
-    consume(&key.token, &mut state, code, now)?;
-    let record = seal(key, aad.as_bytes(), state)?;
-    ask(members, &format!("use {id} {version} {}", hex(&record)))?;
-    Ok(())
+    retry(|| {
+        let read = ask(members, &format!("read {id}"))?;
+        let version = crate::field(&read, "version").ok_or(UNAVAILABLE)?;
+        let data = crate::field(&read, "sealed").and_then(unhex).ok_or(UNAVAILABLE)?;
+        let mut state = open(keys(), aad.as_bytes(), &data)?;
+        let outcome = check(&key.token, &mut state, stamp, code, now)?;
+        let record = seal(key, aad.as_bytes(), state)?;
+        ask(members, &format!("use {id} {version} {}", hex(&record)))?;
+        outcome
+    })
 }
 
 pub fn ask(members: &[Member], op: &str) -> Result<String, No> {
@@ -140,9 +225,78 @@ pub fn ask(members: &[Member], op: &str) -> Result<String, No> {
     match crate::field(&r, "error") {
         Some("mixed") => Err(MIXED),
         Some("often") => Err(crate::login::OFTEN),
-        Some("used") => Err(WRONG),
+        Some("used" | "busy") => Err(RETRY),
+        Some("missing") => Err(MISSING),
+        // A previous Peacekeeper has no shared password counters. Retain
+        // the local limit for every name until it is upgraded.
+        Some(e) if op.starts_with("try ") && e.starts_with("unknown command ") => Ok(r),
         None if crate::field(&r, "ok") == Some("true") => Ok(r),
         _ => Err(UNAVAILABLE),
+    }
+}
+
+fn record_key(mark: &str) -> Option<Vec<u8>> {
+    let raw = BASE64URL_NOPAD.decode(mark.strip_prefix('~')?.as_bytes()).ok()?;
+    (raw.len() == 16).then(|| [PREFIX, &raw].concat())
+}
+
+// Compare the old and new users rows before proposing a SQL write.
+// A reset, replacement or direct administrator edit retires the old
+// record in the same entry. Never look up a secret through SQL.
+fn protect_row(old: Option<&str>, new: Option<&str>, retire: &mut Vec<Vec<u8>>) -> bool {
+    let mark = new.and_then(crate::auth::web_mark).map(|m| m.0);
+    if old != mark {
+        if let Some(k) = old.and_then(record_key) {
+            retire.push(k);
+        }
+    }
+    old.is_some() || mark.is_some()
+}
+
+pub fn protect(batch: &mut nadb_sql::exec::Batch, cat: &nadb_sql::catalog::Catalog) -> bool {
+    use nadb_sql::catalog::{catalog_table_key, prefix, prefix_end};
+    if !batch.touches_accounts() {
+        return false;
+    }
+    let Some(def) = cat.tables.get("nadb_system.users") else { return false };
+    let Some(col) = def.column("auth_string") else { return false };
+    let mut instant = false;
+    let mut retire = Vec::new();
+    let start = prefix(def.id, 0);
+    let end = prefix_end(&start);
+    for (key, change) in batch.changes.range(start..end) {
+        let old = cat.acl.web.get(key).map(|(_, m)| m.as_str());
+        let new = change.as_ref().and_then(|v| nadb_sql::value::row_decode(v, def.columns.len()).ok())
+            .and_then(|row| row[col].to_text());
+        instant |= protect_row(old, new.as_deref(), &mut retire);
+    }
+    if matches!(batch.changes.get(&catalog_table_key("nadb_system.users")), Some(None)) {
+        for (_, mark) in cat.acl.web.values() {
+            instant |= protect_row(Some(mark), None, &mut retire);
+        }
+    }
+    for k in retire {
+        batch.del(k);
+    }
+    instant
+}
+
+pub fn audit_changes(batch: &nadb_sql::exec::Batch, cat: Option<&nadb_sql::catalog::Catalog>) {
+    let mut removed = batch.changes.range(PREFIX.to_vec()..nadb_sql::catalog::prefix_end(PREFIX))
+        .filter(|(_, v)| v.is_none()).count();
+    if removed == 0 {
+        return;
+    }
+    if let Some(c) = cat {
+        for ((user, host), mark) in c.acl.web.values() {
+            if record_key(mark).is_some_and(|k| matches!(batch.changes.get(&k), Some(None))) {
+                eprintln!("nadb: console factor removed from {user:?}@{host:?} by an account change");
+                removed = removed.saturating_sub(1);
+            }
+        }
+    }
+    if removed > 0 {
+        eprintln!("nadb: {removed} console factor records removed by an account change");
     }
 }
 
@@ -172,7 +326,9 @@ impl Gate {
                 if args[0] == "setup" && !node.all_web_logins() {
                     return Err(error("mixed"));
                 }
-                let names = [crate::login::near(ip.parse().map_err(|_| error("address"))?), format!("user {user}")];
+                let kind = user.split_once('.').map_or("password", |(kind, _)| kind);
+                let source = crate::login::near(ip.parse().map_err(|_| error("address"))?);
+                let names = [format!("{kind} {source}"), format!("user {user}")];
                 if args[0] == "allow" {
                     self.tries.forgive(&names);
                 } else if !self.tries.start(&names, Instant::now()) {
@@ -200,7 +356,7 @@ impl Gate {
         if got.map_or(0, |r| r.0) != v {
             return Err(error("used"));
         }
-        let sealed = unhex(bytes).filter(|b| (56..=376).contains(&b.len())).ok_or_else(|| error("record"))?;
+        let sealed = unhex(bytes).filter(|b| (56..=376 + TRAILER).contains(&b.len())).ok_or_else(|| error("record"))?;
         if crate::room::low() {
             return Err(error("disk"));
         }
@@ -213,6 +369,75 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_survive_reopening_and_allow_recovery() {
+        let key = Key::new(&[3; 32]);
+        let mut state = vec![0; 28];
+        let code = BASE32_NOPAD.encode(&random::<16>().unwrap());
+        state.extend_from_slice(digest::digest(&digest::SHA256, code.as_bytes()).as_ref());
+        let mut now = 90;
+        for n in 1..=17 {
+            let outcome = check(&key.token, &mut state, "a", "absent", now).unwrap();
+            if n < 10 {
+                assert_eq!(outcome, Err(WRONG));
+                continue;
+            }
+            let minutes = (1u64 << (n - 10)).min(60);
+            assert_eq!(outcome, Err(wait(60 * minutes)));
+            let sealed = seal(&key, b"id", state).unwrap();
+            assert_eq!(sealed.len(), 56 + 32 + TRAILER);
+            state = open(std::slice::from_ref(&key), b"id", &sealed).unwrap();
+            now += minutes * 60;
+            assert_eq!(check(&key.token, &mut state.clone(), "a", "absent", now - 1), Err(wait(1)));
+        }
+        let mut changed = state.clone();
+        let next = digits(&changed[..20], now / 30);
+        assert_eq!(check(&key.token, &mut changed, "b", &next, now), Ok(Ok(0)));
+        assert_eq!(check(&key.token, &mut state, "a", &code, now - 1), Ok(Ok(17)));
+        assert_eq!(check(&key.token, &mut state, "a", &next, now), Ok(Ok(0)));
+        assert_eq!(check(&key.token, &mut state, "b", &next, now), Ok(Err(WRONG)));
+    }
+
+    #[test]
+    fn bounded_writes_per_uninterrupted_run() {
+        let mut f = Failures::default();
+        for (minutes, count) in [(1440, 38), (365 * 1440, 8774)] {
+            while f.until < minutes * 60 {
+                f.wrong(f.until);
+            }
+            assert_eq!(f.count, count);
+        }
+    }
+
+    #[test]
+    fn retry_only_on_contention() {
+        let mut n = 0;
+        let mut run = |err| retry(|| {
+            n += 1;
+            if n == 2 { Ok(()) } else { Err(err) }
+        });
+        assert_eq!(run(RETRY), Ok(()));
+        assert_eq!(run(MISSING), Err(MISSING));
+        assert_eq!(run(RETRY), Err(RETRY));
+        assert_eq!(n, 5);
+    }
+
+    #[test]
+    fn account_changes_protect_setup_and_retire_old_records() {
+        let raw = random::<16>().unwrap();
+        let mark = format!("~{}", BASE64URL_NOPAD.encode(&raw));
+        let mut retire = Vec::new();
+        assert!(!protect_row(None, Some(""), &mut retire));
+        assert!(protect_row(None, Some(&mark), &mut retire));
+        assert!(protect_row(Some(&mark), Some(&format!("{mark}changed")), &mut retire));
+        assert!(retire.is_empty());
+        let expected = [PREFIX, &raw].concat();
+        for replacement in [None, Some(""), Some("#AAAAAAAAAAAAAAAAAAAAAA")] {
+            assert!(protect_row(Some(&mark), replacement, &mut retire));
+            assert_eq!(retire.pop(), Some(expected.clone()));
+        }
+    }
 
     #[test]
     fn authenticator_windows_and_once_only() {
@@ -248,7 +473,8 @@ mod tests {
         assert_eq!(decoded, state);
         for code in &codes {
             assert!(!state.windows(code.len()).any(|b| b == code.as_bytes()));
-            consume(&key.token, &mut decoded, code, 100).unwrap();
+            let pasted = format!("{} {}", &code[..4], &code[4..]).to_ascii_lowercase();
+            consume(&key.token, &mut decoded, &clean(&pasted), 100).unwrap();
             assert_eq!(consume(&key.token, &mut decoded, code, 100), Err(WRONG));
         }
         assert_eq!(decoded, state[..28]);
