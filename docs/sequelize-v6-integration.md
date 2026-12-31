@@ -49,10 +49,10 @@ The pinned comparison on `2a84323` took 226.9 seconds and held at **1,791 of 1,8
 
 | Remaining kind and revealing statement | MySQL 9.7.4 | NADB | Tests affected | Reason |
 | --- | --- | --- | ---: | --- |
-| ``SHOW INDEX FROM `models` `` after a `FULLTEXT INDEX` | `FULLTEXT` | `BTREE` | 1 | FULLTEXT comes later as one feature. |
+| ``SHOW INDEX FROM `models` `` after a `FULLTEXT INDEX` | `FULLTEXT` | `BTREE` | 1 | FULLTEXT comes as one feature ([roadmap](ROADMAP.md#next)). |
 | ``ALTER TABLE `models` ADD UNIQUE INDEX `a_b_uniq` USING BTREE (`fieldB`, `fieldA`(5) DESC)`` on MyISAM | Refuses descending index | Accepts it | 1 | Accepted engine difference. |
 | The upstream SERIALIZABLE ``UPDATE `users` SET `username`=$1,`updatedAt`=$2 WHERE `username`=$3`` on a second connection | Waits for reading transaction | Returns before it commits | 1 | NADB checks a dependent transaction at COMMIT. |
-| `CREATE TABLE ... field GEOMETRY` and the spatial setup variants | Creates the table | Refuses spatial types | 2 direct, 15 blocked | Spatial types are outside the roadmap. |
+| `CREATE TABLE ... field GEOMETRY` and the spatial setup variants | Creates the table | Refuses spatial types | 2 direct, 15 blocked | Spatial types come only when somebody asks for them. |
 | `CREATE PROCEDURE foo() SELECT * FROM Users` | Creates routine | Refuses it | 1 | Stored routines come later. |
 
 ## Before repairs: wrong results and timing

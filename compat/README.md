@@ -198,7 +198,7 @@ Each feature in `features.js` has a small set of statements and one result:
 `same`, `different`, `refused` (nadb does not run it), or `no mysql` (MySQL
 refuses it itself). `same` means: same for these statements. For `SHOW` and
 `EXPLAIN` only the titles of the columns are compared. Two more: `never`
-(refused, and nadb is not going to have it) and `not asked` (it would change
+(refused, and in no plan: spatial types come only when somebody asks for them) and `not asked` (it would change
 all of the reference server, so only nadb was asked). Without `--against` it
 can only say `answered` or `refused`. `--only features` leaves out the drivers.
 
