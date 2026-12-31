@@ -41,7 +41,7 @@ fn grants(g: &[GrantRow], c: &[ColumnGrant]) -> String {
 }
 
 /// The answer to GET /api/access. `me`: None if nobody has to log in.
-pub fn page(me: Option<&Access>, made: &[(Who, String)], acl: &Acl, nodes: &[Node]) -> String {
+pub fn page(me: Option<&Access>, made: &[(Who, String, bool)], acl: &Acl, nodes: &[Node]) -> String {
     let others = me.is_none_or(|a| a.allows("SELECT", SYSTEM_DB, None));
     let admin = me.is_none_or(|a| a.admin);
     let mut out = String::from("{\"ok\":true");
@@ -50,8 +50,8 @@ pub fn page(me: Option<&Access>, made: &[(Who, String)], acl: &Acl, nodes: &[Nod
         let held = acl.security.keys().filter(|t| a.held(t).is_some() && t.split_once('.').is_some_and(|(d, n)| a.sees(d, n)));
         let give = a.all || a.grants.iter().any(|g| g.2.iter().any(|p| p == "GRANT OPTION"));
         out += &format!(
-            ",\"me\":{{{},\"roles\":{},\"grants\":{},\"all\":{},\"admin\":{},\"may_grant\":{},\"sees_accounts\":{},\"bypass\":{},\"needs_token\":{},\"held\":{}}}",
-            name(&a.who), names(&a.active), grants(&a.grants, &a.columns), a.all, a.admin, give, others, a.bypass, a.needs_token, list(held.map(|t| text(t)))
+            ",\"me\":{{{},\"factor\":{},\"roles\":{},\"grants\":{},\"all\":{},\"admin\":{},\"may_grant\":{},\"sees_accounts\":{},\"bypass\":{},\"needs_token\":{},\"held\":{}}}",
+            name(&a.who), made.iter().any(|m| m.0 == a.who && m.2), names(&a.active), grants(&a.grants, &a.columns), a.all, a.admin, give, others, a.bypass, a.needs_token, list(held.map(|t| text(t)))
         );
     }
     if others {
@@ -202,8 +202,9 @@ mod tests {
         ];
         let acl = Acl::build(&mut |t, cols| Ok(rows.iter().find(|r| r.0 == t).map(|r| r.1.iter().map(|r| r.iter().take(cols.len()).map(|s| s.to_string()).collect()).collect()))).unwrap();
         let w = |u: &str| (u.to_string(), "%".to_string());
-        let see = |u: &str| page(Some(&acl.access(&w(u), None)), &[(w("root"), "2026-01-01 00:00:00".into())], &acl, &[]);
+        let see = |u: &str| page(Some(&acl.access(&w(u), None)), &[(w("root"), "2026-01-01 00:00:00".into(), true)], &acl, &[]);
         let (root, ann) = (see("root"), see("ann"));
+        assert!(root.contains(r#""factor":true"#) && ann.contains(r#""factor":false"#));
         for t in [&root, &ann, &page(None, &[], &acl, &[])] {
             assert!(parse_json(t).is_some() && !["HASH", "IDIDID", "KEYKEY", "PUBPUB"].iter().any(|s| t.contains(s)), "{}", t);
         }

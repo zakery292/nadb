@@ -357,6 +357,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     }
 
     // Event loop.
+    let mut web = crate::factor::Gate::default();
     let mut pending: BTreeMap<u64, crate::answer::Reply> = BTreeMap::new();
     let mut next_req: u64 = 1;
     #[allow(clippy::type_complexity)]
@@ -488,6 +489,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                             None => Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e))),
                         };
                         let accounts = b.touches_accounts();
+                        if accounts {
+                            crate::factor::audit_changes(&b, catalog.as_ref());
+                        }
                         let moved = b.moved_tables();
                         if b.touches_catalog() {
                             if b.only_accounts() {
@@ -885,6 +889,22 @@ pub fn serve(opts: ServeOpts) -> ! {
                             next_req += 1;
                             pending.insert(req, reply);
                             outs = node.step(now(), Input::Write { req, payload, level });
+                        }
+                    }
+                    Cmd::Web(op) => {
+                        if terms.last != Some(node.term()) || !node.is_leader() {
+                            let _ = reply.send(not_leader_json(&node, &client_addr));
+                        } else {
+                            match web.request(&op, &node, &store) {
+                                Err(answer) => { let _ = reply.send(answer); }
+                                Ok(payload) => {
+                                    let req = next_req;
+                                    next_req += 1;
+                                    pending.insert(req, reply);
+                                    outs = node.step(now(), Input::Write { req, payload, level: Durability::Instant });
+                                    web.proposed(&node);
+                                }
+                            }
                         }
                     }
                     Cmd::Barrier => {
@@ -2381,8 +2401,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"no trigger can be made now: every data node must be up and run a version with triggers, and node {} has not shown that\"}}", l.join(", ")), &mut deferred, &mut proving);
                     }
                     Ok(true) => {
+                        // (Encoded on its thread: it touches no accounts, `encode_large`.)
+                        let mut protected = false;
                         let payload = encoded.unwrap_or_else(|| {
                             nadb_sql::acl::mark(&mut r.batch, &cat.acl);
+                            protected = crate::factor::protect(&mut r.batch, cat);
                             r.batch.encode()
                         });
                         if payload.len() > crate::codec::MAX_ENTRY {
@@ -2390,7 +2413,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                         } else {
                             let req = next_req;
                             next_req += 1;
-                            outs.extend(node.step(now(), Input::Write { req, payload, level: opts.durability }));
+                            let level = if protected { Durability::Instant } else { opts.durability };
+                            outs.extend(node.step(now(), Input::Write { req, payload, level }));
+                            if protected {
+                                web.proposed(&node);
+                            }
                             let mut ok = outcome_json(&r.out, Some(node.last_index()));
                             // (The backup may have been taken during an ALTER: it goes on.)
                             if matches!(&r.stmt, Stmt::Load(l) if l.step == nadb_sql::load::Step::End) {
@@ -4001,6 +4028,7 @@ struct Held {
 }
 
 enum Cmd {
+    Web(String),
     Write { op: kv::Op, level: Durability },
     Barrier,
     Get { key: String, at: Option<u64> },
@@ -4041,6 +4069,7 @@ fn parse_command(line: &str) -> Cmd {
                 _ => Cmd::Bad("usage: PUT <fast|default|instant> <key> <value>".into()),
             }
         }
+        "WEBLOGIN" => Cmd::Web(line.trim().get(8..).unwrap_or("").into()),
         "BARRIER" => Cmd::Barrier,
         "DEL" => match (level(it.next()), it.next()) {
             (Ok(level), Some(k)) => Cmd::Write { op: kv::Op::Del(k.into()), level },
@@ -4542,6 +4571,11 @@ fn encode_large(b: &mut Batch, cat: &Catalog) -> Option<Vec<u8>> {
         return None;
     }
     nadb_sql::acl::mark(b, &cat.acl);
+    // The loop still adds to a change of accounts (`factor::protect`), by
+    // the accounts as they are then.
+    if b.touches_accounts() {
+        return None;
+    }
     Some(b.encode())
 }
 
@@ -6227,6 +6261,11 @@ mod count_tests {
         let mut wide = Batch::default();
         wide.put(vec![1], vec![2; 512 * 1024]);
         assert_eq!(encode_large(&mut wide, &cat).unwrap(), wide.encode());
+        // Not a change of accounts: the loop still adds to it (`factor::protect`).
+        let mut users = Batch::default();
+        users.put(nadb_sql::acl::mark_key(), vec![1]);
+        users.put(vec![1], vec![2; 512 * 1024]);
+        assert!(encode_large(&mut users, &cat).is_none());
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(true))).is_err());
         // A retry must leave the loop even for a primary key lookup.
         let retry = SqlOpts { long: true, ..opts };

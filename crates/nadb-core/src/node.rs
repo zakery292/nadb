@@ -829,6 +829,11 @@ impl Node {
         v
     }
 
+    /// Witnesses serve the console too. Require a fresh mark on every link.
+    pub fn all_web_logins(&self) -> bool {
+        self.is_leader() && self.peers.len() + 1 == self.members.len() && self.peers.values().all(|p| p.features & FEATURE_WEB_LOGIN != 0)
+    }
+
     /// The other data nodes that have not shown `feature` to this leader, over
     /// the link there is now: one that is down is among them. (A witness never
     /// leads: it is not asked.)

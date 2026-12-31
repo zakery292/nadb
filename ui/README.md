@@ -24,6 +24,13 @@ then open `http://localhost:8790/?nodes=10.0.0.1:7300,10.0.0.2:7300,10.0.0.3:730
 
 ## Logging in
 
+For an optional second factor, open **Access → You → Set up authenticator**
+over HTTPS. Enter your password again, scan the QR on the page and enter a
+code. Save the ten single-use recovery codes somewhere safe. Use a new code
+or one recovery code at the next login. MySQL still takes the password alone.
+A code cannot protect you on a false page. Verify the certificate first.
+See [recovery and storage](../docs/console-security.md).
+
 If the cluster has a key and accounts, the page asks for a MySQL account's name and
 password (docs/06-access-control.md, section 6). The login is good for an hour on every
 node, and ends when the password changes. It is kept for this tab only
@@ -116,8 +123,11 @@ Nothing is installed. Reloading the page forgets the result.
   and what that account may do. *Accounts*, *Roles*, *Row policies* (and the keys tokens are signed
   with, by name) and *Nodes* (cluster key and TLS); a warning stands on every one of these pages
   while a node runs without either. A page that the account may not see says which right it takes.
-  Every change opens a dialog with the SQL statement as it will run; it runs as the account that is
-  logged in. A password goes apart and is shown as `?`. What takes something away names what is lost.
+  To change access, set up an authenticator on **You**. Read each SQL statement
+  and approve it with a fresh six-digit code within 60 seconds. Each statement
+  runs with your account’s rights. Passwords go separately and appear as `?`.
+  To replace your authenticator, confirm the new app and approve the change
+  with the old one. Save the replacement recovery codes.
 
 Values are shown exactly as the API sends them. Large integers and decimals arrive as
 strings and are never converted to JavaScript numbers. JSON is re-indented as text, so

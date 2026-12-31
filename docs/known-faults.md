@@ -17,6 +17,11 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 ## Open: the cluster
 
 - A bulk `DELETE` in a transaction can hold the main loop long enough for an election. Deleting 100,000 indexed rows took a loop turn of up to one second on two CPUs before the next statement ran. Applying the changes at COMMIT took a turn of 162 ms.
+- **A write that makes several 100,000 FULLTEXT entries at once can hold the main loop up to about a second and set off an election** (three of the five
+  below, two CPUs shared by three nodes, election 300 ms). Nothing is lost. Tables without a FULLTEXT index are not affected. The entries of one
+  write are applied in one go; they are to be applied in pieces. Until then write long texts a few at a time. The longest that other writes waited,
+  before the encoding went to a thread and now: 20 long texts inserted 459, 148 ms; 60 inserted 3,002, 517 ms; 60 changed 2,870, 1,283 ms; 20,000
+  short messages inserted 803, 292 ms; 25,000 deleted 401, 467 ms (that DELETE itself takes 1.9 s instead of 1.15).
 - **When two of three nodes fail at once and one of them has lost its files, the cluster waits and gives no answer,**
   also after all three run again. A write may have been confirmed by just those two, and no node can know. Nothing is
   thrown away: keep the directory of every node, and start each one with its own files if they are still there. Since 0.1.1 `nadb status` says
@@ -191,6 +196,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   not asked. Compare some rows of your own before you rely on it.
 
 ## Upgrading
+
+- **Going back to 0.1.4** blocks accounts marked for authenticator codes or denied web access on both HTTP and MySQL. See [going back](13-setup.md#4a-upgrading-nadb-upgrade).
 
 - In the upgrade test on the minimal Ubuntu image, `dpkg --verify nadb` reported a missing `/usr/share/doc/nadb/NOTICE` but exited successfully. The package includes the file.
 - **Since 0.1.4 new database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.

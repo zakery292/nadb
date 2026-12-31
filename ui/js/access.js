@@ -2,7 +2,8 @@
 // and what makes a token good, as far as it may see them; and how each node
 // keeps others out. All from /api/access of one node. Changes are statements
 // that are shown first and run as the account itself (statement.js).
-import { el, getJson } from './util.js';
+import { setupFactor } from './login.js';
+import { accessElement as el, getJson, visible } from './util.js';
 import { OF_COLUMNS, RIGHTS, account, ask, grantSql, ident, note, rights, same, tableSql, who, words } from './statement.js';
 
 const TIMEOUT = 10000;
@@ -18,8 +19,9 @@ export function mountAccess(root, cluster) {
   root.append(nav, warning, news, body);
 
   const me = () => st.data && st.data.me;
-  const admin = () => !!(me() && (me().admin || me().all));
-  const mayGive = () => !!(me() && (admin() || me().may_grant));
+  const canChange = () => !!me()?.factor && st.base?.startsWith('https://');
+  const admin = () => !!(canChange() && (me().admin || me().all));
+  const mayGive = () => !!(canChange() && (admin() || me().may_grant));
   const isMe = (w) => !!me() && same(w, me());
 
   /** The node to ask: always the same one, so that a change is seen after it was made. */
@@ -43,9 +45,11 @@ export function mountAccess(root, cluster) {
   /** Ask for a statement; then show what it changed. */
   async function change(what) {
     news.hidden = true;
-    if (!await ask({ base: st.base, ...what })) return;
+    const outcome = await ask({ base: st.base, ...what });
+    if (!outcome) return;
     const besides = note();
-    news.textContent = `Done: ${what.title}.${besides ? ` But ${besides}.` : ''}`;
+    const message = outcome.complete ? visible('Done: ' + what.title + '.') : outcome.message;
+    news.textContent = message + (besides ? ' But ' + visible(besides) + '.' : '');
     news.hidden = false;
     await load();
   }
@@ -312,14 +316,18 @@ export function mountAccess(root, cluster) {
     if (!m) {
       return [panel('Nobody has to log in', null, el('p', { text: st.data.nodes.some((n) => n.keys === 0) ? 'This cluster runs without a cluster key, so the console cannot tell who you are: whoever reaches this page sees everything. It changes nothing here: use a MySQL client, or give every node a key.' : 'This cluster has no accounts yet: whoever reaches the MySQL port can change everything. Create the first account there, with CREATE USER. It gets every right, and from then on everybody has to log in.' }))];
     }
+    const here = cluster.nodes.some(n => n.base === location.origin && n.up && !n.status.open);
+    const setup = typeof m.factor === 'boolean' && here && location.protocol === 'https:';
     const by = [
+      m.factor ? 'Authenticator codes are on for the console. MySQL still uses your password alone.' :
+        (m.factor === false && !setup ? 'Open the console on a node over HTTPS to set up authenticator codes.' : null),
       m.all || m.admin ? 'You administer accounts, roles and row policies.' : m.may_grant ? 'You can give rights you have to others, but not make accounts.' : 'You cannot change what others may do.',
       m.sees_accounts ? null : 'You cannot see other accounts.',
       m.bypass ? 'Row policies do not hold for you: you see all rows.' : null,
       m.needs_token ? 'Tables with row policies want a token with each statement, which the console cannot send: they show nothing here.' : null,
     ].filter(Boolean);
     return [
-      panel(`You are ${who(m)}`, [button('Change my password…', () => password(m)), m.may_grant && !m.sees_accounts ? button('Give an account a right…', () => give(null)) : null],
+      panel(`You are ${who(m)}`, [setup ? button(m.factor ? 'Change authenticator…' : 'Set up authenticator…', () => setupFactor(m.factor)) : null, canChange() ? button('Change my password…', () => password(m)) : null, canChange() && m.may_grant && !m.sees_accounts ? button('Give an account a right…', () => give(null)) : null],
         el('p', { text: `${m.host === '%' ? 'You may connect from any address' : `You may connect from ${m.host}`}. ${m.roles.length ? `Active ${m.roles.length === 1 ? 'role' : 'roles'}: ${m.roles.map(who).join(', ')}.` : 'You have no active role.'}` }),
         el('ul', { class: 'plain' }, by.map((t) => el('li', { text: t })))),
       panel('What you may do', null,
@@ -434,8 +442,9 @@ export function mountAccess(root, cluster) {
     if (!st.shown) return;
     if (!st.data) { body.replaceChildren(el('section', { class: 'panel' }, st.error ? [el('p', { class: 'error', text: st.error }), button('Try again', load)] : el('p', { class: 'muted', text: 'Asking a node who may do what…' }))); return; }
     const bad = st.data.nodes.filter((n) => unsafe(n).length);
-    warning.hidden = !bad.length;
+    warning.hidden = !bad.length && (!me() || canChange());
     warning.replaceChildren(...bad.map((n) => el('span', { class: 'block' }, el('strong', { text: `Node ${n.node} runs ` }), `${unsafe(n).join(', and ')}.`)));
+    if (me() && !canChange()) warning.append('To make changes, open a node over HTTPS and set up an authenticator under You.');
     const page = { me: mePage, accounts: () => accountsPage(false), roles: () => accountsPage(true), rows: rowsPage, nodes: nodesPage }[st.page]();
     body.replaceChildren(...(st.error ? [el('p', { class: 'error', text: `${st.error} What is below was read before.` })] : []), ...page);
   }

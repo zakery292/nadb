@@ -29,6 +29,7 @@ use nadb_sql::acl::{Access, Acl};
 use crate::auth::{native_hash, LOCKED, SYSTEM_DB};
 use crate::cluster::Member;
 use crate::link::Key;
+use crate::factor;
 use crate::mysql::{parse_json, J};
 use crate::server::{hex, unhex};
 use crate::SqlConn;
@@ -110,6 +111,11 @@ impl Who {
 }
 
 /// Why not: the HTTP status, a word for programs, a sentence for people.
+pub enum Action {
+    Review(String),
+    Approved(String),
+}
+
 pub type No = (u16, &'static str, &'static str);
 
 const LOGIN: No = (401, "login", "log in first (POST /api/login)");
@@ -120,9 +126,9 @@ const LOCKED_NOW: No = (401, "ended", "this login has ended (the account was loc
 const IS_LOCKED: No = (403, "locked", "this account is locked: somebody who administers the accounts has to unlock it");
 const BAD: No = (401, "login", "this node does not know this login: log in again");
 const NOBODY: No = (403, "no_accounts", "there are no accounts yet, and until then only this node's own machine may look: create the first account there (CREATE USER on the MySQL port)");
-pub const UNKNOWN: No = (503, "accounts", "the accounts cannot be read now (no Peacekeeper to ask): try again");
+pub const UNKNOWN: No = (503, "accounts", "No Peacekeeper answered. Run nadb status on a cluster machine to see what is happening, then try again.");
 const DENIED: No = (401, "denied", "the user name or the password is wrong");
-const OFTEN: No = (429, "too_often", "too many failed logins: wait a minute");
+pub(crate) const OFTEN: No = (429, "too_often", "too many failed logins: wait a minute");
 const OPEN: No = (400, "open", "this cluster takes no login: it has no accounts, or this node no cluster key");
 
 #[derive(Clone, Default)]
@@ -152,6 +158,7 @@ pub struct Door {
     look: Mutex<Look>,
     turn: Condvar,
     tries: Mutex<Tries>,
+    refused_codes: Mutex<Refusals>,
     /// `--http` of this node.
     http: String,
     /// What each other member said of itself, over a connection that proved
@@ -167,7 +174,7 @@ pub struct Door {
 impl Door {
     pub fn new(members: Vec<Member>, me: NodeId, origins: Vec<String>, http: String) -> Door {
         let secret = crate::link::random::<32>().unwrap_or_else(|e| crate::die(&e.to_string()));
-        Door { me, members, origins, look: Mutex::default(), turn: Condvar::new(), tries: Mutex::default(), http, said: Mutex::default(), asking: Mutex::default(), basics: Mutex::default(), blind: hmac::Key::new(hmac::HMAC_SHA256, &secret) }
+        Door { me, members, origins, look: Mutex::default(), turn: Condvar::new(), tries: Mutex::default(), refused_codes: Mutex::default(), http, said: Mutex::default(), asking: Mutex::default(), basics: Mutex::default(), blind: hmac::Key::new(hmac::HMAC_SHA256, &secret) }
     }
 
     fn look(&self) -> MutexGuard<'_, Look> {
@@ -178,10 +185,21 @@ impl Door {
     /// no Peacekeeper it waits, and requests must not.
     pub fn keep_reading(&self) {
         let mut sql = SqlConn::of_node(self.members.clone(), self.me);
+        let mut flush = Instant::now() + Duration::from_secs(10);
         loop {
+            if Instant::now() >= flush {
+                let refusals = std::mem::take(&mut *self.refused_codes.lock().unwrap_or_else(|p| p.into_inner()));
+                for (who, n) in refusals.0 {
+                    if n > 1 {
+                        eprintln!("nadb: {} more console codes refused for {who}", n - 1);
+                    }
+                }
+                flush = Instant::now() + Duration::from_secs(10);
+            }
             let mut l = self.look();
-            while !l.asked {
-                l = self.turn.wait(l).unwrap_or_else(|p| p.into_inner());
+            if !l.asked {
+                drop(self.turn.wait_timeout(l, flush.saturating_duration_since(Instant::now())).unwrap_or_else(|p| p.into_inner()));
+                continue;
             }
             l.asked = false;
             drop(l);
@@ -247,11 +265,11 @@ impl Door {
     }
 
     /// A token for this name and password.
-    pub fn login(&self, ip: IpAddr, user: &str, password: &str) -> Result<String, No> {
+    pub fn login(&self, ip: IpAddr, user: &str, password: &str, code: &str, tls: bool) -> Result<(String, u32), No> {
         let Some(key) = crate::link::keys().first() else { return Err(OPEN) };
         // Counted before it is looked at, so that many at once get no more
         // tries than one after the other.
-        let names = [near(ip), format!("user {}", user)];
+        let names = [near(ip), format!("user {}", name_key(user))];
         if !self.tries().start(&names, Instant::now()) {
             return Err(OFTEN);
         }
@@ -264,22 +282,55 @@ impl Door {
             return Err(OPEN);
         }
         // The same work and the same words for a name that does not exist.
+        let attempt = source(ip, user);
+        factor::ask(&self.members, &format!("try {attempt}"))?;
         let found = crate::hosts::choose(&known, |a| (&a.user, &a.host), user, ip);
-        let want = hmac::sign(&self.blind, found.map_or("nobody", |a| &a.hash).as_bytes());
-        let right = hmac::verify(&self.blind, native_hash(password).as_bytes(), want.as_ref()).is_ok();
-        match found {
-            Some(a) if right && a.locked => {
-                self.tries().forgive(&names);
-                Err(IS_LOCKED)
+        let Some(a) = authenticate(&self.blind, found, password) else {
+            crate::link::say(&format!("login {ip}"), &format!("a login on the console from {ip} was refused"));
+            return Err(DENIED);
+        };
+        // Only incorrect passwords count here. An owner must be able to
+        // switch to recovery even when the authenticator has to wait.
+        self.tries().forgive(&names);
+        let _ = factor::ask(&self.members, &format!("allow {attempt}"));
+        if a.locked {
+            return Err(IS_LOCKED);
+        }
+        let mut previous = 0;
+        if let Some((prefix, _)) = crate::auth::web_mark(&a.hash) {
+            if prefix.starts_with('#') {
+                return Err(factor::BLOCKED);
             }
-            Some(a) if right => {
-                self.tries().forgive(&names);
-                Ok(token(key, a, unix_now() + TOKEN_SECS))
+            if !tls {
+                return Err(factor::HTTPS);
             }
-            _ => {
-                crate::link::say(&format!("login {}", ip), &format!("a login on the console from {} was refused", ip));
-                Err(DENIED)
+            if code.is_empty() {
+                return Err(factor::REQUIRED);
             }
+            if !factor::is_code(&factor::clean(code)) {
+                self.audit_code(a, ip, &Err(factor::WRONG), code);
+                return Err(factor::WRONG);
+            }
+            let reserve = code_source(ip, &a.user, code);
+            factor::ask(&self.members, &format!("try {reserve}"))?;
+            let checked = factor::verify(&self.members, &identity(a), prefix, &account_bytes(a), code, unix_now(), None);
+            self.audit_code(a, ip, &checked, code);
+            previous = checked?;
+            let _ = factor::ask(&self.members, &format!("allow {reserve}"));
+        }
+        Ok((token(key, a, unix_now() + TOKEN_SECS), previous))
+    }
+
+    fn audit_code(&self, a: &Account, ip: IpAddr, result: &Result<u32, No>, code: &str) {
+        let who = format!("{:?}@{:?} from {ip} on node {}", a.user, a.host, self.me);
+        match result {
+            Ok(_) if factor::clean(code).len() != 6 => eprintln!("nadb: recovery code used for {who}"),
+            Err((_, "code" | "wait_code", _)) => {
+                if self.refused_codes.lock().unwrap_or_else(|p| p.into_inner()).first(&who) {
+                    eprintln!("nadb: console code refused for {who}");
+                }
+            }
+            _ => {}
         }
     }
 
@@ -301,7 +352,7 @@ impl Door {
         }
         let text = nadb_sql::hashfn::from_base64(given).and_then(|b| String::from_utf8(b).ok());
         let Some((user, password)) = text.as_deref().and_then(|t| t.split_once(':')) else { return Err(DENIED) };
-        let t = self.login(ip, user, password)?;
+        let (t, _) = self.login(ip, user, password, "", false)?;
         let who = self.who(ip, Some(&t))?;
         let mut b = basics();
         if b.len() >= 16 {
@@ -389,10 +440,10 @@ impl Door {
         }).collect()
     }
 
-    /// Accounts as they are now, and when each was made.
-    pub fn all(&self) -> Option<(Arc<Acl>, Vec<(nadb_sql::acl::Who, String)>)> {
+    /// Accounts as they are now, when each was made and whether it has a factor.
+    pub fn all(&self) -> Option<(Arc<Acl>, Vec<(nadb_sql::acl::Who, String, bool)>)> {
         let known = self.accounts(None, Duration::from_secs(2)).0?;
-        Some((self.look().acl.clone(), known.iter().map(|a| ((a.user.clone(), a.host.clone()), a.created.clone())).collect()))
+        Some((self.look().acl.clone(), known.iter().map(|a| ((a.user.clone(), a.host.clone()), a.created.clone(), a.hash.starts_with('~'))).collect()))
     }
 
     /// For a request that changes something: who asks, by the accounts as
@@ -413,6 +464,73 @@ impl Door {
             }
             _ => Err(OPEN),
         }
+    }
+
+    /// Issue or spend a one-action approval. Use only the returned bytes
+    /// for the change, never other fields from the envelope.
+    pub fn approve(&self, ip: IpAddr, bearer: &str, route: &str, body: &str) -> Result<Action, No> {
+        let a = self.current(ip, bearer)?;
+        let Some((mark, _)) = crate::auth::web_mark(&a.hash).filter(|m| m.0.starts_with('~')) else {
+            return Err((403, "factor_required", "Set up an authenticator under Access before making changes."));
+        };
+        let invalid = (400, "action", "Review the action before approving it.");
+        let request = parse_json(body).ok_or(invalid)?;
+        let text = |k| request.get(k).and_then(J::str);
+        let action = text("action").ok_or(invalid)?;
+        let approval = factor::Approval { node: self.me.into(), session: bearer, route, action };
+        if request.get("ticket").is_none() && request.get("code").is_none() {
+            let ticket = approval.issue(&self.members, mark, unix_now())?;
+            return Ok(Action::Review(format!(r#"{{"ok":true,"ticket":"{ticket}","seconds":60}}"#)));
+        }
+        let ticket = text("ticket").ok_or(invalid)?;
+        let code = text("code").ok_or(invalid)?;
+        let source = code_source(ip, &a.user, code);
+        factor::ask(&self.members, &format!("try {source}"))?;
+        let checked = factor::verify(&self.members, &identity(&a), mark, &account_bytes(&a), code, unix_now(), Some((&approval, ticket)));
+        self.audit_code(&a, ip, &checked, code);
+        checked?;
+        let _ = factor::ask(&self.members, &format!("allow {source}"));
+        self.who_now(ip, Some(bearer))?;
+        Ok(Action::Approved(action.to_string()))
+    }
+
+    fn current(&self, ip: IpAddr, bearer: &str) -> Result<Account, No> {
+        let (Some(known), true) = self.accounts(Some(Instant::now()), Duration::from_secs(3)) else { return Err(UNKNOWN) };
+        let Who::Account(access) = judge(crate::link::keys(), Some(&known), false, Some(bearer), ip, unix_now())? else { return Err(OPEN) };
+        known.iter().find(|a| (&a.user, &a.host) == (&access.who.0, &access.who.1)).cloned().ok_or(ENDED)
+    }
+
+    /// The session is rechecked on both requests. The first requires the
+    /// password, the second a ticket tied to this exact session.
+    pub fn enrol(&self, ip: IpAddr, bearer: &str, body: &str) -> Result<String, No> {
+        let a = &self.current(ip, bearer)?;
+        let mark = crate::auth::web_mark(&a.hash);
+        let mut request = parse_json(body).ok_or(DENIED)?;
+        if mark.is_some() && request.get("password").is_none() {
+            match self.approve(ip, bearer, "/api/factor", body)? {
+                Action::Review(r) => return Ok(r),
+                Action::Approved(inner) => request = parse_json(&inner).ok_or(DENIED)?,
+            }
+        } else if mark.is_some() && request.get("ticket").is_some() {
+            return Err(DENIED);
+        }
+        let text = |k| request.get(k).and_then(J::str);
+        let source = setup_source(ip, &a.user);
+        factor::ask(&self.members, &format!("setup {source}"))?;
+        let session = format!("setup.{}.{bearer}", account_bytes(a));
+        let answer = if let Some(ticket) = text("ticket") {
+            let (mark, answer) = factor::finish(&self.members, &identity(a), &session, ticket, text("code").ok_or(factor::WRONG)?, unix_now())?;
+            let event = if crate::auth::web_mark(&a.hash).is_some() { "replaced" } else { "set up" };
+            change_mark(&mut self.sql(), a, &mark)?;
+            eprintln!("nadb: console factor {event} for {:?}@{:?} from {ip} on node {}", a.user, a.host, self.me);
+            answer
+        } else {
+            let want = hmac::sign(&self.blind, mark.map_or(a.hash.as_str(), |m| m.1).as_bytes());
+            hmac::verify(&self.blind, native_hash(text("password").ok_or(DENIED)?).as_bytes(), want.as_ref()).map_err(|_| DENIED)?;
+            factor::start(&a.user, &session, unix_now())?
+        };
+        let _ = factor::ask(&self.members, &format!("allow {source}"));
+        Ok(answer)
     }
 
     /// A connection for what an account asks to be changed.
@@ -569,9 +687,129 @@ fn read_accounts(sql: &mut SqlConn) -> Result<(Vec<Account>, Arc<Acl>), String> 
     Ok((all, acl))
 }
 
+fn name_key(user: &str) -> String {
+    hex(ring::digest::digest(&ring::digest::SHA256, user.as_bytes()).as_ref())
+}
+
+fn source(ip: IpAddr, user: &str) -> String {
+    format!("{ip} u{}", name_key(user))
+}
+
+fn setup_source(ip: IpAddr, user: &str) -> String {
+    format!("{ip} setup.{}", name_key(user))
+}
+
+fn code_source(ip: IpAddr, user: &str, code: &str) -> String {
+    let kind = if factor::clean(code).len() == 6 { "app" } else { "recovery" };
+    format!("{ip} {kind}.{}", name_key(user))
+}
+
+fn authenticate<'a>(blind: &hmac::Key, found: Option<&'a Account>, password: &str) -> Option<&'a Account> {
+    // Compare against one native hash before interpreting any marker.
+    const DUMMY: &str = "*0000000000000000000000000000000000000000";
+    let raw = found.map_or(DUMMY, |a| a.hash.as_str());
+    let marked = raw.starts_with(['~', '#']);
+    let stored = if marked { raw.get(23..).unwrap_or(DUMMY) } else { raw };
+    let want = hmac::sign(blind, stored.as_bytes());
+    hmac::verify(blind, native_hash(password).as_bytes(), want.as_ref()).ok()?;
+    found.filter(|_| !marked || crate::auth::web_mark(raw).is_some())
+}
+
+fn identity(a: &Account) -> String {
+    format!("{}.{}.{}", hex(a.user.as_bytes()), hex(a.host.as_bytes()), nadb_sql::acl::born(&a.created, &a.id))
+}
+
+/// A previous version rewrites auth_string on SET PASSWORD. An enforced
+/// CHECK makes that operation fail instead of quietly removing the marker.
+fn change_mark(sql: &mut SqlConn, a: &Account, mark: &str) -> Result<(), No> {
+    use crate::auth::lit;
+    let old = crate::auth::web_mark(&a.hash);
+    if old.is_none() && !mark.is_empty() {
+        let check = "ALTER TABLE users ADD CONSTRAINT nadb_console_mark CHECK (plugin <> 'nadb_web' OR LEFT(auth_string, 1) IN ('~', '#'))";
+        let there = |sql: &mut SqlConn| sql.run(SYSTEM_DB, "SHOW CREATE TABLE users").contains("nadb_console_mark");
+        if !there(sql) && crate::field(&sql.run(SYSTEM_DB, check), "ok") != Some("true") && !there(sql) {
+            return Err((409, "guard", "Cannot protect this account against older versions. Setup stopped."));
+        }
+    }
+    let plugin = if mark.is_empty() { "mysql_native_password" } else { "nadb_web" };
+    let hash = format!("{mark}{}", old.map_or(a.hash.as_str(), |m| m.1));
+    let fresh = hex(&crate::link::random::<16>().map_err(|_| UNKNOWN)?);
+    // An account predating ids must keep its empty birth prefix too.
+    let id = rotate_id(&a.id, &fresh);
+    let q = format!("UPDATE users SET auth_string = {}, plugin = '{}', id = {} WHERE user = {} AND host = {} AND id = {} AND auth_string = {} AND created = {}",
+        lit(&hash), plugin, lit(&id), lit(&a.user), lit(&a.host), lit(&a.id), lit(&a.hash), lit(&a.created));
+    let r = sql.run(SYSTEM_DB, &q);
+    if crate::field(&r, "affected") != Some("1") {
+        return Err((409, "changed", "Cannot confirm the account change. Log in again and check the account."));
+    }
+    Ok(())
+}
+
+fn rotate_id(old: &str, fresh: &str) -> String {
+    let born = if old.len() == 32 { old.get(..16).unwrap_or("") } else { "" };
+    format!("{born}{}", &fresh[16..])
+}
+
+fn named<'a>(accounts: &'a [Account], name: &str) -> Result<&'a Account, &'static str> {
+    let mut found = accounts.iter().filter(|a| a.hash != LOCKED && (a.user == name ||
+        name.rsplit_once('@') == Some((a.user.as_str(), a.host.as_str()))));
+    let a = found.next().ok_or("no such account")?;
+    if found.next().is_some() {
+        return Err("more than one account matches, give NAME@HOST");
+    }
+    Ok(a)
+}
+
+fn operator(status: &str) -> Option<u32> {
+    let mut uid = status.lines().find_map(|s| s.strip_prefix("Uid:"))?.split_whitespace();
+    let real = uid.next()?.parse().ok()?;
+    (uid.next()? == "0").then_some(real)
+}
+
+/// Local operator only. No HTTP path accepts an account name to reset.
+pub fn manage(members: Vec<Member>, action: &str, name: &str) -> Result<(), &'static str> {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let uid = operator(&status).ok_or("run nadb login as root on a node")?;
+    if crate::link::keys().is_empty() {
+        return Err("a cluster key is required");
+    }
+    let mut sql = SqlConn::new(members.clone());
+    let (accounts, _) = read_accounts(&mut sql).map_err(|_| UNKNOWN.2)?;
+    let a = named(&accounts, name)?;
+    let old = crate::auth::web_mark(&a.hash).map(|m| m.0);
+    let mark = match (action, old) {
+        ("reset", Some(m)) if m.starts_with('~') => String::new(),
+        ("allow", Some(m)) if m.starts_with('#') => String::new(),
+        ("block", None) => {
+            factor::ask(&members, "ready").map_err(|e| e.2)?;
+            format!("#{}", data_encoding::BASE64URL_NOPAD.encode(&crate::link::random::<16>().map_err(|_| UNKNOWN.2)?))
+        }
+        _ => return Err("reset needs an authenticator, allow needs a web block, block needs an account without an authenticator"),
+    };
+    change_mark(&mut sql, a, &mark).map_err(|e| e.2)?;
+    let audit = format!("nadb login {action} by uid {uid}, holder of the cluster key, for {:?} at {:?} at {}", a.user, a.host, unix_now());
+    eprintln!("{audit}");
+    let _ = std::process::Command::new("/usr/bin/logger").args(["-t", "nadb", "--", &audit]).status();
+    Ok(())
+}
+
+// Report the first refusal immediately. The accounts thread prints
+// the remaining count even if the burst ends before the next login.
+#[derive(Default)]
+struct Refusals(HashMap<String, u64>);
+
+impl Refusals {
+    fn first(&mut self, who: &str) -> bool {
+        let key = if self.0.len() >= 256 && !self.0.contains_key(who) { "other accounts and sources" } else { who };
+        let count = self.0.entry(key.into()).or_default();
+        *count += 1;
+        *count == 1
+    }
+}
+
 /// Failed logins, by address and by user name, in windows of a minute.
 #[derive(Default)]
-struct Tries(HashMap<String, (Instant, u32)>);
+pub(crate) struct Tries(HashMap<String, (Instant, u32)>);
 
 impl Tries {
     const WINDOW: Duration = Duration::from_secs(60);
@@ -579,10 +817,10 @@ impl Tries {
     const MOST: [u32; 2] = [10, 30];
 
     /// Count a try; false: not now. Refused ones do not make it last longer.
-    fn start(&mut self, names: &[String; 2], now: Instant) -> bool {
-        if self.0.len() > 10_000 {
+    pub(crate) fn start(&mut self, names: &[String; 2], now: Instant) -> bool {
+        if self.0.len() + names.len() > 10_000 {
             self.0.retain(|_, t| now.duration_since(t.0) < Self::WINDOW);
-            if self.0.len() > 10_000 {
+            if self.0.len() + names.len() > 10_000 {
                 return false;
             }
         }
@@ -601,7 +839,7 @@ impl Tries {
     }
 
     /// It was no failure.
-    fn forgive(&mut self, names: &[String; 2]) {
+    pub(crate) fn forgive(&mut self, names: &[String; 2]) {
         for k in names {
             if let Some(t) = self.0.get_mut(k) {
                 t.1 = t.1.saturating_sub(1);
@@ -611,7 +849,7 @@ impl Tries {
 }
 
 /// One machine: an IPv6 one has a whole /64 of addresses.
-fn near(ip: IpAddr) -> String {
+pub(crate) fn near(ip: IpAddr) -> String {
     match ip {
         IpAddr::V6(v) => format!("net {:x?}", &v.segments()[..4]),
         v4 => format!("ip {}", v4),
@@ -635,6 +873,70 @@ mod tests {
 
     fn account(user: &str, password: &str) -> Account {
         Account { user: user.into(), host: "%".into(), hash: native_hash(password), created: "2026-01-01 00:00:00".into(), id: String::new(), locked: false, access: may(user, &[]) }
+    }
+
+    #[test]
+    fn operator_and_qualified_name() {
+        let mut a = account("user", "");
+        let any = a.clone();
+        a.host = "localhost".into();
+        let users = [a, any];
+        assert!(named(&users, "user").is_err());
+        assert_eq!(named(&users, "user@%").unwrap().host, "%");
+        assert!(named(&users, "user@other").is_err());
+        assert_eq!(operator("Uid:\t42 0 0 0"), Some(42));
+        assert_eq!(operator("Uid:\t0 42 0 0"), None);
+    }
+
+    #[test]
+    fn password_check_has_one_denial_for_every_kind_of_name() {
+        let k = key(4);
+        let a = account("user", "");
+        let mut restricted = a.clone();
+        restricted.hash = format!("~{}", data_encoding::BASE64URL_NOPAD.encode(&[3; 16]));
+        for found in [None, Some(&a), Some(&restricted)] {
+            assert!(authenticate(&k.token, found, "wrong").is_none());
+            assert_eq!(authenticate(&k.token, found, "").is_some(), found.is_some());
+        }
+        let app = code_source(HERE, "user", "123 456");
+        assert_ne!(app, code_source(HERE, "user", "recovery"));
+        assert_ne!(app, source(HERE, "user"));
+        assert_ne!(setup_source(HERE, "user"), source(HERE, "user"));
+        assert_ne!(setup_source(HERE, "user"), app);
+        assert_eq!(source(HERE, "user").len(), source(HERE, &"u".repeat(10000)).len());
+    }
+
+    #[test]
+    fn log_bursts_have_a_count_per_account_and_source() {
+        let mut log = Refusals::default();
+        assert!(log.first("a"));
+        assert!(!log.first("a"));
+        assert!(log.first("b"));
+        assert_eq!(log.0["a"], 2);
+        assert_eq!(log.0["b"], 1);
+    }
+
+    #[test]
+    fn tries_stay_bounded() {
+        let mut tries = Tries::default();
+        let now = Instant::now();
+        for n in 0..5000 {
+            assert!(tries.start(&[format!("source {n}"), format!("user {n}")], now));
+        }
+        assert!(!tries.start(&["source".into(),"other".into()], now));
+        assert!(tries.start(&["source".into(),"other".into()], now + Tries::WINDOW));
+    }
+
+    #[test]
+    fn rotating_the_session_keeps_the_factor_binding_even_on_legacy_accounts() {
+        for old in ["", "0123456789abcdef", "0123456789abcdef1234567890abcdef"] {
+            let mut a = account("user", "");
+            a.id = old.into();
+            let bound = identity(&a);
+            a.id = rotate_id(old, &"f".repeat(32));
+            assert_eq!(bound, identity(&a));
+            assert_ne!(old, a.id);
+        }
     }
 
     fn word(r: Result<Who, No>) -> &'static str {
@@ -728,7 +1030,7 @@ mod tests {
     fn failed_logins_run_out() {
         let t0 = Instant::now();
         let mut t = Tries::default();
-        let n = |ip: u8, user: &str| [near(IpAddr::from([192, 0, 2, ip])), format!("user {}", user)];
+        let n = |ip: u8, user: &str| [near(IpAddr::from([192, 0, 2, ip])), format!("user {}", name_key(user))];
         assert!((0..10).all(|i| t.start(&n(1, &format!("u{}", i)), t0)));
         assert!(!t.start(&n(1, "u99"), t0) && t.start(&n(2, "u99"), t0), "by address");
         assert!(t.start(&n(1, "u99"), t0 + Duration::from_secs(61)));
