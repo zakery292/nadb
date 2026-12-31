@@ -79,7 +79,7 @@ pub(super) fn walk(sink: &mut dyn Sink, sel: &Select, cat: &Catalog, rd: &dyn Re
                 skip -= 1;
                 return Ok(true);
             }
-            let mut vals = exprs.iter().zip(&at).map(|(e, pos)| value_at(e, *pos, sources, &row, ctx)).collect::<Result<Vec<_>, _>>()?;
+            let mut vals = crate::packet::row(exprs.iter().zip(&at).map(|(e, pos)| value_at(e, *pos, sources, &row, ctx)))?;
             convert(&mut vals, &meta.columns, exprs, sources);
             sink.row(vals)?;
             *left -= 1;

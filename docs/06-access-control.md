@@ -600,6 +600,10 @@ The same report includes the upgrade order and what each node must wait for. Wit
 `?to=0.1.5` the order is for that release. Without a target, it assumes a release
 newer than every node. Neither request downloads anything or starts an upgrade.
 
+A logged-in user can choose *Check for updates* (`POST /api/updates` with an empty
+JSON object). Only this button and `nadb upgrade` ask GitHub about releases.
+The node serving the page sends no cluster details and keeps no record of the check.
+
 #### Read-only SQL
 
 A logged-in account can send `POST /api/sql` to the Peacekeeper. The JSON body

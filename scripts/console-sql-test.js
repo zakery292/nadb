@@ -62,11 +62,11 @@ module.exports = async (ports, setup, ok) => {
   ok('a second query is refused while the first runs', (await query(read)).detail?.includes('already'));
   const start = Date.now();
   const stopped = await call('sql/stop', { id });
-  ok('Stop reached the worker', stopped.found && !(await running).ok && Date.now() - start < 4000);
+  ok('Stop reached the worker', stopped.found && !(await running).ok && Date.now() - start < 1000);
   ok('the worker released its slot', (await query(read)).ok);
   const then = Date.now();
   const answer = await query(slow);
-  ok('the node ends long reads after ten seconds', !answer.ok && Date.now() - then >= 9500 && Date.now() - then < 13000, answer.detail);
+  ok('the node ends long reads after ten seconds', !answer.ok && Date.now() - then >= 9500 && Date.now() - then < 11000, answer.detail);
   await sleep(500);
   ok('no job left behind after timeout', (await query(read)).ok);
   // Return the disposable cluster to the state the other screens use.

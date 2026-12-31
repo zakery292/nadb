@@ -7,6 +7,8 @@
 // service on the same machine that notes what it is sent and answers like a
 // node. Then opens the console with links that name it. Needs node 22, the
 // mysql client and openssl.
+// TRACE_CONNECT=1 uses strace on the scratch nodes to check for outgoing
+// connections while the browser is polling without asking about releases.
 // NADB_BIN: the binary; NADB_UI: the console's files; DRILL_PORT: first of the
 // ports it uses (default 18150); CHROME_DEBUG: http://127.0.0.1:PORT of a
 // Chromium that runs already (with --ignore-certificate-errors), in place of
@@ -28,7 +30,8 @@ const step = (t) => console.log(`\n== ${t}`);
 const ok = (what, good, seen = '') => { console.log(good ? '   ok:' : '   FAILED:', what, seen === '' ? '' : `(${seen})`); if (!good) fails++; };
 const run = (cmd, args, options) => { const p = spawn(cmd, args, { stdio: 'ignore', ...options }); running.push(p); return p; };
 const node = (i) => {
-  const p = run(BIN, ['serve', '--new-cluster', '--id', i, '--dir', `${DIR}/${i}`, ...(i < 2 ? ['--http', `127.0.0.1:${HTTP[i]}`, '--ui', UI] : []), ...(i === 0 ? ['--mysql', `127.0.0.1:${MYSQL}`] : [])].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${DIR}/${i}.log`, 'a')] });
+  const trace = process.env.TRACE_CONNECT ? ['strace', '-D', '-f', '-e', 'trace=connect', '-o', DIR + '/' + i + '.connect', BIN] : [BIN];
+  const p = run(trace[0], [...trace.slice(1), 'serve', '--new-cluster', '--id', i, '--dir', `${DIR}/${i}`, ...(i < 2 ? ['--http', `127.0.0.1:${HTTP[i]}`, '--ui', UI] : []), ...(i === 0 ? ['--mysql', `127.0.0.1:${MYSQL}`] : [])].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${DIR}/${i}.log`, 'a')] });
   if (spawnSync(path.join(HERE, 'running.sh'), [i, p.pid, `${DIR}/${i}.log`, P + i, P + 100 + i, ...(i < 2 ? [HTTP[i]] : []), ...(i === 0 ? [MYSQL] : [])].map(String), { stdio: 'inherit' }).status) process.exit(1);
   return p;
 };
@@ -90,6 +93,13 @@ async function browser() {
   ok('but not sent the token', stolen().length === 0, `${stolen().length} with it`);
   ok('the nodes were, and nobody else', [...sent].sort().join() === [me, other].sort().join(), [...sent].join(' '));
   ok('its answers are not taken for the cluster\'s', !text.includes('31,337') && !text.includes('999') && text.includes('not one of the nodes the login named'));
+  if (process.env.TRACE_CONNECT) {
+    for (const i of [0, 1, 2]) {
+      const lines = fs.readFileSync(DIR + '/' + i + '.connect', 'utf8').split('\n').filter(l => l.includes('sa_family=AF_INET'));
+      ok('node ' + i + ' made no outside connection during login and polling', lines.length > 0 &&
+        lines.every(l => l.includes('inet_addr("127.0.0.1")') || l.includes('"::1"')));
+    }
+  }
   ok('the kept login names origins', await b.ev("JSON.stringify(JSON.parse(sessionStorage['nadb.console.login']).origins)") === JSON.stringify([`https://${me}`, `https://${other}`]));
 
   step('the same from the hash, a saved list, and the other screens');

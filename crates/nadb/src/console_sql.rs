@@ -106,7 +106,7 @@ fn error(status: u16, detail: &str) -> (u16, String) {
     (status, format!(r#"{{"ok":false,"error":"query","detail":"{}"}}"#, esc(detail)))
 }
 
-pub fn request(ev: &SyncSender<Ev>, access: &Access, born: String, ip: IpAddr, received: Instant, body: &str, stop: bool) -> (u16, String) {
+pub fn request(stream: &crate::tls::Stream, ev: &SyncSender<Ev>, access: &Access, born: String, ip: IpAddr, received: Instant, body: &str, stop: bool) -> (u16, String) {
     let Some(j) = J::parse(body) else { return error(400, "Expected a JSON object.") };
     let id = j.text("id");
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
@@ -145,7 +145,20 @@ pub fn request(ev: &SyncSender<Ev>, access: &Access, born: String, ip: IpAddr, r
     if started.is_err() {
         return error(503, "The node is busy. Try again.");
     }
-    match rx.recv_timeout(job.remaining()) {
+    // An HTTP answer that nobody will read must release its worker as
+    // well. Do not wait for the next block read to notice a closed tab.
+    let answer = loop {
+        match rx.recv_timeout(job.remaining().min(Duration::from_millis(100))) {
+            Err(RecvTimeoutError::Timeout) if !job.remaining().is_zero() => {
+                if stream.gone() {
+                    job.stop.store(true, Ordering::Relaxed);
+                    return error(409, "Query stopped.");
+                }
+            }
+            result => break result,
+        }
+    };
+    match answer {
         Err(RecvTimeoutError::Timeout) => {
             job.stop.store(true, Ordering::Relaxed);
             error(504, LATE)

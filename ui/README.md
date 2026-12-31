@@ -42,11 +42,10 @@ A browser does not tell a page why a node cannot be read. The page finds out as 
 (`--http-origin`); *No answer* is one that is not reachable or whose certificate the browser does
 not trust, with a link to open it; *Down* is one that is not there.
 
-When you log in, one notice lists all nodes known to be running an older version than
-the newest release reported by any node. It groups them by their current version.
-Follow the link to read about it or run `nadb upgrade` on the machine. Only the node checks
-for releases, once a day at most. To disable the check use `nadb serve --no-update-check`
-or `no-update-check = true` in the settings file. An offline check fails silently.
+After login, *Check for updates* on Cluster asks the node serving this page to
+check GitHub once. Only that button and `nadb upgrade` check for releases.
+The result groups older nodes by version and supplies the upgrade checklist.
+Nothing is installed. Reloading the page forgets the result.
 
 ## Query string and storage
 
@@ -71,8 +70,8 @@ or `no-update-check = true` in the settings file. An offline check fails silentl
   their status and uses the same warnings as `nadb status`, including those from nodes
   without an HTTP port. The page cannot say Healthy while any warning is present or when
   no node can supply this check. `votes in` appears only while a restarted node is waiting to vote.
-- **Upgrade checklist** on Cluster shows the command's order for the release in the
-  notice. Without a release number it assumes a future version newer than all nodes.
+- **Upgrade checklist** on Cluster shows the command's order for the release found by
+  *Check for updates*. Without a release number it assumes a future version newer than all nodes.
   Now marks the first machine. Wait shows the order, Done means no change is needed
   and No explains what must be fixed before starting. The command can wait for
   catch-up and checks the machine again. The page cannot perform an upgrade.

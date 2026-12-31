@@ -261,6 +261,7 @@ it changes no data, gives way to queries, and goes on after a restart. At a term
 a bar of how far this node is; Ctrl+C stops the bar, not the work. In a script, or with `--yes`, it says so in
 one line and ends. `nadb status` has a line for each node that is still at it, the metrics have `nadb_step_*`, and if it
 stands still or something could not be done, all of them say so. The next node need not wait for it.
+The change to the 64 MiB limit on function results also means that the cluster checks indexes on expressions again after this upgrade.
 
 **How long writes wait.** Not at all for a node that does not lead, but for the moment in which a client
 that was connected to it connects anew. The Peacekeeper gives up the lead as it
@@ -322,12 +323,10 @@ command is killed (`kill -9`), the fetched file stays in `/var/tmp/nadb-upgrade-
 the nodes yourself, in the same order, the next one once `nadb status` shows every node without
 `behind by` and `votes in`.
 
-**There are no automatic upgrades.** When a logged-in account asks for HTTP status, the node
-checks for a new release in the background at most once every 24 hours. It remembers the attempt
-in `release-check` in its data folder, even if it could not connect. It asks GitHub for the same
-latest release as `nadb upgrade`, without sending the version, node name or any cluster details.
-Only the node asks. The page shows a link and the command if a newer version is available.
-Set `no-update-check = true` on each node to turn this off. The command still works.
+**There are no automatic checks or upgrades.** Only the *Check for updates* button on
+Cluster and the command `nadb upgrade` ask GitHub for releases. The button needs a login.
+The node serving the page asks once, sends no cluster details and saves no result.
+Follow the release link to read the notes. Run the command on the machine to upgrade.
 
 **What the check of the download is worth.** `SHA256SUMS` comes from the same place as the program. It finds a file that was
 damaged on the way. It does not find a forged release: whoever can change the program there can change
@@ -348,7 +347,6 @@ a value may stand in `"..."`. The names are those of the options of `nadb serve`
 | `tls`, `tls-cert`, `tls-key` | doc 06 §6.5 |
 | `durability`, `cache-mb`, `min-free-mb`, `election-ms` | doc 02 §2, doc 09 §4a |
 | `slow-ms` | a statement that takes longer is written to the log, without its values: default 1000, 0: none (monitoring/README.md) |
-| `no-update-check` | `true` turns off the daily release check for the console (default `false`) |
 | `insecure-lan` | `true` or `false`, doc 06 §6.2 |
 
 `ssh.N` lines are for `nadb setup`; a node ignores them.

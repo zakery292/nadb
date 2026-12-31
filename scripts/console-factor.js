@@ -17,7 +17,6 @@ const user = 'root', password = randomBytes(18).toString('hex');
 function start(i, binary, fresh) {
   const args = ['serve', ...(fresh ? ['--new-cluster'] : []), '--id', i, '--dir', dir + '/' + i,
     '--http', '127.0.0.1:' + (p+20+i), '--mysql', '127.0.0.1:' + (p+30+i)];
-  if (binary === bin) args.push('--no-update-check');
   const log = fs.openSync(dir + '/' + i + '.log', 'a');
   nodes[i] = spawn(binary, args.map(String), { env, stdio: ['ignore', 'ignore', log] });
   fs.closeSync(log);

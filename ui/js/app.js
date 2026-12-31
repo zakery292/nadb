@@ -2,7 +2,7 @@
 // Opened from a node, the page asks that node who the members are and shows
 // them all: no list to type. The box is for a page no node serves.
 import { SCHEME, baseUrl, bytes, el, getJson, num } from './util.js';
-import { Cluster, versionParts, older } from './cluster.js';
+import { Cluster } from './cluster.js';
 import { mountOverview } from './overview.js';
 import { mountTables } from './tables.js';
 import { mountImports } from './imports.js';
@@ -102,39 +102,12 @@ function watch() {
   };
   const openNote = document.getElementById('open-note');
   const pageNote = document.getElementById('page-note');
-  // Keep the same link across polls so a keyboard user can follow it.
-  const updateNote = document.getElementById('update-note');
-  const list = new Intl.ListFormat('en-GB');
-  let shownUpdate = '';
-  function noteUpdates() {
-    const latest = cluster.latest;
-    const groups = new Map();
-    const live = latest ? cluster.nodes.filter(n => n.up).map(n => n.status) : [];
-    for (const { version, node } of live.sort((a, b) => a.node - b.node)) {
-      const parts = versionParts(version);
-      if (!parts || !older(parts, latest.parts)) continue;
-      if (!groups.has(version)) groups.set(version, new Set());
-      groups.get(version).add(String(node));
-    }
-    const running = [...groups].map(([version, nodes]) => nodes.size === 1
-      ? 'Node ' + list.format(nodes) + ' runs ' + version + '.'
-      : 'Nodes ' + list.format(nodes) + ' run ' + version + '.').join(' ');
-    const key = running ? latest.url + ' ' + running : '';
-    if (key === shownUpdate) return;
-    shownUpdate = key;
-    updateNote.hidden = !running;
-    updateNote.replaceChildren();
-    if (running) updateNote.append(
-      el('strong', {}, el('a', { text: 'nadb ' + latest.version, href: latest.url, target: '_blank', rel: 'noopener noreferrer' }),
-        ' is available. '), running, ' Run ', el('code', { text: 'nadb upgrade' }),
-      ' as an administrator on one machine at a time.');
-  }
   const versions = document.getElementById('versions');
   const versionNote = document.getElementById('version-note');
   const warnings = document.getElementById('warnings');
   let seenWarnings = '';
   function noteWarnings() {
-    const messages = cluster.report?.warnings ?? (cluster.nodes.some(n => n.up)
+    const messages = cluster.report?.warnings ?? (cluster.nodes.some(n => n.up && !n.status.open)
       ? ['Warnings are not known. Check nadb status on a machine in the cluster.'] : []);
     const key = JSON.stringify(messages);
     if (key === seenWarnings) return;
@@ -190,8 +163,8 @@ function watch() {
     noteWarnings();
     // Keep the last disk reading if a nearly full node stops answering.
     noteDisks(s.low.filter(n => !cluster.report || !n.up));
-    noteUpdates();
-    const word = s.why ? 'Not known' : s.unread || (!cluster.report && s.up && s.pk) ? 'Partly seen' : STATE_WORD[s.state];
+    const word = s.why ? 'Not known' : s.unread ? 'Partly seen' : s.state === 'open' ? 'All nodes answering'
+      : !cluster.report && s.up === s.total && s.pk && !s.low.length ? 'Partly seen' : STATE_WORD[s.state];
     health.querySelector('.state-word').textContent = word;
     healthText.textContent = line;
     const known = new Set(cluster.nodes.filter(n => n.up && n.status.version).map(n => n.status.version));

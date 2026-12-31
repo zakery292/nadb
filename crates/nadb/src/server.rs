@@ -135,7 +135,6 @@ pub struct ServeOpts {
     pub tls_files: Option<(String, String)>,
     /// Pages from other places that may use the HTTP API (`--http-origin`).
     pub http_origin: Vec<String>,
-    pub check_updates: bool,
     /// Bytes of the disk that stay free (`--min-free-mb`, room.rs).
     pub min_free: Option<u64>,
     /// `--new-cluster`: an empty directory is a new node's (rebuild.rs).
@@ -315,9 +314,6 @@ pub fn serve(opts: ServeOpts) -> ! {
         let l = TcpListener::bind(addr.as_str()).unwrap_or_else(|e| die(&format!("bind http {}: {}", addr, e)));
         eprintln!("nadb: HTTP API on http{}://{}/api/status{}", if crate::tls::server().is_some() { "s" } else { "" }, addr, opts.ui.as_ref().map(|d| format!(", console files from {}", d.display())).unwrap_or_default());
         let door = Arc::new(crate::login::Door::new(opts.cluster.clone(), me.id, opts.http_origin.clone(), addr.clone()));
-        if opts.check_updates {
-            crate::updates::enable(&opts.dir);
-        }
         let ui = opts.ui.clone();
         thread::Builder::new().name("http-listen".into()).stack_size(SMALL_STACK).spawn(move || crate::http::listen(l, ev_tx, ui, door)).unwrap();
     }
@@ -1642,7 +1638,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Stmt::Select(sel) => nadb_sql::query::select_limited(sel, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
-                            Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &rd, &session).map(|mut r| {
+                            Stmt::Show(sh) => nadb_sql::query::show_with_context(sh, &cat, &rd, &session, &mut ctx).map(|mut r| {
                                 // (A list that MySQL SELECTs: sql_select_limit cuts it too.)
                                 if !matches!(sh, nadb_sql::ast::Show::CreateTable(_) | nadb_sql::ast::Show::CreateView(_) | nadb_sql::ast::Show::CreateTrigger(_) | nadb_sql::ast::Show::CreateDatabase { .. }) {
                                     r.rows.truncate(session.select_limit.map_or(usize::MAX, |n| n as usize));
