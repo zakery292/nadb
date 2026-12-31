@@ -7,7 +7,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
-- [Fixed after 0.1.2](#fixed-after-012)
+- [Fixed in 0.1.3](#fixed-in-013)
 - [Fixed in 0.1.2](#fixed-in-012)
 - [Fixed in 0.1.1](#fixed-in-011)
 - [Fixed in 0.1.0, but older versions have them](#fixed-in-010)
@@ -24,7 +24,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
   in memory faster than the check (four times a second) can still reach the limit. `nadb_resident_bytes` in `/metrics` shows the use.
   Reproduce on a disposable node with `scripts/cache-memory-test.js`.
 - **Up to 0.1.2, `REVOKE SELECT, GRANT OPTION FROM u` (single privileges and no `ON`) takes every right of the account**, and `REVOKE ALL FROM u` the grant option too. MySQL
-  refuses both, and so does nadb in development. Name the level: `REVOKE SELECT ON db.* FROM u`.
+  refuses both, and so does nadb since 0.1.3. Name the level: `REVOKE SELECT ON db.* FROM u`.
 - **In 0.1.0 a long SELECT can end with error 1053 after 120 seconds** even with every node healthy. The server stops
   waiting for the first answer on either data node's port. Its message about a possible lack of a majority is misleading.
   Ask in smaller parts along the primary key. In development the wait no longer limits a read. Time spent computing
@@ -126,6 +126,8 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
   type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
   9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
   into their own type were equal in 310 of 312. All numbers: [compat/receipts/matrix.md](../compat/receipts/matrix.md).
+- **Through a node that has lost its leader, a prepared statement answers late and with the wrong error.** After 3 seconds it says 1205, `this node does
+  not have the last change to a table yet`, though the reason is that nobody leads. Nothing was done; send it again. Other statements say it rightly, with 1053.
 - **While tables are created, altered or dropped without a pause, a prepared statement can be refused with error 1205.**
   `this node does not have the last change to a table yet; nothing was done, try again` is meant so: nothing was written, a
   transaction stays open, send the statement again. The node waits for the last change of any table, not only of its
@@ -217,7 +219,7 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
 
-## Fixed after 0.1.2
+## Fixed in 0.1.3
 
 - **If a background thread of the store failed, the node did not notice.** It went on confirming writes, which were in its log, until one hung.
   We have only seen it when we made such an error on purpose: nine more writes of 4 MB were confirmed, the next got no answer. Now the node stops

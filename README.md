@@ -5,7 +5,7 @@
 [![Nightly cluster tests](https://github.com/zakery292/nadb/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/zakery292/nadb/actions/workflows/tests.yml?query=branch%3Amain)
 
 A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
-speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.2, experimental.
+speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.3, experimental.
 
 [![Public SQL suite: the result of the last nightly run](https://raw.githubusercontent.com/zakery292/nadb/results/public-suite.svg)](https://github.com/zakery292/nadb/actions/workflows/check.yml)
 
@@ -90,6 +90,8 @@ reads everything, passwords for the console included (docs/06, part 6).
 
 ## Known faults
 
+**Fixed in 0.1.3:** with a slow disk the leader could lose the lead over one statement; a node whose storage thread had ended went on
+as if nothing was wrong ([list](docs/known-faults.md#fixed-in-013)).
 **Fixed in 0.1.2:** a confirmed `default` write could be lost if a machine crashed and the leader was cut off soon after;
 a prepared `UPDATE` or `DELETE` given a value that is no date or time is refused instead of run; `NOT BETWEEN` with a `NULL` end missed rows; `OR` of
 several ranges of a key reads by the key instead of the whole table; a join of many tables no longer runs for ever ([list](docs/known-faults.md#fixed-in-012)).
@@ -298,7 +300,7 @@ in-memory reference. Cluster: 400k writes at 28k/s with flushes and
 compactions; `kill -9` of all three nodes; both data nodes return identical
 scans at the same index before and after.
 
-## Keeping copies on several machines: what works (0.1.2)
+## Keeping copies on several machines: what works (0.1.3)
 
 - **One machine leads and orders all writes.** If it dies, another takes over by itself. Leading and answering need a majority of the machines.
 - **Three levels of safety for each write:** `fast`, `default` and `instant` ([doc 02](docs/02-write-path.md)).
@@ -310,9 +312,14 @@ scans at the same index before and after.
 
 **How well do our own tests see faults?** On 29 December 2026 we put 40 faults into copies of the code on purpose, to test the tests. They were never in
 nadb itself. 13 changed nothing that matters. Of the other 27 our tests caught 20 and missed 7. Tests for three of those seven are in since 0.1.2,
-among them the only one that would have lost a confirmed write. The other four have one since after 0.1.2, and one of them was a real
-fault of nadb: a node did not notice that its storage thread had ended. That is repaired. We have not planted a new set since, so we do not know yet how much better
-the tests are.
+among them the only one that would have lost a confirmed write. The other four have one since 0.1.3, and one of them was a real
+fault of nadb: a node did not notice that its storage thread had ended. That is repaired.
+
+A second set of 40 followed on 30 December. Of the 30 that matter, 20 were caught: 19 of 20 in the code that agrees and stores, but
+**only 1 of 10 in the code that decides when a client gets its answer** ([all of them](docs/mutants/core-20261230.md)). Tests of three real
+machines were written for that, and they now see 7 of 9 of these. In a third set, new places in that same code, they saw 1 of 12
+([list](docs/mutants/answer-20261231.md)). Most of those only make an answer later; by reading the code, three could give an old
+one, for a moment after a change of leader. None of these faults is in nadb, but a test that would see all of them is still missing. It is being written.
 
 ## How far can it grow?
 

@@ -12,7 +12,21 @@ Measured against MySQL 9.7.4 ([the decision](00-testing-charter.md), 30 December
 3. AI-generated queries that nobody would write are [a question, not a benchmark](../compat/AI-GENERATED-QUERIES.md). Changes aim not to make
    their number worse; no single one of them is worked on.
 
-## Now: 0.1.2
+## Now: 0.1.3
+
+Safer on a slow disk, easier to upgrade, and easier to see why something was slow.
+
+| | Before | 0.1.3 |
+|---|---|---|
+| Longest turn of the main loop, each read from the disk slowed to 25 ms | 2,112 ms, five changes of leader | under 50 ms, none |
+| Median of a small `SELECT` by key through the MySQL port | 1.27 ms | 0.22 ms |
+| Writes, same machine | | 1 to 3 % slower |
+@@READS@@
+
+`nadb upgrade`: three nodes on one machine, with a client that writes all the time: over 13,000 confirmed rows, none missing, the longest pause 1.1 s.
+Not tried: ARM, and nodes on separate machines.
+
+## Before: 0.1.2
 
 A strict `UPDATE` or `DELETE` is refused if a value bound beside a date or time column is no date or time. This refuses more than MySQL: a
 write is not guessed. A date and time that ends in `Z` or ` UTC` is taken beside one value, and refused in `BETWEEN`, a list of several and
