@@ -125,6 +125,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Differences from MySQL that an application can meet are listed with their proof** in [compat/receipts](../compat/receipts/README.md),
   beside the answers of MySQL 9.7.4. Rare ones are not listed one by one: dates with a day of zero, texts that are no date, comparisons
   of unlike types. In such statements a DELETE can remove rows that MySQL keeps ([how many, and examples](unusual-statements.md)).
+- **A write is refused (1235) if it sets off a trigger whose definer is under a row policy.** Its body would have to see only the definer's
+  rows, and that is not built. Make the trigger with a definer that no policy limits.
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
   without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. In work; see
@@ -217,6 +219,9 @@ know of no program that sends one, other databases differ more, and to match MyS
   title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
+
+- **Drop all triggers before you put a node back from 0.1.4 to 0.1.3.** 0.1.3 cannot run them, so with a trigger in the database it ends as soon
+  as it should lead, and writes stop until a node of 0.1.4 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
 ## Fixed since 0.1.3, not released yet
 

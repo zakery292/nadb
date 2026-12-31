@@ -1119,6 +1119,11 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("the value specified for generated column '", 3105, "HY000"),
         ("value found during parsing", 1367, "22007"),
         ("references invalid table(s) or column(s)", 1356, "HY000"),
+        ("in stored function/trigger because it is already used by", 1442, "HY000"),
+        ("result consisted of more than one row", 1172, "42000"),
+        ("nadb runs triggers that set each other off at most", 1456, "HY000"),
+        ("nadb does not run a trigger yet whose definer", 1235, "42000"),
+        ("the user specified as a definer (", 1449, "HY000"),
         ("in a trigger yet", 1235, "42000"),
         ("implicit commit is not allowed in stored function or trigger", 1422, "HY000"),
         ("flush is not allowed in stored function or trigger", 1336, "0A000"),
@@ -1269,6 +1274,9 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("in aggregated query without group by") => (1140, "42000"),
         _ if d.contains("this is incompatible with sql_mode=only_full_group_by") => (1055, "42000"),
         _ if d.contains("this is incompatible with distinct") => (3065, "HY000"),
+        // (The definer of a trigger, when its body runs.)
+        _ if d.contains(" command denied to user '") && d.contains("' for column '") => (1143, "42000"),
+        _ if d.contains(" command denied to user '") => (1142, "42000"),
         _ if d.contains("have a different number of columns") => (1222, "21000"),
         _ if d.contains("column names list have different column counts") => (1353, "HY000"),
         _ if d.starts_with("expression of generated column") && d.contains("disallowed function: ") => (3763, "HY000"),
@@ -1504,6 +1512,8 @@ struct Conn {
     /// Where the parameters of the next statement were typed, and what the
     /// Peacekeeper said when a table has changed since (`typed_again`).
     typed_at: Option<u64>,
+    /// Its writes set off a trigger that asks who writes (triggers::UNTOLD).
+    tells: bool,
     moved: Option<u64>,
     moves: u8,
     process: crate::processes::Entry,
@@ -1759,6 +1769,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     named: HashMap::new(),
                     aside: None,
                     typed_at: None,
+                    tells: false,
                     moved: None,
                     moves: 0,
                     refused: 0,
@@ -2325,19 +2336,24 @@ impl Conn {
     /// What the Peacekeeper needs to know of this connection to run `sql`:
     /// nothing, unless it asks (LAST_INSERT_ID(), USER(), @@autocommit).
     fn asks(&self, sql: &str) -> String {
-        // (A view is its creator's.)
-        const OF: [&str; 9] = ["variables", "view", "last_insert_id", "row_count", "found_rows", "connection_id", "user", "@@", "schema"];
+        // (A view and a trigger are their creator's.)
+        const OF: [&str; 10] = ["variables", "view", "trigger", "last_insert_id", "row_count", "found_rows", "connection_id", "user", "@@", "schema"];
         let low = sql.as_bytes();
         let has = |w: &str| low.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes()));
         // (All of them in one pass: a bulk INSERT is long.)
-        let named = || low.iter().enumerate().any(|(i, b)| matches!(b.to_ascii_lowercase(), b'v' | b'l' | b'r' | b'f' | b'c' | b'u' | b'@' | b's') && OF.iter().any(|w| low.get(i..i + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w.as_bytes()))));
+        let named = || low.iter().enumerate().any(|(i, b)| matches!(b.to_ascii_lowercase(), b'v' | b't' | b'l' | b'r' | b'f' | b'c' | b'u' | b'@' | b's') && OF.iter().any(|w| low.get(i..i + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w.as_bytes()))));
         let show = sql.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("show"));
         if !(show || named()) {
             return String::new();
         }
+        self.of_me(show || has("ssl") || has("tls") || has("secure_transport"))
+    }
+
+    /// ... and all of it.
+    fn of_me(&self, tls: bool) -> String {
         let hex = |s: &str| crate::server::hex(s.as_bytes());
         let user = hex(&self.user);
-        format!(" id:{} rc:{} fr:{} cid:{} user:{} host:{} from:{}{}{}{}{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, hex(&self.host), hex(&self.from), if self.autocommit { "" } else { " manual" }, if self.set.read_only { " ro" } else { "" }, if self.set.time_zone.0.is_empty() { String::new() } else { format!(" zone:{}", self.set.time_zone.0) }, self.set.sql_mode.as_ref().map(|m| format!(" sm:{}", hex(m))).unwrap_or_default(), if show || has("ssl") || has("tls") || has("secure_transport") { self.tls().map(|t| format!(" tls:{}", hex(&t.text()))).unwrap_or_default() } else { String::new() })
+        format!(" id:{} rc:{} fr:{} cid:{} user:{} host:{} from:{}{}{}{}{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, hex(&self.host), hex(&self.from), if self.autocommit { "" } else { " manual" }, if self.set.read_only { " ro" } else { "" }, if self.set.time_zone.0.is_empty() { String::new() } else { format!(" zone:{}", self.set.time_zone.0) }, self.set.sql_mode.as_ref().map(|m| format!(" sm:{}", hex(m))).unwrap_or_default(), if tls { self.tls().map(|t| format!(" tls:{}", hex(&t.text()))).unwrap_or_default() } else { String::new() })
             + &format!(" wc:{},{},{},{}", self.warned_before.0, self.warned_before.1, !self.set.no_notes as u8, self.set.errors_kept.unwrap_or(crate::warnings::SHOWN))
     }
 
@@ -2683,7 +2699,20 @@ impl Conn {
     /// what `sql` says, if it was parsed already. (Its rights are asked of
     /// that where it runs, as of one parsed there.)
     fn run_checked(&mut self, db: &str, sql: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
-        let ans = self.run_as_asked(db, sql, given);
+        let silent = self.sql.who.is_empty();
+        if silent && self.tells && !sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) {
+            self.sql.who = self.of_me(false);
+        }
+        let mut ans = self.run_as_asked(db, sql, given);
+        // (Nothing was written. From now on this connection says it at once.)
+        if silent && !self.tells && ans.starts_with("{\"ok\":false") && ans.contains(nadb_sql::triggers::UNTOLD) {
+            self.tells = true;
+            self.sql.who = self.of_me(false);
+            ans = self.run_as_asked(db, sql, None);
+        }
+        if silent {
+            self.sql.who.clear();
+        }
         // MySQL always has the tables of the time zones; here they come with
         // the first statement that names one (mysql_tzinfo_to_sql | mysql).
         // (Empty ones, and it is asked for its rights again.)
@@ -4402,6 +4431,12 @@ mod tests {
             ("Bad SQLSTATE: '00000'", 1407),
             ("Duplicate condition information item 'MYSQL_ERRNO'", 1641),
             ("nadb does not run CALL in a trigger yet", 1235),
+            ("Can't update table 't' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.", 1442),
+            ("Result consisted of more than one row", 1172),
+            ("The used SELECT statements have a different number of columns", 1222),
+            ("The user specified as a definer ('a'@'%') does not exist", 1449),
+            ("TRIGGER command denied to user 'a'@'%' for table 't'", 1142),
+            ("UPDATE command denied to user 'a'@'%' for column 'c' in table 't'", 1143),
         ] {
             assert_eq!(error_code("statement", e).0, code, "{}", e);
         }

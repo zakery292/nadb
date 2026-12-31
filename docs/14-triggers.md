@@ -1,6 +1,6 @@
 # 14. Triggers
 
-Status: being built for 0.1.4, in the steps of section 8. Done: steps 1 and 2. `CREATE TRIGGER` is still refused. Triggers only: no procedures, functions or events.
+Status: being built for 0.1.4, in the steps of section 8. Done: steps 1 to 3. Triggers run; `SIGNAL`, `FOLLOWS` and `PRECEDES` are still refused, and `nadb restore` does not make a dump's triggers yet. Triggers only: no procedures, functions or events.
 
 What is said of MySQL here was tried on 9.7.4 on 31 December 2026, unless it says "not tried".
 
@@ -54,7 +54,7 @@ For each row:
 4. The row is written, with its indexes and cascades.
 5. AFTER triggers run.
 
-So a BEFORE trigger can mend a NULL in a `NOT NULL` column. In BEFORE INSERT an id that is not made yet reads as 0, and a
+So a BEFORE trigger can mend a NULL in a `NOT NULL` column. If it is still NULL afterwards that is error 1048, with `IGNORE` and without strict mode too. In BEFORE INSERT an id that is not made yet reads as 0, and a
 generated column as its value from the row as sent.
 
 | Case | What happens (as MySQL) |
@@ -69,6 +69,18 @@ generated column as its value from the row as sent.
 | `TRUNCATE`, `DROP`, the copy an `ALTER` makes | No triggers. |
 | `LAST_INSERT_ID()`, rows affected | Of the statement only. Within a body `LAST_INSERT_ID()` is the body's own; none of it shows outside. |
 
+**Where nadb differs from MySQL on purpose:**
+
+- A NULL left in a `NOT NULL` column under `INSERT IGNORE`: MySQL gives a warning and ends the statement there, and the rows behind it are lost
+  without a word. nadb gives the error and writes nothing.
+- An id that a failed statement had drawn: MySQL leaves a gap, nadb uses it again.
+- `NEW.t > '9:00:00'` with a `TIME` column: MySQL compares these as text in a trigger (and as times elsewhere), nadb always as times.
+- A definer whose reads a row policy limits: the write is refused (1235). MySQL has no row policies.
+
+**Who writes.** `USER()`, `CONNECTION_ID()` and `LAST_INSERT_ID()` in a body are those of the connection that writes, `CURRENT_USER()` is the definer.
+A node sends these to the Peacekeeper only when they are asked for. If a body asks and they were not sent, the write is turned back before
+anything is written and sent once more with them; from then on that connection sends them with each write.
+
 **A statement that runs anew.** If a lock is in its way, or a row it read has changed meanwhile, nadb throws the statement's batch away
 and runs it from the start. The bodies run again with it. Nothing is left of the first run, since a body can only write to that batch.
 
@@ -76,8 +88,8 @@ and runs it from the start. The bodies run again with it. Nothing is left of the
 
 **The event loop.** It must not wait for a body. The common write is small: one row, whose trigger changes one other row by its primary key. A thread
 for each of those would cost more than the work. So a write with triggers begins on the loop under the limits that a small `UPDATE` has
-today: past a number of rows read, or where it would wait for the disk, it is given up and run from its start on the write thread. An
-`INSERT` of many rows into such a table goes to the thread at once. While a statement is there other writes wait, as they do for an
+today: past 512 rows read, those of the bodies counted, or where it would wait for the disk, it is given up and run from its start on the write thread. An
+`INSERT` of more than 16 rows into such a table goes to the thread at once. While a statement is there other writes wait, as they do for an
 `UPDATE` that searches. The way for rows prepared in parallel (`prepare_insert`) is closed to tables with triggers.
 
 **Two traps in today's code**, each with a test of its own:
@@ -113,7 +125,7 @@ today: past a number of rows read, or where it would wait for the disk, it is gi
 **Rights.** A new privilege `TRIGGER`, on a table, a database or all, for creating, dropping and seeing them. `ALL` includes it.
 The body runs with the rights of its definer, who also needs `TRIGGER` on the table. To name another account as the definer takes
 `CREATE USER`, as for a view. A definer that does not exist is a warning at `CREATE` and an error at every write (1449, as MySQL). The row policies that
-count in the body are the definer's.
+count in the body would be the definer's: until that is built, a body whose definer has any is refused at the write.
 
 **Dump and restore.** `mysqldump` from nadb writes the triggers, as from MySQL. `nadb restore` makes those of a dump after the rows of their
 table, so they do not run for the rows of the dump. One that nadb refuses is named in the report and the exit code is 1, as for all of them today.
@@ -141,7 +153,7 @@ fail on that entry, and the node ends with an error instead of running the write
 - `nadb backup verify` and `restore` of 0.1.3 refuse a backup with such an entry; nothing is written.
 - With the entry dropped, 0.1.3 runs as before.
 
-**Tried again the same day** with the real code (built with `--features triggers`), 0.1.3 started again 2 s after each end, as systemd does, and
+**Tried again the same day** with the real code (a trial build that let triggers be made), 0.1.3 started again 2 s after each end, as systemd does, and
 a client that writes without a pause:
 
 - As long as the newer node led, 0.1.3 followed and never ended. The newer node restarted: writes stood still for 1.3 s. Killed and started again at
@@ -180,7 +192,12 @@ Measured in two ways, before each merge:
 2. **A cluster of three**, both versions side by side: many small writes, and a load of large INSERTs. Only runs whose clusters started in the same
    mode are compared, since two starts of one version differ by more than what is looked for.
 
-With triggers the cost is told and not promised: writes with a `SET NEW`, and with one UPDATE of a parent row in the body, beside the same work sent by the client.
+   Step 3, three starts on a busy machine: INSERT +5 %, UPDATE +4 %, DELETE 0 %, 1000 rows in one INSERT +2 %. For an INSERT that is 0.2 millionths of a
+   second, of about 280 that the whole statement takes on one node. The cluster comparison is made before 0.1.4 goes out.
+
+With triggers the cost is told and not promised. One client, one node, INSERTs of one row a second: 3,580 without a trigger, 2,950 with a `SET NEW`,
+2,780 with one UPDATE of a parent row in the body, 1,200 when the client sends that UPDATE itself in a transaction. 10,000 rows in one INSERT: 42 ms without, 640 ms with
+the trigger that marks the parent.
 
 ## 7. Tests
 
@@ -206,10 +223,10 @@ Each can be merged by itself. Until its step is there, a trigger is refused at `
 1. ✅ **The language** (`crates/nadb-sql/src/trigger.rs`): parser and all checks at `CREATE`. A body with `;` and comments in it arrives whole when a driver sends it as one query. Nothing can be made yet.
 2. ✅ **Kept and guarded** (`crates/nadb-sql/src/triggers.rs`): catalog entry, feature bit, rights, `SHOW`, `DROP`, rename. Still closed. The bit is part of the consensus messages, so
    the simulator's seeds and `scripts/mutants.sh` run.
-3. **Change tracking**: BEFORE and AFTER for every kind of write, `SET NEW`, `IF`, `DECLARE`, `SELECT ... INTO`, `UPDATE` of another
-   table, several triggers for one time and event in the order they were made, chains, 1442, the way through the loop. Open for these from here on.
+3. ✅ **Change tracking** (`crates/nadb-sql/src/fire.rs`): BEFORE and AFTER for every kind of write, `SET NEW`, `IF`, `DECLARE`, `SELECT ... INTO`, `UPDATE` of another
+   table, several triggers for one time and event in the order they were made, chains, 1442, the way through the loop. `INSERT`, `REPLACE` and `DELETE` in a body run too. Open for all but `SIGNAL`, `FOLLOWS` and `PRECEDES`.
 4. **Restore, `mysqldump`, `nadb check`**, so that a database with such triggers moves over whole.
-5. **The rest of the list**: `INSERT`, `REPLACE` and `DELETE` in a body with their ids, `SIGNAL`, `FOLLOWS` and `PRECEDES`.
+5. **The rest of the list**: `SIGNAL`, `FOLLOWS` and `PRECEDES`.
 
 ## 9. Decided (31 December 2026)
 

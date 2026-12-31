@@ -25,6 +25,8 @@ use crate::catalog::*;
 use crate::adjust::At;
 use crate::eval::{arith, compare, eval, lit_value, Ctx};
 use crate::fullname::{called, shown};
+use crate::fire::Rows;
+use crate::parser::trigger::Event;
 use crate::exec::{default_value, index_entry, pk_bytes, remove_row, row_key, Batch, Layered, Outcome, Session};
 use crate::value::*;
 
@@ -1267,6 +1269,7 @@ fn session_value(name: &str, args: &[Expr], s: &Session) -> Option<Value> {
         ("last_insert_id", 0) => Some(Value::UInt(s.last_insert_id)),
         ("connection_id", 0) => Some(Value::UInt(s.connection_id)),
         // (The account, which may be of many hosts; and who is there.)
+        ("user" | "session_user" | "system_user", 0) if s.caller.is_some() => s.caller.clone().map(Value::Text),
         ("user" | "current_user" | "session_user" | "system_user", 0) => {
             let at = if name == "current_user" || s.from.is_empty() { &s.host } else { &s.from };
             Some(Value::Text(format!("{}@{}", if s.user.is_empty() { "root" } else { &s.user }, if at.is_empty() { "%" } else { at })))
@@ -5495,7 +5498,7 @@ fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f:
     Ok(())
 }
 
-fn truthy(v: &Value) -> bool {
+pub(crate) fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Int(i) => *i != 0,
@@ -6570,6 +6573,56 @@ fn bind_recursive(q: &Select, own: &str, names: Option<&[String]>, cat: &Catalog
     Ok((out, any))
 }
 
+/// A value of a row further out (or of a trigger's row, fire.rs) as an
+/// expression that goes on as the column it is of. `several`: it stands in an
+/// expression whose arguments decide a type together; `moment`: the moment a
+/// TIMESTAMP is, with so many digits.
+pub(crate) fn of_outer(v: &Value, mode: Option<TextMode>, kind: Option<Kind>, several: bool, greatest: bool, moment: &dyn Fn(u8) -> Option<Expr>) -> Expr {
+    // (Its collation decides inside too.)
+    let lit = match mode {
+        // (A column's collation, not an explicit COLLATE: P192.)
+        Some(m) if matches!(v, Value::Text(_)) => Expr::Func(crate::eval::OF_COLLATION.into(), vec![value_lit(v), Expr::Lit(Lit::Str(m.collation().into())), Expr::Lit(Lit::Bool(true))]),
+        _ => value_lit(v),
+    };
+    // Its type too: a date stays a date (+ 0, comparisons), an ENUM
+    // keeps its members' numbers.
+    if v.is_null() {
+        // (Beside a number too: IFNULL(o.s, 0) is a text.)
+        return kind.filter(|_| several).and_then(|k| whole::null_of(&k)).unwrap_or(lit);
+    }
+    // A binary string compares as bytes (its literal, 0x..., would not).
+    if matches!(v, Value::Bytes(_)) {
+        return Expr::Cast { e: Box::new(lit), ty: "binary".into() };
+    }
+    match kind {
+        Some(Kind::Json) if greatest => Expr::Cast { e: Box::new(lit), ty: "json".into() },
+        Some(Kind::Date) => Expr::Func(crate::eval::AS_COLUMN.into(), vec![Expr::Cast { e: Box::new(lit), ty: "date".into() }]),
+        // (A TIMESTAMP of the later of two equal hours: zone::sought.)
+        Some(Kind::DateTime { fsp }) => moment(fsp).unwrap_or_else(|| {
+            let x = Expr::Cast { e: Box::new(lit), ty: format!("datetime({})", fsp) };
+            Expr::Func(crate::eval::AS_COLUMN.into(), vec![x])
+        }),
+        // (Leader, after d9a81b0: (SELECT b.t < '5:0:0') read the
+        // text as a text, not as a time as next to the column.)
+        Some(Kind::Time { fsp }) => Expr::Func(crate::eval::AS_COLUMN.into(), vec![Expr::Cast { e: Box::new(lit), ty: format!("time({})", fsp) }]),
+        Some(Kind::Text { members: Some(m), .. }) => Expr::Func(
+            crate::eval::OF_MEMBERS.into(),
+            [lit, Expr::Lit(Lit::Str(if m.set { "set" } else { "enum" }.into()))].into_iter().chain(m.names.iter().map(|x| Expr::Lit(Lit::Str(x.clone())))).collect(),
+        ),
+        _ if several && matches!(lit, Expr::Lit(Lit::Num(_)) | Expr::Unary(..)) => Expr::Func(crate::eval::OF_ROW.into(), vec![lit]),
+        _ => lit,
+    }
+}
+
+/// The value of an expression that reads no row but those of its subqueries,
+/// as one of `kind` takes it.
+pub(crate) fn value_of(e: &Expr, kind: Option<&Kind>, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<Value, String> {
+    let e = kind.map_or_else(|| e.clone(), |k| into_kind(e, k, &Sources::default()));
+    let sel = Select { items: vec![SelItem::Expr(e, None)], ..Select::nothing() };
+    Ok(select(&sel, cat, rd, ctx, s)?.rows.pop().and_then(|mut r| r.pop()).unwrap_or(Value::Null))
+}
+
+
 /// `sel` with every column its own tables do not have replaced by the outer
 /// row's value; true if any was (a correlated subquery).
 fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&str>, &str) -> Option<Value>, modes: &crate::eval::Modes) -> Result<(Select, bool), String> {
@@ -6589,44 +6642,8 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
             }
             let v = outer(q, n)?;
             correlated = true;
-            // (Its collation decides inside too.)
-            let named = match (&v, modes.0.as_ref().and_then(|f| f(q, n))) {
-                (Value::Text(_), Some(m)) => Some(m.collation()),
-                _ => None,
-            };
-            let lit = match named {
-                // (A column's collation, not an explicit COLLATE: P192.)
-                Some(c) => Expr::Func(crate::eval::OF_COLLATION.into(), vec![value_lit(&v), Expr::Lit(Lit::Str(c.into())), Expr::Lit(Lit::Bool(true))]),
-                None => value_lit(&v),
-            };
-            // Its type too: a date stays a date (+ 0, comparisons), an ENUM
-            // keeps its members' numbers.
-            if v.is_null() {
-                // (Beside a number too: IFNULL(o.s, 0) is a text.)
-                return Some(modes.1.as_ref().filter(|_| several).and_then(|f| f(q, n)).and_then(|k| whole::null_of(&k)).unwrap_or(lit));
-            }
-            // A binary string compares as bytes (its literal, 0x..., would not).
-            if matches!(v, Value::Bytes(_)) {
-                return Some(Expr::Cast { e: Box::new(lit), ty: "binary".into() });
-            }
-            Some(match modes.1.as_ref().and_then(|f| f(q, n)) {
-                Some(Kind::Json) if greatest => Expr::Cast { e: Box::new(lit), ty: "json".into() },
-                Some(Kind::Date) => Expr::Func(crate::eval::AS_COLUMN.into(), vec![Expr::Cast { e: Box::new(lit), ty: "date".into() }]),
-                // (A TIMESTAMP of the later of two equal hours: zone::sought.)
-                Some(Kind::DateTime { fsp }) => crate::zone::moment_lit(q, n, fsp, outer).unwrap_or_else(|| {
-                    let x = Expr::Cast { e: Box::new(lit), ty: format!("datetime({})", fsp) };
-                    Expr::Func(crate::eval::AS_COLUMN.into(), vec![x])
-                }),
-                // (Leader, after d9a81b0: (SELECT b.t < '5:0:0') read the
-                // text as a text, not as a time as next to the column.)
-                Some(Kind::Time { fsp }) => Expr::Func(crate::eval::AS_COLUMN.into(), vec![Expr::Cast { e: Box::new(lit), ty: format!("time({})", fsp) }]),
-                Some(Kind::Text { members: Some(m), .. }) => Expr::Func(
-                    crate::eval::OF_MEMBERS.into(),
-                    [lit, Expr::Lit(Lit::Str(if m.set { "set" } else { "enum" }.into()))].into_iter().chain(m.names.iter().map(|x| Expr::Lit(Lit::Str(x.clone())))).collect(),
-                ),
-                _ if several && matches!(lit, Expr::Lit(Lit::Num(_)) | Expr::Unary(..)) => Expr::Func(crate::eval::OF_ROW.into(), vec![lit]),
-                _ => lit,
-            })
+            let (mode, kind) = (modes.0.as_ref().and_then(|f| f(q, n)), modes.1.as_ref().and_then(|f| f(q, n)));
+            Some(of_outer(&v, mode, kind, several, greatest, &|fsp| crate::zone::moment_lit(q, n, fsp, outer)))
         })
     };
     let mut b = sel.clone();
@@ -9547,9 +9564,6 @@ fn update_here(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Se
         return crate::checks::with_view_checks(cat, checks, || update(&u, cat, rd, ctx, s));
     }
     crate::views::refuse_write(std::iter::once(&u.table).chain(u.joins.iter().map(|j| &j.table)), "UPDATE", cat, s)?;
-    if !cat.triggers.is_empty() {
-        refuse_triggers(&u.table, &u.joins, cat, s)?;
-    }
     let runner = subquery_runner(cat, rd, s);
     let marked;
     let u = if u.filter.as_ref().is_some_and(has_subquery) {
@@ -9561,16 +9575,8 @@ fn update_here(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Se
     crate::eval::with_subqueries(&runner, || update_inner(u, cat, rd, ctx, s))
 }
 
-/// (Of a table that is only read too: none of this is left once they run.)
-#[cold]
-#[inline(never)]
-fn refuse_triggers(t: &TableRef, joins: &[Join], cat: &Catalog, s: &Session) -> Result<(), String> {
-    let named: Vec<String> = std::iter::once(t).chain(joins.iter().map(|j| &j.table)).map(|t| format!("{}.{}", t.db.as_deref().unwrap_or(&s.database), t.name)).filter(|n| !cat.temporary.contains_key(n)).collect();
-    crate::triggers::refuse(&named, cat)
-}
-
 fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
-    let mut w = Rewrites { cat, rd, s, batch: Batch::default(), out: Outcome::default(), ai: Vec::new(), ignore: u.ignore };
+    let mut w = Rewrites { cat, rd, s, batch: Batch::default(), out: Outcome::default(), ai: Vec::new(), ignore: u.ignore, fires: None };
     if !u.joins.is_empty() || u.table.sub.is_some() {
         return update_joined(u, &mut w, ctx).map(|()| w.finish());
     }
@@ -9610,7 +9616,7 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
                 }
                 t.column(n).map(|i| vals[i].clone())
             };
-            let v = assigned(&t, *ci, e, &look, ctx, s, At { row: n + 1, ignore: u.ignore, insert: false, single: false })?;
+            let v = assigned(&t, *ci, e, &look, ctx, s, At { row: n + 1, ignore: u.ignore, insert: false, single: false, mend: crate::fire::mends(&t, cat) })?;
             vals[*ci] = v;
         }
         ctx.writes.row = n + 1;
@@ -9673,6 +9679,8 @@ struct Rewrites<'a> {
     /// Largest value given to an AUTO_INCREMENT column, by table id.
     ai: Vec<(u32, u64)>,
     ignore: bool,
+    /// The triggers of the table (its id) last written to.
+    fires: Option<(u32, Option<crate::fire::Fires>)>,
 }
 
 impl Rewrites<'_> {
@@ -9692,6 +9700,18 @@ impl Rewrites<'_> {
                 vals = v;
             }
         }
+        if !self.cat.triggers.is_empty() && self.fires.as_ref().is_none_or(|(id, _)| *id != t.id) {
+            self.fires = Some((t.id, crate::fire::Fires::of(t, &[Event::Update], self.cat, self.s)?));
+        }
+        let (fires, row) = (self.fires.as_ref().and_then(|f| f.1.as_ref()), ctx.writes.row.max(1));
+        let all;
+        let set = match fires {
+            None => set,
+            Some(f) => {
+                all = f.before_update(&old, &mut vals, set, row, self.rd, &mut self.batch, ctx)?;
+                &all
+            }
+        };
         let gate = policy::Gate::new(t, policy::Use::Updated, self.cat, self.s)?;
         let (cat, checked) = (self.cat, !self.s.no_fk_checks);
         let written = crate::adjust::attempt(self.ignore, self.rd, &mut self.batch, ctx, |rd, batch, ctx| {
@@ -9708,7 +9728,13 @@ impl Rewrites<'_> {
             }
             Ok(written)
         })?;
-        let Some(vals) = written.flatten() else { return Ok(()) };
+        let Some(written) = written else { return Ok(()) };
+        if let Some(f) = fires {
+            // (For a row that stays as it is too.)
+            let mut new = written.clone().unwrap_or_else(|| old.clone());
+            f.run(Event::Update, false, &mut Rows { old: Some(&old), new: Some(&mut new), set: Vec::new() }, row, self.rd, &mut self.batch, ctx)?;
+        }
+        let Some(vals) = written else { return Ok(()) };
         if let Some(i) = t.auto_inc_column().and_then(|ai| vals[ai].as_i128()).filter(|&i| i > 0) {
             match self.ai.iter_mut().find(|(id, _)| *id == t.id) {
                 Some((_, max)) => *max = (*max).max(i as u64),
@@ -9944,7 +9970,7 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             let mut work = work.unwrap_or_else(|| row.clone());
             for (si, ci, e) in sets.iter().filter(|x| sources[x.0].def.columns[x.1].generated.is_none()) {
                 if found.iter().zip(&fresh).any(|(f, new)| f.si == *si && new.is_some()) {
-                    let v = assigned(&sources[*si].def, *ci, e, &|q, n| lookup(&sources, &work, q, n), &mut c2, s, At { row: n, ignore: u.ignore, insert: false, single: false })?;
+                    let v = assigned(&sources[*si].def, *ci, e, &|q, n| lookup(&sources, &work, q, n), &mut c2, s, At { row: n, ignore: u.ignore, insert: false, single: false, mend: crate::fire::mends(&sources[*si].def, cat) })?;
                     let r = work[*si].as_mut().unwrap().own();
                     r[*ci] = v;
                     if let Some((_, h)) = crate::zone::seconds_in(&sources[*si].def).iter().find(|(c, _)| c == ci) {
@@ -10020,9 +10046,10 @@ fn delete_joined(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         let next = found.iter().position(|f| !is_parent(f)).unwrap_or(0);
         let f = found.remove(next);
         let read = &sources[f.si].def;
+        let fires = if cat.triggers.is_empty() { None } else { crate::fire::Fires::of(&whole[&f.si], &[Event::Delete], cat, s)? };
         for (pk, vals, _) in f.rows {
             let vals = crate::zone::mark(read, vals, &[]);
-            out.affected += delete_row(cat, &whole[&f.si], &pk, &vals, rd, &mut batch, ctx, s, d.ignore)?;
+            out.affected += delete_row(cat, &whole[&f.si], fires.as_ref(), &pk, &vals, rd, &mut batch, ctx, s, d.ignore)?;
         }
     }
     Ok((batch, out))
@@ -10191,9 +10218,6 @@ pub fn delete(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Ses
         return delete(&d, cat, rd, ctx, s);
     }
     crate::views::refuse_write(std::iter::once(&d.table).chain(d.joins.iter().map(|j| &j.table)), "DELETE", cat, s)?;
-    if !cat.triggers.is_empty() {
-        refuse_triggers(&d.table, &d.joins, cat, s)?;
-    }
     let runner = subquery_runner(cat, rd, s);
     let marked;
     let d = if d.filter.as_ref().is_some_and(has_subquery) {
@@ -10208,10 +10232,14 @@ pub fn delete(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Ses
 /// Delete one row unless it is gone already (a cascade from an earlier row
 /// of this statement); how many went.
 #[allow(clippy::too_many_arguments)]
-fn delete_row(cat: &Catalog, t: &TableDef, pk: &[u8], vals: &[Value], rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx, s: &Session, ignore: bool) -> Result<u64, String> {
+fn delete_row(cat: &Catalog, t: &TableDef, fires: Option<&crate::fire::Fires>, pk: &[u8], vals: &[Value], rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx, s: &Session, ignore: bool) -> Result<u64, String> {
     let rk = row_key(t, pk);
     if (Layered { base: rd, batch }).get(&rk).is_none() {
         return Ok(0);
+    }
+    let mut seen = Rows { old: Some(vals), new: None, set: Vec::new() };
+    if let Some(f) = fires {
+        f.run(Event::Delete, true, &mut seen, 1, rd, batch, ctx)?;
     }
     let gone = crate::adjust::attempt(ignore, rd, batch, ctx, |rd, batch, ctx| {
         if !s.no_fk_checks {
@@ -10219,6 +10247,9 @@ fn delete_row(cat: &Catalog, t: &TableDef, pk: &[u8], vals: &[Value], rd: &dyn R
         }
         remove_row(t, &rk, rd, batch)
     })?;
+    if let Some(f) = fires.filter(|_| gone.is_some()) {
+        f.run(Event::Delete, false, &mut seen, 1, rd, batch, ctx)?;
+    }
     Ok(gone.is_some() as u64)
 }
 
@@ -10230,8 +10261,9 @@ fn delete_inner(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     let t = crate::zone::without_seconds(&policy::whole(cat, &t));
     let mut batch = Batch::default();
     let mut out = Outcome::default();
+    let fires = if cat.triggers.is_empty() { None } else { crate::fire::Fires::of(&t, &[Event::Delete], cat, s)? };
     for (pk, vals) in rows {
-        out.affected += delete_row(cat, &t, &pk, &vals, rd, &mut batch, ctx, s, d.ignore)?;
+        out.affected += delete_row(cat, &t, fires.as_ref(), &pk, &vals, rd, &mut batch, ctx, s, d.ignore)?;
     }
     Ok((batch, out))
 }

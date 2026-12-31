@@ -55,11 +55,18 @@ pub(crate) struct At {
     /// An INSERT of one row of VALUES: without STRICT its NULL for a NOT
     /// NULL column is still 1048, where more rows take the implicit value.
     pub single: bool,
+    /// A BEFORE trigger is still to see it: NULL stays NULL, and is an error
+    /// if it is still there afterwards, with IGNORE too. (MySQL then ends the
+    /// statement at that row with a warning, without the rows behind it.)
+    pub mend: bool,
 }
 
 /// `v` as column `c` holds it: as IGNORE has it, or without STRICT (a
 /// dump sets SQL_MODE='NO_AUTO_VALUE_ON_ZERO'), or strictly.
 pub(crate) fn written(v: Value, c: &ColDef, at: At, ctx: &mut Ctx, s: &Session) -> Result<Value, String> {
+    if at.mend && v.is_null() {
+        return Ok(v);
+    }
     if !at.ignore && !s.lax {
         return strict(v, c, at.row, ctx, s);
     }
@@ -105,7 +112,7 @@ pub(crate) fn strict(v: Value, c: &ColDef, row: usize, ctx: &mut Ctx, s: &Sessio
 /// with MySQL's warning (P361, P362, P366).
 pub(crate) fn generated(v: Value, c: &ColDef, row: usize, w: crate::eval::Writes, ctx: &mut Ctx) -> Result<Value, String> {
     let s = Session { lax: w.lax, modes: w.modes, ..Session::default() };
-    let at = At { row, ignore: w.ignore, insert: w.insert, single: w.single };
+    let at = At { row, ignore: w.ignore, insert: w.insert, single: w.single, mend: false };
     written(v, c, at, ctx, &s).map_err(|e| match e.strip_prefix(&format!("column {}: ", c.name)) {
         Some(e) => crate::value::generated_error(&c.name, e.to_string()),
         None => e,

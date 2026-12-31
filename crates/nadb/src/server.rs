@@ -2027,8 +2027,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let mut seen = crate::rowlocks::Ranges::default();
                 // A panic in a statement fails that statement, not the loop
                 // (review of 56dc6bc: an overflow in SUBSTRING killed a thread).
-                let trial = r.back.is_none() && matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) && !looked(true, || nadb_sql::query::is_point_write(&r.stmt, cat, &session));
-                let most = if trial && tried_here(&r.stmt, cat, &r.opts, &session) { TRIAL_ROWS } else { usize::MAX };
+                // (What a trigger's body reads is known only when it runs.)
+                let fires = r.back.is_none() && nadb_sql::triggers::sets_off(&r.stmt, cat, &session);
+                let trial = r.back.is_none() && (fires || matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) && !looked(true, || nadb_sql::query::is_point_write(&r.stmt, cat, &session)));
+                let most = if fires || trial && tried_here(&r.stmt, cat, &r.opts, &session) { TRIAL_ROWS } else { usize::MAX };
                 // Nor may it wait for the disk here: with all others the
                 // heartbeats would wait too, and the messages of the peers.
                 let here = r.back.is_none() && !r.opts.on_disk && matches!(r.stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_));
@@ -2055,7 +2057,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         done
                     }
                     // (Rows of its own: INSERT ... SELECT went to a write thread.)
-                    Stmt::Insert(ins) if ins.select.is_none() => {
+                    Stmt::Insert(ins) if ins.select.is_none() && !fires => {
                         let mut res = Ok(false);
                         while r.next_row < ins.rows.len() {
                             // Small chunks: the 5 ms budget is checked between them, and
@@ -3533,6 +3535,7 @@ impl Asker {
                 } else if let Some(node) = t.strip_prefix("via:").and_then(|t| t.parse::<NodeId>().ok()) {
                     // From a node's own MySQL port, which counts what
                     // it sends its client itself.
+                    tx.port = true;
                     self.route.store(if node == self.home.me { 2 } else { 1 }, Ordering::Relaxed);
                 } else if let Some(k) = t.strip_prefix("k:").and_then(|t| u64::from_str_radix(t, 16).ok()) {
                     key = Some(k);
@@ -3619,6 +3622,9 @@ impl Asker {
                 Some(st) => Ok(Some(st)),
                 None => nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string()),
             };
+            if let Ok(Some(st)) = &stmt {
+                tx.maker(st);
+            }
             if let (Ok(Some(st)), true) = (&stmt, tx.acts.is_some() && tx.temp().is_none()) {
                 let now = match &*self.home.shared.lock().unwrap_or_else(|p| p.into_inner()) {
                     (g, Some(c)) => Some((*g, c.clone())),
@@ -4331,6 +4337,8 @@ fn without_disk<T>(work: impl FnOnce() -> T) -> Option<T> {
 /// reads more goes to a thread: another write may take its row meanwhile, and
 /// then it looks again (32 workers of a queue: P273).
 const TRIAL_ROWS: usize = 512;
+/// Rows of an INSERT that sets off triggers, here: each runs its bodies.
+const FIRED_ROWS: usize = 16;
 
 fn tried_here(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> bool {
     !opts.long && opts.temp().is_none() && looked(false, || nadb_sql::query::is_plain_write(st, cat, session))
@@ -4437,6 +4445,9 @@ fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> b
     if opts.on_disk && matches!(st, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) {
         return true;
     }
+    if nadb_sql::triggers::sets_off(st, cat, session) && (opts.long || matches!(st, Stmt::Insert(i) if i.rows.len() > FIRED_ROWS)) {
+        return true;
+    }
     looks && !looked(true, || nadb_sql::query::is_point_write(st, cat, session)) && !tried_here(st, cat, opts, session)
 }
 
@@ -4456,7 +4467,11 @@ impl Reader for StoreReader<'_> {
         self.store.get(key, self.at).ok().flatten().map(|(_, v)| v)
     }
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        self.store.scan(start, Some(end), self.at, limit).unwrap_or_default().into_iter().map(|(k, _, v)| (k, v)).collect()
+        let found: Vec<_> = self.store.scan(start, Some(end), self.at, limit).unwrap_or_default().into_iter().map(|(k, _, v)| (k, v)).collect();
+        // (A view counts what it reads; this did not, and a trigger's body
+        // read a whole table on the loop.)
+        nadb_store::cpu::rows(found.len() + 1);
+        found
     }
     fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
         self.store.view(self.at).map(|v| ViewReader(v).scan_page(start, end, limit, back)).unwrap_or_default()
@@ -4664,6 +4679,8 @@ pub(crate) struct SqlOpts {
     /// `tx` begins here, if it has not yet.
     begin: Option<Isolation>,
     nofk: bool,
+    /// From a node's MySQL port.
+    port: bool,
     /// Sent with a statement that asks for them.
     who: Option<Box<Session>>,
     /// The connection it came on.
@@ -4858,11 +4875,22 @@ impl SqlOpts {
         self.at.filter(|at| *at < tables_at).map(|_| format!("{{\"ok\":false,\"error\":\"{}\",\"index\":{}}}", MOVED, tables_at))
     }
 
+    /// A trigger or view is of the account it is made as, whatever way it
+    /// came. (It was root's: its body ran with all rights.)
+    fn maker(&mut self, st: &Stmt) {
+        if let (Stmt::CreateTrigger(_) | Stmt::CreateView(_), Some(((u, h), _))) = (st, self.acts.as_deref()) {
+            let who = self.who.get_or_insert_default();
+            (who.user, who.host) = (u.clone(), h.clone());
+        }
+    }
+
     fn session(&self, db: &str) -> Session {
         let who = self.who.as_deref().cloned().unwrap_or_default();
         // (An account's right to DROP is asked of a DROP.)
         let anew = if self.acts.is_some() { (false, false) } else { who.anew };
-        Session { database: db.to_string(), no_fk_checks: self.nofk, anew, ..who }
+        // (`via`: from a MySQL port, whose connections have a number.)
+        let untold = self.port && who.connection_id == 0;
+        Session { database: db.to_string(), no_fk_checks: self.nofk, anew, untold, ..who }
     }
 }
 
@@ -6001,6 +6029,48 @@ mod count_tests {
         let vr = crate::overlay::Watched { base: &store, seen: Default::default() };
         let (batch, done) = nadb_sql::ddl::sweep(&TxReader { base: &vr, batch: &none, reserved: &reserved, log: None });
         assert!(store.0.get() && done.affected == 1 && batch.changes.len() == 1, "it was not asked to stop");
+    }
+
+    #[test]
+    fn whose_a_trigger_is_and_who_writes() {
+        let st = |sql: &str| nadb_sql::parse_script(sql).unwrap().remove(0).stmt;
+        for sql in ["CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW DELETE FROM u", "CREATE VIEW v AS SELECT 1"] {
+            let mut o = SqlOpts { acts: Some(Box::new((("ann".into(), "10.%".into()), String::new()))), ..Default::default() };
+            o.maker(&st(sql));
+            let s = o.session("d");
+            assert_eq!((s.user.as_str(), s.host.as_str()), ("ann", "10.%"), "{}", sql);
+        }
+        // A write from a MySQL port that says nothing of its connection is
+        // told apart; one from elsewhere has nothing more to say.
+        let mut o = SqlOpts { port: true, ..Default::default() };
+        assert!(o.session("d").untold && !SqlOpts::default().session("d").untold);
+        o.who.get_or_insert_default().connection_id = 7;
+        assert!(!o.session("d").untold);
+    }
+
+    /// However a statement reads on the loop, it is given up at so many rows
+    /// (a trigger's body that scanned by pages held the loop for 40 s).
+    #[test]
+    fn every_way_to_read_is_counted_on_the_loop() {
+        let dir = std::env::temp_dir().join(format!("nadb-counted-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::open(&dir, crate::order::options()).unwrap();
+        (0..2000u32).for_each(|i| store.write(i.to_be_bytes().to_vec(), 1, Some(vec![1])));
+        store.set_applied(1);
+        let rd = StoreReader { store: &store, at: 1 };
+        let (from, to) = (vec![0], vec![255]);
+        let ways: [(&str, &dyn Fn()); 4] = [
+            ("scan", &|| drop(rd.scan(&from, &to, 1000))),
+            ("scan_page", &|| drop(rd.scan_page(&from, &to, 1000, false))),
+            ("backwards", &|| drop(rd.scan_page(&from, &to, 1000, true))),
+            ("visit", &|| rd.visit(&from, &to, &mut |_, _| true)),
+        ];
+        for (name, way) in ways {
+            let given_up = |most| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_store::cpu::within(most, way))).is_err();
+            assert!(given_up(TRIAL_ROWS) && !given_up(100_000), "{}", name);
+        }
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A statement that would wait for the disk on the loop runs on a thread,

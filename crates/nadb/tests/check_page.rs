@@ -126,7 +126,7 @@ fn from_drop_to_report() {
     use std::os::unix::fs::PermissionsExt;
     let mut p = Page::open("run");
     p.enter();
-    let dump = "CREATE DATABASE shop;\nUSE shop;\nCREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(5));\nINSERT INTO t VALUES (1,'a'),(2,'b'),(3,'c');\nINSERT INTO t VALUES (4,'<script>alert(1)</script>');\nCREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.v = 'x';\n";
+    let dump = "CREATE DATABASE shop;\nUSE shop;\nCREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(5));\nINSERT INTO t VALUES (1,'a'),(2,'b'),(3,'c');\nINSERT INTO t VALUES (4,'<script>alert(1)</script>');\nCREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.v = @x;\n";
     assert_eq!(p.ask("PUT /file?path=my%20shop.sql", dump.as_bytes()).0, 200);
     assert_eq!(p.ask("PUT /file?path=app%2Fdb%2Fa.js", b"q('SELECT v FROM t WHERE id = ' + id);\nq(`SELECT * FROM ${x}`);\nq('SELECT v FROM t')").0, 200);
     let kept = files_in(&p.dir);
