@@ -133,7 +133,7 @@ machine for each node, one is not measured yet. No election in any run.
 mysqldump -h HOST -P PORT -u USER -p --single-transaction --databases a b > out.sql
 ```
 
-This is a dump of one moment, taken while others write, and MySQL 8.0 and nadb
+This is a dump of one moment, taken while others write, and MySQL and nadb
 both load it. `scripts/dump-drill.sh` proves it: same rows of every type, in
 MySQL too when it is given one.
 

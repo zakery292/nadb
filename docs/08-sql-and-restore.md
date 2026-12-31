@@ -295,7 +295,7 @@ since: doc 10.
     rows they meet.
 - **Joins in brackets** (`a LEFT JOIN (b JOIN c ON ...) ON ...`) join as one:
   when no combination of the group matches, all its tables are NULL. Checked
-  against MySQL 8.0 with 30,000 random join trees, no difference.
+  against MySQL with random join trees (`compare.js`, parts `joins`, `jointypes` and `nesting`), no difference.
 - **Nesting limits.** Parsing and running a statement recurse, and a stack
   that overflows ends the process, so depth is bounded: 200 levels of
   brackets, functions, subqueries and prefix operators (a subquery in

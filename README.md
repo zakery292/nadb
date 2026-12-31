@@ -16,7 +16,7 @@ fails 62 of its statements too: 26 are SQLite's own SQL, and 36 join more than 6
 [listed](compat/public-suite-known.json) and not counted as wrong.
 Run it yourself: `scripts/public-suite.sh PORT`. How to repeat every test of ours: [doc 18](docs/18-repeat-the-tests.md).
 
-Sequelize's [paired MySQL 9.7.4 integration comparison](docs/sequelize-v6-integration.md) lists the passing, failing, skipped, and hook-blocked tests. The badge above shows the last nightly run.
+Sequelize's [paired MySQL integration comparison](docs/sequelize-v6-integration.md) lists the passing, failing, skipped, and hook-blocked tests. The badge above shows the last nightly run.
 
 ## 1. Can I drop it in and replace MySQL?
 
@@ -134,7 +134,7 @@ Please do. A fault that you can show helps more than praise.
   so that you can kill, stop, cut off or empty one. `scripts/local-cluster.sh` starts three on one machine.
 - **What counts most:** a confirmed write that is gone; an old answer after a new one; rows too many or too few, above all in an
   `UPDATE` or `DELETE`; somebody who reads or writes what they have no right to; a node that takes damaged files for good ones.
-  Then: standing still when it should go on, a crash, another answer than MySQL 9.7.4.
+  Then: standing still when it should go on, a crash, another answer than MySQL.
 - **What it promises:** `default` survives one failure, `instant` a power cut of all nodes, `fast` nothing (docs/02). With several
   failures at once say which level you wrote with.
 - **What is known** is in "Known faults" above and, with proof on both servers, in [compat/receipts](compat/receipts/README.md).
