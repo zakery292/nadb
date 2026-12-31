@@ -105,6 +105,8 @@ today: past a number of rows read, or where it would wait for the disk, it is gi
   transaction that used the table before the change does not commit (1213), as after an `ALTER`.
 - `DROP TABLE` and `DROP DATABASE` take the triggers along. `RENAME TABLE` keeps them; into another database it is refused (1435).
 - Dropping or renaming a column that a body uses is allowed. The next write that runs the body fails with 1054, as in MySQL.
+- None can be made on a table of `nadb_system` (1465, as on MySQL's system tables).
+- `SHOW TRIGGERS FROM` a database one has no right to is 1044, as in MySQL (nadb gave an empty list before).
 - `SHOW TRIGGERS`, `SHOW CREATE TRIGGER` and `information_schema.TRIGGERS` show them (the last is empty today).
 - MySQL asks for `SUPER` or `log_bin_trust_function_creators` to make a trigger while its binary log is on. nadb does not: its log holds rows.
 
@@ -160,6 +162,10 @@ What follows from it:
 
 `nadb upgrade` needs no change: while it runs not all nodes are on 0.1.4, so there can be no trigger yet.
 
+That an account has everything at a level but `TRIGGER` is kept as a mark, `NO TRIGGER`, in its row of `grants`. A node of 0.1.3 that leads and rewrites
+that row (a `GRANT` or `REVOKE` for the same account and level) drops the mark, and the account has `TRIGGER` there again: give and take such rights
+when all nodes are on 0.1.4.
+
 ## 6. Cost without triggers
 
 The target is none that can be measured. The catalog gets one list that is empty. Whether it is empty is asked once for each statement,
@@ -212,6 +218,8 @@ Each can be merged by itself. Until its step is there, a trigger is refused at `
 3. `nadb restore --into-existing` into a table with triggers is refused and names the table: MySQL's client would run them for each row, and rows and
    checksums would not match the dump.
 4. Accounts from before 0.1.4 that hold `ALL` at a level get `TRIGGER` there, nobody else. What `SHOW GRANTS` says of them does not change.
+   Who could give `ALL` before still can. If they do not hold `TRIGGER` themselves, what they give is without it, and it is not given by a later version
+   either. `GRANT TRIGGER` by its name still takes holding it. `REVOKE ALL` takes `TRIGGER` too, whoever says it.
 5. A dump whose definer does not exist here: the account that restores becomes the definer, and the report says so for each trigger. **The body then
    has that account's rights, whoever writes to the table.** Where that is too much, make the account first, or make the trigger again with another definer.
 6. A cascade from a write in a body that reaches a table the outer statement uses is refused with 1442 (MySQL lets it through): only when it really

@@ -552,6 +552,10 @@ impl CreateTrigger {
         if table.split_once('.').map(|x| x.0) != Some(db) {
             return Err("Trigger in wrong schema".into());
         }
+        // (A write to them that sets something off is no GRANT any more.)
+        if table.split('.').next() == Some(crate::acl::SYSTEM_DB) {
+            return Err("Triggers can not be created on system tables".into());
+        }
         if cat.temporary.contains_key(&table) {
             return Err(format!("Trigger's '{}' is view or temporary table", table.rsplit('.').next().unwrap_or(&table)));
         }

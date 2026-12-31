@@ -125,6 +125,14 @@ fn nothing_is_written_past_one() {
     d.ok("UPDATE u SET a = 7");
 }
 
+/// (MySQL: 1465. After one on `grants` every GRANT failed.)
+#[test]
+fn none_on_a_system_table() {
+    let d = db();
+    d.ok("CREATE TABLE nadb_system.t (user VARCHAR(80) PRIMARY KEY)");
+    assert_eq!(d.err("CREATE TRIGGER nadb_system.g AFTER INSERT ON nadb_system.t FOR EACH ROW UPDATE app.u SET a = 1"), "Triggers can not be created on system tables");
+}
+
 #[test]
 fn who_may_make_and_see_them() {
     use crate::access::check;

@@ -138,6 +138,13 @@ impl Plan<'_> {
         Ok(())
     }
 
+    /// Those of `privs` to answer for. Who could give ALL before there was
+    /// TRIGGER still can: without it, if they do not have it.
+    fn own(&self, all: bool, privs: &[String], db: &str, tbl: Option<&str>) -> Vec<String> {
+        let without = all && !self.me.allows(acl::TRIGGER, db, tbl);
+        privs.iter().filter(|p| !(without && *p == acl::TRIGGER)).cloned().collect()
+    }
+
     fn put_grant(w: &Who, db: &str, tbl: &str, privs: &[String]) -> String {
         if privs.is_empty() {
             return format!("DELETE FROM grants WHERE {} AND db = {} AND tbl = {}", of(w), lit(db), lit(tbl));
@@ -228,9 +235,10 @@ impl Plan<'_> {
                 self.admin("CREATE USER, DROP ROLE")?;
                 self.drop_all("DROP ROLE", roles, *if_exists, &mut out)?;
             }
-            UserStmt::Grant { privs, cols, db, tbl, users } => {
+            UserStmt::Grant { all, privs, cols, db, tbl, users } => {
                 let db = self.level(db)?;
                 let t = (tbl != "*").then_some(tbl.as_str());
+                let privs = &self.own(*all, privs, &db, t);
                 self.may_give(privs, cols, &db, t)?;
                 if users.iter().any(|w| !self.exists(w)) {
                     return no(1410, "You are not allowed to create a user with GRANT");
@@ -258,7 +266,7 @@ impl Plan<'_> {
                     }
                 }
             }
-            UserStmt::Revoke { privs, cols, db, tbl, users } => {
+            UserStmt::Revoke { all, privs, cols, db, tbl, users } => {
                 if db.as_deref() == Some("\u{0}all") {
                     self.admin("CREATE USER")?;
                     if users.iter().any(|w| !self.exists(w)) {
@@ -272,7 +280,8 @@ impl Plan<'_> {
                 }
                 let db = self.level(db)?;
                 let t = (tbl != "*").then_some(tbl.as_str());
-                self.may_give(privs, cols, &db, t)?;
+                // (What is taken is all of it: nobody gets anything by that.)
+                self.may_give(&self.own(*all, privs, &db, t), cols, &db, t)?;
                 for w in users {
                     self.revoke(w, privs, cols, &db, tbl, &mut out)?;
                 }
@@ -824,6 +833,53 @@ mod tests {
         ] {
             assert_eq!(plan(who, sql).err().unwrap_or(0), want, "{}: {}", who, sql);
         }
+    }
+
+    /// Who could give ALL before there was TRIGGER still can, and nobody has
+    /// TRIGGER by it.
+    #[test]
+    fn all_is_given_without_trigger() {
+        const DATA: &str = "SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,ALTER,INDEX,REFERENCES,GRANT OPTION";
+        let global = format!("{},CREATE TEMPORARY TABLES", DATA);
+        let rows: Vec<[&str; 5]> = vec![
+            ["op", "%", "*", "*", &global],
+            ["low", "%", "app", "*", DATA],
+            ["old", "%", "app", "*", &global],
+            ["x", "%", "app", "*", "SELECT"],
+            ["full", "%", "app", "*", &global],
+        ];
+        let build = |rows: &[[&str; 5]]| Acl::build(&mut |t, _| {
+            Ok(match t {
+                acl::GRANTS => Some(rows.iter().map(|r| r.iter().map(|s| s.to_string()).collect()).collect()),
+                "users" => Some(rows.iter().map(|r| vec![r[0].to_string(), r[1].to_string(), "p".into()]).collect()),
+                acl::COLUMN_GRANTS => Some(Vec::new()),
+                _ => None,
+            })
+        }).unwrap();
+        let acl = build(&rows);
+        let run = |who: &str, sql: &str| {
+            let me = acl.access(&w(who), None);
+            Plan { acl: &acl, me: &me, db: "app", before_grants: false, columns: Some(vec!["a".into()]), table: None }.writes(&parse_grant(sql).unwrap().unwrap()).map_err(|d| d.code)
+        };
+        // What x has after it, read back as the cluster reads it.
+        let has = |to: &str, sql: &str, db: &str, tbl: &str| {
+            let put = sql.split(", '").last().unwrap().split('\'').next().unwrap();
+            build(&[[to, "%", db, tbl, put]]).access(&w(to), None).allows(acl::TRIGGER, "app", Some("t"))
+        };
+        for (who, sql, db, tbl) in [("op", "GRANT ALL ON app.* TO x", "app", "*"), ("op", "GRANT ALL ON app.t TO x WITH GRANT OPTION", "app", "t"), ("low", "GRANT ALL ON app.t TO x", "app", "t")] {
+            let w = run(who, sql).unwrap();
+            assert!(w[0].contains("REFERENCES") && !has("x", &w[0], db, tbl), "{}: {}", who, w[0]);
+        }
+        // Who holds it gives it, as before.
+        let w = run("old", "GRANT ALL ON app.* TO x").unwrap();
+        assert!(has("x", &w[0], "app", "*"), "{}", w[0]);
+        // By its name it is refused, also beside ALL.
+        for (sql, want) in [("GRANT TRIGGER ON app.* TO x", 1044), ("GRANT ALL, TRIGGER ON app.* TO x", 1044), ("GRANT TRIGGER ON app.t TO x", 1142), ("REVOKE TRIGGER ON app.* FROM full", 1044), ("GRANT ALL ON *.* TO x", 1045)] {
+            assert_eq!(run("op", sql).unwrap_err(), want, "{}", sql);
+        }
+        assert_eq!(run("x", "GRANT ALL ON app.* TO x").unwrap_err(), 1044);
+        // REVOKE ALL takes it too, whoever says it.
+        assert!(run("op", "REVOKE ALL ON app.* FROM full").unwrap()[0].contains("'GRANT OPTION'"));
     }
 
     #[test]
