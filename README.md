@@ -339,3 +339,7 @@ All writes go through one machine, so one cluster writes as fast as that machine
 | One table spread over many machines | Not planned soon: years of work |
 
 If you need that today, nadb is not the right choice. What is done and what is next: [the roadmap](docs/ROADMAP.md).
+
+## Licence
+
+Copyright 2026 Zakery Mattei-Lawson. nadb is free to use, change and pass on under the [Apache License 2.0](LICENSE); keep the [notice](NOTICE) with it.
