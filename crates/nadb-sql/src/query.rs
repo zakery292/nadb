@@ -9695,7 +9695,10 @@ impl Rewrites<'_> {
         // under another alias. Only what is set here changes.
         match self.batch.changes.get(&row_key(t, old_pk)) {
             None => {}
-            Some(None) => return Ok(()),
+            Some(None) => {
+                self.out.matched -= 1;
+                return Ok(());
+            }
             Some(Some(now)) => {
                 old = row_decode(now, t.columns.len())?;
                 let mut v = old.clone();
@@ -10240,6 +10243,12 @@ fn delete_row(cat: &Catalog, t: &TableDef, fires: Option<&crate::fire::Fires>, p
     if (Layered { base: rd, batch }).get(&rk).is_none() {
         return Ok(0);
     }
+    // (A cascade that a trigger set off for an earlier row may have changed it.)
+    let now = match batch.changes.get(&rk) {
+        Some(Some(b)) if fires.is_some() => Some(row_decode(b, t.columns.len())?),
+        _ => None,
+    };
+    let vals = now.as_deref().unwrap_or(vals);
     let mut seen = Rows { old: Some(vals), new: None, set: Vec::new() };
     if let Some(f) = fires {
         f.run(Event::Delete, true, &mut seen, 1, rd, batch, ctx)?;

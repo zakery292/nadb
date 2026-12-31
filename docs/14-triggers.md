@@ -80,7 +80,7 @@ generated column as its value from the row as sent.
 - A definer whose reads a row policy limits: the write is refused (1235). MySQL has no row policies.
 
 **Who writes.** `USER()`, `CONNECTION_ID()` and `LAST_INSERT_ID()` in a body are those of the connection that writes, `CURRENT_USER()` is the definer.
-A node sends these to the Peacekeeper only when they are asked for. If a body asks, by itself, in a view or in a default, and they were not sent, the write is turned back before
+A node sends these to the Peacekeeper only when they are asked for. If a body asks, by itself or in a view, and they were not sent, the write is turned back before
 anything is written and sent once more with them; from then on that connection sends them with each write.
 
 **A statement that runs anew.** If a lock is in its way, or a row it read has changed meanwhile, nadb throws the statement's batch away
@@ -148,8 +148,9 @@ can have and with a version number that 0.1.3 and before do not know. These vers
 fail on that entry, and the node ends with an error instead of running the write. A node does this when it begins to lead, at the latest.
 
 **0.1.4 counts as a version without triggers.** It has the code that keeps them, closed, and says so with a bit of its own (49). 0.1.5 asks for
-another bit (50) and writes entries of another version, so what is said here of 0.1.3 holds for 0.1.4 too. (Tried live with 0.1.3 only; for 0.1.4 a
-unit test of the bit.)
+another bit (50) and writes entries of another version, so what is said here of 0.1.3 holds for 0.1.4 too. Tried on
+31 December 2026 with nodes built from `main` before 0.1.4: `CREATE TRIGGER` refused while one of them was there; with a trigger made, one put back
+followed, ended itself when it was elected, and wrote nothing.
 
 **Tried on 31 December 2026** with the released 0.1.3 and an entry made in that way (by a program built only for this). Two data nodes and a witness:
 
@@ -245,5 +246,6 @@ Each can be merged by itself. Until its step is there, a trigger is refused at `
    either. `GRANT TRIGGER` by its name still takes holding it. `REVOKE ALL` takes `TRIGGER` too, whoever says it.
 5. A dump whose definer does not exist here: the account that restores becomes the definer, and the report says so for each trigger. **The body then
    has that account's rights, whoever writes to the table.** Where that is too much, make the account first, or make the trigger again with another definer.
-6. A cascade from a write in a body that reaches a table the outer statement uses is refused with 1442 (MySQL lets it through): only when it really
-   reaches one at that write, not because a foreign key could.
+6. A foreign key set off by a BEFORE UPDATE body may not change rows of the table that is being updated: 1442 (MySQL lets it through). The row is in
+   hand then and would be written back over what the cascade did. The same for BEFORE INSERT with `ON DUPLICATE KEY UPDATE`, where MySQL often gives
+   1452. Only when it really reaches a row at that write, not because a foreign key could. From all other triggers a cascade runs as in MySQL.

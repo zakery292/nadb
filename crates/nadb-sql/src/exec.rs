@@ -805,7 +805,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             vals[ci] = Some(crate::adjust::written(v, c, At { row: at, ignore: ins.ignore, insert: true, single, mend: fire_first }, ctx, s)?);
         }
         // Defaults, auto-increment.
-        let mut lacking: Vec<(usize, String)> = Vec::new();
+        let mut lacking: Vec<(usize, Option<String>)> = Vec::new();
         for (ci, c) in t.columns.iter().enumerate() {
             if vals[ci].is_some() || c.generated.is_some() {
                 continue;
@@ -817,7 +817,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             if let Err(e) = omitted_required(c) {
                 // (A BEFORE trigger may give it one.)
                 if fire_first {
-                    lacking.push((ci, e));
+                    lacking.push((ci, Some(e)));
                     continue;
                 }
                 // (Without STRICT too: MySQL's 1364 is then a warning.)
@@ -828,6 +828,11 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                     ctx.more.warn(1364, e);
                 }
                 vals[ci] = Some(crate::adjust::implicit(c)?);
+                continue;
+            }
+            // (An ENUM's first member comes after the triggers, unless DEFAULT asks for it.)
+            if fire_first && c.default.is_none() && !c.nullable && crate::describe::is_enum(&c.kind) && !targets.contains(&ci) {
+                lacking.push((ci, None));
                 continue;
             }
             vals[ci] = Some(default_value(c, ctx).map_err(|e| format!("column {}: {}", c.name, e))?);
@@ -849,7 +854,11 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             r?;
             t.columns.iter().enumerate().filter(|(_, c)| c.generated.is_some()).for_each(|(ci, _)| new[ci] = whole[ci].clone());
             let mut seen = Rows { old: None, new: Some(&mut new), set: Vec::new() };
+            // (The row an upsert will change counts as in hand already: MySQL
+            // refuses a cascade to it too.)
+            let held = (!ins.on_duplicate.is_empty()).then(|| crate::fire::Held::row_of(&t.name));
             f.run(Event::Insert, true, &mut seen, at, rd, batch, ctx)?;
+            drop(held);
             let set = seen.set;
             for &ci in &set {
                 vals[ci] = Some(new[ci].clone());
@@ -858,11 +867,13 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             // column.
             for (ci, c) in t.columns.iter().enumerate().filter(|(ci, c)| !c.nullable && c.generated.is_none() && !set.contains(ci)) {
                 if let Some((_, e)) = lacking.iter().find(|(i, _)| *i == ci) {
-                    if !ins.ignore && !s.lax {
-                        return Err(e.clone());
-                    }
-                    if ctx.more.first_null(e) {
-                        ctx.more.warn(1364, e.clone());
+                    if let Some(e) = e {
+                        if !ins.ignore && !s.lax {
+                            return Err(e.clone());
+                        }
+                        if ctx.more.first_null(e) {
+                            ctx.more.warn(1364, e.clone());
+                        }
                     }
                     vals[ci] = Some(crate::adjust::implicit(c)?);
                 } else if !c.auto_increment && vals[ci].as_ref().is_some_and(|v| v.is_null()) {
@@ -1085,7 +1096,8 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                         crate::fk::parent_changes(cat, &t, &old, None, rd, batch, ctx, 0)?;
                     }
                 }
-                out.affected += (remove_row(&t, &g, rd, batch)? && !same) as u64;
+                // (Gone by a cascade that its own trigger set off counts too.)
+                out.affected += ((remove_row(&t, &g, rd, batch)? || going.is_some()) && !same) as u64;
                 if let (Some(f), Some(old)) = (&fires, &going) {
                     f.run(Event::Delete, false, &mut Rows { old: Some(old), new: None, set: Vec::new() }, at, rd, batch, ctx)?;
                 }

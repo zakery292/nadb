@@ -107,9 +107,13 @@ know of no program that sends one, other databases differ more, and to match MyS
   rows, and that is not built. Make the trigger with a definer that no policy limits.
 - **`WITH` in the body of a trigger is refused:** in `SET NEW.v = (WITH ...)` with 1105 when the trigger is made, in `WITH ... SELECT ... INTO` with 1235. Write it as a
   subquery in `FROM`.
-- **While nodes of 0.1.3 are still there, their clients get another text with error 1105** when a trigger's body asks who writes (`USER()`,
+- **While nodes of 0.1.3 or 0.1.4 are still there, their clients get another text with error 1105** when a trigger's body asks who writes (`USER()`,
   `CONNECTION_ID()`): "a trigger asks who writes, and that was not said". Nothing is written. It is gone when all nodes are upgraded.
+- **A trigger's write is refused (1442) if a foreign key would carry it back to the row that is being updated:** a BEFORE UPDATE trigger of a child that
+  deletes or renumbers its parent, with `ON DELETE CASCADE | SET NULL` or `ON UPDATE CASCADE`. MySQL takes it. Do it in an AFTER UPDATE trigger.
 - **An upsert that a trigger brings back to the row as it was counts 1 row, in MySQL 2.** The row is the same.
+- **A column's default that asks for `CONNECTION_ID()` or `USER()`** (`c INT DEFAULT (CONNECTION_ID())`) gets 0 or `root@%`, with a trigger or without.
+  Give the value in the statement. Older than triggers. Found 31 December 2026.
 - **A view that asks for `CONNECTION_ID()` or `USER()` can give 0 and `root@%`,** read by a `SELECT` or by an `INSERT ... SELECT`, unless a trigger's
   body reads it. Name the function in the statement itself. Older than triggers. Found 31 December 2026.
 - **Random statements answered otherwise than by MySQL 9.7.4, sorted on 31 December 2026** (`compat/compare.js`, 28 parts, 644 differences

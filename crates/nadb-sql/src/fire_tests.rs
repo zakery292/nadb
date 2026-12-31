@@ -1,5 +1,7 @@
 //! What a trigger does when it runs. All of it was tried on MySQL 9.7.4
 //! first, but where it says so.
+use super::{ASKED, HELD, USED};
+use crate::catalog::Reader;
 use crate::testkit::Db;
 
 fn db(l: &[&str]) -> Db {
@@ -354,41 +356,90 @@ fn a_dot_in_a_name_and_a_hint() {
     assert!(d.err("INSERT INTO `k.id` VALUES (4, 0)").starts_with("Can't update table 'k.id'"));
 }
 
-/// A cascade out of a body may not reach a row that a statement outside has
-/// read: the UPDATE wrote it back over the cascade, and the key pointed at
-/// nothing (review of 271c962).
+/// A cascade out of a BEFORE UPDATE body may not reach a row that is in hand:
+/// it was written back over the cascade, and the key pointed at nothing.
+/// Everywhere else it runs.
 #[test]
-fn a_cascade_does_not_reach_into_the_statement() {
+fn a_cascade_does_not_reach_a_row_in_hand() {
     const USED: &str = "Can't update table 'c' in stored function/trigger";
     let made = |action: &str, body: &str| db(&["CREATE TABLE p (id INT PRIMARY KEY)", "CREATE TABLE o (id INT PRIMARY KEY, v INT)", &format!("CREATE TABLE c (id INT PRIMARY KEY, pid INT, v INT, FOREIGN KEY (pid) REFERENCES p (id) {})", action), "INSERT INTO p VALUES (1), (2)", "INSERT INTO o VALUES (1, 5)", "INSERT INTO c VALUES (1, 1, 0), (2, 1, 0)", body]);
-    for (action, body) in [
-        ("ON DELETE SET NULL", "DELETE FROM p WHERE id = OLD.pid"),
-        ("ON DELETE CASCADE", "DELETE FROM p WHERE id = OLD.pid"),
-        ("ON UPDATE CASCADE", "UPDATE p SET id = id + 10 WHERE id = OLD.pid"),
+    for (action, body, after) in [
+        ("ON DELETE SET NULL", "DELETE FROM p WHERE id = OLD.pid", "1|NULL|1, 2|NULL|1"),
+        ("ON DELETE CASCADE", "DELETE FROM p WHERE id = OLD.pid", ""),
+        ("ON UPDATE CASCADE", "UPDATE p SET id = id + 10 WHERE id = OLD.pid", "1|21|1, 2|21|1"),
     ] {
-        for time in ["BEFORE", "AFTER"] {
-            let mut d = made(action, &format!("CREATE TRIGGER g {} UPDATE ON c FOR EACH ROW {}", time, body));
-            for sql in ["UPDATE c SET v = 1", "UPDATE c JOIN o ON o.id = c.id SET c.v = o.v", "INSERT INTO c VALUES (1, 2, 0) ON DUPLICATE KEY UPDATE v = 5"] {
-                assert!(d.err(sql).starts_with(USED), "{} {} {}", action, time, sql);
-            }
-            assert_eq!(d.q("SELECT * FROM c"), "1|1|0, 2|1|0");
-            assert_eq!(d.q("SELECT * FROM p"), "1, 2");
+        let mut d = made(action, &format!("CREATE TRIGGER g BEFORE UPDATE ON c FOR EACH ROW {}", body));
+        for sql in ["UPDATE c SET v = 1", "UPDATE c JOIN o ON o.id = c.id SET c.v = o.v", "INSERT INTO c VALUES (1, 2, 0) ON DUPLICATE KEY UPDATE v = 5"] {
+            assert!(d.err(sql).starts_with(USED), "{} {}", action, sql);
         }
-        let mut d = made(action, &format!("CREATE TRIGGER g BEFORE DELETE ON c FOR EACH ROW {}", body));
-        assert!(d.err("DELETE FROM c WHERE id = 1").starts_with(USED));
-        assert!(d.err("REPLACE INTO c VALUES (1, 2, 0)").starts_with(USED));
-        // One that reaches no row of it is none; nor is the body's own, in
-        // a table that nothing outside uses.
+        assert_eq!(d.q("SELECT * FROM c"), "1|1|0, 2|1|0");
+        // A table between them does not open a way around.
         d.ok("DROP TRIGGER g");
-        d.ok("CREATE TRIGGER g AFTER UPDATE ON c FOR EACH ROW DELETE FROM p WHERE id = 2");
-        d.ok("UPDATE c SET v = 7");
-        d.ok("CREATE TRIGGER h AFTER UPDATE ON o FOR EACH ROW BEGIN DELETE FROM p WHERE id = 1; UPDATE p SET id = 3; END");
-        assert_eq!(d.q("SELECT COUNT(*) FROM c WHERE pid = 1"), "2");
-        if action.starts_with("ON DELETE") {
-            d.ok("UPDATE o SET v = 1");
-            assert_eq!(d.q("SELECT COUNT(*) FROM c WHERE pid = 1"), "0");
+        d.ok("CREATE TRIGGER g BEFORE UPDATE ON c FOR EACH ROW UPDATE o SET v = OLD.pid");
+        d.ok(&format!("CREATE TRIGGER h AFTER UPDATE ON o FOR EACH ROW {}", body.replace("OLD.pid", "NEW.v")));
+        assert!(d.err("UPDATE c SET v = 1").starts_with(USED));
+        assert_eq!(d.q("SELECT * FROM p"), "1, 2");
+        let mut d = made(action, &format!("CREATE TRIGGER g AFTER UPDATE ON c FOR EACH ROW {}", body));
+        d.ok("UPDATE c SET v = 1");
+        assert_eq!(d.q("SELECT * FROM c"), after, "{}", action);
+    }
+}
+
+/// A row that an earlier row's cascade changed or took away is seen as it is
+/// now, and counted as MySQL counts it.
+#[test]
+fn rows_after_a_cascade_are_read_as_they_are() {
+    let made = |action: &str, on: &str, body: &str| db(&["CREATE TABLE p (id INT PRIMARY KEY)", "CREATE TABLE l (id INT PRIMARY KEY, pid INT)", &format!("CREATE TABLE c (id INT PRIMARY KEY, pid INT, v INT, FOREIGN KEY (pid) REFERENCES p (id) {})", action), "INSERT INTO p VALUES (1), (2)", "INSERT INTO c VALUES (1, 1, 0), (2, 1, 0)", &format!("CREATE TRIGGER g {} ON c FOR EACH ROW BEGIN INSERT INTO l VALUES (OLD.id, OLD.pid); {} WHERE id = OLD.pid; END", on, body)]);
+    for on in ["BEFORE DELETE", "AFTER DELETE"] {
+        let d = made("ON DELETE SET NULL", on, "DELETE FROM p");
+        assert_eq!(d.ok("DELETE FROM c").affected, 2);
+        assert_eq!(d.q("SELECT * FROM l"), "1|1, 2|NULL");
+        let d = made("ON UPDATE CASCADE", on, "UPDATE p SET id = id + 10");
+        d.ok("DELETE FROM c");
+        assert_eq!(d.q("SELECT * FROM l"), "1|1, 2|11");
+        assert_eq!(d.q("SELECT * FROM p"), "2, 21");
+    }
+    let d = made("ON DELETE CASCADE", "AFTER UPDATE", "DELETE FROM p");
+    let o = d.ok("UPDATE c SET v = 1");
+    assert_eq!((o.affected, o.matched), (1, 1));
+    let d = made("ON DELETE CASCADE", "BEFORE DELETE", "DELETE FROM p");
+    assert_eq!(d.ok("REPLACE INTO c VALUES (1, 2, 5)").affected, 2);
+    // The row an upsert will change is in hand from the first trigger on.
+    let d = made("ON DELETE CASCADE", "BEFORE DELETE", "DELETE FROM p");
+    d.ok("CREATE TRIGGER i BEFORE INSERT ON c FOR EACH ROW DELETE FROM p WHERE id = 1");
+    assert!(d.err("INSERT INTO c VALUES (1, 2, 0) ON DUPLICATE KEY UPDATE v = 5").starts_with("Can't update table 'c'"));
+}
+
+/// On the loop a statement that reads too much is given up by a panic. The
+/// thread goes on, and nothing of the body may be left standing.
+#[test]
+fn a_body_given_up_leaves_nothing_behind() {
+    let mut d = db(&["CREATE TABLE p (id INT PRIMARY KEY, n INT)", "CREATE TABLE c (id INT PRIMARY KEY, pid INT, n INT, FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE)", "INSERT INTO p VALUES (1, 1)", "INSERT INTO c VALUES (1, 1, 0)",
+        "CREATE TABLE w (id INT PRIMARY KEY, u VARCHAR(80))", "CREATE TRIGGER w BEFORE INSERT ON w FOR EACH ROW SET NEW.u = USER()",
+        "CREATE TRIGGER c BEFORE UPDATE ON c FOR EACH ROW BEGIN DECLARE u VARCHAR(80); SET u = USER(); SET NEW.n = (SELECT COUNT(*) FROM w); END"]);
+    d.s.untold = true;
+    let cat = d.cat();
+    struct Slow<'a>(&'a dyn Reader);
+    impl Reader for Slow<'_> {
+        fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+            assert!(!ASKED.get(), "too much for the loop");
+            self.0.get(k)
+        }
+        fn scan(&self, a: &[u8], b: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+            // (The count of `w`, in the body.)
+            assert!(!ASKED.get(), "too much for the loop");
+            self.0.scan(a, b, n)
         }
     }
+    let sql = "UPDATE c SET n = 5";
+    let st = Db::stmt(sql);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::exec::execute(&st, sql, &cat, &Slow(&d), &mut crate::eval::Ctx::new(crate::testkit::NOW, 42), &d.s)));
+    assert!(r.is_err(), "it was not given up");
+    assert!(!ASKED.get() && HELD.with(|h| h.borrow().is_empty()) && USED.with(|u| u.borrow().is_empty()));
+    (d.s.untold, d.s.connection_id) = (false, 7);
+    d.ok("INSERT INTO w VALUES (1, '')");
+    d.ok("REPLACE INTO p VALUES (1, 2)");
+    assert_eq!(d.q("SELECT COUNT(*) FROM c"), "0");
 }
 
 /// A NOT NULL column left out or given NULL is NULL to a BEFORE trigger in

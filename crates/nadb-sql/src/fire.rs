@@ -26,15 +26,16 @@ const DEEPEST: u32 = 16;
 thread_local! {
     /// The tables of each statement that is running, the outermost first.
     static USED: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
-    /// How many of them are of statements outside the body that is running.
-    static OUTSIDE: Cell<usize> = const { Cell::new(0) };
+    /// The tables of which a row is in hand: read already, and written back
+    /// when its BEFORE UPDATE triggers have run.
+    static HELD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// A body asked for something of the connection that writes, and that was
     /// not said (triggers::UNTOLD).
     static ASKED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// USER() and what else is the connection's was asked for in a body, by
-/// itself, in a view or in a column's default.
+/// itself or in a view.
 #[cold]
 #[inline(never)]
 pub(crate) fn asked() {
@@ -45,13 +46,38 @@ fn in_use(t: &str) -> String {
     format!("Can't update table '{}' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.", t.split_once('.').map_or(t, |x| x.1))
 }
 
-/// A foreign key is about to change rows of `table`. Not from within a body
-/// if a statement outside it uses the table: that one has read its rows
-/// already, and would write them back over what the cascade did.
+/// While it lives, a row of this table is in hand. (These are set back by a
+/// Drop: what runs too long on the loop unwinds, and the thread goes on.)
+pub(crate) struct Held;
+
+impl Held {
+    pub(crate) fn row_of(table: &str) -> Held {
+        HELD.with(|h| h.borrow_mut().push(table.to_string()));
+        Held
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.with(|h| h.borrow_mut().pop());
+    }
+}
+
+/// While it lives, ASKED is of one body; what was asked before is put back.
+struct Asking(bool);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        ASKED.set(self.0);
+    }
+}
+
+/// A foreign key is about to change rows of `table`. Not if a row of it is in
+/// hand: it would be written back over what the cascade did.
 #[cold]
 #[inline(never)]
 pub(crate) fn may_cascade(table: &str) -> Result<(), String> {
-    match USED.with(|u| u.borrow()[..OUTSIDE.get()].iter().any(|l| l.iter().any(|n| n == table))) {
+    match HELD.with(|h| h.borrow().iter().any(|n| n == table)) {
         true => Err(in_use(table)),
         false => Ok(()),
     }
@@ -213,11 +239,11 @@ impl Fires {
             let mut c = ctx.clone();
             c.body.depth += 1;
             let mut f = Frame { ready, on: self, rows: &mut *rows, scopes: Vec::new(), s: ready.s.clone(), rd, batch: &mut *batch, row };
-            let outside = OUTSIDE.replace(USED.with(|u| u.borrow().len()));
+            let asking = Asking(ASKED.replace(false));
             let r = f.steps(&ready.trigger.made.body, &mut c);
-            OUTSIDE.set(outside);
             // (Whatever came of it: it may have gone by a USER() that was none.)
-            let r = if ASKED.take() { Err(crate::triggers::UNTOLD.into()) } else { r };
+            let r = if ASKED.get() { Err(crate::triggers::UNTOLD.into()) } else { r };
+            drop(asking);
             // What goes on through the whole statement: random numbers, and
             // which hidden ids are taken.
             (ctx.rng, ctx.row_salt, ctx.body.begun) = (c.rng, c.row_salt, c.body.begun);
@@ -251,7 +277,9 @@ impl Fires {
             all.push(ci);
         }
         let mut rows = Rows { old: Some(old), new: Some(vals), set: Vec::new() };
+        let held = Held::row_of(&t.name);
         self.run(Event::Update, true, &mut rows, row, rd, batch, ctx)?;
+        drop(held);
         let given = rows.set;
         // (A NULL of the statement's own that no trigger touched is what it
         // is without triggers: with IGNORE or without STRICT a warning.)
