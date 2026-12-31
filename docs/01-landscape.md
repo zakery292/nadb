@@ -2,6 +2,13 @@
 
 Status: research, finished 2026-12-26. Research document; it decides nothing on its own. The replication design (doc 02) builds on it.
 
+What was built differs from this page in some places; the other documents are right then:
+
+- **R1 and L1 hold for `instant` only.** At `default` a write is confirmed once a majority has it in memory, not on disk (doc 02, section 2).
+- **L5:** a node that needs a copy gets all of it, not only what changed (`snapshot.rs`).
+- **L9:** a cluster is made with `nadb setup` (doc 13). There is no `nadb init` or `nadb join`, and adding a node to a running cluster is not built.
+- **Section 4:** the parser is our own, and window functions, `WITH RECURSIVE`, `REPLACE INTO` and `SKIP LOCKED` are built (doc 10).
+
 ## 1. What we need (the yardstick)
 
 | # | Requirement | What it means in practice |

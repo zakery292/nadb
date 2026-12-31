@@ -1,12 +1,14 @@
 # Known faults of nadb
 
-Everything we know to be wrong, with what to do about it. What only 0.1.0 has is under [Fixed in 0.1.1](#fixed-in-011).
+Everything we know to be wrong, with what to do about it. The newest release is 0.1.3. What is repaired in `main` and comes with 0.1.4 is under
+[Fixed since 0.1.3](#fixed-since-013-not-released-yet).
 Each repair has a test. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
 
 - [Open: the cluster](#open-the-cluster)
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
+- [Fixed since 0.1.3, not released yet](#fixed-since-013-not-released-yet)
 - [Fixed in 0.1.3](#fixed-in-013)
 - [Fixed in 0.1.2](#fixed-in-012)
 - [Fixed in 0.1.1](#fixed-in-011)
@@ -14,30 +16,10 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 
 ## Open: the cluster
 
-- **In 0.1.0 a data node needs much more memory than its cache, and the system can kill it at its limit.** Once the block cache is
-  full and old blocks make way for new ones, 0.1.0 takes about 1.6 times what it counts for the cache. Seen in a test with a real
-  application: 4 GB of memory, `--cache-mb 2048` (nadb allows up to three quarters without a word), and the leading node was killed
-  three times in 25 minutes; MySQL did the same work in 2.3 GB. The other node took over each time, statements on their way got an
-  error; every row we could check that had been confirmed was still there. **With 0.1.0 leave `--cache-mb` at its default (a quarter
-  of the memory).** In development the buffers are used again and the cache shrinks before the limit: with 768 MiB, where 0.1.0
-  was killed, it ran 15 minutes and 11 million replaced blocks. After such a moment the cache stays small until the restart. A jump
-  in memory faster than the check (four times a second) can still reach the limit. `nadb_resident_bytes` in `/metrics` shows the use.
-  Reproduce on a disposable node with `scripts/cache-memory-test.js`.
-- **Up to 0.1.2, `REVOKE SELECT, GRANT OPTION FROM u` (single privileges and no `ON`) takes every right of the account**, and `REVOKE ALL FROM u` the grant option too. MySQL
-  refuses both, and so does nadb since 0.1.3. Name the level: `REVOKE SELECT ON db.* FROM u`.
-- **In 0.1.0 a long SELECT can end with error 1053 after 120 seconds** even with every node healthy. The server stops
-  waiting for the first answer on either data node's port. Its message about a possible lack of a majority is misleading.
-  Ask in smaller parts along the primary key. In development the wait no longer limits a read. Time spent computing
-  rows also does not count against a client's delivery rate. KILL, `max_execution_time` and loss of leadership still
-  interrupt reads. The regression test is [long-read-test.py](../scripts/long-read-test.py).
-- **A data node that fell far behind can stay behind.** If it needs a whole copy, and its `term` in `nadb status` is higher
-  than that of the leading node, it gets no copy and its `applied` stands still. No write is lost and no answer is
-  wrong, but this node is no second copy meanwhile. Restarting the leading node ends it; a clean restart of the node
-  that is behind may not. Found in the simulator only (7 cases, each ended so); the repair comes with the next version.
 - **When two of three nodes fail at once and one of them has lost its files, the cluster waits and gives no answer,**
   also after all three run again. A write may have been confirmed by just those two, and no node can know. Nothing is
-  thrown away: keep the directory of every node, and start each one with its own files if they are still there. There is
-  no command yet to go on with what is left, and `nadb status` does not say the reason (docs/02, part 5).
+  thrown away: keep the directory of every node, and start each one with its own files if they are still there. Since 0.1.1 `nadb status` says
+  the reason, and `nadb go-on` goes on without a node that will not come back with its files (docs/02, part 5).
 - **A node whose disk is full while it takes a copy from the others does not stop.** It asks for the copy again and again and says so only in its log
   (`snapshot fetch failed: No space left on device`). It confirms nothing meanwhile, so the cluster has one copy less than it
   seems. Look for a node whose `applied` in `nadb status` stands still.
@@ -66,7 +48,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
   normal stop does not help) and start it again. In 10 of 10 tries the cluster went on within 2 s with every confirmed row.
   Confirmed `instant` writes are then all there; `default` writes of the last moment before the first crash can be missing if the
   `follower` was cut off or behind at that time.
-  **From the next release on, not in 0.1.0:** `nadb go-on` for the case that a node will not come back with its files. It first only shows
+  **Since 0.1.1** there is `nadb go-on` for the case that a node will not come back with its files. It first only shows
   what may be lost and gives a code that is good for exactly this state; see [the write path](02-write-path.md). Known limit: with five data
   nodes of which two came back empty at the same time, those two still wait for each other.
 - **Under many faults at once writes stop.** With fewer than two healthy nodes nadb refuses rather
@@ -77,15 +59,11 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
   crashed waits to hear two others, as it cannot know whether it lost what it had confirmed from memory. Five such waits, rebuilt with
   live servers, are as long with the change that lets such a node vote for the one that led before it: in all five the third
   node was away, and writes went on about a second after it was back and connected (8 seconds in one case, where the network was cut again). So these waits last as long as the third node is away.
-- **A node started within moments of a `kill -9` can refuse to start:** `a node is running with ...`. The old process has not let go of its
-  files yet. New in 0.1.0; seen once in our Jepsen runs, two nodes stayed down. As a service it is started again after 2 seconds; with a
-  script of your own, wait until the old process is gone, or try again. In the development version, `nadb serve` logs the wait once
-  and retries for up to 10 seconds. If the directory is still locked it refuses to start. `nadb log cut` still refuses at once.
-
-Jepsen's tests are run by us; this is not a review by the Jepsen company. The records will be
-attached to each release.
 - **A gap in a check, not a fault seen:** `scripts/power-mutants.sh` plants "a start does not sync the names it read" in the
   store, and the power cut tests do not notice it (300 seeds, 31 December 2026). The sync itself is there.
+
+Jepsen's tests are run by us; this is not a review by the Jepsen company. The records are kept for 90 days with each
+[run](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml).
 
 ## Open: SQL and restore
 
@@ -130,7 +108,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. In work; see
   `compat/receipts`.
 - **`nadb restore` does not make a view with a dot in its name again.** The import says so (`already exists`, NOT at parity) and ends with an error; the
-  tables are restored. Make the view by hand. 0.1.3 refused such views. Found 31 December 2026.
+  tables are restored. Make the view by hand. (In `main`; the `nadb restore` of 0.1.3 loads no table or view with such a name.) Found 31 December 2026.
 
 ## Limits
 
@@ -143,12 +121,12 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Many clients on few CPUs with a slow disk (0.1.3).** Three things made statements wait for each other, found
   with 400 users on 2 CPUs, where most requests failed in the end:
   - *Long reads stood behind one that waited for the disk.* On 2 CPUs one long read at a time may compute, and it
-    kept its place while it waited. Being repaired.
+    kept its place while it waited. Repaired, comes with 0.1.4.
   - *At most 16 reads run at once,* and the rest, short ones too, wait for one of them to end. The log of slow
     statements does not say so: it shows a long time with few blocks and no wait for the disk. Being repaired.
-  - *`USE INDEX`, `FORCE INDEX` and `IGNORE INDEX` are read and checked, but not followed,* and with several indexes to
-    choose from nadb may take one that finds far more rows than another would (it keeps no statistics). `EXPLAIN` shows
-    which one it takes. Being repaired.
+  - *`USE INDEX`, `FORCE INDEX` and `IGNORE INDEX` are read and checked, but not followed.* From 0.1.4 on they are.
+    With several indexes to choose from nadb may take one that finds far more rows than another would (it keeps no statistics); `EXPLAIN` shows
+    which one it takes.
 - **The listeners for clients, HTTP and MySQL and the answer threads are not watched:** if an error ends one of them, the node goes on without it.
 - **Damage to the last write, together with a power cut, is not seen.** A node that finds its log
   damaged (a flipped bit, a piece missing or in the wrong place) refuses to start, so that it cannot
@@ -176,23 +154,23 @@ know of no program that sends one, other databases differ more, and to match MyS
   nodes lose power in that moment, the row can be gone although somebody has read it. Writes that were confirmed are
   not lost by this. MySQL does the same without its binary log, and not with it, which is its default. Found on 29 December 2026.
 - **A named lock (`GET_LOCK`) ends when its Peacekeeper is cut off,** and the connection that held it is closed. Before
-  this version two clients could hold it for a moment. What a client does outside the database after it lost its
+  0.1.0 two clients could hold it for a moment. What a client does outside the database after it lost its
   connection is not stopped by that, as with MySQL.
 - **The console's table view shows the node it is open on.** On a node that follows it can be a
   moment behind, without any fault. Queries through MySQL are not affected. Part of R9.
-- **In 0.1.0 a `SELECT` of more than 256 MiB is refused** (1105, "the result is too large for this node's memory"; one eighth of the
+- **An answer that must be built first is refused if it is larger than 256 MiB** (1105, "the result is too large for this node's memory"; one eighth of the
   memory limit if that is less). It counts for all running queries together, so small queries can be refused beside large ones.
-  **`mysqldump` of a table larger than that fails;** take `nadb backup`, or read in pieces (`WHERE id > ... LIMIT ...`). Loading has
-  no such limit. In development a plain read of one table is sent row by row and has no such limit, `mysqldump --quick` included.
-  Answers that must be built first (sorting without an index, `GROUP BY`, `DISTINCT`, aggregates, window functions) still have it.
-  A part of the memory, 1/32 and at most 4 MiB, is then kept for answers up to 16 KiB, so short queries go on beside large ones; the
+  Such answers are: sorting without an index, `GROUP BY`, `DISTINCT`, aggregates, window functions, joins. A plain read of one table is sent
+  row by row since 0.1.1 and has no such limit, `mysqldump` included. **In 0.1.0 it has it too, and `mysqldump` of a larger table fails;** take
+  `nadb backup` there, or read in pieces (`WHERE id > ... LIMIT ...`). Loading has no such limit.
+  A part of the memory, 1/32 and at most 4 MiB, is kept for answers up to 16 KiB, so short queries go on beside large ones; the
   large ones are refused a little earlier for it, before their first row and without waiting for room.
 - **"Identical" in the report of `nadb restore` means: nadb holds the rows of the file as nadb read it.** The MySQL server is
   not asked. Compare some rows of your own before you rely on it.
 
 ## Upgrading
 
-- **New database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.
+- **From 0.1.4 on new database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.
   Existing databases work as in 0.1.3 and share table names with the database before the dot, so `` `m.n`.`t` `` and `` `m`.`n.t` `` name the same table.
   During the upgrade, quote both parts separately when writing to these tables, since a new node reads `` `n.t` `` as one table name in the current database.
 - **Do not use what was built from `main` on 29 December 2026 from 09:25 UTC until 0.1.0 was put there** (commits 1353653 to 2271498). It can
@@ -200,7 +178,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   change that did it is taken out; it is in no release.
 - **Upgrade in this order: the witness, then the data node that does not lead, the Peacekeeper last,** one at a time,
   and never while a node is down. Otherwise nothing can be read until the others are upgraded. On its first start with
-  this version a node does not vote for 30 s; go on when `nadb status` shows that it votes. `nadb install` refuses
+  0.1.0 or newer, coming from an older one, a node does not vote for 30 s; go on when `nadb status` shows that it votes. `nadb install` refuses
   another order. While versions are mixed, change no tables and rely on no `GET_LOCK` ([docs/13](13-setup.md)).
   Do not replace a node or empty its directory in between: nodes from before 0.1.0 cannot give a copy to one of 0.1.0. It
   waits, the others go on; upgrade them, and it gets its copy.
@@ -212,7 +190,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   hold duplicates; the message has the query that finds them. Until a table is found clean, conditions are not answered
   from its keys on expressions, so such queries are slower. nadb changes no row by itself. More:
   [doc 10](10-mysql-protocol.md), "Values of expressions of an older version".
-- **Make your views again after an upgrade from a version older than this one** (29 December 2026, 02:50 UTC), at least those with a
+- **Make your views again after an upgrade from a version older than 0.1.0** (29 December 2026, 02:50 UTC), at least those with a
   subquery of their own, and those whose `GROUP BY`, `ORDER BY` or `HAVING` names something that is a column and a
   title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
@@ -231,7 +209,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   and another node takes over; a node that takes over goes on with the same work and can stand still too. It clears away the old rows on
   its main loop, and before the first one it reads past all that were deleted earlier. Nothing is lost. Until 0.1.4: do such a change
   when little goes on, and let the node with the fastest disk be the Peacekeeper until it is done.
-  Now it is done beside everything else, in pieces of 50 ms: with a disk of 20 ms a read no write waited 300 ms, before 9 s. The
+  From 0.1.4 on it is done beside everything else, in pieces of 50 ms: with a disk of 20 ms a read no write waited 300 ms, before 9 s. The
   price: the clearing itself takes longer (20 s instead of 14 there), and very long where the system keeps none of the pages just read.
 
 - **`nadb upgrade` of 0.1.3 stops at a service that has its nodes from the environment** (`NADB_CLUSTER`): "the service names its nodes neither
@@ -241,8 +219,15 @@ know of no program that sends one, other databases differ more, and to match MyS
   one), and kept it while it waited: on two CPUs a slow disk let one long read run at a time. Now the place is free during the wait.
   With a slowed disk, two CPUs and a load of our own: 3.8 statements a second before, 42.8 after. The price: beside 30 such reads a short read
   takes longer, on two CPUs 2.3 ms instead of 0.8 (middle), on one CPU at worst 40 ms instead of 4 (the slowest 1 %).
+- **`USE INDEX`, `FORCE INDEX` and `IGNORE INDEX` were checked but not followed.** Now they are ([doc 10](10-mysql-protocol.md), "Index hints").
+- **A table name with a dot in it, in one pair of quotes, was taken for a database and a table:** `` `archive.users` `` for `` `archive`.`users` ``. So `SHOW INDEX`,
+  `SHOW COLUMNS` and `ALTER TABLE` did not find such a table. Found by [Sequelize's tests](sequelize-v6-integration.md), as were the next two.
+- **`ALTER TABLE ... DROP CONSTRAINT PRIMARY` was refused,** and `information_schema` showed nadb's own table of accounts among those of the application.
 
 ## Fixed in 0.1.3
+
+- **Up to 0.1.2, `REVOKE SELECT, GRANT OPTION FROM u` (single privileges and no `ON`) takes every right of the account**, and `REVOKE ALL FROM u` the grant option too. MySQL
+  refuses both, and so does nadb since 0.1.3. Name the level: `REVOKE SELECT ON db.* FROM u`.
 
 - **If a background thread of the store failed, the node did not notice.** It went on confirming writes, which were in its log, until one hung.
   We have only seen it when we made such an error on purpose: nine more writes of 4 MB were confirmed, the next got no answer. Now the node stops
@@ -283,6 +268,29 @@ know of no program that sends one, other databases differ more, and to match MyS
 ## Fixed in 0.1.1
 
 Version 0.1.0 has these faults. Upgrading cannot undo a write: check rows already changed.
+
+- **A data node needed much more memory than its cache, and the system could kill it at its limit.** Once the block cache is
+  full and old blocks make way for new ones, 0.1.0 takes about 1.6 times what it counts for the cache. Seen in a test with a real
+  application: 4 GB of memory, `--cache-mb 2048` (nadb allows up to three quarters without a word), and the leading node was killed
+  three times in 25 minutes; MySQL did the same work in 2.3 GB. The other node took over each time, statements on their way got an
+  error; every row we could check that had been confirmed was still there. **With 0.1.0 leave `--cache-mb` at its default (a quarter
+  of the memory).** Since 0.1.1 the buffers are used again and the cache shrinks before the limit: with 768 MiB, where 0.1.0
+  was killed, it ran 15 minutes and 11 million replaced blocks. After such a moment the cache stays small until the restart. A jump
+  in memory faster than the check (four times a second) can still reach the limit. `nadb_resident_bytes` in `/metrics` shows the use.
+  Reproduce on a disposable node with `scripts/cache-memory-test.js`.
+- **A long SELECT could end with error 1053 after 120 seconds** even with every node healthy. The server stops
+  waiting for the first answer on either data node's port. Its message about a possible lack of a majority is misleading.
+  Ask in smaller parts along the primary key. Since 0.1.1 the wait no longer limits a read. Time spent computing
+  rows also does not count against a client's delivery rate. KILL, `max_execution_time` and loss of leadership still
+  interrupt reads. The regression test is [long-read-test.py](../scripts/long-read-test.py).
+- **A data node that fell far behind could stay behind.** If it needs a whole copy, and its `term` in `nadb status` is higher
+  than that of the leading node, it gets no copy and its `applied` stands still. No write is lost and no answer is
+  wrong, but this node is no second copy meanwhile. Restarting the leading node ends it; a clean restart of the node
+  that is behind may not. Found in the simulator only (7 of 600 seeds; none of them with the repair).
+- **A node started within moments of a `kill -9` could refuse to start:** `a node is running with ...`. The old process has not let go of its
+  files yet. Seen once in our Jepsen runs, two nodes stayed down. As a service it is started again after 2 seconds; with a
+  script of your own, wait until the old process is gone, or try again. Since 0.1.1 `nadb serve` logs the wait once
+  and retries for up to 10 seconds. If the directory is still locked it refuses to start. `nadb log cut` still refuses at once.
 
 - **A strict `UPDATE` or `DELETE` with a value its date or time column cannot take ran and could empty the table.** On a `DATE`
   `d <> 20240513.5`, on a `TIME` `v < 'x'` or `v <> '25:61:00'` took every row with a value. MySQL refuses them (1292), nadb now too, with

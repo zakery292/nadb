@@ -151,9 +151,9 @@ MySQL too when it is given one.
 - The next AUTO_INCREMENT number is not in it: it goes on after the largest id
   that is there. `nadb backup` keeps the counter itself.
 - `FLOAT` as from MySQL: mysqldump writes the digits shown.
-- nadb builds an answer in memory: a table larger than the answer budget
-  (1/8 of memory, 256 MiB at most) is refused, and mysqldump ends with
-  that error. Dump such a table in pieces: `mysqldump ... db table --where "id
+- **Only in 0.1.0** a table larger than the answer budget (1/8 of memory, 256 MiB at
+  most) is refused, and mysqldump ends with that error. (Since 0.1.1 the rows of a
+  table are sent one by one, whatever its size.) Dump such a table in pieces there: `mysqldump ... db table --where "id
   BETWEEN 1 AND 1000000"`, the later ones with `--no-create-info`. Pieces are
   separate moments.
 
@@ -177,9 +177,9 @@ older nadb) is refused too, and says so; damage says "is corrupt".
 The way over is SQL, through the nadb that wrote the data:
 
 1. Start the old nadb on its directories. (A refused start changed nothing.)
-2. Dump the databases with mysqldump, as in section 6. A table larger than the
-   answer budget (1/8 of the node's memory, 256 MiB at most) is refused with an
-   error, and **mysqldump then ends there: look at how it ended**. Dump such a
+2. Dump the databases with mysqldump, as in section 6. If the old nadb is 0.1.0 or
+   older, a table larger than the answer budget (1/8 of the node's memory, 256 MiB at
+   most) is refused with an error, and **mysqldump then ends there: look at how it ended**. Dump such a
    table by itself in ranges of its primary key, with nobody writing meanwhile:
 
    ```bash

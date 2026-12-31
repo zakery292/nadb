@@ -1,0 +1,140 @@
+# 18. How to repeat our tests
+
+For anybody who wants to check what we say, without knowing the project. Every test here runs on one Linux machine with throwaway servers.
+**Never point one at a database you need:** they drop databases and tables.
+
+## Before you start
+
+```bash
+git clone https://github.com/zakery292/nadb && cd nadb
+git checkout v0.1.3                      # what you test; leave it out for main
+cargo build --release -p nadb -p nadb-sim
+(cd compat && npm ci)                    # the MySQL driver, for the comparisons
+```
+
+- Rust (stable), a C compiler, git, curl. For the comparisons Node.js 20 or newer, the `mysql` client and Docker (for MySQL).
+- About 4 GB of free memory and 10 GB of disk. The first build takes about five minutes on two processors.
+- On a machine that does other work, put this before a command, so that it cannot take all the memory:
+  `systemd-run --user --scope -q -p MemoryMax=3G -p MemorySwapMax=0 -p CPUQuota=200%`
+- Some tests are newer than 0.1.3 and are only in `main`: they are marked.
+
+**A nadb and a MySQL to compare.** The commands below that name the ports 7810 and 3306 need these two. Only this machine reaches them, and they have no password:
+
+```bash
+scripts/mysql-refs.sh start 3306 target  # MySQL 9.7.4, by its fingerprint, in memory
+NADB_CLUSTER="0=D@127.0.0.1:7818:7819" target/release/nadb serve --id 0 --dir /tmp/nadb-one --mysql 127.0.0.1:7810 --new-cluster &
+mysql_tzinfo_to_sql /usr/share/zoneinfo 2>/dev/null | mysql -h127.0.0.1 -P3306 -uroot mysql   # time zones by name: a receipt needs them
+NADB_CLUSTER="0=D@127.0.0.1:7818:7819" target/release/nadb zones
+export MYSQL_USER=root
+```
+
+Afterwards: `kill %1; rm -r /tmp/nadb-one; scripts/mysql-refs.sh stop 3306 target`.
+
+To test the published program instead of your own build, download it (below) and put its path where `target/release/nadb` stands.
+
+## The tests
+
+"About" is the time on two processors of a shared machine, measured on 31 December 2026, unless it says otherwise.
+
+| What it shows | Command | Needs | About | Our results |
+|---|---|---|---|---|
+| **Unit tests**: the parts do what they are written to do; also power cuts and disk errors on recorded files | `cargo test --release --locked --workspace` | Rust, 3 GB | 11 minutes with the build | [every night](https://github.com/zakery292/nadb/actions/workflows/tests.yml) |
+| The comparison tools themselves work | `cd compat && npm test` | Node.js | 5 seconds | [`check`, every night](https://github.com/zakery292/nadb/actions/workflows/check.yml) |
+| **Simulator**: clusters with one random fault at a time lose nothing | `target/release/nadb-sim --seeds 1000 --threads 2` | the build | 1 minute | [every night](https://github.com/zakery292/nadb/actions/workflows/tests.yml), 3,000 new seeds |
+| **Simulator, chaos**: any number of faults at once, and how many writes are lost then | `target/release/nadb-sim --mode chaos --topology 2d1w --start 100000 --seeds 2000 --threads 3` | the build | 1 minute | [README](../README.md#confirmed-writes-lost-in-simulation): the same seeds give the same counts |
+| One simulated cluster again, step by step | `target/release/nadb-sim --seed 42 --verbose --mode chaos` | the build | a second | |
+| **Mutants**: do our tests notice a fault? Plants known faults in the replication, one at a time | `scripts/mutants.sh` | Rust, python3, **a clone of its own**: it changes the source while it runs | 9 minutes | [`docs/mutants`](mutants) has the sets at random places, made with `scripts/core-mutants.py` |
+| The same for the storage | `scripts/store-mutants.sh` | the same | 20 minutes | the script says which one may be missed |
+| The same for power cuts and disk errors | `scripts/power-mutants.sh` | the same | not measured | [known faults](known-faults.md#open-the-cluster) names the one that is missed |
+| **Beside MySQL**: what an ordinary application can meet | `node compat/receipts.js 127.0.0.1:7810 127.0.0.1:3306` | both servers | 2 seconds | [compat/receipts](../compat/receipts/README.md) |
+| Beside MySQL: drivers, and the features one by one | `node compat/check.js 127.0.0.1:7810 --against 127.0.0.1:3306` | both servers | 10 seconds | [roadmap](ROADMAP.md), M4.2 |
+| Beside MySQL: random statements | `node compat/compare.js 127.0.0.1:7810 127.0.0.1:3306` | both servers | 6 minutes | [compat](../compat/README.md#comparejs) |
+| Money moved by many clients at once: is any lost? | `node compat/bank.js 127.0.0.1:7810` | nadb | 40 seconds | [every night](https://github.com/zakery292/nadb/actions/workflows/tests.yml) |
+| **The public SQL suite** (`sqllogictest`), every 20th file | `SUITE_EVERY=20 scripts/public-suite.sh 7810` | nadb, 1.2 GB for the suite | 5 minutes with the download | |
+| The public SQL suite, all of it | `scripts/public-suite.sh 7810` | the same | about 30 minutes of one machine (on GitHub: eight parts of 3 to 6 minutes) | [badge and `check`, every night](https://github.com/zakery292/nadb/actions/workflows/check.yml) |
+| **26,214 made-up DELETEs** (in `main`): nadb, TiDB, MariaDB and PostgreSQL beside MySQL | [below](#the-comparison-of-the-deletes) | Docker, Node.js, python3 | 10 minutes | [delete-comparison](../compat/receipts/delete-comparison/README.md), with every raw answer |
+| **Statements of WordPress and OpenCart** beside MySQL (in `main`) | on [its page](../compat/receipts/application-comparison/README.md), "Repeat it" | Docker, Node.js, python3 | 2 minutes (as its own page says) | [application-comparison](../compat/receipts/application-comparison/README.md) |
+| **Sequelize's own MySQL tests**, unchanged, on nadb and on MySQL (in `main`) | `python3 scripts/sequelize-suite.py` | Docker, Node.js, systemd, 6 GB; build nadb first, as it builds without the network | 8 minutes | [the comparison](sequelize-v6-integration.md) |
+| **Jepsen's tests**: three nodes killed, frozen and cut off while clients write | `cd jepsen && LISTS=smoke bin/all.sh v0.1.3`, and without `LISTS=smoke` for all of it | x86_64, sudo without a password, systemd, iptables, 5 GB of memory, 10 GB of disk ([list](../jepsen/README.md)) | some minutes, all of it two and a half hours (as its own page says) | [README](../README.md#4-jepsens-tests), [the runs](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml) |
+| **Upgrade**: one node after the other, and each data node killed after every step | `node scripts/upgrade-order-test.js NEW OLD` | two programs of nadb | 15 seconds | none kept |
+| Upgrade while clients read and write; the voters go back to the old version | `node scripts/mixed-version-test.js NEW OLD` | the same | 1 minute | none kept |
+| **Upgrade and downgrade** with the data in place (in `main`) | `node scripts/dotted-names-upgrade-test.js NEW OLD` | the same; OLD is 0.1.3 | 10 seconds | [Sequelize page](sequelize-v6-integration.md#review-follow-up-foreign-keys-and-older-catalogs) |
+| `nadb upgrade`, the command, with everything that can go wrong | `node scripts/upgrade-command-test.js NEW OLD` | the same, NEW with a later version number in `Cargo.toml`; systemd, openssl | 1 minute, and the build | [STATUS](STATUS.md) |
+| **Speed for one client**, writes | `NADB_CLUSTER="0=D@127.0.0.1:7818:7819" target/release/nadb bench --n 5000 --conc 1` | nadb | 3 seconds | none kept |
+| Speed for one client, a `SELECT` by key | [below](#the-speed-of-a-select-for-one-client) | both servers | 15 seconds | none kept |
+
+NEW and OLD are paths of nadb programs, for example your build and the published 0.1.3. More tests with real nodes: [doc 16](16-read-lease.md), section 16.11.
+
+### The comparison of the DELETEs
+
+In an empty folder, with NADB the clone and the published 0.1.3 beside it:
+
+```bash
+NADB=/path/to/the/clone
+cp $NADB/compat/receipts/delete-comparison/{test.cjs,score.py,start.sh,package.json,package-lock.json} $NADB/compat/not-worse.txt .
+cp /path/to/nadb-0.1.3-linux-x86_64 nadb && chmod +x nadb
+npm ci
+for d in my ma ti pg; do bash start.sh $d; done     # MySQL, MariaDB, TiDB, PostgreSQL, in containers
+bash start.sh na > nadb.log 2>&1 &                  # nadb; its data in /tmp/compare
+sleep 40
+for d in my na ti ma mastrict pg; do node test.cjs $d; done
+python3 score.py                                    # writes summary.json and outcomes.csv
+docker rm -f review-my review-ma review-ti review-pg; kill %1; pkill -f /tmp/compare/fixture; rm -r /tmp/compare
+```
+
+`summary.json` should be the one in the repository. To count our raw answers without any database: `python3 compat/receipts/delete-comparison/recount.py`.
+
+### The speed of a SELECT for one client
+
+```bash
+for port in 7810 3306; do
+  mysql -h127.0.0.1 -P$port -uroot -e "CREATE DATABASE speed; CREATE TABLE speed.t (id INT PRIMARY KEY, v VARCHAR(20)); INSERT INTO speed.t VALUES (1,'one'),(2,'two')"
+  mysqlslap -h127.0.0.1 -P$port -uroot --no-drop --create-schema=speed --concurrency=1 --number-of-queries=20000 --query="SELECT v FROM t WHERE id = 1"
+  mysql -h127.0.0.1 -P$port -uroot -e "DROP DATABASE speed"
+done
+```
+
+The seconds divided by 20,000 are the time of one. It is one row in memory on one machine, nothing more. The MySQL of `mysql-refs.sh` keeps its data in memory and
+does not wait for the disk, so do not compare writes with it. The program with which the times in [STATUS](STATUS.md) were taken is not in the repository.
+
+## Is the download the published file?
+
+```bash
+curl -LO https://github.com/zakery292/nadb/releases/download/v0.1.3/nadb-0.1.3-linux-x86_64
+curl -LO https://github.com/zakery292/nadb/releases/download/v0.1.3/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS       # nadb-0.1.3-linux-x86_64: OK
+chmod +x nadb-0.1.3-linux-x86_64 && ./nadb-0.1.3-linux-x86_64 --version
+```
+
+This finds a file that was damaged on the way. It does not find a forged release, as the list comes from the same place ([doc 13](13-setup.md), section 4a). GitHub builds the
+files from the tag: [runs of `release`](https://github.com/zakery292/nadb/actions/workflows/release.yml).
+
+## What the outcomes mean
+
+Look at the exit code, not only at the text: 0 is good.
+
+| Test | Good | Not good |
+|---|---|---|
+| `cargo test`, `npm test` | exit code 0, `0 failed` | a failed test, by name |
+| `nadb-sim` | `0 failed`; `unexplained 0` | a line for each failed seed, with the reason. `LIVENESS`: the cluster stood still, nothing is lost. `LOST`: a confirmed write is gone. With `--again` or `--wipes` some fail as the README says |
+| `mutants.sh`, `store-mutants.sh`, `power-mutants.sh` | exit code 0, and `caught` on nearly every line. `no promise broken` or `see core test above`: a fault that the simulator is not expected to see. In `store-mutants.sh` one `MISSED`, `merge tie`, is expected | `MISSED`: the tests do not see this fault. It is a gap in the tests, not a fault of nadb. `NOT PLANTED`, `DOES NOT COMPILE`: says nothing |
+| `receipts.js` | `ok`: both servers answer as on file. **It does not say that they answer the same** | another answer than on file |
+| `check.js` | it counts and ends with 0 | `different`, `refused`: see the list |
+| `compare.js` | 0: no difference; 3: only faults we know | 1: a difference that is in no list; 2: it could not run. **Today it ends with 1** ([how many](../compat/README.md#comparejs)) |
+| `bank.js` | each line `ok`. The line `unsafe` has to lose money: it shows that the test would notice | |
+| `public-suite.sh` | `"wrong":0`. `knownInMySQL` counts those that MySQL 9.7.4 fails too | 1: something wrong; 2: not measured |
+| `sequelize-suite.py` | 0: only failures that are listed with their reason | 1: a new failure, or one that is gone but still listed; 2 and 3: not measured |
+| Jepsen | `0 lost, 0 answered with old data` | any other number. Six runs at `REPEATABLE READ` always fail, a known limit |
+| upgrade tests | every line `ok`, exit code 0 | `BAD` |
+
+If you get something worse than what we say, please tell us: [README](../README.md#trying-to-break-it).
+
+## What none of these tests shows
+
+- **That there are no faults.** They show that these runs found none, or which. Of the faults we plant in the code that decides when a client gets its answer, most are [still missed](mutants/answer-20261231.md).
+- **A real power cut.** They kill programs and compute from recorded files what a cut can leave. Nobody has pulled the plug, nor cut the power of a virtual machine.
+- **Wrong clocks and slow networks between real servers.** The simulator has them; Jepsen's runs do not.
+- **Nodes on separate machines, over months.** All of this runs on one machine, for minutes or hours.
+- **Speed under a real load,** beside MySQL. There are no published numbers yet.
+- **Your program.** For that run [`nadb check`](12-check.md) on your dump and query log, and then the program itself on a copy.
+- **An independent opinion.** We wrote or chose these tests and run them ourselves. The public SQL suite, Sequelize's tests and most of Jepsen's were written by others.
