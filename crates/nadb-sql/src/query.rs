@@ -850,8 +850,7 @@ fn lift_aggs(e: &Expr, aggs: &mut Vec<Expr>) -> Expr {
 /// functions, deeper subqueries) it lets the query run.
 fn full_group_by(sel: &Select, cat: &Catalog, s: &Session) -> Result<(), String> {
     let Some(from) = &sel.from else { return Ok(()) };
-    let on = s.modes & crate::session::LOOSE_GROUP_BY == 0;
-    if !on && !sel.distinct {
+    if s.modes & crate::session::LOOSE_GROUP_BY != 0 {
         return Ok(());
     }
     let Ok(sources) = resolve_sources(from, &sel.joins, cat, s) else { return Ok(()) };
@@ -898,7 +897,10 @@ fn full_group_by(sel: &Select, cat: &Catalog, s: &Session) -> Result<(), String>
             _ => items.contains(e),
         }
     };
-    // DISTINCT: what ORDER BY names must be selected (3065, in every mode).
+    // DISTINCT: what ORDER BY names must be selected (3065). Without the mode
+    // the first row of the doubles decides the order; in MySQL it depends on
+    // the plan. (WordPress reads its terms so, and switches the mode off:
+    // benchmark B, 31 December 2026.)
     if sel.distinct {
         let shown: Vec<(usize, usize)> = items.iter().filter_map(|e| if let Expr::Col(q, n) = e { locate(&sources, q.as_deref(), n) } else { None }).collect();
         for (k, (e, _)) in sel.order_by.iter().enumerate() {
@@ -924,7 +926,7 @@ fn full_group_by(sel: &Select, cat: &Catalog, s: &Session) -> Result<(), String>
         has_agg(&e) || has_outer_agg(&e)
     };
     let aggregated = !sel.group_by.is_empty() || items.iter().any(aggs) || sel.having.iter().chain(sel.order_by.iter().map(|(e, _)| e)).any(aggs);
-    if !on || !aggregated {
+    if !aggregated {
         return Ok(());
     }
     // (A name GROUP BY does not know is its own error, first: 1054.)
