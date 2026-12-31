@@ -114,6 +114,10 @@ thread_local! {
     static STOP: RefCell<Option<Stop>> = const { RefCell::new(None) };
     /// Rows this thread may still read (`within`).
     static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// This thread may not wait for the disk now (`no_wait`).
+    static NO_WAIT: Cell<bool> = const { Cell::new(false) };
+    /// Microseconds this thread waited for blocks of table files.
+    static READ: Cell<u64> = const { Cell::new(0) };
     /// When the statement's reads must end (max_execution_time).
     static DUE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
@@ -249,8 +253,50 @@ pub fn within<T>(n: usize, work: impl FnOnce() -> T) -> T {
     work()
 }
 
+/// What `no_wait` stops a read with.
+pub const WOULD_WAIT: &str = "it has to wait for the disk";
+
+/// `work`, which may not wait for the disk: where a block is neither in the
+/// cache nor in the system's memory it unwinds with WOULD_WAIT.
+pub fn no_wait<T>(work: impl FnOnce() -> T) -> T {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            NO_WAIT.set(self.0);
+        }
+    }
+    let _before = Before(NO_WAIT.replace(true));
+    work()
+}
+
+pub(crate) fn may_wait() -> bool {
+    !NO_WAIT.get()
+}
+
+pub(crate) fn would_wait() -> ! {
+    std::panic::resume_unwind(Box::new(WOULD_WAIT))
+}
+
+/// How long this thread waited for blocks of table files since it asked
+/// last, in microseconds.
+pub fn read_us() -> u64 {
+    READ.take()
+}
+
+/// `read`, one read of a table's file: its time counts for `read_us`.
+pub(crate) fn reading<T>(read: impl FnOnce() -> T) -> T {
+    let began = std::time::Instant::now();
+    let r = read();
+    READ.set(READ.get() + began.elapsed().as_micros() as u64);
+    r
+}
+
 /// A read of a range so long that threads share it.
 pub(crate) fn long() {
+    // (This thread would wait for the others, and they for the disk.)
+    if NO_WAIT.get() {
+        would_wait();
+    }
     if LEFT.get() != usize::MAX {
         too_long();
     }

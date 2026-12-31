@@ -713,10 +713,39 @@ impl Table {
             (n, len) = (n + 1, end);
         }
         buf.resize(len, 0);
-        self.file.read_exact_at(buf, from)?;
+        if crate::cpu::may_wait() {
+            crate::cpu::reading(|| self.file.read_exact_at(buf, from))?;
+        } else if !self.try_read(buf, from) {
+            crate::cpu::would_wait();
+        }
         BLOCKS_READ.fetch_add(n as u64, AtOrd::Relaxed);
         BLOCK_BYTES_READ.fetch_add(len as u64, AtOrd::Relaxed);
         Ok(n)
+    }
+
+    /// Read it only if the system has it in memory. False too where it cannot
+    /// tell (some file systems), and for an error: who may wait finds it.
+    fn try_read(&self, buf: &mut [u8], from: u64) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        const PREADV2: i64 = 327;
+        #[cfg(target_arch = "aarch64")]
+        const PREADV2: i64 = 286;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            use std::os::fd::AsRawFd;
+            const RWF_NOWAIT: i64 = 8;
+            unsafe extern "C" {
+                fn syscall(n: i64, ...) -> i64;
+            }
+            let part = io::IoSliceMut::new(buf); // (laid out as an iovec)
+            let got = unsafe { syscall(PREADV2, self.file.as_raw_fd() as i64, &part as *const io::IoSliceMut, 1i64, from as i64, 0i64, RWF_NOWAIT) };
+            got == part.len() as i64
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = (buf, from);
+            false
+        }
     }
 
     fn block_data(&self, i: usize) -> io::Result<Vec<u8>> {
