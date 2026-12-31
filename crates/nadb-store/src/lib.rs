@@ -23,6 +23,7 @@ pub mod cpu;
 pub mod disk;
 mod gaps;
 mod mem;
+pub mod slim;
 pub mod steps;
 pub mod still;
 mod table;
@@ -387,6 +388,8 @@ pub struct View {
     l0: Vec<Arc<Table>>,
     levels: Vec<Vec<Arc<Table>>>,
     gaps: Arc<gaps::Gaps>,
+    /// Of a narrow view (`narrow`): the tables whose companions it reads.
+    _whole: Vec<Arc<Table>>,
 }
 
 type Marker = std::sync::Weak<std::sync::atomic::AtomicBool>;
@@ -405,6 +408,31 @@ impl Pins {
 }
 
 impl View {
+    /// This view for a read of the rows of `table` (first four bytes of the
+    /// keys, the next two are 0) that wants the columns `need` only: rows may
+    /// come in their short form, without long values it does not want. None:
+    /// it would read the same as this one. Other keys are not to be read by it.
+    pub fn narrow(&self, table: u32, need: &[bool]) -> Option<View> {
+        let lo = [&table.to_be_bytes()[..], &[0, 0]].concat();
+        let hi = [&table.to_be_bytes()[..], &[0, 1]].concat();
+        let short = |t: &Arc<Table>| t.slim().filter(|s| s.serves(table, need)).map(|s| {
+            s.rows.whole.get_or_init(|| Arc::downgrade(t));
+            s.rows.clone()
+        });
+        let mut whole = Vec::new();
+        let mut run = |v: &[Arc<Table>]| -> Vec<Arc<Table>> {
+            v.iter().filter(|t| t.overlaps(&lo, &hi)).map(|t| match short(t) {
+                Some(s) => {
+                    whole.push(t.clone());
+                    s
+                }
+                None => t.clone(),
+            }).collect()
+        };
+        let (l0, levels) = (run(&self.l0), self.levels.iter().map(|l| run(l)).collect());
+        (!whole.is_empty()).then(|| View { at: self.at, mems: self.mems.clone(), l0, levels, gaps: self.gaps.clone(), _whole: whole })
+    }
+
     pub fn pins(&self) -> Pins {
         Pins(self.l0.iter().chain(self.levels.iter().flatten()).map(|t| Arc::downgrade(&t.unlinked)).collect())
     }
@@ -1592,7 +1620,7 @@ impl Store {
         }
         let named: Vec<u64> = s.l0.iter().chain(s.levels.iter().flatten()).map(|t| t.id).collect();
         // (What is beside a table that is gone goes too.)
-        let beside: Vec<String> = s.all_tables().map(|t| apart::name(t.id)).collect();
+        let beside: Vec<String> = s.all_tables().flat_map(|t| [apart::name(t.id), slim::name(t.id)]).collect();
         // A table the manifest does not name is a leftover of a crash (it was
         // written, and the manifest was not yet; the log has its rows). But
         // if it is the manifest that is wrong, it may be all there is: it
@@ -1673,6 +1701,11 @@ impl Store {
     /// rewritten last.
     pub fn without_parts(&self) -> Vec<std::sync::Weak<Table>> {
         self.levels.iter().rev().flatten().chain(&self.l0).filter(|t| !t.parts_known()).map(Arc::downgrade).collect()
+    }
+
+    /// The tables for `slim::start`, the lowest levels first.
+    pub fn without_slim(&self) -> Vec<std::sync::Weak<Table>> {
+        self.levels.iter().rev().flatten().chain(&self.l0).filter(|t| !t.slim_known()).map(Arc::downgrade).collect()
     }
 
     pub fn dir(&self) -> &Path {
@@ -2103,7 +2136,7 @@ impl Store {
         if self.written <= self.applied {
             self.gaps.arm(self.applied);
         }
-        Ok(View { at, mems, l0: self.l0.clone(), levels: self.levels.clone(), gaps: self.gaps.clone() })
+        Ok(View { at, mems, l0: self.l0.clone(), levels: self.levels.clone(), gaps: self.gaps.clone(), _whole: Vec::new() })
     }
 
     /// Forget every version above `to` (doc 02: failures beyond the durability

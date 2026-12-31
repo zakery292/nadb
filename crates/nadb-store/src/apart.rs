@@ -79,9 +79,11 @@ pub(crate) fn beside(dir: &Still, id: u64, foot: &[u8; FOOTER as usize], n: usiz
 /// Remove a table's file and what is beside it.
 pub(crate) fn remove_table(dir: &Path, id: u64) -> io::Result<()> {
     disk::remove_file(&table_path(dir, id))?;
-    let own = dir.join(name(id));
-    if own.exists() {
-        let _ = disk::remove_file(&own); // (else at the next start)
+    for own in [name(id), crate::slim::name(id)] {
+        let own = dir.join(own);
+        if own.exists() {
+            let _ = disk::remove_file(&own); // (else at the next start)
+        }
     }
     Ok(())
 }
@@ -118,7 +120,7 @@ impl Default for Pace {
 }
 
 impl Pace {
-    fn rest(&self, took: Duration, read: &mut u64, stop: &AtomicBool) {
+    pub(crate) fn rest(&self, took: Duration, read: &mut u64, stop: &AtomicBool) {
         // (In short parts: who stops it waits for it.)
         let sleep = |d: Duration| {
             let end = Instant::now() + d;
@@ -193,6 +195,22 @@ fn why(file: &str, t: &Trouble) -> (bool, String) {
 pub struct Work(Option<(Arc<AtomicBool>, Arc<AtomicBool>)>);
 
 impl Work {
+    pub(crate) fn on_a_thread(name: &str, work: impl FnOnce(&AtomicBool) + Send + 'static) -> io::Result<Work> {
+        struct End(Arc<AtomicBool>);
+        impl Drop for End {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let (stop, ended) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (asked, end) = (stop.clone(), End(ended.clone()));
+        crate::threads::detached(std::thread::Builder::new().name(name.into()).stack_size(256 << 10), move || {
+            let _end = end;
+            work(&asked);
+        })?;
+        Ok(Work(Some((stop, ended))))
+    }
+
     /// It shall end, soon and without a word: its store goes away. (Not waited
     /// for here: it may be in a read or a write that takes a while.)
     pub fn stop(&self) {
@@ -215,24 +233,16 @@ pub fn start(dir: &Path, tables: Vec<Weak<Table>>, pace: Pace, first: fn(), say:
         steps::forget(STEP); // (of the store before)
         return Ok(Work::default());
     }
-    struct End(Arc<AtomicBool>);
-    impl Drop for End {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-    let (stop, ended) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-    let (dir, asked, end) = (dir.to_path_buf(), stop.clone(), End(ended.clone()));
+    let dir = dir.to_path_buf();
     let sizes = begin(&tables);
-    let started = crate::threads::detached(std::thread::Builder::new().name("old-files".into()).stack_size(256 << 10), move || {
-        let _end = end;
+    let started = Work::on_a_thread("old-files", move |stop| {
         first();
-        work_out(&dir, tables, sizes, pace, &asked, say);
+        work_out(&dir, tables, sizes, pace, stop, say);
     });
     if started.is_err() {
         steps::forget(STEP);
     }
-    started.map(|()| Work(Some((stop, ended))))
+    started
 }
 
 /// The size of each.

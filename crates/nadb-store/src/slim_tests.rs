@@ -1,0 +1,253 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use super::*;
+use crate::{Options, Store, View};
+
+/// Rows of these tests: 1, eight bytes (column 0), then column 1.
+fn short(k: &[u8], v: &[u8], cut: &mut dyn FnMut(usize)) -> Option<Vec<u8>> {
+    if k.get(4..6) != Some(&[0, 0]) || v.first() != Some(&1) || v.len() < 1024 {
+        return None;
+    }
+    cut(1);
+    Some([&[2], &v[1..9], &fnv64(v).to_le_bytes()].concat())
+}
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+    fn row(&mut self, long: usize) -> Vec<u8> {
+        let mut v = vec![1];
+        v.extend((0..8 + long).map(|_| self.below(256) as u8));
+        v
+    }
+}
+
+fn folder(name: &str) -> PathBuf {
+    shorten_with(short);
+    let d = std::env::temp_dir().join(format!("nadb-slim-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    d
+}
+
+const T: u32 = 7;
+fn key(table: u32, index: u8, n: u64) -> Vec<u8> {
+    [&table.to_be_bytes()[..], &[0, index], format!("{n:05}").as_bytes()].concat()
+}
+fn opts() -> Options {
+    Options { mem_limit: 300 << 10, history: 1000, table_size: 400 << 10, level_base: 2 << 20, ..Default::default() }
+}
+
+/// 3 tables of rows, the middle one wide, with an index; `gone` in 100 deleted.
+fn filled(dir: &Path, r: &mut Rng, vers: u64) -> Store {
+    let mut s = Store::open(dir, opts()).unwrap();
+    for ver in 1..=vers {
+        for _ in 0..30 {
+            let n = r.below(300);
+            let gone = r.below(100) < 15;
+            let long = [0, 900, 5_000, 20_000][r.below(4) as usize];
+            s.write(key(T, 0, n), ver, (!gone).then(|| r.row(long)));
+            s.write(key(T, 1, n), ver, (!gone).then(|| r.row(2_000)));
+            s.write(key(T - 1, 0, n), ver, Some(r.row(3)));
+            s.write(key(T + 1, 0, n), ver, Some(r.row(3)));
+        }
+        s.set_applied(ver);
+        if ver + 2 < vers {
+            s.run_jobs_now().unwrap(); // (the last ones stay in memory)
+        }
+    }
+    s
+}
+
+fn tables(s: &Store) -> Vec<Arc<Table>> {
+    s.without_slim().iter().filter_map(Weak::upgrade).collect()
+}
+
+type Kv = (Vec<u8>, Vec<u8>);
+/// Whole or short, a row is the same row.
+fn same((k, v): Kv) -> Kv {
+    let v = short(&k, &v, &mut |_| ()).unwrap_or(v);
+    (k, v)
+}
+
+/// Every way of reading rows of T, and how many came short.
+fn compare(v: &View, r: &mut Rng, what: &str) -> usize {
+    let n = v.narrow(T, &[true, false]).unwrap_or_else(|| panic!("{what}: no companion is used"));
+    let (lo, hi) = (key(T, 0, 0), key(T, 1, 0));
+    let list = |x: Vec<Kv>| x.into_iter().map(same).collect::<Vec<_>>();
+    let all = v.scan(&lo, &hi, usize::MAX);
+    let got = n.scan(&lo, &hi, usize::MAX);
+    let came = got.iter().filter(|(_, v)| v[0] == 2).count();
+    assert!(list(got) == list(all.clone()), "{what}: scan");
+    let keys: Vec<Vec<u8>> = (0..300).flat_map(|i| [key(T, 0, i), [key(T, 0, i), vec![0]].concat()]).collect();
+    for k in &keys {
+        assert!(n.get(k).map(|v| same((k.clone(), v))) == v.get(k).map(|v| same((k.clone(), v))), "{what}: get");
+    }
+    let refs: Vec<&[u8]> = keys.iter().map(|k| &k[..]).collect();
+    let sorted = |v: &View| v.get_sorted(&refs, usize::MAX).into_iter().zip(&keys).map(|(f, k)| f.unwrap().map(|v| same((k.clone(), v)))).collect::<Vec<_>>();
+    assert!(sorted(&n) == sorted(v), "{what}: get_sorted");
+    let whole = list(all);
+    for _ in 0..40 {
+        let (a, b) = (r.below(300), r.below(330));
+        let (a, b) = (key(T, 0, a.min(b)), key(T, 0, a.max(b)).min(hi.clone()));
+        let part: Vec<Kv> = whole.iter().filter(|(k, _)| *k >= a && *k < b).cloned().collect();
+        let lim = 1 + r.below(50) as usize;
+        assert!(list(n.scan_page(&a, &b, lim, usize::MAX).0) == part[..lim.min(part.len())], "{what}: scan_page");
+        assert!(list(n.scan_rev(&a, &b, lim)).iter().eq(part.iter().rev().take(lim)), "{what}: backwards");
+        let mut seen = Vec::new();
+        n.visit(&a, &b, |k, v| { seen.push((k.to_vec(), v.to_vec())); true });
+        assert!(list(seen) == part, "{what}: visit");
+        assert!(list(n.clone().range(&a, Some(&b)).collect()) == part, "{what}: range");
+        assert_eq!(n.count_range(&a, &b), part.len(), "{what}: count");
+    }
+    let mut seen = Vec::new();
+    n.visit_with(&lo, &hi, &|_| true, |k, v| { seen.push((k.to_vec(), v.to_vec())); true }, 3, 2);
+    assert!(list(seen) == whole, "{what}: on threads");
+    came
+}
+
+#[test]
+fn reads_by_companions_give_the_same_rows() {
+    let mut mixed = false;
+    for seed in 1..=6 {
+        let (dir, mut r) = (folder("same"), Rng(seed));
+        let s = filled(&dir, &mut r, 40);
+        assert!(s.view(40).unwrap().narrow(T, &[true, false]).is_none());
+        let all = tables(&s);
+        // (Not of every file, and rows in memory: whole and short ones together.)
+        for t in all.iter().filter(|_| r.below(4) > 0) {
+            assert!(now(&dir, t).unwrap());
+        }
+        for at in [40, 38, 21, 5] {
+            let v = s.view(at).unwrap();
+            let came = compare(&v, &mut r, &format!("seed {seed} at {at}"));
+            assert!(came > 0, "seed {seed} at {at}: none came short");
+            mixed |= came < 100;
+            // Wanted, the long column is read from the file; so are other tables.
+            assert!(v.narrow(T, &[true, true]).is_none() && v.narrow(T, &[false, true]).is_none());
+            assert!(v.narrow(T - 1, &[true, false]).is_none() && v.narrow(T + 1, &[]).is_none());
+        }
+        // After a start they are there, and only what had none is asked for.
+        let left = tables(&s).len();
+        assert!(left < all.len());
+        let mut s = { drop(s); Store::open(&dir, opts()).unwrap() };
+        assert_eq!(tables(&s).len(), left);
+        let at = s.applied();
+        compare(&s.view(at).unwrap(), &mut r, "after a start");
+        // Compactions write whole rows, and take the companions along.
+        let before = s.view(at).unwrap().scan(b"", &[255], usize::MAX);
+        for ver in at + 1..at + 30 {
+            s.write(key(T, 0, 999), ver, Some(r.row(60_000)));
+            s.set_applied(ver);
+            s.run_jobs_now().unwrap();
+        }
+        assert!(s.view(at).unwrap().scan(b"", &[255], usize::MAX) == before);
+        let ids: Vec<u64> = s.all_tables().map(|t| t.id).collect();
+        for f in fs::read_dir(&dir).unwrap() {
+            let f = f.unwrap().file_name().into_string().unwrap();
+            assert!(!f.contains(".slim") || ids.iter().any(|i| f == name(*i)), "{f} is left behind");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    assert!(mixed);
+}
+
+/// A companion that is damaged anywhere, cut off, or another file's: every
+/// read is right, and nothing ends.
+#[test]
+fn a_bad_companion_is_as_none() {
+    let (dir, mut r) = (folder("bad"), Rng(99));
+    let s = filled(&dir, &mut r, 30);
+    tables(&s).iter().for_each(|t| assert!(now(&dir, t).unwrap()));
+    let at = 27;
+    drop(s);
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).filter(|f| f.to_string_lossy().contains(".slim")).collect();
+    files.sort_by_key(|f| std::cmp::Reverse(fs::metadata(f).unwrap().len()));
+    let (big, other) = (files[0].clone(), files[1].clone());
+    let good = fs::read(&big).unwrap();
+    let right = |r: &mut Rng, what: &str, used: bool| {
+        let s = Store::open(&dir, opts()).unwrap();
+        let v = s.view(at.min(s.applied())).unwrap();
+        let known = s.without_slim().is_empty();
+        compare(&v, r, what);
+        assert_eq!(known, used, "{what}");
+        // (What was found bad while reading is not used again.)
+        compare(&v, r, what);
+        known
+    };
+    right(&mut r, "good", true);
+    // Not whole: at any length it is as none, and is made again.
+    for len in [0, 1, 19, 20, good.len() / 2, good.len() - 1] {
+        fs::write(&big, &good[..len]).unwrap();
+        right(&mut r, &format!("the first {len} bytes"), false);
+    }
+    fs::write(&big, fs::read(&other).unwrap()).unwrap();
+    right(&mut r, "another file's", false);
+    fs::remove_file(&big).unwrap();
+    right(&mut r, "missing", false);
+    // Damaged: its end is noticed at the start, a block of rows on reading.
+    let mut on_reading = 0;
+    for i in 0..24 {
+        let mut b = good.clone();
+        let p = b.len() * i / 24;
+        b[p] ^= 0x40;
+        fs::write(&big, &b).unwrap();
+        let s = Store::open(&dir, opts()).unwrap();
+        on_reading += usize::from(s.without_slim().is_empty());
+        compare(&s.view(at.min(s.applied())).unwrap(), &mut r, &format!("byte {p} of {}", good.len()));
+    }
+    assert!(on_reading > 5, "{on_reading}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn only_where_it_is_worth_it() {
+    let dir = folder("worth");
+    fs::create_dir_all(&dir).unwrap();
+    let mut r = Rng(5);
+    let mut made = |id: u64, long: &dyn Fn(u64) -> usize, n: u64| {
+        let recs: Vec<Rec> = (0..n).map(|i| Rec { key: key(T, 0, i), ver: 3, val: Some(r.row(long(i))) }).collect();
+        let t = Arc::new(table::write_table(&dir, id, recs.into_iter()).unwrap().unwrap());
+        assert!(now(&dir, &t).unwrap() && t.slim_known());
+        let len = fs::metadata(dir.join(name(id))).unwrap().len();
+        let again = table::open_table(&(&dir).into(), id).unwrap();
+        assert!(again.slim_known() && again.slim().is_some() == t.slim().is_some());
+        (t.slim().is_some(), len, t.size)
+    };
+    let (yes, len, size) = made(1, &|_| 20_000, 200);
+    assert!(yes && len < size / 50, "{len} of {size}");
+    assert!(made(2, &|i| if i % 100 == 77 { 65_000 } else { 100 }, 1000).0, "one row in a hundred");
+    // Without long values, or with too few to matter: a note of some bytes.
+    for (id, long) in [(3, &(|_| 100usize) as &dyn Fn(u64) -> usize), (4, &|i| if i == 500 { 30_000 } else { 400 })] {
+        let (yes, len, _) = made(id, long, 1000);
+        assert!(!yes && len < 200, "{id}: {len} bytes");
+    }
+    let left: Vec<_> = fs::read_dir(&dir).unwrap().filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp")).collect();
+    assert!(left.is_empty(), "{left:?}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The thread: makes them all, tells nothing, and ends when it is told to.
+#[test]
+fn made_beside_the_use_of_the_store() {
+    let (dir, mut r) = (folder("beside"), Rng(3));
+    let s = filled(&dir, &mut r, 30);
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let run = |pace: Pace| {
+        let told = told.clone();
+        start(&dir, s.without_slim(), pace, || (), move |e| told.lock().unwrap().push(e)).unwrap()
+    };
+    let w = run(Pace { piece: 1, rest: 0, least: std::time::Duration::from_secs(60) });
+    w.stop();
+    let ended = |w: &Work| (0..2000).any(|_| { std::thread::sleep(std::time::Duration::from_millis(5)); w.ended() });
+    assert!(ended(&w) && !s.without_slim().is_empty());
+    let w = run(Pace { piece: 256 << 10, rest: 0, least: std::time::Duration::ZERO });
+    assert!(ended(&w) && s.without_slim().is_empty() && told.lock().unwrap().is_empty());
+    compare(&s.view(30).unwrap(), &mut r, "made by the thread");
+    drop(s);
+    fs::remove_dir_all(&dir).unwrap();
+}
