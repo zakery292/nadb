@@ -114,6 +114,8 @@ today: past 512 rows read, those of the bodies counted, or where it would wait f
 
 - One entry of the catalog for each trigger: name, table, time and event, place in the order, text of the body as written, definer,
   `sql_mode`, time of creation. The mode counts when the body runs, whatever the writer's own is (as MySQL).
+  The text is the client's own, also in `ANSI` and the like: such a statement is sent on as nadb reads it, with each word that was changed
+  behind it in a comment (`ansi.rs`), and the text is read by its mode again each time the catalog is loaded.
 - It is parsed once, when the catalog is loaded, and kept beside the tables, by table (`Catalog.triggers`). Without triggers that is empty.
 - `CREATE` and `DROP TRIGGER` are changes of the table: they wait for transactions that wrote to it, as `ALTER` does. A
   transaction that used the table before the change does not commit (1213), as after an `ALTER`.

@@ -252,9 +252,26 @@ impl Parser<'_> {
         if let Some(outer) = outer {
             self.db = outer;
         }
-        t.text = self.src[self.toks[first].start..self.toks[self.p - 1].end].to_string();
+        t.text = self.as_sent(first);
         self.look_through(first, &mut t)?;
         Ok(t)
+    }
+
+    /// The body from token `first` up to here as the client wrote it, whose
+    /// sql_mode may have had it read in another way (ansi.rs).
+    fn as_sent(&self, first: usize) -> String {
+        let (mut out, mut at) = (String::new(), self.toks[first].start);
+        for t in &self.toks[first..self.p] {
+            let (word, end) = match crate::ansi::sent(&self.src[t.end..]) {
+                Some((word, n)) => (word, t.end + n),
+                None if t.tok == Tok::Sym("|\u{1}") => ("||".into(), t.end),
+                None => continue,
+            };
+            out += &self.src[at..t.start];
+            out += &word;
+            at = end;
+        }
+        out + self.src.get(at..self.toks[self.p - 1].end).unwrap_or("")
     }
 
     /// What can stand anywhere in the body, in a subquery too: NEW and OLD,

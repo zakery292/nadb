@@ -223,6 +223,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.4, not released yet
 
+- **A view with `||` in `sql_mode` `PIPES_AS_CONCAT` or `ANSI` was kept with a byte of nadb's own** if its `CREATE` stood in a comment with a version, as
+  mysqldump writes it (`/*!50001 CREATE*/ ... VIEW`): it answered right, but no dump with it could be loaded. It is refused now, as without the comment: write
+  `CONCAT()`. One made before stays as it is: make it again.
 - **`CREATE TRIGGER` was refused.** Triggers run now, and `nadb restore` makes those of a dump
   ([docs/14](14-triggers.md)).
 

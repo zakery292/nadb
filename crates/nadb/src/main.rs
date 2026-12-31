@@ -67,7 +67,6 @@ mod server;
 mod steps;
 mod stream;
 mod direct;
-mod ansi;
 mod settings;
 mod skip;
 mod slow;

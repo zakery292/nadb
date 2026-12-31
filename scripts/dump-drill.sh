@@ -39,6 +39,9 @@ DELIMITER ;
 CREATE TRIGGER low BEFORE UPDATE ON kinds FOR EACH ROW SET NEW.s = LOWER(NEW.s);
 CREATE TRIGGER kept BEFORE DELETE ON kinds FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'kinds stay';
 CREATE TRIGGER up BEFORE UPDATE ON kinds FOR EACH ROW PRECEDES low SET NEW.s = CONCAT(NEW.s, 'X');
+SET sql_mode='ANSI';
+CREATE TRIGGER joined BEFORE UPDATE ON "kinds" FOR EACH ROW FOLLOWS "low" SET NEW."s" = NEW."s"||'y'||"NEW"."s";
+SET sql_mode=DEFAULT;
 CREATE VIEW totals AS SELECT src AS id, SUM(amount) AS sent, COUNT(*) AS n FROM moves GROUP BY src;
 SQL
 { echo -n "INSERT INTO accounts VALUES (1,1000)"; for i in $(seq 2 50); do echo -n ",($i,1000)"; done; echo ";"; } | nadb out1
@@ -51,7 +54,7 @@ sleep 2
 
 # (One for each move, by the trigger, and none by loading the dump.)
 audited="SELECT COUNT(*) FROM moves m WHERE (SELECT GROUP_CONCAT(what) FROM audit WHERE move = m.id) = 'it''s; in!'; SELECT COUNT(*) FROM audit"
-triggers="SELECT TRIGGER_NAME, EVENT_MANIPULATION, EVENT_OBJECT_TABLE, ACTION_TIMING, ACTION_ORDER, SQL_MODE, DEFINER FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY 1; SHOW CREATE TRIGGER a_mark; SHOW CREATE TRIGGER a_move; SHOW CREATE TRIGGER low; SHOW CREATE TRIGGER kept; SHOW CREATE TRIGGER up"
+triggers="SELECT TRIGGER_NAME, EVENT_MANIPULATION, EVENT_OBJECT_TABLE, ACTION_TIMING, ACTION_ORDER, SQL_MODE, DEFINER FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY 1; SHOW CREATE TRIGGER a_mark; SHOW CREATE TRIGGER a_move; SHOW CREATE TRIGGER low; SHOW CREATE TRIGGER kept; SHOW CREATE TRIGGER up; SHOW CREATE TRIGGER joined"
 # (Without the time they were made.)
 triggers() { $1 "$2" -e "$triggers" | sed -E 's/\t[0-9]{4}-[0-9-]+ [0-9:.]+$//'; }
 # (Accounts are dumped before moves: only one moment for both agrees.)
@@ -75,6 +78,8 @@ for how in "--single-transaction" "--single-transaction --hex-blob --routines --
   is "nadb restore: the same rows, triggers and audit" "$(prints nadb back2; triggers nadb back2; nadb back2 -e "$audited")" "$(prints nadb back; triggers nadb back; nadb back -e "$audited")"
   nadb back2 -e "INSERT INTO moves (id, src, dst, amount) VALUES (99999999, 1, 2, 3)"
   is "and they run there" "$(nadb back2 -e "SELECT what FROM audit WHERE move = 99999999")" "it's; in!"
+  nadb back2 -e "INSERT INTO kinds (id, s) VALUES (99, 'A'); UPDATE kinds SET t = 1 WHERE id = 99"
+  is "also one written in ANSI" "$(nadb back2 -e "SELECT s FROM kinds WHERE id = 99; SELECT ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = 'back2' AND TRIGGER_NAME = 'joined'")" $'axyax\nSET NEW."s" = NEW."s"||\'y\'||"NEW"."s"'
   is "also a refusal" "$(nadb back2 -e "DELETE FROM kinds" 2>&1)" "ERROR 1644 (45000) at line 1: kinds stay"
   if [ -n "${MYSQL_AT:-}" ]; then
     real -e "DROP DATABASE IF EXISTS $MYSQL_DB; CREATE DATABASE $MYSQL_DB"

@@ -513,7 +513,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
         // Loaded; the parity checks follow (the console shows "checking").
         j.update(100.0, sent, rows);
     }
-    let (triggers_wrong, to_know, right) = triggers.finish(&mut conn, db, verify_only);
+    let (triggers_wrong, to_know, right) = triggers.finish(&mut conn, db, verify_only, |t| tally.get(t).is_some_and(|t| t.blocked.is_some()));
     stats.remarks.extend(to_know);
     stats.triggers = right;
     stats.sent = sent;
@@ -966,7 +966,7 @@ fn quoted_table(name: &str) -> String {
     name.strip_prefix('\u{2}').map_or_else(|| nadb_sql::ddl::quoted(name), quoted)
 }
 
-fn restore_name(name: &str) -> &str {
+pub fn restore_name(name: &str) -> &str {
     name.strip_prefix('\u{2}').unwrap_or(name)
 }
 

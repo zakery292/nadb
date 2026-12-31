@@ -40,6 +40,13 @@ const list = [
     `INSERT ${ig}INTO ${t} (id) VALUES (1)`, `INSERT ${ig}INTO ${t} (id) VALUES (2),(3)`, `REPLACE INTO ${t} (id) VALUES (3),(4)`, `INSERT ${ig}INTO ${t} (id) SELECT id + 10 FROM ${t}`,
     `INSERT ${ig}INTO ${t} (id, x) VALUES (5,NULL)`, `INSERT ${ig}INTO ${t} (id, x) VALUES (6,1),(7,NULL),(8,1)`, `INSERT ${ig}INTO ${t} (id, x) SELECT id + 100, NULL FROM ${t}`,
     `UPDATE ${ig}${t} SET x = NULL WHERE id < 4`, `UPDATE ${ig}${t} JOIN (SELECT 5 AS i) j ON j.i = id SET x = NULL`, `UPDATE ${t} SET x = 9`, `INSERT ${ig}INTO ${t} (id, x) VALUES (1,3),(2,3) ON DUPLICATE KEY UPDATE x = NULL`, `UPDATE ${t} SET x = 9`, `INSERT ${ig}INTO ${t} (id, x) VALUES (1,3) ON DUPLICATE KEY UPDATE x = NULL`])]),
+  ...['ANSI', 'PIPES_AS_CONCAT'].map(mode => [`written in ${mode}`, [
+    'CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(60))', `SET SESSION sql_mode = '${mode}'`,
+    `/*!50003 CREATE*/ /*!50017 DEFINER=\`root\`@\`%\`*/ /*!50003 TRIGGER p BEFORE INSERT ON t FOR EACH ROW BEGIN DECLARE r Real DEFAULT 0.5; SET NEW.v = NEW.v || 'q|| "'/* || " */||r; END */`,
+    `CREATE TRIGGER p2 BEFORE INSERT ON t FOR EACH ROW SET NEW.v = ${mode === 'ANSI' ? '"NEW"."v"||\'x"\'||NEW."v"' : 'NEW.v||"x\'"||`NEW`.`v`'}`], [
+    "INSERT INTO t VALUES (1,'a')", 'INSERT INTO t VALUES (2,NULL)', 'SELECT TRIGGER_NAME AS n, ACTION_STATEMENT AS s, SQL_MODE AS m FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY 1',
+    "SET SESSION sql_mode = ''", "INSERT INTO t VALUES (3,'b')"]]),
+  ['refused as in MySQL', ['CREATE TABLE t (id INT PRIMARY KEY, v INT)'], ["SQLSTATE '00000'", "SQLSTATE '4500'", "SQLSTATE '4500a'", "SQLSTATE '45000' SET MESSAGE_TEXT = 'a', MESSAGE_TEXT = 'b'", "SQLSTATE '45000' SET MYSQL_ERRNO = 5, MESSAGE_TEXT = 'b', mysql_errno = 6"].map(x => `CREATE TRIGGER s BEFORE INSERT ON t FOR EACH ROW SIGNAL ${x}`).concat('CREATE TRIGGER s BEFORE INSERT ON t FOR EACH ROW SET NEW.v = OLD.v', 'CREATE TRIGGER s BEFORE INSERT ON t FOR EACH ROW COMMIT', 'CREATE TRIGGER s BEFORE INSERT ON t FOR EACH ROW SELECT 1')],
   ...['', 'NO_ENGINE_SUBSTITUTION'].map(mode => [`SIGNAL (${mode || 'strict'})`, [
     'CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(300), n INT)', 'CREATE TABLE l (n INT PRIMARY KEY, x INT)', "INSERT INTO t VALUES (100,'old',1),(101,'old',2)",
     ...(mode ? [`SET SESSION sql_mode = '${mode}'`] : []),

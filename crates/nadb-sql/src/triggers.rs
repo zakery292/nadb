@@ -166,7 +166,9 @@ impl Trigger {
         }
         let [definer, mode, created, text] = texts;
         let (db, short) = cut(table);
-        let made = read(&format!("CREATE {}{}", Trigger::head(name, *before == 1, on, short), text), db).map_err(|e| bad(&e.to_string()))?;
+        let sql = format!("CREATE {}{}", Trigger::head(name, *before == 1, on, short), text);
+        // (One kept before its text was the client's own is as nadb reads it already.)
+        let made = read(&crate::ansi::read(&sql, Some(&mode)).unwrap_or(sql.as_str().into()), db).map_err(|e| bad(&e.to_string()))?;
         Ok(Trigger { name: name.into(), table: table.into(), definer, mode, created, order: u32::from_be_bytes([*a, *b, *c, *d]), made, raw: raw.into() })
     }
 }
@@ -239,7 +241,7 @@ pub fn create(ct: &CreateTrigger, cat: &Catalog, ctx: &Ctx, s: &Session) -> Resu
     let raw = Trigger::encode(ct, &definer, s.sql_mode.as_deref().unwrap_or(crate::session::DEFAULT_SQL_MODE), ctx.wall.as_ref().unwrap_or(&ctx.now), order);
     // Read back as it will load, before anything is written.
     let t = Trigger::decode(&table, name, &raw)?;
-    if t.made.body != ct.body {
+    if (&t.made.body, &t.made.text) != (&ct.body, &ct.text) {
         return Err("the trigger did not read back as it was written".into());
     }
     let mut batch = Batch::default();

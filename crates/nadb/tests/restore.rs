@@ -139,6 +139,59 @@ fn the_triggers_of_a_dump() {
     });
 }
 
+/// A trigger written in PIPES_AS_CONCAT or ANSI: kept in the file's own words
+/// (`||` was stored as a mark of nadb's own, which no server can load).
+#[test]
+fn a_trigger_of_a_dump_in_another_mode_is_kept_as_written() {
+    let body = r#"SET NEW."v" = NEW.v || 'q'"#;
+    let sql = format!("CREATE TABLE m (a INT PRIMARY KEY, v VARCHAR(9));\nDELIMITER ;;\nSET sql_mode='PIPES_AS_CONCAT';;\n/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`%`*/ /*!50003 TRIGGER p BEFORE INSERT ON m FOR EACH ROW SET NEW.v = NEW.v || 'q' */;;\nSET sql_mode='ANSI';;\n/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`%`*/ /*!50003 TRIGGER p2 BEFORE INSERT ON m FOR EACH ROW {body} */;;\nDELIMITER ;\n");
+    with_node("modes", |run, dir| {
+        for args in [&[][..], &["--verify-only"]] {
+            let (ok, out) = restore(run, dir, sql.as_bytes(), args);
+            assert!(ok && out.contains("    2 triggers "), "{out}");
+        }
+        let have = run(&["sql", "SELECT ACTION_STATEMENT FROM information_schema.TRIGGERS ORDER BY ACTION_ORDER", "--db", "a"]).1;
+        assert!(have.contains(r#"[["SET NEW.v = NEW.v || 'q'"],["SET NEW.\"v\" = NEW.v || 'q'"]]"#), "{have}");
+        run(&["sql", "INSERT INTO m VALUES (1,'x')", "--db", "a"]);
+        assert!(is(run, "1:xqq"), "{}", rows(run));
+    });
+}
+
+/// What the file does with its triggers besides making them.
+#[test]
+fn the_triggers_of_a_dump_and_what_is_told_of_them() {
+    let t = |name: &str, on: &str| format!("CREATE TRIGGER `{name}` BEFORE INSERT ON `{on}` FOR EACH ROW SET NEW.v = CONCAT(NEW.v, 'q');\n");
+    let made = "DROP TABLE IF EXISTS m;\nCREATE TABLE m (a INT PRIMARY KEY, v VARCHAR(9));\n";
+    let p = t("p", "m");
+    // (Name, file, ends well, triggers right, what is said, what is not.)
+    let cases: &[(&str, String, bool, usize, &str, &str)] = &[
+        ("dropped", format!("{made}{p}DROP TRIGGER p;\n"), true, 0, "", "trigger p"),
+        ("dropped and made", format!("{made}{p}DROP TRIGGER p;\n{p}"), true, 1, "", "not made"),
+        ("one nadb refuses, dropped", format!("{made}CREATE TRIGGER w BEFORE INSERT ON m FOR EACH ROW CALL x();\nDROP TRIGGER w;\n"), true, 0, "", "trigger w"),
+        ("dropped with its database", format!("{made}{p}DROP TRIGGER src.p;\n"), false, 1, "trigger src.p of the dump not made: its DROP names a database", ""),
+        ("collation", format!("{made}SET @c=@@collation_connection, collation_connection=utf8mb4_unicode_ci;\n{p}SET collation_connection=@c;\n{}", t("r", "m")), true, 2, "written with collation_connection utf8mb4_unicode_ci: p. ", "_ci: p, r"),
+        ("collation of NAMES", format!("{made}SET NAMES utf8mb4 COLLATE utf8mb4_bin;\n{p}SET NAMES utf8mb4;\n{}", t("r", "m")), true, 2, "written with collation_connection utf8mb4_bin: p. ", "_bin: p, r"),
+        ("dots", format!("{made}{}{}", t("d.t", "m"), t("d.u", "m")), true, 2, "", "another order"),
+        ("dots, late", format!("DROP TABLE IF EXISTS `m.x`;\n{}{}INSERT INTO `m.x` VALUES (1,'a');\n", made.replace(" m ", " `m.x` ").replace(" m;", " `m.x`;"), t("d.t", "m.x")), false, 1, "rows of m.x come after a trigger of it", "\u{2}"),
+        ("old table", format!("DROP TABLE IF EXISTS m;\nCREATE TABLE m (a INT PRIMARY KEY, v VARCHAR(9)) PARTITION BY HASH (a);\n{p}"), false, 0, "trigger p not made: m is not the table that the dump makes", "→ as in the dump"),
+    ];
+    with_node("told", |run, dir| {
+        let mut bad = Vec::new();
+        for (name, sql, good, right, said, not) in cases {
+            run(&["sql", "DROP TABLE IF EXISTS m", "--db", "a"]);
+            run(&["sql", "CREATE TABLE m (a INT PRIMARY KEY, v VARCHAR(9), old INT)", "--db", "a"]);
+            let (ok, out) = restore(run, dir, sql.as_bytes(), &[]);
+            let there = run(&["sql", "SELECT COUNT(*) FROM information_schema.TRIGGERS", "--db", "a"]).1;
+            let told = if *right > 0 { out.contains(&format!("{right} triggers  ")) } else { !out.contains(" triggers  ") };
+            if ok != *good || !told || !(there.contains(&format!("[[{right}]]")) || there.contains(&format!("[[\"{right}\"]]"))) || !out.contains(said) || !not.is_empty() && out.contains(not) {
+                bad.push(format!("{name}: ended {ok}, there are {there}, said {out}"));
+            }
+            run(&["sql", "DROP TABLE IF EXISTS `m.x`", "--db", "a"]);
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    });
+}
+
 /// Whatever a file holds: no piece of a routine is run, nothing is dropped
 /// or filled that the file does not make, and what was not read is told.
 #[test]

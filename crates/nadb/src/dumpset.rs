@@ -38,6 +38,9 @@ const PASSED: &[(&str, &str)] = &[
 /// (It was about GRANT.)
 const GONE_MODE: &str = "NO_AUTO_CREATE_USER";
 
+/// The collation_connection of nadb's triggers (triggers::CHARSET).
+pub const COLLATION: &str = "utf8mb4_0900_ai_ci";
+
 /// How the file is read from here on.
 pub struct Reading {
     /// By name, those that are followed.
@@ -56,7 +59,7 @@ const FOLLOWED: [(&str, &str); 7] = [
     ("foreign_key_checks", "1"),
     ("character_set_client", "utf8mb4"),
     ("character_set_connection", "utf8mb4"),
-    ("collation_connection", "utf8mb4_0900_ai_ci"),
+    ("collation_connection", COLLATION),
 ];
 
 impl Default for Reading {
@@ -93,6 +96,10 @@ impl Reading {
     pub fn foreign_set(&self) -> Option<&str> {
         ["character_set_client", "character_set_connection"].iter().map(|n| self.now[n].as_str()).find(|c| !matches!(*c, "utf8mb4" | "utf8mb3" | "utf8" | "binary"))
     }
+    /// Its collation_connection, if nadb's triggers have another.
+    pub fn other_collation(&self) -> Option<String> {
+        Some(self.now["collation_connection"].clone()).filter(|c| c != COLLATION)
+    }
     /// Why nothing may be run as it stands: a mode or time zone that would
     /// store something else. (Not told at the SET: mysqldump sets both around
     /// an event, which is not run.)
@@ -112,7 +119,7 @@ impl Reading {
         let doubled = plain.then(|| double_backslashes(bytes, ansi));
         let t = crate::rawtext::text(doubled.as_deref().unwrap_or(bytes))?;
         let mode = &self.now["sql_mode"];
-        Ok(match crate::ansi::read(&t, Some(mode))? {
+        Ok(match nadb_sql::ansi::read(&t, Some(mode))? {
             std::borrow::Cow::Borrowed(_) => t.into_owned(),
             std::borrow::Cow::Owned(o) => o,
         })
@@ -155,6 +162,10 @@ impl Reading {
         if let Some(at) = at {
             let cs = Some(word(at)).filter(|c| !matches!(c.as_str(), "" | "default")).unwrap_or("utf8mb4".into());
             self.client(&cs)?;
+            // (Of another set the usual one is not looked up: it is not nadb's.)
+            let named = matches!(part.get(at + 1).map(|t| &t.tok), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("COLLATE")).then(|| word(at + 2)).filter(|c| c != "default");
+            let usual = if cs == "utf8mb4" || word(i) == "character" { COLLATION.into() } else { format!("the usual of {}", cs) };
+            self.now.insert("collation_connection", named.unwrap_or(usual));
             // (SET CHARACTER SET leaves the connection its database's.)
             self.now.insert("character_set_connection", if word(i) == "names" { cs } else { "utf8mb4".into() });
             return Ok(());
@@ -193,8 +204,12 @@ impl Reading {
             "sql_mode" => {
                 let mut modes = Vec::new();
                 for m in v.split(',').map(|m| m.trim().to_ascii_uppercase()).filter(|m| !m.is_empty() && m != GONE_MODE && m != "0") {
-                    // (ANSI and TRADITIONAL stand for others.)
-                    modes.extend(session::sql_mode(&m).unwrap_or(m).split(',').map(String::from));
+                    // (ANSI and TRADITIONAL stand for others, which may be there by name too.)
+                    for m in session::sql_mode(&m).unwrap_or(m).split(',').map(String::from) {
+                        if !modes.contains(&m) {
+                            modes.push(m);
+                        }
+                    }
                 }
                 self.now.insert(key, modes.join(","));
             }
@@ -323,6 +338,8 @@ mod tests {
         let mut r = after(&head);
         assert!(!r.foreign_keys() && r.fk_were_off && r.zone_said && !Reading::default().zone_said && r.refused().is_none() && r.foreign_set().is_none());
         assert_eq!(r.opts(), format!(" mode:{} lax", session::mode_bits("NO_AUTO_VALUE_ON_ZERO")));
+        let ansi = session::sql_mode("ANSI").unwrap();
+        assert_eq!(after(&[&format!("SET sql_mode = '{ansi}'")]).mode(), ansi);
         // Around a trigger (5.7), an event, a view.
         for s in ["/*!50003 SET @saved_sql_mode       = @@sql_mode */", "/*!50003 SET sql_mode              = 'STRICT_TRANS_TABLES,NO_AUTO_CREATE_USER,ALLOW_INVALID_DATES' */", "/*!50106 SET @save_time_zone= @@TIME_ZONE */", "/*!50003 SET time_zone = 'Europe/Paris' */", "/*!50001 SET @saved_cs_client = @@character_set_client */", "/*!50001 SET character_set_client = latin1 */"] {
             r.set(s).unwrap();

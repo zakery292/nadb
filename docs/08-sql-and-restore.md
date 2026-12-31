@@ -337,7 +337,10 @@ A file in UTF-16 (`>` in PowerShell writes that) is refused by its name.
 
 **Triggers** are made when every row is in, in the order of the file, so none runs for
 the rows of the dump: what it did is in them already. Each is read back and compared: table, time,
-event, body, definer, `sql_mode` and order. One that nadb does not run yet
+event, body, definer, `sql_mode` and order. The body is kept in the file's own words, also where its
+`sql_mode` reads `||` or `"` in another way (`ANSI`). A `DROP TRIGGER` after its `CREATE` takes it away, as in
+MySQL. A trigger whose table in nadb is not the one of the dump is not made, and is an error. A
+`collation_connection` other than nadb's (`utf8mb4_0900_ai_ci`) is told as a remark. One that nadb does not run yet
 ([doc 14](14-triggers.md)) is named with the reason, and the exit code is 1. A definer without an
 account is told as a remark: until it is made, a write that sets the trigger off is refused (1449).
 Rows that come after a trigger of their own table are an error, since MySQL would run it for them;
