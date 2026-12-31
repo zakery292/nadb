@@ -197,6 +197,50 @@ test('what is excused has a receipt that says so', () => {
   }
 });
 
+// Our own version is written down once, in Cargo.toml (-rc.1 and the like left out). The pages that name the newest release follow it.
+const pageOf = f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
+const ours = pageOf('Cargo.toml').match(/^version = "(\d+\.\d+\.\d+)/m)[1];
+const newer = (a, b) => a.localeCompare(b, 'en', { numeric: true }) > 0;
+
+function otherReleases(read, version) {
+  const places = [
+    ['README.md', /Version (\d+\.\d+\.\d+), experimental/g],
+    ['docs/ROADMAP.md', /newest release is (\d+\.\d+\.\d+)/g],
+    ['docs/known-faults.md', /newest release is (\d+\.\d+\.\d+)/g],
+    ['docs/18-repeat-the-tests.md', /(?:git checkout v|releases\/download\/v|nadb-)(\d+\.\d+\.\d+)(?!-linux-x86_64 nadb )/g], // (not the program of the DELETE comparison: its result is on file)
+  ];
+  return places.flatMap(([page, named]) => {
+    const all = [...read(page).matchAll(named)].map(m => m[1]);
+    return all.length ? all.filter(v => v !== version).map(v => `${page}: ${v}, Cargo.toml says ${version}`) : [`${page}: names no version where it should`];
+  });
+}
+
+test('README, roadmap, known faults and doc 18 name the version of Cargo.toml', () => {
+  assert.deepEqual(otherReleases(pageOf, ours), []);
+  for (const page of ['README.md', 'docs/ROADMAP.md', 'docs/known-faults.md', 'docs/18-repeat-the-tests.md']) {
+    assert.ok(otherReleases(f => f === page ? pageOf(f).replaceAll(ours, '0.0.9') : pageOf(f), ours).length, `${page}: a wrong version is not noticed`);
+  }
+});
+
+// A promise for a version that is out, or whose repairs are listed as "Fixed in", is out of date. It does not see a promise in other words
+// ("planned: 0.1.4", "until 0.1.4"), one without a version, nor whether a thing said to be in a version is in it.
+function stalePromises(text, version) {
+  const promise = /\b(?:being \w+|planned|due|meant|comes?|coming|will \w+|to be \w+)\s+(?:for|with|in|from)\s+(?:version\s+)?v?(\d+\.\d+\.\d+)/gi;
+  return [...text.matchAll(promise)].filter(m => !newer(m[1], version)).map(m => `${text.slice(0, m.index).split('\n').length}: "${m[0].replace(/\s+/g, ' ')}"`);
+}
+
+test('no page promises something for a version that is done', () => {
+  const done = [...pageOf('docs/known-faults.md').matchAll(/^## Fixed in (\d+\.\d+\.\d+)$/gm)].map(m => m[1]).concat(ours).reduce((a, b) => newer(b, a) ? b : a);
+  const history = ['docs/ROADMAP.md']; // says which version a thing was decided for
+  const inside = d => fs.readdirSync(path.join(__dirname, '..', d)).filter(f => f.endsWith('.md')).map(f => `${d}/${f}`);
+  const pages = ['README.md', 'ui/README.md', 'monitoring/README.md', ...inside('compat'), ...inside('docs')].filter(p => !history.includes(p));
+  assert.deepEqual(pages.flatMap(p => stalePromises(pageOf(p), done).map(w => `${p}:${w}, and ${done} is done`)), []);
+  // What docs/14 said when triggers had moved to 0.1.5, and a promise broken over two lines.
+  assert.equal(stalePromises('Status: being built for 0.1.4, in the steps of section 8.', '0.1.4').length, 1);
+  assert.equal(stalePromises('Repaired, comes\n  with 0.1.4.', '0.1.10').length, 1);
+  assert.deepEqual(stalePromises('Status: being built for 0.1.5. In 0.1.4 it is refused.', '0.1.4'), []);
+});
+
 // The version we are measured by is written down once, in mysql-versions.json. A page that names another
 // one is out of date, unless it is here with the reason. What was measured keeps the version it was measured on.
 test('README and docs name no other MySQL than the target', () => {
@@ -208,8 +252,8 @@ test('README and docs name no other MySQL than the target', () => {
     'docs/08-sql-and-restore.md': ['dumps of mysqldump 8.0.46', 'each from MySQL 5.6, 5.7 and 8.4'], // dumps tried
     'docs/10-mysql-protocol.md': ['MySQL 8.4 beside it'], // measured
     'docs/11-backup.md': ['mysqldump 8.0.46 dumps nothing'], // a fault of that version
-    'docs/known-faults.md': ['nadb answers as MySQL 8.0.46 did'], // measured
-    'docs/ROADMAP.md': ['on nadb and on MySQL 8.0, and', 'binds tighter, as MySQL 8.0.31', 'as on MySQL 8.0; a second run'], // measured, and since when MySQL has it
+    'docs/known-faults.md': ['nadb answers as MySQL 8.0.46 did', 'names itself `8.0.36-nadb`'], // measured, and what VERSION() says
+    'docs/ROADMAP.md': ['on nadb and on MySQL 8.0, and', 'binds tighter, as MySQL 8.0.31', 'as on MySQL 8.0; a second run', '(today 8.0.36)'], // measured, what VERSION() says, and since when MySQL has it
   };
   const named = /(?:MySQL|mysqldump)(?:'s)?\s+(\d+\.\d+(?:\.\d+)?)(?! s\b)|(?<!TiDB )\b([89]\.\d+\.\d+)\b/g;
   const pages = ['README.md', 'compat/README.md', ...fs.readdirSync(path.join(root, 'docs')).filter(f => f.endsWith('.md')).map(f => 'docs/' + f)];

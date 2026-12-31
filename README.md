@@ -7,7 +7,7 @@
 [![Same answers as MySQL on random statements](https://raw.githubusercontent.com/zakery292/nadb/results/same-answers.svg)](docs/10-mysql-protocol.md#measured-compatibility)
 
 A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
-speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.3, experimental.
+speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.4, experimental.
 
 [![Public SQL suite: the result of the last nightly run](https://raw.githubusercontent.com/zakery292/nadb/results/public-suite.svg)](https://github.com/zakery292/nadb/actions/workflows/check.yml)
 
@@ -65,10 +65,11 @@ this is not a review by the Jepsen company.**
 | 0.1.0 | 29 December 2026 | 56 | 566,035 | **0** | **0** |
 | 0.1.2 | [30 December 2026](https://github.com/zakery292/nadb/actions/runs/52843112243) | 56 | 569,683 | **0** | **0** |
 | 0.1.3 | [31 December 2026](https://github.com/zakery292/nadb/actions/runs/52897607679) | 56 | 603,517 | **0** | **0** |
+| 0.1.4 | [31 December 2026](https://github.com/zakery292/nadb/actions/runs/53022697809) | 56 | 620,895 | **0** | **0** |
 
 - At the isolation level `REPEATABLE READ` six runs of each version failed Jepsen's check. At that level two overlapping transactions can each act on what the other
   is changing. A program that needs protection from this uses `SERIALIZABLE` or `SELECT ... FOR UPDATE`.
-- One run kills all machines at once. In that of 0.1.3 34 confirmed `default` writes were gone, which this level allows. They are not in the table.
+- One run kills all machines at once. In that of 0.1.4 28 confirmed `default` writes were gone (0.1.3: 34), which this level allows. They are not in the table.
 - In one run of 0.1.0 two nodes refused to start right after they were killed. The test now waits for the old process to end; the table has the repeat, which passed.
 - Not tested: power cuts, wrong clocks, slow networks, nodes on separate machines.
 
@@ -97,6 +98,9 @@ reads everything, passwords for the console included (docs/06, part 6).
 
 ## Known faults
 
+**Fixed in 0.1.4:** a second statement hidden in a query ran for every client, which helps an SQL injection; every `UPDATE` failed in MySQL
+Connector/J 9.5; after dropping or altering a large table a node could stand still for seconds; short reads waited behind long ones; `USE INDEX`,
+`FORCE INDEX` and `IGNORE INDEX` were not followed; a quoted table name with a dot was not found ([list](docs/known-faults.md#fixed-in-014)).
 **Fixed in 0.1.3:** with a slow disk the leader could lose the lead over one statement; a node whose storage thread had ended went on
 as if nothing was wrong ([list](docs/known-faults.md#fixed-in-013)).
 **Fixed in 0.1.2:** a confirmed `default` write could be lost if a machine crashed and the leader was cut off soon after;
@@ -112,7 +116,7 @@ could answer with old data; prepared statements could write other rows after a t
   data copy while the other node is behind can lose even an `instant` write. See [the simulator counts](#confirmed-writes-lost-in-simulation).
 - After several failures at once the cluster can stand still although nothing is lost. Since 0.1.1
   `nadb status`, the log and client errors identify the crashed and missing nodes. Keep every node’s files for recovery.
-- If `nadb restore` ends early, the old table can be gone. Restore into an empty database.
+- If `nadb restore` ends early, the rows of the old table can be gone: they go when the new table is made, before its rows are loaded. Restore into an empty database.
 
 **A limitation, not a fault: statements that nobody writes.** An AI made up 26,214 `DELETE`s to be as difficult as possible, such as a date
 compared with `TRUE + 0`. How many are answered otherwise than by MySQL 9.7.4:
@@ -187,7 +191,8 @@ sudo nadb upgrade                       # does it, and says when all is well
 On each machine, one after the other: the witness first, then the data node that does not lead, the leader last. On the wrong one it
 changes nothing and says where to go first. **The data stays where it is**; only the program is replaced, and the old one is kept beside it.
 If the new version does not start, the old one is put back when that is safe, and you are told. Nothing upgrades by itself.
-From 0.1.2 or older, which do not have this command: download the new file as above and run `sudo ./nadb upgrade` with that.
+From 0.1.2 or older, which do not have this command, and from 0.1.3 if the service has its nodes in `NADB_CLUSTER`: download the new file as above and run
+`sudo ./nadb upgrade` with that.
 Details: [doc 13](docs/13-setup.md), section 4a.
 
 ## Layout
@@ -320,7 +325,7 @@ in-memory reference. Cluster: 400k writes at 28k/s with flushes and
 compactions; `kill -9` of all three nodes; both data nodes return identical
 scans at the same index before and after.
 
-## Keeping copies on several machines: what works (0.1.3)
+## Keeping copies on several machines: what works
 
 - **One machine leads and orders all writes.** If it dies, another takes over by itself. Leading and answering need a majority of the machines.
 - **Three levels of safety for each write:** `fast`, `default` and `instant` ([doc 02](docs/02-write-path.md)).
@@ -328,7 +333,7 @@ scans at the same index before and after.
 - **No old answers:** a machine that was cut off or frozen must prove that it still leads before it answers ([doc 16](docs/16-read-lease.md), with its limits).
 - **A machine that lost its files** gets a whole copy from the leader and catches up.
 - **After several failures at once** `nadb status` says why nobody leads, and `nadb go-on` shows what would be lost by going on without a machine.
-- **While only one copy of new data is written,** because the other machine with data is away, `nadb status`, the log and the metrics say so.
+- **While only one copy of new data is written,** because the other machine with data is away, `nadb status`, the log and the metrics say so (since 0.1.4).
 - **Not yet:** adding or removing a machine while the cluster runs.
 
 **How well do our own tests see faults?** On 29 December 2026 we put 40 faults into copies of the code on purpose, to test the tests. They were never in
