@@ -178,7 +178,8 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
     }
     // A verify writes nothing to the cluster, so it keeps no import record.
     let journal = if verify_only { None } else { Journal::start(&members, file, db) };
-    // What the dump has and nadb has not (triggers, routines, events): kind, names.
+    let mut triggers = crate::dumptrig::Triggers::default();
+    // What the dump has and nadb has not (routines, events): kind, names.
     let mut left_out: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut databases = std::collections::BTreeSet::new();
     // DROPs that wait for the dump to make the thing again: a dump has one
@@ -238,6 +239,19 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
             }
             if let Some((kind, name)) = left(&shape) {
                 stats.statements += 1;
+                if kind == "trigger" {
+                    let read = match bad {
+                        Some(e) => Err(e),
+                        None => one(&text),
+                    };
+                    // (Cut off: what it is cannot be told.)
+                    if let (Err(why), true) = (&read, piece.last) {
+                        stopped = Some((line, why.clone(), seen()));
+                        break;
+                    }
+                    triggers.keep(line, name, text, read, &reading);
+                    continue;
+                }
                 left_out.entry(kind).or_default().push(name);
                 continue;
             }
@@ -332,9 +346,11 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
             Stmt::Insert(i) if i.select.is_some() => Stmt::Other("INSERT ... SELECT".into()),
             Stmt::CreateTable(c) if c.select.is_some() || c.like.is_some() || c.temporary => Stmt::Other("CREATE TABLE ... SELECT, LIKE or TEMPORARY".into()),
             Stmt::DropTable { temporary: true, .. } => Stmt::Other("DROP TEMPORARY TABLE".into()),
-            // (Not loaded yet: docs/14-triggers.md section 8, step 4.)
-            Stmt::CreateTrigger(_) => Stmt::Other("CREATE".into()),
-            Stmt::DropTrigger { .. } => Stmt::Other("DROP".into()),
+            Stmt::CreateTrigger(_) => Stmt::Other("CREATE".into()), // (kept above)
+            Stmt::DropTrigger { name, .. } => {
+                triggers.drop(&name, line);
+                Stmt::Other("DROP".into())
+            }
             other => other,
         };
         if let Some(why) = reading.refused().filter(|_| !matches!(parsed, Stmt::Other(_))) {
@@ -424,6 +440,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
             if open.begun || !reading.autocommit() {
                 open.rows(line, stmts.line(), t);
             }
+            triggers.rows(t);
         }
         let made = match &parsed {
             Stmt::CreateTable(c) => {
@@ -496,6 +513,9 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
         // Loaded; the parity checks follow (the console shows "checking").
         j.update(100.0, sent, rows);
     }
+    let (triggers_wrong, to_know, right) = triggers.finish(&mut conn, db, verify_only, |t| tally.get(t).is_some_and(|t| t.blocked.is_some()));
+    stats.remarks.extend(to_know);
+    stats.triggers = right;
     stats.sent = sent;
     stats.load_s = secs;
     let views_wrong: Vec<String> = stats.views.values().filter_map(|v| view_differs(&mut conn, db, v)).collect();
@@ -557,6 +577,8 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
     }
     stats.settle_failed = (other_errors.len() as u64).saturating_sub(stats.unreadable + stats.unsupported.len() as u64);
     other_errors.extend(views_wrong);
+    // (First, as the routines: they are what an application misses.)
+    other_errors.splice(0..0, triggers_wrong);
     let (at_parity, json) = report(&members, db, &tally, &skipped, &other_errors, verify_only, &stats);
     if let Some(j) = journal {
         j.finish(if at_parity { "done" } else { "failed" }, &json);
@@ -701,12 +723,22 @@ fn bare(text: &str) -> &str {
     t
 }
 
+/// The only statement of `text`.
+fn one(text: &str) -> Result<Stmt, String> {
+    let mut p = nadb_sql::Parser::new(text).map_err(|e| e.to_string())?;
+    let first = p.next_stmt().map_err(|e| e.to_string())?.ok_or("nothing in it")?;
+    match p.next_stmt() {
+        Ok(None) => Ok(first.stmt),
+        _ => Err("more than one statement before the delimiter".into()),
+    }
+}
+
 /// The start of a statement, to tell which it is.
 fn excerpt(text: &str) -> String {
     bare(text).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect()
 }
 
-fn detail(r: &str) -> String {
+pub fn detail(r: &str) -> String {
     field(r, "detail").or(field(r, "error")).unwrap_or(r).to_string()
 }
 
@@ -934,11 +966,11 @@ fn quoted_table(name: &str) -> String {
     name.strip_prefix('\u{2}').map_or_else(|| nadb_sql::ddl::quoted(name), quoted)
 }
 
-fn restore_name(name: &str) -> &str {
+pub fn restore_name(name: &str) -> &str {
     name.strip_prefix('\u{2}').unwrap_or(name)
 }
 
-fn names_other_database(name: &str) -> bool {
+pub fn names_other_database(name: &str) -> bool {
     name.contains('.') && !name.starts_with('\u{2}')
 }
 
@@ -1287,6 +1319,9 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
     if !stats.views.is_empty() {
         println!("  {:>5} views              → read-only, with the columns they were created with", stats.views.len());
     }
+    if stats.triggers > 0 {
+        println!("  {:>5} triggers           → as in the dump, and run on every write from now on", stats.triggers);
+    }
     println!("  {:>5} generated columns  → computed on the Peacekeeper, identical on every node", totals[3]);
     println!("  {:>5} auto-increment     → counters in the catalog, decided by the Peacekeeper", totals[8]);
     println!("  {:>5} auto timestamps    → time decided once per statement, shipped in the log", totals[7]);
@@ -1380,6 +1415,7 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
 struct RunStats {
     /// Views the dump defines.
     views: BTreeMap<String, nadb_sql::ast::CreateView>,
+    triggers: usize,
     t0: Option<Instant>,
     /// Every statement read from the dump (applied, skipped or not).
     statements: u64,

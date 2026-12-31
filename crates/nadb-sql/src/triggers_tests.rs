@@ -43,6 +43,32 @@ fn kept_as_written_and_listed_as_mysql_lists_them() {
     assert_eq!(NOW, 1_798_329_600_000_000);
 }
 
+/// A body with `||` had the lexer's own mark for it in its text, and a name
+/// in " came back in `.
+#[test]
+fn kept_as_written_in_a_mode_that_reads_it_in_another_way() {
+    let mut d = db();
+    d.ok("CREATE TABLE `q\"n` (`a\"b` VARCHAR(20), c VARCHAR(20))");
+    let mode = "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ANSI";
+    let body = r#"BEGIN DECLARE "x""y" Real DEFAULT 1.5; /* " || */ SET NEW."a""b" = NEW.`a"b`||'q"||' || "x""y", NEW."c" = NEW."c" || 'ž'; END"#;
+    d.s.sql_mode = Some(mode.into());
+    let send = |sql: &str| crate::ansi::read(sql, Some(mode)).unwrap().into_owned();
+    d.ok(&send(&format!(r#"/*!50003 CREATE*/ /*!50017 DEFINER="root"@"%"*/ /*!50003 TRIGGER "p""1" BEFORE INSERT ON "q""n" FOR EACH ROW {} */"#, body)));
+    d.ok(&send(r#"CREATE TRIGGER p2 BEFORE INSERT ON "q""n" FOR EACH ROW PRECEDES "p""1" SET NEW.c = NEW.c||"NEW"."c""#));
+    let shown = |n: &str| show_create(n, &d.cat(), &d.s).unwrap()[2].to_text().unwrap().to_string();
+    assert_eq!(shown("p\"1"), format!("CREATE DEFINER=`root`@`%` TRIGGER `p\"1` BEFORE INSERT ON `q\"n` FOR EACH ROW {}", body));
+    assert!(shown("p2").ends_with(r#" SET NEW.c = NEW.c||"NEW"."c""#), "{}", shown("p2"));
+    // It means that whatever mode a writer has.
+    d.s.sql_mode = None;
+    d.ok("INSERT INTO `q\"n` VALUES ('a','b')");
+    assert_eq!(d.q("SELECT * FROM `q\"n`"), "aq\"||1.5|bbž");
+    // One that was kept with the mark is read, and shown as it should be.
+    let t = d.cat().triggers["app.q\"n"][0].clone();
+    let old = Trigger { made: CreateTrigger { text: "SET NEW.c = NEW.c |\u{1} `NEW`.`c`".into(), ..t.made.clone() }, ..Trigger::decode(&t.table, &t.name, &t.raw).unwrap() };
+    let back = Trigger::decode(&t.table, &t.name, &Trigger::encode(&old.made, "root@%", mode, "2026-12-31 00:00:00", 1)).unwrap();
+    assert_eq!((&back.made.body, back.made.text.as_str()), (&t.made.body, "SET NEW.c = NEW.c || `NEW`.`c`"));
+}
+
 #[test]
 fn a_name_is_taken_once_in_a_database() {
     let d = db();
@@ -54,7 +80,6 @@ fn a_name_is_taken_once_in_a_database() {
     d.ok("CREATE TRIGGER G AFTER UPDATE ON t FOR EACH ROW UPDATE u SET a = 1");
     d.ok("CREATE TRIGGER other.g AFTER UPDATE ON t FOR EACH ROW UPDATE u SET a = 1");
     assert_eq!(names(&d), ["app.t g", "app.t G", "other.t g"]);
-    assert_eq!(d.err("CREATE TRIGGER h AFTER UPDATE ON t FOR EACH ROW FOLLOWS g UPDATE u SET a = 1"), "nadb does not run FOLLOWS and PRECEDES in a trigger yet");
     assert_eq!(d.err("CREATE TRIGGER h AFTER UPDATE ON t FOR EACH ROW UPDATE u SET a = NEW.nope"), "Unknown column 'nope' in 'NEW'");
     assert_eq!(d.err("DROP TRIGGER nope"), "Trigger does not exist");
     d.ok("DROP TRIGGER IF EXISTS nope");
@@ -143,4 +168,20 @@ fn who_may_make_and_see_them() {
     let other = "CREATE DEFINER=root@`%` TRIGGER h AFTER UPDATE ON t FOR EACH ROW UPDATE u SET a = 1";
     assert_eq!(ask(&may, other).unwrap_err().0, 1227, "another's rights");
     assert_eq!(ask(&access(&[("app", "t", "TRIGGER"), ("*", "*", "CREATE USER")]), other), Ok(()));
+}
+
+/// FOLLOWS and PRECEDES: next to the other, and the rest keep their order.
+#[test]
+fn a_trigger_takes_the_place_it_names() {
+    let d = db();
+    let make = |n: &str, when: &str, place: &str| format!("CREATE TRIGGER {n} {when} UPDATE ON t FOR EACH ROW {place} UPDATE u SET a = 1");
+    for (n, place) in [("a", ""), ("b", ""), ("c", "PRECEDES a"), ("e", "FOLLOWS A"), ("f", "FOLLOWS b"), ("g", "")] {
+        d.ok(&make(n, "AFTER", place));
+    }
+    d.ok(&make("first", "BEFORE", ""));
+    d.ok(&make("h", "AFTER", "PRECEDES c"));
+    assert_eq!(names(&d), ["app.t first", "app.t h", "app.t c", "app.t a", "app.t e", "app.t b", "app.t f", "app.t g"]);
+    for (when, other) in [("AFTER", "nope"), ("AFTER", "first"), ("BEFORE", "a")] {
+        assert_eq!(d.err(&make("x", when, &format!("FOLLOWS {other}"))), format!("Referenced trigger '{other}' for the given action time and event type does not exist."));
+    }
 }

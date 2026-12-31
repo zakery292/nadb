@@ -395,8 +395,35 @@ impl Frame<'_, '_> {
             }
             Step::Into(sel, names) => self.select_into(sel, names, ctx),
             Step::Write(st) => self.write(st, ctx),
-            Step::Signal { .. } => Err("nadb does not run SIGNAL in a trigger yet".into()),
+            Step::Signal { state, message, errno } => self.signal(state, message.as_ref(), errno.as_ref(), ctx),
         }
+    }
+
+    fn signal(&mut self, state: &str, message: Option<&Expr>, errno: Option<&Expr>, ctx: &mut Ctx) -> Result<(), String> {
+        let mut told = |f: &mut Self, item: &str, e: Option<&Expr>| -> Result<Option<String>, String> {
+            let Some(e) = e else { return Ok(None) };
+            let bad = |v: &str| format!("Variable '{}' can't be set to the value of '{}'", item, v);
+            let v = f.value(e, None, ctx)?.to_text().ok_or_else(|| bad("NULL"))?;
+            if item == "MYSQL_ERRNO" && !v.parse::<f64>().is_ok_and(|n| (1.0..=65535.0).contains(&n.round())) {
+                return Err(bad(&v));
+            }
+            Ok(Some(v))
+        };
+        let mut text = told(self, "MESSAGE_TEXT", message)?;
+        if let Some((at, _)) = text.as_ref().and_then(|t| t.char_indices().nth(128)) {
+            if crate::session::is_strict(&self.s) {
+                return Err("Data too long for condition item 'MESSAGE_TEXT'".into());
+            }
+            text.as_mut().unwrap().truncate(at);
+        }
+        let errno = told(self, "MYSQL_ERRNO", errno)?.and_then(|n| n.parse::<f64>().ok()).map(|n| n.round() as u16);
+        let (usual, says) = match &state[..2] {
+            // (A warning: the body goes on, and nobody hears it.)
+            "01" => return Ok(()),
+            "02" => (1643, "Unhandled user-defined not found condition"),
+            _ => (1644, "Unhandled user-defined exception condition"),
+        };
+        Err(crate::triggers::signal(state, errno.unwrap_or(usual), text.as_deref().unwrap_or(says)))
     }
 
     fn var(&mut self, name: &str) -> Result<&mut Var, String> {

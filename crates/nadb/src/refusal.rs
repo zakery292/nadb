@@ -144,7 +144,10 @@ pub fn unread(sql: &str, error: &str) -> Option<String> {
     if error.to_ascii_lowercase().contains("incorrect parameter count") {
         return None;
     }
-    told(sql).filter(|t| !t.starts_with("EXPLAIN is") && !t.starts_with("DESC") && !t.starts_with("SHOW is"))
+    // (Of a trigger all but the syntax is told by what is wrong with it, with
+    // MySQL's number where it is MySQL's error.)
+    let syntax = error.starts_with("at byte ");
+    told(sql).filter(|t| (syntax || !t.starts_with("CREATE TRIGGER is")) && !t.starts_with("EXPLAIN is") && !t.starts_with("DESC") && !t.starts_with("SHOW is"))
 }
 
 /// What the port says of a statement of MySQL's that nadb does not run.
@@ -169,6 +172,9 @@ mod tests {
     fn an_error_of_mysql_stays_one() {
         assert_eq!(unread("SELECT 1:=2", "syntax"), None);
         assert!(unread("SELECT @a:=2 FROM t", "syntax").is_some());
+        let signal = "CREATE TRIGGER s BEFORE INSERT ON t FOR EACH ROW SIGNAL SQLSTATE '4500'";
+        assert_eq!(unread(signal, "Bad SQLSTATE: '4500'"), None);
+        assert!(unread(signal, "at byte 9: expected something").is_some());
         assert_eq!(unread("SELECT AES_ENCRYPT('a')", "Incorrect parameter count in the call to native function 'AES_ENCRYPT'"), None);
     }
 

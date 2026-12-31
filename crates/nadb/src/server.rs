@@ -2310,7 +2310,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // SHOW WARNINGS has it (a dump's duplicate after its 1265s).
                         let mut said = std::mem::take(&mut r.out.warned);
                         said.append(r.ctx.more.warned());
-                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"{}{}}}", esc(&e), r.ctx.more.id_after().map(|n| format!(",\"said_id\":{}", n)).unwrap_or_default(), crate::warnings::json(&said)), &mut deferred, &mut proving);
+                        let (e, own) = match nadb_sql::triggers::signalled(&e) {
+                            Some((state, code, text)) => (text, format!(",\"code\":{},\"state\":\"{}\"", code, state)),
+                            None => (e, String::new()),
+                        };
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"{own}{}{}}}", esc(&e), r.ctx.more.id_after().map(|n| format!(",\"said_id\":{}", n)).unwrap_or_default(), crate::warnings::json(&said)), &mut deferred, &mut proving);
                     }
                     Ok(false) => {
                         if r.tx.is_some() {
@@ -3697,7 +3701,7 @@ impl Asker {
                 Some(st) => Ok(Some(st)),
                 // Native SQL may come directly to this port, without the MySQL session.
                 None => (|| {
-                    if let std::borrow::Cow::Owned(sql) = crate::ansi::read(&text, None)? {
+                    if let std::borrow::Cow::Owned(sql) = nadb_sql::ansi::read(&text, None)? {
                         text = sql;
                     }
                     nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string())
