@@ -96,6 +96,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ### Other differences
 
+- In `compat/rows.js` under REPEATABLE READ, the indexed lookup through a view can return ids 2, 1 despite `ORDER BY id`. The scan gives 1, 2.
+
 - **What a prepared statement works out from a parameter can be stored as another text than in MySQL.** Of 3,332
   prepared statements (`COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST`, `+` of a column of each kind and a parameter) 415
   answer or store something else; in 305 of them only zeros at the end differ. `UPDATE t SET o = n + ?`, a `DECIMAL` given
@@ -191,6 +193,10 @@ know of no program that sends one, other databases differ more, and to match MyS
   not asked. Compare some rows of your own before you rely on it.
 
 ## Upgrading
+
+- Create a database before naming it at login or in `USE`. A missing name
+  now gives 1049. For a fresh cluster, connect without a database first and
+  run `CREATE DATABASE IF NOT EXISTS` with the intended name.
 
 - Wait until every node is upgraded before changing databases. A 0.1.3 Peacekeeper
   ignores the new entries for empty databases. During a mixed upgrade or after

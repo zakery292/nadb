@@ -83,7 +83,7 @@ function typeName(f) {
   return 'text';
 }
 
-/** Make the database on a server (nadb keeps none without tables). */
+/** Make the database before connecting with its name. */
 async function makeDatabase(at, name) {
   const c = await mysql.createConnection(at);
   try { await c.query(`CREATE DATABASE IF NOT EXISTS \`${name}\``); } finally { await c.end(); }

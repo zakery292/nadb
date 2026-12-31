@@ -1370,7 +1370,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
 /// The SQLSTATE of an error of accounts and rights.
 fn state_of(code: u16) -> &'static str {
     match code {
-        1044 | 1064 | 1141 | 1142 | 1143 | 1144 | 1147 | 1227 | 1231 | 1235 | 1410 => "42000",
+        1044 | 1049 | 1064 | 1141 | 1142 | 1143 | 1144 | 1147 | 1227 | 1231 | 1235 | 1410 => "42000",
         1045 => "28000",
         1046 => "3D000",
         1054 => "42S22",
@@ -2531,18 +2531,18 @@ impl Conn {
                 return Err(std::io::Error::other("access denied"));
             }
             (self.host, self.born) = found.map(|a| (a.host, a.born)).unwrap_or_else(|| ("%".into(), String::new()));
-            let db = self.db.clone();
-            if let Err((code, msg)) = self.start_roles().and_then(|_| if db.is_empty() { Ok(()) } else { self.may_use(&db) }) {
-                self.err(code, state_of(code), &msg);
-                self.io.flush()?;
-                return Err(std::io::Error::other("no right on the database"));
-            }
         } else if !crate::link::open_lan() && !crate::link::ip_of(self.io.w.sock()).is_loopback() {
             self.err(1045, "28000", "Access denied: there are no accounts yet, and until then only this node's own machine may connect. Create the first account there (or start the nodes with --insecure-lan)");
             self.io.flush()?;
             return Err(std::io::Error::other("no accounts yet"));
         } else {
             self.open_login = true;
+        }
+        let db = self.db.clone();
+        if let Err((code, msg)) = self.start_roles().and_then(|_| if db.is_empty() { Ok(()) } else { self.may_use(&db) }) {
+            self.err(code, state_of(code), &msg);
+            self.io.flush()?;
+            return Err(std::io::Error::other("database unavailable"));
         }
         self.io.w.sock().set_read_timeout(None)?;
         self.process.login(&self.user, &self.host);
@@ -2735,15 +2735,17 @@ impl Conn {
 
     /// May it make this database its own? Any right in it will do.
     fn may_use(&mut self, db: &str) -> Result<(), (u16, String)> {
-        if self.open_login {
-            return Ok(());
+        // The Peacekeeper checks rights and existence together. This node
+        // can be behind a CREATE or DROP just acknowledged on another one.
+        let ans = self.run_checked("main", &format!("USE `{}`", db.replace('`', "``")), Some(nadb_sql::ast::Stmt::Use(db.into())));
+        if let Some(j) = parse_json(&ans) {
+            if let Some(code @ (1044 | 1049)) = j.get("code").map(|c| c.u64()) {
+                return Err((code as u16, j.get("detail").and_then(|d| d.str()).unwrap_or("").to_string()));
+            }
         }
-        let ans = self.run_checked("main", &format!("USE `{}`", db.replace('`', "``")), None);
-        // (Another failure passes: every statement is checked for itself.)
-        match parse_json(&ans) {
-            Some(j) if j.get("code").map(|c| c.u64()) == Some(1044) => Err((1044, j.get("detail").and_then(|d| d.str()).unwrap_or("").to_string())),
-            _ => Ok(()),
-        }
+        // No answer during an election tells us nothing about the name.
+        // Every subsequent statement still has its own permission check.
+        Ok(())
     }
 
     /// Accounts, roles and grants as they are (in the open transaction, if
