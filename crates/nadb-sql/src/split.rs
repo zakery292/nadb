@@ -9,6 +9,8 @@
 
 use std::io::{self, BufRead};
 
+use crate::lexer::Skipped;
+
 pub struct Statements<R> {
     r: R,
     line: Vec<u8>,
@@ -108,7 +110,6 @@ pub fn split_str(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut st = St::Code;
     let mut esc = false;
-    let mut prev = 0u8;
     let mut start = 0;
     let mut i = 0;
     while i < b.len() {
@@ -125,26 +126,27 @@ pub fn split_str(text: &str) -> Vec<&str> {
                 }
                 next = at;
             }
-            (start, i, prev) = (next, next, 0);
+            (start, i) = (next, next);
             continue;
         }
         let next = b.get(i + 1).copied();
         i += 1;
         match st {
             St::Code => match c {
+                b'/' if next == Some(b'*') => {
+                    let rest = &b[i - 1..];
+                    i += crate::lexer::executable(rest).or_else(|| crate::lexer::skipped(rest)).unwrap_or(rest.len()) - 1;
+                }
                 b'\'' | b'"' | b'`' => st = St::Quote(c),
                 b'#' => st = St::Line,
                 // "-- " needs whitespace (or the end of the line) after it.
                 b'-' if next == Some(b'-') && b.get(i + 1).is_none_or(|x| x.is_ascii_whitespace()) => st = St::Line,
-                b'*' if prev == b'/' => st = St::Block,
                 b';' => {
                     let s = text[start..i - 1].trim();
                     if !s.is_empty() {
                         out.push(s);
                     }
                     start = i;
-                    prev = 0;
-                    continue;
                 }
                 _ => {}
             },
@@ -162,15 +164,8 @@ pub fn split_str(text: &str) -> Vec<&str> {
                     st = St::Code;
                 }
             }
-            St::Block => {
-                if c == b'/' && prev == b'*' {
-                    st = St::Code;
-                    prev = 0;
-                    continue;
-                }
-            }
+            St::Block(_) => {} // (passed over at once)
         }
-        prev = c;
     }
     let s = text[start..].trim();
     if !s.is_empty() {
@@ -274,7 +269,7 @@ enum St {
     Code,
     Quote(u8),
     Line,
-    Block,
+    Block(Skipped),
 }
 
 impl<R: BufRead> Iterator for Statements<R> {
@@ -291,7 +286,6 @@ impl<R: BufRead> Statements<R> {
     fn piece(&mut self) -> Option<io::Result<Piece>> {
         let mut st = St::Code;
         let mut esc = false;
-        let mut prev = 0u8;
         let mut out = Piece::default();
         // (out.line: 0 as long as there are only comments.)
         let stop = |mut out: Piece, no: u64, why: String| {
@@ -306,7 +300,7 @@ impl<R: BufRead> Statements<R> {
                 match self.r.read_until(b'\n', &mut self.line) {
                     Err(e) => return Some(Err(e)),
                     Ok(0) => {
-                        if out.line == 0 && st != St::Block {
+                        if out.line == 0 && !matches!(st, St::Block(_)) {
                             return None;
                         }
                         out.line = out.line.max(1);
@@ -339,7 +333,6 @@ impl<R: BufRead> Statements<R> {
                         }
                         self.pos = self.line.len();
                         out.text.clear();
-                        prev = 0;
                         continue;
                     }
                     // (The client's own USE needs no delimiter.)
@@ -362,7 +355,6 @@ impl<R: BufRead> Statements<R> {
                             return Some(Ok(out));
                         }
                         out.text.clear();
-                        prev = 0;
                         continue;
                     }
                     St::Code if c == b'\\' && next != Some(b'N') => {
@@ -383,18 +375,17 @@ impl<R: BufRead> Statements<R> {
                             _ => return stop(out, self.no, format!("a command of the mysql client stands in line {}: \\{}", self.no, next.map_or(' ', char::from))),
                         }
                         out.text.clear();
-                        prev = 0;
                         continue;
                     }
                     St::Code => match c {
                         b'#' => st = St::Line,
                         b'-' if next == Some(b'-') && self.line.get(self.pos + 1).is_none_or(|x| x.is_ascii_whitespace()) => st = St::Line,
-                        // (/*! and /*+: what is in them is read as the rest.)
-                        b'/' if next == Some(b'*') && !matches!(self.line.get(self.pos + 1), Some(b'!' | b'+')) => {
-                            st = St::Block;
-                            out.text.extend_from_slice(b"/*");
-                            self.pos += 1;
-                            prev = 0;
+                        // Only active version comments and hints contain SQL.
+                        b'/' if next == Some(b'*') && self.line.get(self.pos + 1) != Some(&b'+') && crate::lexer::executable(&self.line[self.pos - 1..]).is_none() => {
+                            let (at, n) = Skipped::open(&self.line[self.pos - 1..]);
+                            st = St::Block(at);
+                            out.text.extend_from_slice(&self.line[self.pos - 1..self.pos - 1 + n]);
+                            self.pos += n - 1;
                             continue;
                         }
                         c if c.is_ascii_whitespace() => {}
@@ -421,17 +412,13 @@ impl<R: BufRead> Statements<R> {
                             st = St::Code;
                         }
                     }
-                    St::Block => {
-                        if c == b'/' && prev == b'*' {
+                    St::Block(ref mut at) => {
+                        if at.ends(c) {
                             st = St::Code;
-                            out.text.push(c);
-                            prev = 0;
-                            continue;
                         }
                     }
                 }
                 out.text.push(c);
-                prev = c;
             }
         }
     }
@@ -477,6 +464,11 @@ mod tests {
         assert!(p.open && p.last && p.line == 1);
         let p = Statements::new(&b"SELECT 1 -- x"[..]).next().unwrap().unwrap();
         assert!(!p.open && p.last);
+    }
+
+    #[test]
+    fn future_comment_does_not_split_a_dump() {
+        assert_eq!(texts(b"SELECT 1 /*!90705 ; SELECT 2 */; SELECT 3;"), ["SELECT 1 /*!90705 ; SELECT 2 */", "SELECT 3"]);
     }
 
     #[test]

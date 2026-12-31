@@ -157,7 +157,7 @@ impl View {
             let n: usize = n.parse().map_err(|_| bad("cut short"))?;
             stars.push((0..n).map(|_| Ok((next()?, next()?))).collect::<Result<Vec<_>, String>>()?);
         }
-        View::new(name, &definer, *invoker == 1, *named == 1, &text, &shape, stars, check, algorithm).map_err(|e| bad(&e))
+        View::new(name, &definer, *invoker == 1, *named == 1, &crate::lexer::unguarded(&text), &shape, stars, check, algorithm).map_err(|e| bad(&e))
     }
 
     fn short(&self) -> &str {

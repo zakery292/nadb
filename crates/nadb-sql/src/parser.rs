@@ -1798,7 +1798,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("AS")?;
         let from = self.toks[self.p].start;
         let select = Box::new(self.select_paren()?);
-        let text = self.src[from..self.toks[self.p - 1].end].to_string();
+        let text = crate::lexer::whole(&self.src[from..self.toks[self.p - 1].end]);
         let mut check = CheckOption::None;
         if self.eat_kw("WITH") {
             check = if self.eat_kw("LOCAL") {
@@ -2281,7 +2281,7 @@ impl<'a> Parser<'a> {
                 if self.eat_sym("(") {
                     let from = self.toks[self.p].start;
                     part.expr = Some(self.expr()?);
-                    part.src = Some(self.src[from..self.toks[self.p - 1].end].to_string());
+                    part.src = Some(crate::lexer::whole(&self.src[from..self.toks[self.p - 1].end]));
                     self.expect_sym(")")?;
                 } else {
                     part.column = Some(self.ident()?);
@@ -2360,7 +2360,7 @@ impl<'a> Parser<'a> {
         self.expect_sym("(")?;
         let from = self.pos();
         let expr = self.expr()?;
-        let src = self.src[from..self.toks[self.p - 1].end].to_string();
+        let src = crate::lexer::whole(&self.src[from..self.toks[self.p - 1].end]);
         self.expect_sym(")")?;
         let enforced = if self.is_kw("NOT") && self.is_kw_at(1, "ENFORCED") {
             self.bump();

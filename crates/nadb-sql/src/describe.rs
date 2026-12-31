@@ -473,4 +473,48 @@ mod tests {
         let sql = "CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(9) DEFAULT (CONCAT('a', 'b')))";
         assert_eq!(show(sql).1, sql);
     }
+
+    /// v0.1.4 ran the guards of later versions and stored them as they were.
+    #[test]
+    fn guards_that_an_old_version_ran_are_shown_without() {
+        let d = crate::testkit::Db::new();
+        // (Not through ansi::read, as then.)
+        d.ok("CREATE TABLE g (id INT PRIMARY KEY, a INT DEFAULT (1 /*!90705 + 100 */), w INT AS (a /*!90705 + 100 */) STORED, n INT, CONSTRAINT c CHECK (a /*!90705 + 100 */ > 150))");
+        d.ok("ALTER TABLE g ALTER n DROP DEFAULT");
+        d.ok("CREATE VIEW v AS SELECT id, a /*!90705 + 100 */ AS b FROM g");
+        d.ok("INSERT INTO g (id, n) VALUES (1, 1)");
+        let all = "SELECT a, w, b FROM g JOIN v USING (id)";
+        assert_eq!(d.q(all), "101|201|201");
+        let shown = [d.q("SHOW CREATE TABLE g"), d.q("SHOW CREATE VIEW v")];
+        let info = ["SELECT COLUMN_DEFAULT, GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_NAME = 'g'", "SELECT CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS", "SELECT VIEW_DEFINITION FROM information_schema.VIEWS"].map(|q| d.q(q));
+        assert!(!shown.concat().contains("90705") && !info.concat().contains("90705"), "{shown:?} {info:?}");
+        assert!(shown[0].contains("/*!99999 NO DEFAULT */") && shown[0].contains("CHECK (a + 100 > 150)"), "{}", shown[0]);
+        // Loaded again it is the same.
+        let e = crate::testkit::Db::new();
+        for s in &shown {
+            let sql = &s[s.find("CREATE").unwrap()..];
+            let sql = sql.split("|utf8mb4").next().unwrap();
+            e.ok(&crate::ansi::read(sql, None).unwrap());
+        }
+        e.ok("INSERT INTO g (id, n) VALUES (1, 1)");
+        assert_eq!(e.q(all), "101|201|201");
+        assert!(e.err("INSERT INTO g (id, a, n) VALUES (2, 40, 1)").contains("'c'"));
+    }
+
+    /// What a guard that runs holds at the end of an expression lost its `*/`:
+    /// MySQL takes no such text, and nadb none any more.
+    #[test]
+    fn a_guard_at_the_end_of_an_expression_keeps_its_end() {
+        let d = crate::testkit::Db::new();
+        d.ok("CREATE TABLE g (id INT PRIMARY KEY, a INT, CHECK (a > 1 /*!80000 + 1 */), KEY k ((a /*!80000 + 5 */)))");
+        d.ok("CREATE VIEW w AS SELECT a FROM g WHERE a > 1 /*!80000 + 1 */");
+        let e = crate::testkit::Db::new();
+        for q in ["SHOW CREATE TABLE g", "SHOW CREATE VIEW w"] {
+            let s = d.q(q);
+            let sql = s[s.find("CREATE").unwrap()..].split("|utf8mb4").next().unwrap().to_string();
+            assert!(sql.matches("/*!").count() == sql.matches("*/").count(), "{sql}");
+            e.ok(&crate::ansi::read(&sql, None).unwrap());
+            assert_eq!(e.q(q), s);
+        }
+    }
 }

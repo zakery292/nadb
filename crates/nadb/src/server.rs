@@ -3737,7 +3737,7 @@ impl Asker {
             if self.known.as_ref().map(|n| n.0) != key {
                 self.known = key.map(|k| Known::new(k, &self.stops));
             }
-            let Some(text) = body(n) else { return Asked::Broken };
+            let Some(mut text) = body(n) else { return Asked::Broken };
             // (Its locks ended with the term they were given in, also if
             // this node leads again.)
             if self.lost() {
@@ -3745,7 +3745,13 @@ impl Asker {
             }
             let stmt = match given {
                 Some(st) => Ok(Some(st)),
-                None => nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string()),
+                // Native SQL may come directly to this port, without the MySQL session.
+                None => (|| {
+                    if let std::borrow::Cow::Owned(sql) = nadb_sql::ansi::read(&text, None)? {
+                        text = sql;
+                    }
+                    nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string())
+                })(),
             };
             if let Ok(Some(st)) = &stmt {
                 tx.maker(st);

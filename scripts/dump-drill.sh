@@ -92,4 +92,19 @@ rm "$DIR/go"; wait $w
 echo "== mysqldump --databases out1 back"
 MYSQL_PWD= mysqldump $at --databases out1 back --single-transaction >"$DIR/all.sql" || fails=$((fails + 1))
 is "both are in it, with every table" "$(grep -c '^CREATE DATABASE\|^CREATE TABLE' "$DIR/all.sql")" 10
+# A versioned trigger body survives a round trip to nadb. MySQL itself
+# refuses a nested executable comment inside mysqldump's /*!50003 */.
+echo "== version guards in a trigger"
+nadb <<'SQL' || exit 1
+CREATE DATABASE guards; USE guards;
+CREATE TABLE t (id INT PRIMARY KEY, a INT);
+DELIMITER $$
+CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = NEW.a /*!90704 + 1 */ /*!90705 + 10 */; END$$
+DELIMITER ;
+SQL
+MYSQL_PWD= mysqldump $at --single-transaction guards >"$DIR/guards.sql" || exit 1
+is "mysqldump kept both guards" "$(grep -Fc 'NEW.a /*!90704 + 1 */ /*!90705 + 10 */' "$DIR/guards.sql")" 1
+nadb -e 'CREATE DATABASE guarded'
+"$NADB_BIN" restore "$DIR/guards.sql" --db guarded || exit 1
+is "only the current guard runs after restore" "$(nadb guarded -e "INSERT INTO t VALUES (1,0); SELECT a FROM t")" 1
 if [ $fails = 0 ]; then echo "dump drill passed"; else echo "dump drill: $fails FAILED"; exit 1; fi

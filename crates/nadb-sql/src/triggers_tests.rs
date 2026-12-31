@@ -43,6 +43,30 @@ fn kept_as_written_and_listed_as_mysql_lists_them() {
     assert_eq!(NOW, 1_798_329_600_000_000);
 }
 
+#[test]
+fn versioned_trigger_after_catalog_reload() {
+    for body in [
+        "BEGIN SET NEW.a = NEW.a /*!90704 + 1 */ /*!90705 + 10 */; END",
+        "SET NEW.a = NEW.a /*!90704 + 1 */ /*!90705 + 10 */",
+        "SET NEW.a = NEW.a /*!90705 + 10 */ /*!90704 + 1 */",
+    ] {
+        for dump in [false, true] {
+            let d = db();
+            let head = "TRIGGER g BEFORE INSERT ON t FOR EACH ROW";
+            let sql = if dump { format!("/*!50003 CREATE*/ /*!50003 {head} {body} */") } else { format!("CREATE {head} {body}") };
+            d.ok(&crate::ansi::read(&sql, None).unwrap());
+            let shown = show_create("g", &d.cat(), &d.s).unwrap()[2].to_text().unwrap().to_string();
+            assert!(shown.ends_with(body), "{shown}");
+            let e = db();
+            e.ok(&crate::ansi::read(&shown, None).unwrap());
+            for copy in [d, e] {
+                copy.ok("INSERT INTO t VALUES (1, 0)");
+                assert_eq!(copy.q("SELECT a FROM t"), "1");
+            }
+        }
+    }
+}
+
 /// A body with `||` had the lexer's own mark for it in its text, and a name
 /// in " came back in `.
 #[test]

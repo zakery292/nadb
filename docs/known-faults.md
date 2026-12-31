@@ -73,6 +73,9 @@ Jepsen's tests are run by us; this is not a review by the Jepsen company. The re
 
 ## Open: SQL and restore
 
+- `/*!80000 a /*!80000 b */ */`, one executable comment within another, runs. MySQL refuses it (1064).
+- MySQL 9.7.4 rejects nested executable comments (1064) when mysqldump wraps a trigger containing `/*!90704 … */` in `/*!50003 … */`. For MySQL, dump with `--skip-triggers` and run the triggers’ SHOW CREATE statements separately after loading the rows.
+
 ### Not a fault but a limitation: statements that nobody writes
 
 Of 26,214 `DELETE`s that an AI made up to be difficult nadb answers 2,805 otherwise than MySQL, and in 1,408 it deletes a row that MySQL keeps. We
@@ -145,8 +148,6 @@ know of no program that sends one, other databases differ more, and to match MyS
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
 - **A database exists by its tables.** `CREATE DATABASE` is taken and makes nothing, so `SHOW DATABASES` does not list a database without tables, and
   `USE` or `DROP DATABASE` of one that is not there is no error. For 0.1.5 ([roadmap](ROADMAP.md#next)).
-- **The server names itself `8.0.36-nadb`,** though its answers are measured by MySQL 9.7.4. A program that goes by the version may use another way of
-  asking than it would there. For 0.1.5.
 - **Many clients on few CPUs with a slow disk.** 0.1.3 had three faults that made statements wait for each other, found with 400 users on 2 CPUs,
   where most requests failed in the end. They are [repaired in 0.1.4](#fixed-in-014). What is left: subqueries, `UNION`, views and some others still wait
   for one of 16 places when that many long reads run.
@@ -232,6 +233,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 ## Fixed since 0.1.4, not released yet
 
 - **ALTER ADD FULLTEXT could silently make a BTREE.** Rebuild those explicitly using `DROP INDEX f, ADD FULLTEXT f(body)` in one ALTER after upgrading all data nodes ([doc 19](19-fulltext.md)).
+- **Clients saw an older MySQL version.** The greeting and SQL now report `9.7.4-nadb`. On input, executable comments for
+  newer versions are skipped. Existing definitions retain their meaning, and are shown
+  and dumped without such a guard ([doc 10](10-mysql-protocol.md)).
 
 - A string function such as `REPLACE` could run a node out of memory by expanding a small input. Results over `max_allowed_packet` (64 MiB) now give NULL and warning 1301.
 

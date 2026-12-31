@@ -79,6 +79,14 @@ impl Drop for Job {
     }
 }
 
+/// The text as the MySQL port reads it (its guards by version), and its
+/// statement: what is judged here is what runs.
+fn ready(sent: &str, db: &str) -> Result<(String, Stmt), String> {
+    let text = nadb_sql::ansi::read(sent, None)?.into_owned();
+    let stmt = parse(&text, db)?;
+    Ok((text, stmt))
+}
+
 fn parse(text: &str, db: &str) -> Result<Stmt, String> {
     let mut p = nadb_sql::Parser::new(text).map_err(|e| e.to_string())?.in_db(db);
     let one = "Enter one statement at a time.";
@@ -132,7 +140,7 @@ pub fn request(stream: &crate::tls::Stream, ev: &SyncSender<Ev>, access: &Access
     let started = crate::limits::thread("console-query", crate::STACK, move || {
         let run = || -> Result<(), String> {
             worker.check()?;
-            let stmt = parse(&text, &db)?;
+            let (text, stmt) = ready(&text, &db)?;
             worker.check()?;
             let tx = crate::server::SqlOpts::console(worker, who, born, ip);
             send.try_send(Ev::Sql { db, stmt: Ok(Some(stmt)), text, prep: None, reply: reply.clone(), tx })
@@ -292,5 +300,18 @@ mod tests {
         rs.rows = vec![vec![Value::Text("<b>".into()), Value::Int(i64::MAX), Value::Null]];
         let answer = J::parse(&result(&job, &rs, 0).unwrap()).unwrap();
         assert_eq!(answer.list("rows")[0], J::List(vec!["<b>".into(), i64::MAX.to_string().into(), J::Null]));
+    }
+
+    #[test]
+    fn guards_by_version_are_read_as_on_the_mysql_port() {
+        let (text, stmt) = ready("SELECT COUNT(*) FROM t /*!90705 WHERE a = 1 */", "main").unwrap();
+        let Stmt::Select(sel) = stmt else { panic!() };
+        assert!(sel.filter.is_none());
+        // What runs is what was judged.
+        assert!(!text.contains("/*!"), "{text}");
+        assert!(ready("SELECT 1 /*!90705 /* x */ ; DELETE FROM t # */\n", "main").is_ok());
+        assert!(ready("SELECT 1 /*!90704 ; DELETE FROM t */", "main").is_err());
+        assert!(ready("/*!90705 SELECT 1 */ DELETE FROM t", "main").is_err());
+        assert!(ready("SELECT id FROM t /*!90704 FOR UPDATE */", "main").is_err());
     }
 }
