@@ -11,7 +11,7 @@ async function check(browser) {
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   const nodes = ['0.1.3', '0.1.4', undefined].map((version, node) => ({
-    ok: true, cluster_checks: true, read_sql: true, node, version, kind: node === 2 ? 'witness' : 'data',
+    ok: true, check_updates: true, cluster_checks: true, read_sql: true, node, version, kind: node === 2 ? 'witness' : 'data',
     role: ['peacekeeper', 'follower', 'witness'][node], term: 5, leader: 0,
     last: 4260, flushed: 4260, commit: 4260, applied: 4260, tables: 0,
     table_bytes: 0, mem_bytes: 0, checkpoint: 0, horizon: 0, steps: [],
@@ -25,12 +25,21 @@ async function check(browser) {
       user: 'operator', token: 'fixture', until: Date.now() + 60000, base: origins[0], origins,
     });
   }, origins);
+  let answer, asks = 0;
   let target, pending, holdReport, follower = false, waitForStop = false;
   const report = { ok: true, warnings: [] };
   await page.route('**/*', route => {
     const { origin, pathname } = new URL(route.request().url());
     const i = origins.indexOf(origin);
     if (i < 0) { errors.push('unexpected request ' + origin); return route.abort(); }
+    if (pathname === '/api/updates') {
+      asks++;
+      assert.equal(origin, origins[0]);
+      assert.equal(route.request().method(), 'POST');
+      assert.deepEqual(route.request().postDataJSON(), {});
+      assert.equal(route.request().headers().authorization, 'Bearer fixture');
+      return route.fulfill({ json: answer });
+    }
     if (pathname === '/api/cluster') {
       if (holdReport) { holdReport(route); return; }
       target = new URL(route.request().url()).searchParams.get('to');
@@ -77,34 +86,43 @@ async function check(browser) {
   nodes[1].version = nodes[0].version;
   await page.waitForFunction(() => !document.body.innerText.includes('running different versions'));
   const url = 'https://github.com/example/nadb/releases/tag/v0.1.5';
-  nodes[0].update = { version: '0.1.5', url };
-  const link = page.getByRole('link', { name: 'nadb 0.1.5' });
+  const button = page.getByRole('button', { name: 'Check for updates' });
+  const link = page.getByRole('link', { name: 'Release notes' });
+  const notice = page.locator('#update-note');
+  await button.waitFor({ timeout: 3000 });
+  await page.waitForTimeout(2200);
+  assert.equal(asks, 0, 'ordinary status polls do not ask for releases');
+  answer = { ok: true, version: '0.1.5', url };
+  await button.focus();
+  await button.press('Enter');
   await link.waitFor({ timeout: 3000 });
   assert.equal(await link.getAttribute('href'), url);
-  const notice = page.locator('#update-note');
-  assert((await notice.innerText()).startsWith('nadb 0.1.5 is available. Nodes 0 and 1 run 0.1.3. Run nadb upgrade'));
-  await page.locator('[data-screen-link=access]').focus();
+  assert((await notice.innerText()).startsWith('nadb 0.1.5 is available. Nodes 0 and 1 run 0.1.3.'));
   await page.keyboard.press('Tab');
-  await page.waitForTimeout(1100); // A poll must not lose keyboard focus.
+  await page.waitForTimeout(1100);
   assert(await link.evaluate(a => a === document.activeElement));
+  assert.equal(asks, 1);
   await screens('update');
-  // Another node checked more recently. Use its release for the whole cluster.
   const latest = '0.1.10';
-  nodes[1].update = { version: latest, url: url.replace('0.1.5', latest) };
+  answer = { ok: true, version: latest, url: url.replace('0.1.5', latest) };
   nodes[1].version = '0.1.10-rc.2';
   nodes[2].version = latest;
-  await notice.getByText('nadb ' + latest, { exact: true }).waitFor({ timeout: 3000 });
+  await page.getByText('0.1.10-rc.2', { exact: true }).first().waitFor({ timeout: 3000 });
+  await button.click();
+  await notice.getByText(/nadb 0.1.10 is available/).waitFor({ timeout: 3000 });
   assert.equal(await notice.locator('a').count(), 1);
-  assert((await notice.innerText()).startsWith('nadb 0.1.10 is available. Node 0 runs 0.1.3. Node 1 runs 0.1.10-rc.2. Run'));
-  nodes[2].version = '0.1.11';
-  await page.getByText('0.1.11', { exact: true }).first().waitFor({ timeout: 3000 });
+  assert((await notice.innerText()).includes('Node 0 runs 0.1.3. Node 1 runs 0.1.10-rc.2.'));
   assert(!(await notice.innerText()).includes('Node 2'));
-  delete nodes[1].update;
   nodes[1].version = nodes[0].version;
   delete nodes[2].version;
-  nodes[0].update.url = 'javascript:void(0)';
-  await notice.waitFor({ state: 'hidden', timeout: 3000 });
-  delete nodes[0].update;
+  answer = { ok: true, version: '0.1.5', url: 'javascript:void(0)' };
+  await button.click();
+  await notice.getByText(/Could not reach github.com/).waitFor({ timeout: 3000 });
+  assert.equal(await notice.locator('a').count(), 0);
+  answer = { ok: true, version: '0.1.3', url: url.replace('0.1.5', '0.1.3') };
+  await button.click();
+  await notice.getByText(/You have the newest version/).waitFor({ timeout: 3000 });
+  assert.equal(asks, 4);
   const work = { name: 'table files: index for faster reads', of_files: 20, files: 8,
     bytes: 50331648, of_bytes: 83886080, still_ms: 500, left_s: 180, failed: null, over: false };
   nodes[0].steps = [work, { ...work, name: 'Finished', over: true }];
@@ -141,7 +159,8 @@ async function check(browser) {
   report.warnings = [];
   await warnings.waitFor({ state: 'hidden', timeout: 3000 });
   assert.equal(await state.innerText(), 'Healthy');
-  nodes[0].update = { version: '0.1.5', url };
+  answer = { ok: true, version: '0.1.5', url };
+  await button.click();
   report.upgrade = { target: '0.1.5', nodes: [
     { node: 2, role: 'witness', ready: true, state: 'now' },
     { node: 1, role: 'follower', ready: false, state: 'wait', reason: 'After node 2.' },
@@ -161,11 +180,13 @@ async function check(browser) {
   assert.equal(await checklist.locator('button').count(), 0);
   await screens('checklist');
   report.upgrade.target = null;
-  delete nodes[0].update;
+  answer = { ok: false, error: 'offline' };
+  await button.click();
   await checklist.getByText('No newer version is known.').waitFor({ timeout: 3000 });
   assert.doesNotMatch(await checklist.innerText(), /Start with node|sudo nadb upgrade/);
   report.upgrade.target = '0.1.5';
-  nodes[0].update = { version: '0.1.5', url };
+  answer = { ok: true, version: '0.1.5', url };
+  await button.click();
   report.upgrade.nodes[0] = { node: 2, role: 'witness', ready: false, state: 'blocked',
     reason: 'Make room on the data disk. 12 MiB free, 64 MiB needed.' };
   await checklist.getByText(/Make room on the data disk/).waitFor({ timeout: 3000 });
@@ -181,7 +202,8 @@ async function check(browser) {
   await warnings.waitFor({ timeout: 3000 });
   assert.notEqual(await state.innerText(), 'Healthy');
   report.ok = true;
-  delete nodes[0].update;
+  answer = { ok: false, error: 'offline' };
+  await button.click();
   await warnings.waitFor({ state: 'hidden', timeout: 3000 });
   await page.locator('[data-screen-link=sql]').click({ timeout: 3000 });
   const input = page.getByLabel('SQL statement');
@@ -217,9 +239,10 @@ async function check(browser) {
   holdReport = null;
   await held.fulfill({ json: report });
   nodes[1].role = 'follower';
-  for (const node of nodes) { node.open = 'no_key'; delete node.cluster_checks; }
+  for (const node of nodes) { node.open = 'no_key'; delete node.cluster_checks; delete node.check_updates; }
   await page.getByText('All nodes answering', { exact: true }).waitFor({ timeout: 3000 });
   assert.equal(await warnings.isVisible(), false);
+  assert.equal(await button.isVisible(), false);
   assert.deepEqual(errors, []);
 }
 

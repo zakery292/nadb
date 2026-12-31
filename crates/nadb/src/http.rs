@@ -2,6 +2,7 @@
 //!
 //!   POST /api/login  {"user":..,"password":..}   a token (login.rs), and the origins that may be sent it
 //!   GET /api/status                              this node: role, term, log, store, peers
+//!   POST /api/updates                           ask for the latest release once (logged-in accounts only)
 //!   GET /api/cluster                             warnings and upgrade order (logged-in accounts only)
 //!   GET /api/tables                              every table the account may read, and what it uses
 //!   GET /api/count?table=db.t                    exact row count (paged on the node, never stalls it)
@@ -187,8 +188,8 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
                 Err(no) => w.no(no),
             };
         }
-        ("POST", "/api/access" | "/api/sql" | "/api/sql/stop") if h.origin.is_some() && ours.is_none() => return w.json(403, r#"{"ok":false,"error":"origin","detail":"this page may not change anything here (--http-origin)"}"#),
-        ("POST", "/api/access" | "/api/sql" | "/api/sql/stop") => {
+        ("POST", "/api/updates" | "/api/access" | "/api/sql" | "/api/sql/stop") if h.origin.is_some() && ours.is_none() => return w.json(403, r#"{"ok":false,"error":"origin","detail":"this page may not change anything here (--http-origin)"}"#),
+        ("POST", "/api/updates" | "/api/access" | "/api/sql" | "/api/sql/stop") => {
             let received = Instant::now();
             // (Nothing of it is read before the login was looked at.)
             let ip = ip_of(stream.sock());
@@ -212,6 +213,10 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
             r.read_exact(&mut body)?;
             *left = 0;
             let Ok(body) = String::from_utf8(body) else { return w.json(400, r#"{"ok":false,"error":"statement","detail":"the body is not UTF-8"}"#) };
+            if path == "/api/updates" {
+                let (status, result) = crate::updates::check();
+                return w.json(status, &result);
+            }
             if path != "/api/access" {
                 let (status, result) = crate::console_sql::request(stream, ev, &who, born, ip, received, &body, path == "/api/sql/stop");
                 return w.json(status, &result);
@@ -306,7 +311,7 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
         },
         Ok(body) => {
             let body = match path {
-                "/api/status" => with_access(body.as_str(), &who, crate::updates::available),
+                "/api/status" => with_access(body.as_str(), &who),
                 "/api/tables" => only_readable(body.as_str(), &who),
                 _ => None,
             }
@@ -322,18 +327,10 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
 }
 
 /// STATUS says how one got to see it: "open" (and why), or the account.
-fn with_access(body: &str, who: &Who, update: impl FnOnce() -> Option<crate::upgrade::Version>) -> Option<String> {
+fn with_access(body: &str, who: &Who) -> Option<String> {
     let what = match who {
         Who::Open(why) => format!("\"open\":\"{}\"", why),
-        Who::Account(a) => {
-            let mut fields = format!(r#""user":"{}","cluster_checks":true,"read_sql":true"#, esc(&a.who.0));
-            if let Some(v) = update() {
-                // Use only the parsed version, never the redirect URL.
-                let base = crate::upgrade::RELEASES;
-                fields += &format!(r#","update":{{"version":"{v}","url":"{base}/tag/v{v}"}}"#);
-            }
-            fields
-        }
+        Who::Account(a) => format!(r#""user":"{}","cluster_checks":true,"read_sql":true,"check_updates":true"#, esc(&a.who.0)),
         Who::StatusOnly => return None,
     };
     body.strip_prefix('{').map(|rest| format!("{{{},{}", what, rest))
@@ -522,15 +519,12 @@ mod tests {
         assert_eq!(only_readable(body, &who(&["a"])).unwrap(), r#"{"ok":true,"tables":[{"name":"a.t","id":3,"json":0,"x":true}]}"#);
         assert_eq!(only_readable(body, &who(&["*"])).unwrap(), body);
         assert_eq!(only_readable(body, &who(&[])).unwrap(), r#"{"ok":true,"tables":[]}"#);
-        let never = || panic!("only after a login");
-        assert_eq!(with_access(r#"{"ok":true}"#, &Who::Open("no_key"), never).unwrap(), r#"{"open":"no_key","ok":true}"#);
-        assert_eq!(with_access(body, &Who::StatusOnly, never), None);
-        let status = |v| with_access(body, &who(&[]), || v).unwrap();
-        assert!(!status(None).contains("update"));
-        let j = parse_json(&status(crate::upgrade::Version::read("1.2.3"))).unwrap();
-        let update = j.get("update").unwrap();
-        assert_eq!(update.get("version").unwrap().str(), Some("1.2.3"));
-        assert!(update.get("url").unwrap().str().unwrap().ends_with("/releases/tag/v1.2.3"));
+        assert_eq!(with_access(r#"{"ok":true}"#, &Who::Open("no_key")).unwrap(), r#"{"open":"no_key","ok":true}"#);
+        assert_eq!(with_access(body, &Who::StatusOnly), None);
+        let status = with_access(body, &who(&[])).unwrap();
+        let j = parse_json(&status).unwrap();
+        assert_eq!(j.get("check_updates"), Some(&J::Bool(true)));
+        assert!(j.get("update").is_none());
     }
 
     #[test]

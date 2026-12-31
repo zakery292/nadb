@@ -1,7 +1,8 @@
 // Cluster screen: node table with a log ruler per node, the Peacekeeper's
 // peer progress, a write-rate graph and the event log.
-import { el, svg, bytes, num, clock, duration } from './util.js';
-import { WHY } from './cluster.js';
+import { el, sendJson, svg, bytes, num, clock, duration } from './util.js';
+import { tokenFor } from './login.js';
+import { WHY, versionParts, older } from './cluster.js';
 import { mountHealth, openIt } from './health.js';
 
 const ROLE_TEXT = {
@@ -36,6 +37,47 @@ export function mountOverview(root, cluster) {
   const eventsList = el('ol', { class: 'events', attrs: { reversed: true } });
   const live = el('p', { class: 'sr-only', attrs: { 'aria-live': 'polite' } });
 
+  const check = el('button', { type: 'button', text: 'Check for updates' });
+  const answer = el('div', { id: 'update-note', attrs: { role: 'status' } });
+  const updates = el('section', { class: 'panel updates', hidden: true, attrs: { 'aria-label': 'Updates' } },
+    el('div', {}, check, el('div', { class: 'muted small', text: 'Asks github.com. Nothing about your data is sent.' })), answer);
+  const list = new Intl.ListFormat('en-GB');
+  check.addEventListener('click', async () => {
+    if (check.disabled || updates.hidden) return;
+    check.disabled = true;
+    cluster.latest = null;
+    answer.textContent = 'Checking…';
+    const result = await sendJson(location.origin + '/api/updates', {}, 10000);
+    check.disabled = false;
+    const { version, url } = result;
+    const parts = versionParts(version);
+    const tag = typeof url === 'string' && url.match(/^https:\/\/github\.com\/[\w-]+\/nadb\/releases\/tag\/v([\w.-]+)$/);
+    if (!result.ok || !parts || !tag || tag[1] !== version) {
+      answer.textContent = 'Could not reach github.com. Check this node’s internet connection and try again.';
+      return;
+    }
+    const latest = { version, url, parts };
+    const groups = new Map();
+    const live = cluster.nodes.filter(n => n.up).map(n => n.status);
+    for (const { version, node } of live.sort((a, b) => a.node - b.node)) {
+      const parts = versionParts(version);
+      if (!parts || !older(parts, latest.parts)) continue;
+      if (!groups.has(version)) groups.set(version, new Set());
+      groups.get(version).add(String(node));
+    }
+    const running = [...groups].map(([version, nodes]) => nodes.size === 1
+      ? 'Node ' + list.format(nodes) + ' runs ' + version + '.'
+      : 'Nodes ' + list.format(nodes) + ' run ' + version + '.').join(' ');
+    if (!running) {
+      answer.textContent = live.some(n => versionParts(n.version)) ? 'You have the newest version.' : 'Latest release is nadb ' + version + '. Your version is not known.';
+      return;
+    }
+    cluster.latest = latest;
+    answer.replaceChildren(el('strong', { text: 'nadb ' + version + ' is available. ' }), running, ' ',
+      el('a', { text: 'Release notes', href: url, target: '_blank', rel: 'noopener noreferrer' }),
+      ' · Run ', el('code', { text: 'nadb upgrade' }), ' on one machine at a time.');
+  });
+
   const plan = el('div');
   const checklist = el('details', { class: 'panel checklist' },
     el('summary', { text: 'Upgrade checklist' }), plan);
@@ -45,6 +87,7 @@ export function mountOverview(root, cluster) {
 
   root.append(
     steps,
+    updates,
     checklist,
     el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-nodes' } },
       el('h2', { id: 'h-nodes', text: 'Nodes' }),
@@ -77,6 +120,7 @@ export function mountOverview(root, cluster) {
     const commit = pk ? pk.commit : (up.length ? Math.max(...up.map((n) => n.status.commit)) : null);
 
     showSteps(steps, cluster.nodes);
+    updates.hidden = !cluster.nodes.some(n => n.up && n.base === location.origin && n.status.check_updates && tokenFor(n.base));
     showChecklist(plan, cluster.report?.upgrade);
 
     // Nodes.

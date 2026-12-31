@@ -1,7 +1,7 @@
 // Polls every node's /api/status and keeps a client-side picture of the
 // cluster: per-node state, the write-rate history and an event log.
 import { SCHEME, bytes, getJson, reachable, shortAddr } from './util.js';
-import { user, logOut, stranger, tokenFor } from './login.js';
+import { logOut, stranger, tokenFor } from './login.js';
 
 const POLL_MS = 1000;
 const TIMEOUT_MS = 1500;
@@ -28,22 +28,6 @@ export function older(a, b) {
     return a[i] < b[i];
   }
   return a.length < b.length;
-}
-
-function release(nodes) {
-  // Nodes check at different times. Use the newest valid report once,
-  // including older nodes that could not check for themselves.
-  let latest;
-  for (const n of nodes) {
-    if (!n.up || !user() || n.status.open || !n.status.update) continue;
-    const { version, url } = n.status.update;
-    const parts = versionParts(version);
-    // Only a GitHub release page, never a free-form link from a node.
-    const tag = typeof url === 'string' && url.match(/^https:\/\/github\.com\/[\w-]+\/nadb\/releases\/tag\/v([\w.-]+)$/);
-    if (!parts || !tag || tag[1] !== version) continue;
-    if (!latest || older(latest.parts, parts)) latest = { version, url, parts };
-  }
-  return latest;
 }
 
 export class Cluster {
@@ -106,7 +90,6 @@ export class Cluster {
     results.forEach((r, i) => this.absorb(nodes[i], r, now));
     // A failed node must change the page before discovery or the
     // cluster-wide checks wait for that same node a second time.
-    this.latest = release(nodes);
     if (!nodes.some(n => n.up && n.status.cluster_checks && tokenFor(n.base))) this.report = null;
     this.derive(now);
     this.emit();
@@ -115,9 +98,10 @@ export class Cluster {
     // Only a node the login named can supply the cluster-wide reading.
     const source = nodes.find(n => n.up && n.status.cluster_checks && tokenFor(n.base));
     if (!source) return;
-    const target = this.latest ? '?to=' + encodeURIComponent(this.latest.version) : '';
+    const latest = this.latest;
+    const target = latest ? '?to=' + encodeURIComponent(latest.version) : '';
     const report = await getJson(source.base + '/api/cluster' + target, 3000);
-    if (nodes !== this.nodes) return;
+    if (nodes !== this.nodes || latest !== this.latest) return;
     this.report = report?.ok && Array.isArray(report.warnings) ? report : null;
     this.emit();
   }
