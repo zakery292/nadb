@@ -274,6 +274,16 @@ pub(crate) fn index_entry(t: &TableDef, ix: &IdxDef, vals: &[Value], pk: &[u8]) 
     }
 }
 
+/// Each ordinary index has one entry per row. A full-text index can
+/// have none, even for a non-NULL column.
+pub(crate) fn index_entries<'a>(t: &TableDef, ix: &IdxDef, vals: &[Value], pk: &'a [u8])
+    -> impl Iterator<Item = (Vec<u8>, Vec<u8>, bool)> + 'a
+{
+    let one = (!ix.fulltext).then(|| index_entry(t, ix, vals, pk));
+    let words = ix.fulltext.then(|| crate::fulltext::postings(t, ix, vals, pk));
+    one.into_iter().chain(words.into_iter().flatten().map(|k| (k, Vec::new(), false)))
+}
+
 /// The entries of a row's indexes that come and go when the row `old` (as
 /// stored) under `key` is seen as `new`.
 pub fn entries_moved(cat: &Catalog, key: &[u8], old: Option<&[u8]>, new: Option<&[u8]>) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
@@ -281,7 +291,7 @@ pub fn entries_moved(cat: &Catalog, key: &[u8], old: Option<&[u8]>, new: Option<
     let Some(t) = cat.all().find(|t| t.id == id).filter(|t| !t.indexes.is_empty() && old != new) else { return Vec::new() };
     let of = |row: Option<&[u8]>| -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
         let vals = row.and_then(|r| row_decode(r, t.columns.len()).ok());
-        vals.iter().flat_map(|v| t.indexes.iter().map(move |ix| index_entry(t, ix, v, &key[6..]))).map(|(k, v, _)| (k, v)).collect()
+        vals.iter().flat_map(|v| t.indexes.iter().flat_map(move |ix| index_entries(t, ix, v, &key[6..]))).map(|(k, v, _)| (k, v)).collect()
     };
     let (was, is) = (of(old), of(new));
     let gone = was.keys().filter(|k| !is.contains_key(*k)).map(|k| (k.clone(), None));
@@ -560,7 +570,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
                 crate::fk::check_create(cat, &def)?;
             }
             let mut v = id.to_be_bytes().to_vec();
-            v.extend_from_slice(fk_sql.as_deref().unwrap_or(&stored).as_bytes());
+            v.extend_from_slice(crate::fulltext::versioned(&def, fk_sql.unwrap_or(stored)).as_bytes());
             batch.put(catalog_table_key(&name), v);
             batch.put(catalog_next_id_key(), (id + 1).to_le_bytes().to_vec());
             if !ct.temporary {
@@ -943,10 +953,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
         let entries: Vec<(Vec<u8>, Vec<u8>, bool, &IdxDef)> = t
             .indexes
             .iter()
-            .map(|ix| {
-                let (k, v, u) = index_entry(&t, ix, &vals, &pk);
-                (k, v, u, ix)
-            })
+            .flat_map(|ix| index_entries(&t, ix, &vals, &pk).map(move |(k, v, u)| (k, v, u, ix)))
             .collect();
         let dup = {
             let l = Layered { base: rd, batch };
@@ -1315,10 +1322,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
         .indexes
         .iter()
         .enumerate()
-        .map(|(i, ix)| {
-            let (k, v, u) = index_entry(t, ix, &vals, &pk);
-            (k, v, u, i)
-        })
+        .flat_map(|(i, ix)| index_entries(t, ix, &vals, &pk).map(move |(k, v, u)| (k, v, u, i)))
         .collect();
     let row = row_encode(&vals);
     Ok(Some(PreparedRow { vals, rk, row, entries, ai }))
@@ -1462,12 +1466,26 @@ pub fn commit_prepared(ins: &ast::Insert, p: Prepared, cat: &Catalog, rd: &dyn R
 
 /// False: there was no such row.
 pub(crate) fn remove_row(t: &TableDef, rk: &[u8], rd: &dyn Reader, batch: &mut Batch) -> Result<bool, String> {
+    remove(t, rk, rd, batch, None)
+}
+
+/// Updates must see earlier changes to this row in the same statement.
+pub(crate) fn remove_before_update(t: &TableDef, rk: &[u8], rd: &dyn Reader, batch: &mut Batch, vals: &[Value], pk: &[u8]) -> Result<bool, String> {
+    remove(t, rk, rd, batch, Some((vals, pk)))
+}
+
+fn remove(t: &TableDef, rk: &[u8], rd: &dyn Reader, batch: &mut Batch, replacing: Option<(&[Value], &[u8])>) -> Result<bool, String> {
     let Some(bytes) = (Layered { base: rd, batch }).get(rk) else { return Ok(false) };
     let vals = row_decode(&bytes, t.columns.len())?;
-    let pk = rk[6..].to_vec();
     batch.del(rk.to_vec());
     for ix in &t.indexes {
-        batch.del(index_entry(t, ix, &vals, &pk).0);
+        if let Some((new, pk)) = replacing.filter(|_| ix.fulltext) {
+            crate::fulltext::update(t, ix, &vals, &rk[6..], new, pk, batch);
+            continue;
+        }
+        for (key, _, _) in index_entries(t, ix, &vals, &rk[6..]) {
+            batch.del(key);
+        }
     }
     Ok(true)
 }

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use crate::ast::*;
 use crate::catalog::*;
 use crate::eval::Ctx;
-use crate::exec::{default_value, index_entry, pk_bytes, qualify, row_key, Batch, Outcome, Session};
+use crate::exec::{default_value, index_entries, pk_bytes, qualify, row_key, Batch, Outcome, Session};
 use crate::value::*;
 
 pub const ALTER_MAX_ROWS: usize = 1_000_000;
@@ -85,7 +85,7 @@ pub(crate) fn unmarked(sql: &str) -> std::borrow::Cow<'_, str> {
 /// Can this index serve the foreign key: its first columns are the key's,
 /// in order and whole?
 fn serves(ix: &Index, fk: &ForeignKey) -> bool {
-    ix.parts.len() >= fk.columns.len() && ix.parts.iter().zip(&fk.columns).all(|(p, c)| p.prefix.is_none() && p.column.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(c)))
+    ix.kind != IndexKind::Fulltext && ix.parts.len() >= fk.columns.len() && ix.parts.iter().zip(&fk.columns).all(|(p, c)| p.prefix.is_none() && p.column.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(c)))
 }
 
 fn find(v: &[(String, impl Sized)], n: &str) -> Option<usize> {
@@ -241,6 +241,8 @@ fn index_sql(name: Option<&str>, ix: &Index) -> String {
     let mut s = match (ix.kind, name) {
         (IndexKind::Primary, _) => "PRIMARY KEY".to_string(),
         (IndexKind::Unique, Some(n)) => format!("UNIQUE KEY {}", qi(n)),
+        (IndexKind::Fulltext, Some(n)) => format!("FULLTEXT KEY {}", qi(n)),
+        (IndexKind::Fulltext, None) => "FULLTEXT KEY".to_string(),
         (_, Some(n)) => format!("KEY {}", qi(n)),
         (_, None) => "KEY".to_string(),
     };
@@ -984,6 +986,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     charsets(&new_ct)?;
     crate::catalog::check_column_exprs(&new_ct)?;
     let new = Arc::new(TableDef::new(&new_ct, old.id, &name)?);
+    let sql = crate::fulltext::versioned(&new, sql);
     crate::checks::validate(&new, cat)?;
     let mut cat2 = cat.clone();
     Arc::make_mut(&mut cat2.tables).insert(name.clone(), new.clone());
@@ -1162,7 +1165,7 @@ fn rows_stay(old: &TableDef, new: &TableDef, from: &[Option<usize>]) -> bool {
         None => from[i].is_none() && c.nullable && matches!(c.default, None | Some(Default::Value(Lit::Null))) && c.generated.is_none() && !c.auto_increment && c.name != HIDDEN_ROW,
     };
     let parts = |a: &[Part], b: &[Part]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.col == b.col && a.prefix == b.prefix && a.desc == b.desc);
-    let keys = old.indexes.len() == new.indexes.len() && old.indexes.iter().zip(&new.indexes).all(|(a, b)| a.id == b.id && a.unique == b.unique && parts(&a.parts, &b.parts));
+    let keys = old.indexes.len() == new.indexes.len() && old.indexes.iter().zip(&new.indexes).all(|(a, b)| a.id == b.id && a.unique == b.unique && a.fulltext == b.fulltext && parts(&a.parts, &b.parts));
     new.columns.len() >= had
         && new.columns.iter().enumerate().all(same)
         && parts(&old.pk, &new.pk)
@@ -1252,11 +1255,12 @@ fn put_row(new: &TableDef, vals: &[Value], batch: &mut Batch, seen: &mut HashSet
     }
     batch.put(rk, row_encode(vals));
     for ix in &new.indexes {
-        let (k, v, unique) = index_entry(new, ix, vals, &pk);
-        if unique && taken(&k, seen) {
-            return Err(crate::exec::duplicate(new, Some(ix), vals));
+        for (k, v, unique) in index_entries(new, ix, vals, &pk) {
+            if unique && taken(&k, seen) {
+                return Err(crate::exec::duplicate(new, Some(ix), vals));
+            }
+            batch.put(k, v);
         }
-        batch.put(k, v);
     }
     Ok(())
 }
@@ -1533,7 +1537,11 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
         return Some(fail(c.name.clone(), c.new_id, format!("ALTER TABLE stopped: table {} changed while it was copied", c.name)));
     };
     let new = match crate::parse_script(&c.sql).map_err(|e| e.to_string()).and_then(|mut v| match v.drain(..).next().map(|p| p.stmt) {
-        Some(Stmt::CreateTable(ct)) => TableDef::new(&ct, c.new_id, &c.name).map(Arc::new),
+        Some(Stmt::CreateTable(ct)) => {
+            let def = TableDef::new(&ct, c.new_id, &c.name)?;
+            crate::fulltext::unversioned(&def, &c.sql)?;
+            Ok(Arc::new(def))
+        }
         _ => Err("not a CREATE TABLE".into()),
     }) {
         Ok(t) => t,

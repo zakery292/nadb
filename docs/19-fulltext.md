@@ -1,4 +1,4 @@
-Word splitting is built. Performance figures come from disposable prototypes.
+Word splitting and index maintenance are built behind the `fulltext` test feature. MATCH is pending.
 
 # 19. Full-text search for 0.1.5
 
@@ -87,15 +87,15 @@ Follow [14 §5](14-triggers.md) with bit 51 on each current data connection (exc
 
 ## 3. Implementation and acceptance
 
-**Step 1.** One nullable TEXT, `utf8mb4_0900_ai_ci`, default parser/settings. CREATE, ALTER, DROP, SHOW, STATISTICS and EXPLAIN. Boolean WHERE conjunct only. Compile literal or bound text per execution. OR all terms. NULL or no terms misses.
+**Step 1.** One nullable TEXT, `utf8mb4_0900_ai_ci`, defaults. Boolean WHERE only. Compile literal or bound text once. OR all terms. NULL or no terms misses.
 
 **Words.** [Generator](../compat/fulltext-words.py) measured `qqq<c>zzz` on 9.7.4 for all 63,488 BMP scalars. [Table v1](../crates/nadb-sql/src/weights/fulltext-v1.bin) has 48,109 word characters, including 603/1065 Mn and 149/260 Mc marks, ² and Ⅷ. U+0371 and sampled supplementary letters split them. Treat all above U+FFFF as separators. Record version 1 in the catalog when creating the index. On storage, count 3–84 raw characters. Of equivalent words the first spelling decides the case-only stoplist test. Query `the` matches `thé`, `ab` matches a + U+0301 + b.
 
 Split at spaces first. Keep the first word, discard later parts shorter than three characters and star the last retained part. `node.js*` finds node and nodes, excludes json. `foo.b*` finds foo and food. `bar.foo.b*` adds bar. Standalone short prefixes survive, including one letter. `foo b*` finds foo, bar and barrel. NUL ends input. `last *` means `last*`. Return 1064 for `last**` or lone `*`, 1191 for missing index, 1235 for `*last`, `foo* bar`, other deferred operators (`+ - ~ @ < > ( )`), double quotes, projected or ordered scores, natural mode or unsafe policies. Never strip operators on the server.
 
-**Writes.** Keep `IndexKind::Fulltext` in `IdxDef` and DDL. Preserve old fingerprints. Each distinct word gets an empty value under table/index prefix, escaped collation weights, terminator and PK (including hidden keys). No positions or shared counters.
+**Writes.** Preserve the FULLTEXT kind in `IdxDef` and DDL, keeping old fingerprints. Each distinct word gets an empty value under table/index prefix, escaped collation weights, terminator and PK (including hidden keys). No positions or counters.
 
-For 200 ASCII characters assume 20 distinct indexed words averaging six encoded bytes. Integer PK gives 6 + 6 + 2 + 9 = 23 bytes per key. INSERT adds **20 puts, 640 bytes** including batch framing. DELETE adds 20 tombstones (560 bytes). Edit only the difference. Move all on PK change. Soft deletes leave postings intact.
+For 200 ASCII characters assume 20 distinct indexed words averaging six encoded bytes. Integer PK gives 6 prefix + 1 type + 6 word + 2 terminator + 9 PK = 24 bytes. INSERT adds **20 puts, 660 bytes** with framing. DELETE adds 20 tombstones (580 bytes). Edit only the difference. Move all on PK change. Soft deletes leave postings intact.
 
 Generalize `exec::index_entry` across all writes, cascades, triggers, `entries_moved`, restore and ALTER copy. Force rebuild in `rows_stay`. Check keys and totals in `upkeep`. Exclude FULLTEXT from ordinary ranges, ordering, FK and `count_range`. Use the row’s batch and log ([02](02-write-path.md), [07](07-storage-engine.md)). Followers apply bytes. Backup keeps its format. Tokenize on workers. Reject oversized batches atomically (63 MiB, 1197).
 
@@ -103,12 +103,12 @@ Generalize `exec::index_entry` across all writes, cascades, triggers, `entries_m
 
 * For selective searches union exact and `form_start` prefix ranges. Deduplicate PKs before joins. Verify visible text through the same tokenizer. Track SERIALIZABLE dependencies. At the memory cap switch to scanning before emitting rows.
 * For broad prefixes try `(org,channel,deleted_at,created_at)` or its channel-free variant backwards. Test each text. Preserve LEFT JOIN and multiplicity. Stop after enough ordered, filtered, joined rows. Otherwise sort with bounded top-k or spill.
-* COUNT finishes all joins. At 1M messages, one matching word each means 23 MB of keys, up to 1M fetches and 3M unique probes. All 20 matching means 460 MB. Scanning reads 200 MB of text or 0.2 MB for 1,000 channel rows, plus overhead.
+* COUNT finishes all joins. At 1M messages, one matching word each means 24 MB of keys, up to 1M fetches and 3M unique probes. All 20 matching means 480 MB. Scanning reads 200 MB of text or 0.2 MB for 1,000 channel rows, plus overhead.
 
-**Budget.** At 1M 200-character messages on one warm machine, page and COUNT each ≤2× MySQL’s median for a rare word, a common word in one 1,000-row channel and a common prefix across all channels. At 1 and 32 clients require ≥½ MySQL’s insert rate and ≤2× its p99. Use the MySQL port, one distinct message per autocommit, full-text indexing on both sides, durable commits on the same disk and at least a minute per run. Record pending work and disk bytes per message.
+**Budget.** 1M warm 200-character messages, page and COUNT each ≤2× MySQL’s median for rare, common in a 1,000-row channel and global prefix. Require ≥½ MySQL’s inserts/s and ≤2× p99 at 1 and 32 clients. Same disk, MySQL protocol, FULLTEXT, one distinct message per durable autocommit for ≥60 s. Record backlog and disk bytes/message.
 
-**First measurements.** 1M 198-character rows, same IDs and counts. Bare posting walk, fetch and page sort vs MySQL page/count medians (ms, nine warm runs) were 0.06/0.06 vs 0.87/0.52 for rare, 275/267 vs 1,455/1,367 for channel and 345/320 vs 1,353/1,302 for prefix. No joins or NADB SQL. The channel index cut 333,333 fetches to 60/1,000.
+**Prototypes.** 1M 198-character rows, same IDs and counts. Bare posting walk, fetch and page sort vs MySQL page/count medians (ms, nine warm runs) were 0.06/0.06 vs 0.87/0.52 for rare, 275/267 vs 1,455/1,367 for channel and 345/320 vs 1,353/1,302 for prefix. No joins or NADB SQL. Channel-first cut 333,333 fetches to 60/1,000.
 
-**Verification.** Compare public cases and seeded random texts and Boolean queries on 9.7.4. Force both plans. Check IDs, order, errors, metadata, rebinding, rollback, concurrent edits, one- and two-character prefixes and later scores. Kill leaders during writes and ALTER. After replay, snapshot transfer and restores, CHECK and compare checksums and searches at one log position. Test both leaders with real 0.1.4, absent peers, refused restore, legacy rebuild and downgrade.
+**Verification.** Compare public cases and seeded random texts/queries with 9.7.4. Force both plans. Check IDs, order, errors, metadata, rebinding, rollback, edits, short prefixes and later scores. Kill leaders during writes and ALTER. After replay, snapshot transfer and restores, CHECK and compare checksums and searches at one log position. Test both leaders with real 0.1.4, absent peers, refused restore, legacy rebuild and downgrade.
 
 **Later.** Step 2 adds fields, operators, phrases, natural mode and ranking. Retokenize each field for phrases and TF. Count DF from postings and N from rows before filters at one snapshot. Step 3 adds expansion, collations and frozen stoplists. Keep plugin parsers and MATCH in writes at 1235.

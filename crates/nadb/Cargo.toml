@@ -32,3 +32,4 @@ alloc-trace = []
 power = ["dep:nadb-power"]
 # Test tool: triggers can be made before they run (docs/14-triggers.md).
 triggers = ["nadb-sql/triggers"]
+fulltext = ["nadb-sql/fulltext"]

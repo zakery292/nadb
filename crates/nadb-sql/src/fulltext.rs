@@ -1,11 +1,66 @@
 //! InnoDB default-parser word rules for utf8mb4_0900_ai_ci (doc 19).
 //! The measured character set and the collation form are both part of the key.
 
+use crate::catalog::{prefix, IdxDef, TableDef};
 use crate::collate::Coll;
+use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const VERSION: u8 = 1;
 const WORD: &[u8; 8192] = include_bytes!("weights/fulltext-v1.bin");
+
+// The catalog and the in-progress ALTER both store CREATE text. Strip the
+// version on load so it cannot leak into SHOW CREATE or a logical dump.
+pub(crate) fn versioned(t: &TableDef, sql: String) -> String {
+    if t.indexes.iter().any(|i| i.fulltext) {
+        format!("/*nadb-fulltext-{VERSION}*/ {sql}")
+    } else {
+        sql
+    }
+}
+
+pub(crate) fn unversioned<'a>(t: &TableDef, sql: &'a str) -> Result<&'a str, String> {
+    if t.indexes.iter().any(|i| i.fulltext) {
+        return sql.strip_prefix(&format!("/*nadb-fulltext-{VERSION}*/ "))
+            .ok_or_else(|| format!("Unknown FULLTEXT version for {}", t.name));
+    }
+    Ok(sql)
+}
+
+// Use the ordinary non-NULL text encoding so PK decoding and time-zone
+// conversion see the same layout as for any other nonunique index.
+pub(crate) fn postings<'a>(t: &TableDef, ix: &IdxDef, vals: &[Value], pk: &'a [u8]) -> impl Iterator<Item = Vec<u8>> + 'a {
+    let text = match &vals[ix.parts[0].col] {
+        Value::Text(s) => s.as_str(),
+        _ => "",
+    };
+    let start = prefix(t.id, ix.id);
+    stored(text).map(move |word| {
+        let mut k = Vec::with_capacity(start.len() + word.len() + 3 + pk.len());
+        k.extend_from_slice(&start);
+        k.push(1);
+        crate::value::push_escaped(&mut k, word.as_bytes());
+        k.extend_from_slice(pk);
+        k
+    })
+}
+
+/// An edit need only write the symmetric difference. For a soft delete
+/// or other metadata change avoid even tokenizing the text.
+pub(crate) fn update(t: &TableDef, ix: &IdxDef, old: &[Value], old_pk: &[u8], new: &[Value], pk: &[u8], batch: &mut crate::exec::Batch) {
+    let i = ix.parts[0].col;
+    if old_pk == pk && old[i] == new[i] {
+        return;
+    }
+    let was: BTreeSet<_> = postings(t, ix, old, old_pk).collect();
+    let now: BTreeSet<_> = postings(t, ix, new, pk).collect();
+    for k in was.difference(&now) {
+        batch.del(k.clone());
+    }
+    for k in now.difference(&was) {
+        batch.put(k.clone(), Vec::new());
+    }
+}
 
 fn parts(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| {
@@ -119,6 +174,142 @@ mod tests {
         }
         for s in ["*last", "foo* bar", "+foo", "-bar", "~foo", "@3", ">foo", "<foo", "(foo)", "\"foo bar\""] {
             assert!(Search::parse(s).unwrap_err().contains("not supported"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod maintenance {
+    use crate::catalog::{prefix, Reader};
+    use crate::exec::Batch;
+    use crate::testkit::Db;
+
+    fn entries(d: &Db) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let cat = d.cat();
+        let t = cat.get("app.m").unwrap();
+        let index = t.indexes.iter().find(|i| i.name == "f").unwrap();
+        d.scan(&prefix(t.id, index.id), &prefix(t.id, index.id + 1), usize::MAX)
+    }
+
+    #[test]
+    fn alter_add_and_maintain_postings() {
+        let d = Db::new();
+        d.ok("CREATE TABLE m(id INT PRIMARY KEY, b TEXT, KEY f(b))");
+        d.ok("INSERT INTO m VALUES (1,'red fox red'),(2,'red quick fox'),(3,'fox blue'),(4,'fox red'),(5,''),(6,NULL)");
+        d.ok("ALTER TABLE m DROP INDEX f, ADD FULLTEXT f(b)");
+        assert_eq!(entries(&d).len(), 9);
+        assert_eq!(d.q("SELECT COUNT(*) FROM m"), "6");
+        assert_eq!(d.q("SELECT id FROM m WHERE b='fox blue'"), "3");
+        assert!(d.q("SHOW CREATE TABLE m").contains("FULLTEXT KEY `f` (`b`)"));
+        assert!(d.q("SHOW INDEX FROM m").contains("f|1|b|NULL|NULL|NULL|NULL|YES|FULLTEXT"));
+        d.ok("UPDATE m SET b='red blue' WHERE id=2");
+        d.ok("UPDATE m SET id=7 WHERE id=4");
+        d.ok("DELETE FROM m WHERE id=1");
+        d.ok("INSERT INTO m VALUES (8,'the foo food foo')");
+        assert_eq!(entries(&d).len(), 8);
+        assert_eq!(d.show_check("m"), "status|OK");
+        d.ok("ALTER TABLE m DROP INDEX f, ADD INDEX f(b)");
+        assert_eq!(entries(&d).len(), 6);
+        assert_eq!(d.show_check("m"), "status|OK");
+    }
+
+    #[test]
+    fn check_hidden_primary_key_and_detect_corruption() {
+        let d = Db::new();
+        d.ok("CREATE TABLE m(b TEXT NULL, FULLTEXT KEY f(b))");
+        d.ok("INSERT INTO m VALUES ('red red fox'),('red'),(NULL),('the')");
+        let keys = entries(&d);
+        assert_eq!(keys.len(), 3);
+        assert_eq!(d.show_check("m"), "status|OK");
+        let mut b = Batch::default();
+        b.del(keys[0].0.clone());
+        b.put([keys[1].0.as_slice(), &[9]].concat(), vec![]);
+        d.apply(&b);
+        let result = d.show_check("m");
+        assert!(result.contains("lacks") && result.contains("without a row"), "{result}");
+    }
+
+    #[test]
+    fn prepared_writes_and_the_write_log_agree() {
+        use crate::exec::{commit_prepared, entries_moved, prepare_insert};
+        let d = Db::new();
+        d.ok("CREATE TABLE m(id INT PRIMARY KEY, b TEXT, deleted_at INT, FULLTEXT f(b))");
+        let cat = d.cat();
+        let t = cat.get("app.m").unwrap();
+        let crate::ast::Stmt::Insert(ins) = Db::stmt("INSERT INTO m VALUES (1,'red fox red',NULL),(2,NULL,NULL),(3,'the',NULL)") else { panic!() };
+        let p = prepare_insert(&ins, &cat, &d.s, "2026-01-01 00:00:00", 2, 7).unwrap().unwrap();
+        let mut b = Batch::default();
+        commit_prepared(&ins, p, &cat, &d, &mut b).unwrap();
+        d.apply(&Batch::decode(&b.encode()).unwrap());
+        assert_eq!(entries(&d).len(), 2);
+        assert_eq!(d.show_check("m"), "status|OK");
+        let delta = |sql: &str| {
+            let mut ctx = crate::eval::Ctx::new(crate::testkit::NOW, 42);
+            let (b, _) = crate::exec::execute(&Db::stmt(sql), sql, &cat, &d, &mut ctx, &d.s).unwrap();
+            let (k, row) = b.changes.iter().find(|(k, _)| k.starts_with(&prefix(t.id, 0))).unwrap();
+            let moved = entries_moved(&cat, k, d.get(k).as_deref(), row.as_deref());
+            let changes = b.changes.iter().filter(|(k, _)| k.starts_with(&prefix(t.id, 1))).count();
+            assert_eq!(moved.len(), changes);
+            for (k, v) in moved {
+                assert_eq!(b.changes.get(&k), Some(&v));
+            }
+            d.apply(&b);
+            assert_eq!(d.show_check("m"), "status|OK");
+            changes
+        };
+        assert_eq!(delta("UPDATE m SET deleted_at=1 WHERE id=1"), 0);
+        assert_eq!(delta("UPDATE m SET b='red blue' WHERE id=1"), 2);
+        assert_eq!(delta("UPDATE m SET b=NULL WHERE id=1"), 2);
+        assert_eq!(delta("UPDATE m SET b='fox' WHERE id=1"), 1);
+        assert_eq!(delta("DELETE FROM m WHERE id=1"), 1);
+    }
+
+    #[test]
+    fn copy_metadata_and_catalog_version() {
+        use crate::alter::{step, Step, TEST_CHUNK_ROWS};
+        use crate::catalog::{catalog_table_key, Catalog};
+        let d = Db::new();
+        d.ok("CREATE TABLE m(id INT PRIMARY KEY, b TEXT)");
+        d.ok("INSERT INTO m VALUES (1,'red fox'),(2,'red quick fox'),(3,NULL)");
+        TEST_CHUNK_ROWS.with(|n| n.set(1));
+        let result = d.run("CREATE FULLTEXT INDEX f ON m(b)");
+        TEST_CHUNK_ROWS.with(|n| n.set(0));
+        result.unwrap();
+        assert!(d.cat().get("app.m").unwrap().indexes.is_empty());
+        for _ in 0..12 {
+            TEST_CHUNK_ROWS.with(|n| n.set(1));
+            let next = step(&d.cat(), &d);
+            TEST_CHUNK_ROWS.with(|n| n.set(0));
+            match next.unwrap() {
+                Step::Chunk { batch, .. } => d.apply(&batch),
+                Step::Done { batch, .. } => { d.apply(&batch); break; }
+                Step::Failed { error, .. } => panic!("{error}"),
+            }
+        }
+        assert_eq!(entries(&d).len(), 5);
+        d.ok("ALTER TABLE m RENAME COLUMN b TO body");
+        d.ok("RENAME TABLE m TO other");
+        d.ok("CREATE TABLE m LIKE other");
+        d.ok("INSERT INTO m SELECT * FROM other");
+        assert_eq!(entries(&d).len(), 5);
+        assert_eq!(d.show_check("m"), "status|OK");
+        assert_eq!(d.q("SELECT index_type,collation FROM information_schema.statistics WHERE table_schema='app' AND table_name='m' AND index_name='f'"), "FULLTEXT|NULL");
+        d.ok("TRUNCATE TABLE m");
+        assert!(entries(&d).is_empty());
+        let k = catalog_table_key("app.m");
+        let mut bytes = d.get(&k).unwrap();
+        assert!(bytes[4..].starts_with(b"/*nadb-fulltext-1*/"));
+        bytes[4 + b"/*nadb-fulltext-".len()] = b'2';
+        d.put(k, bytes);
+        assert!(matches!(Catalog::load(&d), Err(e) if e.contains("FULLTEXT version")));
+    }
+
+    #[test]
+    fn deferred_forms_are_refused() {
+        let d = Db::new();
+        for sql in ["CREATE TABLE m(b INT, FULLTEXT f(b))", "CREATE TABLE m(b TEXT COLLATE utf8mb4_bin, FULLTEXT f(b))",
+            "CREATE TABLE m(b TEXT,c TEXT,FULLTEXT f(b,c))", "CREATE TABLE m(b TEXT,FULLTEXT f(b),FULLTEXT g(b))"] {
+            assert!(d.err(sql).contains("not supported"));
         }
     }
 }

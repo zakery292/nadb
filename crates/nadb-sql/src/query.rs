@@ -10424,7 +10424,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
     let new_rk = row_key(t, &new_pk);
     let old_rk = row_key(t, old_pk);
     // Old entries out, then check the new keys, then write.
-    remove_row(t, &old_rk, rd, batch)?;
+    crate::exec::remove_before_update(t, &old_rk, rd, batch, &vals, &new_pk)?;
     let l = Layered { base: rd, batch };
     if new_pk != old_pk && l.get(&new_rk).is_some() {
         return Err(crate::exec::duplicate(t, None, &vals));
@@ -10433,6 +10433,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
         .indexes
         .iter()
         .enumerate()
+        .filter(|(_, ix)| !ix.fulltext)
         .map(|(i, ix)| {
             let (k, v, u) = index_entry(t, ix, &vals, &new_pk);
             (k, v, u, i)
@@ -10629,7 +10630,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
             let t = table_of(tr)?;
             let mut rows = Vec::new();
             let short = tr.name.clone();
-            let mut push = |name: &str, unique: bool, parts: &[Part], comment: Option<&str>, seen: bool| {
+            let mut push = |name: &str, unique: bool, parts: &[Part], comment: Option<&str>, seen: bool, fulltext: bool| {
                 for (i, p) in parts.iter().enumerate() {
                     let c = &t.columns[p.col];
                     let fx = t.key_expr(p.col);
@@ -10639,12 +10640,12 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
                         text(name),
                         Value::Int(i as i64 + 1),
                         if fx.is_some() { Value::Null } else { text(c.name.clone()) },
-                        text(if p.desc { "D" } else { "A" }),
+                        if fulltext { Value::Null } else { text(if p.desc { "D" } else { "A" }) },
                         Value::Null, // (Not counted: 0 would say that it is empty.)
                         p.prefix.map(|x| Value::Int(x as i64)).unwrap_or(Value::Null),
                         Value::Null,
                         text(if c.nullable { "YES" } else { "" }),
-                        text("BTREE"),
+                        text(if fulltext { "FULLTEXT" } else { "BTREE" }),
                         text(""),
                         text(comment.unwrap_or("")),
                         text(if seen { "YES" } else { "NO" }),
@@ -10654,10 +10655,10 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
             };
             // (A hidden row id is no key to show.)
             if !t.hidden_key() {
-                push("PRIMARY", true, &t.pk, None, true);
+                push("PRIMARY", true, &t.pk, None, true, false);
             }
             for ix in &t.indexes {
-                push(&ix.name, ix.unique, &ix.parts, ix.comment.as_deref(), !ix.invisible);
+                push(&ix.name, ix.unique, &ix.parts, ix.comment.as_deref(), !ix.invisible, ix.fulltext);
             }
             // As MySQL: the primary key, the unique ones (those that hold no
             // NULL first), the others.

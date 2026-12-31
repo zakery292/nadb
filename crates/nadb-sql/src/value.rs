@@ -880,7 +880,7 @@ pub(crate) fn year_of(n: i128, text: Option<&str>) -> Option<u64> {
     (y == 0 || (1901..=2155).contains(&y)).then_some(y as u64)
 }
 
-fn push_escaped(out: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn push_escaped(out: &mut Vec<u8>, b: &[u8]) {
     for &x in b {
         out.push(x);
         if x == 0 {

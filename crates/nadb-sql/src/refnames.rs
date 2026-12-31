@@ -96,8 +96,8 @@ pub(crate) fn follow(cat: &mut Catalog, old: &TableDef, new: &TableDef, from: &[
             return Err("ALTER TABLE built no CREATE TABLE".into());
         };
         let def = TableDef::new(&ct, c.id, &c.name)?;
+        out.push((c.name.clone(), c.id, crate::fulltext::versioned(&def, now)));
         Arc::make_mut(&mut cat.tables).insert(c.name.clone(), Arc::new(def));
-        out.push((c.name.clone(), c.id, now));
     }
     Ok(out)
 }

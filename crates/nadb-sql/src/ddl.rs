@@ -2,7 +2,6 @@
 //! which tables exist, or empty one, without reshaping any.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use crate::catalog::*;
 use crate::exec::{qualify, Batch, Outcome, Session};
@@ -248,9 +247,9 @@ pub fn rename(pairs: &[(String, String)], cat: &Catalog, s: &Session) -> Result<
         let Some(crate::ast::Stmt::CreateTable(ct)) = parsed.into_iter().next().map(|p| p.stmt) else {
             return Err("RENAME built no CREATE TABLE".into());
         };
-        let _ = Arc::new(TableDef::new(&ct, *id, n)?);
+        let def = TableDef::new(&ct, *id, n)?;
         let mut v = id.to_be_bytes().to_vec();
-        v.extend_from_slice(sql.as_bytes());
+        v.extend_from_slice(crate::fulltext::versioned(&def, sql.clone()).as_bytes());
         batch.put(catalog_table_key(n), v);
     }
     let full: Vec<(String, String)> = pairs.iter().map(|(a, b)| (qualify(s, a), qualify(s, b))).collect();

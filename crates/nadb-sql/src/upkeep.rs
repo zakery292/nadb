@@ -5,7 +5,7 @@
 use crate::ast::{TableRef, Upkeep};
 use crate::catalog::{prefix, Catalog, Reader, TableDef};
 use crate::eval::Ctx;
-use crate::exec::{index_entry, Session};
+use crate::exec::{index_entries, Session};
 use crate::query::ResultSet;
 use crate::value::{row_decode, Kind, Value};
 
@@ -117,7 +117,7 @@ pub fn spaces_told(t: &TableDef, rows: u64) -> String {
 fn check(t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<(Vec<String>, u64, Vec<String>), String> {
     let mut old = 0;
     let mut others = crate::rules::stores(t).then(|| crate::rules::Look::new(t));
-    let (mut rows, mut bad, mut missing) = (0u64, 0u64, vec![0u64; t.indexes.len()]);
+    let (mut rows, mut bad, mut counts) = (0u64, 0u64, vec![(0u64, 0u64); t.indexes.len()]);
     let mut stopped = Ok(());
     rd.visit(&prefix(t.id, 0), &prefix(t.id, 1), &mut |k, v| {
         rows += 1;
@@ -131,9 +131,11 @@ fn check(t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<(Vec<String>, u64, 
             Err(_) => bad += 1,
             Ok(vals) => {
                 old += vals.iter().zip(&t.columns).any(|(v, c)| old_spaces(v, &c.kind)) as u64;
-                for (ix, n) in t.indexes.iter().zip(&mut missing) {
-                    let (key, value, _) = index_entry(t, ix, &vals, &k[6..]);
-                    *n += (rd.get(&key) != Some(value)) as u64;
+                for (ix, (expected, missing)) in t.indexes.iter().zip(&mut counts) {
+                    for (key, value, _) in index_entries(t, ix, &vals, &k[6..]) {
+                        *expected += 1;
+                        *missing += (rd.get(&key) != Some(value)) as u64;
+                    }
                 }
             }
         }
@@ -144,14 +146,17 @@ fn check(t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<(Vec<String>, u64, 
     if bad > 0 {
         out.push(format!("{} rows cannot be read", bad));
     }
-    for (ix, missing) in t.indexes.iter().zip(missing) {
+    for (ix, (expected, missing)) in t.indexes.iter().zip(counts) {
         ctx.more.go_on()?;
-        if missing > 0 {
+        if ix.fulltext && missing > 0 {
+            out.push(format!("index '{}' lacks {} word entries", ix.name, missing));
+        } else if missing > 0 {
             out.push(format!("index '{}' lacks the entries of {} rows", ix.name, missing));
         }
         let n = rd.count(&prefix(t.id, ix.id), &prefix(t.id, ix.id + 1)) as u64;
-        if n + missing > rows {
-            out.push(format!("index '{}' has {} entries without a row", ix.name, n + missing - rows));
+        let expected = if ix.fulltext { expected } else { rows };
+        if n + missing > expected {
+            out.push(format!("index '{}' has {} entries without a row", ix.name, n + missing - expected));
         }
     }
     Ok((out, old, others.map(|o| o.told()).unwrap_or_default()))

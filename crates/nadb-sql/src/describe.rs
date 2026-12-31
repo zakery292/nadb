@@ -357,7 +357,7 @@ fn written(t: &TableDef, ct: &CreateTable) -> Option<String> {
     for unique in [true, false] {
         for ix in t.indexes.iter().filter(|i| i.unique == unique) {
             let decl = ct.indexes.iter().find(|d| d.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&ix.name)));
-            let mut l = format!("{}KEY {} ({})", if unique { "UNIQUE " } else { "" }, name(&ix.name), parts(&ix.parts));
+            let mut l = format!("{}KEY {} ({})", if unique { "UNIQUE " } else if ix.fulltext { "FULLTEXT " } else { "" }, name(&ix.name), parts(&ix.parts));
             if let Some(d) = decl {
                 if let Some(u) = &d.using {
                     l.push_str(&format!(" USING {}", u));

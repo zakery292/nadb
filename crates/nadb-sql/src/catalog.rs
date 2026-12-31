@@ -191,8 +191,9 @@ pub struct Part {
     pub desc: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct IdxDef {
+    pub fulltext: bool,
     pub id: u16,
     pub name: String,
     pub unique: bool,
@@ -202,10 +203,23 @@ pub struct IdxDef {
     pub comment: Option<String>,
 }
 
+// shape() hashes Debug. Keep the exact representation of older BTREEs.
+impl std::fmt::Debug for IdxDef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("IdxDef");
+        d.field("id", &self.id).field("name", &self.name).field("unique", &self.unique)
+            .field("parts", &self.parts).field("invisible", &self.invisible).field("comment", &self.comment);
+        if self.fulltext {
+            d.field("fulltext", &crate::fulltext::VERSION);
+        }
+        d.finish()
+    }
+}
+
 impl TableDef {
-    /// The indexes a query may read by, with their places in `indexes`.
+    /// The indexes an ordinary range or ordered scan may read by, with their places in `indexes`.
     pub(crate) fn seen(&self) -> impl Iterator<Item = (usize, &IdxDef)> {
-        self.indexes.iter().enumerate().filter(|(_, ix)| !ix.invisible)
+        self.indexes.iter().enumerate().filter(|(_, ix)| !ix.invisible && !ix.fulltext)
     }
 }
 
@@ -378,7 +392,21 @@ impl TableDef {
         for ix in &ct.indexes {
             match ix.kind {
                 IndexKind::Primary => pk = Some(parts(ix)?),
-                IndexKind::Unique | IndexKind::Plain => {
+                IndexKind::Unique | IndexKind::Plain | IndexKind::Fulltext => {
+                    let fulltext = ix.kind == IndexKind::Fulltext;
+                    let parts = parts(ix)?;
+                    if fulltext {
+                        if !cfg!(any(test, feature = "fulltext")) {
+                            return Err("FULLTEXT indexes are not supported yet".into());
+                        }
+                        let ok = matches!(&parts[..], [p] if p.prefix.is_none() && !p.desc
+                            && ct.columns.get(p.col).is_some_and(|c| c.ty.base == ast::Base::Text && c.generated.is_none()
+                                && c.collate.clone().or_else(|| c.charset.as_deref().map(default_collation)).as_ref()
+                                    .unwrap_or(&table_coll).eq_ignore_ascii_case("utf8mb4_0900_ai_ci")));
+                        if !ok || ix.using.is_some() || ix.invisible || ct.temporary || indexes.iter().any(|x: &IdxDef| x.fulltext) {
+                            return Err("This FULLTEXT definition is not supported yet. Use one TEXT column with utf8mb4_0900_ai_ci".into());
+                        }
+                    }
                     let id = indexes.len() as u16 + 1;
                     // Unnamed: MySQL's name, the first column (then _2, _3...).
                     let name = ix.name.clone().unwrap_or_else(|| {
@@ -392,9 +420,9 @@ impl TableDef {
                         }
                         n
                     });
-                    indexes.push(IdxDef { id, name, unique: ix.kind == IndexKind::Unique, parts: parts(ix)?, invisible: ix.invisible, comment: ix.comment.clone() });
+                    indexes.push(IdxDef { id, name, fulltext, unique: ix.kind == IndexKind::Unique, parts, invisible: ix.invisible, comment: ix.comment.clone() });
                 }
-                IndexKind::Fulltext | IndexKind::Spatial => return Err("FULLTEXT / SPATIAL indexes are not supported".into()),
+                IndexKind::Spatial => return Err("SPATIAL indexes are not supported".into()),
             }
         }
         let ids_listed = indexes.len() + 1;
@@ -407,7 +435,7 @@ impl TableDef {
             }
             if c.inline_unique {
                 let id = indexes.len() as u16 + 1;
-                indexes.push(IdxDef { id, name: c.name.clone(), unique: true, parts: vec![Part { col: i, prefix: None, desc: false }], invisible: false, comment: None });
+                indexes.push(IdxDef { id, name: c.name.clone(), fulltext: false, unique: true, parts: vec![Part { col: i, prefix: None, desc: false }], invisible: false, comment: None });
             }
         }
         // A table without a primary key: its rows are keyed by a hidden
@@ -647,7 +675,7 @@ pub fn count_by_scan<R: Reader + ?Sized>(r: &R, start: &[u8], end: &[u8]) -> usi
 }
 
 /// Key range a whole-table count walks: every row has exactly one entry in
-/// every index (doc 08 §3), so the narrowest index gives the exact count
+/// every ordinary index (doc 08 §3), so the narrowest such index gives the exact count
 /// with the fewest bytes read, as MySQL counts by its smallest index. The
 /// rows when there is none.
 pub fn count_range(t: &TableDef, allows: impl Fn(Option<usize>) -> bool, force: bool) -> (Vec<u8>, Vec<u8>) {
@@ -667,7 +695,7 @@ pub fn count_range(t: &TableDef, allows: impl Fn(Option<usize>) -> bool, force: 
     let best = t
         .indexes
         .iter().enumerate()
-        .filter(|(i, _)| allows(Some(*i)))
+        .filter(|(i, ix)| !ix.fulltext && allows(Some(*i)))
         .map(|(_, ix)| (ix.parts.iter().map(|p| width(&t.columns[p.col].kind)).sum::<u64>() + pk, ix.id))
         .filter(|(w, _)| force || !allows(None) || *w < row)
         .min();
@@ -729,7 +757,9 @@ impl Catalog {
                 let Some(Stmt::CreateTable(ct)) = parsed.into_iter().next().map(|p| p.stmt) else {
                     return Err(format!("catalog entry for {} is not a CREATE TABLE", name));
                 };
-                Arc::make_mut(&mut cat.tables).insert(name.clone(), Arc::new(TableDef::new(&ct, id, &name)?));
+                let def = TableDef::new(&ct, id, &name)?;
+                let sql = crate::fulltext::unversioned(&def, &sql)?;
+                Arc::make_mut(&mut cat.tables).insert(name.clone(), Arc::new(def));
                 Arc::make_mut(&mut cat.create_sql).insert(name.clone(), sql.trim().to_string());
             }
             match page.last() {

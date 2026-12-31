@@ -265,6 +265,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
                 continue;
             }
             let ix = t.indexes.iter().find(|x| x.name == *kname);
+            let fulltext = ix.is_some_and(|x| x.fulltext);
             for (i, p) in parts.iter().enumerate() {
                 let c = &t.columns[p.col];
                 // (A key on an expression: no column, the expression.)
@@ -274,8 +275,8 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
                     continue;
                 }
                 data.entry("statistics").or_default().push(vec![
-                    s("def"), s(db), s(name), n(!unique as u64), s(db), s(kname), n(i as u64 + 1), if fx.is_some() { null.clone() } else { s(&c.name) }, s(if p.desc { "D" } else { "A" }), null.clone(),
-                    p.prefix.map(|x| Value::UInt(x as u64)).unwrap_or(Value::Null), null.clone(), s(if c.nullable { "YES" } else { "" }), s("BTREE"), s(""), s(ix.and_then(|x| x.comment.as_deref()).unwrap_or("")), s(if ix.is_some_and(|x| x.invisible) { "NO" } else { "YES" }), fx.as_deref().map(s).unwrap_or(null.clone()),
+                    s("def"), s(db), s(name), n(!unique as u64), s(db), s(kname), n(i as u64 + 1), if fx.is_some() { null.clone() } else { s(&c.name) }, if fulltext { null.clone() } else { s(if p.desc { "D" } else { "A" }) }, null.clone(),
+                    p.prefix.map(|x| Value::UInt(x as u64)).unwrap_or(Value::Null), null.clone(), s(if c.nullable { "YES" } else { "" }), s(if fulltext { "FULLTEXT" } else { "BTREE" }), s(""), s(ix.and_then(|x| x.comment.as_deref()).unwrap_or("")), s(if ix.is_some_and(|x| x.invisible) { "NO" } else { "YES" }), fx.as_deref().map(s).unwrap_or(null.clone()),
                 ]);
                 if *unique && fx.is_none() {
                     data.entry("key_column_usage").or_default().push(vec![

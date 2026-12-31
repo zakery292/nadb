@@ -664,7 +664,7 @@ fn whole_ranges(t: &TableDef, pred: &Pred) -> Vec<(Vec<u8>, Vec<u8>)> {
         },
         _ => return Vec::new(),
     };
-    let parts = std::iter::once((0, t.pk.first())).chain(t.indexes.iter().map(|ix| (ix.id, ix.parts.first())));
+    let parts = std::iter::once((0, t.pk.first())).chain(t.indexes.iter().filter(|ix| !ix.fulltext).map(|ix| (ix.id, ix.parts.first())));
     parts
         .filter_map(|(ix, p)| p.filter(|p| p.col == col && p.prefix.is_none()).map(|p| (ix, p.desc)))
         .map(|(ix, desc)| {
