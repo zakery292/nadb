@@ -680,7 +680,11 @@ impl Work {
                     }
                 }
                 AlterAction::DropConstraint(n) => {
-                    if let Some(i) = find(&self.fks, n) {
+                    if n.eq_ignore_ascii_case("PRIMARY") {
+                        if self.primary.take().is_none() {
+                            return Err(format!("Constraint '{}' does not exist.", n));
+                        }
+                    } else if let Some(i) = find(&self.fks, n) {
                         self.fks.remove(i);
                     } else if let Some(i) = find(&self.checks, n) {
                         self.checks.remove(i);

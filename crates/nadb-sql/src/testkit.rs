@@ -185,3 +185,37 @@ mod dotted_table_tests {
         assert!(!rights.sees("archive", "users"));
     }
 }
+
+#[cfg(test)]
+mod primary_index_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn dropping_primary_removes_it_from_all_metadata_tables() {
+        let db = Db::new();
+        db.ok("CREATE TABLE users (id INT NOT NULL PRIMARY KEY, v INT)");
+        for table in ["TABLE_CONSTRAINTS", "KEY_COLUMN_USAGE", "STATISTICS"] {
+            let sql = format!("SELECT COUNT(*) FROM information_schema.{table} WHERE TABLE_SCHEMA = 'app' AND TABLE_NAME = 'users' AND {} = 'PRIMARY'", if table == "STATISTICS" { "INDEX_NAME" } else { "CONSTRAINT_NAME" });
+            assert_eq!(db.q(&sql), "1", "{table} before");
+        }
+        db.ok("DROP INDEX `PRIMARY` ON `users`");
+        for table in ["TABLE_CONSTRAINTS", "KEY_COLUMN_USAGE", "STATISTICS"] {
+            let sql = format!("SELECT COUNT(*) FROM information_schema.{table} WHERE TABLE_SCHEMA = 'app' AND TABLE_NAME = 'users' AND {} = 'PRIMARY'", if table == "STATISTICS" { "INDEX_NAME" } else { "CONSTRAINT_NAME" });
+            assert_eq!(db.q(&sql), "0", "{table} after");
+        }
+    }
+
+    #[test]
+    fn drop_constraint_primary_after_adding_it_removes_all_metadata() {
+        let db = Db::new();
+        db.ok("CREATE TABLE users (id INT NOT NULL PRIMARY KEY, username VARCHAR(32))");
+        db.ok("ALTER TABLE users DROP COLUMN id");
+        db.ok("ALTER TABLE users MODIFY username VARCHAR(32) NOT NULL");
+        db.ok("ALTER TABLE users ADD CONSTRAINT PRIMARY KEY (username)");
+        db.ok("ALTER TABLE users DROP CONSTRAINT `PRIMARY`");
+        for table in ["TABLE_CONSTRAINTS", "KEY_COLUMN_USAGE", "STATISTICS"] {
+            let sql = format!("SELECT COUNT(*) FROM information_schema.{table} WHERE TABLE_SCHEMA = 'app' AND TABLE_NAME = 'users' AND {} = 'PRIMARY'", if table == "STATISTICS" { "INDEX_NAME" } else { "CONSTRAINT_NAME" });
+            assert_eq!(db.q(&sql), "0", "{table} after");
+        }
+    }
+}
