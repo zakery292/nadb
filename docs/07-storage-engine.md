@@ -289,6 +289,32 @@ old row.
 
 The log, `nadb status` and `nadb_step_*` in the metrics say how far it is.
 
+## Rows without their long values, beside the table
+
+A row lies in one piece, so who wanted a number of it read the 64 KB beside
+that number too. A table file that is mostly long values now has a companion,
+`000123.slim.apart` (`slim.rs`): the same keys and versions, each value of
+1 KB or more left out (its place says how long it was). A SELECT that wants
+none of the columns left out in a file reads the companion of that file
+(`View::narrow`, `Reader::narrow`); all else reads the table.
+
+- **Written with the table** by a flush or a compaction, if it is at most a
+  quarter of it. For files from before, one thread makes them after a start,
+  one after the other, and gives way as for the bits above; under steady
+  reads that is slow (one file of 32 MB takes more than a minute).
+- **Never needed.** It ends with the footer of its table and a checksum: one
+  that is missing, cut off or another table's is as none. A block of it that
+  cannot be read is made again from the table while reading, with a line in
+  the log. It is no part of the MANIFEST, of a copy for another node or of a
+  backup, and goes with its table.
+- **0.1.4 and before** remove it at the start (they know the ending, not the
+  name). After going back up it is made again.
+- **A value that was left out is an error if it is asked for**, never NULL,
+  and a short row cannot be written (`Batch::put`).
+- **Whole rows are read** in a transaction that notes what it reads for its
+  COMMIT, for UPDATE and DELETE, under a row policy, by a SELECT with a
+  subquery, and where a wanted column is long in some row of the file.
+
 ## Stretches without a live row
 
 A delete leaves a marker until a compaction, and so does an index entry of a
