@@ -2,45 +2,58 @@ Nothing of this design is built.
 
 # 19. Full-text search for 0.1.5
 
-## 1. What MySQL returned
+**1. First test.** Run both SELECTs together, with and without channel, with `txt TEXT NULL, FULLTEXT f(txt)`.
 
-Measured on **MySQL 9.7.4** ([image](../compat/mysql-versions.json)), InnoDB, default parser. [Public test inputs](https://github.com/mysql/mysql-server/tree/4573da3722ad8cb3395b032b06f990226dd2db4d/mysql-test/suite/innodb_fts/t) use insertion order for row numbers. Write **B(q)** for `MATCH(columns) AGAINST(q IN BOOLEAN MODE)` and **N(q)** for natural mode, omitting `IN BOOLEAN MODE`. Search examples give IDs from `SELECT id FROM t WHERE B(?)` unless marked N. Ignore tie order.
+```sql
+FROM messages m INNER JOIN members x ON x.channel=m.channel
+ AND x.user_id=? AND x.left_at IS NULL
+INNER JOIN channels c ON c.id=m.channel LEFT JOIN people p ON p.id=m.author
+WHERE m.org=? AND m.deleted_at IS NULL
+ AND MATCH(m.txt) AGAINST('word word last*' IN BOOLEAN MODE) [AND m.channel=?]
+```
 
-**Words.** After `SET GLOBAL innodb_ft_aux_table='db/t'`, `SELECT WORD,POSITION FROM information_schema.INNODB_FT_INDEX_CACHE` (also `…INDEX_TABLE` after flush) shows words and byte offsets. In `red fox red`, `red` starts at 0 and 8.
+* `SELECT m.id,m.txt,p.name` … `ORDER BY m.created_at DESC LIMIT 20 OFFSET n` (also 50).
+* `SELECT COUNT(*)` with the same joins and filters, unpaged.
+
+Repeat with `AGAINST(? IN BOOLEAN MODE)`. Compare with MySQL on fixed data with unique `created_at`. Include overlapping hits, former members, missing people and other organisations. Allow separate snapshots during inserts, edits and soft deletes.
+
+**[MySQL 9.7.4](../compat/mysql-versions.json) measurements** (InnoDB, default parser, all stages). [Public test inputs](https://github.com/mysql/mysql-server/tree/4573da3722ad8cb3395b032b06f990226dd2db4d/mysql-test/suite/innodb_fts/t) number rows by insertion. **B(q)** = `MATCH(columns) AGAINST(q IN BOOLEAN MODE)`, **N(q)** omits `IN BOOLEAN MODE`. IDs use `SELECT id FROM t WHERE B(?)`.
+
+**Words.** After `SET GLOBAL innodb_ft_aux_table='db/t'`, `SELECT WORD,POSITION FROM information_schema.INNODB_FT_INDEX_CACHE` gave byte offsets 0 and 8 for `red` in `red fox red`.
 
 | Text inserted into a FULLTEXT column | Words found |
 |---|---|
-| `te_t`, `green-iguana`, `test's` | `te_t`, `green`, `iguana`, `test`. Runs of letters, digits and underscore. Hyphens, emoji and apostrophes split words. |
+| `te_t`, `green-iguana`, `test's` | `te_t`, `green`, `iguana`, `test`. Letters, digits, `_` form words. Hyphens, apostrophes and emoji split them. |
 | `@1255 minute on 2.1Hz Memory 2GB` | `1255 minute 1hz memory 2gb`. `$x😀y😔$` gave none. |
 | `数据库是数据的结构化集合`, `うゐのおくやま` | One token each without ngram. `数据库` missed, `数*` and `うゐのおく*` hit. |
-| Runs of 2, 3, 84, 85 `b` characters | Only 3 and 84. `SELECT @@innodb_ft_min_token_size,@@innodb_ft_max_token_size` → 3, 84 characters. |
-| `aaCha`, `aaçha` with `B('aacha')` | Both under utf8mb4_0900_ai_ci, first under 0900_as_ci **and** 0900_as_cs, neither under utf8mb4_bin. Binary `aaCha` hit the first. |
+| Runs of 2, 3, 84, 85 `b` characters | Only 3 and 84. These are the inclusive limits. |
+| `aaCha`, `aaçha` with `B('aacha')` | Both in 0900_ai_ci, first in 0900_as_ci and 0900_as_cs, neither in utf8mb4_bin (`aaCha` hit first). |
 
-`SELECT value FROM information_schema.INNODB_FT_DEFAULT_STOPWORD` returned 36 rows, including the second `the` below. `B('+from')` found nothing in “MySQL from Tutorial”.
+`SELECT value FROM information_schema.INNODB_FT_DEFAULT_STOPWORD` gave 36 rows. `B('+from')` missed “MySQL from Tutorial”.
 
     a about an are as at be by com de en for from how i in is it la of on or
     that the this to was what when where who will with und the www
 
-`stopword.test` put just `session` in `test.user_stopword_session(value VARCHAR(30))` (InnoDB). `SET SESSION innodb_ft_user_stopword_table='test/user_stopword_session'` before index creation replaced the default list. On a row containing both, `N('session')` missed and `N('this')` hit. An absent server list gave 1231.
+In `stopword.test`, `SET SESSION innodb_ft_user_stopword_table='test/user_stopword_session'` before CREATE used just `session` (InnoDB, `value VARCHAR(30)`). Of two words present, `N('session')` missed, `N('this')` hit.
 
 **Boolean queries.** First six rows of [basic.test](https://github.com/mysql/mysql-server/blob/4573da3722ad8cb3395b032b06f990226dd2db4d/mysql-test/suite/innodb_fts/t/basic.test#L5-L19), `FULLTEXT(title,body)`.
 
 | Input | Observed answer |
 |---|---|
-| `DBMS Security` · `+MySQL +YourSQL` · `+MySQL -YourSQL` · `-YourSQL` | Either → 1,6. Both → 5. Exclude → all except 5. Negative alone → none. |
+| `DBMS Security` · `+MySQL +YourSQL` · `+MySQL -YourSQL` · `-YourSQL` | Either → 1,6. Both → 5. Exclude → all but 5. Negative alone → none. |
 | `ru*` · `+ MySQL - (Well stands)` | Short prefix → 4. Exclude either grouped word → 3–6. |
-| `+ MySQL + (>Well < stands)` | 2 scores 1.60551929, 1 scores −0.39448065. `>` raises, `<` lowers. Negative still matches. |
+| `+ MySQL + (>Well < stands)` | `>` lifts 2 to 1.60551929, `<` lowers 1 to −0.39448065. Both match. |
 | `MySQL ~YourSQL` | Keeps 5 but lowers its score from 0.60551935 to −0.39448065. `~YourSQL` alone found none. |
-| `"following database"` · `"following comparison"@3` · same at 2 | 5, 5, none. A phrase needs adjacent words in order. `@N` permits either order in N words. `@0` means phrase. |
+| `"following database"` · `"following comparison"@3` · same at 2 | 5, 5, none. Phrase or `@0` needs adjacent words in order. `@N` allows either order in N words. |
 | `+-VÐƷWİ` · `IN BOOLEAN MODE WITH QUERY EXPANSION` | Both 1064. |
-
-`phrase.test` found `"mysql good database"` in one field, never split across two. In `misc.test`, `"the complicated the phrase structure"` hit 3. `"complicated a phrase structure"` missed. Skip leading stopwords but check internal ones.
 
 <div style="break-before: page"></div>
 
 ## 2. Results and compatibility
 
-On the pinned server in database `ft`, use `MATCH(b)` for the following six rows.
+`phrase.test` found `"mysql good database"` in one field, never split across two. In `misc.test`, `"the complicated the phrase structure"` hit 3. `"complicated a phrase structure"` missed. Skip leading stopwords but check internal ones.
+
+In `ft`, use `MATCH(b)` below.
 
 ```sql
 CREATE TABLE m(id INT PRIMARY KEY, b TEXT, FULLTEXT KEY f(b)) ENGINE=InnoDB;
@@ -58,11 +71,11 @@ INSERT INTO m VALUES (1,'red fox red'),(2,'red quick fox'),(3,'fox blue'),
 
 **Rank.** For plain words sum `TF × log10(N/DF)²` once per distinct matched term. TF counts occurrences, DF counts documents, N counts all rows including empty and NULL. At DF=N use `log10(1.0001)` for IDF. In `basic.test`, `N('MySQL')` gives 1.8859283e−9, twice that on 6. `B('MY*')` gives 0.00448187254 on 1–5 and twice that on 6. The prefix counts seven postings (MySQL and mysqld), using the first frequency per row. Multiply in double, round each contribution and running sum to binary32, then widen to DOUBLE. [Ranking algorithm](https://github.com/mysql/mysql-server/blob/4573da3722ad8cb3395b032b06f990226dd2db4d/storage/innobase/fts/fts0que.cc#L3207-L3281).
 
-**Comparison rule.** Match the red example exactly. Allow one binary32 step (about seven significant digits) for random scores. Require exact zero, sign, membership and specified order. Break ties in LIMIT tests.
+Match red exactly and random scores to one binary32 step (~7 significant digits). Require exact zero, sign, membership and specified order.
 
 **Binding.** In `basic.test`, `MATCH(body,title) AGAINST('Database')` scored 0.2276446968 on 1 and 5, same as declared order. `MATCH(title)` alone or `MATCH(a,b) AGAINST('request')` with no index → 1191. `MATCH(inhalt) AGAINST(t2.inhalt)` → 1210. `FULLTEXT(t,i)` with INT and TEXT or with mixed character sets → 1283.
 
-**Prepared search.** In `fulltext_order_by.test` line 28 with parameters and LIMIT added, `SELECT a,B(?) FROM t1 WHERE a IN(2,7,4) AND B(?) ORDER BY a DESC LIMIT 2` on `message` returned (7, 0.2960100472) for `cool` bound twice. Rebinding to `test*` returned none.
+**Prepared.** Adapting `fulltext_order_by.test` line 28, `SELECT a,B(?) FROM t1 WHERE a IN(2,7,4) AND B(?) ORDER BY a DESC LIMIT 2` on `message` returned (7, 0.2960100472) for `cool` bound twice. Rebinding to `test*` returned none.
 
 **Visibility.** In `transaction.test` (`a,b`), after inserting row 4 containing “request” inside BEGIN, `SELECT id,N('request') FROM t1` showed (4,0). WHERE found none until COMMIT, then 4. Updating the text to “query performace …” (fixture spelling) hid 4 for both searches until COMMIT, then only the new words hit. In the two-session DELETE case, `B('+Mне')` gave the deleting session 4, the other 4 and 8, then the other just 4 after COMMIT.
 
@@ -72,26 +85,28 @@ Follow [14 §5](14-triggers.md) with a new feature bit on the current connection
 
 <div style="break-before: page"></div>
 
-## 3. How to build it
+## 3. Implementation and acceptance
 
-**Writes.** Preserve `IndexKind::Fulltext` in `IdxDef`, stored CREATE and ALTER output. Under the usual six-byte table/index prefix store `00 | PK → empty` for every document and `01 | escaped word | PK → varint TF` once per distinct word across fields. Use the encoded PK (including hidden keys) and escaped collation weights. Version tokenization and folding in the catalog. Preserve older fingerprints. Omit positions. For phrases retokenize each candidate field separately, retaining skipped words.
+**Step 1 covers §1’s two queries.** One FULLTEXT on nullable TEXT, `utf8mb4_0900_ai_ci`, default parser, lengths and stopwords. Support CREATE, ALTER, DROP, SHOW, STATISTICS and EXPLAIN. Accept MATCH only as a Boolean WHERE conjunct. Bind `?` as text. Compile once per execution. Any exact word OR the final prefix suffices. Keep a starred prefix even at one or two characters or a stopword. Only indexed words can match. NULL text or no searchable terms yield no hits.
 
-For 200 characters, assume 20 distinct indexed words averaging six ASCII bytes, one-byte counts and an integer PK. Budget **21 extra puts, 705 bytes** in `Batch::encode` before replication or compaction. Each word costs 34 (6 prefix + 1 tag + 6 word + 2 terminator + 9 PK + 1 TF + 9 framing), the marker 25. DELETE costs 601 bytes (21 tombstones). UPDATE writes the difference, moving every entry if the PK changes.
+The caller removes operators and adds the final star. Never strip operators on the server. Return 1235 for every unsupported form, including `+ - ~ @ < > ( )`, double quotes, other wildcards, projected or ordered scores and natural mode. Preserve 1064 for malformed syntax and 1191 for no matching index. Reject unsafe policy contexts with 1235.
 
-Generalize `exec::index_entry` to emit zero or more entries for every write path, including prepared batches, cascades, triggers, `entries_moved`, dump restore and ALTER copy. Compare kinds in `rows_stay` so ALTER rebuilds under the copy protocol, blocking writes only to that table. Count expected entries and check their values in `upkeep`. Exclude FULLTEXT from ordinary access, ordering, FK and `count_range`. Use the row’s own batch, log position, rollback and snapshot ([02](02-write-path.md), [07](07-storage-engine.md)). Followers apply bytes. Raw backup and restore keep the same format. Tokenize large inputs on workers. Reject oversized batches atomically (63 MiB, 1197).
+**Writes.** Preserve `IndexKind::Fulltext` in `IdxDef` and emitted DDL. Version word rules and folding in the catalog. Preserve old fingerprints. Under the six-byte table/index prefix store one empty value per distinct indexed word keyed by escaped collation weights, terminator and encoded PK (including hidden keys). No positions or shared counters.
 
-**Read.** Bind MATCH to a complete indexed column set. Type `?` as text at prepare. Compile one tree per distinct expression per execution. In `plan_for_cost` compare posting and ordinary ranges by estimated bytes (`rough`), row fetches, sorting and LIMIT. Trace the choice in EXPLAIN without reading rows.
+For 200 ASCII characters assume 20 distinct indexed words averaging six encoded bytes. With integer PK each key costs 6 + 6 + 2 + 9 = 23 bytes. INSERT adds **20 puts, 640 bytes** including 9 bytes each in `Batch::encode`, before replication or compaction. DELETE adds 20 tombstones (560 bytes). Edit only the difference. A PK change moves all words. Changing only `deleted_at` leaves postings intact.
 
-For `WHERE room=? AND MATCH(b) AGAINST(? IN BOOLEAN MODE) ORDER BY id DESC LIMIT ?`, scan the rarest required word in reverse PK order. Probe other required words by PK and subtract exclusions. With no required word, merge alternatives once per PK. Use `form_start` and verify prefixes. Merge expanded lists by PK or fall back to scanning rows at the memory cap. Never narrow SQL OR to one branch.
+Generalize `exec::index_entry` to emit zero or more entries across ordinary and prepared writes, cascades, triggers, `entries_moved`, restore and ALTER copy. Check kind in `rows_stay` to force rebuild. Check expected keys and totals in `upkeep`. Exclude FULLTEXT from ordinary ranges, ordering, FK and `count_range`. Use the row’s batch and log ([02](02-write-path.md), [07](07-storage-engine.md)). Followers apply bytes. Backup and restore need no new format. Tokenize on workers. Reject oversized batches atomically (63 MiB, 1197).
 
-For a word in millions of rows, prefer scanning a `(room,id)` index backwards and testing each row. Filter before LIMIT. Stop early only in proven order. Otherwise use bounded top-k or spill sort. Skip scoring when only membership affects the result. When rank matters, count markers and term postings once per statement at the same snapshot before filtering. A cold common term can take a full pass. No shared counter to lock.
+**Choose separately for page and count.** Extend `plan_for_cost` and join planning including `join::first`. Compare range bytes (`Reader::about`), distinct row fetches, join probes, tokenization, sorting and OFFSET + LIMIT. Estimate the whole union, even when one term is rare. Show the chosen path in EXPLAIN.
 
-**Transactions.** Read committed postings at the isolation snapshot. In every plan, hide this transaction’s new, deleted or text-edited PKs from MATCH, even for unchanged terms. Restore the mask on rollback to savepoint. Read rows through the normal policy and transaction reader. Track SERIALIZABLE dependencies. Publish together at COMMIT.
+* For a selective search, union all exact ranges and the `form_start` prefix range. Deduplicate message PKs before joins. Verify against visible text. If candidates exceed memory, switch to scanning before emitting anything.
+* For a broad prefix in a small channel, scan `(org,channel,deleted_at,created_at)` backwards and test each text with the same tokenizer. Consider `(org,deleted_at,created_at)` without channel. Apply all filters and joins, preserving LEFT JOIN and multiplicity. Stop only after enough joined rows in proven order. Otherwise sort with bounded top-k or spill.
+* COUNT must finish every qualifying join. At one million 200-byte messages, one matching word each means 1M postings (23 MB of keys), up to 1M row fetches and up to 3M join probes assuming unique lookups. All 20 words matching means 20M postings (460 MB). Prefer scanning up to 200 MB of text, or 0.2 MB for 1,000 channel rows. Estimates exclude storage overhead.
 
-### Steps and acceptance
+**Visibility.** Use committed postings at the isolation snapshot. In both paths mask own inserts, deletes and text edits even for unchanged terms. Undo on savepoint rollback. Read through normal transaction and policy checks, track SERIALIZABLE dependencies and publish together at COMMIT.
 
-1. One FULLTEXT on one or more CHAR/VARCHAR/TEXT columns under `utf8mb4_0900_ai_ci`. CREATE, ALTER, DROP, SHOW, STATISTICS, EXPLAIN and single-table Boolean SELECT (literal and prepared). Include optional words, `+`, `-`, suffix `*`, phrases, scores, ordinary filters, ORDER BY and LIMIT. Return 1235 for valid deferred forms, including policy-bound searches until counts respect visibility. Preserve §1–2 errors.
-2. Add natural mode, weights, groups, proximity, other measured collations and multiple indexes.
-3. Add expansion and versioned custom stoplists frozen at build. Still refuse plugin parsers and MATCH in joins or writes (1235).
+**Step 2.** Add multiple columns, operators, phrases (retokenize each field separately), natural mode and ranking. Compute TF per hit from text. Count DF from postings and N from base rows at the same snapshot before filters.
 
-Replay public cases and compare seeded random texts and Boolean trees on both engines, literal and prepared. Include punctuation, Unicode, stops, bounds, NULL, invalid syntax and changed bindings. Compare keys, order, scores, errors and metadata through concurrent edits, deletes, savepoints and rollback. Measure insert p99 and rows read for rare/common terms at a million rows. Kill leaders during writes and ALTER. After replay, snapshot transfer and each restore path, run CHECK and compare row checksums and searches across data nodes at one log position. Test both versions leading, an absent node, refused restore, upgrade, legacy rebuild and downgrade.
+**Step 3.** Add expansion, more collations and frozen custom stoplists. Keep plugin parsers and MATCH in writes at 1235.
+
+**Verification.** After §1 compare public cases and seeded random texts and Boolean queries with 9.7.4. Check keys, order, errors, metadata and later scores. Force both plans on the same data. Check one- and two-character prefixes, NULL, stopwords, Unicode, boundaries, rebinding, rollback and concurrent edits. Measure insert p99 and reads per plan at 1M rows. Kill leaders during writes and ALTER. After replay, snapshot transfer and restores, CHECK and compare checksums and searches across nodes at one log position. Exercise both versions leading, absent peers, refused restore, legacy rebuild and downgrade.
