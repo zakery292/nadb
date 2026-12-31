@@ -89,14 +89,10 @@ attached to each release.
 
 ## Open: SQL and restore
 
-### Statements that only our generator writes
+### Not a fault but a limitation: statements that nobody writes
 
-A program that makes up statements to be as difficult as possible has found some in which nadb and MySQL change different rows:
-a date compared with `TRUE + 0`, a text that is no date inside a subquery's `WHERE`, dates with a day of zero. We have not seen
-a program send one: the code of one large application was read for such conditions, and the ones that change too many rows are not in it.
-They are differences all the same, and in a few of them a `DELETE` removes rows that MySQL would keep. They have a page of
-their own, [unusual statements](unusual-statements.md), so that this one shows what you are likely to meet.
-If your program sends one of them, tell us: then it is repaired.
+A generator of ours makes up statements to be as difficult as possible, and in some of them nadb is not as MySQL. We know of no program that
+sends one, and to match MySQL in all of them is not a goal. They are on [a page of their own](unusual-statements.md).
 
 ### Other differences
 

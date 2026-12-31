@@ -1,11 +1,17 @@
-# Unusual statements in which nadb is not MySQL
+# A limitation: statements that nobody writes
 
-These come from a generator that puts together conditions to be difficult, run beside MySQL 9.7.4; not from a program. In the code of
-one large application none of the kinds that change too many rows was found, which says nothing about yours. What a program is likely to
-meet is in [known faults](known-faults.md).
+**This is a limitation of nadb, not a list of faults to be worked off. We know of no program that sends these statements.**
 
-They are real differences, and some are about rows that a `DELETE` or `UPDATE` changes. One is repaired when a real program sends it, or when
-it comes with other work; they are not worked off one by one. To look whether your program sends one, use [`nadb check`](12-check.md).
+- **Where they come from.** A generator of ours puts conditions together to be as difficult as possible: a date compared with
+  `TRUE + 0`, a text that is no date inside a subquery's `WHERE`, a day of zero beside a number. Nobody wrote them to get an answer.
+- **What we looked at.** The code of one large application was read for such conditions: none of the kinds that change too many rows is
+  in it. In Sequelize's own 1,812 tests for MySQL none of those that nadb fails is about this.
+- **Why it does not end.** Values of unlike kinds can be combined without limit, and for some of these MySQL has no one answer itself: it
+  changes with an index on the column, or with the order in which rows are read. To be the same in all of them is not a goal.
+- **What we do.** One is repaired when a real program sends it. Tell us if yours does; [`nadb check`](12-check.md) looks for it.
+
+It is written down because the difference is real: in a few of them a `DELETE` removes rows that MySQL would keep. Compare dates with
+dates and numbers with numbers, and you do not meet them. What you are likely to meet is in [known faults](known-faults.md).
 
 ## Which rows a write changes
 

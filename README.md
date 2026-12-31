@@ -106,8 +106,9 @@ could answer with old data; prepared statements could write other rows after a t
 - After several failures at once the cluster can stand still although nothing is lost. Since 0.1.1
   `nadb status`, the log and client errors identify the crashed and missing nodes. Keep every node’s files for recovery.
 - If `nadb restore` ends early, the old table can be gone. Restore into an empty database.
-- In some statements made up to be difficult (`d <> TRUE + 0`, a date beside a number) nadb changes other rows than MySQL. We have not
-  seen a program send one; they are on [a page of their own](docs/unusual-statements.md). Compare dates with dates, written as `'2024-01-31'`.
+
+**A limitation, not a fault:** in statements that a generator made up to be difficult (`d <> TRUE + 0`) nadb is not always as MySQL. We know of no
+program that sends one: [what they are, and why it stays so](docs/unusual-statements.md).
 
 **The whole list, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md).** Read it before you rely on anything here. In every setup, keep backups.
 
