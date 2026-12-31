@@ -55,6 +55,133 @@ pub fn executable(b: &[u8]) -> Option<usize> {
     (wanted <= ours).then_some(3 + n)
 }
 
+/// Where a comment that is passed over ends, byte by byte from behind its
+/// `/*` or `/*!`. As MySQL 9.7.4 does (asked): one that is skipped for its
+/// version may hold others, which end at their own first `*/` and hold none
+/// themselves; any other ends at the first `*/`. Quotes, `#` and `--` in it
+/// mean nothing.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Skipped {
+    versioned: bool,
+    /// Within a comment of its own.
+    inner: bool,
+    prev: u8,
+}
+
+impl Skipped {
+    /// The comment that `b` begins with, which `executable` does not take,
+    /// and how many bytes its opening has.
+    pub fn open(b: &[u8]) -> (Self, usize) {
+        let versioned = b.get(2) == Some(&b'!');
+        (Skipped { versioned, ..Default::default() }, if versioned { 3 } else { 2 })
+    }
+
+    /// Is `c` its last byte?
+    pub fn ends(&mut self, c: u8) -> bool {
+        let two = [std::mem::replace(&mut self.prev, c), c];
+        if two == *b"*/" {
+            self.prev = 0;
+            return !std::mem::take(&mut self.inner);
+        }
+        if two == *b"/*" && self.versioned && !self.inner {
+            (self.inner, self.prev) = (true, 0);
+        }
+        false
+    }
+}
+
+/// How long the comment is that `b` begins with, and that is passed over.
+/// None: it has no end.
+pub fn skipped(b: &[u8]) -> Option<usize> {
+    let (mut at, n) = Skipped::open(b);
+    b.get(n..)?.iter().position(|c| at.ends(*c)).map(|i| n + i + 1)
+}
+
+/// A stored definition without the guards that a version before 9.7.4-nadb
+/// ran and that would be read otherwise now (all of `/*!90705`, and more than
+/// the guard's own digits): what they hold stands there without them, so it
+/// means the same wherever it is loaded. (So does one that lost its `*/`,
+/// which those versions kept of `CHECK (a /*!80000 + 1 */)`.)
+pub fn unguarded(sql: &str) -> std::borrow::Cow<'_, str> {
+    if !sql.contains("/*!") {
+        return sql.into();
+    }
+    let (text, open, any) = without_old(sql);
+    if !any && open.is_empty() {
+        return sql.into();
+    }
+    let (mut out, mut from) = (Vec::with_capacity(text.len()), 0);
+    for (_, at, n) in open.into_iter().filter(|o| o.0) {
+        out.extend(&text[from..at]);
+        from = at + n;
+    }
+    out.extend(&text[from..]);
+    String::from_utf8(out).map_or(sql.into(), |s| s.into())
+}
+
+/// A part of a statement that ends at its last token, with the `*/` of the
+/// guards opened in it.
+pub(crate) fn whole(part: &str) -> String {
+    let open = if part.contains("/*!") { without_old(part).1.len() } else { 0 };
+    part.to_string() + &" */".repeat(open)
+}
+
+/// `unguarded`, and the guards left open: does it stay, where in the text
+/// and how long; and whether one went.
+#[allow(clippy::type_complexity)]
+fn without_old(sql: &str) -> (Vec<u8>, Vec<(bool, usize, usize)>, bool) {
+    let b = sql.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let (mut i, mut open, mut any) = (0, Vec::new(), false);
+    while i < b.len() {
+        let from = i;
+        match b[i] {
+            q @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' && q != b'`' { 2 } else { 1 };
+                }
+                i = (i + 1).min(b.len());
+            }
+            b'#' | b'-' if b[i] == b'#' || b.get(i + 1) == Some(&b'-') && b.get(i + 2).is_none_or(|c| c.is_ascii_whitespace()) => {
+                i += b[i..].iter().position(|c| *c == b'\n').unwrap_or(b.len() - i);
+            }
+            b'/' if b[i..].starts_with(b"/*!") => {
+                let digits = b[i + 3..].iter().take_while(|c| c.is_ascii_digit()).count();
+                let same = executable(&b[i..]).is_some_and(|n| n == 3 + digits) || b[i + 3..].starts_with(b"99999 NO DEFAULT */");
+                open.push((same, out.len(), 3 + digits));
+                i += 3 + digits;
+                if !same {
+                    any = true;
+                    if out.last().is_some_and(|c| !c.is_ascii_whitespace() && *c != b'(') {
+                        out.push(b' ');
+                    }
+                    while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => i += skipped(&b[i..]).unwrap_or(b.len() - i),
+            b'*' if b.get(i + 1) == Some(&b'/') && !open.is_empty() => {
+                i += 2;
+                if open.pop().is_some_and(|o| !o.0) {
+                    while out.last() == Some(&b' ') {
+                        out.pop();
+                    }
+                    if b.get(i).is_some_and(|c| !c.is_ascii_whitespace() && *c != b')') {
+                        out.push(b' ');
+                    }
+                    continue;
+                }
+            }
+            _ => i += 1,
+        }
+        out.extend(&b[from..i]);
+    }
+    (out, open, any)
+}
+
 pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
     let mut out = Vec::new();
     // Trigger bodies keep their guards for SHOW CREATE. Other stored
@@ -101,15 +228,7 @@ fn lex_text(src: &str, most: usize, out: &mut Vec<Token>, guards: bool) -> Resul
                 versioned += 1;
                 continue;
             }
-            let start = i;
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            if i + 1 >= b.len() {
-                return Err(LexError { pos: start, msg: "unterminated comment".into() });
-            }
-            i += 2;
+            i += skipped(&b[i..]).ok_or(LexError { pos: i, msg: "unterminated comment".into() })?;
             continue;
         }
         if versioned > 0 && c == b'*' && b.get(i + 1) == Some(&b'/') {
@@ -324,5 +443,93 @@ mod tests {
     #[test]
     fn versioned_comment_is_sql() {
         assert_eq!(toks("/*!40101 SET x=1 */;"), vec![Tok::Word("SET".into()), Tok::Word("x".into()), Tok::Sym("="), Tok::Num("1".into()), Tok::Sym(";"), Tok::End]);
+    }
+
+    /// Each asked of MySQL 9.7.4: the sum of what it read, or 1064.
+    #[test]
+    fn a_skipped_comment_ends_where_mysql_ends_it() {
+        for (sql, want) in [
+            ("SELECT 1 /*!90705 /* x */ + 1 */", Some(1)),
+            ("SELECT 1 /*!90705 /* x */ + 1 # */\n", Some(1)),
+            ("SELECT 1 /*!90705 /* a */ /* b */ c */ +2", Some(3)),
+            ("SELECT 1 /*!90705 /*!80000 +1 */ +2 */ +4", Some(5)),
+            ("SELECT 1 /*!90705 /*!90706 +1 */ +2 */ +4", Some(5)),
+            ("SELECT 1 /*!90705 '/*' */ +4 */ +8", Some(9)),
+            ("SELECT 1 /*!90705 # */ +4", Some(5)),
+            ("SELECT 1 /*!90705 ' */ +4", Some(5)),
+            ("SELECT 1 /*!90705 -- */ +4", Some(5)),
+            ("SELECT 1 /*!90705 /*/ */ +2 */ +4", Some(5)),
+            ("SELECT 1 /*!90705*/ +4", Some(5)),
+            ("SELECT 1 /*!90705/*/ +2 */ */ +4", Some(5)),
+            ("SELECT 1 /*!90705 **/ +4", Some(5)),
+            ("SELECT 1 /*!90705 //* x **/ +2 */ +4", Some(5)),
+            ("SELECT 1 /*!90705 ; SELECT 8 */ +4", Some(5)),
+            ("SELECT 1 /*!80000 +1 /*!90705 /* ; */ +8 */ +2 */ +4", Some(8)),
+            ("SELECT 1 /* a /* b */ +4", Some(5)),
+            ("SELECT 1 /* a /*!80000 b */ +4", Some(5)),
+            ("SELECT 1 /*!90705 +2", None),
+            ("SELECT 1 /*!90705 /* +2 */", None),
+            ("SELECT 1 /*!90705 /* +2", None),
+            ("SELECT 1 /*!90705", None),
+            ("SELECT 1 /*!80000 +1", None),
+            ("SELECT 1 /*!80000 +1 /* */", None),
+            ("SELECT 1 /*!", None),
+            ("SELECT 1 /*", None),
+        ] {
+            let sum = |t: &[Token]| t.iter().filter_map(|t| if let Tok::Num(n) = &t.tok { n.parse::<u32>().ok() } else { None }).sum::<u32>();
+            let read = crate::ansi::read(sql, None).ok().and_then(|t| tokenize(&t).ok()).map(|t| sum(&t));
+            assert_eq!(read, want, "{sql}");
+            // As it was sent, to who asks for the guards.
+            let mut toks = Vec::new();
+            if lex(sql, usize::MAX, &mut toks).is_ok() && want.is_some() {
+                assert_eq!(Some(sum(&toks)), want, "{sql}");
+            }
+            // Both splitters see the same end, also over several lines.
+            if want.is_some() {
+                for sql in [sql.to_string(), sql.replace(' ', "\n").replace("--\n*/", "-- */")] {
+                    let two = format!("{sql}; SELECT 3");
+                    assert_eq!(crate::split::split_str(&two), [sql.trim(), "SELECT 3"]);
+                    let all: Vec<_> = crate::split::Statements::new(two.as_bytes()).map(|p| String::from_utf8(p.unwrap().text).unwrap().trim().to_string()).collect();
+                    assert_eq!(all, [sql.trim(), "SELECT 3"]);
+                }
+            }
+        }
+        // (A trigger keeps its text; its lexer passes over the same.)
+        let head = "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1";
+        let sql = format!("{head} /*!90705 /* x */ + 1 */");
+        assert_eq!(crate::ansi::read(&sql, None).unwrap(), sql);
+        assert_eq!(tokenize(&sql).unwrap().len(), tokenize(head).unwrap().len());
+    }
+
+    #[test]
+    fn many_openings_take_no_longer_for_each() {
+        for one in ["/*", "/*!90705 ", "/*!90705 /* */", "/*!80000 ", "/*!90705 /* */ */"] {
+            let sql = format!("SELECT 1 {}", one.repeat(300_000));
+            let from = std::time::Instant::now();
+            let _ = crate::ansi::read(&sql, None).map(|t| tokenize(&t).is_ok());
+            let _ = lex(&sql, usize::MAX, &mut Vec::new());
+            crate::split::split_str(&sql);
+            crate::split::Statements::new(sql.as_bytes()).for_each(|p| drop(p));
+            unguarded(&sql);
+            assert!(from.elapsed().as_secs() < 5, "{one}: {:?}", from.elapsed());
+        }
+    }
+
+    #[test]
+    fn an_old_guard_goes_and_its_content_stays() {
+        for (sql, want) in [
+            ("a /*!90705 + 100 */", "a + 100"),
+            ("(a/*!90705+ 100*/)", "(a + 100)"),
+            ("a /*!90705 + 1 */ /*!80000 + 2 */ + 3", "a + 1 /*!80000 + 2 */ + 3"),
+            ("a /*!80000 + 1 /*!90705 + 2 */ */+ 3", "a /*!80000 + 1 + 2 */+ 3"),
+            ("a /*!800001 + 100 */", "a + 100"),
+            ("CHECK (a /*!90705 + 1) , (a /*!80000 + 2) , /*!80016 x */", "CHECK (a + 1) , (a  + 2) , /*!80016 x */"),
+            ("a/*!90705 + 1 -- x\n*/+ 2", "a + 1 -- x\n + 2"),
+            ("'/*!90705 x */' /* /*!90705 */ + `/*!90705 y */`", "'/*!90705 x */' /* /*!90705 */ + `/*!90705 y */`"),
+            ("x INT /*!99999 NO DEFAULT */", "x INT /*!99999 NO DEFAULT */"),
+            ("'ž' /*! + 1 */ /*!80016 NOT ENFORCED */", "'ž' /*! + 1 */ /*!80016 NOT ENFORCED */"),
+        ] {
+            assert_eq!(unguarded(sql), want);
+        }
     }
 }

@@ -623,11 +623,8 @@ pub fn placeholders(sql: &str) -> Vec<usize> {
                     i += n;
                     continue;
                 }
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 1;
+                i += nadb_sql::lexer::skipped(&b[i..]).unwrap_or(b.len() - i);
+                continue;
             }
             b'?' => out.push(i),
             _ => {}
@@ -1023,6 +1020,11 @@ fn patience(s: &Stream, stop: nadb_store::cpu::Stop, due: Option<std::time::Inst
     }))
 }
 
+/// The number of what `ansi::read` refuses.
+fn unread(e: &str) -> u16 {
+    if e == nadb_sql::ansi::UNCLOSED { 1064 } else { 1235 }
+}
+
 /// The statement from its first word (or bracket) on: comments before it are
 /// passed over, and so is the start of a `/*!40101 ...`, as what is in that is
 /// run.
@@ -1033,8 +1035,8 @@ pub(crate) fn past_comments(mut sql: &str) -> &str {
             &sql[n..]
         } else if let Some(r) = sql.strip_prefix("*/") {
             r // (the end of such a one: /*!40101 */ SELECT 1)
-        } else if let Some(r) = sql.strip_prefix("/*") {
-            r.split_once("*/").map_or("", |(_, r)| r)
+        } else if sql.starts_with("/*") {
+            nadb_sql::lexer::skipped(sql.as_bytes()).map_or("", |n| &sql[n..])
         } else if sql.starts_with('#') || sql.strip_prefix("--").is_some_and(|r| r.is_empty() || r.starts_with(|c: char| c.is_whitespace() || c.is_control())) {
             sql.split_once('\n').map_or("", |(_, r)| r)
         } else {
@@ -2060,7 +2062,7 @@ impl Conn {
     /// types. Like MySQL it refuses what could not run now, so a program
     /// that tries again prepares it again. `named`: with PREPARE.
     fn prepare(&mut self, sent: &str, named: bool) -> Result<(Kept, Vec<usize>, Vec<Place>, typed::Typed), (u16, &'static str, String)> {
-        let text = nadb_sql::ansi::read(sent, self.set.sql_mode.as_deref()).map_err(|e| (1235, "42000", e))?.into_owned();
+        let text = nadb_sql::ansi::read(sent, self.set.sql_mode.as_deref()).map_err(|e| (unread(&e), "42000", e))?.into_owned();
         // (Kept for later EXECUTEs, it would give them its token.)
         let plain = match crate::rowsec::take_hint(&text) {
             Ok((_, Some(_))) | Err(_) if named => return Err((1295, "HY000", "PREPARE takes no NADB_TOKEN hint: give it with each EXECUTE".into())),
@@ -3157,7 +3159,7 @@ impl Conn {
             let mode = self.set.sql_mode.as_deref().filter(|_| binary.is_none());
             let s = match nadb_sql::ansi::read(s.trim().trim_end_matches(';'), mode) {
                 Ok(s) => s,
-                Err(e) => return self.err(1235, "42000", &e),
+                Err(e) => return self.err(unread(&e), "42000", &e),
             };
             // (The first goes on with the packet's look, which its accounts
             // were looked at in: one limit, not one and a tenth.)
@@ -4360,6 +4362,9 @@ mod tests {
         let guarded = "SELECT /*!90000 ? + */ 1 /*!90705 + ? */";
         assert_eq!(placeholders(guarded), [guarded.find('?').unwrap()]);
         assert_eq!(past_comments("/*!90705 SET x=2 */ SELECT 1"), "SELECT 1");
+        let nested = "SELECT /*!90705 /* ? */ ? */ 1 + ?";
+        assert_eq!(placeholders(nested), [nested.len() - 1]);
+        assert_eq!(past_comments("/*!90705 /* x */ DELETE */ SELECT 1"), "SELECT 1");
         let sql = "SELECT '?', `a?`, \"?\" -- ?\n, ? /* ? */ FROM t WHERE x = ? AND y = 'it\\'s ?'";
         let at = placeholders(sql);
         assert_eq!(at.len(), 2);

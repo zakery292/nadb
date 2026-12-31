@@ -225,7 +225,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 ## Fixed since 0.1.4, not released yet
 
 - **Clients saw an older MySQL version.** The greeting and SQL now report `9.7.4-nadb`. On input, executable comments for
-  newer versions are skipped. Existing table definitions retain their meaning ([doc 10](10-mysql-protocol.md)).
+  newer versions are skipped. Existing definitions retain their meaning, and are shown
+  and dumped without such a guard ([doc 10](10-mysql-protocol.md)).
 
 - A string function such as `REPLACE` could run a node out of memory by expanding a small input. Results over `max_allowed_packet` (64 MiB) now give NULL and warning 1301.
 

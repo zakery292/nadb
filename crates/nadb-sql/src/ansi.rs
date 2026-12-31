@@ -20,6 +20,10 @@ pub(crate) fn sent(after: &str) -> Option<(String, usize)> {
     Some((String::from_utf8(word).ok()?, SENT.len() + hex.len() + 2))
 }
 
+/// What `read` says of a `/*!80000 ...` without its end: a mistake (1064), not
+/// something that is missing here.
+pub const UNCLOSED: &str = "You have an error in your SQL syntax: a comment /*! has no end";
+
 /// `sql` under `mode`; or what of it is not supported.
 pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String> {
     let has = |n: &str| mode.is_some_and(|m| m.split(',').any(|w| w == n));
@@ -43,6 +47,7 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
     let (mut out, mut i, mut joined) = (Vec::with_capacity(b.len()), 0, false);
     let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'@' | b'.') || c >= 0x80;
     let mut words: Vec<String> = Vec::new(); // the first two
+    let mut open = false; // an executable comment
     while i < b.len() {
         let from = i;
         match b[i] {
@@ -89,6 +94,7 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
                 // Older catalogs ran every versioned comment. Reinterpreting
                 // one on reload could change the columns of an existing table.
                 if let Some(n) = crate::lexer::executable(&b[i..]) {
+                    open = true;
                     i += n;
                     out.extend(&b[from..i]);
                     // Keep a number belonging to the SQL apart from the guard.
@@ -96,19 +102,31 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
                         out.push(b' ');
                     }
                 } else {
-                    i += 2 + b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len() - i - 2, |n| n + 2);
+                    let n = crate::lexer::skipped(&b[i..]);
+                    i += n.unwrap_or(b.len() - i);
                     let at = out.len();
                     out.extend(&b[from..i]);
                     // The trigger lexer checks the guard itself. Keep the
                     // original bytes for SHOW CREATE and the next catalog load.
                     if !trigger && b.get(from + 2) == Some(&b'!') {
                         out[at + 2] = b' ';
+                        // (An ordinary comment would end at the first of those in it.)
+                        let end = out.len() - if n.is_some() { 2 } else { 0 };
+                        for k in at + 3..end {
+                            if out[k..end].starts_with(b"*/") {
+                                out[k + 1] = b' ';
+                            }
+                        }
                     }
                 }
             }
             b'|' if pipes && b.get(i + 1) == Some(&b'|') => {
                 out.extend(JOINS);
                 (i, joined) = (i + 2, true);
+            }
+            b'*' if open && b.get(i + 1) == Some(&b'/') => {
+                out.extend(b"*/");
+                (i, open) = (i + 2, false);
             }
             c if word(c) => {
                 while i < b.len() && word(b[i]) {
@@ -130,6 +148,10 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
                 i += 1;
             }
         }
+    }
+    // (The `*/` of a dump's trigger can stand behind its last `;`: split.rs.)
+    if open && !trigger {
+        return Err(UNCLOSED.into());
     }
     let first = words.first().map_or("", |w| w.as_str());
     if joined && !trigger && matches!(first, "CREATE" | "ALTER") {

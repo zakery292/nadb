@@ -724,7 +724,7 @@ impl Catalog {
                 let id = u32::from_be_bytes(v[..4].try_into().unwrap());
                 let raw = String::from_utf8_lossy(&v[4..]);
                 let db = name.split_once('.').map_or("", |(db, _)| db);
-                let sql = crate::ddl::qualify_refs(&raw, db, true).map_err(|e| format!("catalog entry for {}: {}", name, e))?;
+                let sql = crate::ddl::qualify_refs(&crate::lexer::unguarded(&raw), db, true).map_err(|e| format!("catalog entry for {}: {}", name, e))?;
                 let parsed = crate::parse_script(&sql).map_err(|e| format!("catalog entry for {}: {}", name, e))?;
                 let Some(Stmt::CreateTable(ct)) = parsed.into_iter().next().map(|p| p.stmt) else {
                     return Err(format!("catalog entry for {} is not a CREATE TABLE", name));

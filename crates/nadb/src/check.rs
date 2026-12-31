@@ -57,7 +57,7 @@ impl<R: BufRead> Splitter<R> {
         enum In {
             Sql,
             Text(u8),
-            Comment,
+            Comment(nadb_sql::lexer::Skipped),
         }
         let mut out = Piece { line: 0, text: Vec::new(), marks: false };
         let mut at = In::Sql;
@@ -92,10 +92,9 @@ impl<R: BufRead> Splitter<R> {
                             at = In::Sql; // (A doubled quote opens it again.)
                         }
                     }
-                    In::Comment => {
-                        if two == b"*/" {
+                    In::Comment(ref mut within) => {
+                        if within.ends(c) {
                             at = In::Sql;
-                            i += 1;
                         }
                     }
                     In::Sql => {
@@ -115,9 +114,10 @@ impl<R: BufRead> Splitter<R> {
                             }
                             break;
                         }
-                        if two == b"/*" && !matches!(l.get(i + 2), Some(b'!' | b'+')) {
-                            at = In::Comment;
-                            i += 2;
+                        if two == b"/*" && l.get(i + 2) != Some(&b'+') && nadb_sql::lexer::executable(&l[i..]).is_none() {
+                            let (within, n) = nadb_sql::lexer::Skipped::open(&l[i..]);
+                            at = In::Comment(within);
+                            i += n;
                             if !out.text.is_empty() {
                                 out.text.push(b' ');
                             }
@@ -615,7 +615,8 @@ fn sets_off(sql: &[u8], s: &Shape, db: &str) -> Vec<(&'static str, String)> {
     use nadb_sql::ast::Stmt;
     let full = |n: &str| if n.contains('.') { n.to_lowercase() } else { format!("{}.{}", db, n.to_lowercase()) };
     let of = |t: &nadb_sql::ast::TableRef| t.db.as_ref().map_or_else(|| full(&t.name), |d| format!("{}.{}", d, t.name).to_lowercase());
-    match nadb_sql::parse_script(&String::from_utf8_lossy(sql)).ok().and_then(|l| l.into_iter().next()).map(|p| p.stmt) {
+    let sql = String::from_utf8_lossy(sql);
+    match nadb_sql::parse_script(&nadb_sql::ansi::read(&sql, None).unwrap_or(sql.as_ref().into())).ok().and_then(|l| l.into_iter().next()).map(|p| p.stmt) {
         Some(Stmt::Insert(i)) => {
             let t = full(&i.table);
             let mut out = vec![("INSERT", t.clone())];
@@ -1747,6 +1748,18 @@ mod tests {
         assert_eq!(split("INSERT INTO t VALUES ('a\n;\nb');\n\nSELECT 3\n"), vec![(1, "INSERT INTO t VALUES ('a\n;\nb')".into()), (5, "SELECT 3".into())]);
         let mut s = Splitter::new("SELECT '?'; SELECT ?".as_bytes());
         assert_eq!((s.next().unwrap().unwrap().marks, s.next().unwrap().unwrap().marks), (false, true));
+    }
+
+    #[test]
+    fn a_guard_for_a_later_version_is_passed_over() {
+        let sql = "SELECT 1 /*!90705 /* c */ ; DELETE FROM t WHERE b = ?;\n # */ + 2;\nSELECT /*!80000 3; */";
+        let mut s = Splitter::new(sql.as_bytes());
+        let mut got = Vec::new();
+        while let Some(p) = s.next().unwrap() {
+            got.push((String::from_utf8(p.text).unwrap(), p.marks));
+        }
+        assert_eq!(got[0], ("SELECT 1   + 2".into(), false));
+        assert_eq!(got[1].0, "SELECT /*!80000 3");
     }
 
     #[test]

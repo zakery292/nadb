@@ -19,8 +19,8 @@ pub fn text(b: &[u8]) -> Result<Cow<'_, str>, String> {
         match rest {
             [b'#', ..] => Some(find(b"\n")),
             [b'-', b'-', c, ..] if c.is_ascii_whitespace() => Some(find(b"\n")),
-            // (/*! holds statement text.)
-            [b'/', b'*', c, ..] if *c != b'!' => Some(find(b"*/")),
+            // (An executable one holds statement text.)
+            [b'/', b'*', ..] if nadb_sql::lexer::executable(rest).is_none() => Some(nadb_sql::lexer::skipped(rest).map_or(b.len(), |n| i + n)),
             _ => None,
         }
     };
@@ -96,6 +96,7 @@ mod tests {
         assert!(matches!(text(b"SELECT _binary 'a\\0'"), Ok(std::borrow::Cow::Borrowed(_))));
         assert_eq!(text(b"SELECT _latin1'\xe9'").unwrap(), "SELECT _latin1 X'e9'");
         // A quote in a comment starts nothing.
+        assert_eq!(text(b"SELECT /*!90705 /* */ ' */ '\xff'").unwrap(), "SELECT /*!90705 /* */ ' */ X'ff'");
         assert_eq!(text(b"-- it's \xff\nSELECT '\xff' /* ' */ # '\n, '\xfe'").unwrap(), "-- it's \u{fffd}\nSELECT X'ff' /* ' */ # '\n, X'fe'");
         assert!(text(b"SELECT `\xff`").is_err());
         assert!(text(b"SELECT '\xff").is_err());

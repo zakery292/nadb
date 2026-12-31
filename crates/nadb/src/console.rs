@@ -96,6 +96,7 @@ fn unfit<T>(why: impl Into<String>) -> Result<T, Refused> {
 /// The statement and its password, if it has one. The password comes apart,
 /// with `?` in its place: so it is in nothing that is shown or logged.
 fn read(sql: &str, password: Option<&str>) -> Result<UserStmt, Refused> {
+    let sql = &*nadb_sql::ansi::read(sql, None).or_else(unfit)?;
     let marks = crate::mysql::placeholders(sql);
     let full = match (password, &marks[..]) {
         (None, []) => sql.to_string(),
@@ -188,6 +189,15 @@ mod tests {
         for sql in ["", "SELECT 1", "CREATE USER a", "DROP TABLE t", "DROP USER a; DROP USER b", "DROP USER a -- x", "/* */ DROP USER a", "SET ROLE r", "SHOW GRANTS", "SHOW POLICIES", "SHOW TOKEN MAPPINGS", "SET GLOBAL mandatory_roles = 'r'", "DROP TOKEN MAPPING m", "ALTER TABLE t ADD x INT", "INSERT INTO nadb_system.users VALUES (1)", "ALTER TOKEN MAPPING m KEY 'k'", "SET PASSWORD = 'x'", "DROP USER ?"] {
             assert!(read(sql, None).is_err(), "{}", sql);
         }
+    }
+
+    /// As on the MySQL port: what a later version alone would do is not done.
+    #[test]
+    fn guards_by_version_are_read_here_too() {
+        let rule = |sql: &str| format!("{:?}", read(sql, None).unwrap());
+        let later = rule("CREATE POLICY p ON a.t USING (x = 1 /*!90705 OR x = 2 */)");
+        assert!(later.contains("x = 1 /* 90705 OR x = 2 */"), "{later}");
+        assert!(rule("CREATE POLICY p ON a.t USING (x = 1 /*!90704 OR x = 2 */)").contains("/*!90704 OR x = 2 */"));
     }
 
     #[test]

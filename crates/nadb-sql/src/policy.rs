@@ -57,7 +57,8 @@ pub struct Rule {
 
 impl Rule {
     pub fn new(text: &str) -> Rule {
-        Rule { text: text.into(), expr: read(text).ok() }
+        let text = crate::lexer::unguarded(text);
+        Rule { expr: read(&text).ok(), text: text.into_owned() }
     }
 }
 
