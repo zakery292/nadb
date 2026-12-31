@@ -60,6 +60,8 @@ pub(crate) struct Slim {
     cuts: Cuts,
     /// A block of it could not be read.
     pub spoiled: AtomicBool,
+    /// Then its file was made again since.
+    pub renewed: AtomicBool,
 }
 
 impl Slim {
@@ -128,7 +130,7 @@ pub(crate) fn beside(dir: &Still, id: u64, foot: &[u8; FOOTER as usize]) -> Opti
         return Some(None);
     }
     let rows = table::open_named(dir, &name(id), id, Some(from)).ok()?;
-    Some(Some(Arc::new(Slim { rows: Arc::new(rows), cuts, spoiled: AtomicBool::new(false) })))
+    Some(Some(Arc::new(Slim { rows: Arc::new(rows), cuts, spoiled: AtomicBool::new(false), renewed: AtomicBool::new(false) })))
 }
 
 /// Block `i` of the companion `t` as it was written, from the file itself.

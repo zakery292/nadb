@@ -5497,11 +5497,13 @@ fn scan_bound(t: &TableDef, plan: Option<&Plan>, found: Option<&anyof::Found>, o
     let (mut lo, mut hi) = plan.map_or_else(|| (prefix(t.id, 0), prefix(t.id, 1)), |p| p.ranges[0].clone());
     let back = order.is_some_and(|o| o.0);
     let (mut size, mut ahead) = (1, 0);
+    let by = RowsBy::new(t, pick.need.as_deref(), rd);
+    let pages = if index.is_none() { by.rd() } else { rd };
     while lo < hi {
-        let (page, more) = rd.scan_page(&lo, &hi, size, back);
+        let (page, more) = pages.scan_page(&lo, &hi, size, back);
         let mut reached = false;
         let (go, values) = crate::eval::observe(&late.operands, || {
-            visit_page(t, index, &page, pick, rd, &mut ahead, &mut |pk, row| {
+            visit_page(t, index, &page, pick, by.rd(), &mut ahead, &mut |pk, row| {
                 // BETWEEN with a NULL probe never evaluates either bound.
                 reached |= !matches!(late.comparison, Expr::Between { .. }) || !row[late.column].is_null();
                 f(pk, row)
@@ -5543,7 +5545,7 @@ fn scan_bound(t: &TableDef, plan: Option<&Plan>, found: Option<&anyof::Found>, o
                         }
                         page.sort_unstable();
                         if back { page.reverse(); }
-                        visit_page(t, index, &page, pick, rd, &mut ahead, f)?;
+                        visit_page(t, index, &page, pick, by.rd(), &mut ahead, f)?;
                         return Ok(());
                     }
                 } else if let (None, None, Some(i)) = (plan, order, p.index) {
@@ -5577,11 +5579,13 @@ fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, r
     if lo >= hi {
         return Ok(());
     }
+    let by = RowsBy::new(t, pick.need.as_deref(), rd);
+    let pages = if plan.index.is_none() { by.rd() } else { rd };
     // (As long as there is more: the key of a time in the later of two equal
     // hours may be below `lo` by its bytes, and rows were left out.)
     loop {
-        let (page, more) = rd.scan_page(&lo, &hi, size, back);
-        if !visit_page(t, plan.index, &page, pick, rd, &mut ahead, f)? || !more {
+        let (page, more) = pages.scan_page(&lo, &hi, size, back);
+        if !visit_page(t, plan.index, &page, pick, by.rd(), &mut ahead, f)? || !more {
             return Ok(());
         }
         let Some((last, _)) = page.last().cloned() else { return Ok(()) };
@@ -5596,6 +5600,7 @@ fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, r
 }
 
 /// Give `f` the row of each entry (of the primary key or of an index).
+/// (`rd` reads rows only, none of an index: `RowsBy`.)
 /// `ahead`: how many rows of an index to look up in one go, more each time
 /// (0 at the start of a read): few are for nothing when `f` stops early.
 fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], pick: &Pick, rd: &dyn Reader, ahead: &mut usize, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<bool, String> {
@@ -5665,11 +5670,13 @@ fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f:
         None => (None, vec![(prefix(t.id, 0), prefix(t.id, 1))]),
     };
     let mut ahead = 0;
+    let by = RowsBy::new(t, pick.need.as_deref(), rd);
+    let pages = if index.is_none() { by.rd() } else { rd };
     for (start, end) in &ranges {
         let mut from = start.clone();
         loop {
-            let (page, more) = rd.scan_page(&from, end, PAGE.max(ahead * 4).min(WIDEST), false);
-            if !visit_page(t, index, &page, pick, rd, &mut ahead, f)? {
+            let (page, more) = pages.scan_page(&from, end, PAGE.max(ahead * 4).min(WIDEST), false);
+            if !visit_page(t, index, &page, pick, by.rd(), &mut ahead, f)? {
                 return Ok(());
             }
             match page.last() {
@@ -5690,7 +5697,7 @@ fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f:
                         true // its error is raised below, in its turn
                     })
                 };
-                pick.lend(|row| rd.visit_where(&from, end, &keep, &mut |k, v| {
+                pick.lend(|row| by.rd().visit_where(&from, end, &keep, &mut |k, v| {
                     let passes = !bad.load(Ordering::Acquire) || match pick.passes(v) {
                         Ok(p) => p,
                         Err(e) => {
@@ -6348,7 +6355,7 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
             _ => *parts = None,
         }
     };
-    if !rd.parallel(&start, &end, &work) {
+    if !RowsBy::new(&src.def, src.need.as_deref(), rd).rd().parallel(&start, &end, &work) {
         return None;
     }
     put_together(parts.into_inner().unwrap()?, charge)
@@ -7780,6 +7787,9 @@ impl Reader for Derived<'_> {
         self.base.takes()
     }
 
+    fn narrow<'b>(&'b self, table: u32, need: &[bool]) -> Option<Box<dyn Reader + 'b>> {
+        if derived_key(&table.to_be_bytes()) { None } else { self.base.narrow(table, need) }
+    }
     fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
         if derived_key(k) {
             self.rows.get(k).cloned()
@@ -10822,6 +10832,9 @@ mod tests {
     struct Mem(RefCell<BTreeMap<Vec<u8>, Vec<u8>>>);
 
     impl Reader for Mem {
+        fn narrow<'a>(&'a self, _: u32, need: &[bool]) -> Option<Box<dyn Reader + 'a>> {
+            crate::testkit::Cut::narrow(self, need)
+        }
         fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
             self.0.borrow().get(k).cloned()
         }

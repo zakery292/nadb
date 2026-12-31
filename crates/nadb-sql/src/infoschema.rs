@@ -142,6 +142,9 @@ impl Reader for InfoSchema<'_> {
     fn takes(&self) -> bool {
         self.base.takes()
     }
+    fn narrow<'b>(&'b self, table: u32, need: &[bool]) -> Option<Box<dyn Reader + 'b>> {
+        if virtual_key(&table.to_be_bytes()) { None } else { self.base.narrow(table, need) }
+    }
 
     fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
         if virtual_key(k) {

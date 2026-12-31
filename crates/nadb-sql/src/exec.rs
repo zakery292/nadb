@@ -24,6 +24,8 @@ impl Batch {
     pub const TAG: u8 = 3;
 
     pub fn put(&mut self, k: Vec<u8>, v: Vec<u8>) {
+        // (A row that lacks its long values must never become the row.)
+        assert!(!(k.get(4..6) == Some(&[0, 0]) && k[..4] != [0; 4] && crate::value::is_short(&v)), "a short row was about to be written");
         self.changes.insert(k, Some(v));
     }
     pub fn del(&mut self, k: Vec<u8>) {
@@ -1768,6 +1770,9 @@ mod tests {
         static MANY: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     }
     impl Reader for Mem {
+        fn narrow<'a>(&'a self, _: u32, need: &[bool]) -> Option<Box<dyn Reader + 'a>> {
+            crate::testkit::Cut::narrow(self, need)
+        }
         fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
             self.0.borrow().get(k).cloned()
         }

@@ -415,22 +415,28 @@ impl View {
     pub fn narrow(&self, table: u32, need: &[bool]) -> Option<View> {
         let lo = [&table.to_be_bytes()[..], &[0, 0]].concat();
         let hi = [&table.to_be_bytes()[..], &[0, 1]].concat();
-        let short = |t: &Arc<Table>| t.slim().filter(|s| s.serves(table, need)).map(|s| {
-            s.rows.whole.get_or_init(|| Arc::downgrade(t));
-            s.rows.clone()
-        });
+        let short = |t: &Table| t.slim().is_some_and(|s| s.serves(table, need));
+        let run = |v: &[Arc<Table>]| (v.partition_point(|t| t.last_key < lo), v.partition_point(|t| t.first_key < hi));
+        let levels: Vec<&[Arc<Table>]> = self.levels.iter().map(|l| {
+            let (a, b) = run(l);
+            l.get(a..b).unwrap_or(&[])
+        }).collect();
+        let l0 = || self.l0.iter().filter(|t| t.overlaps(&lo, &hi));
+        if !levels.iter().copied().flatten().chain(l0()).any(|t| short(t)) {
+            return None;
+        }
         let mut whole = Vec::new();
-        let mut run = |v: &[Arc<Table>]| -> Vec<Arc<Table>> {
-            v.iter().filter(|t| t.overlaps(&lo, &hi)).map(|t| match short(t) {
-                Some(s) => {
-                    whole.push(t.clone());
-                    s
-                }
-                None => t.clone(),
-            }).collect()
+        let mut of = |t: &Arc<Table>| match t.slim().filter(|_| short(t)) {
+            Some(s) => {
+                s.rows.whole.get_or_init(|| Arc::downgrade(t));
+                whole.push(t.clone());
+                s.rows.clone()
+            }
+            None => t.clone(),
         };
-        let (l0, levels) = (run(&self.l0), self.levels.iter().map(|l| run(l)).collect());
-        (!whole.is_empty()).then(|| View { at: self.at, mems: self.mems.clone(), l0, levels, gaps: self.gaps.clone(), _whole: whole })
+        let l0 = l0().map(&mut of).collect();
+        let levels = levels.iter().map(|l| l.iter().map(&mut of).collect()).collect();
+        Some(View { at: self.at, mems: self.mems.clone(), l0, levels, gaps: self.gaps.clone(), _whole: whole })
     }
 
     pub fn pins(&self) -> Pins {

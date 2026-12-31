@@ -1166,14 +1166,19 @@ pub const LONG: usize = 1 << 10;
 /// always has the same short form, and rows that differ, however long the
 /// value, have different ones.
 pub fn shorten(b: &[u8], cut: &mut dyn FnMut(usize)) -> Option<Vec<u8>> {
-    if b.first() != Some(&WHOLE) || b.len() < LONG {
+    if b.len() < LONG { None } else { shorten_by(b, &|_, len| len >= LONG, cut) }
+}
+
+/// ... without the values of which `long(column, length)`.
+pub(crate) fn shorten_by(b: &[u8], long: &dyn Fn(usize, usize) -> bool, cut: &mut dyn FnMut(usize)) -> Option<Vec<u8>> {
+    if b.first() != Some(&WHOLE) {
         return None;
     }
     let mut out: Option<Vec<u8>> = None;
     let mut from = 0; // up to here it is in `out`
     row_cells(b, &mut |i, v| {
         if let Raw::Text(s) | Raw::Bytes(s) = v {
-            if s.len() >= LONG {
+            if long(i, s.len()) {
                 // (Where it lies: behind its tag and its length.)
                 let at = s.as_ptr() as usize - b.as_ptr() as usize;
                 let o = out.get_or_insert_with(|| Vec::with_capacity(256));

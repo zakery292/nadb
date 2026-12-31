@@ -117,7 +117,7 @@ pub struct Table {
     pub first_key: Vec<u8>,
     pub last_key: Vec<u8>,
     /// See `slim.rs`; empty: not looked at yet; None: not worth it.
-    slim: std::sync::RwLock<Option<Option<Arc<crate::slim::Slim>>>>,
+    slim: std::sync::OnceLock<Option<Arc<crate::slim::Slim>>>,
     /// Of a companion: the table it belongs to.
     pub(crate) whole: std::sync::OnceLock<std::sync::Weak<Table>>,
 }
@@ -1031,7 +1031,7 @@ impl Table {
     #[cold]
     fn mended(&self, i: usize, e: &io::Error) -> Vec<u8> {
         let Some(b) = crate::slim::again(self, i) else { broken(self.id, i, e) };
-        if let Some(s) = self.whole.get().and_then(|w| w.upgrade()).and_then(|w| w.slim()) {
+        if let Some(s) = self.whole.get().and_then(|w| w.upgrade()).and_then(|w| w.slim().cloned()) {
             if !s.spoiled.swap(true, AtOrd::Relaxed) {
                 eprintln!("nadb-store: {} block {i}: {e}; read from {} instead, and not used any more until the next start", crate::slim::name(self.id), table_name(self.id));
             }
@@ -1039,16 +1039,20 @@ impl Table {
         b
     }
 
-    pub(crate) fn slim(&self) -> Option<Arc<crate::slim::Slim>> {
-        self.slim.read().unwrap_or_else(|p| p.into_inner()).clone().flatten()
+    pub(crate) fn slim(&self) -> Option<&Arc<crate::slim::Slim>> {
+        self.slim.get()?.as_ref()
     }
 
+    /// Is there nothing to do about its companion?
     pub(crate) fn slim_known(&self) -> bool {
-        self.slim.read().unwrap_or_else(|p| p.into_inner()).is_some()
+        self.slim.get().is_some_and(|s| s.as_ref().is_none_or(|s| !s.spoiled.load(AtOrd::Relaxed) || s.renewed.load(AtOrd::Relaxed)))
     }
 
+    /// (One that turned out to be damaged stays, with a new file for the next start.)
     pub(crate) fn set_slim(&self, s: Option<Arc<crate::slim::Slim>>) {
-        *self.slim.write().unwrap_or_else(|p| p.into_inner()) = Some(s);
+        if self.slim.set(s).is_err() {
+            self.slim().inspect(|s| s.renewed.store(true, AtOrd::Relaxed));
+        }
     }
 
     /// The first record of block `i`.
