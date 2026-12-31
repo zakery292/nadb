@@ -444,7 +444,16 @@ impl TableDef {
             columns,
             pk,
             indexes,
-            foreign_keys: ct.foreign_keys.clone(),
+            // Stored CREATE text always qualifies the target. Keep the old
+            // in-memory short form for a simple parent in the same database;
+            // a quoted dotted table must retain the boundary to its database.
+            foreign_keys: ct.foreign_keys.iter().cloned().map(|mut fk| {
+                let db = full_name.split_once('.').map_or("", |(db, _)| db);
+                if let Some(table) = fk.ref_table.strip_prefix(&format!("{}.", db)).filter(|table| !table.contains('.')) {
+                    fk.ref_table = table.to_string();
+                }
+                fk
+            }).collect(),
             checks: Vec::new(),
             comment: ct.option("COMMENT").map(String::from),
             auto_increment_start: ct.option("AUTO_INCREMENT").and_then(|v| v.parse().ok()),
@@ -659,6 +668,9 @@ pub fn count_range(t: &TableDef) -> (Vec<u8>, Vec<u8>) {
 #[derive(Default, Clone)]
 pub struct Catalog {
     pub tables: Arc<BTreeMap<String, Arc<TableDef>>>,
+    /// Old tables whose database name contains a dot collide with a quoted
+    /// dotted table in the database before it. Never expose or overwrite them.
+    pub blocked_names: Arc<std::collections::BTreeSet<String>>,
     /// The CREATE TABLE each table was made with (SHOW CREATE TABLE).
     pub create_sql: Arc<BTreeMap<String, String>>,
     pub views: Arc<BTreeMap<String, Arc<crate::views::View>>>,
@@ -700,7 +712,13 @@ impl Catalog {
                     return Err(format!("catalog entry for {} is corrupt", name));
                 }
                 let id = u32::from_be_bytes(v[..4].try_into().unwrap());
-                let sql = String::from_utf8_lossy(&v[4..]);
+                let raw = String::from_utf8_lossy(&v[4..]);
+                if name.matches('.').count() > 1 && !stored_in_first_database(&raw, &name) {
+                    Arc::make_mut(&mut cat.blocked_names).insert(name);
+                    continue;
+                }
+                let db = name.split_once('.').map_or("", |(db, _)| db);
+                let sql = crate::ddl::qualify_refs(&raw, db, true).map_err(|e| format!("catalog entry for {}: {}", name, e))?;
                 let parsed = crate::parse_script(&sql).map_err(|e| format!("catalog entry for {}: {}", name, e))?;
                 let Some(Stmt::CreateTable(ct)) = parsed.into_iter().next().map(|p| p.stmt) else {
                     return Err(format!("catalog entry for {} is not a CREATE TABLE", name));
@@ -716,7 +734,9 @@ impl Catalog {
                 _ => break,
             }
         }
-        cat.views = Arc::new(crate::views::load(rd)?);
+        // A view key has no recorded database/name boundary either. Refuse
+        // ambiguous old keys before decoding their definition.
+        cat.views = Arc::new(crate::views::load(rd, Arc::make_mut(&mut cat.blocked_names))?);
         cat.acl = Arc::new(crate::acl::Acl::load(rd, &cat)?);
         Ok(cat)
     }
@@ -731,5 +751,28 @@ impl Catalog {
     /// Every table, temporary ones too.
     pub fn all(&self) -> impl Iterator<Item = &Arc<TableDef>> {
         self.temporary.values().chain(self.tables.values())
+    }
+}
+
+/// A flat catalog key cannot distinguish `m`.`n.t` from `m.n`.`t`.
+/// Only load a multi-dot key when its stored CREATE proves the former.
+fn stored_in_first_database(sql: &str, key: &str) -> bool {
+    use crate::lexer::Tok;
+    let Some((db, table)) = key.split_once('.') else { return false };
+    let Ok(toks) = crate::lexer::tokenize(sql) else { return false };
+    let Some(mut i) = toks.iter().position(|t| matches!(&t.tok, Tok::Word(w) if w.eq_ignore_ascii_case("TABLE"))) else { return false };
+    i += 1;
+    if matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("IF")) {
+        i += 3; // IF NOT EXISTS
+    }
+    let ident = |i: usize| match toks.get(i).map(|t| &t.tok) {
+        Some(Tok::Word(w) | Tok::Quoted(w)) => Some(w.as_str()),
+        _ => None,
+    };
+    let Some(first) = ident(i) else { return false };
+    if matches!(toks.get(i + 1).map(|t| &t.tok), Some(Tok::Sym("."))) {
+        first == db && ident(i + 2) == Some(table)
+    } else {
+        first == table
     }
 }

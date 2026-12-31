@@ -82,7 +82,8 @@ impl Db {
         // (A seed of its own for each statement, as the server gives: the
         // hidden ids of rows without a primary key come from it.)
         self.seed.set(self.seed.get() + 2);
-        let (mut b, o) = execute(&Db::stmt(sql), sql, &cat, self, &mut Ctx::new(NOW, 40 + self.seed.get()), s)?;
+        let stmt = crate::parse_in(sql, &s.database).map_err(|e| e.to_string())?.remove(0).stmt;
+        let (mut b, o) = execute(&stmt, sql, &cat, self, &mut Ctx::new(NOW, 40 + self.seed.get()), s)?;
         crate::acl::mark(&mut b, &cat.acl);
         self.apply(&Batch::decode(&b.encode()).unwrap()); // through the log format
         Ok(o)
@@ -105,7 +106,8 @@ impl Db {
         self.ask(sql, &self.s)
     }
     pub fn ask(&self, sql: &str, s: &Session) -> String {
-        let r = match Db::stmt(sql) {
+        let stmt = crate::parse_in(sql, &s.database).unwrap_or_else(|e| panic!("{}: {}", sql, e)).remove(0).stmt;
+        let r = match stmt {
             Stmt::Select(sel) => crate::query::select(&sel, &self.cat_of(s), self, &mut Ctx::new(NOW, 42), s),
             Stmt::Show(sh) => crate::query::show_stmt(&sh, &self.cat_of(s), self, s),
             other => panic!("not a query: {:?}", other),
@@ -171,7 +173,150 @@ mod dotted_table_tests {
         assert!(db.err("INSERT INTO child VALUES (2, 2)").contains("foreign key"));
         let cat = db.cat();
         let sql = crate::describe::create_table(&cat, cat.get("app.child").unwrap());
-        assert!(sql.contains("REFERENCES `app`.`archive.users`"), "{sql}");
+        assert!(sql.contains("REFERENCES `archive.users`"), "{sql}");
+    }
+
+    #[test]
+    fn indexed_child_of_quoted_dotted_parent_survives_catalog_reload_and_alter() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `a.b` (id INT PRIMARY KEY, v INT)");
+        db.ok("CREATE TABLE c1 (id INT PRIMARY KEY, p INT, KEY kp(p), CONSTRAINT f1 FOREIGN KEY (p) REFERENCES `a.b` (id) ON DELETE CASCADE ON UPDATE CASCADE)");
+        db.ok("INSERT INTO `a.b` VALUES (1, 1)");
+        db.ok("INSERT INTO c1 VALUES (1, 1)");
+        db.ok("ALTER TABLE c1 ADD w INT");
+        db.ok("UPDATE `a.b` SET id=2 WHERE id=1");
+        assert_eq!(db.q("SELECT p FROM c1"), "2");
+        let shown = db.q("SHOW CREATE TABLE c1");
+        assert!(shown.contains("REFERENCES `a.b`"), "{shown}");
+        assert!(!shown.contains("REFERENCES `app`"), "{shown}");
+        assert_eq!(db.q("SELECT REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA='app' AND TABLE_NAME='c1' AND CONSTRAINT_NAME='f1'"), "app|a.b");
+        db.ok("DELETE FROM `a.b` WHERE id=2");
+        assert_eq!(db.q("SELECT COUNT(*) FROM c1"), "0");
+    }
+
+    #[test]
+    fn legacy_013_reference_keeps_its_database_and_cascades() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `archive`.`users` (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE `archive`.`posts` (id INT PRIMARY KEY, p INT, KEY kp(p), CONSTRAINT fk FOREIGN KEY(p) REFERENCES `archive`.`users`(id) ON DELETE CASCADE)");
+        let key = crate::catalog::catalog_table_key("archive.posts");
+        let mut entry = db.get(&key).unwrap();
+        entry.truncate(4);
+        entry.extend_from_slice(b"CREATE TABLE `posts` (id INT PRIMARY KEY, p INT, KEY kp(p), CONSTRAINT fk FOREIGN KEY(p) REFERENCES `archive.users`(id) ON DELETE CASCADE)");
+        db.put(key, entry);
+        let cat = db.cat();
+        assert!(cat.create_sql["archive.posts"].contains("REFERENCES `archive`.`users`"));
+        db.ok("INSERT INTO `archive`.`users` VALUES (1)");
+        db.ok("INSERT INTO `archive`.`posts` VALUES (1,1)");
+        db.ok("DELETE FROM `archive`.`users` WHERE id=1");
+        assert_eq!(db.q("SELECT COUNT(*) FROM `archive`.`posts`"), "0");
+    }
+
+    #[test]
+    fn self_and_cross_database_references_keep_their_boundaries() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `a.b` (id INT PRIMARY KEY, p INT, KEY kp(p), FOREIGN KEY(p) REFERENCES `a.b`(id) ON DELETE CASCADE)");
+        db.ok("INSERT INTO `a.b` VALUES (1,NULL), (2,1)");
+        db.ok("DELETE FROM `a.b` WHERE id=1");
+        assert_eq!(db.q("SELECT COUNT(*) FROM `a.b`"), "0");
+        db.ok("CREATE TABLE `other`.`p.q` (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE child2 (id INT PRIMARY KEY, p INT, KEY kp(p), FOREIGN KEY(p) REFERENCES `other`.`p.q`(id) ON DELETE CASCADE)");
+        db.ok("INSERT INTO `other`.`p.q` VALUES (1)");
+        db.ok("INSERT INTO child2 VALUES (1,1)");
+        assert!(db.q("SHOW CREATE TABLE child2").contains("REFERENCES `other`.`p.q`"));
+        db.ok("DELETE FROM `other`.`p.q` WHERE id=1");
+        assert_eq!(db.q("SELECT COUNT(*) FROM child2"), "0");
+    }
+
+    #[test]
+    fn alter_add_foreign_key_to_a_quoted_dotted_parent_is_persisted() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `a.b` (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE c3 (id INT PRIMARY KEY, p INT, KEY kp(p))");
+        db.ok("ALTER TABLE c3 ADD CONSTRAINT f3 FOREIGN KEY(p) REFERENCES `a.b`(id) ON DELETE CASCADE");
+        assert!(db.cat().create_sql["app.c3"].contains("REFERENCES `app`.`a.b`"));
+        db.ok("INSERT INTO `a.b` VALUES (1)");
+        db.ok("INSERT INTO c3 VALUES (1,1)");
+        db.ok("DELETE FROM `a.b` WHERE id=1");
+        assert_eq!(db.q("SELECT COUNT(*) FROM c3"), "0");
+    }
+
+    #[test]
+    fn shown_definitions_of_dotted_tables_load_in_another_database() {
+        let source = Db::new();
+        source.ok("CREATE TABLE `a.p` (id INT PRIMARY KEY)");
+        source.ok("CREATE TABLE child (id INT PRIMARY KEY, p INT, KEY kp(p), FOREIGN KEY(p) REFERENCES `a.p`(id) ON DELETE CASCADE)");
+        let cat = source.cat();
+        let parent = crate::describe::create_table(&cat, cat.get("app.a.p").unwrap());
+        let child = crate::describe::create_table(&cat, cat.get("app.child").unwrap());
+        assert!(child.contains("REFERENCES `a.p`"), "{child}");
+        let mut target = Db::new();
+        target.s.database = "r2".into();
+        target.ok(&parent);
+        target.ok(&child);
+        target.ok("INSERT INTO `a.p` VALUES (1)");
+        target.ok("INSERT INTO child VALUES (1,1)");
+        target.ok("DELETE FROM `a.p` WHERE id=1");
+        assert_eq!(target.q("SELECT COUNT(*) FROM child"), "0");
+    }
+
+    #[test]
+    fn rename_of_dotted_parent_rewrites_the_stored_target() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `a.p` (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE child4 (id INT PRIMARY KEY, p INT, KEY kp(p), FOREIGN KEY(p) REFERENCES `a.p`(id) ON DELETE CASCADE)");
+        db.ok("RENAME TABLE `a.p` TO `a.q`");
+        assert!(db.cat().create_sql["app.child4"].contains("REFERENCES `app`.`a.q`"));
+        db.ok("INSERT INTO `a.q` VALUES (1)");
+        db.ok("INSERT INTO child4 VALUES (1,1)");
+        db.ok("DELETE FROM `a.q` WHERE id=1");
+        assert_eq!(db.q("SELECT COUNT(*) FROM child4"), "0");
+    }
+
+    #[test]
+    fn a_parent_in_a_database_differing_only_by_case_keeps_its_qualifier() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `App`.`parent` (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE child5 (id INT PRIMARY KEY, p INT, KEY kp(p), FOREIGN KEY(p) REFERENCES `App`.`parent`(id))");
+        let shown = db.q("SHOW CREATE TABLE child5");
+        assert!(shown.contains("REFERENCES `App`.`parent`"), "{shown}");
+    }
+
+    #[test]
+    fn legacy_dotted_database_cannot_be_reached_or_overwritten_from_another_database() {
+        let db = Db::new();
+        let mut entry = 1u32.to_be_bytes().to_vec();
+        entry.extend_from_slice(b"CREATE TABLE `t` (id INT PRIMARY KEY)");
+        db.put(crate::catalog::catalog_table_key("m.n.t"), entry);
+        let cat = db.cat();
+        assert!(cat.blocked_names.contains("m.n.t"));
+        assert!(cat.get("m.n.t").is_none());
+        let mut s = db.s.clone();
+        s.database = "m".into();
+        assert!(db.ask("SELECT * FROM `n.t`", &s).starts_with("ERR"));
+        assert!(db.run_as("INSERT INTO `n.t` VALUES (1)", &s).is_err());
+        assert!(db.run_as("DROP TABLE `n.t`", &s).is_err());
+        assert!(db.run_as("CREATE TABLE `n.t` (id INT PRIMARY KEY)", &s).is_err());
+        let mut rights = s.clone();
+        rights.access = Some(std::sync::Arc::new(crate::acl::Access { grants: vec![("m".into(), "*".into(), vec!["SELECT".into()])], ..Default::default() }));
+        assert!(db.ask("SELECT * FROM `n.t`", &rights).starts_with("ERR"));
+        db.run_as("DROP DATABASE m", &s).unwrap();
+        assert!(crate::parse_in("USE `m.n`", "m").is_err());
+        assert!(crate::parse_in("SELECT * FROM `m.n`.`t`", "m").is_err());
+        assert!(crate::parse_in("SHOW TABLES FROM `m.n`", "m").is_err());
+        assert!(crate::parse_in("SHOW INDEX FROM t FROM `m.n`", "m").is_err());
+        assert!(db.get(&crate::catalog::catalog_table_key("m.n.t")).is_some());
+        db.put(crate::views::view_key("m.n.v"), vec![0]);
+        assert!(db.cat().blocked_names.contains("m.n.v"));
+        assert!(db.run_as("CREATE VIEW `n.v` AS SELECT 1 AS x", &s).is_err());
+        let clean = Db::new();
+        let mut m = clean.s.clone();
+        m.database = "m".into();
+        clean.run_as("CREATE TABLE `n.t` (id INT PRIMARY KEY)", &m).unwrap();
+        let mut dotted_db = clean.s.clone();
+        dotted_db.database = "m.n".into();
+        assert!(clean.ask("SELECT * FROM t", &dotted_db).starts_with("ERR database names"));
+        assert!(clean.run_as("INSERT INTO t VALUES (1)", &dotted_db).is_err());
     }
 
     #[test]

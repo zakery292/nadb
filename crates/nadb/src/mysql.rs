@@ -2712,6 +2712,9 @@ impl Conn {
 
     /// May it make this database its own? Any right in it will do.
     fn may_use(&mut self, db: &str) -> Result<(), (u16, String)> {
+        if db.contains('.') {
+            return Err((1105, "database names containing a dot are not supported".into()));
+        }
         if self.open_login {
             return Ok(());
         }
@@ -3735,6 +3738,10 @@ impl Conn {
                 // (ALTER TABLE t DISABLE | ENABLE KEYS: around the rows of
                 // every table in a mysqldump file.)
                 if matches!(w, "LOCK" | "UNLOCK" | "SAVEPOINT" | "RELEASE" | "FLUSH") || (w == "ALTER" && (crate::restore::harmless(w, sql) || as_it_is(sql))) || (w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA")) {
+                    if w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA") && nadb_sql::lexer::tokenize(sql).ok().is_some_and(|t| t.iter().any(|t| matches!(&t.tok, nadb_sql::lexer::Tok::Quoted(n) if n.contains('.')))) {
+                        self.err(1105, "HY000", "database names containing a dot are not supported");
+                        return false;
+                    }
                     // Databases exist as soon as a table names them; locks
                     // and savepoints have nothing to hold without transactions.
                     self.ok((w == "CREATE").into(), 0, more, "");

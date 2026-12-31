@@ -965,7 +965,16 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
             _ => false,
         };
     }
-    w.apply_all(&a.actions, &exprs, &old)?;
+    let db = name.split_once('.').map_or("", |(db, _)| db);
+    let mut actions = a.actions.clone();
+    for action in &mut actions {
+        if let AlterAction::Add(def) = action {
+            for fk in &mut def.foreign_keys {
+                fk.ref_table = crate::ddl::ref_target(&fk.ref_table, db);
+            }
+        }
+    }
+    w.apply_all(&actions, &exprs, &old)?;
     w.fk_indexes(&before_fks, &had)?;
     w.name_checks();
     let sql = w.sql();

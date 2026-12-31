@@ -65,7 +65,14 @@ struct Content {
 impl Content {
     fn create(&mut self, ct: &nadb_sql::ast::CreateTable, name: &str) {
         // (With the index that is added for a foreign key without one.)
-        match nadb_sql::exec::as_made(ct, 0, name) {
+        let mut ct = ct.clone();
+        let db = name.split_once('.').map_or("", |(db, _)| db);
+        for fk in &mut ct.foreign_keys {
+            if let Some(table) = fk.ref_table.strip_prefix('\u{2}') {
+                fk.ref_table = format!("{}.{}", db, table);
+            }
+        }
+        match nadb_sql::exec::as_made(&ct, 0, name) {
             Ok((t, _)) => {
                 self.shape = Some(t.shape());
                 self.stamps = t.columns.iter().any(|c| c.stamp);
@@ -340,7 +347,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
             Stmt::CreateView(v) => vec![v.name.as_str()],
             _ => Vec::new(),
         };
-        if let Some(q) = named.iter().find(|n| n.contains('.')) {
+        if let Some(q) = named.iter().find(|n| names_other_database(n)) {
             stats.unsupported.push(format!("statement names a database itself ({}): restore loads into --db only", q));
             other_errors.push(format!("statement names table {} with its database; restore loads into --db, not applied", q));
             continue;
@@ -369,20 +376,20 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
                 (None, 0)
             }
             Stmt::DropView { names, .. } => {
-                names.iter().for_each(|n| drops.entry(n.clone()).or_insert((line, Vec::new())).1.push("VIEW"));
+                names.iter().for_each(|n| drops.entry(restore_name(n).to_string()).or_insert((line, Vec::new())).1.push("VIEW"));
                 continue;
             }
-            Stmt::CreateTable(ct) => (Some(ct.name.clone()), 0),
-            Stmt::Insert(i) => (Some(i.table.clone()), i.rows.len() as u64),
+            Stmt::CreateTable(ct) => (Some(restore_name(&ct.name).to_string()), 0),
+            Stmt::Insert(i) => (Some(restore_name(&i.table).to_string()), i.rows.len() as u64),
             Stmt::DropTable { names, .. } => {
                 // mysqldump drops each table before creating it; a drop after
                 // the CREATE would leave a final state the report cannot check.
-                if let Some(n) = names.iter().find(|n| tally.contains_key(n.rsplit('.').next().unwrap_or(n))) {
+                if let Some(n) = names.iter().find(|n| tally.contains_key(restore_name(n))) {
                     stats.unsupported.push(format!("DROP TABLE {} after its CREATE: the final state cannot be checked", n));
                     other_errors.push(format!("the dump drops table {} after creating it: not supported, not applied", n));
                     continue;
                 }
-                names.iter().for_each(|n| drops.entry(n.clone()).or_insert((line, Vec::new())).1.push("TABLE"));
+                names.iter().for_each(|n| drops.entry(restore_name(n).to_string()).or_insert((line, Vec::new())).1.push("TABLE"));
                 continue;
             }
         };
@@ -418,9 +425,9 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
         let made = match &parsed {
             Stmt::CreateTable(c) => {
                 keys.extend(looks(c));
-                Some(&c.name)
+                Some(restore_name(&c.name))
             }
-            Stmt::CreateView(v) => Some(&v.name),
+            Stmt::CreateView(v) => Some(v.name.as_str()),
             _ => None,
         };
         // The file's DROP goes with its CREATE, as one change: the old table
@@ -924,6 +931,14 @@ fn quoted_table(name: &str) -> String {
     name.strip_prefix('\u{2}').map_or_else(|| nadb_sql::ddl::quoted(name), quoted)
 }
 
+fn restore_name(name: &str) -> &str {
+    name.strip_prefix('\u{2}').unwrap_or(name)
+}
+
+fn names_other_database(name: &str) -> bool {
+    name.contains('.') && !name.starts_with('\u{2}')
+}
+
 /// Its foreign keys, and the CHECKs that are not enforced (another is, on
 /// every row).
 fn looks(ct: &nadb_sql::ast::CreateTable) -> Vec<Look> {
@@ -933,13 +948,13 @@ fn looks(ct: &nadb_sql::ast::CreateTable) -> Vec<Look> {
         let own = and(k.columns.iter().map(|c| format!("c.{} IS NOT NULL", quoted(c))).collect());
         let same = and(k.columns.iter().zip(&k.ref_columns).map(|(c, p)| format!("p.{} = c.{}", quoted(p), quoted(c))).collect());
         Look {
-            table: ct.name.clone(),
+            table: restore_name(&ct.name).to_string(),
             what: format!("foreign key {}({}): no such row in {}", k.name.as_ref().map(|n| format!("{} ", n)).unwrap_or_default(), k.columns.join(", "), k.ref_table),
             count: format!("SELECT COUNT(*) FROM {} c WHERE {} AND NOT EXISTS (SELECT 1 FROM {} p WHERE {})", t, own, quoted_table(&k.ref_table), same),
             foreign: true,
         }
     });
-    let checks = ct.checks.iter().filter(|c| !c.enforced).map(|c| Look { table: ct.name.clone(), what: format!("CHECK {}, not enforced: {}", c.name.clone().unwrap_or_default(), c.src), count: format!("SELECT COUNT(*) FROM {} WHERE NOT ({})", t, c.src), foreign: false });
+    let checks = ct.checks.iter().filter(|c| !c.enforced).map(|c| Look { table: restore_name(&ct.name).to_string(), what: format!("CHECK {}, not enforced: {}", c.name.clone().unwrap_or_default(), c.src), count: format!("SELECT COUNT(*) FROM {} WHERE NOT ({})", t, c.src), foreign: false });
     keys.chain(checks).collect()
 }
 
@@ -1668,6 +1683,22 @@ mod retry_tests {
         assert_eq!(quoted_table("users"), "`users`");
         assert_eq!(quoted_table("\u{2}archive.users"), "`archive.users`");
         assert_eq!(quoted_table("app.archive.users"), "`app`.`archive.users`");
+        assert!(!super::names_other_database("\u{2}archive.users"));
+        assert!(super::names_other_database("app.archive.users"));
+        assert_eq!(super::restore_name("\u{2}archive.users"), "archive.users");
+    }
+
+    #[test]
+    fn a_dumped_dotted_table_and_its_foreign_key_have_a_checkable_shape() {
+        let Stmt::CreateTable(ct) = nadb_sql::parse_script("CREATE TABLE `a.b` (id INT PRIMARY KEY, p INT, KEY kp(p), FOREIGN KEY(p) REFERENCES `a.b`(id))").unwrap().remove(0).stmt else { panic!() };
+        assert_eq!(super::restore_name(&ct.name), "a.b");
+        let mut content = super::Content::default();
+        content.create(&ct, "restored.a.b");
+        assert!(content.broken.is_none(), "{:?}", content.broken);
+        assert!(content.shape.is_some());
+        let looks = super::looks(&ct);
+        assert_eq!(looks[0].table, "a.b");
+        assert!(looks[0].count.contains("`a.b`"));
     }
 
     fn table(ddl: &str) -> TableTally {
