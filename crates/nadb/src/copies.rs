@@ -128,8 +128,9 @@ impl Copies {
         }
         let half = self.limit / 2;
         if let Some(one) = &mut self.one {
-            // (Between the two it stays as it was said.)
-            one.own = now - self.theirs.at < half && (one.own || now - self.ours.at >= half);
+            // Who has more on disk decides, not who answers: if the other one goes
+            // away too, its disk is still the one that has the data.
+            one.own = v.others.iter().any(|o| o.1 > v.flushed) && (one.own || now - self.ours.at >= half);
         }
         let Mark { at, upto, .. } = self.theirs;
         if v.others.iter().any(|o| o.1 >= upto && o.2 > at) {
@@ -163,14 +164,15 @@ impl Copies {
     fn says(&self, now: Micros, v: &View) -> Option<String> {
         let One { since, earlier, own } = self.one?;
         let me = v.me;
+        // (When a lead begins, all count as heard: that is no answer.)
+        let away = |heard: Micros| heard <= self.began || now.saturating_sub(heard) > 1_000_000;
         let how: Vec<String> = v.others.iter().map(|(id, _, heard)| {
-            // (0: it came without files, and has confirmed nothing since. When
-            // a lead begins, all count as heard: that is no answer.)
-            let away = *heard <= self.began || now.saturating_sub(*heard) > 1_000_000;
-            format!("node {id} {}", if *heard == 0 { "has no data yet" } else if away { "is away" } else { "answers, but does not have everything on disk yet" })
+            // (0: it came without files, and has confirmed nothing since.)
+            format!("node {id} {}", if *heard == 0 { "has no data yet" } else if away(*heard) { "is away" } else { "answers, but does not have everything on disk yet" })
         }).collect();
         let names = crate::waiting::nodes(&v.others.iter().map(|o| o.0).collect::<Vec<_>>());
         let (how, holds, todo) = match v.others.iter().max_by_key(|o| o.1) {
+            Some(o) if own && away(o.2) => (format!("the disk of node {me}, which leads, does not keep up, and node {} is away", o.0), o.0, format!("Bring node {} back as it is, look at the disk of node {me}", o.0)),
             Some(o) if own => (format!("the disk of node {me}, which leads, does not keep up"), o.0, format!("Look at the disk of node {me}")),
             _ => (how.join(", "), me, format!("Bring {names} back")),
         };
@@ -397,8 +399,16 @@ mod tests {
         };
         hang(&mut g);
         assert!(g.said.len() == 1 && g.said[0].contains("the disk of node 0, which leads, does not keep up. If the disk of node 1 dies now") && g.said[0].ends_with("do not switch off or empty node 1"), "{:?}", g.said);
-        g.run(3, |_| Some(5));
-        assert!(g.json().contains("the disk of node 0"), "still the same case: {}", g.json());
+        // Now node 1 goes away too. Its disk is the only one with the data.
+        for i in 0..800 {
+            g.now += S / 100;
+            g.said.extend(g.c.look(g.now, UNIX + g.now / S, &g.v));
+            assert!(g.json().contains("do not switch off or empty node 1"), "{i}: {}", g.json());
+        }
+        assert!(g.said.len() == 1 && g.json().contains("does not keep up, and node 1 is away. If the disk of node 1 dies now"), "{}", g.json());
+        // Our disk has caught up and node 1 is still away: now it is ours.
+        g.run(3, |_| None);
+        assert!(g.json().contains("node 1 is away. If the disk of node 0 dies now"), "{}", g.json());
         assert_eq!(g.run(9, |_| Some(5)), 1);
         // Two others have it: two copies without ours.
         g.v.others.push((3, 0, 0));
