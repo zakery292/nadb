@@ -160,6 +160,17 @@ function watch() {
   }
   const versions = document.getElementById('versions');
   const versionNote = document.getElementById('version-note');
+  const warnings = document.getElementById('warnings');
+  let seenWarnings = '';
+  function noteWarnings() {
+    const messages = cluster.report?.warnings ?? (cluster.nodes.some(n => n.up)
+      ? ['Warnings are not known. Check nadb status on a machine in the cluster.'] : []);
+    const key = JSON.stringify(messages);
+    if (key === seenWarnings) return;
+    seenWarnings = key;
+    warnings.hidden = !messages.length;
+    warnings.querySelector('ul').replaceChildren(...messages.map(text => el('li', { text })));
+  }
   const diskNote = document.getElementById('disk-note');
   /** Which disks are nearly full; a node that went down with one probably stopped for that. */
   function noteDisks(low) {
@@ -205,9 +216,11 @@ function watch() {
       line = parts.join(', ');
     }
     notePage(s.why);
-    noteDisks(s.low);
+    noteWarnings();
+    // Keep the last disk reading if a nearly full node stops answering.
+    noteDisks(s.low.filter(n => !cluster.report || !n.up));
     noteUpdates();
-    const word = s.why ? 'Not known' : s.unread ? 'Partly seen' : STATE_WORD[s.state];
+    const word = s.why ? 'Not known' : s.unread || (!cluster.report && s.up && s.pk) ? 'Partly seen' : STATE_WORD[s.state];
     health.querySelector('.state-word').textContent = word;
     healthText.textContent = line;
     const known = new Set(cluster.nodes.filter(n => n.up && n.status.version).map(n => n.status.version));

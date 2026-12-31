@@ -592,6 +592,11 @@ out makes the browser forget its own.
   if you open the console by a DNS name that is not in `--cluster`: the other
   nodes refuse that page otherwise.
 
+#### Cluster warnings
+
+`GET /api/cluster` needs a logged-in account. The server asks only its configured members
+for STATUS and returns the warnings of `nadb status`. It does not acknowledge a warning.
+
 #### Which statements read most
 
 `GET /api/statements` (monitoring/README.md) names tables of any database, so it

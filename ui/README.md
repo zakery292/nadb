@@ -67,6 +67,10 @@ or `no-update-check = true` in the settings file. An offline check fails silentl
   down and coming back, role and term changes, the Peacekeeper changing and how long
   the election took. The page works all of this out from the polls, so it only knows
   what happened while it was open.
+- **Cluster warnings** come first. One logged-in node asks the configured members for
+  their status and uses the same warnings as `nadb status`, including those from nodes
+  without an HTTP port. The page cannot say Healthy while any warning is present or when
+  no node can supply this check. `votes in` shows the remaining wait after a restart.
 - **Optimising existing files** appears on Cluster during work after an upgrade. Each
   node reports the step, progress by bytes, file counts and estimated time remaining.
   After a minute without progress the page suggests where to look. Failures stay visible

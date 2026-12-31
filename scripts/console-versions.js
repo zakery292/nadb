@@ -11,7 +11,7 @@ async function check(browser) {
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   const nodes = ['0.1.3', '0.1.4', undefined].map((version, node) => ({
-    ok: true, node, version, kind: node === 2 ? 'witness' : 'data',
+    ok: true, cluster_checks: true, node, version, kind: node === 2 ? 'witness' : 'data',
     role: ['peacekeeper', 'follower', 'witness'][node], term: 5, leader: 0,
     last: 4260, flushed: 4260, commit: 4260, applied: 4260, tables: 0,
     table_bytes: 0, mem_bytes: 0, checkpoint: 0, horizon: 0, steps: [],
@@ -25,10 +25,12 @@ async function check(browser) {
       user: 'operator', token: 'fixture', until: Date.now() + 60000, base: origins[0], origins,
     });
   }, origins);
+  const report = { ok: true, warnings: [] };
   await page.route('**/*', route => {
     const { origin, pathname } = new URL(route.request().url());
     const i = origins.indexOf(origin);
     if (i < 0) { errors.push('unexpected request ' + origin); return route.abort(); }
+    if (pathname === '/api/cluster') return route.fulfill({ json: report });
     if (pathname === '/api/status') return route.fulfill({
       json: nodes[i], headers: { 'Access-Control-Allow-Origin': '*' },
     });
@@ -99,6 +101,26 @@ async function check(browser) {
   assert(!(await panel.innerText()).includes('3 min left'));
   nodes[0].steps = [{ ...work, over: true }];
   await panel.waitFor({ state: 'hidden', timeout: 3000 });
+  report.warnings = ['Only one copy of new data. Keep node 0 running.',
+    'The cluster went on after a majority crashed. Check the log.',
+    'Node 1: votes in 2.3 s, started 1 s ago', 'Node 1: disk nearly full.',
+    'Node 0: index for faster reads stands still. Check the disk.'];
+  const warnings = page.locator('#warnings');
+  await warnings.waitFor({ timeout: 3000 });
+  assert.deepEqual(await warnings.locator('li').allTextContents(), report.warnings);
+  const state = page.locator('.state-word');
+  assert.equal(await state.innerText(), 'Degraded');
+  assert(await warnings.evaluate(w => w === document.querySelector('main').firstElementChild));
+  await screens('warnings');
+  report.warnings = ['<b>disk</b>'];
+  await warnings.getByText('<b>disk</b>').waitFor({ timeout: 3000 });
+  assert.equal(await warnings.locator('b').count(), 0);
+  report.warnings = [];
+  await warnings.waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await state.innerText(), 'Healthy');
+  report.ok = false;
+  await warnings.waitFor({ timeout: 3000 });
+  assert.notEqual(await state.innerText(), 'Healthy');
   assert.deepEqual(errors, []);
 }
 

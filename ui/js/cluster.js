@@ -1,7 +1,7 @@
 // Polls every node's /api/status and keeps a client-side picture of the
 // cluster: per-node state, the write-rate history and an event log.
 import { SCHEME, bytes, getJson, reachable, shortAddr } from './util.js';
-import { logOut, stranger } from './login.js';
+import { logOut, stranger, tokenFor } from './login.js';
 
 const POLL_MS = 1000;
 const TIMEOUT_MS = 1500;
@@ -39,6 +39,7 @@ export class Cluster {
       lastSeen: null,
       samples: [],      // per-node health readings, oldest first (see sample())
     }));
+    this.report = null;
     this.round = 0;
   }
 
@@ -69,6 +70,11 @@ export class Cluster {
     results.forEach((r, i) => this.absorb(nodes[i], r, now));
     await this.follow(now);
     if (nodes !== this.nodes) return this.emit(); // the list was changed: asked again next round
+    // Only a node the login named can supply the cluster-wide reading.
+    const source = nodes.find(n => n.up && n.status.cluster_checks && tokenFor(n.base));
+    const report = source && await getJson(source.base + '/api/cluster', 3000);
+    if (nodes !== this.nodes) return;
+    this.report = report?.ok && Array.isArray(report.warnings) ? report : null;
     this.derive(now);
     this.emit();
   }
@@ -256,6 +262,7 @@ export class Cluster {
     else if (up === 0) state = 'bad';
     else if (!pkNode && !unread) state = 'bad';
     else if (up < total || this.nodes.some((n) => n.up && (n.status.role === 'recovering' || n.low))) state = 'warn';
+    else if (!this.report || this.report.warnings.length) state = 'warn';
     else state = 'good';
     const why = up ? null : ['refused', 'unsure'].find((w) => this.nodes.some((n) => n.why === w)) || null;
     const low = this.nodes.filter((n) => n.low);

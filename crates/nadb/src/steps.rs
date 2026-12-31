@@ -95,6 +95,10 @@ const STILL_MS: u64 = 60_000;
 /// older nadb.
 pub fn read(status: &str) -> Option<Vec<Shown>> {
     let j = crate::mysql::parse_json(status)?;
+    from_json(&j)
+}
+
+pub(crate) fn from_json(j: &J) -> Option<Vec<Shown>> {
     let Some(J::Arr(list)) = j.get("steps") else { return None };
     let text = |x: &J, k: &str| x.get(k).and_then(J::str).map(str::to_string);
     let n = |x: &J, k: &str| x.get(k).map_or(0, J::u64);
@@ -131,7 +135,7 @@ impl Shown {
     }
 
     /// Why it does not go on as it should, if so.
-    fn trouble(&self) -> Option<String> {
+    pub(crate) fn trouble(&self) -> Option<String> {
         match &self.failed {
             Some(e) => Some(format!("could not be done: {e}{}", if self.errors > 1 { format!(". ({} errors in all: the log of the node has each)", self.errors) } else { String::new() })),
             None if !self.over && self.still_ms > STILL_MS => Some(format!("stands still for {}: the disk does not answer a read or a write. Look at the log of the node and at the disk", time(self.still_ms / 1000))),
