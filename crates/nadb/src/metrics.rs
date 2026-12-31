@@ -165,7 +165,7 @@ pub fn page(status: &J, (open, busy): (usize, usize)) -> String {
         ("flushed", "nadb_log_flushed", "gauge", "Newest log entry on this node's disk."),
         ("commit", "nadb_log_commit", "gauge", "Newest log entry known to be committed."),
         ("applied", "nadb_log_applied", "gauge", "Newest log entry in this node's tables."),
-        ("one_copy", "nadb_one_copy", "gauge", "1 while new data has one copy and should have two: another data node is away or lacks data for 5 s or longer. Only on the node that leads, once it knows."),
+        ("one_copy", "nadb_one_copy", "gauge", "1 while new data has been on the disk of only one data node for 5 s or longer and should be on two: one is away, behind, or its disk hangs. 0: on two, or one data node by design. Only on the node that leads, and not there while that node does not know."),
         ("tables", "nadb_tables", "gauge", "Tables."),
         ("table_bytes", "nadb_table_bytes", "gauge", "Bytes of table files."),
         ("mem_bytes", "nadb_memtable_bytes", "gauge", "Bytes of rows not yet in a table file."),
@@ -257,7 +257,7 @@ pub fn page(status: &J, (open, busy): (usize, usize)) -> String {
     ] {
         p.one(name, kind, help, Some(&v.load(Relaxed).to_string()));
     }
-    p.head("nadb_writes_confirmed_one_copy_total", "counter", "Writes confirmed when one data node had them and two should, by level. Under load many are normal: the second copy is then milliseconds late. It is missing while nadb_one_copy is 1. Not counted: fast, which waits for no copy, and groups with one data node.");
+    p.head("nadb_writes_confirmed_one_copy_total", "counter", "Writes confirmed when one data node had them and two should, by level: at default in memory, at instant on disk. Some are normal, the second copy is then milliseconds late. Not all writes of the time in which nadb_one_copy is 1: that one looks at disks only. Not counted: fast, which waits for no copy, and groups with one data node.");
     for (level, n) in ["default", "instant"].iter().zip(&ONE_COPY) {
         let _ = writeln!(p.0, "nadb_writes_confirmed_one_copy_total{{level=\"{level}\"}} {}", n.load(Relaxed));
     }
