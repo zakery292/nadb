@@ -32,7 +32,7 @@ use nadb_sql::access::Denied;
 use nadb_sql::ast::Stmt;
 use nadb_sql::catalog::{Catalog, Reader};
 use nadb_sql::eval::Ctx;
-use crate::overlay::{Overlay, OverlayReader, Recent, Watched};
+use crate::overlay::{Overlay, OverlayReader, ReadRanges, Recent, Watched};
 use nadb_sql::session::Isolation;
 use crate::rowlocks::Locks;
 use nadb_sql::exec::{self, Batch, Session};
@@ -1897,7 +1897,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let _cpu = nadb_store::cpu::Share::join();
                             let vr = ViewReader(view);
                             let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| log.changed(&vr))).unwrap_or(Some("the check of what this transaction read failed; it was rolled back, try it again"));
-                            let seen = log.ranges();
+                            let seen = ReadRanges { rows: log.ranges(), ..Default::default() };
                             let _ = back.send(Ev::Wrote { seq, done: (found.map_or(Ok(Default::default()), |why| Err(why.to_string())), log, seen) });
                         });
                         if let Err(e) = started {
@@ -2025,7 +2025,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let tx_log = std::cell::RefCell::new(TxLog::default());
                 let empty_batch = Batch::default();
                 let note = notes_reads(&r, &txs);
-                let mut seen = crate::rowlocks::Ranges::default();
+                let mut seen = ReadRanges::default();
                 // A panic in a statement fails that statement, not the loop
                 // (review of 56dc6bc: an overflow in SUBSTRING killed a thread).
                 let trial = r.back.is_none() && matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) && !looked(true, || nadb_sql::query::is_point_write(&r.stmt, cat, &session));
@@ -2162,7 +2162,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                         want = Locks::default(); // the rows it was given
                     }
                     if r.tx.is_none() || r.skip.is_some() {
-                        want.read(&seen, locks_exclusive(&r.stmt));
+                        want.read(&seen.rows, locks_exclusive(&r.stmt));
+                        want.read(&seen.zones, false);
                     }
                 }
                 // A table being copied takes no writes: a row written now would
@@ -4536,7 +4537,7 @@ fn tables_json(c: &Catalog) -> String {
 
 /// A write statement being executed in slices on the Peacekeeper.
 /// What an UPDATE or DELETE does, and what it read.
-type Written = (Result<(Batch, exec::Outcome, Option<String>), String>, TxLog, crate::rowlocks::Ranges);
+type Written = (Result<(Batch, exec::Outcome, Option<String>), String>, TxLog, ReadRanges);
 
 struct Running {
     db: String,
@@ -4620,8 +4621,8 @@ fn wanted(r: &Running, log: &TxLog) -> Locks {
     let mut want = Locks::default();
     r.batch.changes.keys().for_each(|k| want.key(k, true));
     let exclusive = locks_exclusive(&r.stmt);
-    log.gets.keys().for_each(|k| want.key(k, exclusive));
-    log.scans.iter().for_each(|((from, _, _), (_, to, _))| want.add(from, to, exclusive));
+    log.gets.iter().for_each(|(k, (_, zone))| want.key(k, exclusive && !zone));
+    log.scans.iter().for_each(|((from, _, _), (_, to, _, zone))| want.add(from, to, exclusive && !zone));
     want
 }
 
@@ -4636,7 +4637,7 @@ fn carry_out(st: &Stmt, text: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
 
 /// `carry_out` of a SELECT ... SKIP LOCKED, and the rows it was given (which
 /// `noted` then has read, for COMMIT).
-fn pass_over<T>(skip: &crate::skip::Skip, plain: &dyn Reader, noted: &dyn Reader, run: impl FnOnce(&dyn Reader) -> T) -> (T, crate::rowlocks::Ranges) {
+fn pass_over<T>(skip: &crate::skip::Skip, plain: &dyn Reader, noted: &dyn Reader, run: impl FnOnce(&dyn Reader) -> T) -> (T, ReadRanges) {
     let rd = crate::skip::SkipReader { skip, plain, noted, took: Default::default() };
     let res = run(&rd);
     let mut took = crate::rowlocks::Ranges::default();
@@ -4644,7 +4645,7 @@ fn pass_over<T>(skip: &crate::skip::Skip, plain: &dyn Reader, noted: &dyn Reader
         noted.get(&k);
         took.note(&k, &[k.as_slice(), &[0]].concat());
     }
-    (res, took)
+    (res, ReadRanges { rows: took, ..Default::default() })
 }
 
 const TX_LOST: &str = "{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\"the transaction is no longer open (the Peacekeeper changed, it was idle for 10 minutes, or it never began); it was rolled back\"}";
@@ -5200,10 +5201,12 @@ pub(crate) struct TxLog {
     /// Key -> hash of the value read (None: absent). Once per key (review
     /// of e51ef46: every repeated read kept a full copy of a 4 MiB row, 166
     /// reads OOM'd a 768 MiB leader).
-    gets: HashMap<Vec<u8>, Option<u64>>,
+    /// The last bool here and in scans is true only for reads made solely
+    /// to resolve a zone. It matters until the statement takes its locks.
+    gets: HashMap<Vec<u8>, (Option<u64>, bool)>,
     /// (start, end, limit) -> hash of the page read.
     /// ... and where that page ended.
-    scans: HashMap<(Vec<u8>, Vec<u8>, usize), (u64, Vec<u8>, usize)>,
+    scans: HashMap<(Vec<u8>, Vec<u8>, usize), (u64, Vec<u8>, usize, bool)>,
     /// Two reads of one key or page saw different contents: COMMIT fails.
     stale: bool,
     /// Bytes the log holds (charged to the open-transaction budget).
@@ -5233,10 +5236,10 @@ impl TxLog {
     fn absorb(&mut self, o: TxLog) {
         self.stale |= o.stale;
         self.read += o.read;
-        for (k, v) in o.gets {
+        for (k, (v, _)) in o.gets {
             self.note_get(k, v);
         }
-        for ((st, e, l), (h, to, bytes)) in o.scans {
+        for ((st, e, l), (h, to, bytes, _)) in o.scans {
             self.note_scan(st, e, l, h, to, bytes);
         }
     }
@@ -5256,13 +5259,13 @@ impl TxLog {
     fn ranges(&self) -> crate::rowlocks::Ranges {
         let mut all = crate::rowlocks::Ranges::default();
         self.gets.keys().for_each(|k| all.note(k, &[k.as_slice(), &[0]].concat()));
-        self.scans.iter().for_each(|((from, ..), (_, to, _))| all.note(from, to));
+        self.scans.iter().for_each(|((from, ..), (_, to, ..))| all.note(from, to));
         all
     }
 
     /// Is any of it no longer so?
     fn changed(&self, now: &dyn Reader) -> Option<&'static str> {
-        if self.gets.iter().any(|(k, v)| now.get(k).map(|x| value_hash(&x)) != *v) {
+        if self.gets.iter().any(|(k, (v, _))| now.get(k).map(|x| value_hash(&x)) != *v) {
             return Some("a row this transaction read was changed by another transaction that committed first; it was rolled back, try it again");
         }
         // Long ones without a copy: COMMIT copied all that was read again, and
@@ -5279,18 +5282,21 @@ impl TxLog {
             });
             h.0
         };
-        if self.scans.iter().any(|((s, e, limit), (h, _, bytes))| again(s, e, *limit, *bytes) != *h) {
+        if self.scans.iter().any(|((s, e, limit), (h, _, bytes, _))| again(s, e, *limit, *bytes) != *h) {
             return Some("rows this transaction scanned were changed by another transaction that committed first; it was rolled back, try it again");
         }
         None
     }
 
     fn note_get(&mut self, k: Vec<u8>, v: Option<u64>) {
-        match self.gets.get(&k) {
-            Some(old) => self.stale |= *old != v,
+        match self.gets.get_mut(&k) {
+            Some((old, zone)) => {
+                self.stale |= *old != v;
+                *zone &= nadb_sql::tz::looking_up();
+            }
             None => {
                 self.bytes += k.len() + 64;
-                self.gets.insert(k, v);
+                self.gets.insert(k, (v, nadb_sql::tz::looking_up()));
                 self.check_size();
             }
         }
@@ -5298,11 +5304,14 @@ impl TxLog {
 
     fn note_scan(&mut self, st: Vec<u8>, e: Vec<u8>, l: usize, h: u64, to: Vec<u8>, bytes: usize) {
         let key = (st, e, l);
-        match self.scans.get(&key) {
-            Some(old) => self.stale |= old.0 != h,
+        match self.scans.get_mut(&key) {
+            Some((old, _, _, zone)) => {
+                self.stale |= *old != h;
+                *zone &= nadb_sql::tz::looking_up();
+            }
             None => {
                 self.bytes += key.0.len() + key.1.len() + to.len() + 104;
-                self.scans.insert(key, (h, to, bytes));
+                self.scans.insert(key, (h, to, bytes, nadb_sql::tz::looking_up()));
                 self.check_size();
             }
         }
