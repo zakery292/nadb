@@ -1074,7 +1074,7 @@ pub fn type_name(kind: &Kind) -> String {
 
 /// Row bytes: version, column count, then (column number, tag, payload) per non-null column.
 pub fn row_encode(vals: &[Value]) -> Vec<u8> {
-    let mut o = vec![1u8];
+    let mut o = vec![WHOLE];
     let present: Vec<(usize, &Value)> = vals.iter().enumerate().filter(|(_, v)| !v.is_null()).collect();
     o.extend_from_slice(&(present.len() as u16).to_le_bytes());
     for (i, v) in present {
@@ -1127,7 +1127,14 @@ pub enum Raw<'a> {
     Float(f64),
     Text(&'a [u8]),
     Bytes(&'a [u8]),
+    /// A long value left out of a short row (`shorten`): it is there, and is
+    /// not NULL, but what it is only the whole row says.
+    Cut,
 }
+
+/// What a short row says when it is asked for a value it does not hold. Never
+/// NULL: that would be a wrong answer.
+pub const CUT: &str = "a long value was read from the short form of its row";
 
 impl Raw<'_> {
     pub fn value(self) -> Result<Value, String> {
@@ -1139,8 +1146,65 @@ impl Raw<'_> {
             Raw::Float(x) => Value::Float(x),
             Raw::Text(s) => Value::Text(std::str::from_utf8(s).map_err(|_| "corrupt row".to_string())?.to_string()),
             Raw::Bytes(b) => Value::Bytes(b.to_vec()),
+            Raw::Cut => return Err(CUT.into()),
         })
     }
+}
+
+/// The first byte of a row as `row_encode` writes it, and of a short one.
+const WHOLE: u8 = 1;
+const SHORT: u8 = 2;
+/// The tag of a value that was cut: then its own tag, its length (u32) and
+/// the hash of its bytes.
+const CUT_TAG: u8 = 8;
+/// From this length on a value is left out of a short row.
+pub const LONG: usize = 1 << 10;
+
+/// Tells two values apart, eight bytes at a time.
+fn long_hash(b: &[u8]) -> u64 {
+    let step = |h: u64, w: u64| (h ^ w).wrapping_mul(0x9e37_79b1_85eb_ca87).rotate_left(29);
+    let mut words = b.chunks_exact(8);
+    let mut h = (&mut words).fold(b.len() as u64, |h, w| step(h, u64::from_le_bytes(w.try_into().unwrap())));
+    h = words.remainder().iter().fold(h, |h, x| step(h, u64::from(*x)));
+    crate::canon::mix(h)
+}
+
+/// A row without its long values, and `cut` is told their columns. None:
+/// there are none (or it is no whole row), it stays as it is. The same row
+/// always has the same short form, and rows that differ, however long the
+/// value, have different ones.
+pub fn shorten(b: &[u8], cut: &mut dyn FnMut(usize)) -> Option<Vec<u8>> {
+    if b.first() != Some(&WHOLE) || b.len() < LONG {
+        return None;
+    }
+    let mut out: Option<Vec<u8>> = None;
+    let mut from = 0; // up to here it is in `out`
+    row_cells(b, &mut |i, v| {
+        if let Raw::Text(s) | Raw::Bytes(s) = v {
+            if s.len() >= LONG {
+                // (Where it lies: behind its tag and its length.)
+                let at = s.as_ptr() as usize - b.as_ptr() as usize;
+                let o = out.get_or_insert_with(|| Vec::with_capacity(256));
+                o.extend_from_slice(&b[from..at - 5]);
+                o.push(CUT_TAG);
+                o.extend_from_slice(&b[at - 5..at]);
+                o.extend_from_slice(&long_hash(s).to_le_bytes());
+                from = at + s.len();
+                cut(i);
+            }
+        }
+        Ok(true)
+    })
+    .ok()?;
+    let mut o = out?;
+    o.extend_from_slice(&b[from..]);
+    o[0] = SHORT;
+    Some(o)
+}
+
+/// Is it a short one? Those are read, never written as a table's row.
+pub fn is_short(b: &[u8]) -> bool {
+    b.first() == Some(&SHORT)
 }
 
 /// Show `f` each non-NULL column of an encoded row (columns ascending, as
@@ -1148,7 +1212,7 @@ impl Raw<'_> {
 #[inline]
 pub fn row_cells<'a>(b: &'a [u8], f: &mut impl FnMut(usize, Raw<'a>) -> Result<bool, String>) -> Result<(), String> {
     let bad = || "corrupt row".to_string();
-    if b.first() != Some(&1) || b.len() < 3 {
+    if !matches!(b.first(), Some(&(WHOLE | SHORT))) || b.len() < 3 {
         return Err(bad());
     }
     fn take<'a, const N: usize>(b: &mut &'a [u8]) -> Result<[u8; N], String> {
@@ -1156,7 +1220,7 @@ pub fn row_cells<'a>(b: &'a [u8], f: &mut impl FnMut(usize, Raw<'a>) -> Result<b
         *b = rest;
         Ok(*x)
     }
-    let n = u16::from_le_bytes([b[1], b[2]]);
+    let (n, short) = (u16::from_le_bytes([b[1], b[2]]), is_short(b));
     let mut b = &b[3..];
     for _ in 0..n {
         let i = u16::from_le_bytes(take(&mut b)?) as usize;
@@ -1182,6 +1246,10 @@ pub fn row_cells<'a>(b: &'a [u8], f: &mut impl FnMut(usize, Raw<'a>) -> Result<b
                 let (s, rest) = b.split_at(l);
                 b = rest;
                 if t == 5 { Raw::Text(s) } else { Raw::Bytes(s) }
+            }
+            CUT_TAG if short => {
+                take::<13>(&mut b)?;
+                Raw::Cut
             }
             _ => return Err(bad()),
         };
@@ -1284,6 +1352,47 @@ mod tests {
         let e = Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Exact { pad: true }, members: Some(Members { set: false, names: vec!["info".into(), "warning".into()] }), cs: crate::value::Charset::Full, fixed: false };
         assert_eq!(Value::Text("WARNING".into()).coerce(&e).unwrap(), Value::Text("warning".into()));
         assert!(Value::Text("nope".into()).coerce(&e).is_err());
+    }
+
+    #[test]
+    fn a_short_row_has_all_but_its_long_values() {
+        let long = |c: char, n: usize| Value::Text(c.to_string().repeat(n));
+        let row = |body: Value| vec![Value::Int(7), body, Value::Text("title".into()), Value::Null, Value::Bytes(vec![9; LONG]), Value::Dec(12345, 2)];
+        let whole = row_encode(&row(long('x', 70_000)));
+        let mut cut = Vec::new();
+        let short = shorten(&whole, &mut |c| cut.push(c)).unwrap();
+        assert!(cut == [1, 4] && short.len() < 120 && is_short(&short) && !is_short(&whole), "{cut:?}, {} bytes", short.len());
+        // What it has reads as in the whole row, between and behind them too.
+        let need = [true, false, true, true, false, true];
+        let read = |b: &[u8], need: Option<&[bool]>| {
+            let mut v = Vec::new();
+            row_decode_into(b, 6, need, &mut v).map(|()| v)
+        };
+        assert_eq!(read(&short, Some(&need)).unwrap(), read(&whole, Some(&need)).unwrap());
+        // What it has not is an error, in any way of reading; never a NULL.
+        assert_eq!(read(&short, None).unwrap_err(), CUT);
+        assert_eq!(row_decode(&short, 6).unwrap_err(), CUT);
+        assert_eq!(read(&short, Some(&[false, false, false, false, true, false])).unwrap_err(), CUT);
+        // The length decides, to the byte.
+        assert!(shorten(&row_encode(&[long('x', LONG - 1), long('y', LONG - 1)]), &mut |_| panic!()).is_none());
+        assert!(shorten(&row_encode(&[long('x', LONG)]), &mut |_| ()).is_some());
+        // Neither a short row nor anything else is made shorter.
+        assert!(shorten(&short, &mut |_| ()).is_none() && shorten(&[7; 5000], &mut |_| ()).is_none() && shorten(&[], &mut |_| ()).is_none());
+        // Rows that differ only within a long value, or in its kind, differ.
+        let of = |v: Value| shorten(&row_encode(&row(v)), &mut |_| ()).unwrap();
+        let mut other = "x".repeat(70_000);
+        for at in [0, 35_001, 69_999] {
+            other.replace_range(at..at + 1, "y");
+            assert_ne!(of(Value::Text(other.clone())), short);
+            other.replace_range(at..at + 1, "x");
+        }
+        assert_eq!(of(Value::Text(other)), short);
+        assert_ne!(of(Value::Bytes(vec![b'x'; 70_000])), short);
+        assert_ne!(of(long('x', 70_001)), short);
+        // A cut value in a row that says it is whole is damage.
+        let mut odd = short.clone();
+        odd[0] = WHOLE;
+        assert_eq!(row_decode(&odd, 6).unwrap_err(), "corrupt row");
     }
 
     #[test]
