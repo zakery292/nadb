@@ -7,6 +7,19 @@ use std::borrow::Cow;
 /// `||` that joins texts, to the lexer. (As long as `||`: places stay.)
 const JOINS: &[u8] = b"|\x01";
 
+/// Behind a word that is not as it was sent, in a CREATE TRIGGER: a comment
+/// with the word as hex, since the body is kept and shown as it was written.
+const SENT: &str = "/*\u{1}";
+
+/// The word that `after`, what follows its token, says was sent, and how long
+/// that comment is.
+pub(crate) fn sent(after: &str) -> Option<(String, usize)> {
+    let hex = after.strip_prefix(SENT)?.split_once("*/")?.0;
+    let byte = |i: usize| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok();
+    let word = (0..hex.len().div_ceil(2)).map(byte).collect::<Option<Vec<u8>>>()?;
+    Some((String::from_utf8(word).ok()?, SENT.len() + hex.len() + 2))
+}
+
 /// `sql` under `mode`; or what of it is not supported.
 pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String> {
     let has = |n: &str| mode.is_some_and(|m| m.split(',').any(|w| w == n));
@@ -15,10 +28,18 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
         return Ok(sql.into());
     }
     // (What is written for || cannot be the user's.)
-    if sql.contains("|\u{1}") && nadb_sql::lexer::tokenize(sql).is_ok_and(|t| t.iter().any(|t| sql[t.start..t.end] == *"|\u{1}")) {
+    if sql.contains("|\u{1}") && crate::lexer::tokenize(sql).is_ok_and(|t| t.iter().any(|t| sql[t.start..t.end] == *"|\u{1}")) {
         return Err("a character 1 after | is no operator".into());
     }
     let b = sql.as_bytes();
+    let trigger = crate::parser::trigger::begins(sql);
+    let tell = |out: &mut Vec<u8>, word: &[u8]| {
+        if trigger {
+            out.extend(SENT.bytes());
+            word.iter().for_each(|b| out.extend(format!("{b:02x}").bytes()));
+            out.extend(b"*/");
+        }
+    };
     let (mut out, mut i, mut joined) = (Vec::with_capacity(b.len()), 0, false);
     let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'@' | b'.') || c >= 0x80;
     let mut words: Vec<String> = Vec::new(); // the first two
@@ -49,6 +70,7 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
                 }
                 out.push(b'`');
                 i += 1;
+                tell(&mut out, &b[from..i]);
             }
             q @ (b'\'' | b'"' | b'`') => {
                 i += 1;
@@ -66,6 +88,11 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
                 i += 2 + b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len() - i - 2, |n| n + 2);
                 out.extend(&b[from..i]);
             }
+            // (Its number is no word of the statement.)
+            b'/' if b[i..].starts_with(b"/*!") => {
+                i += 3 + b[i + 3..].iter().take_while(|c| c.is_ascii_digit()).count();
+                out.extend(&b[from..i]);
+            }
             b'|' if pipes && b.get(i + 1) == Some(&b'|') => {
                 out.extend(JOINS);
                 (i, joined) = (i + 2, true);
@@ -78,7 +105,12 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
                 if words.len() < 2 {
                     words.push(String::from_utf8_lossy(w).to_ascii_uppercase());
                 }
-                out.extend(if real && w.eq_ignore_ascii_case(b"REAL") { b"FLOAT" } else { w });
+                if real && w.eq_ignore_ascii_case(b"REAL") {
+                    out.extend(b"FLOAT");
+                    tell(&mut out, w);
+                } else {
+                    out.extend(w);
+                }
             }
             c => {
                 out.push(c);
@@ -87,7 +119,7 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
         }
     }
     let first = words.first().map_or("", |w| w.as_str());
-    if joined && matches!(first, "CREATE" | "ALTER") {
+    if joined && !trigger && matches!(first, "CREATE" | "ALTER") {
         return Err(format!("|| for CONCAT() in {} is not supported yet: write CONCAT()", first));
     }
     if quotes && first == "SHOW" && words.get(1).is_some_and(|w| w == "CREATE") {
@@ -112,7 +144,9 @@ mod tests {
         ] {
             assert_eq!(r(sql).as_deref(), Ok(want), "{}", sql);
         }
-        for sql in ["CREATE VIEW v AS SELECT 'a' || 'b'", "SHOW CREATE TABLE t", "SELECT \"a"] {
+        // (Only of a trigger is it kept as it was written, however its CREATE stands there.)
+        assert!(r("/*!50003 CREATE*/ /*!50003 TRIGGER p BEFORE INSERT ON m FOR EACH ROW SET NEW.v = NEW.v || 'q' */").is_ok());
+        for sql in ["CREATE VIEW v AS SELECT 'a' || 'b'", "/*!50001 CREATE ALGORITHM=UNDEFINED */ /*!50001 VIEW v AS SELECT 'a' || 'b' */", "/*!50003 SHOW CREATE TABLE t */", "SHOW CREATE TABLE t", "SELECT \"a"] {
             assert!(r(sql).is_err(), "{}", sql);
         }
         assert_eq!(read("SELECT \"a\" || 1", Some("ONLY_FULL_GROUP_BY")).unwrap(), "SELECT \"a\" || 1");

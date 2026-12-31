@@ -1,7 +1,8 @@
 // Cluster screen: node table with a log ruler per node, the Peacekeeper's
 // peer progress, a write-rate graph and the event log.
-import { el, svg, bytes, num, clock, duration } from './util.js';
-import { WHY } from './cluster.js';
+import { el, sendJson, svg, bytes, num, clock, duration } from './util.js';
+import { tokenFor } from './login.js';
+import { WHY, versionParts, older } from './cluster.js';
 import { mountHealth, openIt } from './health.js';
 
 const ROLE_TEXT = {
@@ -14,7 +15,7 @@ export function mountOverview(root, cluster) {
   const nodesTable = el('table', { class: 'nodes' },
     el('caption', { class: 'sr-only', text: 'Nodes in the cluster' }),
     el('thead', {}, el('tr', {},
-      th('Node'), th('Role'), th('Term', 'num'),
+      th('Node'), th('Version'), th('Role'), th('Term', 'num'),
       th('Log', 'ruler', 'Shaded: applied. Bar end: last entry received. Tick: flushed to disk. Dashed line: commit.'),
       th('Last', 'num'), th('Flushed', 'num'), th('Commit', 'num'), th('Applied', 'num'),
       th('Behind', 'num', 'Peacekeeper last index minus this node\'s applied index'),
@@ -36,13 +37,61 @@ export function mountOverview(root, cluster) {
   const eventsList = el('ol', { class: 'events', attrs: { reversed: true } });
   const live = el('p', { class: 'sr-only', attrs: { 'aria-live': 'polite' } });
 
+  const check = el('button', { type: 'button', text: 'Check for updates' });
+  const answer = el('div', { id: 'update-note', attrs: { role: 'status' } });
+  const updates = el('section', { class: 'panel updates', hidden: true, attrs: { 'aria-label': 'Updates' } },
+    el('div', {}, check, el('div', { class: 'muted small', text: 'Asks github.com. Nothing about your data is sent.' })), answer);
+  const list = new Intl.ListFormat('en-GB');
+  check.addEventListener('click', async () => {
+    if (check.disabled || updates.hidden) return;
+    check.disabled = true;
+    cluster.latest = null;
+    answer.textContent = 'Checking…';
+    const result = await sendJson(location.origin + '/api/updates', {}, 10000);
+    check.disabled = false;
+    const { version, url } = result;
+    const parts = versionParts(version);
+    const tag = typeof url === 'string' && url.match(/^https:\/\/github\.com\/[\w-]+\/nadb\/releases\/tag\/v([\w.-]+)$/);
+    if (!result.ok || !parts || !tag || tag[1] !== version) {
+      answer.textContent = 'Could not reach github.com. Check this node’s internet connection and try again.';
+      return;
+    }
+    const latest = { version, url, parts };
+    const groups = new Map();
+    const live = cluster.nodes.filter(n => n.up).map(n => n.status);
+    for (const { version, node } of live.sort((a, b) => a.node - b.node)) {
+      const parts = versionParts(version);
+      if (!parts || !older(parts, latest.parts)) continue;
+      if (!groups.has(version)) groups.set(version, new Set());
+      groups.get(version).add(String(node));
+    }
+    const running = [...groups].map(([version, nodes]) => nodes.size === 1
+      ? 'Node ' + list.format(nodes) + ' runs ' + version + '.'
+      : 'Nodes ' + list.format(nodes) + ' run ' + version + '.').join(' ');
+    if (!running) {
+      answer.textContent = live.some(n => versionParts(n.version)) ? 'You have the newest version.' : 'Latest release is nadb ' + version + '. Your version is not known.';
+      return;
+    }
+    cluster.latest = latest;
+    answer.replaceChildren(el('strong', { text: 'nadb ' + version + ' is available. ' }), running, ' ',
+      el('a', { text: 'Release notes', href: url, target: '_blank', rel: 'noopener noreferrer' }),
+      ' · Run ', el('code', { text: 'nadb upgrade' }), ' on one machine at a time.');
+  });
+
+  const plan = el('div');
+  const checklist = el('details', { class: 'panel checklist' },
+    el('summary', { text: 'Upgrade checklist' }), plan);
+  const steps = el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-steps' } });
   const healthSection = el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-health' } });
   mountHealth(healthSection, cluster);
 
   root.append(
+    steps,
+    updates,
+    checklist,
     el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-nodes' } },
       el('h2', { id: 'h-nodes', text: 'Nodes' }),
-      el('div', { class: 'scroll-x' }, nodesTable)),
+      el('div', { class: 'scroll-x', tabIndex: 0, attrs: { role: 'region', 'aria-labelledby': 'h-nodes' } }, nodesTable)),
     healthSection,
     el('div', { class: 'split' },
       el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-activity' } },
@@ -69,6 +118,10 @@ export function mountOverview(root, cluster) {
     const lowCandidates = up.map((n) => n.status.applied);
     const lo = Math.max(0, Math.min(hi - 24, ...lowCandidates) - 2);
     const commit = pk ? pk.commit : (up.length ? Math.max(...up.map((n) => n.status.commit)) : null);
+
+    showSteps(steps, cluster.nodes);
+    updates.hidden = !cluster.nodes.some(n => n.up && n.base === location.origin && n.status.check_updates && tokenFor(n.base));
+    showChecklist(plan, cluster.report?.upgrade);
 
     // Nodes.
     nodesBody.replaceChildren(...cluster.nodes.map((n) => nodeRow(n, pk, lo, hi, commit)));
@@ -121,6 +174,82 @@ export function mountOverview(root, cluster) {
   render();
 }
 
+function showChecklist(plan, upgrade) {
+  const nodes = upgrade?.nodes;
+  if (!Array.isArray(nodes) || !nodes.length) {
+    plan.replaceChildren(el('p', { text: 'Upgrade order not known. Check with nadb upgrade --check on a machine in the cluster.' }));
+    return;
+  }
+  const target = upgrade.target ? 'nadb ' + upgrade.target : 'the next upgrade';
+  const first = nodes.find(n => n.ready === true);
+  const heading = !upgrade.target ? 'No newer version is known.' : first ? 'Ready to upgrade. Start with node ' + first.node + '.'
+    : nodes.every(n => n.state === 'done') ? 'All nodes are up to date.' : 'The upgrade must wait.';
+  function instruction(n) {
+    if (n.ready === true && !upgrade.target) return el('div', { text: 'First in the order.' });
+    if (n.ready === true) {
+      return el('div', {}, el('strong', { text: 'Now' }), ' · On this machine run ', el('code', { text: 'sudo nadb upgrade' }));
+    }
+    const label = n.state === 'wait' ? 'Wait' : n.state === 'done' ? 'Done' : 'No';
+    const text = String(n.reason || 'Reason not known.');
+    const sentence = text[0].toUpperCase() + text.slice(1) + (/[.!?]$/.test(text) ? '' : '.');
+    return el('div', {}, el('strong', { text: label, class: label === 'No' ? 'error' : '' }), ' · ', sentence);
+  }
+  plan.replaceChildren(
+    el('p', {}, el('strong', { text: heading }), ' Order for ' + target + '. Check again after each node.'),
+    el('ol', {}, nodes.map(n => el('li', {},
+      el('strong', { text: 'Node ' + n.node + ' · ' + (ROLE_TEXT[n.role] || 'Role not known') }),
+      instruction(n)))),
+    el('p', { class: 'small muted' }, 'The service, files and free space on the machine are checked when you run ', el('code', { text: 'nadb upgrade' }), '.'));
+}
+
+// Match nadb status (steps.rs). A finished step disappears unless it failed.
+function showSteps(section, nodes) {
+  const items = [], unknown = [];
+  for (const n of nodes) {
+    const s = n.status;
+    if (!n.up || !Array.isArray(s.steps)) {
+      if (s) unknown.push('Node ' + s.node);
+      continue;
+    }
+    for (const step of s.steps) {
+      if (!step || (step.over && !step.failed)) continue;
+      const name = 'Node ' + s.node + ' · ' + (step.name || 'Step not known');
+      const total = step.of_bytes || step.of_files;
+      const done = step.of_bytes ? step.bytes : step.files;
+      const percent = total ? Math.min(99, Math.floor(100 * done / total)) : null;
+      const detail = [];
+      if (step.of_files) detail.push(num(step.files) + ' of ' + num(step.of_files) + ' files');
+      if (step.of_bytes) detail.push(bytes(step.bytes) + ' of ' + bytes(step.of_bytes));
+      const stalled = !step.over && step.still_ms > 60000;
+      if (!step.over) detail.push(stalled || step.left_s == null ? 'Time left not known' : 'About ' + timeLeft(step.left_s) + ' left');
+      items.push(el('article', { class: 'step' },
+        el('h3', { text: name }),
+        el('div', { class: 'step-bar' },
+          el('progress', { attrs: { max: 100, value: percent, 'aria-label': name } }),
+          el('strong', { text: percent == null ? 'not known' : percent + '%' })),
+        el('p', { class: 'muted small', text: detail.join(' · ') }),
+        step.failed && el('p', { class: 'error', text: 'Some work failed. ' + step.failed +
+          (step.errors > 1 ? ' See the node log for all ' + num(step.errors) + ' errors.' : '') }),
+        stalled && el('p', { class: 'lagging', text: 'No progress for ' + duration(step.still_ms) +
+          '. The disk may be slow to respond. Check the disk and the node log.' })));
+    }
+  }
+  section.hidden = !items.length;
+  if (!items.length) return;
+  section.replaceChildren(
+    el('h2', { id: 'h-steps', text: 'Optimising existing files' }),
+    el('p', { text: 'You can keep using the database while nadb reads files from the previous version.' }),
+    el('div', { class: 'step-grid' }, items));
+  if (unknown.length) section.append(el('p', { class: 'muted small', text: unknown.join(', ') + ' · Progress not known' }));
+}
+
+function timeLeft(seconds) {
+  if (seconds < 90) return Math.max(1, seconds) + ' s';
+  if (seconds < 5400) return Math.round(seconds / 60) + ' min';
+  if (seconds < 172800) return Math.round(seconds / 3600) + ' h';
+  return Math.round(seconds / 86400) + ' days';
+}
+
 const MARK = { good: '▲', bad: '▼', warn: '◆', info: '•' };
 
 function th(text, cls, title) {
@@ -136,6 +265,7 @@ function nodeRow(n, pk, lo, hi, commit) {
     const last = s ? ` Last seen as node ${s.node}, ${s.role}, term ${s.term}.` : '';
     return el('tr', { class: n.up === null ? 'node pending' : n.why === 'down' ? 'node down' : 'node' },
       el('th', { attrs: { scope: 'row' } }, s ? `Node ${s.node}` : '—', el('span', { class: 'addr', text: n.label })),
+      td('not known', 'version'),
       el('td', {}, el('span', { class: 'role ' + (n.up === null ? 'pending' : n.why === 'down' ? 'down' : 'candidate'), text: label })),
       el('td', { attrs: { colspan: 12 }, class: 'muted' }, n.up === false ? [`${n.error}${since}.${last}`, openIt(n)] : ''));
   }
@@ -143,6 +273,7 @@ function nodeRow(n, pk, lo, hi, commit) {
   const behind = pk ? pk.last - s.applied : null;
   return el('tr', { class: 'node' + (isPk ? ' keeper' : '') + (s.kind === 'witness' ? ' witness' : '') },
     el('th', { attrs: { scope: 'row' } }, `Node ${s.node}`, el('span', { class: 'addr', text: n.label })),
+    td(s.version || 'not known', 'version'),
     el('td', {}, el('span', { class: 'role ' + s.role, text: ROLE_TEXT[s.role] || s.role }),
       el('span', { class: 'kind', text: s.kind === 'witness' ? 'witness, no data' : 'data' })),
     td(num(s.term), 'num'),

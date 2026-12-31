@@ -109,6 +109,9 @@ know of no program that sends one, other databases differ more, and to match MyS
   `CONNECTION_ID()`): "a trigger asks who writes, and that was not said". Nothing is written. It is gone when all nodes are upgraded.
 - **A trigger's write is refused (1442) if a foreign key would carry it back to the row that is being updated:** a BEFORE UPDATE trigger of a child that
   deletes or renumbers its parent, with `ON DELETE CASCADE | SET NULL` or `ON UPDATE CASCADE`. MySQL takes it. Do it in an AFTER UPDATE trigger.
+- **`SHOW TRIGGERS` and `information_schema.TRIGGERS` show a trigger's body as it was written.** MySQL shows `'it''s'` in it as `'it's'`, which is no
+  SQL any more. `SHOW CREATE TRIGGER`, which mysqldump reads, is the same on both.
+- **A `SIGNAL` text of more than 128 characters is cut, outside STRICT, without MySQL's warning 1647** in `SHOW WARNINGS`. The error itself is the same.
 - **An upsert that a trigger brings back to the row as it was counts 1 row, in MySQL 2.** The row is the same.
 - **A column's default that asks for `CONNECTION_ID()` or `USER()`** (`c INT DEFAULT (CONNECTION_ID())`) gets 0 or `root@%`, with a trigger or without.
   Give the value in the statement. Older than triggers. Found 31 December 2026.
@@ -189,6 +192,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Upgrading
 
+- In the upgrade test on the minimal Ubuntu image, `dpkg --verify nadb` reported a missing `/usr/share/doc/nadb/NOTICE` but exited successfully. The package includes the file.
 - **Since 0.1.4 new database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.
   Existing databases work as in 0.1.3 and share table names with the database before the dot, so `` `m.n`.`t` `` and `` `m`.`n.t` `` name the same table.
   During the upgrade, quote both parts separately when writing to these tables, since a new node reads `` `n.t` `` as one table name in the current database.
@@ -222,7 +226,12 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 - **ALTER ADD FULLTEXT could silently make a BTREE.** Rebuild those explicitly using `DROP INDEX f, ADD FULLTEXT f(body)` in one ALTER after upgrading all data nodes ([doc 19](19-fulltext.md)).
 
-- **`CREATE TRIGGER` was refused.** Triggers run now, but for `SIGNAL`, `FOLLOWS` and `PRECEDES`; `nadb restore` does not make those of a dump yet
+- A string function such as `REPLACE` could run a node out of memory by expanding a small input. Results over `max_allowed_packet` (64 MiB) now give NULL and warning 1301.
+
+- **A view with `||` in `sql_mode` `PIPES_AS_CONCAT` or `ANSI` was kept with a byte of nadb's own** if its `CREATE` stood in a comment with a version, as
+  mysqldump writes it (`/*!50001 CREATE*/ ... VIEW`): it answered right, but no dump with it could be loaded. It is refused now, as without the comment: write
+  `CONCAT()`. One made before stays as it is: make it again.
+- **`CREATE TRIGGER` was refused.** Triggers run now, and `nadb restore` makes those of a dump
   ([docs/14](14-triggers.md)).
 
 ## Fixed in 0.1.4

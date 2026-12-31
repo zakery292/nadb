@@ -1254,6 +1254,7 @@ impl<'b> Joins<'b> {
 
     /// Table j has a row: check what its bytes were not tested for, and go on.
     fn bound(&self, j: usize, stop: usize, row: &mut Row<'b>, ctx: &mut Ctx, then: Then<'_, 'b>, matched: &mut bool) -> Result<bool, String> {
+        ctx.more.go_on()?;
         let step = &self.steps[j];
         for c in &step.checks[step.tested..] {
             if !c.passes(self.sources, row, ctx)? {

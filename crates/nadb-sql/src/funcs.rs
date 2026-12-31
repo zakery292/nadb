@@ -114,7 +114,16 @@ impl Extra {
         if self.rare.insert_id == 0 || std::mem::replace(&mut self.kept().id_used, true) { 0 } else { self.rare.insert_id }
     }
     /// An error once nobody waits for the answer any more.
+    #[inline]
     pub fn go_on(&self) -> Result<(), String> {
+        if self.stop.is_none() && self.due.is_none() {
+            return Ok(());
+        }
+        self.check_limits()
+    }
+
+    #[inline(never)]
+    fn check_limits(&self) -> Result<(), String> {
         if self.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err("Query execution was interrupted".into());
         }
@@ -525,12 +534,22 @@ pub fn func(name: &str, a: &[Value], ctx: &mut Ctx) -> Option<Result<Value, Stri
         CHAR_USING => return Some(in_charset(&text(0).unwrap_or_default(), chars(&a[1..]))),
         "quote" => match arg(0) {
             Value::Null => Value::Text("NULL".into()),
-            v => like(matches!(v, Value::Bytes(_)), quoted(&bytes(v).unwrap_or_default())),
+            v => {
+                let data = bytes(v).unwrap_or_default();
+                let escapes = data.iter().filter(|&&b| matches!(b, 0 | 0x1a | b'\'' | b'\\')).count();
+                if data.len() + escapes + 2 > crate::packet::MAX {
+                    return Some(Ok(crate::packet::overflow(ctx, name)));
+                }
+                like(matches!(v, Value::Bytes(_)), quoted(&data))
+            }
         },
         "soundex" => made(text(0).map(|t| soundex(&t))),
         "make_set" => match bits(arg(0)) {
             Some(n) if a.len() > 1 => {
                 let of: Vec<&Value> = a[1..].iter().enumerate().filter(|(i, v)| *i < 64 && n >> i & 1 == 1 && !v.is_null()).map(|(_, v)| v).collect();
+                if crate::packet::joined(of.iter().copied(), 1, false) > crate::packet::MAX {
+                    return Some(Ok(crate::packet::overflow(ctx, name)));
+                }
                 like(a[1..].iter().any(|v| matches!(v, Value::Bytes(_))), of.iter().filter_map(|v| bytes(v)).collect::<Vec<_>>().join(&b','))
             }
             _ => Value::Null,
@@ -543,6 +562,9 @@ pub fn func(name: &str, a: &[Value], ctx: &mut Ctx) -> Option<Result<Value, Stri
             let (on, off) = (bytes(arg(1)).unwrap_or_default(), bytes(arg(2)).unwrap_or_default());
             let many = a.get(4).and_then(int).filter(|n| (0..=64).contains(n)).unwrap_or(64);
             let parts: Vec<&[u8]> = (0..many).map(|i| if n >> i & 1 == 1 { &on[..] } else { &off[..] }).collect();
+            if parts.iter().map(|p| p.len()).sum::<usize>() + sep.len() * parts.len().saturating_sub(1) > crate::packet::MAX {
+                return Some(Ok(crate::packet::overflow(ctx, name)));
+            }
             like(a[1..].iter().take(3).any(|v| matches!(v, Value::Bytes(_))), parts.join(&sep[..]))
         }
         "interval" => {
@@ -619,7 +641,10 @@ pub fn func(name: &str, a: &[Value], ctx: &mut Ctx) -> Option<Result<Value, Stri
                 return Some(Ok(Value::Bytes(b)));
             }
             // (No longer than max_allowed_packet.)
-            if b.len() < 4 || long > 64 << 20 {
+            if long > crate::packet::MAX {
+                return Some(Ok(crate::packet::overflow(ctx, name)));
+            }
+            if b.len() < 4 {
                 return Some(Ok(Value::Null));
             }
             // There must be room before a byte of it is made (P229).

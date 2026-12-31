@@ -145,7 +145,7 @@ MySQL too when it is given one.
   mysqldump 8.0.46 dumps nothing until it has seen a database called `mysql`,
   and nadb has none.
 - Accounts are not in it (they are not where MySQL keeps them): make them anew.
-- A view keeps its definer: that account must exist where it is loaded.
+- A view and a trigger keep their definer: that account must exist where they are loaded.
 - A backup taken while an ALTER copies a big table holds the table as it was and
   the part copied. After the restore the ALTER goes on by itself.
 - The next AUTO_INCREMENT number is not in it: it goes on after the largest id

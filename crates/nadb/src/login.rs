@@ -369,7 +369,12 @@ impl Door {
         }
     }
 
-    /// Every member, as it said when it was asked last.
+    /// Use only the node’s configured membership for cluster checks.
+    pub fn members(&self) -> &[Member] {
+        &self.members
+    }
+
+    /// Each node and the protection it reported.
     pub fn nodes(&self) -> Vec<Node> {
         self.ask_consoles(true);
         let c = self.said.lock().unwrap_or_else(|p| p.into_inner());

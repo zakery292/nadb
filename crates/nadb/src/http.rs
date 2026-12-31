@@ -2,10 +2,14 @@
 //!
 //!   POST /api/login  {"user":..,"password":..}   a token (login.rs), and the origins that may be sent it
 //!   GET /api/status                              this node: role, term, log, store, peers
+//!   POST /api/updates                           ask for the latest release once (logged-in accounts only)
+//!   GET /api/cluster                             warnings and upgrade order (logged-in accounts only)
 //!   GET /api/tables                              every table the account may read, and what it uses
 //!   GET /api/count?table=db.t                    exact row count (paged on the node, never stalls it)
 //!   GET /api/rows?table=db.t&limit=50&after=HEX  one page of rows in key order; `next` continues
 //!   GET /api/access                              who the account is, what it may do; accounts, roles, policies as far as it may see them (console.rs)
+//!   POST /api/sql    {"sql":..,"id":..,"db":..} a single read-only transaction, on the Peacekeeper
+//!   POST /api/sql/stop {"id":..}                stop this account's query on this node
 //!   POST /api/access {"sql":..,"password":..}    one statement about accounts, roles, grants or policies, as the account
 //!   GET /api/health                              {"ok":true} while the process answers
 //!   GET /...                                     the console (index.html at /), or the files in --ui DIR
@@ -15,9 +19,7 @@
 //! open (login.rs, `Who::Open`). HTTPS and HTTP come in on the same port, told
 //! apart by the first byte; with `--tls require` only health is answered over
 //! HTTP. A console served by one node may read the
-//! others (CORS). Nothing but POST /api/access writes. Each other request is
-//! turned into the same line command the TCP client protocol uses and answered
-//! by the event loop.
+//! others (CORS). Nothing but POST /api/access writes. SQL reads use the same query workers as MySQL.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -186,8 +188,9 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
                 Err(no) => w.no(no),
             };
         }
-        ("POST", "/api/access") if h.origin.is_some() && ours.is_none() => return w.json(403, r#"{"ok":false,"error":"origin","detail":"this page may not change anything here (--http-origin)"}"#),
-        ("POST", "/api/access") => {
+        ("POST", "/api/updates" | "/api/access" | "/api/sql" | "/api/sql/stop") if h.origin.is_some() && ours.is_none() => return w.json(403, r#"{"ok":false,"error":"origin","detail":"this page may not change anything here (--http-origin)"}"#),
+        ("POST", "/api/updates" | "/api/access" | "/api/sql" | "/api/sql/stop") => {
+            let received = Instant::now();
             // (Nothing of it is read before the login was looked at.)
             let ip = ip_of(stream.sock());
             let (who, born) = match door.who_now(ip, h.bearer.as_deref()) {
@@ -201,12 +204,23 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
             }
             let _slot = slot;
             if !h.json || !query.is_empty() || h.length > MAX_STATEMENT {
+                if path != "/api/access" {
+                    return w.json(400, r#"{"ok":false,"error":"Use a JSON body of at most 32 KiB and leave the address unchanged."}"#);
+                }
                 return w.json(400, r#"{"ok":false,"error":"statement","detail":"need a JSON body of at most 32 KiB: {\"sql\":\"...\",\"password\":\"...\"}, and nothing in the address"}"#);
             }
             let mut body = vec![0u8; h.length];
             r.read_exact(&mut body)?;
             *left = 0;
             let Ok(body) = String::from_utf8(body) else { return w.json(400, r#"{"ok":false,"error":"statement","detail":"the body is not UTF-8"}"#) };
+            if path == "/api/updates" {
+                let (status, result) = crate::updates::check();
+                return w.json(status, &result);
+            }
+            if path != "/api/access" {
+                let (status, result) = crate::console_sql::request(stream, ev, &who, born, ip, received, &body, path == "/api/sql/stop");
+                return w.json(status, &result);
+            }
             return match crate::console::run(door, &who.who, &born, ip, &body) {
                 Ok(note) => w.json(200, &format!("{{\"ok\":true,\"note\":{}}}", note.map_or("null".into(), |n| format!("\"{}\"", esc(&n))))),
                 Err((status, word, code, why)) => w.json(status, &format!("{{\"ok\":false,\"error\":\"{}\",\"mysql\":{},\"detail\":\"{}\"}}", word, code, esc(&why))),
@@ -253,6 +267,8 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
     let line = match path {
         "/api/status" | "/metrics" => "STATUS".to_string(),
         _ if matches!(who, Who::StatusOnly) => return w.json(503, r#"{"ok":false,"error":"accounts","detail":"the accounts cannot be read now (no Peacekeeper to ask), and until then this node shows only its status"}"#),
+        "/api/cluster" if !matches!(who, Who::Account(_)) => return w.json(403, r#"{"ok":false,"error":"denied","detail":"cluster checks need a login"}"#),
+        "/api/cluster" => return w.json(200, &crate::cluster_status::page(door.members(), q("to").as_deref())),
         // Which statements read most: names of any table are in it.
         "/api/statements" if !who.may_read_all() => return w.json(403, r#"{"ok":false,"error":"denied","detail":"this takes an account with SELECT on *.*"}"#),
         "/api/statements" => return w.json(200, &crate::slow::most()),
@@ -314,7 +330,7 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
 fn with_access(body: &str, who: &Who) -> Option<String> {
     let what = match who {
         Who::Open(why) => format!("\"open\":\"{}\"", why),
-        Who::Account(a) => format!("\"user\":\"{}\"", esc(&a.who.0)),
+        Who::Account(a) => format!(r#""user":"{}","cluster_checks":true,"read_sql":true,"check_updates":true"#, esc(&a.who.0)),
         Who::StatusOnly => return None,
     };
     body.strip_prefix('{').map(|rest| format!("{{{},{}", what, rest))
@@ -354,7 +370,7 @@ fn valid_name(t: &str) -> bool {
 macro_rules! console {
     ($($f:literal)*) => { &[$(($f, include_str!(concat!("../../../ui/", $f)))),*] };
 }
-const CONSOLE: &[(&str, &str)] = console!("index.html" "style.css" "js/access.js" "js/app.js" "js/cluster.js" "js/health.js" "js/imports.js" "js/login.js" "js/overview.js" "js/statement.js" "js/tables.js" "js/util.js");
+const CONSOLE: &[(&str, &str)] = console!("index.html" "style.css" "js/access.js" "js/app.js" "js/cluster.js" "js/health.js" "js/imports.js" "js/login.js" "js/overview.js" "js/sql.js" "js/statement.js" "js/tables.js" "js/util.js");
 
 fn static_file(w: &mut Out, ui: Option<&Path>, path: &str) -> std::io::Result<()> {
     let rel = unescape(path.trim_start_matches('/'));
@@ -504,6 +520,11 @@ mod tests {
         assert_eq!(only_readable(body, &who(&["*"])).unwrap(), body);
         assert_eq!(only_readable(body, &who(&[])).unwrap(), r#"{"ok":true,"tables":[]}"#);
         assert_eq!(with_access(r#"{"ok":true}"#, &Who::Open("no_key")).unwrap(), r#"{"open":"no_key","ok":true}"#);
+        assert_eq!(with_access(body, &Who::StatusOnly), None);
+        let status = with_access(body, &who(&[])).unwrap();
+        let j = parse_json(&status).unwrap();
+        assert_eq!(j.get("check_updates"), Some(&J::Bool(true)));
+        assert!(j.get("update").is_none());
     }
 
     #[test]

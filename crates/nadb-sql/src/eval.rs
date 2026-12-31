@@ -7,6 +7,7 @@ use std::rc::Rc;
 use crate::ast::{Expr, Lit};
 use crate::big::Num;
 use crate::parser::rows;
+use crate::packet::{self, MAX};
 use crate::query::members::{Answer, From};
 use crate::value::{Kind, parse_number, small, TextMode, Value};
 
@@ -800,7 +801,12 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
         Expr::Binary(_, a, b) => col(a) || col(b),
         Expr::Unary(_, a) | Expr::Cast { e: a, .. } | Expr::Json { e: a, .. } | Expr::Is { e: a, .. } => col(a),
         Expr::In { e: a, .. } | Expr::Between { e: a, .. } | Expr::Like { e: a, .. } => col(a),
-        Expr::Func(_, args) => args.first().is_some_and(col),
+        // A single row can evaluate many functions without another
+        // block read. Include special forms and cached text values.
+        Expr::Func(_, args) => {
+            ctx.more.go_on()?;
+            args.first().is_some_and(col)
+        },
         _ => false,
     };
     if plain || ctx.more.serial == 0 {
@@ -1375,7 +1381,7 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
         }
         Expr::Json { e, path, unquote } => {
             let v = [ev(e, ctx)?, Value::Text(path.clone())];
-            let v = crate::jsonfn::func("json_extract", &v).expect("a JSON function")?;
+            let v = packet::checked("json_extract", crate::jsonfn::func("json_extract", &v).expect("a JSON function"), ctx)?;
             match v {
                 Value::Json(t) if *unquote => Value::Text(crate::jsonfn::unquoted(&t)),
                 v => v,
@@ -1388,10 +1394,19 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
         Expr::Func(name, args) if crate::regexpfn::NAMES.contains(&name.as_str()) => {
             let mode = mode_all(&args.iter().take(2).collect::<Vec<_>>(), name, ctx)?;
             let mut vals = Vec::with_capacity(args.len());
+            let joining = matches!(name.as_str(), "concat" | "concat_ws");
+            let mut bytes = 0usize;
             for a in args {
-                vals.push(ev(a, ctx)?);
+                let v = ev(a, ctx)?;
+                if joining && !v.is_null() && (name == "concat" || !vals.is_empty()) {
+                    bytes = bytes.saturating_add(packet::len(&v));
+                    if bytes > MAX {
+                        return Ok(packet::overflow(ctx, name));
+                    }
+                }
+                vals.push(v);
             }
-            crate::regexpfn::call(name, &vals, mode)?
+            packet::checked(name, crate::regexpfn::call(name, &vals, mode), ctx)?
         }
         Expr::Func(name, args) if name == "benchmark" => {
             let [n, e] = &args[..] else { return Err("BENCHMARK needs two arguments".into()) };
@@ -1454,8 +1469,17 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             let all: Vec<&Expr> = args.iter().collect();
             let mode = if name == "field" { mode_first(&all, name, ctx)? } else { mode_all(&all, name, ctx)? };
             let mut vals = Vec::with_capacity(args.len());
+            let joining = matches!(name.as_str(), "concat" | "concat_ws");
+            let mut bytes = 0usize;
             for a in args {
-                vals.push(ev(a, ctx)?);
+                let v = ev(a, ctx)?;
+                if joining && !v.is_null() && (name == "concat" || !vals.is_empty()) {
+                    bytes = bytes.saturating_add(packet::len(&v));
+                    if bytes > MAX {
+                        return Ok(packet::overflow(ctx, name));
+                    }
+                }
+                vals.push(v);
             }
             field_like(name, &vals, mode)
         }
@@ -1565,8 +1589,17 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
         Expr::Func(name, args) => {
             let held = crate::query::Passing::new();
             let mut vals = Vec::with_capacity(args.len());
+            let joining = matches!(name.as_str(), "concat" | "concat_ws");
+            let mut bytes = 0usize;
             for a in args {
-                vals.push(ev(a, ctx)?);
+                let v = ev(a, ctx)?;
+                if joining && !v.is_null() && (name == "concat" || !vals.is_empty()) {
+                    bytes = bytes.saturating_add(packet::len(&v));
+                    if bytes > MAX {
+                        return Ok(packet::overflow(ctx, name));
+                    }
+                }
+                vals.push(v);
             }
             let told = crate::warn::before(name, &vals);
             let v = func(name, vals, ctx)?;
@@ -1789,7 +1822,12 @@ pub(crate) fn cast(v: Value, ty: &str) -> Result<Value, String> {
     })
 }
 
-fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
+fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
+    let r = function(name, a, ctx, false);
+    packet::checked(name, r, ctx)
+}
+
+fn function(name: &str, mut a: Vec<Value>, ctx: &mut Ctx, binary: bool) -> Result<Value, String> {
     if name == crate::fulltext::MATCH {
         let q = ctx.more.search.as_ref().ok_or(crate::fulltext::UNSUPPORTED)?;
         return Ok(Value::Int(matches!(a.first(), Some(Value::Text(t)) if q.matches(t)) as i64));
@@ -1813,7 +1851,7 @@ fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
     if let Some(r) = crate::dates::func(name, &a, &ctx.now, &ctx.more.rare).or_else(|| crate::jsonfn::func(name, &a)).or_else(|| crate::funcs::func(name, &a, ctx)) {
         return r;
     }
-    if let Some(r) = crate::binfn::func(name, &a, &mut |a| func(name, a, ctx)) {
+    if let Some(r) = crate::binfn::func(name, &a, &mut |a| function(name, a, ctx, true)) {
         return r;
     }
     let arg = |i: usize| a.get(i).cloned().unwrap_or(Value::Null);
@@ -1871,6 +1909,12 @@ fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             }
         }
         "concat" => {
+            if a.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            if packet::joined(a.iter(), 0, binary) > MAX {
+                return Err(packet::TOO_BIG.into());
+            }
             let mut s = String::new();
             for v in &a {
                 match v.to_text() {
@@ -1882,20 +1926,41 @@ fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         }
         "concat_ws" => match arg(0).to_text() {
             None => Value::Null,
-            Some(sep) => Value::Text(a.iter().skip(1).filter_map(|v| v.to_text()).collect::<Vec<_>>().join(&sep)),
+            Some(sep) => {
+                let parts = a.iter().skip(1).filter(|v| !v.is_null());
+                if packet::joined(parts.clone(), packet::text_size(&sep, binary), binary) > MAX {
+                    return Err(packet::TOO_BIG.into());
+                }
+                Value::Text(parts.filter_map(|v| v.to_text()).collect::<Vec<_>>().join(&sep))
+            }
         },
         "substring" | "substr" | "mid" | "left" | "right" | "lpad" | "rpad" | "repeat" | "locate" | "instr" | "position" | "replace" | "reverse" | "ltrim" | "rtrim" | "trim" | "space" | "ascii" | "strcmp" | "starts_with" | "insert" => {
             if a.iter().any(|v| v.is_null()) {
                 return Ok(Value::Null);
             }
-            string_func(name, &a)?
+            string_func(name, &a, binary)?
         }
-        "lower" | "lcase" => arg(0).to_text().map(|t| Value::Text(t.to_lowercase())).unwrap_or(Value::Null),
-        "upper" | "ucase" => arg(0).to_text().map(|t| Value::Text(t.to_uppercase())).unwrap_or(Value::Null),
+        "lower" | "lcase" | "upper" | "ucase" => {
+            let Some(s) = a.first().and_then(Value::to_text) else { return Ok(Value::Null) };
+            let lower = matches!(name, "lower" | "lcase");
+            // A Unicode case mapping has at most three scalars.
+            if s.len() > MAX / 12 {
+                let n: usize = if lower {
+                    s.chars().flat_map(char::to_lowercase).map(char::len_utf8).sum()
+                } else {
+                    s.chars().flat_map(char::to_uppercase).map(char::len_utf8).sum()
+                };
+                if n > MAX {
+                    return Err(packet::TOO_BIG.into());
+                }
+            }
+            Value::Text(if lower { s.to_lowercase() } else { s.to_uppercase() })
+        }
         "length" | "octet_length" => match arg(0) {
             Value::Bytes(b) => Value::Int(b.len() as i64),
             v => v.to_text().map(|t| Value::Int(t.len() as i64)).unwrap_or(Value::Null),
         },
+        "hex" if a.first().is_some_and(|v| packet::len(v) > MAX / 2) => return Err(packet::TOO_BIG.into()),
         "hex" => match arg(0) {
             Value::Null => Value::Null,
             Value::Bytes(b) => Value::Text(b.iter().map(|x| format!("{:02X}", x)).collect()),
@@ -2097,6 +2162,8 @@ fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             (Some(t), Some(d), Some(n)) => Value::Text(substring_index(&t, &d, n)),
             _ => Value::Null,
         },
+        // FORMAT converts to a bounded number first (at most the
+        // digits of a finite double) and appends at most 30 decimals.
         "format" => {
             let mut way = ('.', Some(','), false);
             if a.len() > 2 {
@@ -2118,6 +2185,7 @@ fn func(name: &str, mut a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             (Some(b), Some(len)) => crate::hashfn::sha2(&b, len).map(|h| Value::Text(crate::hashfn::hex(&h))).unwrap_or(Value::Null),
             _ => Value::Null,
         },
+        "to_base64" if a.first().is_some_and(|v| packet::base64(packet::len(v)) > MAX) => return Err(packet::TOO_BIG.into()),
         "to_base64" => raw(&arg(0)).map(|b| Value::Text(crate::hashfn::to_base64(&b))).unwrap_or(Value::Null),
         "from_base64" => arg(0).to_text().and_then(|t| crate::hashfn::from_base64(&t)).map(Value::Bytes).unwrap_or(Value::Null),
         "conv" => match (arg(0).to_text(), arg(1).as_i128(), arg(2).as_i128()) {
@@ -2231,7 +2299,7 @@ mod tests {
 
 /// String functions of MySQL (arguments known not NULL). Positions count
 /// characters from 1; a negative SUBSTRING position counts from the end.
-fn string_func(name: &str, a: &[Value]) -> Result<Value, String> {
+fn string_func(name: &str, a: &[Value], binary: bool) -> Result<Value, String> {
     let text = |i: usize| a.get(i).and_then(|v| v.to_text()).unwrap_or_default();
     let int = |i: usize| -> i64 {
         match a.get(i) {
@@ -2264,47 +2332,50 @@ fn string_func(name: &str, a: &[Value]) -> Result<Value, String> {
             t(s[s.len() - k..].iter().collect())
         }
         "lpad" | "rpad" => {
-            let s = chars(&text(0));
+            let s = text(0);
             let n = int(1);
             if n < 0 {
                 return Ok(Value::Null);
             }
             let n = n as usize;
             // Past max_allowed_packet MySQL answers NULL (with a warning).
-            if n > 16 << 20 {
-                return Ok(Value::Null);
+            if n > MAX {
+                return Err(packet::TOO_BIG.into());
             }
-            if s.len() >= n {
-                return Ok(t(s[..n].iter().collect()));
+            let count = s.chars().count();
+            if count >= n {
+                return Ok(t(packet::split(&s, n).0.to_owned()));
             }
-            let pad = chars(&text(2));
+            let pad = text(2);
             if pad.is_empty() {
                 return Ok(t(String::new()));
             }
-            // The limit is on bytes, not characters (review of 56dc6bc: a 4-byte
-            // pad made a nominally 16 MiB result about 64 MiB).
-            let k = n - s.len();
-            let pad_bytes: usize = pad.iter().map(|c| c.len_utf8()).sum();
-            let bytes = (k / pad.len()) * pad_bytes + pad[..k % pad.len()].iter().map(|c| c.len_utf8()).sum::<usize>() + s.iter().map(|c| c.len_utf8()).sum::<usize>();
-            if bytes > 16 << 20 {
-                return Ok(Value::Null);
+            let k = n - count;
+            let width = pad.chars().count();
+            let tail = packet::split(&pad, k % width).0;
+            let bytes = (k / width).saturating_mul(packet::text_size(&pad, binary))
+                .saturating_add(packet::text_size(tail, binary)).saturating_add(packet::text_size(&s, binary));
+            if bytes > MAX {
+                return Err(packet::TOO_BIG.into());
             }
-            let fill: String = pad.iter().cycle().take(k).collect();
-            let s: String = s.into_iter().collect();
+            let fill = pad.repeat(k / width) + tail;
             t(if name == "lpad" { fill + &s } else { s + &fill })
         }
         "repeat" => {
             let s = text(0);
             let n = int(1).max(0) as usize;
-            if s.len().saturating_mul(n) > 16 << 20 {
-                return Ok(Value::Null);
+            if s.is_empty() {
+                return Ok(t(s));
+            }
+            if packet::text_size(&s, binary).saturating_mul(n) > MAX {
+                return Err(packet::TOO_BIG.into());
             }
             t(s.repeat(n))
         }
         "space" => {
             let n = int(0).max(0) as usize;
-            if n > 16 << 20 {
-                return Ok(Value::Null);
+            if n > MAX {
+                return Err(packet::TOO_BIG.into());
             }
             t(" ".repeat(n))
         }
@@ -2313,18 +2384,28 @@ fn string_func(name: &str, a: &[Value]) -> Result<Value, String> {
             if from.is_empty() {
                 t(s)
             } else {
+                if packet::replace(&s, &from, &to, binary) > MAX {
+                    return Err(packet::TOO_BIG.into());
+                }
                 t(s.replace(&from, &to))
             }
         }
         "insert" => {
-            let s = chars(&text(0));
+            let s = text(0);
             let (pos, len) = (int(1), int(2));
-            if pos < 1 || pos as usize > s.len() {
-                return Ok(t(s.into_iter().collect()));
+            if pos < 1 {
+                return Ok(t(s));
             }
-            let start = pos as usize - 1;
-            let end = if len < 0 { s.len() } else { start.saturating_add(len.min(i64::MAX) as usize).min(s.len()) };
-            t(s[..start].iter().collect::<String>() + &text(3) + &s[end..].iter().collect::<String>())
+            let (before, rest) = packet::split(&s, pos as usize - 1);
+            if rest.is_empty() {
+                return Ok(t(s));
+            }
+            let after = if len < 0 { "" } else { packet::split(rest, len as usize).1 };
+            let insert = text(3);
+            if [before, &insert, after].iter().map(|s| packet::text_size(s, binary)).sum::<usize>() > MAX {
+                return Err(packet::TOO_BIG.into());
+            }
+            t([before, &insert, after].concat())
         }
         "reverse" => t(text(0).chars().rev().collect()),
         "ltrim" => t(text(0).trim_start_matches(' ').to_string()),

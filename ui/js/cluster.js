@@ -1,7 +1,7 @@
 // Polls every node's /api/status and keeps a client-side picture of the
 // cluster: per-node state, the write-rate history and an event log.
 import { SCHEME, bytes, getJson, reachable, shortAddr } from './util.js';
-import { logOut, stranger } from './login.js';
+import { logOut, stranger, tokenFor } from './login.js';
 
 const POLL_MS = 1000;
 const TIMEOUT_MS = 1500;
@@ -9,6 +9,26 @@ const PROBE_MS = 5000; // how often to look again why a node cannot be read
 const HISTORY = 300;   // samples kept for the write-rate graph (about five minutes)
 const MAX_EVENTS = 300;
 const NODE_HISTORY = 120; // per-node samples for the health sparklines (about two minutes)
+
+// Same order as upgrade.rs. Compare numeric parts as numbers, and put
+// pre-releases before the final release with the same three numbers.
+export function versionParts(text) {
+  if (typeof text !== 'string' || text.length > 40) return null;
+  const match = text.match(/^(\d+\.\d+\.\d+)(?:-([a-zA-Z0-9.]+))?$/);
+  if (!match) return null;
+  const parts = match[1].split('.').map(BigInt);
+  if (!match[2]) return [...parts, 1];
+  return [...parts, 0, ...match[2].split('.').map(p => /^\d+$/.test(p) ? BigInt(p) : p)];
+}
+
+export function older(a, b) {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] === b[i]) continue;
+    if (typeof a[i] !== typeof b[i]) return typeof a[i] === 'bigint';
+    return a[i] < b[i];
+  }
+  return a.length < b.length;
+}
 
 export class Cluster {
   constructor(bases) {
@@ -39,6 +59,7 @@ export class Cluster {
       lastSeen: null,
       samples: [],      // per-node health readings, oldest first (see sample())
     }));
+    this.report = this.latest = null;
     this.round = 0;
   }
 
@@ -67,9 +88,21 @@ export class Cluster {
     const now = Date.now();
     this.round++;
     results.forEach((r, i) => this.absorb(nodes[i], r, now));
+    // A failed node must change the page before discovery or the
+    // cluster-wide checks wait for that same node a second time.
+    if (!nodes.some(n => n.up && n.status.cluster_checks && tokenFor(n.base))) this.report = null;
+    this.derive(now);
+    this.emit();
     await this.follow(now);
     if (nodes !== this.nodes) return this.emit(); // the list was changed: asked again next round
-    this.derive(now);
+    // Only a node the login named can supply the cluster-wide reading.
+    const source = nodes.find(n => n.up && n.status.cluster_checks && tokenFor(n.base));
+    if (!source) return;
+    const latest = this.latest;
+    const target = latest ? '?to=' + encodeURIComponent(latest.version) : '';
+    const report = await getJson(source.base + '/api/cluster' + target, 3000);
+    if (nodes !== this.nodes || latest !== this.latest) return;
+    this.report = report?.ok && Array.isArray(report.warnings) ? report : null;
     this.emit();
   }
 
@@ -256,6 +289,8 @@ export class Cluster {
     else if (up === 0) state = 'bad';
     else if (!pkNode && !unread) state = 'bad';
     else if (up < total || this.nodes.some((n) => n.up && (n.status.role === 'recovering' || n.low))) state = 'warn';
+    else if (!this.report && this.nodes.every(n => n.status.open)) state = 'open';
+    else if (!this.report || this.report.warnings.length) state = 'warn';
     else state = 'good';
     const why = up ? null : ['refused', 'unsure'].find((w) => this.nodes.some((n) => n.why === w)) || null;
     const low = this.nodes.filter((n) => n.low);

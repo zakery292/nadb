@@ -1362,7 +1362,10 @@ pub fn serve(opts: ServeOpts) -> ! {
             let mut i = 0;
             while i < sql_queue.len() {
                 let q = &sql_queue[i];
-                if is_read(&q.2) && q.5.confirmed.is_none() && now().saturating_sub(q.5.came) > limit {
+                if q.5.console.is_some() && q.5.stop.load(Ordering::Relaxed) {
+                    let (_, _, _, _, reply, _) = sql_queue.remove(i).unwrap();
+                    let _ = reply.send(stopped_json());
+                } else if is_read(&q.2) && q.5.confirmed.is_none() && now().saturating_sub(q.5.came) > limit {
                     let (_, _, _, _, reply, _) = sql_queue.remove(i).unwrap();
                     READS_ROUND_FAILED.fetch_add(1, Ordering::Relaxed);
                     let _ = reply.send(round_failed(&node, limit, "the read was not answered"));
@@ -1495,8 +1498,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let back = ev_tx.clone();
                 let asked = Instant::now();
                 // max_execution_time: a SELECT's reads end then.
-                let due = opts.due.filter(|_| matches!(stmt, Stmt::Select(_)))
-                    .and_then(|d| opts.received.unwrap_or(asked).checked_add(d));
+                let due = match &opts.console {
+                    Some(job) => Some(asked + job.remaining()),
+                    None => opts.due.filter(|_| matches!(stmt, Stmt::Select(_)))
+                        .and_then(|d| opts.received.unwrap_or(asked).checked_add(d)),
+                };
                 let stream = proven.filter(|_| opts.stream && matches!(stmt, Stmt::Select(_)) && !short)
                     .and_then(|(_, term)| crate::stream::Control::admit(keep.streams.clone(), term, limit, tx, due, view.pins(), opts.stop.clone(), (queries.2 / 2).max(1)));
                 let long_read = stream.is_some();
@@ -1564,6 +1570,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let _stop = nadb_store::cpu::stop_by(Some(opts.stop.clone()));
                         let _tally = nadb_store::cpu::tally_by(opts.tally.clone());
                         let _due = nadb_store::cpu::due_by(due);
+                        let _buffers = opts.console.as_ref().map(|_| {
+                            // Do not install a wait callback even for a stored expression.
+                            ctx.more.pause = None;
+                            nadb_sql::query::console::limit_buffers(crate::console_sql::BYTES)
+                        });
                         ctx.more.stop = Some(opts.stop.clone());
                         let t0 = Instant::now();
                         let at = view.at;
@@ -1573,6 +1584,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let may = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             opts.check(&stmt, &cat, &now_cat.acl, gen, &db)?;
                             let s = opts.session(&db);
+                            if opts.console.is_some() {
+                                nadb_sql::query::console::check_views(&stmt, &cat, &s).map_err(|text| Denied { code: 1235, text })?;
+                            }
                             match (&then, &stmt, &s.access) {
                                 (Some(then), Stmt::Select(sel), Some(a)) => nadb_sql::access::same_things(sel, then, &now_cat, &cat, &s, a),
                                 _ => Ok(()),
@@ -1607,7 +1621,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Stmt::Select(sel) => nadb_sql::query::select_limited(sel, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
-                            Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &rd, &session).map(|mut r| {
+                            Stmt::Show(sh) => nadb_sql::query::show_with_context(sh, &cat, &rd, &session, &mut ctx).map(|mut r| {
                                 // (A list that MySQL SELECTs: sql_select_limit cuts it too.)
                                 if !matches!(sh, nadb_sql::ast::Show::CreateTable(_) | nadb_sql::ast::Show::CreateView(_) | nadb_sql::ast::Show::CreateTrigger(_) | nadb_sql::ast::Show::CreateDatabase { .. }) {
                                     r.rows.truncate(session.select_limit.map_or(usize::MAX, |n| n as usize));
@@ -1641,7 +1655,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                         reply.gives(res.as_ref().map_or(0, |rs| rs.rows.len() as u64));
                         let _ = reply.send(match res {
-                            Ok(rs) => result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more),
+                            Ok(rs) => match &opts.console {
+                                Some(job) => crate::console_sql::result(job, &rs, t0.elapsed().as_millis())
+                                    .unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"query","detail":"{}"}}"#, esc(e))),
+                                None => result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more),
+                            },
                             Err(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)),
                         });
                         drop(slot);
@@ -2302,7 +2320,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // SHOW WARNINGS has it (a dump's duplicate after its 1265s).
                         let mut said = std::mem::take(&mut r.out.warned);
                         said.append(r.ctx.more.warned());
-                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"{}{}}}", esc(&e), r.ctx.more.id_after().map(|n| format!(",\"said_id\":{}", n)).unwrap_or_default(), crate::warnings::json(&said)), &mut deferred, &mut proving);
+                        let (e, own) = match nadb_sql::triggers::signalled(&e) {
+                            Some((state, code, text)) => (text, format!(",\"code\":{},\"state\":\"{}\"", code, state)),
+                            None => (e, String::new()),
+                        };
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"{own}{}{}}}", esc(&e), r.ctx.more.id_after().map(|n| format!(",\"said_id\":{}", n)).unwrap_or_default(), crate::warnings::json(&said)), &mut deferred, &mut proving);
                     }
                     Ok(false) => {
                         if r.tx.is_some() {
@@ -3515,14 +3537,18 @@ impl Wait {
     }
 }
 
+fn connection_id() -> u64 {
+    static CONNS: AtomicU64 = AtomicU64::new(1);
+    CONNS.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Asker {
     pub(crate) fn term(&self) -> Term {
         self.home.term()
     }
 
     pub(crate) fn new(home: Home) -> Asker {
-        static CONNS: AtomicU64 = AtomicU64::new(1);
-        Asker { home, conn: CONNS.fetch_add(1, Ordering::Relaxed), since: 0, had_tx: false, stops: Default::default(), known: None, route: Default::default(), link: None, watched: None }
+        Asker { home, conn: connection_id(), since: 0, had_tx: false, stops: Default::default(), known: None, route: Default::default(), link: None, watched: None }
     }
 
     /// Its named locks are gone, also if this node leads again.
@@ -4758,6 +4784,8 @@ const TX_LOST: &str = "{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\
 /// in) and `nofk` (SET FOREIGN_KEY_CHECKS = 0 on that connection).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SqlOpts {
+    // Only the HTTP handler can set this. Never read it from a SQL frame.
+    console: Option<Arc<crate::console_sql::Job>>,
     stream: bool,
     received: Option<Instant>,
     /// When it came (the core's clock), and whether a round to a majority
@@ -4871,6 +4899,23 @@ fn bad_token(text: String) -> Denied {
 }
 
 impl SqlOpts {
+    /// One read-only transaction. Like any autocommit SELECT, it gets a
+    /// fresh TxReader over a pinned view, with no outstanding transaction
+    /// or connection state after the answer.
+    pub(crate) fn console(job: Arc<crate::console_sql::Job>, who: nadb_sql::acl::Who, born: String, ip: std::net::IpAddr) -> Self {
+        let conn = connection_id();
+        let session = Session {
+            read_only: true, select_limit: Some(crate::console_sql::ROWS as u64 + 1),
+            connection_id: conn, user: who.0.clone(), host: who.1.clone(), from: ip.to_string(),
+            ..Session::default()
+        };
+        Self {
+            stop: job.stop.clone(), received: Some(job.received), console: Some(job),
+            conn, acts: Some(Box::new((who, String::new()))), born: Some(born), from: Some(ip),
+            who: Some(Box::new(session)), ..Self::default()
+        }
+    }
+
     /// From when on its wait counts: also the time before it was woken and
     /// found the row taken again, but not a wait of the other kind.
     fn waits_from(&self, table: bool) -> (Instant, bool) {
@@ -4925,7 +4970,8 @@ impl SqlOpts {
                 return Err(Denied { code: 1045, text });
             }
         }
-        let (mut a, mut roles) = (acl.access(&acts.0, Some(&acts.1)), acts.1.clone());
+        let mut a = acl.access(&acts.0, self.console.is_none().then_some(acts.1.as_str()));
+        let mut roles = if self.console.is_some() { nadb_sql::acl::role_list(&a.active) } else { acts.1.clone() };
         let mut claims = None;
         if let Some(t) = &self.token {
             let role = crate::tokens::check(t, &acl.mappings, crate::tokens::now()).and_then(|x| {

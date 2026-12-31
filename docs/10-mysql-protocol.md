@@ -694,7 +694,7 @@ it is the default: nadb would forget it.
   its new type is 1265 and NULL in a column made NOT NULL 1138, where MySQL
   changes them. `ANSI`, `ANSI_QUOTES`,
   `PIPES_AS_CONCAT` and `REAL_AS_FLOAT` are followed (`ansi.rs` writes the
-  statement as nadb reads it); refused in them: `||` in a CREATE or ALTER, and
+  statement as nadb reads it); refused in them: `||` in a CREATE or ALTER (but in a trigger it is taken), and
   SHOW CREATE with ANSI_QUOTES. (There a computed column without `AS` is headed
   `` `a` + 1 `` where MySQL heads it `"a" + 1`.) Other modes that change what a statement
   means are refused (1235):
