@@ -51,6 +51,20 @@ async function check(browser) {
   await screens('versions');
   nodes[1].version = nodes[0].version;
   await page.waitForFunction(() => !document.body.innerText.includes('running different versions'));
+  const url = 'https://github.com/example/nadb/releases/tag/v0.1.5';
+  nodes[0].update = { version: '0.1.5', url };
+  const link = page.getByRole('link', { name: 'nadb 0.1.5' });
+  await link.waitFor({ timeout: 3000 });
+  assert.equal(await link.getAttribute('href'), url);
+  assert.match(await page.innerText('main'), /nadb upgrade/);
+  await page.locator('[data-screen-link=access]').focus();
+  await page.keyboard.press('Tab');
+  await page.waitForTimeout(1100); // A poll must not lose keyboard focus.
+  assert(await link.evaluate(a => a === document.activeElement));
+  await screens('update');
+  nodes[0].update.url = 'javascript:void(0)';
+  await link.waitFor({ state: 'detached', timeout: 3000 });
+  delete nodes[0].update;
   assert.deepEqual(errors, []);
 }
 

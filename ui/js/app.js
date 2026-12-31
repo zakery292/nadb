@@ -100,6 +100,33 @@ function watch() {
   };
   const openNote = document.getElementById('open-note');
   const pageNote = document.getElementById('page-note');
+  // Keep the same link across polls so a keyboard user can follow it.
+  const updateNote = document.getElementById('update-note');
+  let shownUpdates = '';
+  function noteUpdates() {
+    const releases = new Map();
+    for (const n of cluster.nodes) {
+      if (!n.up || !user() || n.status.open || !n.status.update) continue;
+      const { version, url } = n.status.update;
+      // Only a GitHub release page, never a free-form link from a node.
+      if (typeof version !== 'string' || !/^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$/.test(version)) continue;
+      const tag = typeof url === 'string' && url.match(/^https:\/\/github\.com\/[\w-]+\/nadb\/releases\/tag\/v([\w.-]+)$/);
+      if (!tag || tag[1] !== version) continue;
+      if (!releases.has(url)) releases.set(url, { version, nodes: [] });
+      releases.get(url).nodes.push(n.status.node);
+    }
+    const key = JSON.stringify([...releases]);
+    if (key === shownUpdates) return;
+    shownUpdates = key;
+    updateNote.hidden = !releases.size;
+    updateNote.replaceChildren();
+    for (const [url, { version, nodes }] of releases) {
+      updateNote.append(el('div', {},
+        el('strong', {}, el('a', { text: 'nadb ' + version, href: url, target: '_blank', rel: 'noopener noreferrer' }),
+          ' is available for ' + (nodes.length === 1 ? 'node ' : 'nodes ') + nodes.join(', ') + '. '),
+        'Run ', el('code', { text: 'nadb upgrade' }), ' as an administrator on one machine at a time.'));
+    }
+  }
   const versions = document.getElementById('versions');
   const versionNote = document.getElementById('version-note');
   const diskNote = document.getElementById('disk-note');
@@ -148,6 +175,7 @@ function watch() {
     }
     notePage(s.why);
     noteDisks(s.low);
+    noteUpdates();
     const word = s.why ? 'Not known' : s.unread ? 'Partly seen' : STATE_WORD[s.state];
     health.querySelector('.state-word').textContent = word;
     healthText.textContent = line;

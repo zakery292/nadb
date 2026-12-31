@@ -130,6 +130,11 @@ main { padding: 1rem 1.25rem 2rem; }
   padding: .85rem 1rem 1rem;
   margin-bottom: 1rem;
 }
+#update-note {
+  margin-bottom: 1rem; padding: .65rem .85rem; overflow-wrap: anywhere;
+  background: var(--keeper-wash); border-left: 4px solid var(--keeper);
+}
+#update-note code { font-weight: 600; white-space: nowrap; }
 .notice {
   background: var(--warn-wash); color: var(--warn);
   border: 1px solid currentColor; border-radius: var(--r-md); padding: .55rem .8rem; margin-bottom: 1rem;

@@ -29,7 +29,7 @@ use crate::fetch::Web;
 use crate::install::{alone, kind, upgrade_order, Seen, LOCK, WAIT};
 use crate::{conf, field, order};
 
-const RELEASES: &str = "https://github.com/zakery292/nadb/releases";
+pub(crate) const RELEASES: &str = "https://github.com/zakery292/nadb/releases";
 /// Behind the name of the program: the one before the upgrade.
 pub const OLD: &str = ".old";
 const MIB: u64 = 1 << 20;
@@ -93,7 +93,7 @@ pub struct Version {
 
 impl Version {
     /// (It becomes a part of addresses and file names: nothing but this.)
-    fn read(s: &str) -> Option<Version> {
+    pub(crate) fn read(s: &str) -> Option<Version> {
         let (n, pre) = s.split_once('-').map_or((s, ""), |(n, p)| (n, p));
         if s.contains('-') && pre.is_empty() || s.len() > 40 || !pre.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
             return None;
@@ -674,7 +674,7 @@ fn fetched(stage: &Stage, node: &Node, web: &Web, base: &str, v: &Version) -> Re
     Ok(new)
 }
 
-fn newest(web: &Web, base: &str) -> Result<Version, String> {
+pub(crate) fn newest(web: &Web, base: &str) -> Result<Version, String> {
     let to = web.leads_to(&format!("{}/latest", base)).map_err(|e| format!("which release is the newest cannot be seen: {}. (Without internet: fetch the file elsewhere and give it with --file)", e))?;
     to.rsplit_once("/tag/v").and_then(|(_, v)| Version::read(v)).ok_or_else(|| format!("{}/latest leads to {}, which names no version", base, to))
 }

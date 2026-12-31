@@ -47,6 +47,7 @@
 //! encrypted, and MySQL clients and browsers may ask for it; require: they must.
 //! --tls-cert FILE --tls-key FILE: the certificate those are shown (PEM), in place
 //! of the one the node makes for itself.
+//! --no-update-check: do not look for new releases for the console.
 //! --http-origin URL[,URL]: other pages that may use the HTTP API.
 //! --config FILE: these from a file, one `name = value` a line (docs/13-setup.md);
 //! what stands on the command line wins. Every command that talks to a cluster takes it.
@@ -117,6 +118,7 @@ mod dumpset;
 mod check_beside;
 mod check_page;
 mod upgrade;
+mod updates;
 mod uservars;
 mod waiting;
 mod goon;
@@ -171,7 +173,7 @@ fn real_main() {
     let valued = |a: &str| VALUED.contains(&a) || a == "--undo" && args[0] == "uninstall";
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
-    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write", "--new-cluster", "--into-existing", "--seen"];
+    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--no-update-check", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write", "--new-cluster", "--into-existing", "--seen"];
     const VALUED: &[&str] = &["--drop", "--at", "--beside", "--cache-mb", "--cluster", "--code", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--slow-ms", "--file", "--from", "--give-up-node", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--service", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--user-service", "--version", "--web"];
     {
         // Options each command takes (anything else is refused: `restore
@@ -192,7 +194,7 @@ fn real_main() {
             Some("wait") => &["--config", "--cluster", "--key-file", "--tls", "--secs", "--write", "--json"],
             Some("account") => &["--config", "--user", "--password-stdin", "--json"],
             Some("uninstall") => &["--data", "--undo", "--yes", "--dry-run", "--json"],
-            Some("serve") => &["--new-cluster", "--config", "--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--slow-ms", "--http", "--ui", "--mysql"],
+            Some("serve") => &["--new-cluster", "--config", "--cluster", "--key-file", "--insecure-lan", "--no-update-check", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--slow-ms", "--http", "--ui", "--mysql"],
             _ => &[],
         };
         let mut i = 1;
@@ -275,7 +277,7 @@ fn real_main() {
                 nadb_store::cache::global().set_capacity(cache_bytes(&mb, limits::memory()).unwrap_or_else(|e| die(&e)));
             }
             crate::slow::LIMIT.store(slow_us(get("--slow-ms")).unwrap_or_else(|e| die(&e)), std::sync::atomic::Ordering::Relaxed);
-            server::serve(server::ServeOpts { id, min_free: min_free(get("--min-free-mb")).unwrap_or_else(|e| die(&e)), dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")).unwrap_or_else(|e| die(&e)), durability: durability(get("--durability")).unwrap_or_else(|e| die(&e)), http: get("--http"), insecure_lan: flag("--insecure-lan"), new_cluster: flag("--new-cluster"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
+            server::serve(server::ServeOpts { id, min_free: min_free(get("--min-free-mb")).unwrap_or_else(|e| die(&e)), dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")).unwrap_or_else(|e| die(&e)), durability: durability(get("--durability")).unwrap_or_else(|e| die(&e)), http: get("--http"), insecure_lan: flag("--insecure-lan"), check_updates: !flag("--no-update-check"), new_cluster: flag("--new-cluster"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
         }
         Some("try") => {
             if !positional.is_empty() {

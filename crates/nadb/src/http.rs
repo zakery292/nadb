@@ -295,7 +295,7 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
         },
         Ok(body) => {
             let body = match path {
-                "/api/status" => with_access(body.as_str(), &who),
+                "/api/status" => with_access(body.as_str(), &who, crate::updates::available),
                 "/api/tables" => only_readable(body.as_str(), &who),
                 _ => None,
             }
@@ -311,10 +311,18 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
 }
 
 /// STATUS says how one got to see it: "open" (and why), or the account.
-fn with_access(body: &str, who: &Who) -> Option<String> {
+fn with_access(body: &str, who: &Who, update: impl FnOnce() -> Option<crate::upgrade::Version>) -> Option<String> {
     let what = match who {
         Who::Open(why) => format!("\"open\":\"{}\"", why),
-        Who::Account(a) => format!("\"user\":\"{}\"", esc(&a.who.0)),
+        Who::Account(a) => {
+            let mut fields = format!(r#""user":"{}""#, esc(&a.who.0));
+            if let Some(v) = update() {
+                // Use only the parsed version, never the redirect URL.
+                let base = crate::upgrade::RELEASES;
+                fields += &format!(r#","update":{{"version":"{v}","url":"{base}/tag/v{v}"}}"#);
+            }
+            fields
+        }
         Who::StatusOnly => return None,
     };
     body.strip_prefix('{').map(|rest| format!("{{{},{}", what, rest))
@@ -503,7 +511,15 @@ mod tests {
         assert_eq!(only_readable(body, &who(&["a"])).unwrap(), r#"{"ok":true,"tables":[{"name":"a.t","id":3,"json":0,"x":true}]}"#);
         assert_eq!(only_readable(body, &who(&["*"])).unwrap(), body);
         assert_eq!(only_readable(body, &who(&[])).unwrap(), r#"{"ok":true,"tables":[]}"#);
-        assert_eq!(with_access(r#"{"ok":true}"#, &Who::Open("no_key")).unwrap(), r#"{"open":"no_key","ok":true}"#);
+        let never = || panic!("only after a login");
+        assert_eq!(with_access(r#"{"ok":true}"#, &Who::Open("no_key"), never).unwrap(), r#"{"open":"no_key","ok":true}"#);
+        assert_eq!(with_access(body, &Who::StatusOnly, never), None);
+        let status = |v| with_access(body, &who(&[]), || v).unwrap();
+        assert!(!status(None).contains("update"));
+        let j = parse_json(&status(crate::upgrade::Version::read("1.2.3"))).unwrap();
+        let update = j.get("update").unwrap();
+        assert_eq!(update.get("version").unwrap().str(), Some("1.2.3"));
+        assert!(update.get("url").unwrap().str().unwrap().ends_with("/releases/tag/v1.2.3"));
     }
 
     #[test]

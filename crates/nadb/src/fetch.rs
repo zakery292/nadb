@@ -1,5 +1,5 @@
-//! One file over HTTPS, for `nadb upgrade` and nothing else: no node calls
-//! anybody. The server's certificate is checked against the certificates that
+//! HTTPS for `nadb upgrade` and the optional console release check.
+//! The server's certificate is checked against the certificates that
 //! this machine trusts; there is no way to leave that out.
 
 use std::io::{self, Read, Write};
@@ -17,7 +17,10 @@ const HOPS: usize = 5;
 /// For one connection, all of its file included.
 const PATIENCE: Duration = Duration::from_secs(600);
 
-pub struct Web(Arc<ClientConfig>);
+pub struct Web {
+    config: Arc<ClientConfig>,
+    deadline: Option<Instant>,
+}
 
 struct Url {
     host: String,
@@ -94,18 +97,41 @@ impl Web {
             .map_err(|e| e.to_string())?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        Ok(Web(Arc::new(c)))
+        Ok(Web { config: Arc::new(c), deadline: None })
+    }
+
+    /// A short deadline for the console, shared across all addresses.
+    pub fn until(mut self, until: Instant) -> Self {
+        self.deadline = Some(until);
+        self
+    }
+
+    // The system resolver has its own timeout. A late answer must never
+    // start a connection after the console check has given up.
+    fn addresses(&self, host: &str, port: u16) -> io::Result<impl Iterator<Item = std::net::SocketAddr>> {
+        let host = host.trim_matches(['[', ']']);
+        let Some(until) = self.deadline else { return (host, port).to_socket_addrs() };
+        let host = host.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::limits::thread("release-dns", crate::server::SMALL_STACK, move || {
+            let _ = tx.send((host.as_str(), port).to_socket_addrs());
+        })?;
+        rx.recv_timeout(crate::tls::left(until)?).map_err(|_| io::ErrorKind::TimedOut)?
     }
 
     /// Ask for `u`; the head of the answer, and the rest of it to be read.
     fn ask(&self, u: &str) -> Result<(Head, impl Read), String> {
         let Url { host, port, path } = url(u)?;
         let err = |e: io::Error| format!("{}: {}", host, e);
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = self.deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
         let mut last = io::Error::other("no address");
         let mut sock = None;
-        for a in (host.trim_matches(['[', ']']), port).to_socket_addrs().map_err(err)? {
-            match TcpStream::connect_timeout(&a, Duration::from_secs(10)) {
+        for a in self.addresses(&host, port).map_err(err)? {
+            let mut wait = Duration::from_secs(10);
+            if self.deadline.is_some() {
+                wait = wait.min(crate::tls::left(until).map_err(err)?);
+            }
+            match TcpStream::connect_timeout(&a, wait) {
                 Ok(s) => {
                     sock = Some(s);
                     break;
@@ -118,11 +144,18 @@ impl Web {
         io(sock.set_read_timeout(Some(Duration::from_secs(30))))?;
         io(sock.set_write_timeout(Some(Duration::from_secs(30))))?;
         let name = ServerName::try_from(host.trim_matches(['[', ']']).to_string()).map_err(|e| format!("{}: {}", host, e))?;
-        let mut s = crate::tls::dial(self.0.clone(), name, Arc::new(sock), until).map_err(err)?;
+        let s = crate::tls::dial(self.config.clone(), name, Arc::new(sock), until).map_err(err)?;
         // (Nothing about who asks: neither the version that runs nor the machine.)
         let at = if port == 443 { host.clone() } else { format!("{}:{}", host, port) };
-        io(s.write_all(format!("GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: nadb-upgrade\r\nAccept: */*\r\nConnection: close\r\n\r\n", path, at).as_bytes()))?;
-        let head = Head::read(&mut s).map_err(err)?;
+        let request = format!("GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: nadb-upgrade\r\nAccept: */*\r\nConnection: close\r\n\r\n", path, at);
+        let head = if let Some(until) = self.deadline {
+            let mut timed = crate::link::Timed { s: &s, until };
+            io(timed.write_all(request.as_bytes()))?;
+            Head::read(&mut timed)
+        } else {
+            io((&s).write_all(request.as_bytes()))?;
+            Head::read(&mut &s)
+        }.map_err(err)?;
         Ok((head, s))
     }
 
@@ -214,6 +247,21 @@ mod tests {
         let mut out = Vec::new();
         w.get(&format!("https://localhost:{}/f", port), 100, &mut out)?;
         Ok(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn console_check_reads_only_the_redirect_and_has_one_deadline() {
+        let (cert, port) = server("latest", vec!["HTTP/1.1 302 Found\r\nLocation: /tag/v2.3.4\r\n\r\n".into()]);
+        let web = Web::trusting(&cert).unwrap().until(Instant::now() + Duration::from_secs(5));
+        let base = format!("https://localhost:{port}");
+        assert_eq!(crate::upgrade::newest(&web, &base).unwrap().to_string(), "2.3.4");
+        // A listening socket with nobody answering the TLS handshake.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let start = Instant::now();
+        let stalled = web.until(start + Duration::from_millis(150));
+        assert!(stalled.leads_to(&format!("https://{}/latest", listener.local_addr().unwrap())).is_err());
+        assert!(start.elapsed() < Duration::from_secs(3));
+        std::fs::remove_file(cert).unwrap();
     }
 
     #[test]

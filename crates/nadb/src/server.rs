@@ -134,6 +134,7 @@ pub struct ServeOpts {
     pub tls_files: Option<(String, String)>,
     /// Pages from other places that may use the HTTP API (`--http-origin`).
     pub http_origin: Vec<String>,
+    pub check_updates: bool,
     /// Bytes of the disk that stay free (`--min-free-mb`, room.rs).
     pub min_free: Option<u64>,
     /// `--new-cluster`: an empty directory is a new node's (rebuild.rs).
@@ -310,6 +311,9 @@ pub fn serve(opts: ServeOpts) -> ! {
         let l = TcpListener::bind(addr.as_str()).unwrap_or_else(|e| die(&format!("bind http {}: {}", addr, e)));
         eprintln!("nadb: HTTP API on http{}://{}/api/status{}", if crate::tls::server().is_some() { "s" } else { "" }, addr, opts.ui.as_ref().map(|d| format!(", console files from {}", d.display())).unwrap_or_default());
         let door = Arc::new(crate::login::Door::new(opts.cluster.clone(), me.id, opts.http_origin.clone(), addr.clone()));
+        if opts.check_updates {
+            crate::updates::enable(&opts.dir);
+        }
         let ui = opts.ui.clone();
         thread::Builder::new().name("http-listen".into()).stack_size(SMALL_STACK).spawn(move || crate::http::listen(l, ev_tx, ui, door)).unwrap();
     }
