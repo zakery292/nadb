@@ -2338,6 +2338,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Ok(true) if r.batch.is_empty() => {
                         answer(&r.reply, r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), &mut deferred, &mut proving);
                     }
+                    Ok(true) if nadb_sql::fulltext::makes(&r.stmt, &r.batch) && !node.lacking(nadb_core::FEATURE_FULLTEXT).is_empty() => {
+                        let l: Vec<String> = node.lacking(nadb_core::FEATURE_FULLTEXT).iter().map(|n| n.to_string()).collect();
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"FULLTEXT creation or restore is not supported until every data node is up and supports it. Waiting for node {}\"}}", l.join(", ")), &mut deferred, &mut proving);
+                    }
                     // No trigger is made (or put back by a restore) before every
                     // node that may lead runs them (docs/14-triggers.md section 5).
                     Ok(true) if matches!(r.stmt, Stmt::CreateTrigger(_) | Stmt::Load(_)) && nadb_sql::triggers::makes(&r.batch) && !node.lacking(nadb_core::FEATURE_TRIGGERS).is_empty() => {

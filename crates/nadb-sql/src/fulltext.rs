@@ -21,6 +21,40 @@ pub(crate) fn predicate(e: &Expr) -> bool {
 pub const VERSION: u8 = 1;
 const WORD: &[u8; 8192] = include_bytes!("weights/fulltext-v1.bin");
 
+// A 0.1.4 reader rejects the FULLTEXT definition itself. Before an
+// ALTER swaps definitions, keep a marker that an old view decoder will
+// reject (as for triggers). Its name cannot be a SQL view name.
+const COPYING: &str = "\0fulltext-copy-";
+
+pub(crate) fn copy_key(old: u32) -> Vec<u8> {
+    crate::views::view_key(&format!("{COPYING}{old}"))
+}
+
+pub(crate) fn copy_marker(name: &str, value: &[u8]) -> bool {
+    name.starts_with(COPYING) && value == [0, VERSION]
+}
+
+/// Both a backup catalog and a DDL batch use the same representation.
+pub fn needs_feature(key: &[u8], value: &[u8]) -> bool {
+    match key.strip_prefix(&[0; 6]) {
+        Some([b'T', ..]) => value.get(4..).is_some_and(|s| s.starts_with(b"/*nadb-fulltext-")),
+        Some([b'V', name @ ..]) => name.starts_with(COPYING.as_bytes()),
+        _ => false,
+    }
+}
+
+/// Check the actual catalog puts so CREATE LIKE, ALTER and restore all
+/// pass the same gate. Once admitted, a copy can finish with a peer down.
+pub fn makes(stmt: &crate::ast::Stmt, batch: &crate::exec::Batch) -> bool {
+    use crate::ast::Stmt;
+    match stmt {
+        Stmt::AlterStep => false,
+        Stmt::Load(l) if l.step == crate::load::Step::BeginFulltext => true,
+        _ => batch.changes.iter().take_while(|(k, _)| k.starts_with(&[0; 6]))
+            .any(|(k, v)| v.as_deref().is_some_and(|v| needs_feature(k, v))),
+    }
+}
+
 // The catalog and the in-progress ALTER both store CREATE text. Strip the
 // version on load so it cannot leak into SHOW CREATE or a logical dump.
 pub(crate) fn versioned(t: &TableDef, sql: String) -> String {
@@ -211,6 +245,7 @@ mod tests {
 
 #[cfg(test)]
 mod maintenance {
+    use super::{copy_key, needs_feature};
     use crate::catalog::{prefix, Reader};
     use crate::exec::Batch;
     use crate::testkit::Db;
@@ -353,6 +388,10 @@ mod maintenance {
         TEST_CHUNK_ROWS.with(|n| n.set(0));
         result.unwrap();
         assert!(d.cat().get("app.m").unwrap().indexes.is_empty());
+        let marker = copy_key(d.cat().get("app.m").unwrap().id);
+        let bytes = d.get(&marker).unwrap();
+        assert!(needs_feature(&marker, &bytes));
+        assert!(crate::views::View::decode("copy", &bytes).is_err());
         for _ in 0..12 {
             TEST_CHUNK_ROWS.with(|n| n.set(1));
             let next = step(&d.cat(), &d);
@@ -363,6 +402,7 @@ mod maintenance {
                 Step::Failed { error, .. } => panic!("{error}"),
             }
         }
+        assert!(d.get(&marker).is_none());
         assert_eq!(entries(&d).len(), 5);
         d.ok("ALTER TABLE m RENAME COLUMN b TO body");
         d.ok("RENAME TABLE m TO other");
@@ -376,6 +416,7 @@ mod maintenance {
         let k = catalog_table_key("app.m");
         let mut bytes = d.get(&k).unwrap();
         assert!(bytes[4..].starts_with(b"/*nadb-fulltext-1*/"));
+        assert!(needs_feature(&k, &bytes));
         bytes[4 + b"/*nadb-fulltext-".len()] = b'2';
         d.put(k, bytes);
         assert!(matches!(Catalog::load(&d), Err(e) if e.contains("FULLTEXT version")));

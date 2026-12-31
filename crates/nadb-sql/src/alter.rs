@@ -1112,6 +1112,9 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         };
         let mut batch = Batch::default();
         batch.put(catalog_next_id_key(), (id + 1).to_le_bytes().to_vec());
+        if new.indexes.iter().any(|i| i.fulltext) {
+            batch.put(crate::fulltext::copy_key(old.id), vec![0, crate::fulltext::VERSION]);
+        }
         batch.put(catalog_altering_key(old.id), c.encode());
         return Ok((batch, Outcome { note: Some(COPYING.into()), ..Outcome::default() }));
     }
@@ -1526,9 +1529,16 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
     }
     let p = catalog_altering_prefix();
     let (key, v) = rd.scan(&p, &prefix_end(&p), 1).pop()?;
+    let marker = key.last_chunk::<4>().map(|id| crate::fulltext::copy_key(u32::from_be_bytes(*id)));
+    let clear = |b: &mut Batch| {
+        if let Some(k) = marker.as_ref().filter(|k| rd.get(k).is_some()) {
+            b.del(k.clone());
+        }
+    };
     let fail = |table: String, new_id: u32, error: String| {
         let mut batch = Batch::default();
         batch.del(key.clone());
+        clear(&mut batch);
         crate::ddl::leave_rows(new_id, &mut batch);
         Step::Failed { batch, table, error }
     };
@@ -1536,6 +1546,7 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
         // A state this build cannot read: drop it (the old table is whole).
         let mut batch = Batch::default();
         batch.del(key.clone());
+        clear(&mut batch);
         return Some(Step::Failed { batch, table: String::new(), error: "ALTER TABLE stopped: its copy's state is unreadable".into() });
     };
     let Some(old) = cat.get(&c.name).filter(|t| t.id == c.old_id).cloned() else {
@@ -1679,6 +1690,9 @@ fn swap(c: &Copying, old: &TableDef, batch: &mut Batch, rd: &dyn Reader) -> Resu
         crate::rules::put(c.new_id, m.clone(), batch);
     }
     crate::ddl::leave_rows(old.id, batch);
+    if c.sql.starts_with("/*nadb-fulltext-") {
+        batch.del(crate::fulltext::copy_key(old.id));
+    }
     batch.del(catalog_altering_key(old.id));
     Ok(())
 }

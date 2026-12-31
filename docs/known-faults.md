@@ -130,7 +130,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 ## Limits
 
 - **Sequelize 6's MySQL integration suite has five remaining difference kinds** ([paired results](sequelize-v6-integration.md)).
-  FULLTEXT indexes do not have MySQL's FULLTEXT behavior or metadata yet; that feature comes as a whole ([roadmap](ROADMAP.md#next)). A MyISAM
+  FULLTEXT supports one TEXT column and a [subset of Boolean searches](19-fulltext.md). A MyISAM
   table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
   come only when somebody asks for them, so their setup also blocks tests that follow. Stored procedures are not supported yet. SERIALIZABLE
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
@@ -219,6 +219,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   node ends as soon as it should lead, and writes stop until a node of 0.1.5 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
 ## Fixed since 0.1.4, not released yet
+
+- **ALTER ADD FULLTEXT could silently make a BTREE.** Rebuild those explicitly using `DROP INDEX f, ADD FULLTEXT f(body)` in one ALTER after upgrading all data nodes ([doc 19](19-fulltext.md)).
 
 - **`CREATE TRIGGER` was refused.** Triggers run now, but for `SIGNAL`, `FOLLOWS` and `PRECEDES`; `nadb restore` does not make those of a dump yet
   ([docs/14](14-triggers.md)).

@@ -1,8 +1,8 @@
-Boolean WHERE and index maintenance are under test behind the `fulltext` feature.
+Step 1 covers Boolean WHERE on one TEXT column. Other modes are design targets.
 
 # 19. Full-text search for 0.1.5
 
-**1. First test.** Run both SELECTs together on `txt TEXT NULL, FULLTEXT f(txt)` with and without channel.
+**1. [First test](../compat/fulltext.js).** Run both SELECTs together on `txt TEXT NULL, FULLTEXT f(txt)`.
 
 ```sql
 FROM messages m INNER JOIN members x ON x.channel=m.channel
@@ -15,7 +15,9 @@ WHERE m.org=? AND m.deleted_at IS NULL
 * `SELECT m.id,m.txt,p.name` … `ORDER BY m.created_at DESC LIMIT 20 OFFSET n` (also 50).
 * `SELECT COUNT(*)` with the same joins and filters, unpaged.
 
-Repeat with `AGAINST(? IN BOOLEAN MODE)` and unique `created_at`. Include overlaps, former members, missing people and other organisations. Allow separate snapshots during edits, inserts and soft deletes.
+Repeat with bound text, unique times, overlaps, absent people, former members and concurrent edits.
+
+**Joined timings.** 1M rows, both SQL ports, nine warm page/count pairs. Median ms for NADB vs MySQL were 1.375/1.750 vs 0.871/0.879 for 20 hits, 1.76/7.91 vs 2,140/2,135 in a 1,000-row channel and 3.89/1,810 vs 1,791/2,832 for `ma*` (275,757 hits). All answers agreed.
 
 **[MySQL 9.7.4](../compat/mysql-versions.json) measurements** (InnoDB, default parser, all stages). [Public test inputs](https://github.com/mysql/mysql-server/tree/4573da3722ad8cb3395b032b06f990226dd2db4d/mysql-test/suite/innodb_fts/t) number rows by insertion. **B(q)** = `MATCH(columns) AGAINST(q IN BOOLEAN MODE)`, **N(q)** omits `IN BOOLEAN MODE`. IDs use `SELECT id FROM t WHERE B(?)`.
 
@@ -81,7 +83,7 @@ Match red exactly and random scores to one binary32 step (~7 significant digits)
 
 **Rolling upgrade.** At `9de6dae` inline CREATE returned 1235. Both ALTER ADD and CREATE FULLTEXT INDEX stored ordinary BTREE keys because `alter::index_sql` prints KEY. Their original intent is lost. Keep them ordinary until an explicit `ALTER TABLE t DROP INDEX f, ADD FULLTEXT f(b)` rebuilds them.
 
-Follow [14 §5](14-triggers.md) with bit 51 on each current data connection (exclude witnesses). A 0.1.5 leader returns 1235 before FULLTEXT creation, copy or restore if any data peer is old or absent. Existing indexes keep working. A 0.1.4 leader can still strip the kind, so issue no new FULLTEXT DDL during rollout. Keep an incompatible catalog marker from copy start or creation through the last index and pending copy, atomically. Old nodes fail before serving SQL. Finish copies and drop these indexes before downgrade.
+Follow [14 §5](14-triggers.md) with bit 51 on each current data connection (exclude witnesses). A 0.1.5 leader returns 1235 before FULLTEXT creation, copy or restore if any data peer is old or absent. Existing indexes keep working. A 0.1.4 leader can still strip the kind, so issue no new FULLTEXT DDL during rollout. Old readers reject the pending copy marker and the final FULLTEXT definition. Finish copies and drop these indexes before downgrade.
 
 <div style="break-before: page"></div>
 
@@ -107,10 +109,10 @@ Use `index_entries` for writes, cascades, triggers, restore and ALTER copies. Re
 
 **Limits.** Warm page and COUNT each ≤2× MySQL’s median. Durable FULLTEXT autocommits over the MySQL port for ≥60 s on the same disk must reach ≥½ its rate and ≤2× its p99 at 1 and 32 clients.
 
-**Prototypes.** 1M distinct 198-character texts, weighted vocabulary. NADB used bare storage (postings, fetch, sort) without SQL or joins. MySQL 9.7.4 ran SQL through its full server. Page/count medians (ms, nine runs) were 0.06/0.06 vs 0.87/0.52 rare, 275/267 vs 1,455/1,367 common in a 1,000-row channel and 345/320 vs 1,353/1,302 global prefix. IDs and counts agreed. Channel-first cut 333,333 fetches to 60/1,000. Part D will compare both servers with §1’s joins.
+**Prototypes.** 1M distinct 198-character texts, weighted vocabulary. NADB used bare storage (postings, fetch, sort) without SQL or joins. MySQL 9.7.4 ran SQL through its full server. Page/count medians (ms, nine runs) were 0.06/0.06 vs 0.87/0.52 rare, 275/267 vs 1,455/1,367 common in a 1,000-row channel and 345/320 vs 1,353/1,302 global prefix. IDs and counts agreed.
 
 At 1/32 clients for 65 s, the 20-key ASCII prototype (one byte less per key) reached 3,673/5,579 inserts/s vs MySQL’s 2,205/5,349. P99 was 0.675/35.436 vs 0.711/67.405 ms. Disk bytes/message through shutdown were 8,659/5,384 vs 20,725/17,518. MySQL also wrote its binlog (`sync_binlog=1`). After 10 s idle NADB had flushed all commits with 814/458 entries awaiting checkpoint. MySQL cached 49,840/600 postings.
 
-**Tests.** Force both plans against 9.7.4 on public and seeded random texts/queries. Check IDs, order, errors, metadata, rebinding, rollback, edits and prefixes. Kill leaders during writes and ALTER. After replay, snapshot transfer and restore, CHECK and compare checksums and hits at one log position. Test both leaders with 0.1.4, absent peers, refused restore, legacy rebuild and downgrade.
+**Tests.** Compare plans, results, errors and rebinding on public and seeded inputs. Kill leaders during writes and ALTER. Check replay, snapshot transfer, restore, checksums, absent peers, mixed versions and downgrade.
 
 **Later.** Step 2 adds fields, operators, phrases, natural mode and ranking. Retokenize for phrases and TF. Count DF from postings and N from rows before filters at one snapshot. Step 3 adds expansion, collations and frozen stoplists. Plugin parsers and MATCH in writes stay at 1235.

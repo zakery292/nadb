@@ -92,6 +92,7 @@ pub fn read_load(rest: &str, r: &mut impl Read) -> io::Result<Load> {
     r.read_exact(&mut body)?;
     let step = match step {
         "begin" => Step::Begin,
+        "begin-fulltext" => Step::BeginFulltext,
         "end" => Step::End,
         "rows" => {
             let mut rows = Vec::new();
@@ -725,7 +726,9 @@ pub fn restore(members: &[Member], path: &str) {
     describe(path, &info);
     let began = Instant::now();
     let mut l = Loader { members, id: info.id.clone(), conn: None, owed: VecDeque::new(), index: 0, progress: Instant::now(), again: false };
-    l.send("begin", &[]).and_then(|_| l.finish()).unwrap_or_else(|e| die(&e));
+    // Refuse before setting the unfinished-restore mark on an old cluster.
+    let words = info.content.catalog.iter().any(|(k, v)| nadb_sql::fulltext::needs_feature(k, v));
+    l.send(if words { "begin-fulltext" } else { "begin" }, &[]).and_then(|_| l.finish()).unwrap_or_else(|e| die(&e));
 
     let stopped = |e: String| -> ! {
         if e.contains("no restore of backup") {

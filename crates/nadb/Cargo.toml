@@ -30,4 +30,3 @@ path = "src/main.rs"
 alloc-trace = []
 # Test tool: write down every change to the files (see crates/nadb-power).
 power = ["dep:nadb-power"]
-fulltext = ["nadb-sql/fulltext"]

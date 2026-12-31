@@ -396,9 +396,6 @@ impl TableDef {
                     let fulltext = ix.kind == IndexKind::Fulltext;
                     let parts = parts(ix)?;
                     if fulltext {
-                        if !cfg!(any(test, feature = "fulltext")) {
-                            return Err("FULLTEXT indexes are not supported yet".into());
-                        }
                         let ok = matches!(&parts[..], [p] if p.prefix.is_none() && !p.desc
                             && ct.columns.get(p.col).is_some_and(|c| c.ty.base == ast::Base::Text && c.generated.is_none()
                                 && c.collate.clone().or_else(|| c.charset.as_deref().map(default_collation)).as_ref()

@@ -7,7 +7,32 @@ const assert = require('node:assert/strict');
 const name = 'ft_join_' + process.pid;
 const many = (n, f) => Array.from({length: n}, (_, i) => f(i));
 
-async function run(port, password) {
+// Deliberate differences from InnoDB. Check normal transaction visibility
+// on NADB separately, outside the comparison (doc 19).
+async function own_writes(a, hits) {
+  await a.beginTransaction();
+  await a.query("INSERT INTO messages(id,txt) VALUES(2000,'orchard')");
+  assert.equal(await hits(), 1);
+  await a.query("UPDATE messages SET txt='orchard' WHERE id=1");
+  assert.equal(await hits(), 2);
+  await a.query('DELETE FROM messages WHERE id=2000');
+  assert.equal(await hits(), 1);
+  await a.rollback();
+  assert.equal(await hits(), 0);
+}
+
+async function repeatable_read_external_change(a, b, hits) {
+  await b.query("UPDATE messages SET txt='orchard' WHERE id=1");
+  await a.query('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+  await a.beginTransaction();
+  assert.equal(await hits(), 1);
+  await b.query("UPDATE messages SET txt=NULL WHERE id=1");
+  assert.equal(await hits(), 1);
+  await a.commit();
+  assert.equal(await hits(), 0);
+}
+
+async function run(port, password, local) {
   const connect = () => mysql.createConnection({host: '127.0.0.1', port, user: 'root', password, rowsAsArray: true});
   const a = await connect();
   let b, made = false;
@@ -49,6 +74,11 @@ async function run(port, password) {
       await a.query("UPDATE messages SET txt='quick fox' WHERE id=2");
       await a.query('UPDATE messages SET deleted_at=1 WHERE id=12');
     }
+    if (local) {
+      const hits = async () => Number((await a.execute("SELECT COUNT(*) FROM messages WHERE MATCH(txt) AGAINST(? IN BOOLEAN MODE)", ['orchard']))[0][0][0]);
+      await own_writes(a, hits);
+      await repeatable_read_external_change(a, b, hits);
+    }
     return rows;
   } finally {
     if (b) await b.end();
@@ -60,7 +90,7 @@ async function run(port, password) {
   const ports = process.argv.slice(2).map(Number);
   assert(ports.length === 2 && ports.every(p => Number.isInteger(p) && p > 0 && p <= 65535));
   const expected = await run(ports[1], process.env.MYSQL_PWD);
-  const actual = await run(ports[0]);
+  const actual = await run(ports[0], undefined, true);
   assert.deepEqual(actual, expected);
   console.log(actual.length, 'joined pages and counts agreed');
 })().catch(e => { console.error(e); process.exitCode = 1; });
