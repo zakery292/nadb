@@ -136,7 +136,7 @@ Please do. A fault that you can show helps more than praise.
 |---|---|---|
 | `tests` on `main` | every night, and by hand | Yes |
 | `check` on `main` | every night, and by hand | Yes |
-| `check` on a `check/...` branch | when a change is tried before it goes into `main` | Only then may the change go in. Red means it did not. |
+| `quick` on a `check/...` branch | when a change is tried before it goes into `main`: some minutes | Only then may the change go in. Red means it did not. |
 | `release` | when a version is tagged | Yes |
 
 `tests` simulates clusters with new random faults each night. It can turn red from a fault that is on the
