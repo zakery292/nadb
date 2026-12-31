@@ -5714,27 +5714,40 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         heads.sort_unstable();
         heads.dedup();
     }
-    let n = heads.len();
-    if n == 0 {
+    let single = heads.is_empty();
+    if single && (value.is_none() || !filter.iter().all(|e| Test::new(e, 0, sources, ctx).is_some())) {
         return None;
     }
     let exact = |p: &Part| {
         let kind = &t.columns[p.col].kind;
         p.prefix.is_none() && orders(kind) && !matches!(kind, Kind::Float { .. } | Kind::Text { .. })
     };
+    let by_col = conditions(0, filter, sources, &vec![None], ctx);
+    let (which, mut ranges, fixed) = match plan_from(t, &by_col) {
+        Some(plan) => (Some(plan.index), plan.ranges, plan.score.0),
+        None => (None, Vec::new(), 0),
+    };
     let fits = |parts: &[Part]| {
-        parts.len() >= n + value.iter().len()
+        // With no GROUP BY each range is a single group. Parts before
+        // the value must be fixed by equality throughout that range.
+        let n = if single { parts.iter().position(|p| Some(p.col) == value)? } else { heads.len() };
+        if single && (n > fixed || !parts[..n].iter().all(|p| exact(p) && text_key(&t.columns[p.col].kind) == TextKey::No)) {
+            return None;
+        }
+        (parts.len() >= n + value.iter().len()
             && heads.iter().all(|c| parts[..n].iter().any(|p| p.col == *c))
             && parts[..n].iter().all(|p| heads_key(t, p))
-            && value.is_none_or(|v| parts[n].col == v && exact(&parts[n]))
+            && value.is_none_or(|v| parts[n].col == v && exact(&parts[n]))).then_some(n)
     };
-    let by_col = conditions(0, filter, sources, &vec![None], ctx);
-    let (which, mut ranges) = match plan_from(t, &by_col) {
-        Some(plan) => (Some(plan.index), plan.ranges),
-        None => (None, Vec::new()),
-    };
-    let mut keys = std::iter::once((None, &t.pk)).chain(t.seen().map(|(i, ix)| (Some(i), &ix.parts)));
-    let (index, parts) = keys.find(|(i, parts)| which.is_none_or(|w| w == *i) && fits(parts))?;
+    let keys = std::iter::once((None, &t.pk)).chain(t.seen().map(|(i, ix)| (Some(i), &ix.parts)));
+    let (index, parts, n) = keys.filter(|(i, _)| which.is_none_or(|w| w == *i)).find_map(|(i, parts)| Some((i, parts, fits(parts)?)))?;
+    if single && filter.iter().any(|e| {
+        let mut outside = false;
+        walk(e, &mut |x| outside |= column(x).is_some_and(|c| !parts[..=n].iter().any(|p| p.col == c)));
+        outside
+    }) {
+        return None;
+    }
     let index = index.map(|i| &t.indexes[i]);
     let id = index.map_or(0, |ix| ix.id);
     let mut lo = prefix(t.id, id);
@@ -5747,7 +5760,11 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
     let mut groups = Groups::default();
     let covering = index.is_some() && filter.is_empty() && parts[..n + value.iter().len()].iter().all(|p| matches!(t.columns[p.col].kind, Kind::Int { .. }));
     if explain::on() {
-        explain::seeks(sources, id, n + value.iter().len(), index.is_some() && !covering);
+        if single {
+            explain::nothing("Select tables optimized away");
+        } else {
+            explain::seeks(sources, id, n + value.iter().len(), index.is_some() && !covering);
+        }
         return Some(groups);
     }
     // What is asked of the groups' columns alone holds for a whole group.
@@ -5794,7 +5811,7 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
     // A range on the column after the groups' (`v`, if there is one) narrows
     // inside each group: its bounds are the same in all.
     let after = value.or_else(|| parts.get(n).filter(|p| exact(p)).map(|p| p.col));
-    let within = after.and_then(|v| Some((v, by_col.get(&v)?))).and_then(|(v, _)| {
+    let within = after.filter(|_| !single).and_then(|v| Some((v, by_col.get(&v)?))).and_then(|(v, _)| {
         let mut one = TableDef::clone(t);
         one.pk = vec![Part { ..parts[n].clone() }];
         one.indexes.clear();
@@ -5816,17 +5833,15 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
     let odd = crate::zone::named() && crate::zone::has_stamp(t);
     // The first row (from the back: the last) of a range that passes.
     // `had`: the first of the group, which was read to find it.
-    let find = |lo: &[u8], hi: &[u8], back: bool, had: &(Vec<u8>, Vec<u8>), refused: &mut usize, kept: usize| -> Option<Option<Row>> {
+    let find = |lo: &[u8], hi: &[u8], back: bool, had: Option<&(Vec<u8>, Vec<u8>)>, refused: &mut usize, kept: usize| -> Option<Option<Row>> {
         let (mut lo, mut hi, mut page) = (lo.to_vec(), hi.to_vec(), 1);
-        let mut had = Some(had).filter(|h| !back && !odd && h.0 >= lo);
+        let mut had = had.filter(|h| !back && !odd && h.0 >= lo);
         while odd || lo < hi {
-            let rows = match had.take() {
-                Some(h) if h.0 < hi => vec![h.clone()],
+            let (rows, more) = match had.take() {
+                Some(h) if h.0 < hi => (vec![h.clone()], true),
                 Some(_) => break,
-                None if back => rd.scan_rev(&lo, &hi, page),
-                None => rd.scan(&lo, &hi, page),
+                None => rd.scan_page(&lo, &hi, page, back),
             };
-            let more = rows.len() == page;
             for (k, v) in rows {
                 let row = row_of(&k, v)?;
                 // (Where an hour is there twice the first and the last
@@ -5857,6 +5872,28 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         Some(None)
     };
     for (mut lo, hi) in ranges.into_iter().filter(|(lo, hi)| lo < hi) {
+        if single {
+            // The prefix is already known. Skip NULLs without walking them,
+            // and do not read the opposite end merely to discover the group.
+            let mut at = base;
+            for p in &parts[..n] {
+                at += key_part_len(lo.get(at..)?, &t.columns[p.col].kind, p.desc)?;
+            }
+            let down = parts[n].desc;
+            let mut start = lo.get(..at)?.to_vec();
+            start.push(if down { 0xfe } else { 1 });
+            let end = hi.min(prefix_end(&start));
+            let start = lo.max(start);
+            for (wanted, back) in [(min, down), (max, !down)] {
+                if wanted {
+                    if let Some(row) = find(&start, &end, back, None, &mut refused, 0)? {
+                        groups.feed(how, sources, &row, 0, &mut ctx2.borrow_mut(), charge).ok()?;
+                        done(row);
+                    }
+                }
+            }
+            continue;
+        }
         while odd || lo < hi {
             // Avoid a seek per row on high-cardinality keys. Occasionally
             // sample a short page and abandon this plan if groups are tiny.
@@ -5903,7 +5940,7 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
                         to = to.min([&group[..], h].concat());
                     }
                 }
-                if let Some(row) = find(&from, &to, false, &had, &mut refused, kept)? {
+                if let Some(row) = find(&from, &to, false, Some(&had), &mut refused, kept)? {
                     feed(row)?;
                 }
                 continue;
@@ -5927,13 +5964,13 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
             let texts = parts[..n].iter().any(|p| !exact(p));
             let mut found = false;
             if front || texts {
-                if let Some(row) = find(&a, &b, false, &had, &mut refused, kept)? {
+                if let Some(row) = find(&a, &b, false, Some(&had), &mut refused, kept)? {
                     found = true;
                     feed(row)?;
                 }
             }
             if last && (found || !(front || texts)) {
-                if let Some(row) = find(&a, &b, true, &had, &mut refused, kept)? {
+                if let Some(row) = find(&a, &b, true, Some(&had), &mut refused, kept)? {
                     found = true;
                     feed(row)?;
                 }
@@ -5942,7 +5979,7 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
             if !found && nulls {
                 // All NULL: this group must still appear exactly once.
                 let null = join(&[mask]);
-                if let Some(row) = find(&null.clone().max(from), &prefix_end(&null).min(to), false, &had, &mut refused, kept)? {
+                if let Some(row) = find(&null.clone().max(from), &prefix_end(&null).min(to), false, Some(&had), &mut refused, kept)? {
                     feed(row)?;
                 }
             }
@@ -11682,6 +11719,38 @@ mod tests {
         assert_eq!(q(&db, "SELECT SUBSTRING('abc', 2, 9223372036854775807), INSERT('abc', 2, 9223372036854775807, 'x')"), vec![vec!["bc", "ax"]]);
         assert_eq!(q(&db, "SELECT STRCMP('é', 'e'), LOCATE('e', 'café'), LOCATE('É', 'xcafé'), RPAD('ab', 3, '')"), vec![vec!["0", "0", "5", ""]]);
         assert_eq!(q(&db, "SELECT LPAD('x', 5000000, '🙂') IS NULL, LPAD('x', 4000000, 'é') IS NULL"), vec![vec!["1", "0"]]);
+    }
+
+    #[test]
+    fn ungrouped_endpoints_skip_interior_rows() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE x (id INT PRIMARY KEY, v INT, g INT, KEY v(v DESC), KEY gi(g,id DESC))").unwrap();
+        assert_eq!(q(&db, "SELECT MIN(id),MAX(v) FROM x"), [["NULL", "NULL"]]);
+        run(&db, "INSERT INTO x VALUES (0,NULL,0)").unwrap();
+        assert_eq!(q(&db, "SELECT MIN(v), MAX(v) FROM x"), [["NULL", "NULL"]]);
+        let counts = |size| {
+            let max = reads(&db, "SELECT MAX(id) FROM x");
+            let pair = reads(&db, "SELECT MIN(v),MAX(v) FROM x");
+            let range = reads(&db, "SELECT MAX(id) FROM x WHERE id < 120");
+            let fixed = reads(&db, "SELECT MIN(id),MAX(id) FROM x WHERE g=1");
+            eprintln!("{size} rows: MAX {max}, MIN/MAX {pair}, bounded {range}, fixed prefix {fixed}");
+            (max, pair, range, fixed)
+        };
+        let mut measured = Vec::new();
+        for (start, end) in [(1, 500), (500, 5000)] {
+            let rows = (start..end).map(|i| format!("({},{},{})", i, if i % 4 == 1 { i.to_string() } else { "NULL".into() }, i % 2)).collect::<Vec<_>>();
+            run(&db, &format!("INSERT INTO x VALUES {}", rows.join(","))).unwrap();
+            measured.push(counts(end));
+            assert_eq!(q(&db, "SELECT MAX(id)-10 FROM x"), [[(end - 11).to_string()]]);
+            assert_eq!(q(&db, "SELECT MIN(v), MAX(v) FROM x"), [["1".to_string(), (end - 3).to_string()]]);
+            assert_eq!(q(&db, "SELECT MIN(id), MAX(id) FROM x WHERE g=1"), [["1".to_string(), (end - 1).to_string()]]);
+            assert_eq!(q(&db, "SELECT MAX(id) FROM x WHERE id < 120"), [["119"]]);
+            assert_eq!(q(&db, "SELECT MIN(v), MAX(v) FROM x WHERE v BETWEEN 12 AND 100"), [["13", "97"]]);
+            assert_eq!(q(&db, "SELECT MAX(v) FROM x WHERE v < 0"), [["NULL"]]);
+        }
+        assert_eq!(measured[0], measured[1]);
+        let (max, pair, range, fixed) = measured[0];
+        assert!(max == 1 && pair <= 4 && range <= 2 && fixed <= 4);
     }
 
     #[test]

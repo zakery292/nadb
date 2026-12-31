@@ -959,7 +959,7 @@ mod tests {
             ("SELECT * FROM a WHERE x = 1 OR u = 3 OR id = 4", vec!["SIMPLE|a|index_merge|kx,ku,PRIMARY|5,9,4|-|Using union(kx,ku,PRIMARY); Using where"]),
             ("SELECT * FROM a WHERE x = 1 OR y = 3", vec!["SIMPLE|a|ALL|-|-|-|Using where"]),
             ("DELETE FROM a WHERE x = 1 OR u = 3", vec!["DELETE|a|index_merge|kx,ku|5,9|-|Using union(kx,ku); Using where"]),
-            ("UPDATE a SET y = (SELECT MAX(x) FROM b) WHERE id > 4", vec!["UPDATE|a|range|PRIMARY|4|-|Using where", "SUBQUERY|b|ALL|-|-|-|-"]),
+            ("UPDATE a SET y = (SELECT MAX(x) FROM b) WHERE id > 4", vec!["UPDATE|a|range|PRIMARY|4|-|Using where", "SUBQUERY|-|-|-|-|-|Select tables optimized away"]),
             ("UPDATE a JOIN b ON b.g = a.id SET b.x = 1 WHERE a.id = 2", vec!["SIMPLE|a|const|PRIMARY|4|const|-", "UPDATE|b|ref|PRIMARY|4|app.a.id|-"]),
             ("DELETE FROM a WHERE u = 4", vec!["DELETE|a|const|ku|9|const|-"]),
             ("INSERT INTO a (id, d) SELECT g + 100, d FROM b WHERE x = 1", vec!["INSERT|a|ALL|-|-|-|-", "SIMPLE|b|ref|kx|5|const|-"]),
