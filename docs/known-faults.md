@@ -221,6 +221,12 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
 
+## Fixed since 0.1.3, not released yet
+
+- **`nadb upgrade` of 0.1.3 stops at a service that has its nodes from the environment** (`NADB_CLUSTER`): "the service names its nodes neither
+  in a settings file nor with --cluster". Nothing is changed. The same holds for `NADB_KEY_FILE` and `NADB_TLS`: it does not see them. Write them as
+  `--cluster`, `--key-file` and `--tls` in the service's command, restart the nodes one by one, then upgrade.
+
 ## Fixed in 0.1.3
 
 - **If a background thread of the store failed, the node did not notice.** It went on confirming writes, which were in its log, until one hung.
