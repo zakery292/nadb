@@ -731,6 +731,26 @@ The following rules apply to account statements.
 | 409 `last_administrator` | see above |
 | 503 `busy` | no Peacekeeper, or the outcome is not known: look before trying again |
 
+#### Backups from the console
+
+Backups start switched off. On each machine that should save files,
+set `console-backup-dir` to an existing private folder and restart the node.
+Open that node over HTTPS. **Backups** shows only files on this machine.
+A backup contains all databases, including rows the account normally cannot
+see. Both listing and making backups require an authenticator and
+`ALL PRIVILEGES ON *.*`. Grant option is unnecessary.
+
+`GET /api/backup` lists names, sizes, times and whether this node has verified
+the file since startup. It also shows the active job across the cluster.
+`POST /api/backup` takes the [one-change approval](#approving-one-change)
+with the string `backup` as its action. A fresh code starts one job. The
+destination is fixed on the node. The browser cannot provide a filename,
+download the file, delete it or restore it.
+
+A job can continue after a browser closes or a new Peacekeeper takes over.
+If the machine stops, see [interrupted backups](11-backup.md#console-backups).
+The command line still works independently of this setting.
+
 ### 6.5 TLS
 
 On by default, TLS 1.3 between nodes, 1.2 or 1.3 for others (crate: `rustls`).

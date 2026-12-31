@@ -206,7 +206,7 @@ export function setupFactor(replacing = false) {
 // The description is text for the reader. The server binds all arguments.
 export async function approve(url, data, description, timeout = 20000) {
   if (!url.startsWith('https://') || !tokenFor(url)) return { ok: false, error: 'Open a node over HTTPS and log in again.' };
-  const action = JSON.stringify(data);
+  const action = typeof data === 'string' ? data : JSON.stringify(data);
   const start = performance.now();
   const first = await sendJson(url, { action }, 10000);
   if (!first.ok || !first.ticket) return { ok: false, error: first.error || 'This node cannot check approvals yet.' };

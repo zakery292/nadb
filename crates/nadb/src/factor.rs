@@ -213,6 +213,12 @@ impl Gate {
             return Err(error("unavailable"));
         }
         let args: Vec<_> = op.split_ascii_whitespace().collect();
+        if let ["backup", rest @ ..] = args.as_slice() {
+            if self.writing.is_some_and(|(term, index)| term == node.term() && index > store.applied()) {
+                return Err(error("busy"));
+            }
+            return crate::web_backup::proposal(rest, store);
+        }
         let (id, expected, bytes) = match args.as_slice() {
             ["try" | "setup" | "allow", ip, user] => {
                 if args[0] == "setup" && !node.all_web_logins() {

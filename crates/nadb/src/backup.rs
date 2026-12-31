@@ -424,7 +424,7 @@ fn without_temporary<'a>(page: &'a [u8], ids: &mut HashSet<[u8; 4]>) -> io::Resu
         if entry {
             ids.extend(v.first_chunk::<4>());
         }
-        if entry || k.starts_with(crate::factor::PREFIX) || nadb_sql::rules::is_mark(k) || k.first_chunk::<4>().is_some_and(|id| ids.contains(id)) {
+        if entry || k == crate::web_backup::KEY || k.starts_with(crate::factor::PREFIX) || nadb_sql::rules::is_mark(k) || k.first_chunk::<4>().is_some_and(|id| ids.contains(id)) {
             left_out = true;
         } else {
             n += 1;
@@ -462,10 +462,9 @@ fn mb(bytes: u64) -> f64 {
 
 /// One try, from one node. The file gets its name only when it is whole and
 /// on disk.
-fn take_from(m: &Member, want: u64, to: &Path) -> io::Result<PathBuf> {
+fn take_from(m: &Member, want: u64, to: &Path, is_dir: bool) -> io::Result<PathBuf> {
     let began = Instant::now();
     let taken = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let is_dir = to.is_dir();
     let dir = if is_dir { to } else { to.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")) };
     let part = dir.join(format!("{}.{}.part", if is_dir { "nadb".into() } else { to.file_name().unwrap_or_default().to_string_lossy() }, std::process::id()));
     // It holds the accounts and their password hashes: for its owner only.
@@ -515,9 +514,14 @@ fn take_from(m: &Member, want: u64, to: &Path) -> io::Result<PathBuf> {
 }
 
 pub fn take(members: &[Member], to: &str, node: Option<&str>) {
-    let to = Path::new(to);
+    write(members, Path::new(to), node, Path::new(to).is_dir()).unwrap_or_else(|e| die(&e));
+}
+
+/// The command and the console share the snapshot selection, writer and
+/// retry rules. Return failures to the caller instead of exiting a server.
+pub fn write(members: &[Member], to: &Path, node: Option<&str>, is_dir: bool) -> Result<PathBuf, String> {
     if to.exists() && !to.is_dir() {
-        die(&format!("{} exists already: nothing was done", to.display()));
+        return Err(format!("{} exists already: nothing was done", to.display()));
     }
     let data: Vec<&Member> = members.iter().filter(|m| m.kind == NodeKind::Data).collect();
     let mut last = String::new();
@@ -549,7 +553,7 @@ pub fn take(members: &[Member], to: &str, node: Option<&str>) {
             }
         };
         if from.is_empty() {
-            die("--node must name a data node of the cluster");
+            return Err("--node must name a data node of the cluster".into());
         }
         let want = match commit {
             Some(c) => c,
@@ -563,8 +567,8 @@ pub fn take(members: &[Member], to: &str, node: Option<&str>) {
             }
         };
         for m in from {
-            match take_from(m, want, to) {
-                Ok(_) => return,
+            match take_from(m, want, to, is_dir) {
+                Ok(path) => return Ok(path),
                 Err(e) => {
                     last = format!("node {}: {}", m.id, e);
                     eprintln!("nadb: no backup from {}", last);
@@ -572,7 +576,7 @@ pub fn take(members: &[Member], to: &str, node: Option<&str>) {
             }
         }
     }
-    die(&format!("no backup was made ({})", last));
+    Err(format!("no backup was made ({})", last))
 }
 
 // ---------- checking one ----------
@@ -588,6 +592,13 @@ fn describe(path: &str, i: &Info) {
         "{}: whole\n  backup {}, index {}, term {}, from node {} (nadb {}), taken {} UTC\n  {} keys, {:.1} MB, {:.1} MB in the file",
         path, i.id, h("index"), h("term"), h("node"), h("nadb"), stamp(h("taken").parse().unwrap_or(0)), i.content.all.rows, mb(i.content.bytes), mb(i.size)
     );
+}
+
+pub fn check_file(file: File) -> io::Result<()> {
+    let size = file.metadata()?.len();
+    let info = read_file(&mut BufReader::with_capacity(1 << 20, file), size, |_| Ok(()))?;
+    info.content.report().map_err(bad)?;
+    Ok(())
 }
 
 pub fn verify(path: &str) {
@@ -789,6 +800,12 @@ mod tests {
 
     fn page(rows: &[(&[u8], &[u8])]) -> Vec<u8> {
         crate::snapshot::page(&rows.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect::<Vec<_>>())[1..].to_vec()
+    }
+
+    #[test]
+    fn the_backup_job_does_not_survive_restoring_a_backup() {
+        let p = page(&[(b"\0\0\0\0\xffconsole-backup", b"running"), (b"public", b"kept")]);
+        assert_eq!(&*without_temporary(&p, &mut HashSet::new()).unwrap(), page(&[(b"public", b"kept")]));
     }
 
     #[test]

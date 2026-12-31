@@ -351,6 +351,7 @@ a value may stand in `"..."`. The names are those of the options of `nadb serve`
 | `tls`, `tls-cert`, `tls-key` | doc 06 §6.5 |
 | `durability`, `cache-mb`, `min-free-mb`, `election-ms` | doc 02 §2, doc 09 §4a |
 | `slow-ms` | a statement that takes longer is written to the log, without its values: default 1000, 0: none (monitoring/README.md) |
+| `console-backup-dir` | Private folder for [console backups](11-backup.md#console-backups). Off if omitted. |
 | `insecure-lan` | `true` or `false`, doc 06 §6.2 |
 
 `ssh.N` lines are for `nadb setup`; a node ignores them.

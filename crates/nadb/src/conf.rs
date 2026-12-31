@@ -13,7 +13,7 @@
 //! and the like it wins, as an option does.)
 
 /// Those that take a value.
-const VALUED: &[&str] = &["id", "dir", "cluster", "key-file", "tls", "tls-cert", "tls-key", "http-origin", "durability", "cache-mb", "min-free-mb", "election-ms", "slow-ms", "http", "ui", "mysql"];
+const VALUED: &[&str] = &["id", "dir", "cluster", "key-file", "tls", "tls-cert", "tls-key", "http-origin", "durability", "cache-mb", "min-free-mb", "election-ms", "slow-ms", "http", "ui", "mysql", "console-backup-dir"];
 /// Those that are given alone; here `= true` or `= false`.
 const FLAGS: &[&str] = &["insecure-lan"];
 /// What a command that only talks to a cluster needs of it.
@@ -160,6 +160,7 @@ mod tests {
 
     #[test]
     fn reads_what_serve_takes() {
+        assert_eq!(parse("console-backup-dir = /backups").unwrap()[0].0, "console-backup-dir");
         let s = parse(GOOD).unwrap();
         let get = |n: &str| s.iter().filter(|x| x.0 == n).map(|x| x.1.as_str()).collect::<Vec<_>>();
         assert_eq!(get("cluster"), ["0=D@10.0.0.1:7100:7200,1=D@db2.example.com:7100:7200,2=W@[::1]:7100:7200"]);

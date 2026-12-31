@@ -22,6 +22,7 @@
 //!   nadb restore DUMP.sql --db NAME --verify-only   check an already loaded database against the dump (writes nothing)
 //!   nadb restore DUMP.sql --db NAME --into-existing   rows also into tables that the dump does not make
 //!   nadb backup --to DIR|FILE [--node N]     all data of one moment, from a running cluster
+//!   nadb backup clear-job ID [--config FILE]   as root, only after the owning machine has stopped
 //!   nadb backup verify FILE                  is it whole, and what is in it (needs no cluster)
 //!   nadb backup restore FILE                 into an empty cluster
 //!   nadb check FILE.sql|FOLDER... [--queries LOG] [--beside mysql://USER@HOST:PORT]   can a MySQL database move? (runs it on a nadb of its own)
@@ -48,6 +49,7 @@
 //! encrypted, and MySQL clients and browsers may ask for it; require: they must.
 //! --tls-cert FILE --tls-key FILE: the certificate those are shown (PEM), in place
 //! of the one the node makes for itself.
+//! --console-backup-dir DIR: allow approved backups in this private folder.
 //! --http-origin URL[,URL]: other pages that may use the HTTP API.
 //! --config FILE: these from a file, one `name = value` a line (docs/13-setup.md);
 //! what stands on the command line wins. Every command that talks to a cluster takes it.
@@ -116,6 +118,7 @@ mod quick;
 mod metrics;
 mod answer;
 mod backup;
+mod web_backup;
 mod check;
 mod cut;
 mod dumpset;
@@ -169,7 +172,8 @@ fn real_main() {
     if args.first().is_some_and(|a| a == "--upgrade") {
         args[0] = "upgrade".into();
     }
-    if args.first().is_some_and(|a| a == "login") && !args.iter().any(|a| a == "--config") {
+    let local_admin = args.first().is_some_and(|a| a == "login") || args.starts_with(&["backup".into(), "clear-job".into()]);
+    if local_admin && !args.iter().any(|a| a == "--config") {
         args.extend(["--config".into(), "/etc/nadb/nadb.conf".into()]);
     }
     // (Those read the file themselves.)
@@ -181,7 +185,7 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write", "--new-cluster", "--into-existing", "--seen"];
-    const VALUED: &[&str] = &["--drop", "--at", "--beside", "--cache-mb", "--cluster", "--code", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--slow-ms", "--file", "--from", "--give-up-node", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--service", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--user-service", "--version", "--web"];
+    const VALUED: &[&str] = &["--console-backup-dir", "--drop", "--at", "--beside", "--cache-mb", "--cluster", "--code", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--slow-ms", "--file", "--from", "--give-up-node", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--service", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--user-service", "--version", "--web"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -202,7 +206,7 @@ fn real_main() {
             Some("login") => &["--config", "--cluster", "--key-file", "--tls"],
             Some("account") => &["--config", "--user", "--password-stdin", "--json"],
             Some("uninstall") => &["--data", "--undo", "--yes", "--dry-run", "--json"],
-            Some("serve") => &["--new-cluster", "--config", "--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--slow-ms", "--http", "--ui", "--mysql"],
+            Some("serve") => &["--console-backup-dir", "--new-cluster", "--config", "--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--slow-ms", "--http", "--ui", "--mysql"],
             _ => &[],
         };
         let mut i = 1;
@@ -285,7 +289,7 @@ fn real_main() {
                 nadb_store::cache::global().set_capacity(cache_bytes(&mb, limits::memory()).unwrap_or_else(|e| die(&e)));
             }
             crate::slow::LIMIT.store(slow_us(get("--slow-ms")).unwrap_or_else(|e| die(&e)), std::sync::atomic::Ordering::Relaxed);
-            server::serve(server::ServeOpts { id, min_free: min_free(get("--min-free-mb")).unwrap_or_else(|e| die(&e)), dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")).unwrap_or_else(|e| die(&e)), durability: durability(get("--durability")).unwrap_or_else(|e| die(&e)), http: get("--http"), insecure_lan: flag("--insecure-lan"), new_cluster: flag("--new-cluster"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
+            server::serve(server::ServeOpts { id, backup_dir: get("--console-backup-dir").map(Into::into), min_free: min_free(get("--min-free-mb")).unwrap_or_else(|e| die(&e)), dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")).unwrap_or_else(|e| die(&e)), durability: durability(get("--durability")).unwrap_or_else(|e| die(&e)), http: get("--http"), insecure_lan: flag("--insecure-lan"), new_cluster: flag("--new-cluster"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
         }
         Some("try") => {
             if !positional.is_empty() {
@@ -454,6 +458,7 @@ fn real_main() {
         }
         Some("backup") => match (positional.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..].as_ref(), get("--to")) {
             ([], Some(to)) => backup::take(&cluster(), &to, get("--node").as_deref()),
+            (["clear-job", id], None) if get("--node").is_none() => web_backup::clear(&cluster(), id).unwrap_or_else(|e| die(e)),
             (["verify", file], None) => backup::verify(file),
             (["restore", file], None) if get("--node").is_none() => backup::restore(&cluster(), file),
             _ => die("usage: nadb backup --to DIR|FILE [--node N]  |  nadb backup verify FILE  |  nadb backup restore FILE"),
