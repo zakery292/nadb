@@ -16,6 +16,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 
 ## Open: the cluster
 
+- A bulk `DELETE` in a transaction can hold the main loop long enough for an election. Deleting 100,000 indexed rows took a loop turn of up to one second on two CPUs before the next statement ran. Applying the changes at COMMIT took a turn of 162 ms.
 - **When two of three nodes fail at once and one of them has lost its files, the cluster waits and gives no answer,**
   also after all three run again. A write may have been confirmed by just those two, and no node can know. Nothing is
   thrown away: keep the directory of every node, and start each one with its own files if they are still there. Since 0.1.1 `nadb status` says

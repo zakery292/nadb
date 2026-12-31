@@ -314,6 +314,7 @@ struct HintRule {
     /// None means all keys, without allocating a set for an unhinted table.
     allowed: Option<HashSet<Option<usize>>>,
     force: bool,
+    hinted: bool,
 }
 
 impl HintRule {
@@ -335,7 +336,7 @@ fn all_indexes(def: &TableDef) -> HashSet<Option<usize>> {
 }
 
 fn unrestricted(_def: &TableDef) -> [HintRule; 3] {
-    std::array::from_fn(|_| HintRule { allowed: None, force: false })
+    std::array::from_fn(|_| HintRule { allowed: None, force: false, hinted: false })
 }
 
 /// The tables of a FROM, remembering where each name was found: a scan asks
@@ -615,6 +616,7 @@ fn hinted(t: &TableRef, def: &TableDef) -> Result<[HintRule; 3], String> {
     for scope in [IndexHintScope::Join, IndexHintScope::Order, IndexHintScope::Group] {
         let rule = &mut rules[scope_slot(scope)];
         let applies = |h: &IndexHint| h.scope.is_none() || h.scope == Some(scope);
+        rule.hinted = t.hints.iter().any(applies);
         if t.hints.iter().any(|h| applies(h) && h.kind != IndexHintKind::Ignore) {
             rule.allowed = Some(HashSet::new());
             for (hint, names) in t.hints.iter().zip(&resolved) {
@@ -4339,6 +4341,7 @@ fn time_pair(eq: bool, a: Expr, fsp: u8, b: Expr, kb: Option<Kind>, sources: &So
 
 /// A narrowed read: byte ranges of the primary key (index None) or of one
 /// index. Unnarrowed = the whole primary key range.
+#[derive(Clone)]
 struct Plan {
     index: Option<usize>,
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
@@ -4481,9 +4484,13 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
 /// clock (moments.rs tells the hours apart only where all must be true), so
 /// a key looks for both moments of a time that is there twice.
 fn conditions_of<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &Sources, bound: &Row, arm: bool, ctx: &mut Ctx) -> HashMap<usize, Vec<Cond>> {
+    conditions_with(si, conds, sources, bound, arm, ctx, |_| None)
+}
+
+fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &Sources, bound: &Row, arm: bool, ctx: &mut Ctx, scalar: impl Fn(&Expr) -> Option<&'v Value>) -> HashMap<usize, Vec<Cond>> {
     let mut by_col: HashMap<usize, Vec<Cond>> = HashMap::new();
     // (RAND() and UUID() have another value for each row: no key.)
-    let known = |e: &Expr| join::pure(e) && refs(e, sources).is_some_and(|r| r.iter().all(|&x| x < si));
+    let known = |e: &Expr| scalar(e).is_some() || join::pure(e) && refs(e, sources).is_some_and(|r| r.iter().all(|&x| x < si));
     // A column, or the expression a key on an expression holds
     // (WHERE LOWER(v) = 'a' reads KEY ((LOWER(v)))).
     let colof = |e: &Expr| match e {
@@ -4494,6 +4501,9 @@ fn conditions_of<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: 
     };
     let look = |q: Option<&str>, n: &str| value_in(sources, bound, q, n);
     let val = |e: &Expr, ctx: &mut Ctx| {
+        if let Some(v) = scalar(e) {
+            return Some(v.clone());
+        }
         let of = |ctx: &mut Ctx| eval(e, &|q, n| value_in(sources, bound, q, n).or_else(|| n.starts_with("@@").then(|| system_variable(n)).flatten()), ctx);
         // (Of no row: said once, as the scan's tests say it. Of an outer
         // row: for each.)
@@ -4715,11 +4725,20 @@ fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &
     plan_from_allowed(&src.def, &conditions(si, conds, sources, bound, ctx), |i| src.hints[0].allows(i))
 }
 
+fn plan_for_cost(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
+    let by_col = conditions(si, conds, sources, bound, ctx);
+    if src.hints[0].hinted {
+        plan_from_allowed(&src.def, &by_col, |i| src.hints[0].allows(i))
+    } else {
+        plan_from_allowed_cost(&src.def, &by_col, rd)
+    }
+}
+
 /// `plan_for`, but None where the plan would read so much of an index that
 /// reading the rows as they lie costs less: each entry leads to a row
 /// elsewhere, some four times the work of a row read in passing.
 fn plan_worth(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
-    plan_for(src, si, conds, sources, bound, ctx).filter(|p| src.hints[0].force || !too_wide(&src.def, p, rd))
+    plan_for_cost(src, si, conds, sources, bound, rd, ctx).filter(|p| src.hints[0].force || !too_wide(&src.def, p, rd))
 }
 
 /// An index of fewer bytes is read either way in no time (some 20,000
@@ -4770,11 +4789,20 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
 }
 
 fn plan_from_allowed(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: impl Fn(Option<usize>) -> bool) -> Option<Plan> {
+    plan_from_allowed_with(t, by_col, allows, None)
+}
+
+fn plan_from_allowed_cost(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, rd: &dyn Reader) -> Option<Plan> {
+    plan_from_allowed_with(t, by_col, |_| true, Some(rd))
+}
+
+fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: impl Fn(Option<usize>) -> bool, rd: Option<&dyn Reader>) -> Option<Plan> {
     if by_col.is_empty() {
         return None;
     }
     // Candidate keys: primary key (None), then each index.
     let mut best: Option<(usize, bool, bool, Plan)> = None; // (eq parts, range, unique full, plan)
+    let mut choices = Vec::new();
     let keys: Vec<(Option<usize>, &[Part], bool)> = std::iter::once((None, t.pk.as_slice(), true)).chain(t.seen().map(|(i, ix)| (Some(i), ix.parts.as_slice(), ix.unique))).collect();
     'keys: for (which, parts, unique) in keys {
         if !allows(which) { continue; }
@@ -4974,11 +5002,34 @@ fn plan_from_allowed(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: i
             None => true,
             Some((e, r, u, _)) => (score.2 && !*u) || (score.2 == *u && (score.0, score.1) > (*e, *r)),
         };
-        if better {
-            best = Some((eqs, range.is_some(), full_unique, Plan { index: which, ranges, score: (eqs, range.is_some() && !spaces, full_unique) }));
-        }
+        let plan = Plan { index: which, ranges, score: (eqs, range.is_some() && !spaces, full_unique) };
+        if rd.is_some() { choices.push(plan.clone()); }
+        if better { best = Some((eqs, range.is_some(), full_unique, plan)); }
     }
-    best.map(|b| b.3)
+    let old = best.map(|b| b.3)?;
+    let Some(rd) = rd.filter(|_| !old.score.2 && choices.len() > 1) else { return Some(old) };
+    // Only in-memory block indexes are consulted here. A missing estimate
+    // keeps the old choice. What a transaction wrote itself is not in it.
+    let cost = |p: &Plan| -> Option<f64> {
+        let base = prefix(t.id, p.index.map_or(0, |i| t.indexes[i].id));
+        let total = rd.rough(&base, &prefix_end(&base))?;
+        if total == 0 { return None; }
+        let read = if let [(a, b)] = &p.ranges[..] { rd.rough(a, b)? } else {
+            merge_ranges(&p.ranges).iter().try_fold(0u64, |sum, (a, b)| rd.rough(a, b).map(|n| sum.saturating_add(n)))?
+        };
+        // Secondary entries require a separate row lookup. Fractions make
+        // different key widths comparable; the table bytes cancel out. (The
+        // same for every reader, or EXPLAIN would name another key than a write takes.)
+        Some(read as f64 / total as f64 * if p.index.is_some() { 12.0 } else { 1.0 })
+    };
+    let Some(old_cost) = cost(&old) else { return Some(old) };
+    let mut winner = (old_cost, old.clone());
+    for p in choices {
+        if p.index == old.index { continue; }
+        let Some(c) = cost(&p) else { return Some(old) };
+        if c < winner.0 { winner = (c, p); }
+    }
+    Some(winner.1)
 }
 
 /// The primary key bytes inside an index entry.
@@ -5350,6 +5401,154 @@ const PAGE: usize = 1000;
 const WIDEST: usize = 32_000;
 /// Fewer are far from each other: one by one (P308).
 const TOGETHER: usize = 200;
+
+/// The first condition after the simple tests. Earlier tests cannot
+/// raise a deferred subquery error. Later conditions stay in place.
+struct Late<'a> {
+    sources: &'a Sources,
+    comparison: &'a Expr,
+    operands: Vec<&'a Expr>,
+    column: usize,
+    ctx: Ctx,
+}
+
+impl<'a> Late<'a> {
+    fn new(sources: &'a Sources, comparison: Option<&'a Expr>, ctx: &Ctx) -> Option<Self> {
+        let [src] = &sources[..] else { return None };
+        let comparison = comparison?;
+        let mut operands = Vec::new();
+        let mut side = |e: &'a Expr| match e {
+            Expr::Subquery(q) if select_exprs(q).into_iter().all(join::pure) => { operands.push(e); true }
+            Expr::Lit(_) => true,
+            _ => false,
+        };
+        let col = match comparison {
+            Expr::Binary(op, a, b) if matches!(op.as_str(), "=" | "<" | "<=" | ">" | ">=") => {
+                if matches!(**a, Expr::Subquery(_)) && side(a) { b } else if side(b) { a } else { return None }
+            }
+            Expr::Between { e, lo, hi, not: false } if side(lo) && side(hi) => e,
+            _ => return None,
+        };
+        let (_, c) = cell_of(col, sources)?;
+        let t = &src.def;
+        let mut keys = std::iter::once(&t.pk).chain(t.seen().map(|(_, i)| &i.parts));
+        if operands.is_empty() || explain::on() || t.columns[c].stamp && crate::zone::offset() != 0 || crate::zone::named() && crate::zone::has_stamp(t)
+            || !matches!(t.columns[c].kind, Kind::Int { .. } | Kind::Date | Kind::DateTime { .. })
+            || !keys.any(|p| p.first().is_some_and(|k| k.col == c && k.prefix.is_none())) {
+            return None;
+        }
+        Some(Self { sources, comparison, operands, column: c, ctx: ctx.clone() })
+    }
+
+    // A key can exclude rows only when it orders the comparison itself.
+    // DOUBLE can equate distinct BIGINTs. TIME and untyped strings can
+    // compare as clocks even when their bytes have a different order.
+    fn plan(mut self, values: Vec<(Value, Option<Kind>)>) -> Option<Plan> {
+        let kind = &self.sources[0].def.columns[self.column].kind;
+        let safe = |v: &Value, ty: Option<&Kind>| match (kind, v) {
+            (Kind::Int { .. }, Value::Int(_) | Value::UInt(_)) => true,
+            (Kind::Date | Kind::DateTime { .. }, Value::Text(_)) => ty == Some(kind),
+            _ => false,
+        };
+        if !values.iter().all(|(v, ty)| safe(v, ty.as_ref())) {
+            return None;
+        }
+        if let Expr::Between { lo, hi, .. } = self.comparison {
+            for side in [lo, hi] {
+                if let Expr::Lit(l) = side.as_ref() {
+                    if !safe(&crate::eval::lit_value(l), None) { return None }
+                }
+            }
+        }
+        let known = |e: &Expr| self.operands.iter().position(|&x| std::ptr::eq(e, x)).map(|i| &values[i].0);
+        let by_col = conditions_with(0, std::iter::once(self.comparison), self.sources, &vec![None], false, &mut self.ctx, known);
+        plan_from_allowed(&self.sources[0].def, &by_col, |i| self.sources[0].hints[0].allows(i))
+    }
+}
+
+/// Visit the first candidate in the original order. A kept value can
+/// move the lower or upper end of the unread interval, never widen it.
+#[allow(clippy::too_many_arguments)]
+fn scan_bound(t: &TableDef, plan: Option<&Plan>, found: Option<&anyof::Found>, order: Option<(bool, u64)>, late: Option<Late>, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
+    let read = |plan: Option<&Plan>, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>| match (plan, order) {
+        (Some(p), Some((back, want))) => scan_ordered(t, p, back, want, pick, rd, f),
+        _ => anyof::read(t, plan, found, pick, rd, f),
+    };
+    let Some(late) = late.filter(|_| found.is_none() && plan.is_none_or(|p| p.ranges.len() == 1 && !p.score.2)) else { return read(plan, f) };
+    let index = plan.and_then(|p| p.index);
+    let (mut lo, mut hi) = plan.map_or_else(|| (prefix(t.id, 0), prefix(t.id, 1)), |p| p.ranges[0].clone());
+    let back = order.is_some_and(|o| o.0);
+    let (mut size, mut ahead) = (1, 0);
+    while lo < hi {
+        let (page, more) = rd.scan_page(&lo, &hi, size, back);
+        let mut reached = false;
+        let (go, values) = crate::eval::observe(&late.operands, || {
+            visit_page(t, index, &page, pick, rd, &mut ahead, &mut |pk, row| {
+                // BETWEEN with a NULL probe never evaluates either bound.
+                reached |= !matches!(late.comparison, Expr::Between { .. }) || !row[late.column].is_null();
+                f(pk, row)
+            })
+        });
+        if !go? || !more { return Ok(()) }
+        let Some((last, _)) = page.last() else { return Ok(()) };
+        if back {
+            hi.clone_from(last);
+        } else {
+            lo.clone_from(last);
+            lo.push(0);
+        }
+        // If the simple tests keep refusing rows, let scan_rows stream
+        // the remainder with visit_where instead of copying every page.
+        if !reached && size < 16 {
+            size *= 4;
+            continue;
+        }
+        if let Some(p) = values.and_then(|v| late.plan(v)) {
+            if p.ranges.is_empty() { return Ok(()) }
+            if let [(a, b)] = &p.ranges[..] {
+                if a >= b { return Ok(()) }
+                if p.index == index {
+                    lo = lo.max(a.clone());
+                    hi = hi.min(b.clone());
+                } else if plan.is_some_and(|old| old.score.0 != 0) || !finds_few(t, &p, rd) {
+                    // Keep a selective lookup and avoid probing wide ranges.
+                } else if let (Some(i), None) = (index, p.index) {
+                    // An earlier condition chose an index. A short run of
+                    // primary rows can be put in that same index order.
+                    let (rows, more) = rd.scan_page(a, b, PAGE, false);
+                    if !more {
+                        let mut page = Vec::new();
+                        for (key, v) in rows {
+                            let vals = row_decode(&v, t.columns.len())?;
+                            let (k, v, _) = index_entry(t, &t.indexes[i], &vals, &key[6..]);
+                            if k >= lo && k < hi { page.push((k, v)); }
+                        }
+                        page.sort_unstable();
+                        if back { page.reverse(); }
+                        visit_page(t, index, &page, pick, rd, &mut ahead, f)?;
+                        return Ok(());
+                    }
+                } else if let (None, None, Some(i)) = (plan, order, p.index) {
+                    // A short secondary range in primary order, excluding
+                    // the part already visited. A wide one is no saving.
+                    let (entries, more) = rd.scan_page(a, b, PAGE, false);
+                    if !more {
+                        let mut keys = Vec::new();
+                        for (k, v) in entries {
+                            let key = row_key(t, &pk_of_entry(t, &t.indexes[i], &k, &v).ok_or("index entry is unreadable")?);
+                            if key >= lo { keys.push(key); }
+                        }
+                        keys.sort_unstable();
+                        return anyof::Found::Keys(keys, Charge::default()).rows(t, pick, rd, f);
+                    }
+                }
+            }
+        }
+        if lo >= hi { return Ok(()) }
+        return read(Some(&Plan { index, ranges: vec![(lo, hi)], score: (0, true, false) }), f);
+    }
+    Ok(())
+}
 
 /// Visit the rows of a table in the order of an `ordered_plan`, reading
 /// about `want` entries first and more only as rows are refused.
@@ -5777,27 +5976,61 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         heads.sort_unstable();
         heads.dedup();
     }
-    let n = heads.len();
-    if n == 0 {
+    let single = heads.is_empty();
+    // A list of points already has a cheap scan. Avoid even constructing
+    // its ranges a second time, let alone seeking both ends of each.
+    if single && (value.is_none() || filter.iter().any(|e| matches!(e, Expr::In { .. }) || Test::new(e, 0, sources, ctx).is_none())) {
         return None;
     }
     let exact = |p: &Part| {
         let kind = &t.columns[p.col].kind;
         p.prefix.is_none() && orders(kind) && !matches!(kind, Kind::Float { .. } | Kind::Text { .. })
     };
+    let by_col = conditions(0, filter, sources, &vec![None], ctx);
+    // Only call the table optimized away if the key covers the entire
+    // filter. A residual test (NOT BETWEEN, for example) can reject every
+    // candidate. plan_from uses one equality or one lower and upper bound.
+    if single && (src.policy.is_some() || by_col.values().map(Vec::len).sum::<usize>() != filter.len()
+        || !by_col.values().all(|cs| match cs.as_slice() {
+            [_] => true,
+            [Cond::Range { lo: a, hi: b }, Cond::Range { lo: c, hi: d }] =>
+                (a.is_none() || c.is_none()) && (b.is_none() || d.is_none()),
+            _ => false,
+        })) {
+        return None;
+    }
+    let (which, mut ranges, fixed) = match plan_from_allowed(t, &by_col, |i| src.hints[0].allows(i)) {
+        Some(plan) => {
+            let (eqs, range, unique) = plan.score;
+            if single && (unique || plan.ranges.len() != 1 || eqs + usize::from(range) != by_col.len()) {
+                return None;
+            }
+            (Some(plan.index), plan.ranges, eqs)
+        }
+        None if single && !filter.is_empty() => return None,
+        None => (None, Vec::new(), 0),
+    };
     let fits = |parts: &[Part]| {
-        parts.len() >= n + value.iter().len()
+        // With no GROUP BY each range is a single group. Parts before
+        // the value must be fixed by equality throughout that range.
+        let n = if single { parts.iter().position(|p| Some(p.col) == value)? } else { heads.len() };
+        if single && (n > fixed || !parts[..n].iter().all(|p| exact(p) && text_key(&t.columns[p.col].kind) == TextKey::No)) {
+            return None;
+        }
+        (parts.len() >= n + value.iter().len()
             && heads.iter().all(|c| parts[..n].iter().any(|p| p.col == *c))
             && parts[..n].iter().all(|p| heads_key(t, p))
-            && value.is_none_or(|v| parts[n].col == v && exact(&parts[n]))
+            && value.is_none_or(|v| parts[n].col == v && exact(&parts[n]))).then_some(n)
     };
-    let by_col = conditions(0, filter, sources, &vec![None], ctx);
-    let (which, mut ranges) = match plan_from_allowed(t, &by_col, |i| src.hints[0].allows(i)) {
-        Some(plan) => (Some(plan.index), plan.ranges),
-        None => (None, Vec::new()),
-    };
-    let mut keys = std::iter::once((None, &t.pk)).chain(t.seen().map(|(i, ix)| (Some(i), &ix.parts)));
-    let (index, parts) = keys.find(|(i, parts)| src.hints[2].allows(*i) && which.is_none_or(|w| w == *i) && fits(parts))?;
+    let keys = std::iter::once((None, &t.pk)).chain(t.seen().map(|(i, ix)| (Some(i), &ix.parts)));
+    let (index, parts, n) = keys.filter(|(i, _)| src.hints[if single { 0 } else { 2 }].allows(*i) && which.is_none_or(|w| w == *i)).find_map(|(i, parts)| Some((i, parts, fits(parts)?)))?;
+    if single && filter.iter().any(|e| {
+        let mut outside = false;
+        walk(e, &mut |x| outside |= column(x).is_some_and(|c| !parts[..=n].iter().any(|p| p.col == c)));
+        outside
+    }) {
+        return None;
+    }
     let index = index.map(|i| &t.indexes[i]);
     let id = index.map_or(0, |ix| ix.id);
     let mut lo = prefix(t.id, id);
@@ -5810,7 +6043,11 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
     let mut groups = Groups::default();
     let covering = index.is_some() && filter.is_empty() && parts[..n + value.iter().len()].iter().all(|p| matches!(t.columns[p.col].kind, Kind::Int { .. }));
     if explain::on() {
-        explain::seeks(sources, id, n + value.iter().len(), index.is_some() && !covering);
+        if single {
+            explain::nothing("Select tables optimized away");
+        } else {
+            explain::seeks(sources, id, n + value.iter().len(), index.is_some() && !covering);
+        }
         return Some(groups);
     }
     // What is asked of the groups' columns alone holds for a whole group.
@@ -5857,7 +6094,7 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
     // A range on the column after the groups' (`v`, if there is one) narrows
     // inside each group: its bounds are the same in all.
     let after = value.or_else(|| parts.get(n).filter(|p| exact(p)).map(|p| p.col));
-    let within = after.and_then(|v| Some((v, by_col.get(&v)?))).and_then(|(v, _)| {
+    let within = after.filter(|_| !single).and_then(|v| Some((v, by_col.get(&v)?))).and_then(|(v, _)| {
         let mut one = TableDef::clone(t);
         one.pk = vec![Part { ..parts[n].clone() }];
         one.indexes.clear();
@@ -5879,17 +6116,15 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
     let odd = crate::zone::named() && crate::zone::has_stamp(t);
     // The first row (from the back: the last) of a range that passes.
     // `had`: the first of the group, which was read to find it.
-    let find = |lo: &[u8], hi: &[u8], back: bool, had: &(Vec<u8>, Vec<u8>), refused: &mut usize, kept: usize| -> Option<Option<Row>> {
+    let find = |lo: &[u8], hi: &[u8], back: bool, had: Option<&(Vec<u8>, Vec<u8>)>, refused: &mut usize, kept: usize| -> Option<Option<Row>> {
         let (mut lo, mut hi, mut page) = (lo.to_vec(), hi.to_vec(), 1);
-        let mut had = Some(had).filter(|h| !back && !odd && h.0 >= lo);
+        let mut had = had.filter(|h| !back && !odd && h.0 >= lo);
         while odd || lo < hi {
-            let rows = match had.take() {
-                Some(h) if h.0 < hi => vec![h.clone()],
+            let (rows, more) = match had.take() {
+                Some(h) if h.0 < hi => (vec![h.clone()], true),
                 Some(_) => break,
-                None if back => rd.scan_rev(&lo, &hi, page),
-                None => rd.scan(&lo, &hi, page),
+                None => rd.scan_page(&lo, &hi, page, back),
             };
-            let more = rows.len() == page;
             for (k, v) in rows {
                 let row = row_of(&k, v)?;
                 // (Where an hour is there twice the first and the last
@@ -5920,6 +6155,28 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         Some(None)
     };
     for (mut lo, hi) in ranges.into_iter().filter(|(lo, hi)| lo < hi) {
+        if single {
+            // The prefix is already known. Skip NULLs without walking them,
+            // and do not read the opposite end merely to discover the group.
+            let mut at = base;
+            for p in &parts[..n] {
+                at += key_part_len(lo.get(at..)?, &t.columns[p.col].kind, p.desc)?;
+            }
+            let down = parts[n].desc;
+            let mut start = lo.get(..at)?.to_vec();
+            start.push(if down { 0xfe } else { 1 });
+            let end = hi.min(prefix_end(&start));
+            let start = lo.max(start);
+            for (wanted, back) in [(min, down), (max, !down)] {
+                if wanted {
+                    if let Some(row) = find(&start, &end, back, None, &mut refused, 0)? {
+                        groups.feed(how, sources, &row, 0, &mut ctx2.borrow_mut(), charge).ok()?;
+                        done(row);
+                    }
+                }
+            }
+            continue;
+        }
         while odd || lo < hi {
             // Avoid a seek per row on high-cardinality keys. Occasionally
             // sample a short page and abandon this plan if groups are tiny.
@@ -5966,7 +6223,7 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
                         to = to.min([&group[..], h].concat());
                     }
                 }
-                if let Some(row) = find(&from, &to, false, &had, &mut refused, kept)? {
+                if let Some(row) = find(&from, &to, false, Some(&had), &mut refused, kept)? {
                     feed(row)?;
                 }
                 continue;
@@ -5990,13 +6247,13 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
             let texts = parts[..n].iter().any(|p| !exact(p));
             let mut found = false;
             if front || texts {
-                if let Some(row) = find(&a, &b, false, &had, &mut refused, kept)? {
+                if let Some(row) = find(&a, &b, false, Some(&had), &mut refused, kept)? {
                     found = true;
                     feed(row)?;
                 }
             }
             if last && (found || !(front || texts)) {
-                if let Some(row) = find(&a, &b, true, &had, &mut refused, kept)? {
+                if let Some(row) = find(&a, &b, true, Some(&had), &mut refused, kept)? {
                     found = true;
                     feed(row)?;
                 }
@@ -6005,7 +6262,7 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
             if !found && nulls {
                 // All NULL: this group must still appear exactly once.
                 let null = join(&[mask]);
-                if let Some(row) = find(&null.clone().max(from), &prefix_end(&null).min(to), false, &had, &mut refused, kept)? {
+                if let Some(row) = find(&null.clone().max(from), &prefix_end(&null).min(to), false, Some(&had), &mut refused, kept)? {
                     feed(row)?;
                 }
             }
@@ -6328,6 +6585,11 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
         let rs = rs?;
         if let Some(h) = heads {
             *h.borrow_mut() = rs.columns.clone();
+        }
+        if key.is_some() {
+            if let [Column { kind: Some(kind @ (Kind::Date | Kind::DateTime { .. })), .. }] = rs.columns.as_slice() {
+                crate::eval::scalar_kind(asked, kind);
+            }
         }
         let out = Rc::new(members::answer_of(rs, key.is_some()));
         if let Some(k) = key {
@@ -8575,7 +8837,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             if let Some((plan, back, w)) = &ordered {
                 let mut row: Row = vec![None];
                 let (pick, tested) = Pick::new(0, filter.iter(), &sources, ctx);
-                scan_ordered(&sources[0].def, plan, *back, *w, &pick, rd, &mut |_, vals| {
+                scan_bound(&sources[0].def, Some(plan), None, Some((*back, *w)), Late::new(&sources, filter.get(tested), ctx), &pick, rd, &mut |_, vals| {
                     lend_to(&mut row[0], vals);
                     let mut look = || {
                         for c in &filter[tested..] {
@@ -9478,7 +9740,7 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
         explain::written(&sources, &conds, order_by, rd, ctx)?;
         return Ok((def, Vec::new()));
     }
-    let plan = plan_for(&sources[0], 0, &conds, &sources, &vec![None], ctx);
+    let plan = plan_for_cost(&sources[0], 0, &conds, &sources, &vec![None], rd, ctx);
     let any = if plan.is_none() { anyof::plan(&sources[0], 0, &conds, &sources, &vec![None], rd, ctx) } else { None };
     if s.safe_updates && limit.is_none() && plan.is_none() && !any.as_ref().is_some_and(|a| a.arms.len() == 1) {
         return Err(UNSAFE.into());
@@ -9489,7 +9751,7 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
     let (pick, tested) = Pick::new(0, conds.iter(), &sources, ctx);
     let found = any.map(|a| a.find(&sources[0].def, rd, ctx)).transpose()?.flatten();
     let mut row: Row = vec![None];
-    anyof::read(&sources[0].def, plan.as_ref(), found.as_ref(), &pick, rd, &mut |pk, vals| {
+    scan_bound(&sources[0].def, plan.as_ref(), found.as_ref(), None, Late::new(&sources, conds.get(tested), ctx), &pick, rd, &mut |pk, vals| {
         lend_to(&mut row[0], vals);
         let r = (|| -> Result<Option<Vec<Value>>, String> {
             for c in &conds[tested..] {
@@ -10553,6 +10815,128 @@ mod tests {
             let r = self.0.scan_rev(s, e, limit);
             self.1.set(self.1.get() + r.len());
             r
+        }
+    }
+
+    /// Exact in-memory range sizes for a small planner test. Production uses
+    /// the store's coarser block-index estimate, without opening a block.
+    struct Costing<'a>(&'a Mem, std::cell::Cell<usize>, std::cell::Cell<usize>);
+    impl Reader for Costing<'_> {
+        fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k) }
+        fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+            let rows = self.0.scan(s, e, limit);
+            self.2.set(self.2.get() + rows.len());
+            rows
+        }
+        fn scan_rev(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+            let rows = self.0.scan_rev(s, e, limit);
+            self.2.set(self.2.get() + rows.len());
+            rows
+        }
+        fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
+            self.1.set(self.1.get() + 1);
+            Some(self.0.0.borrow().range(s.to_vec()..e.to_vec()).map(|(k, v)| (k.len() + v.len()) as u64).sum())
+        }
+    }
+
+    #[test]
+    fn chooses_narrow_owner_range_over_common_status() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE cost_rows (id INT PRIMARY KEY, owner_id INT, status VARCHAR(12), KEY ks(status), KEY ko(owner_id))").unwrap();
+        for first in (1..=500).step_by(100) {
+            let values = (first..first + 100).map(|id| format!("({id},{id},'{}')", if id <= 400 { "active" } else { "idle" })).collect::<Vec<_>>().join(",");
+            run(&db, &format!("INSERT INTO cost_rows VALUES {values}")).unwrap();
+        }
+        let ids = (1..=60).map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT id FROM cost_rows WHERE owner_id IN ({ids}) AND status='active'");
+        let Stmt::Select(sel) = crate::parse_script(&sql).unwrap().remove(0).stmt else { panic!() };
+        let cat = Catalog::load(&db).unwrap();
+        let costing = Costing(&db, 0.into(), 0.into());
+        let mut rows = select(&sel, &cat, &costing, &mut Ctx::default(), &sess()).unwrap().rows;
+        let forced = format!("SELECT id FROM cost_rows FORCE INDEX (ko) WHERE owner_id IN ({ids}) AND status='active'");
+        let Stmt::Select(sel) = crate::parse_script(&forced).unwrap().remove(0).stmt else { panic!() };
+        let mut expected = select(&sel, &cat, &db, &mut Ctx::default(), &sess()).unwrap().rows;
+        rows.sort_by_key(|r| format!("{:?}", r));
+        expected.sort_by_key(|r| format!("{:?}", r));
+        assert_eq!(rows, expected);
+        assert!(costing.2.get() < 100, "read {} entries", costing.2.get());
+        for key in ["ks", "ko", "PRIMARY"] {
+            let mut forced = q(&db, &format!("SELECT id FROM cost_rows FORCE INDEX ({key}) WHERE owner_id IN ({ids}) AND status='active'"));
+            forced.sort();
+            let mut chosen = q(&db, &sql);
+            chosen.sort();
+            assert_eq!(chosen, forced, "{key}");
+        }
+        let stmt = crate::parse_script(&sql).unwrap().remove(0).stmt;
+        let plan = explain::explain(&stmt, None, &cat, &costing, &mut Ctx::default(), &sess()).unwrap();
+        let key = plan.columns.iter().position(|c| c.name == "key").unwrap();
+        assert_eq!(plan.rows[0][key].to_text().as_deref(), Some("ko"));
+        assert!(costing.1.get() > 0);
+
+        // A whole unique key and an explicit hint do no costing lookups.
+        for one in ["SELECT id FROM cost_rows WHERE id=10", "SELECT id FROM cost_rows FORCE INDEX (ko) WHERE owner_id=10"] {
+            costing.1.set(0);
+            let Stmt::Select(sel) = crate::parse_script(one).unwrap().remove(0).stmt else { panic!() };
+            let _ = select(&sel, &cat, &costing, &mut Ctx::default(), &sess()).unwrap();
+            assert_eq!(costing.1.get(), 0, "{one}");
+        }
+        let one = "SELECT id FROM cost_rows WHERE owner_id BETWEEN 10 AND 20";
+        let Stmt::Select(sel) = crate::parse_script(one).unwrap().remove(0).stmt else { panic!() };
+        let sources = resolve_sources(sel.from.as_ref().unwrap(), &sel.joins, &cat, &sess()).unwrap();
+        let mut conds = Vec::new();
+        conjuncts(sel.filter.as_ref().unwrap(), &mut conds);
+        costing.1.set(0);
+        assert!(plan_for_cost(&sources[0], 0, &conds, &sources, &vec![None], &costing, &mut Ctx::default()).is_some());
+        assert_eq!(costing.1.get(), 0, "one candidate needs no estimate");
+
+        // A write, whose reader records what it reads, chooses the same key.
+        struct Recording<'a>(Costing<'a>);
+        impl Reader for Recording<'_> {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k) }
+            fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> { self.0.scan(s, e, limit) }
+            fn rough(&self, s: &[u8], e: &[u8]) -> Option<u64> { self.0.about(s, e) }
+        }
+        let rec = Recording(Costing(&db, 0.into(), 0.into()));
+        let Stmt::Update(u) = crate::parse_script("UPDATE cost_rows SET status='x' WHERE owner_id=77 AND status='active'").unwrap().remove(0).stmt else { panic!() };
+        let (_, found) = matching(&u.table, policy::Use::Update, &u.filter, &[], None, &cat, &rec, &mut Ctx::default(), &sess()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(rec.0.2.get() < 10, "read {} entries", rec.0.2.get());
+
+        // A fifth of the primary key beside a seventh of a key that needs a
+        // lookup for each entry: the primary key, for a write as for a read.
+        run(&db, "CREATE TABLE tenants (tenant INT, id INT, k INT, PRIMARY KEY(tenant,id), KEY kk(k))").unwrap();
+        let values = (1..=490).map(|id| format!("({},{id},{})", id % 5, id % 7)).collect::<Vec<_>>().join(",");
+        run(&db, &format!("INSERT INTO tenants VALUES {values}")).unwrap();
+        let cat = Catalog::load(&db).unwrap();
+        let Stmt::Select(sel) = crate::parse_script("SELECT id FROM tenants WHERE tenant=3 AND k=2").unwrap().remove(0).stmt else { panic!() };
+        let sources = resolve_sources(sel.from.as_ref().unwrap(), &sel.joins, &cat, &sess()).unwrap();
+        let mut conds = Vec::new();
+        conjuncts(sel.filter.as_ref().unwrap(), &mut conds);
+        for rd in [&rec as &dyn Reader, &costing] {
+            let p = plan_for_cost(&sources[0], 0, &conds, &sources, &vec![None], rd, &mut Ctx::default()).unwrap();
+            assert_eq!(p.index, None);
+        }
+    }
+
+    /// An index hint counts for the ends of a key and for a range found late.
+    #[test]
+    fn hints_count_for_tail_reads() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE tail (id INT PRIMARY KEY, a INT, KEY ka(a))").unwrap();
+        let values = (1..=500).map(|i| format!("({i},{})", i % 97)).collect::<Vec<_>>().join(",");
+        run(&db, &format!("INSERT INTO tail VALUES {values}")).unwrap();
+        let cat = Catalog::load(&db).unwrap();
+        let ask = |sql: &str| {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            let c = Costing(&db, 0.into(), 0.into());
+            let rows = select(&sel, &cat, &c, &mut Ctx::default(), &sess()).unwrap().rows;
+            (rows.len(), format!("{rows:?}"), c.2.get())
+        };
+        for q in ["SELECT MAX(a) FROM tail HINT", "SELECT id FROM tail HINT WHERE a >= (SELECT MAX(a) FROM tail) ORDER BY id"] {
+            let (free, not) = (ask(&q.replace("HINT", "")), ask(&q.replace("HINT", "IGNORE INDEX (ka)")));
+            assert_eq!(free.1, not.1, "{q}");
+            assert!(free.2 < 100, "{q}: read {}", free.2);
+            assert!(not.2 >= 500, "{q}: the hint was not kept, read {}", not.2);
         }
     }
 
@@ -11848,6 +12232,213 @@ mod tests {
         assert_eq!(q(&db, "SELECT SUBSTRING('abc', 2, 9223372036854775807), INSERT('abc', 2, 9223372036854775807, 'x')"), vec![vec!["bc", "ax"]]);
         assert_eq!(q(&db, "SELECT STRCMP('é', 'e'), LOCATE('e', 'café'), LOCATE('É', 'xcafé'), RPAD('ab', 3, '')"), vec![vec!["0", "0", "5", ""]]);
         assert_eq!(q(&db, "SELECT LPAD('x', 5000000, '🙂') IS NULL, LPAD('x', 4000000, 'é') IS NULL"), vec![vec!["1", "0"]]);
+    }
+
+    #[test]
+    fn scalar_bounds_must_keep_the_comparisons_order() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE shifts (id INT PRIMARY KEY, m TIME, KEY(m))").unwrap();
+        run(&db, "INSERT INTO shifts VALUES (1,'-300:00:00'),(2,'-20:00:00'),(3,'-03:00:00'),(4,'00:00:00'),(5,'03:00:00'),(6,'10:00:00'),(7,'20:00:00'),(8,'99:00:00'),(9,'100:00:00'),(10,'250:00:00'),(11,NULL),(12,'10:00:00')").unwrap();
+        run(&db, "CREATE TABLE plain (id INT PRIMARY KEY, m TIME)").unwrap();
+        run(&db, "INSERT INTO plain SELECT * FROM shifts").unwrap();
+        for filter in ["m < (SELECT '20260615')", "m >= (SELECT MAX('9:00:00'))"] {
+            let ids = |t: &str| q(&db, &format!("SELECT id FROM {t} WHERE {filter} ORDER BY id"));
+            assert_eq!(ids("shifts"), ids("plain"), "{filter}");
+        }
+        let remove = |t: &str| run(&db, &format!("DELETE FROM {t} WHERE m < (SELECT '20260615')")).unwrap().affected;
+        assert_eq!(remove("shifts"), remove("plain"));
+        assert_eq!(q(&db, "SELECT id FROM shifts ORDER BY id"), q(&db, "SELECT id FROM plain ORDER BY id"));
+    }
+
+    #[test]
+    fn scalar_double_can_equal_two_bigints() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE ids (id BIGINT PRIMARY KEY)").unwrap();
+        run(&db, "INSERT INTO ids VALUES (1),(9007199254740992),(9007199254740993)").unwrap();
+        assert_eq!(q(&db, "SELECT id FROM ids WHERE id=(SELECT 9007199254740992e0)"), [["9007199254740992"], ["9007199254740993"]]);
+    }
+
+    #[test]
+    fn scalar_key_types_match_a_scan() {
+        // MySQL 9.7.4 returns just 24 with and without IGNORE INDEX.
+        // The index is removed for the scan: no hint is needed then.
+        for (ty, a, b, narrowed) in [
+            ("INT", "1", "2", true),
+            ("BIGINT UNSIGNED", "1", "2", true),
+            ("DATE", "'2026-06-14'", "'2026-06-15'", true),
+            ("DATETIME(3)", "'2026-06-15 01:00:00.001'", "'2026-06-15 01:00:00.002'", true),
+            ("TIMESTAMP", "'2026-06-14 08:00:00'", "'2026-06-15 08:00:00'", true),
+            ("TIME", "'-03:00:00'", "'100:00:00'", false),
+            ("DOUBLE", "1.25", "2.75", false),
+            ("FLOAT", "1.25", "2.75", false),
+            ("DECIMAL(9,2)", "1.25", "2.75", false),
+            ("VARCHAR(20)", "'a'", "'B'", false),
+            ("VARBINARY(20)", "'a'", "'B'", false),
+            ("YEAR", "2025", "2026", false),
+            ("BIT(2)", "1", "2", false),
+            ("ENUM('a','b')", "'a'", "'b'", false),
+            ("SET('a','b')", "'a'", "'b'", false),
+        ] {
+            let db = Mem::default();
+            run(&db, &format!("CREATE TABLE ledger (id INT PRIMARY KEY, k {ty}, KEY by_k(k))")).unwrap();
+            let rows = (1..=24).map(|i| format!("({i},{})", if i == 24 { b } else { a })).collect::<Vec<_>>();
+            run(&db, &format!("INSERT INTO ledger VALUES {}", rows.join(","))).unwrap();
+            let sql = "SELECT id FROM ledger WHERE k=(SELECT k FROM ledger WHERE id=24)";
+            let indexed = q(&db, sql);
+            let count = reads(&db, sql);
+            run(&db, "DROP INDEX by_k ON ledger").unwrap();
+            assert_eq!(indexed, [["24"]], "{ty}");
+            assert_eq!(indexed, q(&db, sql), "{ty}");
+            let scan = reads(&db, sql);
+            eprintln!("{ty}: {count} reads with key, {scan} without");
+            assert_eq!(count < scan, narrowed, "{ty}");
+        }
+        // MySQL does not allow a JSON key. Test JSON as the scalar instead.
+        let db = Mem::default();
+        run(&db, "CREATE TABLE ledger (id INT PRIMARY KEY, k INT, doc JSON, KEY by_k(k))").unwrap();
+        run(&db, "INSERT INTO ledger VALUES (1,1,'1'),(2,2,'2')").unwrap();
+        let sql = "SELECT id FROM ledger WHERE k=(SELECT doc FROM ledger WHERE id=2)";
+        assert_eq!(q(&db, sql), [["2"]]);
+        run(&db, "DROP INDEX by_k ON ledger").unwrap();
+        assert_eq!(q(&db, sql), [["2"]]);
+    }
+
+    #[test]
+    fn scalar_bounds_on_amounts_dates_and_text() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE invoices (id INT PRIMARY KEY, amount DECIMAL(9,2), dt DATETIME, label VARCHAR(20), KEY(amount), KEY(dt), KEY(label))").unwrap();
+        run(&db, "INSERT INTO invoices VALUES (1,1,'2026-06-14','a'),(2,2.25,'2026-06-15','B'),(3,3,'2026-06-16','b')").unwrap();
+        assert_eq!(q(&db, "SELECT id FROM invoices WHERE amount BETWEEN (SELECT 2.25) AND (SELECT 3)"), [["2"], ["3"]]);
+        assert_eq!(q(&db, "SELECT id FROM invoices WHERE dt >= (SELECT MAX(dt) FROM invoices)"), [["3"]]);
+        assert_eq!(q(&db, "SELECT id FROM invoices WHERE label=(SELECT label FROM invoices WHERE id=2)"), [["2"], ["3"]]);
+        assert_eq!(q(&db, "SELECT id FROM invoices WHERE label=(SELECT 'b')"), [["2"], ["3"]]);
+    }
+
+    #[test]
+    fn scalar_bound_unreached_returns_to_the_streaming_scan() {
+        #[derive(Default)]
+        struct Pages(Mem, std::cell::Cell<usize>, std::cell::Cell<usize>);
+        impl Reader for Pages {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k) }
+            fn scan(&self, s: &[u8], e: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                let p = self.0.scan(s, e, n);
+                self.1.set(self.1.get() + p.len());
+                p
+            }
+            fn visit_where(&self, s: &[u8], e: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+                self.0.visit(s, e, &mut |k,v| {
+                    self.2.set(self.2.get() + 1);
+                    !keep(v) || f(k, v)
+                });
+            }
+        }
+        let db = Pages::default();
+        run(&db.0, "CREATE TABLE b (id INT PRIMARY KEY, w INT)").unwrap();
+        let rows = (0..5000).map(|i| format!("({i},0)")).collect::<Vec<_>>();
+        run(&db.0, &format!("INSERT INTO b VALUES {}", rows.join(","))).unwrap();
+        let cat = Catalog::load(&db.0).unwrap();
+        let Stmt::Select(sel) = crate::parse_script("SELECT id FROM b WHERE w=-1 AND id>=(SELECT id FROM b)").unwrap().remove(0).stmt else { panic!() };
+        assert!(select(&sel, &cat, &db, &mut Ctx::default(), &sess()).unwrap().rows.is_empty());
+        let (copied, streamed) = (db.1.get(), db.2.get());
+        eprintln!("{copied} rows copied, {streamed} streamed");
+        assert_eq!(copied + streamed, 5000);
+        assert!(copied < 2 * PAGE);
+    }
+
+    #[test]
+    fn scalar_bounds_follow_the_first_row() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE events (id INT PRIMARY KEY, k INT, KEY k(k DESC))").unwrap();
+        run(&db, "CREATE TABLE empty_events (id INT PRIMARY KEY)").unwrap();
+        let rows = (0..5000).map(|i| if i == 0 { "(0,NULL)".into() } else { format!("({i},{i})") }).collect::<Vec<_>>();
+        run(&db, &format!("INSERT INTO events VALUES {}", rows.join(","))).unwrap();
+        let tail = "SELECT id FROM events WHERE id > (SELECT MAX(id)-3 FROM events) AND k>0 ORDER BY id";
+        let desc = "SELECT id FROM events WHERE id > (SELECT MAX(id)-3 FROM events) ORDER BY id DESC LIMIT 10";
+        let asc = "SELECT id FROM events WHERE id > (SELECT MAX(id)-3 FROM events) ORDER BY id LIMIT 10";
+        let range = "SELECT id FROM events WHERE k BETWEEN (SELECT MAX(k)-2 FROM events) AND (SELECT MAX(k) FROM events) ORDER BY id";
+        let counts = [tail, asc, desc, range].map(|sql| reads(&db, sql));
+        eprintln!("scalar bounds, plain, ascending, descending, secondary: {counts:?}");
+        for sql in [tail, asc, range] {
+            assert_eq!(q(&db, sql), [["4997"], ["4998"], ["4999"]]);
+        }
+        assert_eq!(q(&db, desc), [["4999"], ["4998"], ["4997"]]);
+        assert_eq!(reads(&db, "SELECT id FROM events WHERE id=(SELECT MAX(id) FROM events)"), 3);
+        assert!(q_err(&db, "SELECT id FROM events WHERE id=(SELECT id FROM events)").contains("more than 1 row"));
+        assert!(q_err(&db, "SELECT id FROM events WHERE id=(SELECT id FROM events) LIMIT 0").contains("more than 1 row"));
+        assert_eq!(reads(&db, "SELECT id FROM empty_events WHERE id=(SELECT id FROM events)"), 0);
+        assert!(q(&db, "SELECT id FROM events WHERE FALSE AND id=(SELECT id FROM events)").is_empty());
+        assert!(q(&db, "SELECT id FROM events WHERE id=(SELECT MAX(id) FROM empty_events)").is_empty());
+        assert_eq!(q(&db, "SELECT id FROM events e WHERE id=(SELECT MAX(id) FROM events WHERE id<=e.id) LIMIT 2"), [["0"], ["1"]]);
+        run(&db, "UPDATE events SET k=0 WHERE id >= (SELECT MAX(k)-2 FROM events)").unwrap();
+        assert_eq!(q(&db, "SELECT MAX(k) FROM events"), [["4996"]]);
+        run(&db, "DELETE FROM events WHERE (SELECT MIN(id)+3 FROM events) > id").unwrap();
+        assert_eq!(q(&db, "SELECT MIN(id) FROM events"), [["3"]]);
+        assert!(counts.iter().all(|n| *n < 20));
+    }
+
+    #[test]
+    fn endpoint_seeks_do_not_multiply_for_in_lists() {
+        #[derive(Default)]
+        struct Seeks(Mem, std::cell::Cell<usize>, std::cell::Cell<usize>);
+        impl Reader for Seeks {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k) }
+            fn scan(&self, s: &[u8], e: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                self.1.set(self.1.get() + 1);
+                self.0.scan(s, e, n)
+            }
+            fn scan_rev(&self, s: &[u8], e: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                self.2.set(self.2.get() + 1);
+                self.0.0.borrow().range(s.to_vec()..e.to_vec()).rev().take(n).map(|(k,v)| (k.clone(), v.clone())).collect()
+            }
+        }
+        let db = Seeks::default();
+        run(&db.0, "CREATE TABLE b (id INT PRIMARY KEY, g INT, v INT, KEY gv(g,v))").unwrap();
+        let rows = (0..2700).map(|i| format!("({i},{},{i})", i % 900)).collect::<Vec<_>>();
+        run(&db.0, &format!("INSERT INTO b VALUES {}", rows.join(","))).unwrap();
+        let cat = Catalog::load(&db.0).unwrap();
+        let count = |sql: &str| {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            select(&sel, &cat, &db, &mut Ctx::default(), &sess()).unwrap();
+            (db.1.replace(0), db.2.replace(0))
+        };
+        let list = (0..900).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let ids = count(&format!("SELECT MIN(id),MAX(id) FROM b WHERE id IN ({list})"));
+        let groups = count(&format!("SELECT MIN(v),MAX(v) FROM b WHERE g IN ({list})"));
+        let point = count("SELECT MIN(id),MAX(id) FROM b WHERE id=42");
+        eprintln!("(forward, backward) seeks for ids {ids:?}, groups {groups:?}, point {point:?}");
+        assert!(ids.0 + ids.1 <= 900 && groups.0 + groups.1 <= 900 && point.0 + point.1 <= 1);
+    }
+
+    #[test]
+    fn ungrouped_endpoints_skip_interior_rows() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE x (id INT PRIMARY KEY, v INT, g INT, KEY v(v DESC), KEY gi(g,id DESC))").unwrap();
+        assert_eq!(q(&db, "SELECT MIN(id),MAX(v) FROM x"), [["NULL", "NULL"]]);
+        run(&db, "INSERT INTO x VALUES (0,NULL,0)").unwrap();
+        assert_eq!(q(&db, "SELECT MIN(v), MAX(v) FROM x"), [["NULL", "NULL"]]);
+        let counts = |size| {
+            let max = reads(&db, "SELECT MAX(id) FROM x");
+            let pair = reads(&db, "SELECT MIN(v),MAX(v) FROM x");
+            let range = reads(&db, "SELECT MAX(id) FROM x WHERE id < 120");
+            let fixed = reads(&db, "SELECT MIN(id),MAX(id) FROM x WHERE g=1");
+            eprintln!("{size} rows: MAX {max}, MIN/MAX {pair}, bounded {range}, fixed prefix {fixed}");
+            (max, pair, range, fixed)
+        };
+        let mut measured = Vec::new();
+        for (start, end) in [(1, 500), (500, 5000)] {
+            let rows = (start..end).map(|i| format!("({},{},{})", i, if i % 4 == 1 { i.to_string() } else { "NULL".into() }, i % 2)).collect::<Vec<_>>();
+            run(&db, &format!("INSERT INTO x VALUES {}", rows.join(","))).unwrap();
+            measured.push(counts(end));
+            assert_eq!(q(&db, "SELECT MAX(id)-10 FROM x"), [[(end - 11).to_string()]]);
+            assert_eq!(q(&db, "SELECT MIN(v), MAX(v) FROM x"), [["1".to_string(), (end - 3).to_string()]]);
+            assert_eq!(q(&db, "SELECT MIN(id), MAX(id) FROM x WHERE g=1"), [["1".to_string(), (end - 1).to_string()]]);
+            assert_eq!(q(&db, "SELECT MAX(id) FROM x WHERE id < 120"), [["119"]]);
+            assert_eq!(q(&db, "SELECT MIN(v), MAX(v) FROM x WHERE v BETWEEN 12 AND 100"), [["13", "97"]]);
+            assert_eq!(q(&db, "SELECT MAX(v) FROM x WHERE v < 0"), [["NULL"]]);
+        }
+        assert_eq!(measured[0], measured[1]);
+        let (max, pair, range, fixed) = measured[0];
+        assert!(max == 1 && pair <= 4 && range <= 2 && fixed <= 4);
     }
 
     #[test]

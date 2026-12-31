@@ -712,6 +712,44 @@ pub fn with_subqueries<R>(runner: &SubRunner<'_>, body: impl FnOnce() -> R) -> R
     body()
 }
 
+struct Watched {
+    at: *const crate::ast::Select, // compared, never dereferenced
+    value: Option<Value>,
+    kind: Option<Kind>,
+}
+
+thread_local! {
+    static WATCH: std::cell::RefCell<Vec<Watched>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Dates, clocks and strings all arrive as Value::Text. Save the actual
+/// column type before the runner drops the result header. A cache hit
+/// without a header can still supply a number.
+pub(crate) fn scalar_kind(sel: &crate::ast::Select, kind: &Kind) {
+    WATCH.with(|w| {
+        if let Some(slot) = w.borrow_mut().iter_mut().find(|s| std::ptr::eq(s.at, sel)) {
+            slot.kind = Some(kind.clone());
+        }
+    });
+}
+
+/// Let the normal evaluator reach the operands in its own order. Only a
+/// result kept by the statement's subquery runner can narrow later reads.
+pub(crate) fn observe<R>(operands: &[&Expr], read: impl FnOnce() -> R) -> (R, Option<Vec<(Value, Option<Kind>)>>) {
+    struct Restore(Vec<Watched>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WATCH.with(|w| w.replace(std::mem::take(&mut self.0)));
+        }
+    }
+    let _restore = Restore(WATCH.with(|w| w.replace(operands.iter().map(|e| {
+        let Expr::Subquery(sel) = e else { unreachable!() };
+        Watched { at: sel.as_ref(), value: None, kind: None }
+    }).collect())));
+    let r = read();
+    (r, WATCH.with(|w| w.borrow_mut().iter_mut().map(|s| Some((s.value.take()?, s.kind.take()))).collect()))
+}
+
 fn run_sub(sel: &crate::ast::Select, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, exists: bool, ctx: &mut Ctx) -> Result<Rc<Answer>, String> {
     ctx.more.go_on()?;
     let Some(p) = SUB.with(|s| s.get()) else { return Err("subqueries are not supported here".into()) };
@@ -987,7 +1025,15 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             if got.rows.len() > 1 {
                 return Err("Subquery returns more than 1 row".into());
             }
-            got.rows.first().and_then(|r| r.first().cloned()).unwrap_or(Value::Null)
+            let value = got.rows.first().and_then(|r| r.first().cloned()).unwrap_or(Value::Null);
+            if got.kept {
+                WATCH.with(|w| {
+                    if let Some(slot) = w.borrow_mut().iter_mut().find(|s| std::ptr::eq(s.at, sel.as_ref())) {
+                        slot.value = Some(value.clone());
+                    }
+                });
+            }
+            value
         }
         Expr::Exists(sel) => Value::Int(!run_sub(sel, row, true, ctx)?.rows.is_empty() as i64),
         Expr::In { e, list, not } if sub_list(list).is_some() => {
