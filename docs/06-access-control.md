@@ -568,11 +568,13 @@ Codes change every 30 seconds. The node accepts one interval either side,
 but never a step at or before one already accepted. Check both clocks if a
 fresh code fails. Recovery codes accept lower case and spaces.
 
-After ten wrong codes with the right password, wait one minute. Each further
-failure doubles the wait up to an hour. Recovery codes have a separate wait.
-The counts and spent codes survive a restart or a change of Peacekeeper.
-A successful login shows the total and clears both counts. A new password
-also clears them. If you see attempts you did not make, change your password.
+After ten wrong authenticator codes with the right password, wait one minute. Each further
+failure doubles the wait up to an hour. Recovery codes never wait.
+Wrong ones are only limited to 10 a minute from one address, so tries from
+elsewhere cannot keep you from using yours.
+The count and spent codes survive a restart or a change of Peacekeeper.
+A successful login shows the number of wrong authenticator codes and clears
+it. A new password also clears it. Wrong recovery codes are in the node's log. If you see attempts you did not make, change your password.
 
 The MySQL port still takes the password alone. Limit who can reach it.
 An SQL administrator can remove the factor by changing nadb_system.users

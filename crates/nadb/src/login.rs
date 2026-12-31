@@ -302,6 +302,10 @@ impl Door {
             if code.is_empty() {
                 return Err(factor::REQUIRED);
             }
+            if !factor::is_code(&factor::clean(code)) {
+                self.audit_code(a, ip, &Err(factor::WRONG), code);
+                return Err(factor::WRONG);
+            }
             let reserve = code_source(ip, &a.user, code);
             factor::ask(&self.members, &format!("try {reserve}"))?;
             let checked = factor::verify(&self.members, &identity(a), prefix, &account_bytes(a), code, unix_now());
