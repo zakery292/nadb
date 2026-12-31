@@ -1,0 +1,207 @@
+# 14. Triggers
+
+Status: being built for 0.1.4, in the steps of section 8. Done: step 1. `CREATE TRIGGER` is still refused. Triggers only: no procedures, functions or events.
+
+What is said of MySQL here was tried on 9.7.4 on 31 December 2026, unless it says "not tried".
+
+## 1. What is in
+
+```sql
+CREATE [DEFINER = account] TRIGGER [IF NOT EXISTS] [db.]name
+  {BEFORE | AFTER} {INSERT | UPDATE | DELETE} ON table FOR EACH ROW
+  [{FOLLOWS | PRECEDES} other] body
+DROP TRIGGER [IF EXISTS] [db.]name
+```
+
+The body is one statement, or `BEGIN ... END` with any number of these, nested or not:
+
+| Statement | Remark |
+|---|---|
+| `SET NEW.col = ...`, `SET var = ...` | `NEW` in BEFORE INSERT and BEFORE UPDATE only |
+| `DECLARE var type [CHARACTER SET ...] [COLLATE ...] [DEFAULT ...]` | at the start of its block |
+| `IF ... ELSEIF ... ELSE ... END IF` | |
+| `SIGNAL SQLSTATE '...' SET MESSAGE_TEXT = ..., MYSQL_ERRNO = ...` | the text and number reach the client |
+| `INSERT`, `REPLACE`, `UPDATE`, `DELETE` | all forms nadb runs, on other tables (section 3) |
+| `SELECT ... INTO var, ...` | no row: the variables stay as they are; several rows: 1172 |
+
+**What comes first** is change tracking: an AFTER trigger on a child table marks the parent row as changed (`UUID()`, `NOW(6)`), a BEFORE UPDATE
+trigger does so for its own row if a column really changed (`<=>`), and the parent may be looked up with `SELECT ... INTO`. The rest follows (section 8).
+
+`OLD.col` and `NEW.col` can stand wherever a value can, in subqueries too.
+
+**Refused at `CREATE TRIGGER`, with the statement named, never skipped:** `CALL`, loops, `CASE` as a statement, cursors,
+`DECLARE ... HANDLER` and `CONDITION`, `RESIGNAL`, `PREPARE`, reading or setting `@variables`, `ROW_COUNT()`, named locks and
+`SLEEP`, temporary tables. What MySQL refuses too, with its numbers: `COMMIT` and all DDL (1422), a `SELECT` that would send rows to the
+client (1415), `NEW` or `OLD` where there is none (1363), setting them where that has no effect (1362), an unknown column
+(1054), a trigger on a view (1347) or a temporary table (1361), a name that is taken (1359). A label (`name: BEGIN`) is a syntax error.
+
+A table that the body names and that does not exist is an error at the write (1146), as in MySQL.
+
+`@variables` live on the node that the client is connected to, not on the Peacekeeper. Leaving them out also means that a body
+has no effect outside its transaction, which section 2 rests on. They come later if a real trigger needs them.
+
+## 2. How it runs
+
+**On the Peacekeeper, inside the statement.** The body reads through the statement's own changes and adds its own to the same
+batch. That batch is one log entry, or part of its transaction's. The other nodes get rows and never run a body (doc 02).
+`NOW()`, `UUID()`, `RAND()` and ids are therefore worked out once.
+
+For each row:
+
+1. The values are put together: defaults, and for an UPDATE the new values.
+2. BEFORE triggers run, in their order. `NEW` can be changed.
+3. Generated columns, `NOT NULL`, `CHECK`, row policies and foreign keys are worked out or checked on what the triggers left.
+4. The row is written, with its indexes and cascades.
+5. AFTER triggers run.
+
+So a BEFORE trigger can mend a NULL in a `NOT NULL` column. In BEFORE INSERT an id that is not made yet reads as 0, and a
+generated column as its value from the row as sent.
+
+| Case | What happens (as MySQL) |
+|---|---|
+| Error in a body | The whole statement is undone, all rows and all that the triggers wrote. An open transaction stays open. |
+| `INSERT IGNORE` and the like | It does not cover the body: an error there, `SIGNAL` too, still undoes the statement. A row passed over as a duplicate has run its BEFORE triggers, and what they wrote stays. |
+| `ON DUPLICATE KEY UPDATE` | BEFORE INSERT always. Then AFTER INSERT for a new row, or BEFORE and AFTER UPDATE for one that was there. |
+| `REPLACE` | BEFORE INSERT, then BEFORE and AFTER DELETE for each row it removes, then AFTER INSERT. |
+| `UPDATE` that changes nothing in a row | Its triggers run all the same. |
+| `INSERT ... SELECT`, `UPDATE` and `DELETE` over several tables | For each row of each table written. |
+| Foreign key cascades | No triggers for the rows a cascade changes. |
+| `TRUNCATE`, `DROP`, the copy an `ALTER` makes | No triggers. |
+| `LAST_INSERT_ID()`, rows affected | Of the statement only. Within a body `LAST_INSERT_ID()` is the body's own; none of it shows outside. |
+
+**A statement that runs anew.** If a lock is in its way, or a row it read has changed meanwhile, nadb throws the statement's batch away
+and runs it from the start. The bodies run again with it. Nothing is left of the first run, since a body can only write to that batch.
+
+**Locks.** They are taken from what the statement read and wrote (`rowlocks.rs`). That includes the bodies' reads and writes.
+
+**The event loop.** It must not wait for a body. The common write is small: one row, whose trigger changes one other row by its primary key. A thread
+for each of those would cost more than the work. So a write with triggers begins on the loop under the limits that a small `UPDATE` has
+today: past a number of rows read, or where it would wait for the disk, it is given up and run from its start on the write thread. An
+`INSERT` of many rows into such a table goes to the thread at once. While a statement is there other writes wait, as they do for an
+`UPDATE` that searches. The way for rows prepared in parallel (`prepare_insert`) is closed to tables with triggers.
+
+**Two traps in today's code**, each with a test of its own:
+
+- The hidden id of a row in a table without a primary key is made of the statement's time, seed and row number. Two rows written by
+  two runs of a body would get the same id, and the second would replace the first. Rows need one count for the whole statement.
+- The state of the ids of an INSERT (`ctx.more`) belongs to the outer statement. It is put aside for a body and put back.
+
+## 3. Triggers that set off triggers
+
+- A body's write runs the triggers of its table, and so on.
+- **A body may not write to a table that the outer statement uses, for reading or writing: 1442.** It may read it, and
+  sees the rows written so far. So no trigger can set itself off, directly or in a ring.
+  What counts is what the statement names. A parent row that is only looked up for a foreign key is no use of its table: a new child whose trigger
+  marks its parent is the main case.
+- A chain is at most 16 deep, then the statement fails with an error. MySQL has no number for that; its limit is the thread's stack.
+- All that one statement and its triggers write has to fit into one log entry. If not, the statement fails, as a large one does today.
+
+## 4. Where it is kept
+
+- One entry of the catalog for each trigger: name, table, time and event, place in the order, text of the body as written, definer,
+  `sql_mode`, time of creation. The mode counts when the body runs, whatever the writer's own is (as MySQL).
+- It is parsed once, when the catalog is loaded, and hangs on the table. A table without triggers has nothing there.
+- `CREATE` and `DROP TRIGGER` are changes of the table: they wait for transactions that wrote to it, as `ALTER` does. A
+  transaction that used the table before the change does not commit (1213), as after an `ALTER`.
+- `DROP TABLE` and `DROP DATABASE` take the triggers along. `RENAME TABLE` keeps them; into another database it is refused (1435).
+- Dropping or renaming a column that a body uses is allowed. The next write that runs the body fails with 1054, as in MySQL.
+- `SHOW TRIGGERS`, `SHOW CREATE TRIGGER` and `information_schema.TRIGGERS` show them (the last is empty today).
+- MySQL asks for `SUPER` or `log_bin_trust_function_creators` to make a trigger while its binary log is on. nadb does not: its log holds rows.
+
+**Rights.** A new privilege `TRIGGER`, on a table, a database or all, for creating, dropping and seeing them. `ALL` includes it.
+The body runs with the rights of its definer, who also needs `TRIGGER` on the table. To name another account as the definer takes
+`CREATE USER`, as for a view. A definer that does not exist is a warning at `CREATE` and an error at every write (1449, as MySQL). The row policies that
+count in the body are the definer's.
+
+**Dump and restore.** `mysqldump` from nadb writes the triggers, as from MySQL. `nadb restore` makes those of a dump after the rows of their
+table, so they do not run for the rows of the dump. One that nadb refuses is named in the report and the exit code is 1, as for all of them today.
+`nadb backup` copies the catalog, so it has them; no body runs when it is put back. `nadb check` runs
+them instead of calling every write to their tables "different".
+
+## 5. Upgrade, and going back
+
+The danger is a node that knows no triggers, leads, and writes rows without running them. Two things stand against it.
+
+**First: no trigger before every node with data can run it.** A node says so in the answers it already sends to the Peacekeeper:
+one more feature bit in `AppendResp` (`FEATURE_TRIGGERS`), as the read lease has. 0.1.3 passes over bits it does not know. `CREATE TRIGGER` is refused while
+the Peacekeeper has not had that bit from every other data node over its present link. The error names the nodes. A witness does not count: it never leads.
+So a data node that is down also holds up `CREATE TRIGGER`. Existing triggers go on.
+
+**Second: an older node cannot read the catalog once there is a trigger.** Its entry stands among those of the views (`V`), under a name no view
+can have and with a version number that 0.1.3 and before do not know. These versions load the whole catalog before they run any statement. They
+fail on that entry, and the node ends with an error instead of running the write. A node does this when it begins to lead, at the latest.
+
+**Tried on 31 December 2026** with the released 0.1.3 and an entry made in that way (by a program built only for this). Two data nodes and a witness:
+
+- With the newer node leading, 0.1.3 follows, takes its rows, and passes statements of its clients on to the leader.
+- When the newer node was stopped, 0.1.3 was elected and ended at once: `catalog entry for view ...: of another version`. Two writes sent
+  to it were not carried out. When the newer node was back, it led and took writes.
+- `nadb backup verify` and `restore` of 0.1.3 refuse a backup with such an entry; nothing is written.
+- With the entry dropped, 0.1.3 runs as before.
+
+What follows from it:
+
+| Situation | What happens |
+|---|---|
+| Nodes of 0.1.3 and 0.1.4 together, no trigger yet | All as today. `CREATE TRIGGER` is refused. |
+| All on 0.1.4, a trigger made, then one node put back to 0.1.3 by hand | It follows as long as another leads. If it is elected it ends at once, and writes stop until a 0.1.4 leads. With two data nodes and a witness it cannot stand in for the other. Nothing is written without its trigger. |
+| All put back to 0.1.3 | None can lead, so no statement runs. Go to 0.1.4 again, or drop all triggers **before** going back. |
+| All triggers dropped, then back to 0.1.3 | Works: the entries are gone. |
+| A backup with triggers, put back with 0.1.3 | Refused before anything is written. |
+
+`nadb upgrade` needs no change: while it runs not all nodes are on 0.1.4, so there can be no trigger yet.
+
+## 6. Cost without triggers
+
+The target is none that can be measured. The table's definition gets one field that is empty. It is looked at once for each statement and table,
+not for each row, and no new thread, lock or read is added.
+
+Measured in two ways, before each merge:
+
+1. **Instructions** of the executor for 1 million rows by INSERT, UPDATE and DELETE, the version before against the new one. This
+   does not depend on what else the machine does. More than 0.5 % is a failure.
+2. **A cluster of three**, both versions side by side: many small writes, and a load of large INSERTs. Only runs whose clusters started in the same
+   mode are compared, since two starts of one version differ by more than what is looked for.
+
+With triggers the cost is told and not promised: writes with a `SET NEW`, and with one UPDATE of a parent row in the body, beside the same work sent by the client.
+
+## 7. Tests
+
+- **Beside MySQL 9.7.4**: a fixed list of triggers and writes, one for each line of the tables above, comparing rows, errors, row counts and ids
+  (`compat/triggers.js`). It has to be the same, so it can fail a build. No made-up mass of queries.
+- **Undone as a whole**: an error in the last of many rows, in a chain of three, inside a transaction with savepoints: nothing left.
+- **Run anew**: writers that wait for each other's locks, with a trigger that counts. The count has to be the number of rows.
+- **A Peacekeeper that dies** under writes with an audit trigger: each confirmed row has exactly one audit row, on every node.
+- **Upgrade**: with the released 0.1.3: each line of the table in section 5. Also an older node that is elected, ends, and is started again each time by
+  systemd: it must not keep a newer one from leading; how long writes stand still is told.
+- **Change tracking**, on tables made up for it: a chain of four, 1,000 child rows of one parent in one INSERT, a parent deleted with its
+  children by a cascade (no trigger), two writers to children of one parent. Beside MySQL: a child
+  with a foreign key to the parent its trigger marks, `INSERT ... SELECT` from the parent, `UPDATE` of child and parent joined.
+- **Under load**: 32 writers to children of 8 parents, beside the same work sent by the client, with the retries and the longest wait. The parent row is
+  where they meet.
+- **The loop**: a body that reads a large table while heartbeats and other reads go on.
+- Each of these is seen to fail when the part it is for is taken out.
+
+## 8. Built in steps
+
+Each can be merged by itself. Until its step is there, a trigger is refused at `CREATE`, so none is ever kept that does not run.
+
+1. ✅ **The language** (`crates/nadb-sql/src/trigger.rs`): parser and all checks at `CREATE`. A body with `;` and comments in it arrives whole when a driver sends it as one query. Nothing can be made yet.
+2. **Kept and guarded**: catalog entry, feature bit, rights, `SHOW`, `DROP`, rename. Still closed. The bit is part of the consensus messages, so
+   the simulator's seeds and `scripts/mutants.sh` run.
+3. **Change tracking**: BEFORE and AFTER for every kind of write, `SET NEW`, `IF`, `DECLARE`, `SELECT ... INTO`, `UPDATE` of another
+   table, several triggers for one time and event in the order they were made, chains, 1442, the way through the loop. Open for these from here on.
+4. **Restore, `mysqldump`, `nadb check`**, so that a database with such triggers moves over whole.
+5. **The rest of the list**: `INSERT`, `REPLACE` and `DELETE` in a body with their ids, `SIGNAL`, `FOLLOWS` and `PRECEDES`.
+
+## 9. Decided (31 December 2026)
+
+1. `@variables` in a body are refused, with the variable named.
+2. A data node that is down holds up `CREATE TRIGGER`. There is no switch to go on without it.
+3. `nadb restore --into-existing` into a table with triggers is refused and names the table: MySQL's client would run them for each row, and rows and
+   checksums would not match the dump.
+4. Accounts from before 0.1.4 that hold `ALL` at a level get `TRIGGER` there, nobody else. What `SHOW GRANTS` says of them does not change.
+5. A dump whose definer does not exist here: the account that restores becomes the definer, and the report says so for each trigger. **The body then
+   has that account's rights, whoever writes to the table.** Where that is too much, make the account first, or make the trigger again with another definer.
+6. A cascade from a write in a body that reaches a table the outer statement uses is refused with 1442 (MySQL lets it through): only when it really
+   reaches one at that write, not because a foreign key could.
