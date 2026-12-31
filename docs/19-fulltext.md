@@ -107,9 +107,9 @@ Use `index_entries` for writes, cascades, triggers, restore and ALTER copies. Re
 
 **Limits.** Warm page and COUNT each ≤2× MySQL’s median. Durable FULLTEXT autocommits over the MySQL port for ≥60 s on the same disk must reach ≥½ its rate and ≤2× its p99 at 1 and 32 clients.
 
-**Prototypes.** 1M distinct 198-character texts, weighted vocabulary. Bare posting walk, fetch and sort vs MySQL 9.7.4 (median page/count ms, nine runs) gave 0.06/0.06 vs 0.87/0.52 rare, 275/267 vs 1,455/1,367 common in a 1,000-row channel and 345/320 vs 1,353/1,302 global prefix. IDs and counts agreed. No joins or NADB SQL. Channel-first cut 333,333 fetches to 60/1,000.
+**Prototypes.** 1M distinct 198-character texts, weighted vocabulary. NADB used bare storage (postings, fetch, sort) without SQL or joins. MySQL 9.7.4 ran SQL through its full server. Page/count medians (ms, nine runs) were 0.06/0.06 vs 0.87/0.52 rare, 275/267 vs 1,455/1,367 common in a 1,000-row channel and 345/320 vs 1,353/1,302 global prefix. IDs and counts agreed. Channel-first cut 333,333 fetches to 60/1,000. Part D will compare both servers with §1’s joins.
 
-At 1/32 clients, 65 s each, the disposable 20-key ASCII build (one byte less per key) sustained 3,673/5,579 inserts/s vs MySQL’s 2,205/5,349. P99 was 0.675/35.436 vs 0.711/67.405 ms. Disk bytes/message through shutdown were 8,659/5,384 vs 20,725/17,518. After 10 s idle NADB had flushed all commits with 814/458 entries awaiting checkpoint. MySQL cached 49,840/600 postings.
+At 1/32 clients for 65 s, the 20-key ASCII prototype (one byte less per key) reached 3,673/5,579 inserts/s vs MySQL’s 2,205/5,349. P99 was 0.675/35.436 vs 0.711/67.405 ms. Disk bytes/message through shutdown were 8,659/5,384 vs 20,725/17,518. MySQL also wrote its binlog (`sync_binlog=1`). After 10 s idle NADB had flushed all commits with 814/458 entries awaiting checkpoint. MySQL cached 49,840/600 postings.
 
 **Tests.** Force both plans against 9.7.4 on public and seeded random texts/queries. Check IDs, order, errors, metadata, rebinding, rollback, edits and prefixes. Kill leaders during writes and ALTER. After replay, snapshot transfer and restore, CHECK and compare checksums and hits at one log position. Test both leaders with 0.1.4, absent peers, refused restore, legacy rebuild and downgrade.
 
