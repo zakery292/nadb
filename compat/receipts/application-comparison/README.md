@@ -55,6 +55,6 @@ python3 score.py && python3 score.py --innodb
 
 ## Licences
 
-`wordpress.json` and `opencart.json` hold tables and demo rows of WordPress and OpenCart, and `wordpress.php` and
-`opencart.php` call their code. Those programs are under the GPL: [WordPress](WORDPRESS-LICENSE.txt),
-[OpenCart](OPENCART-LICENSE.md). They are kept here as test data only. No part of them is in the NADB program.
+NADB contains no code of WordPress or OpenCart; it was only tested with the SQL they send. The recorded files here include some of
+their table definitions and demo rows, so their licences are beside them: [WordPress](WORDPRESS-LICENSE.txt),
+[OpenCart](OPENCART-LICENSE.md).
