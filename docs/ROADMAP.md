@@ -58,6 +58,7 @@ Decided on 31 December 2026. 0.1.4 held repairs only.
 | ✅ B6 | Accounts, password login and table grants on the MySQL port | 06, 10 |
 | ✅ B7 | Scans, filters and grouping on several threads within a CPU budget; memory budgets; a node outlives a shortage of threads | 08 |
 | ✅ B8 | Web console with the warnings of `nadb status`, versions per node, an optional cluster-wide release notice, read-only upgrade checklist, progress after an upgrade and read-only SQL, `nadb top`, driver check (`compat/check.js`) | 10 |
+| ✅ B9 | Rows without their long values beside a table file, so a SELECT that does not want a long column does not read it. Not for transactions, `UPDATE`, `DELETE`, row policies and SELECTs with a subquery | 07 |
 
 ## M — Finish MySQL
 
