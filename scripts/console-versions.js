@@ -60,7 +60,7 @@ async function check(browser) {
   async function screens(name) {
     for (const width of [1600, 360]) {
       await page.setViewportSize({ width, height: width === 360 ? 1040 : 900 });
-      if (name === 'checklist') await page.locator('.checklist').evaluate(e => e.scrollIntoView({ block: 'start' }));
+      if (name.startsWith('checklist')) await page.locator('.checklist').evaluate(e => e.scrollIntoView({ block: 'start' }));
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'fits ' + width);
       if (process.env.SCREENSHOTS) await page.screenshot({ path: path.join(process.env.SCREENSHOTS, name + '-' + width + '.png') });
     }
@@ -141,23 +141,32 @@ async function check(browser) {
   assert.equal(await state.innerText(), 'Healthy');
   nodes[0].update = { version: '0.1.5', url };
   report.upgrade = { target: '0.1.5', nodes: [
-    { node: 2, role: 'witness', ready: true, reason: 'First in line. All nodes are ready and caught up.' },
-    { node: 1, role: 'follower', ready: false, reason: "it is not this node's turn: first node 2, the witness. Run the same command on its machine, then come back" },
-    { node: 0, role: 'peacekeeper', ready: false, reason: "it is not this node's turn: first node 2, the witness. Run the same command on its machine, then come back" },
+    { node: 2, role: 'witness', ready: true, state: 'now' },
+    { node: 1, role: 'follower', ready: false, state: 'wait', reason: 'After node 2.' },
+    { node: 0, role: 'peacekeeper', ready: false, state: 'wait', reason: 'Last, because it leads.' },
   ] };
   const checklist = page.locator('.checklist');
   await checklist.waitFor({ timeout: 3000 });
   await checklist.locator('summary').focus();
   await page.keyboard.press('Enter');
-  await checklist.getByText(/Yes, start with node 2/).waitFor({ timeout: 3000 });
+  await checklist.getByText(/Ready to upgrade. Start with node 2/).waitFor({ timeout: 3000 });
+  assert.match(await checklist.innerText(), /sudo nadb upgrade/);
+  assert.match(await checklist.innerText(), /Wait.*After node 2/);
+  assert.match(await checklist.innerText(), /Wait.*Last, because it leads/);
+  assert.doesNotMatch(await checklist.innerText(), /\bNo\b/);
   assert.equal(target, '0.1.5');
   assert.equal(await checklist.locator('li').count(), 3);
   assert.equal(await checklist.locator('button').count(), 0);
   await screens('checklist');
-  report.upgrade.nodes[0] = { node: 2, ready: false, reason: '<b>Wait</b>' };
+  report.upgrade.nodes[0] = { node: 2, role: 'witness', ready: false, state: 'blocked',
+    reason: 'Make room on the data disk. 12 MiB free, 64 MiB needed.' };
+  await checklist.getByText(/Make room on the data disk/).waitFor({ timeout: 3000 });
+  assert.equal(await checklist.locator('li code').count(), 0);
+  await screens('checklist-blocked');
+  report.upgrade.nodes[0].reason = '<b>Wait</b>';
   await checklist.getByText(/<b>Wait<\/b>/).waitFor({ timeout: 3000 });
   assert.equal(await checklist.locator('b').count(), 0);
-  assert.match(await checklist.innerText(), /No node to upgrade now/);
+  assert.match(await checklist.innerText(), /No.*<b>Wait/);
   delete report.upgrade;
   await checklist.getByText(/Upgrade order not known/).waitFor({ timeout: 3000 });
   report.ok = false;

@@ -138,16 +138,22 @@ function showChecklist(plan, upgrade) {
   }
   const target = upgrade.target ? 'nadb ' + upgrade.target : 'a future release newer than every node';
   const first = nodes.find(n => n.ready === true);
-  function reason(n) {
+  const heading = first ? 'Ready to upgrade. Start with node ' + first.node + '.'
+    : nodes.every(n => n.state === 'done') ? 'All nodes are up to date.' : 'The upgrade must wait.';
+  function instruction(n) {
+    if (n.ready === true) {
+      return el('div', {}, el('strong', { text: 'Now' }), ' · On this machine run ', el('code', { text: 'sudo nadb upgrade' }));
+    }
+    const label = n.state === 'wait' ? 'Wait' : n.state === 'done' ? 'Done' : 'No';
     const text = String(n.reason || 'Reason not known.');
-    return text[0].toUpperCase() + text.slice(1) + (/[.!?]$/.test(text) ? '' : '.');
+    const sentence = text[0].toUpperCase() + text.slice(1) + (/[.!?]$/.test(text) ? '' : '.');
+    return el('div', {}, el('strong', { text: label, class: label === 'No' ? 'error' : '' }), ' · ', sentence);
   }
   plan.replaceChildren(
-    el('p', {}, el('strong', { text: first ? 'Yes, start with node ' + first.node + '. ' : 'No node to upgrade now. ' }),
-      'Order for ' + target + '. Check again after each node.'),
+    el('p', {}, el('strong', { text: heading }), ' Order for ' + target + '. Check again after each node.'),
     el('ol', {}, nodes.map(n => el('li', {},
       el('strong', { text: 'Node ' + n.node + ' · ' + (ROLE_TEXT[n.role] || 'Role not known') }),
-      el('div', {}, el('strong', { class: n.ready === true ? 'keeper' : '', text: n.ready === true ? 'Yes. ' : 'No. ' }), reason(n))))),
+      instruction(n)))),
     el('p', { class: 'small muted' }, 'The service, files and free space on the machine are checked when you run ', el('code', { text: 'nadb upgrade' }), '.'));
 }
 

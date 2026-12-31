@@ -73,7 +73,8 @@ or `no-update-check = true` in the settings file. An offline check fails silentl
   no node can supply this check. `votes in` appears only while a restarted node is waiting to vote.
 - **Upgrade checklist** on Cluster shows the command's order for the release in the
   notice. Without a release number it assumes a future version newer than all nodes.
-  It shows who can go first and why others must wait. The command can wait for
+  Now marks the first machine. Wait shows the order, Done means no change is needed
+  and No explains what must be fixed before starting. The command can wait for
   catch-up and checks the machine again. The page cannot perform an upgrade.
 - **Optimising existing files** appears on Cluster during work after an upgrade. Each
   node reports the step, progress by bytes, file counts and estimated time remaining.

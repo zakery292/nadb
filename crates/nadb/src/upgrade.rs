@@ -250,9 +250,6 @@ pub(crate) fn checklist(nodes: &[Seen], target: Option<&str>) -> crate::json::J 
     let pending = order(nodes, to.as_ref());
     let check = |n: &Seen| -> Result<(), String> {
         if let Some(to) = &to {
-            if runs(n).is_some_and(|v| v >= *to) {
-                return Err(format!("Already running {to} or newer."));
-            }
             if silent(to) {
                 return Err("Choose a newer release that can report its version.".into());
             }
@@ -272,10 +269,17 @@ pub(crate) fn checklist(nodes: &[Seen], target: Option<&str>) -> crate::json::J 
     let mut sorted: Vec<_> = nodes.iter().collect();
     sorted.sort_by_key(|n| pending.iter().position(|id| *id == n.id).unwrap_or(usize::MAX));
     let rows: Vec<_> = sorted.into_iter().map(|n| {
-        let reason = check(n).err();
+        let (state, reason) = match pending.iter().position(|id| *id == n.id) {
+            None => ("done", "Already running this version or newer.".into()),
+            Some(0) => match check(n) {
+                Ok(()) => ("now", "First in line.".into()),
+                Err(why) => ("blocked", why),
+            },
+            Some(_) if role(n) == "peacekeeper" => ("wait", "Last, because it leads.".into()),
+            Some(i) => ("wait", format!("After node {}.", pending[i - 1])),
+        };
         obj([("node", n.id.into()), ("role", role(n).into()),
-             ("ready", reason.is_none().into()),
-             ("reason", reason.unwrap_or_else(|| "First in line. All nodes are ready and caught up.".into()).into())])
+             ("ready", (state == "now").into()), ("state", state.into()), ("reason", reason.into())])
     }).collect();
     obj([("target", to.map(|v| v.to_string()).into()), ("nodes", rows.into())])
 }
@@ -1145,6 +1149,9 @@ mod tests {
         let plan = checklist(&nodes, None);
         let order: Vec<_> = plan.list("nodes").iter().map(|n| (n.num("node").unwrap() as u64, n.yes("ready"))).collect();
         assert_eq!(order, [(2, true), (1, false), (0, false)]);
+        assert_eq!(plan.list("nodes").iter().map(|n| n.text("state")).collect::<Vec<_>>(), ["now", "wait", "wait"]);
+        assert_eq!(plan.list("nodes")[1].text("reason"), "After node 2.");
+        assert_eq!(plan.list("nodes")[2].text("reason"), "Last, because it leads.");
         nodes[2] = three([Some("0.1.4"); 3]).remove(2);
         let next = |nodes: &[Seen]| checklist(nodes, Some("0.1.4")).list("nodes")[0].clone();
         assert_eq!(next(&nodes).num("node"), Some(1.0));
@@ -1157,13 +1164,14 @@ mod tests {
         ] {
             let original = nodes[1].status.take().unwrap();
             nodes[1].status = Some(original.replace(old, new));
+            assert_eq!(next(&nodes).text("state"), "blocked");
             assert!(next(&nodes).text("reason").contains(message));
             assert!(!next(&nodes).yes("ready"));
             nodes[1].status = Some(original);
         }
         nodes[0].status = None;
         assert!(next(&nodes).text("reason").contains("does not answer"));
-        assert!(checklist(&three([Some("0.1.5"); 3]), Some("0.1.4")).list("nodes").iter().all(|n| !n.yes("ready")));
+        assert!(checklist(&three([Some("0.1.5"); 3]), Some("0.1.4")).list("nodes").iter().all(|n| !n.yes("ready") && n.text("state") == "done"));
     }
 
     #[test]
