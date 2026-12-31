@@ -1274,3 +1274,37 @@ test('the headline is whole or says that it was not measured', () => {
   for (const some of [[of('0/2', 0)], [of('0/2', 0), of('0/2', 0)], []]) assert.match(JSON.stringify(headline(some, 2, 'abc', 'D')), /false.*not measured/);
   assert.match(svg({ good: false, text: 'x' }), /#b42318/);
 });
+
+test('same answers counts allowed results and rounds down even one short of perfect', () => {
+  const { counts, badge } = require('./same-answers');
+  const report = { parts: [{ part: 'a', statements: 500, new: 1 }, { part: 'b', statements: 501, new: 0 }],
+    new: [{}], open: { fault: { count: 8 } }, known: { allowed: { count: 10 } } };
+  const measured = counts(report, ['b', 'a']);
+  assert.deepEqual(measured, { same: 992, total: 1001 });
+  assert.match(badge(measured), /99\.1 % of 1,001 random statements/);
+  assert.match(badge({ same: 99999, total: 100000 }), /99\.9 %/);
+  assert.match(badge({ same: 1, total: 1 }), /100\.0 %/);
+  for (const [same, color] of [[89, '#b42318'], [90, '#bc4c00'], [95, '#b78900'], [99, '#1a7f37']])
+    assert.ok(badge({ same, total: 100 }).includes(color));
+});
+
+test('an unfinished comparison or a missing or repeated part gives no figure', () => {
+  const { counts, badge } = require('./same-answers');
+  const a = { part: 'a', statements: 100, new: 0 }, b = { ...a, part: 'b' };
+  const full = { parts: [a, b], new: [], open: {} };
+  for (const patch of [{ incomplete: true }, { parts: [a] }, { parts: [a, a] }, { parts: [a, { ...b, statements: 0 }] },
+    { parts: [a, { ...b, part: 'c' }] }, { new: [{}] }, { open: { missing: {} } }, { open: null }])
+    assert.match(badge(counts({ ...full, ...patch }, ['a', 'b'])), /not measured/);
+  assert.match(badge(), /not measured/);
+});
+
+test('a part that stops during setup is incomplete even when it counted statements', async t => {
+  const { Server } = require('./lib/server');
+  t.mock.method(Server.prototype, 'open', async function () { return this; });
+  t.mock.method(Server.prototype, 'ask', async function () {
+    return this.name === 'nadb' ? { error: 1105 } : { done: 'ok' };
+  });
+  const tally = await require('./lib/run').runPart(require('./parts/dates'), { db: 'sample', seed: '1', seconds: 1 });
+  assert.ok(tally.statements > 0);
+  assert.strictEqual(tally.incomplete, true);
+});
