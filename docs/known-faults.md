@@ -14,7 +14,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 
 ## Open: the cluster
 
-- A bulk `DELETE` in a transaction can hold the main loop long enough for an election. Deleting 100,000 indexed rows took a loop turn of up to one second on two CPUs, before the next statement ran.
+- A bulk `DELETE` in a transaction can hold the main loop long enough for an election. Deleting 100,000 indexed rows took a loop turn of up to one second on two CPUs before the next statement ran. Applying the changes at COMMIT took a turn of 162 ms.
 - **In 0.1.0 a data node needs much more memory than its cache, and the system can kill it at its limit.** Once the block cache is
   full and old blocks make way for new ones, 0.1.0 takes about 1.6 times what it counts for the cache. Seen in a test with a real
   application: 4 GB of memory, `--cache-mb 2048` (nadb allows up to three quarters without a word), and the leading node was killed

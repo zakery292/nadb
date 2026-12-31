@@ -5325,17 +5325,37 @@ impl<'a> Late<'a> {
         let (_, c) = cell_of(col, sources)?;
         let t = &src.def;
         let mut keys = std::iter::once(&t.pk).chain(t.seen().map(|(_, i)| &i.parts));
-        if operands.is_empty() || explain::on() || t.columns[c].stamp || crate::zone::named() && crate::zone::has_stamp(t)
+        if operands.is_empty() || explain::on() || t.columns[c].stamp && crate::zone::offset() != 0 || crate::zone::named() && crate::zone::has_stamp(t)
+            || !matches!(t.columns[c].kind, Kind::Int { .. } | Kind::Dec { .. } | Kind::Date | Kind::DateTime { .. } | Kind::Text { members: None, .. })
             || !keys.any(|p| p.first().is_some_and(|k| k.col == c && k.prefix.is_none())) {
             return None;
         }
         Some(Self { sources, comparison, operands, column: c, ctx: ctx.clone() })
     }
 
-    // Feed the values to the usual lossless key conversions. Every row
-    // returned is still checked against the original expression.
-    fn plan(mut self, values: Vec<Value>) -> Option<Plan> {
-        let known = |e: &Expr| self.operands.iter().position(|&x| std::ptr::eq(e, x)).map(|i| &values[i]);
+    // A key can exclude rows only when it orders the comparison itself.
+    // DOUBLE can equate distinct BIGINTs. TIME and untyped strings can
+    // compare as clocks even when their bytes have a different order.
+    fn plan(mut self, values: Vec<(Value, Option<Kind>)>) -> Option<Plan> {
+        let kind = &self.sources[0].def.columns[self.column].kind;
+        let safe = |v: &Value, ty: Option<&Kind>| match (kind, v) {
+            (Kind::Int { .. } | Kind::Dec { .. }, Value::Int(_) | Value::UInt(_)) => true,
+            (Kind::Dec { .. }, Value::Dec(..) | Value::Big(_)) => true,
+            (Kind::Date | Kind::DateTime { .. }, Value::Text(_)) => ty == Some(kind),
+            (Kind::Text { mode, members: None, .. }, Value::Text(_)) => matches!(ty, Some(Kind::Text { mode: other, members: None, .. }) if mode == other),
+            _ => false,
+        };
+        if !values.iter().all(|(v, ty)| safe(v, ty.as_ref())) {
+            return None;
+        }
+        if let Expr::Between { lo, hi, .. } = self.comparison {
+            for side in [lo, hi] {
+                if let Expr::Lit(l) = side.as_ref() {
+                    if !safe(&crate::eval::lit_value(l), None) { return None }
+                }
+            }
+        }
+        let known = |e: &Expr| self.operands.iter().position(|&x| std::ptr::eq(e, x)).map(|i| &values[i].0);
         let by_col = conditions_with(0, std::iter::once(self.comparison), self.sources, &vec![None], false, &mut self.ctx, known);
         plan_from(&self.sources[0].def, &by_col)
     }
@@ -5372,8 +5392,10 @@ fn scan_bound(t: &TableDef, plan: Option<&Plan>, found: Option<&anyof::Found>, o
             lo.clone_from(last);
             lo.push(0);
         }
-        if !reached {
-            size = (size * 4).min(PAGE);
+        // If the simple tests keep refusing rows, let scan_rows stream
+        // the remainder with visit_where instead of copying every page.
+        if !reached && size < 16 {
+            size *= 4;
             continue;
         }
         if let Some(p) = values.and_then(|v| late.plan(v)) {
@@ -6458,6 +6480,11 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
         let rs = rs?;
         if let Some(h) = heads {
             *h.borrow_mut() = rs.columns.clone();
+        }
+        if key.is_some() {
+            if let [Column { kind: Some(kind), .. }] = rs.columns.as_slice() {
+                crate::eval::scalar_kind(asked, kind);
+            }
         }
         let out = Rc::new(members::answer_of(rs, key.is_some()));
         if let Some(k) = key {
@@ -11875,6 +11902,72 @@ mod tests {
         assert_eq!(q(&db, "SELECT SUBSTRING('abc', 2, 9223372036854775807), INSERT('abc', 2, 9223372036854775807, 'x')"), vec![vec!["bc", "ax"]]);
         assert_eq!(q(&db, "SELECT STRCMP('é', 'e'), LOCATE('e', 'café'), LOCATE('É', 'xcafé'), RPAD('ab', 3, '')"), vec![vec!["0", "0", "5", ""]]);
         assert_eq!(q(&db, "SELECT LPAD('x', 5000000, '🙂') IS NULL, LPAD('x', 4000000, 'é') IS NULL"), vec![vec!["1", "0"]]);
+    }
+
+    #[test]
+    fn scalar_bounds_must_keep_the_comparisons_order() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE shifts (id INT PRIMARY KEY, m TIME, KEY(m))").unwrap();
+        run(&db, "INSERT INTO shifts VALUES (1,'-300:00:00'),(2,'-20:00:00'),(3,'-03:00:00'),(4,'00:00:00'),(5,'03:00:00'),(6,'10:00:00'),(7,'20:00:00'),(8,'99:00:00'),(9,'100:00:00'),(10,'250:00:00'),(11,NULL),(12,'10:00:00')").unwrap();
+        run(&db, "CREATE TABLE plain (id INT PRIMARY KEY, m TIME)").unwrap();
+        run(&db, "INSERT INTO plain SELECT * FROM shifts").unwrap();
+        for filter in ["m < (SELECT '20260615')", "m >= (SELECT MAX('9:00:00'))"] {
+            let ids = |t: &str| q(&db, &format!("SELECT id FROM {t} WHERE {filter} ORDER BY id"));
+            assert_eq!(ids("shifts"), ids("plain"), "{filter}");
+        }
+        let remove = |t: &str| run(&db, &format!("DELETE FROM {t} WHERE m < (SELECT '20260615')")).unwrap().affected;
+        assert_eq!(remove("shifts"), remove("plain"));
+        assert_eq!(q(&db, "SELECT id FROM shifts ORDER BY id"), q(&db, "SELECT id FROM plain ORDER BY id"));
+    }
+
+    #[test]
+    fn scalar_double_can_equal_two_bigints() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE ids (id BIGINT PRIMARY KEY)").unwrap();
+        run(&db, "INSERT INTO ids VALUES (1),(9007199254740992),(9007199254740993)").unwrap();
+        assert_eq!(q(&db, "SELECT id FROM ids WHERE id=(SELECT 9007199254740992e0)"), [["9007199254740992"], ["9007199254740993"]]);
+    }
+
+    #[test]
+    fn scalar_bounds_on_amounts_dates_and_text() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE invoices (id INT PRIMARY KEY, amount DECIMAL(9,2), dt DATETIME, label VARCHAR(20), KEY(amount), KEY(dt), KEY(label))").unwrap();
+        run(&db, "INSERT INTO invoices VALUES (1,1,'2026-06-14','a'),(2,2.25,'2026-06-15','B'),(3,3,'2026-06-16','b')").unwrap();
+        assert_eq!(q(&db, "SELECT id FROM invoices WHERE amount BETWEEN (SELECT 2.25) AND (SELECT 3)"), [["2"], ["3"]]);
+        assert_eq!(q(&db, "SELECT id FROM invoices WHERE dt >= (SELECT MAX(dt) FROM invoices)"), [["3"]]);
+        assert_eq!(q(&db, "SELECT id FROM invoices WHERE label=(SELECT label FROM invoices WHERE id=2)"), [["2"], ["3"]]);
+        assert_eq!(q(&db, "SELECT id FROM invoices WHERE label=(SELECT 'b')"), [["2"], ["3"]]);
+    }
+
+    #[test]
+    fn scalar_bound_unreached_returns_to_the_streaming_scan() {
+        #[derive(Default)]
+        struct Pages(Mem, std::cell::Cell<usize>, std::cell::Cell<usize>);
+        impl Reader for Pages {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k) }
+            fn scan(&self, s: &[u8], e: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                let p = self.0.scan(s, e, n);
+                self.1.set(self.1.get() + p.len());
+                p
+            }
+            fn visit_where(&self, s: &[u8], e: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+                self.0.visit(s, e, &mut |k,v| {
+                    self.2.set(self.2.get() + 1);
+                    !keep(v) || f(k, v)
+                });
+            }
+        }
+        let db = Pages::default();
+        run(&db.0, "CREATE TABLE b (id INT PRIMARY KEY, w INT)").unwrap();
+        let rows = (0..5000).map(|i| format!("({i},0)")).collect::<Vec<_>>();
+        run(&db.0, &format!("INSERT INTO b VALUES {}", rows.join(","))).unwrap();
+        let cat = Catalog::load(&db.0).unwrap();
+        let Stmt::Select(sel) = crate::parse_script("SELECT id FROM b WHERE w=-1 AND id>=(SELECT id FROM b)").unwrap().remove(0).stmt else { panic!() };
+        assert!(select(&sel, &cat, &db, &mut Ctx::default(), &sess()).unwrap().rows.is_empty());
+        let (copied, streamed) = (db.1.get(), db.2.get());
+        eprintln!("{copied} rows copied, {streamed} streamed");
+        assert_eq!(copied + streamed, 5000);
+        assert!(copied < 2 * PAGE);
     }
 
     #[test]
