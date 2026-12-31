@@ -43,7 +43,11 @@ impl Client {
         let s = TcpStream::connect(("127.0.0.1", port)).ok()?;
         s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let mut c = Client(s);
-        c.packet();
+        // (Its greeting says that it sends the length before the text of an
+        // answer, SESSION_TRACK: mysql2 for Node reads it only then.)
+        let hello = c.packet();
+        let salt = 1 + hello[1..].iter().position(|b| *b == 0).unwrap() + 1 + 4;
+        assert_ne!(hello[salt + 8 + 1 + 2 + 1 + 2] & 0x80, 0);
         let mut r = (0x0008_8200 | more).to_le_bytes().to_vec();
         r.extend_from_slice(&[0, 0, 0, 1, 45]);
         r.extend_from_slice(&[0; 23]);
