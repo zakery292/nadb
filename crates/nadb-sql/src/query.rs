@@ -9486,6 +9486,9 @@ fn update_here(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Se
         return crate::checks::with_view_checks(cat, checks, || update(&u, cat, rd, ctx, s));
     }
     crate::views::refuse_write(std::iter::once(&u.table).chain(u.joins.iter().map(|j| &j.table)), "UPDATE", cat, s)?;
+    if !cat.triggers.is_empty() {
+        refuse_triggers(&u.table, &u.joins, cat, s)?;
+    }
     let runner = subquery_runner(cat, rd, s);
     let marked;
     let u = if u.filter.as_ref().is_some_and(has_subquery) {
@@ -9495,6 +9498,14 @@ fn update_here(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Se
         u
     };
     crate::eval::with_subqueries(&runner, || update_inner(u, cat, rd, ctx, s))
+}
+
+/// (Of a table that is only read too: none of this is left once they run.)
+#[cold]
+#[inline(never)]
+fn refuse_triggers(t: &TableRef, joins: &[Join], cat: &Catalog, s: &Session) -> Result<(), String> {
+    let named: Vec<String> = std::iter::once(t).chain(joins.iter().map(|j| &j.table)).map(|t| format!("{}.{}", t.db.as_deref().unwrap_or(&s.database), t.name)).filter(|n| !cat.temporary.contains_key(n)).collect();
+    crate::triggers::refuse(&named, cat)
 }
 
 fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
@@ -10119,6 +10130,9 @@ pub fn delete(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Ses
         return delete(&d, cat, rd, ctx, s);
     }
     crate::views::refuse_write(std::iter::once(&d.table).chain(d.joins.iter().map(|j| &j.table)), "DELETE", cat, s)?;
+    if !cat.triggers.is_empty() {
+        refuse_triggers(&d.table, &d.joins, cat, s)?;
+    }
     let runner = subquery_runner(cat, rd, s);
     let marked;
     let d = if d.filter.as_ref().is_some_and(has_subquery) {
@@ -10177,7 +10191,7 @@ fn counts(mut r: ResultSet, names: &[&str]) -> ResultSet {
     r
 }
 
-fn like_match(pat: &Option<String>, name: &str) -> bool {
+pub(crate) fn like_match(pat: &Option<String>, name: &str) -> bool {
     let Some(p) = pat else { return true };
     let e = Expr::Like { e: Box::new(Expr::Lit(Lit::Str(name.into()))), pat: Box::new(Expr::Lit(Lit::Str(p.clone()))), not: false };
     eval(&e, &|_, _| None, &mut Ctx::default()).map(|v| truthy(&v)).unwrap_or(false)
@@ -10188,6 +10202,7 @@ fn answers(show: &Show) -> Option<&'static str> {
     Some(match show {
         Show::Databases => "SCHEMATA",
         Show::Tables { .. } => "TABLES",
+        Show::Triggers { .. } => "TRIGGERS",
         Show::Columns { .. } => "COLUMNS",
         Show::Index(_) => "SHOW_STATISTICS",
         Show::Variables { global: true, .. } => "global_variables",
@@ -10284,6 +10299,8 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
             let sql = if policy::held(&t, cat, s) { crate::describe::create_table(cat, &t) } else { crate::describe::create_table_now(cat, &t, rd) };
             simple(&["Table", "Create Table"], vec![vec![text(tr.name.clone()), text(sql)]])
         }
+        Show::Triggers { db, like } => simple(crate::triggers::COLUMNS, crate::triggers::show(db.as_deref().unwrap_or(&s.database), like, cat, s)),
+        Show::CreateTrigger(n) => simple(crate::triggers::CREATE_COLUMNS, vec![crate::triggers::show_create(n, cat, s)?]),
         Show::Index(tr) => {
             let t = table_of(tr)?;
             let mut rows = Vec::new();

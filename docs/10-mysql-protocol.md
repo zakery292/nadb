@@ -266,7 +266,8 @@ a login is for, and when a connection ends with it: docs/06, 2.1.
 [WITH GRANT OPTION]`, `REVOKE priv [(col, ...)], ... ON level FROM acct`,
 `REVOKE ALL PRIVILEGES, GRANT OPTION FROM acct`, `SHOW GRANTS [FOR acct [USING
 role, ...]]`. Privileges checked: SELECT, INSERT, UPDATE, DELETE, CREATE, DROP,
-ALTER, INDEX, REFERENCES, CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
+ALTER, INDEX, REFERENCES, TRIGGER (triggers themselves are still refused: doc
+14), CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
 `ALL [PRIVILEGES]` is all but GRANT OPTION. SELECT, INSERT, UPDATE and REFERENCES can be given on
 columns. Rows of `nadb_system.grants` (db and tbl `*` = every) and
 `column_grants`.
@@ -306,7 +307,8 @@ row policy of a table of its name counts for it. What it hides keeps them: a
 view reads and writes the table under it for whom the view is run, `DROP
 TEMPORARY TABLE` needs no right and touches nothing else, and giving it a new
 name takes CREATE and INSERT there. Grants of a version before column grants
-get CREATE TEMPORARY TABLES where they have CREATE, which stood for it. SHOW
+get CREATE TEMPORARY TABLES where they have CREATE, which stood for it; those of
+a version before TRIGGER get it where they have all other rights of their level. SHOW
 COLUMNS lists all of its columns (MySQL lists those the grants on the table of
 its name allow).
 
@@ -1217,7 +1219,7 @@ Other than MySQL:
   every pair of column types, those that differ compare whole numbers above 2^53
   with a `DOUBLE`, or a `_bin` with a `_0900_` column where only trailing spaces
   differ.
-- Grants: no `EXECUTE`/`TRIGGER`/`EVENT`/`PROCESS`/`SHOW VIEW`...; `CREATE`
+- Grants: no `EXECUTE`/`EVENT`/`PROCESS`/`SHOW VIEW`...; `CREATE`
   stands for `CREATE VIEW`. The internal client port takes the cluster key
   instead of a login; the HTTP API takes these accounts (doc 06 §6).
 - `REQUIRE SSL` on an account is not there. `@@have_ssl`, `@@ssl_cert`,

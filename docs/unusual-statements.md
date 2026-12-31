@@ -1,22 +1,48 @@
 # A limitation: statements that nobody writes
 
-**This is a limitation of nadb, not a list of faults to be worked off. We know of no program that sends these statements.**
+**In short: MySQL has an answer to questions like "is this date larger than TRUE + 0". nadb does not always give the same one, and we do
+not work on it. We know of no program that asks.**
 
-- **Where they come from.** A generator of ours puts conditions together to be as difficult as possible: a date compared with
-  `TRUE + 0`, a text that is no date inside a subquery's `WHERE`, a day of zero beside a number. Nobody wrote them to get an answer.
-- **What we looked at.** The code of one large application was read for such conditions: none of the kinds that change too many rows is
-  in it. In Sequelize's own 1,812 tests for MySQL none of those that nadb fails is about this.
-- **Why it does not end.** Values of unlike kinds can be combined without limit, and for some of these MySQL has no one answer itself: it
-  changes with an index on the column, or with the order in which rows are read. To be the same in all of them is not a goal.
-- **What we do.** One is repaired when a real program sends it. Tell us if yours does; [`nadb check`](12-check.md) looks for it.
+```sql
+DELETE FROM p WHERE d NOT BETWEEN 20240101101112 AND IF(1, 'x', '2024-01-01');
+```
 
-It is written down because the difference is real: in a few of them a `DELETE` removes rows that MySQL would keep. Compare dates with
-dates and numbers with numbers, and you do not meet them. What you are likely to meet is in [known faults](known-faults.md).
+Is a date outside the range from the number 20240101101112 to the letter x? An AI wrote 26,214 such `DELETE`s for us, as difficult as it could.
 
-## Which rows a write changes
+## How nadb and others answer them
 
-Measured against MySQL 9.7.4 with conditions chosen to be difficult. The counts are in [STATUS](STATUS.md); they do not say how
-many statements of a program are wrong. Before a `DELETE` with such a condition, run it as a `SELECT` or on a copy.
+The same statements on the same seven rows, with MySQL 9.7.4 as the measure:
+
+| | Not as MySQL | of these, deletes a row that MySQL keeps |
+|---|---:|---:|
+| nadb 0.1.3 | 2,805 (10.7 %) | 1,408 |
+| TiDB 8.5.3 | 5,411 (20.6 %) | 2,318 |
+| MariaDB 11.8.10 | 17,667 (67.4 %) | 11,384 |
+
+What this table says, and what it does not:
+
+- **Such differences are normal.** Databases that many people use differ from MySQL here too, and more. They have rules of their own: MariaDB
+  refused none of the statements, MySQL refused 16,371. That is no fault of theirs, and none of these numbers says how good a database is.
+- **The comparison favours nadb.** We used this very list while we built nadb: an earlier version differed in 5,224. The others never saw it.
+- **It says nothing about your program.** The statements are not taken from real use, and a seven-row table is not a loss of data.
+- **Where nadb does worse:** in 52 statements that MySQL refuses, it deleted all seven rows. TiDB did in 2, MariaDB in 58.
+- **Who measured:** another AI system, a GPT model of OpenAI, on 31 December 2026, not we. We counted its raw answers again and got the same. PostgreSQL ran too, and
+  refused 24,711, but it cannot hold the same rows, so it is not in the table. [The answers and the scripts](../compat/receipts/delete-comparison/README.md).
+
+## Why it stays so
+
+- **No program is known to send them.** The code of one large application was read for such conditions: none of the kinds that delete too many
+  rows is in it. None of the tests that nadb fails in Sequelize's own 1,812 for MySQL is about this.
+- **There is no end to it.** Values of unlike kinds can be combined without limit, and for some of these MySQL has no one answer itself: it
+  changes with an index on the column, or with the order in which rows are read.
+- **Each repair adds a special case, and with it a chance to break ordinary SQL.** Speed, recovery and safety are worth more.
+
+One is repaired when a real program sends it. Tell us if yours does; [`nadb check`](12-check.md) looks for differences. To stay clear of all
+of them compare dates with dates and numbers with numbers. What you are likely to meet is in [known faults](known-faults.md).
+
+## Which kinds they are
+
+If you must send one of these, run it as a `SELECT` first, or on a copy. More counts are in [STATUS](STATUS.md).
 
 - **0.1.1 and older: a prepared `DELETE` or `UPDATE` with a value that is no date or time, bound beside a date or time column, can
   change rows where MySQL refuses.** Since 0.1.2 it is refused (1292) by the node that receives it, counts in [STATUS](STATUS.md). Still

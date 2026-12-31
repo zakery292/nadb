@@ -91,8 +91,8 @@ attached to each release.
 
 ### Not a fault but a limitation: statements that nobody writes
 
-A generator of ours makes up statements to be as difficult as possible, and in some of them nadb is not as MySQL. We know of no program that
-sends one, and to match MySQL in all of them is not a goal. They are on [a page of their own](unusual-statements.md).
+Of 26,214 `DELETE`s that an AI made up to be difficult nadb answers 2,805 otherwise than MySQL, and in 1,408 it deletes a row that MySQL keeps. We
+know of no program that sends one, other databases differ more, and to match MySQL in all of them is not a goal: [a page of their own](unusual-statements.md).
 
 ### Other differences
 
@@ -124,7 +124,7 @@ sends one, and to match MySQL in all of them is not a goal. They are on [a page 
   error and names the table (NOT CREATED). MySQL's client does the same. Load into an empty database, or keep a backup.
 - **Differences from MySQL that an application can meet are listed with their proof** in [compat/receipts](../compat/receipts/README.md),
   beside the answers of MySQL 9.7.4. Rare ones are not listed one by one: dates with a day of zero, texts that are no date, comparisons
-  of unlike types. In such statements a DELETE can remove rows that MySQL keeps ([how many, and examples](../compat/AI-GENERATED-QUERIES.md)).
+  of unlike types. In such statements a DELETE can remove rows that MySQL keeps ([how many, and examples](unusual-statements.md)).
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
   without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. In work; see
@@ -211,6 +211,13 @@ sends one, and to match MySQL in all of them is not a goal. They are on [a page 
   table was meant.
 
 ## Fixed since 0.1.3, not released yet
+
+- **After `DROP TABLE`, `TRUNCATE` or an `ALTER` that copied a large table, 0.1.3 can stand still for seconds** (32 s seen on a slow disk),
+  and another node takes over; a node that takes over goes on with the same work and can stand still too. It clears away the old rows on
+  its main loop, and before the first one it reads past all that were deleted earlier. Nothing is lost. Until 0.1.4: do such a change
+  when little goes on, and let the node with the fastest disk be the Peacekeeper until it is done.
+  Now it is done beside everything else, in pieces of 50 ms: with a disk of 20 ms a read no write waited 300 ms, before 9 s. The
+  price: the clearing itself takes longer (20 s instead of 14 there), and very long where the system keeps none of the pages just read.
 
 - **`nadb upgrade` of 0.1.3 stops at a service that has its nodes from the environment** (`NADB_CLUSTER`): "the service names its nodes neither
   in a settings file nor with --cluster". Nothing is changed. The same holds for `NADB_KEY_FILE` and `NADB_TLS`: it does not see them. Write them as

@@ -115,14 +115,12 @@ fn what_a_body_may_not_have_is_named() {
 }
 
 /// A text with a trigger in it: its body is never taken for statements.
+/// (Where none can be made: tests/closed.rs.)
 #[test]
 fn a_body_is_not_a_script() {
-    let kinds = |s: &str| crate::parse_script(s).unwrap().into_iter().map(|p| p.stmt).collect::<Vec<_>>();
-    let other = Stmt::Other("CREATE".into());
-    let two = kinds(&format!("{}BEGIN DELETE FROM u; DELETE FROM w; END; SELECT 1", HEAD));
-    assert!(two.len() == 2 && two[0] == other && matches!(two[1], Stmt::Select(_)), "{:?}", two);
-    // (Not read: nothing behind it either.)
-    assert_eq!(kinds(&format!("{}BEGIN WHILE 1 DO DELETE FROM u; END WHILE; END; DELETE FROM t", HEAD)), [other]);
+    let two = crate::parse_script(&format!("{}BEGIN DELETE FROM u; DELETE FROM w; END; SELECT 1", HEAD)).unwrap();
+    assert!(two.len() == 2 && matches!(two[0].stmt, Stmt::CreateTrigger(_)) && matches!(two[1].stmt, Stmt::Select(_)), "{:?}", two);
+    assert!(crate::parse_script(&format!("{}BEGIN WHILE 1 DO DELETE FROM u; END WHILE; END; DELETE FROM t", HEAD)).is_err());
 }
 
 #[test]

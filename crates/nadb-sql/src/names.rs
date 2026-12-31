@@ -102,7 +102,6 @@ pub(crate) fn show_collation() -> Vec<Vec<Value>> {
 /// thing, or keeps none. None: nadb does not answer it.
 pub(crate) fn nothing_of(what: &str) -> Option<&'static [&'static str]> {
     Some(match what {
-        "TRIGGERS" => &["Trigger", "Event", "Table", "Statement", "Timing", "Created", "sql_mode", "Definer", "character_set_client", "collation_connection", "Database Collation"],
         "EVENTS" => &["Db", "Name", "Definer", "Time zone", "Type", "Execute at", "Interval value", "Interval field", "Starts", "Ends", "Status", "Originator", "character_set_client", "collation_connection", "Database Collation"],
         "FUNCTION" | "PROCEDURE" => &["Db", "Name", "Type", "Definer", "Modified", "Created", "Security_type", "Comment", "character_set_client", "collation_connection", "Database Collation"],
         "OPEN" => &["Database", "Table", "In_use", "Name_locked"],

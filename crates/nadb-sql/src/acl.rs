@@ -39,7 +39,11 @@ pub const BYPASS: &str = "bypass_row_security";
 pub const NEEDS_TOKEN: &str = "require_token";
 
 /// The privileges nadb checks. ALL [PRIVILEGES] = every one but GRANT OPTION.
-pub const PRIVS: &[&str] = &["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "REFERENCES", CREATE_TEMPORARY, "CREATE USER", "GRANT OPTION"];
+pub const PRIVS: &[&str] = &["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "REFERENCES", CREATE_TEMPORARY, "CREATE USER", TRIGGER, "GRANT OPTION"];
+/// To make, drop and see triggers. It came with 0.1.4: `with_trigger`.
+pub const TRIGGER: &str = "TRIGGER";
+/// Written beside all the others where TRIGGER is not given.
+const NO_TRIGGER: &str = "NO TRIGGER";
 /// It is of a database or of all, never of a table.
 pub const CREATE_TEMPORARY: &str = "CREATE TEMPORARY TABLES";
 /// Those that can be given on columns.
@@ -183,6 +187,28 @@ pub fn read_list(text: &str) -> Option<Vec<Who>> {
 }
 
 /// Does `on` give it (a row's privileges)?
+/// Are these all that can be given on d.t (`*`: any), TRIGGER aside?
+fn all_but_trigger(d: &str, t: &str, p: &[String]) -> bool {
+    PRIVS.iter().filter(|x| !["GRANT OPTION", TRIGGER].contains(x) && (**x != "CREATE USER" || d == "*") && (**x != CREATE_TEMPORARY || t == "*")).all(|x| has(p, x))
+}
+
+/// Who had ALL at a level before there was TRIGGER has it too, and nobody
+/// else: a row with all the others has it unless it says NO TRIGGER, which
+/// `kept` writes. (So also what a node of an earlier version writes.)
+fn with_trigger(d: &str, t: &str, p: &mut Vec<String>) {
+    let not = has(p, NO_TRIGGER);
+    p.retain(|x| x != NO_TRIGGER);
+    if !not && !has(p, TRIGGER) && all_but_trigger(d, t, p) {
+        p.push(TRIGGER.into());
+    }
+}
+
+/// The privileges of a row of `grants`, as they are written.
+pub fn kept(d: &str, t: &str, privs: &[String]) -> String {
+    let not = !has(privs, TRIGGER) && all_but_trigger(d, t, privs);
+    PRIVS.iter().copied().filter(|p| has(privs, p)).chain(not.then_some(NO_TRIGGER)).collect::<Vec<_>>().join(",")
+}
+
 fn has(on: &[String], privilege: &str) -> bool {
     on.iter().any(|p| p == privilege)
 }
@@ -211,6 +237,9 @@ impl Acl {
             if t == "*" && has(p, "CREATE") && !has(p, CREATE_TEMPORARY) {
                 p.push(CREATE_TEMPORARY.into());
             }
+        }
+        for (d, t, p) in acl.accounts.values_mut().flat_map(|a| &mut a.grants) {
+            with_trigger(d, t, p);
         }
         for r in columns.unwrap_or_default() {
             acl.accounts.entry(who(&r, 0)).or_default().columns.push(ColumnGrant { db: r[2].clone(), tbl: r[3].clone(), col: r[4].clone(), privs: privs(&r[5]) });
@@ -517,6 +546,8 @@ impl Access {
             tables: Arc::new(cat.tables.iter().filter(|(n, _)| sees(n)).map(|(n, t)| (n.clone(), t.clone())).collect()),
             create_sql: Arc::new(cat.create_sql.iter().filter(|(n, _)| sees(n)).map(|(n, t)| (n.clone(), t.clone())).collect()),
             views: Arc::new(cat.views.iter().filter(|(n, _)| sees(n)).map(|(n, t)| (n.clone(), t.clone())).collect()),
+            // (What is shown of them is asked there: triggers::seen.)
+            triggers: cat.triggers.clone(),
             unfinished: cat.unfinished.clone(),
             acl: cat.acl.clone(),
             rows: cat.rows.clone(),
@@ -541,7 +572,7 @@ impl Access {
         at.sort_by_key(level);
         for (d, t) in at {
             let p = self.grants.iter().find(|g| g.0 == d && g.1 == t).map_or(&none, |g| &g.2);
-            let all = PRIVS.iter().filter(|x| **x != "GRANT OPTION" && (**x != "CREATE USER" || d == "*") && (**x != CREATE_TEMPORARY || t == "*")).all(|x| has(p, x));
+            let all = has(p, TRIGGER) && all_but_trigger(d, t, p);
             let list: Vec<String> = PRIVS
                 .iter()
                 .filter(|x| **x != "GRANT OPTION")
@@ -642,6 +673,30 @@ mod tests {
     }
 
     /// Before there were column grants, CREATE stood for CREATE TEMPORARY TABLES.
+    /// ALL of before 0.1.4 has TRIGGER, nobody else, and SHOW GRANTS says
+    /// what it said.
+    #[test]
+    fn trigger_is_for_who_had_all() {
+        const ALL: &str = "SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,ALTER,INDEX,REFERENCES,CREATE TEMPORARY TABLES";
+        let of = |db: &str, t: &str, p: &str| {
+            let a = acl(&[(USERS, &[&["a", "%"]]), (GRANTS, &[&["a", "%", db, t, p]]), (COLUMN_GRANTS, &[])]);
+            let x = a.access(&w("a"), None);
+            (x.allows(TRIGGER, "app", Some("t")), x.show().last().unwrap().split(" ON ").next().unwrap().to_string(), kept(db, t, &x.grants[0].2))
+        };
+        let all = "GRANT ALL PRIVILEGES".to_string();
+        let every = format!("{},CREATE USER", ALL);
+        for (db, t, p) in [("app", "*", ALL), ("*", "*", &every), ("app", "t", ALL.strip_suffix(",CREATE TEMPORARY TABLES").unwrap())] {
+            assert_eq!(of(db, t, p), (true, all.clone(), format!("{},TRIGGER", p)));
+            // Taken away, it stays away: also when that row is read again.
+            let less = of(db, t, &format!("{},NO TRIGGER", p));
+            assert!(!less.0 && less.1 != all && !less.1.contains("TRIGGER") && less.2 == format!("{},NO TRIGGER", p), "{:?}", less);
+        }
+        // Not all of its level.
+        assert_eq!(of("*", "*", ALL), (false, format!("GRANT {}", ALL.replace(',', ", ")), ALL.into()));
+        assert_eq!(of("app", "*", "SELECT,CREATE"), (false, "GRANT SELECT, CREATE".into(), "SELECT,CREATE".into()));
+        assert_eq!(of("app", "*", "SELECT,TRIGGER"), (true, "GRANT SELECT, TRIGGER".into(), "SELECT,TRIGGER".into()));
+    }
+
     #[test]
     fn rows_of_an_earlier_version() {
         let old: &[&[&str]] = &[&["a", "%", "*", "*", "SELECT,CREATE"], &["b", "%", "app", "t", "CREATE"]];

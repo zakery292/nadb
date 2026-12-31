@@ -19,6 +19,7 @@ chmod 755 "$d"
 install -Dm755 "$1" "$d/usr/bin/nadb"
 install -Dm644 "$here/packaging/nadb.service" "$d/usr/lib/systemd/system/nadb.service"
 install -Dm644 "$here/LICENSE" "$d/usr/share/doc/nadb/copyright"
+install -Dm644 "$here/NOTICE" "$d/usr/share/doc/nadb/NOTICE"
 mkdir -m755 "$d/DEBIAN"
 {
   echo "Package: nadb"

@@ -788,19 +788,36 @@ impl View {
     /// until it returns false. Same rows as `range`, but one reusable key per
     /// source and values lent from the block they are in, so a row `f` does
     /// not want costs no copy. For long reads: leaves the block cache alone.
-    pub fn visit(&self, start: &[u8], end: &[u8], mut f: impl FnMut(&[u8], &[u8]) -> bool) {
+    pub fn visit(&self, start: &[u8], end: &[u8], f: impl FnMut(&[u8], &[u8]) -> bool) {
+        self.visit_until(start, end, None, f);
+    }
+
+    /// `visit` that also stops at `until`, among deleted rows too, which `f`
+    /// never sees. Some: it stopped for that, everything before this key is
+    /// done; always further than `start`.
+    pub fn visit_until(&self, start: &[u8], end: &[u8], until: Option<std::time::Instant>, mut f: impl FnMut(&[u8], &[u8]) -> bool) -> Option<Vec<u8>> {
         let mut walk = gaps::Walk::new(&self.gaps, self.at, start, false);
         let mut from = start.to_vec();
+        let mut paused = None;
         while from.as_slice() < end {
-            match self.visit_to(&from, end, &mut f, &mut walk) {
+            // (Asked at each record: with large rows each is a block to read.)
+            let mut late = |key: &[u8]| {
+                let stop = until.is_some_and(|t| key > start && std::time::Instant::now() >= t);
+                if stop {
+                    paused = Some(key.to_vec());
+                }
+                stop
+            };
+            match self.visit_to(&from, end, &mut f, &mut walk, &mut late) {
                 Some(to) => from = to,
-                None => return,
+                None => break,
             }
         }
+        paused
     }
 
     /// Some: nothing is live from where it was to there.
-    fn visit_to(&self, start: &[u8], end: &[u8], f: &mut impl FnMut(&[u8], &[u8]) -> bool, walk: &mut gaps::Walk) -> Option<Vec<u8>> {
+    fn visit_to(&self, start: &[u8], end: &[u8], f: &mut impl FnMut(&[u8], &[u8]) -> bool, walk: &mut gaps::Walk, late: &mut impl FnMut(&[u8]) -> bool) -> Option<Vec<u8>> {
         enum Source<'a> {
             Mem(table::Visible<mem::MemIter>, Option<Arc<Rec>>),
             Disk(table::Keys<'a>),
@@ -859,6 +876,11 @@ impl View {
             let Reverse((key, Reverse(ver), i, live)) = &mut *head;
             if key.as_slice() >= end {
                 break;
+            }
+            // (Not `walk.end`: what lies ahead has not been seen.)
+            if late(key) {
+                cpu::rows(seen);
+                return None;
             }
             // A visible tombstone also decides the key, hiding older puts.
             if *ver <= self.at && decided.as_ref() != Some(key) {
@@ -1185,6 +1207,37 @@ mod scan_tests {
             assert_eq!(v.get(b"b").map(|v| v.len()), Some(6 << 20));
             assert!(v.get(b"c").is_some());
         }
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A visit with no time left still gets on by a key each time, among
+    /// deleted rows too, and all of them together see what one visit sees.
+    #[test]
+    fn a_visit_stops_for_the_time_among_deleted_rows_and_goes_on() {
+        let dir = std::env::temp_dir().join(format!("nadb-until-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = Store::open(&dir, Options { mem_limit: 16 << 10, history: 1000, ..Default::default() }).unwrap();
+        for ver in 1..=6u64 {
+            for k in 0..400u32 {
+                let gone = ver > 3 && (50..350).contains(&k) && k % 97 != 0;
+                s.write(format!("k{k:03}").into_bytes(), ver, (!gone).then(|| vec![ver as u8; 100]));
+            }
+            s.set_applied(ver);
+            if ver < 6 {
+                s.run_jobs_now().unwrap();
+            }
+        }
+        let v = s.view(6).unwrap();
+        let (mut whole, mut parts) = (Vec::new(), Vec::new());
+        v.visit(b"a", b"z", |k, x| { whole.push((k.to_vec(), x.to_vec())); true });
+        let (mut from, mut steps, over) = (b"a".to_vec(), 0, std::time::Instant::now());
+        while let Some(to) = v.visit_until(&from, b"z", Some(over), |k, x| { parts.push((k.to_vec(), x.to_vec())); true }) {
+            assert!(to > from, "it stays at {to:?}");
+            (from, steps) = (to, steps + 1);
+        }
+        assert!(whole.len() == 103 && parts == whole, "{} and {} rows", whole.len(), parts.len());
+        assert!(steps > 300, "{steps} steps: it did not stop among the deleted rows");
         drop(s);
         let _ = fs::remove_dir_all(&dir);
     }
