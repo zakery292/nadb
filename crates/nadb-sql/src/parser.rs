@@ -352,9 +352,15 @@ impl<'a> Parser<'a> {
     /// `name` or `db`.`name` (kept as "db.name": the statement then
     /// names that database, whatever the session's is).
     fn table_name(&mut self) -> R<String> {
+        let dotted_one_name = matches!(self.peek(), Tok::Quoted(n) if n.contains('.'));
         let n = self.table()?;
         if self.eat_sym(".") {
             return Ok(format!("{}.{}", n, self.table()?));
+        }
+        if dotted_one_name {
+            // The dot was inside one pair of quotes, not between database
+            // and table. Keep it in the table part of the catalog key.
+            return Ok(self.db.as_ref().map_or_else(|| format!("\u{2}{}", n), |db| format!("{}.{}", db, n)));
         }
         Ok(n)
     }

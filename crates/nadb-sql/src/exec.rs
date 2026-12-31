@@ -234,6 +234,9 @@ pub struct Session {
 }
 
 pub fn qualify(s: &Session, name: &str) -> String {
+    if let Some(name) = name.strip_prefix('\u{2}') {
+        return format!("{}.{}", s.database, name);
+    }
     if name.contains('.') {
         name.to_string()
     } else {

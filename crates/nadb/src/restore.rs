@@ -917,13 +917,17 @@ struct Look {
 }
 
 fn quoted(name: &str) -> String {
-    name.split('.').map(|n| format!("`{}`", n.replace('`', "``"))).collect::<Vec<_>>().join(".")
+    format!("`{}`", name.replace('`', "``"))
+}
+
+fn quoted_table(name: &str) -> String {
+    name.strip_prefix('\u{2}').map_or_else(|| nadb_sql::ddl::quoted(name), quoted)
 }
 
 /// Its foreign keys, and the CHECKs that are not enforced (another is, on
 /// every row).
 fn looks(ct: &nadb_sql::ast::CreateTable) -> Vec<Look> {
-    let t = quoted(&ct.name);
+    let t = quoted_table(&ct.name);
     let and = |v: Vec<String>| v.join(" AND ");
     let keys = ct.foreign_keys.iter().map(|k| {
         let own = and(k.columns.iter().map(|c| format!("c.{} IS NOT NULL", quoted(c))).collect());
@@ -931,7 +935,7 @@ fn looks(ct: &nadb_sql::ast::CreateTable) -> Vec<Look> {
         Look {
             table: ct.name.clone(),
             what: format!("foreign key {}({}): no such row in {}", k.name.as_ref().map(|n| format!("{} ", n)).unwrap_or_default(), k.columns.join(", "), k.ref_table),
-            count: format!("SELECT COUNT(*) FROM {} c WHERE {} AND NOT EXISTS (SELECT 1 FROM {} p WHERE {})", t, own, quoted(&k.ref_table), same),
+            count: format!("SELECT COUNT(*) FROM {} c WHERE {} AND NOT EXISTS (SELECT 1 FROM {} p WHERE {})", t, own, quoted_table(&k.ref_table), same),
             foreign: true,
         }
     });

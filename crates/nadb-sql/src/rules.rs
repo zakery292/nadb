@@ -265,7 +265,7 @@ impl<'a> Look<'a> {
         if self.other == 0 {
             return Vec::new();
         }
-        let name = t.name.split('.').map(quoted).collect::<Vec<_>>().join(".");
+        let name = crate::ddl::quoted(&t.name);
         let mut of = Vec::new();
         for (c, (n, error)) in t.columns.iter().zip(&self.columns).filter(|(_, x)| x.0 > 0) {
             let what = match c.name.strip_prefix(HIDDEN_EXPR) {

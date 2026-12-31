@@ -23,8 +23,8 @@ fn short_of(full: &str) -> &str {
     full.split_once('.').map(|(_, t)| t).unwrap_or(full)
 }
 
-fn quoted(full: &str) -> String {
-    format!("`{}`.`{}`", db_of(full), short_of(full))
+pub fn quoted(full: &str) -> String {
+    full.split_once('.').map_or_else(|| qi(full), |(db, table)| format!("{}.{}", qi(db), qi(table)))
 }
 
 /// The rows and index entries of table `id` go later, a few at a time

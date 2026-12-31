@@ -9,7 +9,7 @@ use crate::query::tables_of_stmt;
 /// Does it name a table without its database, or need one in another way?
 /// (MySQL's 1046 when none is chosen.)
 pub fn needs_database(st: &Stmt) -> bool {
-    let bare = |n: &String| !n.contains('.');
+    let bare = |n: &String| n.starts_with('\u{2}') || !n.contains('.');
     let of = |t: &TableRef| t.db.is_none();
     let own = match st {
         Stmt::CreateTable(c) => bare(&c.name) || c.like.as_ref().is_some_and(bare),
@@ -36,7 +36,7 @@ pub fn needs_database(st: &Stmt) -> bool {
 /// that it reads and writes. What makes, changes or drops a table finds out
 /// when it runs.
 pub fn must_be_there<'a>(st: &'a Stmt, db: &'a str) -> Vec<(&'a str, &'a str)> {
-    let full = |n: &'a str| n.split_once('.').unwrap_or((db, n));
+    let full = |n: &'a str| n.strip_prefix('\u{2}').map(|n| (db, n)).unwrap_or_else(|| n.split_once('.').unwrap_or((db, n)));
     let mut out: Vec<_> = match st {
         Stmt::Show(Show::Explain { stmt, .. }) => return must_be_there(stmt, db),
         Stmt::Insert(i) => vec![full(&i.table)],

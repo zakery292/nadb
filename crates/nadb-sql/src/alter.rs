@@ -259,7 +259,7 @@ fn index_sql(name: Option<&str>, ix: &Index) -> String {
 
 fn fk_sql(name: &str, fk: &ForeignKey) -> String {
     let list = |v: &[String]| v.iter().map(|c| qi(c)).collect::<Vec<_>>().join(", ");
-    let rt = fk.ref_table.split('.').map(qi).collect::<Vec<_>>().join(".");
+    let rt = fk.ref_table.split_once('.').map_or_else(|| qi(&fk.ref_table), |(d, t)| format!("{}.{}", qi(d), qi(t)));
     let mut s = format!("CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})", qi(name), list(&fk.columns), rt, list(&fk.ref_columns));
     if let Some(a) = &fk.on_delete {
         s.push_str(&format!(" ON DELETE {}", action_sql(a)));
@@ -284,7 +284,7 @@ fn key_name(ix: &Index, taken: &[(String, Index)]) -> String {
 
 impl Work {
     fn from(ct: &CreateTable, old: &TableDef) -> Result<Work, String> {
-        let short = old.name.rsplit('.').next().unwrap_or(&old.name).to_string();
+        let short = old.name.split_once('.').map_or(&*old.name, |(_, t)| t).to_string();
         let mut w = Work { short: short.clone(), full: old.name.clone(), cols: vec![], primary: None, indexes: vec![], fks: vec![], checks: vec![], options: ct.options_src.clone(), made: vec![] };
         let mut k = 0;
         let mut inline_unique = Vec::new();

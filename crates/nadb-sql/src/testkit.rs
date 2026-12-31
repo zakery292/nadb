@@ -116,3 +116,72 @@ impl Db {
         }
     }
 }
+
+#[cfg(test)]
+mod dotted_table_tests {
+    use super::*;
+
+    #[test]
+    fn quoted_dot_is_one_table_and_stays_in_its_database() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `archive`.`users` (id INT PRIMARY KEY, v INT)");
+        db.ok("CREATE TABLE `archive.users` (id INT PRIMARY KEY, v INT)");
+        db.ok("INSERT INTO `archive`.`users` VALUES (1, 11)");
+        db.ok("INSERT INTO `archive.users` VALUES (1, 22)");
+        assert_eq!(db.q("SELECT v FROM `archive`.`users`"), "11");
+        assert_eq!(db.q("SELECT v FROM `archive.users`"), "22");
+        assert!(db.cat().get("archive.users").is_some());
+        assert!(db.cat().get("app.archive.users").is_some());
+
+        assert!(db.q("SHOW INDEX FROM `archive.users`").contains("PRIMARY"));
+        assert!(db.q("SHOW FULL COLUMNS FROM `archive.users`").contains("v|"));
+        assert!(db.q("SHOW CREATE TABLE `archive.users`").contains("`archive.users`"));
+        db.ok("ALTER TABLE `archive.users` ADD COLUMN extra INT");
+        let cat = db.cat();
+        let rebuilt = crate::describe::create_table(&cat, cat.get("app.archive.users").unwrap());
+        assert!(rebuilt.contains("`archive.users`"), "{rebuilt}");
+        Db::new().ok(&rebuilt);
+        assert!(db.q("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'app' AND TABLE_NAME = 'archive.users'").contains("archive.users"));
+        db.ok("CREATE INDEX ix_extra ON `archive.users` (extra)");
+        assert!(db.q("SHOW INDEX FROM `archive.users`").contains("ix_extra"));
+        db.ok("DROP INDEX ix_extra ON `archive.users`");
+        db.ok("TRUNCATE TABLE `archive.users`");
+        assert_eq!(db.q("SELECT COUNT(*) FROM `archive.users`"), "0");
+        assert_eq!(db.q("SELECT v FROM `archive`.`users`"), "11");
+        db.ok("RENAME TABLE `archive.users` TO `archive.people`");
+        assert!(db.cat().get("app.archive.people").is_some());
+        db.ok("DROP TABLE `archive.people`");
+        assert!(db.cat().get("app.archive.people").is_none());
+        assert!(db.cat().get("archive.users").is_some());
+    }
+
+    #[test]
+    fn a_foreign_key_to_a_dotted_table_uses_the_one_quoted_name() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `archive`.`users` (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE `archive.users` (id INT PRIMARY KEY)");
+        db.ok("INSERT INTO `archive`.`users` VALUES (2)");
+        db.ok("INSERT INTO `archive.users` VALUES (1)");
+        db.ok("CREATE TABLE child (id INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES `archive.users` (id))");
+        db.ok("INSERT INTO child VALUES (1, 1)");
+        assert!(db.err("INSERT INTO child VALUES (2, 2)").contains("foreign key"));
+        let cat = db.cat();
+        let sql = crate::describe::create_table(&cat, cat.get("app.child").unwrap());
+        assert!(sql.contains("REFERENCES `app`.`archive.users`"), "{sql}");
+    }
+
+    #[test]
+    fn a_grant_on_the_quoted_dot_never_opens_the_other_database() {
+        let db = Db::new();
+        db.ok("CREATE TABLE `archive`.`users` (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE `archive.users` (id INT PRIMARY KEY)");
+        let rights = crate::acl::Access { grants: vec![("app".into(), "archive.users".into(), vec!["SELECT".into()])], ..Default::default() };
+        let cat = db.cat();
+        let own = Db::stmt("SELECT id FROM `archive.users`");
+        let other = Db::stmt("SELECT id FROM `archive`.`users`");
+        assert!(crate::access::check(&own, &cat, &cat.acl, &db.s, &rights).is_ok());
+        assert!(crate::access::check(&other, &cat, &cat.acl, &db.s, &rights).is_err());
+        assert!(rights.sees("app", "archive.users"));
+        assert!(!rights.sees("archive", "users"));
+    }
+}
