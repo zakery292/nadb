@@ -116,6 +116,11 @@ ONLY_CORE=1 CHECK=silent:a_rebuild_request_is_not_a_healthy_reply try "count a w
             }"
 ONLY_CORE=1 CHECK=restart:a_wiped_node_gets_a_state_and_counts_again try "count an answer sent before a wipe" \
   "if success && received < p.floor {" "if success && received + 1 < p.floor {"
+# What a data node has shown it can do (docs/14-triggers.md section 5).
+ONLY_CORE=1 CHECK=lease:a_feature_counts_only_when_every_data_node_shows_it try "a feature outlives the link it was shown over" \
+  "                    p.features = 0;" ""
+ONLY_CORE=1 CHECK=lease:a_feature_counts_only_when_every_data_node_shows_it try "a node of 0.1.3 counts as one with triggers" \
+  "p.features & feature == 0" "p.features == 0"
 # Equivalent (0 expected): rebuild_hears asking for one member only, also with --spent --wipes. A majority without the node confirms the entry
 # logged for it; whoever got its forgotten vote in a later term needs one of those too, who would have to go back a term.
 # (A failed fetch keeping a newer offer pending is pinned by crates/nadb-core/tests/snapshot_retry.rs: the simulator rarely reaches it.)

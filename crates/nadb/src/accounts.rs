@@ -142,7 +142,7 @@ impl Plan<'_> {
         if privs.is_empty() {
             return format!("DELETE FROM grants WHERE {} AND db = {} AND tbl = {}", of(w), lit(db), lit(tbl));
         }
-        format!("INSERT INTO grants (user, host, db, tbl, privs) VALUES ({}, {}, {}, {}, {}) ON DUPLICATE KEY UPDATE privs = VALUES(privs)", lit(&w.0), lit(&w.1), lit(db), lit(tbl), lit(&in_order(privs).join(",")))
+        format!("INSERT INTO grants (user, host, db, tbl, privs) VALUES ({}, {}, {}, {}, {}) ON DUPLICATE KEY UPDATE privs = VALUES(privs)", lit(&w.0), lit(&w.1), lit(db), lit(tbl), lit(&acl::kept(db, tbl, privs)))
     }
 
     fn put_column(w: &Who, c: &ColumnGrant) -> String {

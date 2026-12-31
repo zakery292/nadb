@@ -1,7 +1,7 @@
 //! The read lease (docs/16-read-lease.md, P428): a Peacekeeper may read on
 //! its own only while a majority is bound to it by echoed promises.
 
-use nadb_core::{mark, Config, Input, Message, Node, NodeKind, Output, ReadProof, Role};
+use nadb_core::{mark, Config, FEATURE_LEASE, FEATURE_TRIGGERS, MARK, Input, Message, Node, NodeKind, Output, ReadProof, Role};
 
 const ET: u64 = 300_000;
 
@@ -183,4 +183,55 @@ fn a_witness_base_past_its_commit_keeps_what_it_confirmed() {
     // A late Append from before the base, that says 3 is committed.
     drive(&mut w, ET + 2, Input::Receive { from: 0, msg: ap(0, vec![e(1)], 3) });
     assert!(w.commit_index() <= w.last_index());
+}
+
+/// No trigger is made before every other data node has shown, to this leader
+/// and over the link there is now, that it runs them (docs/14-triggers.md).
+#[test]
+fn a_feature_counts_only_when_every_data_node_shows_it() {
+    let (mut n, now) = leader();
+    let lacks = |n: &Node| n.lacking(FEATURE_TRIGGERS);
+    let says = |n: &mut Node, from: u32, success: bool, rejected: u64| {
+        let (term, last) = (n.term(), n.last_index());
+        drive(n, now, Input::Receive { from, msg: Message::AppendResp { term, success, received: last, flushed: last, rejected, echo: None } });
+    };
+    assert_eq!(lacks(&n), [1], "silent: not the witness, it never leads");
+    // 0.1.2 marks nothing, 0.1.3 the lease only.
+    for older in [0, MARK | FEATURE_LEASE | ET] {
+        says(&mut n, 1, true, older);
+        assert_eq!(lacks(&n), [1]);
+    }
+    // A refusal carries an index there, whatever its bits.
+    says(&mut n, 1, false, u64::MAX);
+    assert_eq!(lacks(&n), [1]);
+    says(&mut n, 2, true, mark(ET));
+    assert_eq!(lacks(&n), [1], "the witness's word is not the data node's");
+    says(&mut n, 1, true, mark(ET));
+    assert!(lacks(&n).is_empty() && n.lacking(1 << 50) == [1]);
+    // Another program may come up under its name.
+    drive(&mut n, now, Input::LinkReset { peer: 1 });
+    assert_eq!(lacks(&n), [1]);
+    says(&mut n, 1, true, mark(ET));
+    says(&mut n, 1, true, MARK | FEATURE_LEASE | ET);
+    assert_eq!(lacks(&n), [1]);
+    // A leader from before knows nothing of the term that comes after.
+    says(&mut n, 1, true, mark(ET));
+    let term = n.term() + 1;
+    drive(&mut n, now, Input::Receive { from: 1, msg: Message::Vote { term, granted: false } });
+    let mut at = now;
+    while n.role() != Role::Leader && at < now + 40 * ET {
+        at += 10_000;
+        let mut outs = drive(&mut n, at, Input::Tick);
+        while let Some(o) = outs.pop() {
+            if let Output::Send { to: 2, msg } = o {
+                let answer = match msg {
+                    Message::PreVote { term, .. } => Message::PreVoteResp { term, granted: true, current: term - 1 },
+                    Message::RequestVote { term, .. } => Message::Vote { term, granted: true },
+                    _ => continue,
+                };
+                outs.extend(drive(&mut n, at, Input::Receive { from: 2, msg: answer }));
+            }
+        }
+    }
+    assert_eq!((n.role(), n.term() >= term, lacks(&n)), (Role::Leader, true, vec![1]));
 }

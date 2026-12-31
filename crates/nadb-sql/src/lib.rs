@@ -52,6 +52,7 @@ pub mod tz;
 mod testkit;
 pub mod upkeep;
 pub mod value;
+pub mod triggers;
 pub mod views;
 pub mod warn;
 mod zone;

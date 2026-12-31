@@ -1569,7 +1569,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &rd, &session).map(|mut r| {
                                 // (A list that MySQL SELECTs: sql_select_limit cuts it too.)
-                                if !matches!(sh, nadb_sql::ast::Show::CreateTable(_) | nadb_sql::ast::Show::CreateView(_) | nadb_sql::ast::Show::CreateDatabase { .. }) {
+                                if !matches!(sh, nadb_sql::ast::Show::CreateTable(_) | nadb_sql::ast::Show::CreateView(_) | nadb_sql::ast::Show::CreateTrigger(_) | nadb_sql::ast::Show::CreateDatabase { .. }) {
                                     r.rows.truncate(session.select_limit.map_or(usize::MAX, |n| n as usize));
                                 }
                                 r
@@ -2177,8 +2177,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }
                 // As MySQL's metadata lock: an ALTER waits for the open
                 // transactions that wrote or locked rows of its table.
-                if let (Stmt::AlterTable(a), Ok(true)) = (&r.stmt, &step) {
-                    if let Some(t) = cat.get(&exec::qualify(&session, &a.name)) {
+                if let (Some(name), Ok(true)) = (r.stmt.waits_for(cat, &session), &step) {
+                    if let Some(t) = cat.get(&name) {
                         want.add(&nadb_sql::catalog::prefix(t.id, 0), &nadb_sql::catalog::prefix(t.id + 1, 0), true);
                     }
                 }
@@ -2221,7 +2221,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             answer(&r.reply, format!("{{\"ok\":false,\"error\":\"busy\",\"detail\":\"{} statements are waiting for locks; try again\"}}", QUERIES_WAITING), &mut deferred, &mut proving);
                         } else {
                             // (An ALTER waits for the table, as MySQL's.)
-                            let since = r.opts.waits_from(matches!(r.stmt, Stmt::AlterTable(_)));
+                            let since = r.opts.waits_from(matches!(r.stmt, Stmt::AlterTable(_) | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. }));
                             waiting.push(Waiting { db: r.db, text: r.text, stmt: r.stmt, reply: r.reply, opts: SqlOpts { woken: false, on_disk: false, tries: 0, waits_since: Some(since), ..r.opts }, behind: blockers(&txs, &want, r.tx), want, altering: false });
                         }
                     }
@@ -2282,6 +2282,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                     },
                     Ok(true) if r.batch.is_empty() => {
                         answer(&r.reply, r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), &mut deferred, &mut proving);
+                    }
+                    // No trigger is made (or put back by a restore) before every
+                    // node that may lead runs them (docs/14-triggers.md section 5).
+                    Ok(true) if matches!(r.stmt, Stmt::CreateTrigger(_) | Stmt::Load(_)) && nadb_sql::triggers::makes(&r.batch) && !node.lacking(nadb_core::FEATURE_TRIGGERS).is_empty() => {
+                        let l: Vec<String> = node.lacking(nadb_core::FEATURE_TRIGGERS).iter().map(|n| n.to_string()).collect();
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"no trigger can be made now: every data node must be up and run a version with triggers, and node {} has not shown that\"}}", l.join(", ")), &mut deferred, &mut proving);
                     }
                     Ok(true) => {
                         nadb_sql::acl::mark(&mut r.batch, &cat.acl);
@@ -5365,7 +5371,7 @@ impl Tx {
         names.into_iter().any(|n| {
             let (a, b) = (was.tables.get(n), now.tables.get(n));
             let same = match (a, b) {
-                (Some(a), Some(b)) => a.id == b.id && was.create_sql.get(n) == now.create_sql.get(n),
+                (Some(a), Some(b)) => a.id == b.id && was.create_sql.get(n) == now.create_sql.get(n) && was.triggers.get(n) == now.triggers.get(n),
                 _ => false,
             };
             if same {

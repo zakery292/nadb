@@ -208,6 +208,8 @@ pub fn rename(pairs: &[(String, String)], cat: &Catalog, s: &Session) -> Result<
         v.extend_from_slice(sql.as_bytes());
         batch.put(catalog_table_key(n), v);
     }
+    let full: Vec<(String, String)> = pairs.iter().map(|(a, b)| (qualify(s, a), qualify(s, b))).collect();
+    crate::triggers::follow(&full, cat, &mut batch)?;
     Ok((batch, Outcome::default()))
 }
 
@@ -229,6 +231,7 @@ pub fn drop_database(name: &str, cat: &Catalog, s: &Session) -> Result<(Batch, O
         batch.del(catalog_table_key(n));
         batch.del(catalog_autoinc_key(t.id));
         leave_rows(t.id, &mut batch);
+        crate::triggers::drop_of(n, cat, &mut batch);
     }
     for v in cat.views.keys().filter(|n| n.starts_with(&pre)) {
         batch.del(crate::views::view_key(v));

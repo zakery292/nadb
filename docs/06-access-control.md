@@ -66,7 +66,7 @@ its logins on the console end. Every node has to run a version that knows
 this: an older one ignores the lock.
 
 Levels: global, database, table, column. Privileges: `SELECT`, `INSERT`,
-`UPDATE`, `DELETE`, `CREATE`, `ALTER`, `DROP`, `INDEX`, `REFERENCES`,
+`UPDATE`, `DELETE`, `CREATE`, `ALTER`, `DROP`, `INDEX`, `REFERENCES`, `TRIGGER`,
 `CREATE TEMPORARY TABLES` (global or database), `CREATE USER`, `GRANT OPTION`. Not built: the nadb-only `SUBSCRIBE` (may open
 a change feed, doc 05) and `ACCESS_ADMIN`.
 

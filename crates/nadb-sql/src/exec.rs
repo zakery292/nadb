@@ -45,7 +45,7 @@ impl Batch {
     /// connection's temporary ones).
     pub fn moved_tables(&self) -> Vec<String> {
         let of = |k: Vec<u8>| self.changes.range(k.clone()..prefix_end(&k)).map(|(x, _)| String::from_utf8_lossy(&x[k.len()..]).into_owned()).collect::<Vec<_>>();
-        [of(catalog_table_key("")), of(crate::views::view_key(""))].concat()
+        [of(catalog_table_key("")), of(crate::views::view_key("")).into_iter().map(crate::triggers::table_of).collect()].concat()
     }
 
     /// Of the catalog, does it change accounts and grants only?
@@ -516,6 +516,8 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::DropDatabase { name, .. } => return crate::ddl::drop_database(name, cat, s),
         Stmt::CreateView(v) => return crate::views::create(v, cat, rd, ctx, s),
         Stmt::DropView { names, if_exists } => return crate::views::drop(names, *if_exists, cat, ctx, s),
+        Stmt::CreateTrigger(t) => return crate::triggers::create(t, cat, ctx, s),
+        Stmt::DropTrigger { name, if_exists } => return crate::triggers::drop(name, *if_exists, cat, ctx, s),
         Stmt::CreateTable(ct) if ct.select.is_some() => return create_as(ct, cat, rd, ctx, s),
         Stmt::CreateTable(ct) if ct.like.is_some() => return create_like(ct, cat, rd, ctx, s),
         Stmt::CreateTable(ct) => {
@@ -571,6 +573,9 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
                 batch.del(catalog_table_key(&name));
                 batch.del(catalog_autoinc_key(t.id));
                 crate::ddl::leave_rows(t.id, &mut batch);
+                if !t.temporary {
+                    crate::triggers::drop_of(&name, cat, &mut batch);
+                }
             }
             Outcome::default()
         }
@@ -680,6 +685,9 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
         return Err(format!("The target table {} of the INSERT is not insertable-into", name.rsplit('.').next().unwrap_or(&name)));
     }
     let t = cat.get(&name).ok_or_else(|| format!("table {} does not exist", name))?.clone();
+    if !cat.triggers.is_empty() && !t.temporary {
+        crate::triggers::refuse(&[name.clone()], cat)?;
+    }
     let targets: Vec<usize> = match &ins.columns {
         Some(cols) => {
             if let Some((_, c)) = cols.iter().enumerate().find(|(i, c)| cols[..*i].iter().any(|x| x.eq_ignore_ascii_case(c))) {
@@ -1098,7 +1106,8 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
     let name = qualify(s, &ins.table);
     let Some(t) = cat.get(&name) else { return Ok(None) };
     crate::query::refuse_lock_in_write(&Stmt::Insert(ins.clone()))?;
-    if !ins.on_duplicate.is_empty() || t.columns.iter().any(|c| matches!(c.default, Some(Dflt::Expr(_)))) {
+    // (One with triggers: row by row too.)
+    if !ins.on_duplicate.is_empty() || cat.triggers.contains_key(&name) || t.columns.iter().any(|c| matches!(c.default, Some(Dflt::Expr(_)))) {
         return Ok(None);
     }
     if s.offset != 0 && (s.offset == crate::tz::NAMED || crate::zone::has_stamp(t)) {

@@ -190,6 +190,8 @@ impl Parser<'_> {
         head(&self.toks[self.p..self.toks.len().min(self.p + HEAD)])
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn create_trigger(&mut self) -> R<CreateTrigger> {
         self.expect_kw("CREATE")?;
         let mut definer = None;
@@ -535,13 +537,18 @@ fn is_known(known: &[Names], name: &str) -> bool {
 }
 
 impl CreateTrigger {
+    /// Its table, `db.name`. (Without a database it is of the trigger's.)
+    pub fn table_of(&self, s: &Session) -> String {
+        let name = crate::exec::qualify(s, &self.name);
+        if self.table.contains('.') { self.table.clone() } else { format!("{}.{}", name.split_once('.').map_or("", |x| x.0), self.table) }
+    }
+
     /// Does it fit the table it is for? (What its other statements name is
     /// looked for when they run, as in MySQL.)
     pub fn fits(&self, cat: &Catalog, s: &Session) -> Result<(), String> {
         let name = crate::exec::qualify(s, &self.name);
-        // (The table without a database is of the trigger's.)
         let db = name.split_once('.').map_or("", |x| x.0);
-        let table = if self.table.contains('.') { self.table.clone() } else { format!("{}.{}", db, self.table) };
+        let table = self.table_of(s);
         if table.split_once('.').map(|x| x.0) != Some(db) {
             return Err("Trigger in wrong schema".into());
         }

@@ -1,6 +1,6 @@
 # 14. Triggers
 
-Status: being built for 0.1.4, in the steps of section 8. Done: step 1. `CREATE TRIGGER` is still refused. Triggers only: no procedures, functions or events.
+Status: being built for 0.1.4, in the steps of section 8. Done: steps 1 and 2. `CREATE TRIGGER` is still refused. Triggers only: no procedures, functions or events.
 
 What is said of MySQL here was tried on 9.7.4 on 31 December 2026, unless it says "not tried".
 
@@ -100,7 +100,7 @@ today: past a number of rows read, or where it would wait for the disk, it is gi
 
 - One entry of the catalog for each trigger: name, table, time and event, place in the order, text of the body as written, definer,
   `sql_mode`, time of creation. The mode counts when the body runs, whatever the writer's own is (as MySQL).
-- It is parsed once, when the catalog is loaded, and hangs on the table. A table without triggers has nothing there.
+- It is parsed once, when the catalog is loaded, and kept beside the tables, by table (`Catalog.triggers`). Without triggers that is empty.
 - `CREATE` and `DROP TRIGGER` are changes of the table: they wait for transactions that wrote to it, as `ALTER` does. A
   transaction that used the table before the change does not commit (1213), as after an `ALTER`.
 - `DROP TABLE` and `DROP DATABASE` take the triggers along. `RENAME TABLE` keeps them; into another database it is refused (1435).
@@ -139,6 +139,15 @@ fail on that entry, and the node ends with an error instead of running the write
 - `nadb backup verify` and `restore` of 0.1.3 refuse a backup with such an entry; nothing is written.
 - With the entry dropped, 0.1.3 runs as before.
 
+**Tried again the same day** with the real code (built with `--features triggers`), 0.1.3 started again 2 s after each end, as systemd does, and
+a client that writes without a pause:
+
+- As long as the newer node led, 0.1.3 followed and never ended. The newer node restarted: writes stood still for 1.3 s. Killed and started again at
+  once, seven times: 1.2 to 3.3 s. So the older one, elected and ending again and again, does not keep the newer one from leading.
+- The newer node away for 20 s: writes stood still for 21.4 s, that is until it was back. No confirmed row was missing in any of these.
+- `CREATE TRIGGER` with a node of 0.1.3 up, or with a node down: refused, and the error names the node. So is putting back a backup that holds a
+  trigger; the same command runs through once all are up.
+
 What follows from it:
 
 | Situation | What happens |
@@ -153,13 +162,15 @@ What follows from it:
 
 ## 6. Cost without triggers
 
-The target is none that can be measured. The table's definition gets one field that is empty. It is looked at once for each statement and table,
+The target is none that can be measured. The catalog gets one list that is empty. Whether it is empty is asked once for each statement,
 not for each row, and no new thread, lock or read is added.
 
 Measured in two ways, before each merge:
 
-1. **Instructions** of the executor for 1 million rows by INSERT, UPDATE and DELETE, the version before against the new one. This
-   does not depend on what else the machine does. More than 0.5 % is a failure.
+1. **The executor alone**: the version before and the new one in one program, in turn, 60 times 1000 rows by INSERT, UPDATE and DELETE, and the mean
+   of 16 starts of it. One start says nothing: the same program was 5 % faster in one and 6 % slower in the next. The old version beside a
+   copy of itself shows what is chance: up to 2 %, once 3.6 %. (Counting instructions was planned; the machines we have do not allow it.)
+   Step 2: INSERT -0.9 %, UPDATE -0.1 %, DELETE +0.3 %, 1000 rows in one INSERT -0.2 %, each give or take about 1 %.
 2. **A cluster of three**, both versions side by side: many small writes, and a load of large INSERTs. Only runs whose clusters started in the same
    mode are compared, since two starts of one version differ by more than what is looked for.
 
@@ -187,7 +198,7 @@ With triggers the cost is told and not promised: writes with a `SET NEW`, and wi
 Each can be merged by itself. Until its step is there, a trigger is refused at `CREATE`, so none is ever kept that does not run.
 
 1. ✅ **The language** (`crates/nadb-sql/src/trigger.rs`): parser and all checks at `CREATE`. A body with `;` and comments in it arrives whole when a driver sends it as one query. Nothing can be made yet.
-2. **Kept and guarded**: catalog entry, feature bit, rights, `SHOW`, `DROP`, rename. Still closed. The bit is part of the consensus messages, so
+2. ✅ **Kept and guarded** (`crates/nadb-sql/src/triggers.rs`): catalog entry, feature bit, rights, `SHOW`, `DROP`, rename. Still closed. The bit is part of the consensus messages, so
    the simulator's seeds and `scripts/mutants.sh` run.
 3. **Change tracking**: BEFORE and AFTER for every kind of write, `SET NEW`, `IF`, `DECLARE`, `SELECT ... INTO`, `UPDATE` of another
    table, several triggers for one time and event in the order they were made, chains, 1442, the way through the loop. Open for these from here on.
