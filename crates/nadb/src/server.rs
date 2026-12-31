@@ -4340,6 +4340,8 @@ fn kind_and_table(st: &Stmt) -> String {
         Stmt::Select(s) => of("locking SELECT", s.from.as_ref()),
         Stmt::Commit => "COMMIT".into(),
         Stmt::AlterTable(a) => format!("ALTER TABLE of {}", a.name),
+        Stmt::Sweep => "clearing a dropped table's rows".into(),
+        Stmt::AlterStep => "a step of ALTER TABLE".into(),
         st if st.is_ddl() => "a change of tables".into(),
         _ => "another statement".into(),
     }
@@ -4418,7 +4420,9 @@ fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> b
         Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_) | Stmt::CreateView(_) => true,
         Stmt::Insert(i) => i.select.is_some() || i.subqueries,
         Stmt::CreateTable(c) => c.select.is_some(),
-        Stmt::AlterStep => true,
+        // (Before the first row that is left it passes all that were deleted
+        // and are still in the files: on the loop that took 32 s once.)
+        Stmt::AlterStep | Stmt::Sweep => true,
         _ => false,
     };
     if opts.on_disk && matches!(st, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) {
@@ -5957,6 +5961,15 @@ mod count_tests {
     /// A statement that would wait for the disk on the loop runs on a thread,
     /// whatever it is, and so does the look of a COMMIT; those that wait for
     /// a thread keep their order, and each connection its own.
+    /// On the loop it read for 32 s, and no other write may wait for it.
+    #[test]
+    fn a_dropped_tables_rows_are_cleared_beside_the_writes() {
+        let (cat, opts) = (Catalog::default(), SqlOpts { conn: u64::MAX, ..Default::default() });
+        assert!(on_a_thread(&Stmt::Sweep, &cat, &opts, &opts.session("main")));
+        assert!(searches_beside(&Stmt::Sweep, &opts, Some(&cat), "main"));
+        assert_eq!(kind_and_table(&Stmt::Sweep), "clearing a dropped table's rows");
+    }
+
     #[test]
     fn what_waits_for_the_disk_leaves_the_loop() {
         struct Nothing;

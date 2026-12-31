@@ -35,10 +35,11 @@ pub(crate) fn leave_rows(id: u32, batch: &mut Batch) {
     batch.put(catalog_dropped_key(id), Vec::new());
 }
 
-/// How much one `sweep` clears at most: keys, bytes read, time.
+/// How much one `sweep` clears at most: keys, bytes read, time (it runs on
+/// a thread of its own; its deletes are applied like any others).
 const SWEEP_KEYS: usize = 2_000;
 const SWEEP_BYTES: usize = 4 << 20;
-const SWEEP_TIME: std::time::Duration = std::time::Duration::from_millis(5);
+const SWEEP_TIME: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Clear the next keys of a dropped table; `affected`: how many. Row by row,
 /// each looked at before the next is read: 2,000 rows of 4 MiB at once took
