@@ -30,6 +30,9 @@ const TIME: Duration = Duration::from_millis(200);
 const WASTE: u32 = 100;
 /// What was not used of that is kept for so long.
 const SAVED: Duration = Duration::from_secs(2);
+/// ... and no pause is longer, whatever one try took: short reads that come
+/// in it wait for their turn.
+const PAUSE: Duration = Duration::from_secs(2);
 
 pub type Whole = Box<dyn FnOnce() + Send>;
 /// What is left to do after a try, and what the try took for nothing.
@@ -51,7 +54,7 @@ impl Waiting {
     /// A try came to nothing after `took`.
     fn wasted(&mut self, now: Instant, took: Duration) {
         let least = now.checked_sub(SAVED);
-        self.from = Some(self.from.max(least).unwrap_or(now) + took * WASTE);
+        self.from = Some((self.from.max(least).unwrap_or(now) + took * WASTE).min(now + PAUSE));
     }
 }
 
@@ -191,6 +194,19 @@ pub fn run(sel: &nadb_sql::ast::Select, cat: &Catalog, rd: &dyn Reader, ctx: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One that computed long does not keep the others from being tried for long.
+    #[test]
+    fn a_pause_has_an_end_soon() {
+        let (now, mut w) = (Instant::now(), Waiting::default());
+        for _ in 0..3 {
+            w.wasted(now, TIME);
+            assert_eq!(w.from, Some(now + PAUSE));
+        }
+        let mut w = Waiting::default();
+        w.wasted(now, Duration::from_millis(5));
+        assert!(w.from.unwrap() <= now + Duration::from_millis(500));
+    }
 
     /// However many are given up, they take one part in a hundred of the time and
     /// what was saved before; then others are tried again.

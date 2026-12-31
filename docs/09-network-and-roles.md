@@ -137,7 +137,8 @@ healthy `prefer`/`normal` node exists; it is never a reason to be unavailable.
   and 200 ms. What ends within that is answered; the rest is given up and
   keeps its place in the line. Not tried: what clearly reads more (known from
   the index in memory), anything for a while after tries that came to nothing
-  (they may take 1 % of one CPU's time), what must not run twice or can take
+  (they may take 1 % of one CPU's time, more
+  only if each computes for more than 20 ms: no such pause is longer than 2 s), what must not run twice or can take
   long for few rows (`nadb-sql/src/query/light.rs` has the list), subqueries,
   `UNION`, views, tables with row policies for the one who asks, and in a transaction what follows
   a write of its own or reads as `SERIALIZABLE`.

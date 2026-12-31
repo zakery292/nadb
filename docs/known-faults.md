@@ -235,7 +235,9 @@ know of no program that sends one, other databases differ more, and to match MyS
   4 MiB and 200 ms, it is answered at once. If not, it keeps its place in the line. On two CPUs beside 40 long reads, a `SELECT` with
   `LIMIT 5` and a join of 21 rows took 33 s before (middle), 0.02 s now. With a slowed disk (one block in ten took 40 ms) the join took 0.07 s, but
   1 in 300 still waited for its turn. The long reads, reads by key and writes took about as long as before. A read that is clearly longer
-  (known from the index in memory, without a read) is not tried, and tries that come to nothing may take 1 % of the time of one CPU.
+  (known from the index in memory, without a read) is not tried, and tries that come to nothing may take 1 % of the time of one CPU
+  (more only if each computes for more than 20 ms). For up to 2 s after such a try short reads wait for their turn. So does a short read
+  of wide rows (10 rows of 20 KB) whose table shares its file with many small rows: it is taken for a longer one.
   Without these two bounds 100 clients with reads of 1,500 rows on two CPUs got 37 % less done. With them
   the loss with reads of 400 to 5,000 rows is within what we can measure there: 3 to 5 % at most.
   Subqueries, `UNION`, views, tables with row policies for the one who asks and some functions (`REGEXP`, `SHA2`, JSON) are not tried ([doc 09](09-network-and-roles.md)),
