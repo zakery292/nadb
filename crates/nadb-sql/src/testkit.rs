@@ -135,13 +135,14 @@ mod dotted_table_tests {
 
         assert!(db.q("SHOW INDEX FROM `archive.users`").contains("PRIMARY"));
         assert!(db.q("SHOW FULL COLUMNS FROM `archive.users`").contains("v|"));
+        assert!(db.q("DESCRIBE `archive.users`").contains("v|"));
         assert!(db.q("SHOW CREATE TABLE `archive.users`").contains("`archive.users`"));
         db.ok("ALTER TABLE `archive.users` ADD COLUMN extra INT");
         let cat = db.cat();
         let rebuilt = crate::describe::create_table(&cat, cat.get("app.archive.users").unwrap());
         assert!(rebuilt.contains("`archive.users`"), "{rebuilt}");
         Db::new().ok(&rebuilt);
-        assert!(db.q("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'app' AND TABLE_NAME = 'archive.users'").contains("archive.users"));
+        assert_eq!(db.q("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'app' AND TABLE_NAME = 'archive.users'"), "archive.users");
         db.ok("CREATE INDEX ix_extra ON `archive.users` (extra)");
         assert!(db.q("SHOW INDEX FROM `archive.users`").contains("ix_extra"));
         db.ok("DROP INDEX ix_extra ON `archive.users`");
@@ -150,6 +151,9 @@ mod dotted_table_tests {
         assert_eq!(db.q("SELECT v FROM `archive`.`users`"), "11");
         db.ok("RENAME TABLE `archive.users` TO `archive.people`");
         assert!(db.cat().get("app.archive.people").is_some());
+        let cat = db.cat();
+        let renamed = crate::describe::create_table(&cat, cat.get("app.archive.people").unwrap());
+        assert!(renamed.contains("`archive.people`"), "{renamed}");
         db.ok("DROP TABLE `archive.people`");
         assert!(db.cat().get("app.archive.people").is_none());
         assert!(db.cat().get("archive.users").is_some());
@@ -218,6 +222,7 @@ mod primary_index_metadata_tests {
             assert_eq!(db.q(&sql), "0", "{table} after");
         }
     }
+
     #[test]
     fn internal_account_table_does_not_look_like_an_application_constraint() {
         let db = Db::new();

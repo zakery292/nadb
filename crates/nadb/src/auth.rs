@@ -843,6 +843,8 @@ mod tests {
         assert_eq!(parse_grant("SHOW GRANTS FOR 'a'@'%'"), Some(Ok(UserStmt::ShowGrants(Some(("a".into(), "%".into())), vec![]))));
         assert_eq!(parse_grant("SHOW TABLES"), None);
         assert!(matches!(parse_grant("GRANT SELECT ON app.t TO bob"), Some(Ok(UserStmt::Grant { db: Some(ref d), ref tbl, .. })) if d == "app" && tbl == "t"));
+        assert!(matches!(parse_grant("GRANT SELECT ON `archive.users` TO bob"), Some(Ok(UserStmt::Grant { db: None, ref tbl, .. })) if tbl == "archive.users"));
+        assert!(matches!(parse_grant("GRANT SELECT ON `archive`.`users` TO bob"), Some(Ok(UserStmt::Grant { db: Some(ref d), ref tbl, .. })) if d == "archive" && tbl == "users"));
         assert!(matches!(parse_grant("GRANT SELECT ON `my.db`.`t` TO bob"), Some(Ok(UserStmt::Grant { db: Some(ref d), .. })) if d == "my.db"));
         assert!(matches!(parse_grant("GRANT SELECT ON t TO bob"), Some(Ok(UserStmt::Grant { db: None, ref tbl, .. })) if tbl == "t"));
         assert_eq!(parse("SET autocommit = 0"), None);

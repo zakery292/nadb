@@ -155,6 +155,12 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
 
 ## Limits
 
+- **Sequelize 6's MySQL integration suite has five remaining difference kinds** ([paired results](sequelize-v6-integration.md)).
+  FULLTEXT indexes do not have MySQL's FULLTEXT behavior or metadata yet; that feature comes as a whole later. A MyISAM
+  table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
+  are not planned, so their setup also blocks tests that follow. Stored procedures are not supported yet. SERIALIZABLE
+  checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
+  the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
 - **The listeners for clients, HTTP and MySQL and the answer threads are not watched:** if an error ends one of them, the node goes on without it.
 - **Damage to the last write, together with a power cut, is not seen.** A node that finds its log
   damaged (a flipped bit, a piece missing or in the wrong place) refuses to start, so that it cannot

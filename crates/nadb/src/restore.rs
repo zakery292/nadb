@@ -1663,6 +1663,13 @@ mod tests {
 mod retry_tests {
     use super::*;
 
+    #[test]
+    fn quoted_table_keeps_a_literal_dot_for_restore_checks() {
+        assert_eq!(quoted_table("users"), "`users`");
+        assert_eq!(quoted_table("\u{2}archive.users"), "`archive.users`");
+        assert_eq!(quoted_table("app.archive.users"), "`app`.`archive.users`");
+    }
+
     fn table(ddl: &str) -> TableTally {
         let Stmt::CreateTable(ct) = nadb_sql::parse_script(ddl).unwrap().remove(0).stmt else { panic!() };
         let mut t = TableTally::default();

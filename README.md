@@ -16,7 +16,7 @@ fails 62 of its statements too: 26 are SQLite's own SQL, and 36 join more than 6
 [listed](compat/public-suite-known.json) and not counted as wrong.
 Run it yourself: `scripts/public-suite.sh PORT`.
 
-The Sequelize badge is the dated result of its [first full comparison](docs/sequelize-v6-integration.md): tests that pass on MySQL 9.7.4 and also pass on nadb, out of all tests that pass on MySQL. Its nightly workflow is pending review.
+The Sequelize badge is the dated result of its [latest local paired comparison](docs/sequelize-v6-integration.md): **1,791 of 1,812** MySQL 9.7.4 passing tests also pass NADB. Fifteen test bodies are blocked by spatial setup and count as not passed; the red badge says incomplete. Its results-branch nightly workflow is pending review.
 
 ## 1. Can I drop it in and replace MySQL?
 

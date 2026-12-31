@@ -2,6 +2,8 @@
 
 Sequelize's own unmodified MySQL integration tests from [v6.37.8](https://github.com/sequelize/sequelize/releases/tag/v6.37.8), commit `cb7f99ad05de56137672ab95586359ff6ceba004`, ran against two disposable loopback databases: official `mysql:9.7.4` (image digest `sha256:5f4a2cb7e07ec00c119d129fea05b4f6013017ff1967eec9754c33dbb076be96`) and NADB 0.1.3 from `d0f8acc`. The tests, MySQL dialect, root credentials, database `test`, and connection settings were the same; only the port changed. Dependencies came from the npm registry. Run `python3 scripts/sequelize-suite.py` to fetch the pinned upstream checkout, build the local NADB, run both suites, and write per-test results into a new private `/tmp` folder. The upstream tests are neither copied into this repository nor edited.
 
+## Before the repairs: NADB 0.1.3
+
 Four full paired runs had the same counts, including a clean one-command run that fetched Sequelize and installed its npm dependencies itself. That whole local run took about 4 minutes 24 seconds with a warm Cargo cache: 96.0 seconds for MySQL (Mocha exit 0) and 104.9 seconds for NADB (Mocha exit 53), plus fetch, install, build, and startup. A later run reusing the checkout took 213.6 seconds end to end. A cold GitHub-hosted run has not yet been measured. No individual test changed pass, fail, pending, or blocked status across the four runs. Failure names, messages, codes, and SQL were also identical in the three runs that captured those fields.
 
 | Outcome | Tests |
@@ -16,7 +18,32 @@ Four full paired runs had the same counts, including a clean one-command run tha
 
 The 23 blocked tests are kept apart from assertion failures. They are six schema tests in `model.test.js`, two in `schema.test.js`, and fifteen spatial tests in `model/geometry.test.js`. Seven NADB setup hooks failed: two on schema-qualified `SHOW INDEX`, five on spatial `CREATE TABLE`. The `Tests affected` column below counts directly failed tests plus tests blocked by a hook of the same kind, so its total is 69.
 
-## Wrong results and timing
+## After the scoped repairs
+
+The same unmodified suite was run against this branch after the quoted-name and primary-constraint repairs. The final paired run took **319.7 seconds** end to end, including a 144-second release rebuild; MySQL took 92.8 seconds (exit 0) and NADB took 67.9 seconds (Mocha exit 11). It used only disposable loopback databases. This is one final run, so the four-run stability evidence above applies to the baseline, not a claim of ten identical results after the repairs.
+
+| Outcome | Before | After |
+| --- | ---: | ---: |
+| Passed on both | 1,743 | **1,791** |
+| Failed only on NADB | 46 | **6** |
+| Failed on both / only on MySQL | 0 / 0 | **0 / 0** |
+| Skipped by upstream on both | 3 | **3** |
+| Passed on MySQL, blocked by a NADB setup hook | 23 | **15** |
+| **MySQL-passing tests also passed by NADB** | **1,743/1,812** | **1,791/1,812** |
+
+The parser had treated the dot inside one quoted table name as the separator between database and table. Correcting that shared cause cleared 39 direct failures and eight blocked schema tests. A table in `app` called `` `archive.users` `` now stays distinct from `` `archive`.`users` ``; SQL reads, schema changes, indexes, foreign keys, metadata, restore checks and rights have targeted regressions. `nadb backup` stores catalog keys and data directly rather than reconstructing SQL table names. The last primary-key assertion came from `nadb_system.users`: Sequelize's constraint query filters by table name but not schema, and NADB exposed its internal account table in `information_schema`. Removing PRIMARY through Sequelize's `ALTER TABLE ... DROP CONSTRAINT` and excluding internal account tables from application metadata cleared that test. The NADB tests cover both `DROP INDEX PRIMARY` and `DROP CONSTRAINT PRIMARY`. For `ALTER TABLE ... DROP CONSTRAINT PRIMARY`, MySQL 9.7.4 and NADB each report primary rows as 1/1/1 before and 0/0/0 after in `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, and `STATISTICS` for the target table.
+
+Comparing exact test identities, 40 NADB failures became passes and eight previously blocked tests ran and passed; no MySQL test changed status. The remaining six direct failures are two spatial type refusals, one FULLTEXT metadata mismatch, one accepted MyISAM descending-index difference, one stored-procedure refusal, and one SERIALIZABLE timing difference. Fifteen spatial test bodies remain blocked by five spatial setup hooks. Each direct failure and each blocked test has an explicit reason in [`sequelize-known-failures.json`](../scripts/sequelize-known-failures.json). An upstream skip remains a skip, not a NADB failure. No test was altered in Sequelize's checkout.
+
+| Remaining kind and revealing statement | MySQL 9.7.4 | NADB | Tests affected | Reason |
+| --- | --- | --- | ---: | --- |
+| ``SHOW INDEX FROM `models` `` after a `FULLTEXT INDEX` | `FULLTEXT` | `BTREE` | 1 | FULLTEXT comes later as one feature. |
+| ``ALTER TABLE `models` ADD UNIQUE INDEX `a_b_uniq` USING BTREE (`fieldB`, `fieldA`(5) DESC)`` on MyISAM | Refuses descending index | Accepts it | 1 | Accepted engine difference. |
+| The upstream SERIALIZABLE ``UPDATE `users` SET `username`=$1,`updatedAt`=$2 WHERE `username`=$3`` on a second connection | Waits for reading transaction | Returns before it commits | 1 | NADB checks a dependent transaction at COMMIT. |
+| `CREATE TABLE ... field GEOMETRY` and the spatial setup variants | Creates the table | Refuses spatial types | 2 direct, 15 blocked | Spatial types are outside the roadmap. |
+| `CREATE PROCEDURE foo() SELECT * FROM Users` | Creates routine | Refuses it | 1 | Stored routines come later. |
+
+## Before repairs: wrong results and timing
 
 The statements below come from Sequelize's test or its MySQL query generator. They run after the preceding setup in that test; they are not standalone queries against an empty database.
 
@@ -24,12 +51,12 @@ The statements below come from Sequelize's test or its MySQL query generator. Th
 | --- | --- | --- | ---: |
 | After Sequelize adds `FULLTEXT INDEX` on `models.fieldC`, ``SHOW INDEX FROM `models` `` | Reports `FULLTEXT` | Reports `BTREE` | 1 |
 | ``ALTER TABLE `models` ADD UNIQUE INDEX `a_b_uniq` USING BTREE (`fieldB`, `fieldA`(5) DESC)`` on MyISAM | Refuses: `The storage engine for the table doesn't support descending indexes` | Accepts the index | 1 |
-| ``DROP INDEX `PRIMARY` ON `users` `` followed by Sequelize's `INFORMATION_SCHEMA.TABLE_CONSTRAINTS` lookup | `PRIMARY` is absent | Still reports `PRIMARY` (the assertion saw multiple entries) | 1 |
+| Sequelize removes the key with ``ALTER TABLE `users` DROP CONSTRAINT `PRIMARY` `` and reads `INFORMATION_SCHEMA.TABLE_CONSTRAINTS` | No `PRIMARY` row for `users` | NADB also returned its internal `nadb_system.users` primary row | 1 |
 | In a `SERIALIZABLE` transaction, read `users`; on another connection run the dialect's ``UPDATE `users` SET `username`=$1,`updatedAt`=$2 WHERE `username` = $3`` (bindings from the upstream test: `joe`, timestamp, `jan`) | Update waits until the reading transaction commits | Update completes before commit; the upstream four-second check fails | 1 |
 
-The last row establishes a concurrency difference, not a lost confirmed write. No engine change was made here.
+The last row establishes a concurrency difference, not a lost confirmed write. Its commit-outcome proof is below.
 
-## Refusals
+## Before repairs: refusals
 
 | Kind and smallest revealing statement | MySQL 9.7.4 | NADB | Direct failures | Hook-blocked | Tests affected |
 | --- | --- | --- | ---: | ---: | ---: |
@@ -39,20 +66,22 @@ The last row establishes a concurrency difference, not a lost confirmed write. N
 | ``CREATE TABLE IF NOT EXISTS `users` (`id` INTEGER NOT NULL auto_increment , `field` GEOMETRY, PRIMARY KEY (`id`)) ENGINE=InnoDB;`` (other upstream hooks use `POINT`, `LINESTRING`, `POLYGON`) | Creates the spatial column | Refuses spatial types as unsupported | 2 | 15 | 17 |
 | `CREATE PROCEDURE foo() SELECT * FROM Users;` | Creates and executes the routine | Refuses stored routines as unsupported | 1 | 0 | 1 |
 
-The qualified-name failures are separate by observed SQL and error. They may share a cause, but this run did not establish that. All statements above are from the upstream suite or generated by its MySQL dialect; no compatibility test was changed or added to the upstream checkout.
+The qualified-name failures were separate observations in the baseline; the repair established their shared parser cause. All statements above are from the upstream suite or generated by its MySQL dialect; no compatibility test was changed or added to the upstream checkout.
 
 ## Why the three tests were skipped
 
 The three pending tests are `should treat deadlocked transaction as rollback`, `should release the connection for a deadlocked transaction (1/2)`, and `should release the connection for a deadlocked transaction (2/2)`. All are inside Sequelize's `describe.skip('deadlock handling')` in `test/integration/transaction.test.js`. Its comment says the intended MySQL/MariaDB deadlock stopped reproducing, so upstream disabled that suite. They were skipped on both endpoints for the same reason; none is counted as a NADB failure.
 
-This is the Sequelize part of M6.3 only. Prisma, Django, Laravel, and Hibernate remain unrun. No engine repair, production database, remote cluster, or GitHub job was used.
+This is the Sequelize part of M6.3 only. Prisma, Django, Laravel, and Hibernate remain unrun. The baseline measurement used no engine repair, production database, remote cluster, or GitHub job. The later repairs and comparison also stayed local and disposable.
 
-## Nightly gate prepared
+## SERIALIZABLE result proof
 
-The runner writes `counts.json`, `badge.json`, and `badge.svg` beside the detailed results. `counts.json` is small and includes `passed_both`, `failed_only_nadb`, `failed_both`, `skipped`, `blocked_only_nadb`, `mysql_passed`, `nadb_passed_of_mysql_passed`, `unknown_nadb_failures`, `status`, and `exit_code`. The badge numerator is the tests MySQL passed that NADB also passed; its denominator is all tests MySQL passed. This run is **1,743/1,812**, red. Known failures never make it green. An incomplete run says so in the badge; no measurement says `not measured` instead of using a partial denominator.
+The upstream SERIALIZABLE test expects MySQL's competing writer to wait. NADB uses the documented optimistic rule instead: a transaction that has read shared state and then writes checks those reads at COMMIT. The added `--serializable-only` path in [`stream-test.js`](../scripts/stream-test.js) uses a disposable local NADB node: transaction A reads row 2, transaction B changes row 2 and commits, then A uses the value it read to write row 1. A's COMMIT returns 1213 and row 1 remains unchanged. The capped local proof exited 0. This shows the result is safe for a dependent write, while retaining the measured timing difference from MySQL.
 
-The exact 46 currently failing NADB tests, their error fingerprints, and the three upstream-disabled test identities are frozen in `scripts/sequelize-known-failures.json`. An improvement to a pass is allowed. A new failing test, a known test failing for a different reason, or an unexpected MySQL baseline failure gives exit 1. A run that leaves any registered test unrun, has an additional skipped test, has a failed hook, loses a reporter file, or registers a different test set gives exit 2. Setup or infrastructure errors give exit 3. Exit 0 means a complete comparison with no unknown NADB failure; its badge may still be red for known differences. **The current run gives exit 2** because seven failed hooks left 23 tests unrun. The small JSON and red badge are still written. The updated runner itself was checked against a fresh local pair: `counts.json` had the four requested numbers `1743`, `46`, `0`, `3`, and the process exited 2. Gate logic was also checked with recorded results changed in memory: known differences alone returned 0 with a red badge, a new NADB failure returned 1, an extra skip returned 2, and full parity returned 0 with a green badge.
+## Nightly gate and badge proposal
 
-On a GitHub Actions hosted Ubuntu VM, the runner uses the checkout path and normal Cargo fetching; on this shared development machine it uses the required `systemd-run` memory and CPU cap and offline Cargo build. The future workflow can call `python3 scripts/sequelize-suite.py --run-dir "$RUNNER_TEMP/sequelize-suite"` and retain its JSON and badge even when the gate exits nonzero. It should use a standard hosted Ubuntu VM with Docker, not a self-hosted runner or the container-based `ubuntu-slim` option. GitHub [sets `GITHUB_ACTIONS=true`](https://docs.github.com/en/actions/reference/workflows-and-actions/variables) for workflow steps.
+The runner writes `counts.json`, `badge.json`, and `badge.svg` beside the detailed comparison. The badge numerator is the tests MySQL passes that NADB also passes; its denominator is all tests MySQL passes. The repaired run is **1,791/1,812**, red and explicitly marked **incomplete** because fifteen spatial test bodies were blocked by setup hooks. Blocked tests count in the denominator and never in the numerator. The six direct known failures and fifteen hook-blocked tests are listed by exact upstream identity with a reason in [`sequelize-known-failures.json`](../scripts/sequelize-known-failures.json); the three upstream `describe.skip('deadlock handling')` identities remain separate. Known failures do not make the badge green.
 
-The README currently shows a dated red snapshot from the local run. The workflow and its badge publication come after leader review; no nightly GitHub run has been started. Its publishing step must account for the existing public-suite headline workflow, which force-updates the `results` branch with only `public-suite.svg`. Publishing another file there without changing that step would lose one badge.
+The gate exits 1 for a new NADB failure, a known test failing with a different fingerprint, or an unexpected MySQL baseline failure. It exits 2 for an incomplete run: failed hook, unrun test, added skip, changed test set, or missing reporter result. Setup errors exit 3. Exit 0 means a complete comparison with no unknown failure; the badge stays red until all MySQL-passing tests pass NADB. The final measured run exited **2**, with zero unknown failures, because five spatial setup hooks left fifteen tests unrun. The comparison took 319.7 seconds locally; a cold GitHub-hosted run has not been timed. Four baseline runs had stable per-test results; the final repaired state was measured once.
+
+Proposed workflow for leader review: add a separate nightly Sequelize job on a standard GitHub-hosted Ubuntu VM with Docker, run `python3 scripts/sequelize-suite.py --run-dir "$RUNNER_TEMP/sequelize-suite"` as its one command, and upload the JSON and SVG artifacts even when the gate exits nonzero. Use a dedicated job status so an intentionally incomplete Sequelize run does not change the existing public SQL release gate. Publish `sequelize.svg` and `sequelize-counts.json` on the `results` branch, and then point the README badge at that SVG. The current [`check.yml`](../.github/workflows/check.yml) publisher force-replaces `results` with only `public-suite.svg`; update it to preserve the other files before adding the Sequelize publisher. Serialize the two publication jobs and update only each job's files, so either nightly order retains both badges. The dated red SVG in this branch is a snapshot until that workflow is reviewed. No GitHub workflow was run or changed in this branch.

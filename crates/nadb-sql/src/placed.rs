@@ -76,4 +76,13 @@ mod tests {
             assert_eq!(of(q), want, "{}", q);
         }
     }
+
+    #[test]
+    fn a_dot_inside_one_quoted_name_still_needs_a_default_database() {
+        assert!(needs_database(&read("CREATE TABLE `archive.users` (id INT)")));
+        assert!(needs_database(&read("INSERT INTO `archive.users` VALUES (1)")));
+        assert!(!needs_database(&read("CREATE TABLE `archive`.`users` (id INT)")));
+        let st = read("INSERT INTO `archive.users` VALUES (1)");
+        assert_eq!(must_be_there(&st, "app"), vec![("app", "archive.users")]);
+    }
 }
