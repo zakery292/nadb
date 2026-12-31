@@ -16,6 +16,7 @@
 
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -117,20 +118,34 @@ impl Default for Pace {
 }
 
 impl Pace {
-    fn rest(&self, took: Duration, read: &mut u64) {
+    fn rest(&self, took: Duration, read: &mut u64, stop: &AtomicBool) {
+        // (In short parts: who stops it waits for it.)
+        let sleep = |d: Duration| {
+            let end = Instant::now() + d;
+            while !stop.load(Ordering::Acquire) && Instant::now() < end {
+                std::thread::sleep(end.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)));
+            }
+        };
         // (Not longer: who looks shall see that it goes on.)
         let rest = (took * self.rest).clamp(self.least, Duration::from_secs(5));
-        std::thread::sleep(rest);
+        sleep(rest);
         let now = BLOCKS_READ.load(std::sync::atomic::Ordering::Relaxed);
         if now != std::mem::replace(read, now) {
-            std::thread::sleep(rest * 2);
+            sleep(rest * 2);
         }
     }
 }
 
+enum Trouble {
+    /// The table itself cannot be read: a query that comes there ends the node.
+    Table(io::Error),
+    /// The bits could not be written down. They are known until the next start.
+    Beside(io::Error),
+}
+
 /// Work out the bits of one table and keep them. False: the table is not in
-/// use any more.
-fn one(dir: &Path, t: &Arc<Table>, pace: Pace, done: &mut dyn FnMut(u64)) -> io::Result<bool> {
+/// use any more, or `stop`.
+fn one(dir: &Path, t: &Arc<Table>, pace: Pace, stop: &AtomicBool, done: &mut dyn FnMut(u64)) -> Result<bool, Trouble> {
     let n = t.blocks();
     let mut bits = Vec::new();
     note(&mut bits, 0, true);
@@ -138,40 +153,96 @@ fn one(dir: &Path, t: &Arc<Table>, pace: Pace, done: &mut dyn FnMut(u64)) -> io:
     let (mut i, mut read) = (0, BLOCKS_READ.load(std::sync::atomic::Ordering::Relaxed));
     // (Of the last block nothing is asked.)
     while i + 1 < n {
-        if t.is_gone() {
+        if t.is_gone() || stop.load(Ordering::Acquire) {
             return Ok(false);
         }
         let began = Instant::now();
-        let got = t.piece(i, pace.piece, &mut buf)?;
+        let got = t.piece(i, pace.piece, &mut buf).map_err(|e| Trouble::Table(io::Error::new(e.kind(), format!("from block {i} on: {e}"))))?;
         let mut at = 0;
         for b in i..(i + got).min(n - 1) {
             let len = t.on_disk(b);
-            table::unpack(&buf[at..at + len], &mut data).map_err(|e| io::Error::new(e.kind(), format!("block {b}: {e}")))?;
+            table::unpack(&buf[at..at + len], &mut data).map_err(|e| Trouble::Table(io::Error::new(e.kind(), format!("block {b}: {e}"))))?;
             at += len;
-            note(&mut bits, b + 1, table::last_key_in(&data)? != t.begins(b + 1));
+            note(&mut bits, b + 1, table::last_key_in(&data).map_err(Trouble::Table)? != t.begins(b + 1));
         }
         i += got;
         done(buf.len() as u64);
-        pace.rest(began.elapsed(), &mut read);
+        pace.rest(began.elapsed(), &mut read, stop);
+    }
+    if stop.load(Ordering::Acquire) {
+        return Ok(false);
     }
     let kept = keep(dir, t.id, t.foot(), &bits);
     t.set_apart(bits);
-    kept.map(|()| true)
+    kept.map(|()| true).map_err(Trouble::Beside)
 }
 
-/// What a person has to know of it.
-fn why(file: &str, e: &io::Error) -> String {
-    if e.kind() == io::ErrorKind::InvalidData {
-        return format!("{file}: {e}. This file is DAMAGED: a query that needs this part of it stops the node. Look at the disk, and let this node copy its data anew from the others (docs/13-setup.md, 4a)");
+/// What a person has to know of it, and is it serious?
+fn why(file: &str, t: &Trouble) -> (bool, String) {
+    match t {
+        Trouble::Table(e) => {
+            let what = if e.kind() == io::ErrorKind::InvalidData { "This file is DAMAGED" } else { "The disk could not READ this file" };
+            (true, format!("{file}: {e}. {what}: a query that needs this part of it stops the node. Look at the disk, and let this node copy its data anew from the others (docs/13-setup.md, 4a)"))
+        }
+        Trouble::Beside(e) => (false, format!("{file}: what was worked out could not be written beside it: {e}. The database works as before; it is done again at the next start of the node")),
     }
-    format!("{file}: {e}. The database works as before, only slower with this file; it is tried again at the next start of the node")
+}
+
+/// The work as it goes on, on a thread of its own.
+#[derive(Default)]
+pub struct Work(Option<(Arc<AtomicBool>, Arc<AtomicBool>)>);
+
+impl Work {
+    /// It shall end, soon and without a word: its store goes away. (Not waited
+    /// for here: it may be in a read or a write that takes a while.)
+    pub fn stop(&self) {
+        if let Some((stop, _)) = &self.0 {
+            stop.store(true, Ordering::Release);
+        }
+    }
+
+    /// It touches no file any more.
+    pub fn ended(&self) -> bool {
+        self.0.as_ref().is_none_or(|(_, ended)| ended.load(Ordering::Acquire))
+    }
 }
 
 /// Do so for `tables`, one after the other, and tell `steps` how far it is.
-/// Ended early, it goes on with the next file at the next start.
-pub fn work_out(dir: &Path, tables: Vec<Weak<Table>>, pace: Pace, mut say: impl FnMut(&steps::Step)) {
+/// Ended early, it goes on with the next file at the next start. `first` is
+/// done on the new thread before all else.
+pub fn start(dir: &Path, tables: Vec<Weak<Table>>, pace: Pace, first: fn(), say: impl FnMut(&steps::Step) + Send + 'static) -> io::Result<Work> {
+    if tables.is_empty() {
+        steps::forget(STEP); // (of the store before)
+        return Ok(Work::default());
+    }
+    struct End(Arc<AtomicBool>);
+    impl Drop for End {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let (stop, ended) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (dir, asked, end) = (dir.to_path_buf(), stop.clone(), End(ended.clone()));
+    let sizes = begin(&tables);
+    let started = crate::threads::detached(std::thread::Builder::new().name("old-files".into()).stack_size(256 << 10), move || {
+        let _end = end;
+        first();
+        work_out(&dir, tables, sizes, pace, &asked, say);
+    });
+    if started.is_err() {
+        steps::forget(STEP);
+    }
+    started.map(|()| Work(Some((stop, ended))))
+}
+
+/// The size of each.
+fn begin(tables: &[Weak<Table>]) -> Vec<u64> {
     let sizes: Vec<u64> = tables.iter().map(|t| t.upgrade().map_or(0, |t| t.size)).collect();
     steps::begin(STEP, tables.len() as u64, sizes.iter().sum());
+    sizes
+}
+
+fn work_out(dir: &Path, tables: Vec<Weak<Table>>, sizes: Vec<u64>, pace: Pace, stop: &AtomicBool, mut say: impl FnMut(&steps::Step)) {
     let mut tell = |f: &mut dyn FnMut(&mut steps::Step)| {
         let mut now = None;
         steps::change(STEP, |s| {
@@ -187,18 +258,21 @@ pub fn work_out(dir: &Path, tables: Vec<Weak<Table>>, pace: Pace, mut say: impl 
         let mut read = 0;
         let r = match t.upgrade() {
             None => Ok(false),
-            Some(t) => one(dir, &t, pace, &mut |n| {
+            Some(t) => one(dir, &t, pace, stop, &mut |n| {
                 read += n;
                 tell(&mut |s| s.bytes += n);
             }).map_err(|e| why(&table::table_name(t.id), &e)),
         };
+        if stop.load(Ordering::Acquire) {
+            return steps::forget(STEP);
+        }
         // (Its index and what was not read count as well.)
         tell(&mut |s| {
             s.bytes -= read;
             match &r {
                 Ok(true) => (s.files, s.bytes) = (s.files + 1, s.bytes + size),
                 Ok(false) => (s.of_files, s.of_bytes) = (s.of_files - 1, s.of_bytes - size),
-                Err(e) => s.failed = Some(e.clone()),
+                Err((serious, e)) => s.fail(*serious, e.clone()),
             }
         });
     }

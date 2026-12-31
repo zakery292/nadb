@@ -16,8 +16,14 @@ pub struct Step {
     /// When it last came further.
     pub moved: Instant,
     pub over: bool,
-    /// What went wrong; it may go on with the rest.
+    /// What went wrong first, but anything serious before all else; it may go
+    /// on with the rest.
     pub failed: Option<String>,
+    /// `failed` is more than work not done: the node itself is in danger.
+    pub serious: bool,
+    /// How many things went wrong, and the last of them.
+    pub errors: u64,
+    pub last: Option<String>,
 }
 
 static STEPS: Mutex<Vec<Step>> = Mutex::new(Vec::new());
@@ -31,7 +37,12 @@ pub fn begin(name: &'static str, of_files: u64, of_bytes: u64) {
     let now = Instant::now();
     let mut s = all();
     s.retain(|s| s.name != name);
-    s.push(Step { name, files: 0, of_files, bytes: 0, of_bytes, began: now, moved: now, over: false, failed: None });
+    s.push(Step { name, files: 0, of_files, bytes: 0, of_bytes, began: now, moved: now, over: false, failed: None, serious: false, errors: 0, last: None });
+}
+
+/// It is of no use any more.
+pub fn forget(name: &str) {
+    all().retain(|s| s.name != name);
 }
 
 pub fn change(name: &str, f: impl FnOnce(&mut Step)) {
@@ -46,6 +57,14 @@ pub fn list() -> Vec<Step> {
 }
 
 impl Step {
+    pub fn fail(&mut self, serious: bool, what: String) {
+        self.errors += 1;
+        if self.failed.is_none() || serious && !self.serious {
+            (self.failed, self.serious) = (Some(what.clone()), serious);
+        }
+        self.last = Some(what);
+    }
+
     /// Per thousand.
     pub fn part(&self) -> u64 {
         if self.of_bytes == 0 { 1000 } else { (self.bytes.min(self.of_bytes) as u128 * 1000 / self.of_bytes as u128) as u64 }

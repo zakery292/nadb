@@ -718,7 +718,7 @@ fn status(c: &[Member]) {
             if let Some(error) = field(r, "went_on_error").filter(|e| !e.is_empty()) {
                 notes.push(format!("node {}: {error}", m.id));
             }
-            for s in steps::read(r).iter().filter_map(steps::Shown::line) {
+            for s in steps::read(r).iter().flatten().filter_map(steps::Shown::line) {
                 works.push(format!("node {}: {s}", m.id));
             }
             if n("went_on") > 0 {

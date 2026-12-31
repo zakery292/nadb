@@ -679,7 +679,7 @@ pub fn run(ask: &Ask) -> Result<(), String> {
 fn beside(ask: &Ask, node: &Node) {
     let addr = node.me.client_addr();
     let Ok(s) = crate::request_wait(&addr, "STATUS", Duration::from_secs(5)) else { return };
-    let lines: Vec<String> = crate::steps::read(&s).iter().filter_map(|s| s.line()).collect();
+    let lines: Vec<String> = crate::steps::read(&s).iter().flatten().filter_map(|s| s.line()).collect();
     if lines.is_empty() {
         return;
     }
