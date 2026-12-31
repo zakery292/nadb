@@ -710,6 +710,9 @@ impl Reader for NoRows<'_> {
     fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
         self.0.about(s, e)
     }
+    fn rough(&self, s: &[u8], e: &[u8]) -> Option<u64> {
+        self.0.rough(s, e)
+    }
     fn scan_rev(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         Vec::new()
     }

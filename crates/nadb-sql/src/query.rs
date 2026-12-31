@@ -4520,6 +4520,13 @@ fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sou
     };
     for c in conds {
         match c {
+            // Only an ordering constraint. A deleted_at IS NULL slot
+            // between org and created_at is constant for every hit.
+            Expr::Is { e, what: Lit::Null, not: false } if si == 0 && ctx.more.search.is_some() => {
+                if let Some(col) = colof(e).filter(|&c| sources[si].def.columns[c].nullable) {
+                    by_col.entry(col).or_default().push(Cond::Eq(vec![Value::Null]));
+                }
+            }
             Expr::Binary(op, a, b) if matches!(op.as_str(), "=" | "<" | "<=" | ">" | ">=") => {
                 let (col, other, flip) = match (colof(a), colof(b)) {
                     (Some(c), _) if known(b) => (c, b, false),
@@ -4642,6 +4649,11 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
             let Some(v) = by_col.get(&p.col).and_then(|cs| cs.iter().find_map(|c| if let Cond::Eq(v) = c { (v.len() == 1).then(|| &v[0]) } else { None })) else { break };
             if p.prefix.is_some() {
                 break;
+            }
+            if v.is_null() {
+                key_encode(&mut pre, v, kind, None, p.desc);
+                fixed.push(p.col);
+                continue;
             }
             match text_key(kind) {
                 TextKey::Never => break,

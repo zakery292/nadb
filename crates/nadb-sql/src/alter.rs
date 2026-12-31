@@ -1088,8 +1088,9 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     }
     // More rows than one entry should carry: copied a chunk at a time into a
     // new id, by `step`, and swapped in at the end (M3.7).
-    let (page, more) = rd.scan_page(&prefix(old.id, 0), &prefix(old.id, 1), chunk_rows() + 1, false);
-    let big = more || page.len() > chunk_rows() || page.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > CHUNK_BYTES;
+    let limit = copy_rows(&new);
+    let (page, more) = rd.scan_page(&prefix(old.id, 0), &prefix(old.id, 1), limit + 1, false);
+    let big = more || page.len() > limit || page.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > CHUNK_BYTES;
     drop(page);
     if big && chunked() {
         let id = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
@@ -1298,6 +1299,10 @@ pub static CHUNKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 thread_local! {
     /// Tests: chunks of this many rows on this thread (0: as the server).
     pub(crate) static TEST_CHUNK_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn copy_rows(t: &TableDef) -> usize {
+    if t.indexes.iter().any(|i| i.fulltext) { chunk_rows().min(128) } else { chunk_rows() }
 }
 
 fn chunk_rows() -> usize {
@@ -1562,7 +1567,12 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
         match c.phase {
             Phase::Copy => {
                 let end = prefix(c.old_id, 1);
-                let (page, more) = rd.scan_page(&c.at, &end, chunk_rows(), false);
+                // A short text can generate many more entries than a row
+                // with ordinary keys. Bound both the work and the batch
+                // that the event loop will apply before its next turn.
+                let words = new.indexes.iter().any(|i| i.fulltext);
+                let budget = std::time::Duration::from_millis(if words { 4 } else { 50 });
+                let (page, more) = rd.scan_page(&c.at, &end, copy_rows(&new), false);
                 let mut seen = HashSet::new();
                 let mut bytes = 0;
                 let mut stopped = None;
@@ -1571,7 +1581,7 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
                     put_row(&new, &vals, &mut batch, &mut seen, Some(rd))?;
                     c.rows += 1;
                     bytes += v.len();
-                    if bytes >= CHUNK_BYTES || began.elapsed() >= std::time::Duration::from_millis(50) {
+                    if (words && batch.changes.len() >= 2048) || bytes >= CHUNK_BYTES || began.elapsed() >= budget {
                         stopped = Some([k.as_slice(), &[0]].concat());
                         break;
                     }

@@ -107,3 +107,40 @@ pub(super) fn read(t: &TableDef, i: usize, ranges: &[Range], pick: &Pick, rd: &d
     keys.dedup();
     anyof::Found::Keys(keys, charge).rows(t, pick, rd, f)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::Db;
+
+    struct Estimates(u64);
+
+    // A recording reader has only rough estimates.
+    impl Reader for Estimates {
+        fn get(&self, _: &[u8]) -> Option<Vec<u8>> { None }
+        fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> { vec![] }
+        fn rough(&self, k: &[u8], _: &[u8]) -> Option<u64> {
+            Some(match k[5] {
+                0 => 200_000_000,
+                3 => self.0,
+                2 if k.len() > 15 => 40_000,
+                _ => 40_000_000,
+            })
+        }
+    }
+
+    #[test]
+    fn rare_by_word_common_by_time_and_channel() {
+        let d = Db::new();
+        d.ok("CREATE TABLE m(id INT PRIMARY KEY,org BIGINT,channel BIGINT,deleted_at BIGINT,created_at BIGINT,b TEXT,
+              KEY recent(org,deleted_at,created_at),KEY by_channel(org,channel,deleted_at,created_at),FULLTEXT f(b))");
+        let plan = |estimate, extra: &str| {
+            let stmt = Db::stmt(&format!("SELECT id FROM m WHERE org=1 AND deleted_at IS NULL AND MATCH(b) AGAINST('ma*' IN BOOLEAN MODE) {extra} ORDER BY created_at DESC LIMIT 20"));
+            let rs = explain::explain(&stmt, None, &d.cat(), &Estimates(estimate), &mut Ctx::new(1, 1), &d.s).unwrap();
+            rs.rows[0][6].to_text().unwrap()
+        };
+        assert_eq!(plan(400, ""), "f");
+        assert_eq!(plan(9_000_000, ""), "recent");
+        assert_eq!(plan(9_000_000, "AND channel=2"), "by_channel");
+    }
+}
