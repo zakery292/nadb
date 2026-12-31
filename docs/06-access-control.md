@@ -562,13 +562,21 @@ For the next login enter a new code or one recovery code with the password.
 Each works once across all nodes. The cluster needs a majority to record its use.
 Codes change every 30 seconds. The node accepts one interval either side,
 but never a step at or before one already accepted. Check both clocks if a
-fresh code fails. The Peacekeeper counts failed attempts for setup and protected
-logins across nodes, with the limits below. Its counters restart on a new
-Peacekeeper. Used codes stay spent.
+fresh code fails. Recovery codes accept lower case and spaces.
+
+After ten wrong codes with the right password, wait one minute. Each further
+failure doubles the wait up to an hour. Recovery codes have a separate wait.
+The counts and spent codes survive a restart or a change of Peacekeeper.
+A successful login shows the total and clears both counts. A new password
+also clears them. If you see attempts you did not make, change your password.
 
 The MySQL port still takes the password alone. Limit who can reach it.
-Root on a node can run these commands for a unique account name.
-Each ends the account’s console sessions and reports the change to the system log.
+An SQL administrator can remove the factor by changing nadb_system.users
+or create a different account. The node logs factor removal.
+Run these commands as root on a node. Give NAME@HOST if several accounts
+share a name. Each command ends the account’s console sessions and reports
+the real user ID to the system log. Anyone holding the cluster key has the
+same power over the cluster.
 
 - `nadb login reset NAME` removes the factor after a lost phone or restore. Enrol again promptly.
 - `nadb login block NAME` bars an account without a factor from the console.
@@ -601,8 +609,8 @@ out makes the browser forget its own.
 - There is no way yet to send an app's token (§3.3) with a request: policies
   that ask for `session('...')` show nothing there, and an account with
   `REQUIRE NADB TOKEN` is refused.
-- A wrong password and an unknown user normally get the same answer. After 10 failures from one address, or 30 for one name, in a minute,
-  logins are refused until it is over. (So somebody can keep a name out of
+- A wrong password and an unknown user get the same answer. After 10 failures from one address, or 30 for one name, in a minute,
+  logins are refused until it is over. The node and the Peacekeeper each keep these password limits in memory. (So somebody can keep a name out of
   the console by guessing; tokens already given go on working.)
 - A change of accounts, roles, grants or policies counts from when it is
   applied, not after some time: each node counts such changes, and what it
@@ -694,7 +702,7 @@ MySQL clients still follow the MySQL login and grant rules.
    A recovery code can log you in but cannot approve a change.
 
 The cluster records the use of the code before starting the change.
-This also ends any other outstanding approvals for this authenticator. If a
+Even a wrong code recorded by the cluster ends outstanding approvals for this authenticator. If a
 change fails or the answer is lost, check the current state before starting
 again. A spent code stays spent even if the statement fails.
 

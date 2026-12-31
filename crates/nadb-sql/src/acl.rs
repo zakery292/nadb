@@ -93,6 +93,9 @@ impl Account {
 #[derive(Default)]
 pub struct Acl {
     pub accounts: BTreeMap<Who, Account>,
+    /// Restricted console accounts by primary row key. Only the marker,
+    /// never the password hash, is needed when an account changes.
+    pub web: BTreeMap<Vec<u8>, (Who, String)>,
     /// There is a grants table. (Without: every account may do everything.)
     pub limited: bool,
     /// There is an account that can log in: without one the port is open.
@@ -285,6 +288,7 @@ impl Acl {
     }
 
     pub fn load(rd: &dyn Reader, cat: &Catalog) -> Result<Acl, String> {
+        let mut web = BTreeMap::new();
         let mut acl = Acl::build(&mut |table, cols| {
             let Some(def) = cat.get(&format!("{}.{}", SYSTEM_DB, table)) else { return Ok(None) };
             // (`users.id` came later; what else tells an account from another
@@ -294,9 +298,15 @@ impl Acl {
             let end = crate::catalog::prefix_end(&from);
             loop {
                 let page = rd.scan(&from, &end, 1000);
-                for (_, v) in &page {
+                for (key, v) in &page {
                     let row = row_decode(v, def.columns.len())?;
-                    out.push(at.iter().map(|i| i.and_then(|i| row[i].to_text()).unwrap_or_default()).collect());
+                    let fields: Vec<_> = at.iter().map(|i| i.and_then(|i| row[i].to_text()).unwrap_or_default()).collect();
+                    if table == USERS {
+                        if let Some(mark) = fields[2].get(..23).filter(|m| m.starts_with(['~', '#'])) {
+                            web.insert(key.clone(), ((fields[0].clone(), fields[1].clone()), mark.to_owned()));
+                        }
+                    }
+                    out.push(fields);
                 }
                 match page.last() {
                     Some((k, _)) if page.len() == 1000 => {
@@ -307,6 +317,7 @@ impl Acl {
                 }
             }
         })?;
+        acl.web = web;
         acl.ids = TABLES.iter().filter_map(|t| cat.get(&format!("{}.{}", SYSTEM_DB, t)).map(|d| d.id)).collect();
         Ok(acl)
     }

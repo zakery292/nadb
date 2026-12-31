@@ -22,7 +22,7 @@ async function check(browser) {
   const origins = nodes.map(n => 'https://node-' + n.node + '.test');
   await page.addInitScript(origins => {
     sessionStorage['nadb.console.login'] = JSON.stringify({
-      user: 'operator', token: 'fixture', until: Date.now() + 60000, base: origins[0], origins,
+      user: 'operator', wrong: location.search === '?attempts' ? 10 : 0, token: 'fixture', until: Date.now() + 60000, base: origins[0], origins,
     });
   }, origins);
   let answer, asks = 0;
@@ -243,6 +243,11 @@ async function check(browser) {
   await page.getByText('All nodes answering', { exact: true }).waitFor({ timeout: 3000 });
   assert.equal(await warnings.isVisible(), false);
   assert.equal(await button.isVisible(), false);
+  assert(!await page.locator('#login-note').isVisible());
+  for (const node of nodes) delete node.open;
+  await page.goto(origins[0] + '/?attempts');
+  await page.getByText(/10 wrong codes.*Change it now/).waitFor({ timeout: 3000 });
+  await screens('login-warning');
   assert.deepEqual(errors, []);
 }
 

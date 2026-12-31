@@ -489,6 +489,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                             None => Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e))),
                         };
                         let accounts = b.touches_accounts();
+                        if accounts {
+                            crate::factor::audit_changes(&b, catalog.as_ref());
+                        }
                         let moved = b.moved_tables();
                         if b.touches_catalog() {
                             if b.only_accounts() {
@@ -2381,13 +2384,18 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     Ok(true) => {
                         nadb_sql::acl::mark(&mut r.batch, &cat.acl);
+                        let protected = crate::factor::protect(&mut r.batch, cat);
                         let payload = r.batch.encode();
                         if payload.len() > crate::codec::MAX_ENTRY {
                             answer(&r.reply, entry_too_large(payload.len()), &mut deferred, &mut proving);
                         } else {
                             let req = next_req;
                             next_req += 1;
-                            outs.extend(node.step(now(), Input::Write { req, payload, level: opts.durability }));
+                            let level = if protected { Durability::Instant } else { opts.durability };
+                            outs.extend(node.step(now(), Input::Write { req, payload, level }));
+                            if protected {
+                                web.proposed(&node);
+                            }
                             let mut ok = outcome_json(&r.out, Some(node.last_index()));
                             // (The backup may have been taken during an ALTER: it goes on.)
                             if matches!(&r.stmt, Stmt::Load(l) if l.step == nadb_sql::load::Step::End) {
