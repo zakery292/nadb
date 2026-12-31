@@ -557,6 +557,13 @@ pub trait Reader {
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         visit_by_scan(self, start, end, f)
     }
+    /// `visit` that also stops at `until`. Some: it stopped for that, and
+    /// everything before this key is done. Readers over a store stop among
+    /// deleted rows too, others go to the end.
+    fn visit_until(&self, start: &[u8], end: &[u8], _until: std::time::Instant, f: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> Option<Vec<u8>> {
+        self.visit(start, end, f);
+        None
+    }
     /// `visit` of the rows whose value passes `keep`; a store may test a long
     /// range on several threads.
     fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
