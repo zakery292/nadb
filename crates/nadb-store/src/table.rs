@@ -743,10 +743,10 @@ impl Table {
             let read = |buf: &mut [u8]| crate::cpu::reading(|| crate::waits::TABLE_READS.time(|| self.file.read_exact_at(buf, from)));
             // Not with a slot for long reads in hand: on two CPUs there is
             // one, and all others stood behind whoever waited for the disk.
-            if !crate::cpu::has_slot() {
+            if !crate::cpu::has_slot() || crate::cpu::cannot_tell() {
                 read(buf)?;
             } else if !crate::cpu::reading(|| self.try_read(buf, from)) {
-                crate::cpu::blocking(|| read(buf))?;
+                crate::cpu::from_disk(|| read(buf))?;
             }
         } else if !self.try_read(buf, from) {
             crate::cpu::would_wait();
@@ -760,6 +760,10 @@ impl Table {
     /// Read it only if the system has it in memory. False too where it cannot
     /// tell (some file systems), and for an error: who may wait finds it.
     fn try_read(&self, buf: &mut [u8], from: u64) -> bool {
+        #[cfg(test)]
+        if tests::NOT_IN_MEMORY.get() {
+            return false;
+        }
         #[cfg(target_arch = "x86_64")]
         const PREADV2: i64 = 327;
         #[cfg(target_arch = "aarch64")]
@@ -1135,6 +1139,38 @@ impl Iterator for LevelIter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// As if the system had nothing in memory.
+        pub static NOT_IN_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The one slot of two CPUs was kept while its holder waited for the
+    /// disk, and then it was asked for again after every block.
+    #[test]
+    fn a_long_read_has_no_slot_while_and_just_after_it_waits_for_the_disk() {
+        use crate::cpu;
+        let dir = std::env::temp_dir().join(format!("nadb-slot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = write_table(&dir, 1, (0..2000u32).map(|i| Rec { key: i.to_be_bytes().to_vec(), ver: 1, val: Some(vec![7; 300]) })).unwrap().unwrap();
+        let mut buf = Vec::new();
+        let _share = cpu::Share::join();
+        cpu::rows(600);
+        assert!(cpu::has_slot());
+        t.read_blocks(0, 1, &mut buf).unwrap();
+        assert!(cpu::has_slot(), "it was in memory: the slot stays");
+        NOT_IN_MEMORY.set(true);
+        for i in 1..20 {
+            t.read_blocks(i, 1, &mut buf).unwrap();
+            cpu::rows(20);
+            assert!(!cpu::has_slot(), "block {i}");
+        }
+        NOT_IN_MEMORY.set(false);
+        cpu::rows(600);
+        assert!(cpu::has_slot(), "much to compute: in line again");
+        drop(_share);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn cache_pays_for_the_whole_buffer() {
