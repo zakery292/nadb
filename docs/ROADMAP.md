@@ -226,6 +226,8 @@ data, so its disk and the backup (R2) matter then.
 | ⬜ P9 | What runs inside (checkpoints, compaction, log cleaning) with its times in `/metrics`, to be laid beside a stall |
 | ✅ P11 | `OR` by keys: one for each arm, in `SELECT`, `UPDATE` and `DELETE`; a cursor (`at < x OR (at = x AND id < y)`) walks its key and stops at the `LIMIT`; `JOIN ... ON a OR b` (doc 08 §6). Not yet: `IS NULL` as an arm (as for one condition) |
 | 🔨 P10 | `ALTER TABLE` that rewrites a table while others write to it (a first version was built on older code and is not in `main`; it needs to be brought up to date and tested. In it the primary key and foreign keys that must be asked again still stop writes) |
+| ⬜ P12 | To check: a slow turn of the main loop names the part that took the time. Then find the one of 912 ms seen while loading 20 GB into 0.1.3 (known faults). Beside it: rows of a large `INSERT` that were made ready hold the loop for 50 to 240 ms, meant are 5 |
+| ⬜ P13 | `nadb restore` says "not at parity" when a statement was carried out, its answer was lost and it was sent again, although rows and contents are the same |
 | ✅ P5 | `GROUP BY` and `DISTINCT` by the start of a key, with `MIN`/`MAX` of the next column, conditions and `LIMIT`: a seek per group; `LIKE 'abc%'`, ranges of `_bin` texts and of descending keys by the index; a range too wide for its index (over a twelfth of it, more with large rows) reads the table; a subquery tied to the outer row by a key asks that key; a joined table met by many rows is held in memory, packed when it is large; rows found by an index are looked up in key order, many at a time, on several threads (08) |
 
 ## Later, not planned

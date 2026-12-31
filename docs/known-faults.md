@@ -43,7 +43,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
   seems. Look for a node whose `applied` in `nadb status` stands still.
 - **To check: the leader stood still for 0.9 s once, and another node took over.** Version 0.1.3, 31 December 2026, while 20 GB were loaded over five
   connections. Nothing was lost. It worked all that time and waited neither for the disk nor for a processor; one of 141,000 turns of its main
-  loop. The cause is not known. A slow turn will say in the log which part of it took the time (roadmap P10).
+  loop. The cause is not known. A slow turn will say in the log which part of it took the time (roadmap P12).
 - **With more than three nodes, never let two be without their files at the same time.** Each waits to hear all the others first, so
   neither gets a copy. The others go on with every confirmed row, but with five nodes they stop at the next failure. We know no way out yet.
 - **When two of three nodes crash within moments of each other, the last confirmed `default` writes can be lost.**
