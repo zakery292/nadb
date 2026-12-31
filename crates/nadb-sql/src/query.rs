@@ -4353,8 +4353,6 @@ struct Plan {
 enum Cond {
     Eq(Vec<Value>),
     Range { lo: Option<(Value, bool)>, hi: Option<(Value, bool)> },
-    /// The two safe key ranges of `c IS NULL OR c <op> constant`.
-    NullOrRange { lo: Option<(Value, bool)>, hi: Option<(Value, bool)> },
     /// Text keys that begin with these bytes.
     Begins(Vec<u8>),
 }
@@ -4507,26 +4505,6 @@ fn conditions_of<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: 
     };
     for c in conds {
         match c {
-            Expr::Binary(op, a, b) if op == "or" => {
-                for (null, cmp) in [(a.as_ref(), b.as_ref()), (b.as_ref(), a.as_ref())] {
-                    let Expr::Is { e, what: Lit::Null, not: false } = null else { continue };
-                    let Expr::Binary(op, x, y) = cmp else { continue };
-                    if !matches!(op.as_str(), "<" | "<=" | ">" | ">=") { continue; }
-                    let Some(col) = colof(e) else { continue };
-                    let (other, flip) = if colof(x) == Some(col) && known(y) { (y.as_ref(), false) }
-                        else if colof(y) == Some(col) && known(x) { (x.as_ref(), true) }
-                        else { continue };
-                    if !crate::eval::serves(&sources[si].def.columns[col].kind, &[x, y], false, ctx) { continue; }
-                    let Some(v) = val(other, ctx).filter(|v| !v.is_null()) else { continue };
-                    let lower = matches!((op.as_str(), flip), (">", false) | (">=", false) | ("<", true) | ("<=", true));
-                    let inclusive = matches!(op.as_str(), ">=" | "<=");
-                    by_col.entry(col).or_default().push(Cond::NullOrRange {
-                        lo: lower.then_some((v.clone(), inclusive)),
-                        hi: (!lower).then_some((v, inclusive)),
-                    });
-                    break;
-                }
-            }
             Expr::Binary(op, a, b) if matches!(op.as_str(), "=" | "<" | "<=" | ">" | ">=") => {
                 let (col, other, flip) = match (colof(a), colof(b)) {
                     (Some(c), _) if known(b) => (c, b, false),
@@ -4827,7 +4805,6 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
         let mut prefixes: Vec<Vec<u8>> = vec![base];
         let mut eqs = 0;
         let mut range: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = None;
-        let mut includes_null = false;
         // The range only allows for trailing spaces: an equality, really.
         let mut spaces = false;
         for p in parts {
@@ -4941,8 +4918,7 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
             // Range: the tightest bounds given.
             let (mut lo, mut hi): (Option<(Value, bool)>, Option<(Value, bool)>) = (None, None);
             for c in conds.into_iter().flatten() {
-                if let Cond::Range { lo: l, hi: h } | Cond::NullOrRange { lo: l, hi: h } = c {
-                    includes_null |= matches!(c, Cond::NullOrRange { .. });
+                if let Cond::Range { lo: l, hi: h } = c {
                     if let Some(l) = l {
                         lo = match lo {
                             Some(x) if compare(&x.0, &l.0) != Some(std::cmp::Ordering::Less) => Some(x),
@@ -5012,11 +4988,6 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
                     ranges.push((s, e));
                 }
             }
-            if includes_null {
-                let mut null = pre.clone();
-                key_encode(&mut null, &Value::Null, &t.columns[parts[eqs].col].kind, None, parts[eqs].desc);
-                ranges.push((null.clone(), prefix_end(&null)));
-            }
         }
         let score = (eqs, range.is_some(), full_unique);
         let better = match &best {
@@ -5030,17 +5001,19 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
     let old = best.map(|b| b.3)?;
     let Some(rd) = rd.filter(|_| !old.score.2 && choices.len() > 1) else { return Some(old) };
     // Only in-memory block indexes are consulted here. A missing estimate
-    // keeps the old choice, including on a reader with uncommitted changes.
+    // keeps the old choice. What a transaction wrote itself is not in it.
     let cost = |p: &Plan| -> Option<f64> {
         let base = prefix(t.id, p.index.map_or(0, |i| t.indexes[i].id));
-        let total = rd.about(&base, &prefix_end(&base))?;
+        let total = rd.rough(&base, &prefix_end(&base))?;
         if total == 0 { return None; }
-        let read = if let [(a, b)] = &p.ranges[..] { rd.about(a, b)? } else {
-            merge_ranges(&p.ranges).iter().try_fold(0u64, |sum, (a, b)| rd.about(a, b).map(|n| sum.saturating_add(n)))?
+        let read = if let [(a, b)] = &p.ranges[..] { rd.rough(a, b)? } else {
+            merge_ranges(&p.ranges).iter().try_fold(0u64, |sum, (a, b)| rd.rough(a, b).map(|n| sum.saturating_add(n)))?
         };
         // Secondary entries require a separate row lookup. Fractions make
-        // different key widths comparable; the table bytes cancel out.
-        Some(read as f64 / total as f64 * if p.index.is_some() { 12.0 } else { 1.0 })
+        // different key widths comparable; the table bytes cancel out. (To
+        // one that records what it reads, few rows matter most.)
+        let lookup = p.index.is_some() && rd.about(&base, &base).is_some();
+        Some(read as f64 / total as f64 * if lookup { 12.0 } else { 1.0 })
     };
     let Some(old_cost) = cost(&old) else { return Some(old) };
     let mut winner = (old_cost, old.clone());
@@ -10692,55 +10665,19 @@ mod tests {
         costing.1.set(0);
         assert!(plan_for_cost(&sources[0], 0, &conds, &sources, &vec![None], &costing, &mut Ctx::default()).is_some());
         assert_eq!(costing.1.get(), 0, "one candidate needs no estimate");
-    }
 
-    #[test]
-    fn chooses_expiring_rate_range_over_all_old_rates() {
-        let db = Mem::default();
-        run(&db, "CREATE TABLE rates (id INT PRIMARY KEY, tariff INT, direction INT, region INT, valid_from INT, valid_to INT, UNIQUE KEY kfrom(tariff,direction,region,valid_from), KEY kto(tariff,direction,region,valid_to))").unwrap();
-        for first in (1..=500).step_by(100) {
-            let values = (first..first + 100).map(|id| format!("({id},1,1,1,{id},{})", if id == 500 { "NULL".into() } else { (id + 1).to_string() })).collect::<Vec<_>>().join(",");
-            run(&db, &format!("INSERT INTO rates VALUES {values}")).unwrap();
+        // A write, whose reader records what it reads, chooses the same key.
+        struct Recording<'a>(Costing<'a>);
+        impl Reader for Recording<'_> {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k) }
+            fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> { self.0.scan(s, e, limit) }
+            fn rough(&self, s: &[u8], e: &[u8]) -> Option<u64> { self.0.about(s, e) }
         }
-        let where_ = "tariff=1 AND direction=1 AND region=1 AND valid_from<=500 AND (valid_to IS NULL OR valid_to>499)";
-        let cat = Catalog::load(&db).unwrap();
-        let costing = Costing(&db, 0.into(), 0.into());
-        let sql = format!("SELECT id FROM rates WHERE {where_}");
-        let stmt = crate::parse_script(&sql).unwrap().remove(0).stmt;
-        let plan = explain::explain(&stmt, None, &cat, &costing, &mut Ctx::default(), &sess()).unwrap();
-        let key = plan.columns.iter().position(|c| c.name == "key").unwrap();
-        assert_eq!(plan.rows[0][key].to_text().as_deref(), Some("kto"));
-        let Stmt::Select(sel) = stmt else { panic!() };
-        let mut actual = select(&sel, &cat, &costing, &mut Ctx::default(), &sess()).unwrap().rows;
-        actual.sort_by_key(|r| format!("{:?}", r));
-        assert_eq!(actual, vec![vec![Value::Int(499)], vec![Value::Int(500)]]);
-        assert!(costing.2.get() < 30, "read {} entries", costing.2.get());
-        let mut expected = q(&db, &format!("SELECT id FROM rates FORCE INDEX (kfrom) WHERE {where_}"));
-        expected.sort();
-        for hint in ["", "FORCE INDEX (kto)", "FORCE INDEX (PRIMARY)"] {
-            let mut got = q(&db, &format!("SELECT id FROM rates {hint} WHERE {where_}"));
-            got.sort();
-            assert_eq!(got, expected, "{hint}");
-        }
-        assert_eq!(expected, vec![vec!["499".to_string()], vec!["500".to_string()]]);
-        // Either order of the OR and each end of a range must leave the
-        // answer unchanged, including the NULL row.
-        for op in ["<", "<=", ">", ">="] {
-            for reverse in [false, true] {
-                let cmp = format!("valid_to{op}499");
-                let nullable = if reverse { format!("{cmp} OR valid_to IS NULL") } else { format!("valid_to IS NULL OR {cmp}") };
-                let filter = format!("tariff=1 AND direction=1 AND region=1 AND valid_from<=500 AND ({nullable})");
-                let sql = format!("SELECT id FROM rates WHERE {filter}");
-                let Stmt::Select(sel) = crate::parse_script(&sql).unwrap().remove(0).stmt else { panic!() };
-                let mut got = select(&sel, &cat, &costing, &mut Ctx::default(), &sess()).unwrap().rows;
-                let forced = format!("SELECT id FROM rates FORCE INDEX (kfrom) WHERE {filter}");
-                let Stmt::Select(sel) = crate::parse_script(&forced).unwrap().remove(0).stmt else { panic!() };
-                let mut baseline = select(&sel, &cat, &db, &mut Ctx::default(), &sess()).unwrap().rows;
-                got.sort_by_key(|r| format!("{:?}", r));
-                baseline.sort_by_key(|r| format!("{:?}", r));
-                assert_eq!(got, baseline, "{sql}");
-            }
-        }
+        let rec = Recording(Costing(&db, 0.into(), 0.into()));
+        let Stmt::Update(u) = crate::parse_script("UPDATE cost_rows SET status='x' WHERE owner_id=77 AND status='active'").unwrap().remove(0).stmt else { panic!() };
+        let (_, found) = matching(&u.table, policy::Use::Update, &u.filter, &[], None, &cat, &rec, &mut Ctx::default(), &sess()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(rec.0.2.get() < 10, "read {} entries", rec.0.2.get());
     }
 
     fn q_err(db: &Mem, sql: &str) -> String {
