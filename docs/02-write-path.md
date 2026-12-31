@@ -1,6 +1,6 @@
 # 02 — The write path: buffer, Peacekeeper, durability levels
 
-Status: built, except leases, reads from followers, voter priority and membership changes. Status of the work: `ROADMAP.md`. Agreed with the owner: the buffer design plus corrections 1–6 (conversation 2026-12-26).
+Status: built, the read lease too (doc 16), except reads from followers, voter priority and membership changes. Status of the work: `ROADMAP.md`. Agreed with the owner: the buffer design plus corrections 1–6 (conversation 2026-12-26).
 
 ## 1. Shape
 
@@ -29,16 +29,16 @@ Rules:
 
 - Only a majority of voters can elect a Peacekeeper. Each election increases the **term**.
 - Every entry and every message carries the term, so a node refuses anything from an older term. An old Peacekeeper cut off by a network split can still *accept* writes into its buffer, but it can never get them acknowledged by a majority, so no client is ever told "success" for them, and they are thrown away when it rejoins.
-- **Lease.** The Peacekeeper holds a time-limited lease, renewed by majority heartbeats. It stops serving fresh reads the moment the lease could have expired. Leases use monotonic clocks plus a margin for clock drift (tested in T1 and T3).
-- Voters can have a **priority**, so the Peacekeeper role prefers nodes close to the writers. This is placement, not regions: the operator sets it.
+- **Lease** (built, doc 16). The Peacekeeper holds a time-limited lease, renewed by the answers of a majority. Once it could have expired, a read waits for a round to a majority. Leases use a clock that goes on in a suspend, plus a margin for clock drift (tested in T1 and T3).
+- (Not built.) Voters can have a **priority**, so the Peacekeeper role prefers nodes close to the writers. This is placement, not regions: the operator sets it.
 
 ## 4. Reads (correction 6)
 
 - A read on the Peacekeeper sees everything confirmed: the engine plus any confirmed buffer entries not yet applied.
-- A read on another node can ask for **fresh** (forwarded to the Peacekeeper, or a read-index check), **at-least-position** (wait until this node has applied the position the session last wrote; read-your-writes), or **bounded-stale** (local, at most N ms behind).
+- (Not built: today every read goes to the Peacekeeper.) A read on another node can ask for **fresh** (forwarded to the Peacekeeper, or a read-index check), **at-least-position** (wait until this node has applied the position the session last wrote; read-your-writes), or **bounded-stale** (local, at most N ms behind).
 - A node that executes statements itself must have applied every CREATE, ALTER, DROP and RENAME that was confirmed anywhere, not only those made through its own port. (Statements run on the Peacekeeper today; where a node uses its own copy of the tables, to type the parameters of a prepared statement, it asks for the index first: `10-mysql-protocol.md`, "Parameters".)
 - **What was read can be taken back as little, or as much, as what was written.** At `default` a read sees what a majority has in memory. If the power of all nodes goes at once, the last of it can be gone, and it may have been read, confirmed or not. At `instant` that must not happen, but today a plain `SELECT` can see a row a moment before a majority has it on disk, and before its writer is told; writes and `SELECT ... FOR UPDATE` wait. (MySQL does the same without its binary log.) `docs/ROADMAP.md`, R10.
-- Each commit returns its position to the session, so read-your-writes works across nodes with no extra setup.
+- (Not built, as reads on other nodes.) Each commit returns its position to the session, so read-your-writes works across nodes with no extra setup.
 
 ## 5. Recovery
 

@@ -1,7 +1,9 @@
 # 17. Sending a SELECT as it is read
 
-Proposal for [R2](ROADMAP.md) at `e9e6f71`. The [current
-limits](10-mysql-protocol.md) still apply. The target is one `mysqldump
+Status: built, since 0.1.1 (`nadb/stream.rs`, `nadb-sql/query/stream.rs`). What
+follows is the proposal for [R2](ROADMAP.md) at `e9e6f71`, kept as the reasons
+for it: "today" and the line numbers are of that commit. The [limits of
+buffered results](10-mysql-protocol.md) hold for all other SELECTs. The target was one `mysqldump
 --quick --single-transaction` of a table larger than 256 MiB while writes
 continue.
 

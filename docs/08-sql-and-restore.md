@@ -43,9 +43,8 @@ table a retry either succeeds or hits a duplicate key on its first row), all
 24 tables identical, and the restarted node caught up to the same count at
 the same log index.
 
-Not loaded yet: energy (1.6 GB) and history (4.6 GB). Every node keeps the
-whole log in memory and the WAL is read whole at start, so these wait for
-log compaction + snapshot transfer (doc 07 stage 2).
+Not loaded in that run: energy (1.6 GB) and history (4.6 GB). They waited for
+log compaction and snapshot transfer, which are built since (doc 07 §6).
 
 What the dev data found (all fixed, each with a test or simulator coverage):
 
@@ -70,15 +69,15 @@ From `mysqldump --no-data` of 9 dev service databases (auth not reached):
 | Feature | Count | Plan |
 |---|---|---|
 | Column types | int 664, varchar 450, float 381, datetime 275, char 246, decimal 210, tinyint 139, enum 114, json 108, timestamp 88, text 74, bigint 55, date, double, smallint, longtext, time, varbinary, mediumblob | All, stage 1 |
-| Primary keys | 119 single, 24 composite, 0 tables without | Required in nadb (a table without one gets a hidden row id) |
+| Primary keys | 119 single, 24 composite, 0 tables without | Not required: a table without one gets a hidden row id |
 | Secondary indexes / unique keys | 382 / 97 (4 descending) | Stage 1 |
-| Foreign keys | 40 (25 ON DELETE CASCADE, 9 SET NULL, 4 RESTRICT, 27 ON UPDATE CASCADE) | Stage 1, always enforced (doc 04: FKs always on) |
+| Foreign keys | 40 (25 ON DELETE CASCADE, 9 SET NULL, 4 RESTRICT, 27 ON UPDATE CASCADE) | Stage 1, enforced unless the connection turns the checks off (doc 10) |
 | AUTO_INCREMENT | 46 | Stage 1, allocated by the Peacekeeper (§4) |
 | DEFAULT CURRENT_TIMESTAMP / ON UPDATE | 133 / 52 | Stage 1, time from the log entry (§4) |
 | Expression defaults `DEFAULT (...)` | 15 | Stage 1 (UUID() etc. made deterministic, §4) |
 | Generated columns | 12 (STORED and VIRTUAL: arithmetic, `IN`, `coalesce`, `crc32`) | Stage 1 |
 | Collations | utf8mb4_unicode_ci 478, utf8mb4_bin 89, utf8mb4_0900_ai_ci 69, utf8mb3_unicode_ci 18 | §5 |
-| Views | 1 (`complete_user_profiles` in profile) | Stage 2 |
+| Views | 1 | Built |
 | Triggers, procedures, functions, events, FULLTEXT, SPATIAL, partitions | 0 | Not needed |
 
 The dump file itself adds: `/*!40101 ... */` conditional comments, `SET`
@@ -129,10 +128,8 @@ Why not statement-based (replicate the SQL, run it everywhere)? MySQL moved
 away from that for good reasons: different binary versions during a rolling
 upgrade could compute different results. Row-based keeps replicas simple.
 
-Stage 1 runs write statements one at a time on the Peacekeeper (still
-thousands per second; the log batches them). Concurrent transactions with
-MVCC and locks (doc 04) come after the restore works. Explicit
-`BEGIN ... COMMIT` is accepted in stage 1 and executed as one batch at `COMMIT`.
+Transactions run side by side, with row locks and MySQL's isolation levels
+(doc 10, "Transactions"); the changes of one become one batch at `COMMIT`.
 
 ## 5. Text comparison (collations)
 
@@ -144,7 +141,10 @@ collations it takes (`crates/nadb-sql/src/collate.rs`; which they are is in doc
 collation's order. That order has a version, and data of another version is
 refused (doc 11 section 7).
 
-## 6. SQL, stage 1
+## 6. SQL
+
+The first three points are the plan of the first stage; much more is built
+since: doc 10.
 
 - **DDL**: `CREATE TABLE` (MySQL syntax in full, unknown options kept as
   text), `DROP TABLE`, `CREATE INDEX`, `ALTER TABLE ADD COLUMN / ADD INDEX`.
@@ -159,8 +159,8 @@ refused (doc 11 section 7).
 - `ORDER BY ... LIMIT` on one table reads a key that is already in that
   order, forwards or backwards, and stops: the primary key, or an index
   whose leading columns are fixed by `=` and whose next columns are the
-  ORDER BY columns (an index entry ends with the primary key). Only number
-  and date columns order this way; ordering by text sorts. Not used with
+  ORDER BY columns (an index entry ends with the primary key), texts too, in
+  the collation of the column. Not used with
   GROUP BY or DISTINCT. Otherwise every match is read, and only the
   best LIMIT + OFFSET rows (at most about twice that) are held.
 - **OR by keys** (`anyof.rs`). If no one key serves the WHERE but one serves
@@ -241,10 +241,12 @@ refused (doc 11 section 7).
 - **CPU budget.** Long queries, their helpers included, run on at most the
   CPUs less one at any moment. A query asks for a slot after reading
   512 rows, all its reads together, so lookups never queue; slots go round in order every few thousand rows and
-  are never held while waiting. (4 CPUs, 12 full scans at once: 3.98 cores
+  are never held while waiting for another thread, nor, from 0.1.4, for the
+  disk. (4 CPUs, 12 full scans at once: 3.98 cores
   before, 2.74 after; one-row reads beside them p95 6.2 → 3.7 ms, writes
-  7.3 → 5.4 ms; the scans take 1.5 times as long.) Not covered: UPDATE and
-  DELETE, which read on the event loop, and work before the 512th row.
+  7.3 → 5.4 ms; the scans take 1.5 times as long.) Not covered: what an
+  UPDATE or DELETE reads on the event loop (one that needs a block from the
+  disk goes on on a thread), and work before the 512th row.
 - **How a join is done** (`join.rs`). Nested loops in the written order are
   the base: every other way must give the same rows, and gives up in favour
   of nested loops when it does not fit, runs out of memory or fails.
@@ -317,9 +319,8 @@ refused (doc 11 section 7).
 A mysqldump `INSERT` holds many rows (typically ~1 MB of SQL). Each becomes
 one change batch = one log entry, so the dump replays at the speed of the
 log plus row encoding. Indexes are written in the same batch as their rows.
-FK checks are on even during load (doc 04): mysqldump's
-`SET FOREIGN_KEY_CHECKS=0` is noted and refused unless the loader is told
-the input is a trusted dump, and then every FK is verified at the end.
+mysqldump's `SET FOREIGN_KEY_CHECKS=0` is followed; rows without their parent
+are counted at the end ("Rows without their parent" below).
 
 What a dump holds beside tables, views and rows is told of, by name, and the
 exit code is 1: triggers, procedures, functions and events (`DELIMITER` is

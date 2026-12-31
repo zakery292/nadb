@@ -14,15 +14,15 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 |---|---|
 | Handshake | protocol 10, `mysql_native_password` advertised, checked against the accounts below; while there are none, anyone may connect |
 | TLS | 1.2 and 1.3, for clients that ask for it; `--tls require` refuses the others (3159), `--tls off` does not offer it (doc 06 §6.5) |
-| COM_QUERY | text result sets; several statements per query (MULTI_STATEMENTS) |
+| COM_QUERY | text result sets; several statements per query, also for a client that did not ask for them (MULTI_STATEMENTS; MySQL: 1064) |
 | Prepared statements | COM_STMT_PREPARE / EXECUTE / CLOSE / RESET / SEND_LONG_DATA; parameters have types as in MySQL ("Parameters" below) and are bound into the text as literals of them, rows answer in the binary format |
 | COM_PING, COM_INIT_DB, COM_QUIT, COM_RESET_CONNECTION | yes |
 | COM_CHANGE_USER | refused |
 | Errors | MySQL codes and SQLSTATEs for the cases drivers branch on: 1062 duplicate key, 1146 no table, 1054 no column, 1048 NOT NULL, 1064 syntax, 1235 not supported |
 | FOUND_ROWS | honoured: UPDATE reports rows matched when the client asks |
-| Session | `USE`, `SET` (assignments read token by token: `autocommit`, `foreign_key_checks`, `sql_mode`, `time_zone` and `transaction_read_only` are kept per connection, see "Settings of a connection"; all others are accepted and ignored), `LAST_INSERT_ID()`, `DATABASE()`, `@@variables` answered on the connection (those five with its own values) |
+| Session | `USE`, `SET` (assignments read token by token: `autocommit`, `foreign_key_checks`, `sql_mode`, `time_zone`, `transaction_read_only` and more are kept per connection, some are refused: see "Settings of a connection"; all others are accepted and ignored), `LAST_INSERT_ID()`, `DATABASE()`, `@@variables` answered on the connection (those with an effect with its own values) |
 | Transactions | real: see below. `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO [SAVEPOINT]`, `RELEASE SAVEPOINT`, `SET autocommit = 0/1`; `READ ONLY` (1792 for a write) |
-| Subqueries | `(SELECT ...)` as a value (one column, at most one row: 1242/1241 otherwise), `EXISTS (SELECT ...)`, `x [NOT] IN (SELECT ...)`, in SELECT, WHERE, HAVING, ORDER BY, UPDATE and DELETE. Correlated: a column the subquery's own tables do not have comes from the outer row. One that reads no outer column runs once per statement (with RAND() or the like in it, for each row; a derived table in it is made once, where MySQL may draw its RAND() again), and `IN`, `NOT IN`, rows and `op ANY / ALL` are looked up in its answer, not compared row by row. One that reads the outer row only as `column = outer column` of the same type, with no index on that column, reads its table once. Privileges are checked on every table a statement reads, subqueries included. Not yet: correlation across two levels |
+| Subqueries | `(SELECT ...)` as a value (one column, at most one row: 1242/1241 otherwise), `EXISTS (SELECT ...)`, `x [NOT] IN (SELECT ...)`, in SELECT, WHERE, HAVING, ORDER BY, UPDATE and DELETE. Correlated: a column the subquery's own tables do not have comes from the outer row. One that reads no outer column runs once per statement (with RAND() or the like in it, for each row; a derived table in it is made once, where MySQL may draw its RAND() again), and `IN`, `NOT IN`, rows and `op ANY / ALL` are looked up in its answer, not compared row by row. One that reads the outer row only as `column = outer column` of the same type, with no index on that column, reads its table once. Also across several levels. Privileges are checked on every table a statement reads, subqueries included |
 | Derived tables | `FROM (SELECT ...) [AS] name`, also in JOIN and nested (ORMs write one for an include with a limit). Run once per statement and held in memory (charged to the result pool); no outer columns inside without LATERAL; duplicate names 1060, no alias 1064 |
 | Rows | `(a, b) = (1, 2)`, `<`, `<=>`, `ROW(a, b)`, nested; `(a, b) IN ((1, 2), (3, 4))`; a row of a subquery, `(a, b) IN (SELECT ...)`. Read as the comparisons of their columns, so types, collations and indexes are as for single values. Another number of columns: 1241 |
 | `ANY`, `ALL`, `SOME` | With every comparison, and with rows for `= ANY` and `<> ALL` (as MySQL). No rows: `ALL` is true, `ANY` false; a NULL that would decide makes the answer NULL |
@@ -30,7 +30,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `database.table.column` | In every clause of a SELECT, INSERT, REPLACE, UPDATE, DELETE and CREATE VIEW, and `database.table.*`; the names of a database and a table match exactly (1054 otherwise). Two tables of one name in two databases can stand in one FROM: `t.c` is then the one that has the column, 1052 if both have it, and after USING or NATURAL the last one, as in MySQL. In CHECK, generated columns and defaults what stands before a column is not looked at (as MySQL). Not in `SHOW ... WHERE` (1235) |
 | `USING`, `NATURAL` | `NATURAL [LEFT \| RIGHT] JOIN`; `SELECT *` gives each shared column once, first |
 | `LATERAL` | A derived table that names columns of the tables before it. Run once for each different set of values they have, and held with them as the key: many different values mean many runs. In a `LEFT JOIN` too. `EXPLAIN` of one that names such columns is refused (1235), and one inside brackets that names a table outside them |
-| Index hints | `USE`, `FORCE`, `IGNORE INDEX \| KEY [FOR JOIN \| ORDER BY \| GROUP BY]` are checked (1176, 1221) and constrain key choice for reads, joins, UPDATE and DELETE; `PRIMARY` can be named. `EXPLAIN` shows the chosen key. Known differences: `FORCE INDEX FOR ORDER BY` without LIMIT, or with WHERE on another column; `FOR GROUP BY` with `COUNT(*)`; `USE INDEX ()` beside `USE INDEX (k)` (MySQL lets the empty list win); `FOR JOIN` / `FOR GROUP BY` with MIN per group. |
+| Index hints | `USE`, `FORCE`, `IGNORE INDEX \| KEY [FOR JOIN \| ORDER BY \| GROUP BY]` are checked (1176, 1221) and, from 0.1.4, constrain key choice for reads, joins, UPDATE and DELETE (0.1.3 only checks them); `PRIMARY` can be named. `EXPLAIN` shows the chosen key. Known differences: `FORCE INDEX FOR ORDER BY` without LIMIT, or with WHERE on another column; `FOR GROUP BY` with `COUNT(*)`; `USE INDEX ()` beside `USE INDEX (k)` (MySQL lets the empty list win); `FOR JOIN` / `FOR GROUP BY` with MIN per group. |
 | `TABLE`, `VALUES` | `TABLE t`, `VALUES ROW(...), ...` wherever a query may stand, with `ORDER BY` and `LIMIT`. As MySQL 8.0.45, a `VALUES` statement by itself ignores its `ORDER BY` |
 | `INSERT ... SET` | Also `REPLACE`, `ON DUPLICATE KEY UPDATE`, and values that name columns set before |
 | `ON DUPLICATE KEY UPDATE` | Its values see the table and, in `INSERT ... SELECT`, the tables of the SELECT (a name both have: 1052; none after GROUP BY, an aggregate or UNION: 1054), the row's alias (`AS new`, `AS new(a, b)`), subqueries over all of them, and `database.table.column`. Names are checked also if no row is there twice |
@@ -53,12 +53,12 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | A date or time where a number is wanted | `d & 255`, `STDDEV(d)`, `BIT_OR(tm)`, `SIN(d)`, `WHERE tm`, `SUM(tm) OVER ()`, `LEFT(s, tm)`: the number is 20240101, 100000 or 20240101101112.678, as in MySQL, by the type of the expression; a text `'2024-01-01'` stays 2024. Where nadb and MySQL still differ: receipts `date-beside-a-number` and `year-zero-as-text` (ours), `minus-a-datetime`, `date-or-datetime-in-a-sum`, `base-of-a-constant-date` (MySQL's). |
 | Storing dates | Every form MySQL reads (`'2026/1/5'`, `20260105`, an offset); what a column cannot hold of a second rounds; a text that is no date or time is refused (1292). `'2026-00-00'` is kept, for old dumps |
 | Writing through views | As MySQL: UPDATE, DELETE and INSERT through a view of one table (or of a view of one), the view's columns its table's, its WHERE added; an UPDATE through a view of a join changes one of its tables (1393), never a DELETE (1395) or an INSERT without columns (1394). Not through a view with DISTINCT, GROUP BY, an aggregate, a window, LIMIT, UNION, a derived table, ALGORITHM=TEMPTABLE or a subquery of its own tables (1288, 1471); a column that is an expression is 1348. `WITH [CASCADED / LOCAL] CHECK OPTION` keeps every row written inside the view (1369), LOCAL its own WHERE, CASCADED those of the views under it too; on a view no row can be written through 1368. The write takes its right on what is under the view, for the definer (SQL SECURITY INVOKER: for who asks), 1356 without it. Not yet: CHECK OPTION on a view of a join, a view of a join of views, `INSERT ... AS alias` through a view. `SHOW CREATE VIEW` gives the SELECT as written |
-| Temporary tables | `CREATE TEMPORARY TABLE` (also `AS SELECT`, `LIKE`, `IF NOT EXISTS`), `DROP [TEMPORARY] TABLE`, `TRUNCATE`, every read and write: of the connection that made it, hiding a table or view of its name there; not in SHOW TABLES or information_schema, no foreign key from or to it (1215, 1824), no view of it (1352), no implicit commit; gone when the connection ends. `ALTER TABLE` of one (in one step, however many rows; `RENAME TO` alone in its ALTER). Made and dropped at once also inside a transaction: ROLLBACK takes back its rows, not the table. The views of the connection go on reading the table it hides. It is on every data node, so it outlives a failover; a backup leaves it out. Making one takes CREATE TEMPORARY TABLES on the database; after that it needs no right (Grants). Differences: it can be joined with itself (MySQL's 1137 refuses) |
-| Character sets | A column holds what its set holds: ascii 7-bit, latin1 as MySQL's (Windows-1252), utf8mb3 and ucs2 no characters past U+FFFF, utf8mb4 everything; other sets everything. A text it cannot hold is refused (1366, `Incorrect string value: '\xC3\xA9' for column 'v' at row n`) by INSERT, UPDATE, a generated column and ALTER, in every sql_mode (MySQL stores `?` with a warning under IGNORE or without strict mode). `CONVERT(x USING cs)` and `CAST(x AS CHAR CHARACTER SET cs)` give `?` for those characters. Inside, text is UTF-8 whatever the set; `HEX`, `LENGTH`, `MD5` and others that ask for the bytes get those of the set. `N'x'`, `_utf8mb3'x'`, `_latin1'x'` and the like are of their set and its collation (see "Collations"); `_ucs2'x'` and `_utf16'x'` are 1235. `CONVERT TO CHARACTER SET binary` makes byte columns (latin1 text its latin1 bytes); ENUM and SET then stay text (MySQL: bytes). A foreign key's columns must go together (3780): integers of one size and sign, texts of one set and collation (two collations that compare alike, as two `_ci` of one set, are taken), at CREATE and ALTER with checks on; tables made before keep working |
+| Temporary tables | `CREATE TEMPORARY TABLE` (also `AS SELECT`, `LIKE`, `IF NOT EXISTS`), `DROP [TEMPORARY] TABLE`, `TRUNCATE`, every read and write: of the connection that made it, hiding a table or view of its name there; not in SHOW TABLES or information_schema, no foreign key from or to it (1105, MySQL 1215; 1824), no view of it (1352), no implicit commit; gone when the connection ends. `ALTER TABLE` of one (in one step, however many rows; `RENAME TO` alone in its ALTER). Made and dropped at once also inside a transaction: ROLLBACK takes back its rows, not the table. The views of the connection go on reading the table it hides. It is on every data node, so it outlives a failover; a backup leaves it out. Making one takes CREATE TEMPORARY TABLES on the database; after that it needs no right (Grants). Differences: it can be joined with itself (MySQL's 1137 refuses) |
+| Character sets | A column holds what its set holds: ascii 7-bit, latin1 as MySQL's (Windows-1252), utf8mb3 and ucs2 no characters past U+FFFF, utf8mb4 everything; other sets everything. A text it cannot hold is refused (1366, `Incorrect string value: '\xC3\xA9' for column 'v' at row n`) by INSERT, UPDATE and a generated column; under IGNORE or without strict mode it is stored with `?` and a warning, as in MySQL. ALTER refuses it in every sql_mode (MySQL: `?` without strict mode). `CONVERT(x USING cs)` and `CAST(x AS CHAR CHARACTER SET cs)` give `?` for those characters. Inside, text is UTF-8 whatever the set; `HEX`, `LENGTH`, `MD5` and others that ask for the bytes get those of the set. `N'x'`, `_utf8mb3'x'`, `_latin1'x'` and the like are of their set and its collation (see "Collations"); `_ucs2'x'` and `_utf16'x'` are 1235. `CONVERT TO CHARACTER SET binary` makes byte columns (latin1 text its latin1 bytes); ENUM and SET then stay text (MySQL: bytes). A foreign key's columns must go together (3780): integers of one size and sign, texts of one set and collation (two collations that compare alike, as two `_ci` of one set, are taken), at CREATE and ALTER with checks on; tables made before keep working |
 | `CHAR(n)` | Keeps no spaces at the end of a value: gone on write (also from too long a text, without a word), in keys, comparisons, `LENGTH` and `CONCAT`; the members of an ENUM and a SET the same. What it is compared with keeps its own: `c = 'a '` finds nothing in a `_0900_` collation (NO PAD) and 'a' in the others. A VARCHAR or TEXT keeps its spaces; those too many are cut with note 1265 (ALTER: error 1265). `BINARY(n)` keeps its zero bytes. `sql_mode` PAD_CHAR_TO_FULL_LENGTH is refused. Rows written before nadb did this: see below |
 | `YEAR` | 1 to 69 are 2001 to 2069, 70 to 99 are 1970 to 1999, `'0'` is 2000, 0 and `'0000'` are 0; a constant beside a YEAR column is read the same way (`y = 5` finds 2005), not one of a list of numbers |
 | Too large | Whole numbers past 64 bits, and decimals past 81 digits (nine groups of nine, as MySQL reckons; a column has up to 65, 30 of them behind the point), are error 1690, never a wrong number. Where MySQL puts an answer into a type without room for it (`MAX(a * b)`, a `UNION` of `DECIMAL(65,0)` and `DECIMAL(65,30)`) it gives that type's largest number, nadb the answer |
-| Decimals | Exact, with MySQL's digits: `AVG(int)` has 4, `/` adds 4, `(1/3)*3` is 1.0000. A text in a sum is the number it starts with |
+| Decimals | Exact, with the digits of MySQL 8.0: `AVG(int)` has 4, `/` adds 4, `(1/3)*3` is 1.0000 (MySQL 9.7.4 rounds the quotient first: 0.9999). A text in a sum is the number it starts with |
 | Sums of DOUBLEs | `SUM` and `AVG` of DOUBLE values are added without the rounding of each addition; MySQL adds one by one. The answers differ, and not only in the last digit: 1e16, 1, -1e16 add up to 1, in MySQL to 0, and `SUM(f) = 0.6e0` can be true here and false there. A known fault ([receipt](../compat/receipts/steps.md#sum-of-doubles)). DECIMAL sums are MySQL's to the digit, a GROUP BY that MySQL runs through a temporary table included (its running sum is held at the argument's digits) |
 | Column flags | A result's column definitions (text protocol, prepared EXECUTE) carry MySQL's flags: of a table's column, also through an alias, a view or a derived table, its keys (PRI_KEY, UNIQUE_KEY, MULTIPLE_KEY, PART_KEY), AUTO_INCREMENT, NO_DEFAULT_VALUE, TIMESTAMP and ON_UPDATE_NOW and its type's; of a computed one NOT_NULL as MySQL works it out and BINARY for numbers and dates; never NUM_FLAG, as MySQL. A derived table MySQL works out first (LIMIT, GROUP BY, DISTINCT, UNION) and a query with a window function lose the key flags, as there. The PREPARE answer sends no columns (they come with each EXECUTE) |
 | Order of a joined UPDATE | `UPDATE a JOIN b ... SET a.x = b.v, b.v = ...` where several rows of a join one row of b: which rows read the new value turns on the order of the tables, in MySQL on its plan too. MySQL promises no order; do not write one statement that needs it ([receipt](../compat/receipts/steps.md#joined-update-reads-own-write)) |
@@ -70,7 +70,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `GREATEST`, `LEAST` | Numbers, texts and dates; texts by the collation of the columns among them, bytes next to bytes |
 | COUNT(*) | `SELECT COUNT(*) FROM t` with no WHERE / JOIN / GROUP BY walks the narrowest index's keys and reads no rows (2.55 M rows: 0.95 s, against 4.2 s reading rows) |
 | Foreign keys | enforced (doc 04): 1452 for a child without its parent, 1451 for a parent with children under RESTRICT / NO ACTION; CASCADE and SET NULL on delete and update, 15 levels deep. `SET FOREIGN_KEY_CHECKS = 0` turns checks off for the connection, as in MySQL; restore loads that way, as dumps do |
-| information_schema | `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS` made from the catalog per query (`crates/nadb-sql/src/infoschema.rs`); `KEYWORDS` (MySQL's 751 words), `PLUGINS` (nadb's own two rows), `USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`, `TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES` (what the account may see); `VIEWS`, `TRIGGERS`, `ROUTINES` empty |
+| information_schema | `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS` made from the catalog per query (`crates/nadb-sql/src/infoschema.rs`); `KEYWORDS` (MySQL's 751 words), `PLUGINS` (nadb's own two rows), `USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`, `TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES` (what the account may see); `VIEWS`; `TRIGGERS`, `ROUTINES` empty |
 
 ## Transactions
 
@@ -266,7 +266,7 @@ a login is for, and when a connection ends with it: docs/06, 2.1.
 [WITH GRANT OPTION]`, `REVOKE priv [(col, ...)], ... ON level FROM acct`,
 `REVOKE ALL PRIVILEGES, GRANT OPTION FROM acct`, `SHOW GRANTS [FOR acct [USING
 role, ...]]`. Privileges checked: SELECT, INSERT, UPDATE, DELETE, CREATE, DROP,
-ALTER, INDEX, REFERENCES, TRIGGER (triggers themselves are still refused: doc
+ALTER, INDEX, REFERENCES, TRIGGER (from 0.1.4; triggers themselves are still refused: doc
 14), CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
 `ALL [PRIVILEGES]` is all but GRANT OPTION. SELECT, INSERT, UPDATE and REFERENCES can be given on
 columns. Rows of `nadb_system.grants` (db and tbl `*` = every) and
@@ -686,10 +686,12 @@ it is the default: nadb would forget it.
   for `COUNT(DISTINCT IF(n > 0, UUID(), NULL))` (P316).
 - **sql_mode.** Honoured: `NO_AUTO_VALUE_ON_ZERO`, and with a STRICT mode
   `NO_ZERO_DATE`, `NO_ZERO_IN_DATE` (1292) and `ERROR_FOR_DIVISION_BY_ZERO`
-  (1365, 3020 for a logarithm, in a write). `ONLY_FULL_GROUP_BY`,
+  (1365, 3020 for a logarithm, in a write), and `ONLY_FULL_GROUP_BY` (above).
   `NO_ENGINE_SUBSTITUTION`, `NO_DIR_IN_CREATE` and `IGNORE_SPACE` are taken
-  without effect. Without STRICT nadb stays strict: a value that does not fit is
-  refused where MySQL cuts it and warns. `ANSI`, `ANSI_QUOTES`,
+  without effect. Without a strict mode INSERT and UPDATE cut or change a value
+  that does not fit and warn, as in MySQL. ALTER stays strict: a text too long for
+  its new type is 1265 and NULL in a column made NOT NULL 1138, where MySQL
+  changes them. `ANSI`, `ANSI_QUOTES`,
   `PIPES_AS_CONCAT` and `REAL_AS_FLOAT` are followed (`ansi.rs` writes the
   statement as nadb reads it); refused in them: `||` in a CREATE or ALTER, and
   SHOW CREATE with ANSI_QUOTES. (There a computed column without `AS` is headed
@@ -746,9 +748,9 @@ it is the default: nadb would forget it.
 - `last_insert_id`, `auto_increment_increment`, `auto_increment_offset` and
   `sql_auto_is_null` are refused (1235) unless set to their default, and so is
   SET NAMES of another character set than UTF-8. Others are passed over.
-- `TIMEDIFF` of a DATETIME and the number 0 is NULL (MySQL: 838:59:59), and
-  `ADDTIME(t, (SELECT d))` reads the date as a text (MySQL: its day of the month
-  in days, as for a column).
+- `ADDTIME(t, d)` with a DATE column adds its day of the month in days, and
+  `ADDTIME(t, (SELECT d))` reads the date as a text; MySQL 9.7.4 adds nothing in
+  both.
 - `nadb restore` loads as a dump asks by its own SETs: with those of mysqldump ids of 0 and
   zero dates stay ([doc 08](08-sql-and-restore.md)).
 
@@ -1145,14 +1147,9 @@ Other than MySQL:
 - CHAR: a foreign key between a CHAR and a VARCHAR
   compares the two values; MySQL finds no parent for some that are equal, and
   finds one for `'b'` in `'b '`.
-- An aggregate in the list, HAVING or ORDER BY of a subquery that names only
-  columns of the query around it, `SELECT (SELECT SUM(t.a) FROM u) FROM t`, is
-  refused (1235): MySQL makes it an aggregate of that outer query. Not seen when
-  the column is one more subquery further in, `MAX((SELECT t.a))`: that is worked
-  out in the subquery.
 - YEAR: a user variable, a subquery or a date beside a YEAR column: `y = @v`
-  is read as a constant (MySQL: as it is), `y = (SELECT 5)` and `y = DATE'2005-01-01'`
-  are not (MySQL: as 2005). A date or bytes (x'41') stored into a YEAR are refused.
+  is read as a constant (MySQL: as it is), `y = (SELECT 5)` is not (MySQL: as
+  2005). A date stored into a YEAR is refused (1235) in strict mode.
 - `CHARSET`, `COLLATION` and `COERCIBILITY` of what nadb can't place (a few
   functions, a variable that holds a
   number) are 1235. `DEFAULT(column)` of a column of a view or derived table, in a
@@ -1200,7 +1197,8 @@ Other than MySQL:
   `STATEMENT_DIGEST` and `_TEXT`, `VALIDATE_PASSWORD_STRENGTH`,
   `ROLES_GRAPHML`, `PS_THREAD_ID`, `PS_CURRENT_THREAD_ID`, everything about GTIDs and replication, everything
   spatial. So are `BIT_AND`, `BIT_OR` and `BIT_XOR` of a binary string that is
-  worked out (a column of one is fine) or as window functions. A name
+  worked out by a function such as `UNHEX` (a column of one is fine; `CONCAT` of one
+  is wrongly answered as a number) or as window functions. A name
   MySQL does not know either is 1305.
 - `ANY_VALUE` in the total row of a `WITH ROLLUP` is of the first row (MySQL: the
   last). `BIT_COUNT(-1e30)` is cut to 64 bits (MySQL: 1690).
@@ -1264,16 +1262,15 @@ Other than MySQL:
 - `ANY` and `ALL` of a window function (`ROW_NUMBER() OVER () > ALL (...)`)
   and a function that gives another value each time, such as `RAND()`, in a
   comparison of rows are refused (1235).
-- `x IN (SELECT ... LIMIT n)` is answered (MySQL: 1235), and so is a
-  `(VALUES ... LIMIT 1)` as a value. `VALUES ... INTO @a` is refused.
-- `(NULL, 2) <=> (SELECT x, y ...)` is true where the subquery's row is the
-  same; MySQL says so only for rows written out.
-- Signs (`_`, `%`, `|`) sort by their code, not as `utf8mb4_0900_ai_ci` has it.
+- `VALUES ... INTO @a` is refused.
 - A variable read in arithmetic keeps its own digits (`@n + 1` is `4.00`;
   MySQL pads to 30), and one set to a NULL of a number is a text.
 - Whole features that are missing: `ROADMAP.md` M2 and M3.
-- Result sets are built in memory (refused past 5 M rows) and travel as JSON
-  between the Peacekeeper and the protocol thread.
+- A plain SELECT of one table (no grouping, DISTINCT, join, subquery, view, window
+  or lock; ORDER BY only if a key has that order) is sent as it is read
+  ([doc 17](17-streaming-select.md)). Every other result is built in memory
+  (refused past 5 M rows) and travels as JSON between the Peacekeeper and the
+  protocol thread.
 
 ## Statements by name, and SHOW with a filter
 
