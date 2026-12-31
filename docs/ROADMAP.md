@@ -165,7 +165,7 @@ is refused with a clear error, never answered wrongly.
 | ✅ A4 | Row policies (`CREATE POLICY`, `ENABLE ROW SECURITY`) and signed tokens per statement, transaction or session, on the MySQL port; `/api/rows` and `/api/count` are held to them too (no app token over HTTP yet) | 06, 10 |
 | ✅ A6 | `/metrics` for Prometheus on every node, and a Grafana dashboard (`monitoring/`). The node that leads says when new data has only one copy, there, in the log and in `nadb status` | 06 |
 | ✅ A7 | Why was a node slow: disk waits, the main loop's turns, elections and leads in `/metrics`, a row for them in the dashboard; slow statements in the log by their shape, never a value (`--slow-ms`); `GET /api/statements`, the shapes that read most (`monitoring/README.md`) | 06 |
-| ✅ A5 | The console manages access: accounts, roles, grants, policies, and which node has a key and TLS | 06 |
+| ✅ A5 | The console shows which nodes have a key and TLS. It requires a fresh code to change accounts, roles, grants and policies, displays hidden characters in names and reports partially completed changes | 06 |
 
 ## R — Survive real life
 

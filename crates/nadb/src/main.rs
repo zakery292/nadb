@@ -31,6 +31,7 @@
 //!   nadb log compare                         how far every node's log goes, and who has the rows
 //!   nadb log cut --dir DIR --drop FROM..TO   a stopped node gives up entries that nobody has any more (docs/02-write-path.md, 5)
 //!   nadb wait   --config FILE [--secs N] [--write]   until all nodes answer and one leads
+//!   nadb login reset|block|allow NAME[@HOST] [--config FILE]    web login, as root on this node
 //!   nadb account new --user NAME --password-stdin --config FILE   the first account, on a node's own machine
 //!   nadb key new FILE                        a new cluster key
 //!   nadb version
@@ -63,6 +64,7 @@ mod link;
 mod links;
 mod tls;
 mod login;
+mod factor;
 mod logtool;
 mod server;
 mod steps;
@@ -167,6 +169,9 @@ fn real_main() {
     if args.first().is_some_and(|a| a == "--upgrade") {
         args[0] = "upgrade".into();
     }
+    if args.first().is_some_and(|a| a == "login") && !args.iter().any(|a| a == "--config") {
+        args.extend(["--config".into(), "/etc/nadb/nadb.conf".into()]);
+    }
     // (Those read the file themselves.)
     if args.first().is_none_or(|a| !matches!(a.as_str(), "install" | "account")) {
         conf::into_args(&mut args).unwrap_or_else(|e| die(&e));
@@ -194,6 +199,7 @@ fn real_main() {
             Some("log") => &["--config", "--cluster", "--key-file", "--tls", "--dir", "--drop"],
             Some("go-on") => &["--config", "--cluster", "--key-file", "--tls", "--give-up-node", "--code"],
             Some("wait") => &["--config", "--cluster", "--key-file", "--tls", "--secs", "--write", "--json"],
+            Some("login") => &["--config", "--cluster", "--key-file", "--tls"],
             Some("account") => &["--config", "--user", "--password-stdin", "--json"],
             Some("uninstall") => &["--data", "--undo", "--yes", "--dry-run", "--json"],
             Some("serve") => &["--new-cluster", "--config", "--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--slow-ms", "--http", "--ui", "--mysql"],
@@ -313,6 +319,10 @@ fn real_main() {
         Some("wait") => {
             let secs = get("--secs").map_or(60, |n| n.parse().unwrap_or_else(|_| die("--secs takes a number")));
             say(reach::wait(&cluster(), secs, flag("--write")), flag("--json"));
+        }
+        Some("login") => {
+            let [action, name] = positional[..] else { die("usage: nadb login reset|block|allow NAME[@HOST] [--config FILE]") };
+            login::manage(cluster(), action, name).unwrap_or_else(|e| die(e));
         }
         Some("account") => {
             if positional.iter().map(|p| p.as_str()).collect::<Vec<_>>() != ["new"] || !flag("--password-stdin") {

@@ -1,13 +1,33 @@
 // Small helpers shared by every panel. No dependencies.
 import { refused, tokenFor } from './login.js';
 
+// Display only. Keep values, identifiers and the bytes to be approved
+// unchanged. A direction override or a line separator must never rearrange
+// a name or make part of a statement look like a separate instruction.
+export function visible(value) {
+  const text = String(value);
+  const escaped = text.replace(/[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\u2800]|[^\S ]/gu,
+    c => '\\u{' + c.codePointAt(0).toString(16).toUpperCase() + '}');
+  return text === escaped ? text : escaped + ' [Warning, hidden characters shown as escapes]';
+}
+
 /** Create an element. `props` may hold class, text, attrs (object), on (object of listeners). */
 export function el(tag, props = {}, ...children) {
+  return element(String, tag, props, children);
+}
+
+// Access panels and dialogs include names in labels, prose and SQL.
+// Other panels opt in for names only, leaving formatted data intact.
+export function accessElement(tag, props = {}, ...children) {
+  return element(visible, tag, props, children);
+}
+
+function element(display, tag, props, children) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(props)) {
     if (v == null || v === false) continue;
     if (k === 'class') e.className = v;
-    else if (k === 'text') e.textContent = v;
+    else if (k === 'text') e.textContent = display(v);
     else if (k === 'attrs') for (const [a, av] of Object.entries(v)) { if (av != null && av !== false) e.setAttribute(a, av === true ? '' : av); }
     else if (k === 'on') for (const [ev, fn] of Object.entries(v)) e.addEventListener(ev, fn);
     else if (k === 'dataset') Object.assign(e.dataset, v);
@@ -16,7 +36,7 @@ export function el(tag, props = {}, ...children) {
   }
   for (const c of children.flat(Infinity)) {
     if (c == null || c === false) continue;
-    e.append(c instanceof Node ? c : document.createTextNode(String(c)));
+    e.append(c instanceof Node ? c : document.createTextNode(display(c)));
   }
   return e;
 }

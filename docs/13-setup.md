@@ -196,6 +196,8 @@ folder and nowhere else, and gets at most 80% of the machine's memory
   lost in those 30 s, writes stop for up to 30 s and an election. From then on
   every node keeps its promise on disk, and a later restart waits only its own
   election timeout.
+  Until the last 0.1.4 node is upgraded, its console still allows account
+  changes without a fresh code for accounts without an authenticator.
   While the versions are mixed, run no migrations and rely on no `GET_LOCK`:
   a new Peacekeeper with older voters refuses named locks (without a lease
   none can be given safely, docs/10), and an older Peacekeeper gives them as
@@ -303,6 +305,10 @@ for damage. Then there are two ways:
 
 Going back by hand later, when the new version has run for a while, is safe only if both say the same
 format, and only while no table was made or changed with something that the older version does not know.
+Before going back to 0.1.4, plan for accounts with an authenticator or web block.
+Older nodes refuse those accounts on **both** ports. Keep an independent operator
+account or use the newer program to remove the restrictions locally first.
+Removing a restriction permits password-only web access.
 
 **From the `.deb`:** the command sees that the program belongs to the package, fetches the `.deb` of the new
 version, checks it the same way and gives it to `dpkg -i`; `--file` takes the `.deb` then. If it goes back, the

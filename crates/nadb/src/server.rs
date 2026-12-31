@@ -358,6 +358,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     }
 
     // Event loop.
+    let mut web = crate::factor::Gate::default();
     let mut pending: BTreeMap<u64, crate::answer::Reply> = BTreeMap::new();
     let mut next_req: u64 = 1;
     #[allow(clippy::type_complexity)]
@@ -489,6 +490,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                             None => Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e))),
                         };
                         let accounts = b.touches_accounts();
+                        if accounts {
+                            crate::factor::audit_changes(&b, catalog.as_ref());
+                        }
                         let moved = b.moved_tables();
                         if b.touches_catalog() {
                             if b.only_accounts() {
@@ -888,6 +892,22 @@ pub fn serve(opts: ServeOpts) -> ! {
                             next_req += 1;
                             pending.insert(req, reply);
                             outs = node.step(now(), Input::Write { req, payload, level });
+                        }
+                    }
+                    Cmd::Web(op) => {
+                        if terms.last != Some(node.term()) || !node.is_leader() {
+                            let _ = reply.send(not_leader_json(&node, &client_addr));
+                        } else {
+                            match web.request(&op, &node, &store) {
+                                Err(answer) => { let _ = reply.send(answer); }
+                                Ok(payload) => {
+                                    let req = next_req;
+                                    next_req += 1;
+                                    pending.insert(req, reply);
+                                    outs = node.step(now(), Input::Write { req, payload, level: Durability::Instant });
+                                    web.proposed(&node);
+                                }
+                            }
                         }
                     }
                     Cmd::Barrier => {
@@ -2371,13 +2391,18 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     Ok(true) => {
                         nadb_sql::acl::mark(&mut r.batch, &cat.acl);
+                        let protected = crate::factor::protect(&mut r.batch, cat);
                         let payload = r.batch.encode();
                         if payload.len() > crate::codec::MAX_ENTRY {
                             answer(&r.reply, entry_too_large(payload.len()), &mut deferred, &mut proving);
                         } else {
                             let req = next_req;
                             next_req += 1;
-                            outs.extend(node.step(now(), Input::Write { req, payload, level: opts.durability }));
+                            let level = if protected { Durability::Instant } else { opts.durability };
+                            outs.extend(node.step(now(), Input::Write { req, payload, level }));
+                            if protected {
+                                web.proposed(&node);
+                            }
                             let mut ok = outcome_json(&r.out, Some(node.last_index()));
                             // (The backup may have been taken during an ALTER: it goes on.)
                             if matches!(&r.stmt, Stmt::Load(l) if l.step == nadb_sql::load::Step::End) {
@@ -3995,6 +4020,7 @@ struct Held {
 }
 
 enum Cmd {
+    Web(String),
     Write { op: kv::Op, level: Durability },
     Barrier,
     Get { key: String, at: Option<u64> },
@@ -4035,6 +4061,7 @@ fn parse_command(line: &str) -> Cmd {
                 _ => Cmd::Bad("usage: PUT <fast|default|instant> <key> <value>".into()),
             }
         }
+        "WEBLOGIN" => Cmd::Web(line.trim().get(8..).unwrap_or("").into()),
         "BARRIER" => Cmd::Barrier,
         "DEL" => match (level(it.next()), it.next()) {
             (Ok(level), Some(k)) => Cmd::Write { op: kv::Op::Del(k.into()), level },

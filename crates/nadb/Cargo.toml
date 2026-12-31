@@ -11,6 +11,8 @@ nadb-store = { path = "../nadb-store" }
 nadb-sql = { path = "../nadb-sql" }
 # HMAC, HKDF and random bytes for the cluster key, signatures of tokens; rustls uses it too.
 ring = "0.17"
+data-encoding = "2"
+qrcode = { version = "0.14.1", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Makes a node's own certificate.
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

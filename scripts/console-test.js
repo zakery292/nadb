@@ -79,7 +79,10 @@ async function browser() {
   const b = await browser();
   const sent = new Set();
   b.on['Network.requestWillBeSentExtraInfo'] = ({ headers }) => { if (headers.Authorization || headers.authorization) sent.add(headers.Host || headers[':authority']); };
-  const login = async () => { await b.ev("(()=>{document.getElementById('login-user').value='root';document.getElementById('login-password').value='root-pw';document.querySelector('.login form').requestSubmit()})()"); await sleep(5000); };
+  let recovery = [];
+  const login = async () => {
+    if (recovery.length) await b.ev("document.getElementById('login-code').value=" + JSON.stringify(recovery.shift()));
+    await b.ev("(()=>{document.getElementById('login-user').value='root';document.getElementById('login-password').value='root-pw';document.querySelector('.login form').requestSubmit()})()"); await sleep(5000); };
   const stolen = () => got.filter((g) => g.token);
   const me = `127.0.0.1:${HTTP[0]}`, other = `127.0.0.1:${HTTP[1]}`, link = `https://${me}/?nodes=${other},127.0.0.1:${THIEF},a.localhost:${HTTP[1]}`;
 
@@ -119,23 +122,48 @@ async function browser() {
   step('changing accounts on the Access page');
   got.length = 0; sent.clear();
   const posts = [];
-  b.on['Network.requestWillBeSent'] = ({ request: r }) => { if (r.method === 'POST') posts.push(r); };
+
   const click = async (t, ms = 500) => { const y = await b.ev(`(()=>{const x=[...(document.querySelector('dialog')||document).querySelectorAll('button')].filter((x)=>x.textContent.startsWith(${JSON.stringify(t)})&&x.offsetParent).pop();if(!x)return false;x.click();return true})()`); await sleep(ms); return y; };
   const fill = (label, v) => b.ev(`(()=>{const l=[...document.querySelectorAll('dialog label')].find((x)=>x.textContent.startsWith(${JSON.stringify(label)}));const i=document.getElementById(l.htmlFor);i.value=${JSON.stringify(v)};i.dispatchEvent(new Event('input',{bubbles:true}))})()`);
   const shown = () => b.ev("document.querySelector('dialog pre.sql')?.textContent");
   await b.go(`${link}#/access/accounts`, 5000);
+  ok('without an authenticator there is no account change button', !(await b.text()).includes('New account') && (await b.text()).includes('set up an authenticator'));
+  const otp = require('./console-otp');
+  await b.go(link + '#/access/me');
+  await click('Set up authenticator');
+  await fill('Enter your password', 'root-pw');
+  await click('Continue', 1500);
+  const seed = await b.ev("document.querySelector('dialog code').textContent");
+  if (Date.now() % 30000 > 25000) await sleep(5100);
+  await fill('Code from the app', otp(seed, Math.floor(Date.now() / 30000) - 1));
+  await click('Turn on codes', 2500);
+  recovery = await b.ev("[...document.querySelectorAll('dialog li code')].map(c => c.textContent)");
+  ok('ten codes shown once', recovery.length === 10);
+  await click('I saved them', 3000);
+  await login();
+  await b.go(link + '#/access/accounts');
+  b.on['Network.requestWillBeSent'] = ({ request: r }) => { if (r.method === 'POST') posts.push(r); };
+  let last = 0;
+  const confirm = async () => {
+    last = Math.max(last + 1, Math.floor(Date.now() / 30000));
+    await b.ev("(()=>{const i=document.getElementById('approve-code');i.value=" + JSON.stringify(otp(seed, last)) + ";i.form.requestSubmit()})()");
+    await sleep(2500);
+  };
   await click('New account'); await fill('Name', "o'dd"); await fill('Password', 'a secret of its own');
   const said = await shown();
   ok('the statement is shown, without the password', said === "CREATE USER 'o''dd'@'%' IDENTIFIED BY ?;" && !(await b.text()).includes('a secret of its own'), said);
   await click('Create the account', 2500);
-  ok('and is what runs, on a node', posts.length === 1 && posts[0].url.endsWith('/api/access') && [me, other].includes(new URL(posts[0].url).host) && `${JSON.parse(posts[0].postData).sql};` === said, posts.map((p) => p.url).join(' '));
+  ok('nothing ran before approval', posts.length === 1 && !sql("SELECT user FROM nadb_system.users", 'root-pw').toString().includes("o'dd"));
+  await confirm();
+  const sentAction = posts.map(p => JSON.parse(p.postData).action);
+  ok('and is what runs, on a node', posts.length === 2 && posts.every(p => p.url === posts[0].url && p.url.endsWith('/api/access') && [me, other].includes(new URL(p.url).host)) && sentAction[0] === sentAction[1] && JSON.parse(sentAction[0]).sql + ';' === said, posts.map((p) => p.url).join(' '));
   ok('it is there', (await b.text()).includes("o'dd") && sql("SELECT user FROM nadb_system.users", 'root-pw').toString().includes("o'dd"));
   await b.ev("[...document.querySelectorAll('button.link')].find((x)=>x.textContent===\"o'dd\").click()"); await click('Drop');
-  ok('dropping asks first, with Cancel at hand', (await b.ev('document.activeElement.textContent')) === 'Cancel' && (await b.text()).includes('What is lost') && posts.length === 1);
+  ok('dropping asks first, with Cancel at hand', (await b.ev('document.activeElement.textContent')) === 'Cancel' && (await b.text()).includes('What is lost') && posts.length === 2);
   await click('Cancel');
-  ok('and Cancel runs nothing', posts.length === 1 && sql("SELECT user FROM nadb_system.users", 'root-pw').toString().includes("o'dd"));
+  ok('and Cancel runs nothing', posts.length === 2 && sql("SELECT user FROM nadb_system.users", 'root-pw').toString().includes("o'dd"));
   await b.ev("[...document.querySelectorAll('button.link')].find((x)=>x.textContent===\"o'dd\").click()");
-  await b.ev("[...document.querySelectorAll('button.link')].find((x)=>x.textContent==='root').click()"); await click('Drop'); await click('Drop the account', 1500);
+  await b.ev("[...document.querySelectorAll('button.link')].find((x)=>x.textContent==='root').click()"); await click('Drop'); await click('Drop the account', 1500); await confirm();
   ok('the last administrator stays', (await b.text()).includes('Nobody could administer') && (await b.ev("!!document.querySelector('dialog')")));
   ok('and the same is not offered again', await b.ev("document.querySelector('dialog button.danger').disabled"));
   await click('Cancel');

@@ -1,6 +1,6 @@
 //! Read-only HTTP JSON API for consoles and dashboards (`nadb serve --http ADDR`).
 //!
-//!   POST /api/login  {"user":..,"password":..}   a token (login.rs), and the origins that may be sent it
+//!   POST /api/login  {"user":..,"password":..,"code":..}   a token (login.rs), and the origins that may be sent it
 //!   GET /api/status                              this node: role, term, log, store, peers
 //!   POST /api/updates                           ask for the latest release once (logged-in accounts only)
 //!   GET /api/cluster                             warnings and upgrade order (logged-in accounts only)
@@ -19,7 +19,7 @@
 //! open (login.rs, `Who::Open`). HTTPS and HTTP come in on the same port, told
 //! apart by the first byte; with `--tls require` only health is answered over
 //! HTTP. A console served by one node may read the
-//! others (CORS). Nothing but POST /api/access writes. SQL reads use the same query workers as MySQL.
+//! others (CORS). Access changes and one-time codes write through the Peacekeeper. SQL reads use the same query workers as MySQL.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -178,18 +178,18 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
             let (Some(user), Some(password)) = (text("user"), text("password")) else {
                 return w.json(400, r#"{"ok":false,"error":"need a small JSON body: {\"user\":...,\"password\":...}"}"#);
             };
-            return match door.login(ip_of(stream.sock()), &user, &password) {
-                Ok(t) => {
+            return match door.login(ip_of(stream.sock()), &user, &password, text("code").as_deref().unwrap_or(""), stream.is_tls()) {
+                Ok((t, previous)) => {
                     door.ask_consoles(true);
                     let scheme = if stream.is_tls() { "https" } else { "http" };
                     let at = door.consoles().iter().map(|(h, p)| format!("\"{}://{}:{}\"", scheme, esc(h), p)).collect::<Vec<_>>().join(",");
-                    w.json(200, &format!("{{\"ok\":true,\"token\":\"{}\",\"user\":\"{}\",\"expires_in\":{},\"consoles\":[{}]}}", t, esc(&user), TOKEN_SECS, at))
+                    w.json(200, &format!("{{\"ok\":true,\"token\":\"{}\",\"user\":\"{}\",\"wrong_codes\":{previous},\"expires_in\":{},\"consoles\":[{}]}}", t, esc(&user), TOKEN_SECS, at))
                 }
                 Err(no) => w.no(no),
             };
         }
-        ("POST", "/api/updates" | "/api/access" | "/api/sql" | "/api/sql/stop") if h.origin.is_some() && ours.is_none() => return w.json(403, r#"{"ok":false,"error":"origin","detail":"this page may not change anything here (--http-origin)"}"#),
-        ("POST", "/api/updates" | "/api/access" | "/api/sql" | "/api/sql/stop") => {
+        ("POST", "/api/updates" | "/api/factor" | "/api/access" | "/api/sql" | "/api/sql/stop") if h.origin.is_some() && ours.is_none() => return w.json(403, r#"{"ok":false,"error":"origin","detail":"this page may not change anything here (--http-origin)"}"#),
+        ("POST", "/api/updates" | "/api/factor" | "/api/access" | "/api/sql" | "/api/sql/stop") => {
             let received = Instant::now();
             // (Nothing of it is read before the login was looked at.)
             let ip = ip_of(stream.sock());
@@ -213,6 +213,15 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
             r.read_exact(&mut body)?;
             *left = 0;
             let Ok(body) = String::from_utf8(body) else { return w.json(400, r#"{"ok":false,"error":"statement","detail":"the body is not UTF-8"}"#) };
+            if path == "/api/factor" {
+                if !stream.is_tls() {
+                    return w.no(crate::factor::HTTPS);
+                }
+                return match door.enrol(ip, h.bearer.as_deref().unwrap_or(""), &body) {
+                    Ok(data) => w.json(200, &data),
+                    Err(no) => w.no(no),
+                };
+            }
             if path == "/api/updates" {
                 let (status, result) = crate::updates::check();
                 return w.json(status, &result);
@@ -221,7 +230,15 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
                 let (status, result) = crate::console_sql::request(stream, ev, &who, born, ip, received, &body, path == "/api/sql/stop");
                 return w.json(status, &result);
             }
-            return match crate::console::run(door, &who.who, &born, ip, &body) {
+            if !stream.is_tls() {
+                return w.no(crate::factor::HTTPS);
+            }
+            let action = match door.approve(ip, h.bearer.as_deref().unwrap_or(""), path, &body) {
+                Ok(crate::login::Action::Review(answer)) => return w.json(200, &answer),
+                Ok(crate::login::Action::Approved(data)) => data,
+                Err(no) => return w.no(no),
+            };
+            return match crate::console::run(door, &who.who, &born, ip, &action) {
                 Ok(note) => w.json(200, &format!("{{\"ok\":true,\"note\":{}}}", note.map_or("null".into(), |n| format!("\"{}\"", esc(&n))))),
                 Err((status, word, code, why)) => w.json(status, &format!("{{\"ok\":false,\"error\":\"{}\",\"mysql\":{},\"detail\":\"{}\"}}", word, code, esc(&why))),
             };
