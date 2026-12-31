@@ -36,7 +36,8 @@ class GateTest(unittest.TestCase):
             self.record('c', 'unrun'), self.record('d', 'pending')]}
         known = {'sequelize_commit': RUNNER.COMMIT, 'mysql_expected_total': 4,
                  'expected_mysql_pending': ['d'],
-                 'known_nadb_failures': [{'id': 'b', 'fingerprint': RUNNER.fingerprint(self.nadb['tests'][1])}],
+                 'known_nadb_failures': [{'id': 'b', 'fingerprint': RUNNER.fingerprint(self.nadb['tests'][1]),
+                                          'reason': 'known refusal'}],
                  'known_blocked_by_hook': [{'id': 'c', 'hook_title': 'setup for c',
                                             'reason': 'setup failure'}],
                  'known_nadb_hooks': [{'title': 'setup for c',
@@ -67,6 +68,9 @@ class GateTest(unittest.TestCase):
         self.assertEqual(self.counts()['status'], 'complete')
         self.assertEqual(self.counts()['blocked_only_nadb'], 1)
         self.assertEqual(json.loads((self.run_dir / 'badge.json').read_text())['message'], '33% passed')
+        summary = (self.run_dir / 'summary.md').read_text()
+        self.assertIn('1 of 3', summary)
+        self.assertIn('setup failure', summary)
 
     def test_known_failure_now_passing_requires_list_update(self):
         self.nadb['tests'][1] = self.record('b', 'pass')

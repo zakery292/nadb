@@ -1,0 +1,72 @@
+# Official Sequelize v6 MySQL integration tests, compared with disposable
+# MySQL 9.7.4 and NADB on a GitHub-hosted machine.
+name: Sequelize MySQL integration
+
+on:
+  schedule:
+    - cron: '43 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sequelize-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - name: The source of this commit
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q --force FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Compare pinned upstream suite
+        id: suite
+        run: |
+          set +e
+          timeout 2400s python3 scripts/sequelize-suite.py --run-dir "$RUNNER_TEMP/sequelize-suite"
+          code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+      - name: Prepare this run's public results
+        if: always()
+        run: |
+          mkdir -p results
+          report="$RUNNER_TEMP/sequelize-suite"
+          if [ -s "$report/badge.svg" ]; then
+            cp "$report/badge.svg" results/sequelize.svg
+          else
+            printf '%s\n' '<svg xmlns="http://www.w3.org/2000/svg" width="268" height="22" role="img" aria-label="Sequelize: not measured, incomplete"><title>Sequelize: not measured, incomplete</title><rect width="83" height="22" fill="#444"/><rect x="83" width="185" height="22" fill="#6e7781"/><g fill="#fff" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11"><text x="8" y="15">Sequelize</text><text x="91" y="15">not measured · incomplete</text></g></svg>' > results/sequelize.svg
+          fi
+          if [ -s "$report/counts.json" ]; then
+            cp "$report/counts.json" results/sequelize-counts.json
+          else
+            printf '%s\n' '{"status":"incomplete","exit_code":3,"reason":"comparison not produced"}' > results/sequelize-counts.json
+          fi
+          if [ -s "$report/summary.md" ]; then
+            cp "$report/summary.md" results/sequelize-report.md
+          else
+            printf '%s\n' '# Sequelize integration results' '' 'This run was incomplete before a comparison was produced. See the workflow artifact and logs.' > results/sequelize-report.md
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: sequelize-results, path: results, retention-days: 30 }
+      - name: Publish this run's badge and failure report
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/publish-results.sh results sequelize.svg sequelize-counts.json sequelize-report.md
+      - name: Gate
+        if: always()
+        env:
+          SUITE_EXIT: ${{ steps.suite.outputs.code }}
+        run: |
+          test "$SUITE_EXIT" = 0

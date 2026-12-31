@@ -198,8 +198,18 @@ def comparison(mysql, nadb, folder, mysql_exit, nadb_exit, elapsed_seconds=None)
         pairs.append(dict(id=key, file=a['file'], title=a['title'], category=category,
                           mysql=a, nadb=b))
     (folder / 'comparison.json').write_text(json.dumps(pairs, indent=2))
+    known_file = json.loads((ROOT / 'scripts/sequelize-known-failures.json').read_text())
+    if known_file['sequelize_commit'] != COMMIT:
+        raise RuntimeError('known-failure list is for another Sequelize commit')
+    reasons = {case['id']: case['reason'] for case in
+               known_file['known_nadb_failures'] + known_file['known_blocked_by_hook']}
+    mysql_passed = sum(test['status'] == 'pass' for test in mysql['tests'])
+    nadb_of_mysql = counts['passed on both']
+    score = (f'{nadb_of_mysql * 100 // mysql_passed}% passed '
+             f'({nadb_of_mysql:,} of {mysql_passed:,})') if mysql_passed else 'not measured'
     lines = ['# Sequelize v6.37.8 MySQL integration comparison', '',
-             f'Upstream commit: `{COMMIT}`. Identical upstream tests and settings; only the loopback port changes.', '',
+             f'Upstream commit: `{COMMIT}`. Identical upstream tests and settings; only the loopback port changes.',
+             '', f'**MySQL-passing tests also passed by NADB: {score}.**', '',
              '| Outcome | Tests |', '| --- | ---: |']
     for name in ('passed on both', 'failed only on nadb', 'failed on both',
                  'failed only on MySQL', 'skipped', 'not reached after a hook failure',
@@ -214,14 +224,9 @@ def comparison(mysql, nadb, folder, mysql_exit, nadb_exit, elapsed_seconds=None)
             lines += [f'## {kind}', '']
             for item in pairs:
                 if item['category'] == kind:
-                    lines.append(f"- {item['file']}: {item['title']} [MySQL {item['mysql']['status']}; NADB {item['nadb']['status']}]")
+                    reason = f" — {reasons[item['id']]}" if item['id'] in reasons else ''
+                    lines.append(f"- {item['file']}: {item['title']} [MySQL {item['mysql']['status']}; NADB {item['nadb']['status']}]{reason}")
             lines.append('')
-    (folder / 'summary.md').write_text('\n'.join(lines))
-    print('\n'.join(lines[:lines.index('## failed only on nadb')] if '## failed only on nadb' in lines else lines[:11]), flush=True)
-    print(f'Full per-test comparison: {folder / "comparison.json"}', flush=True)
-    known_file = json.loads((ROOT / 'scripts/sequelize-known-failures.json').read_text())
-    if known_file['sequelize_commit'] != COMMIT:
-        raise RuntimeError('known-failure list is for another Sequelize commit')
     known = {case['id']: case['fingerprint'] for case in known_file['known_nadb_failures']}
     blocked_to_hook = {case['id']: case['hook_title']
                        for case in known_file['known_blocked_by_hook']}
@@ -239,8 +244,6 @@ def comparison(mysql, nadb, folder, mysql_exit, nadb_exit, elapsed_seconds=None)
     unexpected_unrun = {key for key, test in right.items()
                         if test['status'] == 'unrun' and
                         blocked_to_hook.get(key) not in matched_hook_titles}
-    mysql_passed = sum(test['status'] == 'pass' for test in mysql['tests'])
-    nadb_of_mysql = counts['passed on both']
     planned = known_file['mysql_expected_total']
     expected_pending = set(known_file['expected_mysql_pending'])
     incomplete = (len(pairs) != planned or mysql['planned'] != planned or nadb['planned'] != planned or
@@ -270,6 +273,12 @@ def comparison(mysql, nadb, folder, mysql_exit, nadb_exit, elapsed_seconds=None)
                        mysql_suite_exit=mysql_exit, nadb_suite_exit=nadb_exit,
                        elapsed_seconds=round(elapsed_seconds, 1) if elapsed_seconds is not None else None,
                        exit_code=exit_code)
+    if incomplete:
+        lines.insert(4, '**This run is incomplete; the measured score is partial.**')
+        lines.insert(5, '')
+    (folder / 'summary.md').write_text('\n'.join(lines))
+    print('\n'.join(lines[:lines.index('## failed only on nadb')] if '## failed only on nadb' in lines else lines[:13]), flush=True)
+    print(f'Full per-test comparison: {folder / "comparison.json"}', flush=True)
     write_status(folder, counts_json)
     print(f'Nightly gate: exit {exit_code}; {nadb_of_mysql}/{mysql_passed} MySQL-passing tests also pass NADB; {len(unknown)} unknown failures, {len(stale_known)} stale known entries', flush=True)
     return exit_code
