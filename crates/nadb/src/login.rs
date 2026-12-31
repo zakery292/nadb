@@ -126,7 +126,7 @@ const LOCKED_NOW: No = (401, "ended", "this login has ended (the account was loc
 const IS_LOCKED: No = (403, "locked", "this account is locked: somebody who administers the accounts has to unlock it");
 const BAD: No = (401, "login", "this node does not know this login: log in again");
 const NOBODY: No = (403, "no_accounts", "there are no accounts yet, and until then only this node's own machine may look: create the first account there (CREATE USER on the MySQL port)");
-pub const UNKNOWN: No = (503, "accounts", "the accounts cannot be read now (no Peacekeeper to ask): try again");
+pub const UNKNOWN: No = (503, "accounts", "No Peacekeeper answered. Run nadb status on a cluster machine to see what is happening, then try again.");
 const DENIED: No = (401, "denied", "the user name or the password is wrong");
 pub(crate) const OFTEN: No = (429, "too_often", "too many failed logins: wait a minute");
 const OPEN: No = (400, "open", "this cluster takes no login: it has no accounts, or this node no cluster key");
@@ -306,6 +306,10 @@ impl Door {
             }
             if code.is_empty() {
                 return Err(factor::REQUIRED);
+            }
+            if !factor::is_code(&factor::clean(code)) {
+                self.audit_code(a, ip, &Err(factor::WRONG), code);
+                return Err(factor::WRONG);
             }
             let reserve = code_source(ip, &a.user, code);
             factor::ask(&self.members, &format!("try {reserve}"))?;

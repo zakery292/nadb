@@ -11,7 +11,7 @@ use crate::login::No;
 use crate::server::{hex, unhex};
 
 pub const PREFIX: &[u8] = b"\0\0\0\0\xfftotp";
-pub const UNAVAILABLE: No = (503, "factor", "Cannot check the code now. Check the Peacekeeper and the cluster key, then try again.");
+pub const UNAVAILABLE: No = (503, "factor", "Cannot finish authentication now. Check the Peacekeeper with nadb status on a cluster machine and verify the cluster key, then try again.");
 pub const MIXED: No = (409, "versions", "All nodes must be up and support authenticator codes before setup.");
 pub const WRONG: No = (401, "code", "The code is wrong or already used. Check the clocks on your phone and the node, then try a new code.");
 pub const BLOCKED: No = (403, "no_web", "This account cannot use the web console.");
@@ -162,7 +162,7 @@ impl Approval<'_> {
 
 // A distinct length modulo 32 keeps records written before counters readable.
 // The password stamp changes even when the same password is set again.
-const TRAILER: usize = 32 + 2 * 12;
+const TRAILER: usize = 32 + 12;
 const RETRY: No = (503, "busy", "Another code is being checked. Please try again.");
 const MISSING: No = (503, "missing", "The authenticator record is missing. After a restore, ask root to reset this login.");
 
@@ -170,7 +170,7 @@ fn wait(seconds: u64) -> No {
     static MESSAGES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let messages = MESSAGES.get_or_init(|| (1..=60).map(|n| {
         let unit = if n == 1 { "minute" } else { "minutes" };
-        format!("Too many wrong codes. Wait up to {n} {unit} before trying this kind of code again.")
+        format!("Too many wrong codes. Wait up to {n} {unit} before trying another, or use a recovery code.")
     }).collect());
     (429, "wait_code", &messages[seconds.div_ceil(60).clamp(1,60) as usize - 1])
 }
@@ -190,46 +190,55 @@ impl Failures {
     }
 }
 
+/// One of the ten: 128 random bits in base32 (`finish`).
+pub(crate) fn is_recovery(cleaned: &str) -> bool {
+    cleaned.len() == 26 && cleaned.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'2'..=b'7'))
+}
+
+/// Only this can be a code at all. Anything else is refused before the
+/// Peacekeeper is asked.
+pub(crate) fn is_code(cleaned: &str) -> bool {
+    is_recovery(cleaned) || cleaned.len() == 6 && cleaned.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub(crate) fn clean(code: &str) -> String {
     code.chars().filter(|c| !c.is_ascii_whitespace()).map(|c| c.to_ascii_uppercase()).collect()
 }
 
 // Outer error = no write. Both acceptance and refusal in the inner result
 // must wait for the same conditional, instant write to commit.
+// A wrong recovery code is an outer error: nobody guesses 128 bits, and a
+// wait would let somebody who has the password shut the owner out.
 fn check(key: &hmac::Key, state: &mut Vec<u8>, stamp: &str, code: &str, now: u64) -> Result<Result<u32, No>, No> {
     let stamp = digest::digest(&digest::SHA256, stamp.as_bytes());
-    let mut tries = [Failures::default(); 2];
+    let mut tries = Failures::default();
     if state.len() >= 28 + TRAILER && (state.len() - 28 - TRAILER) % 32 == 0 {
         let suffix = state.split_off(state.len() - TRAILER);
         if matches(key, stamp.as_ref(), &suffix[..32]) {
-            for (t, bytes) in tries.iter_mut().zip(suffix[32..].chunks_exact(12)) {
-                t.count = u32::from_be_bytes(bytes[..4].try_into().unwrap());
-                t.until = u64::from_be_bytes(bytes[4..].try_into().unwrap());
-            }
+            tries.count = u32::from_be_bytes(suffix[32..36].try_into().unwrap());
+            tries.until = u64::from_be_bytes(suffix[36..].try_into().unwrap());
         }
     }
     let code = clean(code);
-    let t = &mut tries[usize::from(code.len() != 6)];
-    if now < t.until {
-        return Err(wait(t.until - now));
+    let recovery = is_recovery(&code);
+    if !recovery && now < tries.until {
+        return Err(wait(tries.until - now));
     }
     let result = match consume(key, state, &code, now) {
         Ok(()) => {
-            let previous = tries[0].count.saturating_add(tries[1].count);
-            tries = [Failures::default(); 2];
+            let previous = tries.count;
+            tries = Failures::default();
             Ok(previous)
         }
-        Err(WRONG) => {
-            t.wrong(now);
-            Err(if now < t.until { wait(t.until - now) } else { WRONG })
+        Err(WRONG) if !recovery => {
+            tries.wrong(now);
+            Err(if now < tries.until { wait(tries.until - now) } else { WRONG })
         }
         Err(e) => return Err(e),
     };
     state.extend_from_slice(stamp.as_ref());
-    for t in tries {
-        state.extend_from_slice(&t.count.to_be_bytes());
-        state.extend_from_slice(&t.until.to_be_bytes());
-    }
+    state.extend_from_slice(&tries.count.to_be_bytes());
+    state.extend_from_slice(&tries.until.to_be_bytes());
     Ok(result)
 }
 
@@ -348,7 +357,10 @@ pub fn audit_changes(batch: &nadb_sql::exec::Batch, cat: Option<&nadb_sql::catal
 
 fn limits(source: &str, user: &str) -> [String; 2] {
     let kind = user.split_once('.').map_or("password", |(kind, _)| kind);
-    [format!("{kind} {source}"), format!("user {user}")]
+    // (Recovery codes by the source alone: tries from elsewhere must not keep
+    // the owner from using one.)
+    let who = if kind == "recovery" { format!("{user} {source}") } else { format!("user {user}") };
+    [format!("{kind} {source}"), who]
 }
 
 /// Only on the Peacekeeper's event loop. One uncommitted factor write
@@ -441,12 +453,30 @@ mod tests {
             now += minutes * 60;
             assert_eq!(check(&key.token, &mut state.clone(), "a", "absent", now - 1), Err(wait(1)));
         }
+        // Wrong recovery codes meet no wait, write nothing and leave the count.
+        let before = state.clone();
+        for _ in 0..100 {
+            let wrong = BASE32_NOPAD.encode(&random::<16>().unwrap());
+            assert_eq!(check(&key.token, &mut state.clone(), "a", &wrong, now - 1), Err(WRONG));
+        }
+        assert_eq!(state, before);
         let mut changed = state.clone();
         let next = digits(&changed[..20], now / 30);
         assert_eq!(check(&key.token, &mut changed, "b", &next, now), Ok(Ok(0)));
         assert_eq!(check(&key.token, &mut state, "a", &code, now - 1), Ok(Ok(17)));
         assert_eq!(check(&key.token, &mut state, "a", &next, now), Ok(Ok(0)));
         assert_eq!(check(&key.token, &mut state, "b", &next, now), Ok(Err(WRONG)));
+    }
+
+    #[test]
+    fn only_what_can_be_a_code_is_asked_about() {
+        let code = BASE32_NOPAD.encode(&random::<16>().unwrap());
+        for good in ["123456", " 123 456", &code, &code.to_lowercase()] {
+            assert!(is_code(&clean(good)), "{good}");
+        }
+        for bad in ["", "12345", "1234567", "absent", &code[1..], &format!("{code}A"), &code.replace(&code[..1], "1"), &"é".repeat(13)] {
+            assert!(!is_code(&clean(bad)), "{bad}");
+        }
     }
 
     #[test]
@@ -519,6 +549,10 @@ mod tests {
             assert!(tries.start(&limits(source, "app.u"), now));
             assert!(tries.start(&limits(source, "setup.u"), now));
         }
+        for n in 0..100 {
+            assert!(tries.start(&limits(&format!("far {n}"), "recovery.u"), now));
+        }
+        assert!(tries.start(&limits("one", "recovery.u"), now));
     }
 
     #[test]
