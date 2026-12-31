@@ -1155,19 +1155,11 @@ impl Raw<'_> {
 const WHOLE: u8 = 1;
 const SHORT: u8 = 2;
 /// The tag of a value that was cut: then its own tag, its length (u32) and
-/// the hash of its bytes.
+/// the SHA-256 of its bytes: a transaction's COMMIT may tell by it whether
+/// the row is still the same, so no two values may be made to agree.
 const CUT_TAG: u8 = 8;
 /// From this length on a value is left out of a short row.
 pub const LONG: usize = 1 << 10;
-
-/// Tells two values apart, eight bytes at a time.
-fn long_hash(b: &[u8]) -> u64 {
-    let step = |h: u64, w: u64| (h ^ w).wrapping_mul(0x9e37_79b1_85eb_ca87).rotate_left(29);
-    let mut words = b.chunks_exact(8);
-    let mut h = (&mut words).fold(b.len() as u64, |h, w| step(h, u64::from_le_bytes(w.try_into().unwrap())));
-    h = words.remainder().iter().fold(h, |h, x| step(h, u64::from(*x)));
-    crate::canon::mix(h)
-}
 
 /// A row without its long values, and `cut` is told their columns. None:
 /// there are none (or it is no whole row), it stays as it is. The same row
@@ -1188,7 +1180,7 @@ pub fn shorten(b: &[u8], cut: &mut dyn FnMut(usize)) -> Option<Vec<u8>> {
                 o.extend_from_slice(&b[from..at - 5]);
                 o.push(CUT_TAG);
                 o.extend_from_slice(&b[at - 5..at]);
-                o.extend_from_slice(&long_hash(s).to_le_bytes());
+                o.extend_from_slice(&crate::hashfn::sha256(s));
                 from = at + s.len();
                 cut(i);
             }
@@ -1248,7 +1240,7 @@ pub fn row_cells<'a>(b: &'a [u8], f: &mut impl FnMut(usize, Raw<'a>) -> Result<b
                 if t == 5 { Raw::Text(s) } else { Raw::Bytes(s) }
             }
             CUT_TAG if short => {
-                take::<13>(&mut b)?;
+                take::<37>(&mut b)?;
                 Raw::Cut
             }
             _ => return Err(bad()),
@@ -1361,7 +1353,7 @@ mod tests {
         let whole = row_encode(&row(long('x', 70_000)));
         let mut cut = Vec::new();
         let short = shorten(&whole, &mut |c| cut.push(c)).unwrap();
-        assert!(cut == [1, 4] && short.len() < 120 && is_short(&short) && !is_short(&whole), "{cut:?}, {} bytes", short.len());
+        assert!(cut == [1, 4] && short.len() < 160 && is_short(&short) && !is_short(&whole), "{cut:?}, {} bytes", short.len());
         // What it has reads as in the whole row, between and behind them too.
         let need = [true, false, true, true, false, true];
         let read = |b: &[u8], need: Option<&[bool]>| {

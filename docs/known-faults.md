@@ -187,8 +187,10 @@ know of no program that sends one, other databases differ more, and to match MyS
   `nadb backup` there, or read in pieces (`WHERE id > ... LIMIT ...`). Loading has no such limit.
   A part of the memory, 1/32 and at most 4 MiB, is kept for answers up to 16 KiB, so short queries go on beside large ones; the
   large ones are refused a little earlier for it, before their first row and without waiting for room.
-- **Rows of 1 MB read by several clients at once can take a node over its memory limit, and the system kills it.** Seen once: 300 such
-  rows, 8 clients that each sort some of them, 64 MB of cache, a limit of 450 MB. With 512 MB of cache and a limit of 900 MB it ran.
+- **Rows of about 1 MB read by several clients at once can take a node over its memory limit, and the system kills it.** 0.1.4 does it too.
+  300 such rows, clients that each sort some of them, 64 MB of cache: 1 client took the node to about 850 MB, 8 clients to 1,400 MB, and
+  16 clients got it killed at a limit of 1,500 MB. About half of that is memory already freed that the allocator keeps. With rows of 65 KB,
+  8 clients took it to about 410 MB.
 - **"Identical" in the report of `nadb restore` means: nadb holds the rows of the file as nadb read it.** The MySQL server is
   not asked. Compare some rows of your own before you rely on it.
 
