@@ -1,7 +1,7 @@
 # 13. Setup: from the download to a cluster
 
 Status: built: `nadb try`, `nadb setup` in the terminal and in a browser, the settings file,
-`nadb install` and `nadb uninstall`, and the release files. Not built:
+`nadb install` and `nadb uninstall`, `nadb upgrade`, and the release files. Not built:
 adding or replacing a node of a running cluster.
 
 nadb is one file: server, commands and web console. It needs nothing else.
@@ -177,7 +177,8 @@ The service sees no home folders, has a `/tmp` of its own, can write to its data
 folder and nowhere else, and gets at most 80% of the machine's memory
 (caches are sized by that). To change it: `systemctl edit nadb`.
 
-- It can be repeated: with new settings, or with a new program to upgrade. It
+- It can be repeated: with new settings, or with a new program (to upgrade there is
+  `nadb upgrade`, section 4a, which does the looking and waiting too). It
   restarts the node only if something changed. **An upgrade goes in this
   order: the witness first, then the data node that does not lead, the
   Peacekeeper last; never while a node is down.** (A Peacekeeper of a version
@@ -217,6 +218,99 @@ folder and nowhere else, and gets at most 80% of the machine's memory
 settings and the key stay, and `nadb install` goes on with them. `nadb uninstall
 --data` deletes those too: it says what, and asks. Before removing the package,
 run that if you want nothing to be left.
+
+## 4a. Upgrading: `nadb upgrade`
+
+    sudo nadb upgrade --check
+    sudo nadb upgrade
+
+(`nadb --upgrade` is the same.) On each machine, one after the other. The node gets
+the newest release, and **its data stays where it is**: the command reads names, sizes and
+times in the data folder and writes, moves or deletes nothing there. `--check` says
+which version runs, which is the newest, whether this node can be upgraded now and in which
+order the nodes go, and changes nothing.
+
+**The first time, from 0.1.2 or older**, the program that is installed does not know the
+command. Fetch the new one by hand, and let that do it:
+
+    curl -LO https://github.com/zakery292/nadb/releases/download/vVERSION/nadb-VERSION-linux-x86_64
+    curl -LO https://github.com/zakery292/nadb/releases/download/vVERSION/SHA256SUMS
+    sha256sum --check --ignore-missing SHA256SUMS
+    chmod +x nadb-VERSION-linux-x86_64
+    sudo ./nadb-VERSION-linux-x86_64 upgrade
+
+**The order** is the witness, then the data nodes that do not lead, then the Peacekeeper. It is
+always exactly one node's turn. On any other the command changes nothing and says where
+to go first.
+
+**What it does**, in this order:
+
+1. It looks: every node answers, gives votes, follows the same Peacekeeper and has all that
+   was confirmed; it is this node's turn; there is room on the disks. If not, it says what to do.
+2. It fetches the file for this processor from the release, over HTTPS with the server's certificate
+   checked, compares it with that release's `SHA256SUMS`, and runs it once to see its version.
+   Then it looks at the cluster again.
+3. It keeps the program that runs beside the new one, as `nadb.old`, puts the new one in its place in
+   one step (a rename), and restarts the service: a clean stop, then a start.
+4. It waits until the node answers, has caught up, votes, and has stayed so for three seconds. Then it says so, and who is next.
+
+**How long writes wait.** Not at all for a node that does not lead, but for the moment in which a client
+that was connected to it connects anew. The Peacekeeper gives up the lead as it
+stops, so that another can be elected at once; the command says after how long that
+was: about a second with three nodes on one machine (`scripts/upgrade-command-test.js`, with a client that
+writes all the time).
+
+| Option | |
+|---|---|
+| `--version X` | that release, not the newest |
+| `--file FILE` | a machine without internet: the file, brought by hand. With `SHA256SUMS` beside it it is compared; without, the command says that it was not |
+| `--from URL` | releases from a mirror with the layout of GitHub's (`URL/latest`, `URL/download/vX/FILE`), https only |
+| `--service NAME` | the systemd service, if it is not `nadb` |
+| `--user-service NAME` | the same for a service of this user (`systemctl --user`) |
+
+**An older version** than the one that runs is refused, always: it may not be able to read
+what the newer one has written, and it could not always tell.
+
+**If the new version does not start** (it ends three times soon after its start, or does not answer for ten minutes), the old
+program goes back in its place and is started, and the command says so and ends with an
+error. That happens only if it is safe:
+
+- the new program changed nothing in the data folder (the command compares the folder
+  before and after: every file, its size and times); or
+- it did, but both versions write the same format. A program says which with `nadb version --data`;
+  for 0.1.2 it is known.
+
+Otherwise it does **not** go back. The node stays stopped with the new program in place, the others go
+on without it, and nothing is deleted. The tables and their list carry a mark of their format, so an older nadb
+refuses newer ones; the log and the votes carry none, and an older nadb could take what it does not know
+for damage. Then there are two ways:
+
+- a version that starts: put its program in the place of the service's and `sudo systemctl start nadb`;
+- or let the node copy everything from the others. Only while all others are up and one leads: with the service
+  stopped, move the data folder away (do not delete it), make an empty one with the same
+  owner and mode, put `nadb.old` in place and start the service, **without** `--new-cluster`. It
+  gives no vote until it has its copy (doc 02 §5).
+
+Going back by hand later, when the new version has run for a while, is safe only if both say the same
+format, and only while no table was made or changed with something that the older version does not know.
+
+**From the `.deb`:** the command sees that the program belongs to the package, fetches the `.deb` of the new
+version, checks it the same way and gives it to `dpkg -i`; `--file` takes the `.deb` then. If it goes back, the
+old program is in place, but dpkg still lists the new version: install the old package again to put
+that right. `apt` alone works too: it replaces the program and restarts nothing; then
+`sudo systemctl restart nadb`, one node at a time in the order above.
+
+**Not a systemd service** (`nadb try`, a container, a script of your own): replace the program and restart
+the nodes yourself, in the same order, the next one once `nadb status` shows every node without
+`behind by` and `votes in`.
+
+**Nothing of this runs by itself.** There are no automatic upgrades, and no node asks for new versions. The one
+connection to the outside is made when a person starts this command. It asks for the files and
+says nothing about who asks: no version, no name, no count.
+
+**What the check of the download is worth.** `SHA256SUMS` comes from the same place as the program. It finds a file that was
+damaged on the way. It does not find a forged release: whoever can change the program there can change
+the list too. That would take a signature with a key that is not kept there.
 
 ## 5. The settings file
 
@@ -279,6 +373,10 @@ and every match and counts them in both `newWorse` and `allowed`. Extra deletion
 TIME column after an `ALTER`, which 0.1.0 answered wrongly too. 
 
 (The numbers of a run belong to the program it names by its SHA-256, not to a later build.)
+
+If this version writes anything that the one before could not read, `WRITES` in
+`crates/nadb/src/upgrade.rs` has to be one higher: `nadb upgrade` goes by it when it decides whether going
+back is safe.
 
 Set `version` in `Cargo.toml`, commit, tag that commit `v` and the version, and push the
 tag. `.github/workflows/release.yml` tests and builds on GitHub's own machines, x86_64

@@ -4,6 +4,7 @@
 //!   nadb setup  [--plan FILE] [--yes | --check | --undo] [--user NAME] [--password-file FILE] [--json]   a cluster on machines that ssh reaches: asks, looks, shows the plan, does it (docs/13-setup.md)
 //!   nadb setup  --web [PORT] [--plan FILE] [--user NAME]   the same as a page in a browser on this machine
 //!   nadb install --id N --config FILE [--new-cluster] [--key-file FILE] [--dry-run | --check] [--json]   this machine as node N: a systemd service (--new-cluster: there is no data yet on any node; docs/13-setup.md)
+//!   nadb upgrade [--check] [--version X | --file FILE]   this machine's node on the newest release, its data where it is (also: nadb --upgrade; docs/13-setup.md, 5)
 //!   nadb uninstall [--data] [--dry-run]      the service away again; with --data its data too
 //!   nadb serve  --id N --dir PATH --cluster SPEC
 //!   nadb status [--cluster SPEC]
@@ -53,6 +54,7 @@
 mod cluster;
 mod conf;
 mod codec;
+mod fetch;
 mod json;
 mod kv;
 mod link;
@@ -111,6 +113,7 @@ mod cut;
 mod dumpset;
 mod check_beside;
 mod check_page;
+mod upgrade;
 mod uservars;
 mod waiting;
 mod goon;
@@ -154,6 +157,9 @@ fn real_main() {
     if let Some(i) = args.iter().position(|a| a == "--page" || a == "--web").filter(|i| args.get(i + 1).is_none_or(|p| p.starts_with("--"))) {
         args.insert(i + 1, "0".into());
     }
+    if args.first().is_some_and(|a| a == "--upgrade") {
+        args[0] = "upgrade".into();
+    }
     // (Those read the file themselves.)
     if args.first().is_none_or(|a| !matches!(a.as_str(), "install" | "account")) {
         conf::into_args(&mut args).unwrap_or_else(|e| die(&e));
@@ -163,7 +169,7 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write", "--new-cluster", "--into-existing", "--seen"];
-    const VALUED: &[&str] = &["--drop", "--at", "--beside", "--cache-mb", "--cluster", "--code", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--give-up-node", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--web"];
+    const VALUED: &[&str] = &["--drop", "--at", "--beside", "--cache-mb", "--cluster", "--code", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--file", "--from", "--give-up-node", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--service", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--user-service", "--version", "--web"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -175,6 +181,7 @@ fn real_main() {
             Some("bench") => &["--config", "--cluster", "--key-file", "--tls", "--n", "--conc", "--level", "--size", "--verify"],
             Some("try") => &["--dir", "--port", "--stop"],
             Some("install") => &["--new-cluster", "--id", "--config", "--key-file", "--key-stdin", "--dry-run", "--check", "--json", "--run", "--finish"],
+            Some("upgrade") => &["--check", "--version", "--file", "--from", "--service", "--user-service"],
             Some("setup") => &["--plan", "--yes", "--check", "--undo", "--user", "--password-file", "--json", "--web"],
             Some("reach") => &["--config", "--cluster", "--key-file", "--tls", "--id", "--run", "--listen", "--json"],
             Some("log") => &["--config", "--cluster", "--key-file", "--tls", "--dir", "--drop"],
@@ -323,6 +330,19 @@ fn real_main() {
             };
             say(done, flag("--json"));
         }
+        Some("upgrade") => {
+            if let Some(p) = positional.first() {
+                die(&format!("upgrade does not take '{}'", p));
+            }
+            let service = match (get("--service"), get("--user-service")) {
+                (Some(_), Some(_)) => die("--service and --user-service: one of them"),
+                (_, Some(s)) => upgrade::Service { name: s, user: true },
+                (s, None) => upgrade::Service { name: s.unwrap_or_else(|| "nadb".into()), user: false },
+            };
+            upgrade::run(&upgrade::Ask { check: flag("--check"), version: get("--version"), file: get("--file"), from: get("--from"), service }).unwrap_or_else(|e| die(&e));
+        }
+        // (What nadb upgrade asks the old and the new program.)
+        Some("version" | "--version") if flag("--data") => println!("nadb {} ({})\ndata {}", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH, upgrade::data_format()),
         Some("version" | "--version") => println!("nadb {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH),
         Some("key") => match positional.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {
             ["new", file] => {
