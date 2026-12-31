@@ -70,6 +70,9 @@ pub struct SimConfig {
     pub cut: Option<bool>,
     /// A planted fault: the disk says that it has flushed, and has not.
     pub plant_no_flush: bool,
+    /// How long nodes that crashed ask one that says nothing before they go
+    /// on (Config::ask_silent). None: ten election timeouts, 1 to 2 s.
+    pub ask_silent: Option<Micros>,
     /// Play the scenario `Again` again and again (more failures at once than
     /// `default` survives: Mode::Chaos).
     pub again: bool,
@@ -101,6 +104,7 @@ impl SimConfig {
             doubles: false,
             cut: None,
             plant_no_flush: false,
+            ask_silent: None,
             again: false,
             mixed_versions: false,
         }
@@ -379,6 +383,8 @@ pub struct Sim {
     faults_on: bool,
     heal_at: Micros,
     last_progress: Micros,
+    /// The last confirmation at `default` or `instant` during the faults.
+    last_confirmed: Micros,
     checker: Checker,
     trace: u64,
     timeline: Option<RefCell<Vec<String>>>,
@@ -418,7 +424,7 @@ impl Sim {
             lease_percent: cfg.lease_percent,
             ask_silent: 0, // (below)
         };
-        let core_cfg = Config { ask_silent: 10 * core_cfg.election_timeout, ..core_cfg };
+        let core_cfg = Config { ask_silent: cfg.ask_silent.unwrap_or(10 * core_cfg.election_timeout), ..core_cfg };
         // Log compaction: off on some seeds, rare or frequent on others.
         let compact_ppm = [0, 2_000, 30_000][rng.below(3) as usize];
         // Each node its own election timeout (--election-ms may differ),
@@ -483,6 +489,7 @@ impl Sim {
             faults_on: true,
             heal_at,
             last_progress: 0,
+            last_confirmed: 0,
             compact_ppm,
             checker: Checker::new(mode),
             trace: 0xcbf2_9ce4_8422_2325,
@@ -1095,6 +1102,10 @@ impl Sim {
         self.emit(format!(
             "{{\"t\":{},\"k\":\"ack\",\"req\":{},\"n\":{},\"idx\":{},\"lvl\":\"{:?}\",\"deg\":{}}}",
             self.now, req, node, index, level, degraded as u8));
+        if level != Durability::Fast && self.last_confirmed < self.heal_at {
+            self.checker.stats.quiet(self.last_confirmed, self.now.min(self.heal_at));
+            self.last_confirmed = self.now;
+        }
         if level != Durability::Fast && self.now >= self.heal_at {
             self.last_progress = self.now;
         }

@@ -82,6 +82,22 @@ pub struct Stats {
     pub stalls: u64,
     /// Runs that ended waiting for a person: see `Sim::nobody_has_it`.
     pub waits: u64,
+    /// Gaps of a second or more during the faults in which no write was
+    /// confirmed at `default` or `instant`: how many, their sum, the longest.
+    pub quiet_spans: u64,
+    pub quiet_us: u64,
+    pub quiet_longest: u64,
+}
+
+impl Stats {
+    pub fn quiet(&mut self, from: u64, to: u64) {
+        let gap = to.saturating_sub(from);
+        if gap >= 1_000_000 {
+            self.quiet_spans += 1;
+            self.quiet_us += gap;
+            self.quiet_longest = self.quiet_longest.max(gap);
+        }
+    }
 }
 
 pub struct Checker {

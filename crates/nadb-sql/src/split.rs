@@ -227,8 +227,9 @@ mod split_str_tests {
         let kinds: [(&dyn Fn(usize) -> String, usize); 3] = [(&trigger, 0), (&named, 0), (&unread, 19)];
         for (k, (of, more)) in kinds.into_iter().enumerate() {
             let text = |n: usize| (0..n).map(of).collect::<String>();
-            let (one, eight) = (time(text(1000), 1000 + more), time(text(8000), 8000 + more));
-            assert!(eight < one * 24, "text {}: {:?}, eight times as long {:?}", k, one, eight);
+            // (A busy machine can spoil one comparison, not five; 64 times fails all.)
+            let tries: Vec<_> = (0..5).map(|_| (time(text(1000), 1000 + more), time(text(8000), 8000 + more))).take_while(|(one, eight)| *eight >= *one * 24).collect();
+            assert!(tries.len() < 5, "text {}: once and eight times as long: {:?}", k, tries);
         }
     }
 
