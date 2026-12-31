@@ -37,6 +37,19 @@ pub struct Ctx {
     /// INSERT, writes: its generated values go as values given to a column
     /// in it (adjust::generated).
     pub writes: Writes,
+    /// Of a statement in the body of a trigger.
+    pub body: Body,
+}
+
+/// Where the statements of a trigger's body are (fire.rs).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Body {
+    /// So many triggers deep.
+    pub depth: u32,
+    /// How many have begun in the whole statement, and which this one is: the
+    /// rows of each have hidden ids of their own.
+    pub begun: u64,
+    pub this: u64,
 }
 
 /// How a statement writes its values: with IGNORE, without STRICT, and
@@ -339,7 +352,7 @@ impl Ctx {
         };
         let mut id: Vec<u8> = self.wall.as_ref().unwrap_or(&self.now).bytes().filter(u8::is_ascii_digit).collect();
         id.extend_from_slice(&salt.to_be_bytes());
-        id.extend_from_slice(&(row as u64).to_be_bytes());
+        id.extend_from_slice(&((self.body.this << 32) + row as u64).to_be_bytes());
         id
     }
     fn next(&mut self) -> u64 {

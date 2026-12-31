@@ -164,6 +164,13 @@ pub(crate) fn length(sql: &str) -> usize {
     }
 }
 
+/// Does the `*/` at the end of this text close a /*!50003 opened in it?
+/// (Else the lexer reads a star and a slash.)
+pub(crate) fn closes(sql: &str) -> bool {
+    let mut toks = Vec::new();
+    lex(sql, usize::MAX, &mut toks).is_ok() && !matches!(toks.as_slice(), [.., Token { tok: Tok::Sym("/"), .. }, _])
+}
+
 /// Names, each once, whatever their case.
 #[derive(Default)]
 struct Names(HashSet<String>);
@@ -236,7 +243,7 @@ impl Parser<'_> {
         };
         let first = self.p;
         // (Names without a database are of the trigger's.)
-        let own = name.split_once('.').map(|(d, _)| d.to_string());
+        let own = name.split_once('.').filter(|_| !name.starts_with('\u{2}')).map(|(d, _)| d.to_string());
         let outer = own.map(|d| self.db.replace(d));
         let (mut known, mut sets) = (Vec::new(), Sets::default());
         let mut t = CreateTrigger { name, table, if_not_exists, before, event, definer, order, text: String::new(), body: Vec::new(), names: Vec::new(), sets: Vec::new() };
@@ -540,7 +547,12 @@ impl CreateTrigger {
     /// Its table, `db.name`. (Without a database it is of the trigger's.)
     pub fn table_of(&self, s: &Session) -> String {
         let name = crate::exec::qualify(s, &self.name);
-        if self.table.contains('.') { self.table.clone() } else { format!("{}.{}", name.split_once('.').map_or("", |x| x.0), self.table) }
+        let db = name.split_once('.').map_or("", |x| x.0);
+        match self.table.strip_prefix('\u{2}') {
+            Some(t) => format!("{}.{}", db, t),
+            None if self.table.contains('.') => self.table.clone(),
+            None => format!("{}.{}", db, self.table),
+        }
     }
 
     /// Does it fit the table it is for? (What its other statements name is

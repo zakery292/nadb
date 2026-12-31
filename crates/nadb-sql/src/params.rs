@@ -171,9 +171,13 @@ struct Infer<'a> {
 }
 
 /// The tables and views that `st` names, `db.table`.
-fn names_of(st: &Stmt, db: &str) -> Vec<String> {
-    let full = |n: &str| if n.contains('.') { n.to_string() } else { format!("{}.{}", db, n) };
-    let mut out: Vec<String> = super::tables_of_stmt(st).into_iter().map(|t| t.db.as_ref().map_or_else(|| full(&t.name), |d| format!("{}.{}", d, t.name))).collect();
+pub(crate) fn names_of(st: &Stmt, db: &str) -> Vec<String> {
+    // (One quoted name with a dot in it: exec::qualify.)
+    let full = |n: &str| match n.strip_prefix('\u{2}') {
+        None if n.contains('.') => n.to_string(),
+        one => format!("{}.{}", db, one.unwrap_or(n)),
+    };
+    let mut out: Vec<String> = super::tables_of_stmt(st).into_iter().map(|t| format!("{}.{}", t.db.as_deref().unwrap_or(db), t.name)).collect();
     if let Stmt::Insert(i) = st {
         out.push(full(&i.table));
     }
