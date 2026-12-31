@@ -1325,6 +1325,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("column '") && d.ends_with("' specified twice") => (1110, "42000"),
         _ if d.starts_with("key column '") => (1072, "42000"),
         _ if d.starts_with("you are using safe update mode") => (1175, "HY000"),
+        _ if d.starts_with("can't create database '") => (1007, "HY000"),
+        _ if d.starts_with("can't drop database '") => (1008, "HY000"),
         _ if d.starts_with("unknown database '") => (1049, "42000"),
         _ if d.starts_with("there is no ") && d.contains(" row in on ") => (1363, "HY000"),
         _ if d.contains("unknown column") => (1054, "42S22"),
@@ -3751,18 +3753,11 @@ impl Conn {
                 }
             }
             Ok(Some(Stmt::Other(w))) => {
-                let second = sql.split_whitespace().nth(1).unwrap_or("").to_ascii_uppercase();
                 let w = w.as_str();
                 // (ALTER TABLE t DISABLE | ENABLE KEYS: around the rows of
                 // every table in a mysqldump file.)
-                if matches!(w, "LOCK" | "UNLOCK" | "SAVEPOINT" | "RELEASE" | "FLUSH") || (w == "ALTER" && (crate::restore::harmless(w, sql) || as_it_is(sql))) || (w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA")) {
-                    if w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA") && nadb_sql::lexer::tokenize(sql).ok().is_some_and(|t| t.iter().any(|t| matches!(&t.tok, nadb_sql::lexer::Tok::Quoted(n) if n.contains('.')))) {
-                        self.err(1105, "HY000", "database names containing a dot are not supported");
-                        return false;
-                    }
-                    // Databases exist as soon as a table names them; locks
-                    // and savepoints have nothing to hold without transactions.
-                    self.ok((w == "CREATE").into(), 0, more, "");
+                if matches!(w, "LOCK" | "UNLOCK" | "SAVEPOINT" | "RELEASE" | "FLUSH") || (w == "ALTER" && (crate::restore::harmless(w, sql) || as_it_is(sql))) {
+                    self.ok(0, 0, more, "");
                     return true;
                 }
                 let verb = crate::check::shape(&crate::check::words(sql.as_bytes())).verb;
@@ -3857,6 +3852,9 @@ impl Conn {
         } else {
             self.answer(&ans, binary, more, delete)
         };
+        if done && matches!(&parsed, Ok(Some(Stmt::DropDatabase { name, .. })) if name == self.aside.as_ref().map_or(&self.db, |a| &a.db)) {
+            self.use_db(String::new());
+        }
         if done && self.sql.tx.is_none() {
             (self.set.next, self.set.next_isolation) = (None, None); // it was a transaction of its own
         }

@@ -398,3 +398,36 @@ mod primary_index_metadata_tests {
         }
     }
 }
+
+#[test]
+fn databases_outlive_the_last_table_or_view() {
+    let db = Db::new();
+    db.ok("CREATE DATABASE kk DEFAULT CHARACTER SET utf8mb4");
+    assert_eq!(db.q("SHOW DATABASES LIKE 'kk'"), "kk");
+    assert!(db.err("CREATE SCHEMA kk").contains("database exists"));
+    db.ok("CREATE DATABASE IF NOT EXISTS kk");
+    db.ok("CREATE TABLE kk.t (id INT PRIMARY KEY)");
+    db.ok("RENAME TABLE kk.t TO archive.t");
+    db.ok("CREATE VIEW kk.v AS SELECT id FROM archive.t");
+    db.ok("DROP VIEW kk.v");
+    db.ok("DROP TABLE archive.t");
+    assert_eq!(db.q("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME IN ('archive','kk') ORDER BY SCHEMA_NAME"), "archive, kk");
+    assert!(db.q("SHOW CREATE DATABASE kk").contains("CREATE DATABASE `kk`"));
+    db.ok("DROP SCHEMA kk");
+    assert!(db.q("SHOW CREATE DATABASE kk").contains("Unknown database"));
+    assert!(db.err("DROP DATABASE kk").contains("doesn't exist"));
+    db.ok("DROP DATABASE IF EXISTS kk");
+    assert!(db.err("CREATE DATABASE `a.b`").contains("dot"));
+}
+
+#[test]
+fn failed_database_drop_keeps_the_tables_and_name() {
+    let db = Db::new();
+    db.ok("CREATE TABLE archive.t (id INT PRIMARY KEY)");
+    db.ok("CREATE TABLE app.ref_t (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES archive.t(id))");
+    db.err("DROP DATABASE archive");
+    assert_eq!(db.q("SHOW DATABASES LIKE 'archive'"), "archive");
+    db.ok("DROP TABLE app.ref_t");
+    db.ok("DROP DATABASE archive");
+    assert_eq!(db.q("SHOW DATABASES LIKE 'archive'"), "");
+}

@@ -511,7 +511,7 @@ impl Access {
     }
 
     pub fn sees_db(&self, db: &str) -> bool {
-        self.all || crate::infoschema::is_info_schema(db) || self.grants.iter().any(|(d, _, p)| (d == "*" || d == db) && p.iter().any(|p| of_data(p))) || self.columns.iter().any(|c| c.db == db)
+        self.all || crate::infoschema::is_info_schema(db) || db.eq_ignore_ascii_case("performance_schema") || self.grants.iter().any(|(d, _, p)| (d == "*" || d == db) && p.iter().any(|p| of_data(p))) || self.columns.iter().any(|c| c.db == db)
     }
 
     /// As information_schema.COLUMNS.PRIVILEGES says it ("": not to be shown).
@@ -542,6 +542,7 @@ impl Access {
     pub fn catalog(&self, cat: &Catalog) -> Catalog {
         let sees = |full: &String| full.split_once('.').is_some_and(|(d, t)| self.sees(d, t));
         Catalog {
+            databases: Arc::new(cat.databases.iter().filter(|(d, _)| self.sees_db(d)).map(|(d, n)| (d.clone(), *n)).collect()),
             temporary: cat.temporary.clone(),
             tables: Arc::new(cat.tables.iter().filter(|(n, _)| sees(n)).map(|(n, t)| (n.clone(), t.clone())).collect()),
             create_sql: Arc::new(cat.create_sql.iter().filter(|(n, _)| sees(n)).map(|(n, t)| (n.clone(), t.clone())).collect()),

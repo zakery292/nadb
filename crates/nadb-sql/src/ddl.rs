@@ -9,7 +9,11 @@ use crate::exec::{qualify, Batch, Outcome, Session};
 use crate::lexer::{tokenize, Tok};
 
 /// Databases a statement may not drop.
-const SYSTEM_DBS: &[&str] = &["information_schema", "mysql", "performance_schema", "sys"];
+pub(crate) const SYSTEM_DBS: &[&str] = &["information_schema", "mysql", "performance_schema", "sys"];
+
+pub(crate) fn system_db(name: &str) -> bool {
+    SYSTEM_DBS.iter().any(|d| d.eq_ignore_ascii_case(name))
+}
 
 fn qi(n: &str) -> String {
     format!("`{}`", n.replace('`', "``"))
@@ -258,16 +262,16 @@ pub fn rename(pairs: &[(String, String)], cat: &Catalog, s: &Session) -> Result<
     Ok((batch, Outcome::default()))
 }
 
-/// DROP {DATABASE | SCHEMA} [IF EXISTS] db: every table in it. Databases
-/// exist in nadb by having tables, so one with none drops nothing and is
-/// no error. Refused when a table elsewhere has a foreign key into it.
+/// Drop the database and its objects together. Refuse if another
+/// database has a foreign key into it.
 pub fn drop_database(name: &str, cat: &Catalog, s: &Session) -> Result<(Batch, Outcome), String> {
-    if SYSTEM_DBS.iter().any(|d| d.eq_ignore_ascii_case(name)) {
+    if system_db(name) {
         return Err(format!("Access denied for user to database '{}'", name));
     }
     let pre = format!("{}.", name);
     let names: Vec<String> = cat.tables.keys().filter(|n| n.starts_with(&pre)).cloned().collect();
     let mut batch = Batch::default();
+    batch.del(database_key(name));
     for n in &names {
         let t = &cat.tables[n];
         if !s.no_fk_checks {

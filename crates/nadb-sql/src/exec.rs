@@ -422,7 +422,11 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
         batch.changes.extend(b.changes);
         return Ok((batch, out));
     }
-    execute_made(stmt, sql, cat, rd, ctx, s)
+    let (mut batch, out) = execute_made(stmt, sql, cat, rd, ctx, s)?;
+    if stmt.is_ddl() {
+        cat.track_databases(&mut batch, stmt);
+    }
+    Ok((batch, out))
 }
 
 /// The DROP a CREATE stands for too (`Session::anew`), if there is something
@@ -516,7 +520,32 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::Rules(r) => return Ok((crate::rules::run(r, cat, rd), Outcome::default())),
         Stmt::Load(l) => return crate::load::run(l, rd),
         Stmt::RenameTable(pairs) => return crate::ddl::rename(pairs, cat, s),
-        Stmt::DropDatabase { name, .. } => return crate::ddl::drop_database(name, cat, s),
+        Stmt::CreateDatabase { name, if_not_exists } => {
+            if name.contains('.') {
+                return Err("database names containing a dot are not supported".into());
+            }
+            if cat.database_exists(name) {
+                let msg = format!("Can't create database '{}'; database exists", name);
+                if !if_not_exists {
+                    return Err(msg);
+                }
+                ctx.more.note(1007, msg);
+            } else {
+                batch.put(database_key(name), vec![1]);
+            }
+            Outcome { affected: 1, ..Default::default() }
+        }
+        Stmt::DropDatabase { name, if_exists } => {
+            if cat.database_exists(name) {
+                return crate::ddl::drop_database(name, cat, s);
+            }
+            let msg = format!("Can't drop database '{}'; database doesn't exist", name);
+            if !if_exists {
+                return Err(msg);
+            }
+            ctx.more.note(1008, msg);
+            Outcome::default()
+        }
         Stmt::CreateView(v) => return crate::views::create(v, cat, rd, ctx, s),
         Stmt::DropView { names, if_exists } => return crate::views::drop(names, *if_exists, cat, ctx, s),
         Stmt::CreateTrigger(t) => return crate::triggers::create(t, cat, ctx, s),

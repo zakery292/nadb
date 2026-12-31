@@ -176,6 +176,14 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
     } else {
         eprintln!("restore: {} ({:.1} MB) into database '{}'", file, total as f64 / 1e6, db);
     }
+    // An empty dump still makes the target. Older dotted targets are
+    // addressed through the tables they already have.
+    if !verify_only && !db.contains('.') {
+        let r = conn.run("main", &format!("CREATE DATABASE IF NOT EXISTS `{}`", db.replace('`', "``")));
+        if field(&r, "ok") != Some("true") {
+            die(&detail(&r));
+        }
+    }
     // A verify writes nothing to the cluster, so it keeps no import record.
     let journal = if verify_only { None } else { Journal::start(&members, file, db) };
     // What the dump has and nadb has not (triggers, routines, events): kind, names.
@@ -321,9 +329,10 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
             Stmt::Select(_) => Stmt::Other("SELECT".into()),
             Stmt::Show(_) => Stmt::Other("SHOW".into()),
             Stmt::AlterTable(_) => Stmt::Other("ALTER".into()),
-            // A dump's DROP DATABASE names the source database: passed over
+            // CREATE and DROP DATABASE name the source database: passed over
             // as before (restore loads into --db). TRUNCATE and RENAME would
             // change what the content check is built from.
+            Stmt::CreateDatabase { .. } => Stmt::Other("CREATE".into()),
             Stmt::DropDatabase { .. } => Stmt::Other("DROP".into()),
             Stmt::Truncate(_) => Stmt::Other("TRUNCATE".into()),
             Stmt::RenameTable(_) => Stmt::Other("RENAME".into()),
@@ -371,7 +380,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
                 }
                 continue;
             }
-            Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. } | Stmt::Sweep | Stmt::AlterStep | Stmt::Rules(_) | Stmt::Load(_) | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::EndTemporary { .. } => unreachable!("mapped to Other above"),
+            Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::CreateDatabase { .. } | Stmt::DropDatabase { .. } | Stmt::Sweep | Stmt::AlterStep | Stmt::Rules(_) | Stmt::Load(_) | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::EndTemporary { .. } => unreachable!("mapped to Other above"),
             // (No rows of its own: created, or told as an error.)
             Stmt::CreateView(v) => {
                 // (mysqldump makes a stand-in first: the last one counts.)
@@ -1030,11 +1039,10 @@ fn retry_settles(e: &TableTally, ins: &nadb_sql::ast::Insert) -> bool {
 }
 
 /// May a statement nadb does not run be answered with ok? Only where nothing
-/// is left undone: what a dump holds around its rows, and databases, which
-/// exist as soon as a table names them.
+/// is left undone. A dump's source database is passed over, since restore
+/// creates its own target. A client CREATE DATABASE parses as DDL.
 pub fn passed_over(word: &str, text: &str) -> bool {
-    let second = text.split_whitespace().nth(1).unwrap_or("").to_ascii_uppercase();
-    matches!(word, "SET" | "LOCK" | "UNLOCK" | "FLUSH") || (word == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA")) || (word == "ALTER" && harmless(word, text))
+    matches!(word, "SET" | "LOCK" | "UNLOCK" | "FLUSH") || (matches!(word, "ALTER" | "CREATE") && harmless(word, text))
 }
 
 /// Dump statements that change no data: session settings, table locks, the

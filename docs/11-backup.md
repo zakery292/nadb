@@ -141,9 +141,12 @@ MySQL too when it is given one.
   mysqldump's other way, is accepted by nadb and locks nothing. The SELECTs of
   a transaction that writes nothing all read one moment, and it always commits
   (doc 10).
-- **Name the databases. `--all-databases` gives an empty dump without an error:**
-  mysqldump 8.0.46 dumps nothing until it has seen a database called `mysql`,
-  and nadb has none.
+- Name the databases to export with `--databases`. On a fully upgraded cluster
+  mysqldump 8.0.46 also sees `mysql` and includes empty databases with
+  `--all-databases`. An older node can give an empty dump with that option.
+- To recreate an empty database, load its dump with the MySQL client.
+  `nadb restore` creates the database named by `--db` but reports a nonzero
+  exit status when there are no tables to verify.
 - Accounts are not in it (they are not where MySQL keeps them): make them anew.
 - A view keeps its definer: that account must exist where it is loaded.
 - A backup taken while an ALTER copies a big table holds the table as it was and

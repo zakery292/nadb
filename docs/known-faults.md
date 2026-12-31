@@ -192,6 +192,11 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Upgrading
 
+- Wait until every node is upgraded before changing databases. A 0.1.3 Peacekeeper
+  ignores the new entries for empty databases. During a mixed upgrade or after
+  going back, empty names can disappear or reappear as tables change. Tables
+  and views keep their old keys and remain readable.
+
 - **New database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.
   Existing databases work as in 0.1.3 and share table names with the database before the dot, so `` `m.n`.`t` `` and `` `m`.`n.t` `` name the same table.
   During the upgrade, quote both parts separately when writing to these tables, since a new node reads `` `n.t` `` as one table name in the current database.

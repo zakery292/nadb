@@ -628,6 +628,7 @@ impl<'c> Check<'c> {
             Stmt::Truncate(n) if self.own(self.split(n).0, self.split(n).1) => Ok(()),
             Stmt::Truncate(n) => self.need("DROP", self.split(n)).and_then(|()| self.whole_table("DROP", self.split(n))),
             Stmt::RenameTable(pairs) => pairs.iter().try_for_each(|(from, to)| self.renamed(self.split(from), self.split(to), true).and_then(|()| self.whole_table("ALTER", self.split(from)))),
+            Stmt::CreateDatabase { name, .. } => if self.a.allows("CREATE", name, None) { Ok(()) } else { Err(self.on_db(name)) },
             Stmt::DropDatabase { name, .. } => {
                 if !self.a.allows("DROP", name, None) {
                     return Err(self.on_db(name));

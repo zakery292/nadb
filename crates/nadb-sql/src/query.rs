@@ -10284,23 +10284,15 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
         cat.get(&full).cloned().or_else(|| cat.views.get(&full).map(|v| v.def.clone())).ok_or_else(|| if crate::infoschema::is_info_schema(&db) { "SHOW and DESCRIBE of a table of information_schema are not supported yet".into() } else { format!("table {} does not exist", full) })
     };
     Ok(match sh {
-        // (A database is there by its tables, so one without is not known.)
         Show::CreateDatabase { name, if_not_exists } => {
-            let own = format!("{}.", name);
-            if !cat.tables.keys().chain(cat.views.keys()).any(|k| k.starts_with(&own)) && *name != s.database && !crate::infoschema::is_info_schema(name) {
+            if !cat.database_exists(name) {
                 return Err(format!("Unknown database '{}'", name));
             }
             let not = if *if_not_exists { "/*!32312 IF NOT EXISTS*/ " } else { "" };
-            simple(&["Database", "Create Database"], vec![vec![text(name.clone()), text(format!("CREATE DATABASE {}`{}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */", not, name))]])
+            simple(&["Database", "Create Database"], vec![vec![text(name.clone()), text(format!("CREATE DATABASE {}`{}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */", not, name.replace('`', "``")))]])
         }
         Show::Databases => {
-            let mut dbs: Vec<String> = cat.tables.keys().filter(|k| sees(k)).filter_map(|k| k.split('.').next().map(String::from)).collect();
-            dbs.push("information_schema".into());
-            if !s.database.is_empty() && s.access.as_ref().is_none_or(|a| a.sees_db(&s.database)) {
-                dbs.push(s.database.clone());
-            }
-            dbs.sort();
-            dbs.dedup();
+            let dbs = cat.visible_databases(s.access.as_deref());
             simple(&["Database"], dbs.into_iter().map(|d| vec![text(d)]).collect())
         }
         Show::Tables { db, like, full } => {
@@ -10452,6 +10444,9 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
                 }
             }
             rs.rows = kept;
+            if let (Show::Databases, Keep::Like(p)) = (show.as_ref(), keep) {
+                rs.columns[0].name = format!("Database ({})", p);
+            }
             rs
         }
         Show::Processlist { .. } => return Err("SHOW PROCESSLIST is not supported here: a node's MySQL port answers it, for its own connections".into()),

@@ -70,6 +70,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `GREATEST`, `LEAST` | Numbers, texts and dates; texts by the collation of the columns among them, bytes next to bytes |
 | COUNT(*) | `SELECT COUNT(*) FROM t` with no WHERE / JOIN / GROUP BY walks the narrowest index's keys and reads no rows (2.55 M rows: 0.95 s, against 4.2 s reading rows) |
 | Foreign keys | enforced (doc 04): 1452 for a child without its parent, 1451 for a parent with children under RESTRICT / NO ACTION; CASCADE and SET NULL on delete and update, 15 levels deep. `SET FOREIGN_KEY_CHECKS = 0` turns checks off for the connection, as in MySQL; restore loads that way, as dumps do |
+| Databases | `CREATE DATABASE` and `DROP DATABASE` (also `SCHEMA`) report 1007 for a duplicate and 1008 for a missing name. With `IF NOT EXISTS` or `IF EXISTS` these are notes. Empty databases appear in `SHOW DATABASES`, `SHOW CREATE DATABASE` and `information_schema.SCHEMATA`. The defaults are always utf8mb4 and utf8mb4_0900_ai_ci. Unlike MySQL, creating a permanent table or view or renaming a table into a missing database creates that database too. |
 | information_schema | `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS` made from the catalog per query (`crates/nadb-sql/src/infoschema.rs`); `KEYWORDS` (MySQL's 751 words), `PLUGINS` (nadb's own two rows), `USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`, `TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES` (what the account may see); `VIEWS`; `TRIGGERS`, `ROUTINES` empty |
 
 ## Transactions
@@ -631,8 +632,7 @@ There is **none** where MySQL has one for: a text compared with a number, or
 taken for true or false (`WHERE t = 5`, `AND '5a'`); a second index on the same
 columns (1831); `HOUR`, `UNIX_TIMESTAMP` and `TIMESTAMPDIFF` of a text that is
 no date; a `DECIMAL` that is cut to its type's largest; the statement as MySQL
-rewrote it, after `EXPLAIN` (1003); `CREATE DATABASE IF NOT EXISTS` and `DROP
-DATABASE IF EXISTS` (nadb knows databases by their tables). A query that sorts
+rewrote it, after `EXPLAIN` (1003). A query that sorts
 or leaves rows out may work a value out more or fewer times than MySQL, and
 warns as often. `max_error_count` over 1024 is refused. For accounts that do
 not manage accounts, a warning about a value read through a view does not show

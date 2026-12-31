@@ -370,6 +370,7 @@ pub enum Stmt {
     Truncate(String),
     /// RENAME TABLE a TO b [, c TO d]..., in order.
     RenameTable(Vec<(String, String)>),
+    CreateDatabase { name: String, if_not_exists: bool },
     /// DROP {DATABASE | SCHEMA} [IF EXISTS] name.
     DropDatabase { name: String, if_exists: bool },
     /// Clear some rows of dropped tables (ddl.rs): from the Peacekeeper to
@@ -417,7 +418,7 @@ impl Stmt {
         if matches!(self, Stmt::CreateTable(c) if c.temporary) || matches!(self, Stmt::DropTable { temporary: true, .. }) {
             return false;
         }
-        matches!(self, Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_) | Stmt::CreateView(_) | Stmt::DropView { .. } | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. }) || matches!(self, Stmt::Load(l) if l.alone())
+        matches!(self, Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_) | Stmt::CreateView(_) | Stmt::DropView { .. } | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::CreateDatabase { .. } | Stmt::DropDatabase { .. }) || matches!(self, Stmt::Load(l) if l.alone())
     }
 }
 
