@@ -1,7 +1,7 @@
 #!/bin/bash
 # The way out of nadb (docs/11-backup.md): mysqldump of a running scratch
 # cluster, taken while a client writes, loads into nadb and into MySQL with the
-# same rows. Seconds. Needs mysql and mysqldump.
+# same rows. Seconds. With triggers. Needs mysql and mysqldump.
 #   scripts/dump-drill.sh
 # NADB_BIN, DRILL_PORT (default 17100): as backup-drill.sh.
 # MYSQL_AT="-h127.0.0.1 -P3306 -uroot" and MYSQL_DB: also load into that empty
@@ -31,6 +31,17 @@ INSERT INTO kinds (t, b, de, f, d, s, c, bi, x, j, e, st, da, ti, dt, ts, y, b1,
  (-5, 18446744073709551615, '-1234567890123456789012345678901234567890123456789012345.0123456789', 1.5, 1e-300, 'it''s; -- "q" \\ \n žluťoučký 🐎', 'Ab', x'00FF0A275C1A22', x'0001', '{"a": [1, null, "ž"], "b": 1.0}', 'b c', 'x,y', '2024-02-29', '-100:00:00.25', '9999-12-31 23:59:59.999999', '2026-12-27 01:02:03', 1999, b'1', b'10101', b'1000000000000000000000000000000000000000000000000000000000000001'),
  (0, 0, 0, 0.1, 0.1, '', '', '', '', '[]', 'a', '', '1000-01-01', '00:00:00', '2000-01-01 00:00:00', NULL, 2155, b'0', 0, x'3231'),
  (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+CREATE TABLE audit (n BIGINT AUTO_INCREMENT PRIMARY KEY, move BIGINT, what VARCHAR(40), KEY (move));
+DELIMITER $$
+CREATE TRIGGER a_move AFTER INSERT ON moves FOR EACH ROW BEGIN /* first; */ IF NEW.amount > 0 THEN INSERT INTO audit (move, what) VALUES (NEW.id, 'it''s; in'); END IF; END$$
+CREATE TRIGGER a_mark AFTER INSERT ON moves FOR EACH ROW BEGIN UPDATE audit SET what = CONCAT(what, '!') WHERE move = NEW.id; END$$
+DELIMITER ;
+CREATE TRIGGER low BEFORE UPDATE ON kinds FOR EACH ROW SET NEW.s = LOWER(NEW.s);
+CREATE TRIGGER kept BEFORE DELETE ON kinds FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'kinds stay';
+CREATE TRIGGER up BEFORE UPDATE ON kinds FOR EACH ROW PRECEDES low SET NEW.s = CONCAT(NEW.s, 'X');
+SET sql_mode='ANSI';
+CREATE TRIGGER joined BEFORE UPDATE ON "kinds" FOR EACH ROW FOLLOWS "low" SET NEW."s" = NEW."s"||'y'||"NEW"."s";
+SET sql_mode=DEFAULT;
 CREATE VIEW totals AS SELECT src AS id, SUM(amount) AS sent, COUNT(*) AS n FROM moves GROUP BY src;
 SQL
 { echo -n "INSERT INTO accounts VALUES (1,1000)"; for i in $(seq 2 50); do echo -n ",($i,1000)"; done; echo ";"; } | nadb out1
@@ -41,10 +52,15 @@ while [ -e "$DIR/go" ]; do a=$((RANDOM % 50 + 1)); b=$((RANDOM % 50 + 1)); [ $a 
 done | nadb out1 --force 2>/dev/null & w=$! # (--force: a conflict is only that transaction)
 sleep 2
 
+# (One for each move, by the trigger, and none by loading the dump.)
+audited="SELECT COUNT(*) FROM moves m WHERE (SELECT GROUP_CONCAT(what) FROM audit WHERE move = m.id) = 'it''s; in!'; SELECT COUNT(*) FROM audit"
+triggers="SELECT TRIGGER_NAME, EVENT_MANIPULATION, EVENT_OBJECT_TABLE, ACTION_TIMING, ACTION_ORDER, SQL_MODE, DEFINER FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY 1; SHOW CREATE TRIGGER a_mark; SHOW CREATE TRIGGER a_move; SHOW CREATE TRIGGER low; SHOW CREATE TRIGGER kept; SHOW CREATE TRIGGER up; SHOW CREATE TRIGGER joined"
+# (Without the time they were made.)
+triggers() { $1 "$2" -e "$triggers" | sed -E 's/\t[0-9]{4}-[0-9-]+ [0-9:.]+$//'; }
 # (Accounts are dumped before moves: only one moment for both agrees.)
 sums="SELECT SUM(balance) FROM accounts; SELECT COUNT(*) FROM accounts a WHERE balance <> 1000 - COALESCE((SELECT SUM(amount) FROM moves WHERE src = a.id), 0) + COALESCE((SELECT SUM(amount) FROM moves WHERE dst = a.id), 0)"
 prints() { # command, database
-  local t; for t in accounts moves kinds totals; do echo "$t $($1 "$2" -e "SELECT COUNT(*) FROM $t") $($1 "$2" -e "SET time_zone = '+00:00'; SELECT * FROM $t ORDER BY 1" | md5sum)"; done
+  local t; for t in accounts moves kinds audit totals; do echo "$t $($1 "$2" -e "SELECT COUNT(*) FROM $t") $($1 "$2" -e "SET time_zone = '+00:00'; SELECT * FROM $t ORDER BY 1" | md5sum)"; done
 }
 for how in "--single-transaction" "--single-transaction --hex-blob --routines --triggers --events"; do
   echo "== mysqldump $how, while a client writes"
@@ -55,14 +71,25 @@ for how in "--single-transaction" "--single-transaction --hex-blob --routines --
   nadb -e "DROP DATABASE IF EXISTS back; CREATE DATABASE back"; nadb back <"$DIR/dump.sql" || fails=$((fails + 1))
   is "loaded into nadb: accounts and moves are of one moment" "$(nadb back -e "$sums")" $'50000.00\n0'
   is "the rows of kinds are the same" "$(nadb back -e "SELECT * FROM kinds" | md5sum)" "$(nadb out1 -e "SELECT * FROM kinds" | md5sum)"
+  is "its triggers are the same, in their order" "$(triggers nadb back)" "$(triggers nadb out1)"
+  is "and ran for none of the rows of the dump" "$(nadb back -e "$audited")" "$(nadb back -e "SELECT COUNT(*) FROM moves; SELECT COUNT(*) FROM moves")"
+  nadb -e "DROP DATABASE IF EXISTS back2; CREATE DATABASE back2"
+  "$NADB_BIN" restore "$DIR/dump.sql" --db back2 >"$DIR/r.txt" 2>&1 || { echo "   FAILED: nadb restore"; grep -i "error\|trigger" "$DIR/r.txt" | head -8; fails=$((fails + 1)); }
+  is "nadb restore: the same rows, triggers and audit" "$(prints nadb back2; triggers nadb back2; nadb back2 -e "$audited")" "$(prints nadb back; triggers nadb back; nadb back -e "$audited")"
+  nadb back2 -e "INSERT INTO moves (id, src, dst, amount) VALUES (99999999, 1, 2, 3)"
+  is "and they run there" "$(nadb back2 -e "SELECT what FROM audit WHERE move = 99999999")" "it's; in!"
+  nadb back2 -e "INSERT INTO kinds (id, s) VALUES (99, 'A'); UPDATE kinds SET t = 1 WHERE id = 99"
+  is "also one written in ANSI" "$(nadb back2 -e "SELECT s FROM kinds WHERE id = 99; SELECT ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = 'back2' AND TRIGGER_NAME = 'joined'")" $'axyax\nSET NEW."s" = NEW."s"||\'y\'||"NEW"."s"'
+  is "also a refusal" "$(nadb back2 -e "DELETE FROM kinds" 2>&1)" "ERROR 1644 (45000) at line 1: kinds stay"
   if [ -n "${MYSQL_AT:-}" ]; then
     real -e "DROP DATABASE IF EXISTS $MYSQL_DB; CREATE DATABASE $MYSQL_DB"
     real "$MYSQL_DB" <"$DIR/dump.sql" || fails=$((fails + 1))
     is "MySQL holds the same: count and content of every table and view" "$(prints real "$MYSQL_DB")" "$(prints nadb back)"
+    is "and the same triggers" "$(triggers real "$MYSQL_DB")" "$(triggers nadb back)"
   fi
 done
 rm "$DIR/go"; wait $w
 echo "== mysqldump --databases out1 back"
 MYSQL_PWD= mysqldump $at --databases out1 back --single-transaction >"$DIR/all.sql" || fails=$((fails + 1))
-is "both are in it, with every table" "$(grep -c '^CREATE DATABASE\|^CREATE TABLE' "$DIR/all.sql")" 8
+is "both are in it, with every table" "$(grep -c '^CREATE DATABASE\|^CREATE TABLE' "$DIR/all.sql")" 10
 if [ $fails = 0 ]; then echo "dump drill passed"; else echo "dump drill: $fails FAILED"; exit 1; fi

@@ -2330,7 +2330,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // SHOW WARNINGS has it (a dump's duplicate after its 1265s).
                         let mut said = std::mem::take(&mut r.out.warned);
                         said.append(r.ctx.more.warned());
-                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"{}{}}}", esc(&e), r.ctx.more.id_after().map(|n| format!(",\"said_id\":{}", n)).unwrap_or_default(), crate::warnings::json(&said)), &mut deferred, &mut proving);
+                        let (e, own) = match nadb_sql::triggers::signalled(&e) {
+                            Some((state, code, text)) => (text, format!(",\"code\":{},\"state\":\"{}\"", code, state)),
+                            None => (e, String::new()),
+                        };
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"{own}{}{}}}", esc(&e), r.ctx.more.id_after().map(|n| format!(",\"said_id\":{}", n)).unwrap_or_default(), crate::warnings::json(&said)), &mut deferred, &mut proving);
                     }
                     Ok(false) => {
                         if r.tx.is_some() {

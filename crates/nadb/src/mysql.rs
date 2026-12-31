@@ -1097,11 +1097,16 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     if d.starts_with("policy '") && d.ends_with("drop or alter the policy first") {
         return (3959, "HY000");
     }
+    if d.starts_with("there is no ") && d.contains(" row in on ") {
+        return (1363, "HY000");
+    }
     // (What names the kind of failure decides, whatever text follows it.)
     for (text, code, state) in [
         ("invalid json text in argument", 3141, "22032"),
         ("invalid json path expression", 3143, "42000"),
         ("you can't specify target table '", 1093, "HY000"),
+        ("referenced trigger '", 3011, "HY000"),
+        ("data too long for condition item '", 1648, "HY000"),
         ("auto-increment value in update conflicts", 1869, "HY000"),
         ("failed to read auto-increment value", 1467, "HY000"),
         ("invalid data type for json data in argument", 3146, "22032"),
@@ -1338,7 +1343,6 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("key column '") => (1072, "42000"),
         _ if d.starts_with("you are using safe update mode") => (1175, "HY000"),
         _ if d.starts_with("unknown database '") => (1049, "42000"),
-        _ if d.starts_with("there is no ") && d.contains(" row in on ") => (1363, "HY000"),
         _ if d.contains("unknown column") => (1054, "42S22"),
         _ if d.starts_with("column '") && d.ends_with("is ambiguous") => (1052, "23000"),
         _ if d.starts_with("not unique table/alias") => (1066, "42000"),
@@ -2052,7 +2056,7 @@ impl Conn {
     /// types. Like MySQL it refuses what could not run now, so a program
     /// that tries again prepares it again. `named`: with PREPARE.
     fn prepare(&mut self, sent: &str, named: bool) -> Result<(Kept, Vec<usize>, Vec<Place>, typed::Typed), (u16, &'static str, String)> {
-        let text = crate::ansi::read(sent, self.set.sql_mode.as_deref()).map_err(|e| (1235, "42000", e))?.into_owned();
+        let text = nadb_sql::ansi::read(sent, self.set.sql_mode.as_deref()).map_err(|e| (1235, "42000", e))?.into_owned();
         // (Kept for later EXECUTEs, it would give them its token.)
         let plain = match crate::rowsec::take_hint(&text) {
             Ok((_, Some(_))) | Err(_) if named => return Err((1295, "HY000", "PREPARE takes no NADB_TOKEN hint: give it with each EXECUTE".into())),
@@ -3147,7 +3151,7 @@ impl Conn {
             let more = k + 1 < n;
             // (A prepared one was read at the prepare, with the sql_mode of then.)
             let mode = self.set.sql_mode.as_deref().filter(|_| binary.is_none());
-            let s = match crate::ansi::read(s.trim().trim_end_matches(';'), mode) {
+            let s = match nadb_sql::ansi::read(s.trim().trim_end_matches(';'), mode) {
                 Ok(s) => s,
                 Err(e) => return self.err(1235, "42000", &e),
             };
@@ -4049,7 +4053,10 @@ impl Conn {
                 Some(c) if c > 0 => (c as u16, state_of(c as u16)),
                 _ => error_code(&kind, &detail),
             };
-            if matches!(code, 1062 | 1452 | 3819) {
+            // (Of a SIGNAL.)
+            let own = j.get("state").and_then(|s| s.str());
+            let state = own.unwrap_or(state);
+            if own.is_none() && matches!(code, 1062 | 1452 | 3819) {
                 self.insert_id_used();
             }
             if let Some(n) = j.get("said_id") {
@@ -4476,7 +4483,10 @@ mod tests {
         ] {
             assert_eq!(error_code("statement", e).0, code, "{}", e);
         }
-        assert_eq!(error_code("syntax", "x").0, 1064);
+        // (Of a trigger these come from its reading.)
+        for (e, code) in [("There is no OLD row in on INSERT trigger", 1363), ("Bad SQLSTATE: '4500'", 1407), ("nadb does not run CALL in a trigger yet", 1235), ("x", 1064)] {
+            assert_eq!(error_code("syntax", e).0, code, "{}", e);
+        }
         let mut out = Vec::new();
         binary_value(&mut out, &J::Str("2026-01-02 03:04:05.5".into()), &col_type(Some("datetime(1)"), &[]));
         assert_eq!(out, vec![11, 0xea, 0x07, 1, 2, 3, 4, 5, 0x20, 0xa1, 0x07, 0]);

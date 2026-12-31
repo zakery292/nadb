@@ -368,7 +368,7 @@ fn a_cascade_does_not_reach_a_row_in_hand() {
         ("ON DELETE CASCADE", "DELETE FROM p WHERE id = OLD.pid", ""),
         ("ON UPDATE CASCADE", "UPDATE p SET id = id + 10 WHERE id = OLD.pid", "1|21|1, 2|21|1"),
     ] {
-        let mut d = made(action, &format!("CREATE TRIGGER g BEFORE UPDATE ON c FOR EACH ROW {}", body));
+        let d = made(action, &format!("CREATE TRIGGER g BEFORE UPDATE ON c FOR EACH ROW {}", body));
         for sql in ["UPDATE c SET v = 1", "UPDATE c JOIN o ON o.id = c.id SET c.v = o.v", "INSERT INTO c VALUES (1, 2, 0) ON DUPLICATE KEY UPDATE v = 5"] {
             assert!(d.err(sql).starts_with(USED), "{} {}", action, sql);
         }
@@ -379,7 +379,7 @@ fn a_cascade_does_not_reach_a_row_in_hand() {
         d.ok(&format!("CREATE TRIGGER h AFTER UPDATE ON o FOR EACH ROW {}", body.replace("OLD.pid", "NEW.v")));
         assert!(d.err("UPDATE c SET v = 1").starts_with(USED));
         assert_eq!(d.q("SELECT * FROM p"), "1, 2");
-        let mut d = made(action, &format!("CREATE TRIGGER g AFTER UPDATE ON c FOR EACH ROW {}", body));
+        let d = made(action, &format!("CREATE TRIGGER g AFTER UPDATE ON c FOR EACH ROW {}", body));
         d.ok("UPDATE c SET v = 1");
         assert_eq!(d.q("SELECT * FROM c"), after, "{}", action);
     }
@@ -457,12 +457,12 @@ fn null_for_a_not_null_column_in_every_mode() {
             d
         };
         let ig = if lax { "" } else { "IGNORE " };
-        let mut d = with("BEGIN SET NEW.s = IFNULL(NEW.x, 'null'); IF NEW.x IS NULL THEN SET NEW.x = 7; END IF; END");
+        let d = with("BEGIN SET NEW.s = IFNULL(NEW.x, 'null'); IF NEW.x IS NULL THEN SET NEW.x = 7; END IF; END");
         for sql in ["INSERT _ INTO a (id) VALUES (1)", "INSERT _ INTO a (id) VALUES (2), (3)", "INSERT _ INTO a (id) SELECT id + 3 FROM a", "INSERT _ INTO a (id, x) VALUES (7, NULL), (8, NULL)"] {
             assert_eq!(told(&d.ok(&sql.replace("_ ", ig))), [0u16; 0], "{}", sql);
         }
         assert_eq!(d.q("SELECT COUNT(*) FROM a WHERE x = 7 AND s = 'null'"), "8");
-        let mut d = with("SET NEW.s = IFNULL(NEW.x, 'null')");
+        let d = with("SET NEW.s = IFNULL(NEW.x, 'null')");
         assert_eq!(told(&d.ok(&format!("INSERT {}INTO a (id) VALUES (1), (2)", ig))), [1364]);
         assert_eq!(told(&d.ok(&format!("INSERT {}INTO a VALUES (3, 1, ''), (4, NULL, ''), (5, 1, '')", ig))), [1048]);
         assert_eq!(d.q("SELECT id, x, s FROM a"), "1|0|null, 2|0|null, 3|1|1, 4|0|null, 5|1|1");
@@ -473,7 +473,7 @@ fn null_for_a_not_null_column_in_every_mode() {
             assert_eq!(d.err("INSERT INTO a VALUES (9, NULL, '')"), "Column 'x' cannot be null");
         }
         // Set by the trigger itself it is an error in every mode.
-        let mut d = with("SET NEW.x = NULL");
+        let d = with("SET NEW.x = NULL");
         for sql in ["INSERT _ INTO a VALUES (1, 1, ''), (2, 1, '')", "INSERT _ INTO a (id) VALUES (1), (2)"] {
             assert_eq!(d.err(&sql.replace("_ ", ig)), "Column 'x' cannot be null");
         }
@@ -491,4 +491,21 @@ fn a_body_that_asks_through_a_view() {
         d.ok("INSERT INTO t VALUES (1)");
         assert_eq!(d.q("SELECT c FROM l"), sees, "{}", ask);
     }
+}
+
+/// SIGNAL undoes the statement, also under IGNORE, and its text is not read as
+/// one of nadb's own.
+#[test]
+fn a_signal_stops_the_statement() {
+    let d = db(&["CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(200))", "CREATE TABLE l (id INT)"]);
+    d.ok("CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW BEGIN INSERT INTO l VALUES (NEW.id); IF NEW.id > 5 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = NEW.v, MYSQL_ERRNO = 1062; END IF; IF NEW.id = 5 THEN SIGNAL SQLSTATE '01000'; END IF; END");
+    for sql in ["INSERT INTO t VALUES (1, 'a'), (6, 'Duplicate entry')", "INSERT IGNORE INTO t VALUES (1, 'a'), (6, 'Duplicate entry')", "REPLACE INTO t VALUES (6, 'Duplicate entry')"] {
+        let e = d.err(sql);
+        assert!(!e.contains("Duplicate"), "{e}");
+        assert_eq!(crate::triggers::signalled(&e), Some(("45000", 1062, "Duplicate entry".into())), "{sql}");
+    }
+    assert_eq!(d.q("SELECT (SELECT COUNT(*) FROM t), (SELECT COUNT(*) FROM l)"), "0|0");
+    d.ok("INSERT INTO t VALUES (5, 'goes on')");
+    assert_eq!(d.q("SELECT id FROM t"), "5");
+    assert_eq!(crate::triggers::signalled("Duplicate entry"), None);
 }
