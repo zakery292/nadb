@@ -229,6 +229,11 @@ pub(crate) fn shares() -> bool {
     STATE.get() != State::Exempt
 }
 
+/// This thread has a slot now, which others may be waiting for.
+pub(crate) fn has_slot() -> bool {
+    STATE.get() == State::Running
+}
+
 /// Wait for a slot, unless this thread has one or needs none.
 pub(crate) fn run() {
     if STATE.get() == State::Idle {
@@ -360,6 +365,32 @@ pub fn blocking<T>(wait: impl FnOnce() -> T) -> T {
     if had {
         run();
     }
+    r
+}
+
+/// Reads in a row that the system would not do without waiting, and then did
+/// at once: a file system that cannot tell what it has in memory.
+static AT_ONCE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn cannot_tell() -> bool {
+    // (One in 64 is tried all the same: a slow one ends it.)
+    AT_ONCE.load(Relaxed) >= 256 && AT_ONCE.fetch_add(1, Relaxed) % 64 != 0
+}
+
+/// `read` waits for the disk: without the slot. It does not stand in line
+/// again behind it, but as at its start after `LONG` more rows: a statement
+/// that fetches a block for each row needs little CPU, and one place in the
+/// line for each of them made 20 s of 0.5 s (review of af14b53).
+pub(crate) fn from_disk<T>(read: impl FnOnce() -> T) -> T {
+    pause();
+    let began = std::time::Instant::now();
+    let r = read();
+    if began.elapsed().as_micros() < 20 {
+        AT_ONCE.fetch_add(1, Relaxed);
+    } else {
+        AT_ONCE.store(0, Relaxed);
+    }
+    ROWS.set(0);
     r
 }
 

@@ -41,6 +41,9 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - **A node whose disk is full while it takes a copy from the others does not stop.** It asks for the copy again and again and says so only in its log
   (`snapshot fetch failed: No space left on device`). It confirms nothing meanwhile, so the cluster has one copy less than it
   seems. Look for a node whose `applied` in `nadb status` stands still.
+- **To check: the leader stood still for 0.9 s once, and another node took over.** Version 0.1.3, 31 December 2026, while 20 GB were loaded over five
+  connections. Nothing was lost. It worked all that time and waited neither for the disk nor for a processor; one of 141,000 turns of its main
+  loop. The cause is not known. A slow turn will say in the log which part of it took the time (roadmap P12).
 - **With more than three nodes, never let two be without their files at the same time.** Each waits to hear all the others first, so
   neither gets a copy. The others go on with every confirmed row, but with five nodes they stop at the next failure. We know no way out yet.
 - **When two of three nodes crash within moments of each other, the last confirmed `default` writes can be lost.**
@@ -86,32 +89,10 @@ attached to each release.
 
 ## Open: SQL and restore
 
-### Which rows a write changes
+### Not a fault but a limitation: statements that nobody writes
 
-Measured against MySQL 9.7.4 with conditions chosen to be difficult. The counts are in [STATUS](STATUS.md); they do not say how
-many statements of a program are wrong. Before a `DELETE` with such a condition, run it as a `SELECT` or on a copy.
-
-- **0.1.1 and older: a prepared `DELETE` or `UPDATE` with a value that is no date or time, bound beside a date or time column, can
-  change rows where MySQL refuses.** Since 0.1.2 it is refused (1292) by the node that receives it, counts in [STATUS](STATUS.md). Still
-  open: values beside a `YEAR` column, in lists and ranges with a second column, and computed ones.
-- **On purpose stricter than MySQL, since 0.1.2:** such a bound value is refused also where MySQL takes it: `2024-02-31`, `2024-05-06x`,
-  a number that is no date, `2024-05-06T09:30:00` with a small `t`, `2024-05-06Z` without a time, and also if no row would be reached.
-  A date and time in UTC (`2024-05-06T09:30:00.000Z`, `2024-05-06 09:30:00Z`, `2024-05-06 09:30:00 UTC`) is taken beside one value,
-  in `WHERE` and in the `ON` of an inner join. In a list of several, in `BETWEEN` and in the `ON` of an outer join it is refused, as
-  MySQL mostly does. The `Z` is not read, as in MySQL: the time is taken in the session's time zone. Send a date, not a text.
-- **Not checked, as in 0.1.1: values and texts in a subquery's own `WHERE`.** `DELETE FROM a WHERE id NOT IN (SELECT id FROM b WHERE
-  d < ?)` with `2024-05-06x` or a text ending in `Z`, and `id IN (SELECT id FROM a WHERE m <> '')` on a `DECIMAL`, can remove rows where
-  MySQL refuses.
-- **A strict write still runs where MySQL refuses (1292)** when the bad value is worked out (`d <> TRUE + 0`, a `CONCAT` in a range),
-  stands in a list with a column (`d NOT IN ('24-5-6', other_day)`), or is a computed text beside a number: `IF(g = 1, 'b-7', i) = 0`.
-- **Some ranges and lists of dates take too many or too few rows,** mostly a date with a month or day of zero beside a number, a text
-  with a time offset in a list, and `NOT BETWEEN` with NULL, or a text that is no date, on a date or time. Compare a date with dates of its own kind: `'2024-01-31'`.
-- **Without strict mode more is wrong:** a prepared `DELETE FROM t WHERE d <=> ?` given a text that is no date deletes the rows
-  where `d` is NULL; MySQL deletes none.
-- **nadb refuses some strict writes that MySQL runs.** Nothing is changed then. One kind: MySQL accepts the value only because the
-  column has an index; nadb gives the answer without one.
-- **Sorting by an expression that is a date in one row and a BIT or a number in another is refused (1235).** MySQL's order of such rows
-  changes with the order they are read in. Cast both to one type.
+A generator of ours makes up statements to be as difficult as possible, and in some of them nadb is not as MySQL. We know of no program that
+sends one, and to match MySQL in all of them is not a goal. They are on [a page of their own](unusual-statements.md).
 
 ### Other differences
 
@@ -148,13 +129,18 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
   without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. In work; see
   `compat/receipts`.
-- **After a change of its own table a prepared `DELETE` can run where MySQL refuses it.** `DELETE FROM t WHERE tm BETWEEN ? AND
-  IF(?, ?, ?)`, with `tm` a `TIME` and a text that is no time among the values: MySQL refuses it (1292) for some values, nadb deletes.
-  So in 58 of 232 statements we tried, on 0.1.0 and on the version before it. Prepare the statement again after the change. Found 29 December 2026.
-  The other way round it refuses `''` beside a number (1292), if a value of another kind was given before the change; MySQL runs it.
 
 ## Limits
 
+- **Many clients on few CPUs with a slow disk (0.1.3).** Three things made statements wait for each other, found
+  with 400 users on 2 CPUs, where most requests failed in the end:
+  - *Long reads stood behind one that waited for the disk.* On 2 CPUs one long read at a time may compute, and it
+    kept its place while it waited. Being repaired.
+  - *At most 16 reads run at once,* and the rest, short ones too, wait for one of them to end. The log of slow
+    statements does not say so: it shows a long time with few blocks and no wait for the disk. Being repaired.
+  - *`USE INDEX`, `FORCE INDEX` and `IGNORE INDEX` are read and checked, but not followed,* and with several indexes to
+    choose from nadb may take one that finds far more rows than another would (it keeps no statistics). `EXPLAIN` shows
+    which one it takes. Being repaired.
 - **The listeners for clients, HTTP and MySQL and the answer threads are not watched:** if an error ends one of them, the node goes on without it.
 - **Damage to the last write, together with a power cut, is not seen.** A node that finds its log
   damaged (a flipped bit, a piece missing or in the wrong place) refuses to start, so that it cannot
@@ -220,6 +206,16 @@ many statements of a program are wrong. Before a `DELETE` with such a condition,
   title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
+
+## Fixed since 0.1.3, not released yet
+
+- **`nadb upgrade` of 0.1.3 stops at a service that has its nodes from the environment** (`NADB_CLUSTER`): "the service names its nodes neither
+  in a settings file nor with --cluster". Nothing is changed. The same holds for `NADB_KEY_FILE` and `NADB_TLS`: it does not see them. Write them as
+  `--cluster`, `--key-file` and `--tls` in the service's command, restart the nodes one by one, then upgrade.
+- **Long reads held each other up while they waited for the disk.** A read past 512 rows needs one of a few places (the machine's CPUs less
+  one), and kept it while it waited: on two CPUs a slow disk let one long read run at a time. Now the place is free during the wait.
+  With a slowed disk, two CPUs and a load of our own: 3.8 statements a second before, 42.8 after. The price: beside 30 such reads a short read
+  takes longer, on two CPUs 2.3 ms instead of 0.8 (middle), on one CPU at worst 40 ms instead of 4 (the slowest 1 %).
 
 ## Fixed in 0.1.3
 

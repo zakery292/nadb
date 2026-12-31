@@ -1119,6 +1119,20 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("the value specified for generated column '", 3105, "HY000"),
         ("value found during parsing", 1367, "22007"),
         ("references invalid table(s) or column(s)", 1356, "HY000"),
+        ("in a trigger yet", 1235, "42000"),
+        ("implicit commit is not allowed in stored function or trigger", 1422, "HY000"),
+        ("flush is not allowed in stored function or trigger", 1336, "0A000"),
+        ("unknown system variable '", 1193, "HY000"),
+        ("not allowed to return a result set from a trigger", 1415, "0A000"),
+        ("updating of new row is not allowed in", 1362, "HY000"),
+        ("updating of old row is not allowed in", 1362, "HY000"),
+        ("is view or temporary table", 1361, "HY000"),
+        ("trigger in wrong schema", 1435, "HY000"),
+        ("undeclared variable: ", 1327, "42000"),
+        ("duplicate variable: ", 1331, "42000"),
+        ("bad sqlstate: '", 1407, "42000"),
+        ("duplicate condition information item '", 1641, "42000"),
+        ("is not allowed in stored procedures", 1314, "0A000"),
         ("' is not view", 1347, "HY000"),
         ("select contains a variable or parameter", 1351, "HY000"),
         ("select refers to a temporary table '", 1352, "HY000"),
@@ -1306,6 +1320,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("key column '") => (1072, "42000"),
         _ if d.starts_with("you are using safe update mode") => (1175, "HY000"),
         _ if d.starts_with("unknown database '") => (1049, "42000"),
+        _ if d.starts_with("there is no ") && d.contains(" row in on ") => (1363, "HY000"),
         _ if d.contains("unknown column") => (1054, "42S22"),
         _ if d.starts_with("column '") && d.ends_with("is ambiguous") => (1052, "23000"),
         _ if d.starts_with("not unique table/alias") => (1066, "42000"),
@@ -4358,6 +4373,27 @@ mod tests {
         assert_eq!(computed_long(col_type(Some("longtext"), &[]), "t").code, 252);
         assert_eq!(computed_long(col_type(Some("text"), &[]), "").code, 252);
         assert_eq!(error_code("statement", "Duplicate entry 'a' for key 't.ue'").0, 1062);
+        for (e, code) in [
+            ("Explicit or implicit commit is not allowed in stored function or trigger.", 1422),
+            ("FLUSH is not allowed in stored function or trigger", 1336),
+            ("LOCK is not allowed in stored procedures", 1314),
+            ("Not allowed to return a result set from a trigger", 1415),
+            ("Updating of NEW row is not allowed in after trigger", 1362),
+            ("Updating of OLD row is not allowed in trigger", 1362),
+            ("There is no NEW row in on DELETE trigger", 1363),
+            ("Unknown column 'x' in 'NEW'", 1054),
+            ("Trigger's 't' is view or temporary table", 1361),
+            ("'d.v' is not BASE TABLE", 1347),
+            ("Trigger in wrong schema", 1435),
+            ("Undeclared variable: v", 1327),
+            ("Duplicate variable: v", 1331),
+            ("Unknown system variable 'v'", 1193),
+            ("Bad SQLSTATE: '00000'", 1407),
+            ("Duplicate condition information item 'MYSQL_ERRNO'", 1641),
+            ("nadb does not run CALL in a trigger yet", 1235),
+        ] {
+            assert_eq!(error_code("statement", e).0, code, "{}", e);
+        }
         assert_eq!(error_code("syntax", "x").0, 1064);
         let mut out = Vec::new();
         binary_value(&mut out, &J::Str("2026-01-02 03:04:05.5".into()), &col_type(Some("datetime(1)"), &[]));
