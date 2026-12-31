@@ -1,4 +1,4 @@
-Nothing of this design is built.
+Only the word-character table is built. Implementation stopped at the storage budget.
 
 # 19. Full-text search for 0.1.5
 
@@ -89,7 +89,7 @@ Follow [14 §5](14-triggers.md) with bit 51 on each current data connection (exc
 
 **Step 1.** One nullable TEXT, `utf8mb4_0900_ai_ci`, default parser/settings. CREATE, ALTER, DROP, SHOW, STATISTICS and EXPLAIN. Boolean WHERE conjunct only. Compile literal or bound text per execution. OR all terms. NULL or no terms misses.
 
-**Words.** Generate and commit the script and table from 9.7.4 using `qqq<c>zzz` for every BMP scalar. The samples included 603/1065 Mn and 149/260 Mc marks as word characters, plus ² and Ⅷ. U+0371 and sampled supplementary letters split them. Treat all above U+FFFF as separators. Freeze the version in the catalog. Apply the 3–84 raw character limit and case-only stoplist before accent folding, only on storage. Query `the` matches `thé`, `ab` matches a + U+0301 + b.
+**Words.** [Generator](../compat/fulltext-words.py) measured `qqq<c>zzz` on 9.7.4 for all 63,488 BMP scalars. [Table v1](../crates/nadb-sql/src/weights/fulltext-v1.bin) has 48,109 word characters, including 603/1065 Mn and 149/260 Mc marks, ² and Ⅷ. U+0371 and sampled supplementary letters split them. Treat all above U+FFFF as separators. Record version 1 in the catalog when creating the index. Apply the 3–84 raw character limit and case-only stoplist before accent folding, only on storage. Query `the` matches `thé`, `ab` matches a + U+0301 + b.
 
 Split at spaces first. Within a joined term discard short parts and apply the star to the last retained part. `node.js*` finds node and nodes, excludes json. `foo.b*` finds foo and food. `bar.foo.b*` adds bar. Standalone short prefixes survive, including one letter. `foo b*` finds foo, bar and barrel. NUL ends input. `last *` means `last*`. Return 1064 for `last**` or lone `*`, 1191 for missing index, 1235 for `*last`, `foo* bar`, other deferred operators (`+ - ~ @ < > ( )`), double quotes, projected or ordered scores, natural mode or unsafe policies. Never strip operators on the server.
 
