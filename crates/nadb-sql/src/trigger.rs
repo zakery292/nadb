@@ -164,6 +164,13 @@ pub(crate) fn length(sql: &str) -> usize {
     }
 }
 
+/// Does the `*/` at the end of this text close a /*!50003 opened in it?
+/// (Else the lexer reads a star and a slash.)
+pub(crate) fn closes(sql: &str) -> bool {
+    let mut toks = Vec::new();
+    lex(sql, usize::MAX, &mut toks).is_ok() && !matches!(toks.as_slice(), [.., Token { tok: Tok::Sym("/"), .. }, _])
+}
+
 /// Names, each once, whatever their case.
 #[derive(Default)]
 struct Names(HashSet<String>);
