@@ -461,8 +461,30 @@ pub struct TableRef {
     pub shared: Option<u64>,
     /// LATERAL: `sub` may name columns of the tables before it.
     pub lateral: bool,
-    /// The indexes its USE, FORCE and IGNORE INDEX name.
-    pub hints: Vec<String>,
+    /// Indexes allowed or excluded for row lookup, ordering, and grouping.
+    pub hints: Vec<IndexHint>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexHintKind {
+    Use,
+    Force,
+    Ignore,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexHintScope {
+    Join,
+    Order,
+    Group,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexHint {
+    pub kind: IndexHintKind,
+    /// None applies the hint to all three phases of the read.
+    pub scope: Option<IndexHintScope>,
+    pub names: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

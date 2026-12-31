@@ -571,7 +571,7 @@ fn expand_at(sel: &Select, cat: &Catalog, s: &Session, depth: usize) -> Result<S
     }
     let out = map_refs(sel, &mut |t| {
         let Some(v) = cat.views.get(&full_name(t, s)) else { return Ok(None) };
-        if let Some(h) = t.hints.first() {
+        if let Some(h) = t.hints.iter().flat_map(|h| &h.names).next() {
             return Err(format!("Key '{}' doesn't exist in table '{}'", h, crate::fullname::shown(t.alias.as_deref().unwrap_or(&t.name))));
         }
         // (The one that is named is told, not one below it.)

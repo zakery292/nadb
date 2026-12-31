@@ -558,31 +558,30 @@ impl<'a> Parser<'a> {
     }
 
     /// `USE | FORCE | IGNORE {INDEX | KEY} [FOR ...] (names)`, several times.
-    fn index_hints(&mut self) -> R<Vec<String>> {
-        let (mut names, mut kinds) = (Vec::new(), [false; 2]);
+    fn index_hints(&mut self) -> R<Vec<IndexHint>> {
+        let (mut hints, mut kinds) = (Vec::new(), [false; 2]);
         while ["USE", "FORCE", "IGNORE"].iter().any(|k| self.is_kw(k)) && (self.is_kw_at(1, "INDEX") || self.is_kw_at(1, "KEY")) {
-            let use_index = self.is_kw("USE");
-            kinds[0] |= use_index;
-            kinds[1] |= self.is_kw("FORCE");
+            let kind = if self.is_kw("USE") { IndexHintKind::Use } else if self.is_kw("FORCE") { IndexHintKind::Force } else { IndexHintKind::Ignore };
+            kinds[0] |= kind == IndexHintKind::Use;
+            kinds[1] |= kind == IndexHintKind::Force;
             self.bump();
             self.bump();
-            if self.eat_kw("FOR") && !self.eat_kw("JOIN") {
-                if !self.eat_kw("ORDER") {
-                    self.expect_kw("GROUP")?;
-                }
-                self.expect_kw("BY")?;
-            }
-            if use_index && matches!(self.peek(), Tok::Sym("(")) && matches!(self.peek_at(1), Tok::Sym(")")) {
+            let scope = if self.eat_kw("FOR") {
+                if self.eat_kw("JOIN") { Some(IndexHintScope::Join) }
+                else if self.eat_kw("ORDER") { self.expect_kw("BY")?; Some(IndexHintScope::Order) }
+                else { self.expect_kw("GROUP")?; self.expect_kw("BY")?; Some(IndexHintScope::Group) }
+            } else { None };
+            let names = if kind == IndexHintKind::Use && matches!(self.peek(), Tok::Sym("(")) && matches!(self.peek_at(1), Tok::Sym(")")) {
                 self.bump();
                 self.bump();
-                continue;
-            }
-            names.extend(self.name_list()?);
+                Vec::new()
+            } else { self.name_list()? };
+            hints.push(IndexHint { kind, scope, names });
         }
         if kinds == [true; 2] {
             return Err(ParseError { pos: NOWHERE, msg: "Incorrect usage of USE INDEX and FORCE INDEX".into() });
         }
-        Ok(names)
+        Ok(hints)
     }
 
     /// A FROM or JOIN source: a table, or a derived table `(SELECT ...) [AS] name`.
@@ -612,7 +611,7 @@ impl<'a> Parser<'a> {
         if t.db.is_none() {
             if let Some(c) = self.ctes.iter_mut().rev().find(|c| c.name == t.name) {
                 let alias = t.alias.unwrap_or_else(|| t.name.clone());
-                if let Some(h) = t.hints.first() {
+                if let Some(h) = t.hints.iter().flat_map(|h| &h.names).next() {
                     return Err(ParseError { pos: NOWHERE, msg: format!("Key '{}' doesn't exist in table '{}'", h, alias) });
                 }
                 return Ok(match &c.body {
