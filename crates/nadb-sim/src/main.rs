@@ -87,6 +87,7 @@ fn main() {
     let copies = flag("--copies");
     let late = flag("--late");
     let plant_no_flush = flag("--plant-no-flush");
+    let ask_silent = get("--ask-silent-ms").map(|v| if v == "never" { u64::MAX } else { v.parse::<u64>().unwrap() * 1_000 });
     let (again, mixed_versions) = (flag("--again"), flag("--mixed-versions"));
     let doubles = flag("--doubles");
     let cut = get("--cut").map(|c| c == "drop");
@@ -109,6 +110,7 @@ fn main() {
         c.doubles = doubles;
         c.cut = cut;
         c.plant_no_flush = plant_no_flush;
+        c.ask_silent = ask_silent;
         c.again = again;
         c.mixed_versions = mixed_versions;
         c
@@ -174,6 +176,9 @@ fn main() {
                 t.waits += r.stats.waits;
                 t.votes_again += r.stats.votes_again;
                 t.stalls += r.stats.stalls;
+                t.quiet_spans += r.stats.quiet_spans;
+                t.quiet_us += r.stats.quiet_us;
+                t.quiet_longest = t.quiet_longest.max(r.stats.quiet_longest);
                 t.max_term = t.max_term.max(r.stats.max_term);
                 drop(t);
                 if !r.ok() {
@@ -197,6 +202,8 @@ fn main() {
         t.acks_fast, t.acks_default, t.acks_instant, t.acks_degraded, t.crashes, t.lost_unflushed_ops,
         t.rollbacks, t.overwritten_default, t.overwritten_fast, t.compactions, t.snapshots, t.rebuilds, t.waits, t.votes_again, t.stalls, t.events
     );
+    println!("  no write confirmed for 1 s or more, during the faults: {} times, {:.0} s of {:.0} s, longest {:.1} s",
+        t.quiet_spans, t.quiet_us as f64 / 1e6, (seeds * fault_ms) as f64 / 1e3, t.quiet_longest as f64 / 1e6);
     // (First the runs with something wrong or lost: one that only stands still
     // may have to.)
     let only_stands = |v: &String| v.contains("LIVENESS") || v.starts_with("node ") || v.starts_with("CONVERGENCE") || v.starts_with("KEPT");
