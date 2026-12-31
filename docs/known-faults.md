@@ -131,8 +131,6 @@ know of no program that sends one, other databases differ more, and to match MyS
   `compat/receipts`.
 - **`nadb restore` does not make a view with a dot in its name again.** The import says so (`already exists`, NOT at parity) and ends with an error; the
   tables are restored. Make the view by hand. 0.1.3 refused such views. Found 31 December 2026.
-- **0.1.3 refuses `SELECT DISTINCT a ... ORDER BY b` (3065) also where `ONLY_FULL_GROUP_BY` is off.** WordPress sends that when it reads categories
-  and tags. Repaired from 0.1.4. [The comparison that found it](../compat/receipts/application-comparison/README.md), 31 December 2026.
 
 ## Limits
 
@@ -222,6 +220,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.3, not released yet
 
+- **`SELECT DISTINCT a ... ORDER BY b` was refused (3065) also where `ONLY_FULL_GROUP_BY` is off.** WordPress sends that when it reads categories and
+  tags: 17 of 295 recorded statements. [The comparison that found it](../compat/receipts/application-comparison/README.md), 31 December 2026.
 - **After `DROP TABLE`, `TRUNCATE` or an `ALTER` that copied a large table, 0.1.3 can stand still for seconds** (32 s seen on a slow disk),
   and another node takes over; a node that takes over goes on with the same work and can stand still too. It clears away the old rows on
   its main loop, and before the first one it reads past all that were deleted earlier. Nothing is lost. Until 0.1.4: do such a change

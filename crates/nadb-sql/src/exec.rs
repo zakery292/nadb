@@ -3996,7 +3996,8 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(ask("SELECT name, COUNT(*) FROM c", true).unwrap(), ["a,3"]);
         // DISTINCT ordered by what is not selected, as WordPress reads its terms
         // (benchmark B): refused with the mode; without it the first row of the
-        // doubles decides. What MySQL 9.7.4 gave.
+        // doubles decides. What MySQL 9.7.4 gave for
+        // this table; with other keys it may take another of the doubles.
         run(&db, "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, n VARCHAR(9))").unwrap();
         run(&db, "INSERT INTO t VALUES (1,1,9,'z'),(2,2,5,'m'),(3,1,1,'a'),(4,3,4,'k'),(5,2,7,'y'),(6,NULL,3,'c'),(7,NULL,8,'x')").unwrap();
         for (sql, rows) in [

@@ -898,8 +898,9 @@ fn full_group_by(sel: &Select, cat: &Catalog, s: &Session) -> Result<(), String>
         }
     };
     // DISTINCT: what ORDER BY names must be selected (3065). Without the mode
-    // the first row of the doubles decides the order (WordPress reads its
-    // terms so, and switches the mode off: benchmark B, 31 December 2026).
+    // the first row of the doubles decides the order; in MySQL it depends on
+    // the plan. (WordPress reads its terms so, and switches the mode off:
+    // benchmark B, 31 December 2026.)
     if sel.distinct {
         let shown: Vec<(usize, usize)> = items.iter().filter_map(|e| if let Expr::Col(q, n) = e { locate(&sources, q.as_deref(), n) } else { None }).collect();
         for (k, (e, _)) in sel.order_by.iter().enumerate() {

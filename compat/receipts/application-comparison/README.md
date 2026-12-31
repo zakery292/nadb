@@ -27,7 +27,7 @@ The smallest form is [wordpress-3065.sql](wordpress-3065.sql).
 | `wordpress.json`, `opencart.json` | the recorded SQL with its tables and rows: demo data and made-up customers |
 | `bench.cjs`, `probes.cjs`, `score.py`, `start.sh`, `stop.sh` | the replay; `wordpress.php`, `opencart.php` recorded the SQL |
 
-We ran 0.1.3 once more ourselves and got the benchmark's result for each statement.
+All of it is as it came, but for `-v` in `stop.sh`, which removes the container's volume too. We ran 0.1.3 once more ourselves and got the benchmark's result for each statement.
 
 ## Repeat it
 
