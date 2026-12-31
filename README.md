@@ -101,14 +101,13 @@ could answer with old data; prepared statements could write other rows after a t
 
 **Still open, the ones to know before you try it:**
 
-- A strict `UPDATE` or `DELETE` can still run where MySQL refuses if the bad date is worked out, stands in a list with a column, or in a subquery's own `WHERE`.
-- `BETWEEN` and `IN` of a date with a number, a time of day or `NULL` can still answer differently. Compare dates with dates, written
-  as `'2024-01-31'`.
 - At `default`, two crashes within moments can cost the last confirmed writes. With two data nodes and a witness, erasing the sole
   data copy while the other node is behind can lose even an `instant` write. See [the simulator counts](#confirmed-writes-lost-in-simulation).
 - After several failures at once the cluster can stand still although nothing is lost. Since 0.1.1
   `nadb status`, the log and client errors identify the crashed and missing nodes. Keep every node’s files for recovery.
 - If `nadb restore` ends early, the old table can be gone. Restore into an empty database.
+- In some statements made up to be difficult (`d <> TRUE + 0`, a date beside a number) nadb changes other rows than MySQL. We have not
+  seen a program send one; they are on [a page of their own](docs/unusual-statements.md). Compare dates with dates, written as `'2024-01-31'`.
 
 **The whole list, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md).** Read it before you rely on anything here. In every setup, keep backups.
 
