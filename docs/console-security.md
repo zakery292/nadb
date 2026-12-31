@@ -16,11 +16,11 @@ Show the setup secret once and confirm a code. Accept the current 30-second step
 
 The phone and the verifier need the same random 20 bytes. During setup the browser sees those bytes as text and a QR code. Make the QR here, send nothing to a QR service, and keep the secret out of URLs, browser storage and caches. Anyone with a copy can make valid codes. Do not keep a screenshot.
 
-Give each enrolment a random identifier. The account holds a marker and that identifier. Older consoles cannot match a password against the marked value. Store the factor separately under a private binary key outside the SQL tables. Seal the seed, last accepted time step and hashes of the ten random recovery codes together with AES-256-GCM. Use a fresh random 96-bit nonce on each write and bind the record to the account and enrolment. The log, data files and backups carry only the sealed record. Keep the seed and submitted codes out of SQL, diagnostics, metrics and audit messages.
+Give each enrolment a random identifier. The account holds a marker and that identifier. Older consoles cannot match a password against the marked value. Store the factor separately under a private binary key outside the SQL tables. Seal the seed, last accepted time step and hashes of the ten random recovery codes together with AES-256-GCM. Use a fresh random 96-bit nonce on each write and bind the record to the account and enrolment. Only the sealed record goes to the log and data files. Backups leave it out and keep the account marker. Keep the seed and submitted codes out of SQL, diagnostics, metrics and audit messages.
 
 Derive a dedicated encryption key from the cluster key with HKDF-SHA-256 and its own label. Store the cluster key apart from backups. The owner of any node can read that key or inspect memory and recover the seeds. A stolen node calls for new cluster keys and fresh enrolments. Passkey private keys stay on the authenticator.
 
-During key rotation keep the old key until all factors have been sealed again under the new key. A missing key or bad record blocks login. Restoring a backup can also bring back spent recovery codes. Keep the console isolated until factors have been reset and enrolled again.
+After a restore the marker still requires a factor and the record is absent. Login stays blocked until root runs `nadb login reset NAME` on a node. The same applies if a key change makes a record unreadable. Enrol again promptly. Never retain a retired key just for logins.
 
 ### Attempts and recovery
 
