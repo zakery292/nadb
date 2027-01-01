@@ -257,6 +257,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
+- A snapshot and a compaction could each hold a large row and its decoded block for every table they read. [Merge inputs](07-storage-engine.md#memory-for-a-merge) now share a budget and take a value when its key wins.
+
 - **The peer queue reserved space for SQL jobs it never carried.** Smaller slots save about 48 MiB per node on a 64-bit build.
   Peer writers also share the log buffer for small single-entry messages ([doc 02](02-write-path.md)).
 - **A newly elected Peacekeeper could spend seconds reading the catalog on its main loop.** One turn took 7.9 s on a cold disk during an upgrade, and

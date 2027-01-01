@@ -56,7 +56,7 @@ pub(crate) const MAGIC: u64 = u64::from_le_bytes(*b"NADBSST2");
 const OLD_MAGIC: u64 = u64::from_le_bytes(*b"NADBSST1");
 pub(crate) const FOOTER: u64 = 80;
 /// Raw bytes per block before compression.
-const BLOCK: usize = 16 << 10;
+pub(super) const BLOCK: usize = 16 << 10;
 const BLOOM_K: u64 = 7;
 /// Codecs. The first two are read only: their checksum is `fnv64`, a byte at
 /// a time, which cost a scan as much as unpacking did.
@@ -1130,12 +1130,29 @@ impl Table {
         let i = self.block_at(key, ver);
         let blk = self.load(i, Fill::Yes);
         let pos = blk.partition(|k, v| order(k, v, key, ver) == Ordering::Less);
-        TableIter { t: self.clone(), next_block: i + 1, blk, pos, fill: Fill::Range, warm: Default::default() }
+        let mut it = TableIter { next_block: i + 1, blk, pos, ..self.iter() };
+        it.retain();
+        it.release();
+        it
     }
 
     /// Every record.
     pub fn iter(self: &Arc<Self>) -> TableIter {
-        TableIter { t: self.clone(), next_block: 0, blk: Arc::default(), pos: 0, fill: Fill::Range, warm: Default::default() }
+        TableIter { t: self.clone(), next_block: 0, blk: Arc::default(), pos: 0, fill: Fill::Range, warm: Default::default(), kept: None, resume: None }
+    }
+
+    // An index entry tells us enough to queue a block from its start.
+    // Only a seek into the middle needs a read before the first turn.
+    fn for_merge(self: &Arc<Self>, key: &[u8], ver: Version) -> TableIter {
+        let i = self.block_at(key, ver);
+        let mut it = TableIter { next_block: i, ..self.iter() };
+        if let Some(e) = self.index.get(i).filter(|e| order(&e.key, e.ver, key, ver).is_lt()) {
+            let _work = crate::merge_memory::block(e.len as usize + 8);
+            it.load();
+            it.pos = it.blk.partition(|k, v| order(k, v, key, ver).is_lt());
+            it.release();
+        }
+        it
     }
 
     /// Every record, for a compaction: uses cached blocks but adds none.
@@ -1343,45 +1360,98 @@ pub struct TableIter {
     fill: Fill,
     /// For a compaction: of this block.
     warm: crate::cache::Warmth,
+    kept: Option<crate::merge_memory::Kept<'static>>,
+    // If we cannot keep the rest of this block, remember where to
+    // resume in it. Its next key can still enter the heap.
+    resume: Option<(Vec<u8>, Version)>,
 }
 
 impl TableIter {
-    /// Key and version of the next record, if that one is large or begins a
-    /// block that is: who merges many of these takes it when its turn comes.
+    fn load(&mut self) {
+        if self.fill == Fill::No && self.resume.is_none() {
+            self.warm = crate::cache::Warmth::of(self.t.uid, self.next_block as u32);
+        }
+        self.blk = self.t.load(self.next_block, self.fill);
+        self.next_block += 1;
+        self.resume = None;
+        self.retain();
+    }
+
+    fn retain(&mut self) {
+        let bytes = self.blk.bytes();
+        if bytes <= WIDE {
+            self.kept = crate::merge_memory::keep(bytes);
+        }
+    }
+
+    fn release(&mut self) {
+        if self.pos == self.blk.len() {
+            if self.resume.is_some() {
+                self.next_block -= 1; // the last record, left on disk
+            } else {
+                self.pos = 0;
+            }
+        } else if self.kept.is_none() {
+            // A block ends at the record that crossed BLOCK. Even in an
+            // older file with a huge final value its prefix fits in BLOCK.
+            let last = self.blk.len() - 1;
+            if self.pos < last && self.blk.bytes() > WIDE {
+                let prefix = Page::copied(&self.blk.data[..self.blk.at[last] as usize]).unwrap();
+                if let Some(kept) = crate::merge_memory::keep(prefix.bytes()) {
+                    let (k, v) = self.blk.key(last);
+                    self.resume = Some((k.to_vec(), v));
+                    self.blk = Arc::new(prefix);
+                    self.kept = Some(kept);
+                    return;
+                }
+            }
+            let (k, v) = self.blk.key(self.pos);
+            self.resume = Some((k.to_vec(), v));
+            self.next_block -= 1;
+        } else {
+            return;
+        }
+        self.blk = Arc::default();
+        self.kept = None;
+    }
+
+    /// Even a small compressed block may contain a large value.
     pub(crate) fn due(&self) -> Option<(&[u8], Version)> {
         if self.pos < self.blk.len() {
-            return self.blk.val(self.pos).is_some_and(|v| v.len() > WIDE).then(|| self.blk.key(self.pos));
+            Some(self.blk.key(self.pos))
+        } else if let Some((key, ver)) = &self.resume {
+            Some((key, *ver))
+        } else {
+            self.t.index.get(self.next_block).map(|e| (e.key.as_slice(), e.ver))
         }
-        let i = self.next_block;
-        (i < self.t.index.len() && self.t.on_disk(i) > WIDE).then(|| self.t.starts(i))
+    }
+
+    // The heap already has the key. Take just the winning value.
+    pub(crate) fn take_due(&mut self, r: &mut Rec) {
+        let _work;
+        if self.blk.len() == 0 {
+            _work = crate::merge_memory::block(self.t.on_disk(self.next_block));
+            self.load();
+            assert_eq!(self.blk.key(self.pos), (r.key.as_slice(), r.ver), "nadb-store: a block disagrees with its index");
+        }
+        if self.fill == Fill::No {
+            self.warm.record();
+        }
+        r.val = self.blk.val(self.pos).map(<[u8]>::to_vec);
+        self.pos += 1;
+        if self.pos == self.blk.len() || self.kept.is_none() {
+            self.release();
+        }
     }
 }
 
 impl Iterator for TableIter {
     type Item = Rec;
     fn next(&mut self) -> Option<Rec> {
-        loop {
-            if self.pos < self.blk.len() {
-                self.pos += 1;
-                if self.fill == Fill::No {
-                    self.warm.record();
-                }
-                let r = self.blk.rec(self.pos - 1);
-                if self.pos == self.blk.len() && r.val.as_ref().is_some_and(|v| v.len() > WIDE) {
-                    (self.blk, self.pos) = (Arc::default(), 0);
-                }
-                return Some(r);
-            }
-            if self.next_block >= self.t.index.len() {
-                return None;
-            }
-            if self.fill == Fill::No {
-                self.warm = crate::cache::Warmth::of(self.t.uid, self.next_block as u32);
-            }
-            self.blk = self.t.load(self.next_block, self.fill);
-            self.pos = 0;
-            self.next_block += 1;
-        }
+        let (key, ver) = self.due()?;
+        let mut r = Rec { key: key.to_vec(), ver, val: None };
+        self.take_due(&mut r);
+        Some(r)
     }
 }
 
@@ -1440,7 +1510,7 @@ impl Versions for TableIter {
 impl Versions for LevelIter {
     fn goto(&mut self, key: &[u8], ver: Version) {
         self.i = self.tables.partition_point(|t| t.last_key.as_slice() < key);
-        self.cur = self.tables.get(self.i).map(|t| t.seek(key, ver));
+        self.cur = self.tables.get(self.i).map(|t| t.for_merge(key, ver));
     }
 }
 
@@ -1455,8 +1525,43 @@ pub struct LevelIter {
 impl LevelIter {
     pub fn new(tables: Vec<Arc<Table>>, start: &[u8]) -> LevelIter {
         let i = tables.partition_point(|t| t.last_key.as_slice() < start);
-        let cur = tables.get(i).map(|t| t.seek(start, u64::MAX));
+        let cur = tables.get(i).map(|t| t.for_merge(start, u64::MAX));
         LevelIter { tables, i, cur }
+    }
+
+    /// Only the newest version in this input at the given time matters.
+    /// Jump past long runs of updates without copying the values.
+    pub(crate) fn due(&mut self, at: Version, previous: Option<&[u8]>) -> Option<(&[u8], Version)> {
+        loop {
+            let cur = self.cur.as_ref()?;
+            if let Some((key, ver)) = cur.due() {
+                let done = Some(key) == previous;
+                if !done && ver <= at {
+                    break;
+                }
+                let wanted = if done { 0 } else { at };
+                // Stay on this page for nearby versions. A fresh seek for
+                // each one would read the same block hundreds of times.
+                if cur.pos < cur.blk.len() {
+                    let pos = cur.blk.first_not(cur.pos + 1, |k, v| k == key && (done || v > wanted));
+                    let cur = self.cur.as_mut().unwrap();
+                    cur.pos = pos;
+                    cur.release();
+                } else if ver == 0 {
+                    self.next();
+                } else {
+                    self.goto(&key.to_vec(), wanted);
+                }
+            } else {
+                self.i += 1;
+                self.cur = self.tables.get(self.i).map(|t| t.iter());
+            }
+        }
+        self.cur.as_ref()?.due()
+    }
+
+    pub(crate) fn take_due(&mut self, r: &mut Rec) {
+        self.cur.as_mut().unwrap().take_due(r);
     }
 }
 
@@ -1480,6 +1585,30 @@ mod tests {
     thread_local! {
         /// As if the system had nothing in memory.
         pub static NOT_IN_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    // Older tables may have many little records before a large last
+    // one. Dropping the block must not mean reading it for every key.
+    #[test]
+    fn one_large_last_record_does_not_force_a_read_for_each_small_one() {
+        let dir = std::env::temp_dir().join(format!("nadb-mixed-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = (0..=100u8).map(|i| Rec {
+            key: vec![i], ver: 1, val: Some(vec![i; if i < 100 { 80 } else { 60 << 10 }]),
+        });
+        let table = Arc::new(write_table(&dir, 1, rows.clone()).unwrap().unwrap());
+        assert_eq!(table.index.len(), 1);
+        let tally = Arc::new(crate::cpu::Tally::default());
+        let _by = crate::cpu::tally_by(Some(tally.clone()));
+        let mut it = table.merging();
+        for want in rows {
+            let got = it.next().unwrap();
+            assert_eq!((got.key, got.val), (want.key, want.val));
+            assert!(it.blk.bytes() <= WIDE);
+        }
+        assert!(it.next().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(tally.read.load(AtOrd::Relaxed) <= 2, "a large block was read more than twice");
     }
 
     /// The one slot of two CPUs was kept while its holder waited for the

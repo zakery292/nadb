@@ -22,6 +22,7 @@ pub mod cache;
 pub mod cpu;
 pub mod disk;
 mod gaps;
+mod merge_memory;
 mod mem;
 pub mod slim;
 pub mod steps;
@@ -279,14 +280,17 @@ pub struct Merge<'a> {
 enum Source<'a> {
     Any(Box<dyn Iterator<Item = Rec> + 'a>),
     Table(table::TableIter),
+    Range(Box<LevelIter>, Version),
+    Memory(Box<table::Visible<mem::MemIter>>, Option<Arc<Rec>>),
 }
 
-impl Iterator for Source<'_> {
-    type Item = Rec;
-    fn next(&mut self) -> Option<Rec> {
+impl Source<'_> {
+    fn take_due(&mut self, r: &mut Rec) {
         match self {
-            Self::Any(i) => i.next(),
-            Self::Table(t) => t.next(),
+            Self::Range(t, _) => t.take_due(r),
+            Self::Table(t) => t.take_due(r),
+            Self::Memory(_, next) => r.val = next.take().unwrap().val.clone(),
+            Self::Any(_) => unreachable!(),
         }
     }
 }
@@ -324,21 +328,28 @@ impl<'a> Merge<'a> {
 
     fn of(srcs: Vec<Source<'a>>) -> Self {
         let mut m = Merge { heap: BinaryHeap::with_capacity(srcs.len()), srcs };
-        (0..m.srcs.len()).for_each(|i| m.queue(i));
+        (0..m.srcs.len()).for_each(|i| m.queue(i, None));
         m
     }
 
     /// The next record of a source, or what is known of it, takes its place.
-    fn queue(&mut self, src: usize) {
-        let s = &mut self.srcs[src];
-        if let Source::Table(t) = s {
-            if let Some((key, ver)) = t.due() {
-                let rec = Rec { key: key.to_vec(), ver, val: None };
-                return self.heap.push(HeapItem { rec, src, due: true });
+    fn queue(&mut self, src: usize, previous: Option<&[u8]>) {
+        let head = match &mut self.srcs[src] {
+            Source::Table(t) => t.due(),
+            Source::Range(t, at) => t.due(*at, previous),
+            Source::Memory(it, next) => {
+                *next = it.next();
+                next.as_ref().map(|r| (r.key.as_slice(), r.ver))
             }
-        }
-        if let Some(rec) = s.next() {
-            self.heap.push(HeapItem { rec, src, due: false });
+            Source::Any(i) => {
+                if let Some(rec) = i.next() {
+                    self.heap.push(HeapItem { rec, src, due: false });
+                }
+                return;
+            }
+        };
+        if let Some((key, ver)) = head {
+            self.heap.push(HeapItem { rec: Rec { key: key.to_vec(), ver, val: None }, src, due: true });
         }
     }
 }
@@ -348,20 +359,18 @@ impl Iterator for Merge<'_> {
     fn next(&mut self) -> Option<Rec> {
         let HeapItem { mut rec, src, due } = self.heap.pop()?;
         if due {
-            let whole = self.srcs[src].next().expect("a record that is due");
-            assert!(whole.key == rec.key && whole.ver == rec.ver, "nadb-store: a block begins with another record than its index says");
-            rec = whole;
+            self.srcs[src].take_due(&mut rec);
         }
-        self.queue(src);
+        self.queue(src, Some(&rec.key));
         while let Some(dup) = self.heap.peek() {
             if dup.rec.key != rec.key || dup.rec.ver != rec.ver {
                 break;
             }
-            let dup = self.heap.pop().unwrap();
+            let mut dup = self.heap.pop().unwrap();
             if dup.due {
-                self.srcs[dup.src].next();
+                self.srcs[dup.src].take_due(&mut dup.rec);
             }
-            self.queue(dup.src);
+            self.queue(dup.src, Some(&rec.key));
         }
         Some(rec)
     }
@@ -1150,19 +1159,22 @@ impl View {
 
     /// The records from `start` on, those a read at `at` needs at least.
     fn recs(&self, start: &[u8]) -> Merge<'static> {
-        let at = self.at;
-        let mut srcs: Vec<Box<dyn Iterator<Item = Rec>>> = Vec::new();
-        for m in &self.mems {
-            srcs.push(Box::new(table::Visible::new(m.seek(start, Version::MAX), at).map(Arc::unwrap_or_clone)));
-        }
-        for t in &self.l0 {
-            srcs.push(Box::new(table::Visible::new(t.seek(start, u64::MAX), at)));
-        }
-        for lv in &self.levels {
-            srcs.push(Box::new(table::Visible::new(LevelIter::new(lv.clone(), start), at)));
-        }
-        Merge::new(srcs)
+        read_merge(self.mems.iter(), &self.l0, &self.levels, start, self.at)
     }
+}
+
+fn read_merge<'a>(mems: impl Iterator<Item = &'a Mem>, l0: &[Arc<Table>], levels: &[Vec<Arc<Table>>], start: &[u8], at: Version) -> Merge<'static> {
+    let mut srcs = Vec::new();
+    for m in mems {
+        srcs.push(Source::Memory(Box::new(table::Visible::new(m.seek(start, Version::MAX), at)), None));
+    }
+    for t in l0 {
+        srcs.push(Source::Range(Box::new(LevelIter::new(vec![t.clone()], start)), at));
+    }
+    for lv in levels {
+        srcs.push(Source::Range(Box::new(LevelIter::new(lv.clone(), start)), at));
+    }
+    Merge::of(srcs)
 }
 
 /// Shows a function a thread's rows (`View::parallel`).
@@ -2263,19 +2275,9 @@ impl Store {
         }
         // Walk memtables in place: copying their whole range per call cost
         // ~0.4 s per page while a big load had a large memtable (dev restore).
-        let mut srcs: Vec<Box<dyn Iterator<Item = Rec> + '_>> = vec![Box::new(table::Visible::new(self.mem.seek(start, Version::MAX), at).map(Arc::unwrap_or_clone))];
-        if let Some(imm) = &self.imm {
-            srcs.push(Box::new(table::Visible::new(imm.seek(start, Version::MAX), at).map(Arc::unwrap_or_clone)));
-        }
-        for t in &self.l0 {
-            srcs.push(Box::new(table::Visible::new(t.seek(start, u64::MAX), at)));
-        }
-        for lv in &self.levels {
-            srcs.push(Box::new(table::Visible::new(LevelIter::new(lv.clone(), start), at)));
-        }
         let mut out = Vec::new();
         let mut decided: Option<Vec<u8>> = None;
-        for r in Merge::new(srcs) {
+        for r in read_merge(std::iter::once(&self.mem).chain(&self.imm), &self.l0, &self.levels, start, at) {
             if end.is_some_and(|e| r.key.as_slice() >= e) || out.len() >= limit {
                 break;
             }

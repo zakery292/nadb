@@ -113,6 +113,18 @@ fn many_tables_of_large_values_are_not_held_at_once() {
     });
     assert_eq!(n, 5);
     assert!(held < 5 * VALUE, "an older state: {} KiB", held >> 10);
+    // Snapshot sender. Even with every table open, only the input
+    // whose key wins may bring a large value into memory.
+    let (held, ()) = peak(|| {
+        let mut rows = 0;
+        for (i, (k, x)) in old.clone().rows().enumerate() {
+            rows += 1;
+            let i = i as u64;
+            assert!(if i < 4 { k == key(i) && x == value(70 + i) } else { k == b"small" && x == 7u64.to_le_bytes() });
+        }
+        assert_eq!(rows, 5);
+    });
+    assert!(held < 5 * VALUE, "snapshot of an older state: {} KiB", held >> 10);
     drop((v, old));
 
     // All tables into one run.
