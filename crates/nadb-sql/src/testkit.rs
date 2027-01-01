@@ -547,3 +547,47 @@ fn failed_database_drop_keeps_the_tables_and_name() {
     db.ok("DROP DATABASE archive");
     assert_eq!(db.q("SHOW DATABASES LIKE 'archive'"), "");
 }
+
+#[test]
+fn database_defaults_are_captured_at_table_creation() {
+    let db = Db::new();
+    db.ok("CREATE DATABASE app CHARACTER SET latin1");
+    db.ok("CREATE TABLE old (v VARCHAR(10)) /* trailing comment */");
+    db.ok("ALTER SCHEMA DEFAULT COLLATE utf8mb4_bin");
+    db.ok("CREATE TABLE fresh (v VARCHAR(10))");
+    db.ok("CREATE TABLE src.t(v VARCHAR(10))");
+    db.ok("CREATE TABLE copied LIKE src.t");
+    assert!(db.q("SHOW CREATE TABLE copied").contains("DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"));
+    db.ok("CREATE TABLE explicit_cs (v TEXT) DEFAULT CHARSET=ascii");
+    db.ok("CREATE DATABASE IF NOT EXISTS app CHARACTER SET ascii");
+    assert!(db.q("SHOW CREATE TABLE old").contains("DEFAULT CHARSET=latin1"));
+    assert!(db.q("SHOW CREATE TABLE fresh").contains("COLLATE=utf8mb4_bin"));
+    assert!(db.q("SHOW CREATE TABLE explicit_cs").contains("DEFAULT CHARSET=ascii"));
+    db.ok("DROP TABLE old, fresh, explicit_cs, copied");
+    assert_eq!(db.q("SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='app'"), "utf8mb4_bin");
+    db.err("ALTER DATABASE app CHARACTER SET ascii COLLATE utf8mb4_bin");
+    db.err("ALTER DATABASE app CHARACTER SET madeup");
+    db.err("ALTER DATABASE missing DEFAULT CHARSET ascii");
+    db.ok("ALTER DATABASE app DEFAULT ENCRYPTION='Y'");
+    assert!(db.q("SHOW CREATE DATABASE app").contains("COLLATE utf8mb4_bin */ /*!80016 DEFAULT ENCRYPTION='Y'"));
+    assert!(db.err("CREATE TABLE refused (id INT)").contains("keyring"));
+    db.ok("CREATE TABLE plain (id INT) ENCRYPTION='N'");
+}
+
+#[test]
+fn database_case_and_dependent_objects() {
+    let db = Db::new();
+    db.ok("CREATE DATABASE app");
+    db.ok("CREATE DATABASE App");
+    assert_eq!(db.q("SHOW DATABASES LIKE 'App'"), "App");
+    assert_eq!(db.q("SHOW DATABASES WHERE `Database`='app'"), "app");
+    assert_eq!(db.q("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='app'"), "app");
+    db.ok("CREATE TABLE t (i INT PRIMARY KEY)");
+    db.ok("CREATE VIEW v AS SELECT * FROM t");
+    db.ok("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.i = NEW.i + 1");
+    db.ok("CREATE PROCEDURE p() SELECT 1");
+    assert_eq!(db.ok("DROP DATABASE app").affected, 2);
+    let cat = db.cat();
+    assert!(cat.triggers.is_empty() && cat.views.is_empty() && cat.procedures.is_empty());
+    assert!(!cat.database_exists("app") && cat.database_exists("App"));
+}

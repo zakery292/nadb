@@ -13,11 +13,15 @@ scripts/backup-drill.sh                # all of this proved, in about a minute
 ## 1. What a backup is
 
 One file with the cluster data at one log index, including rows,
-index entries, table definitions, views, AUTO_INCREMENT counters, accounts and
+index entries, empty databases, database defaults, table definitions, views, AUTO_INCREMENT counters, accounts and
 grants, and the notes of dropped tables whose rows are not cleared yet. Not in
 it: older versions of rows (time travel starts anew), the log, the
 cluster's own settings (members, start options), and which tables were found
 clean (doc 10): a restored table is looked through anew.
+
+For backups with database records, use the current restore command and upgrade
+all data nodes first. A new Peacekeeper checks for support before the restore
+starts. An old version can read the tables but ignores the database records.
 
 The backup omits console authenticator secrets and recovery codes. Account
 markers remain. After restoring, root must run `nadb login reset NAME` on a node

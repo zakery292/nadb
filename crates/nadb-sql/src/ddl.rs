@@ -14,6 +14,69 @@ pub(crate) fn system_db(name: &str) -> bool {
     SYSTEM_DBS.iter().any(|d| d.eq_ignore_ascii_case(name))
 }
 
+/// Check a restore before the unfinished mark, and check the actual
+/// records too (an older backup client knows only the original begin).
+pub fn needs_databases(stmt: &crate::ast::Stmt, batch: &Batch) -> bool {
+    use crate::ast::Stmt;
+    match stmt {
+        Stmt::CreateDatabase { .. } | Stmt::AlterDatabase { .. } | Stmt::DropDatabase { .. } => true,
+        Stmt::Load(l) if matches!(l.step, crate::load::Step::BeginDatabases { .. }) => true,
+        Stmt::Load(_) => {
+            let start = database_key("");
+            batch.changes.range(start.clone()..prefix_end(&start)).next().is_some()
+        }
+        _ => false,
+    }
+}
+
+fn encryption(value: &str) -> Result<bool, String> {
+    match value {
+        "Y" | "y" => Ok(true),
+        "N" | "n" => Ok(false),
+        _ => Err(format!("Incorrect argument (should be Y or N) value: '{}'", value)),
+    }
+}
+
+impl Database {
+    pub(crate) fn changed(mut self, opts: &crate::ast::DatabaseOptions) -> Result<Self, String> {
+        if let Some(value) = &opts.encryption {
+            self.encrypted = encryption(value)?;
+        }
+        if opts.charset.is_some() || opts.collation.is_some() {
+            let cs = opts.charset.as_deref().filter(|s| !s.eq_ignore_ascii_case("default"));
+            let co = opts.collation.as_deref().filter(|s| !s.eq_ignore_ascii_case("default"));
+            crate::value::charset_pair(cs, co)?;
+            let mut co = co.map(str::to_ascii_lowercase).unwrap_or_else(|| default_collation(cs.unwrap_or("utf8mb4")));
+            if co.starts_with("utf8_") {
+                co.insert_str(4, "mb3");
+            }
+            if !crate::value::known_collation(&co) {
+                return Err(crate::value::not_ordered(&co));
+            }
+            self.collation = co;
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn table_defaults(&self, ct: &crate::ast::CreateTable) -> Result<Option<String>, String> {
+        if !ct.temporary && ct.option("ENCRYPTION").map(encryption).transpose()?.unwrap_or(self.encrypted) {
+            return Err("Cannot create an encrypted table: nadb has no encryption keyring. Use ENCRYPTION='N' only if plaintext is acceptable".into());
+        }
+        if ["DEFAULT CHARSET", "COLLATE", "DEFAULT COLLATE"].iter().any(|k| ct.option(k).is_some()) {
+            return Ok(None);
+        }
+        // Older readers only recognized DEFAULT CHARSET. Resolve a
+        // bare CHARSET on new tables without changing existing keys.
+        if let Some(cs) = ct.option("CHARSET") {
+            return Ok(crate::value::known_charset(&cs.to_ascii_lowercase()).then(|| format!(" COLLATE={}", default_collation(cs))));
+        }
+        if self.collation == "utf8mb4_0900_ai_ci" {
+            return Ok(None);
+        }
+        Ok(Some(format!(" DEFAULT CHARSET={} COLLATE={}", self.charset(), self.collation)))
+    }
+}
+
 fn qi(n: &str) -> String {
     format!("`{}`", n.replace('`', "``"))
 }
@@ -281,9 +344,11 @@ pub fn drop_database(name: &str, cat: &Catalog, s: &Session) -> Result<(Batch, O
         leave_rows(t.id, &mut batch);
         crate::triggers::drop_of(n, cat, &mut batch);
     }
+    let mut affected = names.len() as u64;
     for v in cat.views.keys().filter(|n| n.starts_with(&pre)) {
+        affected += 1;
         batch.del(crate::views::view_key(v));
     }
     crate::procs::drop_of(name, cat, &mut batch);
-    Ok((batch, Outcome { affected: names.len() as u64, ..Default::default() }))
+    Ok((batch, Outcome { affected, ..Default::default() }))
 }

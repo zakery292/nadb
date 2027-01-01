@@ -1390,6 +1390,10 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("you are using safe update mode") => (1175, "HY000"),
         _ if d.starts_with("can't create database '") => (1007, "HY000"),
         _ if d.starts_with("can't drop database '") => (1008, "HY000"),
+        _ if d.starts_with("incorrect database name '") => (1102, "42000"),
+        _ if d.starts_with("database '") && d.ends_with("' doesn't exist") => (3503, "42Y07"),
+        _ if d.starts_with("incorrect argument (should be y or n)") => (1525, "HY000"),
+        _ if d.starts_with("cannot create an encrypted table") => (3185, "HY000"),
         _ if d.starts_with("unknown database '") => (1049, "42000"),
         _ if d.contains("unknown column") => (1054, "42S22"),
         _ if d.starts_with("column '") && d.ends_with("is ambiguous") => (1052, "23000"),
@@ -1518,6 +1522,8 @@ struct Conn {
     temps: typed::Own,
     sql: SqlConn,
     db: String,
+    // MySQL remembers this on USE, even if a different session drops the name.
+    database_collation: Option<String>,
     user: String,
     /// The account's host part, once logged in ('%' until accounts exist).
     host: String,
@@ -1814,6 +1820,7 @@ pub fn listen(l: &TcpListener, members: &[Member], me: nadb_core::NodeId) {
                         sql
                     },
                     db: String::new(),
+                    database_collation: None,
                     user: String::new(),
                     host: "%".into(),
                     from: String::new(),
@@ -2400,6 +2407,7 @@ impl Conn {
         let mut s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), host: self.host.clone(), from: self.from.clone(), roles: Some(self.roles.clone()), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit, ..Default::default() };
         self.set.fill(&mut s);
         s.warnings = self.warned_before;
+        s.database_collation = self.database_collation.clone();
         self.call.fill(&mut s);
         s.tls = self.tls().map(Arc::new);
         if s.offset == nadb_sql::tz::NAMED {
@@ -2654,7 +2662,7 @@ impl Conn {
             self.open_login = true;
         }
         let db = self.db.clone();
-        if let Err((code, msg)) = self.start_roles().and_then(|_| if db.is_empty() { Ok(()) } else { self.may_use(&db) }) {
+        if let Err((code, msg)) = self.start_roles().and_then(|_| if db.is_empty() { Ok(()) } else { self.select_db(db) }) {
             self.err(code, state_of(code), &msg);
             self.io.flush()?;
             return Err(std::io::Error::other("database unavailable"));
@@ -2867,19 +2875,26 @@ impl Conn {
         Ok(())
     }
 
-    /// May it make this database its own? Any right in it will do.
-    fn may_use(&mut self, db: &str) -> Result<(), (u16, String)> {
+    fn select_db(&mut self, db: String) -> Result<(), (u16, String)> {
+        let collation = self.may_use(&db)?;
+        self.use_db(db);
+        self.database_collation = collation;
+        Ok(())
+    }
+
+    /// Check without changing the session (also for SHOW TABLE STATUS).
+    fn may_use(&mut self, db: &str) -> Result<Option<String>, (u16, String)> {
         // The Peacekeeper checks rights and existence together. This node
         // can be behind a CREATE or DROP just acknowledged on another one.
         let ans = self.run_checked("main", &format!("USE `{}`", db.replace('`', "``")), Some(nadb_sql::ast::Stmt::Use(db.into())));
-        if let Some(j) = parse_json(&ans) {
-            if let Some(code @ (1044 | 1049)) = j.get("code").map(|c| c.u64()) {
-                return Err((code as u16, j.get("detail").and_then(|d| d.str()).unwrap_or("").to_string()));
-            }
+        if ans.starts_with("{\"ok\":true") {
+            return Ok(parse_json(&ans).and_then(|j| j.get("database_collation")?.str().map(String::from)));
         }
-        // No answer during an election tells us nothing about the name.
-        // Every subsequent statement still has its own permission check.
-        Ok(())
+        // A timeout or a leader change is not evidence that the name exists.
+        let j = parse_json(&ans);
+        let code = j.as_ref().and_then(|j| j.get("code")).map_or(1105, |c| c.u64() as u16);
+        let msg = j.as_ref().and_then(|j| j.get("detail")).and_then(|d| d.str()).unwrap_or("Cannot check the database now, try again");
+        Err((code, msg.to_string()))
     }
 
     /// Accounts, roles and grants as they are (in the open transaction, if
@@ -3047,11 +3062,8 @@ impl Conn {
                 }
                 0x02 => {
                     let db = String::from_utf8_lossy(body).into_owned();
-                    match self.may_use(&db) {
-                        Ok(()) => {
-                            self.db = db;
-                            self.ok(0, 0, false, "");
-                        }
+                    match self.select_db(db) {
+                        Ok(()) => self.ok(0, 0, false, ""),
                         Err((code, msg)) => self.err(code, state_of(code), &msg),
                     }
                 }
@@ -3390,7 +3402,7 @@ impl Conn {
         let Some(ask) = nadb_sql::showstatus::TableStatus::of(sql) else { return Ok(()) };
         match ask.db.unwrap_or_else(|| self.db.clone()) {
             db if db.is_empty() => Err((1046, "No database selected".into())),
-            db => self.may_use(&db),
+            db => self.may_use(&db).map(|_| ()),
         }
     }
 
@@ -3787,17 +3799,18 @@ impl Conn {
             }
         }
         // (Prepared while no database was chosen: it never takes a later one.)
-        if self.db.is_empty() && self.aside.is_some() && matches!(&parsed, Ok(Some(st)) if nadb_sql::placed::needs_database(st)) {
+        // An unnamed ALTER DATABASE must never target the internal
+        // fallback database that a connection without a selection uses.
+        if self.db.is_empty() && matches!(&parsed, Ok(Some(st)) if (self.aside.is_some() || matches!(st, Stmt::AlterDatabase { .. })) && nadb_sql::placed::needs_database(st)) {
             self.err(1046, "3D000", "No database selected");
             return false;
         }
         match &parsed {
             Ok(Some(Stmt::Use(db))) => {
-                if let Err((code, msg)) = self.may_use(db) {
+                if let Err((code, msg)) = self.select_db(db.clone()) {
                     self.err(code, state_of(code), &msg);
                     return false;
                 }
-                self.use_db(db.clone());
                 self.ok(0, 0, more, "");
                 return true;
             }
@@ -4118,6 +4131,10 @@ impl Conn {
         };
         if done && matches!(&parsed, Ok(Some(Stmt::DropDatabase { name, .. })) if name == self.aside.as_ref().map_or(&self.db, |a| &a.db)) {
             self.use_db(String::new());
+            self.database_collation = None;
+        }
+        if done && matches!(&parsed, Ok(Some(Stmt::AlterDatabase { name, .. })) if name.as_ref().unwrap_or(&self.db) == self.aside.as_ref().map_or(&self.db, |a| &a.db)) {
+            self.database_collation = parse_json(&ans).and_then(|j| j.get("database_collation")?.str().map(String::from));
         }
         if done && self.sql.tx.is_none() {
             (self.set.next, self.set.next_isolation) = (None, None); // it was a transaction of its own

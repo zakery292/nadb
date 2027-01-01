@@ -1405,6 +1405,19 @@ pub const NET_READ_TIMEOUT: u64 = 30;
 /// Whether direct MySQL clients of this node may send a local file.
 pub static LOCAL_INFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Resolve schema defaults from the same catalog as the query.
+fn session_variable(name: &str, s: &Session, cat: &Catalog) -> Option<Value> {
+    let variable = name.strip_prefix("@@")?.to_ascii_lowercase();
+    if !s.no_database {
+        let n = variable.strip_prefix("session.").or_else(|| variable.strip_prefix("local.")).unwrap_or(&variable);
+        if matches!(n, "character_set_database" | "collation_database") {
+            let co = s.database_collation.clone().unwrap_or_else(|| cat.database(&s.database).collation);
+            return Some(Value::Text(if n == "character_set_database" { co.split('_').next().unwrap().into() } else { co }));
+        }
+    }
+    crate::session::variable(name, s)
+}
+
 /// Server variables drivers read (`SELECT @@x`, SHOW VARIABLES).
 pub fn system_variable(name: &str) -> Option<Value> {
     let n = name.trim_start_matches('@').to_ascii_lowercase();
@@ -8584,7 +8597,7 @@ fn select_top_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
             if let SelItem::Expr(e, name) = it {
                 // (Headed by what is written, not by its value.)
                 name.get_or_insert_with(|| expr_text(e));
-                *e = map_cols(&about::of_settings(e, s), &mut |_, n| crate::session::variable(n, s).map(|v| match v {
+                *e = map_cols(&about::of_settings(e, s), &mut |_, n| session_variable(n, s, cat).map(|v| match v {
                     v @ Value::UInt(_) => Expr::Cast { e: Box::new(value_lit(&v)), ty: "unsigned".into() },
                     v => value_lit(&v),
                 }));
@@ -10918,7 +10931,12 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
                 return Err(format!("Unknown database '{}'", name));
             }
             let not = if *if_not_exists { "/*!32312 IF NOT EXISTS*/ " } else { "" };
-            simple(&["Database", "Create Database"], vec![vec![text(name.clone()), text(format!("CREATE DATABASE {}`{}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */", not, name.replace('`', "``")))]])
+            let db = cat.database(name);
+            let cs = db.charset();
+            let co = if cs == "utf8mb4" || db.collation != crate::catalog::default_collation(cs) { format!(" COLLATE {}", db.collation) } else { String::new() };
+            let flag = if db.encrypted { "Y" } else { "N" };
+            let sql = format!("CREATE DATABASE {}`{}` /*!40100 DEFAULT CHARACTER SET {}{} */ /*!80016 DEFAULT ENCRYPTION='{}' */", not, name.replace('`', "``"), cs, co, flag);
+            simple(&["Database", "Create Database"], vec![vec![text(name.clone()), text(sql)]])
         }
         Show::Databases => {
             let dbs = cat.visible_databases(s.access.as_deref());
@@ -11040,7 +11058,7 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
             let mut names: Vec<&str> = NAMES.iter().chain(&crate::session::TLS_VARIABLES).copied().collect();
             names.sort_unstable();
             let on = |on: bool| if on { "ON".to_string() } else { "OFF".into() };
-            let rows = names.iter().filter(|n| like_match(like, n)).filter_map(|n| (if *global && *n == "explain_format" { Some(text("TREE")) } else if *global && !crate::session::TLS_VARIABLES.contains(n) { None } else { crate::session::variable(&format!("@@{}", n), s) }).or_else(|| system_variable(n)).map(|v| vec![text(*n), text(if *n == "autocommit" { on(*global || !s.manual_commit) } else if *n == "sql_notes" { on(*global || !s.no_notes) } else if matches!(*n, "require_secure_transport" | "local_infile") { on(v == Value::Int(1)) } else { v.to_text().unwrap_or_default() })])).collect();
+            let rows = names.iter().filter(|n| like_match(like, n)).filter_map(|n| (if *global && *n == "explain_format" { Some(text("TREE")) } else if *global && !crate::session::TLS_VARIABLES.contains(n) { None } else { session_variable(&format!("@@{}", n), s, cat) }).or_else(|| system_variable(n)).map(|v| vec![text(*n), text(if *n == "autocommit" { on(*global || !s.manual_commit) } else if *n == "sql_notes" { on(*global || !s.no_notes) } else if matches!(*n, "require_secure_transport" | "local_infile") { on(v == Value::Int(1)) } else { v.to_text().unwrap_or_default() })])).collect();
             simple(&["Variable_name", "Value"], rows)
         }
         Show::Only { show, keep } => {
@@ -11060,11 +11078,22 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
                 });
                 bad.map_or(Ok(()), Err)?;
             }
+            let databases = matches!(show.as_ref(), Show::Databases);
+            let exact = TextMode::Exact { pad: true };
+            let mode = databases.then(|| std::sync::Arc::new(move |_: Option<&str>, _: &str| Some(exact)) as crate::eval::ModeFn);
             let mut test = |r: &[Value]| -> Result<bool, String> {
                 ctx.more.go_on()?;
                 match keep {
+                    Keep::Like(p) if databases => Ok(r[0].to_text().is_some_and(|n| crate::eval::like(&n, p, exact))),
                     Keep::Like(p) => Ok(r[0].to_text().is_some_and(|n| like_match(&Some(p.clone()), &n))),
-                    Keep::Where(e) => eval(e, &|_, n| names.iter().position(|x| x.eq_ignore_ascii_case(n)).map(|i| r[i].clone()), ctx).map(|v| truthy(&v)),
+                    Keep::Where(e) => {
+                        let saved = mode.as_ref().map(|m| ctx.modes.0.replace(m.clone()));
+                        let result = eval(e, &|_, n| names.iter().position(|x| x.eq_ignore_ascii_case(n)).map(|i| r[i].clone()), ctx).map(|v| truthy(&v));
+                        if let Some(previous) = saved {
+                            ctx.modes.0 = previous;
+                        }
+                        result
+                    }
                 }
             };
             if rs.rows.is_empty() {

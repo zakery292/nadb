@@ -347,7 +347,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
             Stmt::Delete(_) => Stmt::Other("DELETE".into()),
             Stmt::Select(_) => Stmt::Other("SELECT".into()),
             Stmt::Show(_) => Stmt::Other("SHOW".into()),
-            Stmt::AlterTable(_) => Stmt::Other("ALTER".into()),
+            Stmt::AlterTable(_) | Stmt::AlterDatabase { .. } => Stmt::Other("ALTER".into()),
             // CREATE and DROP DATABASE name the source database: passed over
             // as before (restore loads into --db). TRUNCATE and RENAME would
             // change what the content check is built from.
@@ -405,7 +405,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
                 }
                 continue;
             }
-            Stmt::CreateProcedure(_) | Stmt::DropProcedure { .. } | Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::CreateDatabase { .. } | Stmt::DropDatabase { .. } | Stmt::Sweep | Stmt::AlterStep | Stmt::Rules(_) | Stmt::Load(_) | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::EndTemporary { .. } => unreachable!("mapped to Other above"),
+            Stmt::CreateProcedure(_) | Stmt::DropProcedure { .. } | Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::CreateDatabase { .. } | Stmt::AlterDatabase { .. } | Stmt::DropDatabase { .. } | Stmt::Sweep | Stmt::AlterStep | Stmt::Rules(_) | Stmt::Load(_) | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::EndTemporary { .. } => unreachable!("mapped to Other above"),
             // (No rows of its own: created, or told as an error.)
             Stmt::CreateView(v) => {
                 // (mysqldump makes a stand-in first: the last one counts.)

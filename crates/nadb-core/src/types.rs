@@ -154,10 +154,12 @@ pub const FEATURE_PROCEDURES: u64 = 1 << 53;
 pub const FEATURE_RETURN_HEARTBEAT: u64 = 1 << 54;
 /// COMPRESS and VALIDATE_PASSWORD_STRENGTH in stored SQL expressions.
 pub const FEATURE_SQL_FUNCTIONS: u64 = 1 << 55;
+/// Explicit databases, including their defaults and empty names.
+pub const FEATURE_DATABASES: u64 = 1 << 59;
 /// Every bit this version sends. A new one gets a line here and a number of
 /// 48..62 that no version ever had: 0.1.4 sends 49 for triggers it does not
 /// run (docs/14).
-pub const FEATURES: [u64; 7] = [FEATURE_LEASE, FEATURE_TRIGGERS, FEATURE_FULLTEXT, FEATURE_WEB_LOGIN, FEATURE_PROCEDURES, FEATURE_RETURN_HEARTBEAT, FEATURE_SQL_FUNCTIONS];
+pub const FEATURES: [u64; 8] = [FEATURE_LEASE, FEATURE_TRIGGERS, FEATURE_FULLTEXT, FEATURE_WEB_LOGIN, FEATURE_PROCEDURES, FEATURE_RETURN_HEARTBEAT, FEATURE_SQL_FUNCTIONS, FEATURE_DATABASES];
 pub const PROMISE_BITS: u64 = (1 << 48) - 1;
 
 pub fn mark(promise: Micros) -> u64 {
@@ -349,6 +351,7 @@ fn stored_sql_functions_have_their_own_bit() {
     let heartbeat_only = MARK | (1u64 << 54) | PROMISE_BITS;
     assert_eq!(heartbeat_only & FEATURE_SQL_FUNCTIONS, 0);
     assert_eq!(mark(0) & FEATURE_SQL_FUNCTIONS, 1u64 << 55);
+    assert_eq!(mark(0) & FEATURE_DATABASES, 1u64 << 59);
 }
 
 #[test]

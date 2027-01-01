@@ -1576,23 +1576,39 @@ impl<'a> Parser<'a> {
                 }
             }
             Stmt::RenameTable(pairs)
-        } else if self.is_kw("CREATE") && (self.is_kw_at(1, "DATABASE") || self.is_kw_at(1, "SCHEMA")) {
+        } else if (self.is_kw("CREATE") || self.is_kw("ALTER")) && (self.is_kw_at(1, "DATABASE") || self.is_kw_at(1, "SCHEMA")) {
+            let alter = self.is_kw("ALTER");
             self.bump();
             self.bump();
-            let if_not_exists = self.eat_kw("IF");
+            let if_not_exists = !alter && self.eat_kw("IF");
             if if_not_exists {
                 self.expect_kw("NOT")?;
                 self.expect_kw("EXISTS")?;
             }
-            let name = self.table()?;
-            // Accept the options in SHOW CREATE and mysqldump. The defaults
-            // are still the same for every database.
-            while let Some((opt, _)) = self.alter_option()? {
-                if !matches!(opt.as_str(), "DEFAULT CHARSET" | "COLLATE" | "ENCRYPTION") {
-                    return self.err("expected a database option");
+            // CHARSET and ENCRYPTION are also legal database names.
+            // Without a name MySQL takes these options after DEFAULT.
+            let implicit = self.is_kw("DEFAULT") || self.is_kw("COLLATE") || self.is_kw("CHARACTER") && self.is_kw_at(1, "SET");
+            let name = if alter && implicit { None } else { Some(self.table()?) };
+            let mut options = DatabaseOptions::default();
+            while let Some((opt, OptVal::Word(v) | OptVal::Str(v))) = self.alter_option()? {
+                let slot = match opt.as_str() {
+                    "DEFAULT CHARSET" => &mut options.charset,
+                    "COLLATE" => &mut options.collation,
+                    "ENCRYPTION" => &mut options.encryption,
+                    _ => return self.err("expected a database option"),
+                };
+                if slot.replace(v).is_some() {
+                    return self.err("duplicate database option");
                 }
             }
-            Stmt::CreateDatabase { name, if_not_exists }
+            if alter {
+                if options == DatabaseOptions::default() {
+                    return self.err("expected a database option");
+                }
+                Stmt::AlterDatabase { name, options }
+            } else {
+                Stmt::CreateDatabase { name: name.unwrap(), if_not_exists, options }
+            }
         } else if self.is_kw("DROP") && (self.is_kw_at(1, "DATABASE") || self.is_kw_at(1, "SCHEMA")) {
             self.bump();
             self.bump();

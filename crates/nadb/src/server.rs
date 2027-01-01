@@ -1731,7 +1731,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                         match may.unwrap_or_else(|p| Err(Denied { code: 1105, text: panic_detail(p) })) {
                             Ok(()) if !matches!(stmt, Stmt::Use(_)) => {}
                             may => {
-                                let _ = reply.send(may.map_or_else(|d| denied(&d), |_| outcome_json(&exec::Outcome::default(), None)));
+                                let _ = reply.send(may.map_or_else(|d| denied(&d), |_| {
+                                    let Stmt::Use(name) = &stmt else { unreachable!() };
+                                    let database_collation = Some(now_cat.database(name).collation);
+                                    outcome_json(&exec::Outcome { database_collation, ..Default::default() }, None)
+                                }));
                                 return;
                             }
                         }
@@ -2516,6 +2520,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     // Check at proposal, after the worker has prepared the
                     // actual row values. Replicas never evaluate ordinary DML.
+                    Ok(true) if nadb_sql::ddl::needs_databases(&r.stmt, &r.batch) && !node.lacking(nadb_core::FEATURE_DATABASES).is_empty() => {
+                        let text = "Cannot change or restore databases until every data node is up and supports database defaults";
+                        answer(&r.reply, denied(&Denied { code: 1235, text: text.into() }), &mut deferred, &mut proving);
+                    }
                     Ok(true) if r.opts.stores_functions && !node.lacking(nadb_core::FEATURE_SQL_FUNCTIONS).is_empty() => {
                         let text = "Cannot store expressions using COMPRESS or VALIDATE_PASSWORD_STRENGTH until every data node is up and supports them";
                         answer(&r.reply, denied(&Denied { code: 1235, text: text.into() }), &mut deferred, &mut proving);
@@ -5013,7 +5021,7 @@ pub(crate) fn entry_too_large(bytes: usize) -> String {
 
 fn outcome_json(o: &exec::Outcome, index: Option<u64>) -> String {
     format!(
-        "{{\"ok\":true,\"affected\":{},\"matched\":{},\"last_insert_id\":{},\"insert_id\":{},\"index\":{}{}{}{}}}",
+        "{{\"ok\":true,\"affected\":{},\"matched\":{},\"last_insert_id\":{},\"insert_id\":{},\"index\":{}{}{}{}{}}}",
         o.affected,
         o.matched.max(o.affected),
         o.last_insert_id,
@@ -5021,6 +5029,7 @@ fn outcome_json(o: &exec::Outcome, index: Option<u64>) -> String {
         index.map(|i| i.to_string()).unwrap_or("null".into()),
         o.said_id.map(|n| format!(",\"said_id\":{}", n)).unwrap_or_default(),
         o.note.as_ref().map(|n| format!(",\"note\":\"{}\"", esc(n))).unwrap_or_default(),
+        o.database_collation.as_ref().map(|co| format!(",\"database_collation\":\"{}\"", esc(co))).unwrap_or_default(),
         crate::warnings::json(&o.warned)
     )
 }

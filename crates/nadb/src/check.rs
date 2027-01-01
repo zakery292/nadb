@@ -712,12 +712,6 @@ fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'sta
                 _ => Some(("The ENGINE is not kept: this is an ordinary table of nadb.", "")),
             }
         }
-        // (A dump names them on each table too.)
-        "CREATE DATABASE" | "CREATE SCHEMA" if !dump => {
-            let i = at("COLLATE").or(at("SET")).or(at("CHARSET"))?;
-            let v = toks[i + 1..].iter().take(2).map(|t| word(Some(t))).find(|w| !w.is_empty())?;
-            (!matches!(v.as_str(), "UTF8MB4" | "UTF8MB4_0900_AI_CI" | "DEFAULT")).then_some(("The character set and collation of a database are not kept: a table that names none gets utf8mb4_0900_ai_ci.", "Write them on each table (mysqldump does)."))
-        }
         "SHOW" if at("CREATE").is_some() && at("TABLE").is_some() => Some(("SHOW CREATE TABLE gives the text of a CHECK, of a DEFAULT and of a generated column as it was written: MySQL writes it its own way.", "Compare what they mean, not the text.")),
         "SHOW" if at("INDEX").or(at("INDEXES")).or(at("KEYS")).is_some() => Some(("SHOW INDEX gives no Cardinality (NULL): nadb keeps no such numbers.", "COUNT(DISTINCT column) says it.")),
         "SHOW" if at("OPEN").is_some() && at("TABLES").is_some() => Some(("SHOW OPEN TABLES gives no row: nadb has no table cache.", "")),

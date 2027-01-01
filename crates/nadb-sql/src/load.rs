@@ -32,6 +32,7 @@ pub struct Load {
 pub enum Step {
     Begin,
     BeginFulltext,
+    BeginDatabases { fulltext: bool },
     Rows(Arc<Vec<(Vec<u8>, Vec<u8>)>>),
     End,
 }
@@ -51,7 +52,7 @@ pub fn run(l: &Load, rd: &dyn Reader) -> Result<(Batch, Outcome), String> {
     let mut batch = Batch::default();
     let mark = rd.get(&mark_key()).map(|v| String::from_utf8_lossy(&v).into_owned());
     match (&l.step, mark) {
-        (Step::Begin | Step::BeginFulltext, None) => {
+        (Step::Begin | Step::BeginFulltext | Step::BeginDatabases { .. }, None) => {
             // (The marks of a Peacekeeper are in every cluster.)
             let marks = crate::rules::marks(rd).len();
             if rd.scan(&[], &LAST_KEY, marks + 1).len() > marks {
@@ -61,7 +62,7 @@ pub fn run(l: &Load, rd: &dyn Reader) -> Result<(Batch, Outcome), String> {
         }
         (_, Some(m)) if m != l.id => return Err(unfinished(&m)),
         (_, None) => return Err(format!("no restore of backup {} is under way here", l.id)),
-        (Step::Begin | Step::BeginFulltext, Some(_)) => {} // the same one, started again
+        (Step::Begin | Step::BeginFulltext | Step::BeginDatabases { .. }, Some(_)) => {} // the same one, started again
         (Step::Rows(rows), Some(_)) => {
             for (k, v) in rows.iter() {
                 if *k == mark_key() {
