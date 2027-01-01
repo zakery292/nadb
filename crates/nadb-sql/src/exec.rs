@@ -103,7 +103,12 @@ impl Batch {
 
     /// Size of encode() without a second copy of a large batch.
     pub fn encoded_len(&self) -> usize {
-        5 + self.changes.iter().map(|(k, v)| 5 + k.len() + v.as_ref().map_or(0, |v| 4 + v.len())).sum::<usize>()
+        5 + self.changes.iter().map(|(k, v)| Self::encoded_change(k.len(), v)).sum::<usize>()
+    }
+
+    /// One key in encode(), including the flag and lengths.
+    pub fn encoded_change(key_len: usize, v: &Option<Vec<u8>>) -> usize {
+        5 + key_len + v.as_ref().map_or(0, |v| 4 + v.len())
     }
 
     /// Log payload: tag, count, then (key, flag, value).
