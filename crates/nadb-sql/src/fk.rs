@@ -536,6 +536,32 @@ mod tests {
         }
     }
 
+    /// The cascade of a key that changes leads back to the row replaced.
+    #[test]
+    fn a_replace_keeps_its_children_when_a_cascade_comes_back_to_it() {
+        for rule in ["ON DELETE CASCADE", "ON DELETE SET NULL", ""] {
+            let d = Db::new();
+            d.ok("CREATE TABLE cust (id INT PRIMARY KEY, code INT, addr INT, UNIQUE KEY (code))");
+            d.ok("CREATE TABLE addr (id INT PRIMARY KEY, code INT, FOREIGN KEY (code) REFERENCES cust (code) ON DELETE CASCADE)");
+            d.ok(&format!("CREATE TABLE ord (id INT PRIMARY KEY, cust INT, FOREIGN KEY (cust) REFERENCES cust (id) {rule})"));
+            d.ok("INSERT INTO cust VALUES (1,100,NULL)");
+            d.ok("INSERT INTO addr VALUES (7,100)");
+            d.ok("ALTER TABLE cust ADD FOREIGN KEY (addr) REFERENCES addr (id) ON DELETE CASCADE");
+            d.ok("UPDATE cust SET addr = 7");
+            d.ok("INSERT INTO ord VALUES (1,1),(2,1)");
+            assert_eq!(d.ok("REPLACE INTO cust VALUES (1,200,NULL)").affected, 2);
+            assert_eq!(d.q("SELECT * FROM ord"), "1|1, 2|1", "{rule}");
+            assert_eq!(d.q("SELECT * FROM cust"), "1|200|NULL");
+            assert_eq!(d.q("SELECT * FROM addr"), "");
+        }
+        let d = Db::new();
+        d.ok("CREATE TABLE one (id INT PRIMARY KEY, code INT, up INT, top INT, UNIQUE KEY (code), FOREIGN KEY (up) REFERENCES one (code) ON DELETE CASCADE, FOREIGN KEY (top) REFERENCES one (id) ON DELETE CASCADE)");
+        d.ok("INSERT INTO one VALUES (1,100,NULL,NULL),(2,20,100,NULL),(3,30,NULL,1)");
+        d.ok("UPDATE one SET up = 20 WHERE id = 1");
+        d.ok("REPLACE INTO one VALUES (1,200,NULL,NULL)");
+        assert_eq!(d.q("SELECT * FROM one ORDER BY id"), "1|200|NULL|NULL, 3|30|NULL|1");
+    }
+
     #[test]
     fn a_replace_keeps_the_children_of_a_parent_that_stays() {
         let d = Db::new();

@@ -1355,18 +1355,14 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                         met.old_row(&row_decode(&b, t.columns.len())?)?;
                     }
                 }
-                let mut there = going.is_some();
-                if !s.no_fk_checks {
-                    // A REPLACE deletes: the deleted row's children see a delete,
-                    // unless the new row is their parent as well.
-                    if let Some(b) = (Layered { base: rd, batch }).get(&g) {
-                        there = true;
-                        let old = row_decode(&b, t.columns.len())?;
-                        crate::fk::replaced(cat, &t, &old, &vals, rd, batch, ctx)?;
-                    }
+                // A REPLACE deletes: the deleted row's children see a delete,
+                // unless the new row is their parent as well. (The row first: a
+                // cascade that leads back to it would take those children too.)
+                let old = if s.no_fk_checks { None } else { (Layered { base: rd, batch }).get(&g) };
+                out.affected += ((remove_row(&t, &g, rd, batch)? || going.is_some()) && !same) as u64;
+                if let Some(b) = old {
+                    crate::fk::replaced(cat, &t, &row_decode(&b, t.columns.len())?, &vals, rd, batch, ctx)?;
                 }
-                // (Gone by a cascade that it set off itself counts too.)
-                out.affected += ((remove_row(&t, &g, rd, batch)? || there) && !same) as u64;
                 if let (Some(f), Some(old)) = (&fires, &going) {
                     f.run(Event::Delete, false, &mut Rows { old: Some(old), new: None, set: Vec::new() }, at, rd, batch, ctx)?;
                 }
