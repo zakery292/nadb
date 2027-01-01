@@ -1,0 +1,119 @@
+//! How many rows a join or a subquery reads to answer, with so little memory
+//! for what it holds that a whole table does not fit. (The pool is one for the
+//! process: one test at a time, in a process of their own.)
+
+use nadb_sql::ast::Stmt;
+use nadb_sql::catalog::{Catalog, Reader};
+use nadb_sql::eval::Ctx;
+use nadb_sql::exec::{execute, Session};
+use nadb_sql::query::{select, set_result_limit};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard};
+
+/// Counts the rows it gives; knows how long its ranges are, as a store does.
+#[derive(Default)]
+struct Mem(BTreeMap<Vec<u8>, Vec<u8>>, Cell<usize>);
+
+impl Reader for Mem {
+    fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+        self.1.set(self.1.get() + 1);
+        self.0.get(k).cloned()
+    }
+    fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let rows: Vec<_> = self.0.range(s.to_vec()..e.to_vec()).take(limit).map(|(k, v)| (k.clone(), v.clone())).collect();
+        self.1.set(self.1.get() + rows.len());
+        rows
+    }
+    fn scan_rev(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let rows: Vec<_> = self.0.range(s.to_vec()..e.to_vec()).rev().take(limit).map(|(k, v)| (k.clone(), v.clone())).collect();
+        self.1.set(self.1.get() + rows.len());
+        rows
+    }
+    fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
+        Some(self.0.range(s.to_vec()..e.to_vec()).map(|(k, v)| (k.len() + v.len()) as u64).sum())
+    }
+}
+
+static ONE: Mutex<()> = Mutex::new(());
+
+struct Db(Mem, #[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl Db {
+    fn new() -> Db {
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        set_result_limit(256 << 20);
+        Db(Mem::default(), one)
+    }
+    fn session() -> Session {
+        Session { database: "app".into(), ..Default::default() }
+    }
+    /// Runs a write; the rows it read and changed.
+    fn run(&mut self, sql: &str) -> (usize, u64) {
+        let stmt = nadb_sql::parse_script(sql).unwrap().remove(0).stmt;
+        let cat = Catalog::load(&self.0).unwrap();
+        self.0 .1.set(0);
+        let (batch, o) = execute(&stmt, sql, &cat, &self.0, &mut Ctx::default(), &Db::session()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let read = self.0 .1.get();
+        for (k, v) in batch.changes {
+            match v {
+                Some(v) => self.0 .0.insert(k, v),
+                None => self.0 .0.remove(&k),
+            };
+        }
+        (read, o.affected)
+    }
+    fn fill(&mut self, table: &str, n: usize, row: &dyn Fn(usize) -> String) {
+        let rows: Vec<String> = (0..n).map(|i| format!("({})", row(i))).collect();
+        rows.chunks(1000).for_each(|c| {
+            self.run(&format!("INSERT INTO {table} VALUES {}", c.join(", ")));
+        });
+    }
+    /// The answer, and how many rows were read for it.
+    fn read(&self, sql: &str) -> (Vec<String>, usize) {
+        let Stmt::Select(sel) = nadb_sql::parse_script(sql).unwrap().remove(0).stmt else { panic!("{sql}") };
+        let cat = Catalog::load(&self.0).unwrap();
+        self.0 .1.set(0);
+        let r = select(&sel, &cat, &self.0, &mut Ctx::default(), &Db::session()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        (r.rows.iter().map(|r| r.iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect::<Vec<_>>().join("|")).collect(), self.0 .1.get())
+    }
+    /// The same answer with little memory, for at most `most` rows read.
+    fn with_little(&self, sql: &str, kib: usize, most: usize) {
+        set_result_limit(256 << 20);
+        let (want, _) = self.read(sql);
+        set_result_limit(kib << 10);
+        let (got, read) = self.read(sql);
+        set_result_limit(256 << 20);
+        assert_eq!(got, want, "{sql}");
+        assert!(!want.is_empty() && want != ["0"], "{sql}: {want:?}");
+        assert!(read <= most, "{read} rows read: {sql}");
+    }
+}
+
+/// Orders of 2000 people, 3000 rows of 300 bytes, no index but the keys.
+fn shop() -> Db {
+    let mut db = Db::new();
+    db.run("CREATE TABLE people (id INT PRIMARY KEY, town INT, name VARCHAR(20), pad VARCHAR(300))");
+    db.run("CREATE TABLE towns (id INT PRIMARY KEY, name VARCHAR(20))");
+    db.run("CREATE TABLE orders (id INT PRIMARY KEY, person INT, state INT, sent INT, due INT, pad VARCHAR(300))");
+    db.run("CREATE TABLE parts (ord INT, n INT, seller INT, late INT, pad VARCHAR(300), PRIMARY KEY (ord, n))");
+    db.fill("towns", 20, &|i| format!("{i}, 'town{i}'"));
+    db.fill("people", 1000, &|i| format!("{i}, {}, 'p{i}', REPEAT('x', 200)", i % 20));
+    db.fill("orders", 3000, &|i| format!("{i}, {}, {}, {}, {}, REPEAT('x', 200)", if i % 50 == 0 { "NULL".into() } else { (i * 7 % 900).to_string() }, i % 3, i % 11, i % 13));
+    db.fill("parts", 6000, &|i| format!("{}, {}, {}, {}, REPEAT('x', 200)", i / 2, i % 2, i * 11 % 1000, i % 5));
+    db
+}
+
+#[test]
+fn what_every_arm_of_an_or_says_joins_the_tables() {
+    let mut db = shop();
+    let arms = "(o.person = p.id AND p.town = 3 AND o.state IN (1, 2)) OR (o.sent < 4 AND p.id = o.person AND p.town = 5)";
+    db.with_little(&format!("SELECT COUNT(*), SUM(o.id) FROM orders o, people p WHERE {arms}"), 32, 8000);
+    db.with_little(&format!("SELECT COUNT(*), SUM(o.id) FROM people p JOIN orders o ON {arms}"), 1024, 8000);
+    // A write reads no more.
+    let want = db.read(&format!("SELECT COUNT(*) FROM orders o, people p WHERE {arms}")).0;
+    set_result_limit(1 << 20);
+    let (read, changed) = db.run(&format!("UPDATE orders o, people p SET o.state = 9 WHERE {arms}"));
+    assert_eq!(vec![changed.to_string()], want);
+    assert!(read < 12_000, "{read}");
+}

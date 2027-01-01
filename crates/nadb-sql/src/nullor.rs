@@ -57,7 +57,7 @@ pub(super) fn trial<T>(ctx: &mut Ctx, f: impl FnOnce(&mut Ctx) -> T) -> (T, bool
 
 /// Can no row make it an error? (Nor its constants: what they warn of is an
 /// error of the first row that comes to them.)
-fn quiet(c: &Expr, sources: &Sources, ctx: &mut Ctx) -> bool {
+pub(super) fn quiet(c: &Expr, sources: &Sources, ctx: &mut Ctx) -> bool {
     match c {
         Expr::Unary("not", a) => quiet(a, sources, ctx),
         Expr::Binary(op, a, b) if op == "and" || op == "or" => quiet(a, sources, ctx) && quiet(b, sources, ctx),

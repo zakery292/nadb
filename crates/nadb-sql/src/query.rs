@@ -35,6 +35,7 @@ use crate::value::*;
 pub(crate) mod window;
 #[path = "explain.rs"]
 pub mod explain;
+mod arms;
 mod search;
 pub mod light;
 pub mod stream;
@@ -8869,8 +8870,13 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
     expressions.iter().copied().for_each(crate::tz::prepare);
     let calm_write = !expressions.into_iter().any(|e| join::may_fail(e, ctx));
     if sel.lock.is_none() && calm_write {
-        join::tighten(&mut sources, sel.filter.as_ref(), ctx);
+        if let Some(f) = sel.filter.as_ref().and_then(|f| arms::widened(f, &sources, ctx)) {
+            plan.filter = Some(f);
+        }
+        arms::widened_ons(&mut sources, ctx);
+        join::tighten(&mut sources, plan.filter.as_ref(), ctx);
     }
+    let sel = &plan;
     let sources = sources;
     // ORDER BY n / alias / expression, and GROUP BY the same.
     let alias_of = |e: &Expr| -> Option<usize> {
@@ -10477,6 +10483,7 @@ fn open_join(table: &TableRef, joins: &[Join], filter: &Option<Expr>, cat: &Cata
     for x in sources.iter().flat_map(|x| x.on.iter().chain(x.groups.iter().filter_map(|g| g.on.as_ref()))) {
         check_names(x, &sources, "on clause")?;
     }
+    arms::widened_ons(&mut sources, ctx);
     let mut conds = Vec::new();
     if let Some(f) = filter {
         let f = about::answered(&with_session(f, s), &sources, cat, ctx, s)?;
@@ -10484,7 +10491,7 @@ fn open_join(table: &TableRef, joins: &[Join], filter: &Option<Expr>, cat: &Cata
         let f = strict::temporal_texts(moments::condition(&f, &sources, cat, s), &sources, ctx);
         let f = typed_for(&f, &sources, true, DateUse::WriteFilter)?;
         check_names(&f, &sources, "where clause")?;
-        conjuncts(&f, &mut conds);
+        conjuncts(arms::widened(&f, &sources, ctx).as_ref().unwrap_or(&f), &mut conds);
     }
     nullor::heed(&sources, &conds, ctx);
     Ok((sources, conds))
