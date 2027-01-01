@@ -32,8 +32,9 @@ the port then asks the new Peacekeeper.
   promises: no pre-vote and no real vote for anyone else, and no higher term
   taken from a RequestVote, until r + promise. The promise is its own election
   timeout. Its clock is CLOCK_BOOTTIME.
-- A higher term heard from any other message is taken. The promise stays, as it
-  goes by time alone, and an Append of the old term is refused and gets no echo.
+- A higher term in an Append or Snapshot is taken. The promise stays
+  until expiry or release. An Append of the old term is refused and gets
+  no echo. Hand-over messages outside the current term are ignored.
 - Why this is enough, for any number of voters: a lease rests on a majority
   that is promised (the Peacekeeper is one of them: it gives no vote while it
   leads), a new Peacekeeper needs the votes of a majority, and two majorities
@@ -68,8 +69,110 @@ the port then asks the new Peacekeeper.
   vote: it waits 30 s, and cannot lead before that either. `--new-cluster` is not believed while another node has a
   log ([docs/02](02-write-path.md), part 5).
 - Clean stop: once its lease is given up, the Peacekeeper sends `Release`
-  (term). A voter frees itself from its promise to that term on it, so a clean
-  stop costs no wait. A Release of an older term than the voter's does nothing.
+  (term) if it cannot hand over. A voter frees itself from its promise to
+  that term and a data node shortens its random wait for an election.
+  A Release of an older term than the voter's does nothing.
+
+### Handing over the lead
+
+Run `nadb hand-over --config FILE` to move the lead without stopping
+the node. With `NADB_CLUSTER` or `--cluster SPEC` the same command works
+without a settings file. On SIGTERM the Peacekeeper tries this itself.
+The command uses the cluster client port, with its usual access rules.
+Keep the [order of upgrades](13-setup.md#4a-upgrading-nadb-upgrade).
+While a voter still runs 0.1.4 or 0.1.5, or a link has yet to prove support,
+the command refuses and a stop follows the old path.
+
+1. All voters, including the witness, must have set bit 58 in a successful
+   Append answer in this term on the current link. Losing a link clears
+   that evidence. The Peacekeeper holds incoming SQL and new proposals
+   while the work already admitted finishes. The loop still handles
+   heartbeats, disk replies and read rounds. It waits for the query
+   workers and also the stream writers, which need proof through the last
+   batch of a SELECT.
+2. Even a `fast` write at the end must now be on the Peacekeeper's disk
+   and on a majority of disks before the hand-over goes ahead. This
+   changes no confirmation rule. Only other data nodes whose reported
+   flush reaches the last index are asked whether they can lead. All
+   those nodes are tied for furthest ahead.
+3. A node replies to `CanLead` only while following this sender in this
+   term, with exactly that last index verified and flushed. No node
+   recovering, fetching a snapshot, waiting out a promise from before
+   startup, or behind its voting bar can reply. A paused node cannot
+   answer the fresh probe. The first matching `Ready` wins the invitation.
+   Neither message frees a voter from its promise.
+4. The Peacekeeper becomes a follower and invalidates its published lease
+   and read rounds **before** sending `HandOver` to the voters. Each frees
+   only its promise to that sender in that term. A late heartbeat cannot
+   bind it again. As with Release, the promise from before startup stays.
+   Only the chosen node checks its eligibility again and starts a pre-vote
+   immediately. It still needs the usual majority, a vote saved on disk
+   before it asks others, and the first entry committed and applied in
+   its own term before it can use a read lease.
+5. The command reports success when the old Peacekeeper has heard the
+   chosen node lead in a higher term. The waiting requests were never
+   proposed. A MySQL port on a surviving node can send them on using the
+   new address. Nothing of uncertain outcome is retried. On a successful
+   hand-over for SIGTERM the old process spends a further 150 ms answering
+   redirects before the ordinary clean stop.
+
+The attempt has a 500 ms deadline. If the checks time out before release,
+the command fails and the Peacekeeper resumes work, provided it still
+leads. SIGTERM goes on with the ordinary stop. **After release it cannot
+resume its old term.** If a message is lost or the successor fails, normal
+elections take over. Check `nadb status` if the command could not confirm
+who won. Clients connected directly to a process that exits must reconnect.
+As on every change of Peacekeeper, open transactions and named locks do
+not move.
+
+#### A local trial
+
+We kept 50 MySQL connections on the witness, forwarding to one of two
+data nodes. Each connection aimed for one insert followed by a read of
+that key every 125 ms, about 400 writes and 400 reads a second in all.
+We used release builds, the default timeouts and durability, and a shared
+limit of 1.5 CPUs and 3 GiB for the three nodes and the driver together.
+After SIGTERM the stopped node restarted immediately. Gaps are the longest
+intervals between successful replies throughout a run, including startup
+of the workload. Every confirmed insert was present with its expected
+value in the final scan.
+
+| Action repeated 20 times | Changes of leader | Confirmed writes | Write gap (ms) | Read gap (ms) | Failed writes / reads |
+|---|---:|---:|---:|---:|---:|
+| SIGTERM on `6fea7fb2`, first run | 17 | 13,284 | 999.5 | 1,012.2 | 673 / 8 |
+| SIGTERM on `6fea7fb2`, repeat | 18 | 15,212 | 1,362.5 | 1,366.4 | 700 / 5 |
+| `nadb hand-over` | 20 | 8,599 | 18.9 | 20.6 | 0 / 0 |
+| SIGTERM with hand-over | 20 | 13,075 | 51.0 | 52.2 | 0 / 0 |
+
+The old build sometimes elected the same node again after restart.
+Both baseline runs failed the check for 20 changes. The first shared
+the host with a build. Some writes with an uncertain outcome did reach
+the table, 14 in the first run and 8 in the repeat. The client never
+resent one of them. These numbers depend on the machine and load.
+A client connected to the process being stopped loses its connection.
+
+To repeat, use `node scripts/hand-over-test.js BIN PORT MODE` with
+`plain` on the old build and `command` and `stop` on the new build.
+Mode `check` freezes the only possible successor, checks fallback, and
+requests a transfer during a streamed SELECT. It checks a write of each
+durability level. Mode `three` freezes one of three data nodes. For
+`mixed` and `mixed-data` add the older binary as the last argument.
+Both 0.1.4 and 0.1.5 as either a witness or a data node caused a refusal
+on request and the ordinary stop on SIGTERM.
+
+The simulator's `--hand-overs` flag requests changes during faults.
+In single-fault mode we ran seeds 1 through 500 with
+`--topology 2d1w --clock-skew 20 --short-restarts --lose-promise`
+and 501 through 1,000 with `--topology 3d --copies --cut finish --wipes`.
+The chosen node won the next term in 2,566 of 2,647 releases. No default
+or instant confirmation was lost. All 96,682 fast confirmations from
+voluntarily released terms survived. Faults in other terms lost 1,370
+fast writes, as their durability level permits.
+
+Another 100 seeds from 1,001 with
+`--topology 4d1w --mixed-timeouts --clock-skew 20 --doubles` passed.
+The chosen successor won the next term in 70 of 80 releases. All 1,960
+fast confirmations in released terms survived.
 
 ## 16.3 The lease (the Peacekeeper)
 
@@ -156,8 +259,9 @@ generation ends when the lease ends without a new one, or the term changes:
 all its locks go, and every connection that holds one is closed at once,
 also an idle one. Such a connection is never moved to the new Peacekeeper.
 Its next statement, of any kind, fails. A new Peacekeeper can be elected only
-after the promises given to the old one have run out, which is after its
-lease. So by the nodes' clocks an old holder and a new one do not overlap.
+after enough voters are free of their promises. They wait for expiry or
+a release sent after the old lease was given up. An old holder and a new
+one cannot both have a valid lock generation.
 
 What stays, as with MySQL: a client that works outside the database while its
 connection is gone is not stopped by this. Its work must check the

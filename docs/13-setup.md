@@ -266,11 +266,14 @@ one line and ends. `nadb status` has a line for each node that is still at it, t
 stands still or something could not be done, all of them say so. The next node need not wait for it.
 The change to the 64 MiB limit on function results also means that the cluster checks indexes on expressions again after this upgrade.
 
-**How long writes wait.** Not at all for a node that does not lead, but for the moment in which a client
-that was connected to it connects anew. The Peacekeeper gives up the lead as it
-stops, so that another can be elected at once; the command says after how long that
-was: about a second with three nodes on one machine (`scripts/upgrade-command-test.js`, with a client that
-writes all the time).
+**How long writes wait.** Connections to a node that stops must reconnect.
+A client using another node can keep its connection. When all voters
+support [hand-over](16-read-lease.md#handing-over-the-lead), a Peacekeeper
+receiving SIGTERM first tries to move the lead to a data node that has
+flushed the whole log. With an older voter it still stops the old way.
+If you want to move the lead without stopping a node, use
+`nadb hand-over --config FILE`. Check `nadb status` before restarting
+anything. Open transactions and named locks do not move.
 
 | Option | |
 |---|---|

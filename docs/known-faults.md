@@ -265,6 +265,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
+- **Stopping the Peacekeeper could interrupt writes for over a second.** With all voters upgraded it now tries to
+  [hand over](16-read-lease.md#handing-over-the-lead) before stopping. In 20 local stops the longest gap was 51 ms.
+  A failed attempt can still cost an election. Use a surviving node's MySQL port to keep the connection.
 - **The peer queue reserved space for SQL jobs it never carried.** Smaller slots save about 48 MiB per node on a 64-bit build.
   Peer writers also share the log buffer for small single-entry messages ([doc 02](02-write-path.md)).
 - **MySQL clients could not send a file with [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).** Both client and server must enable it. Start the node with `--local-infile` or use SET GLOBAL until restart. The file goes through one transaction. A failed import now reports the loss of an open transaction and waits for the end of the upload before answering. KILL QUERY cancels the import. Unfinished rows now count towards the memory shared by open transactions.
