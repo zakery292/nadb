@@ -56,10 +56,11 @@ export function mountBackups(root) {
     node = r.node;
     title.textContent = 'Backups on node ' + node;
     make.hidden = false;
-    make.disabled = r.busy;
+    make.disabled = r.busy || !!r.hindrance;
     state.textContent = r.busy ? (r.owner == null ? 'Checking for an interrupted backup…' :
       'Node ' + r.owner + ' has held the job since ' + new Date(r.since * 1000).toLocaleString() +
       '. If the node stopped, restart it. If it cannot return, have root confirm the machine is stopped before clearing job ' + r.id + '.') : r.message;
+    if (!r.busy && r.hindrance) state.textContent = (r.message ? r.message + ' ' : '') + r.hindrance;
     render(r.files);
     if (shown && r.busy) timer = setTimeout(load, 2000);
   }

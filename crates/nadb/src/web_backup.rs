@@ -15,8 +15,11 @@ pub const KEY: &[u8] = b"\0\0\0\0\xffconsole-backup";
 const BUSY: No = (409, "busy", "A backup is already running or the node that started it needs to restart.");
 const OFF: No = (403, "disabled", "Backups are off on this node. Set console-backup-dir to a private folder and restart the node.");
 const UNAVAILABLE: No = (503, "unavailable", "Cannot confirm the backup with the Peacekeeper. Check the cluster before trying again.");
-const FOLDER: No = (503, "folder", "The backup folder must be a private directory that the node can read and write, outside the folder of the console.");
+const FOLDER: No = (503, "folder", "The backup folder must exist and be a private directory (mode 0700) of the user nadb runs as, outside the folder of the console.");
 const VERSIONS: No = (409, "versions", "Not every data node is known to run this version, so no backup starts here. Finish the upgrade, or run nadb backup --to on a cluster machine.");
+const FULL: No = (409, "disk", "The disk of a node is nearly full, so no backup starts now. Free some space first.");
+/// The service of a package or of nadb install may write only where its unit says.
+const WRITE: &str = "nadb may not write to the backup folder, so no backup can start. Run systemctl edit nadb on this machine, add the lines [Service] and StateDirectory=nadb-backup, set console-backup-dir = /var/lib/nadb-backup in the settings, and restart the node. For another folder see docs/11-backup.md.";
 const DENIED: No = (403, "denied", "A backup includes every row. This needs ALL on *.* and an authenticator.");
 
 /// Called by the same serial proposal gate as authenticator updates.
@@ -90,6 +93,7 @@ fn ask_once(members: &[Member], op: &str) -> Result<String, No> {
     match crate::field(&r, "error") {
         Some("changed") => return Err((409, "changed", "That job is no longer current.")),
         Some("occupied") => return Err(BUSY),
+        Some("disk") => return Err(FULL),
         // What a Peacekeeper of 0.1.5 and one of 0.1.4 say to this.
         Some(e) if e == "request" || e.starts_with("unknown command") => return Err(VERSIONS),
         _ => {}
@@ -146,10 +150,27 @@ fn directory(path: &Path, ui: Option<&Path>) -> Result<(), No> {
     Ok(())
 }
 
+/// May this process write there? (Not by the mode alone: a service sees
+/// most of the machine read-only.)
+fn writable(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn access(path: *const std::ffi::c_char, mode: i32) -> i32;
+        }
+        const WRITE_AND_SEARCH: i32 = 2 | 1;
+        // Safety: it reads a string that ends with a zero.
+        std::ffi::CString::new(dir.as_os_str().as_bytes()).is_ok_and(|p| unsafe { access(p.as_ptr(), WRITE_AND_SEARCH) } == 0)
+    }
+    #[cfg(not(unix))]
+    dir.metadata().is_ok_and(|m| !m.permissions().readonly())
+}
+
 #[derive(Default)]
 struct Local {
     busy: bool,
-    message: &'static str,
+    message: String,
     verified: std::collections::HashMap<String, FileId>,
 }
 
@@ -178,7 +199,8 @@ impl Backups {
                                 let _ = std::fs::remove_file(dir.join(crate::backup::part_name("nadb", &id)));
                             }
                             finish(&worker.members, &id);
-                            worker.local().message = "A backup was interrupted. Check the files before using them.";
+                            worker.local().message = "A backup was interrupted. Check the files before using them.".into();
+                            eprintln!("nadb: console: backup {id} ended: node {node} or its process stopped");
                         }
                         worker.local().busy = false;
                         break;
@@ -186,7 +208,7 @@ impl Backups {
                     std::thread::sleep(Duration::from_secs(2));
                 }
             }).is_err() {
-                this.local().message = "Cannot check for an interrupted backup. Restart the node.";
+                this.local().message = "Cannot check for an interrupted backup. Restart the node.".into();
             }
         }
         this
@@ -201,6 +223,13 @@ impl Backups {
         if !permitted(a) { return Err(DENIED); }
         directory(dir, self.ui.as_deref())?;
         Ok(dir)
+    }
+
+    /// What is in the way of a backup now, said before one starts.
+    pub fn hindrance(&self) -> Option<String> {
+        let dir = self.dir.as_deref()?;
+        if !writable(dir) { return Some(WRITE.into()); }
+        crate::room::no_room(dir).map(|e| format!("No backup can start now: {e}."))
     }
 
     /// The job of the cluster. One of this node that no worker here has is
@@ -231,13 +260,15 @@ impl Backups {
             let secs = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs());
             files.push(obj([("name", name.into()), ("time", secs.into()), ("size", m.len().into()), ("verified", verified.into())]));
         }
+        let hindrance = self.hindrance();
         let local = self.local();
         let job = split(&active);
         Ok(obj([("ok", true.into()), ("node", u64::from(self.node).into()), ("busy", (local.busy || !active.is_empty()).into()),
-            ("owner", job.map(|j| u64::from(j.0)).into()), ("since", job.map(|j| j.1).into()), ("id", active.into()), ("message", local.message.into()), ("files", files.into())]).to_string())
+            ("owner", job.map(|j| u64::from(j.0)).into()), ("since", job.map(|j| j.1).into()), ("id", active.into()), ("message", local.message.as_str().into()), ("hindrance", hindrance.into()), ("files", files.into())]).to_string())
     }
 
-    pub fn start(self: &Arc<Self>, a: &Access) -> Result<String, No> {
+    /// `ip`: where the request came from, for the log.
+    pub fn start(self: &Arc<Self>, a: &Access, ip: std::net::IpAddr) -> Result<String, No> {
         let dir = self.allowed(a)?.to_owned();
         self.active()?;
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -246,8 +277,9 @@ impl Backups {
             let mut local = self.local();
             if local.busy { return Err(BUSY); }
             local.busy = true;
-            local.message = "";
+            local.message.clear();
         }
+        let by = format!("{} from {ip}", nadb_sql::acl::quoted(&a.who));
         let worker = self.clone();
         // Create the worker before claiming the job. Even an ambiguous
         // result must be cleaned up by the owner, off the HTTP thread.
@@ -257,14 +289,21 @@ impl Backups {
             // the job. (Databases by name came in the same release.)
             let claim = if crate::voters::all() { ask(&worker.members, &format!("begin {id}")) } else { Err(VERSIONS) };
             let _ = tx.send(claim.as_ref().map(|_| ()).map_err(|e| *e));
+            if claim.is_ok() {
+                eprintln!("nadb: console: {by}: backup {id} started on node {}", worker.node);
+            }
             let message = match claim {
-                Ok(_) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.copy(&dir, &id))).unwrap_or("The backup stopped. Check the node log."),
-                Err(BUSY) => "",
-                Err(VERSIONS) => VERSIONS.2,
-                Err(_) => "Could not start the backup. Check the cluster and free space.",
+                Ok(_) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.copy(&dir, &id))).unwrap_or_else(|_| "The backup stopped. Check the node log.".into()),
+                Err(BUSY) => String::new(),
+                Err(e @ (VERSIONS | FULL)) => e.2.into(),
+                Err(_) => "Could not start the backup. Check the cluster and free space.".into(),
             };
-            if !matches!(claim, Err(BUSY | VERSIONS)) {
-                worker.local().message = "Waiting for the cluster to confirm the end of the job.";
+            match claim {
+                Ok(_) => eprintln!("nadb: console: {by}: backup {id} on node {} ended: {message}", worker.node),
+                Err(e) => eprintln!("nadb: console: {by}: backup {id} on node {} did not start: {}", worker.node, e.2),
+            }
+            if !matches!(claim, Err(BUSY | VERSIONS | FULL)) {
+                worker.local().message = format!("{message} Waiting for the cluster to confirm the end of the job.");
                 finish(&worker.members, &id);
             }
             let mut local = worker.local();
@@ -278,12 +317,13 @@ impl Backups {
         Ok(r#"{"ok":true}"#.into())
     }
 
-    fn copy(&self, dir: &Path, id: &str) -> &'static str {
-        if directory(dir, self.ui.as_deref()).is_err() { return FOLDER.2; }
-        let Ok(path) = crate::backup::write(&self.members, dir, None, true, id) else {
-            return "Could not make a backup. Check the cluster, folder permissions and free space.";
+    fn copy(&self, dir: &Path, id: &str) -> String {
+        if directory(dir, self.ui.as_deref()).is_err() { return FOLDER.2.into(); }
+        let path = match crate::backup::write(&self.members, dir, None, true, id) {
+            Ok(path) => path,
+            Err(e) => return format!("The backup failed: {e}."),
         };
-        self.local().message = "Checking the completed backup.";
+        self.local().message = "Checking the completed backup.".into();
         let checked = (|| {
             let file = std::fs::File::open(&path).ok()?;
             let before = identity(&file.metadata().ok()?);
@@ -292,7 +332,8 @@ impl Backups {
             self.local().verified.insert(path.file_name()?.to_str()?.to_string(), before);
             Some(())
         })();
-        if checked.is_some() { "Backup made and verified." } else { "The file could not be verified. Do not use it." }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if checked.is_some() { format!("Backup made and verified: {name}.") } else { format!("The file {name} could not be verified. Do not use it.") }
     }
 }
 

@@ -109,7 +109,7 @@ async function test() {
     });
     assert(going.ok, JSON.stringify(going));
     const end = await ready(owner);
-    assert.equal(end.message, 'Backup made and verified.');
+    assert.match(end.message, /^Backup made and verified: /);
     assert(end.files.length === had + 1 && end.files.every(f => f.verified));
     assert.equal((await ready(from)).owner, null);
     assert.deepEqual(parts(owner), []);
@@ -131,7 +131,7 @@ async function test() {
     assert.deepEqual(parts(from), []);
     await ready(other);
     assert((await run(other)).ok);
-    assert.equal((await ready(other)).message, 'Backup made and verified.');
+    assert.match((await ready(other)).message, /^Backup made and verified: /);
     console.log('Stopped during its copy: held until it is back, then said, cleaned and free');
   }
 
@@ -187,7 +187,7 @@ async function test() {
     await stop(1); boot(1, false);
     await until(() => mysql(1, 'SELECT 1').status === 0);
     await until(async () => (await run(0)).ok);
-    assert.equal((await ready(0)).message, 'Backup made and verified.');
+    assert.match((await ready(0)).message, /^Backup made and verified: /);
     console.log('All upgraded: backups work again');
   }
 

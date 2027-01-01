@@ -237,6 +237,10 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
                 if parse_json(&body).as_ref().and_then(|j| j.get("action")).and_then(J::str) != Some("backup") {
                     return w.json(400, r#"{"ok":false,"error":"action","detail":"Only a backup to the configured folder is allowed."}"#);
                 }
+                // (Before a code is spent on it.)
+                if let Some(why) = door.backups.hindrance() {
+                    return w.json(409, &format!(r#"{{"ok":false,"error":"hindrance","detail":"{}"}}"#, esc(&why)));
+                }
             }
             let action = match door.approve(ip, h.bearer.as_deref().unwrap_or(""), path, &body) {
                 Ok(crate::login::Action::Review(answer)) => return w.json(200, &answer),
@@ -244,7 +248,7 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
                 Err(no) => return w.no(no),
             };
             if path == "/api/backup" {
-                return match door.backup_access(ip, bearer).and_then(|a| door.backups.start(&a)) {
+                return match door.backup_access(ip, bearer).and_then(|a| door.backups.start(&a, ip)) {
                     Ok(data) => w.json(202, &data),
                     Err(no) => w.no(no),
                 };
