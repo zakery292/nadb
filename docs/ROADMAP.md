@@ -209,7 +209,7 @@ See [access control](06-access-control.md) and [network roles](09-network-and-ro
 | P10 | Open | Allow writes throughout a table rewrite. Today a copying ALTER holds back writes to that table. |
 | P11 | Done in 0.1.2 | Read the arms of an OR using different keys. |
 | P11 | Done in 0.1.5 | Use keys for null-safe equality and compare keys serving the same ordering. |
-| P11 | In work | [Covering ranges](08-sql-and-restore.md#planner) for projections and aggregates on one table, including overlapping ranges and primary key columns. |
+| P11 | In work | [Covering ranges](08-sql-and-restore.md#planner) for projections and aggregates on one table, including overlapping ranges and primary key columns. EXPLAIN accounts for transaction tracking and the memory estimate for OR ranges. |
 | P12 | In work | Reduce long main loop turns during table copies and large inserts. An `UPDATE` or `DELETE` of very many rows [no longer does its work there](02-write-path.md#a-statement-that-changes-very-many-rows). |
 | P13 | Open | Resolve more uncertain restore replies where the stored rows already match. |
 | P14 | Open | Extend the short read path to transactions and forwarded reads. |

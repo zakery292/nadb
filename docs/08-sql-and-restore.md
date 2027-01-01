@@ -81,6 +81,9 @@ A prefix or collation weight cannot give the original string. For
 floating-point zero the reader fetches the row to recover the sign.
 Locking reads, readers that track rows for a commit, row policies and
 transactions with pending changes keep the ordinary lookups.
+In a `SERIALIZABLE` transaction, `EXPLAIN` plans the `SELECT` with the
+same restrictions. Its planning lookups do not enter the set of reads
+checked at `COMMIT`.
 
 A key in `ORDER BY` order can stop at the limit, including on a backwards
 walk. Equality can fix columns before the ordered part. A narrower range
@@ -103,8 +106,11 @@ keys. The reader combines the candidates, removes duplicates and checks
 the whole condition. It can fall back to a scan if an arm has no usable
 key or the work costs too much. Limits include 2,000 arms and a 16 MiB
 budget for collected keys. When one index covers all arms, the reader
-can sort whole entries by primary key within that budget. If they do
-not fit it tries just the primary keys. An ungrouped integer aggregate
+can sort whole entries by primary key within that budget. If the
+estimated cost in memory exceeds it, the reader collects only primary
+keys and `EXPLAIN` omits `Using index`. The estimate is coarse. For a
+buffered plan `EXPLAIN` also warns that the reader may need row lookups
+if the entries do not fit. An ungrouped integer aggregate
 can skip the sort when a test of integer intervals is the entire filter.
 The intervals come from the expression. The reader still checks each
 candidate even if the planner chose a wider range.
