@@ -189,3 +189,20 @@ fn groups_that_do_not_fit_are_made_in_parts() {
     let db = sales();
     db.with_little("SELECT COUNT(*) FROM sales o WHERE o.amount < (SELECT 0.9 * AVG(x.amount) FROM sales x WHERE x.item = o.item AND x.shop = o.shop)", 1000, 250_000);
 }
+
+/// A join inside a subquery is run again for each row outside. To look at some
+/// rows of its tables each time costs more than the few it has to read.
+#[test]
+fn a_short_join_in_a_subquery_is_not_thought_about_for_each_row() {
+    let mut db = Db::new();
+    db.run("CREATE TABLE buyers (id INT PRIMARY KEY, paid INT)");
+    db.run("CREATE TABLE bills (area INT, buyer INT, id INT, sent INT, PRIMARY KEY (area, id), KEY ix (area, buyer))");
+    db.run("CREATE TABLE items (area INT, bill INT, nr INT, price INT, pad VARCHAR(60), PRIMARY KEY (area, bill, nr))");
+    db.fill("buyers", 500, &|i| format!("{i}, {}", i % 50));
+    db.fill("bills", 1500, &|i| format!("1, {}, {i}, {}", i % 500, i % 9));
+    db.fill("items", 15_000, &|i| format!("1, {}, {}, {}, '{}'", i / 10, i % 10, i % 7, "x".repeat(50)));
+    let (rows, read) = db.read("SELECT COUNT(*) FROM (SELECT b.paid p, (SELECT SUM(price) FROM bills, items WHERE items.area = bills.area AND items.bill = bills.id AND bills.area = 1 AND bills.buyer = b.id AND items.nr >= 0) s FROM buyers b) t WHERE p <> s");
+    assert_eq!(rows.len(), 1);
+    // (3 bills of 10 items for each of 500 buyers.)
+    assert!(read < 40_000, "{read}");
+}

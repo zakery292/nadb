@@ -10,6 +10,8 @@
 //! taken only if it reads far less, and is given up once it has read four times
 //! what was thought, or a quarter of what the written one was thought to if that
 //! is more, and never more than that one. Rows found in memory count as read.
+//! A join in a subquery runs again and again: after each look in vain it goes
+//! twice as many runs without one.
 
 #[cfg(test)]
 use super::join::HELD_ROWS;
@@ -155,10 +157,42 @@ fn varied(sel: &Select) -> bool {
     any || sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).filter_map(|t| t.sub.as_deref()).any(varied) || sel.union.iter().any(|(_, m)| varied(m))
 }
 
+/// Which join of the statement this is, whatever values it is asked with.
+fn which(sources: &Sources, filter: &[Expr]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    sources.iter().for_each(|s| (s.def.id, &s.binding).hash(&mut h));
+    for e in filter {
+        walk(e, &mut |x| {
+            std::mem::discriminant(x).hash(&mut h);
+            match x {
+                Expr::Col(q, n) => (q, n).hash(&mut h),
+                Expr::Binary(op, ..) => op.hash(&mut h),
+                Expr::Func(f, _) => f.hash(&mut h),
+                _ => {}
+            }
+        });
+    }
+    h.finish()
+}
+
 /// Join in another order if that reads far less. `emit` is told each row, and
 /// None to start again; false: the join is still to be done. `stable`: the rows
 /// are given as the written order gives them (or it is not done here).
 pub(super) fn join(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(Option<&Row>) -> Result<bool, String>) -> bool {
+    if movable(sources) < 2 {
+        return false;
+    }
+    let me = which(sources, filter);
+    if !ctx.more.look(me) {
+        return false;
+    }
+    let found = reordered(sources, filter, stable, rd, ctx, emit);
+    ctx.more.looked(me, found);
+    found
+}
+
+fn reordered(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(Option<&Row>) -> Result<bool, String>) -> bool {
     let m = movable(sources);
     if m < 2 || rd.recorded() || rd.takes() || ctx.more.search.is_some() {
         return false;
@@ -326,5 +360,24 @@ mod tests {
         // each are a million.
         let held = HELD_ROWS.get();
         assert!(held < 400_000, "{held}");
+    }
+
+    /// After each look in vain twice as many runs go by; one that finds an
+    /// order has the next run look too, and no join waits for another.
+    #[test]
+    fn a_join_looked_at_in_vain_waits_longer_each_time() {
+        let more = crate::funcs::Extra::default();
+        let mut looks = Vec::new();
+        for run in 0..40 {
+            if more.look(1) {
+                looks.push(run);
+                more.looked(1, false);
+            }
+        }
+        assert_eq!(looks, [0, 1, 3, 7, 15, 31]);
+        assert!(more.look(2));
+        while !more.look(1) {}
+        more.looked(1, true);
+        assert!(more.look(1) && more.look(1));
     }
 }
