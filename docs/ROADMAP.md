@@ -116,7 +116,7 @@ by counting what the reference application's code uses.
 | When | What |
 |---|---|
 | Now | ✅ warnings, `SKIP LOCKED`, `KILL`, named time zones, `ANALYZE`/`OPTIMIZE`/`CHECK TABLE`, `CHECKSUM TABLE` (nadb row hashes), decimals of 39 to 65 digits |
-| When a real database needs it, in the order the checker finds | Following a running MySQL (S3); `EXPLAIN FORMAT=JSON` and `ANALYZE` |
+| When a real database needs it, in the order the checker finds | Following a running MySQL (S3); `EXPLAIN ANALYZE` |
 | [Next](#next) | Triggers, procedures, functions, events, full-text search, `LOAD DATA`, `JSON_TABLE`, partitions, spatial types |
 | Never | XA (transactions over several databases), standing in as a MySQL replication source |
 
@@ -135,7 +135,7 @@ What is missing is here or under Known gaps in docs/10; the list itself grows wi
 | ✅ | `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE` with columns of the SELECT, and subqueries there and in `VALUES`; `INSERT` / `UPDATE` / `DELETE IGNORE`: rows skipped and values adjusted with MySQL's warnings; 1062, 1451 and 1452 in MySQL's words, of the unique key it meets first |
 | ✅ | `CHAR(n)` drops trailing spaces (writes, keys, comparisons, ALTER); rows stored before are logged once, `CHECK TABLE` warns of them, `ALTER TABLE t FORCE` mends them. `ENUM ''` is 1265; one- and two-digit years in `YEAR` |
 | ⬜ M5.8 | `EXPLAIN ANALYZE` remains open, JSON and TREE supported on the MySQL port. ✅ `ANALYZE`, `OPTIMIZE`, `CHECK` and `REPAIR TABLE` (no histograms); ✅ `SHOW COLLATION`, engine status, engines, plugins, privileges and redacted `SHOW CREATE USER`; ✅ `AUTO_INCREMENT=n` in `SHOW CREATE TABLE` |
-| ✅ M5.9 | `compat/features.js` has a line for every function, statement, type and clause we know of in MySQL, or a reason why not (`check.js --coverage`): 785 (M4.2); `nadb check` is right about every refused one |
+| ✅ M5.9 | `compat/features.js` has a line for every function, statement, type and clause we know of in MySQL, or a reason why not (`check.js --coverage`): 785 (M4.2); `nadb check` is right about every refused one and recognises engine status and the session setting `explain_format` |
 | ◐ M5.10 | Less common: `COMPRESS`, `VALIDATE_PASSWORD_STRENGTH` without a component, `DEFAULT(c)`, `CHARSET`/`COLLATION`/`COERCIBILITY`, six settings, invisible indexes, `KEYWORDS`/`PLUGINS`/`*_PRIVILEGES`, `SELECT ... INTO @v`, the rows of an ALTER by copy. Open: `SET GLOBAL time_zone`; a bound `?` in `SEC_TO_TIME`, `ADDTIME`, `GREATEST` | 10 |
 
 **M6. Can my database move?**

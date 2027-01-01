@@ -240,6 +240,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.4, not released yet
 
+- `nadb check` no longer warns that `SET explain_format` has no effect or that `SHOW ENGINE INNODB STATUS` returns no rows.
+
 - `CREATE TABLE ... IGNORE` and `REPLACE` before a SELECT now use the duplicate handling of the corresponding insert.
 
 - `COMPRESS` writes MySQL zlib data and `UNCOMPRESS` warns on bad input. The password strength function reports that no validation component is installed.

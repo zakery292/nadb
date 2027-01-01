@@ -553,6 +553,8 @@ called `EXPLAIN`. As in MySQL 9.7.4 the default is TREE. Set the session's
 `explain_format` to TREE, JSON, TRADITIONAL or TRADITIONAL_STRICT. The last
 two give the 12 columns described below. `EXPLAIN FORMAT=JSON`, `FORMAT=TREE`
 or `FORMAT=TRADITIONAL` chooses the format for just that statement.
+`nadb check` recognises the session setting. It also distinguishes
+`SHOW ENGINE INNODB STATUS` from `SHOW STATUS`, which returns no counters.
 
 The port reads the same plan for all three formats. TREE shows the operations
 in order. JSON gives `query_type`, `query_plan`, the operation, access type
@@ -562,8 +564,7 @@ know MySQL's cost or the full nesting of iterator steps. It omits those and
 the rewritten SQL. Its JSON is a subset and has no schema version. The
 internal SQL interface still uses the traditional columns.
 
-The
-statement goes through the code that runs it, up to where rows would be read;
+The statement goes through the code that runs it, up to where rows would be read;
 there the chosen plan is noted. Nothing is read, written or locked, and a
 transaction does not depend on it at COMMIT.
 

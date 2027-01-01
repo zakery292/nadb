@@ -722,7 +722,7 @@ fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'sta
         "SHOW" if at("INDEX").or(at("INDEXES")).or(at("KEYS")).is_some() => Some(("SHOW INDEX gives no Cardinality (NULL): nadb keeps no such numbers.", "COUNT(DISTINCT column) says it.")),
         "SHOW" if at("OPEN").is_some() && at("TABLES").is_some() => Some(("SHOW OPEN TABLES gives no row: nadb has no table cache.", "")),
         "OPTIMIZE TABLE" | "OPTIMIZE" => Some(("OPTIMIZE TABLE does nothing, and its answer says so in another note than MySQL's: nadb gives space back by itself.", "Leave it out.")),
-        "SHOW" if at("STATUS").is_some() && at("TABLE").is_none() && at("FUNCTION").is_none() && at("PROCEDURE").is_none() => Some(("SHOW STATUS gives no row: MySQL's counters are not nadb's.", "nadb has its own page of numbers: open its console, or ask GET /status.")),
+        "SHOW" if at("STATUS").is_some() && at("ENGINE").is_none() && at("TABLE").is_none() && at("FUNCTION").is_none() && at("PROCEDURE").is_none() => Some(("SHOW STATUS gives no row: MySQL's counters are not nadb's.", "nadb has its own page of numbers: open its console, or ask GET /status.")),
         // (A dump locks each table around its rows: nothing is lost there.)
         "LOCK" if !dump => Some(("LOCK TABLES is accepted and locks nothing.", "Use a transaction with SELECT ... FOR UPDATE, or GET_LOCK().")),
         "FLUSH" if !dump && at("LOCK").is_some() => Some(("FLUSH TABLES WITH READ LOCK is accepted and locks nothing.", "A backup of one moment is `nadb backup`, or START TRANSACTION WITH CONSISTENT SNAPSHOT.")),
@@ -741,8 +741,8 @@ fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'sta
                 }
                 let n = name.trim_start_matches("@@").trim_start_matches("session.").trim_start_matches("global.").trim_start_matches("local.");
                 // What is done, or changes no answer.
-                const DONE: [&str; 45] = [
-                    "lc_time_names", "default_week_format", "div_precision_increment", "cte_max_recursion_depth",
+                const DONE: [&str; 46] = [
+                    "explain_format", "lc_time_names", "default_week_format", "div_precision_increment", "cte_max_recursion_depth",
                     "autocommit", "foreign_key_checks", "sql_mode", "time_zone", "block_encryption_mode", "transaction_read_only", "tx_read_only", "transaction_isolation", "tx_isolation", "timestamp", "insert_id", "last_insert_id", "sql_select_limit", "max_execution_time",
                     "auto_increment_increment", "auto_increment_offset", "sql_auto_is_null", "transaction", "names", "character", "charset", "password", "character_set_client", "character_set_results", "character_set_connection", "collation_connection",
                     "sql_notes", "max_error_count", "group_concat_max_len", "sql_log_bin", "unique_checks", "wait_timeout", "interactive_timeout", "net_write_timeout", "net_read_timeout", "sql_quote_show_create", "gtid_purged", "innodb_stats_auto_recalc", "optimizer_switch", "default_storage_engine", "sort_buffer_size",
@@ -1769,6 +1769,18 @@ mod tests {
         assert_eq!(read_log(general.as_bytes()).unwrap(), vec![Logged::Uses(12, "shop".into()), q(12, 5, "SELECT 1,\n  2"), Logged::Uses(13, "other".into()), q(13, 8, "UPDATE t SET a=1")]);
         let slow = "/usr/sbin/mysqld, Version: 8.0.45 (MySQL). started with:\nTcp port: 3306  Unix socket: /x\nTime                 Id Command    Argument\n# Time: 2026-12-28T01:02:03Z\n# User@Host: a[a] @ h []  Id: 5\n# Query_time: 1.5  Lock_time: 0\nuse shop;\nSET timestamp=1798329600;\nSELECT 5;\n";
         assert_eq!(read_log(slow.as_bytes()).unwrap(), vec![q(0, 7, "use shop"), q(0, 9, "SELECT 5")]);
+    }
+
+    #[test]
+    fn no_stale_advice_for_engine_status_or_explain_format() {
+        let advice = |sql: &str| {
+            let tokens = words(sql.as_bytes());
+            differs(&shape(&tokens), &tokens, false)
+        };
+        assert_eq!(advice("SET SESSION explain_format='TRADITIONAL'"), None);
+        assert_eq!(advice("SET explain_format=DEFAULT"), None);
+        assert_eq!(advice("SHOW ENGINE INNODB STATUS"), None);
+        assert!(advice("SHOW STATUS").is_some());
     }
 
     #[test]
