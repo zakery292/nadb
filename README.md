@@ -75,7 +75,7 @@ this is not a review by the Jepsen company.**
 | 0.1.2 | [30 December 2026](https://github.com/zakery292/nadb/actions/runs/52843112243) | 56 | 569,683 | **0** | **0** |
 | 0.1.3 | [31 December 2026](https://github.com/zakery292/nadb/actions/runs/52897607679) | 56 | 603,517 | **0** | **0** |
 | 0.1.4 | [31 December 2026](https://github.com/zakery292/nadb/actions/runs/53022697809) | 56 | 620,895 | **0** | **0** |
-| 0.1.5 | [1 January 2027](https://github.com/zakery292/nadb/actions/runs/53136131270) | not finished when this was written | | | |
+| 0.1.5 | [1 January 2027](https://github.com/zakery292/nadb/actions/runs/53136131270) | 56 | 603,758 | **0** | **0** |
 
 - At the isolation level `REPEATABLE READ` six runs of each version failed Jepsen's check. At that level two overlapping transactions can each act on what the other
   is changing. A program that needs protection from this uses `SERIALIZABLE` or `SELECT ... FOR UPDATE`.
