@@ -829,6 +829,7 @@ impl Value {
                 Value::Bytes(_) => Err("Cannot create a JSON value from a string with CHARACTER SET 'binary'.".into()),
                 _ => Err("Invalid JSON text: \"not a JSON text, may need CAST\" at position 0".into()),
             },
+            Kind::Date | Kind::DateTime { .. } if matches!(self, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_) | Value::Big(_)) => crate::dates::store_number(&self, if let Kind::DateTime { fsp } = kind { Some(*fsp) } else { None }).map(Value::Text),
             Kind::Date => crate::dates::store_date(&self.to_text().unwrap_or_default(), None).map(Value::Text),
             Kind::DateTime { fsp } => crate::dates::store_date(&self.to_text().unwrap_or_default(), Some(*fsp)).map(Value::Text),
             Kind::Time { fsp } => crate::dates::store_time(&self, *fsp).map(Value::Text),

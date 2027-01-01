@@ -808,7 +808,18 @@ impl Conn {
             self.file_control(&plan.db, &format!("SAVEPOINT {}", mark))?;
         }
         let mut input = input::Input::new(self.process.stopper());
+        // One statement has one time, however long the file takes.
+        let stamp = self.set.stamp;
+        if stamp == 0 {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            self.set.stamp = now.as_micros() as u64;
+            self.sql.opts = self.set.frame();
+        }
         let mut result = self.read_file(&plan, &mut input);
+        if stamp == 0 {
+            self.set.stamp = 0;
+            self.sql.opts = self.set.frame();
+        }
         input.release();
         crate::look::begin();
         // A KILL of the upload must not cancel its rollback. Keep any

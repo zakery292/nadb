@@ -795,7 +795,8 @@ and the zero value. Rows that a CHECK keeps out are not counted.
 [Random files](../compat/load-data-random.js) compare rows, counts, warnings
 in their order and errors on both servers. What still differs:
 
-- A value for a generated column is skipped without the warning it may give in MySQL.
+- A value for a generated column is skipped without the warning it may give in MySQL;
+  a strict `REPLACE` loads the row where MySQL refuses a value that does not fit the column.
 - The text 0 for an ENUM column in a strict REPLACE is refused with 1265.
 - A zero byte in a text for an ENUM makes it no member (1265). MySQL passes over it.
 - A date text with a three-digit year is read as INSERT reads it, where MySQL may store the zero date.
@@ -993,6 +994,9 @@ a VARCHAR, a number changes nothing: the next text is one.) So `price * ?` given
 '2' answers a DOUBLE both times, as in MySQL. `EXECUTE ... USING` does
 the same with user variables, and a parameter may count the rows of `LIMIT`,
 `ROWS ? PRECEDING`, `NTILE` and `LAG`.
+A `YEAR` reads later texts as numbers once a DOUBLE or DECIMAL was bound; in MySQL a text below zero or past 2^64 does that
+too (and for an INT, with a line end before `1e400`), here not. A `BIT`, `ENUM` or `SET` column takes
+a text sent after a number by the same kept statement as a number, as in MySQL. A `JSON` column does so only in MySQL, which then refuses it (3140).
 
 The value before a parameter matters too. Beside a `YEAR`, a text can be
 read as a whole number and a DOUBLE can keep its fraction. A parameter in

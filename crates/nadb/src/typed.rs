@@ -35,6 +35,8 @@ pub struct Typed {
     /// What the select items with a parameter are called, by where they end
     /// in the statement.
     pub titles: Titles,
+    /// Which values of this execution the protocol calls unsigned.
+    pub unsigned: Vec<bool>,
 }
 
 /// The log entry that last changed each table and view, since this node
@@ -189,7 +191,15 @@ impl Typed {
         Ok(match &self.of {
             Some((_, _, _, Some(p))) if p.len() == lits.len() => {
                 self.at = Some(now);
-                write_in_mode(p, &mut self.held, sent, &lits, again, mode)
+                let was = self.before.0.as_ref().filter(|_| !again);
+                let out = write_in_mode(p, &mut self.held, sent, &lits, again, mode);
+                // (An unsigned integer is what a BIT takes: nothing changes.)
+                for (i, p) in p.iter().enumerate().filter(|(i, p)| sent[*i] == Sent::Int && p.is_bits() && self.unsigned.get(*i) == Some(&true)) {
+                    if let Some(now) = self.held.as_mut().and_then(|h| h.get_mut(i)) {
+                        *now = was.and_then(|w| w.get(i).copied()).unwrap_or(p.ty);
+                    }
+                }
+                out
             }
             // (Not typed: maybe only because this node does not have the last
             // change yet, a column that is back. So that is asked as well.)
