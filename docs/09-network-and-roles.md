@@ -111,10 +111,11 @@ healthy `prefer`/`normal` node exists; it is never a reason to be unavailable.
   of the cache for overhead. With no room left, the cache is off.
   On Linux, when resident memory exceeds seven eighths of the limit, the
   node reduces the cache again to aim for three quarters. After two minutes
-  below three quarters, it raises the capacity by a thirty-second of the
-  startup capacity every 15 seconds, up to that startup capacity. This
+  below thirteen sixteenths, it raises the capacity by a thirty-second of the
+  startup capacity every 15 seconds, up to that startup capacity or until the
+  next step would pass thirteen sixteenths. This
   also works when a burst emptied the cache. Only reads fill the extra
-  space. A missing sample or a return to three quarters restarts the wait.
+  space. A missing sample or a return to thirteen sixteenths restarts the wait.
   The check runs every quarter second. A burst between
   checks or a workload larger than the limit with the cache off can still
   exhaust memory.

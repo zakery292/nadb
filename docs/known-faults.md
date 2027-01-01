@@ -7,6 +7,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
+- [Fixed since 0.1.4](#fixed-since-014)
 - [Fixed in 0.1.4](#fixed-in-014)
 - [Fixed in 0.1.3](#fixed-in-013)
 - [Fixed in 0.1.2](#fixed-in-012)
@@ -208,6 +209,12 @@ know of no program that sends one, other databases differ more, and to match MyS
   title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
+
+## Fixed since 0.1.4
+
+- **A block cache that had once made room for other memory stayed small for as long as the node was busy.** It is cut when the node uses more
+  than seven eighths of its memory limit, and the cut aims for three quarters; it grew again only below three quarters. It now grows
+  up to thirteen sixteenths, by the same small steps and after the same two quiet minutes. 0.1.1 to 0.1.4 have it. Found 1 January 2027.
 
 ## Fixed in 0.1.4
 

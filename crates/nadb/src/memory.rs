@@ -26,6 +26,8 @@ fn pressure(limit: u64, rss: u64, used: u64) -> Option<u64> {
 // Give repeated bursts time to show up. Even if reads immediately fill a
 // step, it is at most a quarter of the gap from 3/4 to the 7/8 trigger.
 // Growth raises the limit only. It never fetches blocks in the background.
+// It goes on up to half of that gap: a cut aims for 3/4, so a cache that
+// grew only below 3/4 stayed small for as long as the node was busy.
 const QUIET: Duration = Duration::from_secs(120);
 const STEP: Duration = Duration::from_secs(15);
 
@@ -44,16 +46,21 @@ impl Recovery {
             self.next = None;
             return cap;
         };
-        if rss >= limit - limit / 4 {
+        if rss > limit - limit / 8 {
             self.next = None;
             return pressure(limit, rss, used()).unwrap_or(cap);
+        }
+        let step = self.ceiling.div_ceil(32);
+        if rss.saturating_add(step) > limit - limit / 16 * 3 {
+            self.next = None;
+            return cap;
         }
         if cap >= self.ceiling || now < *self.next.get_or_insert(now + QUIET) {
             return cap;
         }
         // Do not catch up in one jump after a delayed sample.
         self.next = Some(now + STEP);
-        cap.saturating_add(self.ceiling.div_ceil(32)).min(self.ceiling)
+        cap.saturating_add(step).min(self.ceiling)
     }
 }
 
@@ -249,7 +256,7 @@ mod tests {
         let mut sample = |sec, rss, cap| recovery.target(start + Duration::from_secs(sec), 1024, rss, cap, || cap);
         assert_eq!(sample(0, Some(960), 128), 0);
         for sec in 1..=900 {
-            let rss = if sec % 100 == 0 { Some(768) } else { Some(640) };
+            let rss = if sec % 100 == 0 { Some(832) } else { Some(640) };
             assert_eq!(sample(sec, rss, 0), 0);
         }
         assert_eq!(sample(901, Some(640), 0), 0);
@@ -262,6 +269,25 @@ mod tests {
         assert_eq!(sample(1600, Some(640), 20), 30);
         assert_eq!(sample(1601, Some(960), 30), 0);
         assert_eq!(sample(1616, Some(640), 0), 0);
+    }
+
+    #[test]
+    fn a_cache_cut_to_three_quarters_grows_again() {
+        // A busy node of 4 GiB: 1,200 MiB beside the cache. One burst.
+        let (limit, max, start) = (4096 * MIB, 2048 * MIB, Instant::now());
+        let mut recovery = Recovery::new(max);
+        let mut cap = recovery.target(start, limit, Some(3700 * MIB), max, || max);
+        assert_eq!(cap, max - 628 * MIB);
+        // What is beside it then leaves it at 3/4, and it stayed there.
+        let rest = 3072 * MIB - cap;
+        for sec in 1..=3600 {
+            let next = recovery.target(start + Duration::from_secs(sec), limit, Some(cap + rest), cap, || cap);
+            assert!(next >= cap && next - cap <= 64 * MIB, "{} then {} MiB", cap / MIB, next / MIB);
+            cap = next;
+            // Half of the way to the next cut stays free for a burst.
+            assert!(cap + rest <= limit / 16 * 13);
+        }
+        assert!(cap + rest > limit / 16 * 13 - 64 * MIB, "{} MiB", cap / MIB);
     }
 
     #[test]
