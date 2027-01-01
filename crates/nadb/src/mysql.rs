@@ -2397,12 +2397,12 @@ impl Conn {
     /// What the Peacekeeper needs to know of this connection to run `sql`:
     /// nothing, unless it asks (LAST_INSERT_ID(), USER(), @@autocommit).
     fn asks(&self, sql: &str) -> String {
-        // (A view and a trigger are their creator's.)
-        const OF: [&str; 10] = ["variables", "view", "trigger", "last_insert_id", "row_count", "found_rows", "connection_id", "user", "@@", "schema"];
+        // (A view, a trigger and a procedure are their creator's.)
+        const OF: [&str; 11] = ["variables", "view", "trigger", "procedure", "last_insert_id", "row_count", "found_rows", "connection_id", "user", "@@", "schema"];
         let low = sql.as_bytes();
         let has = |w: &str| low.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes()));
         // (All of them in one pass: a bulk INSERT is long.)
-        let named = || low.iter().enumerate().any(|(i, b)| matches!(b.to_ascii_lowercase(), b'v' | b't' | b'l' | b'r' | b'f' | b'c' | b'u' | b'@' | b's') && OF.iter().any(|w| low.get(i..i + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w.as_bytes()))));
+        let named = || low.iter().enumerate().any(|(i, b)| matches!(b.to_ascii_lowercase(), b'v' | b't' | b'p' | b'l' | b'r' | b'f' | b'c' | b'u' | b'@' | b's') && OF.iter().any(|w| low.get(i..i + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w.as_bytes()))));
         let show = sql.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("show"));
         if !(show || named()) {
             return String::new();

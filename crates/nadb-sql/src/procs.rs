@@ -111,6 +111,8 @@ impl Procedure {
     /// SHOW CREATE PROCEDURE.
     pub fn create_sql(&self) -> String {
         let (user, host) = self.definer.rsplit_once('@').unwrap_or((&self.definer, "%"));
+        // (In the quotes of its mode, as MySQL.)
+        let q = |n: &str| if self.mode.split(',').any(|m| m == "ANSI_QUOTES") { format!("\"{}\"", n.replace('"', "\"\"")) } else { q(n) };
         format!("CREATE DEFINER={}@{} PROCEDURE {}({})\n{}{}", q(user), q(host), q(cut(&self.name).1), self.made.params_text, self.made.about(), self.made.text)
     }
 

@@ -150,6 +150,8 @@ pub fn unread(sql: &str, error: &str) -> Option<String> {
     // MySQL's number where it is MySQL's error.)
     let syntax = error.starts_with("at byte ");
     told(sql).filter(|t| (syntax || !["CREATE TRIGGER is", "CREATE PROCEDURE is"].iter().any(|s| t.starts_with(s))) && !t.starts_with("EXPLAIN is") && !t.starts_with("DESC") && !t.starts_with("SHOW is"))
+        // (A body is long: where it stopped.)
+        .map(|t| if t.starts_with("CREATE PROCEDURE is") { format!("{} ({})", t, error) } else { t })
 }
 
 /// What the port says of a statement of MySQL's that nadb does not run.

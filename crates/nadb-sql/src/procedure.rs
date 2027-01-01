@@ -144,7 +144,7 @@ fn named(n: usize, name: &str) -> String {
 /// answer, and what an error says.
 pub fn as_written(text: &str) -> Cow<'_, str> {
     if !text.contains(VAR) {
-        return Cow::Borrowed(text);
+        return crate::ansi::undone(text);
     }
     let mut parts = text.split(VAR);
     let mut out: Vec<u8> = parts.next().unwrap_or("").into();
@@ -171,7 +171,7 @@ pub fn as_written(text: &str) -> Cow<'_, str> {
         let q: &[u8] = if odd { b"`" } else { b"" };
         out.extend([q, &name, q, &b[i..]].concat());
     }
-    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+    Cow::Owned(crate::ansi::undone(&String::from_utf8_lossy(&out)).into_owned())
 }
 
 /// Is there a setting of this name?
