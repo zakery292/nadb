@@ -2481,6 +2481,17 @@ pub(crate) fn for_table(e: &Expr, t: &Arc<TableDef>) -> Result<Expr, String> {
 /// As `typed`, of a value that is written. (Without its dates d + 0 stored
 /// 2020 for 2020-01-02, and d = '2020-1-2' was 0.)
 pub(crate) fn to_write(e: &Expr, sources: &Sources) -> Result<Expr, String> {
+    if settled::sum(e, sources) {
+        if crate::template::checking() {
+            let full = to_write_fully(e, sources);
+            assert!(full.as_ref() == Ok(e), "settled: {e:?}\n  written: {full:?}");
+        }
+        return Ok(e.clone());
+    }
+    to_write_fully(e, sources)
+}
+
+fn to_write_fully(e: &Expr, sources: &Sources) -> Result<Expr, String> {
     let e = whole::one_type(e, sources);
     as_dates(&as_numbers(as_json(as_members(e.into_owned(), sources), sources), sources), sources)
 }

@@ -44,6 +44,29 @@ fn condition(e: &Expr, sources: &Sources) -> bool {
     }
 }
 
+/// Is it made of comparisons of integers alone, columns and digits? No row makes
+/// such a condition an error or a warning, and a strict write takes it as it is.
+pub(super) fn whole_numbers(e: &Expr, sources: &Sources) -> bool {
+    let int = |e: &Expr| side(e, sources) == Some(false);
+    match e {
+        Expr::Binary(o, a, b) => match o.as_str() {
+            "and" | "or" => whole_numbers(a, sources) && whole_numbers(b, sources),
+            "=" | "<>" | "<" | "<=" | ">" | ">=" => int(a) && int(b),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Is it a value that `to_write` gives back as it is: an integer column, digits,
+/// or a sum or difference of such?
+pub(super) fn sum(e: &Expr, sources: &Sources) -> bool {
+    match e {
+        Expr::Binary(o, a, b) if o == "+" || o == "-" => sum(a, sources) && sum(b, sources),
+        e => side(e, sources) == Some(false),
+    }
+}
+
 /// Does `typed_for` give `e` back as it is?
 pub(super) fn settled(e: &Expr, sources: &Sources, whole: bool) -> bool {
     if whole {
@@ -164,6 +187,30 @@ mod tests {
             "e = 'a'", "b = 1", "j = 1", "n = 1", "id + 0 = 5", "id = 5 AND d", "id = 5 XOR k = 1", "NOT id = 5", "id <=> 5", "nosuch = 5"] {
             assert!(!short(no), "{no}");
         }
+    }
+
+    /// Of a strict write: the short ways are compared where they are taken.
+    #[test]
+    fn a_write_of_whole_numbers_is_settled() {
+        let db = db();
+        let of = |cond: &str| {
+            let (sel, sources) = read(&db, &format!("SELECT 1 FROM t WHERE {cond}"));
+            (whole_numbers(sel.filter.as_ref().unwrap(), &sources), sum(sel.filter.as_ref().unwrap(), &sources))
+        };
+        for yes in ["id = 5", "id = k AND k < 9 OR 1 = 1"] {
+            assert!(of(yes).0, "{yes}");
+        }
+        for no in ["s = 'x'", "id = '5'", "id = 1.5", "z = 5", "id", "id IN (1)", "id = k + 1", "id = NULL", "d = 5"] {
+            assert!(!of(no).0, "{no}");
+        }
+        assert!(of("k + 1").1 && of("k - id + 7").1 && of("5").1);
+        assert!(!of("k * 2").1 && !of("s + 1").1 && !of("k + 1.5").1 && !of("k + '1'").1 && !of("d + 1").1 && !of("-k").1);
+        db.ok("INSERT INTO t (id, k, x) VALUES (1, 2, 100), (2, 5, 0)");
+        db.ok("UPDATE t SET k = k + 1, x = x + k WHERE id = 1 AND k = 2");
+        assert_eq!(db.q("SELECT k, x FROM t WHERE id = 1"), "3|103");
+        assert!(db.err("UPDATE t SET x = x + 100 WHERE id = 1").contains("Out of range"));
+        db.ok("DELETE FROM t WHERE id = 2 AND k = 5");
+        assert_eq!(db.q("SELECT COUNT(*) FROM t"), "1");
     }
 
     #[test]
