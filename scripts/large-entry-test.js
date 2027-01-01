@@ -92,26 +92,22 @@ const text = n => Array.from({ length: 13107 }, (_, j) =>
 const insert = 'INSERT INTO ft.b VALUES ' + Array.from({ length: 60 }, (_, i) =>
   `(${i + 1},1,'${text(i + 1)}')`).join(',');
 
-const stateNeverSeen = Symbol('state never seen');
-
 async function run(level, victimRole) {
-  for (let attempt = 1; attempt <= 5; attempt++) {
-    // Only an explicit miss can repeat. Every exception ends the test.
-    if (await runOnce(level, victimRole, attempt) !== stateNeverSeen) return;
-  }
-  assert.fail(`${level} ${victimRole} state never seen in 5 attempts`);
-}
-
-async function runOnce(level, victimRole, attempt) {
   const mixed = victimRole === 'mixed';
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nadb-publication-'));
   const nodes = [];
+  const logPath = i => path.join(dir, i + '.log');
+  const pausePath = i => path.join(dir, i + '.pause');
   const start = (i, reopen = false) => {
-    const log = fs.openSync(path.join(dir, i + '.log'), 'a');
+    const env = { ...process.env, NADB_CLUSTER: cluster };
+    // Recovery and the mixed-version run must publish without intervention.
+    if (mixed || reopen) delete env.NADB_TEST_PAUSE_LARGE;
+    else env.NADB_TEST_PAUSE_LARGE = pausePath(i);
+    const log = fs.openSync(logPath(i), 'a');
     nodes[i] = spawn(mixed && i === 2 ? previous : binary, [
       'serve', '--id', String(i), '--dir', path.join(dir, String(i)), '--mysql', `${host}:${port + 6 + i}`,
       '--cache-mb', '64', '--durability', level, ...(reopen ? [] : ['--new-cluster']),
-    ], { env: { ...process.env, NADB_CLUSTER: cluster }, stdio: ['ignore', log, log] });
+    ], { env, stdio: ['ignore', log, log] });
     fs.closeSync(log);
   };
   let writer, reader, rival;
@@ -129,30 +125,28 @@ async function runOnce(level, victimRole, attempt) {
       rival = await mysql.createConnection({ host, user: 'root', port: port + 6 + leader });
     }
     const before = await snapshotAt(victim, applied);
-    let result, missed;
+    // Only the chosen node holds its next large entry. Arm it before
+    // sending the one write that must reach the log but stay private.
+    if (!mixed) fs.writeFileSync(pausePath(victim), '', { flag: 'wx' });
+    let result;
     const write = writer.query(insert).then(([r]) => result = r.affectedRows, e => result = e.code);
     if (!mixed) {
-      // There is just one write after the DDL. Flush and publication
-      // race. Once this entry is public, waiting for a later one would
-      // exercise the wrong kill point.
+      // Check both the worker's exact index and the independently observed
+      // commit, publication and flush positions. Never wait for a later entry.
       const target = applied + 1;
+      const held = `nadb: test holding large entry ${target} before publication`;
       const until = Date.now() + 15000;
       const seen = [];
       for (;;) {
         const n = await command(victim);
         const state = [n.commit, n.applied, n.flushed].join('/');
         if (state !== seen.at(-1)) seen.push(state);
-        if (n.commit === target && n.applied === applied && n.flushed >= target) break;
-        if (n.leader === leader && n.commit === target && n.applied === target && Date.now() < until) {
-          missed = `entry ${target} on node ${victim}, commit/applied/flushed ${seen.join(' -> ')}`;
-          break;
-        }
+        if (n.commit === target && n.applied === applied && n.flushed >= target
+            && fs.readFileSync(logPath(victim), 'utf8').includes(held)) break;
         assert(n.applied < target && Date.now() < until,
           `missed the flushed private entry ${target} on node ${victim}, commit/applied/flushed ${seen.join(' -> ')}`);
         await wait(3);
       }
-    }
-    if (!mixed && !missed) {
       const [mid, count] = await Promise.all([snapshot(victim), command(victim, 'COUNT ft.b')]);
       assert.deepEqual(mid, before);
       assert.equal(count.rows, 0);
@@ -162,10 +156,12 @@ async function runOnce(level, victimRole, attempt) {
         // A fresh read and a writer of one of the same rows must see the
         // complete committed batch, even if the lease is renewed meanwhile.
         assert.equal(result, undefined);
-        const [read, update] = await Promise.all([
+        const pending = Promise.all([
           reader.query('SELECT COUNT(*) AS n FROM ft.b'),
           rival.query('UPDATE ft.b SET c=c+1 WHERE id=1'),
         ]);
+        fs.unlinkSync(pausePath(victim));
+        const [read, update] = await pending;
         assert.equal(Number(read[0][0].n), 60);
         assert.equal(update[0].affectedRows, 1);
         const [rows] = await reader.query('SELECT c FROM ft.b WHERE id=1');
@@ -173,13 +169,12 @@ async function runOnce(level, victimRole, attempt) {
       } else {
         if (victimRole === 'leader') assert.equal(result, undefined);
         await stop(nodes[victim], 'SIGKILL');
+        fs.unlinkSync(pausePath(victim));
         start(victim, true);
       }
     }
     await write;
-    // A missed attempt did not kill anyone. Require a successful write
-    // and check every copy before discarding the cluster and starting over.
-    if (missed || victimRole !== 'leader') assert.equal(result, 60);
+    if (victimRole !== 'leader') assert.equal(result, 60);
     else assert.notEqual(result, 60);
     const { applied: at } = await ready();
     const checks = await Promise.all(ids.map(i => command(i, 'CHECKSUM ft.b id,c,b')));
@@ -189,16 +184,14 @@ async function runOnce(level, victimRole, attempt) {
     assert.deepEqual(copies[0], copies[1]);
     assert.deepEqual(copies[0], copies[2]);
     assert(copies[0].rows >= (mixed ? 60 : 786000));
-    if (missed) {
-      console.warn(`${level} ${victimRole} attempt ${attempt} state never seen, ${missed}`);
-      return stateNeverSeen;
-    }
     console.log(level, victimRole, result, checks[0].sum, copies[0]);
   } catch (e) {
-    for (const i of ids) console.error(fs.readFileSync(path.join(dir, i + '.log'), 'utf8').slice(-1200));
+    for (const i of ids) console.error(fs.readFileSync(logPath(i), 'utf8').slice(-1200));
     throw e;
   } finally {
     for (const c of [writer, reader, rival]) if (c) c.destroy();
+    // A failed assertion may have left the worker waiting.
+    for (const i of ids) fs.rmSync(pausePath(i), { force: true });
     await Promise.all(nodes.map(p => stop(p)));
     fs.rmSync(dir, { recursive: true, force: true });
   }

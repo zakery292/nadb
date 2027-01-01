@@ -287,6 +287,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **An error inside the thread that takes connections (clients, HTTP or MySQL) left the node without it:** it went on, and nobody could connect. The log says
   so now and the thread begins again with the same port. An error while a large answer is written ends that answer, with an error for its client; before, the
   fourth such error left nobody to write large answers.
+- The large-entry crash test could miss its kill point when publication
+  beat the log flush. It now holds the exact entry before publication and
+  checks the flush before killing the node.
 - **ALTER ADD FULLTEXT could silently make a BTREE.** Rebuild those explicitly using `DROP INDEX f, ADD FULLTEXT f(body)` in one ALTER after upgrading all data nodes ([doc 19](19-fulltext.md)).
 - **Clients saw an older MySQL version.** The greeting and SQL now report `9.7.4-nadb`. On input, executable comments for
   newer versions are skipped. Existing definitions retain their meaning, and are shown
