@@ -767,6 +767,24 @@ A missing input variable becomes NULL. In a short row, a missing column that
 starts as NULL stays NULL. Otherwise text starts empty and numbers start at
 zero. Columns omitted from the input list keep their declared defaults.
 
+Lines, fields and warnings follow MySQL 9.7.4's own reader. One separator at
+the end of a line is fine. The last line needs no line end. A quote that is
+never closed stays in the value. NULL for a NOT NULL column gives warning 1263
+and the zero value. Rows that a CHECK keeps out are not counted.
+[Random files](../compat/load-data-random.js) compare rows, counts, warnings
+in their order and errors on both servers. What still differs:
+
+- A value for a generated column is skipped without the warning it may give in MySQL.
+- The text 0 for an ENUM column in a strict REPLACE is refused with 1265.
+- A zero byte in a text for an ENUM makes it no member (1265). MySQL passes over it.
+- A date text with a three-digit year is read as INSERT reads it, where MySQL may store the zero date.
+- Line ends and tabs cut from the end of a text that is too long give warning 1265 (1406 if strict), where MySQL has a note.
+- The notices 4095, 4096 (odd delimiters in a date) and 1287 (utf8mb3) are not sent.
+- After an error SHOW WARNINGS has the first bad value of that row, not all of them, and input variables keep their old values.
+- Messages show a value as it is, where MySQL stops at a zero byte and writes other bytes as `\xNN` or `?`.
+- With `CHARACTER SET ascii` a byte that is not ASCII ends the load with 1300.
+- On a table with a BEFORE INSERT trigger, NULL that the trigger leaves in a NOT NULL column gives 1048, not 1263.
+
 You can also load through a view that accepts inserts. The account needs
 INSERT and, for `REPLACE`, DELETE. The same row policies,
 constraints and triggers apply as for ordinary writes. Plain LOCAL and IGNORE

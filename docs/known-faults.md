@@ -260,6 +260,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 ## Fixed since 0.1.5, not released yet
 
 - **MySQL clients could not send a file with [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).** Both client and server must enable it. Start the node with `--local-infile` or use SET GLOBAL until restart. The file goes through one transaction. A failed import now reports the loss of an open transaction and waits for the end of the upload before answering. KILL QUERY cancels the import. Unfinished rows now count towards the memory shared by open transactions.
+- **A text that is no number gave other errors than MySQL 9.7.4.** For a DOUBLE or FLOAT it is 1366 now, not 1265. A text for a whole number that begins with a line end is refused (1366), or 0 under IGNORE.
 - **A newly elected Peacekeeper could spend seconds reading the catalog on its main loop.** One turn took 7.9 s on a cold disk during an upgrade, and
   writes stood still for 13 s. A follower now prepares the catalog on a thread of its own. If it is still missing or has changed, SQL waits while the
   loop goes on ([doc 02](02-write-path.md)).

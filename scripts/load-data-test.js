@@ -105,6 +105,50 @@ async function run() {
     info(await q(load + 'REPLACE INTO TABLE csv (id,@txt) SET s=@txt'), 1, 0, 0, 0);
     assert.deepEqual(await q('SELECT s,n,@txt AS v FROM csv WHERE id=9'), [{s:null,n:42,v:null}]);
 
+    // Found with random files (compat/load-data-random.js), as MySQL 9.7.4.
+    await q("CREATE TABLE two (a VARCHAR(20), b VARCHAR(20))");
+    await q("CREATE TABLE need (a INT NOT NULL, d DATE NOT NULL, e ENUM('x','y') NOT NULL)");
+    const told = async () => (await q('SHOW WARNINGS')).map(r => [Number(r.Code), r.Message]);
+    const short = n => [1261, 'Row ' + n + " doesn't contain data for all columns"];
+    const rows = async t => (await c.query({ sql: 'SELECT * FROM ' + t, rowsAsArray: true, dateStrings: true }))[0];
+    const two = async (text, options, how = '') => {
+      await q('DELETE FROM two');
+      file = [text];
+      return q(load + how + 'INTO TABLE two FIELDS ' + options);
+    };
+    const comma = "TERMINATED BY ','", quoted = comma + " ENCLOSED BY '\"'";
+    // A separator at the end of a line is no further field.
+    info(await two('1,a,\n2,b,\n', comma, 'REPLACE '), 2, 0, 0, 0);
+    assert.deepEqual(await rows('two'), [['1','a'],['2','b']]);
+    info(await two('1,a,,\n', comma), 1, 0, 0, 1);
+    // At the end of the file no field begins after it.
+    info(await two('1,', comma), 1, 0, 0, 1);
+    assert.deepEqual(await told(), [short(1)]);
+    assert.deepEqual(await rows('two'), [['1',null]]);
+    info(await two('1,\n', comma), 1, 0, 0, 0);
+    assert.deepEqual(await rows('two'), [['1','']]);
+    // A quote without an end is part of the value.
+    info(await two('1,"open\n2,x\n', quoted), 1, 0, 0, 0);
+    assert.deepEqual(await rows('two'), [['1','"open\n2,x\n']]);
+    info(await two('1,"abc"', quoted), 1, 0, 0, 0);
+    assert.deepEqual(await rows('two'), [['1','abc']]);
+    info(await two('1,"abc"', quoted + " ESCAPED BY '\"'"), 1, 0, 0, 0);
+    assert.deepEqual(await rows('two'), [['1','"abc"']]);
+    // Values set back are not warned of, NULLs are, and all in order.
+    file = ['1\nx\n\\N\t2024-02-03\t\\N\n'];
+    info(await q(load + 'INTO TABLE need'), 3, 0, 0, 7);
+    assert.deepEqual(await told(), [short(1), short(1), [1366, "Incorrect integer value: 'x' for column 'a' at row 2"], short(2), short(2),
+      ...['a','e'].map(n => [1263, "Column set to default value; NULL supplied to NOT NULL column '" + n + "' at row 3"])]);
+    assert.deepEqual(await rows('need'), [[1,'0000-00-00',''],[0,'0000-00-00',''],[0,'2024-02-03','']]);
+    // Strictly, what the rows before it say comes first.
+    file = ['x\t2024-02-03\tx\n1\n'];
+    await assert.rejects(q(load + 'REPLACE INTO TABLE need'), { errno: 1366 });
+    // More warnings than are kept: the number still counts all.
+    await q('DELETE FROM need');
+    file = ['1\n'.repeat(3000)];
+    info(await q(load + 'INTO TABLE need'), 3000, 0, 0, 6000);
+    assert.equal((await told()).length, 1024);
+
     await q('CREATE TABLE computed (a INT, b INT AS (a+1) STORED, c INT)');
     file = ['10\t999\t12\n'];
     info(await q(load + 'INTO TABLE computed'), 1, 0, 0, 0);

@@ -51,23 +51,32 @@ impl From<nadb_sql::ParseError> for Error {
     }
 }
 
-fn literal(bytes: &[u8], charset: &str) -> Result<String> {
-    if bytes.is_ascii() {
-        return Ok(quote(bytes));
+/// What a column makes of bytes.
+#[derive(Clone, Copy, PartialEq)]
+enum Takes {
+    Bytes,
+    Text,
+    Whole,
+    Number,
+    Member,
+    Other,
+}
+
+fn literal(bytes: &[u8], charset: &str, takes: Takes) -> Result<String> {
+    if charset == "ascii" && !bytes.is_ascii() {
+        return Err(Error::Sql(1300, "HY000", "Invalid ascii character string: ''".into()));
     }
-    let invalid = || Error::Sql(1300, "HY000", format!("Invalid {} character string: ''", charset));
-    match charset {
-        "binary" => (),
-        "latin1" => return Ok(quote(bytes.iter().copied().map(nadb_sql::value::latin1_char).collect::<String>().as_bytes())),
-        "ascii" => return Err(invalid()),
-        _ => {
-            let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
-            if charset != "utf8mb4" && text.chars().any(|c| c.len_utf8() > 3) {
-                return Err(invalid());
-            }
-        }
-    }
-    Ok(quote(bytes))
+    let wide = || quote(bytes.iter().copied().map(nadb_sql::value::latin1_char).collect::<String>().as_bytes());
+    Ok(match takes {
+        _ if bytes.is_ascii() => quote(bytes),
+        Takes::Bytes => quote(bytes),
+        _ if charset == "latin1" => wide(),
+        Takes::Text => quote(bytes),
+        Takes::Member => quote(&bytes[..std::str::from_utf8(bytes).map_or_else(|e| e.valid_up_to(), str::len)]),
+        // (No number or date has such bytes: as letters they end one.)
+        _ if std::str::from_utf8(bytes).is_err() => wide(),
+        _ => quote(bytes),
+    })
 }
 
 fn ident(name: &str) -> String {
@@ -83,6 +92,11 @@ struct Plan {
     values: Vec<Source>,
     // How each input column handles a short row.
     targets: Vec<Target>,
+    // The columns of the table that SET gives.
+    set: Vec<String>,
+    // Rows in one INSERT. Those a CHECK keeps out are counted by their
+    // warnings, so all of a page's have to be among those kept.
+    rows: u64,
     // Empty for separated fields. Fixed-width files count bytes.
     widths: Vec<usize>,
 }
@@ -107,32 +121,142 @@ fn width(kind: &nadb_sql::value::Kind) -> Result<usize> {
     Ok(n)
 }
 
+/// What an input column takes where the file has no value for it.
 enum Target {
     Variable,
     Generated,
-    Column(&'static str),
+    Column {
+        name: String,
+        /// For a field the line does not have.
+        missing: &'static str,
+        /// NULL here is the value of `reset` and MySQL's 1263.
+        reset: Option<&'static str>,
+        /// A value of the type that no sql_mode refuses.
+        any: &'static str,
+        takes: Takes,
+        /// Letters a text may have.
+        letters: Option<usize>,
+    },
 }
 
-fn target(c: &nadb_sql::catalog::ColDef) -> Target {
+fn target(c: &nadb_sql::catalog::ColDef, fixed: bool, fires: bool) -> Target {
     use nadb_sql::ast::{Default, Lit};
     use nadb_sql::value::Kind;
-    // MySQL consumes the field even for a generated column. A missing
-    // field resets the column, keeping its initial NULL bit. An omitted
-    // column (absent from the list) still gets its declared default.
+    // MySQL consumes the field even for a generated column.
     if c.generated.is_some() {
         return Target::Generated;
     }
-    if c.auto_increment || c.nullable && matches!(c.default, None | Some(Default::None | Default::Value(Lit::Null))) {
-        return Target::Column("NULL");
+    let plain = matches!(c.default, None | Some(Default::None | Default::Value(Lit::Null)));
+    let (zero, any) = match &c.kind {
+        Kind::DateTime { .. } if c.stamp && !c.nullable => ("CURRENT_TIMESTAMP", "CURRENT_TIMESTAMP"),
+        Kind::Text { members: Some(m), .. } if !m.set => ("''", "1"),
+        Kind::Text { .. } | Kind::Bytes { .. } => ("''", "''"),
+        Kind::Date => ("'0000-00-00'", "'2000-01-01'"),
+        Kind::DateTime { .. } => ("'0000-00-00 00:00:00'", "'2000-01-01'"),
+        Kind::Time { .. } => ("'00:00:00'", "'00:00:00'"),
+        Kind::Json => ("'null'", "'null'"),
+        _ => ("0", "0"),
+    };
+    // A missing separated field resets the column, keeping its initial
+    // NULL bit. With fixed widths the column has its default, never NULL.
+    let missing = match (c.auto_increment, plain, fixed) {
+        (true, ..) => "NULL",
+        (_, true, false) if c.nullable => "NULL",
+        (_, false, true) => "DEFAULT",
+        _ => zero,
+    };
+    // (A BEFORE trigger is to see the NULL.)
+    let reset = (!c.nullable && !c.auto_increment && !fires).then_some(zero);
+    let takes = match c.kind {
+        Kind::Bytes { .. } => Takes::Bytes,
+        Kind::Text { members: None, .. } | Kind::Json => Takes::Text,
+        Kind::Int { .. } => Takes::Whole,
+        Kind::Dec { .. } | Kind::Float { .. } => Takes::Number,
+        Kind::Text { members: Some(ref m), .. } if !m.set => Takes::Member,
+        _ => Takes::Other,
+    };
+    let letters = if let Kind::Text { max_chars: Some(n), .. } = c.kind { Some(n as usize) } else { None };
+    Target::Column { name: c.name.clone(), missing, reset, any, takes, letters }
+}
+
+/// What MySQL's reader says of a line. It is told with what the server says
+/// of the values, in MySQL's order.
+#[derive(Default)]
+struct Remarks {
+    missing: usize,
+    // Input columns given NULL that take none.
+    nulls: Vec<usize>,
+    // Input columns with a value the file did not have.
+    resets: Vec<usize>,
+    // Number columns sent only what their text begins with, and that text.
+    led: Vec<(usize, String)>,
+    // Strictly: text that is none in its set of characters.
+    bad: Option<(usize, String)>,
+    cut: bool,
+}
+
+impl Remarks {
+    fn any(&self) -> bool {
+        self.missing > 0 || self.cut || self.bad.is_some() || !self.nulls.is_empty()
     }
-    Target::Column(match c.kind {
-        Kind::Text { .. } | Kind::Bytes { .. } => "''",
-        Kind::Date => "'0000-00-00'",
-        Kind::DateTime { .. } => "'0000-00-00 00:00:00'",
-        Kind::Time { .. } => "'00:00:00'",
-        Kind::Json => "'null'",
-        _ => "0",
-    })
+
+    fn missing(row: u64) -> String {
+        format!("Row {} doesn't contain data for all columns", row)
+    }
+
+    fn null(name: &str, row: u64) -> String {
+        format!("Column set to default value; NULL supplied to NOT NULL column '{}' at row {}", name, row)
+    }
+
+    fn cut(row: u64) -> String {
+        format!("Row {} was truncated; it contained more data than there were input columns", row)
+    }
+}
+
+/// The column a message of a value names.
+fn named(text: &str) -> Option<&str> {
+    let head = &text[..text.rfind("' at row ")?];
+    let at = head.rfind(" column '")?;
+    Some(&head[at + 9..])
+}
+
+/// Rows a CHECK, or that of a view, kept out: MySQL does not count them.
+fn kept_out(told: &Warned) -> u64 {
+    told.list.iter().filter(|w| matches!(w.code, 3819 | 1369)).count() as u64
+}
+
+/// A page's INSERT counts its rows from 1, the file goes on.
+fn renumber(text: &str, before: u64, end: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut rest = text;
+    while let Some(i) = rest.find(" at row ") {
+        let (head, tail) = rest.split_at(i + 8);
+        out.push_str(head);
+        let digits = tail.len() - tail.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        rest = &tail[digits..];
+        match tail[..digits].parse::<u64>() {
+            Ok(n) if if end.is_empty() { rest.is_empty() } else { rest.starts_with(end) } => out.push_str(&(n + before).to_string()),
+            _ => out.push_str(&tail[..digits]),
+        }
+    }
+    out + rest
+}
+
+/// A number column takes the number a text begins with, here also of a text
+/// like 2024-01-31, which INSERT IGNORE refuses: it cannot tell it from a date.
+/// And in binary a space at the end is no space to a whole number.
+fn leading(text: &[u8], spaces: bool) -> Option<Vec<u8>> {
+    let begins = text.trim_ascii_start();
+    let begins = begins.strip_prefix(b"-").or(begins.strip_prefix(b"+")).unwrap_or(begins);
+    if !begins.first().is_some_and(|b| b.is_ascii_digit() || *b == b'.') {
+        return None;
+    }
+    if spaces && text.last().is_some_and(u8::is_ascii_whitespace) {
+        return Some([text.trim_ascii_end(), b"x"].concat());
+    }
+    let sign = text.len() - begins.len();
+    let at = (sign + 1..text.len()).find(|&i| text[i] == b':' || text[i] == b'-' && !matches!(text[i - 1], b'e' | b'E'))?;
+    Some([&text[..at], b"x"].concat())
 }
 
 enum Source {
@@ -184,6 +308,19 @@ struct Counts {
     id: u64,
 }
 
+/// Rows on their way into the next INSERT.
+#[derive(Default)]
+struct Page {
+    sql: String,
+    rows: u64,
+    /// Rows of the file before them.
+    before: u64,
+    /// Warnings to expect of values that are not the file's.
+    noise: u64,
+    /// Whether a column warns of such a value.
+    noisy: HashMap<usize, bool>,
+}
+
 impl Conn {
     fn plan_file(&mut self, sql: &str) -> Result<Plan> {
         let Some(mut file) = nadb_sql::Parser::new(sql)?.in_db(&self.db).infile()? else {
@@ -202,6 +339,10 @@ impl Conn {
         }
         if !matches!(file.charset.as_str(), "utf8mb4" | "utf8mb3" | "utf8" | "ascii" | "binary" | "latin1") {
             return Err(Error::Sql(1115, "42000", format!("Unknown character set: '{}'", file.charset)));
+        }
+        // One text that ends both fields and lines ends fields only.
+        if file.line == file.field {
+            file.line.clear();
         }
         let current = self.db.clone();
         let (schema, table) = file.table.split_once('.').unwrap_or((&current, &file.table));
@@ -269,6 +410,18 @@ impl Conn {
                 .map_err(|e| Error::Sql(e.code, "42000", e.text))?;
         }
         let t = def.ok_or_else(|| Error::Sql(1146, "42S02", format!("Table '{}' doesn't exist", full)))?;
+        // A view's columns are those of a table: its defaults count, and its
+        // names are in the warnings.
+        let base = if self.temps.has(&full) { None } else { cat.views.get(&full).and_then(|_| nadb_sql::views::insert_target(&full, &cat, &self.session())) };
+        let base = base.and_then(|(table, cols)| Some((cat.get(&table)?, table, cols)));
+        let under = |name: &str| {
+            let i = t.column(name)?;
+            match &base {
+                Some((b, _, cols)) => Some(cols.get(i)?.as_ref().and_then(|n| b.column(n)).map_or(&t.columns[i], |i| &b.columns[i])),
+                None => Some(&t.columns[i]),
+            }
+        };
+        let fires = cat.triggers.get(base.as_ref().map_or(&full, |b| &b.1)).is_some_and(|l| l.iter().any(|t| t.made.before && t.made.event == nadb_sql::parser::trigger::Event::Insert));
         let mut seen = std::collections::HashSet::new();
         for name in names {
             let i = t.column(name).ok_or_else(|| Error::Sql(1054, "42S22", format!("Unknown column '{}' in 'field list'", name)))?;
@@ -287,17 +440,23 @@ impl Conn {
                 }
                 targets.push(Target::Variable);
             } else {
-                let i = t.column(name).ok_or_else(|| Error::Sql(1054, "42S22", format!("Unknown column '{}' in 'field list'", name)))?;
-                targets.push(target(&t.columns[i]));
+                let c = under(name).ok_or_else(|| Error::Sql(1054, "42S22", format!("Unknown column '{}' in 'field list'", name)))?;
+                targets.push(target(c, fixed, fires));
                 if fixed {
-                    widths.push(width(&t.columns[i].kind)?);
+                    widths.push(width(&c.kind)?);
                 }
             }
         }
-        Ok(Plan { file, at, db, insert, values, targets, widths })
+        let checked = !t.checks.is_empty() || base.as_ref().is_some_and(|b| !b.0.checks.is_empty()) || cat.views.contains_key(&full);
+        let columns = base.as_ref().map_or(t.columns.len(), |b| b.0.columns.len()) + 2;
+        let rows = if checked { (nadb_sql::warn::SHOWN / 2 / columns).clamp(1, 512) as u64 } else { 512 };
+        let set = file.set.iter().filter_map(|(n, _)| under(n)).map(|c| c.name.clone()).collect();
+        Ok(Plan { file, at, db, insert, values, targets, set, rows, widths })
     }
 
-    fn file_page(&mut self, plan: &Plan, sql: &str, counts: &mut Counts) -> Result<()> {
+    /// Write a page of rows, after `before` others of the file: what the
+    /// server says of them.
+    fn file_page(&mut self, plan: &Plan, sql: &str, before: u64, counts: &mut Counts) -> Result<Warned> {
         crate::look::begin();
         self.sql.typed_at = Some(plan.at);
         self.sql.who = self.of_me(false);
@@ -309,9 +468,14 @@ impl Conn {
             if crate::field(&ans, "error") == Some(crate::server::MOVED) {
                 return Err(Error::Sql(1205, "HY000", "Table definitions changed during LOAD DATA; try again".into()));
             }
-            return Err(Error::Answer(ans));
+            return Err(Error::Answer(renumber(&ans, before, "\"")));
         };
+        let old = std::mem::take(&mut self.warned);
         self.hear_json(&j);
+        let mut told = std::mem::replace(&mut self.warned, old);
+        for w in &mut told.list {
+            w.text = renumber(&w.text, before, "");
+        }
         if let Some(bytes) = j.get("transaction_bytes") {
             return Err(Error::Answer(crate::server::entry_too_large(bytes.u64() as usize)));
         }
@@ -322,6 +486,108 @@ impl Conn {
                 self.insert_id_used();
             }
         }
+        Ok(told)
+    }
+
+    /// Write the rows at hand, if any.
+    fn file_flush(&mut self, plan: &Plan, page: &mut Page, counts: &mut Counts) -> Result<()> {
+        if page.rows == 0 {
+            return Ok(());
+        }
+        let mut told = self.file_page(plan, &page.sql, page.before, counts)?;
+        told.n = told.n.saturating_sub(page.noise);
+        page.before += page.rows - kept_out(&told).min(page.rows);
+        self.warned.append(told);
+        (page.rows, page.noise) = (0, 0);
+        // Avoid holding an unusually large page while waiting for the next
+        // packet, after the row has been charged as writes.
+        if page.sql.capacity() > 512 * 1024 {
+            page.sql = plan.insert.clone();
+        } else {
+            page.sql.truncate(plan.insert.len());
+        }
+        Ok(())
+    }
+
+    /// Write a row the reader has something to say of, alone in its page.
+    /// MySQL tells first of the values, then of missing fields, of SET, of
+    /// NULLs, of the whole row and of what is left of the line.
+    fn file_row(&mut self, plan: &Plan, page: &mut Page, r: &Remarks, strict: bool, counts: &mut Counts) -> Result<()> {
+        let row = page.before + 1;
+        let name = |i: &usize| match &plan.targets[*i] {
+            Target::Column { name, .. } => name.as_str(),
+            _ => "",
+        };
+        let bad = r.bad.as_ref().map_or(usize::MAX, |b| b.0);
+        let refused = if !strict {
+            None
+        } else if let Some((i, bytes)) = &r.bad {
+            Some(Error::Sql(1366, "HY000", format!("Incorrect string value: '{}' for column '{}' at row {}", bytes, name(i), row)))
+        } else if r.missing > 0 {
+            Some(Error::Sql(1261, "01000", Remarks::missing(row)))
+        } else {
+            r.nulls.first().map(|i| Error::Sql(1263, "22004", Remarks::null(name(i), row)))
+        };
+        let told = match (self.file_page(plan, &page.sql, page.before, counts), refused) {
+            // (A value it cannot take comes first.)
+            (Err(Error::Answer(a)), Some(e)) if self.sql.tx.is_some() => {
+                let of_value = parse_json(&a).is_some_and(|j| j.get("detail").and_then(|d| d.str())
+                    .and_then(|d| named(d).map(|n| plan.targets.iter().position(|t| matches!(t, Target::Column { name, .. } if name.eq_ignore_ascii_case(n))).unwrap_or(0)))
+                    .is_some_and(|i| i < bad));
+                return Err(if of_value { Error::Answer(a) } else { e });
+            }
+            (Ok(_), Some(e)) => return Err(e),
+            (told, _) => told?,
+        };
+        let out = kept_out(&told) > 0;
+        page.before += !out as u64;
+        (page.rows, page.noise) = (0, 0);
+        page.sql.truncate(plan.insert.len());
+        let Warned { mut n, errors, list } = told;
+        let mut parts: [Vec<Warning>; 3] = Default::default();
+        for mut w in list {
+            if let Some((_, whole)) = r.led.iter().find(|l| w.code == 1366 && named(&w.text) == Some(name(&l.0))) {
+                if let (Some(a), Some(b)) = (w.text.find(" value: '"), w.text.rfind("' for column '")) {
+                    w.text.replace_range(a + 9..b, whole);
+                }
+            }
+            let col = named(&w.text);
+            if let Some(i) = r.resets.iter().find(|i| col == Some(name(i))) {
+                // The value MySQL puts there itself: nobody gave it.
+                page.noisy.insert(*i, true);
+                n -= 1;
+                continue;
+            }
+            let is = |x: &str| col.is_some_and(|c| c.eq_ignore_ascii_case(x));
+            let set = plan.set.iter().any(|x| is(x));
+            let field = plan.targets.iter().any(|t| matches!(t, Target::Column { name, .. } if is(name)));
+            parts[if set { 1 } else if field { 0 } else { 2 }].push(w);
+        }
+        for i in &r.resets {
+            page.noisy.entry(*i).or_insert(false);
+        }
+        let shown = parts.iter().map(Vec::len).sum::<usize>() as u64;
+        let [values, set, rest] = parts.map(|list| Warned { n: list.len() as u64, errors: 0, list });
+        self.warned.append(values);
+        for _ in 0..r.missing {
+            self.warned.add(Level::Warning, 1261, Remarks::missing(row));
+        }
+        for i in r.nulls.iter().filter(|i| plan.set.iter().any(|x| x.eq_ignore_ascii_case(name(i)))) {
+            self.warned.add(Level::Warning, 1048, format!("Column '{}' cannot be null", name(i)));
+        }
+        self.warned.append(set);
+        for i in &r.nulls {
+            self.warned.add(Level::Warning, 1263, Remarks::null(name(i), row));
+        }
+        self.warned.append(rest);
+        self.warned.append(Warned { n: n.saturating_sub(shown), errors, list: Vec::new() });
+        // (MySQL goes on at once after a row a CHECK keeps out.)
+        if r.cut && !out {
+            if strict {
+                return Err(Error::Sql(1262, "01000", Remarks::cut(row)));
+            }
+            self.warned.add(Level::Warning, 1262, Remarks::cut(row));
+        }
         Ok(())
     }
 
@@ -329,42 +595,85 @@ impl Conn {
         let f = &plan.file;
         self.io.put(&[&[0xfb], f.path.as_bytes()].concat());
         self.io.flush()?;
-        input.skip(&mut self.io, f, &plan.widths)?;
+        input.skip(&mut self.io, f)?;
         let strict = f.replace && !self.set.lax();
         let mut counts = Counts::default();
-        let mut sql = plan.insert.clone();
+        let mut page = Page { sql: plan.insert.clone(), ..Page::default() };
         let mut vars = HashMap::new();
         while let Some(row) = input.row(&mut self.io, f, &plan.widths)? {
-            counts.records += 1;
+            let mut r = Remarks { cut: row.cut, ..Remarks::default() };
             let mut fields = Vec::with_capacity(f.columns.len());
             for (i, target) in plan.targets.iter().enumerate() {
-                let value = match row.get(i) {
-                    None if matches!(target, Target::Variable) => "NULL".into(),
-                    None => {
-                        let message = format!("Row {} doesn't contain data for all columns", counts.records);
-                        if strict {
-                            return Err(Error::Sql(1261, "01000", message));
+                let value = match (row.fields.get(i), target) {
+                    (None, Target::Variable) => "NULL".into(),
+                    (None, Target::Generated) => {
+                        r.missing += 1;
+                        "DEFAULT".into()
+                    }
+                    (None, Target::Column { missing, any, .. }) => {
+                        r.missing += 1;
+                        r.resets.push(i);
+                        // (Strictly the row is refused, but not for this.)
+                        (if strict { any } else { missing }).to_string()
+                    }
+                    (Some(_), Target::Generated) => "DEFAULT".into(),
+                    (Some(None), Target::Column { reset: Some(_), .. }) => {
+                        r.resets.push(i);
+                        r.nulls.push(i);
+                        "NULL".into()
+                    }
+                    (Some(None), _) => "NULL".into(),
+                    (Some(Some(bytes)), target) => {
+                        let takes = if let Target::Column { takes, .. } = target { *takes } else { Takes::Text };
+                        // (An ENUM's number 0, its '', which INSERT warns of.)
+                        if !strict && takes == Takes::Member && (1..6).contains(&bytes.len()) && bytes.iter().all(|b| *b == b'0') {
+                            r.resets.push(i);
+                            fields.push("''".into());
+                            continue;
                         }
-                        self.warned.add(Level::Warning, 1261, message);
-                        match target {
-                            Target::Column(reset) => (*reset).into(),
-                            _ => "DEFAULT".into(),
+                        let lead = match takes {
+                            Takes::Whole if strict && f.charset != "binary" => None,
+                            Takes::Number if strict => None,
+                            Takes::Whole | Takes::Number => leading(bytes, takes == Takes::Whole && f.charset == "binary"),
+                            _ => None,
+                        };
+                        if let (true, Takes::Text, Target::Column { letters, .. }, None, true, Err(e)) = (strict, takes, target, &r.bad, f.charset != "latin1", std::str::from_utf8(bytes)) {
+                            // (One too long is told of first, 1406.)
+                            let good = String::from_utf8_lossy(&bytes[..e.valid_up_to()]);
+                            if letters.is_some_and(|n| good.chars().count() >= n) {
+                                fields.push(quote(format!("{}x", good).as_bytes()));
+                                continue;
+                            }
+                            r.bad = Some((i, nadb_sql::value::printable(&bytes[e.valid_up_to()..])));
+                            fields.push("''".into());
+                            continue;
+                        }
+                        if lead.is_some() {
+                            r.led.push((i, nadb_sql::warn::shown(&String::from_utf8_lossy(bytes))));
+                        }
+                        match literal(lead.as_deref().unwrap_or(bytes), &f.charset, takes) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                // What the rows before it say comes first.
+                                self.file_flush(plan, &mut page, &mut counts)?;
+                                return Err(e);
+                            }
                         }
                     }
-                    Some(_) if matches!(target, Target::Generated) => "DEFAULT".into(),
-                    Some(None) => "NULL".into(),
-                    Some(Some(bytes)) => literal(bytes, &f.charset)?,
                 };
                 fields.push(value);
             }
-            if row.len() > f.columns.len() {
-                let message = format!("Row {} was truncated; it contained more data than there were input columns", counts.records);
-                if strict {
-                    return Err(Error::Sql(1262, "01000", message));
-                }
-                self.warned.add(Level::Warning, 1262, message);
-            }
             drop(row);
+            // (A TIMESTAMP is the time of day then, and nothing is said.)
+            r.nulls.retain(|i| !matches!(plan.targets[*i], Target::Column { reset: Some("CURRENT_TIMESTAMP"), .. }));
+            // Only as many warnings are kept: the rest is a number. And a
+            // value of our own is tried once, whether it warns.
+            let alone = (r.any() || !r.resets.is_empty() || !r.led.is_empty()) && (strict || self.warned.list.len() < nadb_sql::warn::SHOWN || r.resets.iter().any(|i| !page.noisy.contains_key(i)));
+            if alone {
+                input.check()?;
+                self.file_flush(plan, &mut page, &mut counts)?;
+            }
+            let sql = &mut page.sql;
             if sql.len() != plan.insert.len() {
                 sql.push(',');
             }
@@ -374,7 +683,10 @@ impl Conn {
                     sql.push(',');
                 }
                 match from {
-                    Source::Field(j) => sql.push_str(&fields[*j]),
+                    Source::Field(j) => sql.push_str(match &plan.targets[*j] {
+                        Target::Column { reset: Some(reset), any, .. } if fields[*j] == "NULL" => if strict { any } else { reset },
+                        _ => &fields[*j],
+                    }),
                     Source::Set(parts) => {
                         for part in parts {
                             let text = match part {
@@ -395,27 +707,32 @@ impl Conn {
                 }
             }
             sql.push(')');
+            page.rows += 1;
             let held = vars.values().map(String::capacity).sum::<usize>();
             // Work units only. No commit between pages.
-            if sql.len() >= 256 * 1024 || counts.records % 512 == 0 {
-                input.check()?;
-                input.keep(held + sql.capacity())?;
-                self.file_page(plan, &sql, &mut counts)?;
-                // Avoid holding an unusually large page while waiting for
-                // the next packet, after the row has been charged as writes.
-                if sql.capacity() > 512 * 1024 {
-                    sql = plan.insert.clone();
-                } else {
-                    sql.truncate(plan.insert.len());
+            if alone {
+                input.keep(held + page.sql.capacity())?;
+                self.file_row(plan, &mut page, &r, strict, &mut counts)?;
+            } else {
+                for _ in 0..r.missing {
+                    self.warned.add(Level::Warning, 1261, "");
+                }
+                for _ in 0..r.nulls.len() + r.cut as usize {
+                    self.warned.add(Level::Warning, 1262, "");
+                }
+                page.noise += r.resets.iter().filter(|i| page.noisy.get(i) == Some(&true)).count() as u64;
+                if page.sql.len() >= 256 * 1024 || page.rows >= plan.rows {
+                    input.check()?;
+                    input.keep(held + page.sql.capacity())?;
+                    self.file_flush(plan, &mut page, &mut counts)?;
                 }
             }
-            input.keep(held + sql.capacity())?;
+            input.keep(held + page.sql.capacity())?;
         }
         input.check()?;
-        if sql.len() > plan.insert.len() {
-            self.file_page(plan, &sql, &mut counts)?;
-            input.check()?;
-        }
+        self.file_flush(plan, &mut page, &mut counts)?;
+        counts.records = page.before;
+        input.check()?;
         if !vars.is_empty() {
             let old = self.vars.clone();
             self.vars.extend(vars);

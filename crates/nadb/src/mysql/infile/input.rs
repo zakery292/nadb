@@ -12,7 +12,13 @@ pub(super) struct Input {
     bytes: VecDeque<u8>,
     left: usize,
     continued: bool,
+    /// The end of the upload was read.
     end: bool,
+    allocated: usize,
+    /// The fields read so far reached the end of their line.
+    line_done: bool,
+    /// No further line begins.
+    over: bool,
 }
 
 impl Input {
@@ -100,103 +106,273 @@ impl Input {
         Ok(true)
     }
 
-    pub(super) fn skip(&mut self, io: &mut Io, f: &Infile, widths: &[usize]) -> Result<()> {
-        for _ in 0..f.skip {
-            if f.line.is_empty() {
-                let end = self.row(io, f, widths)?.is_none();
-                self.keep(0)?;
-                if end {
-                    break;
-                }
-                continue;
+    fn next(&mut self, io: &mut Io) -> Result<Option<u8>> {
+        let b = self.peek(io)?;
+        self.bytes.pop_front();
+        Ok(b)
+    }
+
+    /// The byte after an escape, and whether it was the N of a NULL.
+    fn unescape(b: u8) -> (u8, bool) {
+        let to = match b {
+            b'0' => 0, b'b' => 8, b'n' => b'\n', b'r' => b'\r',
+            b't' => b'\t', b'Z' => 26, x => x,
+        };
+        (to, b == b'N')
+    }
+
+    /// Go on to the next line, as MySQL's READ_INFO::next_line: whether the
+    /// file is over, and whether the line had more than was read of it.
+    /// Here an escape still counts and an enclosure does not.
+    fn next_line(&mut self, io: &mut Io, f: &Infile) -> Result<(bool, bool)> {
+        if self.line_done || self.over {
+            self.line_done = false;
+            return Ok((self.over, false));
+        }
+        if f.line.is_empty() {
+            return Ok((false, false));
+        }
+        let mut cut = false;
+        loop {
+            if self.take(io, &f.line)? {
+                return Ok((false, cut));
             }
-            loop {
-                if self.peek(io)?.is_none() {
-                    return Ok(());
-                }
-                if self.take(io, &f.line)? {
-                    break;
-                }
-                self.bytes.pop_front();
+            let Some(mut b) = self.next(io)? else {
+                self.over = true;
+                return Ok((true, cut));
+            };
+            // (Of a letter only the last byte is looked at, also if what
+            // follows its first one is none of it.)
+            let more = Self::more(b, &f.charset).unwrap_or(0);
+            for _ in 0..more {
+                let Some(next) = self.next(io)? else {
+                    self.over = true;
+                    return Ok((true, cut));
+                };
+                b = next;
+            }
+            if more > 0 && f.line.first() == Some(&b) && (f.line.len() == 1 || self.take(io, &f.line[1..])?) {
+                return Ok((false, cut));
+            }
+            cut = true;
+            if Some(b) == f.escape && self.next(io)?.is_none() {
+                self.over = true;
+                return Ok((true, cut));
+            }
+        }
+    }
+
+    pub(super) fn skip(&mut self, io: &mut Io, f: &Infile) -> Result<()> {
+        for _ in 0..f.skip {
+            if self.next_line(io, f)?.0 {
+                self.over = true;
+                break;
             }
         }
         Ok(())
     }
 
-    /// Keep at most the columns asked for. A further field is counted so
-    /// the caller can report 1262, but its contents need no storage.
-    pub(super) fn row(&mut self, io: &mut Io, f: &Infile, widths: &[usize]) -> Result<Option<Vec<Option<Vec<u8>>>>> {
-        if !f.prefix.is_empty() {
-            while !self.take(io, &f.prefix)? {
-                if self.peek(io)?.is_none() {
-                    return Ok(None);
-                }
-                self.bytes.pop_front();
+    fn push(&mut self, field: &mut Vec<u8>, b: u8) -> Result<()> {
+        // Count capacity before allocation. In particular a client can
+        // stop halfway through an unterminated field.
+        if field.len() == field.capacity() {
+            let grow = field.capacity().max(8);
+            self.allocated += grow;
+            if !self.space.reserve(self.allocated) {
+                return Err(Error::memory());
             }
+            field.try_reserve_exact(grow).map_err(|_| Error::memory())?;
         }
-        if self.peek(io)?.is_none() {
+        field.push(b);
+        Ok(())
+    }
+
+    /// The next line of the file. Fewer fields than columns where the line
+    /// or the file ended. What follows the last of them is only noticed.
+    pub(super) fn row(&mut self, io: &mut Io, f: &Infile, widths: &[usize]) -> Result<Option<Row>> {
+        if self.over {
             return Ok(None);
         }
-        let mut row = Vec::new();
-        let mut allocated = self.staged;
-        loop {
-            let keep = row.len() < f.columns.len();
-            let mut field = Vec::new();
-            let quoted = f.enclosure.is_some() && self.peek(io)? == f.enclosure;
-            if quoted {
-                self.bytes.pop_front();
-            }
-            let mut null = false;
-            let last = loop {
-                let Some(mut b) = self.peek(io)? else { break true };
-                if !quoted {
-                    if self.take(io, &f.line)? { break true; }
-                    if widths.get(row.len()) == Some(&field.len()) || self.take(io, &f.field)? { break false; }
+        self.allocated = self.staged;
+        if !f.prefix.is_empty() {
+            while !self.take(io, &f.prefix)? {
+                if self.next(io)?.is_none() {
+                    self.over = true;
+                    return Ok(None);
                 }
-                self.bytes.pop_front();
-                if quoted && Some(b) == f.enclosure {
-                    if self.peek(io)? == Some(b) {
-                        self.bytes.pop_front();
-                    } else if self.peek(io)?.is_none() || self.take(io, &f.line)? {
-                        break true;
-                    } else if self.take(io, &f.field)? {
-                        break false;
-                    }
-                } else if Some(b) == f.escape && (f.escape != f.enclosure || self.peek(io)? == Some(b)) {
-                    // With the same escape and enclosure, an unquoted
-                    // field only treats a doubled enclosure as an escape.
-                    if let Some(next) = self.peek(io)? {
-                        self.bytes.pop_front();
-                        null |= next == b'N' && field.is_empty();
-                        b = match next {
-                            b'0' => 0, b'b' => 8, b'n' => b'\n', b'r' => b'\r',
-                            b't' => b'\t', b'Z' => 26, x => x,
-                        };
-                    }
-                }
-                if keep {
-                    // Count capacity before allocation. In particular a
-                    // client can stop halfway through an unterminated field.
-                    if field.len() == field.capacity() {
-                        let grow = field.capacity().max(8);
-                        allocated += grow;
-                        if !self.space.reserve(allocated) {
-                            return Err(Error::memory());
-                        }
-                        field.try_reserve_exact(grow).map_err(|_| Error::memory())?;
-                    }
-                    field.push(b);
-                }
-            };
-            if keep {
-                let is_null = widths.is_empty() && null && field == b"N" || !quoted && f.enclosure.is_some() && field == b"NULL";
-                row.push((!is_null).then_some(field));
-            } else if row.len() == f.columns.len() {
-                row.push(None);
-            }
-            if last || f.line.is_empty() && row.len() == f.columns.len() {
-                return Ok(Some(row));
             }
         }
+        let mut row = Row::default();
+        if widths.is_empty() {
+            while row.fields.len() < f.columns.len() && !self.line_done {
+                let Some(field) = self.field(io, f)? else { break };
+                row.fields.push(field);
+            }
+            if row.fields.is_empty() {
+                return Ok(None);
+            }
+        } else {
+            let Some(all) = self.fixed(io, f, widths.iter().sum())? else { return Ok(None) };
+            let mut rest = &all[..];
+            for &w in widths {
+                if rest.is_empty() {
+                    break;
+                }
+                let (now, later) = rest.split_at(w.min(rest.len()));
+                row.fields.push(Some(now.to_vec()));
+                rest = later;
+            }
+        }
+        // (MySQL does not tell of more data if the file ends with it.)
+        let (over, cut) = self.next_line(io, f)?;
+        row.cut = cut && !over;
+        Ok(Some(row))
     }
+
+    /// One separated field, as MySQL's READ_INFO::read_field reads it. None
+    /// at the end of the file; a field of None is NULL.
+    fn field(&mut self, io: &mut Io, f: &Infile) -> Result<Option<Option<Vec<u8>>>> {
+        let Some(first) = self.peek(io)? else {
+            (self.line_done, self.over) = (true, true);
+            return Ok(None);
+        };
+        let quoted = f.enclosure == Some(first);
+        let mut field = Vec::new();
+        if quoted {
+            // Part of the value, unless a closing one is found.
+            self.bytes.pop_front();
+            self.push(&mut field, first)?;
+        }
+        let (mut null, mut closed) = (false, false);
+        loop {
+            if !quoted {
+                // (First the line: it may begin as the field separator does.)
+                if self.take(io, &f.line)? {
+                    self.line_done = true;
+                    break;
+                }
+                if self.take(io, &f.field)? {
+                    break;
+                }
+            }
+            let Some(mut b) = self.next(io)? else {
+                (self.line_done, self.over) = (true, true);
+                break;
+            };
+            // With the same escape and enclosure only a doubled one is an
+            // escape.
+            if Some(b) == f.escape {
+                match self.peek(io)? {
+                    None => {
+                        self.push(&mut field, b)?;
+                        continue;
+                    }
+                    Some(next) if f.escape != f.enclosure || next == b => {
+                        self.bytes.pop_front();
+                        if next >= 0x80 {
+                            self.letter(io, f, &mut field, next)?;
+                            continue;
+                        }
+                        let n;
+                        (b, n) = Self::unescape(next);
+                        null |= n;
+                        self.push(&mut field, b)?;
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+            }
+            if quoted && Some(b) == f.enclosure {
+                if self.peek(io)? == Some(b) {
+                    self.bytes.pop_front();
+                } else if self.peek(io)?.is_none() {
+                    // (The last line may have no end.)
+                    (self.line_done, closed) = (true, true);
+                    break;
+                } else if self.take(io, &f.line)? {
+                    (self.line_done, closed) = (true, true);
+                    break;
+                } else if self.take(io, &f.field)? {
+                    closed = true;
+                    break;
+                }
+            }
+            self.letter(io, f, &mut field, b)?;
+        }
+        if closed {
+            field.remove(0);
+        }
+        let is_null = null && field.len() == 1 || !closed && f.enclosure.is_some() && field == b"NULL";
+        Ok(Some((!is_null).then_some(field)))
+    }
+
+    /// How many bytes come after the first one of a letter.
+    fn more(b: u8, charset: &str) -> Option<usize> {
+        match b {
+            _ if b < 0x80 || !charset.starts_with("utf8") => Some(0),
+            0xc2..=0xdf => Some(1),
+            0xe0..=0xef => Some(2),
+            0xf0..=0xf7 if charset == "utf8mb4" => Some(3),
+            _ => None,
+        }
+    }
+
+    /// A letter that begins with `b`. A byte that begins none ends the load.
+    /// One that is not whole is left to the column, which tells of it (1366).
+    fn letter(&mut self, io: &mut Io, f: &Infile, field: &mut Vec<u8>, b: u8) -> Result<()> {
+        let Some(more) = Self::more(b, &f.charset) else {
+            let set = if f.charset == "utf8" { "utf8mb3" } else { &f.charset };
+            let text = String::from_utf8_lossy(field).replace('\u{FFFD}', "?");
+            return Err(Error::Sql(1300, "HY000", format!("Invalid {} character string: '{}'", set, text)));
+        };
+        if more > 0 {
+            self.fill(io, more)?;
+            if self.bytes.len() < more {
+                // (The file ends within a letter: MySQL forgets it.)
+                self.bytes.clear();
+                return Ok(());
+            }
+        }
+        self.push(field, b)?;
+        if more > 0 {
+            let whole: Vec<u8> = std::iter::once(b).chain(self.bytes.iter().take(more).copied()).collect();
+            if whole.len() > more && std::str::from_utf8(&whole).is_ok_and(|t| t.chars().count() == 1) {
+                self.bytes.drain(..more);
+                for &x in &whole[1..] {
+                    self.push(field, x)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A line of fixed widths, at most `most` bytes of it.
+    fn fixed(&mut self, io: &mut Io, f: &Infile, most: usize) -> Result<Option<Vec<u8>>> {
+        let mut all = Vec::new();
+        while all.len() < most {
+            if self.take(io, &f.line)? {
+                self.line_done = true;
+                return Ok(Some(all));
+            }
+            let Some(mut b) = self.next(io)? else {
+                (self.line_done, self.over) = (true, true);
+                return Ok((!all.is_empty()).then_some(all));
+            };
+            if Some(b) == f.escape {
+                if let Some(next) = self.next(io)? {
+                    b = Self::unescape(next).0;
+                }
+            }
+            self.push(&mut all, b)?;
+        }
+        Ok(Some(all))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Row {
+    /// None: NULL.
+    pub fields: Vec<Option<Vec<u8>>>,
+    /// The line went on after the last column.
+    pub cut: bool,
 }

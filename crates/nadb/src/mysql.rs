@@ -1403,7 +1403,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("column count doesn't match value count") => (1136, "21S01"),
         _ if d.ends_with("' is not base table") => (1347, "HY000"),
         _ if d.starts_with("unknown algorithm '") => (1800, "HY000"),
-        _ if ["string", "integer", "decimal"].iter().any(|t| d.starts_with(&format!("incorrect {} value: '", t))) && d.contains("' for column '") => (1366, "HY000"),
+        _ if ["string", "integer", "decimal", "double", "float"].iter().any(|t| d.starts_with(&format!("incorrect {} value: '", t))) && d.contains("' for column '") => (1366, "HY000"),
         _ if d.starts_with("referencing column '") && d.ends_with("are incompatible.") => (3780, "HY000"),
         _ if d.starts_with("column '") && d.ends_with("' is not updatable") => (1348, "HY000"),
         _ if d.starts_with("check option failed '") => (1369, "HY000"),
