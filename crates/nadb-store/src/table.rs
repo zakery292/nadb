@@ -66,6 +66,9 @@ const RAW: u8 = 2;
 const LZ4: u8 = 3;
 /// Most a scan reads from a file at once.
 const AHEAD: usize = 256 << 10;
+/// A block larger than this (it holds a large value) is read when its first
+/// record is wanted and not before: the block index has that one's key.
+pub(crate) const WIDE: usize = 64 << 10;
 
 /// Block checksum: four lanes of 64-bit words. Each step is reversible, so
 /// damage within one word (8 bytes) always changes the result, and any other
@@ -107,6 +110,10 @@ pub struct Table {
     index: Vec<IdxEntry>,
     /// See `apart.rs`; empty: not known (yet).
     apart: std::sync::OnceLock<Vec<u64>>,
+    /// Blocks with one record, a large one: the index says all that is in
+    /// them but the value. Known where this process wrote or read the block;
+    /// empty: none is.
+    lone: std::sync::OnceLock<Box<[AtomicU64]>>,
     /// As in the file: no other table has the same.
     foot: [u8; FOOTER as usize],
     bloom: Vec<u64>,
@@ -160,6 +167,8 @@ pub struct TableWriter {
     /// Of the open block: another key than the last one before it?
     parts: bool,
     apart: Vec<u64>,
+    /// Wide blocks with one record.
+    lone: Vec<usize>,
     hashes: Vec<u64>,
     last_key: Option<Vec<u8>>,
     prev_ver: Version,
@@ -191,6 +200,7 @@ impl TableWriter {
             index: Vec::new(),
             parts: false,
             apart: Vec::new(),
+            lone: Vec::new(),
             hashes: Vec::new(),
             last_key: None,
             prev_ver: 0,
@@ -215,6 +225,12 @@ impl TableWriter {
         if let Some(pk) = &self.last_key {
             assert_eq!(order(pk, self.prev_ver, &r.key, r.ver), Ordering::Less, "table records out of order");
         }
+        // A large value has a block of its own: who wants the small records
+        // beside it does not read it with them.
+        let wide = r.val.as_ref().is_some_and(|v| v.len() > WIDE);
+        if wide && !self.block.is_empty() {
+            self.finish_block()?;
+        }
         if self.first.is_none() {
             self.first = Some((r.key.clone(), r.ver));
             self.parts = self.last_key.as_deref() != Some(&r.key[..]);
@@ -229,6 +245,9 @@ impl TableWriter {
         self.min_ver = self.min_ver.min(r.ver);
         self.max_ver = self.max_ver.max(r.ver);
         if self.block.len() >= BLOCK {
+            if wide {
+                self.lone.push(self.index.len());
+            }
             self.finish_block()?;
             // Push data to disk as we go: a multi-GB merge left as dirty pages makes
             // every fsync on the machine (the Raft hard state included) wait behind it.
@@ -258,6 +277,7 @@ impl TableWriter {
         self.index.push(IdxEntry { key, ver, off: self.off, len: disk.len() as u32 });
         self.off += disk.len() as u64 + 8;
         self.block.clear();
+        self.block.shrink_to(WIDE);
         Ok(())
     }
 
@@ -268,7 +288,7 @@ impl TableWriter {
         if !self.block.is_empty() {
             self.finish_block()?;
         }
-        let early = self.early.take();
+        let (early, lone) = (self.early.take(), std::mem::take(&mut self.lone));
         if !self.seal(&[])? {
             return Ok(None);
         }
@@ -276,6 +296,7 @@ impl TableWriter {
         if let Some(e) = early {
             t.uid = e.keep();
         }
+        lone.into_iter().for_each(|i| t.is_lone(i));
         Ok(Some(t))
     }
 
@@ -509,7 +530,7 @@ pub(crate) fn open_named(dir: &Still, name: &str, id: u64, end: Option<u64>) -> 
     if last_key < first_key {
         return Err(corrupt("table key range is inverted"));
     }
-    Ok(Table { id, unlinked: Default::default(), uid: crate::cache::next_table_uid(), file, index, apart: known.map(Into::into).unwrap_or_default(), foot, bloom, count, min_ver, max_ver, size, first_key, last_key, slim: Default::default(), whole: Default::default() })
+    Ok(Table { id, unlinked: Default::default(), uid: crate::cache::next_table_uid(), file, index, apart: known.map(Into::into).unwrap_or_default(), lone: Default::default(), foot, bloom, count, min_ver, max_ver, size, first_key, last_key, slim: Default::default(), whole: Default::default() })
 }
 
 /// Check a block as read from disk and unpack it into `out`.
@@ -739,6 +760,8 @@ pub(super) struct Keys<'a> {
     more: usize,
     /// Of the current record, in the current block.
     val: std::ops::Range<usize>,
+    /// The current record is the first of `block`, which is not read yet.
+    due: bool,
 }
 
 impl<'a> Keys<'a> {
@@ -754,7 +777,7 @@ impl<'a> Keys<'a> {
     pub fn new(tables: &'a [Arc<Table>], start: &[u8]) -> Self {
         let tables = &tables[tables.partition_point(|t| t.last_key.as_slice() < start)..];
         let block = tables.first().map_or(0, |t| t.block_at(start, Version::MAX));
-        Self { tables, block, cached: None, data: Vec::new(), pos: 0, ahead: Vec::new(), ahead_pos: 0, ahead_end: block, more: 1, val: 0..0 }
+        Self { tables, block, cached: None, data: Vec::new(), pos: 0, ahead: Vec::new(), ahead_pos: 0, ahead_end: block, more: 1, val: 0..0, due: false }
     }
 
     /// Go on in the block that holds (key, version), if that is not this one:
@@ -762,15 +785,35 @@ impl<'a> Keys<'a> {
     pub fn goto(&mut self, key: &[u8], ver: Version) {
         let Some(t) = self.tables.first() else { return };
         let block = t.block_at(key, ver);
-        if block >= self.block {
+        if block >= self.block + usize::from(self.due) {
+            self.due = false;
             self.cached = None;
             self.data.clear();
             (self.block, self.pos, self.ahead_end, self.more) = (block, 0, block, 1);
         }
     }
 
-    pub fn next(&mut self, key: &mut Vec<u8>) -> Option<(Version, bool)> {
+    /// The next record: its version, and whether it is live. None for that:
+    /// it is the first of a wide block, which only `open` reads. (Of many
+    /// runs read side by side each held such a block, packed and unpacked.)
+    pub fn next(&mut self, key: &mut Vec<u8>) -> Option<(Version, Option<bool>)> {
+        // Past a record nobody wanted.
+        if self.due && self.tables[0].lone(self.block) {
+            self.due = false;
+            if self.block < self.ahead_end {
+                self.ahead_pos += self.tables[0].on_disk(self.block);
+            } else {
+                self.ahead_end += 1;
+            }
+            self.block += 1;
+        } else if self.due {
+            self.open();
+        }
         while self.pos == self.bytes().len() {
+            // (Not kept until this run's next turn, nor as spare room.)
+            if self.bytes().len() > WIDE || self.data.capacity() > 2 * WIDE {
+                (self.cached, self.data, self.pos, self.val) = (None, Vec::new(), 0, 0..0);
+            }
             let t = self.tables.first()?;
             if self.block == t.index.len() {
                 self.tables = &self.tables[1..];
@@ -778,63 +821,100 @@ impl<'a> Keys<'a> {
                 self.ahead_end = 0;
                 continue;
             }
-            crate::cpu::visited();
-            self.cached = None;
-            let cache = crate::cache::global();
-            let (keep, key) = (cache.keeps(crate::cpu::looked()), self.block as u32);
-            let mut read = Ok(());
-            if self.block == self.ahead_end {
-                if let Some(b) = if keep { cache.used(t.uid, key) } else { cache.for_scan(t.uid, key) } {
-                    // The same per-block budget as read_blocks plus unpack.
-                    crate::cpu::bytes(b.data.len().max(t.on_disk(self.block)));
-                    self.cached = Some(b);
-                    self.pos = 0;
-                    self.block += 1;
-                    self.ahead_end = self.block;
-                    continue;
-                }
-                self.ahead_pos = 0;
-                read = t.read_blocks(self.block, self.more, &mut self.ahead).map(|n| {
-                    cache.misses.fetch_add(n as u64, AtOrd::Relaxed);
-                    self.ahead_end = self.block + n;
-                    self.more = (n * 2).max(1);
-                });
+            if t.on_disk(self.block) > WIDE {
+                self.cached = None;
+                self.data.clear();
+                (self.pos, self.val) = (0, 0..0);
+                let (k, ver) = t.starts(self.block);
+                key.clear();
+                key.extend_from_slice(k);
+                self.due = true;
+                return Some((ver, None));
             }
-            let len = t.on_disk(self.block);
-            if keep {
-                // (As it is in the cache, if it gets there.)
-                let raw = self.ahead.get(self.ahead_pos + 1..self.ahead_pos + 5).map_or(0, |n| u32::from_le_bytes(n.try_into().unwrap()));
-                self.data = buffer(raw as usize);
-            }
-            match read.and_then(|()| unpack(&self.ahead[self.ahead_pos..self.ahead_pos + len], &mut self.data)) {
-                Ok(()) => {
-                    self.ahead_pos += len;
-                    if keep {
-                        let b = Page::new(std::mem::take(&mut self.data)).unwrap_or_else(|e| broken(t.id, self.block, &e));
-                        let b = Arc::new(b);
-                        cache.insert(t.uid, key, b.clone());
-                        self.cached = Some(b);
-                    }
-                }
-                Err(e) => {
-                    self.data = t.mended(self.block, &e);
-                    (self.ahead_end, self.more) = (self.block + 1, 1); // read anew from the next on
-                }
-            }
-            self.block += 1;
-            self.pos = 0;
+            self.turn(t);
         }
         let mut pos = self.pos;
-        let (k, ver, val) = record(self.bytes(), &mut pos).unwrap_or_else(|e| {
-            broken(self.tables[0].id, self.block - 1, &e)
-        });
+        let (k, ver, _) = self.record(&mut pos);
         key.clear();
         key.extend_from_slice(k);
-        let live = val.is_some();
+        Some((ver, Some(self.step(pos))))
+    }
+
+    /// Is the record there that `next` gave, not a delete? Reads its block.
+    pub fn open(&mut self) -> bool {
+        self.due = false;
+        self.turn(&self.tables[0]);
+        if self.ahead_pos >= self.ahead.len() && self.ahead.capacity() > WIDE {
+            self.ahead = Vec::new();
+        }
+        let mut pos = self.pos;
+        self.record(&mut pos);
+        if pos == self.bytes().len() {
+            self.tables[0].is_lone(self.block - 1);
+        }
+        self.step(pos)
+    }
+
+    fn record(&self, pos: &mut usize) -> (&[u8], Version, Option<&[u8]>) {
+        record(self.bytes(), pos).unwrap_or_else(|e| broken(self.tables[0].id, self.block - 1, &e))
+    }
+
+    /// Past the current record, which ends at `pos`; is it live?
+    fn step(&mut self, pos: usize) -> bool {
+        let val = self.record(&mut self.pos.clone()).2.map(<[u8]>::len);
         // A record ends with its value.
-        self.val = pos - val.map_or(0, <[u8]>::len)..pos;
+        self.val = pos - val.unwrap_or(0)..pos;
         self.pos = pos;
-        Some((ver, live))
+        val.is_some()
+    }
+
+    /// Unpack the next block of `t`, the first table.
+    fn turn(&mut self, t: &Table) {
+        crate::cpu::visited();
+        self.cached = None;
+        let cache = crate::cache::global();
+        let (keep, key) = (cache.keeps(crate::cpu::looked()), self.block as u32);
+        let mut read = Ok(());
+        if self.block == self.ahead_end {
+            if let Some(b) = if keep { cache.used(t.uid, key) } else { cache.for_scan(t.uid, key) } {
+                // The same per-block budget as read_blocks plus unpack.
+                crate::cpu::bytes(b.data.len().max(t.on_disk(self.block)));
+                self.cached = Some(b);
+                self.pos = 0;
+                self.block += 1;
+                self.ahead_end = self.block;
+                return;
+            }
+            self.ahead_pos = 0;
+            read = t.read_blocks(self.block, self.more, &mut self.ahead).map(|n| {
+                cache.misses.fetch_add(n as u64, AtOrd::Relaxed);
+                self.ahead_end = self.block + n;
+                self.more = (n * 2).max(1);
+            });
+        }
+        let len = t.on_disk(self.block);
+        if keep {
+            // (As it is in the cache, if it gets there.)
+            let raw = self.ahead.get(self.ahead_pos + 1..self.ahead_pos + 5).map_or(0, |n| u32::from_le_bytes(n.try_into().unwrap()));
+            self.data = buffer(raw as usize);
+        }
+        match read.and_then(|()| unpack(&self.ahead[self.ahead_pos..self.ahead_pos + len], &mut self.data)) {
+            Ok(()) => {
+                self.ahead_pos += len;
+                if keep {
+                    let b = Page::new(std::mem::take(&mut self.data)).unwrap_or_else(|e| broken(t.id, self.block, &e));
+                    let b = Arc::new(b);
+                    cache.insert(t.uid, key, b.clone());
+                    self.cached = Some(b);
+                }
+            }
+            Err(e) => {
+                self.data = t.mended(self.block, &e);
+                (self.ahead_end, self.more) = (self.block + 1, 1); // read anew from the next on
+            }
+        }
+        self.block += 1;
+        self.pos = 0;
     }
 }
 
@@ -980,7 +1060,19 @@ impl Table {
     /// one read two.)
     fn begin(&self, next: usize, key: &[u8]) -> usize {
         let here = self.index.get(next).is_some_and(|e| e.key == key) && self.apart.get().is_some_and(|a| apart::is(a, next));
-        if here { next } else { next.saturating_sub(1) }
+        // (Nor if all that is in that one is another key's large value.)
+        let past = next.checked_sub(1).is_some_and(|i| self.index[i].key != key && self.lone(i));
+        if here || past { next } else { next.saturating_sub(1) }
+    }
+
+    /// Is a large value all there is in block `i`, for all that is known?
+    fn lone(&self, i: usize) -> bool {
+        self.lone.get().is_some_and(|l| l[i / 64].load(AtOrd::Relaxed) >> (i % 64) & 1 == 1)
+    }
+
+    fn is_lone(&self, i: usize) {
+        let l = self.lone.get_or_init(|| (0..self.index.len().div_ceil(64)).map(|_| AtomicU64::new(0)).collect());
+        l[i / 64].fetch_or(1 << (i % 64), AtOrd::Relaxed);
     }
 
     pub(crate) fn blocks(&self) -> usize {
@@ -1076,17 +1168,20 @@ impl Table {
     }
 
     /// Show `f` the records from `start` on, by block and place, until it
-    /// says false; true: the table ended first.
-    pub(super) fn walk(&self, start: &[u8], f: &mut impl FnMut(&crate::cache::Block, usize) -> bool) -> bool {
+    /// says false; true: the table ended first. None: a wide block is next.
+    pub(super) fn walk(&self, start: &[u8], f: &mut impl FnMut(&crate::cache::Block, usize) -> bool) -> Option<bool> {
         let first = self.block_at(start, Version::MAX);
         for i in first..self.index.len() {
+            if self.on_disk(i) > WIDE {
+                return None;
+            }
             let blk = self.load(i, if i == first { Fill::Yes } else { Fill::Range });
             let from = if i == first { blk.partition(|k, _| k < start) } else { 0 };
             if !(from..blk.len()).all(|n| f(&blk, n)) {
-                return false;
+                return Some(false);
             }
         }
-        true
+        Some(true)
     }
 
     /// `get` for keys asked in rising order: `spot` is where the last one
@@ -1250,6 +1345,18 @@ pub struct TableIter {
     warm: crate::cache::Warmth,
 }
 
+impl TableIter {
+    /// Key and version of the next record, if that one is large or begins a
+    /// block that is: who merges many of these takes it when its turn comes.
+    pub(crate) fn due(&self) -> Option<(&[u8], Version)> {
+        if self.pos < self.blk.len() {
+            return self.blk.val(self.pos).is_some_and(|v| v.len() > WIDE).then(|| self.blk.key(self.pos));
+        }
+        let i = self.next_block;
+        (i < self.t.index.len() && self.t.on_disk(i) > WIDE).then(|| self.t.starts(i))
+    }
+}
+
 impl Iterator for TableIter {
     type Item = Rec;
     fn next(&mut self) -> Option<Rec> {
@@ -1259,7 +1366,11 @@ impl Iterator for TableIter {
                 if self.fill == Fill::No {
                     self.warm.record();
                 }
-                return Some(self.blk.rec(self.pos - 1));
+                let r = self.blk.rec(self.pos - 1);
+                if self.pos == self.blk.len() && r.val.as_ref().is_some_and(|v| v.len() > WIDE) {
+                    (self.blk, self.pos) = (Arc::default(), 0);
+                }
+                return Some(r);
             }
             if self.next_block >= self.t.index.len() {
                 return None;
@@ -1474,7 +1585,7 @@ mod tests {
         let mut keys = Keys::new(&tables, &[]);
         let mut key = Vec::new();
         for i in 0..64u8 {
-            assert_eq!(keys.next(&mut key), Some((3, i % 2 == 1)));
+            assert_eq!(keys.next(&mut key), Some((3, Some(i % 2 == 1))));
             assert_eq!(key, [i]);
             if i % 2 == 0 {
                 assert!(keys.val().is_empty());
@@ -1512,13 +1623,13 @@ mod tests {
         let mut keys = Keys::new(&tables, &[1]);
         let mut key = Vec::new();
         cpu::no_wait(|| {
-            assert_eq!(keys.next(&mut key), Some((12, true)));
+            assert_eq!(keys.next(&mut key), Some((12, Some(true))));
             keys.goto(&key, 5);
-            assert_eq!(keys.next(&mut key), Some((5, true)));
+            assert_eq!(keys.next(&mut key), Some((5, Some(true))));
             assert_eq!(keys.val(), vec![5; BLOCK]);
         });
         NOT_IN_MEMORY.set(false);
-        assert_eq!(keys.next(&mut key), Some((4, true)));
+        assert_eq!(keys.next(&mut key), Some((4, Some(true))));
         assert_eq!(keys.val(), vec![4; BLOCK]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
