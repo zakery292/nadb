@@ -13,6 +13,7 @@
 // all rows and CHECK TABLE are compared.
 // Needs compat/node_modules (mysql2).
 const { spawn, execFileSync } = require('child_process');
+const fresh = require('./new-cluster');
 const fs = require('fs'), os = require('os'), path = require('path');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [NEW, OLD, p0 = '18900'] = process.argv.slice(2);
@@ -44,7 +45,7 @@ async function run(name, bins) {
   const dir = fs.mkdtempSync(path.join(fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir(), 'nadb-values-'));
   const nodes = [];
   const start = (i, bin, cluster = ALL) => {
-    nodes[i] = spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${P + 6 + i}`] : [])].map(String),
+    nodes[i] = spawn(bin, ['serve', ...fresh(bin), '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${P + 6 + i}`] : [])].map(String),
       { env: { ...process.env, NADB_CLUSTER: cluster }, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] });
   };
   const stop = async (i) => { const n = nodes[i]; if (n && n.exitCode == null && n.signalCode == null) { n.kill('SIGTERM'); await new Promise((r) => n.once('exit', r)); } };
@@ -57,6 +58,7 @@ async function run(name, bins) {
     for (let k = 0; ; k++) try { return await mysql.createConnection({ host: '127.0.0.1', port: P + 6 + i, user: 'root', database, dateStrings: true, connectTimeout: 5000 }); } catch (e) { if (k > 60) throw e; await wait(300); }
   };
   try {
+    await fresh.before(bins[1], `${dir}/1`, () => { start(1, bins[1]); return nodes[1]; });
     start(0, bins[0]); start(2, bins[2]); await lead(0); start(1, bins[1]);
     // Both ports; what one refuses (a CHECK, a duplicate) is counted.
     let sent = 0, refused = [];

@@ -1286,12 +1286,19 @@ mod tests {
         }
     }
 
+    /// A copy that can be started at once. `fs::copy` has it open for writing,
+    /// and a process that another test starts at that moment keeps it so:
+    /// "Text file busy".
+    fn copied(from: &str, to: &Path) {
+        assert!(Command::new("cp").arg(from).arg(to).status().unwrap().success());
+    }
+
     #[test]
     fn only_nadb_itself_is_replaced() {
         let d = std::env::temp_dir().canonicalize().unwrap().join(format!("nadb-upgrade-own-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let (p, script) = (d.join("nadb"), d.join("start-nadb"));
-        std::fs::copy("/bin/sleep", &p).unwrap();
+        copied("/bin/sleep", &p);
         std::fs::write(&script, "#!/bin/sh\nexec nadb").unwrap();
         let mut runs = Command::new(&p).arg("30").spawn().unwrap();
         let exe = PathBuf::from(format!("/proc/{}/exe", runs.id()));
@@ -1354,7 +1361,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("nadb-upgrade-put-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let p = d.join("sleep");
-        std::fs::copy("/bin/sleep", &p).unwrap();
+        copied("/bin/sleep", &p);
         let mut runs = Command::new(&p).arg("30").spawn().unwrap();
         let exe = PathBuf::from(format!("/proc/{}/exe", runs.id()));
         started(&exe);
