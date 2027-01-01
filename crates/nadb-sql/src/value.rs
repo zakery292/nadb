@@ -460,7 +460,7 @@ pub fn parse_number(s: &str) -> Option<Value> {
     }
     if let Some((i, f)) = t.split_once('.') {
         let neg = i.starts_with('-');
-        let digits = format!("{}{}", i.trim_start_matches(['-', '+']), f);
+        let digits = format!("{}{}", i.strip_prefix(['-', '+']).unwrap_or(i), f);
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }

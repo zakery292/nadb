@@ -101,6 +101,15 @@ struct Plan {
     widths: Vec<usize>,
 }
 
+impl Plan {
+    /// The input column and the row of the file a message names.
+    fn place(&self, text: &str) -> Option<(usize, u64)> {
+        let col = named(text)?;
+        let i = self.targets.iter().rposition(|t| matches!(t, Target::Column { name, .. } if name == col))?;
+        Some((i, text[text.rfind(' ')? + 1..].parse().ok()?))
+    }
+}
+
 fn width(kind: &nadb_sql::value::Kind) -> Result<usize> {
     use nadb_sql::value::{Charset, Kind};
     let n = match kind {
@@ -220,9 +229,16 @@ fn named(text: &str) -> Option<&str> {
     Some(&head[at + 9..])
 }
 
-/// Rows a CHECK, or that of a view, kept out: MySQL does not count them.
-fn kept_out(told: &Warned) -> u64 {
-    told.list.iter().filter(|w| matches!(w.code, 3819 | 1369)).count() as u64
+/// Of a row a CHECK, or that of a view, kept out: MySQL does not count it.
+fn kept_out(w: &Warning) -> bool {
+    matches!(w.code, 3819 | 1369)
+}
+
+/// A message shows all of a text, also where only its number was sent.
+fn show_whole(w: &mut Warning, text: &str) {
+    if let (1366, Some(a), Some(b)) = (w.code, w.text.find(" value: '"), w.text.rfind("' for column '")) {
+        w.text.replace_range(a + 9..b, text);
+    }
 }
 
 /// A page's INSERT counts its rows from 1, the file goes on.
@@ -315,8 +331,10 @@ struct Page {
     rows: u64,
     /// Rows of the file before them.
     before: u64,
-    /// Warnings to expect of values that are not the file's.
-    noise: u64,
+    /// Values in it that are not the file's: row, from 1, and input column.
+    resets: std::collections::HashSet<(u64, usize)>,
+    /// Texts of which it has only the number.
+    led: HashMap<(u64, usize), String>,
     /// Whether a column warns of such a value.
     noisy: HashMap<usize, bool>,
 }
@@ -494,11 +512,34 @@ impl Conn {
         if page.rows == 0 {
             return Ok(());
         }
-        let mut told = self.file_page(plan, &page.sql, page.before, counts)?;
-        told.n = told.n.saturating_sub(page.noise);
-        page.before += page.rows - kept_out(&told).min(page.rows);
-        self.warned.append(told);
-        (page.rows, page.noise) = (0, 0);
+        let Warned { n, errors, list } = self.file_page(plan, &page.sql, page.before, counts)?;
+        let whole = n == list.len() as u64;
+        // (The numbers in the messages pass over rows a CHECK kept out.)
+        let (mut out, mut taken, mut left) = (0, 0, Vec::with_capacity(list.len()));
+        for mut w in list {
+            if kept_out(&w) {
+                out += 1;
+            } else if let Some((i, row)) = plan.place(&w.text) {
+                let at = (row - page.before.min(row) + out, i);
+                if page.resets.contains(&at) {
+                    // The value MySQL puts there itself: nobody gave it.
+                    page.noisy.insert(i, true);
+                    taken += 1;
+                    continue;
+                }
+                if let Some(text) = page.led.get(&at) {
+                    show_whole(&mut w, text);
+                }
+            }
+            left.push(w);
+        }
+        // (Of warnings that were only counted, what such values had before.)
+        let noise = if whole { taken } else { page.resets.iter().filter(|r| page.noisy.get(&r.1) == Some(&true)).count() as u64 };
+        self.warned.append(Warned { n: n.saturating_sub(noise), errors, list: left });
+        page.before += page.rows - out.min(page.rows);
+        page.rows = 0;
+        page.resets.clear();
+        page.led.clear();
         // Avoid holding an unusually large page while waiting for the next
         // packet, after the row has been charged as writes.
         if page.sql.capacity() > 512 * 1024 {
@@ -539,17 +580,15 @@ impl Conn {
             (Ok(_), Some(e)) => return Err(e),
             (told, _) => told?,
         };
-        let out = kept_out(&told) > 0;
+        let out = told.list.iter().any(kept_out);
         page.before += !out as u64;
-        (page.rows, page.noise) = (0, 0);
+        page.rows = 0;
         page.sql.truncate(plan.insert.len());
         let Warned { mut n, errors, list } = told;
         let mut parts: [Vec<Warning>; 3] = Default::default();
         for mut w in list {
-            if let Some((_, whole)) = r.led.iter().find(|l| w.code == 1366 && named(&w.text) == Some(name(&l.0))) {
-                if let (Some(a), Some(b)) = (w.text.find(" value: '"), w.text.rfind("' for column '")) {
-                    w.text.replace_range(a + 9..b, whole);
-                }
+            if let Some((_, whole)) = r.led.iter().find(|l| named(&w.text) == Some(name(&l.0))) {
+                show_whole(&mut w, whole);
             }
             let col = named(&w.text);
             if let Some(i) = r.resets.iter().find(|i| col == Some(name(i))) {
@@ -617,9 +656,12 @@ impl Conn {
                         (if strict { any } else { missing }).to_string()
                     }
                     (Some(_), Target::Generated) => "DEFAULT".into(),
-                    (Some(None), Target::Column { reset: Some(_), .. }) => {
-                        r.resets.push(i);
-                        r.nulls.push(i);
+                    (Some(None), Target::Column { reset: Some(reset), .. }) => {
+                        // (A TIMESTAMP is the time of day then, and nothing is said.)
+                        if *reset != "CURRENT_TIMESTAMP" {
+                            r.resets.push(i);
+                            r.nulls.push(i);
+                        }
                         "NULL".into()
                     }
                     (Some(None), _) => "NULL".into(),
@@ -664,11 +706,10 @@ impl Conn {
                 fields.push(value);
             }
             drop(row);
-            // (A TIMESTAMP is the time of day then, and nothing is said.)
-            r.nulls.retain(|i| !matches!(plan.targets[*i], Target::Column { reset: Some("CURRENT_TIMESTAMP"), .. }));
-            // Only as many warnings are kept: the rest is a number. And a
-            // value of our own is tried once, whether it warns.
-            let alone = (r.any() || !r.resets.is_empty() || !r.led.is_empty()) && (strict || self.warned.list.len() < nadb_sql::warn::SHOWN || r.resets.iter().any(|i| !page.noisy.contains_key(i)));
+            // A row with a remark goes alone, for the order of its warnings.
+            // Each adds one, and only so many are kept: the rest is a number.
+            // (A value of our own is tried once, whether it warns.)
+            let alone = r.any() && (strict || self.warned.list.len() < nadb_sql::warn::SHOWN || r.resets.iter().any(|i| !page.noisy.contains_key(i)));
             if alone {
                 input.check()?;
                 self.file_flush(plan, &mut page, &mut counts)?;
@@ -720,7 +761,8 @@ impl Conn {
                 for _ in 0..r.nulls.len() + r.cut as usize {
                     self.warned.add(Level::Warning, 1262, "");
                 }
-                page.noise += r.resets.iter().filter(|i| page.noisy.get(i) == Some(&true)).count() as u64;
+                page.resets.extend(r.resets.iter().map(|i| (page.rows, *i)));
+                page.led.extend(r.led.into_iter().map(|(i, text)| ((page.rows, i), text)));
                 if page.sql.len() >= 256 * 1024 || page.rows >= plan.rows {
                     input.check()?;
                     input.keep(held + page.sql.capacity())?;

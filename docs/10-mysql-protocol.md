@@ -782,6 +782,7 @@ in their order and errors on both servers. What still differs:
 - The notices 4095, 4096 (odd delimiters in a date) and 1287 (utf8mb3) are not sent.
 - After an error SHOW WARNINGS has the first bad value of that row, not all of them, and input variables keep their old values.
 - Messages show a value as it is, where MySQL stops at a zero byte and writes other bytes as `\xNN` or `?`.
+- An input variable holds its text in UTF-8. In MySQL it keeps the character set of the file, which `HEX(@v)` shows.
 - With `CHARACTER SET ascii` a byte that is not ASCII ends the load with 1300.
 - On a table with a BEFORE INSERT trigger, NULL that the trigger leaves in a NOT NULL column gives 1048, not 1263.
 

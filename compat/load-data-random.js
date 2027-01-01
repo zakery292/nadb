@@ -87,14 +87,27 @@ function make() {
   return { into, base, sql, mode, data: Buffer.from(data, charset === 'utf8mb4' && random() < 0.9 ? 'utf8' : 'latin1') };
 }
 
+// The kind of the column a message names, and whether the warnings, rows and
+// counts are the same but for what `but` changes or leaves out.
+const kind = (x, text) => TABLES[x.base][0].split(', ').find((c) => c.startsWith(/column '(\w+)'/.exec(text)?.[1] + ' '))?.split(' ')[1] || '';
+const sameBut = (want, got, but) => JSON.stringify(want.warnings.flatMap(but)) === JSON.stringify(got.warnings.flatMap(but));
+const isEnum = (x, w) => w?.[w.length - 2] === 1265 && /^ENUM/.test(kind(x, w[w.length - 1]));
+const isText = (x, w) => /CHAR|TEXT/.test(kind(x, w[w.length - 1]));
+const strictReplace = (x) => x.mode && x.sql.includes(' REPLACE ');
+
+// (A zero date, or one of a year below 1000.)
+const shortYear = (r) => JSON.stringify(r.rows.map((v) => v.replace(/"0\d{3}-\d\d-\d\d"/, '"0000-00-00"')).sort());
+
 // What nadb does otherwise and says so in docs/10.
 const KNOWN = [
   { name: 'value for a generated column', is: (x, want) => x.into === 'made' && want.warnings.some((w) => w[2].includes("column 'g'")) },
-  { name: 'the number 0 for an ENUM in a strict REPLACE', is: (x, want, got) => x.mode && x.sql.includes(' REPLACE ') && got.error?.[0] === 1265 && /0/.test(x.data) },
-  { name: 'a date text that begins with three digits', is: (x, want) => x.into === 'fixed' && want.warnings.some((w) => w[1] === 1264 && w[2].includes("column 'c'")) },
+  { name: 'the number 0 for an ENUM in a strict REPLACE', is: (x, want, got) => strictReplace(x) && isEnum(x, got.error) && want.error?.[1] !== got.error[1] && /(^|[^\w.-])0([^\w.]|$)/.test(x.data) },
+  { name: 'a date text that begins with three digits', is: (x, want, got) => x.into === 'fixed' && (want.ok && got.ok ? shortYear(want) === shortYear(got) && sameBut(want, got, (w) => w[2].includes("column 'c'") ? [] : [w]) : want.error?.[1].includes("column 'c'")) },
   { name: '4095 and 4096 for an odd delimiter in a date', is: (x, want) => want.warnings.some((w) => [4095, 4096].includes(w[1])) },
-  { name: 'an ENUM text with a zero byte', is: (x, want, got) => ['enums', 'mixed'].includes(x.into) && /\\0/.test(x.data) && JSON.stringify(got.warnings || got.error).includes('1265') },
-  { name: 'line ends cut from a text: a warning, not a note', is: (x, want, got) => want.ok && JSON.stringify(want.warnings).replaceAll('Note', 'Warning') === JSON.stringify(got.warnings) || x.mode && x.sql.includes(' REPLACE ') && got.error?.[0] === 1406 && /\s/.test(x.data) },
+  { name: 'an ENUM text with a zero byte', is: (x, want, got) => /\\0|\0/.test(x.data) && (got.error ? isEnum(x, got.error) : want.ok && sameBut(want, got, (w) => isEnum(x, w) ? [] : [w])) },
+  { name: 'line ends cut from a text: a warning, not a note', is: (x, want, got) => want.ok && got.ok && JSON.stringify([want.ok, want.rows, want.v]) === JSON.stringify([got.ok, got.rows, got.v]) && sameBut(want, got, (w) => w[1] === 1265 && isText(x, w) ? [['', ...w.slice(1)]] : [w]) },
+  { name: 'the character set of an input variable', is: (x, want, got) => x.sql.includes(' latin1 ') && want.ok && want.v && JSON.stringify({ ...want, v: Buffer.from(Buffer.from(want.v, 'hex').toString('latin1')).toString('hex').toUpperCase() }) === JSON.stringify(got) },
+  { name: 'line ends cut from a text in a strict REPLACE', is: (x, want, got) => strictReplace(x) && got.error?.[0] === 1406 && isText(x, got.error) && want.error?.[1] !== got.error[1] && /\s/.test(x.data) },
 ];
 // (A value in a message: MySQL stops at a zero byte and writes \\xNN for a
 // byte in binary, nadb shows it.)
