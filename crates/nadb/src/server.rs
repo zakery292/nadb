@@ -473,6 +473,9 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut install: Option<Install> = None;
     // A round to a majority for reads without a lease: when it began.
     let mut read_round: Option<(u64, u64, u64)> = None;
+    // When statements last had to wait for this node itself (a large entry
+    // to publish, a flush to catch up with): `proof_late`.
+    let (mut shut, mut was_shut) = (0u64, false);
     // Console reads that wait for a round (Ev::Client, `current`).
     let mut console_held: Vec<Held> = Vec::new();
     let (mut lock_term, mut lock_sure) = (0u64, false);
@@ -673,6 +676,12 @@ pub fn serve(opts: ServeOpts) -> ! {
         catchup.update(&node, now());
         let behind = large::behind(&node, &store);
         let pressure = store.backlogged();
+        // (Also the turn in which that ended.)
+        let shut_now = behind || pressure || draft.is_some();
+        if shut_now || was_shut {
+            shut = now();
+        }
+        was_shut = shut_now;
         if !behind && !pressure {
             window = large::Window::default();
         }
@@ -1460,7 +1469,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let _ = p.reply.send(not_leader_json(&node, &client_addr));
                     } else if lease || p.confirmed == Some(p.term) {
                         let _ = p.reply.send(std::mem::take(&mut p.text));
-                    } else if t.saturating_sub(p.came) > limit {
+                    } else if proof_late(p.came, shut, t, limit) {
                         READS_ROUND_FAILED.fetch_add(1, Ordering::Relaxed);
                         let _ = p.reply.send(round_failed(&node, limit, "the statement was not answered"));
                     } else {
@@ -1479,7 +1488,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     h.confirmed = None;
                 }
                 let ready = h.confirmed.is_some_and(|(_, c)| store.applied() >= c);
-                if leading.is_none() || ready || now().saturating_sub(h.came) > limit {
+                if leading.is_none() || ready || proof_late(h.came, shut, now(), limit) {
                     let h = console_held.swap_remove(i);
                     if leading.is_none() {
                         let _ = h.reply.send(not_leader_json(&node, &client_addr));
@@ -1507,7 +1516,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 if q.5.console.is_some() && q.5.stop.load(Ordering::Relaxed) {
                     let (_, _, _, _, reply, _) = sql_queue.remove(i).unwrap();
                     let _ = reply.send(stopped_json());
-                } else if is_read(&q.2) && q.5.confirmed.is_none() && now().saturating_sub(q.5.came) > limit {
+                } else if is_read(&q.2) && q.5.confirmed.is_none() && proof_late(q.5.came, shut, now(), limit) {
                     let (_, _, _, _, reply, _) = sql_queue.remove(i).unwrap();
                     READS_ROUND_FAILED.fetch_add(1, Ordering::Relaxed);
                     let _ = reply.send(round_failed(&node, limit, "the read was not answered"));
@@ -2717,7 +2726,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                 went_on = true;
                 crate::waiting::went_on(&opts.dir);
             }
-            crate::accounts::set_in_step(node.kind() == NodeKind::Data && led && !large::behind(&node, &store));
+            // (A Peacekeeper knows what waits behind a large entry: while that
+            // leaves the accounts alone, it knows them. A follower that is
+            // behind may not even have been sent a change of them yet.)
+            crate::accounts::set_in_step(node.kind() == NodeKind::Data && led && (!large::behind(&node, &store)
+                || node.is_leader() && overlay.leaves_accounts(store.applied() + 1, node.applied_index())));
         }
         keep.leader_term.store(if node.is_leader() { node.term() } else { 0 }, Ordering::Release);
         confirming.release(store.applied(), node.is_leader(), &mut outs);
@@ -5024,6 +5037,14 @@ pub static READS_UNPROVEN: AtomicU64 = AtomicU64::new(0);
 /// lease that ran out without a new one): each closed the lock holders.
 pub static LOCK_LAPSES: AtomicU64 = AtomicU64::new(0);
 
+/// Has a read that came at `came` waited longer than `limit` for a proof of
+/// leadership? The time the node was `shut` does not count: it asked for no
+/// proof then, and refused as "no majority" under a lease that held what had
+/// only waited for its own disk.
+fn proof_late(came: u64, shut: u64, now: u64, limit: u64) -> bool {
+    now.saturating_sub(came.max(shut)) > limit
+}
+
 /// Why a statement held for proof of leadership was not answered.
 fn round_failed(node: &Node, limit: u64, what: &str) -> String {
     let old = node.old_voters();
@@ -7309,6 +7330,16 @@ mod count_tests {
             });
             assert_eq!(got, want, "overlay, round {}", round);
         }
+    }
+
+    #[test]
+    fn a_read_that_waited_for_the_disk_is_not_late() {
+        // It came at 1, the node was shut until 9000: 3000 from there on.
+        assert!(!proof_late(1, 9_000, 9_001, 3_000));
+        assert!(!proof_late(1, 9_000, 12_000, 3_000));
+        assert!(proof_late(1, 9_000, 12_001, 3_000));
+        // Never shut, or before it came: from when it came.
+        assert!(proof_late(1, 0, 3_002, 3_000) && !proof_late(5_000, 9, 8_000, 3_000));
     }
 
     #[test]
