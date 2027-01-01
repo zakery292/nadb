@@ -204,8 +204,14 @@ pub struct Node {
     /// theirs, and the entry logged when they asked.
     rebuilding: BTreeMap<NodeId, (u64, Index)>,
     pending: Vec<Pending>,
+    transfer: Option<Transfer>,
 
     out: Vec<Output>,
+}
+
+struct Transfer {
+    until: Micros,
+    probe: Option<Micros>,
 }
 
 impl Node {
@@ -330,6 +336,7 @@ impl Node {
             peers: BTreeMap::new(),
             rebuilding: BTreeMap::new(),
             pending: Vec::new(),
+            transfer: None,
             out: Vec::new(),
         };
         n.reset_election_timer();
@@ -435,7 +442,16 @@ impl Node {
     pub fn step(&mut self, now: Micros, input: Input) -> Vec<Output> {
         debug_assert!(now >= self.now, "time must not go backwards");
         self.now = now;
+        if self.transfer.as_ref().is_some_and(|t| now >= t.until) {
+            self.transfer = None;
+        }
         match input {
+            Input::HandOver { until } => {
+                if self.transfer.is_none() && now < until && self.can_hand_over() {
+                    self.transfer = Some(Transfer { until, probe: None });
+                    self.heartbeat_round();
+                }
+            }
             Input::Tick => self.on_tick(),
             Input::Receive { from, msg } => self.on_message(from, msg),
             Input::LinkReset { peer } => {
@@ -471,6 +487,9 @@ impl Node {
                     self.together.clear();
                 }
             }
+        }
+        if self.transfer.is_some() {
+            self.check_successors();
         }
         self.check_invariants();
         std::mem::take(&mut self.out)
@@ -588,6 +607,7 @@ impl Node {
             self.rebuilding.clear();
             self.elections.ended += 1;
         }
+        self.transfer = None;
         self.role = Role::Follower;
         self.leader_hint = leader;
         self.votes.clear();
@@ -868,6 +888,68 @@ impl Node {
         }
     }
 
+    /// Require a mark in this term on every current link, witnesses included.
+    /// Otherwise an orderly stop uses Release as before.
+    pub fn can_hand_over(&self) -> bool {
+        self.is_leader() && self.n_data() > 1 && self.peers.len() + 1 == self.members.len()
+            && self.peers.values().all(|p| p.features & FEATURE_HAND_OVER != 0)
+    }
+
+    pub fn handing_over(&self) -> bool {
+        self.transfer.is_some()
+    }
+
+    fn drained(&self) -> bool {
+        self.pending.is_empty() && self.flushed == self.last_index() && self.instant_commit == self.last_index()
+    }
+
+    fn check_successors(&mut self) {
+        if !self.can_hand_over() {
+            self.transfer = None;
+            return;
+        }
+        if !self.drained() {
+            return;
+        }
+        let transfer = self.transfer.as_mut().unwrap();
+        if transfer.probe.is_some_and(|sent| self.now.saturating_sub(sent) < self.cfg.heartbeat) {
+            return;
+        }
+        let (term, last, sent) = (self.term, self.last_index(), self.now);
+        // Only nodes tied at the very end of the log can be chosen. Probe
+        // them together so a frozen node cannot keep a live one waiting.
+        for (&to, peer) in &self.peers {
+            if self.kind_of(to) == NodeKind::Data && peer.match_flushed == last && !peer.probing {
+                self.transfer.as_mut().unwrap().probe = Some(sent);
+                self.out.push(Output::Send { to, msg: Message::CanLead { term, last, sent } });
+            }
+        }
+    }
+
+    fn ready_to_lead(&self, from: NodeId, last: Index) -> bool {
+        self.kind == NodeKind::Data && self.role == Role::Follower && self.leader_hint == Some(from)
+            && self.released != Some((self.term, from)) && self.recovery.is_none() && self.fetching.is_none()
+            && self.start_wait_left() == 0 && !self.below_vote_bar()
+            && self.verified == (self.term, last) && self.flushed == last && self.last_index() == last
+    }
+
+    fn hand_over_to(&mut self, target: NodeId, last: Index, sent: Micros) {
+        if !self.transfer.as_ref().is_some_and(|t| t.probe == Some(sent))
+            || !self.can_hand_over() || !self.drained() || self.last_index() != last
+            || self.kind_of(target) != NodeKind::Data
+            || !self.peers.get(&target).is_some_and(|p| p.match_flushed == last && !p.probing)
+        {
+            return;
+        }
+        // From here there is no resuming this term, even on packet loss.
+        // The driver revokes published read proofs before dispatching outputs.
+        let term = self.term;
+        self.become_follower(term, None);
+        for to in self.others() {
+            self.send(to, Message::HandOver { term, last, target });
+        }
+    }
+
     /// A clean stop of the Peacekeeper: its lease is given up (the driver
     /// stopped every read under it first), the voters are freed from their
     /// promise, and it leads no more.
@@ -1014,6 +1096,8 @@ impl Node {
     }
 
     fn append_entry(&mut self, e: Entry) -> Index {
+        // A rebuild or outstanding draft changed the end of the log.
+        self.transfer = None;
         let idx = e.index;
         self.log.push(e.clone());
         self.out.push(Output::AppendLog { entries: vec![e] });
@@ -1022,7 +1106,7 @@ impl Node {
     }
 
     fn on_write(&mut self, req: RequestId, payload: Vec<u8>, level: Durability) {
-        if self.role != Role::Leader {
+        if self.role != Role::Leader || self.handing_over() {
             let hint = self.leader_hint.filter(|h| *h != self.id);
             self.out.push(Output::Reject { req, reason: RejectReason::NotLeader { hint } });
             return;
@@ -1271,8 +1355,18 @@ impl Node {
 
     // ---------------------------------------------------------------- messages
 
+    fn release_promise(&mut self, term: Term, from: NodeId) {
+        self.leader_seen = None;
+        self.last_sent = None;
+        self.released = Some((term, from));
+    }
+
     fn on_message(&mut self, from: NodeId, msg: Message) {
         let mterm = msg.term();
+        // A hand-over is only between nodes already in the same term.
+        if mterm != self.term && matches!(msg, Message::CanLead { .. } | Message::Ready { .. } | Message::HandOver { .. }) {
+            return;
+        }
         // A pre-vote changes no terms: that is its whole point.
         let prevote = matches!(msg, Message::PreVote { .. } | Message::PreVoteResp { .. });
         // (a) A vote request while we are promised is refused in our own
@@ -1336,13 +1430,26 @@ impl Node {
             Message::Append { term, prev_index, prev_term, entries, commit, leader_last, durable, sent } => {
                 self.on_append(from, term, prev_index, prev_term, entries, commit, leader_last, durable, sent)
             }
+            Message::CanLead { term, last, sent } => {
+                if self.ready_to_lead(from, last) {
+                    self.send(from, Message::Ready { term, last, sent });
+                }
+            }
+            Message::Ready { last, sent, .. } => self.hand_over_to(from, last, sent),
+            Message::HandOver { term, last, target } => {
+                if self.role == Role::Follower && self.leader_hint == Some(from) && self.released != Some((term, from)) {
+                    let stand = target == self.id && self.ready_to_lead(from, last);
+                    self.release_promise(term, from);
+                    if stand {
+                        self.start_pre_vote();
+                    }
+                }
+            }
             Message::Release { term } => {
                 // Frees only the promise to that Peacekeeper of that term; a
                 // late one, after a later term, does nothing.
                 if term == self.term && self.leader_hint == Some(from) && self.role != Role::Leader {
-                    self.leader_seen = None;
-                    self.last_sent = None;
-                    self.released = Some((term, from));
+                    self.release_promise(term, from);
                     // Its Peacekeeper left on purpose: a data node asks for
                     // the role soon (a short random wait, so two do not tie)
                     // instead of a whole election timeout.

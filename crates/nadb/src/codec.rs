@@ -140,7 +140,7 @@ pub fn for_old(m: Message) -> Option<Message> {
     match m {
         Message::Append { term, prev_index, prev_term, entries, commit, leader_last, durable, .. } => Some(Message::Append { term, prev_index, prev_term, entries, commit, leader_last, durable, sent: None }),
         Message::AppendResp { term, success, received, flushed, rejected, .. } => Some(Message::AppendResp { term, success, received, flushed, rejected, echo: None }),
-        Message::Release { .. } => None,
+        Message::Release { .. } | Message::CanLead { .. } | Message::Ready { .. } | Message::HandOver { .. } => None,
         m => Some(m),
     }
 }
@@ -186,6 +186,15 @@ fn encode(m: &Message, prefix_only: bool) -> Vec<u8> {
             if let Some(s) = echo {
                 e.u64(*s);
             }
+        }
+        Message::CanLead { term, last, sent } => {
+            e.u8(11).u64(*term).u64(*last).u64(*sent);
+        }
+        Message::Ready { term, last, sent } => {
+            e.u8(12).u64(*term).u64(*last).u64(*sent);
+        }
+        Message::HandOver { term, last, target } => {
+            e.u8(13).u64(*term).u64(*last).u32(*target);
         }
         Message::Release { term } => {
             e.u8(10).u64(*term);
@@ -307,6 +316,9 @@ fn decode(buf: &[u8], reuse: Option<&mut std::ops::Range<usize>>) -> io::Result<
             rejected: d.u64()?,
             echo: if d.remaining() >= 8 { Some(d.u64()?) } else { None },
         },
+        11 => Message::CanLead { term: d.u64()?, last: d.u64()?, sent: d.u64()? },
+        12 => Message::Ready { term: d.u64()?, last: d.u64()?, sent: d.u64()? },
+        13 => Message::HandOver { term: d.u64()?, last: d.u64()?, target: d.u32()? },
         10 => Message::Release { term: d.u64()? },
         5 => Message::RecoveryProbe { term: d.u64()?, nonce: d.u64()? },
         7 => Message::PreVote { term: d.u64()?, last_index: d.u64()?, last_term: d.u64()?, led: if d.remaining() >= 8 { d.u64()? } else { 0 } },
@@ -509,6 +521,9 @@ mod tests {
             Message::AppendResp { term: 5, success: false, received: 3, flushed: 2, rejected: 6, echo: None },
             Message::AppendResp { term: 5, success: true, received: 3, flushed: 2, rejected: nadb_core::mark(300_000), echo: Some(77) },
             Message::Release { term: 5 },
+            Message::CanLead { term: 5, last: 97, sent: 88 },
+            Message::Ready { term: 5, last: 97, sent: 88 },
+            Message::HandOver { term: 5, last: 97, target: 1 },
             Message::Append { term: 5, prev_index: 6, prev_term: 2, entries: vec![e.clone()], commit: 4, leader_last: 9, durable: 3, sent: Some(123_456) },
             Message::RecoveryProbe { term: 8, nonce: 99 },
             Message::RecoveryResp { term: 8, nonce: 99, recovering: true, last_index: 10, last_term: 7 },

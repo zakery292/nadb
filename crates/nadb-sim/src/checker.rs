@@ -77,6 +77,10 @@ pub struct Stats {
     pub gone_default: u64,
     /// Votes given by a data node while it recovered.
     pub votes_again: u64,
+    pub hand_over_requests: u64,
+    pub hand_overs: u64,
+    pub fast_handed: u64,
+    pub successions: u64,
     /// Runs that ended without a Peacekeeper though the vote of a node that
     /// recovers would have been right (`Sim::could_go_on`).
     pub stalls: u64,

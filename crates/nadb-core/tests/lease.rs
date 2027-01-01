@@ -370,3 +370,138 @@ fn return_path_requires_a_current_feature_and_caps_commit_at_the_prefix() {
         assert!(!path(&mut n, t + 6));
     }
 }
+
+fn hand_over_pair() -> (Node, Node, u64) {
+    let (mut l, t) = leader();
+    let mut v = Node::new(1, members(), cfg(), 0, 5);
+    let first = l.entry(1).unwrap().clone();
+    let append = Message::Append {
+        term: l.term(), prev_index: 0, prev_term: 0, entries: vec![first], commit: 0,
+        leader_last: 1, durable: 0, sent: Some(t),
+    };
+    for out in drive(&mut v, t + 1, Input::Receive { from: 0, msg: append }) {
+        if let Output::Send { to: 0, msg } = out {
+            drive(&mut l, t + 2, Input::Receive { from: 1, msg });
+        }
+    }
+    answer(&mut l, t + 3, 2, true, Some(t));
+    assert!(l.can_hand_over());
+    (l, v, t + 4)
+}
+
+fn check_lead(l: &mut Node, t: u64) -> Message {
+    drive(l, t, Input::HandOver { until: t + 100 }).into_iter().find_map(|o| match o {
+        Output::Send { to: 1, msg: m @ Message::CanLead { .. } } => Some(m),
+        _ => None,
+    }).expect("probe the data node")
+}
+
+#[test]
+fn hand_over_releases_before_prevote_and_still_needs_votes_and_a_committed_entry() {
+    let (mut l, mut v, t) = hand_over_pair();
+    let probe = check_lead(&mut l, t);
+    let term = l.term();
+    let ready = drive(&mut v, t + 1, Input::Receive { from: 0, msg: probe });
+    let [Output::Send { to: 0, msg: m @ Message::Ready { .. } }] = ready.as_slice() else { panic!() };
+    assert!(matches!(l.read_proof(t + 2), ReadProof::Lease { .. }));
+    // Merely answering does not release the promise.
+    let pre = Message::PreVote { term: term + 1, last_index: 1, last_term: term, led: 0 };
+    assert!(matches!(drive(&mut v, t + 2, Input::Receive { from: 2, msg: pre }).as_slice(),
+        [Output::Send { msg: Message::PreVoteResp { granted: false, .. }, .. }]));
+    let sent = drive(&mut l, t + 3, Input::Receive { from: 1, msg: m.clone() });
+    assert!(!l.is_leader());
+    assert_eq!(l.read_proof(t + 3), ReadProof::Round);
+    assert!(!l.confirmed(t));
+    let msg = sent.into_iter().find_map(|o| match o {
+        Output::Send { to: 1, msg: m @ Message::HandOver { target: 1, .. } } => Some(m),
+        _ => None,
+    }).unwrap();
+    let pre = drive(&mut v, t + 4, Input::Receive { from: 0, msg: msg.clone() });
+    assert!(pre.iter().any(|o| matches!(o, Output::Send { to: 0, msg: Message::PreVote { .. } })));
+    assert_eq!(v.term(), term);
+    assert!(drive(&mut v, t + 5, Input::Receive { from: 0, msg: msg.clone() }).is_empty());
+    let vote = drive(&mut v, t + 6, Input::Receive {
+        from: 0, msg: Message::PreVoteResp { term: term + 1, granted: true, current: term },
+    });
+    assert!(matches!(vote.first(), Some(Output::SaveHardState(h)) if h.voted_for == Some(1) && h.term == term + 1));
+    assert_eq!(v.role(), Role::Candidate);
+    drive(&mut v, t + 7, Input::Receive { from: 0, msg: Message::Vote { term: term + 1, granted: true } });
+    assert!(v.is_leader());
+    assert_eq!(v.read_proof(t + 7), ReadProof::Round);
+    assert!(drive(&mut v, t + 8, Input::Receive { from: 0, msg }).is_empty());
+    answer(&mut v, t + 9, 0, true, Some(t + 7));
+    assert!(matches!(v.read_proof(t + 9), ReadProof::Lease { .. }));
+}
+
+#[test]
+fn hand_over_does_not_accept_a_witness_a_stale_answer_or_a_replaced_link() {
+    for reset in [false, true] {
+        let (mut l, _, t) = hand_over_pair();
+        let Message::CanLead { term, last, sent } = check_lead(&mut l, t) else { panic!() };
+        let ready = |from, sent| Input::Receive { from, msg: Message::Ready { term, last, sent } };
+        drive(&mut l, t + 1, ready(2, sent));
+        drive(&mut l, t + 2, ready(1, sent - 1));
+        assert!(l.handing_over() && l.is_leader());
+        if reset {
+            drive(&mut l, t + 3, Input::LinkReset { peer: 1 });
+            answer(&mut l, t + 4, 1, true, Some(t));
+        }
+        drive(&mut l, t + if reset { 5 } else { 100 }, ready(1, sent));
+        assert!(!l.handing_over() && l.is_leader());
+    }
+    for old in [1, 2] {
+        let (mut l, _, t) = hand_over_pair();
+        let term = l.term();
+        let rejected = mark(ET) & !nadb_core::FEATURE_HAND_OVER;
+        assert_eq!(mark(ET) ^ rejected, 1 << 58);
+        drive(&mut l, t, Input::Receive { from: old, msg: Message::AppendResp {
+            term, success: true, received: 1, flushed: 1, rejected, echo: Some(t),
+        } });
+        assert!(drive(&mut l, t + 1, Input::HandOver { until: t + 100 }).is_empty());
+        assert!(l.is_leader() && !l.handing_over());
+    }
+}
+
+#[test]
+fn hand_over_waits_for_local_and_target_flush_even_after_fast_ack() {
+    use nadb_core::Durability;
+    for level in [Durability::Fast, Durability::Default, Durability::Instant] {
+        let (mut l, _, t) = hand_over_pair();
+        let term = l.term();
+        let out = l.step(t, Input::Write { req: 51, payload: vec![1], level });
+        let seq = out.iter().find_map(|o| match o { Output::Flush { seq } => Some(*seq), _ => None }).unwrap();
+        let resp = |from, flushed| Input::Receive { from, msg: Message::AppendResp {
+            term, success: true, received: 2, flushed, rejected: mark(ET), echo: Some(t),
+        } };
+        let probe = |o: &Output| matches!(o, Output::Send { msg: Message::CanLead { .. }, .. });
+        assert!(!l.step(t + 1, Input::HandOver { until: t + 100 }).iter().any(probe));
+        assert!(!l.step(t + 2, resp(1, 1)).iter().any(probe));
+        assert!(!l.step(t + 3, Input::FlushDone { seq }).iter().any(probe));
+        assert!(!l.step(t + 4, resp(2, 2)).iter().any(probe));
+        assert_eq!(l.durable_index(), 2);
+        let refused = l.step(t + 5, Input::Write { req: 52, payload: vec![], level });
+        assert!(matches!(refused.as_slice(), [Output::Reject { req: 52, .. }]));
+        assert!(l.step(t + 6, resp(1, 2)).iter().any(probe));
+        assert_eq!(l.last_index(), 2);
+    }
+}
+
+#[test]
+fn hand_over_never_bypasses_recovery_or_the_promise_from_before_start() {
+    use nadb_core::HardState;
+    for recovering in [false, true] {
+        let start = if recovering { Node::restore } else { Node::restore_clean };
+        let mut v = start(1, members(), cfg(), 0, 7, HardState::default(), (0, 0), vec![]);
+        let t = if recovering { ET + 1 } else { 1 };
+        let append = Message::Append {
+            term: 1, prev_index: 0, prev_term: 0, entries: vec![nadb_core::Entry::new(1, 1, vec![])],
+            commit: 1, leader_last: 1, durable: 1, sent: Some(t),
+        };
+        drive(&mut v, t, Input::Receive { from: 0, msg: append });
+        assert_eq!(v.is_recovering(), recovering);
+        for msg in [Message::CanLead { term: 1, last: 1, sent: t }, Message::HandOver { term: 1, last: 1, target: 1 }] {
+            assert!(drive(&mut v, t + 1, Input::Receive { from: 0, msg }).is_empty());
+        }
+        assert_eq!(v.role(), Role::Follower);
+    }
+}
