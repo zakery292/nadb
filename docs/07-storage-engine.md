@@ -385,6 +385,16 @@ for publication. The leader holds default and instant confirmations until
 then and reports an indeterminate result if it steps down in between.
 Fast keeps its earlier acknowledgement.
 
+`scripts/large-entry-test.js` stops publication on one test node. It sets
+`NADB_TEST_PAUSE_LARGE` to the name of a file in the test directory and
+creates that file on the chosen node before the insert. After building a
+private root the apply worker logs its index and waits while the file
+exists. The event loop and log writer continue. The test checks that the
+same entry is committed and flushed but still private, then kills the node
+or removes the file to let publication continue. Restarts and mixed-version
+runs have no pause. Without the setting the worker starts its ordinary
+loop, with no file or setting to check per entry.
+
 Later committed entries stay in the log. While publication or flushing
 holds up a follower, it admits at most another 64 MiB of payload or
 4,096 entries, whichever comes first, until it catches up. This bounds

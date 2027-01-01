@@ -133,15 +133,37 @@ impl Worker {
         let (tx, results) = mpsc::sync_channel(1);
         needed("apply".into(), 4 * SMALL_STACK, move || {
             crate::prio::background();
-            while let Ok(work) = rx.recv() {
-                let index = work.entry.index;
-                let ready = work.build().unwrap_or_else(|e| die(&format!("log entry {index}: {e}")));
-                if tx.send(ready).is_err() {
-                    break;
+            // Choose once. The normal loop has no test flag or file to check.
+            match std::env::var_os("NADB_TEST_PAUSE_LARGE") {
+                None => Self::run(rx, tx, |_| {}),
+                Some(path) => {
+                    let path = std::path::PathBuf::from(path);
+                    Self::run(rx, tx, |index| {
+                        // scripts/large-entry-test.js arms only the victim.
+                        // The log can flush and the event loop can still serve
+                        // STATUS and snapshots while the root is private.
+                        if path.is_file() {
+                            eprintln!("nadb: test holding large entry {index} before publication");
+                            while path.is_file() {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                        }
+                    });
                 }
             }
         });
         Self { jobs, results, busy: false }
+    }
+
+    fn run(rx: Receiver<Work>, tx: SyncSender<Ready>, before_send: impl Fn(Index)) {
+        while let Ok(work) = rx.recv() {
+            let index = work.entry.index;
+            let ready = work.build().unwrap_or_else(|e| die(&format!("log entry {index}: {e}")));
+            before_send(index);
+            if tx.send(ready).is_err() {
+                break;
+            }
+        }
     }
 
     pub(super) fn busy(&self) -> bool {
