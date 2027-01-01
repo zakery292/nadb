@@ -240,6 +240,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.4, not released yet
 
+- **A node killed while it wrote a large change could take minutes to start.** It looked for good log records behind the torn one and
+  checksummed up to the whole rest at every byte. 95 seconds were seen once. It looks at the length and number of a record first.
 - **ALTER ADD FULLTEXT could silently make a BTREE.** Rebuild those explicitly using `DROP INDEX f, ADD FULLTEXT f(body)` in one ALTER after upgrading all data nodes ([doc 19](19-fulltext.md)).
 - **Clients saw an older MySQL version.** The greeting and SQL now report `9.7.4-nadb`. On input, executable comments for
   newer versions are skipped. Existing definitions retain their meaning, and are shown

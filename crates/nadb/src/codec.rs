@@ -39,15 +39,19 @@ impl Enc {
         self.0.extend_from_slice(b);
         self
     }
-    pub fn entry(&mut self, e: &Entry) -> &mut Self {
+    fn entry_header(&mut self, e: &Entry) {
         self.u64(e.term).u64(e.index).u64(e.checksum);
-        match &e.payload {
-            Some(p) => {
-                self.u8(1).bytes(p);
-            }
-            None => {
-                self.u8(0);
-            }
+        if let Some(p) = &e.payload {
+            self.u8(1).u32(p.len() as u32);
+        } else {
+            self.u8(0);
+        }
+    }
+
+    pub fn entry(&mut self, e: &Entry) -> &mut Self {
+        self.entry_header(e);
+        if let Some(p) = &e.payload {
+            self.0.extend_from_slice(p);
         }
         self
     }
@@ -86,27 +90,43 @@ impl<'a> Dec<'a> {
     pub fn u64(&mut self) -> io::Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
-    pub fn bytes(&mut self) -> io::Result<Vec<u8>> {
+    fn field(&mut self) -> io::Result<&'a [u8]> {
         let n = self.u32()? as usize;
-        if n > 64 << 20 {
+        if n > MAX_PEER_FRAME {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "field too large"));
         }
-        Ok(self.take(n)?.to_vec())
+        self.take(n)
+    }
+    pub fn bytes(&mut self) -> io::Result<Vec<u8>> {
+        Ok(self.field()?.to_vec())
     }
     pub fn entry(&mut self) -> io::Result<Entry> {
+        self.read_entry(None)
+    }
+
+    // A large single-entry frame can supply the allocation itself. Validate
+    // the same bytes in both cases, then tell decode_frame which to keep.
+    fn read_entry(&mut self, reuse: Option<&mut std::ops::Range<usize>>) -> io::Result<Entry> {
         let term = self.u64()?;
         let index = self.u64()?;
         let checksum = self.u64()?;
         let payload = match self.u8()? {
             0 => None,
-            1 => Some(std::sync::Arc::new(self.bytes()?)),
+            1 => {
+                let data = self.field()?;
+                if nadb_core::entry_checksum(term, index, data) != checksum {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "entry checksum mismatch"));
+                }
+                if let Some(range) = reuse.filter(|_| data.len() >= nadb_core::LARGE_PAYLOAD) {
+                    *range = self.pos - data.len()..self.pos;
+                    None
+                } else {
+                    Some(std::sync::Arc::new(data.to_vec()))
+                }
+            }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad payload flag")),
         };
-        let e = Entry { term, index, checksum, payload };
-        if !e.verify() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "entry checksum mismatch"));
-        }
-        Ok(e)
+        Ok(Entry { term, index, checksum, payload })
     }
 }
 
@@ -123,6 +143,12 @@ pub fn for_old(m: Message) -> Option<Message> {
 }
 
 pub fn encode_message(m: &Message) -> Vec<u8> {
+    encode(m, false)
+}
+
+// For a single large entry, only emit the bytes preceding the payload.
+// Frame::write supplies the payload and the optional trailing timestamp.
+fn encode(m: &Message, prefix_only: bool) -> Vec<u8> {
     let mut e = Enc::new();
     match m {
         // (`led` trails, and only if there is one: see its sender.)
@@ -138,6 +164,10 @@ pub fn encode_message(m: &Message) -> Vec<u8> {
         Message::Append { term, prev_index, prev_term, entries, commit, leader_last, durable, sent } => {
             e.u8(3).u64(*term).u64(*prev_index).u64(*prev_term).u64(*commit).u64(*leader_last).u64(*durable);
             e.u32(entries.len() as u32);
+            if prefix_only {
+                e.entry_header(&entries[0]);
+                return e.0;
+            }
             for en in entries {
                 e.entry(en);
             }
@@ -178,7 +208,68 @@ pub fn encode_message(m: &Message) -> Vec<u8> {
     e.0
 }
 
+/// Holds precisely the ordinary wire bytes, with a shared middle for a
+/// large Append. The sender can then write directly from the log buffer.
+pub struct Frame {
+    head: Vec<u8>,
+    rest: Option<Box<(std::sync::Arc<Vec<u8>>, Option<u64>)>>,
+}
+
+impl Frame {
+    pub fn new(m: Message) -> Self {
+        if let Message::Append { entries, sent, .. } = &m {
+            if let [Entry { payload: Some(p), .. }] = entries.as_slice() {
+                if p.len() >= nadb_core::LARGE_PAYLOAD {
+                    return Frame { head: encode(&m, true), rest: Some(Box::new((p.clone(), *sent))) };
+                }
+            }
+        }
+        Frame { head: encode_message(&m), rest: None }
+    }
+
+    /// Only empty Append messages can be repeated as heartbeats.
+    pub fn heartbeat(&self) -> &[u8] {
+        debug_assert!(self.rest.is_none());
+        &self.head
+    }
+
+    pub fn len(&self) -> usize {
+        self.head.len() + self.rest.as_ref().map_or(0, |r| r.0.len() + if r.1.is_some() { 8 } else { 0 })
+    }
+
+    pub fn write(&self, w: &mut impl Write) -> io::Result<()> {
+        w.write_all(&(self.len() as u32).to_le_bytes())?;
+        w.write_all(&self.head)?;
+        if let Some(r) = &self.rest {
+            w.write_all(&r.0)?;
+            if let Some(sent) = r.1 {
+                w.write_all(&sent.to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reuse the receive buffer for the one large entry. The checksum is
+/// verified before anything reaches the event loop, as for smaller frames.
+pub fn decode_frame(mut frame: Vec<u8>) -> io::Result<Message> {
+    let mut range = 0..0;
+    let mut msg = decode(&frame, Some(&mut range))?;
+    if !range.is_empty() {
+        let Message::Append { entries, .. } = &mut msg else { unreachable!() };
+        frame.copy_within(range.clone(), 0);
+        frame.truncate(range.len());
+        entries[0].payload = Some(std::sync::Arc::new(frame));
+    }
+    Ok(msg)
+}
+
+#[cfg(test)]
 pub fn decode_message(buf: &[u8]) -> io::Result<Message> {
+    decode(buf, None)
+}
+
+fn decode(buf: &[u8], reuse: Option<&mut std::ops::Range<usize>>) -> io::Result<Message> {
     let mut d = Dec::new(buf);
     let m = match d.u8()? {
         1 => Message::RequestVote { term: d.u64()?, last_index: d.u64()?, last_term: d.u64()?, led: if d.remaining() >= 8 { d.u64()? } else { 0 } },
@@ -195,8 +286,12 @@ pub fn decode_message(buf: &[u8]) -> io::Result<Message> {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "too many entries"));
             }
             let mut entries = Vec::with_capacity(n);
-            for _ in 0..n {
-                entries.push(d.entry()?);
+            if n == 1 {
+                entries.push(d.read_entry(reuse)?);
+            } else {
+                for _ in 0..n {
+                    entries.push(d.entry()?);
+                }
             }
             let sent = if d.remaining() >= 8 { Some(d.u64()?) } else { None };
             Message::Append { term, prev_index, prev_term, entries, commit, leader_last, durable, sent }
@@ -266,6 +361,35 @@ pub fn read_frame_max(r: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_frame_shares_the_log_and_reuses_the_received_buffer() {
+        use std::sync::Arc;
+        for sent in [None, Some(123)] {
+            let e = Entry::new(3, 7, vec![17; nadb_core::LARGE_PAYLOAD]);
+            let bytes = e.payload.clone().unwrap();
+            let m = Message::Append { term: 5, prev_index: 6, prev_term: 2, entries: vec![e], commit: 4, leader_last: 9, durable: 3, sent };
+            let frame = Frame::new(m.clone());
+            assert_eq!(Arc::strong_count(&bytes), 3);
+            assert!(frame.head.len() < 128);
+            let mut wire = Vec::new();
+            frame.write(&mut wire).unwrap();
+            let body = read_frame(&mut &wire[..]).unwrap();
+            assert_eq!(body, encode_message(&m));
+            assert_eq!(decode_message(&body).unwrap(), m);
+            let buffer = body.as_ptr();
+            let got = decode_frame(body).unwrap();
+            assert_eq!(got, m);
+            let Message::Append { entries, .. } = got else { unreachable!() };
+            assert_eq!(entries[0].payload.as_ref().unwrap().as_ptr(), buffer);
+            let mut bad = wire[4..].to_vec();
+            bad[200] ^= 1;
+            assert!(decode_frame(bad).is_err());
+            assert!(decode_frame(wire[4..wire.len() - 1].to_vec()).is_err());
+            wire.push(1);
+            assert!(decode_frame(wire[4..].to_vec()).is_err());
+        }
+    }
 
     #[test]
     fn messages_round_trip() {

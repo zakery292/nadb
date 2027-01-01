@@ -32,6 +32,62 @@ fn rec_bytes(r: &Rec) -> usize {
     r.key.len() + r.val.as_ref().map_or(0, |v| v.len()) + 48
 }
 
+/// Merge a run of distinct keys in order with the existing root. All
+/// versions in the old root precede this entry in the log, so on a tie
+/// the new key goes first. Only pointers to old records are copied.
+pub(crate) struct Merge {
+    old: std::iter::Peekable<MemIter>,
+    nodes: Vec<Arc<Node>>,
+    node: Node,
+    chunk: Chunk,
+    bytes: usize,
+}
+
+impl Merge {
+    pub fn new(mem: &Mem) -> Self {
+        Self {
+            old: mem.iter().peekable(),
+            nodes: Vec::new(),
+            node: Vec::with_capacity(NODE),
+            chunk: Vec::with_capacity(CHUNK),
+            bytes: 0,
+        }
+    }
+
+    fn push(&mut self, r: Arc<Rec>) {
+        self.bytes += rec_bytes(&r);
+        self.chunk.push(r);
+        if self.chunk.len() == CHUNK {
+            self.node.push(Arc::new(std::mem::replace(&mut self.chunk, Vec::with_capacity(CHUNK))));
+            if self.node.len() == NODE {
+                self.nodes.push(Arc::new(std::mem::replace(&mut self.node, Vec::with_capacity(NODE))));
+            }
+        }
+    }
+
+    pub fn write(&mut self, r: Rec) {
+        while let Some(old) = self.old.next_if(|old| old.key < r.key) {
+            self.push(old);
+        }
+        let last = self.chunk.last().or_else(|| self.node.last()?.last()).or_else(|| self.nodes.last()?.last()?.last());
+        assert!(last.is_none_or(|last| last.key < r.key), "unordered change batch");
+        self.push(Arc::new(r));
+    }
+
+    pub fn finish(mut self) -> Mem {
+        while let Some(old) = self.old.next() {
+            self.push(old);
+        }
+        if !self.chunk.is_empty() {
+            self.node.push(Arc::new(self.chunk));
+        }
+        if !self.node.is_empty() {
+            self.nodes.push(Arc::new(self.node));
+        }
+        Mem { nodes: Arc::new(self.nodes), bytes: self.bytes, finger: None }
+    }
+}
+
 impl Mem {
     /// About how many bytes are in [start, end): by whole chunks, so a few
     /// steps however many there are.

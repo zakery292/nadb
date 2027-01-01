@@ -1795,6 +1795,27 @@ impl Store {
         self.mem.insert(Rec { key, ver, val });
     }
 
+    /// One ordered batch, followed by the usual set_applied. Repack full
+    /// chunks only when the new run is large enough to pay for visiting
+    /// the old records. Overlapping versions still need insert's replacement
+    /// rule. Previous views keep both their original root and gap notes.
+    pub fn write_batch(&mut self, ver: Version, changes: BTreeMap<Vec<u8>, Option<Vec<u8>>>) {
+        if changes.len() <= 10_000 || ver <= self.written || self.mem.bytes() / 256 > changes.len() {
+            for (key, val) in changes {
+                self.write(key, ver, val);
+            }
+            return;
+        }
+        assert!(ver > self.applied);
+        let mut merge = mem::Merge::new(&self.mem);
+        for (key, val) in changes {
+            merge.write(Rec { key, ver, val });
+        }
+        self.mem = merge.finish();
+        self.gaps = Default::default();
+        self.written = ver;
+    }
+
     /// Everything up to `ver` has been written; may schedule a flush or compaction.
     pub fn set_applied(&mut self, ver: Version) {
         assert!(ver >= self.applied, "nadb-store: applied moved backwards");
@@ -2237,6 +2258,43 @@ fn install_manifest(dir: &Path, seq: u64, bytes: &[u8], delete: &[(u64, Marker)]
 #[cfg(test)]
 mod gap_tests {
     use super::*;
+    #[test]
+    fn bulk_merge_replaces_gap_notes_and_keeps_every_version() {
+        let dir = std::env::temp_dir().join(format!("nadb-bulk-{}", std::process::id()));
+        let mut st = Store::open(&dir, Options::default()).unwrap();
+        let key = |n: u32| n.to_be_bytes().to_vec();
+        for n in 0..12_000 {
+            st.write(key(n), 1, (n % 11 == 0).then(|| vec![1]));
+        }
+        st.set_applied(1);
+        let old = st.view(1).unwrap();
+        let before = old.scan(&[], &[255], usize::MAX);
+        let mut reference = st.mem.clone();
+        let changes = (0..12_345).map(|n| {
+            let val = (n % 3 != 0).then(|| vec![2]);
+            reference.insert(Rec { key: key(n), ver: 2, val: val.clone() });
+            (key(n), val)
+        }).collect();
+        st.write_batch(2, changes);
+        assert!(!Arc::ptr_eq(&st.gaps, &old.gaps), "old readers must not note gaps in the new root");
+        assert_eq!(st.mem.bytes(), reference.bytes());
+        assert!(st.mem.iter().eq(reference.iter()));
+        st.set_applied(2);
+        assert_eq!(old.scan(&[], &[255], usize::MAX), before);
+        assert_eq!(st.view(1).unwrap().scan(&[], &[255], usize::MAX), before);
+        let now = st.view(2).unwrap();
+        let expected = (0..12_345).rev().filter(|n| n % 3 != 0).map(|n| (key(n), vec![2]));
+        assert!(now.scan_rev(&[], &[255], usize::MAX).into_iter().eq(expected));
+        // A second write at the same version must still replace the first.
+        st.write(key(1), 3, Some(vec![3]));
+        st.write_batch(3, (0..10_001).map(|n| (key(n), None)).collect());
+        st.set_applied(3);
+        assert_eq!(st.view(3).unwrap().get(&key(1)), None);
+        assert_eq!(now.get(&key(1)), Some(vec![2]));
+        drop(st);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn retained_files_count_once_until_last_view_drops() {
         let dir = std::env::temp_dir().join(format!("nadb-pinned-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
