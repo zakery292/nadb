@@ -3,12 +3,15 @@
 //!   nadb try    [--dir DIR] [--port N]       a cluster of three on this machine, to look at (Ctrl-C or nadb try --stop ends it)
 //!   nadb setup  [--plan FILE] [--yes | --check | --undo] [--user NAME] [--password-file FILE] [--json]   a cluster on machines that ssh reaches: asks, looks, shows the plan, does it (docs/13-setup.md)
 //!   nadb setup  --web [PORT] [--plan FILE] [--user NAME]   the same as a page in a browser on this machine
-//!   nadb install --id N --config FILE [--new-cluster] [--key-file FILE] [--dry-run | --check] [--json]   this machine as node N: a systemd service (--new-cluster: there is no data yet on any node; docs/13-setup.md)
-//!   nadb upgrade [--check] [--yes] [--version X | --file FILE]   this machine's node on the newest release, its data where it is (also: nadb --upgrade; docs/13-setup.md, 5)
-//!   nadb uninstall [--data] [--dry-run]      the service away again; with --data its data too
-//!   nadb serve  --id N --dir PATH --cluster SPEC [--mysql ADDR [--local-infile]]
+//!   nadb install --id N --config FILE [--new-cluster] [--key-file FILE | --key-stdin] [--dry-run | --check] [--json]   this machine as node N: a systemd service (--new-cluster: there is no data yet on any node; docs/13-setup.md)
+//!   nadb upgrade [--check] [--yes] [--version X | --file FILE] [--from URL] [--service NAME | --user-service NAME]   this machine's node on the newest release, its data where it is (also: nadb --upgrade; docs/13-setup.md, 4a)
+//!   nadb uninstall [--data] [--yes] [--dry-run] [--undo NAME]   the service away again; with --data its data, settings and key too
+//!   nadb serve  --id N --dir PATH --cluster SPEC | --config FILE   a node, in the foreground
+//!                                            [--mysql ADDR [--local-infile]] [--http ADDR [--ui DIR]] [--new-cluster] [--insecure-lan]
+//!                                            [--durability default|instant] [--cache-mb N] [--min-free-mb N] [--election-ms N] [--slow-ms N]
+//!                                            (--http: HTTP API and console, --ui: its files from DIR; all of them: docs/13-setup.md, 5)
 //!   nadb status [--cluster SPEC]
-//!   nadb hand-over [--cluster SPEC]          ask a caught-up data node to stand for election
+//!   nadb hand-over [--cluster SPEC]          the lead to another data node, before a planned stop (every node has to know this command)
 //!   nadb go-on                               nobody leads, and a node will not come back with its files: what is lost
 //!                                            without it, and how to go on (--give-up-node N --code CODE)
 //!   nadb short-rows stop|go|faster [--node N]   companions of older table files: make none, a tenth, half of the time (docs/07)
@@ -18,22 +21,22 @@
 //!   nadb get KEY [--at INDEX] [--node N] [--cluster SPEC]
 //!   nadb scan PREFIX|'*' [--limit N] [--at INDEX] [--node N] [--json]
 //!   nadb del KEY [--fast | --instant] [--cluster SPEC]
-//!   nadb serve ... [--http ADDR [--ui DIR]]   HTTP JSON API and the console (DIR: its files from there)
-//!   nadb sql "STATEMENT" [--db NAME]
+//!   nadb sql "STATEMENT" [--db NAME]         as the operator, past accounts and policies
 //!   nadb restore DUMP.sql --db NAME          load a mysqldump, then print the parity report
 //!   nadb restore DUMP.sql --db NAME --verify-only   check an already loaded database against the dump (writes nothing)
 //!   nadb restore DUMP.sql --db NAME --into-existing   rows also into tables that the dump does not make
 //!   nadb backup --to DIR|FILE [--node N]     all data of one moment, from a running cluster
 //!   nadb backup verify FILE                  is it whole, and what is in it (needs no cluster)
-//!   nadb backup restore FILE                 into an empty cluster
-//!   nadb check FILE.sql|FOLDER... [--queries LOG] [--beside mysql://USER@HOST:PORT]   can a MySQL database move? (runs it on a nadb of its own)
-//!   nadb zones [--from DIR]                  named time zones: this machine's /usr/share/zoneinfo into the cluster
+//!   nadb backup restore FILE                 into an empty cluster (new data folders, no account made yet)
+//!   nadb check FILE.sql|FOLDER... [--queries LOG] [--source FOLDER] [--db NAME] [--beside mysql://USER@HOST:PORT] [--report FILE.json] [--html FILE.html]
+//!                                            can a MySQL database move? (runs it on a nadb of its own; docs/12-check.md)
 //!   nadb check --page [PORT]                 the same on a page in your browser
+//!   nadb zones [--from DIR]                  named time zones: this machine's /usr/share/zoneinfo into the cluster
 //!   nadb log --dir DIR                       what is in a stopped node's log, and is it whole
 //!   nadb log compare                         how far every node's log goes, and who has the rows
 //!   nadb log cut --dir DIR --drop FROM..TO   a stopped node gives up entries that nobody has any more (docs/02-write-path.md, 5)
-//!   nadb wait   --config FILE [--secs N] [--write]   until all nodes answer and one leads
-//!   nadb login reset|block|allow NAME[@HOST] [--config FILE]    web login, as root on this node
+//!   nadb wait   --config FILE [--secs N] [--write] [--json]   until all nodes answer and one leads
+//!   nadb login reset|block|allow NAME[@HOST] [--config FILE]   console login, as root on a node: take the authenticator away, bar the account, let it in again
 //!   nadb account new --user NAME --password-stdin --config FILE   the first account, on a node's own machine
 //!   nadb key new FILE                        a new cluster key
 //!   nadb version
