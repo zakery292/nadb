@@ -1853,7 +1853,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // COMMIT: a value read then written back stays right.
                         let logged = tx.is_some() && level == Isolation::Serializable;
                         let report = tx.filter(|_| logged && long_read).map(|id| (id, back.clone()));
-                        let log = std::cell::RefCell::new(TxLog { report, ..TxLog::default() });
+                        let log = std::cell::RefCell::new(TxLog { report, since: at, ..TxLog::default() });
                         let moved = later.filter(|_| reads_rows && !tb.is_empty()).map(|l| l.lock().unwrap_or_else(|p| p.into_inner()).seen_from(&vr, &tb, &cat)).unwrap_or_default();
                         // (REPEATABLE READ after a write of its own: its rows may be
                         // newer than the moment it reads the others from.)
@@ -2355,7 +2355,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let _cpu = nadb_store::cpu::Share::join();
                             let _stop = nadb_store::cpu::stop_by(stop);
                             let _tally = nadb_store::cpu::tally_by(tally);
-                            let log = std::cell::RefCell::new(TxLog::default());
+                            let log = std::cell::RefCell::new(TxLog { since: view.at, ..TxLog::default() });
                             let mut encoded = None;
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let none = Batch::default();
@@ -2412,7 +2412,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let budget = Instant::now();
                 // In a transaction: read through its writes, and note what the
                 // shared state said, to check again at COMMIT.
-                let tx_log = std::cell::RefCell::new(TxLog::default());
+                // (The overlay holds every entry that is not applied:
+                // `sql_may_start`.)
+                let tx_log = std::cell::RefCell::new(TxLog { since: overlay.last().unwrap_or(base.at), ..TxLog::default() });
                 let empty_batch = Batch::default();
                 let note = notes_reads(&r, &txs);
                 let mut seen = ReadRanges::default();
@@ -5345,6 +5347,9 @@ impl Reader for StoreReader<'_> {
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         self.store.get(key, self.at).ok().flatten().map(|(_, v)| v)
     }
+    fn unwritten(&self, start: &[u8], end: Option<&[u8]>, since: u64) -> bool {
+        self.store.unwritten(start, end, since)
+    }
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         let found = self.store.rows(start, end, self.at, limit).unwrap_or_default();
         // (A view counts what it reads; this did not, and a trigger's body
@@ -6499,6 +6504,10 @@ fn infile_transaction_size_tracks_replacements_and_undo() {
 /// they held. COMMIT reads them again; any difference fails it.
 #[derive(Default)]
 pub(crate) struct TxLog {
+    /// Everything noted here was read from the shared state at this version
+    /// or a later one (0: not known). What was not written since is as it
+    /// was, and COMMIT need not read it again.
+    since: u64,
     // Only for a SERIALIZABLE read worker. Deliver bounded chunks to the
     // transaction owner before scanning further or sending a terminal event.
     report: Option<(u64, SyncSender<Ev>)>,
@@ -6524,6 +6533,7 @@ impl TxLog {
     fn deliver(&mut self) {
         let Some((tx, back)) = self.report.take() else { return };
         let log = std::mem::take(self);
+        self.since = log.since;
         let accepted = nadb_store::cpu::blocking(|| {
             let (sent, rx) = mpsc::channel();
             back.send(Ev::TxReads { tx, log, accepted: Some(sent) }).is_ok() && rx.recv().unwrap_or(false)
@@ -6538,8 +6548,17 @@ impl TxLog {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.gets.is_empty() && self.scans.is_empty()
+    }
+
     fn absorb(&mut self, mut o: TxLog) {
         self.stale |= o.stale;
+        self.since = match (self.is_empty(), o.is_empty()) {
+            (true, _) => o.since,
+            (_, true) => self.since,
+            _ => self.since.min(o.since),
+        };
         self.read += o.read;
         if self.gets.is_empty() && self.scans.is_empty() && !self.stale && self.report.is_none() && !nadb_sql::tz::looking_up() {
             // (As if each was noted; only the locks asked for the zones.)
@@ -6579,7 +6598,7 @@ impl TxLog {
 
     /// Is any of it no longer so?
     fn changed(&self, now: &dyn Reader) -> Option<&'static str> {
-        if self.gets.iter().any(|(k, (v, _))| now.get(k).map(|x| value_hash(&x)) != *v) {
+        if self.gets.iter().any(|(k, (v, _))| !now.unwritten(k, None, self.since) && now.get(k).map(|x| value_hash(&x)) != *v) {
             return Some("a row this transaction read was changed by another transaction that committed first; it was rolled back, try it again");
         }
         // Long ones without a copy: COMMIT copied all that was read again, and
@@ -6596,7 +6615,7 @@ impl TxLog {
             });
             h.0
         };
-        if self.scans.iter().any(|((s, e, limit), (h, _, bytes, _))| again(s, e, *limit, *bytes) != *h) {
+        if self.scans.iter().any(|((s, e, limit), (h, _, bytes, _))| !now.unwritten(s, Some(e), self.since) && again(s, e, *limit, *bytes) != *h) {
             return Some("rows this transaction scanned were changed by another transaction that committed first; it was rolled back, try it again");
         }
         None
@@ -7463,6 +7482,73 @@ mod count_tests {
         for stmt in [st, parse("REPLACE INTO m VALUES(1,'old')"), parse("INSERT INTO m VALUES(1,'old') ON DUPLICATE KEY UPDATE b='new'"), parse("UPDATE m SET b='new' WHERE id=1")] {
             assert!(searches_beside(&stmt, &retry, Some(&cat), "app"));
         }
+    }
+
+    /// COMMIT finds what it found when it read everything again: what was
+    /// read of the store and of waiting writes, by key and by range, with
+    /// writes, flushes and applied entries since.
+    #[test]
+    fn a_commit_that_reads_less_again_finds_the_same() {
+        use crate::overlay::{Overlay, OverlayReader};
+        let dir = std::env::temp_dir().join(format!("nadb-reads-less-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::open(&dir, Default::default()).unwrap();
+        let mut overlay = Overlay::default();
+        let mut x = 3u64;
+        let mut roll = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        let key = |n: u64| vec![0, 0, 0, 9, 0, 0, n as u8];
+        let (mut last, mut changed, mut spared) = (0, 0, 0);
+        let mut write = |store: &mut Store, overlay: &mut Overlay, roll: &mut dyn FnMut(u64) -> u64| {
+            last += 1;
+            let mut b = Batch::default();
+            for _ in 0..roll(3) + 1 {
+                // (Two values: one may come back to what it was.)
+                let v = (roll(4) > 0).then(|| vec![roll(2) as u8]);
+                b.changes.insert(key(roll(60)), v);
+            }
+            overlay.push(last, 1, 1, b);
+            while overlay.len() as u64 > roll(4) {
+                let at = store.applied() + 1;
+                store.write_batch(at, overlay.take(at, 1).unwrap().changes);
+                store.set_applied(at);
+                overlay.applied(at);
+            }
+        };
+        for round in 0..6_000 {
+            write(&mut store, &mut overlay, &mut roll);
+            let mut all = TxLog::default();
+            for _ in 0..roll(3) + 1 {
+                let base = StoreReader { store: &store, at: store.applied() };
+                let now = OverlayReader { base: &base, overlay: &overlay };
+                let log = std::cell::RefCell::new(TxLog { since: overlay.last().unwrap_or(base.at), ..TxLog::default() });
+                let (none, own) = (HashMap::new(), Batch::default());
+                let rd = TxReader { base: &now, batch: &own, reserved: &none, log: Some(&log) };
+                for _ in 0..roll(3) {
+                    rd.get(&key(roll(60)));
+                    let lo = roll(60);
+                    rd.scan(&key(lo), &key(lo + roll(6)), 1 + roll(4) as usize);
+                    rd.scan_page(&key(lo), &key(lo + roll(6)), 1 + roll(4) as usize, roll(2) == 0);
+                }
+                all.absorb(log.into_inner());
+                (0..roll(3)).for_each(|_| write(&mut store, &mut overlay, &mut roll));
+            }
+            if round % 500 == 0 {
+                store.run_jobs_now().unwrap();
+            }
+            let base = StoreReader { store: &store, at: store.applied() };
+            let now = OverlayReader { base: &base, overlay: &overlay };
+            let short = all.changed(&now).is_some();
+            spared += all.gets.keys().filter(|k| now.unwritten(k, None, all.since)).count();
+            all.since = 0;
+            assert_eq!(all.changed(&now).is_some(), short, "round {round}");
+            changed += usize::from(short);
+        }
+        assert!(changed > 500 && spared > 1_000, "{changed} {spared}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// However a statement reads on the loop, it is given up at so many rows

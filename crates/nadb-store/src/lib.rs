@@ -1375,6 +1375,7 @@ mod scan_tests {
             }
         }
         assert!(s.stats().tables > 0 && !s.mem.is_empty());
+        let mut quiet = 0;
         for _ in 0..4000 {
             let (from, n, at, limit) = (roll(300), roll(40), roll(401), [1, 2, 7, usize::MAX][roll(4) as usize]);
             let (lo, hi) = (format!("k{from:03}").into_bytes(), format!("k{:03}", from + n).into_bytes());
@@ -1383,8 +1384,18 @@ mod scan_tests {
             assert_eq!(s.scan_page(&lo, &hi, at, limit, usize::MAX).unwrap(), s.view(at).unwrap().scan_page(&lo, &hi, limit, usize::MAX));
             assert_eq!(s.scan_page(&lo, &hi, at, limit, usize::MAX).unwrap().0, whole);
             assert_eq!(s.get(&lo, at).unwrap().map(|x| x.1), s.view(at).unwrap().get(&lo));
+            // What is said not to be written since is as it was.
+            for (end, there) in [(None, [&lo[..], &[0]].concat()), (Some(&hi[..]), hi.clone())] {
+                if s.unwritten(&lo, end, at) {
+                    quiet += 1;
+                    assert_eq!(s.scan(&lo, Some(&there), at, usize::MAX).unwrap(), s.scan(&lo, Some(&there), 400, usize::MAX).unwrap());
+                } else {
+                    let after = s.mem.iter().any(|r| r.key >= lo && r.key < there && r.ver > at);
+                    assert!(after || at < s.checkpoint(), "{from} {n} {at}");
+                }
+            }
         }
-        assert!(s.scan_page(b"a", b"z", 401, 1, 9).is_err());
+        assert!(quiet > 100 && s.scan_page(b"a", b"z", 401, 1, 9).is_err());
         drop(s);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2342,6 +2353,26 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// Surely nothing in [start, end), or of `start` alone without an end, was
+    /// written after version `since`? No table is looked at: all they hold is
+    /// at or below the checkpoint. False: not known (also after many records).
+    pub fn unwritten(&self, start: &[u8], end: Option<&[u8]>, since: Version) -> bool {
+        const MOST: usize = 256;
+        self.checkpoint <= since && std::iter::once(&self.mem).chain(&self.imm).all(|m| {
+            let (mut n, mut quiet) = (0, true);
+            m.walk(start, |r| {
+                if end.map_or(r.key.as_slice() != start, |e| r.key.as_slice() >= e) {
+                    return false;
+                }
+                n += 1;
+                quiet = r.ver <= since && n <= MOST;
+                // (Of one key the newest comes first.)
+                quiet && end.is_some()
+            });
+            quiet
+        })
     }
 
     /// `View::scan_page` of the state at `at`. A few rows are read where
