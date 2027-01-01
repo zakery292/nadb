@@ -171,10 +171,12 @@ pub fn prefix_end(p: &[u8]) -> Vec<u8> {
     vec![0xff; p.len() + 1]
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ColDef {
     pub name: String,
     pub kind: Kind,
+    /// How its numbers are written as texts: ZEROFILL, FLOAT(7,3).
+    pub shown: crate::recast::Shown,
     /// A TIMESTAMP: stored in UTC, shown in the session's time (zone.rs).
     pub stamp: bool,
     pub nullable: bool,
@@ -182,6 +184,14 @@ pub struct ColDef {
     pub generated: Option<(Expr, bool)>,
     pub on_update_now: bool,
     pub auto_increment: bool,
+}
+
+// (shape() hashes this, and nodes of other versions compare it: without `shown`.)
+impl std::fmt::Debug for ColDef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColDef").field("name", &self.name).field("kind", &self.kind).field("stamp", &self.stamp).field("nullable", &self.nullable)
+            .field("default", &self.default).field("generated", &self.generated).field("on_update_now", &self.on_update_now).field("auto_increment", &self.auto_increment).finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -338,6 +348,7 @@ impl TableDef {
             columns.push(ColDef {
                 name: c.name.clone(),
                 kind,
+                shown: crate::recast::Shown::of(&c.ty),
                 stamp: c.ty.base == ast::Base::Timestamp,
                 nullable: c.nullable(),
                 default: c.default.clone(),
@@ -373,7 +384,7 @@ impl TableDef {
                     return Err(format!("Expression of functional index '{}' contains a disallowed function.", ixname));
                 }
                 let kind = expr_kind(e, &columns, TextMode::from_collation(&table_coll)).ok_or_else(|| format!("a key on {} is not supported yet: CAST it to a type", crate::query::expr_text(e)))?;
-                columns.push(ColDef { name: expr_col(p), kind, stamp: false, nullable: true, default: None, generated: Some((e.clone(), false)), on_update_now: false, auto_increment: false });
+                columns.push(ColDef { name: expr_col(p), kind, stamp: false, shown: crate::recast::Shown::default(), nullable: true, default: None, generated: Some((e.clone(), false)), on_update_now: false, auto_increment: false });
             }
         }
         columns[first..].sort_by(|a, b| a.name.cmp(&b.name));
@@ -442,7 +453,7 @@ impl TableDef {
         let pk = match pk {
             Some(pk) => pk,
             None => {
-                columns.push(ColDef { name: HIDDEN_ROW.into(), kind: Kind::Bytes { max: Some(64), fixed: false }, stamp: false, nullable: false, default: None, generated: None, on_update_now: false, auto_increment: false });
+                columns.push(ColDef { name: HIDDEN_ROW.into(), kind: Kind::Bytes { max: Some(64), fixed: false }, stamp: false, shown: crate::recast::Shown::default(), nullable: false, default: None, generated: None, on_update_now: false, auto_increment: false });
                 vec![Part { col: columns.len() - 1, prefix: None, desc: false }]
             }
         };

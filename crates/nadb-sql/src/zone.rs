@@ -155,7 +155,7 @@ pub(crate) fn with_seconds(t: Arc<TableDef>) -> Arc<TableDef> {
         return t;
     }
     let mut t = (*t).clone();
-    let more: Vec<_> = t.columns.iter().filter(|c| c.stamp).map(|c| crate::catalog::ColDef { name: second_of(&c.name), kind: c.kind.clone(), stamp: false, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
+    let more: Vec<_> = t.columns.iter().filter(|c| c.stamp).map(|c| crate::catalog::ColDef { name: second_of(&c.name), kind: c.kind.clone(), stamp: false, shown: crate::recast::Shown::default(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
     t.columns.extend(more);
     Arc::new(t)
 }

@@ -432,7 +432,7 @@ pub fn col_type(name: Option<&str>, sample: &[&J]) -> ColType {
             let s = arg(1).unwrap_or(0);
             ColType { decimals: s as u8, ..num(246, p + 2, unsigned) }
         }
-        "float" => ColType { decimals: 31, ..num(4, 12, false) },
+        "float" => ColType { decimals: arg(0).map_or(31, |d| d as u8), ..num(4, 12, false) },
         "double" => ColType { decimals: arg(0).map_or(31, |d| d as u8), ..num(5, 22, false) },
         "varchar" => text(253, arg(0).unwrap_or(255) * 4),
         "char" => text(254, arg(0).unwrap_or(1) * 4),
@@ -491,7 +491,9 @@ fn fixed(b: Vec<u8>, t: &ColType) -> Vec<u8> {
     if t.code == 13 && b.len() < 4 {
         return format!("{:0>4}", String::from_utf8_lossy(&b)).into_bytes();
     }
-    match std::str::from_utf8(&b).ok().filter(|_| t.code == 5 && t.decimals < 31).and_then(|s| s.parse::<f64>().ok()) {
+    match std::str::from_utf8(&b).ok().filter(|_| t.code == 4 || t.code == 5 && t.decimals < 31).and_then(|s| s.parse::<f64>().ok()) {
+        // (Six digits of a FLOAT, as MySQL. The binary protocol sends all of it.)
+        Some(f) if t.decimals >= 31 => nadb_sql::recast::single_text(f).into_bytes(),
         Some(f) => format!("{:.*}", t.decimals as usize, f).into_bytes(),
         None => b,
     }

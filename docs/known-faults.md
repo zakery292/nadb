@@ -26,9 +26,6 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
   also after all three run again. A write may have been confirmed by just those two, and no node can know. Nothing is
   thrown away: keep the directory of every node, and start each one with its own files if they are still there. Since 0.1.1 `nadb status` says
   the reason, and `nadb go-on` goes on without a node that will not come back with its files (docs/02, part 5).
-- **A node whose disk is full while it takes a copy from the others does not stop.** It asks for the copy again and again and says so only in its log
-  (`snapshot fetch failed: No space left on device`). It confirms nothing meanwhile, so the cluster has one copy less than it
-  seems. Look for a node whose `applied` in `nadb status` stands still.
 - **To check: the leader stood still for 0.9 s once, and another node took over.** Version 0.1.3, 31 December 2026, while 20 GB were loaded over five
   connections. Nothing was lost. It worked all that time and waited neither for the disk nor for a processor; one of 141,000 turns of its main
   loop. The cause is not known. A slow turn will say in the log which part of it took the time (roadmap P12).
@@ -83,11 +80,11 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ### Other differences
 
-- **What a prepared statement works out from a parameter can be stored as another text than in MySQL.** Of 3,332
-  prepared statements (`COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST`, `+` of a column of each kind and a parameter) 415
-  answer or store something else; in 305 of them only zeros at the end differ. `UPDATE t SET o = n + ?`, a `DECIMAL` given
-  `1.50`, puts `9.000000000000000000000000000000` into the text column `o`, MySQL `9.00`; in a number column it is
-  right. The other 110 are other values, most of them with `TIME`. These counts are from 0.1.0.
+- **What a prepared statement works out from a parameter can be another text than in MySQL.** Of 1,980 pairs of an expression and a value (ten column
+  types; `+ - * /`, `COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST` and others with one parameter, each answered and stored) 314 differ, before the
+  repairs of 1 January 2027 485. What is left: beside a date sent as a date MySQL works with six digits after the point, nadb with a `DOUBLE`; a
+  number after a date in the same statement is `2024-03-01 00:00:00.000000` where MySQL has `2024-03-01`; and beside a `TIME` column a statement that had
+  a date and time before its table changed still makes one of `'1.50'`, or NULL.
   In a kept `JSON_ARRAY(?)`, a date text after a number can give just the year as a number. In a kept
   `IF(g = 1, ?, i)` a decimal sent as text can give the right values with a DOUBLE column type instead of DECIMAL(30).
   In a kept `TIMEDIFF(c, ?)`, with a TIME column, sending a datetime and then a time can give a
@@ -105,7 +102,9 @@ know of no program that sends one, other databases differ more, and to match MyS
   up to 101 ms); with about 400 a second most were, on that node. Load a schema first, then start the programs.
 - **`nadb restore` can leave you without the old rows.** A file drops a table and makes it again. Once the new table is made the old rows are
   gone, also if the file's rows are refused after that or the import is broken off. Load into an empty database, or keep a backup. (If the
-  new table itself is refused, the old one stays, since 0.1.1.)
+  new table itself is refused, the old one stays, since 0.1.1.) What a repair needs: the old table kept under another name until the file is through,
+  then dropped or put back. The names of foreign keys, the triggers and the row policies would have to move with it in one entry of the log that all
+  nodes know (a feature bit), and the disk needs room for both.
 - **Differences from MySQL that an application can meet are listed with their proof** in [compat/receipts](../compat/receipts/README.md),
   beside the answers of MySQL 9.7.4. Rare ones are not listed one by one: dates with a day of zero, texts that are no date, comparisons
   of unlike types. In such statements a DELETE can remove rows that MySQL keeps ([how many, and examples](unusual-statements.md)).
@@ -130,10 +129,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   its own target in a subquery (1093 in MySQL), and in strict mode a condition that mixes dates and numbers in one `COALESCE`, `IF` or `CASE` (1292). What a program
   can notice of the changes in MySQL: it has no `MD5()` any more (nadb has), `YEAR()` is typed YEAR and not INT, a foreign key wants a unique parent key (6125),
   `INSTR` finds é for E by the collation, and some warnings have other numbers or words. None of it is repaired for 0.1.4.
-- **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
-  and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
-  without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. Not
-  repaired; see `compat/receipts`.
+- **Digits of `FLOAT(7,3)` and the zeros of a `ZEROFILL` are lost on the way through a derived table,** `COALESCE` or `IF`, and `LIKE` does not see the
+  zeros: there MySQL shows `1.500` and `00007`, nadb `1.5` and `7`. A `ZEROFILL` column by itself is shown without zeros too, and so is a `DECIMAL` one.
 - **`nadb restore` does not make a view with a dot in its name again.** The import says so (`already exists`, NOT at parity) and ends with an error; the
   tables are restored. Make the view by hand. (The `nadb restore` of 0.1.3 loads no table or view with such a name.) Found 31 December 2026.
 
@@ -238,6 +235,21 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.4, not released yet
 
+- **A column written into a column of another type could become a wrong value without a word,** by `UPDATE`, `INSERT ... SELECT`, `ON DUPLICATE KEY UPDATE`
+  and `ALTER TABLE ... MODIFY`: the bytes `'12'` of a `VARBINARY` were 12594 in an `INT`, a `TIME`, a `DATE` or an `ENUM` was refused or read as text. What
+  MySQL makes of it goes by the type the value had, and nadb asks for that type now. Values already stored are not looked through: compare such a column
+  with the one it came from if you ever copied between a `VARBINARY`, `BIT`, `JSON`, `ENUM`, `TIME` or `DATETIME` column and a number.
+- **A prepared statement stored decimals with 30 digits after the point.** `UPDATE t SET o = n + ?`, a `DECIMAL` given `1.50`, puts `9.00` into a text column
+  now, as MySQL does; it was `9.000000000000000000000000000000`. And once a table had changed, a parameter of `COALESCE`, `IF`, `CASE`, `LEAST` or `GREATEST`
+  that had been given a date before read `1.5` as one: NULL was answered and stored.
+- **A `FLOAT` showed more digits than in MySQL.** It has six now, in an answer as text and in `CONCAT`, `CAST AS CHAR` and other text functions (0.1, not
+  0.10000000149011612); over the binary protocol all of its number goes out, as from MySQL. `FLOAT(7,3)` and `DOUBLE(7,3)` are rounded to three digits when
+  written, refused (1264) beyond their range, and shown with three. A `ZEROFILL` has its zeros where it is made into text. Rows written before keep
+  the value they have. Values that an expression made before (a generated column, a key on `CONCAT(f)`) are looked through again, as after every such change (doc 10).
+- **A node whose disk had no room for a copy of the other nodes' data asked for it again at once, for ever,** and said so only in its log. The part that came
+  is deleted now, and a copy ends when less than 64 MiB are free before its next part, so that the log has room. `nadb status` says what is wrong and how
+  many tries there were, the metric `nadb_copy_no_room` is not 0. It asks again after 5 s, then 10, up to 5 minutes, or as soon as there is clearly more
+  room. (A node that starts without its files is `DOWN` in `nadb status` until it has its copy; there only its log says why.)
 - **A column's default or a view that asks for `CONNECTION_ID()` or `USER()` gave 0 and `root@%`,** and `DATABASE()` in a default NULL. The node that
   writes is now told whose connection it is, as it is for a trigger. `ALTER TABLE ... ADD` of a column with such a default is refused when the table has
   rows, with MySQL's 1674: nobody can say whose connection those rows should name. Rows written before stay as they are.

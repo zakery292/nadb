@@ -36,7 +36,7 @@ use crate::value::{row_decode, row_encode, Value};
 /// value, or an error, for the same row: `rules.txt` holds what they give,
 /// and its test fails where that changed and this did not. (No mark: 0.1.0,
 /// or older.)
-pub const RULES: u32 = 10;
+pub const RULES: u32 = 11;
 
 /// How long a table's mark is.
 pub(crate) const MARK: usize = 12;

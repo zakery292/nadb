@@ -671,6 +671,8 @@ impl Value {
             // 1264 not 1406, a DECIMAL rounds (6.90 is 7); a DOUBLE is cut
             // to its integer, given or generated: 6.9e0 is 6, 7.9e0 7, P389.)
             (Value::Dec(n, s), Kind::Bit { .. }) if n < 0 => Err(format!("{} is out of range for a BIT column", Value::Dec(n, s).to_text().unwrap_or_default())),
+            // (Its 64 bits, whatever they stand for: -1 is all of them.)
+            (Value::Int(n), Kind::Bit { bits: 64 }) => Ok(Value::UInt(n as u64)),
             (Value::Float(f), Kind::Bit { .. }) if f.is_finite() && f.abs() < 9.2e18 => Value::Int(f.trunc() as i64).coerce(kind),
             (v, _) => v.coerce(kind),
         }

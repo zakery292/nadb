@@ -62,6 +62,8 @@ pub(crate) struct Side {
     /// The columns read of them, and their values for each row inserted.
     cols: Vec<(usize, usize)>,
     pub rows: Vec<Vec<Value>>,
+    /// What the columns of the SELECT are, where that is known.
+    pub from: Vec<Option<Origin>>,
 }
 
 impl Side {
@@ -111,6 +113,17 @@ fn enums(columns: &[Column]) -> Vec<bool> {
     columns.iter().map(|c| matches!(&c.kind, Some(Kind::Text { members: Some(m), .. }) if !m.set)).collect()
 }
 
+/// What each column of a result is, where its type is known.
+fn origins(columns: &[Column], cat: &Catalog) -> Vec<Option<Origin>> {
+    let of = |c: &Column| {
+        let kind = c.kind.clone()?;
+        let t = if c.org_table.is_empty() { None } else { cat.get(&format!("{}.{}", c.db, c.org_table)) };
+        let shown = t.and_then(|t| Some(t.columns[t.column(&c.org_name)?].shown)).unwrap_or_default();
+        Some(Origin { kind, shown })
+    };
+    columns.iter().map(of).collect()
+}
+
 /// The rows of an INSERT ... SELECT; which of its columns are ENUMs' (their
 /// '' is kept as one: eval::ENUM_ZERO).
 pub(crate) fn rows(ins: &Insert, sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Vec<Vec<Value>>, Side, Vec<bool>), String> {
@@ -118,7 +131,7 @@ pub(crate) fn rows(ins: &Insert, sel: &Select, cat: &Catalog, rd: &dyn Reader, c
     let whole = sel.union.is_empty() && sel.group_by.is_empty() && !sel.items.iter().any(|i| matches!(i, SelItem::Expr(e, _) if has_agg(e))) && !sel.having.as_ref().is_some_and(has_agg);
     if ins.on_duplicate.is_empty() || !whole || sel.from.is_none() || sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).any(of_schema) {
         let rs = select(sel, cat, rd, ctx, s)?;
-        return Ok((rs.rows, Side::default(), enums(&rs.columns)));
+        return Ok((rs.rows, Side { from: origins(&rs.columns, cat), ..Side::default() }, enums(&rs.columns)));
     }
     let into = cat.get(&crate::exec::qualify(s, &ins.table)).cloned();
     ctx.more.session(s);
@@ -167,7 +180,9 @@ pub(crate) fn rows(ins: &Insert, sel: &Select, cat: &Catalog, rd: &dyn Reader, c
             let beside = if cols.is_empty() { Vec::new() } else { rs.rows.iter_mut().map(|r| r.split_off(n)).collect() };
             let mut kinds = enums(&rs.columns);
             kinds.truncate(n);
-            Ok((rs.rows, Side { tables, cols, rows: beside }, kinds))
+            let mut from = origins(&rs.columns, cat);
+            from.truncate(n);
+            Ok((rs.rows, Side { tables, cols, rows: beside, from }, kinds))
         };
         crate::eval::with_subqueries(&runner, || {
             if !has_derived(&sel) {
@@ -233,7 +248,7 @@ pub(crate) struct Upsert {
     cols: Vec<(usize, usize)>,
     /// The alias of the row to go in is table 1: the columns it stands for.
     row: Option<Vec<usize>>,
-    pub sets: Vec<(usize, Expr)>,
+    pub sets: Vec<(usize, Expr, Option<Origin>)>,
     modes: crate::eval::Modes,
 }
 
@@ -277,7 +292,7 @@ impl Upsert {
         for (c, e) in &ins.on_duplicate {
             let ci = t.column(c).ok_or_else(|| format!("Unknown column '{}' in 'field list'", c))?;
             if matches!(e, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) {
-                out.push((ci, e.clone()));
+                out.push((ci, e.clone(), None));
                 continue;
             }
             settable(t, ci, e)?;
@@ -314,8 +329,15 @@ impl Upsert {
                 return Err(x);
             }
             let e = super::about::answered(&with_session(&mark_subqueries(&e, cat, s), s), &sources, cat, ctx, s)?;
-            let e = into_kind(&e, &t.columns[ci].kind, &sources);
-            out.push((ci, super::to_write(&e, &sources)?));
+            // (A column as it is, or VALUES(c), of which the value is c's by then.)
+            let plain = match &e {
+                Expr::Col(Some(q), n) => q.strip_prefix('\u{2}').and_then(|i| i.parse().ok()).and_then(|i: usize| scope.0.get(i)).and_then(|t| Some(&t.def.columns[t.def.column(n)?])),
+                Expr::Func(f, a) if f == "values" => if let [Expr::Col(_, c)] = &a[..] { t.column(c).map(|c| &t.columns[c]) } else { None },
+                _ => None,
+            };
+            let from = plain.filter(|c| c.kind != t.columns[ci].kind || c.shown != t.columns[ci].shown).map(Origin::of);
+            let e = if from.is_some() { e } else { super::to_write(&into_kind(&e, &t.columns[ci].kind, &sources), &sources)? };
+            out.push((ci, e, from));
         }
         Ok(Upsert { t: t.clone(), scope, cols, row: ins.row_alias.as_ref().map(|_| targets.to_vec()), sets: out, modes })
     }
@@ -325,13 +347,13 @@ impl Upsert {
     /// read of the SELECT's tables for it.
     pub fn assign(&self, new: &mut [Value], proposed: &[Value], beside: &[Value], ctx: &mut Ctx, s: &Session, at: crate::adjust::At) -> Result<(), String> {
         let saved = std::mem::replace(&mut ctx.modes, self.modes.clone());
-        let r = self.sets.iter().try_for_each(|(ci, e)| {
+        let r = self.sets.iter().try_for_each(|(ci, e, from)| {
             let e = map_funcs(e, &|n, args| match (n, args) {
                 ("values", [Expr::Col(_, c)]) => self.t.column(c).map(|i| value_lit(&proposed[i])),
                 _ => None,
             });
             let two = std::cell::RefCell::new(None);
-            let v = assigned(&self.t, *ci, &e, &|q, n| {
+            let v = assigned(&self.t, *ci, (&e, from.as_ref()), &|q, n| {
                 if n.starts_with("@@") {
                     return system_variable(n);
                 }

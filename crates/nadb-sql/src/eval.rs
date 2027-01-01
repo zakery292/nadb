@@ -1623,6 +1623,9 @@ pub fn as_float(v: &Value) -> Option<f64> {
 /// What the query layer puts around a decimal that becomes text: the digits
 /// its type has (a quotient holds more).
 pub const SCALE: &str = "as scale";
+/// (a FLOAT column, or one with that many digits behind the point, 31: as many
+/// as it has, of six; the width of a ZEROFILL, 0: none): its text.
+pub const SHOWN_TEXT: &str = "as shown text";
 /// A document needed as a number by a condition.
 pub const JSON_DOUBLE: &str = "json double";
 /// A text compared with a number, as it is: 1292 if it is no number
@@ -2104,6 +2107,11 @@ fn function(name: &str, mut a: Vec<Value>, ctx: &mut Ctx, binary: bool) -> Resul
             }
             v
         }
+        SHOWN_TEXT => match (arg(0), arg(1).as_i128()) {
+            (Value::Float(f), Some(d)) => Value::Text(crate::recast::float_text(f, d == 31, crate::recast::Shown { zeros: 0, digits: Some((0, d as u8)) })),
+            (v, _) if !v.is_null() && arg(2).as_i128() > Some(0) => Value::Text(format!("{:0>1$}", v.to_text().unwrap_or_default(), arg(2).as_i128().unwrap_or(0) as usize)),
+            (v, _) => v,
+        },
         SCALE => match (arg(0), arg(1).as_i128()) {
             (v @ (Value::Dec(..) | Value::Big(_) | Value::Int(_)), Some(d)) => crate::value::with_places(&v, d as u8).unwrap_or(v),
             (v, _) => v,

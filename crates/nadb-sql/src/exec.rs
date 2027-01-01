@@ -441,7 +441,7 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx, s: &Session) -> Result<Va
     match &c.default {
         Some(Dflt::Value(l)) => match lit_value(l).into_column(&c.kind)? {
             Value::Text(t) if c.stamp => Ok(Value::Text(crate::zone::shown(&t))),
-            v => Ok(v),
+            v => crate::adjust::fitted(v, c),
         },
         Some(Dflt::Keyword(k, p)) => {
             if k == "CURRENT_DATE" || k == "CURDATE" {
@@ -461,7 +461,7 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx, s: &Session) -> Result<Va
                 return Err(crate::triggers::UNTOLD.into());
             }
             let _usual = crate::rare::Digits::usual();
-            eval(crate::query::for_values(e, &c.kind, s)?.as_ref(), &|_, _| None, ctx)?.coerce(&c.kind)
+            eval(crate::query::for_values(e, &c.kind, s)?.as_ref(), &|_, _| None, ctx)?.coerce(&c.kind).and_then(|v| crate::adjust::fitted(v, c))
         }
         Some(Dflt::None) => Err(format!("Field '{}' doesn't have a default value", c.name)),
         // (An ENUM's is its first member.)
@@ -852,7 +852,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             return Err(format!("Column count doesn't match value count at row {}", rn + 1));
         }
         let mut vals = vec![None::<Value>; t.columns.len()];
-        for (expr, &ci) in row.iter().zip(&targets) {
+        for (at_sel, (expr, &ci)) in row.iter().zip(&targets).enumerate() {
             let c = &t.columns[ci];
             if matches!(expr, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) {
                 continue;
@@ -864,6 +864,20 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 vals[ci] = Some(Value::Text(String::new()));
                 continue;
             }
+            let single = ins.select.is_none() && ins.rows.len() == 1;
+            let into = At { row: at, ignore: ins.ignore, insert: true, single, mend: fire_first };
+            // (Of a SELECT: what MySQL makes of it goes by the type it had there.)
+            if let Some(from) = side.from.get(at_sel).and_then(|f| f.as_ref()).filter(|f| f.kind != c.kind || f.shown != c.shown) {
+                let v = match expr {
+                    Expr::Func(n, _) if n == crate::eval::ENUM_ZERO => Value::Text(String::new()),
+                    // (Bytes go as 0x...)
+                    Expr::Lit(ast::Lit::Num(n)) if matches!(from.kind, Kind::Bytes { .. }) => Value::Bytes(crate::value::hex_bytes(n)),
+                    e => eval(e, &|_, _| None, ctx)?,
+                };
+                let v = crate::recast::given(v, from, &c.kind, crate::recast::Way::of(s), &ctx.now).map_err(|e| crate::value::column_error(&c.name, e, at))?;
+                vals[ci] = Some(crate::adjust::written(v, c, into, ctx, s)?);
+                continue;
+            }
             let expr = &*crate::query::about::of_table(expr, &t, ctx)?;
             let v = match row_columns(expr, &t, &vals, ctx)? {
                 Some(own) => {
@@ -872,8 +886,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 }
                 None => eval(crate::query::for_values(expr, &c.kind, s)?.as_ref(), &|_, _| None, ctx)?,
             };
-            let single = ins.select.is_none() && ins.rows.len() == 1;
-            vals[ci] = Some(crate::adjust::written(v, c, At { row: at, ignore: ins.ignore, insert: true, single, mend: fire_first }, ctx, s)?);
+            vals[ci] = Some(crate::adjust::written(v, c, into, ctx, s)?);
         }
         // Defaults, auto-increment.
         let mut lacking: Vec<(usize, Option<String>)> = Vec::new();
@@ -1042,7 +1055,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 met.old_row(&old)?;
                 let mut new = old.clone();
                 upsert.assign(&mut new, &vals, side.rows.get(rn - first).map_or(&[], |r| r), ctx, s, At { row: at, ignore: ins.ignore, insert: true, single: ins.select.is_none() && ins.rows.len() == 1, mend: has(Event::Update, true) })?;
-                let mut set: Vec<usize> = upsert.sets.iter().map(|(c, _)| *c).collect();
+                let mut set: Vec<usize> = upsert.sets.iter().map(|(c, ..)| *c).collect();
                 if let Some(f) = &fires {
                     let was = std::mem::replace(&mut ctx.writes, crate::eval::Writes { row: at, ..crate::eval::Writes::of(s, ins.ignore) });
                     let all = f.before_update(&old, &mut new, &set, (at, ins.ignore, Some(ins.select.is_none() && ins.rows.len() == 1)), rd, batch, ctx, s);

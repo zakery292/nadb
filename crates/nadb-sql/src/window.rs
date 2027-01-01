@@ -285,7 +285,7 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
 }
 
 fn held_column(name: String, kind: Kind) -> ColDef {
-    ColDef { name, kind, stamp: false, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }
+    ColDef { name, kind, stamp: false, shown: crate::recast::Shown::default(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }
 }
 
 /// A key rows are sorted by: its column, descending, its collation.

@@ -43,6 +43,7 @@ mod names;
 pub use query::policy;
 pub mod query;
 pub mod rare;
+pub mod recast;
 pub mod rules;
 mod refnames;
 pub mod regexpfn;

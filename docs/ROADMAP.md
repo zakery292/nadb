@@ -39,6 +39,7 @@ Decided on 31 December 2026. 0.1.4 held repairs only.
 | | What still holds others up: an `ALTER` that reads its table on the main loop, a `DELETE` of very many rows at once. The memory that very long texts put together take | P10, P12 |
 | | The main loop in parts that can be read alone | R13 |
 | 0.1.6 | Stored procedures, stored functions, events | M5.4 |
+| | Known faults: a column of one type into one of another, digits of `FLOAT`, what a prepared statement stores, listeners that begin again, a node without room for its copy ([list](known-faults.md#fixed-since-014-not-released-yet)) | R1, M5.5 |
 | When a real program needs it | `LOAD DATA`, `JSON_TABLE` | M5.5 |
 | When somebody asks for it | Partitions, spatial types | M5.3, M5.5 |
 | Beside these, in no fixed version | Reads on every node (doc 02); the tests of Prisma, Django, Laravel and Hibernate | M6.3 |
