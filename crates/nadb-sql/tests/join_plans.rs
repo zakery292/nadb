@@ -117,3 +117,17 @@ fn what_every_arm_of_an_or_says_joins_the_tables() {
     assert_eq!(vec![changed.to_string()], want);
     assert!(read < 12_000, "{read}");
 }
+
+/// Sums for each row outside, of a table with many columns that nobody asks for.
+fn sales() -> Db {
+    let mut db = Db::new();
+    db.run(&format!("CREATE TABLE sales (id INT PRIMARY KEY, item INT, shop INT, amount INT, {})", (0..12).map(|i| format!("c{i} INT")).collect::<Vec<_>>().join(", ")));
+    db.fill("sales", 6000, &|i| format!("{i}, {}, {}, {}{}", i * 7 % 1500, i * 7 % 1500 % 2 + i / 3000, i % 13, ", 1".repeat(12)));
+    db
+}
+
+#[test]
+fn a_group_keeps_of_its_first_row_what_is_asked_of_it() {
+    let db = sales();
+    db.with_little("SELECT COUNT(*) FROM sales o WHERE o.amount < (SELECT 0.9 * AVG(x.amount) FROM sales x WHERE x.item = o.item)", 1000, 120_000);
+}
