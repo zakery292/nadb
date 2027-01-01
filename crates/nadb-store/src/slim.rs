@@ -123,8 +123,8 @@ pub fn make_room(dir: &Path) -> (usize, u64) {
 /// of `START`; 0: no such thing.
 static LATER: AtomicU64 = AtomicU64::new(0);
 const WAIT: u64 = if cfg!(test) { 0 } else { 10 };
-/// It was said in the log, and holds until one is made.
-static SAID: AtomicBool = AtomicBool::new(false);
+/// When the log may be told of it again (at the edge it comes and goes).
+static SAY: AtomicU64 = AtomicU64::new(0);
 
 fn seconds() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -135,10 +135,15 @@ fn is_full(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)
 }
 
-/// What the log is told, the first time.
+/// What the log is told, each ten minutes at most.
 fn later(e: &io::Error) -> Option<String> {
-    LATER.store(seconds() + WAIT, Ordering::Relaxed);
-    (!SAID.swap(true, Ordering::Relaxed)).then(|| format!("{STEP}: no room for them on the disk, reads go on as before and it is tried again: {e}"))
+    let now = seconds();
+    LATER.store(now + WAIT, Ordering::Relaxed);
+    let say = now >= SAY.load(Ordering::Relaxed);
+    if say {
+        SAY.store(now + 600, Ordering::Relaxed);
+    }
+    say.then(|| format!("{STEP}: no room for them on the disk, reads go on as before and it is tried again: {e}"))
 }
 
 // ---------- what a table knows of its companion ----------
@@ -377,18 +382,11 @@ impl Beside {
     /// may be worth it, or there is room then.)
     pub fn finish(self, dir: &Path, t: &Table) {
         match self.seal(dir, t) {
-            Ok(Some(s)) => made(dir, t, Some(s)),
+            Ok(Some(s)) => t.set_slim(Some(s), dir),
             Err(e) if is_full(&e) => later(&e).into_iter().for_each(|said| eprintln!("nadb-store: {said}")),
             _ => {}
         }
     }
-}
-
-fn made(dir: &Path, t: &Table, s: Option<Arc<Slim>>) {
-    if s.is_some() {
-        SAID.store(false, Ordering::Relaxed);
-    }
-    t.set_slim(s, dir);
 }
 
 /// Nothing of it is left, whole or not.
@@ -436,7 +434,7 @@ fn one(dir: &Path, t: &Arc<Table>, short: Shorten, pace: Pace, stop: &AtomicBool
         let _ = disk::remove_file(&dir.join(name(t.id)));
         return Ok(false);
     }
-    made(dir, t, slim);
+    t.set_slim(slim, dir);
     Ok(true)
 }
 

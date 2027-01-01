@@ -304,7 +304,12 @@ none of the columns left out in a file reads the companion of that file
   that also when the node is busy (waiting for a CPU counts as rest). 617 MB
   took about 25 s on 2 CPUs under full load; reads lost nothing that could be
   measured, small writes 6 to 10 %, about as much as two runs differ. The log
-  and `nadb_step_*` say how far it is; a disk that is nearly full stops it.
+  and `nadb_step_*` say how far it is.
+- **Never what fills the disk.** None is made unless two margins stay free
+  above `--min-free-mb`; with less than one margin all are deleted, before a
+  write is refused (looked at each second). A margin is a fiftieth of the
+  disk, at least 1 GiB and at most 16. For want of room nothing is noted: it
+  is tried again, and the log has a line.
 - **Never needed.** It ends with the footer of its table and a checksum: one
   that is missing, cut off or another table's is as none. A block of it that
   cannot be read is made again from the table while reading, with a line in
