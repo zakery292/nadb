@@ -594,116 +594,19 @@ impl View {
         self.scan_page(start, end, limit, usize::MAX).0
     }
 
-    /// `scan_page` of a few rows (what an index gives for one value, the
-    /// first of a long range): read where they lie, without a merge of
-    /// everything. None: too much to look at, or there are large values: it
-    /// would hold the blocks of every place until the last one is read (`wide`).
-    fn short(&self, start: &[u8], end: &[u8], limit: usize, bytes: usize, wide: &mut bool) -> Option<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
-        // (A block is held once, not by each of its records: the counts of
-        // blocks that all readers use are what the cores wait for.)
-        #[derive(Clone, Copy)]
-        enum At<'a> {
-            Mem(&'a Rec),
-            Table(usize, usize),
-        }
-        if start >= end || limit == 0 {
-            return None;
-        }
-        // Records looked at in each memtable, table and level.
-        let few = limit.saturating_mul(2).saturating_add(16).min(128);
-        let mut found: Vec<At> = Vec::new();
-        let mut blocks: Vec<cache::Block> = Vec::new();
-        // What is below this key has been seen in all of them.
-        let mut known: Option<Vec<u8>> = None;
-        let mut places = 0;
-        // Is this record to be the last of its place?
-        let mut last = |n: &mut usize, key: &[u8]| {
-            *n += 1;
-            if *n == few && known.as_deref().is_none_or(|k| key < k) {
-                known = Some(key.to_vec());
-            }
-            *n == few
-        };
-        for m in &self.mems {
-            let mut n = 0;
-            m.walk(start, |r| {
-                let go = r.key.as_slice() < end && !last(&mut n, &r.key);
-                if go {
-                    found.push(At::Mem(r));
-                }
-                go
-            });
-            places += usize::from(n > 0);
-        }
-        for run in self.l0.iter().map(std::slice::from_ref).chain(self.levels.iter().map(|l| &l[..])) {
-            let mut n = 0;
-            for t in &run[run.partition_point(|t| t.last_key.as_slice() < start)..] {
-                if t.first_key.as_slice() >= end {
-                    break;
-                }
-                let on = t.walk(start, &mut |b, i| {
-                    let k = b.key(i).0;
-                    let go = k < end && !last(&mut n, k);
-                    if go {
-                        if !blocks.last().is_some_and(|l| Arc::ptr_eq(l, b)) {
-                            blocks.push(b.clone());
-                        }
-                        found.push(At::Table(blocks.len() - 1, i));
-                    }
-                    go
-                });
-                *wide = on.is_none();
-                if !on? {
-                    break;
-                }
-            }
-            places += usize::from(n > 0);
-        }
-        let mut found: Vec<(&[u8], Version, At)> = found
-            .into_iter()
-            .map(|a| match a {
-                At::Mem(r) => (r.key.as_slice(), r.ver, a),
-                At::Table(b, i) => (blocks[b].key(i).0, blocks[b].key(i).1, a),
-            })
-            .collect();
-        if places > 1 {
-            found.sort_by(|a, b| table::order(a.0, a.1, b.0, b.1));
-        }
-        let (mut page, mut held, mut decided) = (Vec::new(), 0, None);
-        for (i, &(key, ver, at)) in found.iter().enumerate() {
-            if known.as_ref().is_some_and(|k| key >= k.as_slice()) {
-                break;
-            }
-            if ver > self.at || decided.is_some_and(|d: usize| found[d].0 == key) {
-                continue;
-            }
-            decided = Some(i);
-            let val = match at {
-                At::Mem(r) => {
-                    cpu::bytes(r.val.as_ref().map_or(0, |v| v.len()));
-                    r.val.as_deref()
-                }
-                At::Table(b, i) => blocks[b].val(i),
-            };
-            if let Some(v) = val {
-                held += key.len() + v.len();
-                page.push((key.to_vec(), v.to_vec()));
-                if page.len() >= limit || held >= bytes {
-                    return Some((page, true));
-                }
-            }
-        }
-        known.is_none().then_some((page, false))
-    }
-
     /// `scan` that also stops once the rows hold `bytes`; and may there be
     /// more?
     pub fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, bytes: usize) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
         let mut wide = false;
-        if let Some((page, more)) = self.short(start, end, limit, bytes, &mut wide) {
+        if let Some((page, more)) = short(self.mems.iter(), &self.l0, &self.levels, self.at, start, end, limit, bytes, &mut wide) {
             cpu::rows(page.len() + 1);
             return (page, more);
         }
+        self.long(start, end, limit, bytes, wide)
+    }
+
+    /// `scan_page` of what `short` gave up.
+    fn long(&self, start: &[u8], end: &[u8], limit: usize, bytes: usize, wide: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
         let (mut page, mut held) = (Vec::new(), 0);
         let mut full = |page: &[_], k: &[u8], v: &[u8]| {
             held += k.len() + v.len();
@@ -1169,6 +1072,109 @@ impl View {
     }
 }
 
+/// `View::scan_page` of a few rows (what an index gives for one value, the
+/// first of a long range): read where they lie, without a merge of
+/// everything. None: too much to look at, or there are large values: it
+/// would hold the blocks of every place until the last one is read (`wide`).
+#[allow(clippy::too_many_arguments)]
+fn short<'m>(mems: impl Iterator<Item = &'m Mem>, l0: &[Arc<Table>], levels: &[Vec<Arc<Table>>], now: Version, start: &[u8], end: &[u8], limit: usize, bytes: usize, wide: &mut bool) -> Option<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
+    // (A block is held once, not by each of its records: the counts of
+    // blocks that all readers use are what the cores wait for.)
+    #[derive(Clone, Copy)]
+    enum At<'a> {
+        Mem(&'a Rec),
+        Table(usize, usize),
+    }
+    if start >= end || limit == 0 {
+        return None;
+    }
+    // Records looked at in each memtable, table and level.
+    let few = limit.saturating_mul(2).saturating_add(16).min(128);
+    let mut found: Vec<At> = Vec::new();
+    let mut blocks: Vec<cache::Block> = Vec::new();
+    // What is below this key has been seen in all of them.
+    let mut known: Option<Vec<u8>> = None;
+    let mut places = 0;
+    // Is this record to be the last of its place?
+    let mut last = |n: &mut usize, key: &[u8]| {
+        *n += 1;
+        if *n == few && known.as_deref().is_none_or(|k| key < k) {
+            known = Some(key.to_vec());
+        }
+        *n == few
+    };
+    for m in mems {
+        let mut n = 0;
+        m.walk(start, |r| {
+            let go = r.key.as_slice() < end && !last(&mut n, &r.key);
+            if go {
+                found.push(At::Mem(r));
+            }
+            go
+        });
+        places += usize::from(n > 0);
+    }
+    for run in l0.iter().map(std::slice::from_ref).chain(levels.iter().map(|l| &l[..])) {
+        let mut n = 0;
+        for t in &run[run.partition_point(|t| t.last_key.as_slice() < start)..] {
+            if t.first_key.as_slice() >= end {
+                break;
+            }
+            let on = t.walk(start, &mut |b, i| {
+                let k = b.key(i).0;
+                let go = k < end && !last(&mut n, k);
+                if go {
+                    if !blocks.last().is_some_and(|l| Arc::ptr_eq(l, b)) {
+                        blocks.push(b.clone());
+                    }
+                    found.push(At::Table(blocks.len() - 1, i));
+                }
+                go
+            });
+            *wide = on.is_none();
+            if !on? {
+                break;
+            }
+        }
+        places += usize::from(n > 0);
+    }
+    let mut found: Vec<(&[u8], Version, At)> = found
+        .into_iter()
+        .map(|a| match a {
+            At::Mem(r) => (r.key.as_slice(), r.ver, a),
+            At::Table(b, i) => (blocks[b].key(i).0, blocks[b].key(i).1, a),
+        })
+        .collect();
+    if places > 1 {
+        found.sort_by(|a, b| table::order(a.0, a.1, b.0, b.1));
+    }
+    let (mut page, mut held, mut decided) = (Vec::new(), 0, None);
+    for (i, &(key, ver, at)) in found.iter().enumerate() {
+        if known.as_ref().is_some_and(|k| key >= k.as_slice()) {
+            break;
+        }
+        if ver > now || decided.is_some_and(|d: usize| found[d].0 == key) {
+            continue;
+        }
+        decided = Some(i);
+        let val = match at {
+            At::Mem(r) => {
+                cpu::bytes(r.val.as_ref().map_or(0, |v| v.len()));
+                r.val.as_deref()
+            }
+            At::Table(b, i) => blocks[b].val(i),
+        };
+        if let Some(v) = val {
+            held += key.len() + v.len();
+            page.push((key.to_vec(), v.to_vec()));
+            if page.len() >= limit || held >= bytes {
+                return Some((page, true));
+            }
+        }
+    }
+    known.is_none().then_some((page, false))
+}
+
 fn read_merge<'a>(mems: impl Iterator<Item = &'a Mem>, l0: &[Arc<Table>], levels: &[Vec<Arc<Table>>], start: &[u8], at: Version) -> Merge<'static> {
     let mut srcs = Vec::new();
     for m in mems {
@@ -1339,6 +1345,46 @@ mod scan_tests {
             assert_eq!(v.get(b"b").map(|v| v.len()), Some(6 << 20));
             assert!(v.get(b"c").is_some());
         }
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What the store reads in place is what a view and a merge of all read:
+    /// at every version, over memtables, level 0 and a level below.
+    #[test]
+    fn a_read_in_place_gives_what_a_view_gives() {
+        let dir = std::env::temp_dir().join(format!("nadb-in-place-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = Store::open(&dir, Options::default()).unwrap();
+        s.pin(0).unwrap();
+        let mut x = 7u64;
+        let mut roll = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        for ver in 1..=400 {
+            for _ in 0..5 {
+                let n = roll(300);
+                s.write(format!("k{n:03}").into_bytes(), ver, (roll(4) > 0).then(|| vec![ver as u8; 9]));
+            }
+            s.set_applied(ver);
+            if ver % 90 == 0 {
+                s.force_flush = true;
+                s.schedule();
+                s.run_jobs_now().unwrap();
+            }
+        }
+        assert!(s.stats().tables > 0 && !s.mem.is_empty());
+        for _ in 0..4000 {
+            let (from, n, at, limit) = (roll(300), roll(40), roll(401), [1, 2, 7, usize::MAX][roll(4) as usize]);
+            let (lo, hi) = (format!("k{from:03}").into_bytes(), format!("k{:03}", from + n).into_bytes());
+            let whole: Vec<_> = s.scan(&lo, Some(&hi), at, limit).unwrap().into_iter().map(|(k, _, v)| (k, v)).collect();
+            assert_eq!(s.rows(&lo, &hi, at, limit).unwrap(), whole);
+            assert_eq!(s.scan_page(&lo, &hi, at, limit, usize::MAX).unwrap(), s.view(at).unwrap().scan_page(&lo, &hi, limit, usize::MAX));
+            assert_eq!(s.scan_page(&lo, &hi, at, limit, usize::MAX).unwrap().0, whole);
+            assert_eq!(s.get(&lo, at).unwrap().map(|x| x.1), s.view(at).unwrap().get(&lo));
+        }
+        assert!(s.scan_page(b"a", b"z", 401, 1, 9).is_err());
         drop(s);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2296,6 +2342,35 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// `View::scan_page` of the state at `at`. A few rows are read where
+    /// they lie: a view for each holds and lets go every table file.
+    pub fn scan_page(&self, start: &[u8], end: &[u8], at: Version, limit: usize, bytes: usize) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool), TooOld> {
+        if at < self.horizon || at > self.applied {
+            return Err(TooOld { horizon: self.horizon });
+        }
+        let mut wide = false;
+        if let Some((page, more)) = self.short(start, end, at, limit, bytes, &mut wide) {
+            cpu::rows(page.len() + 1);
+            return Ok((page, more));
+        }
+        Ok(self.view(at)?.long(start, end, limit, bytes, wide))
+    }
+
+    /// `scan` without the versions, a few rows likewise.
+    pub fn rows(&self, start: &[u8], end: &[u8], at: Version, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>, TooOld> {
+        if at < self.horizon {
+            return Err(TooOld { horizon: self.horizon });
+        }
+        if let Some((page, _)) = self.short(start, end, at, limit, usize::MAX, &mut false) {
+            return Ok(page);
+        }
+        Ok(self.scan(start, Some(end), at, limit)?.into_iter().map(|(k, _, v)| (k, v)).collect())
+    }
+
+    fn short(&self, start: &[u8], end: &[u8], at: Version, limit: usize, bytes: usize, wide: &mut bool) -> Option<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
+        short(std::iter::once(&self.mem).chain(&self.imm), &self.l0, &self.levels, at, start, end, limit, bytes, wide)
     }
 
     /// A frozen copy of the state at `at` that another thread can read while

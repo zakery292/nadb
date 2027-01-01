@@ -5346,13 +5346,16 @@ impl Reader for StoreReader<'_> {
         self.store.get(key, self.at).ok().flatten().map(|(_, v)| v)
     }
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let found: Vec<_> = self.store.scan(start, Some(end), self.at, limit).unwrap_or_default().into_iter().map(|(k, _, v)| (k, v)).collect();
+        let found = self.store.rows(start, end, self.at, limit).unwrap_or_default();
         // (A view counts what it reads; this did not, and a trigger's body
         // read a whole table on the loop.)
         nadb_store::cpu::rows(found.len() + 1);
         found
     }
     fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        if !back {
+            return self.store.scan_page(start, end, self.at, limit, nadb_sql::catalog::PAGE_BYTES).unwrap_or_default();
+        }
         self.store.view(self.at).map(|v| ViewReader::new(v).scan_page(start, end, limit, back)).unwrap_or_default()
     }
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {

@@ -251,7 +251,7 @@ impl Mem {
             let last = mem.back(&end).next()?;
             end.clone_from(&last.key);
             if last.ver <= at {
-                return mem.get(&end, at);
+                return mem.get(&end, at).cloned();
             }
         })
     }
@@ -284,8 +284,14 @@ impl Mem {
     }
 
     /// The newest record of `key` at or below version `at`.
-    pub fn get(&self, key: &[u8], at: Version) -> Option<Arc<Rec>> {
-        self.seek(key, at).next().filter(|r| r.key == key)
+    pub fn get(&self, key: &[u8], at: Version) -> Option<&Arc<Rec>> {
+        let (n, c, i) = self.place(key, at);
+        let node = self.nodes.get(n)?;
+        // (Past the end of its chunk it is the first of the next one.)
+        let next = || node.get(c + 1).or_else(|| self.nodes.get(n + 1)?.first())?.first();
+        let r = node[c].get(i).or_else(next).filter(|r| r.key == key)?;
+        crate::cpu::bytes(r.val.as_ref().map_or(0, |v| v.len()));
+        Some(r)
     }
 }
 
