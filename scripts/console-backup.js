@@ -159,6 +159,13 @@ async function pictures(i, code) {
     await page.keyboard.press('Escape');
     await page.getByRole('dialog').waitFor({state:'hidden'});
     console.log('Keyboard approval and cancel, wide and narrow list without links');
+    // A change of Peacekeeper: the page says it, and looks again by itself.
+    await page.route('**/api/backup', r => r.fulfill({status:503,contentType:'application/json',
+      body:JSON.stringify({ok:false,error:'unavailable',detail:'No answer from the Peacekeeper.'})}), {times:1});
+    await box.getByRole('button',{name:'Refresh'}).click();
+    await box.getByText('No answer from the Peacekeeper.').waitFor();
+    await box.locator('tbody tr').first().waitFor();
+    console.log('The page recovered from a change of Peacekeeper without a click');
   } finally { await browser.close(); }
 }
 test().catch(e => { console.error(e.message, e.stack.split('\n').find(x => x.includes('at test'))); process.exitCode=1; })
