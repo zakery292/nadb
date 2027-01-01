@@ -19,7 +19,8 @@
 
 use crate::quick::Line;
 use nadb_sql::catalog::Catalog;
-use std::sync::atomic::AtomicUsize;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::{Acquire, Release}};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,7 @@ pub struct Ready {
 }
 
 pub struct Shelf {
+    turns: Turns,
     ready: Mutex<Option<Arc<Ready>>>,
     /// The line of reads, for a place among those that run.
     pub line: Arc<Line>,
@@ -50,7 +52,17 @@ pub struct Shelf {
 
 impl Shelf {
     pub fn new(line: Arc<Line>, querying: Arc<AtomicUsize>) -> Shelf {
-        Shelf { ready: Mutex::new(None), line, querying }
+        // Allow a successor to wake while a connection finishes its reply.
+        // CPU quotas round down, including a share between one and two CPUs.
+        // The line's existing limit still applies to the reads themselves.
+        let n = 2 * std::thread::available_parallelism().map_or(2, usize::from).max(2);
+        Shelf { turns: Turns::new(n), ready: Mutex::new(None), line, querying }
+    }
+
+    pub fn turn(&self, due: Option<Instant>) -> Option<Turn<'_>> {
+        let limit = crate::quick::TIME;
+        let wait = due.map_or(limit, |t| t.saturating_duration_since(Instant::now()).min(limit));
+        self.turns.enter(wait)
     }
 
     pub fn take(&self) -> Option<Arc<Ready>> {
@@ -75,5 +87,104 @@ impl Shelf {
     pub fn clear(&self) {
         let old = self.ready.lock().unwrap_or_else(|p| p.into_inner()).take();
         drop(old);
+    }
+}
+
+/// Let connections wait their turn before they take a view. Otherwise a
+/// hundred runnable connection threads compete with the loop and the
+/// workers it just woke. This queue is only for the connection shortcut.
+/// The loop and the regular worker pool never wait here.
+struct Queue {
+    free: usize,
+    waiting: VecDeque<Arc<Waiter>>,
+}
+
+struct Turns(Mutex<Queue>);
+
+struct Waiter {
+    ready: AtomicBool,
+    thread: std::thread::Thread,
+}
+
+pub struct Turn<'a>(&'a Mutex<Queue>);
+
+impl Turns {
+    fn new(free: usize) -> Self {
+        Self(Mutex::new(Queue { free, waiting: VecDeque::new() }))
+    }
+
+    fn enter(&self, limit: Duration) -> Option<Turn<'_>> {
+        let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if q.free != 0 {
+            q.free -= 1;
+            return Some(Turn(&self.0));
+        }
+        let mine = Arc::new(Waiter { ready: AtomicBool::new(false), thread: std::thread::current() });
+        q.waiting.push_back(mine.clone());
+        drop(q);
+        // A hand-off lets the next connection go straight to work without
+        // competing for the queue lock a second time. A wake can be spurious.
+        let start = Instant::now();
+        while !mine.ready.load(Acquire) {
+            let left = limit.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
+                if !mine.ready.load(Acquire) {
+                    q.waiting.retain(|w| !Arc::ptr_eq(w, &mine));
+                    return None;
+                }
+                break;
+            }
+            std::thread::park_timeout(left);
+        }
+        Some(Turn(&self.0))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(next) = q.waiting.pop_front() {
+            // Set ready under the same lock as timeout and removal. Nobody
+            // else can claim the place, even if the recipient wakes late.
+            next.ready.store(true, Release);
+            drop(q);
+            next.thread.unpark();
+        } else {
+            q.free += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_connections_take_turns_and_a_timeout_leaves_no_hole() {
+        let turns = Turns::new(1);
+        let first = turns.enter(Duration::ZERO).unwrap();
+        let limit = Duration::from_secs(10);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for id in 1..=2 {
+                let (tx, turns) = (tx.clone(), &turns);
+                scope.spawn(move || {
+                    let _turn = turns.enter(limit).unwrap();
+                    tx.send(id).unwrap();
+                });
+                let end = Instant::now() + limit;
+                while turns.0.lock().unwrap().waiting.len() != id {
+                    assert!(Instant::now() < end);
+                    std::thread::yield_now();
+                }
+                assert!(turns.enter(Duration::ZERO).is_none());
+            }
+            drop(first);
+            assert_eq!(rx.recv_timeout(limit).unwrap(), 1);
+            assert_eq!(rx.recv_timeout(limit).unwrap(), 2);
+        });
+        let _last = turns.enter(Duration::ZERO).unwrap();
+        assert!(turns.enter(Duration::ZERO).is_none());
     }
 }

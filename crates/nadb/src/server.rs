@@ -3989,6 +3989,8 @@ impl Asker {
             return false;
         }
         let (shelf, asked) = (&self.home.shelf, Instant::now());
+        let due = opts.due.and_then(|d| opts.received.unwrap_or(asked).checked_add(d));
+        let Some(_turn) = shelf.turn(due) else { return false };
         // The state first, then the proof that this node still leads.
         let Some(r) = shelf.take() else { return false };
         if opts.moved(r.tables_at).is_some() || !self.home.keep.streams.leased(r.term) {
@@ -3996,7 +3998,6 @@ impl Asker {
         }
         let Some(inside) = shelf.line.enter(text) else { return false };
         let _slot = Slot::take(&shelf.querying);
-        let due = opts.due.and_then(|d| opts.received.unwrap_or(asked).checked_add(d));
         let stream = opts.stream.then(|| crate::stream::Control::alone(self.home.keep.streams.clone(), r.term, r.limit, due, opts.stop.clone()));
         let proven = Some((self.home.me as u64, r.term));
         let first = TryRead { stmt, opts, db, view: &r.view, cat: &r.cat, acl: &r.cat.acl, gen: r.gen, proven, asked, due, wall: wall_us(), seed: random_seed(), stream: stream.as_ref(), reply, plan: false };

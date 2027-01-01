@@ -24,7 +24,7 @@ pub const ROWS: usize = 1024;
 const BYTES: usize = 4 << 20;
 /// Longer than any CPU it needs for so many rows: with a slow disk it may
 /// wait for a few blocks.
-const TIME: Duration = Duration::from_millis(200);
+pub const TIME: Duration = Duration::from_millis(200);
 /// Of the time gone by, one part in so many may go to tries that came to
 /// nothing (CPU and waits for the disk): after one, there is none for so many
 /// times what it took.
