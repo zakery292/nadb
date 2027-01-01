@@ -929,6 +929,19 @@ impl Node {
             && self.peers.values().all(|p| p.features & FEATURE_HAND_OVER != 0)
     }
 
+    /// Why no data node could take over in a moment, as far as is known
+    /// before any write is held for a hand-over.
+    pub fn no_successor(&self, now: Micros) -> Option<&'static str> {
+        let mut heard = self.peers.iter().filter(|(id, p)| {
+            self.kind_of(**id) == NodeKind::Data && now.saturating_sub(p.last_heard) <= self.cfg.heartbeat * 4
+        }).peekable();
+        if heard.peek().is_none() {
+            return Some("no other data node has answered within the last heartbeats");
+        }
+        // (One that needs entries which are no longer in the log copies the state.)
+        heard.all(|(_, p)| p.next <= self.snap_index).then_some("the other data node is still copying the state")
+    }
+
     pub fn handing_over(&self) -> bool {
         self.transfer.is_some()
     }

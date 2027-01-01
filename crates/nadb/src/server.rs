@@ -799,7 +799,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 outs = node.step(now(), Input::Receive { from, msg })
             }
             Some(Ev::Wake) => {}
-            Some(Ev::HandOver(reply, caller)) => hand.start(&node, now(), reply, caller),
+            Some(Ev::HandOver(reply, caller)) => hand.start(&node, now(), !altering.is_empty(), reply, caller),
             Some(Ev::Flushed { seq }) => outs = node.step(now(), Input::FlushDone { seq }),
             Some(Ev::Store(done)) => {
                 // (Else it would keep files that are to go.)
@@ -2722,7 +2722,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 && sql_queue.is_empty() && sql_inflight.is_empty() && deferred.is_empty() && proving.is_empty()
                 && altering.is_empty() && store.applied() == node.last_index() && install.is_none();
             let quiet = querying.load(Ordering::SeqCst) == 0 && crate::stream::drained();
-            hand.advance(&mut node, now(), quiet, drained, &mut outs, &mut released);
+            hand.advance(&mut node, now(), !altering.is_empty(), quiet, drained, &mut outs, &mut released);
         }
         keep.leader_term.store(if node.is_leader() { node.term() } else { 0 }, Ordering::Release);
         confirming.release(store.applied(), node.is_leader(), &mut outs);

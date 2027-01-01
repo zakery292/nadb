@@ -562,3 +562,25 @@ fn stop_spends_no_round_trip_and_keeps_the_normal_fallback() {
     let outs = l.resign(t + 1);
     assert_eq!(outs.iter().filter(|o| matches!(o, Output::Send { msg: Message::Release { .. }, .. })).count(), 2);
 }
+
+/// A node that needs what the log no longer has copies the state first: no
+/// write is held to hand over to it.
+#[test]
+fn a_node_that_copies_the_state_is_no_successor() {
+    let (mut l, _, t) = hand_over_pair();
+    assert_eq!(l.no_successor(t), None);
+    assert!(l.no_successor(t + ET * 10).unwrap().contains("answered"));
+    let term = l.term();
+    drive(&mut l, t, Input::Receive { from: 1, msg: Message::AppendResp {
+        term, success: true, received: 1, flushed: 1, rejected: mark(ET), echo: Some(t),
+    } });
+    drive(&mut l, t, Input::Compact { upto: 1 });
+    assert_eq!(l.no_successor(t), None);
+    // It lost its files and has nothing.
+    drive(&mut l, t, Input::Rebuild { node: 1, start: 9 });
+    let (term, last) = (l.term(), l.last_index());
+    drive(&mut l, t, Input::Receive { from: 1, msg: Message::AppendResp {
+        term, success: false, received: 0, flushed: 0, rejected: last - 1, echo: None,
+    } });
+    assert!(l.no_successor(t).unwrap().contains("copying"), "{:?}", l.no_successor(t));
+}

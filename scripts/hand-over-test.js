@@ -117,10 +117,17 @@ async function check(head) {
     assert.equal(refused.error, 'hand_over');
     assert.match(refused.detail, /still leading/);
     assert.equal((await line(a, 'STATUS')).term, head.term);
+    // Known beforehand now: refused at once, and no write is held.
+    const t = now();
+    assert.match((await line(a, 'HANDOVER')).detail, /answered within the last heartbeats/);
+    assert(now() - t < 250, 'a refusal known beforehand took ' + (now() - t));
   } finally {
     nodes[b].kill('SIGCONT');
   }
   await settled();
+  // That attempt held a write for nothing: the next one has to wait.
+  assert.match((await line(a, 'HANDOVER')).detail, /held writes/);
+  await wait(5000);
   for (const level of ['fast', 'default', 'instant']) {
     assert.equal((await line(a, 'PUT ' + level + ' ' + level + ' kept')).ok, true);
   }

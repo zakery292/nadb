@@ -116,6 +116,13 @@ release.
    port on a surviving node can forward them to the new leader. Nothing
    of uncertain outcome is retried.
 
+What is known beforehand is refused before a write is held, at the command
+and again when the reads are done: an `ALTER TABLE` is running, no other data
+node has answered within four heartbeats, or all that did still copy the
+state. After an attempt that held writes and then failed, the command is
+refused for five seconds. A long statement that changes rows can still use up
+the 500 ms.
+
 Before release a timeout lets the node resume work if it still leads.
 It claims to be leading only under a current lease. **After release it
 cannot resume its old term.** If the command could not confirm who won,
