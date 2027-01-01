@@ -4372,6 +4372,8 @@ struct Plan {
 /// A condition on one column of the table being read.
 enum Cond {
     Eq(Vec<Value>),
+    /// `<=>` with a NULL: the entries that hold one.
+    Null,
     Range { lo: Option<(Value, bool)>, hi: Option<(Value, bool)> },
     /// Text keys that begin with these bytes.
     Begins(Vec<u8>),
@@ -4539,7 +4541,8 @@ fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sou
                     by_col.entry(col).or_default().push(Cond::Eq(vec![Value::Null]));
                 }
             }
-            Expr::Binary(op, a, b) if matches!(op.as_str(), "=" | "<" | "<=" | ">" | ">=") => {
+            Expr::Binary(op, a, b) if matches!(op.as_str(), "=" | "<=>" | "<" | "<=" | ">" | ">=") => {
+                let equal = matches!(op.as_str(), "=" | "<=>");
                 let (col, other, flip) = match (colof(a), colof(b)) {
                     (Some(c), _) if known(b) => (c, b, false),
                     (_, Some(c)) if known(a) => (c, a, true),
@@ -4547,16 +4550,25 @@ fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sou
                 };
                 // A key of the bytes serves only a comparison of the bytes
                 // (bin_col = 'a' COLLATE utf8mb4_0900_ai_ci matches 'A').
-                if !crate::eval::serves(&sources[si].def.columns[col].kind, &[a, b], op == "=", ctx) {
+                if !crate::eval::serves(&sources[si].def.columns[col].kind, &[a, b], equal, ctx) {
                     continue;
                 }
                 // (In a key a TIMESTAMP finds its own moment.)
-                let own = if op == "=" && !arm && sources[si].def.columns[col].stamp { crate::zone::sought(other, &look) } else { None };
+                let own = if equal && !arm && sources[si].def.columns[col].stamp { crate::zone::sought(other, &look) } else { None };
                 // (One that is there twice, found by what is no TIMESTAMP,
                 // is both; a range goes to the later: P286, P302.)
                 let twice = own.is_none() && sources[si].def.columns[col].stamp && crate::zone::named();
                 let Some(v) = own.or_else(|| val(other, ctx).map(|v| if twice { crate::zone::clock(v) } else { v })) else { continue };
                 let (later, end) = if twice { (crate::zone::later(&v), crate::zone::range_end(&v)) } else { (None, None) };
+                if v.is_null() && op == "<=>" {
+                    // (Of the row of a table before it: the NULLs may be most
+                    // of this one, for each such row. They are held once.)
+                    if si > 0 && refs(other, sources).is_some_and(|r| !r.is_empty()) {
+                        continue;
+                    }
+                    by_col.entry(col).or_default().push(Cond::Null);
+                    continue;
+                }
                 if v.is_null() {
                     // col = NULL / col < NULL is never true.
                     by_col.entry(col).or_default().push(Cond::Eq(Vec::new()));
@@ -4574,7 +4586,7 @@ fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sou
                     op.as_str()
                 };
                 let cond = match op {
-                    "=" => Cond::Eq(std::iter::once(v).chain(later).collect()),
+                    "=" | "<=>" => Cond::Eq(std::iter::once(v).chain(later).collect()),
                     "<" => Cond::Range { lo: None, hi: Some((end.unwrap_or(v), false)) },
                     "<=" => Cond::Range { lo: None, hi: Some((end.unwrap_or(v), true)) },
                     ">" => Cond::Range { lo: Some((v, false)), hi: None },
@@ -4658,7 +4670,11 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
         let mut fixed: Vec<usize> = Vec::new();
         for p in &parts {
             let kind = &t.columns[p.col].kind;
-            let Some(v) = by_col.get(&p.col).and_then(|cs| cs.iter().find_map(|c| if let Cond::Eq(v) = c { (v.len() == 1).then(|| &v[0]) } else { None })) else { break };
+            let Some(v) = by_col.get(&p.col).and_then(|cs| cs.iter().find_map(|c| match c {
+                Cond::Eq(v) if v.len() == 1 => Some(&v[0]),
+                Cond::Null => Some(&Value::Null),
+                _ => None,
+            })) else { break };
             if p.prefix.is_some() {
                 break;
             }
@@ -4849,6 +4865,8 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
         };
         let mut prefixes: Vec<Vec<u8>> = vec![base];
         let mut eqs = 0;
+        // (A unique key holds as many NULLs as there are.)
+        let mut nulls = false;
         let mut range: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = None;
         // The range only allows for trailing spaces: an equality, really.
         let mut spaces = false;
@@ -4866,6 +4884,12 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
             }
             if tk == TextKey::Never {
                 break;
+            }
+            if eq.is_none() && conds.is_some_and(|cs| cs.iter().any(|c| matches!(c, Cond::Null))) {
+                // One byte, whatever the type, its prefix and its spaces.
+                prefixes.iter_mut().for_each(|k| key_encode(k, &Value::Null, kind, None, p.desc));
+                (eqs, nulls) = (eqs + 1, true);
+                continue;
             }
             if tk == TextKey::Exact && (p.prefix.is_some() || eq.is_none()) {
                 break;
@@ -5014,7 +5038,7 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
         if eqs == 0 && range.is_none() {
             continue;
         }
-        let full_unique = unique && eqs == parts.len();
+        let full_unique = unique && eqs == parts.len() && !nulls;
         let mut ranges = Vec::new();
         for pre in &prefixes {
             match &range {
@@ -13265,6 +13289,65 @@ mod tests {
         // Join uses the inner table's index.
         let j = reads(&db, "SELECT p.title FROM users u JOIN posts p ON p.user_id = u.id WHERE u.id = 1");
         assert!(j < 10, "join through ku ({})", j);
+    }
+
+    /// `<=>` reads the keys that `=` reads, and with a NULL those that hold
+    /// one: the rows of a full read, in every type, either way round, in
+    /// SELECT, UPDATE, DELETE and a join.
+    #[test]
+    fn null_safe_equal_reads_by_a_key() {
+        let db = Mem::default();
+        let cols = "id INT PRIMARY KEY, i INT, u BIGINT UNSIGNED, n DECIMAL(8,2), f DOUBLE, t VARCHAR(20), b VARCHAR(20) COLLATE utf8mb4_bin, d DATE, a DATETIME, h TIME, y YEAR, x VARBINARY(8), e ENUM('p','q'), q INT, z INT DEFAULT 0";
+        let keys = "KEY (i), KEY (u DESC), KEY (n), KEY (f), KEY (t), KEY (b), KEY (d), KEY (a DESC), KEY (h), KEY (y), KEY (x), KEY (e), UNIQUE KEY two (q, i), KEY three (i, t(2), d), KEY ((LOWER(t)))";
+        run(&db, &format!("CREATE TABLE k ({cols}, {keys})")).unwrap();
+        run(&db, &format!("CREATE TABLE p ({cols})")).unwrap();
+        for t in ["k", "p"] {
+            let rows: Vec<String> = (1..=600).map(|r| {
+                let or = |v: String, m: i32| if r % m == 0 { "NULL".into() } else { v };
+                let day = 1 + r % 28;
+                let month = 1 + r % 12;
+                format!("({r}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 0)", or((r % 50).to_string(), 51), or((r % 60).to_string(), 61), or(format!("{}.5", r % 70), 71), or(format!("{}.25", r % 40), 41),
+                    or(format!("'{}{}'", ["a", "A", "b"][r as usize % 3], r % 45), 47), or(format!("'{}{}'", ["a", "A"][r as usize % 2], r % 45), 53), or(format!("'2024-{month:02}-{day:02}'"), 59), or(format!("'2024-{month:02}-{day:02} 10:00:00'"), 61),
+                    or(format!("'10:{:02}:00'", r % 60), 67), or((1990 + r % 40).to_string(), 43), or(format!("'x{}'", r % 50), 57), or("'p'".into(), 37), or(r.to_string(), 29))
+            }).collect();
+            run(&db, &format!("INSERT INTO {t} VALUES {}", rows.join(", "))).unwrap();
+        }
+        let conds = [
+            ("id <=> 7", 3), ("7 <=> id", 3), ("i <=> 7", 60), ("'7' <=> i", 60), ("i <=> NULL", 60), ("NULL <=> i", 60), ("u <=> 7", 60), ("u <=> NULL", 60), ("n <=> 7.5", 60), ("n <=> NULL", 60), ("f <=> 7.25", 60), ("f <=> NULL", 60),
+            ("t <=> 'A7'", 60), ("t <=> NULL", 60), ("b <=> 'a7'", 60), ("b <=> NULL", 60), ("d <=> '2024-03-15'", 60), ("d <=> NULL", 60), ("a <=> '2024-03-15 10:00:00'", 60), ("a <=> NULL", 60), ("h <=> '10:07:00'", 60), ("h <=> NULL", 60),
+            ("y <=> 1995", 60), ("y <=> NULL", 60), ("x <=> 'x7'", 60), ("x <=> NULL", 60), ("e <=> NULL", 60), ("q <=> 7 AND i <=> 7", 3), ("q <=> NULL AND i <=> 8", 10), ("q <=> NULL AND i <=> NULL", 10), ("q <=> NULL", 60), ("(q, i) <=> (7, 7)", 3), ("(q, i) <=> (NULL, 8)", 10),
+            ("i <=> 7 AND t <=> NULL AND d <=> NULL", 60), ("i <=> NULL AND t <=> 'a6' AND d > '2024-01-01'", 60), ("id <=> NULL", 3), ("i <=> 7 OR u <=> NULL", 90),
+            // (Not by a key; the keys of an expression are not trusted here.)
+            ("LOWER(t) <=> 'a7'", 9999), ("LOWER(t) <=> NULL", 9999),
+            ("i <=> 7.5", 9999), ("NOT (i <=> 7)", 9999), ("NOT (i <=> NULL)", 9999), ("i <=> u", 9999), ("t <=> 7", 9999), ("t COLLATE utf8mb4_bin <=> 'A7'", 9999), ("b COLLATE utf8mb4_0900_ai_ci <=> 'A7'", 9999), ("e <=> 'q'", 9999), ("(i <=> NULL) = 0", 9999),
+            ("i <=> NULL AND i = 7", 60), ("i <=> NULL AND i > 7", 60),
+        ];
+        for (c, most) in conds {
+            for end in ["ORDER BY id", "ORDER BY t, id DESC LIMIT 4", "ORDER BY i DESC, id LIMIT 3"] {
+                let ask = |t: &str| q(&db, &format!("SELECT * FROM {t} WHERE {c} {end}"));
+                assert_eq!(ask("k"), ask("p"), "{c} {end}");
+            }
+            let n = reads(&db, &format!("SELECT z FROM k WHERE {c}"));
+            assert!(n <= most, "{c}: {n} reads");
+            let ask = |t: &str| q(&db, &format!("SELECT i, MAX(u), MIN(t) FROM {t} WHERE {c} GROUP BY i ORDER BY i"));
+            assert_eq!(ask("k"), ask("p"), "{c} GROUP BY");
+            // (A text that is no number refuses a write, in both.)
+            let write = |t: &str| ["z = z + 1", "z = z + 10"].map(|set| run(&db, &format!("UPDATE {t} SET {set} WHERE {c} {}", if set.ends_with("10") { "ORDER BY ABS(CAST(u AS SIGNED) - 9), id DESC LIMIT 2" } else { "" })).err());
+            assert_eq!(write("k"), write("p"), "UPDATE {c}");
+            assert_eq!(q(&db, "SELECT * FROM k ORDER BY id"), q(&db, "SELECT * FROM p ORDER BY id"), "UPDATE {c}");
+        }
+        // Joined, where a NULL of the one finds the NULLs of the other. A
+        // LEFT JOINed table is not narrowed by what WHERE asks of it.
+        for from in ["{} l JOIN {} r ON r.q <=> l.n - 0.5", "{} l LEFT JOIN {} r ON r.q <=> l.u AND r.i <=> l.i", "{} l LEFT JOIN {} r ON r.q = l.id WHERE r.q <=> NULL AND l.i < 9", "{} l LEFT JOIN {} r ON r.id = l.id + 300 AND r.i <=> 7 WHERE r.i <=> NULL", "{} l LEFT JOIN ({} r JOIN p s ON s.id <=> r.id) ON r.t <=> l.t AND r.q <=> l.q"] {
+            let ask = |t: &str| q(&db, &format!("SELECT l.id, r.id FROM {} ORDER BY 1, 2", from.replace("{}", t)));
+            assert_eq!(ask("k"), ask("p"), "{from}");
+        }
+        for c in ["q <=> NULL AND i <=> 8", "t <=> 'a7'", "i <=> NULL"] {
+            for t in ["k", "p"] {
+                run(&db, &format!("DELETE FROM {t} WHERE {c} ORDER BY ABS(CAST(u AS SIGNED) - 9), id LIMIT 3")).unwrap();
+            }
+            assert_eq!(q(&db, "SELECT * FROM k ORDER BY id"), q(&db, "SELECT * FROM p ORDER BY id"), "DELETE {c}");
+        }
     }
 
     /// One known end is enough to rule a value out, NOT or not, tested on the

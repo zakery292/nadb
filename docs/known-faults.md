@@ -245,6 +245,12 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **`CREATE TRIGGER` was refused.** Triggers run now, and `nadb restore` makes those of a dump
   ([docs/14](14-triggers.md)).
 
+- **`column <=> value` in a WHERE or ON read the whole table, even the primary key.** The answers were right, but an UPDATE with such a condition beside
+  others read every row, and locked it. Now it reads the keys that `=` reads, also several parts of one, either way round, in a row
+  `(a, b) <=> (1, 2)` and in a join; with a NULL, the entries that hold one ([doc 08](08-sql-and-restore.md)). In older versions write `=` where the
+  value is known not to be NULL. Still read whole: `IS NULL` with no other key, and a
+  joined table for the rows before it whose value is NULL.
+
 ## Fixed in 0.1.4
 
 Version 0.1.3 and older have these faults, unless it says otherwise.
