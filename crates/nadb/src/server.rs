@@ -441,7 +441,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut write_seq = 0u64;
     // Row counts run on their own threads over a frozen view (exact, at one version).
     let counting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut loader = catalog::Loader::new(&shared_catalog, &queries.1);
+    let mut loader = catalog::Loader::new(&shared_catalog);
     let mut prefetch = true;
     let mut catalog: Option<Catalog> = None;
     let mut install: Option<Install> = None;
@@ -842,7 +842,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     // (With the accounts of now: a change to them alone leaves
                     // the catalog in place, and the old rights were published
                     // as the new ones, until the next change.)
-                    if loader.ready(&mut catalog, &mut accounts_changed, &store, terms.last).unwrap_or_else(|e| die(&format!("catalog: {}", e))) {
+                    if loader.required(&mut catalog, &mut accounts_changed, &store, terms.last).unwrap_or_else(|e| die(&format!("catalog: {}", e))) {
                         publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
                     }
                 }
@@ -1329,7 +1329,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             // Leave reads queued and the write gate closed until the
             // catalog of the applied state is ready, including its rights.
             let applied = store.applied() >= acked && !overlay.touches_catalog()
-                && loader.ready(&mut catalog, &mut accounts_changed, &store, terms.last).unwrap_or_else(|e| die(&format!("catalog: {}", e)));
+                && loader.required(&mut catalog, &mut accounts_changed, &store, terms.last).unwrap_or_else(|e| die(&format!("catalog: {}", e)));
             if applied {
                 publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
                 if !looked_for_spaces {

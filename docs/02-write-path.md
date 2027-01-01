@@ -46,12 +46,18 @@ Peacekeeper to that confirmation the median went from 2.642 s to
 2.048 s. Election time varies. The regression test counts blocks on
 each thread.
 
-A follower that has caught up prepares its catalog on a query thread.
+A follower that has caught up prepares its catalog on a dedicated thread.
 At most one such job per node reads table definitions, views, triggers,
 accounts and rule marks from a frozen view at the applied index. The
-main loop can still handle votes, heartbeats and log entries. If that
-read fails, the follower stops preparing ahead. A node that needs the
-catalog asks again and treats a failure as it did before.
+main loop can still handle votes, heartbeats and log entries. A long
+SELECT cannot keep the job waiting in either query queue. This also
+matters after DDL or GRANT, when SQL needs the new catalog.
+
+If a job fails or panics, or the thread cannot start, a follower stops
+preparing ahead. When SQL needs the catalog, the main loop falls back
+to the original synchronous read at its current applied index and term.
+This can delay the loop on a cold disk. A failure of that read has the
+same consequences as before.
 
 Only the loop can use the result. It checks the catalog generation it
 gave the job. Applying a change to the schema, accounts or marks, or

@@ -244,7 +244,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 - **A newly elected Peacekeeper could spend seconds reading the catalog
   on its main loop.** One turn took 7.9 s on a cold disk during an upgrade.
-  A follower now prepares the catalog on a query thread. If it is still
+  Long user SELECTs could also delay every statement after DDL or GRANT
+  when both workers for short queries were busy.
+  A follower now prepares the catalog on a dedicated thread. If it is still
   missing or has changed, SQL waits while the loop goes on (doc 02).
 
 - **A node killed while it wrote a large change could take minutes to start.** It looked for good log records behind the torn one and

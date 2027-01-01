@@ -2,15 +2,48 @@
 //! following, so the first statement need not wait for a cold disk.
 use super::*;
 
+type Job = Box<dyn FnOnce() + Send>;
+
 pub(super) struct Loader<'a> {
     shared: &'a SharedCatalog,
-    pool: &'a Line,
+    jobs: SyncSender<Job>,
     pending: Option<(u64, Receiver<Result<Catalog, String>>)>,
 }
 
 impl<'a> Loader<'a> {
-    pub(super) fn new(shared: &'a SharedCatalog, pool: &'a Line) -> Self {
-        Self { shared, pool, pending: None }
+    fn channel(shared: &'a SharedCatalog) -> (Self, Receiver<Job>) {
+        let (jobs, rx) = mpsc::sync_channel(1);
+        (Self { shared, jobs, pending: None }, rx)
+    }
+
+    pub(super) fn new(shared: &'a SharedCatalog) -> Self {
+        // SQL waits for this job after a change of schema or grants.
+        // Neither query queue may stand between it and the disk.
+        let (loader, rx) = Self::channel(shared);
+        let started = thread::Builder::new().name("catalog".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                // Unwinding drops the reply sender. The loop sees the
+                // disconnect and can load the catalog itself.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            }
+        });
+        if let Err(e) = started {
+            no_thread("catalog", &e);
+        }
+        loader
+    }
+
+    // Only a caller that needs the catalog falls back. A follower doing
+    // speculative work can instead stop prefetching. Use the state and
+    // term of this turn, never those of the failed job.
+    pub(super) fn required(&mut self, catalog: &mut Option<Catalog>, accounts: &mut bool, store: &Store, term: Option<Term>) -> Result<bool, String> {
+        match self.ready(catalog, accounts, store, term) {
+            Ok(done) => Ok(done),
+            Err(_) => {
+                renew(catalog, accounts, &StoreReader { store, at: store.applied() }, term)?;
+                Ok(true)
+            }
+        }
     }
 
     /// Only the loop installs a result. An ordinary row write may advance
@@ -36,14 +69,14 @@ impl<'a> Loader<'a> {
             }
         }
 
-        let view = store.view(store.applied()).expect("the applied view");
+        let view = store.view(store.applied()).map_err(|_| "cannot take a catalog view")?;
         let (mut cat, mut changed) = (catalog.clone(), *accounts);
         let (tx, rx) = mpsc::channel();
-        self.pending = Some((current, rx));
-        self.pool.put(Box::new(move || {
+        self.jobs.try_send(Box::new(move || {
             let result = renew(&mut cat, &mut changed, &ViewReader::new(view), term);
             let _ = tx.send(result.map(|()| cat.unwrap()));
-        }));
+        })).map_err(|_| "catalog worker unavailable")?;
+        self.pending = Some((current, rx));
         Ok(false)
     }
 }
@@ -71,8 +104,7 @@ mod tests {
         drop(store);
 
         let shared = SharedCatalog::default();
-        let pool = Line::default();
-        let mut loader = Loader::new(&shared, &pool);
+        let (mut loader, jobs) = Loader::channel(&shared);
         let (mut cat, mut accounts) = (None::<Catalog>, false);
         let local = Arc::new(cpu::Tally::default());
         let worker = Arc::new(cpu::Tally::default());
@@ -88,9 +120,10 @@ mod tests {
             let mut ready = || loader.ready(&mut cat, &mut accounts, &store, Some(term)).unwrap();
             let before = worker.read.load(Ordering::Relaxed);
             if !ready() {
+                let job = jobs.try_recv().unwrap();
                 thread::scope(|s| s.spawn(|| {
                     let _count = cpu::tally_by(Some(worker.clone()));
-                    pool.next()();
+                    job();
                 }).join().unwrap());
                 assert!(ready());
             }
@@ -108,8 +141,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nadb-catalog-change-{}", std::process::id()));
         let mut store = Store::open(&dir, Options::default()).unwrap();
         let shared = SharedCatalog::default();
-        let pool = Line::default();
-        let mut loader = Loader::new(&shared, &pool);
+        let (mut loader, jobs) = Loader::channel(&shared);
         let (mut cat, mut accounts) = (None, false);
         assert!(!loader.ready(&mut cat, &mut accounts, &store, Some(1)).unwrap());
 
@@ -119,12 +151,53 @@ mod tests {
         store.set_applied(1);
         forget_catalog(&shared);
         assert!(!loader.ready(&mut cat, &mut accounts, &store, Some(2)).unwrap());
-        pool.next()();
+        jobs.try_recv().unwrap()();
         assert!(!loader.ready(&mut cat, &mut accounts, &store, Some(2)).unwrap());
         assert!(cat.is_none());
-        pool.next()();
+        jobs.try_recv().unwrap()();
         assert!(loader.ready(&mut cat, &mut accounts, &store, Some(2)).unwrap());
         assert_eq!(cat.unwrap().unfinished.as_deref(), Some("copy"));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_catalog_jobs_reload_the_applied_state() {
+        let dir = std::env::temp_dir().join(format!("nadb-catalog-fallback-{}", std::process::id()));
+        let mut store = Store::open(&dir, Options::default()).unwrap();
+        store.write(nadb_sql::load::mark_key(), 1, Some(b"copy".to_vec()));
+        store.set_applied(1);
+        let shared = SharedCatalog::default();
+        let check = |loader: &mut Loader<'_>| {
+            let (mut cat, mut accounts) = (None, true);
+            assert!(loader.required(&mut cat, &mut accounts, &store, Some(1)).unwrap());
+            assert_eq!(cat.unwrap().unfinished.as_deref(), Some("copy"));
+            assert!(!accounts);
+        };
+
+        // A worker that never started, or has gone away.
+        let (mut loader, jobs) = Loader::channel(&shared);
+        drop(jobs);
+        check(&mut loader);
+
+        let mut loader = Loader::new(&shared);
+        let (tx, rx) = mpsc::channel();
+        loader.pending = Some((0, rx));
+        tx.send(Err("failed catalog load".into())).unwrap();
+        check(&mut loader);
+
+        // A panic drops the reply sender. A second job shows that the
+        // thread survived and that the failed job has finished unwinding.
+        let (tx, rx) = mpsc::channel();
+        loader.pending = Some((0, rx));
+        loader.jobs.send(Box::new(move || {
+            let _reply = tx;
+            panic!("injected catalog job panic");
+        })).unwrap();
+        let (done, heard) = mpsc::channel();
+        loader.jobs.send(Box::new(move || done.send(()).unwrap())).unwrap();
+        heard.recv_timeout(Duration::from_secs(5)).unwrap();
+        check(&mut loader);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
