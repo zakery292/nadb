@@ -19,6 +19,10 @@ fn there<T>(r: io::Result<T>) -> io::Result<Option<T>> {
 }
 
 impl Still {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
     pub fn sub(&self, name: &str) -> Still {
         Still(self.0.join(name))
     }

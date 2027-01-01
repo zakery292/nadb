@@ -333,6 +333,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         eprintln!("nadb: store checkpoint at index {} ({} tables); replaying the log above it", store.checkpoint(), store.stats().tables);
     }
     let mut old_files = crate::steps::old_files(&store, opts.dir.join("store"));
+    let (mut slim_files, mut slim_first) = (nadb_store::apart::Work::default(), true);
     // Two threads: flushes never wait behind a long compaction (a waiting
     // flush lets the live memtable grow without bound during a big load).
     let mut job_txs = Vec::new();
@@ -748,6 +749,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 Ok((at, term)) if node.wants_copy(at, term, store.applied()) => {
                     // (It works in the folder that is to go.)
                     old_files.stop();
+                    slim_files.stop();
                     install = Some(Install::Draining { index: at, term });
                 }
                 Ok((at, _)) => {
@@ -768,6 +770,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 store = Store::open(&opts.dir.join("store"), crate::order::options()).unwrap_or_else(|e| die(&format!("store after snapshot: {}", e)));
                 assert_eq!(store.checkpoint(), index, "installed store is not at the snapshot");
                 old_files = crate::steps::old_files(&store, opts.dir.join("store"));
+                slim_first = true;
                 tables_at = index;
                 terms = crate::rules::Terms::from(Some(term));
                 crate::snapshot::settled(&opts.dir, false).unwrap_or_else(|e| die(&format!("after a snapshot: {}", e)));
@@ -982,7 +985,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 let (cat, who, slot) = (c.clone(), who.unwrap(), Slot::take(&counting));
                                 on_thread("rows", reply, move |reply| {
                                     crate::prio::background();
-                                    let _ = reply.send(slot.answer(|| read_as(&who, &cat, &ViewReader(view), at, cmd)));
+                                    let _ = reply.send(slot.answer(|| read_as(&who, &cat, &ViewReader::new(view), at, cmd)));
                                 });
                             }
                             (None, _) => {
@@ -1536,7 +1539,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 return None;
                             }
                             session.served = nadb_sql::session::Served { proven, applied: Some(at) };
-                            let (vr, own, none) = (ViewReader(view.clone()), Batch::default(), HashMap::new());
+                            let (vr, own, none) = (ViewReader::new(view.clone()), Batch::default(), HashMap::new());
                             let most = crate::quick::ROWS;
                             if nadb_sql::query::light::is_long(sel, &cat, &vr, &session, most, &|a, b| view.at_least(a, b, most)) {
                                 return None;
@@ -1586,7 +1589,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             }
                         }
                         let mut session = opts.session(&db);
-                        let vr = ViewReader(view);
+                        let vr = ViewReader::new(view);
                         let none = HashMap::new();
                         let tb: std::sync::Arc<Batch> = tx_batch.unwrap_or_default();
                         // In a SERIALIZABLE transaction every read is checked again at
@@ -1946,7 +1949,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let started = crate::limits::thread("commit", crate::STACK, move || {
                             crate::prio::background();
                             let _cpu = nadb_store::cpu::Share::join();
-                            let vr = ViewReader(view);
+                            let vr = ViewReader::new(view);
                             let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| log.changed(&vr))).unwrap_or(Some("the check of what this transaction read failed; it was rolled back, try it again"));
                             let seen = ReadRanges { rows: log.ranges(), ..Default::default() };
                             let _ = back.send(Ev::Wrote { seq, done: (found.map_or(Ok(Default::default()), |why| Err(why.to_string())), log, seen) });
@@ -2033,7 +2036,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let none = Batch::default();
                                 let at = view.at;
-                                let vr = ViewReader(view);
+                                let vr = ViewReader::new(view);
                                 let own = in_tx.as_deref().unwrap_or(&none);
                                 if let Some(skip) = &skip {
                                     let rd = TxReader { base: &vr, batch: own, reserved: &reserved, log: note.then_some(&log) };
@@ -2394,13 +2397,16 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
         }
         if let Some(Install::Draining { index, term }) = install {
-            if !store.busy() && old_files.ended() {
+            if !store.busy() && old_files.ended() && slim_files.ended() {
                 send_disk(&disk_tx, DiskOp::Install(index, term));
                 install = Some(Install::Committing);
             }
         }
         if last_tx_sweep.elapsed() >= Duration::from_secs(1) {
             last_tx_sweep = Instant::now();
+            if install.is_none() && old_files.ended() && slim_files.ended() {
+                slim_files = crate::steps::slim_files(&store, opts.dir.join("store"), std::mem::take(&mut slim_first));
+            }
             // A transaction idle for 10 minutes is rolled back (its client is gone).
             if let Some((free, least, _)) = crate::room::here() {
                 relieve_streams(free, least, &mut txs, &mut tx_dropped);
@@ -4169,9 +4175,26 @@ fn die(msg: &str) -> ! {
 }
 
 /// A frozen store view as a SQL reader (queries run over one consistent state).
-struct ViewReader(nadb_store::View);
+struct ViewReader(std::sync::Arc<nadb_store::View>, std::cell::RefCell<Vec<Narrowed>>);
+
+/// What `narrow` gave for a table and columns: a join asks for each row.
+type Narrowed = (u32, Vec<bool>, Option<std::sync::Arc<nadb_store::View>>);
+
+impl ViewReader {
+    fn new(v: nadb_store::View) -> ViewReader {
+        ViewReader(v.into(), Default::default())
+    }
+}
 
 impl Reader for ViewReader {
+    fn narrow<'a>(&'a self, table: u32, need: &[bool]) -> Option<Box<dyn Reader + 'a>> {
+        let mut had = self.1.borrow_mut();
+        let i = had.iter().position(|(t, n, _)| *t == table && n == need).unwrap_or_else(|| {
+            had.push((table, need.to_vec(), self.0.narrow(table, need).map(Into::into)));
+            had.len() - 1
+        });
+        Some(Box::new(ViewReader(had[i].2.clone()?, Default::default())))
+    }
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         self.0.get(key)
     }
@@ -4520,7 +4543,7 @@ impl Reader for StoreReader<'_> {
         self.store.scan(start, Some(end), self.at, limit).unwrap_or_default().into_iter().map(|(k, _, v)| (k, v)).collect()
     }
     fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
-        self.store.view(self.at).map(|v| ViewReader(v).scan_page(start, end, limit, back)).unwrap_or_default()
+        self.store.view(self.at).map(|v| ViewReader::new(v).scan_page(start, end, limit, back)).unwrap_or_default()
     }
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         if let Ok(view) = self.store.view(self.at) {
@@ -5566,7 +5589,63 @@ struct TxReader<'a> {
     log: Option<&'a std::cell::RefCell<TxLog>>,
 }
 
+/// A TxReader over a reader of its own (`narrow`).
+struct OwnBase<'a> {
+    base: Box<dyn Reader + 'a>,
+    batch: &'a Batch,
+    reserved: &'a HashMap<Vec<u8>, u64>,
+}
+
+impl OwnBase<'_> {
+    fn tx(&self) -> TxReader<'_> {
+        TxReader { base: &*self.base, batch: self.batch, reserved: self.reserved, log: None }
+    }
+}
+
+impl Reader for OwnBase<'_> {
+    fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+        self.tx().get(k)
+    }
+    fn get_many(&self, keys: &[&[u8]], most: usize) -> Option<Vec<Option<Vec<u8>>>> {
+        self.tx().get_many(keys, most)
+    }
+    fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.tx().scan(start, end, limit)
+    }
+    fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.tx().scan_rev(start, end, limit)
+    }
+    fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        self.tx().scan_page(start, end, limit, back)
+    }
+    fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        self.tx().visit(start, end, f)
+    }
+    fn visit_until(&self, start: &[u8], end: &[u8], until: Instant, f: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> Option<Vec<u8>> {
+        self.tx().visit_until(start, end, until, f)
+    }
+    fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        self.tx().visit_where(start, end, keep, f)
+    }
+    fn count(&self, start: &[u8], end: &[u8]) -> usize {
+        self.tx().count(start, end)
+    }
+    fn rough(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        self.tx().rough(start, end)
+    }
+}
+
 impl Reader for TxReader<'_> {
+    /// (What is noted for COMMIT is compared with whole rows there, so it is
+    /// read whole. Its own rows are whole, those of `base` may be short.)
+    fn narrow<'b>(&'b self, table: u32, need: &[bool]) -> Option<Box<dyn Reader + 'b>> {
+        if self.log.is_some() {
+            return None;
+        }
+        let base = self.base.narrow(table, need)?;
+        Some(if self.batch.is_empty() { base } else { Box::new(OwnBase { base, batch: self.batch, reserved: self.reserved }) })
+    }
+
     fn recorded(&self) -> bool {
         self.log.is_some()
     }

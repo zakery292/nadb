@@ -548,23 +548,31 @@ pub(crate) fn has_stamp(t: &TableDef) -> bool {
 
 /// A reader in local time.
 struct Local<'a> {
-    rd: &'a dyn Reader,
-    of: Stamps,
+    rd: crate::catalog::RowsBy<'a>,
+    of: Arc<Stamps>,
 }
 
 impl Reader for Local<'_> {
     fn recorded(&self) -> bool {
-        self.rd.recorded()
+        self.rd.rd().recorded()
     }
     fn refused(&self, k: &[u8]) {
-        self.rd.refused(&self.of.bound(k))
+        self.rd.rd().refused(&self.of.bound(k))
+    }
+    fn narrow<'b>(&'b self, table: u32, need: &[bool]) -> Option<Box<dyn Reader + 'b>> {
+        let rd = self.rd.rd().narrow(table, need)?;
+        // (No time in it: a row and its key are the same here and there.)
+        if self.of.table(&table.to_be_bytes()).is_none() {
+            return Some(rd);
+        }
+        Some(Box::new(Local { rd: crate::catalog::RowsBy::Short(rd), of: self.of.clone() }))
     }
     fn takes(&self) -> bool {
-        self.rd.takes()
+        self.rd.rd().takes()
     }
 
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let mut v = self.rd.get(&self.of.bound(key))?;
+        let mut v = self.rd.rd().get(&self.of.bound(key))?;
         if let Some(t) = self.of.table(key) {
             self.of.value(t, key, &mut v, self.of.east);
         }
@@ -572,28 +580,28 @@ impl Reader for Local<'_> {
     }
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         let (start, end) = (self.of.bound(start), self.of.bound(end));
-        if start < end { self.moved(self.rd.scan(&start, &end, limit)) } else { Vec::new() }
+        if start < end { self.moved(self.rd.rd().scan(&start, &end, limit)) } else { Vec::new() }
     }
     fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         let (start, end) = (self.of.bound(start), self.of.bound(end));
-        if start < end { self.moved(self.rd.scan_rev(&start, &end, limit)) } else { Vec::new() }
+        if start < end { self.moved(self.rd.rd().scan_rev(&start, &end, limit)) } else { Vec::new() }
     }
     fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
         let (start, end) = (self.of.bound(start), self.of.bound(end));
         if start >= end {
             return (Vec::new(), false);
         }
-        let (page, more) = self.rd.scan_page(&start, &end, limit, back);
+        let (page, more) = self.rd.rd().scan_page(&start, &end, limit, back);
         (self.moved(page), more)
     }
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
-        let Some(t) = self.of.table(start) else { return self.rd.visit(start, end, f) };
+        let Some(t) = self.of.table(start) else { return self.rd.rd().visit(start, end, f) };
         let mut moved = Moved::new(&self.of, t, start);
-        self.rd.visit(&self.of.bound(start), &self.of.bound(end), &mut |k, v| moved.show(k, v, f));
+        self.rd.rd().visit(&self.of.bound(start), &self.of.bound(end), &mut |k, v| moved.show(k, v, f));
     }
     fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         match self.of.table(start) {
-            None => self.rd.visit_where(start, end, keep, f),
+            None => self.rd.rd().visit_where(start, end, keep, f),
             Some(t) => {
                 // The store tests the rows, on several threads: each moves a
                 // row of its own (and only the rows kept are moved again).
@@ -612,14 +620,14 @@ impl Reader for Local<'_> {
                     kept
                 };
                 let mut moved = Moved::new(&self.of, t, start);
-                self.rd.visit_where(&self.of.bound(start), &self.of.bound(end), &local, &mut |k, v| moved.show(k, v, f));
+                self.rd.rd().visit_where(&self.of.bound(start), &self.of.bound(end), &local, &mut |k, v| moved.show(k, v, f));
             }
         }
     }
     fn parallel(&self, start: &[u8], end: &[u8], work: &ParWork) -> bool {
-        let Some(t) = self.of.table(start) else { return self.rd.parallel(start, end, work) };
+        let Some(t) = self.of.table(start) else { return self.rd.rd().parallel(start, end, work) };
         let of = &self.of;
-        self.rd.parallel(&of.bound(start), &of.bound(end), &|rows| {
+        self.rd.rd().parallel(&of.bound(start), &of.bound(end), &|rows| {
             let mut moved = Moved::new(of, t, start);
             work(&mut |f| rows(&mut |at, k, v| moved.show(k, v, &mut |k, v| f(at, k, v))))
         })
@@ -630,7 +638,7 @@ impl Reader for Local<'_> {
         if !at.is_sorted() {
             return None;
         }
-        let mut found = self.rd.get_sorted(&at.iter().map(|k| &k[..]).collect::<Vec<_>>())?;
+        let mut found = self.rd.rd().get_sorted(&at.iter().map(|k| &k[..]).collect::<Vec<_>>())?;
         for (k, v) in keys.iter().zip(&mut found) {
             if let (Some(t), Some(Some(v))) = (self.of.table(k), v) {
                 self.of.value(t, k, v, self.of.east);
@@ -640,18 +648,18 @@ impl Reader for Local<'_> {
     }
     fn about(&self, start: &[u8], end: &[u8]) -> Option<u64> {
         match self.of.table(start) {
-            None => self.rd.about(start, end),
-            Some(_) => self.rd.about(&self.of.bound(start), &self.of.bound(end)),
+            None => self.rd.rd().about(start, end),
+            Some(_) => self.rd.rd().about(&self.of.bound(start), &self.of.bound(end)),
         }
     }
     fn rough(&self, start: &[u8], end: &[u8]) -> Option<u64> {
         match self.of.table(start) {
-            None => self.rd.rough(start, end),
-            Some(_) => self.rd.rough(&self.of.bound(start), &self.of.bound(end)),
+            None => self.rd.rd().rough(start, end),
+            Some(_) => self.rd.rd().rough(&self.of.bound(start), &self.of.bound(end)),
         }
     }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
-        self.rd.count(&self.of.bound(start), &self.of.bound(end))
+        self.rd.rd().count(&self.of.bound(start), &self.of.bound(end))
     }
 }
 
@@ -722,7 +730,7 @@ pub(crate) fn read<T>(cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session
         let _zone = enter(s, &ctx.now)?;
         let now = shifted(&ctx.now, offset());
         let utc = std::mem::replace(&mut ctx.now, now);
-        let r = f(&Local { rd, of: Stamps::new(cat, offset()) }, ctx);
+        let r = f(&Local { rd: crate::catalog::RowsBy::All(rd), of: Arc::new(Stamps::new(cat, offset())) }, ctx);
         ctx.now = utc;
         // (An error may tell a value of a row.)
         r.map_err(|e| if named() { e.replace(LATER as char, " ") } else { e })

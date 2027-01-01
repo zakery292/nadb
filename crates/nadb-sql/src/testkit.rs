@@ -17,7 +17,48 @@ pub struct Db {
     pub par: bool,
 }
 
+/// Rows without any text or bytes that were not asked for, however short:
+/// so every test of a SELECT tells if it reads what it did not ask for.
+pub struct Cut<'a> {
+    rd: &'a dyn Reader,
+    need: Vec<bool>,
+}
+
+impl<'a> Cut<'a> {
+    pub fn narrow(rd: &'a dyn Reader, need: &[bool]) -> Option<Box<dyn Reader + 'a>> {
+        Some(Box::new(Cut { rd, need: need.to_vec() }))
+    }
+    fn cut(&self, k: &[u8], v: &[u8]) -> Vec<u8> {
+        cut(&self.need, k, v)
+    }
+}
+
+fn cut(need: &[bool], k: &[u8], v: &[u8]) -> Vec<u8> {
+    assert_eq!(k.get(4..6), Some(&[0, 0][..]), "not a row");
+    crate::value::shorten_by(v, &|c, _| !need[c], &mut |_| ()).unwrap_or_else(|| v.to_vec())
+}
+
+impl Reader for Cut<'_> {
+    fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+        self.rd.get(k).map(|v| self.cut(k, &v))
+    }
+    fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.rd.scan(s, e, limit).into_iter().map(|(k, v)| { let v = self.cut(&k, &v); (k, v) }).collect()
+    }
+    fn parallel(&self, s: &[u8], e: &[u8], work: &crate::catalog::ParWork) -> bool {
+        let need = &self.need;
+        self.rd.parallel(s, e, &|rows| work(&mut |f| rows(&mut |i, k, v| f(i, k, &cut(need, k, v)))))
+    }
+    fn get_sorted(&self, keys: &[&[u8]]) -> Option<Vec<Option<Option<Vec<u8>>>>> {
+        let found = self.rd.get_sorted(keys)?;
+        Some(keys.iter().zip(found).map(|(k, f)| f.map(|v| v.map(|v| self.cut(k, &v)))).collect())
+    }
+}
+
 impl Reader for Db {
+    fn narrow<'a>(&'a self, _: u32, need: &[bool]) -> Option<Box<dyn Reader + 'a>> {
+        Cut::narrow(self, need)
+    }
     fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
         self.data.borrow().get(k).cloned()
     }
@@ -396,5 +437,48 @@ mod primary_index_metadata_tests {
             let sql = format!("SELECT TABLE_SCHEMA FROM information_schema.{table} WHERE TABLE_NAME = 'users' AND {} = 'PRIMARY'", if table == "STATISTICS" { "INDEX_NAME" } else { "CONSTRAINT_NAME" });
             assert_eq!(db.q(&sql), "", "{table} exposed an unrelated internal users table");
         }
+    }
+}
+
+/// The ways to read rows do ask for short ones (else no test above says
+/// anything of them), and what is asked for is whole.
+#[test]
+fn selects_read_rows_without_what_they_do_not_want() {
+    thread_local!(static CUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+    struct Seen<'a>(&'a Db);
+    impl Reader for Seen<'_> {
+        fn narrow<'a>(&'a self, _: u32, need: &[bool]) -> Option<Box<dyn Reader + 'a>> {
+            CUTS.set(CUTS.get() + usize::from(need.iter().any(|n| !n)));
+            Cut::narrow(self, need)
+        }
+        fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+            self.0.get(k)
+        }
+        fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+            self.0.scan(s, e, limit)
+        }
+        fn parallel(&self, s: &[u8], e: &[u8], work: &crate::catalog::ParWork) -> bool {
+            self.0.parallel(s, e, work)
+        }
+    }
+    let db = Db { par: false, ..Db::new() };
+    db.run("CREATE TABLE t (id INT PRIMARY KEY, a INT, long_one TEXT, at TIMESTAMP NULL, KEY (a))").unwrap();
+    db.run("INSERT INTO t VALUES (1, 5, 'x', '2026-01-01 00:00:00'), (2, 5, 'y', NULL), (3, 6, 'z', NULL)").unwrap();
+    for (sql, short) in [
+        ("SELECT a FROM t", true),
+        ("SELECT a, at FROM t WHERE id = 1", true),
+        ("SELECT id, at FROM t WHERE a = 5", true),
+        ("SELECT at FROM t WHERE a = 5 ORDER BY id DESC LIMIT 1", true),
+        ("SELECT at FROM t WHERE id = 1 OR a = 6", true),
+        ("SELECT x.at FROM t x JOIN t y ON y.id = x.a - 4", true),
+        ("SELECT a, MAX(at) FROM t GROUP BY a", true),
+        ("SELECT * FROM t", false),
+        ("SELECT id, a, at FROM t WHERE long_one > 'a'", false),
+    ] {
+        CUTS.set(0);
+        let Stmt::Select(sel) = Db::stmt(sql) else { panic!() };
+        let ask = |rd: &dyn Reader| crate::query::select_limited(&sel, &db.cat(), rd, &mut Ctx::default(), &db.s).unwrap().rows;
+        assert_eq!(format!("{:?}", ask(&Seen(&db))), format!("{:?}", ask(&db)), "{sql}");
+        assert_eq!(CUTS.get() > 0, short, "{sql}");
     }
 }

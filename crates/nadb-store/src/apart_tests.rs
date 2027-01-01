@@ -21,7 +21,7 @@ const NONE: Pace = Pace { piece: 40_000, rest: 0, least: Duration::ZERO };
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn all_of(dir: &Path, tables: Vec<Weak<Table>>, say: impl FnMut(&steps::Step)) {
-    let sizes = begin(&tables);
+    let sizes = begin(STEP, &tables);
     work_out(dir, tables, sizes, NONE, &GO, say);
 }
 
@@ -415,7 +415,7 @@ fn a_store_that_goes_while_it_is_worked_on() {
     assert!(early > 100, "{early} times before it was done");
     assert!(said.lock().unwrap().is_empty(), "{:?}", said.lock().unwrap());
     // A store without old files: what was said of the one before goes.
-    begin(&s.without_parts());
+    begin(STEP, &s.without_parts());
     assert!(start(&live, Vec::new(), pace, || (), |_| ()).unwrap().ended() && steps::list().iter().all(|s| s.name != STEP));
     fs::remove_dir_all(d).unwrap();
 }

@@ -513,6 +513,13 @@ pub type ParWork<'a> = dyn Fn(&mut ParRows) + Sync + 'a;
 pub const PAGE_BYTES: usize = 1 << 20;
 
 pub trait Reader {
+    /// A reader for the rows of `table` (not for its indexes, nor any other
+    /// key) that may give them without long values, if those are none of the
+    /// columns `need` (value::shorten). None: the rows are read as ever. Who
+    /// does not know of it, or needs whole rows, has nothing to do.
+    fn narrow<'a>(&'a self, _table: u32, _need: &[bool]) -> Option<Box<dyn Reader + 'a>> {
+        None
+    }
     /// Every row read is kept for a transaction's COMMIT: read no more than
     /// is needed.
     fn recorded(&self) -> bool {
@@ -612,6 +619,24 @@ pub trait Reader {
     /// and record what they read).
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         count_by_scan(self, start, end)
+    }
+}
+
+/// Where the rows of one table are read, by one who wants some columns.
+pub(crate) enum RowsBy<'a> {
+    All(&'a dyn Reader),
+    Short(Box<dyn Reader + 'a>),
+}
+
+impl<'a> RowsBy<'a> {
+    pub fn new(t: &TableDef, need: Option<&[bool]>, all: &'a dyn Reader) -> RowsBy<'a> {
+        need.and_then(|n| all.narrow(t.id, n)).map_or(RowsBy::All(all), RowsBy::Short)
+    }
+    pub fn rd(&self) -> &dyn Reader {
+        match self {
+            RowsBy::All(r) => *r,
+            RowsBy::Short(r) => &**r,
+        }
     }
 }
 

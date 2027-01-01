@@ -116,6 +116,10 @@ pub struct Table {
     pub size: u64,
     pub first_key: Vec<u8>,
     pub last_key: Vec<u8>,
+    /// See `slim.rs`.
+    slim: Arc<crate::slim::Slot>,
+    /// Of a companion: the table it belongs to.
+    pub(crate) whole: std::sync::OnceLock<std::sync::Weak<Table>>,
 }
 
 impl Drop for Table {
@@ -145,6 +149,7 @@ fn corrupt(what: &str) -> io::Error {
 pub struct TableWriter {
     dir: PathBuf,
     id: u64,
+    name: String,
     tmp: PathBuf,
     w: BufWriter<disk::File>,
     off: u64,
@@ -165,10 +170,15 @@ pub struct TableWriter {
 
 impl TableWriter {
     pub fn new(dir: &Path, id: u64) -> io::Result<TableWriter> {
-        let tmp = dir.join(format!("{:06}.sst.tmp", id));
+        TableWriter::named(dir, id, table_name(id))
+    }
+
+    pub(crate) fn named(dir: &Path, id: u64, name: String) -> io::Result<TableWriter> {
+        let tmp = dir.join(format!("{name}.tmp"));
         Ok(TableWriter {
             dir: dir.to_path_buf(),
             id,
+            name,
             w: BufWriter::with_capacity(1 << 20, disk::File::create(&tmp)?),
             tmp,
             off: 0,
@@ -210,18 +220,7 @@ impl TableWriter {
             self.last_key = Some(r.key.clone());
         }
         self.prev_ver = r.ver;
-        let b = &mut self.block;
-        b.extend_from_slice(&(r.key.len() as u32).to_le_bytes());
-        b.extend_from_slice(&r.key);
-        b.extend_from_slice(&r.ver.to_le_bytes());
-        match &r.val {
-            Some(v) => {
-                b.push(1);
-                b.extend_from_slice(&(v.len() as u32).to_le_bytes());
-                b.extend_from_slice(v);
-            }
-            None => b.push(0),
-        }
+        put_record(&mut self.block, r);
         self.count += 1;
         self.min_ver = self.min_ver.min(r.ver);
         self.max_ver = self.max_ver.max(r.ver);
@@ -257,14 +256,29 @@ impl TableWriter {
 
     /// Seal the file (durable, renamed into place). None if it holds no
     /// records (no file is left behind).
-    pub fn finish(mut self) -> io::Result<Option<Table>> {
+    pub fn finish(self) -> io::Result<Option<Table>> {
+        let (dir, id) = (Still::from(&self.dir), self.id);
+        if !self.seal(&[])? {
+            return Ok(None);
+        }
+        open_table(&dir, id).map(Some)
+    }
+
+    /// It is not wanted after all: no file is left behind.
+    pub(crate) fn give_up(self) {
+        drop(self.w);
+        let _ = disk::remove_file(&self.tmp);
+    }
+
+    /// `finish` with `tail` behind the footer. False: it holds no records.
+    pub(crate) fn seal(mut self, tail: &[u8]) -> io::Result<bool> {
         if !self.block.is_empty() {
             self.finish_block()?;
         }
         if self.count == 0 {
             drop(self.w);
             disk::remove_file(&self.tmp)?;
-            return Ok(None);
+            return Ok(false);
         }
         let words = ((self.hashes.len() as u64 * 10).max(64)).div_ceil(64);
         let nbits = words * 64;
@@ -297,23 +311,90 @@ impl TableWriter {
         for v in [off, index_len, off + index_len, bloom_len, last.len() as u64, self.count, self.min_ver, self.max_ver, fnv64(&meta), MAGIC] {
             self.w.write_all(&v.to_le_bytes())?;
         }
+        self.w.write_all(tail)?;
         self.w.flush()?;
         crate::waits::TABLE_SYNCS.time(|| self.w.get_ref().sync_all())?;
         drop(self.w);
-        disk::rename(&self.tmp, &table_path(&self.dir, self.id))?;
-        disk::sync_dir(&self.dir)?;
-        open_table(&Still::from(&self.dir), self.id).map(Some)
+        disk::rename(&self.tmp, &self.dir.join(&self.name))?;
+        // (A companion may as well not be there.)
+        if tail.is_empty() {
+            disk::sync_dir(&self.dir)?;
+        }
+        Ok(true)
     }
+}
+
+/// A small file, durable, under its name only once it is whole.
+pub(crate) fn write_whole(dir: &Path, name: &str, b: &[u8]) -> io::Result<bool> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let mut f = disk::File::create(&tmp)?;
+    f.write_all(b)?;
+    f.sync_all()?;
+    drop(f);
+    disk::rename(&tmp, &dir.join(name))?;
+    Ok(true)
+}
+
+/// A record as it lies in a block.
+pub(crate) fn put_record(b: &mut Vec<u8>, r: &Rec) {
+    b.extend_from_slice(&(r.key.len() as u32).to_le_bytes());
+    b.extend_from_slice(&r.key);
+    b.extend_from_slice(&r.ver.to_le_bytes());
+    match &r.val {
+        Some(v) => {
+            b.push(1);
+            b.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            b.extend_from_slice(v);
+        }
+        None => b.push(0),
+    }
+}
+
+pub(crate) fn each_record(data: &[u8], f: &mut dyn FnMut(Rec)) -> io::Result<()> {
+    let mut p = 0;
+    while p < data.len() {
+        let (key, ver, val) = record(data, &mut p)?;
+        f(Rec { key: key.to_vec(), ver, val: val.map(<[u8]>::to_vec) });
+    }
+    Ok(())
 }
 
 /// Write records (already in engine order) as table `id`. Returns None if
 /// there were no records (no file is left behind).
 pub fn write_table(dir: &Path, id: u64, recs: impl Iterator<Item = Rec>) -> io::Result<Option<Table>> {
-    let mut w = TableWriter::new(dir, id)?;
+    let mut w = Both::new(dir, id)?;
     for r in recs {
         w.add(&r)?;
     }
     w.finish()
+}
+
+/// A table and its companion (`slim.rs`).
+struct Both {
+    t: TableWriter,
+    beside: Option<crate::slim::Beside>,
+}
+
+impl Both {
+    fn new(dir: &Path, id: u64) -> io::Result<Both> {
+        Ok(Both { t: TableWriter::new(dir, id)?, beside: crate::slim::Beside::of_new(dir, id) })
+    }
+    fn add(&mut self, r: &Rec) -> io::Result<()> {
+        self.t.add(r)?;
+        if let Some(b) = &mut self.beside {
+            b.add(&self.t.dir, r, self.t.bytes());
+        }
+        Ok(())
+    }
+    fn finish(mut self) -> io::Result<Option<Table>> {
+        let dir = self.t.dir.clone();
+        let t = self.t.finish();
+        match (&t, self.beside.take()) {
+            (Ok(Some(t)), Some(b)) => b.finish(&dir, t),
+            (_, b) => b.into_iter().for_each(|mut b| b.give_up()),
+        }
+        t
+    }
 }
 
 /// Write records (engine order) as a run of tables of about `target` bytes
@@ -321,17 +402,17 @@ pub fn write_table(dir: &Path, id: u64, recs: impl Iterator<Item = Rec>) -> io::
 /// files have disjoint key ranges.
 pub fn write_tables(dir: &Path, ids: &AtomicU64, recs: impl Iterator<Item = Rec>, target: u64) -> io::Result<Vec<Table>> {
     let mut out = Vec::new();
-    let mut w: Option<TableWriter> = None;
+    let mut w: Option<Both> = None;
     for r in recs {
         if let Some(cur) = &w {
-            if cur.bytes() >= target && cur.last_key() != Some(&r.key[..]) {
+            if cur.t.bytes() >= target && cur.t.last_key() != Some(&r.key[..]) {
                 if let Some(t) = w.take().unwrap().finish()? {
                     out.push(t);
                 }
             }
         }
         if w.is_none() {
-            w = Some(TableWriter::new(dir, ids.fetch_add(1, AtOrd::SeqCst))?);
+            w = Some(Both::new(dir, ids.fetch_add(1, AtOrd::SeqCst))?);
         }
         w.as_mut().unwrap().add(&r)?;
     }
@@ -344,8 +425,17 @@ pub fn write_tables(dir: &Path, ids: &AtomicU64, recs: impl Iterator<Item = Rec>
 }
 
 pub fn open_table(dir: &Still, id: u64) -> io::Result<Table> {
-    let file = dir.open(&table_name(id))?;
-    let size = file.metadata()?.len();
+    let t = open_named(dir, &table_name(id), id, None)?;
+    if let Some(s) = crate::slim::beside(dir, id, &t.foot) {
+        t.set_slim(s, dir.path());
+    }
+    Ok(t)
+}
+
+/// `end`: where the table ends, if something lies behind it.
+pub(crate) fn open_named(dir: &Still, name: &str, id: u64, end: Option<u64>) -> io::Result<Table> {
+    let file = dir.open(name)?;
+    let size = end.unwrap_or(file.metadata()?.len());
     if size >= 8 {
         let mut m = [0u8; 8];
         file.read_exact_at(&mut m, size - 8)?;
@@ -404,7 +494,7 @@ pub fn open_table(dir: &Still, id: u64) -> io::Result<Table> {
     if last_key < first_key {
         return Err(corrupt("table key range is inverted"));
     }
-    Ok(Table { id, unlinked: Default::default(), uid: crate::cache::next_table_uid(), file, index, apart: known.map(Into::into).unwrap_or_default(), foot, bloom, count, min_ver, max_ver, size, first_key, last_key })
+    Ok(Table { id, unlinked: Default::default(), uid: crate::cache::next_table_uid(), file, index, apart: known.map(Into::into).unwrap_or_default(), foot, bloom, count, min_ver, max_ver, size, first_key, last_key, slim: Default::default(), whole: Default::default() })
 }
 
 /// Check a block as read from disk and unpack it into `out`.
@@ -668,9 +758,13 @@ impl<'a> Keys<'a> {
                 Ok(())
             };
             let len = t.index[self.block].len as usize + 8;
-            read.and_then(|()| unpack(&self.ahead[self.ahead_pos..self.ahead_pos + len], &mut self.data))
-                .unwrap_or_else(|e| broken(t.id, self.block, &e));
-            self.ahead_pos += len;
+            match read.and_then(|()| unpack(&self.ahead[self.ahead_pos..self.ahead_pos + len], &mut self.data)) {
+                Ok(()) => self.ahead_pos += len,
+                Err(e) => {
+                    self.data = t.mended(self.block, &e);
+                    (self.ahead_end, self.more) = (self.block + 1, 1); // read anew from the next on
+                }
+            }
             self.block += 1;
             self.pos = 0;
         }
@@ -963,6 +1057,37 @@ impl Table {
         }
     }
 
+    /// A block that cannot be read: of a companion made again from the table
+    /// it belongs to, of a table itself the end.
+    #[cold]
+    fn mended(&self, i: usize, e: &io::Error) -> Vec<u8> {
+        let Some(b) = crate::slim::again(self, i) else { broken(self.id, i, e) };
+        if let Some(s) = self.whole.get().and_then(|w| w.upgrade()).and_then(|w| w.slim()) {
+            if std::ptr::eq(&*s.rows, self) && !s.spoiled.swap(true, AtOrd::Relaxed) {
+                eprintln!("nadb-store: {} block {i}: {e}; read from {} instead, and not used any more until it is made again", crate::slim::name(self.id), table_name(self.id));
+            }
+        }
+        b
+    }
+
+    pub(crate) fn slim(&self) -> Option<Arc<crate::slim::Slim>> {
+        self.slim.get()
+    }
+
+    /// Is there nothing to do about its companion?
+    pub(crate) fn slim_known(&self) -> bool {
+        self.slim.known()
+    }
+
+    pub(crate) fn set_slim(&self, s: Option<Arc<crate::slim::Slim>>, dir: &Path) {
+        self.slim.set(s, dir.join(crate::slim::name(self.id)));
+    }
+
+    /// The first record of block `i`.
+    pub(crate) fn starts(&self, i: usize) -> (&[u8], Version) {
+        (&self.index[i].key, self.index[i].ver)
+    }
+
     fn load(&self, i: usize, fill: Fill) -> crate::cache::Block {
         if i >= self.index.len() {
             return Arc::default();
@@ -974,7 +1099,7 @@ impl Table {
             crate::cpu::bytes(b.bytes().saturating_sub(4 * BLOCK));
             return b;
         }
-        let b = Arc::new(self.read_block(i).unwrap_or_else(|e| broken(self.id, i, &e)));
+        let b = Arc::new(self.read_block(i).unwrap_or_else(|e| Page::new(self.mended(i, &e)).unwrap_or_else(|e| broken(self.id, i, &e))));
         if fill == Fill::Yes {
             cache.insert(self.uid, i as u32, b.clone());
         }

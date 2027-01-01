@@ -272,6 +272,8 @@ fn real_main() {
             }
             // A node whose tables cannot be read stops: another one has them.
             nadb_store::stop_with(|said| abort(said));
+            nadb_store::slim::shorten_with(steps::shorten);
+            nadb_store::slim::room_by(room::room);
             if let Some(mb) = get("--cache-mb") {
                 nadb_store::cache::global().set_capacity(cache_bytes(&mb, limits::memory()).unwrap_or_else(|e| die(&e)));
             }
