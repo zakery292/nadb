@@ -25,6 +25,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | COM_PING, COM_INIT_DB, COM_QUIT, COM_RESET_CONNECTION | yes |
 | COM_CHANGE_USER | refused |
 | Errors | MySQL codes and SQLSTATEs for the cases drivers branch on: 1062 duplicate key, 1146 no table, 1054 no column, 1048 NOT NULL, 1064 syntax, 1235 not supported |
+| End of the rows | `CLIENT_DEPRECATE_EOF` as in MySQL: a client that asks for it gets no packet between columns and rows, and an OK packet with 0xfe after them; another client gets the old EOF packets |
 | Text of an answer | `Rows matched: ...` with its length before it, and SESSION_TRACK told at the login; no change of the session is ever reported. (0.1.3 sent it without the length: every UPDATE failed in Connector/J 9.5.) |
 | FOUND_ROWS | honoured: UPDATE reports rows matched when the client asks |
 | Session | `USE`, `SET` (assignments read token by token: `autocommit`, `foreign_key_checks`, `sql_mode`, `time_zone`, `transaction_read_only` and more are kept per connection, some are refused: see "Settings of a connection"; all others are accepted and ignored), `LAST_INSERT_ID()`, `DATABASE()`, `@@variables` answered on the connection (those with an effect with its own values) |
@@ -1155,6 +1156,14 @@ after: a point read 200 and 250 us, `SELECT *` without parameters 104 and 205 us
 Peacekeeper whether a table changed), a join of two tables about 240 and 445 us, a query of
 information_schema 169 and 360 us; an INSERT is as before. MySQL took about 320 us for the
 point read there. A program that prepares once and runs often does not notice.
+
+**Cursors.** An execute with `CURSOR_TYPE_READ_ONLY` opens a cursor, and `COM_STMT_FETCH` gets
+as many rows as it asks for (Connector/J: `useCursorFetch=true` with a fetch size). As in MySQL the
+query runs to its end at the execute, so the rows are those of that moment. They wait on the
+node: up to 64 KiB in memory, more in a file without a name in the data folder, which is gone when
+the cursor is closed, read to its end, or the connection ends. A connection can have 64
+cursors with such a file (then 1041). On a disk that is nearly full they are refused (1021).
+A large result without a cursor is sent as it is read and needs no file.
 
 - A query that reads a table asks the Peacekeeper for the last change first, now also without
   parameters, and is refused with 1205 if this node does not get that change.

@@ -1,5 +1,5 @@
 /* A program of the C client library that decides by the answer to its prepare whether it fetches rows, as sysbench does.
- * It runs two prepared SELECTs in turn; told 0 columns, the second finds the rows of the first in its way.
+ * It runs two prepared SELECTs in turn; told 0 columns, the second finds the rows of the first in its way. Then one with a cursor.
  *   cc prepare-columns.c -o prepare-columns $(mysql_config --cflags --libs) && ./prepare-columns HOST PORT [USER [PASSWORD]]
  * Ends with 0 if all is well. It makes and drops the database prepare_columns_c: throwaway servers only. */
 #include <mysql.h>
@@ -60,6 +60,34 @@ int main(int n, char **a) {
         if (e != 2057) bad = 1;
         mysql_stmt_close(all);
     }
+    /* A cursor: 20,000 rows, 100 at a time, with other statements in between; then again, left before its end. */
+    sql("CREATE TABLE many (id INT PRIMARY KEY, c VARCHAR(50))");
+    sql("SET SESSION cte_max_recursion_depth = 30000");
+    sql("INSERT INTO many WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i + 1 FROM n WHERE i < 20000) SELECT i, REPEAT('x', i % 50) FROM n");
+    MYSQL_STMT *cur = prepared("SELECT id, c FROM many WHERE id > ? ORDER BY id", 2);
+    unsigned long type = CURSOR_TYPE_READ_ONLY, few = 100;
+    mysql_stmt_attr_set(cur, STMT_ATTR_CURSOR_TYPE, &type);
+    mysql_stmt_attr_set(cur, STMT_ATTR_PREFETCH_ROWS, &few);
+    for (int round = 0; round < 3; round++) {
+        int id = 0, after = 0, got = 0, r = 0;
+        char text[60];
+        unsigned long length = 0;
+        MYSQL_BIND in[1], out[2];
+        memset(in, 0, sizeof in); memset(out, 0, sizeof out);
+        in[0].buffer_type = MYSQL_TYPE_LONG; in[0].buffer = &after;
+        out[0].buffer_type = MYSQL_TYPE_LONG; out[0].buffer = &id;
+        out[1].buffer_type = MYSQL_TYPE_STRING; out[1].buffer = text; out[1].buffer_length = sizeof text; out[1].length = &length;
+        if (mysql_stmt_bind_param(cur, in) || mysql_stmt_execute(cur) || mysql_stmt_bind_result(cur, out)) { printf("WRONG: cursor %s\n", mysql_stmt_error(cur)); bad = 1; break; }
+        while ((r = mysql_stmt_fetch(cur)) == 0) {
+            got++;
+            if (id != got || length != (unsigned long)(got % 50)) { printf("WRONG: row %d has id %d, length %lu\n", got, id, length); bad = 1; break; }
+            if (got % 5000 == 0) sql("UPDATE many SET c = 'changed' WHERE id = 19999"), sql("UPDATE many SET c = REPEAT('x', 49) WHERE id = 19999");
+            if (round == 1 && got == 150) break;
+        }
+        if (got != (round == 1 ? 150 : 20000)) { printf("WRONG: %d rows of a cursor, %s\n", got, mysql_stmt_error(cur)); bad = 1; }
+        mysql_stmt_free_result(cur);
+    }
+    mysql_stmt_close(cur);
     mysql_stmt_close(x); mysql_stmt_close(y); mysql_stmt_close(w);
     sql("DROP DATABASE prepare_columns_c");
     mysql_close(db);

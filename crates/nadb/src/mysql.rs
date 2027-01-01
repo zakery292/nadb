@@ -33,6 +33,7 @@ pub(crate) mod typed;
 mod infile;
 mod rows;
 mod columns;
+mod cursor;
 use columns::{column_types, rows_of};
 #[path = "call.rs"]
 mod call;
@@ -218,6 +219,8 @@ struct Io {
     w: Stream,
     seq: u8,
     out: Vec<u8>,
+    /// Here instead of to the client: a cursor is asked for.
+    held: Option<cursor::Held>,
 }
 
 /// One packet, and the number the next one has.
@@ -284,6 +287,12 @@ impl Io {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(held) = &mut self.held {
+            // (It remembers what it could not keep.)
+            let _ = held.add(&self.out);
+            self.out.clear();
+            return Ok(());
+        }
         self.w.write_all(&self.out)?;
         crate::sysinfo::SENT_CLIENTS.fetch_add(self.out.len() as u64, std::sync::atomic::Ordering::Relaxed);
         self.out.clear();
@@ -355,7 +364,11 @@ const CAPS: u32 = 0x0000_0001 // LONG_PASSWORD
     // SESSION_TRACK. No change is ever reported (the status never says that
     // there is one), but mysql2 for Node takes the length before the text of an
     // OK answer for a part of the text when it is not offered.
-    | 0x0080_0000;
+    | 0x0080_0000
+    | DEPRECATE_EOF;
+/// No packet between the columns and the rows, and an OK packet (its first byte
+/// 0xfe) after the rows. Connector/J 9 reads prepared rows only so.
+const DEPRECATE_EOF: u32 = 0x0100_0000;
 
 // ---------- column types ----------
 
@@ -1481,6 +1494,7 @@ struct Prepared {
     too_long: bool,
     /// Long data arrived but could not be accepted: the next execute is refused.
     long_lost: bool,
+    cursor: Option<cursor::Cursor>,
 }
 
 /// Per connection (MySQL: max_prepared_stmt_count, max_allowed_packet).
@@ -1584,6 +1598,8 @@ struct Conn {
     found_rows: bool,
     /// It asked for several statements in one packet (at login, or COM_SET_OPTION).
     several: bool,
+    /// It asked for DEPRECATE_EOF.
+    no_eof: bool,
     stmts: HashMap<u32, Prepared>,
     next_stmt: u32,
     /// PREPARE name FROM '...', by lower-case name.
@@ -1820,7 +1836,7 @@ pub fn listen(l: &TcpListener, members: &[Member], me: nadb_core::NodeId) {
                 let s = Stream::Plain(s);
                 let client = Some(s.clone());
                 let mut c = Conn {
-                    io: Io { r: BufReader::with_capacity(1 << 16, s.clone()), w: s, seq: 0, out: Vec::new() },
+                    io: Io { r: BufReader::with_capacity(1 << 16, s.clone()), w: s, seq: 0, out: Vec::new(), held: None },
                     temps: Default::default(),
                     sql: {
                         let mut sql = SqlConn::of_node(members, me);
@@ -1858,6 +1874,7 @@ pub fn listen(l: &TcpListener, members: &[Member], me: nadb_core::NodeId) {
                     lock_watch: None,
                     local_files: false,
                     found_rows: false,
+                    no_eof: false,
                     several: false,
                     stmts: HashMap::new(),
                     next_stmt: 1,
@@ -2539,14 +2556,24 @@ impl Conn {
         self.io.put(&p);
     }
 
-    fn eof_packet(&self, more: bool) -> [u8; 5] {
-        let [a, b] = self.warnings().to_le_bytes();
-        let [c, d] = (self.status() | if more { ST_MORE_RESULTS } else { 0 }).to_le_bytes();
-        [0xfe, a, b, c, d]
+    /// The end of the rows (and the answer to COM_SET_OPTION).
+    fn end_packet(&self, more: bool) -> Vec<u8> {
+        self.end_with(if more { ST_MORE_RESULTS } else { 0 })
     }
 
-    fn eof(&mut self, more: bool) {
-        self.io.put(&self.eof_packet(more));
+    fn end_with(&self, status: u16) -> Vec<u8> {
+        let [a, b] = self.warnings().to_le_bytes();
+        let [c, d] = (self.status() | status).to_le_bytes();
+        // (As an OK packet: no rows changed, no id, then these in the other order.)
+        if self.no_eof { vec![0xfe, 0, 0, c, d, a, b] } else { vec![0xfe, a, b, c, d] }
+    }
+
+    /// The end of a list of columns, for a client that waits for one.
+    fn end_columns(&mut self) {
+        if !self.no_eof {
+            let p = self.end_packet(false);
+            self.io.put(&p);
+        }
     }
 
     /// The client's login has arrived: a place for it.
@@ -2603,6 +2630,7 @@ impl Conn {
         self.local_files = caps(&r)? & infile::LOCAL_FILES != 0;
         self.found_rows = caps(&r)? & 0x2 != 0;
         self.several = caps(&r)? & 0x0001_0000 != 0;
+        self.no_eof = caps(&r)? & DEPRECATE_EOF != 0;
         self.call.client(caps(&r)?);
         // (Not at the gate from here on: with no Peacekeeper the accounts
         // take a while to read, and a whole pool of honest clients waits.)
@@ -3124,7 +3152,7 @@ impl Conn {
                     let n = at.len();
                     let id = self.next_stmt;
                     self.next_stmt += 1;
-                    self.stmts.insert(id, Prepared { of, typed, places, at, types: Vec::new(), long: HashMap::new(), too_long: false, long_lost: false });
+                    self.stmts.insert(id, Prepared { of, typed, places, at, types: Vec::new(), long: HashMap::new(), too_long: false, long_lost: false, cursor: None });
                     let mut r = vec![0u8];
                     r.extend_from_slice(&id.to_le_bytes());
                     let cols = match columns.as_ref().and_then(|j| j.get("columns")) {
@@ -3143,11 +3171,11 @@ impl Conn {
                             column_def(&mut d, "", "", "?", &t);
                             self.io.put(&d);
                         }
-                        self.eof(false);
+                        self.end_columns();
                     }
                     if let Some(j) = columns.as_ref().filter(|_| !cols.is_empty()) {
                         self.column_defs(cols, &column_types(cols, &rows_of(j), &[]));
-                        self.eof(false);
+                        self.end_columns();
                     }
                     }
                     }
@@ -3174,10 +3202,13 @@ impl Conn {
                                 let n = st.at.len();
                                 let lits = if n == 0 { Ok(Vec::new()) } else { decode_params(&body[9..], n, &mut st.types, &st.long) };
                                 st.long.clear();
+                                st.cursor = None;
                                 match lits {
                                     Ok(l) => {
+                                        let seq = self.io.seq;
                                         let sent: Vec<_> = st.types.iter().zip(&l).map(|(t, l)| typed::sent(t.0, l)).collect();
                                         st.typed.unsigned = st.types.iter().map(|t| t.1).collect();
+                                        self.hold_answer(body[4]);
                                         while let Some(st) = self.stmts.get_mut(&id) {
                                             let l = if n == 0 { Vec::new() } else {
                                                 match st.typed.literals(st.of.text(), &st.at, &st.places, st.of.db(), &self.temps, &sent, l.clone(), self.set.sql_mode.as_deref()) {
@@ -3207,6 +3238,7 @@ impl Conn {
                                                 break;
                                             }
                                         }
+                                        self.open_cursor(id, seq);
                                     }
                                     Err(e) => self.err(1210, "HY000", &e),
                                 }
@@ -3255,15 +3287,18 @@ impl Conn {
                             st.long.clear();
                             st.too_long = false;
                             st.long_lost = false;
+                            st.cursor = None;
                         }
                     }
                     self.ok(0, 0, false, "");
                 }
+                0x1c => self.fetch(body),
                 // COM_SET_OPTION: several statements in one packet, on or off.
                 0x1b => match body {
                     [on @ (0 | 1), 0] => {
                         self.several = *on == 0;
-                        self.eof(false);
+                        let p = self.end_packet(false);
+                        self.io.put(&p);
                     }
                     _ => self.err(1047, "08S01", "Unknown command"),
                 },
@@ -4469,7 +4504,7 @@ impl Conn {
         lenenc(&mut p, cols.len() as u64);
         self.io.put(&p);
         self.column_defs(cols, &types);
-        self.eof(false);
+        self.end_columns();
         for r in rows {
             let mut p = Vec::new();
             if binary {
@@ -4496,7 +4531,8 @@ impl Conn {
             }
             self.io.put(&p);
         }
-        self.eof(more);
+        let p = self.end_packet(more);
+        self.io.put(&p);
         true
     }
 }
