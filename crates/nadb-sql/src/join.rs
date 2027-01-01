@@ -307,7 +307,7 @@ impl Fast {
                 None => return Ok(()),
             },
         };
-        if let Some(b) = rd.get(&k).map(|b| pick.passes(&b).map(|p| p.then_some(b))).transpose()?.flatten() {
+        if let Some(b) = RowsBy::new(t, pick.need.as_deref(), rd).rd().get(&k).map(|b| pick.passes(&b).map(|p| p.then_some(b))).transpose()?.flatten() {
             pick.lend(|row| {
                 pick.decode_into(&b, t.columns.len(), row)?;
                 f(&k[6..], row)
@@ -1791,6 +1791,7 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
     if !rd.parallel(&start, &end, &|_| {}) {
         return false;
     }
+    let by = RowsBy::new(t, sources[0].need.as_deref(), rd);
     // The table whose rows would each look up some of this one's: if they are
     // a handful, that is the end of it.
     let mut x: Vec<usize> = match instead {
@@ -1828,7 +1829,7 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
     let mut count = || {
         *long.get_or_insert_with(|| {
             let all = AtomicUsize::new(0);
-            rd.parallel(&start, &end, &|rows| {
+            by.rd().parallel(&start, &end, &|rows| {
                 let _zone = zone.enter();
                 let sources = Sources { list: list.clone(), found: Vec::new().into() };
                 let mut ctx = Ctx { rng: 0, ..base.clone() };
@@ -1882,7 +1883,7 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
     let failed = AtomicBool::new(false);
     let moves = order.iter().enumerate().any(|(a, b)| a != *b);
     let written = || Sources { list: (0..n).map(|i| list[order.iter().position(|&o| o == i).unwrap()].clone()).collect(), found: Vec::new().into() };
-    let ran = rd.parallel(&start, &end, &|rows| {
+    let ran = by.rd().parallel(&start, &end, &|rows| {
         let _zone = zone.enter();
         let sources = Sources { list: list.clone(), found: Vec::new().into() };
         let written = written();

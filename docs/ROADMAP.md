@@ -58,6 +58,7 @@ Decided on 31 December 2026. 0.1.4 held repairs only.
 | ✅ B6 | Accounts, password login and table grants on the MySQL port | 06, 10 |
 | ✅ B7 | Scans, filters and grouping on several threads within a CPU budget; memory budgets; a node outlives a shortage of threads | 08 |
 | ✅ B8 | Web console with the warnings of `nadb status`, versions per node, a “Check for updates” button, read-only upgrade checklist, progress after an upgrade and read-only SQL, `nadb top`, driver check (`compat/check.js`) | 10 |
+| ✅ B9 | Rows without their long values beside a table file, so a SELECT that does not want a long column does not read it. Not for transactions, `UPDATE`, `DELETE`, row policies and SELECTs with a subquery | 07 |
 
 ## M — Finish MySQL
 
@@ -171,7 +172,7 @@ is refused with a clear error, never answered wrongly.
 | Id | What | Doc |
 |---|---|---|
 | 🔨 R1 | Power loss (`kill -9` keeps the page cache, so it proves nothing here). Done: power cuts and disk errors on recorded real files, for the log, the store, snapshots, three nodes and real servers. To do: cut the power of a virtual machine | 00 |
-| ✅ R2 | Backup of a running cluster at one moment, `verify`, restore into an empty cluster (`nadb backup`), proved by `scripts/backup-drill.sh`; `mysqldump --single-transaction` loads into MySQL and nadb (`scripts/dump-drill.sh`). A table larger than the answer budget goes through mysqldump whole since 0.1.1 ([Streaming SELECT](17-streaming-select.md)) | 11 |
+| ✅ R2 | Backup of a running cluster at one moment, `verify`, restore into an empty cluster (`nadb backup`), proved by `scripts/backup-drill.sh`; `mysqldump --single-transaction` loads into MySQL and nadb (`scripts/dump-drill.sh`). A table larger than the answer budget goes through mysqldump whole since 0.1.1 ([Streaming SELECT](17-streaming-select.md)). A small local result can send fields, rows and end together under one release check. The writer takes typed fields and borrows cell bytes. Planning shares table definitions and reuses expressions. | 11 |
 | ⬜ R3 | Add, remove and replace a node while running | 02 |
 | 🔨 R4 | Rolling upgrade between two versions. Done: `nadb upgrade`, one command on each machine: the order, the check of the download, back to the old program if that is safe (13, section 4a). Open: blocks and log carry a format version; the catalog keeps a `CREATE TABLE` as written, so an older node must not meet a spelling only the newer one knows. Work on old files after an upgrade goes on beside normal use and says how far it is: first the bits that save the second block of a large row (07, "One block for a row"). | 07 |
 | ✅ R6 | Under a shortage of threads, address space or CPU the leader stays: elections wait 300 ms (`--election-ms`), reads run on threads started with the server and wait their turn, and an address-space limit sets how many threads and connections there are | 09 |

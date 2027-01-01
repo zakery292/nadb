@@ -23,6 +23,15 @@ impl Delivery {
         Self { delivery: Duration::ZERO, progress: Progress::default(), rows: 0, types: Vec::new(), binary, more }
     }
 
+    fn column(&mut self, c: &mut Conn, p: &mut Vec<u8>, name: &str, table: &str, kind: &str, flags: u16) {
+        let mut t = computed_long(col_type(Some(kind), &[]), table);
+        t.flags = flags | t.flags & UNSIGNED_FLAG;
+        p.clear();
+        column_def(p, if table.is_empty() { "" } else { &c.db }, table, name, &t);
+        c.io.queue(p);
+        self.types.push(t);
+    }
+
     fn fields(&mut self, c: &mut Conn, bytes: &[u8]) -> Result<(), &'static str> {
         let j = parse_json(std::str::from_utf8(bytes).map_err(|_| BAD)?).ok_or(BAD)?;
         let Some(J::Arr(cols)) = j.get("columns") else { return Err(BAD) };
@@ -34,20 +43,14 @@ impl Delivery {
             let name = col.get("name").and_then(J::str).ok_or(BAD)?;
             let table = col.get("table").and_then(J::str).ok_or(BAD)?;
             let kind = col.get("type").and_then(J::str).ok_or(BAD)?;
-            let mut t = computed_long(col_type(Some(kind), &[]), table);
-            t.flags = col.get("flags").ok_or(BAD)?.u64() as u16 | t.flags & UNSIGNED_FLAG;
-            p.clear();
-            column_def(&mut p, if table.is_empty() { "" } else { &c.db }, table, name, &t);
-            c.io.queue(&p);
-            self.types.push(t);
+            self.column(c, &mut p, name, table, kind, col.get("flags").ok_or(BAD)?.u64() as u16);
         }
-        c.eof(false);
+        c.io.queue(&c.eof_packet(false));
         Ok(())
     }
 
-    fn data(&mut self, io: &mut Io, mut bytes: &[u8]) -> Result<(), &'static str> {
+    fn data(&mut self, io: &mut Io, mut bytes: &[u8], mut p: Vec<u8>) -> Result<(), &'static str> {
         if self.types.is_empty() || bytes.is_empty() { return Err(BAD); }
-        let mut p = Vec::new();
         while !bytes.is_empty() {
             p.clear();
             if self.binary { p.resize(1 + (self.types.len() + 2).div_ceil(8), 0); }
@@ -62,9 +65,9 @@ impl Delivery {
                 let (b, rest) = bytes.split_at_checked(n as usize).ok_or(BAD)?;
                 bytes = rest;
                 if self.binary {
-                    binary_bytes(&mut p, b.to_vec(), t);
+                    binary_bytes(&mut p, b, t);
                 } else {
-                    lenstr(&mut p, &fixed(b.to_vec(), t));
+                    lenstr(&mut p, &fixed(b, t));
                 }
             }
             io.queue(&p);
@@ -76,7 +79,7 @@ impl Delivery {
     fn packet(&mut self, c: &mut Conn, f: &Frame) -> Result<Option<bool>, &'static str> {
         match f.kind {
             b'F' => self.fields(c, &f.bytes)?,
-            b'R' => self.data(&mut c.io, &f.bytes)?,
+            b'R' => self.data(&mut c.io, &f.bytes, Vec::new())?,
             b'E' if !self.types.is_empty() => {
                 let j = parse_json(std::str::from_utf8(&f.bytes).map_err(|_| BAD)?).ok_or(BAD)?;
                 if j.get("found").and_then(|v| match v { J::Num(n) => n.parse::<u64>().ok(), _ => None }) != Some(self.rows) {
@@ -84,7 +87,7 @@ impl Delivery {
                 }
                 c.hear_json(&j);
                 if let Some(n) = j.get("said_id") { c.last_insert_id = n.u64(); }
-                c.eof(self.more);
+                c.io.queue(&c.eof_packet(self.more));
                 return Ok(Some(true));
             }
             b'X' => {
@@ -140,7 +143,47 @@ impl Delivery {
         result
     }
 
+    fn complete(&mut self, c: &mut Conn, input: &Input, result: &crate::stream::Complete) -> Result<bool, &'static str> {
+        input.control.check()?;
+        let bytes = result.bytes + result.rows.as_ref().map_or(0, |f| f.bytes.len());
+        let _memory = Reservation::take(bytes.saturating_mul(5) + (64 << 10)).map_err(|_| crate::stream::LARGE)?;
+        let (seq, warned, id) = (c.io.seq, c.warned.clone(), c.last_insert_id);
+        // Only queue here. Even the EOF must not flush outside send's
+        // lease check. Discard all packet and session state on refusal.
+        let answer = (|| {
+            let fields = &result.fields;
+            if fields.columns.is_empty() || fields.columns.len() != fields.flags.len() { return Err(BAD); }
+            self.types.reserve(fields.columns.len());
+            // Reserve the likely packet size once, then reuse the column
+            // scratch for rows. Both buffers die with this reservation.
+            let row_bytes = result.rows.as_ref().map_or(0, |f| f.bytes.len());
+            c.io.out.reserve(32 + fields.columns.len() * 64 + row_bytes + 4 * result.count as usize);
+            let mut p = Vec::with_capacity(64);
+            lenenc(&mut p, fields.columns.len() as u64);
+            c.io.queue(&p);
+            for (col, &flags) in fields.columns.iter().zip(&fields.flags) {
+                let kind = crate::server::result_type(col).ok_or(BAD)?;
+                self.column(c, &mut p, &col.name, nadb_sql::fullname::shown(&col.table), &kind, flags);
+            }
+            c.io.queue(&c.eof_packet(false));
+            if let Some(rows) = &result.rows { self.data(&mut c.io, &rows.bytes, p)?; }
+            if result.count != self.rows { return Err(BAD); }
+            c.hear(result.warned.clone());
+            if let Some(n) = result.last_id { c.last_insert_id = n; }
+            c.io.queue(&c.eof_packet(self.more));
+            self.send(c, Some(input))?;
+            (c.row_count, c.rows_found) = (-1, self.rows);
+            Ok(true)
+        })();
+        c.io.out = Vec::new();
+        if answer.is_err() { (c.io.seq, c.warned, c.last_insert_id) = (seq, warned, id); }
+        answer
+    }
+
     fn run(&mut self, c: &mut Conn, input: Option<&Input>) -> Result<bool, &'static str> {
+        if let Some(i) = input {
+            if let Some(result) = i.complete() { return self.complete(c, i, result); }
+        }
         loop {
             if !self.progress.allowed(self.delivery, false) { return Err(STALL); }
             let f = if let Some(input) = input {

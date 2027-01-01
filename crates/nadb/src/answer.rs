@@ -87,12 +87,15 @@ impl From<String> for Answer {
 /// The sending side of one request's answer. `send` takes the text as
 /// before; a large text that would go over the budget is replaced by BUSY.
 #[derive(Clone)]
-pub struct Reply(mpsc::Sender<Answer>, Option<std::sync::Arc<crate::slow::Run>>);
+pub struct Reply(mpsc::Sender<Answer>, Option<std::sync::Arc<crate::slow::Run>>, bool);
 
 impl Reply {
+    /// Only a local MySQL writer can receive a complete result directly.
+    pub fn local(&self) -> bool { self.2 }
+
     /// For one statement: it is over when nobody holds this any more.
     pub fn of(&self, run: crate::slow::Run) -> Reply {
-        Reply(self.0.clone(), Some(std::sync::Arc::new(run)))
+        Reply(self.0.clone(), Some(std::sync::Arc::new(run)), self.2)
     }
 
     /// The answer has so many rows.
@@ -116,7 +119,13 @@ impl Reply {
 
 pub fn channel() -> (Reply, mpsc::Receiver<Answer>) {
     let (tx, rx) = mpsc::channel();
-    (Reply(tx, None), rx)
+    (Reply(tx, None, false), rx)
+}
+
+pub fn local_channel() -> (Reply, mpsc::Receiver<Answer>) {
+    let (mut reply, rx) = channel();
+    reply.2 = true;
+    (reply, rx)
 }
 
 #[cfg(test)]
