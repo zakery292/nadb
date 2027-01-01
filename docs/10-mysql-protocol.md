@@ -763,7 +763,7 @@ for its numbers and texts) is not tried for 500 times what that took, at most
 
 ### What is not prepared again
 
-Most of what a small statement costs is not its rows but making it ready. Four
+Most of what a small statement costs is not its rows but making it ready. Five
 short ways save a part of that. None of them keeps a plan: the key is chosen
 each time, by the tables as they are then.
 
@@ -780,11 +780,14 @@ each time, by the tables as they are then.
   of the passes for dates, JSON, years and so on (`settled.rs`).
 - `id = 5` on the whole primary key, and a join that primary keys narrow to one
   row, are not compared with other ways.
+- A SELECT of columns of one table, with plain comparisons or no WHERE, and no
+  ORDER BY, goes straight from its parsed form to the rows (`plain.rs`). Not
+  for a view, a table with row policies, a JSON column or FOR UPDATE, say.
 - The answer of a join or a sum that fits one page goes to the client as typed
   rows, as that of a SELECT from one table does, not by way of JSON.
 
 `NADB_TEMPLATES=check` takes the long way as well each time for the parsed form,
-the passes and the key of `id = 5`, and stops the statement if they differ;
+the passes, the key of `id = 5` and the SELECT of one table, and stops the statement if they differ;
 `off` turns the first of them off. Both are for tests.
 
 ## Who served a statement

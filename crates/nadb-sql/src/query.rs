@@ -68,6 +68,8 @@ mod years;
 mod behind;
 #[path = "settled.rs"]
 mod settled;
+#[path = "plain.rs"]
+mod plain;
 #[path = "about.rs"]
 pub(crate) mod about;
 pub use about::{named, VARIABLE};
@@ -7778,7 +7780,12 @@ fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             return select_union(sel, cat, rd, ctx, s);
         }
         if !has_derived(sel) {
-            return select_top_to(sel, cat, rd, ctx, s, sink);
+            let Some(sink) = sink else { return select_top_to(sel, cat, rd, ctx, s, None) };
+            let Some(r) = plain::ready(sel, cat, rd, ctx, s) else { return select_top_to(sel, cat, rd, ctx, s, Some(sink)) };
+            if crate::template::checking() {
+                return plain::compared(r, || select_top_to(sel, cat, rd, ctx, s, Some(sink)));
+            }
+            return stream::walk(sink, sel, cat, rd, ctx, &r.sources, r.cols, &r.exprs, &r.filter, r.ordered);
         }
         let (sel, ov) = derive(sel, cat, rd, ctx, s)?;
         select_top(&sel, &ov.cat, &ov, ctx, s)
@@ -8784,6 +8791,11 @@ fn tables_of_select<'a>(sel: &'a Select, out: &mut Vec<&'a TableRef>) {
     }
 }
 
+/// The column `c` of `src` in an answer.
+fn column_of(src: &Source, c: &ColDef) -> Column {
+    Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: digits_shown(c) }
+}
+
 fn select_top(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     select_top_to(sel, cat, rd, ctx, s, None)
 }
@@ -8892,7 +8904,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                     }
                     any = true;
                     for c in src.def.columns.iter().filter(|c| !hidden(&c.name)) {
-                        cols.push(Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: digits_shown(c) });
+                        cols.push(column_of(src, c));
                         exprs.push(Expr::Col(Some(src.binding.clone()), c.name.clone()));
                     }
                 }
@@ -8910,7 +8922,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                         })?;
                         let src = &sources[si];
                         let c = &src.def.columns[ci];
-                        Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: digits_shown(c) }
+                        column_of(src, c)
                     }
                     // Titled as written, before session values were put in.
                     _ => {
@@ -9200,6 +9212,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         ordered = None;
     }
     if let Some(sink) = sink.filter(|_| sel.order_by.is_empty() || ordered.is_some()) {
+        plain::compare(&sources, &cols, &exprs, &filter, &ordered);
         return stream::walk(sink, sel, cat, rd, ctx, &sources, cols, &exprs, &filter, ordered);
     }
     if sel.limit == Some(0) && plain {
@@ -10993,6 +11006,12 @@ pub fn is_point_write(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
     let Ok(sources) = resolve_sources(table, &[], cat, s) else { return true };
     if sub || !crate::fk::children(cat, &policy::whole(cat, &sources[0].def)).is_empty() {
         return false;
+    }
+    if settled::by_id(&sources[0], 0, std::slice::from_ref(f), &sources).is_some() {
+        if crate::template::checking() {
+            assert!(typed(&with_session(f, s), &sources, true).is_ok_and(|f| few_keys(&f, &sources)), "settled: {f:?} is not a few keys");
+        }
+        return true;
     }
     // (An error in it is found, and told, when it runs.)
     let Ok(f) = typed(&with_session(f, s), &sources, true) else { return true };

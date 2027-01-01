@@ -30,7 +30,7 @@ fn side(e: &Expr, sources: &Sources) -> Option<bool> {
 }
 
 /// Is it a condition made of nothing but comparisons of like with like?
-fn condition(e: &Expr, sources: &Sources) -> bool {
+pub(super) fn condition(e: &Expr, sources: &Sources) -> bool {
     let same = |a: &Expr, b: &Expr| side(a, sources).is_some_and(|k| side(b, sources) == Some(k));
     match e {
         Expr::Binary(o, a, b) => match o.as_str() {
@@ -74,6 +74,8 @@ pub(super) fn settled(e: &Expr, sources: &Sources, whole: bool) -> bool {
     }
     match e {
         Expr::Func(n, a) if matches!(n.as_str(), "count" | "sum" | "min" | "max") => matches!(&a[..], [x] if matches!(x, Expr::Star) || side(x, sources) == Some(false)),
+        // (A column alone is what it is, but for a document.)
+        Expr::Col(q, n) if !n.starts_with('@') => locate(sources, q.as_deref(), n).is_some_and(|(s, c)| sources[s].def.columns[c].kind != Kind::Json),
         e => side(e, sources).is_some() || condition(e, sources),
     }
 }
