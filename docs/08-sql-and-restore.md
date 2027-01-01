@@ -108,6 +108,9 @@ not fit it tries just the primary keys. An ungrouped integer aggregate
 can skip the sort when a test of integer intervals is the entire filter.
 The intervals come from the expression. The reader still checks each
 candidate even if the planner chose a wider range.
+For an order-independent integer aggregate with integer filters, the
+planner can use a covering range over up to a quarter of the index
+even when the cost of fetching rows would have ruled it out.
 
 A strict write needs additional checks before
 it can skip a row that might raise an error.

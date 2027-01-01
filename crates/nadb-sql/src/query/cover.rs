@@ -285,6 +285,20 @@ pub(super) fn intervals(e: &Expr, sources: &Sources) -> Option<Test> {
     if !matches!(e, Expr::Binary(op, ..) if op == "or") {
         return None;
     }
+    integer_test(e, sources)
+}
+
+/// A secondary scan that fetches no rows can compete with a table scan
+/// on the same terms as a single-threaded primary range (anyof::look).
+/// Change a table scan to index order only for an order-independent
+/// reduction and filters known to compare integers without warnings.
+pub(super) fn worth(src: &Source, p: &Plan, conds: &[Expr], sources: &Sources, rd: &dyn Reader) -> bool {
+    src.cover == Some(Order::Either) && serves(src, p)
+        && part_of(&src.def, p, rd).is_some_and(|part| 4.0 * part <= 1.0)
+        && conds.iter().all(|e| integer_test(e, sources).is_some())
+}
+
+fn integer_test(e: &Expr, sources: &Sources) -> Option<Test> {
     fn number(e: &Expr) -> Option<i128> {
         let (sign, e) = match e {
             Expr::Unary("-", x) => (-1, &**x),

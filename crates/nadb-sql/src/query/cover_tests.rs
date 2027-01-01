@@ -176,3 +176,34 @@ fn streaming_and_explain_use_the_same_proof() {
     assert_eq!(rows.0.iter().map(|r| r[0].as_i128().unwrap()).collect::<Vec<_>>(), vec![1,2,3,4]);
     assert_eq!(rd.primary.get(), 0);
 }
+
+#[test]
+fn a_covering_range_costs_no_primary_seeks() {
+    // The index and table are large. The range spans a sixth of the
+    // index, expensive if each entry leads to a separate row.
+    struct Estimates<'a>(Count<'a>);
+    impl Reader for Estimates<'_> {
+        fn index_only(&self, _: u32) -> bool { true }
+        fn about(&self, lo: &[u8], _: &[u8]) -> Option<u64> {
+            Some(if lo.len() == 6 { 6 * WIDE_FROM } else { WIDE_FROM })
+        }
+        fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k) }
+        fn scan(&self, lo: &[u8], hi: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+            self.0.scan(lo, hi, limit)
+        }
+    }
+    let db = Db::new();
+    db.ok("create table t (id int primary key, k int, v int, key ix(k))");
+    db.ok("insert into t values (1,9,1),(2,4,2),(3,2,3),(4,7,4),(5,0,5),(6,null,6)");
+    let run = |sql, entries, gets| {
+        let Stmt::Select(sel) = Db::stmt(sql) else { panic!() };
+        let rd = Estimates(Count { db: &db, tracked: false, primary: Cell::new(0), entries: Cell::new(0) });
+        let r = select(&sel, &db.cat(), &rd, &mut Ctx::new(NOW, 1), &db.s).unwrap();
+        assert_eq!((rd.0.entries.get(),rd.0.primary.get()), (entries,gets));
+        r.rows[0][0].as_i128().unwrap()
+    };
+    assert_eq!(run("select sum(k) from t where k between 1 and 5", 2, 0), 6);
+    assert_eq!(run("select sum(v) from t where k between 1 and 5", 0, 6), 5);
+    // Table order matters here. Do not trade it for a cheaper index scan.
+    assert_eq!(run("select k from t where k between 1 and 5 limit 1", 0, 6), 4);
+}

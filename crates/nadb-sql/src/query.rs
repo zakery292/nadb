@@ -4959,7 +4959,11 @@ fn plan_for_cost(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bou
 /// reading the rows as they lie costs less: each entry leads to a row
 /// elsewhere, some four times the work of a row read in passing.
 fn plan_worth(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
-    plan_for_cost(src, si, conds, sources, bound, rd, ctx).filter(|p| src.hints[0].force || !too_wide(&src.def, p, rd))
+    plan_for_cost(src, si, conds, sources, bound, rd, ctx).filter(|p| worth_range(src, p, conds, sources, rd))
+}
+
+fn worth_range(src: &Source, p: &Plan, conds: &[Expr], sources: &Sources, rd: &dyn Reader) -> bool {
+    src.hints[0].force || !too_wide(&src.def, p, rd) || cover::worth(src, p, conds, sources, rd)
 }
 
 /// An index of fewer bytes is read either way in no time (some 20,000
