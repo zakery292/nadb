@@ -1636,14 +1636,17 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // A connection of this node waits for it: while not many run,
                 // its own thread tries it, and no other one is woken twice.
                 let here = if ahead < queries.2 && plain && !opts.tried && reply.local() && opts.console.is_none() && matches!(stmt, Stmt::Select(_)) { queries.0.enter(&text) } else { None };
-                let to = here.is_some().then(|| reply.clone());
-                let own_thread = here.is_some();
+                // Nor does one by key wait for the two threads that run those:
+                // among a hundred connections they seldom get a CPU.
+                let to = (here.is_some() || short && plain && !opts.tried && reply.local() && opts.console.is_none()).then(|| reply.clone());
+                let own_thread = to.is_some();
                 let slot = Slot::take(&querying);
                 let wall = wall_us();
                 let seed = random_seed();
                 let mut ctx = Ctx::new(wall, seed);
                 let back = ev_tx.clone();
                 let asked = Instant::now();
+                let came = opts.received.unwrap_or(asked);
                 // max_execution_time: a SELECT's reads end then.
                 let due = match &opts.console {
                     Some(job) => Some(asked + job.remaining()),
@@ -1799,12 +1802,17 @@ pub fn serve(opts: ServeOpts) -> ! {
                     whole();
                     None
                 };
-                if let (Some(inside), Some(to)) = (here, to) {
-                    let line = queries.0.clone();
+                if let Some(to) = to {
+                    let (shelf, line) = (shelf.clone(), if short { &queries.1 } else { &queries.0 }.clone());
                     to.here(Box::new(move || {
+                        // (It has its view and the proof: without a turn in
+                        // time it runs all the same.)
+                        let _turn = shelf.turn(came, due);
                         let began = Instant::now();
                         if let Some((whole, took)) = work(true) {
-                            inside.failed(&text, began, took);
+                            if let Some(inside) = here {
+                                inside.failed(&text, began, took);
+                            }
                             line.put(whole);
                         }
                     }));
@@ -3990,7 +3998,7 @@ impl Asker {
         }
         let (shelf, asked) = (&self.home.shelf, Instant::now());
         let due = opts.due.and_then(|d| opts.received.unwrap_or(asked).checked_add(d));
-        let Some(_turn) = shelf.turn(due) else { return false };
+        let Some(_turn) = shelf.turn(opts.received.unwrap_or(asked), due) else { return false };
         // The state first, then the proof that this node still leads.
         let Some(r) = shelf.take() else { return false };
         if opts.moved(r.tables_at).is_some() || !self.home.keep.streams.leased(r.term) {
@@ -4001,10 +4009,11 @@ impl Asker {
         let stream = opts.stream.then(|| crate::stream::Control::alone(self.home.keep.streams.clone(), r.term, r.limit, due, opts.stop.clone()));
         let proven = Some((self.home.me as u64, r.term));
         let first = TryRead { stmt, opts, db, view: &r.view, cat: &r.cat, acl: &r.cat.acl, gen: r.gen, proven, asked, due, wall: wall_us(), seed: random_seed(), stream: stream.as_ref(), reply, plan: false };
+        let began = Instant::now();
         match first.run() {
             Ok(()) => true,
             Err(took) => {
-                inside.failed(text, asked, took);
+                inside.failed(text, began, took);
                 opts.tried = true;
                 false
             }

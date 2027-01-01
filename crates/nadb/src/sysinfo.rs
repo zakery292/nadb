@@ -306,6 +306,10 @@ fn parse_df(s: &str) -> Option<(u64, u64)> {
 /// Nanoseconds the main loop ran on a processor and waited for one (`publish`).
 pub static LOOP_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// How much of its time of late the main loop was ready to run and had no
+/// processor, in parts of 1,000 (`mark`; 0 where the system does not count it).
+pub static LOOP_WAITS: AtomicU64 = AtomicU64::new(0);
+
 /// What the thread that made it did with its time, as Linux counts it: on a
 /// processor, and ready to run without one (other programs had it, or the
 /// group's quota was used up).
@@ -334,7 +338,12 @@ impl Sched {
     /// `since` may tell of up to 5 ms more.)
     pub fn mark(&mut self) {
         if self.at.elapsed() >= std::time::Duration::from_millis(5) {
-            (self.at, self.then) = (std::time::Instant::now(), self.now());
+            let (at, now) = (std::time::Instant::now(), self.now());
+            if let (Some([_, a]), Some([_, b])) = (self.then, now) {
+                let part = (b.saturating_sub(a) * 1000 / (at - self.at).as_nanos().max(1) as u64).min(1000);
+                LOOP_WAITS.store((LOOP_WAITS.load(Ordering::Relaxed) * 7 + part) / 8, Ordering::Relaxed);
+            }
+            (self.at, self.then) = (at, now);
         }
     }
 
