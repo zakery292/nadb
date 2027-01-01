@@ -4078,6 +4078,12 @@ impl Home {
         None
     }
 
+    /// ... if it is there already: never waited for.
+    pub(crate) fn catalog_here(&self) -> Option<Arc<Catalog>> {
+        self.catalog_number()?;
+        self.shared.lock().unwrap_or_else(|p| p.into_inner()).1.clone()
+    }
+
     /// The term this node leads in, 0 when it does not.
     fn term(&self) -> u64 {
         self.keep.leader_term.load(Ordering::Relaxed)

@@ -83,6 +83,15 @@ Jepsen's tests are run by us; this is not a review by the Jepsen company. The re
 
 ## Open: SQL and restore
 
+- **A query of WITH names, or views, that multiply each other can end a node for lack of memory,** also from a user who may only SELECT, and also when it is only
+  prepared. Give the right to SELECT only to those you trust with the node. Found 1 January 2027; 0.1.7 is to limit it.
+- **A session variable in WHERE can be read as its default.** After `SET div_precision_increment = 7`, `SELECT 1 FROM DUAL WHERE @@div_precision_increment = 7` finds no row;
+  `SELECT @@div_precision_increment` is right. Put the value in the program. Found 1 January 2027.
+- **`ORDER BY -id` after a LEFT or RIGHT JOIN with `USING (id)` can give the wrong order** when the query also selects `-a.id` or `-b.id`: nadb sorts by that one,
+  MySQL by the joined column. Write `ORDER BY -a.id` with the table you mean. Found 1 January 2027 by compare.js, in 0.1.5 too.
+- `UPDATE t SET v = DATABASE()`, prepared, still writes the name of a database that was dropped after the prepare; MySQL writes NULL. A table of a database that is
+  gone is 1146 in nadb, 1049 in MySQL. `CONCAT(@a, @b)` beside a text can be refused with 1267 where MySQL answers.
+  A date with a time as the parameter of `ADDTIME` or `TIMEDIFF` beside a TIME, and a number as that of `COALESCE(date, ?)`, give NULL, in MySQL a value.
 - `/*!80000 a /*!80000 b */ */`, one executable comment within another, runs. MySQL refuses it (1064).
 - MySQL 9.7.4 rejects nested executable comments (1064) when mysqldump wraps a trigger containing `/*!90704 … */` in `/*!50003 … */`. For MySQL, dump with `--skip-triggers` and run the triggers’ SHOW CREATE statements separately after loading the rows.
 
@@ -353,6 +362,14 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
+- **Java: MySQL Connector/J 9.5 with `useServerPrepStmts=true` saw no rows,** without an error: every prepared SELECT looked empty. It reads them only from a
+  server with `CLIENT_DEPRECATE_EOF`, which nadb has now. With `useCursorFetch=true` it also needs cursors: nadb
+  has them too ([doc 10](10-mysql-protocol.md#parameters)). Connector/J 8 and the default of 9.5 (`useServerPrepStmts=false`) read the rows before. Found in the code after 0.1.5; 0.1.4 and 0.1.5 do not offer `CLIENT_DEPRECATE_EOF` either.
+- **Programs of the C client library could fail with prepared SELECTs: 2014, "Commands out of sync", or an error 0 without a text.** The answer to a prepare
+  always said 0 columns. A program that asks for their number (`mysql_stmt_field_count`, `mysql_stmt_result_metadata`) then fetched no rows, and its next
+  command found them in the way. sysbench does this with its default settings. Nothing wrong was stored. Versions up to 0.1.5 have it, 0.1.4 and 0.1.5 were
+  tried; 0.1.6 repairs it. Until then send statements as text (sysbench: `--db-ps-mode=disable`). mysql2 was not affected. The prepare
+  now names the columns as MySQL 9.7.4 does, and refuses a query with an unknown column. It costs more: see [doc 10](10-mysql-protocol.md#parameters).
 - **`ORDER BY` could be wrong, and with `LIMIT` the wrong row came, in a transaction that had read before.** It took three things: the transaction (at
   REPEATABLE READ) had read; then another one gave up a value of a `UNIQUE` key; then this one wrote that value into another row. It sees both rows
   ([doc 10](10-mysql-protocol.md)), and `WHERE u = 7 ORDER BY id` could give them as 2, 1, or with `LIMIT 1` give row 2. nadb took the order of the key for

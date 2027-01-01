@@ -174,6 +174,38 @@ impl Typed {
         Err(BEHIND)
     }
 
+    /// What stands for the `n` parameters while only the columns are asked
+    /// for: a NULL of the type each has, or (`some`) a value of it, for what
+    /// takes no NULL.
+    pub fn examples(&self, n: usize, places: &[super::Place], some: bool) -> Vec<String> {
+        let typed = self.of.as_ref().and_then(|o| o.3.as_ref());
+        (0..n).map(|i| match (places.get(i), typed.and_then(|p| p.get(i)).map(|p| p.ty)) {
+            (Some(super::Place::Limit), _) => "1",
+            (Some(super::Place::Item), _) | (_, None) if some => "'1'",
+            (Some(super::Place::Item), _) | (_, None) => "CAST(NULL AS CHAR)",
+            (_, Some(ty)) => match (ty, some) {
+                (Ty::Int, false) => "CAST(NULL AS SIGNED)",
+                (Ty::Dec, false) => "CAST(NULL AS DECIMAL(65,30))",
+                (Ty::Double, false) => "CAST(NULL AS DOUBLE)",
+                (Ty::Text, false) => "CAST(NULL AS CHAR)",
+                (Ty::Bytes, false) => "CAST(NULL AS BINARY)",
+                (Ty::Date, false) => "CAST(NULL AS DATE)",
+                (Ty::DateTime, false) => "CAST(NULL AS DATETIME(6))",
+                (Ty::Time, false) => "CAST(NULL AS TIME(6))",
+                (Ty::Json, false) => "CAST(NULL AS JSON)",
+                (Ty::Int, true) => "1",
+                (Ty::Dec, true) => "1.0",
+                (Ty::Double, true) => "1e0",
+                (Ty::Text, true) => "'1'",
+                (Ty::Bytes, true) => "X'31'",
+                (Ty::Date, true) => "DATE'2000-01-01'",
+                (Ty::DateTime, true) => "TIMESTAMP'2000-01-01 00:00:00'",
+                (Ty::Time, true) => "TIME'01:00:00'",
+                (Ty::Json, true) => "CAST('1' AS JSON)",
+            },
+        }.to_string()).collect()
+    }
+
     /// `lits` as they are written for `sql`, whose parameters stand at `at`.
     pub fn literals(&mut self, sql: &str, at: &[usize], places: &[super::Place], db: &str, own: &Own, sent: &[Sent], lits: Vec<String>, mode: Option<&str>) -> Result<Vec<String>, (u16, &'static str, String)> {
         let Some((_, home)) = crate::direct::HOME.get() else { return Ok(lits) };

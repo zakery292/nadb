@@ -130,6 +130,7 @@ pub fn set_rare(r: &mut Rare, name: &str, n: u64) {
         "div_precision_increment" => r.div = (n != 4).then_some(n as u8),
         "innodb_lock_wait_timeout" => r.row_wait = (n != 50).then_some(n as u32),
         "lock_wait_timeout" => r.table_wait = (n != 31_536_000).then_some(n as u32),
+        "wait_timeout" => r.idle = (n != 28_800).then_some(n as u32),
         "cte_max_recursion_depth" => r.depth = (n != 1000).then_some(n as u32),
         _ => r.insert_id = n,
     }
@@ -172,7 +173,7 @@ const UNCHANGING: &[(&str, &str)] = &[
 ];
 
 /// Those of `Rare` that are a number: the most, and the usual.
-const RARE: &[(&str, u64, u64)] = &[("innodb_lock_wait_timeout", 1 << 30, 50), ("lock_wait_timeout", 31_536_000, 31_536_000), ("insert_id", u64::MAX, 0), ("default_week_format", 7, 0), ("div_precision_increment", 30, 4), ("cte_max_recursion_depth", 0xffff_ffff, 1000)];
+const RARE: &[(&str, u64, u64)] = &[("innodb_lock_wait_timeout", 1 << 30, 50), ("lock_wait_timeout", 31_536_000, 31_536_000), ("wait_timeout", 31_536_000, 28_800), ("insert_id", u64::MAX, 0), ("default_week_format", 7, 0), ("div_precision_increment", 30, 4), ("cte_max_recursion_depth", 0xffff_ffff, 1000)];
 
 /// An error as the port answers it.
 pub type Refused = (u16, &'static str, String);
@@ -291,7 +292,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             }
         }
         let unchanging = UNCHANGING.iter().find(|(n, _)| *n == name);
-        let rare = RARE.iter().find(|(n, ..)| *n == name);
+        let rare = RARE.iter().find(|(n, ..)| *n == name && (name != "wait_timeout" || scope != Scope::Global));
         if unchanging.is_none() && rare.is_none() && !matches!(name.as_str(), "local_infile" | "collation_connection" | "character_set_connection" | "lc_time_names" | "explain_format" | "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
             continue;
         }
@@ -333,7 +334,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             "sql_select_limit" => Some(("sql_select_limit", 0, u64::MAX, u64::MAX)),
             "max_error_count" => Some(("max_error_count", 0, 65_535, crate::warnings::SHOWN)),
             "max_execution_time" => Some(("max_execution_time", 0, u64::MAX, 0)),
-            _ => rare.map(|(n, most, usual)| (*n, u64::from(n.ends_with("lock_wait_timeout")), *most, *usual)),
+            _ => rare.map(|(n, most, usual)| (*n, u64::from(n.ends_with("wait_timeout")), *most, *usual)),
         };
         if v.is_null() && !default && counts.is_none() {
             return Err(bad("NULL"));

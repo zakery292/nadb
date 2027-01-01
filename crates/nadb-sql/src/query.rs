@@ -7528,6 +7528,36 @@ pub fn select_limited(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     }
 }
 
+/// What its columns are called, without looking at a table. None: that
+/// depends on one (`*`).
+pub fn titles(sel: &Select) -> Option<Vec<String>> {
+    sel.items.iter().map(|i| matches!(i, SelItem::Expr(..)).then(|| crate::views::title(i))).collect()
+}
+
+/// The columns of a statement's answer, as the tables are now: a run that
+/// finds no row, waits for nothing and changes nothing. `cat` has the
+/// connection's temporary tables. Rights and policies are not looked at.
+pub fn shape(st: &Stmt, cat: &Catalog, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    ctx.more.shape = true;
+    match st {
+        // (Without a table its one row says of what kind a computed value is.)
+        Stmt::Select(sel) if sel.from.is_some() && sel.union.is_empty() && sel.limit != Some(0) => select(&Select { limit: Some(0), ..sel.clone() }, cat, &Nothing, ctx, s),
+        Stmt::Select(sel) => select(sel, cat, &Nothing, ctx, s),
+        Stmt::Show(sh) => show_with_context(sh, cat, &Nothing, s, ctx),
+        _ => Err("it answers no rows".into()),
+    }
+}
+
+struct Nothing;
+impl Reader for Nothing {
+    fn get(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        Vec::new()
+    }
+}
+
 pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     select_to(sel, cat, rd, ctx, s, None)
 }
@@ -8144,6 +8174,9 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         ctx.modes = saved;
         drop(alone);
         let mut rs = rs?;
+        if ctx.more.shape {
+            rs.rows.truncate(1);
+        }
         if names.as_ref().is_some_and(|n| n.len() != rs.columns.len()) {
             return Err("In definition of view, derived table or common table expression, SELECT list and column names list have different column counts".into());
         }
@@ -8326,7 +8359,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
     }
     let mut last = 0;
     let mut round = 0;
-    while last < rows.len() {
+    while last < rows.len() && !(ctx.more.shape && round > 0) {
         round += 1;
         if round > s.rare.depth.unwrap_or(1000) {
             return Err(format!("Recursive query aborted after {} iterations. Try increasing @@cte_max_recursion_depth to a larger value.", round));
@@ -8642,7 +8675,7 @@ fn select_top_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     };
     let names_info = sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).any(|t| crate::infoschema::is_info_schema(t.db.as_deref().unwrap_or(&s.database)));
     if names_info {
-        let is = crate::infoschema::build(cat, rd, s.access.as_deref());
+        let is = if ctx.more.shape { crate::infoschema::empty(cat, rd) } else { crate::infoschema::build(cat, rd, s.access.as_deref()) };
         return select_from(sel, &is.cat, &is, ctx, s);
     }
     select_from_to(sel, cat, rd, ctx, s, sink)
@@ -13884,6 +13917,24 @@ mod tests {
     /// Conditions tested on the stored row against `eval` of the same
     /// condition (`(c) IS TRUE` is not simple, so it is evaluated), for
     /// every kind of column and value, NULLs and collations included.
+    #[test]
+    fn the_shape_of_a_query_waits_for_nothing_and_ends_at_once() {
+        let of = |q: &str| {
+            let mut ctx = Ctx::new(0, 1);
+            shape(&crate::parse_script(q).unwrap().remove(0).stmt, &Catalog::default(), &mut ctx, &Session::default())
+        };
+        // (SLEEP and BENCHMARK are refused where nothing may wait.)
+        for (q, n) in [("SELECT SLEEP(1000), BENCHMARK(1e15, MD5('a'))", 2), ("WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i + 1 FROM n) SELECT i, i + 1, 'a' FROM n", 3), ("SELECT COUNT(*) FROM (SELECT 1 a UNION SELECT 2) x JOIN (SELECT 1 b UNION SELECT 2) y", 1)] {
+            let r = of(q).unwrap_or_else(|e| panic!("{}: {}", q, e));
+            assert_eq!(r.columns.len(), n, "{}", q);
+        }
+        assert!(of("SELECT nope").unwrap_err().contains("nope"));
+        let Stmt::Select(sel) = crate::parse_script("SELECT a, b AS c, 1 + 2 FROM t").unwrap().remove(0).stmt else { panic!() };
+        assert_eq!(titles(&sel).unwrap(), ["a", "c", "1 + 2"]);
+        let Stmt::Select(sel) = crate::parse_script("SELECT a, t.* FROM t").unwrap().remove(0).stmt else { panic!() };
+        assert_eq!(titles(&sel), None);
+    }
+
     #[test]
     fn tests_on_stored_rows_decide_as_eval_does() {
         let db = Mem::default();

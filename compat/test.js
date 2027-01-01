@@ -114,6 +114,10 @@ test('a known difference is excused only as it is described', () => {
   assert.ok(reason('joins', nested, compare(rows([[1], [2], [4]]), ones)));
   assert.equal(reason('joins', nested, compare(rows([[911], [922], [933]]), ones)), undefined);
   assert.equal(reason('joins', nested, compare(rows([[1], [2], [4]]), rows([[1], [1], [3]]))), undefined);
+  // Another order of the same rows; never another row, nor one more.
+  const minus = 'SELECT -tb.id, ta.n x FROM ta LEFT JOIN tb USING (id,v) ORDER BY -id, 1,2', mysql = rows([[null, 5], [null, 1], ['-4', 0]]);
+  assert.equal(reason('titles', minus, compare(rows([[null, 1], [null, 5], ['-4', 0]]), mysql))?.id, 'order-by-minus-a-using-column');
+  for (const other of [[[null, 1], [null, 6], ['-4', 0]], [[null, 1], [null, 1], ['-4', 0]], [[null, 1], [null, 5]]]) assert.equal(reason('titles', minus, compare(rows(other), mysql)), undefined);
   assert.equal(new Set(known.map((k) => k.id)).size, known.length, 'two entries with one name');
   for (const k of known) assert.ok(k.kind && k.reason && (k.part || k.nadb || k.mysql || k.when), `${k.id} is too wide`);
 });

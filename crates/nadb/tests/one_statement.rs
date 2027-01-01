@@ -67,6 +67,8 @@ impl Client {
         let p = self.packet();
         assert_eq!((p[0], p[7]), (0, 1), "{sql}: {}", String::from_utf8_lossy(&p));
         while self.packet()[0] != 0xfe {}
+        // (And its columns, if it has any.)
+        while p[5] > 0 && self.packet()[0] != 0xfe {}
         self.send(0, &[&[0x17][..], &p[1..5], &[0, 1, 0, 0, 0, 0, 1, 8, 0], &1i64.to_le_bytes()].concat());
         self.answers()
     }
@@ -339,6 +341,94 @@ fn a_large_commit_and_delete_are_visible_together_on_another_connection() {
     assert_eq!(a.ask("DELETE FROM ft.d"), ["ok"]);
     assert_eq!(a.ask("COMMIT"), ["ok"]);
     assert_eq!(b.ask("SELECT id FROM ft.d WHERE c=1"), ["0 rows"]);
+}
+
+/// The answer to a prepare names the columns that an execute sends: a program
+/// of the C library told 0 fetches no row, and its next command was out of step.
+#[test]
+fn a_prepare_says_what_columns_come() {
+    let (_node, _, mut c) = start();
+    for q in ["CREATE DATABASE d", "USE d", "CREATE TABLE t (id INT PRIMARY KEY, c VARCHAR(9))", "INSERT INTO t VALUES (1, 'a')"] {
+        assert_eq!(c.ask(q), ["ok"], "{q}");
+    }
+    let mut columns = |q: &str| {
+        c.send(0, &[&[0x16], q.as_bytes()].concat());
+        let p = c.packet();
+        if p[0] == 0xff {
+            return Err(u16::from_le_bytes([p[1], p[2]]));
+        }
+        while p[7] > 0 && c.packet()[0] != 0xfe {}
+        let mut n = 0;
+        while p[5] > 0 && c.packet()[0] != 0xfe {
+            n += 1;
+        }
+        assert_eq!(n, p[5], "{q}: as many definitions as it says");
+        Ok(n)
+    };
+    for (q, n) in [("SELECT c FROM t WHERE id = ?", 1), ("SELECT * FROM t", 2), ("SELECT id, c, ? FROM t UNION SELECT 1, 2, 3", 3), ("WITH q AS (SELECT * FROM t) SELECT * FROM q", 2), ("VALUES ROW(1, 2)", 2), ("SHOW COLUMNS FROM t", 6), ("SELECT id INTO @a FROM t", 0), ("UPDATE t SET c = ?", 0), ("EXPLAIN SELECT 1", 0), ("SHOW CREATE TABLE t", 0)] {
+        assert_eq!(columns(q), Ok(n), "{q}");
+    }
+    assert_eq!(columns("SELECT nope FROM t"), Err(1054));
+    // (A table of which the connection knows only that it made it.)
+    assert_eq!(c.ask("CREATE TEMPORARY TABLE own AS SELECT id, c, 1 x FROM t"), ["ok"]);
+    c.send(0, b"\x16SELECT * FROM own");
+    assert_eq!(c.packet()[5], 3);
+}
+
+/// A client that asks for CLIENT_DEPRECATE_EOF gets no packet between columns
+/// and rows, and an OK packet with 0xfe after them: Connector/J 9 saw no row of
+/// a prepared SELECT without it. One that does not ask gets the old form.
+#[test]
+fn an_end_of_rows_has_the_form_the_client_asked_for() {
+    let (_node, port, mut old) = start();
+    for q in ["CREATE DATABASE d", "CREATE TABLE d.t (id INT PRIMARY KEY, c VARCHAR(9))", "INSERT INTO d.t VALUES (1, 'a'), (2, NULL)"] {
+        assert_eq!(old.ask(q), ["ok"], "{q}");
+    }
+    let mut new = Client::login(port, 0x0101_0000).unwrap();
+    // Of an answer: how long each packet is, 0xfe alone where it ends something.
+    let packets = |c: &mut Client, n: usize| (0..n).map(|_| c.packet()).map(|p| if p[0] == 0xfe { p } else { vec![p[0]] }).collect::<Vec<_>>();
+    // (From a table, from none, and what a node puts together as text.)
+    for (q, rows) in [("SELECT id, c FROM d.t", 2), ("SELECT 1, 2", 1), ("SELECT id, c FROM d.t WHERE id = 9", 0), ("SHOW WARNINGS LIMIT 0", 0)] {
+        let columns = if q.starts_with("SHOW") { 3 } else { 2 };
+        old.send(0, &[&[3], q.as_bytes()].concat());
+        let p = packets(&mut old, 1 + columns + 1 + rows + 1);
+        assert_eq!((&p[1 + columns], p.last().unwrap()), (&vec![0xfe, 0, 0, 2, 0], &vec![0xfe, 0, 0, 2, 0]), "{q}");
+        new.send(0, &[&[3], q.as_bytes()].concat());
+        let p = packets(&mut new, 1 + columns + rows + 1);
+        assert_eq!(p.iter().filter(|p| p[0] == 0xfe).collect::<Vec<_>>(), [&vec![0xfe, 0, 0, 2, 0, 0, 0]], "{q}");
+        assert_eq!(p.last().unwrap().len(), 7, "{q}");
+    }
+    // Several answers, the first of which says that more come.
+    new.send(0, b"\x03SELECT 1; SELECT 2");
+    let p = packets(&mut new, 8);
+    assert_eq!((&p[3], &p[7]), (&vec![0xfe, 0, 0, 10, 0, 0, 0], &vec![0xfe, 0, 0, 2, 0, 0, 0]));
+    // The prepare: one parameter, two columns, nothing behind them; its rows.
+    new.send(0, b"\x16SELECT id, c FROM d.t WHERE id > ?");
+    let p = new.packet();
+    assert_eq!((p[0], p[5], p[7]), (0, 2, 1));
+    assert_eq!(packets(&mut new, 3), [[3], [3], [3]]);
+    let run = |cursor: u8| [&[0x17][..], &p[1..5], &[cursor, 1, 0, 0, 0, 0, 1, 8, 0], &0i64.to_le_bytes()].concat();
+    new.send(0, &run(0));
+    assert_eq!(packets(&mut new, 6), [vec![2], vec![3], vec![3], vec![0], vec![0], vec![0xfe, 0, 0, 2, 0, 0, 0]]);
+    // With a cursor the columns alone, and the status says so (0x40); then as
+    // many rows as it asks for, and 0x80 once there are no more.
+    let fetch = |n: u32| [&[0x1c][..], &p[1..5], &n.to_le_bytes()].concat();
+    new.send(0, &run(1));
+    assert_eq!(packets(&mut new, 4), [vec![2], vec![3], vec![3], vec![0xfe, 0, 0, 0x42, 0, 0, 0]]);
+    new.send(0, &fetch(1));
+    assert_eq!(packets(&mut new, 2), [vec![0], vec![0xfe, 0, 0, 0x42, 0, 0, 0]]);
+    assert_eq!(new.ask("UPDATE d.t SET c = 'z' WHERE id = 2"), ["ok"]);
+    new.send(0, &fetch(5));
+    assert_eq!(packets(&mut new, 2), [vec![0], vec![0xfe, 0, 0, 0x82, 0, 0, 0]]);
+    new.send(0, &fetch(1));
+    assert_eq!(new.packet()[..3], [0xff, 0x8d, 0x05]);
+    // A write, which is an OK as ever, and COM_SET_OPTION. (The refused fetch
+    // left an error to SHOW WARNINGS, which the write clears.)
+    assert_eq!(new.ask("UPDATE d.t SET c = 'b' WHERE id = 2"), ["ok"]);
+    new.send(0, &[0x1b, 1, 0]);
+    assert_eq!(new.packet(), [0xfe, 0, 0, 2, 0, 0, 0]);
+    new.send(0, &[0x0e]);
+    assert_eq!(new.packet()[0], 0);
 }
 
 /// How often the node's threads of that name went to sleep so far.
