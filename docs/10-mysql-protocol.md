@@ -723,6 +723,112 @@ Without either option a duplicate fails the statement and leaves no table.
 `ALTER DATABASE ... CHARACTER SET` remains unsupported. nadb has no stored
 database defaults to inherit. Set the character set on each new table.
 
+## LOAD DATA LOCAL INFILE
+
+A MySQL client can send a file from its own machine. Enable local files in the
+client (for example, `mysql --local-infile=1`) **only when you trust the server**.
+Each node starts with local files OFF unless you give `nadb serve` the
+`--local-infile` flag or set `local-infile = true` in its configuration file.
+Behind a proxy, set it on every node that can receive imports. During an
+upgrade, add the option only on nodes that understand it.
+
+An administrator can run `SET GLOBAL local_infile = ON` or `OFF` to change
+the switch on the connected node until its next restart. This needs the
+global `CREATE USER` right once there are accounts. Check the current node
+with `SELECT @@global.local_infile`. With either side disabled the server
+refuses the request with error 3948.
+
+For example, a client can send a CSV with a heading and two fields per row.
+
+```sql
+LOAD DATA LOCAL INFILE 'customers.csv' INTO TABLE customers
+  CHARACTER SET utf8mb4
+  FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"'
+  LINES TERMINATED BY '\n' IGNORE 1 LINES
+  (id, @name) SET name = TRIM(@name);
+```
+
+Send the statement by itself as text. The server checks the table and rights,
+then asks once for the literal filename in that statement. It never opens that
+path. Prepared statements, procedures, triggers and a group of statements
+cannot request a file. The form without `LOCAL` is refused.
+
+The defaults are tabs between fields, a newline between records and a backslash
+for escapes. `\N` means NULL. You can change the separators, add a line prefix
+with `LINES STARTING BY`, change or turn off escapes with `ESCAPED BY`, or skip
+a heading with `IGNORE n LINES`. `CHARACTER SET` accepts utf8mb4 (the default),
+utf8mb3, utf8, ascii, latin1 and binary. An empty field separator with no
+enclosure reads fixed widths in bytes for common integer, character, binary
+and date columns. Use separators with other types and with user variables.
+
+When the escape and enclosure are the same, double that character to escape
+it. A generated column consumes a field but the server computes its value.
+A missing input variable becomes NULL. In a short row, a missing column that
+starts as NULL stays NULL. Otherwise text starts empty and numbers start at
+zero. Columns omitted from the input list keep their declared defaults.
+
+Lines, fields and warnings follow MySQL 9.7.4's own reader. One separator at
+the end of a line is fine. The last line needs no line end. A quote that is
+never closed stays in the value. NULL for a NOT NULL column gives warning 1263
+and the zero value. Rows that a CHECK keeps out are not counted.
+[Random files](../compat/load-data-random.js) compare rows, counts, warnings
+in their order and errors on both servers. What still differs:
+
+- A value for a generated column is skipped without the warning it may give in MySQL.
+- The text 0 for an ENUM column in a strict REPLACE is refused with 1265.
+- A zero byte in a text for an ENUM makes it no member (1265). MySQL passes over it.
+- A date text with a three-digit year is read as INSERT reads it, where MySQL may store the zero date.
+- Line ends and tabs cut from the end of a text that is too long give warning 1265 (1406 if strict), where MySQL has a note.
+- The notices 4095, 4096 (odd delimiters in a date) and 1287 (utf8mb3) are not sent.
+- After an error SHOW WARNINGS has the first bad value of that row, not all of them, and input variables keep their old values.
+- Messages show a value as it is, where MySQL stops at a zero byte and writes other bytes as `\xNN` or `?`.
+- An input variable holds its text in UTF-8. In MySQL it keeps the character set of the file, which `HEX(@v)` shows.
+- With `CHARACTER SET ascii` a byte that is not ASCII ends the load with 1300.
+- On a table with a BEFORE INSERT trigger, NULL that the trigger leaves in a NOT NULL column gives 1048, not 1263.
+
+You can also load through a view that accepts inserts. The account needs
+INSERT and, for `REPLACE`, DELETE. The same row policies,
+constraints and triggers apply as for ordinary writes. Plain LOCAL and IGNORE
+skip duplicate keys with a warning. REPLACE can remove rows. The answer gives
+Records, Deleted, Skipped and Warnings.
+
+**One file is one transaction in autocommit.** In an open transaction the
+server sets a private savepoint. A failed import rolls back to it, leaving
+earlier statements for the caller to commit or roll back. If that rollback
+or the release of the savepoint cannot be confirmed, the server abandons the
+whole transaction. Error 1213 means you must retry the earlier work too.
+
+`KILL QUERY` during the upload cancels the import with error 1317. The client
+must finish sending the file packets, including the empty end packet, before
+it can read the error and use the connection again.
+A missing end packet, a bad packet number or a 30-second pause waiting for file
+data ends the connection. An empty packet ends the file normally. If the client
+sends it early there is no way to tell that it meant to send more.
+
+There is no file size limit of its own. The server reads a row at a time and
+submits small groups of rows in the same transaction. **All encoded writes
+together, including indexes and earlier changes, must fit one log entry
+(currently 63 MiB)** and the node's open transactions share a memory budget.
+The node receiving the file counts unfinished fields, pending rows and input
+variables against that budget, even if another node leads. Run fewer imports
+at once if they fill the budget. An oversized import fails with error 1197.
+The server discards its writes and reads the rest of the upload so the next
+command can run. Send smaller files in separate transactions if committing
+them separately is acceptable.
+
+During an upgrade, connect to an updated node. The leader receives ordinary
+INSERT IGNORE or REPLACE statements and replicas receive the usual key changes.
+The leader can report an oversized transaction after each group without
+encoding the previous rows again. An older leader checks the log entry size
+only at COMMIT. In that case an open transaction can see a successful LOAD
+followed by a failed COMMIT. The shared memory budget still applies.
+
+[Known differences](known-faults.md#other-differences) and tests for
+[the client protocol](../scripts/load-data-test.js),
+[interrupted and large transfers](../scripts/load-data-test.py),
+[loss of a majority and concurrent uploads](../scripts/load-data-cluster-test.py) and
+[grants and policies](../scripts/load-data-policy-test.js).
+
 ## IGNORE
 
 `INSERT IGNORE`, `UPDATE IGNORE` and `DELETE IGNORE` go on where the statement

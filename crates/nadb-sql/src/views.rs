@@ -999,6 +999,14 @@ pub fn updatable(v: &View, cat: &Catalog, s: &Session) -> bool {
     through(&t, "UPDATE", &cat, s).is_ok()
 }
 
+/// The table an INSERT into the view `full` writes, and for each column of
+/// the view the one of the table.
+pub fn insert_target(full: &str, cat: &Catalog, s: &Session) -> Option<(String, Vec<Option<String>>)> {
+    let t = through_at(full, full, "INSERT", false, cat, s, 0).ok().filter(|t| t.joins.is_empty())?;
+    let cols = t.cols.into_iter().map(|(_, e)| if let Expr::Col(_, n) = e { Some(n) } else { None }).collect();
+    Some((full_name(&t.from, s), cols))
+}
+
 /// The view `t` names, ready to be written through by `verb` (INSERT,
 /// UPDATE, DELETE); None: `t` is no view. MySQL's rules: one SELECT of
 /// tables, no DISTINCT, GROUP BY, HAVING, aggregate, window, LIMIT, UNION,

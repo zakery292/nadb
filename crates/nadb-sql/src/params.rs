@@ -372,6 +372,7 @@ impl Infer<'_> {
                 for (t, c, e) in &u.sets {
                     let ty = locate(&of, t.as_deref(), c).map(|(si, ci)| into_ty(&of[si].def.columns[ci].kind));
                     self.settle(e, ty, At::Column, &of);
+                    self.for_year(e, locate(&of, t.as_deref(), c).map(|(si, ci)| &of[si].def.columns[ci].kind));
                 }
                 if !u.ignore { self.bound = super::bound::places(&u.filter, &u.joins, &of); }
                 self.clauses(&u.filter, &u.order_by, &u.joins, &of)
@@ -411,9 +412,14 @@ impl Infer<'_> {
             Some(c) => c.get(k).and_then(|c| def.column(c)).map(|c| into_ty(&def.columns[c].kind)),
             None => def.columns.iter().filter(|c| !hidden(&c.name)).nth(k).map(|c| into_ty(&c.kind)),
         };
+        let kind = |k: usize| match &i.columns {
+            Some(c) => c.get(k).and_then(|c| def.column(c)).map(|c| &def.columns[c].kind),
+            None => def.columns.iter().filter(|c| !hidden(&c.name)).nth(k).map(|c| &c.kind),
+        };
         for row in &i.rows {
             for (k, e) in row.iter().enumerate() {
                 self.settle(e, ty(k), At::Column, &of);
+                self.for_year(e, kind(k));
             }
         }
         if let Some(sel) = &i.select {
@@ -424,8 +430,16 @@ impl Infer<'_> {
         for (c, e) in &i.on_duplicate {
             let ty = def.column(c).map(|c| into_ty(&def.columns[c].kind));
             self.settle(e, ty, At::Column, &of);
+            self.for_year(e, def.column(c).map(|c| &def.columns[c].kind));
         }
         Some(())
+    }
+
+    /// A parameter by itself for a YEAR column is read in a way of its own.
+    fn for_year(&mut self, e: &Expr, kind: Option<&Kind>) {
+        if let (Some(p), Some(Kind::Year)) = (marked(e).and_then(|i| self.out.get_mut(i)), kind) {
+            p.year = true;
+        }
     }
 
     /// The tables of `sel`, after them those around it, and `sel` with its
@@ -1100,7 +1114,7 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
 pub fn write_in_mode(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: &[String], again: bool, mode: &str) -> Vec<String> {
     let types: Vec<Ty> = params.iter().enumerate().map(|(i, p)| held.as_ref().and_then(|h| h.get(i).copied()).unwrap_or(p.ty)).collect();
     // (A long text that stays one is not looked at.)
-    let vals: Vec<std::borrow::Cow<str>> = lits.iter().enumerate().map(|(i, l)| if params[i].at == At::Column && matches!(sent[i], Sent::Text | Sent::Int | Sent::Bytes) || !matches!(params[i].at, At::Column | At::Sum | At::Ratio | At::Apart | At::NullIfMoment) && matches!((types[i], sent[i]), (Ty::Text | Ty::Bytes | Ty::Json, Sent::Text | Sent::Bytes)) { "".into() } else { bare(sent[i], l) }).collect();
+    let vals: Vec<std::borrow::Cow<str>> = lits.iter().enumerate().map(|(i, l)| if params[i].at == At::Column && matches!(sent[i], Sent::Text | Sent::Int | Sent::Bytes) && (types[i], sent[i]) != (Ty::Int, Sent::Text) || !matches!(params[i].at, At::Column | At::Sum | At::Ratio | At::Apart | At::NullIfMoment) && matches!((types[i], sent[i]), (Ty::Text | Ty::Bytes | Ty::Json, Sent::Text | Sent::Bytes)) { "".into() } else { bare(sent[i], l) }).collect();
     // An inferred DATE reads the calendar fields, including a zero
     // month or an impossible day. Zero and a number containing a clock
     // instead establish DATETIME(6) for subsequent executions.
@@ -1469,6 +1483,23 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
         if sent == Sent::Bytes && !matches!(ty, Ty::Text | Ty::Bytes | Ty::Json) {
             // (Bytes that are no text are no number.)
             return if lit.starts_with("X'") { "'\u{fffd}'".into() } else { lit.into() };
+        }
+        // A text that is all a number is one before it is stored: for a column
+        // of whole numbers any space may be around it. So is one that begins
+        // with a number past any DOUBLE. What is no number stays the text, and
+        // is read as one written in the statement. For a YEAR only a number
+        // that is none of its years is, and space after another is too much.
+        if sent == Sent::Text && ty == Ty::Int {
+            let bare = v.trim_matches(crate::adjust::blank);
+            let (Some(digits), more) = leading_number(bare) else { return lit.into() };
+            let (n, whole) = (digits.parse::<f64>().unwrap_or(0.0), !more);
+            let taken = n.is_infinite() || whole && (!p.year || n <= -0.5 || n.abs() >= 1e19);
+            return match () {
+                // (Of one past any DOUBLE only that is told, not what follows.)
+                _ if bare.len() < v.len() && taken => format!("'{}'", digits),
+                _ if p.year && whole && !v.ends_with(bare) => format!("'{} .'", v.trim_end_matches(crate::adjust::blank)),
+                _ => lit.into(),
+            };
         }
         // (A DOUBLE is rounded another way than a decimal, and has its own text.)
         if sent == Sent::Double && matches!(ty, Ty::Text | Ty::Bytes) {
@@ -2110,6 +2141,17 @@ pub(super) mod tests {
         let with = |d| told(&cat, "SELECT 1 FROM pt WHERE d = ?", &Temps::from([(name.clone(), d)])).map(|p| p[0].ty);
         assert_eq!(with(Some(Arc::new(def))), Some(Date));
         assert_eq!(with(None), None);
+    }
+
+    #[test]
+    fn a_bound_text_is_a_number_before_a_whole_number_column_takes_it() {
+        let cat = Catalog::load(&db()).unwrap();
+        for sql in ["INSERT INTO pt (i) VALUES (?)", "UPDATE pt SET i = ?"] {
+            let p = told(&cat, sql, &Temps::new()).unwrap();
+            for (v, want) in [("\n9", "'9'"), (" \x0b-9.5\r\n", "'-9.5'"), ("9", "'9'"), ("\n9x", "'\n9x'"), ("\n", "'\n'"), ("\n1e400", "'1e400'"), ("\n1e400x", "'1e400'")] {
+                assert_eq!(write(&p, &mut None, &[Sent::Text], &[format!("'{}'", v)], false), [want], "{} {:?}", sql, v);
+            }
+        }
     }
 
     #[test]

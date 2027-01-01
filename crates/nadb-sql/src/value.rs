@@ -124,7 +124,7 @@ pub(crate) fn hex_bytes(n: &str) -> Vec<u8> {
 }
 
 /// The character of a byte of latin1.
-pub(crate) fn latin1_char(b: u8) -> char {
+pub fn latin1_char(b: u8) -> char {
     match CP1252_AT.iter().position(|x| 0x80 + x == b) {
         Some(i) => CP1252[i],
         None => b as char,
@@ -460,7 +460,7 @@ pub fn parse_number(s: &str) -> Option<Value> {
     }
     if let Some((i, f)) = t.split_once('.') {
         let neg = i.starts_with('-');
-        let digits = format!("{}{}", i.trim_start_matches(['-', '+']), f);
+        let digits = format!("{}{}", i.strip_prefix(['-', '+']).unwrap_or(i), f);
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }

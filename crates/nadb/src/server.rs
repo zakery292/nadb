@@ -87,6 +87,8 @@ pub(crate) enum Ev {
     /// What a read inside a transaction read, for its COMMIT check; sent by
     /// the query thread before it answers, so it lands before the next statement.
     TxReads { tx: u64, log: TxLog, accepted: Option<mpsc::Sender<bool>> },
+    /// Reserve space for a growing LOCAL INFILE row on this node.
+    FileSpace { bytes: usize, reply: mpsc::Sender<FileSpace> },
     /// A connection that had a transaction has ended.
     Closed { conn: u64 },
     /// A connection types its parameters (typed.rs) and the catalog is not
@@ -720,6 +722,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::Flushed { .. }) => "flush done",
             Some(Ev::Store(_)) => "store job done",
             Some(Ev::Sql { .. }) => "sql received",
+            Some(Ev::FileSpace { .. }) => "file upload memory",
             Some(Ev::TxReads { .. }) => "transaction reads",
             Some(Ev::Closed { .. }) => "ending a connection",
             Some(Ev::Stopped) => "ending statements that wait",
@@ -851,6 +854,15 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // (Another seq: the Peacekeeper changed meanwhile.)
                 if let Some(r) = searching.iter_mut().chain(sql_running.as_mut()).find(|r| r.away == Some(seq)) {
                     r.back = Some(done);
+                }
+            }
+            Some(Ev::FileSpace { bytes, reply }) => {
+                // Serialize increases with the other transaction checks.
+                // Dropping the sender refuses the request. A grant dropped
+                // on either side of the channel releases the space.
+                if tx_held(&txs) + bytes <= crate::answer::budget() {
+                    FILE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                    let _ = reply.send(FileSpace(bytes));
                 }
             }
             Some(Ev::TxReads { tx, log, accepted }) => {
@@ -2482,7 +2494,15 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 relook = true;
                                 answer(&r.reply, "{\"ok\":false,\"error\":\"conflict\",\"detail\":\"a row this transaction read before was changed by another transaction since; it was rolled back, try it again\"}".into(), &mut deferred, &mut proving);
                             } else {
-                                answer(&r.reply, r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), &mut deferred, &mut proving);
+                                let mut result = r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None));
+                                // A connection feeding one statement in pages can stop
+                                // early, even on a follower. An ordinary transaction
+                                // may still shrink its writes before COMMIT.
+                                if t.encoded > crate::codec::MAX_ENTRY && matches!(r.stmt, Stmt::Insert(_)) {
+                                    result.pop();
+                                    result.push_str(&format!(",\"transaction_bytes\":{}}}", t.encoded));
+                                }
+                                answer(&r.reply, result, &mut deferred, &mut proving);
                             }
                         }
                     },
@@ -4978,7 +4998,7 @@ fn not_leader_json(node: &Node, client_addr: &BTreeMap<NodeId, String>) -> Strin
 
 /// A write too large for one log entry (codec::MAX_ENTRY): refused before
 /// it is proposed, so nothing is written. Worded as MySQL's 1197.
-fn entry_too_large(bytes: usize) -> String {
+pub(crate) fn entry_too_large(bytes: usize) -> String {
     format!(
         "{{\"ok\":false,\"error\":\"statement\",\"detail\":\"Multi-statement transaction required more than {} MiB of storage: its writes are {} MiB, and one write must reach every data node in one piece; split it into smaller statements or transactions\"}}",
         crate::codec::MAX_ENTRY >> 20,
@@ -5482,6 +5502,9 @@ struct Tx {
     /// each savepoint only.
     undo: Vec<(Vec<u8>, Option<Option<Vec<u8>>>)>,
     undo_seen: HashSet<Vec<u8>>,
+    /// Size of the writes at COMMIT, without walking all the previous
+    /// writes on the main loop for each page of a LOCAL file.
+    encoded: usize,
     /// Bytes held by `batch` and `undo` (an upper bound).
     bytes: usize,
     /// The connection it belongs to, and the rows it holds.
@@ -5518,7 +5541,7 @@ fn begin_with(txs: &mut HashMap<u64, Tx>, opts: &SqlOpts, shared: &SharedCatalog
 
 impl Tx {
     fn new(catalog_gen: u64, began_with: Option<std::sync::Arc<Catalog>>, conn: u64, level: Isolation) -> Tx {
-        Tx { batch: Default::default(), log: TxLog::default(), catalog_gen, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0, conn, locks: Default::default(), unread: 0, level, later: Default::default(), snap: None, views: HashSet::new(), through: HashSet::new(), wrote: false, rights: Vec::new() }
+        Tx { batch: Default::default(), log: TxLog::default(), catalog_gen, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), encoded: Batch::default().encoded_len(), bytes: 0, conn, locks: Default::default(), unread: 0, level, later: Default::default(), snap: None, views: HashSet::new(), through: HashSet::new(), wrote: false, rights: Vec::new() }
     }
 }
 
@@ -5621,9 +5644,52 @@ fn tx_over_budget(txs: &HashMap<u64, Tx>, id: u64, add: &Batch, add_log: usize) 
     tx_held(txs) + add + add_log > crate::answer::budget()
 }
 
-/// Bytes the open transactions hold: writes, undo, savepoints, read logs.
+/// Bytes the open transactions hold, including file rows being read here
+/// even when another node leads and holds their writes.
 fn tx_held(txs: &HashMap<u64, Tx>) -> usize {
-    txs.values().map(|t| t.bytes + t.log.bytes + t.locks.bytes).sum()
+    txs.values().map(|t| t.bytes + t.log.bytes + t.locks.bytes).sum::<usize>() + FILE_BYTES.load(Ordering::Relaxed)
+}
+
+static FILE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Default)]
+pub(crate) struct FileSpace(usize);
+
+impl FileSpace {
+    // Keep one small grant across rows. Ask again only as buffers grow.
+    pub(crate) fn reserve(&mut self, need: usize) -> bool {
+        if need <= self.0 {
+            return true;
+        }
+        let Some((_, home)) = crate::direct::HOME.get() else { return false };
+        let bytes = need.next_multiple_of(64 * 1024).min(crate::answer::budget());
+        if bytes < need {
+            return false;
+        }
+        let (reply, rx) = mpsc::channel();
+        if home.ev.send(Ev::FileSpace { bytes: bytes - self.0, reply }).is_err() {
+            return false;
+        }
+        let Ok(mut grant) = rx.recv() else { return false };
+        self.0 += std::mem::take(&mut grant.0);
+        true
+    }
+
+    pub(crate) fn shrink_to(&mut self, need: usize) {
+        let keep = need.max(1).next_multiple_of(64 * 1024);
+        if keep < self.0 {
+            FILE_BYTES.fetch_sub(self.0 - keep, Ordering::Relaxed);
+            self.0 = keep;
+        }
+    }
+}
+
+impl Drop for FileSpace {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            FILE_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The answer for a transaction that was rolled back for its size.
@@ -5716,7 +5782,12 @@ impl Tx {
                 self.undo.push((k.clone(), prior));
             }
             self.bytes += change_bytes(&k, &v);
-            batch.changes.insert(k, v);
+            let key_len = k.len();
+            self.encoded += Batch::encoded_change(key_len, &v);
+            if let Some(old) = batch.changes.insert(k, v) {
+                // The same key and flag were already counted.
+                self.encoded -= Batch::encoded_change(key_len, &old);
+            }
         }
     }
 
@@ -5767,8 +5838,33 @@ impl Tx {
     }
 
     fn recount(&mut self) {
-        self.bytes = self.savepoints.iter().map(|(n, _)| n.len() + 64).sum::<usize>() + self.batch.changes.iter().map(|(k, v)| change_bytes(k, v)).sum::<usize>() + self.undo.iter().map(|(k, p)| k.len() + p.as_ref().and_then(|p| p.as_ref()).map_or(0, |p| p.len()) + 48).sum::<usize>();
+        self.bytes = self.savepoints.iter().map(|(n, _)| n.len() + 64).sum::<usize>() + self.undo.iter().map(|(k, p)| k.len() + p.as_ref().and_then(|p| p.as_ref()).map_or(0, |p| p.len()) + 48).sum::<usize>();
+        self.encoded = Batch::default().encoded_len();
+        for (k, v) in &self.batch.changes {
+            self.bytes += change_bytes(k, v);
+            self.encoded += Batch::encoded_change(k.len(), v);
+        }
     }
+}
+
+#[test]
+fn infile_transaction_size_tracks_replacements_and_undo() {
+    let mut t = Tx::new(0, None, 1, Isolation::RepeatableRead);
+    let key = vec![1, 2, 3];
+    let check = |t: &Tx| assert_eq!(t.encoded, t.batch.encode().len());
+    check(&t);
+    t.absorb([(key.clone(), Some(vec![42; 80]))].into());
+    check(&t);
+    t.savepoints.push(("start".into(), 0));
+    for value in [None, Some(vec![4]), Some(vec![5; 300])] {
+        t.absorb([(key.clone(), value)].into());
+        check(&t);
+    }
+    t.absorb([(vec![4; 9], None)].into());
+    check(&t);
+    t.rollback_to(0);
+    check(&t);
+    assert_eq!(t.batch.changes[&key], Some(vec![42; 80]));
 }
 
 /// The shared state a transaction's statements read (not its own writes):

@@ -6,6 +6,7 @@ use crate::ast::*;
 use crate::fullname;
 use crate::lexer::{tokenize, Tok, Token};
 
+pub mod infile;
 #[path = "rows.rs"]
 pub(crate) mod rows;
 #[path = "procedure.rs"]

@@ -116,7 +116,20 @@ pub(crate) fn strict(v: Value, c: &ColDef, row: usize, ctx: &mut Ctx, s: &Sessio
     }
     .filter(|_| matches!(nearest(v.clone(), c, s), Ok((_, Some(Told::Lost(Lost::Part))))));
     let v = narrowed(&v, &c.kind).unwrap_or(v);
-    let v = v.into_column(&c.kind).and_then(|v| fitted(v, c)).map_err(|e| crate::value::column_error(&c.name, e, row))?;
+    let out = || Err(format!("Out of range value for column '{}' at row {}", c.name, row));
+    let no_number = match &v {
+        Value::Text(t) if matches!(c.kind, Kind::Float { .. }) && endless(t) => return out(),
+        // (A whole number too big is told of before what comes after it.)
+        Value::Text(t) if matches!(c.kind, Kind::Int { .. } | Kind::Year) && refused_number(t, &c.kind).is_none() && too_big(t, c, s) => return out(),
+        Value::Text(t) => refused_number(t, &c.kind),
+        _ => None,
+    };
+    let v = match (v.into_column(&c.kind).and_then(|v| fitted(v, c)), no_number) {
+        (_, Some(e)) if matches!(c.kind, Kind::Int { .. } | Kind::Year) => Err(e),
+        (Err(e), Some(w)) if !e.contains(" is out of range for ") => Err(w),
+        (v, _) => v,
+    }
+    .map_err(|e| crate::value::column_error(&c.name, e, row))?;
     if let Some((code, w)) = part {
         ctx.more.note(code, format!("{} for column '{}' at row {}", w, c.name, row));
     }
@@ -163,25 +176,40 @@ pub(crate) fn adjusted(v: Value, c: &ColDef, at: At, ctx: &mut Ctx, s: &Session)
     }
     let (v, lost) = nearest(v, c, s)?;
     let of = |what: &str| format!("{} for column '{}' at row {}", what, c.name, at.row);
+    let (lost, past) = match lost {
+        Some(Told::AndRange(first)) => (Some(*first), true),
+        lost => (lost, false),
+    };
     match lost {
         None => {}
         Some(Told::Lost(Lost::Part)) => ctx.more.note(1265, of("Data truncated")),
         Some(Told::Lost(Lost::Text)) => ctx.more.warn(1265, of("Data truncated")),
         Some(Told::Lost(Lost::Range)) => ctx.more.warn(1264, of("Out of range value")),
+        Some(Told::AndRange(_)) => unreachable!(),
         Some(Told::Words(1299, w)) => ctx.more.warn(1299, format!("{} in column '{}' at row {}", w, c.name, at.row)),
         Some(Told::Words(code, w)) => ctx.more.warn(code, of(&w)),
+    }
+    if past {
+        ctx.more.warn(1264, of("Out of range value"));
     }
     Ok(v)
 }
 
 enum Told {
     Lost(Lost),
+    /// What is told of the text, and then that its number does not fit.
+    AndRange(Box<Told>),
     Words(u16, String),
+}
+
+/// What MySQL passes over around a number: a vertical tab too.
+pub(crate) fn blank(c: char) -> bool {
+    c.is_ascii_whitespace() || c == '\x0b'
 }
 
 /// The number a text begins with, and whether there is more after it.
 pub(crate) fn leading_number(t: &str) -> (Option<&str>, bool) {
-    let t = t.trim_matches(|c: char| c.is_ascii_whitespace());
+    let t = t.trim_matches(blank);
     let b = t.as_bytes();
     let digits = |from: usize| b[from..].iter().take_while(|c| c.is_ascii_digit()).count();
     let mut at = matches!(b.first(), Some(b'+' | b'-')) as usize;
@@ -205,6 +233,33 @@ pub(crate) fn leading_number(t: &str) -> (Option<&str>, bool) {
         }
     }
     (Some(&t[..at]), at < t.len())
+}
+
+/// Does a text begin with a number that no DOUBLE holds?
+fn endless(t: &str) -> bool {
+    leading_number(t).0.and_then(|n| n.parse::<f64>().ok()).is_some_and(f64::is_infinite)
+}
+
+/// Does a text begin with a number that whole number column `c` cannot hold,
+/// and go on after it?
+fn too_big(t: &str, c: &ColDef, s: &Session) -> bool {
+    match leading_number(t) {
+        (Some(_), true) if matches!(c.kind, Kind::Year) => matches!(nearest(Value::Text(t.into()), c, s), Ok((_, Some(Told::Lost(Lost::Range))))),
+        (Some(n), true) => number(n).coerce(&c.kind).is_err(),
+        _ => false,
+    }
+}
+
+/// What MySQL says of a text for a whole number that begins with a line end
+/// (only spaces and tabs may), and of one for a DOUBLE or FLOAT with more
+/// after its number than spaces.
+fn refused_number(t: &str, kind: &Kind) -> Option<String> {
+    let what = match kind {
+        Kind::Int { .. } | Kind::Year if t.trim_start_matches([' ', '\t']).starts_with(blank) => "integer",
+        Kind::Float { single, .. } if !matches!(leading_number(t), (Some(_), false)) => if *single { "FLOAT" } else { "DOUBLE" },
+        _ => return None,
+    };
+    Some(format!("Incorrect {} value: '{}'", what, crate::warn::shown(t)))
 }
 
 /// Is all of `t` a date or a time?
@@ -244,13 +299,18 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
                 // A date is a number of its own there, a text that looks
                 // like one is not: which of them this is, is not known.
                 Value::Text(t) if !matches!(kind, Kind::Year) && a_moment(&t) => return Err(format!("IGNORE with a date or time for the number column {} is not supported yet", c.name)),
-                Value::Text(t) => match leading_number(&t) {
-                    (None, _) => {
+                Value::Text(t) => match (leading_number(&t), refused_number(&t, kind)) {
+                    ((Some(n), true), Some(w)) if matches!(kind, Kind::Float { .. }) => {
+                        told = Some(Told::Words(1366, w));
+                        number(n)
+                    }
+                    (_, Some(w)) => return Ok((Value::Int(0).coerce(kind)?, Some(Told::Words(1366, w)))),
+                    ((None, _), _) => {
                         let zero = Value::Int(0).coerce(kind)?;
                         let what = if matches!(kind, Kind::Dec { .. }) { "decimal" } else { "integer" };
-                        return Ok((zero, if matches!(kind, Kind::Float { .. }) { lost(Text) } else { Some(Told::Words(1366, format!("Incorrect {} value: '{}'", what, crate::warn::shown(&t)))) }));
+                        return Ok((zero, Some(Told::Words(1366, format!("Incorrect {} value: '{}'", what, crate::warn::shown(&t))))));
                     }
-                    (Some(n), more) => {
+                    ((Some(n), more), _) => {
                         if more {
                             told = lost(if matches!(kind, Kind::Dec { .. }) { Part } else { Text });
                         }
@@ -314,7 +374,14 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
                 }
                 _ => unreachable!(),
             };
-            Ok((end, lost(Range)))
+            // (Of a whole number only the range is told, and of one with more
+            // digits than MySQL's DECIMAL or DOUBLE ever has.)
+            let most = if matches!(kind, Kind::Dec { .. }) { 1e81 } else { f64::INFINITY };
+            let both = matches!(told, Some(Told::Lost(Part) | Told::Words(1366, _))) && v.as_f64().is_some_and(|f| f.abs() < most);
+            Ok((end, match told {
+                Some(first) if both => Some(Told::AndRange(Box::new(first))),
+                _ => lost(Range),
+            }))
         }
         // Too big for its bits: the largest, 1406 as MySQL's STRICT error
         // under IGNORE, 1264 without STRICT; a negative DECIMAL is 0 and
@@ -346,7 +413,12 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
                     Err(e) => {
                         let (at, b) = (e.utf8_error().valid_up_to(), e.into_bytes());
                         let kept = String::from_utf8_lossy(&b[..at]).into_owned();
+                        // (What does not fit is cut before it is looked at.)
+                        let full = max_chars.is_some_and(|n| kept.chars().count() >= n as usize);
                         let (v, _) = nearest(Value::Text(kept), c, s)?;
+                        if full {
+                            return Ok((v, lost(Text)));
+                        }
                         return Ok((v, Some(Told::Words(1366, format!("Incorrect string value: '{}'", printable(&b[at..]))))));
                     }
                 },
@@ -436,7 +508,7 @@ mod tests {
             ("i", "'12abc'", "12", CUT), ("i", "'1.6x'", "2", CUT), ("i", "'.5z'", "1", CUT), ("i", "'1e99'", "127", RANGE), ("i", "-300", "-128", RANGE), ("i", "1.6", "2", ""),
             ("i", "'--1'", "0", "1366 Incorrect integer value: '--1'"), ("u", "'-5'", "0", RANGE), ("u", "1e10", "4294967295", RANGE),
             ("de", "'abc'", "0.00", "1366 Incorrect decimal value: 'abc'"), ("de", "'1.6x'", "1.60", CUT), ("de", "1.005", "1.01", CUT), ("de", "-1e30", "-999.99", RANGE),
-            ("f", "''", "0", CUT), ("f", "'12abc'", "12", CUT),
+            ("f", "''", "0", "1366 Incorrect FLOAT value: ''"), ("i", "'\n9'", "0", "1366 Incorrect integer value: '\n9'"), ("i", "'300x'", "127", RANGE), ("de", "'1e400 x'", "999.99", RANGE), ("f", "'12abc'", "12", "1366 Incorrect FLOAT value: '12abc'"),
             ("vc", "'abcdef'", "abcd", CUT), ("vc", "'abcd  '", "abcd", CUT), ("vc", "x'ff'", "", "1366 Incorrect string value: '\\xFF'"),
             ("l", "'ab\u{65e5}\u{672c}'", "ab??", "1366 Incorrect string value: '\\xE6\\x97\\xA5\\xE6\\x9C\\xAC'"),
             ("d", "'abc'", "0000-00-00", CUT), ("d", "'2020-02-31'", "0000-00-00", RANGE), ("d", "'2020-13-01'", "0000-00-00", CUT), ("d", "20200230", "0000-00-00", CUT),

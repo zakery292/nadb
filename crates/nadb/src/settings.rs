@@ -137,6 +137,7 @@ pub fn set_rare(r: &mut Rare, name: &str, n: u64) {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
+    LocalInfile(bool),
     Autocommit(bool),
     ForeignKeys(bool),
     Explain(crate::plan_format::Format),
@@ -291,7 +292,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
         }
         let unchanging = UNCHANGING.iter().find(|(n, _)| *n == name);
         let rare = RARE.iter().find(|(n, ..)| *n == name);
-        if unchanging.is_none() && rare.is_none() && !matches!(name.as_str(), "collation_connection" | "character_set_connection" | "lc_time_names" | "explain_format" | "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
+        if unchanging.is_none() && rare.is_none() && !matches!(name.as_str(), "local_infile" | "collation_connection" | "character_set_connection" | "lc_time_names" | "explain_format" | "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
             continue;
         }
         if p.len() < 3 || !matches!(toks[p[1]].tok, Tok::Sym("=" | ":=")) {
@@ -343,6 +344,13 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             _ => Err(bad(&shown_value)),
         };
         let change = match name.as_str() {
+            "local_infile" => {
+                if scope != Scope::Global {
+                    return Err((1229, "HY000", "Variable 'local_infile' is a GLOBAL variable and should be set with SET GLOBAL".into()));
+                }
+                out.push(Change::LocalInfile(!default && on()?));
+                continue;
+            }
             _ if counts.is_some() => {
                 let (n, least, most, usual) = counts.unwrap();
                 let asked = match &v {
@@ -423,6 +431,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             // Every node starts with the defaults: to set one to that is
             // done already, anything else would be forgotten.
             let is_default = match &change {
+                Change::LocalInfile(_) => unreachable!(),
                 Change::Autocommit(on) | Change::ForeignKeys(on) => *on,
                 Change::ReadOnly { on, .. } => !on,
                 Change::Isolation { level, .. } => *level == Isolation::default(),

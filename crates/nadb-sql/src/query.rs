@@ -1400,6 +1400,11 @@ pub fn literal_text(v: &Value) -> String {
 
 pub const SERVER_VERSION: &str = "9.7.4-nadb";
 
+pub const NET_READ_TIMEOUT: u64 = 30;
+
+/// Whether direct MySQL clients of this node may send a local file.
+pub static LOCAL_INFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Server variables drivers read (`SELECT @@x`, SHOW VARIABLES).
 pub fn system_variable(name: &str) -> Option<Value> {
     let n = name.trim_start_matches('@').to_ascii_lowercase();
@@ -1416,6 +1421,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "character_set_system" => t("utf8mb3"),
         "collation_connection" | "collation_server" | "collation_database" | "default_collation_for_utf8mb4" => t("utf8mb4_0900_ai_ci"),
         "autocommit" => i(1),
+        "local_infile" => i(LOCAL_INFILE.load(std::sync::atomic::Ordering::Relaxed) as i64),
         "max_allowed_packet" => u(crate::packet::MAX as u64),
         "transaction_isolation" | "tx_isolation" => t(crate::session::Isolation::default().name()),
         "transaction_read_only" | "tx_read_only" | "read_only" | "super_read_only" => i(0),
@@ -1425,7 +1431,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "auto_increment_increment" | "auto_increment_offset" => u(1),
         "wait_timeout" | "interactive_timeout" => u(28800),
         "net_write_timeout" => u(60),
-        "net_read_timeout" => u(30),
+        "net_read_timeout" => u(NET_READ_TIMEOUT),
         "license" => t("Apache-2.0"),
         "init_connect" => t(""),
         "performance_schema" => i(0),
@@ -11037,12 +11043,12 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
         Show::Variables { like, global } => {
             const NAMES: &[&str] = &[
                 "autocommit", "explain_format", "group_concat_max_len", "max_error_count", "max_execution_time", "sql_notes", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server", "innodb_lock_wait_timeout", "lock_wait_timeout",
-                "interactive_timeout", "license", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
+                "interactive_timeout", "license", "local_infile", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
             ];
             let mut names: Vec<&str> = NAMES.iter().chain(&crate::session::TLS_VARIABLES).copied().collect();
             names.sort_unstable();
             let on = |on: bool| if on { "ON".to_string() } else { "OFF".into() };
-            let rows = names.iter().filter(|n| like_match(like, n)).filter_map(|n| (if *global && *n == "explain_format" { Some(text("TREE")) } else if *global && !crate::session::TLS_VARIABLES.contains(n) { None } else { crate::session::variable(&format!("@@{}", n), s) }).or_else(|| system_variable(n)).map(|v| vec![text(*n), text(if *n == "autocommit" { on(*global || !s.manual_commit) } else if *n == "sql_notes" { on(*global || !s.no_notes) } else if *n == "require_secure_transport" { on(v == Value::Int(1)) } else { v.to_text().unwrap_or_default() })])).collect();
+            let rows = names.iter().filter(|n| like_match(like, n)).filter_map(|n| (if *global && *n == "explain_format" { Some(text("TREE")) } else if *global && !crate::session::TLS_VARIABLES.contains(n) { None } else { crate::session::variable(&format!("@@{}", n), s) }).or_else(|| system_variable(n)).map(|v| vec![text(*n), text(if *n == "autocommit" { on(*global || !s.manual_commit) } else if *n == "sql_notes" { on(*global || !s.no_notes) } else if matches!(*n, "require_secure_transport" | "local_infile") { on(v == Value::Int(1)) } else { v.to_text().unwrap_or_default() })])).collect();
             simple(&["Variable_name", "Value"], rows)
         }
         Show::Only { show, keep } => {
