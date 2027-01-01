@@ -113,7 +113,7 @@ fn suits(e: &Expr, kind: &Kind, ctx: &mut Ctx) -> bool {
 type ByCol = HashMap<usize, Vec<Cond>>;
 
 /// `all` is what every arm has: the conditions beside the OR, worked out once.
-struct Search<'a> { src: &'a Source, si: usize, sources: &'a Sources, bound: &'a Row<'a>, left: usize, all: ByCol, out: Vec<Plan> }
+struct Search<'a> { rd: &'a dyn Reader, src: &'a Source, si: usize, sources: &'a Sources, bound: &'a Row<'a>, left: usize, all: ByCol, out: Vec<Plan> }
 
 /// A list of more values narrows no key (`plan_from`): it is not worked out.
 const LIST: usize = 1000;
@@ -170,7 +170,7 @@ impl Search<'_> {
             self.all.entry(col).or_default().splice(..0, cs);
             (col, n)
         }).collect();
-        let found = match plan_from_allowed(&self.src.def, &self.all, |i| self.src.hints[0].allows(i)) {
+        let found = match chosen(self.src, &self.all, self.rd) {
             Some(p) => {
                 self.out.push(p);
                 (self.out.len() <= ARMS).then_some(())
@@ -227,7 +227,7 @@ fn look(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row,
     }
     let t = &src.def;
     let mut arms: Vec<Plan> = Vec::new();
-    let mut search = Search { src, si, sources, bound, left: WORK, all: HashMap::new(), out: Vec::new() };
+    let mut search = Search { rd, src, si, sources, bound, left: WORK, all: HashMap::new(), out: Vec::new() };
     let beside: Vec<&Expr> = conds.iter().filter(|c| !is_or(c)).chain(src.policy.iter().flatten()).collect();
     search.all = search.conditions(&beside, false, ctx)?;
     search.one_of(conds.iter(), ctx)?;
@@ -346,7 +346,7 @@ pub(super) fn along(src: &Source, conds: &[Expr], sources: &Sources, want: u64, 
     if src.hints[0].force { return None; }
     let id = src.def.id;
     plan(src, 0, conds, sources, &vec![None], rd, ctx)?.size.filter(|s| 0.5 * s.part * s.rows > 8.0 * want as f64)?;
-    Some(Plan { index: None, ranges: vec![(prefix(id, 0), prefix(id, 1))], score: (0, false, false) })
+    Some(Plan { index: None, ranges: vec![(prefix(id, 0), prefix(id, 1))], score: (0, false, false), nulls: false })
 }
 
 impl AnyOf {
@@ -354,7 +354,7 @@ impl AnyOf {
     pub fn find(self, t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<Option<Found>, String> {
         let mut arms = self.arms;
         if arms.iter().all(|a| a.index.is_none()) && !turns(t, &t.pk) {
-            return Ok(Some(Found::Ranges(arms.pop().unwrap_or(Plan { index: None, ranges: Vec::new(), score: (usize::MAX, false, true) }))));
+            return Ok(Some(Found::Ranges(arms.pop().unwrap_or(Plan { index: None, ranges: Vec::new(), score: (usize::MAX, false, true), nulls: false }))));
         }
         let charge = Charge::default();
         let (mut keys, mut held) = (Vec::new(), 0);

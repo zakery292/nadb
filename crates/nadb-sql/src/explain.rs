@@ -385,7 +385,8 @@ pub(super) fn joins(sources: &Sources, filter: &[Expr], steps: &[Step], tried: O
                 return Ok(());
             }
             // Read again for each row before it, unless its rows are held.
-            let held = (!one && any.is_none()).then(|| Buffer::build(sources, &steps[j], j, rd, plan.as_ref(), None, None, ctx)).flatten();
+            let soon = plan.as_ref().is_some_and(|p| Buffer::too_soon(sources, &steps[j], j, rd, p, ctx));
+            let held = (!one && !soon && any.is_none()).then(|| Buffer::build(sources, &steps[j], j, rd, plan.as_ref(), None, None, ctx)).flatten();
             let join = held.map(|b| if b.probe.is_empty() { "Using join buffer (Block Nested Loop)" } else { "Using join buffer (hash join)" });
             let first = row;
             let (plan, row) = if join.is_some() { (trace(|t| t.held.take()).flatten(), &alone) } else { (plan, row) };

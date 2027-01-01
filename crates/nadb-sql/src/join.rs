@@ -219,7 +219,9 @@ impl Fast {
                 down = p.desc;
             }
             let full = unique && !got.is_empty() && got.len() == parts.len();
-            if !got.is_empty() && best.as_ref().is_none_or(|b| (full, got.len()) > (b.full, b.parts.len())) {
+            // (As many parts: that which more of them tie to a table before.)
+            let ties = |parts: &[(usize, Expr, Option<(usize, usize)>)]| parts.iter().filter(|x| refs(&x.1, sources).is_some_and(|r| !r.is_empty())).count();
+            if !got.is_empty() && best.as_ref().is_none_or(|b| (full, got.len(), ties(&got)) > (b.full, b.parts.len(), ties(&b.parts))) {
                 best = Some(Fast { index, parts: got, full, spaces, down });
             }
         }
@@ -298,7 +300,7 @@ impl Fast {
     /// Show `f` the rows of a key.
     fn read(&self, t: &TableDef, k: Vec<u8>, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
         if !self.full || self.spaces {
-            return scan_rows(t, Some(&Plan { index: self.index, ranges: vec![self.range(k)], score: (0, false, false) }), pick, rd, f);
+            return scan_rows(t, Some(&Plan { index: self.index, ranges: vec![self.range(k)], score: (0, false, false), nulls: false }), pick, rd, f);
         }
         let k = match self.index {
             None => k,
@@ -368,6 +370,10 @@ pub(super) struct Step {
     seen: RefCell<Seen>,
     /// Read from the store for this many rows of the tables before it.
     probed: Cell<u32>,
+    /// At so many it is asked whether its rows are held from then on, and how
+    /// many entries a key was thought to find, each time that it was asked.
+    hold_at: Cell<u32>,
+    thought: Cell<(f64, f64)>,
     /// Its rows, once held (None: an index narrows it by the tables before
     /// it, or it is too large).
     held: OnceCell<Option<Arc<Buffer>>>,
@@ -424,7 +430,7 @@ pub(super) fn steps(sources: &Sources, filter: &[Expr], ctx: &mut Ctx) -> Vec<St
             let (pick, tested) = Pick::new(j, here.iter(), sources, ctx);
             let checks = here.iter().map(|c| Check::new(c, sources, ctx)).collect();
             let fast = if j > 0 { Fast::new(j, &conds, sources, ctx) } else { None };
-            Step { conds, here, checks, pick, tested, fast, agreed: Cell::new(None), seen: RefCell::default(), probed: Cell::new(0), held: OnceCell::new(), unkeyed: Cell::new(0), found: Cell::new(0), ask: Cell::new(MANY_FOUND), turned: Cell::new(false), spare: OnceCell::new() }
+            Step { conds, here, checks, pick, tested, fast, agreed: Cell::new(None), seen: RefCell::default(), probed: Cell::new(0), hold_at: Cell::new(2), thought: Cell::new((0.0, 0.0)), held: OnceCell::new(), unkeyed: Cell::new(0), found: Cell::new(0), ask: Cell::new(MANY_FOUND), turned: Cell::new(false), spare: OnceCell::new() }
         })
         .collect()
 }
@@ -481,13 +487,13 @@ impl Again {
 }
 
 /// The index that the conditions on table `j` alone read it by.
-fn read_by(sources: &Sources, conds: &[Expr], j: usize, ctx: &mut Ctx) -> Option<usize> {
-    plan_for(&sources[j], j, &own(j, conds, sources), sources, &vec![None; sources.len()], ctx)?.index
+fn read_by(sources: &Sources, conds: &[Expr], j: usize, rd: &dyn Reader, ctx: &mut Ctx) -> Option<usize> {
+    plan_for_cost(&sources[j], j, &own(j, conds, sources), sources, &vec![None; sources.len()], rd, ctx)?.index
 }
 
 /// Do nested loops read the rows of table `j` that go with one row in the
 /// order of its primary key (or is it one row at most)?
-fn pk_order(sources: &Sources, step: &Step, j: usize, ctx: &mut Ctx) -> bool {
+fn pk_order(sources: &Sources, step: &Step, j: usize, rd: &dyn Reader, ctx: &mut Ctx) -> bool {
     // (Next to a padded _bin column, texts of several keys can be equal.)
     let padded = |c: &Check| matches!(c, Check::Cmp { mode: Some(TextMode::Exact { pad: true }), .. });
     if step.fast.as_ref().is_some_and(|f| f.spaces) && step.checks.iter().any(padded) {
@@ -497,7 +503,7 @@ fn pk_order(sources: &Sources, step: &Step, j: usize, ctx: &mut Ctx) -> bool {
         return true;
     }
     let t = &sources[j].def;
-    if read_by(sources, &step.conds, j, ctx).is_some() {
+    if read_by(sources, &step.conds, j, rd, ctx).is_some() {
         return false;
     }
     // Any key that starts with a column joined on may be chosen: only one
@@ -884,6 +890,26 @@ pub(crate) fn may_fail(e: &Expr, ctx: &Ctx) -> bool {
 }
 
 impl Buffer {
+    /// Would holding table j, by its own conditions, take longer than its rows
+    /// were looked up by key `p` so far (a quarter of it, so that little is
+    /// lost if many more follow)? Where that is not known: no.
+    pub fn too_soon(sources: &Sources, step: &Step, j: usize, rd: &dyn Reader, p: &Plan, ctx: &mut Ctx) -> bool {
+        let t = &sources[j].def;
+        let Some(q) = plan_for_cost(&sources[j], j, &own(j, &step.conds, sources), sources, &vec![None; sources.len()], rd, ctx) else { return false };
+        if p.score > q.score || q.score.2 || (q.index, &q.ranges) == (p.index, &p.ranges) {
+            return false;
+        }
+        let Some(all) = super::rough_all(t, p.index, rd) else { return false };
+        let (Some(one), Some(held)) = (super::part_of(t, p, rd), super::part_of(t, &q, rd)) else { return false };
+        // (A row takes more than an entry.)
+        let rows = all as f64 / if p.index.is_some() { super::ENTRY } else { 4.0 * super::ENTRY };
+        let (n, sum) = step.thought.get();
+        step.thought.set((n + 1.0, sum + one * rows));
+        let probed = f64::from(step.probed.get().max(1));
+        let each = 1.0 + ((sum + one * rows) / (n + 1.0)).max(step.found.get() as f64 / probed);
+        probed * each * 12.0 * 4.0 < rows * if q.index.is_some() { (held * 12.0).min(1.0) } else { held }
+    }
+
     /// Read table j. None: better read from the store for each row.
     /// `by_index`: how the rows before it narrow it. `most`: the rows it
     /// may look at. `every`: all rows meeting just these are held, also
@@ -1094,7 +1120,7 @@ impl<'b> Joins<'b> {
             // (Not in a transaction, nor of a short table: how long it is
             // changes with what lies on disk, so the order must not.)
             let id = src.def.id;
-            if !step.turned.get() && step.spare.get().is_none_or(|b| b.is_some()) && (!self.stable || pk_order(sources, step, j, ctx)) && self.rd.parallel(&prefix(id, 0), &prefix(id, 1), &|_| {}) {
+            if !step.turned.get() && step.spare.get().is_none_or(|b| b.is_some()) && (!self.stable || pk_order(sources, step, j, self.rd, ctx)) && self.rd.parallel(&prefix(id, 0), &prefix(id, 1), &|_| {}) {
                 if step.spare.get().is_none() {
                     let most = step.found.get().saturating_mul(6);
                     // (Counted first, which is cheaper than to give up.)
@@ -1157,7 +1183,7 @@ impl<'b> Joins<'b> {
             step.probed.set(step.probed.get() + 1);
         }
         let settled = matches!((&key, step.agreed.get()), (Some(Key::Bytes(_)), Some(true)));
-        let plan = if settled && !(first && j > 0 && step.probed.get() == 2) { None } else if j == 0 { plan_worth(src, j, &step.conds, sources, row, self.rd, ctx) } else { plan_for_cost(src, j, &step.conds, sources, row, self.rd, ctx) };
+        let plan = if settled && !(first && j > 0 && step.probed.get() == step.hold_at.get()) { None } else if j == 0 { plan_worth(src, j, &step.conds, sources, row, self.rd, ctx) } else { plan_for_cost(src, j, &step.conds, sources, row, self.rd, ctx) };
         // (No one key: one for each arm of an OR?)
         let any = match &plan {
             None if j == 0 && self.from.is_none_or(|f| f.ordered.is_none()) => anyof::plan(src, j, &step.conds, sources, row, self.rd, ctx),
@@ -1168,7 +1194,10 @@ impl<'b> Joins<'b> {
         if let (Some(f), Some(Key::Bytes(_)), None) = (&step.fast, &key, step.agreed.get()) {
             step.agreed.set(Some(plan.as_ref().is_some_and(|p| f.is(p))));
         }
-        if first && j > 0 && step.probed.get() == 2 && any.is_none() {
+        let asked = first && j > 0 && step.probed.get() == step.hold_at.get() && any.is_none();
+        if asked && plan.as_ref().is_some_and(|p| Buffer::too_soon(sources, step, j, self.rd, p, ctx)) {
+            step.hold_at.set(step.hold_at.get().saturating_mul(2));
+        } else if asked {
             let b = Buffer::build(sources, step, j, self.rd, plan.as_ref(), None, None, ctx).map(Arc::new);
             if let Some(b) = step.held.get_or_init(|| b) {
                 return self.run_held(b, j, stop, row, ctx, then);
@@ -1488,8 +1517,8 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
     let by_col = conditions(0, &mine, &s, &none, ctx);
     let cols: Vec<(usize, bool)> = cols.iter().map(|((_, c), desc)| (*c, *desc)).collect();
     // (`filtered` false: rows it refuses count against `most`.)
-    let usual = plan_from_allowed(&s[0].def, &by_col, |i| s[0].hints[0].allows(i));
-    let Some((p, back)) = ordered_plan(&s[0].def, &by_col, &cols, false, usual.as_ref(), rd, &s[0].hints[1]) else { return false };
+    let usual = chosen(&s[0], &by_col, rd);
+    let Some((p, back)) = ordered_plan(&s[0].def, &by_col, &cols, false, *want, usual.as_ref(), rd, &s[0].hints[1]) else { return false };
     let most = (*want).saturating_mul(50).min(10 * TRY as u64).max(TRY as u64) as usize;
     let from = From0 { ordered: Some((p, back, *want)), most, read: Cell::new(0) };
     if attempt(&order, &s, &f, &from, rd, ctx, &mut |r| emit(Some(r), true)) {
@@ -1560,10 +1589,10 @@ pub(super) fn spread(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn 
     let long = |j: usize| rd.parallel(&prefix(sources[j].def.id, 0), &prefix(sources[j].def.id, 1), &|_| {});
     if let Some(d) = if left { Some(1).filter(|_| many(1)) } else { (1..m).rev().find(|&j| many(j) && long(j)) } {
         let order = linked(sources, &plain, d, m);
-        let as_nested = pk_order(sources, &plain[1], 1, ctx);
+        let as_nested = pk_order(sources, &plain[1], 1, rd, ctx);
         if !left && (!stable || as_nested && m == 2) {
             // (An ON may narrow the first table too: by another index?)
-            let same = |s: &Sources, f: &[Expr], ctx: &mut Ctx| !stable || read_by(sources, filter, 0, ctx) == read_by(s, f, 1, ctx);
+            let same = |s: &Sources, f: &[Expr], ctx: &mut Ctx| !stable || read_by(sources, filter, 0, rd, ctx) == read_by(s, f, 1, rd, ctx);
             if let Some((s, f)) = moved(sources, filter, &order).filter(|(s, f)| same(s, f, ctx)) {
                 if lead(&s, &f, &Lead { order: &order, stable, paired: stable, instead: Some((&plain[d], sources, d)), outer: None }, rd, ctx, work) {
                     return true;
@@ -1825,7 +1854,7 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
         }
     }
     let plan = steps(sources, filter, ctx);
-    if stable && !(1 + usize::from(paired)..n).all(|j| pk_order(sources, &plan[j], j, ctx)) {
+    if stable && !(1 + usize::from(paired)..n).all(|j| pk_order(sources, &plan[j], j, rd, ctx)) {
         return false;
     }
     // (div0 is a shared flag, so what a thread meets is seen here.)

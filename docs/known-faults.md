@@ -260,6 +260,9 @@ know of no program that sends one, other databases differ more, and to match MyS
   `(a, b) <=> (1, 2)` and in a join; with a NULL, the entries that hold one ([doc 08](08-sql-and-restore.md)). In older versions write `=` where the
   value is known not to be NULL. Still read whole: `IS NULL` with no other key, and a
   joined table for the rows before it whose value is NULL.
+- **With two keys to choose from, `ORDER BY ... LIMIT` took the one defined first**, even if nearly every row has that value (`a = 77 AND f = 0 ORDER BY id LIMIT
+  5` with `KEY(f)` before `KEY(a)`): it takes the one that finds fewer rows. And a joined table with such a condition of its own (`y.a = x.b AND y.f = 0`)
+  was read whole even for a few rows before it.
 
 ## Fixed in 0.1.4
 

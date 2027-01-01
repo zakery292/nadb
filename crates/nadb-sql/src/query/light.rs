@@ -74,9 +74,9 @@ pub fn is_long(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session, most: 
         // (A place or a title: it may be a column with a key.)
         let order: Option<Vec<_>> = sel.order_by.iter().map(|(e, d)| if let Expr::Col(q, n) = e { locate(&sources, q.as_deref(), n).map(|(t, c)| (t, (c, *d))) } else { None }).collect();
         order.is_none_or(|o| o.iter().all(|(t, _)| *t == 0) && {
-            let usual = plan_for(&sources[0], 0, &conds, &sources, &bound, &mut ctx);
+            let usual = plan_for_cost(&sources[0], 0, &conds, &sources, &bound, rd, &mut ctx);
             let (by_col, order) = (super::conditions(0, &conds, &sources, &bound, &mut ctx), o.into_iter().map(|x| x.1).collect::<Vec<_>>());
-            ordered_plan(&sources[0].def, &by_col, &order, !conds.is_empty(), usual.as_ref(), rd, &sources[0].hints[1]).is_some()
+            ordered_plan(&sources[0].def, &by_col, &order, !conds.is_empty(), most as u64, usual.as_ref(), rd, &sources[0].hints[1]).is_some()
         })
     });
     if early || ends || conds.iter().any(|e| matches!(e, Expr::Binary(op, ..) if op == "or")) {
