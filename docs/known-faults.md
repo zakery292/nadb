@@ -7,6 +7,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
+- [Fixed since 0.1.4, not released yet](#fixed-since-014-not-released-yet)
 - [Fixed in 0.1.4](#fixed-in-014)
 - [Fixed in 0.1.3](#fixed-in-013)
 - [Fixed in 0.1.2](#fixed-in-012)
@@ -208,6 +209,14 @@ know of no program that sends one, other databases differ more, and to match MyS
   title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
+
+## Fixed since 0.1.4, not released yet
+
+- **`column <=> value` in a WHERE or ON read the whole table, even the primary key.** The answers were right, but an UPDATE with such a condition beside
+  others read every row, and locked it. Now it reads the keys that `=` reads, also several parts of one, either way round, in a row
+  `(a, b) <=> (1, 2)` and in a join; with a NULL, the entries that hold one ([doc 08](08-sql-and-restore.md)). In older versions write `=` where the
+  value is known not to be NULL. Still read whole: `IS NULL` with no other key, and a
+  joined table for the rows before it whose value is NULL.
 
 ## Fixed in 0.1.4
 

@@ -163,6 +163,12 @@ since: doc 10.
   the collation of the column. Not used with
   GROUP BY or DISTINCT. Otherwise every match is read, and only the
   best LIMIT + OFFSET rows (at most about twice that) are held.
+- **`<=>`** reads the keys that `=` reads, in the same types and collations. With
+  a NULL it reads the entries that hold one, which in a unique key may be many.
+  Between two tables (`a.x <=> b.y`) it finds the rows of the later one by a key
+  in the order written, if no `=` ties them (then that one does); for a NULL of
+  the earlier table the later one is read whole and held, as the NULLs may be
+  most of it (EXPLAIN does not say so). `IS NULL` itself reads by no key yet.
 - **OR by keys** (`anyof.rs`). If no one key serves the WHERE but one serves
   each arm of an OR (with what is ANDed to it), the arms are read by their
   keys: `a = 1 OR b = 2`, `a IN (..) OR s LIKE 'x%'`, a list of pairs,

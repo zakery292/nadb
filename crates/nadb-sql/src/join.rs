@@ -415,6 +415,12 @@ pub(super) fn steps(sources: &Sources, filter: &[Expr], ctx: &mut Ctx) -> Vec<St
             if !src.outer {
                 conds.extend(filter.iter().cloned());
             }
+            // (Tied to those before it by an `=`, its rows are found or held by
+            // that: a key of a `<=>` beside it would find more, each time.)
+            let before: Vec<usize> = (0..j).collect();
+            if conds.iter().any(|c| matches!(c, Expr::Binary(op, ..) if op == "<=>")) && tied(&equalities(conds.iter(), sources), j, &before) {
+                conds.retain(|c| !matches!(c, Expr::Binary(op, ..) if op == "<=>") || refs(c, sources).is_some_and(|r| r.iter().all(|&x| x == j)));
+            }
             let (pick, tested) = Pick::new(j, here.iter(), sources, ctx);
             let checks = here.iter().map(|c| Check::new(c, sources, ctx)).collect();
             let fast = if j > 0 { Fast::new(j, &conds, sources, ctx) } else { None };

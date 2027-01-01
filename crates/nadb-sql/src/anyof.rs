@@ -72,6 +72,8 @@ fn split<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
 fn calm(e: &Expr, si: usize, sources: &Sources, ctx: &mut Ctx) -> bool {
     match e {
         Expr::Binary(op, a, b) if op == "or" || op == "and" => calm(a, si, sources, ctx) && calm(b, si, sources, ctx),
+        // (As an error, `<=>` is `=`.)
+        Expr::Binary(op, a, b) if op == "<=>" => calm(&Expr::Binary("=".into(), a.clone(), b.clone()), si, sources, ctx),
         // (Numbers beside a number, texts beside a text: however many.)
         Expr::In { e: c, list, .. } if list.len() > 16 && matches!(**c, Expr::Col(..)) && cell_of(c, sources).is_some_and(|(s, c)| s == si && match sources[si].def.columns[c].kind {
             Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } => list.iter().all(|x| matches!(x, Expr::Lit(Lit::Num(_))) && !crate::binfn::is_hex(x)),
