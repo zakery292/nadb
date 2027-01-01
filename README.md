@@ -7,9 +7,9 @@
 [![Same answers as MySQL on random statements](https://raw.githubusercontent.com/zakery292/nadb/results/same-answers.svg)](docs/10-mysql-protocol.md#measured-compatibility)
 
 A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
-speaks MySQL's language, so MySQL programs can connect to it. Experimental.
+speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.5, experimental.
 
-**The version you can download is 0.1.5** ([releases](https://github.com/zakery292/nadb/releases)). This page and the documents beside it describe the source
+**0.1.5 is the version you can download** ([releases](https://github.com/zakery292/nadb/releases)). This page and the documents beside it describe the source
 code here, which is on its way to **0.1.6**. What 0.1.5 does not have yet is marked "0.1.6". The documents of 0.1.5 are at the
 [tag v0.1.5](https://github.com/zakery292/nadb/tree/v0.1.5).
 
@@ -53,7 +53,7 @@ gives a score for each version of MySQL.
 | JSON columns and functions | `LOAD DATA LOCAL INFILE`, [off until you switch it on](docs/10-mysql-protocol.md#load-data-local-infile) | `LOAD DATA` of a file on the server, `LOAD XML` |
 | Foreign keys, `CHECK`, generated columns, views, temporary tables | [Full-text search](docs/19-fulltext.md), a first form: one `TEXT` column, `IN BOOLEAN MODE`, words without operators | The other modes of full-text search, its scores |
 | `ALTER TABLE`, prepared statements, `EXPLAIN` | [Databases without tables](docs/10-mysql-protocol.md#databases), and their default character set | Spatial types, `JSON_TABLE` |
-| Accounts and rights, TLS, backup and restore | The server says it is `9.7.4-nadb` (0.1.5: `8.0.36-nadb`) | `XA` |
+| Accounts and rights, TLS, backup and restore | The server says it is `9.7.4-nadb` (0.1.5 names an older MySQL) | `XA` |
 | [Web console](ui/README.md) | In the console: versions of the nodes, a button that looks for updates, SQL that only reads, [codes at the login](docs/console-security.md) | Feeding a MySQL replica (binary log) |
 | Another machine takes over when one dies | [`nadb hand-over`](docs/16-read-lease.md#handing-over-the-lead): the lead goes to another machine before a planned stop | One table spread over many machines; adding a machine while the cluster runs |
 
@@ -310,8 +310,7 @@ between nodes is encrypted; MySQL clients and browsers can ask for TLS too, and
 `--tls require` makes them. Whose certificate they must trust, and how to change
 the key: `docs/06-access-control.md`, section 6.
 
-`nadb bench` measures on your own machine. The numbers that stood here were from one machine in the first days of the project, without a version, and no longer
-say anything.
+`nadb bench` measures your own cluster; with `--verify` it reads every confirmed write back.
 
 `kill -9` keeps the OS page cache, so it does not test power loss. That is
 `scripts/power.sh` (docs/00, T4): it records the file changes of real runs and
