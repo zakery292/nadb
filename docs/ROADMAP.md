@@ -36,7 +36,7 @@ Decided on 31 December 2026 and 1 January 2027. 0.1.4 and 0.1.5 hold repairs onl
 | | Databases created, dropped and switched between as in MySQL, also empty ones | M3.5 |
 | | The greeting and SQL report `9.7.4-nadb`, matching the [MySQL target](../compat/mysql-versions.json) | |
 | | Web console: versions, a “Check for updates” button, progress after an upgrade, every warning of `nadb status`, a checklist before an upgrade, SQL that only reads, a second factor at the login, and after that the upgrade from the page | B8 |
-| | [Full-text search](19-fulltext.md) · Boolean WHERE on one TEXT column, with joined searches and rolling upgrade checks. | M5.5 |
+| | [Full-text search](19-fulltext.md) · Boolean WHERE on one TEXT or VARCHAR column, with joined searches and rolling upgrade checks. | M5.5 |
 | | What still holds others up: an `ALTER` that reads its table on the main loop, a `DELETE` of very many rows at once. The memory that very long texts put together take | P10, P12 |
 | | The main loop in parts that can be read alone | R13 |
 | | [Stored procedures](20-procedures.md) | M5.4 |

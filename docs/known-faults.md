@@ -189,12 +189,12 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Limits
 
-- **Sequelize 6's MySQL integration suite has four remaining kinds of difference** ([paired results](sequelize-v6-integration.md)).
-  FULLTEXT supports one TEXT column and a [subset of Boolean searches](19-fulltext.md). A MyISAM
-  table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
+- **Sequelize 6's MySQL integration suite has three remaining kinds of difference** ([paired results](sequelize-v6-integration.md)).
+  A MyISAM table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
   come only when somebody asks for them, so their setup also blocks tests that follow. SERIALIZABLE
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
+- **Full-text search** is a first form: a `FULLTEXT` index has one `TEXT` or `VARCHAR` column, and a search takes [some of the Boolean mode only](19-fulltext.md).
 - [Database defaults](10-mysql-protocol.md#databases) support the character sets and collations nadb can order. An encrypted table is refused. Creating or moving a table into a missing database can create it implicitly. The global SHOW DATABASES grant is unsupported.
 - **A plain `CREATE USER ... IDENTIFIED WITH caching_sha2_password` gives no warning,** though the account is made with `mysql_native_password`. Clients log in all the same.
 - **`SHOW PRIVILEGES` leaves out `EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE`,** which can be granted.

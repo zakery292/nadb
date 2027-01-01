@@ -415,11 +415,11 @@ impl TableDef {
                     let parts = parts(ix)?;
                     if fulltext {
                         let ok = matches!(&parts[..], [p] if p.prefix.is_none() && !p.desc
-                            && ct.columns.get(p.col).is_some_and(|c| c.ty.base == ast::Base::Text && c.generated.is_none()
+                            && ct.columns.get(p.col).is_some_and(|c| matches!(c.ty.base, ast::Base::Text | ast::Base::Varchar) && c.generated.is_none()
                                 && c.collate.clone().or_else(|| c.charset.as_deref().map(default_collation)).as_ref()
                                     .unwrap_or(&table_coll).eq_ignore_ascii_case("utf8mb4_0900_ai_ci")));
-                        if !ok || ix.using.is_some() || ix.invisible || ct.temporary || indexes.iter().any(|x: &IdxDef| x.fulltext) {
-                            return Err("This FULLTEXT definition is not supported yet. Use one TEXT column with utf8mb4_0900_ai_ci".into());
+                        if !ok || ix.using.is_some() || ix.invisible || ct.temporary {
+                            return Err("This FULLTEXT definition is not supported yet. Use one TEXT or VARCHAR column with utf8mb4_0900_ai_ci".into());
                         }
                     }
                     let id = indexes.len() as u16 + 1;

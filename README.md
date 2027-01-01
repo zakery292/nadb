@@ -51,7 +51,7 @@ gives a score for each version of MySQL.
 | Transactions, savepoints, row locks, `GET_LOCK` | [Triggers](docs/14-triggers.md) | Stored functions, events |
 | Joins, subqueries, `WITH RECURSIVE`, window functions | [Stored procedures](docs/20-procedures.md), with `CALL` | Partitions |
 | JSON columns and functions | `LOAD DATA LOCAL INFILE`, [off until you switch it on](docs/10-mysql-protocol.md#load-data-local-infile) | `LOAD DATA` of a file on the server, `LOAD XML` |
-| Foreign keys, `CHECK`, generated columns, views, temporary tables | [Full-text search](docs/19-fulltext.md), a first form: one `TEXT` column, `IN BOOLEAN MODE`, words without operators | The other modes of full-text search, its scores |
+| Foreign keys, `CHECK`, generated columns, views, temporary tables | [Full-text search](docs/19-fulltext.md), a first form: one `TEXT` or `VARCHAR` column for each index, `IN BOOLEAN MODE`, words without operators | The other modes of full-text search, its scores |
 | `ALTER TABLE`, prepared statements, `EXPLAIN` | [Databases without tables](docs/10-mysql-protocol.md#databases), and their default character set | Spatial types, `JSON_TABLE` |
 | Accounts and rights, TLS, backup and restore | The server says it is `9.7.4-nadb` (0.1.5 names an older MySQL) | `XA` |
 | [Web console](ui/README.md) | In the console: versions of the nodes, a button that looks for updates, SQL that only reads, [codes at the login](docs/console-security.md) | Feeding a MySQL replica (binary log) |

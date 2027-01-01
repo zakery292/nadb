@@ -16,17 +16,17 @@ list is in section 1), are not in the index and find nothing.
 
 | | Works | Refused (1235) |
 |---|---|---|
-| The index | One on a table, on one column of type `TEXT`, with or without `NOT NULL`, in `utf8mb4_0900_ai_ci`. In `CREATE TABLE`, `ALTER TABLE ... ADD FULLTEXT` or `CREATE FULLTEXT INDEX` | `VARCHAR`, `MEDIUMTEXT`, `LONGTEXT`, several columns, a second one on the table, other collations, `WITH PARSER` |
+| The index | On one column of type `TEXT` or `VARCHAR`, as many on a table as you like, with or without `NOT NULL`, in `utf8mb4_0900_ai_ci`. In `CREATE TABLE`, `ALTER TABLE ... ADD FULLTEXT` or `CREATE FULLTEXT INDEX` | `CHAR`, `TINYTEXT`, `MEDIUMTEXT`, `LONGTEXT`, one index over several columns, other collations, `WITH PARSER` |
 | The search | `MATCH(column) AGAINST(text or ? IN BOOLEAN MODE)` in the `WHERE` of a `SELECT`, by itself or joined to other conditions with `AND`; also with joins, `COUNT(*)`, `ORDER BY`, `LIMIT` | Natural language mode (what MySQL does when no mode is written), `WITH QUERY EXPANSION`, `MATCH` in the select list or `ORDER BY` (the score), under `OR` or `NOT`, in a derived table or `WITH`, in `UPDATE` and `DELETE` |
 | The text | Words, and one `*` at the very end | The operators `+ - ~ < > ( ) @` and quoted phrases |
 
-`MATCH` on a column without such an index is 1191. To change or delete what a search finds, select the keys first and then use them. A search sees what its own transaction has changed; MySQL's does not
-before `COMMIT`.
+One search has one `MATCH`, on one column. `MATCH` on a column without such an index is 1191. To change or delete what a search finds, select the keys first and then use them. A search sees what its own transaction has changed; MySQL's does not
+before `COMMIT`. nadb never has the stop words in an index. MySQL 9.7.4 keeps them in a second index that is added to a table with rows, so there `the` finds rows that nadb does not find.
 
 **Upgrading from 0.1.5.**
 
 - An index that 0.1.5 or older made from `ADD FULLTEXT` is an ordinary one and stays so. `SHOW INDEX` says `BTREE`. Make it anew: `ALTER TABLE t DROP INDEX f, ADD FULLTEXT f(body)`.
-- An `ALTER TABLE ... ADD FULLTEXT` that 0.1.5 took, on a `VARCHAR` or on several columns, is refused by 0.1.6.
+- An `ALTER TABLE ... ADD FULLTEXT` that 0.1.5 took, on several columns, is refused by 0.1.6.
 - **Make no full-text index while versions are mixed.** If a node of 0.1.6 leads, it is refused (1235) until every data node is up and has it. If a node of 0.1.5 still leads, `ALTER TABLE ... ADD FULLTEXT`
   is taken, also through a node of 0.1.6, and makes an ordinary index without a word.
 - Before you put a node back to 0.1.5, drop the full-text indexes: a node that cannot read them ends as soon as it should lead, and nothing is written until a node of 0.1.6 leads.
@@ -121,7 +121,7 @@ Match red exactly and random scores to one binary32 step (~7 significant digits)
 
 ## 3. Implementation and acceptance
 
-**Step 1.** One TEXT, `utf8mb4_0900_ai_ci`, defaults. Boolean WHERE only. Compile literal or bound text once. OR all terms. NULL or no terms misses.
+**Step 1.** One TEXT or VARCHAR for each index, `utf8mb4_0900_ai_ci`, defaults. Boolean WHERE only. Compile literal or bound text once. OR all terms. NULL or no terms misses.
 
 **Words.** [Generator](../compat/fulltext-words.py) measured `qqq<c>zzz` on 9.7.4 for all 63,488 BMP scalars. [Table v1](../crates/nadb-sql/src/weights/fulltext-v1.bin) has 48,109 word characters, including 603/1065 Mn and 149/260 Mc marks, ² and Ⅷ. U+0371 and sampled supplementary letters split them. Treat all above U+FFFF as separators. Record version 1 in the catalog when creating the index. On storage, count 3–84 raw characters. Of equivalent words the first spelling decides the case-only stoplist test. Query `the` matches `thé`, `ab` matches a + U+0301 + b.
 

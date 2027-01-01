@@ -45,16 +45,19 @@ async function run(port, password, local) {
     await a.query('CREATE TABLE channels(id INT PRIMARY KEY)');
     await a.query('CREATE TABLE people(id INT PRIMARY KEY, name VARCHAR(40))');
     await a.query(`CREATE TABLE messages(id BIGINT PRIMARY KEY, org INT, channel INT, author INT,
-      deleted_at INT, created_at BIGINT, txt TEXT NULL, KEY recent(org,deleted_at,created_at),
+      deleted_at INT, created_at BIGINT, txt TEXT NULL, title VARCHAR(40), KEY recent(org,deleted_at,created_at),
       KEY by_channel(org,channel,deleted_at,created_at))`);
     await a.query('INSERT INTO members VALUES ?', [many(10, i => [i, 7, i === 3 ? 1 : null])]);
     await a.query('INSERT INTO channels VALUES ?', [many(9, i => [i])]);
     await a.query('INSERT INTO people VALUES ?', [many(16, i => [i, 'Person ' + i])]);
     const words = ['node nodes', 'node.js', 'thé', 'fox quick food', 'the', null, 'barrel', 'fröm', 'foo bar', 'a\u0301b', 'red fox'];
     await a.query('INSERT INTO messages VALUES ?', [many(1100, i =>
-      [i, i % 13 ? 1 : 2, i % 10, i % 19, i % 31 ? null : 1, i * 941 % 1100, words[i % words.length]])]);
-    await a.query('ALTER TABLE messages ADD FULLTEXT words(txt)');
+      [i, i % 13 ? 1 : 2, i % 10, i % 19, i % 31 ? null : 1, i * 941 % 1100, words[i % words.length], words[i * 7 % words.length]])]);
+    // (Both in one ALTER, which MySQL does by COPY only: a second one that it
+    // adds to a table with rows keeps the stop words, doc 19.)
+    await a.query('ALTER TABLE messages ADD FULLTEXT words(txt), ADD FULLTEXT titles(title), ALGORITHM=COPY');
     const rows = [];
+    rows.push((await a.query('SHOW INDEX FROM messages')).slice(0, 1)[0].filter(r => r[10] === 'FULLTEXT').map(r => [r[1], r[2], r[3], r[4], r[5], r[7], r[9], r[10]]));
     for (const bound of [false, true]) {
       for (const channel of [null, 2]) {
         const from = ` FROM messages m INNER JOIN members x ON x.channel=m.channel
@@ -74,6 +77,11 @@ async function run(port, password, local) {
       await a.query("UPDATE messages SET txt='quick fox' WHERE id=2");
       await a.query('UPDATE messages SET deleted_at=1 WHERE id=12');
     }
+    for (const term of ['node.js*', 'the fr*', 'red foo f*', 'ab', null, 'barrel']) {
+      const found = async column => (await b.query(`SELECT id FROM messages WHERE MATCH(${column}) AGAINST(? IN BOOLEAN MODE) ORDER BY id`, [term]))[0];
+      rows.push([await found('title'), await found('txt')]);
+      await a.query("UPDATE messages SET title='barrel' WHERE id=3");
+    }
     if (local) {
       const hits = async () => Number((await a.execute("SELECT COUNT(*) FROM messages WHERE MATCH(txt) AGAINST(? IN BOOLEAN MODE)", ['orchard']))[0][0][0]);
       await own_writes(a, hits);
@@ -92,5 +100,5 @@ async function run(port, password, local) {
   const expected = await run(ports[1], process.env.MYSQL_PWD);
   const actual = await run(ports[0], undefined, true);
   assert.deepEqual(actual, expected);
-  console.log(actual.length, 'joined pages and counts agreed');
+  console.log(actual.length, 'answers agreed: joined pages and counts, two indexes');
 })().catch(e => { console.error(e); process.exitCode = 1; });
