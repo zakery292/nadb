@@ -367,7 +367,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   value is known not to be NULL. Still read whole: `IS NULL` with no other key, and a
   joined table for the rows before it whose value is NULL.
 - **`c IS NULL OR c > x` beside an equality did not use the key for `c`.** The answers were right, but with `KEY (a, c)` nadb read every row with that `a`,
-  and an `UPDATE` locked them. In a table of 500,000 rows one such query looked at 18,189 blocks for 29 rows; now it looks at 2. This goes for every
+  and an `UPDATE` locked them. In a table of 500,000 rows one such query looked at some 18,200 blocks for 29 rows; now it looks at 34. This goes for every
   OR about one column (`c < 3 OR c > 9`), for columns with NULLs and without. In older versions leave out `c IS NULL` if the column is `NOT NULL`, else
   write two queries with `UNION ALL` ([doc 08](08-sql-and-restore.md)). [null-or.js](../compat/null-or.js) compares random ones with MySQL.
 - **With two keys to choose from, `ORDER BY ... LIMIT` took the one defined first**, even if nearly every row has that value (`a = 77 AND f = 0 ORDER BY id LIMIT
