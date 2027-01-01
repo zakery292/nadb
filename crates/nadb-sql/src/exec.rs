@@ -1342,6 +1342,10 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 }
             }
             let same = in_place && (Layered { base: rd, batch }).get(&rk).is_some_and(|b| b == row_encode(&vals));
+            // (All of them first: one that goes by another's cascade would go with
+            // the children of a key that the new row holds. With triggers a
+            // cascade into this table is refused.)
+            let mut olds = Vec::new();
             for g in gone {
                 let going = match &fires {
                     Some(_) => (Layered { base: rd, batch }).get(&g).map(|b| row_decode(&b, t.columns.len())).transpose()?,
@@ -1361,11 +1365,20 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 let old = if s.no_fk_checks { None } else { (Layered { base: rd, batch }).get(&g) };
                 out.affected += ((remove_row(&t, &g, rd, batch)? || going.is_some()) && !same) as u64;
                 if let Some(b) = old {
-                    crate::fk::replaced(cat, &t, &row_decode(&b, t.columns.len())?, &vals, rd, batch, ctx)?;
+                    let old = row_decode(&b, t.columns.len())?;
+                    match &fires {
+                        Some(_) => crate::fk::replaced(cat, &t, &old, &vals, rd, batch, ctx)?,
+                        None => olds.push(old),
+                    }
                 }
                 if let (Some(f), Some(old)) = (&fires, &going) {
                     f.run(Event::Delete, false, &mut Rows { old: Some(old), new: None, set: Vec::new() }, at, rd, batch, ctx)?;
                 }
+            }
+            let taken = crate::fk::among_replaced(cat, &t, &olds, &vals)? as u64;
+            out.affected -= if same { 0 } else { taken };
+            for old in &olds {
+                crate::fk::replaced(cat, &t, old, &vals, rd, batch, ctx)?;
             }
         }
         if !s.no_fk_checks {
