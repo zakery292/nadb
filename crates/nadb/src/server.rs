@@ -9,6 +9,7 @@
 //!
 //! Every queue is bounded, so a slow or dead peer cannot grow memory.
 
+mod catchup;
 mod catalog;
 mod large;
 mod heartbeat;
@@ -79,7 +80,7 @@ pub(crate) enum Ev {
     /// `tx`: the transaction it belongs to (`SQL <n> <db> tx:<id>`), if any.
     Sql { db: String, text: String, stmt: Result<Option<Stmt>, String>, prep: Option<(u64, exec::Prepared)>, reply: crate::answer::Reply, tx: SqlOpts },
     /// A peer wants our state (`SNAPSHOT` on the client port); frames go to `tx`.
-    SnapshotReq { tx: SyncSender<Vec<u8>> },
+    SnapshotReq { tx: SyncSender<Vec<u8>>, progress: Option<Arc<AtomicU64>> },
     /// Our fetch of a Peacekeeper's state (asked for `index`) finished.
     SnapFetched { index: Index, result: Result<(Index, Term), String> },
     /// The disk thread made the log base of an installed snapshot durable.
@@ -501,6 +502,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // SQL statement. At most one client command can arrive per slice, so
     // even a maximum-sized entry holds at most 32 other proposals.
     let mut draft: Option<(nadb_core::Draft, Box<Running>, u64)> = None;
+    let mut catchup = catchup::CatchUp::default();
     let mut held_proposals = std::collections::VecDeque::new();
     macro_rules! apply_one {
         ($entry:expr, $notes:expr) => {{
@@ -664,6 +666,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         crate::links::leads(node.leader_hint());
         // Entries left to apply: look for events, but do not sleep.
+        catchup.update(&node, now());
         let behind = large::behind(&node, &store);
         let pressure = store.backlogged();
         if !behind && !pressure {
@@ -772,7 +775,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::Wake) => {}
             Some(Ev::Flushed { seq }) => outs = node.step(now(), Input::FlushDone { seq }),
             Some(Ev::Store(done)) => store.finish(done).unwrap_or_else(|e| die(&format!("store: {}", e))),
-            Some(Ev::SnapshotReq { tx }) => {
+            Some(Ev::SnapshotReq { tx, progress }) => {
                 let at = node.durable_index().min(store.applied());
                 let term = node.term_of(at);
                 let refuse = if node.kind() != NodeKind::Data {
@@ -791,6 +794,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Ok(view) => {
                         eprintln!("nadb: sending a snapshot at index {}", at);
                         let term = term.unwrap();
+                        if let Some(sent) = progress {
+                            catchup.start(&node, &links_now, at, sent, now());
+                        }
                         let slot = Slot::take(&serving);
                         // (Not started: the receiver sees its channel close and asks again.)
                         let started = nadb_store::threads::detached(thread::Builder::new().name("snapshot-send".into()), move || {
@@ -1814,7 +1820,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // anything it looked at, changed meanwhile, it looks again,
                 // and in the end alone.
                 if sql_running.is_none() {
-                    if let Some(i) = searching.iter().position(|r| r.back.is_some()) {
+                    // Keep the usual conflict check *after* waiting. While a
+                    // large result waits here smaller ones can go past it.
+                    if let Some(i) = searching.iter().position(|r| r.back.as_ref().is_some_and(|(_, _, _, encoded)| {
+                        !catchup.pacing() || !catchup.hold(now(), r.opts.came, encoded.as_ref().map_or(0, Vec::len))
+                    })) {
                         let r = &searching[i];
                         if !sql_may_start(&node, &store, &overlay, sql_inflight.len(), &Stmt::Commit, false) {
                             break;
@@ -1844,10 +1854,18 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let mut before: HashSet<u64> = searching.iter().map(|r| r.opts.conn).collect();
                 // (A search sees what was confirmed, so that must be applied.)
                 let no_search = searching.len() >= SEARCHES || store.applied() < acked;
+                let computing = catchup.pacing() && searching.iter().any(|r| r.back.is_none());
                 let at = if sql_running.is_some() {
                     None
                 } else {
-                    let mut may = |q: &(String, String, Stmt, Option<(u64, exec::Prepared)>, crate::answer::Reply, SqlOpts)| before.insert(q.5.conn) && !is_read(&q.2) && !(no_search && (searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0) || long_commit(&q.2, &q.5, &txs)));
+                    let mut may = |q: &(String, String, Stmt, Option<(u64, exec::Prepared)>, crate::answer::Reply, SqlOpts)| before.insert(q.5.conn) && !is_read(&q.2)
+                        && !(computing && catchup::computes(&q.2))
+                        && !(catchup.pacing() && catchup.hold(now(), q.5.came, match q.2 {
+                            Stmt::Commit => q.5.tx.and_then(|id| txs.get(&id)).map_or(0, |t| t.bytes),
+                            Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) if q.5.tx.is_none() => q.1.len(),
+                            _ => 0,
+                        }))
+                        && !(no_search && (searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0) || long_commit(&q.2, &q.5, &txs)));
                     let first = sql_queue.iter().position(&mut may);
                     // A small one goes past INSERTs of many rows, or it waits for
                     // those of all other connections at each of its statements
@@ -1889,6 +1907,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let rd = OverlayReader { base: &base, overlay: &overlay };
             if sql_running.is_none() {
                 if let Some((db, text, stmt, prep, reply, mut opts)) = at.and_then(|i| sql_queue.remove(i)) {
+                    // A small statement can compute a large row. Use the
+                    // existing write worker so its result can wait above
+                    // without reserving a log position or blocking reads.
+                    if catchup.pacing() && opts.tx.is_none() && catchup::computes(&stmt) {
+                        opts.long = true;
+                    }
                     begin_with(&mut txs, &opts, &shared_catalog);
                     let mine = match own_catalog(&mut temps, &shared_catalog, &rd, &opts, &db) {
                         Ok(c) => c,
@@ -2613,7 +2637,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             last_compact = Instant::now();
             store.tidy();
             let done = if node.kind() == NodeKind::Data { store.durable_checkpoint() } else { node.commit_index() };
-            let upto = compact_point(&node, done.min(node.last_index()));
+            let upto = catchup.compact(compact_point(&node, done.min(node.last_index())));
             if upto > node.snapshot_index() {
                 outs.extend(node.step(now(), Input::Compact { upto }));
             }
@@ -3591,9 +3615,12 @@ fn oversize(len: usize) -> bool {
     true
 }
 
-fn stream_frames(w: &mut impl Write, rx: Receiver<Vec<u8>>) -> std::io::Result<()> {
+fn stream_frames(w: &mut impl Write, rx: Receiver<Vec<u8>>, sent: Option<&AtomicU64>) -> std::io::Result<()> {
     while let Ok(f) = rx.recv() {
         write_frame(w, &f)?;
+        if let Some(sent) = sent {
+            sent.fetch_add(1, Ordering::Relaxed);
+        }
         if f.first() != Some(&1) {
             w.flush()?; // header, end or error: don't sit in the buffer
         }
@@ -4168,20 +4195,21 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
             if l == "SNAPSHOT" && writer.is_none() {
                 // Stream our state as frames until the loop closes the channel.
                 let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
-                if ev.send(Ev::SnapshotReq { tx }).is_err() {
+                let sent = Arc::new(AtomicU64::new(0));
+                if ev.send(Ev::SnapshotReq { tx, progress: Some(sent.clone()) }).is_err() {
                     return;
                 }
-                let _ = stream_frames(&mut w, rx);
+                let _ = stream_frames(&mut w, rx, Some(&sent));
                 return;
             }
             if l == "BACKUP" && writer.is_none() {
                 // The same, for `nadb backup`: few pages waiting, and a
                 // reader that is too slow is cut off (backup.rs).
                 let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
-                if ev.send(Ev::SnapshotReq { tx }).is_err() {
+                if ev.send(Ev::SnapshotReq { tx, progress: None }).is_err() {
                     return;
                 }
-                let _ = stream_frames(&mut crate::backup::Paced::new(&mut w), rx);
+                let _ = stream_frames(&mut crate::backup::Paced::new(&mut w), rx, None);
                 return;
             }
             let (tx_reply, rx) = crate::answer::channel();

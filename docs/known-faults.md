@@ -17,7 +17,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 
 ## Open: the cluster
 
-- With [concurrent 30 MiB inserts](16-read-lease.md#concurrent-30-mib-inserts) a small write waited up to 9.645 s on the current build. On 1 Gbit/s links the leader once stepped down and won again. In two other runs the leader ran out of memory at 4 GiB while sending snapshots to a lagging follower.
+- With [concurrent 30 MiB inserts](16-read-lease.md#concurrent-30-mib-inserts) a small write waited up to 9.645 s on the current build. On 1 Gbit/s links the leader once stepped down and won again. Two 4 GiB leaders ran out of memory sending snapshots. [Merge memory and log retention](07-storage-engine.md#keeping-the-log-after-a-snapshot) are now bounded. A slow follower can still need more than one copy, and large concurrent statements still take memory.
 - An unrelated write waited **1,238 ms** behind one 49 MB FULLTEXT UPDATE in a three-node trial on two CPUs. The leader kept log order while it prepared and published the changes. Smaller transactions shorten that wait.
 - When a stopped transfer resumes on a new connection, the sender can send the same large entry several times. In the one-follower stall test the relay saw four complete copies after reconnect. The table checksums agreed.
 - On a connection without [return heartbeats](16-read-lease.md#heartbeats-during-a-large-transfer), a heartbeat can wait behind the whole frame. Before this change the same UPDATE delayed it by 310 ms. Two of three runs changed leaders and returned error 1053 before confirmation. The write may have taken effect. With return heartbeats all ten runs kept their leader, but an unrelated write still waited up to 2,821 ms.
