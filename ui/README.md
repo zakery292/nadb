@@ -119,6 +119,10 @@ Nothing is installed. Reloading the page forgets the result.
   `/api/rows` with the `next` cursor. By default it reads from a follower, so the
   Peacekeeper is spared.
 
+- **Backups** lists files on the node serving the page. The node needs a private
+  `console-backup-dir`. An account with all global privileges and an authenticator
+  can approve a new backup. Closing the page leaves the worker running.
+  See [console backups](../docs/11-backup.md#console-backups).
 - **Access**: from `/api/access` (docs/06-access-control.md, section 6.4). *You*: who is logged in
   and what that account may do. *Accounts*, *Roles*, *Row policies* (and the keys tokens are signed
   with, by name) and *Nodes* (cluster key and TLS); a warning stands on every one of these pages
@@ -137,6 +141,7 @@ no digits are lost. Binary values (`{"hex": ...}`) are shown as hex.
 
 - `index.html`, `style.css`
 - `js/app.js`: start-up, node list, header and routing
+- `js/backups.js` lists files and requests one approved backup
 - `js/login.js`: the login screen, the token and which nodes get it
 - `js/cluster.js`: polling, Peacekeeper and term tracking, write rate, events
 - `js/overview.js`: the Cluster screen

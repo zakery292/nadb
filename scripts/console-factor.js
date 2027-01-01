@@ -14,8 +14,8 @@ const env = { ...process.env, NADB_TLS: '', NADB_KEY_FILE: dir + '/key',
   NADB_CLUSTER: ids.map(i => `${i}=D@127.0.0.1:${p+i}:${p+10+i}`).join(',') };
 const user = 'root', password = randomBytes(18).toString('hex');
 
-function start(i, binary, fresh) {
-  const args = ['serve', ...(fresh ? ['--new-cluster'] : []), '--id', i, '--dir', dir + '/' + i,
+function start(i, binary, fresh, extra = []) {
+  const args = ['serve', ...extra, ...(fresh ? ['--new-cluster'] : []), '--id', i, '--dir', dir + '/' + i,
     '--http', '127.0.0.1:' + (p+20+i), '--mysql', '127.0.0.1:' + (p+30+i)];
   const log = fs.openSync(dir + '/' + i + '.log', 'a');
   nodes[i] = spawn(binary, args.map(String), { env, stdio: ['ignore', 'ignore', log] });
@@ -296,5 +296,6 @@ async function test() {
     console.log('0.1.4 refuses the marked account on HTTP and MySQL');
   }
 }
-test().catch(e => { console.error(e.message, e.stack.split('\n').find(x => x.includes('at test'))); process.exitCode = 1; })
+module.exports = { dir, bin, p, ids, nodes, env, user, password, start, stop, mysql, until, request, login, otp, sleep };
+if (require.main === module) test().catch(e => { console.error(e.message, e.stack.split('\n').find(x => x.includes('at test'))); process.exitCode = 1; })
   .finally(async () => { await Promise.all(ids.map(i => stop(i, 'SIGKILL'))); fs.rmSync(dir, {recursive: true, force: true}); });

@@ -2,6 +2,8 @@
 //!
 //!   POST /api/login  {"user":..,"password":..,"code":..}   a token (login.rs), and the origins that may be sent it
 //!   GET /api/status                              this node: role, term, log, store, peers
+//!   GET /api/backup                             files on this node and current job, no file contents
+//!   POST /api/backup                            one approved backup to the configured directory
 //!   POST /api/updates                           ask for the latest release once (logged-in accounts only)
 //!   GET /api/cluster                             warnings and upgrade order (logged-in accounts only)
 //!   GET /api/tables                              every table the account may read, and what it uses
@@ -184,8 +186,8 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
                 Err(no) => w.no(no),
             };
         }
-        ("POST", "/api/updates" | "/api/factor" | "/api/access" | "/api/sql" | "/api/sql/stop") if h.origin.is_some() && ours.is_none() => return w.json(403, r#"{"ok":false,"error":"origin","detail":"this page may not change anything here (--http-origin)"}"#),
-        ("POST", "/api/updates" | "/api/factor" | "/api/access" | "/api/sql" | "/api/sql/stop") => {
+        ("POST", "/api/backup" | "/api/updates" | "/api/factor" | "/api/access" | "/api/sql" | "/api/sql/stop") if h.origin.is_some() && ours.is_none() => return w.json(403, r#"{"ok":false,"error":"origin","detail":"this page may not change anything here (--http-origin)"}"#),
+        ("POST", "/api/backup" | "/api/updates" | "/api/factor" | "/api/access" | "/api/sql" | "/api/sql/stop") => {
             let received = Instant::now();
             // (Nothing of it is read before the login was looked at.)
             let ip = ip_of(stream.sock());
@@ -222,18 +224,31 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
                 let (status, result) = crate::updates::check();
                 return w.json(status, &result);
             }
-            if path != "/api/access" {
+            if matches!(path, "/api/sql" | "/api/sql/stop") {
                 let (status, result) = crate::console_sql::request(stream, ev, &who, born, ip, received, &body, path == "/api/sql/stop");
                 return w.json(status, &result);
             }
             if !stream.is_tls() {
                 return w.no(crate::factor::HTTPS);
             }
+            let bearer = h.bearer.as_deref().unwrap_or("");
+            if path == "/api/backup" {
+                if let Err(no) = door.backup_access(ip, bearer) { return w.no(no); }
+                if parse_json(&body).as_ref().and_then(|j| j.get("action")).and_then(J::str) != Some("backup") {
+                    return w.json(400, r#"{"ok":false,"error":"action","detail":"Only a backup to the configured folder is allowed."}"#);
+                }
+            }
             let action = match door.approve(ip, h.bearer.as_deref().unwrap_or(""), path, &body) {
                 Ok(crate::login::Action::Review(answer)) => return w.json(200, &answer),
                 Ok(crate::login::Action::Approved(data)) => data,
                 Err(no) => return w.no(no),
             };
+            if path == "/api/backup" {
+                return match door.backup_access(ip, bearer).and_then(|a| door.backups.start(&a)) {
+                    Ok(data) => w.json(202, &data),
+                    Err(no) => w.no(no),
+                };
+            }
             return match crate::console::run(door, &who.who, &born, ip, &action) {
                 Ok(note) => w.json(200, &format!("{{\"ok\":true,\"note\":{}}}", note.map_or("null".into(), |n| format!("\"{}\"", esc(&n))))),
                 Err((status, word, code, why)) => w.json(status, &format!("{{\"ok\":false,\"error\":\"{}\",\"mysql\":{},\"detail\":\"{}\"}}", word, code, esc(&why))),
@@ -285,6 +300,14 @@ fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: 
         // Which statements read most: names of any table are in it.
         "/api/statements" if !who.may_read_all() => return w.json(403, r#"{"ok":false,"error":"denied","detail":"this takes an account with SELECT on *.*"}"#),
         "/api/statements" => return w.json(200, &crate::slow::most()),
+        "/api/backup" => {
+            if !stream.is_tls() { return w.no(crate::factor::HTTPS); }
+            let Some(bearer) = h.bearer.as_deref() else { return w.no((401, "login", "Log in first.")) };
+            return match door.backup_access(ip_of(stream.sock()), bearer).and_then(|a| door.backups.list(&a)) {
+                Ok(data) => w.json(200, &data),
+                Err(no) => w.no(no),
+            };
+        }
         "/api/access" => {
             let Some((acl, made)) = door.all() else { return w.no(crate::login::UNKNOWN) };
             let me = match &who {
@@ -383,7 +406,7 @@ fn valid_name(t: &str) -> bool {
 macro_rules! console {
     ($($f:literal)*) => { &[$(($f, include_str!(concat!("../../../ui/", $f)))),*] };
 }
-const CONSOLE: &[(&str, &str)] = console!("index.html" "style.css" "js/access.js" "js/app.js" "js/cluster.js" "js/health.js" "js/imports.js" "js/login.js" "js/overview.js" "js/sql.js" "js/statement.js" "js/tables.js" "js/util.js");
+const CONSOLE: &[(&str, &str)] = console!("index.html" "style.css" "js/access.js" "js/app.js" "js/backups.js" "js/cluster.js" "js/health.js" "js/imports.js" "js/login.js" "js/overview.js" "js/sql.js" "js/statement.js" "js/tables.js" "js/util.js");
 
 fn static_file(w: &mut Out, ui: Option<&Path>, path: &str) -> std::io::Result<()> {
     let rel = unescape(path.trim_start_matches('/'));
@@ -445,6 +468,7 @@ impl Out<'_> {
     fn send(&mut self, code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
         let reason = match code {
             200 => "OK",
+            202 => "Accepted",
             204 => "No Content",
             400 => "Bad Request",
             401 => "Unauthorized",

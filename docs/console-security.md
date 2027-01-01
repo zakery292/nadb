@@ -1,6 +1,6 @@
 # Console security and sensitive jobs
 
-**Authenticator login and single-use approval for Access changes are implemented on this branch.** FIDO2, mandatory enrolment and the jobs below are proposals only. See [current logins](06-access-control.md#64-logins-on-the-http-api-and-the-console), [backups](11-backup.md) and [upgrades](13-setup.md#4a-upgrading-nadb-upgrade).
+**Authenticator login, one-time approvals and [console backups](11-backup.md#console-backups) are implemented.** FIDO2, mandatory enrolment, loading dumps and browser upgrades are proposals only. See [current logins](06-access-control.md#64-logins-on-the-http-api-and-the-console), [backups](11-backup.md) and [upgrades](13-setup.md#4a-upgrading-nadb-upgrade).
 
 ## 1. A second factor at login
 
@@ -48,10 +48,10 @@ For future jobs, show the exact job and consequences. Require a fresh factor eve
 
 ### Smallest safe first versions
 
-Each needs its own permission and the one-action approval above.
+Each needs permission and the one-action approval above.
 
 - **Upgrade** one node to one signed release after local operator approval. A local helper, off by default, verifies the signature with a pinned key and checks the platform, version and file digest. Fix the service locally. Reject arbitrary commands, paths, URLs and downgrades. Lock upgrades cluster-wide and repeat order, health, space and rollback checks.
-- **Back up** to one fixed destination. Encrypt, verify and retain independent immutable copies. Use separate restore credentials, test restores and allow no browser download.
+- **Back up** to one fixed destination. The node verifies the file. Operators should encrypt it separately and retain independent immutable copies. Use separate restore credentials, test restores and allow no browser download.
 - **Load** one size-limited dump into an isolated empty database. Bind approval to file digest and target. Restrict grants, enforce quotas and refuse administrative statements. Verify counts and checksums. Leave publication to a separate manual decision.
 
 | Job | Stolen password | Stolen open browser | One compromised node |
