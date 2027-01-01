@@ -4,14 +4,13 @@ Use an isolated Linux test machine. These tests can drop databases and tables.
 Use only disposable servers. Jepsen also changes network rules on the host.
 
 Keep the program, tests and expected answers on the same revision.
-The examples use the published 0.1.5 tag. For the 0.1.6 development tests,
-stay on the development checkout for the build and all scripts.
+The examples use the published 0.1.6 tag.
 
 ## Before you start
 
 ```bash
 git clone https://github.com/zakery292/nadb && cd nadb
-git checkout v0.1.5                      # what you test; leave it out for main
+git checkout v0.1.6                      # what you test; leave it out for main
 cargo build --locked --release -p nadb -p nadb-sim
 (cd compat && npm ci)                    # the MySQL driver, for the comparisons
 ```
@@ -68,7 +67,7 @@ To test the published program instead of your own build, download it (below) and
 | **26,214 made-up DELETEs**: nadb, TiDB, MariaDB and PostgreSQL beside MySQL | [below](#the-comparison-of-the-deletes) | Docker, Node.js, python3 | 10 minutes | [delete-comparison](../compat/receipts/delete-comparison/README.md), with every raw answer |
 | **Statements of WordPress and OpenCart** beside MySQL | on [its page](../compat/receipts/application-comparison/README.md), "Repeat it" | Docker, Node.js, python3 | 2 minutes (as its own page says) | [application-comparison](../compat/receipts/application-comparison/README.md) |
 | **Sequelize's own MySQL tests**, unchanged, on nadb and on MySQL | `python3 scripts/sequelize-suite.py` | Docker, Node.js, systemd, 6 GB; build nadb first, as it builds without the network | 8 minutes | [the comparison](sequelize-v6-integration.md) |
-| **Jepsen's tests**: three nodes killed, frozen and cut off while clients write | Run [the launcher](../jepsen/bin/all.sh) with `(cd jepsen && LISTS=smoke bin/all.sh v0.1.5)`. Omit `LISTS=smoke` for all lists | x86_64, sudo without a password, systemd, iptables, 5 GB of memory, 10 GB of disk ([list](../jepsen/README.md)) | some minutes, all of it two and a half hours (as its own page says) | [README](../README.md#4-jepsens-tests), [the runs](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml) |
+| **Jepsen's tests**: three nodes killed, frozen and cut off while clients write | Run [the launcher](../jepsen/bin/all.sh) with `(cd jepsen && LISTS=smoke bin/all.sh v0.1.6)`. Omit `LISTS=smoke` for all lists | x86_64, sudo without a password, systemd, iptables, 5 GB of memory, 10 GB of disk ([list](../jepsen/README.md)) | some minutes, all of it two and a half hours (as its own page says) | [README](../README.md#4-jepsens-tests), [the runs](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml) |
 | **Upgrade**: one node after the other, and each data node killed after every step | `node scripts/upgrade-order-test.js NEW OLD` | two programs of nadb | 15 seconds | none kept |
 | A large entry that waits refuses no statement, and accounts that change beside it count as before | `node scripts/in-step-test.js NEW [PORT]` | one program of nadb | 1 minute | none kept |
 | A change of very many rows does not hold the main loop, and locks, undoing and keys work as with few | `node scripts/bulk-loop-test.js NEW [PORT] [ROWS]` | one program of nadb, Linux | 1 minute | none kept |
@@ -83,10 +82,10 @@ To test the published program instead of your own build, download it (below) and
 | **Speed for one client**, key-value writes | `NADB_CLUSTER="0=D@127.0.0.1:7818:7819" target/release/nadb bench --n 5000 --conc 1` | nadb | 3 seconds | none kept |
 | Speed for one client, a `SELECT` by key | [below](#the-speed-of-a-select-for-one-client) | both servers | 15 seconds | none kept |
 
-NEW and OLD stand for the paths of the two programs. Use a build from
-the development branch for `in-step-test.js`, `databases-joining-test.js`,
-`upgrade-rehearsal.js`, `soak.js` and `upgrade-proxy-test.js`. These scripts
-are absent from the 0.1.5 tag. For the other upgrade tests check the
+NEW and OLD stand for the paths of the two programs. The scripts
+`in-step-test.js`, `databases-joining-test.js`,
+`upgrade-rehearsal.js`, `soak.js` and `upgrade-proxy-test.js`
+are new in the 0.1.6 tag. For the other upgrade tests check the
 required versions in each script. More tests with real nodes: [doc 16](16-read-lease.md), section 16.11.
 
 ### The comparison of the DELETEs
@@ -132,10 +131,10 @@ does not wait for the disk, so do not compare writes with it.
 ## Is the download the published file?
 
 ```bash
-curl -LO https://github.com/zakery292/nadb/releases/download/v0.1.5/nadb-0.1.5-linux-x86_64
-curl -LO https://github.com/zakery292/nadb/releases/download/v0.1.5/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS       # nadb-0.1.5-linux-x86_64: OK
-chmod +x nadb-0.1.5-linux-x86_64 && ./nadb-0.1.5-linux-x86_64 --version
+curl -LO https://github.com/zakery292/nadb/releases/download/v0.1.6/nadb-0.1.6-linux-x86_64
+curl -LO https://github.com/zakery292/nadb/releases/download/v0.1.6/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS       # nadb-0.1.6-linux-x86_64: OK
+chmod +x nadb-0.1.6-linux-x86_64 && ./nadb-0.1.6-linux-x86_64 --version
 ```
 
 This finds a file that was damaged on the way. It does not find a forged release, as the list comes from the same place ([doc 13](13-setup.md), section 4a). GitHub builds the

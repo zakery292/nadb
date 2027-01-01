@@ -1,7 +1,7 @@
 # Known faults of nadb
 
-Everything we know to be wrong, with what to do about it. The newest release is 0.1.5; what it repairs is under [Fixed in 0.1.5](#fixed-in-015).
-This page describes the source beside it, on its way to 0.1.6. **If you run 0.1.5, everything under [Fixed since 0.1.5](#fixed-since-015-not-released-yet) is still wrong there.**
+Everything we know to be wrong, with what to do about it. The newest release is 0.1.6; what it repairs is under [Fixed in 0.1.6](#fixed-in-016).
+**If you run 0.1.5, everything under it is still wrong there.**
 Faults of triggers, procedures, full-text search and `LOAD DATA LOCAL` concern 0.1.6 only: 0.1.5 does not have them.
 Each repair has a test. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
 
@@ -9,7 +9,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
-- [Fixed since 0.1.5, not released yet](#fixed-since-015-not-released-yet)
+- [Fixed in 0.1.6](#fixed-in-016)
 - [Fixed in 0.1.5](#fixed-in-015)
 - [Fixed in 0.1.4](#fixed-in-014)
 - [Fixed in 0.1.3](#fixed-in-013)
@@ -360,7 +360,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Drop all triggers before you put a node back from 0.1.6 to an older version.** Those cannot run them, so with a trigger in the database such a
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
-## Fixed since 0.1.5, not released yet
+## Fixed in 0.1.6
 
 - **Java: MySQL Connector/J 9.5 with `useServerPrepStmts=true` saw no rows,** without an error: every prepared SELECT looked empty. It reads them only from a
   server with `CLIENT_DEPRECATE_EOF`, which nadb has now. With `useCursorFetch=true` it also needs cursors: nadb

@@ -1,6 +1,6 @@
 # 10 — MySQL wire protocol and driver compatibility
 
-Status: describes the source beside it, on its way to 0.1.6. In 0.1.5, the version to download, triggers, procedures, full-text
+Status: describes 0.1.6. In 0.1.5 triggers, procedures, full-text
 indexes, `LOAD DATA LOCAL INFILE`, databases without tables, `COMPRESS` and `UNCOMPRESS` are not there, and the server calls itself an older version of MySQL.
 What is missing, in order: [roadmap](ROADMAP.md).
 
