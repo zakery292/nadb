@@ -84,6 +84,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ### Other differences
 
+- [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) defaults to utf8mb4. Enclosure and escape characters must each fit one byte. Fixed widths use the column widths reported by nadb for supported types. Use separated fields for other types. The target must be a table. The global switch uses the CREATE USER right. MySQL has a separate administration right.
+- LOCAL runs ordinary inserts in groups within one transaction. Time functions and auto-increment allocation can reflect the groups. SHOW WARNINGS can put field-count warnings before conversion warnings and number rows within a group. A file that MySQL accepts may exceed nadb's current **63 MiB of encoded transaction writes** or its shared memory budget. An older leader checks entry size only at COMMIT.
+
 - `COMPRESS` can choose different DEFLATE blocks from MySQL 9.7.4. Both
   servers read each other's output. Compare `UNCOMPRESS` results when moving
   data between them.
@@ -247,6 +250,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
 ## Fixed since 0.1.5, not released yet
+
+- **MySQL clients could not send a file with [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).** Both client and server must enable it. The file goes through one transaction.
 
 - **`column IS NULL` was never looked up in an index.** With no other condition that has a key it read the whole table. It reads the entries with a NULL
   now, also as an arm of an OR, unless they are more than about a twelfth of the index ([doc 08](08-sql-and-restore.md)).

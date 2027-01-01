@@ -105,6 +105,10 @@ impl Own {
         self.tables.is_empty()
     }
 
+    pub(super) fn table(&self, name: &str) -> Option<&Arc<TableDef>> {
+        self.tables.get(name)?.as_ref()
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.tables.contains_key(name)
     }

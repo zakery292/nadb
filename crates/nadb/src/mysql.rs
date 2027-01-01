@@ -30,6 +30,7 @@ use crate::link::{Gate, Pass, Timed};
 use crate::tls::{self, Stream};
 #[path = "typed.rs"]
 pub(crate) mod typed;
+mod infile;
 mod rows;
 #[path = "call.rs"]
 mod call;
@@ -339,6 +340,7 @@ const CAPS: u32 = 0x0000_0001 // LONG_PASSWORD
     | 0x0000_0002 // FOUND_ROWS
     | 0x0000_0004 // LONG_FLAG
     | 0x0000_0008 // CONNECT_WITH_DB
+    | infile::LOCAL_FILES
     | 0x0000_0200 // PROTOCOL_41
     | 0x0000_2000 // TRANSACTIONS
     | 0x0000_8000 // SECURE_CONNECTION
@@ -1559,6 +1561,8 @@ struct Conn {
     /// While it holds named locks: its client is shut once the link that
     /// holds them is gone, also while the client says nothing (P505).
     lock_watch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The client offered CLIENT_LOCAL_FILES in its login.
+    local_files: bool,
     /// The client asked for CLIENT_FOUND_ROWS: UPDATE reports rows matched.
     found_rows: bool,
     /// It asked for several statements in one packet (at login, or COM_SET_OPTION).
@@ -1833,6 +1837,7 @@ pub fn listen(l: &TcpListener, members: &[Member], me: nadb_core::NodeId) {
                     vars: HashMap::new(),
                     vars_held: Default::default(),
                     lock_watch: None,
+                    local_files: false,
                     found_rows: false,
                     several: false,
                     stmts: HashMap::new(),
@@ -2568,6 +2573,7 @@ impl Conn {
             self.io.flush()?;
             return Err(std::io::Error::other("client without TLS"));
         }
+        self.local_files = caps(&r)? & infile::LOCAL_FILES != 0;
         self.found_rows = caps(&r)? & 0x2 != 0;
         self.several = caps(&r)? & 0x0001_0000 != 0;
         self.call.client(caps(&r)?);
@@ -3254,6 +3260,13 @@ impl Conn {
             if k > 0 {
                 crate::look::begin();
             }
+            // This is the only path that may request a client file. No
+            // prepared execution, routine, expanded variable or second
+            // statement can supply its name.
+            if binary.is_none() && n == 1 && !self.call.runs() && infile::is_load(&s) {
+                self.local_file(&s);
+                return;
+            }
             if !self.one(&s, binary.is_some(), more) {
                 return; // an error ends a multi-statement batch
             }
@@ -3667,12 +3680,20 @@ impl Conn {
                 }
             }
         }
-        // Resolve the connection's EXPLAIN setting before sending a query
-        // to another node. SET expressions use the local Session directly.
+        // Resolve this connection's EXPLAIN setting and this node's file
+        // switch before sending a query to another node.
         let with_vars = if acct.is_some() || body {
             None
-        } else if sql.contains("@@") && contains_ci(sql, "explain_format") {
+        } else if sql.contains("@@") && (contains_ci(sql, "explain_format") || contains_ci(sql, "local_infile")) {
+            if nadb_sql::lexer::tokenize(sql).is_ok_and(|ts| ts.iter().any(|t| matches!(&t.tok, nadb_sql::lexer::Tok::Word(w) if w.eq_ignore_ascii_case("@@session.local_infile") || w.eq_ignore_ascii_case("@@local.local_infile")))) {
+                self.err(1238, "HY000", "Variable 'local_infile' is a GLOBAL variable");
+                return false;
+            }
             let mut vars = self.vars.clone();
+            let enabled = nadb_sql::query::LOCAL_INFILE.load(Ordering::Relaxed) as u8;
+            for name in ["@@local_infile", "@@global.local_infile"] {
+                vars.insert(name.into(), enabled.to_string());
+            }
             for scope in ["", "session.", "local.", "global."] {
                 let name = if scope == "global." { "TREE" } else { self.set.explain.name() };
                 vars.insert(format!("@@{}explain_format", scope), quote(name.as_bytes()));
@@ -3877,6 +3898,10 @@ impl Conn {
                     }
                 };
                 use crate::settings::Change;
+                if changes.iter().any(|c| matches!(c, Change::LocalInfile(_))) && (self.call.runs() || !self.manages_accounts()) {
+                    self.err(1227, "42000", "Access denied; you need the CREATE USER privilege to change local_infile");
+                    return false;
+                }
                 let mut changes = changes;
                 for c in &mut changes {
                     if let Change::TimeZone(n, nadb_sql::tz::NAMED) = c {
@@ -3908,6 +3933,7 @@ impl Conn {
                 }
                 for c in changes {
                     match c {
+                        Change::LocalInfile(on) => nadb_sql::query::LOCAL_INFILE.store(on, Ordering::Relaxed),
                         Change::ForeignKeys(on) => self.sql.nofk = !on,
                         Change::SqlMode(m) => {
                             let has = |n: &str| m.split(',').any(|w| w == n);

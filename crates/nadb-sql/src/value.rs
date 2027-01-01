@@ -124,7 +124,7 @@ pub(crate) fn hex_bytes(n: &str) -> Vec<u8> {
 }
 
 /// The character of a byte of latin1.
-pub(crate) fn latin1_char(b: u8) -> char {
+pub fn latin1_char(b: u8) -> char {
     match CP1252_AT.iter().position(|x| 0x80 + x == b) {
         Some(i) => CP1252[i],
         None => b as char,

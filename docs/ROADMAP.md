@@ -41,8 +41,9 @@ Decided on 31 December 2026 and 1 January 2027. 0.1.4 and 0.1.5 hold repairs onl
 | | The main loop in parts that can be read alone | R13 |
 | | [Stored procedures](20-procedures.md) | M5.4 |
 | | Known faults: a column of one type into one of another, digits of `FLOAT`, what a prepared statement stores, listeners that begin again, a node without room for its copy ([list](known-faults.md#fixed-since-015-not-released-yet)) | R1, M5.5 |
+| | [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) from a MySQL client in one transaction | M5.5 |
 | After it | Stored functions, events | M5.4 |
-| When a real program needs it | `LOAD DATA`, `JSON_TABLE` | M5.5 |
+| When a real program needs it | Server-side `LOAD DATA INFILE`, `JSON_TABLE` | M5.5 |
 | When somebody asks for it | Partitions, spatial types | M5.3, M5.5 |
 | Beside these, in no fixed version | Reads on every node (doc 02); the tests of Prisma, Django, Laravel and Hibernate | M6.3 |
 
@@ -120,7 +121,7 @@ by counting what the reference application's code uses.
 |---|---|
 | Now | ✅ warnings, `SKIP LOCKED`, `KILL`, named time zones, `ANALYZE`/`OPTIMIZE`/`CHECK TABLE`, `CHECKSUM TABLE` (nadb row hashes), decimals of 39 to 65 digits |
 | When a real database needs it, in the order the checker finds | Following a running MySQL (S3); `EXPLAIN ANALYZE` |
-| [Next](#next) | Triggers, procedures, functions, events, full-text search, `LOAD DATA`, `JSON_TABLE`, partitions, spatial types |
+| [Next](#next) | Triggers, procedures, functions, events, full-text search, server-side `LOAD DATA INFILE`, `JSON_TABLE`, partitions, spatial types |
 | Never | XA (transactions over several databases), standing in as a MySQL replication source |
 
 `compat/check.js` on 785 features: 642 the same, 16 different, 103 refused (M4.2).
