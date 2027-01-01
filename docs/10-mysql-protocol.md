@@ -700,6 +700,18 @@ The names of constraints, catalogs, schemas, tables, columns and cursors are
 empty. The state of a warning with no known mapping is HY000. This is for a
 session, outside stored programs. MySQL refuses PREPARE for it (1295).
 
+## CREATE TABLE from a query
+
+`CREATE TABLE ... [IGNORE | REPLACE] [AS] SELECT ...` creates and fills the
+table in one batch. IGNORE and REPLACE use the same rules as INSERT IGNORE
+and REPLACE. If several rows have the same primary key, IGNORE keeps the
+first with a warning for each duplicate. REPLACE keeps the last and counts
+both the deletion and the insertion. Use ORDER BY to specify the order.
+Without either option a duplicate fails the statement and leaves no table.
+
+`ALTER DATABASE ... CHARACTER SET` remains unsupported. nadb has no stored
+database defaults to inherit. Set the character set on each new table.
+
 ## IGNORE
 
 `INSERT IGNORE`, `UPDATE IGNORE` and `DELETE IGNORE` go on where the statement

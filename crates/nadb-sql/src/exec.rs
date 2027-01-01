@@ -513,7 +513,7 @@ pub(crate) fn execute_made(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reade
 fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let _digits = crate::rare::Digits::of(s);
     let _using = crate::fire::Using::of(stmt, cat, s);
-    let ignore = matches!(stmt, Stmt::Insert(ast::Insert { ignore: true, .. }) | Stmt::Update(ast::Update { ignore: true, .. }) | Stmt::Delete(ast::Delete { ignore: true, .. }));
+    let ignore = matches!(stmt, Stmt::CreateTable(ast::CreateTable { duplicate: ast::Duplicate::Ignore, .. }) | Stmt::Insert(ast::Insert { ignore: true, .. }) | Stmt::Update(ast::Update { ignore: true, .. }) | Stmt::Delete(ast::Delete { ignore: true, .. }));
     let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
     crate::query::COMPARED.with(|c| c.borrow_mut().take());
     let _strict = StrictWrite::set(!ignore && crate::session::is_strict(s) && matches!(stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)));
@@ -1740,10 +1740,14 @@ fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let mut cat2 = cat.clone();
     let def = Arc::new(TableDef { temporary: ct.temporary, ..TableDef::new(&plain, id, &name)? });
     if ct.temporary { cat2.temporary.insert(name.clone(), def) } else { Arc::make_mut(&mut cat2.tables).insert(name.clone(), def) };
-    let ins = ast::Insert { table: name, columns: Some(rs.columns.iter().map(|c| c.name.clone()).collect()), rows: Vec::new(), replace: false, ignore: false, on_duplicate: Vec::new(), select: None, row_alias: None, named: Vec::new(), subqueries: false };
+    let ins = ast::Insert { table: name, columns: Some(rs.columns.iter().map(|c| c.name.clone()).collect()), rows: Vec::new(), replace: ct.duplicate == ast::Duplicate::Replace, ignore: ct.duplicate == ast::Duplicate::Ignore, on_duplicate: Vec::new(), select: None, row_alias: None, named: Vec::new(), subqueries: false };
     let rows: Vec<Vec<Expr>> = rs.rows.iter().map(|r| r.iter().map(crate::query::value_lit).collect()).collect();
     let out = insert_rows(&ins, &rows, &cat2, rd, ctx, s, &mut batch)?;
-    Ok((batch, crate::alter::altered(out.affected)))
+    let mut result = crate::alter::altered(out.affected);
+    if ct.duplicate != ast::Duplicate::Error && rows.len() > 1 {
+        result.note = insert_note(&ins, rows.len(), &out);
+    }
+    Ok((batch, result))
 }
 
 /// A column type as CREATE TABLE writes it, collation and SET included
@@ -2424,6 +2428,23 @@ mod tests {
         // A qualified old value is no alias name.
         run(&db, "INSERT INTO a VALUES (1, 7, 'q') AS new ON DUPLICATE KEY UPDATE v = a.v + new.v").unwrap();
         assert_eq!(rows(&db, "SELECT v FROM a WHERE id = 1"), vec![vec!["106".to_string()]]);
+    }
+
+    #[test]
+    fn create_table_select_duplicates() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE src (id INT, v INT)").unwrap();
+        run(&db, "INSERT INTO src VALUES (1,10), (1,20), (2,30)").unwrap();
+        let ig = run(&db, "CREATE TABLE ig (PRIMARY KEY(id)) IGNORE AS SELECT * FROM src ORDER BY v").unwrap();
+        assert_eq!(ig.affected, 2);
+        assert_eq!(ig.warned.list[0].code, 1062);
+        assert_eq!(rows(&db, "SELECT v FROM ig ORDER BY id"), [["10"], ["30"]]);
+        let rep = run(&db, "CREATE TABLE rep (PRIMARY KEY(id)) REPLACE SELECT * FROM src ORDER BY v").unwrap();
+        assert_eq!(rep.affected, 4);
+        assert_eq!(rep.warned.n, 0);
+        assert_eq!(rows(&db, "SELECT v FROM rep ORDER BY id"), [["20"], ["30"]]);
+        assert!(run(&db, "CREATE TABLE plain (PRIMARY KEY(id)) AS SELECT * FROM src").is_err());
+        assert!(Catalog::load(&db).unwrap().get("app.plain").is_none());
     }
 
     /// ROADMAP M3.1: CREATE TABLE ... [AS] SELECT.

@@ -213,6 +213,13 @@ pub enum OptVal {
     Str(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Duplicate {
+    Error,
+    Ignore,
+    Replace,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateTable {
     pub name: String,
@@ -231,6 +238,7 @@ pub struct CreateTable {
     /// CREATE TABLE ... [AS] SELECT: the columns and rows come from this
     /// query too (exec writes the table out as a plain CREATE TABLE).
     pub select: Option<Box<Select>>,
+    pub duplicate: Duplicate,
     /// CREATE TABLE t LIKE u (or (LIKE u)): u's definition, not its rows.
     pub like: Option<String>,
     /// CREATE TEMPORARY TABLE: of this connection (temporary.rs).
@@ -310,7 +318,7 @@ pub enum AlterAction {
 
 impl CreateTable {
     pub fn empty(name: String) -> CreateTable {
-        CreateTable { name, if_not_exists: false, columns: vec![], indexes: vec![], foreign_keys: vec![], checks: vec![], options: vec![], elements: vec![], options_src: String::new(), select: None, like: None, temporary: false }
+        CreateTable { name, if_not_exists: false, columns: vec![], indexes: vec![], foreign_keys: vec![], checks: vec![], options: vec![], elements: vec![], options_src: String::new(), select: None, duplicate: Duplicate::Error, like: None, temporary: false }
     }
     pub fn option(&self, key: &str) -> Option<&str> {
         self.options.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| match v {

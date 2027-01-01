@@ -56,7 +56,6 @@ const LIST: &[(&str, &str, &str)] = &[
     ("=ALTER TABLE: ALTER INDEX|=ALTER TABLE: INVISIBLE|=ALTER TABLE: VISIBLE|=CREATE TABLE: INVISIBLE", "an invisible column", "Leave INVISIBLE out, and name the columns that a SELECT and an INSERT want."),
     ("=ALTER TABLE: ORDER BY", "ALTER TABLE ... ORDER BY", "Leave it out: rows are kept by their primary key, as InnoDB keeps them."),
     ("=ALTER TABLE: SECONDARY_LOAD|=ALTER TABLE: SECONDARY_UNLOAD|=ALTER TABLE: SECONDARY_ENGINE", "a secondary engine", "Leave it out."),
-    ("=CREATE TABLE: IGNORE|=CREATE TABLE: REPLACE", "CREATE TABLE ... IGNORE | REPLACE SELECT", "Make the table first, then INSERT IGNORE ... SELECT or REPLACE ... SELECT."),
     ("=ALTER DATABASE|=ALTER SCHEMA", "ALTER DATABASE", "Write the character set and collation on each table: nadb keeps none for a database."),
     ("SET NAMES|SET CHARACTER|SET CHARSET", "another character set for the connection", "Connect with utf8mb4, and turn the text into it before it is sent."),
     ("ANSI_QUOTES|PIPES_AS_CONCAT|NO_BACKSLASH_ESCAPES|IGNORE_SPACE|HIGH_NOT_PRECEDENCE|REAL_AS_FLOAT|ANSI", "this sql_mode", "Write names in `backticks`, texts in 'quotes' and CONCAT() for ||, and leave the mode out."),

@@ -1943,9 +1943,13 @@ impl<'a> Parser<'a> {
             t.options_src = self.src[self.toks[opt_start].start..self.toks[self.p - 1].end].to_string();
         }
         if query_next(self) {
-            if self.is_kw("IGNORE") || self.is_kw("REPLACE") {
-                return self.err("CREATE TABLE ... IGNORE | REPLACE SELECT is not supported yet");
-            }
+            t.duplicate = if self.eat_kw("IGNORE") {
+                Duplicate::Ignore
+            } else if self.eat_kw("REPLACE") {
+                Duplicate::Replace
+            } else {
+                Duplicate::Error
+            };
             self.eat_kw("AS");
             self.own = false;
             t.select = Some(Box::new(self.select()?));
