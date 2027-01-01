@@ -402,6 +402,10 @@ fn unlinked(marker: &Marker) -> bool {
 }
 
 impl Pins {
+    pub fn none() -> Pins {
+        Pins(Vec::new())
+    }
+
     pub fn retains(&self) -> bool {
         self.0.iter().any(unlinked)
     }

@@ -291,10 +291,12 @@ pub fn serve(opts: ServeOpts) -> ! {
 
     answer_pool();
     let most = crate::limits::query_threads(QUERY_THREADS);
-    let queries = (Arc::<Line>::default(), Arc::<Line>::default(), most);
-    query_threads(most, &queries.0, |l| l.next()());
-    query_threads(2, &queries.1, |l| l.next()());
+    let queries = (Arc::new(Line::of(most)), Arc::<Line>::default(), most);
+    query_threads(most, &queries.0, Line::work);
+    query_threads(2, &queries.1, Line::work);
     query_threads(2, &queries.0, Line::try_next);
+    let querying = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let shelf = Arc::new(crate::own::Shelf::new(queries.0.clone(), querying.clone()));
 
     // Outbound peer threads.
     let keep = Arc::new(Keepalive {
@@ -327,7 +329,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     {
         let ev_tx = ev_tx.clone();
         let l = TcpListener::bind((ip, me.client_port)).unwrap_or_else(|e| die(&format!("bind client port {}: {}", me.client_port, e)));
-        let home = Home { ev: ev_tx, shared: shared_catalog.clone(), me: me.id, keep: keep.clone(), locks: lock_table.clone() };
+        let home = Home { ev: ev_tx, shared: shared_catalog.clone(), me: me.id, keep: keep.clone(), locks: lock_table.clone(), shelf: shelf.clone() };
         let _ = crate::direct::HOME.set((me.client_addr(), home.clone()));
         kept("client-listen", SMALL_STACK, move || client_listener(&l, &home));
     }
@@ -448,7 +450,6 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut worker = large::Worker::new();
     let mut confirming = large::Confirmations::default();
     let mut window = large::Window::default();
-    let querying = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // Answers decided against the overlay with nothing of their own to write
     // (an error, an INSERT IGNORE that skipped every row): held until the
     // statement they read (by req) is confirmed, since it might never commit.
@@ -510,6 +511,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             let notes: Option<Batch> = $notes;
             let installed = notes.is_some();
             if installed || entry.index > store.applied() {
+                shelf.clear();
                 // (Another Peacekeeper: by its rules rows are written now.)
                 if terms.apply(entry.term) {
                     if let Some(c) = catalog.as_mut() {
@@ -774,7 +776,11 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             Some(Ev::Wake) => {}
             Some(Ev::Flushed { seq }) => outs = node.step(now(), Input::FlushDone { seq }),
-            Some(Ev::Store(done)) => store.finish(done).unwrap_or_else(|e| die(&format!("store: {}", e))),
+            Some(Ev::Store(done)) => {
+                // (Else it would keep files that are to go.)
+                shelf.clear();
+                store.finish(done).unwrap_or_else(|e| die(&format!("store: {}", e)));
+            }
             Some(Ev::SnapshotReq { tx }) => {
                 let at = node.durable_index().min(store.applied());
                 let term = node.term_of(at);
@@ -1251,6 +1257,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         // applied log, so each statement sees every earlier one (doc 08 §4).
         if node.role() != Role::Leader {
             keep.streams.publish(0, 0);
+            shelf.clear();
             recent.clear();
             if let Some((_, r, _)) = draft.take() {
                 // Nothing was appended. The next leader may reuse the slot.
@@ -1524,7 +1531,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                 }
                 let Some(i) = next else { break };
-                let (db, _text, stmt, _prep, reply, mut opts) = sql_queue.remove(i).unwrap();
+                let (db, text, stmt, _prep, reply, mut opts) = sql_queue.remove(i).unwrap();
                 if opts.last {
                     let _ = reply.send(format!("{{\"ok\":true,\"tables_at\":{}}}", tables_at));
                     continue;
@@ -1574,7 +1581,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                         nadb_core::ReadProof::Round => {
                             drop(view);
-                            sql_queue.insert(i, (db, _text, stmt, _prep, reply, opts));
+                            sql_queue.insert(i, (db, text, stmt, _prep, reply, opts));
                             break;
                         }
                     }
@@ -1587,6 +1594,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let (gen, now_cat) = match &*shared_catalog.lock().unwrap_or_else(|p| p.into_inner()) {
                     (g, c) => (*g, c.clone().unwrap_or_default()),
                 };
+                // The next ones may go without this loop (own.rs).
+                if let (None, Some((_, term)), true) = (&opts.confirmed, proven, reply.local() && matches!(stmt, Stmt::Select(_)) && now_cat.unfinished.is_none() && shelf.take().is_none()) {
+                    shelf.put(crate::own::Ready { since: Instant::now(), view: view.clone(), cat: now_cat.clone(), gen, tables_at, term, limit });
+                }
                 let cat = now_cat.clone();
                 let (level, later) = tx.and_then(|id| txs.get(&id)).map(|t| (t.level, (t.level == Isolation::RepeatableRead && t.snap.is_some()).then(|| t.later.clone()))).unwrap_or_default();
                 // CHECKSUM reads rows in the same transaction as SELECT.
@@ -1622,8 +1633,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // own writes.
                 let plain = !earlier && level != Isolation::Serializable && tx_batch.as_ref().is_none_or(|b| b.changes.is_empty());
                 let quick = ahead >= queries.2 && !short && plain && matches!(stmt, Stmt::Select(_));
+                // A connection of this node waits for it: while not many run,
+                // its own thread tries it, and no other one is woken twice.
+                let here = if ahead < queries.2 && plain && !opts.tried && reply.local() && opts.console.is_none() && matches!(stmt, Stmt::Select(_)) { queries.0.enter(&text) } else { None };
+                let to = here.is_some().then(|| reply.clone());
+                let own_thread = here.is_some();
                 let slot = Slot::take(&querying);
-                let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
+                let wall = wall_us();
                 let seed = random_seed();
                 let mut ctx = Ctx::new(wall, seed);
                 let back = ev_tx.clone();
@@ -1662,30 +1678,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }));
                 let work = move |only_try: bool| -> Option<crate::quick::Left> {
                     let mut lost = Duration::ZERO;
-                    if let (true, Stmt::Select(sel)) = (only_try, &stmt) {
-                        let (t0, at, stop, tally) = (Instant::now(), view.at, opts.stop.clone(), opts.tally.clone());
-                        let mut ctx = Ctx::new(wall, seed);
-                        let spent = crate::quick::Spent::from_now();
-                        let found = crate::quick::tried(asked, due, &stop, tally.as_deref(), &mut ctx, |ctx| {
-                            opts.check(&stmt, &cat, &now_cat.acl, Some(gen), &db).ok()?;
-                            let mut session = opts.session(&db);
-                            if !nadb_sql::query::light::is_light(sel, &cat, &session) {
-                                return None;
-                            }
-                            session.served = nadb_sql::session::Served { proven, applied: Some(at) };
-                            let (vr, own, none) = (ViewReader::new(view.clone()), Batch::default(), HashMap::new());
-                            let most = crate::quick::ROWS;
-                            if nadb_sql::query::light::is_long(sel, &cat, &vr, &session, most, &|a, b| view.at_least(a, b, most)) {
-                                return None;
-                            }
-                            crate::quick::run(sel, &cat, &TxReader { base: &vr, batch: &own, reserved: &none, log: None }, ctx, &session)
-                        });
-                        if let Some(rs) = found {
-                            reply.gives(rs.rows.len() as u64);
-                            let _ = reply.send(result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more));
-                            return None;
+                    if only_try {
+                        let first = TryRead { stmt: &stmt, opts: &mut opts, db: &db, view: &view, cat: &cat, acl: &now_cat.acl, gen, proven, asked, due, wall, seed, stream: stream.as_ref(), reply: &reply, plan: !own_thread };
+                        match first.run() {
+                            Ok(()) => return None,
+                            Err(took) => lost = took,
                         }
-                        lost = spent.so_far();
                     }
                     let whole = move || {
                         if let Some(t) = &opts.tally {
@@ -1810,7 +1808,17 @@ pub fn serve(opts: ServeOpts) -> ! {
                     whole();
                     None
                 };
-                if quick {
+                if let (Some(inside), Some(to)) = (here, to) {
+                    let line = queries.0.clone();
+                    to.here(Box::new(move || {
+                        let left = work(true);
+                        drop(inside);
+                        if let Some((whole, took)) = left {
+                            line.wasted_here(&text, took);
+                            line.put(whole);
+                        }
+                    }));
+                } else if quick {
                     queries.0.put_fresh(Box::new(work));
                 } else {
                     let line = if short { &queries.1 } else { &queries.0 };
@@ -2664,6 +2672,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             let at = Instant::now();
             if at >= next_link_check {
                 next_link_check = at + KEEPALIVE_EVERY;
+                shelf.expire();
                 for route in keep.routes.values() {
                     route.expire(at);
                 }
@@ -2744,6 +2753,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let i = sql_inflight.iter().position(|f| f.0 == req).unwrap();
                     let (_, ok, reply) = sql_inflight.remove(i).unwrap();
                     acked = if acked == u64::MAX { acked } else { acked.max(index) };
+                    if store.applied() < index { shelf.clear(); }
                     if overlay.touches_accounts() {
                         crate::accounts::changed();
                     }
@@ -2771,6 +2781,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 Output::Ack { req, index, level, degraded } => {
                     crate::metrics::confirmed(level, degraded);
                     acked = if acked == u64::MAX { acked } else { acked.max(index) };
+                    if store.applied() < index { shelf.clear(); }
                     if let Some(r) = pending.remove(&req) {
                         let _ = r.send(format!(
                             "{{\"ok\":true,\"index\":{},\"level\":\"{:?}\",\"degraded\":{},\"node\":{}}}",
@@ -2799,6 +2810,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     // The core has already truncated the tail. Any earlier
                     // unpublished prefix remains in the log in order.
                     eprintln!("nadb: rolling the state back to index {} (failures beyond the durability guarantee)", to);
+                    shelf.clear();
                     store.rollback(to).unwrap_or_else(|e| die(&format!("store rollback: {}", e)));
                     tables_at = store.applied();
                     terms = crate::rules::Terms::from(node.term_of(tables_at));
@@ -3327,6 +3339,77 @@ fn outbound(addr: String, my_id: NodeId, to: NodeId, rx: Receiver<Outgoing>, kee
 /// Answer on a thread of its own. If none can be started (a process or
 /// address-space limit) the request is refused as busy, which clients try
 /// again; it ended the whole node once (scan report on 1f48d7e).
+/// A SELECT run within the bounds of a try (quick.rs).
+struct TryRead<'a> {
+    stmt: &'a Stmt,
+    opts: &'a mut SqlOpts,
+    db: &'a str,
+    view: &'a nadb_store::View,
+    cat: &'a Catalog,
+    acl: &'a nadb_sql::acl::Acl,
+    gen: u64,
+    proven: Option<(u64, u64)>,
+    asked: Instant,
+    due: Option<Instant>,
+    wall: u64,
+    seed: u64,
+    stream: Option<&'a Arc<crate::stream::Control>>,
+    reply: &'a crate::answer::Reply,
+    /// Look at its plan first, whether it reads too many rows.
+    plan: bool,
+}
+
+impl TryRead<'_> {
+    /// Ok: it is answered. Else nothing is left of it, and it took so long.
+    fn run(self) -> Result<(), Duration> {
+        let TryRead { stmt, opts, db, view, cat, acl, gen, proven, asked, due, wall, seed, stream, reply, plan } = self;
+        let Stmt::Select(sel) = stmt else { return Err(Duration::ZERO) };
+        let (t0, at, stop, tally) = (Instant::now(), view.at, opts.stop.clone(), opts.tally.clone());
+        let mut ctx = Ctx::new(wall, seed);
+        let (mut spent, mut sent) = (crate::quick::Spent::from_now(), false);
+        let found = crate::quick::tried(asked, due, &stop, tally.as_deref(), &mut ctx, |ctx| {
+            opts.check(stmt, cat, acl, Some(gen), db).ok()?;
+            let mut session = opts.session(db);
+            if !nadb_sql::query::light::is_light(sel, cat, &session) {
+                return None;
+            }
+            session.served = nadb_sql::session::Served { proven, applied: Some(at) };
+            let (vr, own, none, loose) = (ViewReader::new(view.clone()), Batch::default(), HashMap::new(), Default::default());
+            let most = crate::quick::ROWS;
+            // (On a connection's own thread the first rows say it: to plan
+            // each short one twice took a fifth more CPU.)
+            if plan && nadb_sql::query::light::is_long(sel, cat, &vr, &session, most, &|a, b| view.at_least(a, b, most)) {
+                return None;
+            }
+            let rd = TxReader { base: &vr, batch: &own, reserved: &none, log: None };
+            if !plan {
+                // (To look whether it is a short one wastes little.)
+                spent = crate::quick::Spent::from_now();
+            }
+            // Typed rows for a local port, if they fit one page.
+            let Some(c) = stream.filter(|_| reply.local()) else { return crate::quick::run(sel, cat, &rd, ctx, &session) };
+            let mut page = crate::stream::Output::page(reply.clone(), c.clone(), at, &loose);
+            let rs = nadb_sql::query::stream::select_to(sel, cat, &rd, ctx, &session, &mut page).ok()?;
+            if page.started() {
+                sent = true;
+                page.finish(Ok(rs), &ctx.more);
+                return Some(Default::default());
+            }
+            Some(rs)
+        });
+        if let Some(rs) = found.filter(|_| !sent) {
+            reply.gives(rs.rows.len() as u64);
+            let _ = reply.send(result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more));
+            sent = true;
+        }
+        if sent { Ok(()) } else { Err(spent.so_far()) }
+    }
+}
+
+fn wall_us() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0)
+}
+
 fn on_thread(name: &str, reply: crate::answer::Reply, work: impl FnOnce(crate::answer::Reply) + Send + 'static) {
     let refused = reply.clone();
     if let Err(e) = crate::limits::thread(name, crate::STACK, move || work(reply)) {
@@ -3741,6 +3824,7 @@ pub(crate) struct Home {
     me: NodeId,
     keep: Arc<Keepalive>,
     locks: Arc<crate::locks::Locks>,
+    shelf: Arc<crate::own::Shelf>,
 }
 
 impl Home {
@@ -3834,6 +3918,7 @@ pub(crate) const NOT_LEADER: &str = "{\"ok\":false,\"error\":\"not_leader\",\"le
 
 /// A read may compute for a long time before its first answer, even
 /// when the client accepts streams (for example, an aggregate).
+#[derive(Clone, Copy)]
 pub(crate) enum Wait {
     Limited(Duration),
     Read(Term),
@@ -3900,6 +3985,44 @@ impl Asker {
         let mut stops = self.stops.lock().unwrap_or_else(|p| p.into_inner());
         stops.retain(|s| s.strong_count() > 0);
         stops.push(Arc::downgrade(stop));
+    }
+
+    /// Run it on this thread, if it is a short read and nothing of it needs
+    /// the loop (own.rs). Else it comes back.
+    pub(crate) fn own(&self, ev: Ev) -> Option<Ev> {
+        let Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, mut tx } = ev else { return Some(ev) };
+        let done = self.own_read(&db, &text, &stmt, &reply, &mut tx);
+        (!done).then(|| Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, tx })
+    }
+
+    fn own_read(&self, db: &str, text: &str, stmt: &Stmt, reply: &crate::answer::Reply, opts: &mut SqlOpts) -> bool {
+        // (In a transaction the loop knows what it has read and written.)
+        if !matches!(stmt, Stmt::Select(_)) || !reply.local() || opts.tx.is_some() || opts.begin.is_some() || opts.last
+            || opts.temp().is_some() || opts.console.is_some() || opts.definer.is_some() || opts.old_port
+        {
+            return false;
+        }
+        let (shelf, asked) = (&self.home.shelf, Instant::now());
+        // The state first, then the proof that this node still leads.
+        let Some(r) = shelf.take() else { return false };
+        if opts.moved(r.tables_at).is_some() || !self.home.keep.streams.leased(r.term) {
+            return false;
+        }
+        let Some(inside) = shelf.line.enter(text) else { return false };
+        let _slot = Slot::take(&shelf.querying);
+        let due = opts.due.and_then(|d| opts.received.unwrap_or(asked).checked_add(d));
+        let stream = opts.stream.then(|| crate::stream::Control::alone(self.home.keep.streams.clone(), r.term, r.limit, due, opts.stop.clone()));
+        let proven = Some((self.home.me as u64, r.term));
+        let first = TryRead { stmt, opts, db, view: &r.view, cat: &r.cat, acl: &r.cat.acl, gen: r.gen, proven, asked, due, wall: wall_us(), seed: random_seed(), stream: stream.as_ref(), reply, plan: false };
+        match first.run() {
+            Ok(()) => true,
+            Err(took) => {
+                drop(inside);
+                shelf.line.wasted_here(text, took);
+                opts.tried = true;
+                false
+            }
+        }
     }
 
     /// Nobody waits for its statements any more.
@@ -5275,6 +5398,8 @@ pub(crate) struct SqlOpts {
     on_disk: bool,
     /// It looked for its rows on a thread this often, and they changed.
     tries: u8,
+    /// Its connection tried it already (own.rs).
+    tried: bool,
     /// A SELECT of the client's: how long it may run (max_execution_time).
     due: Option<Duration>,
 }
