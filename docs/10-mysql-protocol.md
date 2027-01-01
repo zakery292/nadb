@@ -512,6 +512,22 @@ Give a big table a primary key.
 `SHOW CREATE TABLE` is written in MySQL's words (`describe.rs`), or as it was made where those would not make the same table again. Unnamed keys are now named
 as MySQL names them (the first column, then `_2`, `_3`).
 
+## Engine and account information
+
+`SHOW ENGINE INNODB STATUS` and `SHOW ENGINE NADB STATUS` both report the nadb
+LSM store in the columns Type, Name and Status. The status includes the node,
+term and applied index when known. It has no InnoDB counters.
+`SHOW ENGINES` reports transactions and savepoints and no XA.
+`SHOW PLUGINS` lists the built-in authentication and storage plugins from
+`information_schema.PLUGINS`. `SHOW PRIVILEGES` lists the privileges nadb
+can grant.
+
+`SHOW CREATE USER CURRENT_USER()` shows your account. To name another
+account you need the same rights as for its `SHOW GRANTS`. The result shows
+the authentication plugin and whether the account is locked. It always
+replaces the password hash with `<secret>`, even for an administrator.
+Do not use that text to recreate a login.
+
 ## EXPLAIN
 
 `crates/nadb-sql/src/explain.rs`. `EXPLAIN` (or `DESCRIBE`, `DESC`) before a

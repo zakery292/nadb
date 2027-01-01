@@ -87,3 +87,20 @@ command('EXPLAIN reports the chosen access without running a write', async (q, d
   assert.equal((await q("SHOW VARIABLES LIKE 'explain_format'"))[0].Value, 'TREE');
   await assert.rejects(q("SET explain_format='bogus'"), { errno: 1231 });
 });
+
+command('SHOW reports the facilities of this server', async q => {
+  const [status] = await q('SHOW ENGINE INNODB STATUS');
+  assert.deepEqual(Object.keys(status), ['Type', 'Name', 'Status']);
+  assert.equal(status.Type, 'nadb');
+  assert.match(status.Status, /LSM/);
+  const [engine] = await q('SHOW ENGINES');
+  assert.equal(engine.Engine, 'nadb');
+  assert.equal(engine.Savepoints, 'YES');
+  const plugins = await q('SHOW PLUGINS');
+  assert.deepEqual(Object.keys(plugins[0]), ['Name', 'Status', 'Type', 'Library', 'License']);
+  assert.ok(plugins.some(p => p.Name === engine.Engine && p.Type === 'STORAGE ENGINE'));
+  const rights = await q('SHOW PRIVILEGES');
+  assert.deepEqual(Object.keys(rights[0]), ['Privilege', 'Context', 'Comment']);
+  assert.ok(rights.some(p => p.Privilege === 'Select'));
+  await assert.rejects(q("SHOW CREATE USER 'missing'@'%'"), { errno: 1396 });
+});

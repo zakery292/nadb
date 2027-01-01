@@ -1424,6 +1424,17 @@ impl<'a> Parser<'a> {
             }
             return Ok(Show::Index(table));
         }
+        if self.eat_kw("ENGINE") {
+            if !(self.eat_kw("INNODB") || self.eat_kw("NADB")) || !self.eat_kw("STATUS") {
+                return self.err("only SHOW ENGINE INNODB STATUS and SHOW ENGINE NADB STATUS are supported");
+            }
+            return Ok(Show::Other("ENGINE STATUS".into()));
+        }
+        for command in ["PLUGINS", "PRIVILEGES", "ENGINES"] {
+            if self.eat_kw(command) {
+                return Ok(Show::Other(command.into()));
+            }
+        }
         if self.eat_kw("PROCESSLIST") {
             return Ok(Show::Processlist { full });
         }

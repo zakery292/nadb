@@ -2831,7 +2831,7 @@ impl Conn {
                 return false;
             }
         };
-        let asks = matches!(st, UserStmt::ShowGrants(..) | UserStmt::SetRole(_)) || matches!(&st, UserStmt::Row(r) if r.asks());
+        let asks = matches!(st, UserStmt::ShowGrants(..) | UserStmt::ShowCreateUser(_) | UserStmt::SetRole(_)) || matches!(&st, UserStmt::Row(r) if r.asks());
         // MySQL commits an open transaction before an account statement
         // (review of 1104ecb: it was set aside, then lost when the session
         // was cut off by the first account it had created).
@@ -2883,6 +2883,15 @@ impl Conn {
             UserStmt::SetRole(which) => {
                 self.roles = plan.set_role(which).map_err(no)?;
                 Ok(None)
+            }
+            UserStmt::ShowCreateUser(w) => {
+                let definition = plan.show_create_user(w).map_err(no)?;
+                let rs = nadb_sql::query::ResultSet {
+                    columns: vec![nadb_sql::query::Column::computed(format!("CREATE USER for {}@{}", w.0, w.1))],
+                    rows: vec![vec![nadb_sql::value::Value::Text(definition)]],
+                    ..Default::default()
+                };
+                Ok(Some(crate::server::result_json(&rs, 0, 0, &Default::default())))
             }
             UserStmt::ShowGrants(who, using) => {
                 let (w, lines) = plan.show_grants(who, using).map_err(no)?;

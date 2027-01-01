@@ -10863,7 +10863,35 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
         Show::Explain { .. } => return Err("EXPLAIN runs by query::explain::explain".into()),
         Show::Other(w) => match w.as_str() {
             "WARNINGS" | "ERRORS" => simple(&["Level", "Code", "Message"], Vec::new()),
-            "ENGINES" | "STORAGE" => simple(&["Engine", "Support", "Comment", "Transactions", "XA", "Savepoints"], vec![vec![text("nadb"), text("DEFAULT"), text("replicated LSM store"), text("YES"), text("NO"), text("NO")]]),
+            "ENGINE STATUS" => {
+                let mut status = String::from("nadb replicated LSM store");
+                if let Some((node, term)) = s.served.proven {
+                    status.push_str(&format!("\nNode {}\nTerm {}", node, term));
+                }
+                if let Some(index) = s.served.applied {
+                    status.push_str(&format!("\nApplied index {}", index));
+                }
+                simple(&["Type", "Name", "Status"], vec![vec![text("nadb"), text(""), text(status)]])
+            }
+            "PLUGINS" => simple(&["Name", "Status", "Type", "Library", "License"], crate::infoschema::PLUGINS.iter().map(|&(name, kind, _)| {
+                vec![text(name), text("ACTIVE"), text(kind), Value::Null, Value::Null]
+            }).collect()),
+            "PRIVILEGES" => simple(&["Privilege", "Context", "Comment"], [
+                ["Alter", "Tables", "Change table definitions"],
+                ["Create", "Databases,Tables", "Create tables and views"],
+                ["Create temporary tables", "Databases", "Create temporary tables"],
+                ["Create user", "Server Admin", "Manage accounts and roles"],
+                ["Delete", "Tables", "Delete rows"],
+                ["Drop", "Databases,Tables", "Drop tables, views and databases"],
+                ["Grant option", "Databases,Tables", "Grant privileges held by this account"],
+                ["Index", "Tables", "Create and drop indexes"],
+                ["Insert", "Tables", "Insert rows"],
+                ["References", "Databases,Tables", "Reference columns in foreign keys"],
+                ["Select", "Tables", "Read rows"],
+                ["Trigger", "Tables", "Manage triggers"],
+                ["Update", "Tables", "Change rows"],
+            ].into_iter().map(|r| r.map(text).to_vec()).collect()),
+            "ENGINES" | "STORAGE" => simple(&["Engine", "Support", "Comment", "Transactions", "XA", "Savepoints"], vec![vec![text("nadb"), text("DEFAULT"), text("replicated LSM store"), text("YES"), text("NO"), text("YES")]]),
             "COLLATION" => counts(simple(&["Collation", "Charset", "Id", "Default", "Compiled", "Sortlen", "Pad_attribute"], crate::names::show_collation()), &["Id", "Sortlen"]),
             "CHARACTER" | "CHARSET" => counts(simple(&["Charset", "Description", "Default collation", "Maxlen"], crate::names::character_sets()), &["Maxlen"]),
             "STATUS" => simple(&["Variable_name", "Value"], crate::session::status(s).into_iter().map(|(n, v)| vec![text(n), text(v)]).collect()),

@@ -334,7 +334,7 @@ impl Plan<'_> {
                 self.admin("CREATE USER")?;
                 out.extend(crate::rowsec::writes(st, self.acl, self.db, self.table.as_ref())?);
             }
-            UserStmt::SetRole(_) | UserStmt::ShowGrants(..) => {}
+            UserStmt::SetRole(_) | UserStmt::ShowGrants(..) | UserStmt::ShowCreateUser(_) => {}
         }
         Ok(out)
     }
@@ -517,6 +517,16 @@ impl Plan<'_> {
     /// SET ROLE: what CURRENT_ROLE() is from now on.
     pub fn set_role(&self, which: &Roles) -> R<String> {
         self.pick(&self.me.who, which).map(|r| role_list(&r))
+    }
+
+    /// Check permission before existence. The ACL holds no password material.
+    pub fn show_create_user(&self, w: &Who) -> R<String> {
+        if w != &self.me.who && !self.me.allows("SELECT", SYSTEM_DB, None) {
+            return no(1142, format!("SELECT command denied to user {} for table 'user'", at(&self.me.who)));
+        }
+        let Some(account) = self.acl.account(w) else { return Err(failed("SHOW CREATE USER", &[w])) };
+        let lock = if account.locked() || self.acl.is_role(w) { "LOCK" } else { "UNLOCK" };
+        Ok(format!("CREATE USER {} IDENTIFIED WITH 'mysql_native_password' AS '<secret>' ACCOUNT {}", quoted(w), lock))
     }
 
     /// SHOW GRANTS: whose, and the lines.
@@ -940,6 +950,23 @@ mod tests {
         assert_eq!(of(&[("a", "%", &all, acl::IS_ROLE, ""), ("b", "%", "", "", "a")]), 2, "but gives it");
         assert_eq!(of(&[("a", "app.example.org", &all, "", "")]), 0, "no address fits");
         assert_eq!(of(&[("a", "localhost", "CREATE USER,GRANT OPTION", "", "")]), 1);
+    }
+
+    #[test]
+    fn shown_account_is_redacted() {
+        let acl = acl();
+        let me = acl.access(&w("ann"), None);
+        let p = Plan { acl: &acl, me: &me, db: "", before_grants: false, columns: None, table: None };
+        let st = parse_grant("SHOW CREATE USER CURRENT_USER()").unwrap().unwrap().for_me(&me.who);
+        assert_eq!(st, UserStmt::ShowCreateUser(w("ann")));
+        assert_eq!(p.show_create_user(&me.who).unwrap(), "CREATE USER `ann`@`%` IDENTIFIED WITH 'mysql_native_password' AS '<secret>' ACCOUNT UNLOCK");
+        for user in ["bob", "absent"] {
+            assert_eq!(p.show_create_user(&w(user)).unwrap_err().code, 1142);
+        }
+        let root = acl.access(&w("root"), None);
+        let admin = Plan { me: &root, ..p };
+        assert!(admin.show_create_user(&w("r1")).unwrap().ends_with("ACCOUNT LOCK"));
+        assert_eq!(admin.show_create_user(&w("absent")).unwrap_err().code, 1396);
     }
 
     #[test]

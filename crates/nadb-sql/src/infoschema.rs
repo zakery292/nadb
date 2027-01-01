@@ -180,6 +180,11 @@ fn virtual_key(k: &[u8]) -> bool {
     k.len() >= 4 && u32::from_be_bytes([k[0], k[1], k[2], k[3]]) >= BASE
 }
 
+pub(crate) const PLUGINS: &[(&str, &str, &str)] = &[
+    ("mysql_native_password", "AUTHENTICATION", "Native MySQL authentication"),
+    ("nadb", "STORAGE ENGINE", "Replicated LSM store"),
+];
+
 /// COLUMNS.PRIVILEGES of who may do everything.
 pub const ALL: &str = "select,insert,update,references";
 
@@ -324,7 +329,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
         data.entry("collation_character_set_applicability").or_default().push(vec![s(&c.name), s(c.charset)]);
     }
     data.insert("keywords", KEYWORDS.split_ascii_whitespace().map(|w| vec![s(w.trim_end_matches('*')), n(w.ends_with('*').into())]).collect());
-    for (name, kind, about) in [("mysql_native_password", "AUTHENTICATION", "Native MySQL authentication"), ("nadb", "STORAGE ENGINE", "Replicated LSM store")] {
+    for &(name, kind, about) in PLUGINS {
         data.entry("plugins").or_default().push(vec![s(name), s("1.0"), s("ACTIVE"), s(kind), null.clone(), null.clone(), null.clone(), null.clone(), s(about), null.clone(), s("FORCE")]);
     }
     if let Some(rows) = PROCESSES.with(|p| p.borrow().clone()) {
