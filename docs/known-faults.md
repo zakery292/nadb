@@ -100,6 +100,12 @@ know of no program that sends one, other databases differ more, and to match MyS
   `IF(g = 1, ?, i)` a decimal sent as text can give the right values with a DOUBLE column type instead of DECIMAL(30).
   In a kept `TIMEDIFF(c, ?)`, with a TIME column, sending a datetime and then a time can give a
   difference where MySQL gives NULL. A text parameter in a nested CASE can also take the wrong WHEN arm.
+- **An `UPDATE` or `DELETE ... LIMIT` that finds its rows early does not look at a value it never needs:** with `... OR a < '2024-13-01'` on an `INT` column
+  MySQL refuses the whole statement (1292) where nadb changes the rows that the other condition found.
+- **A prepared comparison of a date with something that is none gives NULL where MySQL gives 0:** `SELECT d = ?` or `d < ?` with `6` or `''`, and
+  `UPDATE ... SET o = (d = ?)` stores it. The same in 0.1.4.
+- **When a date or time column was made a text column, a kept `h IN (?, ?)` or `NOT IN` compares texts at once,** as one prepared after the change does in
+  both; in MySQL the kept one still compares times. So a kept `UPDATE` or `DELETE` can take other rows than in MySQL. The same in 0.1.4.
 - **Turning one type into another can still be refused, and without strict mode store another value.** Of 45864 `UPDATE`s, `INSERT ... SELECT`s and
   `ALTER`s in strict mode, every type into every type, 12 stored something else than MySQL (719 before 1 January 2027; five of them are right since that count, the smallest `DOUBLE`s into a
   `DOUBLE(10,3)` are most of the others) and 695 were refused that MySQL takes (3,681). Without strict mode 238 (2,106) and 6,255 (9,765): most of the refused are
@@ -246,13 +252,22 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 - **Drop all procedures before you put all nodes back from 0.1.6 to an older version.** A node that cannot read them ends as soon as it should lead
   ([docs/20](20-procedures.md), section 5).
+- **Before you put nodes back from 0.1.6 to an older version, drop what has `COMPRESS`, `UNCOMPRESS` or `VALIDATE_PASSWORD_STRENGTH` saved in it:** views,
+  defaults, generated columns, CHECKs and keys. A node that cannot read such a definition ends as soon as it should lead.
 - **Drop all triggers before you put a node back from 0.1.6 to an older version.** Those cannot run them, so with a trigger in the database such a
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
 ## Fixed since 0.1.5, not released yet
 
 - **MySQL clients could not send a file with [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).** Both client and server must enable it. Start the node with `--local-infile` or use SET GLOBAL until restart. The file goes through one transaction. A failed import now reports the loss of an open transaction and waits for the end of the upload before answering. KILL QUERY cancels the import. Unfinished rows now count towards the memory shared by open transactions.
-
+- **A newly elected Peacekeeper could spend seconds reading the catalog on its main loop.** One turn took 7.9 s on a cold disk during an upgrade, and
+  writes stood still for 13 s. A follower now prepares the catalog on a thread of its own. If it is still missing or has changed, SQL waits while the
+  loop goes on ([doc 02](02-write-path.md)).
+- **Reading the first open jobs grew slower when jobs closed out of order.** Each short run of deletes
+  between two long runs could cost a fresh search of every table in the scan. Reads now
+  [join those runs](07-storage-engine.md#stretches-without-a-live-row) when they cross them.
+  If a newer write prevents a join, an old scan stops trying to record more runs, saving repeated
+  searches through recent writes under the lock.
 - **`column IS NULL` was never looked up in an index.** With no other condition that has a key it read the whole table. It reads the entries with a NULL
   now, also as an arm of an OR, unless they are more than about a twelfth of the index ([doc 08](08-sql-and-restore.md)).
 - **`UPDATE` and `DELETE ... ORDER BY key LIMIT n` read, sorted and locked every row that fits the WHERE**: a job queue (`ORDER BY id LIMIT 1`) or old rows

@@ -1160,6 +1160,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("nadb runs triggers that set each other off at most", 1456, "HY000"),
         ("nadb does not run a trigger yet whose definer", 1235, "42000"),
         ("the user specified as a definer (", 1449, "HY000"),
+        ("the 'show procedure|function code' feature", 1289, "HY000"),
         ("in a trigger yet", 1235, "42000"),
         ("implicit commit is not allowed in stored function or trigger", 1422, "HY000"),
         ("flush is not allowed in stored function or trigger", 1336, "0A000"),
@@ -2829,7 +2830,7 @@ impl Conn {
     }
 
     fn run_as_asked(&mut self, db: &str, sql: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
-        self.sql.access = self.acts_as();
+        self.sql.access = self.acts_as() + self.call.asks();
         // (`db` is one of the server's then: DATABASE() is NULL.)
         const NONE: &str = " nodb";
         if self.db.is_empty() {
@@ -3139,8 +3140,9 @@ impl Conn {
                                             let sql = bind(st.of.text(), &st.at, &st.places, &l, &st.typed.titles);
                                             let of = st.of.clone();
                                             self.refused = 0;
-                                            self.call.sends(of.text(), &st.at);
-                                            self.as_prepared(of, |c| c.query(&sql, Some(())));
+                                            let at = st.at.clone();
+                                            let text = of.clone();
+                                            self.with_marks(text.text(), &at, |c| c.as_prepared(of, |c| c.query(&sql, Some(()))));
                                             let (again, undo) = self.ran_with();
                                             if let (Some(unknown), Some(st)) = (undo, self.stmts.get_mut(&id)) {
                                                 st.typed.undo(unknown);
@@ -3634,10 +3636,6 @@ impl Conn {
         }
         if first == "CALL" {
             return self.call(sql, binary, more);
-        }
-        if first == "SHOW" && self.call.hides(sql) {
-            self.err(1289, "HY000", "The 'SHOW PROCEDURE|FUNCTION CODE' feature is disabled; you need MySQL built with '--with-debug' to have it working");
-            return false;
         }
         if first == "KILL" {
             return match self.kill(sql) {
@@ -4397,7 +4395,7 @@ impl Conn {
         self.io.put(&p);
         for (c, t) in cols.iter().zip(&types) {
             let mut d = Vec::new();
-            let name = nadb_sql::parser::procedure::as_written(c.get("name").and_then(|v| v.str()).unwrap_or(""));
+            let name = nadb_sql::parser::procedure::titled(c.get("name").and_then(|v| v.str()).unwrap_or(""));
             let table = c.get("table").and_then(|v| v.str()).unwrap_or("");
             let db = if table.is_empty() { "" } else { &self.db };
             column_def(&mut d, db, table, &name, t);

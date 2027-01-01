@@ -140,11 +140,21 @@ fn named(n: usize, name: &str) -> String {
     out
 }
 
-/// A text with the variables named as the client wrote them: the titles of an
-/// answer, and what an error says.
+/// A piece of a statement within a CALL as the client wrote it: what an error
+/// says, and the process list.
 pub fn as_written(text: &str) -> Cow<'_, str> {
+    match titled(text) {
+        Cow::Borrowed(t) => crate::ansi::undone(t),
+        Cow::Owned(t) => Cow::Owned(crate::ansi::undone(&t).into_owned()),
+    }
+}
+
+/// The title of a column, with the variables named as the client wrote them.
+/// (What the sql_mode changed is put back where the title is made, by token:
+/// here nobody can tell it from a text of the client's with the same bytes.)
+pub fn titled(text: &str) -> Cow<'_, str> {
     if !text.contains(VAR) {
-        return crate::ansi::undone(text);
+        return Cow::Borrowed(text);
     }
     let mut parts = text.split(VAR);
     let mut out: Vec<u8> = parts.next().unwrap_or("").into();
@@ -171,7 +181,7 @@ pub fn as_written(text: &str) -> Cow<'_, str> {
         let q: &[u8] = if odd { b"`" } else { b"" };
         out.extend([q, &name, q, &b[i..]].concat());
     }
-    Cow::Owned(crate::ansi::undone(&String::from_utf8_lossy(&out)).into_owned())
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Is there a setting of this name?

@@ -1,9 +1,9 @@
 {
  "kept-statement-alter": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -105,9 +105,9 @@
  },
  "lost-update-default-level": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -201,9 +201,9 @@
  },
  "alter-view-keeps-its-definer": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -303,9 +303,9 @@
  },
  "names-given-twice": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -344,10 +344,10 @@
   ]
  },
  "date-into-bigint-refused": {
-  "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "claim": "same",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -372,15 +372,60 @@
    [
     "A",
     "SELECT * FROM t"
+   ],
+   [
+    "A",
+    "CREATE TABLE u (i INT, s SMALLINT, b BIGINT, f DOUBLE, m DECIMAL(20,2), d DATE, h TIME(3), c DATETIME)"
+   ],
+   [
+    "A",
+    "INSERT INTO u VALUES (1, 1, 1, 1, 1, '2024-01-01', '-01:02:03.567', '2024-01-01 10:11:12')"
+   ],
+   [
+    "A",
+    "UPDATE u SET i = d, b = d, f = d, m = d"
+   ],
+   [
+    "A",
+    "SELECT * FROM u"
+   ],
+   [
+    "A",
+    "UPDATE u SET i = h, s = h, b = h, f = h, m = h"
+   ],
+   [
+    "A",
+    "SELECT * FROM u"
+   ],
+   [
+    "A",
+    "UPDATE u SET i = c"
+   ],
+   [
+    "A",
+    "UPDATE u SET s = d"
+   ],
+   [
+    "A",
+    "SELECT * FROM u"
    ]
   ],
   "nadb": [
    "ok",
    "ok, 1 row(s)",
-   "ERROR 1265: Data truncated for column 'a' at row 1",
-   "ERROR 1265: Data truncated for column 'b' at row 1",
-   "ERROR 1366: Incorrect decimal value: '2024-01-01 10:11:12' for column 'd' at row 1",
-   "1, 1, 1.00, 2024-01-01 10:11:12"
+   "ok, 1 row(s)",
+   "ok, 1 row(s)",
+   "ok, 1 row(s)",
+   "20240101101112, 20240101101112, 20240101101112.00, 2024-01-01 10:11:12",
+   "ok",
+   "ok, 1 row(s)",
+   "ok, 1 row(s)",
+   "20240101, 1, 20240101, 20240101, 20240101.00, 2024-01-01, -01:02:03.567, 2024-01-01 10:11:12",
+   "ok, 1 row(s)",
+   "-10204, -10204, -10204, -10203.567, -10203.57, 2024-01-01, -01:02:03.567, 2024-01-01 10:11:12",
+   "ERROR 1264: Out of range value for column 'i' at row 1",
+   "ERROR 1264: Out of range value for column 's' at row 1",
+   "-10204, -10204, -10204, -10203.567, -10203.57, 2024-01-01, -01:02:03.567, 2024-01-01 10:11:12"
   ],
   "mysql": [
    "ok",
@@ -388,14 +433,23 @@
    "ok, 1 row(s)",
    "ok, 1 row(s)",
    "ok, 1 row(s)",
-   "20240101101112, 20240101101112, 20240101101112.00, 2024-01-01 10:11:12"
+   "20240101101112, 20240101101112, 20240101101112.00, 2024-01-01 10:11:12",
+   "ok",
+   "ok, 1 row(s)",
+   "ok, 1 row(s)",
+   "20240101, 1, 20240101, 20240101, 20240101.00, 2024-01-01, -01:02:03.567, 2024-01-01 10:11:12",
+   "ok, 1 row(s)",
+   "-10204, -10204, -10204, -10203.567, -10203.57, 2024-01-01, -01:02:03.567, 2024-01-01 10:11:12",
+   "ERROR 1264: Out of range value for column 'i' at row 1",
+   "ERROR 1264: Out of range value for column 's' at row 1",
+   "-10204, -10204, -10204, -10203.567, -10203.57, 2024-01-01, -01:02:03.567, 2024-01-01 10:11:12"
   ]
  },
  "float-shown-with-more-digits": {
-  "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "claim": "same",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -427,7 +481,7 @@
   "nadb": [
    "ok",
    "ok, 2 row(s)",
-   "413491800 / 1234.5677",
+   "413492000 / 1234.57",
    "ok",
    "413491808 / 1234.5677490234375",
    "413491808 / 1234.5677490234375"
@@ -442,10 +496,10 @@
   ]
  },
  "float-as-text": {
-  "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "claim": "same",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -475,10 +529,10 @@
   "nadb": [
    "ok",
    "ok, 1 row(s)",
-   "0.10000000149011612",
-   "0.10000000149011612",
-   "0.10000000149011612",
-   "0, 0"
+   "0.1",
+   "0.1",
+   "0.1",
+   "0, 1"
   ],
   "mysql": [
    "ok",
@@ -490,10 +544,10 @@
   ]
  },
  "float-with-decimals-not-rounded": {
-  "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "claim": "same",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -519,9 +573,9 @@
   "nadb": [
    "ok",
    "ok, 1 row(s)",
-   "1234.5679",
-   "1234.56787109375",
-   "0"
+   "1234.568",
+   "1234.5679931640625",
+   "1"
   ],
   "mysql": [
    "ok",
@@ -533,9 +587,9 @@
  },
  "mysql-json-beside-an-equal-text": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -599,9 +653,9 @@
  },
  "json-equal-through-folded-join": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -677,9 +731,9 @@
  },
  "mysql-reads-p-key-for-q-key": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -755,9 +809,9 @@
  },
  "mysql-text-by-key": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -791,9 +845,9 @@
  },
  "mysql-text-by-hash": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -845,9 +899,9 @@
  },
  "mysql-range-by-prefix-key": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -881,9 +935,9 @@
  },
  "distinct-not-exists": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -941,9 +995,9 @@
  },
  "mysql-min-with-null-range": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -989,9 +1043,9 @@
  },
  "spaces-in-bin-joins": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -1079,9 +1133,9 @@
  },
  "mysql-by-plan": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -1133,9 +1187,9 @@
  },
  "big-numbers-as-doubles": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -1199,9 +1253,9 @@
  },
  "mysql-year-zero-under-an-index": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -1247,9 +1301,9 @@
  },
  "mysql-keeps-first-outer-row-in-nested-with": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -1283,9 +1337,9 @@
  },
  "mysql-average-rounded-for-a-key": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -1391,9 +1445,9 @@
  },
  "unique-value-of-two-rows": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -1475,9 +1529,9 @@
  },
  "json-last-digit": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -1499,9 +1553,9 @@
  },
  "time-between-no-time": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -1547,9 +1601,9 @@
  },
  "latin1-variable-in-like": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -1607,9 +1661,9 @@
  },
  "extreme-of-equal-texts": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -1667,9 +1721,9 @@
  },
  "children-go-first": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -1715,9 +1769,9 @@
  },
  "joined-update-count": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -1813,9 +1867,9 @@
  },
  "joined-update-reads-own-write": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -1965,9 +2019,9 @@
  },
  "by-clock-or-by-key": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2043,9 +2097,9 @@
  },
  "key-to-a-column-without-an-index": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2121,9 +2175,9 @@
  },
  "alter-loses-a-key": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2169,9 +2223,9 @@
  },
  "prepared-keeps-the-database": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2251,9 +2305,9 @@
  },
  "create-table-as-types": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2341,9 +2395,9 @@
  },
  "sum-of-doubles": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2407,9 +2461,9 @@
  },
  "replace-with-ids-given-and-made": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2461,9 +2515,9 @@
  },
  "mysqldump-of-a-generated-first-column": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2497,9 +2551,9 @@
  },
  "value-for-a-generated-column": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2569,9 +2623,9 @@
  },
  "seconds-with-digits": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2605,9 +2659,9 @@
  },
  "json-type-of-a-decimal": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2629,9 +2683,9 @@
  },
  "json-of-bytes-refused": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2677,9 +2731,9 @@
  },
  "alter-swap-of-two-names": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2713,9 +2767,9 @@
  },
  "prepare-looks-up-no-names": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2744,9 +2798,9 @@
  },
  "write-reads-its-own-table": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2780,9 +2834,9 @@
  },
  "view-as-it-was-written": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2816,9 +2870,9 @@
  },
  "view-whose-column-is-gone": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -2906,9 +2960,9 @@
  },
  "insert-id-on-duplicate-key": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -3002,9 +3056,9 @@
  },
  "insert-id-of-the-last-row": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -3074,9 +3128,9 @@
  },
  "insert-id-of-an-ignored-duplicate": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -3164,9 +3218,9 @@
  },
  "insert-id-after-failure": {
   "claim": "same",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -3224,9 +3278,9 @@
  },
  "counter-after-failure": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",
@@ -3266,9 +3320,9 @@
  },
  "text-by-prefix-key": {
   "claim": "differs",
-  "nadb_built_from": "4f57fb6",
+  "nadb_built_from": "80287003",
   "mysql_version": "9.7.4",
-  "made": "2026-12-30T19:39Z",
+  "made": "2027-01-01T04:18Z",
   "steps": [
    [
     "A",

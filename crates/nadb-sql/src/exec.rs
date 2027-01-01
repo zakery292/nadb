@@ -247,6 +247,9 @@ pub struct Session {
     pub caller: Option<String>,
     /// Of the connection only what every statement needs was said.
     pub untold: bool,
+    /// A MySQL port asks, to run a CALL: it gets a procedure's text, which
+    /// its client does not.
+    pub calls: bool,
     /// SET FOREIGN_KEY_CHECKS = 0 on this connection.
     pub no_fk_checks: bool,
     /// A CREATE takes the place of what has its name: of a table, of a view

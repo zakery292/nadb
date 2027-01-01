@@ -122,12 +122,12 @@ async function part(k) {
       if (own || verb !== 'SELECT') await both('BEGIN');
       if (own) for (const x of [kind + 'k', kind + 'n']) { await both("SET time_zone = '+00:00'"); await both(`INSERT INTO ${x} VALUES ${more}`); await both(`SET time_zone = '${ZONES[k]}'`); await both(`DELETE FROM ${x} WHERE n IN (5, 50, 150)`); await both(`UPDATE ${x} SET b = 4, c = 2 WHERE n IN (6, 60, 160)`); }
       const [x, y, z] = await Promise.all([get(mine, kind + 'k').then(async x => [x, await get(mine, kind + 'n', !free)]), get(theirs, kind + 'n', !free)]).then(([[x, y], z]) => (free ? [some(x, y, +free.slice(7)), y, z].map(sorted) : [x, y, z]));
-      const [plan] = await mine.query('EXPLAIN ' + text(`SELECT * FROM ${kind}k WHERE ${where}`)).catch(() => [[]]);
+      const [plan] = await mine.query('EXPLAIN FORMAT=TRADITIONAL ' + text(`SELECT * FROM ${kind}k WHERE ${where}`)).catch(() => [[]]);
       if (own || verb !== 'SELECT') await both('ROLLBACK');
       // (Such values are read otherwise than by MySQL in some places, with a key or without: compat/refusals.js.)
       const unfit = values.some(v => UNFIT.includes(v));
       t.asked++;
-      t.keyed += plan.some(l => l[6] !== null) ? 1 : 0;
+      t.keyed += plan.some(l => l[6] != null) ? 1 : 0;
       const error = [x, y, z].map(s => /^error \d+/.exec(s)?.[0] ?? '');
       if (error[2] || error[0]) t.errors++;
       if ((x !== y || x !== z) && !unfit) t.wrong.push(`${i} ${ZONES[k]} ${prepared ? 'prepared ' : ''}${own ? 'own rows ' : ''}${text(q(kind + 'k')(what))}\n   keys   ${x.slice(0, 160)}\n   no key ${y.slice(0, 160)}\n   MySQL  ${z.slice(0, 160)}`);
@@ -167,9 +167,9 @@ async function joins(k) {
       const get = async (c, name) => { const of = s => s.replace('\0', name); try { const [a] = await c.query(of(q)); return JSON.stringify(after ? (await c.query(of(after)))[0] : a); } catch (e) { if (e.fatal) throw e; return 'error ' + e.errno; } };
       const run = async (c, name) => { if (after) await c.query('BEGIN'); const a = await get(c, name); if (after) await c.query('ROLLBACK'); return a; };
       const [[a, b], z] = await Promise.all([run(mine, x).then(async a => [a, await run(mine, 'n')]), run(theirs, 'n')]);
-      const [plan] = await mine.query('EXPLAIN ' + (after ? `SELECT 1 FROM f JOIN ${x} t ON ${on}` : q.replace('\0', x))).catch(() => [[]]);
+      const [plan] = await mine.query('EXPLAIN FORMAT=TRADITIONAL ' + (after ? `SELECT 1 FROM f JOIN ${x} t ON ${on}` : q.replace('\0', x))).catch(() => [[]]);
       t.asked++;
-      t.keyed += plan.some(l => l[2] === 't' && l[6] !== null) ? 1 : 0;
+      t.keyed += plan.some(l => l[2] === 't' && l[6] != null) ? 1 : 0;
       if (a !== b || a !== z || a.startsWith('error')) t.wrong.push(`${ZONES[k]} ${q.replace('\0', x)}\n   keys   ${a.slice(0, 160)}\n   no key ${b.slice(0, 160)}\n   MySQL  ${z.slice(0, 160)}`);
     }
   } finally { await both('ROLLBACK').catch(() => {}); await both(`DROP DATABASE ${db}`).catch(() => {}); await Promise.all([mine.end(), theirs.end()]); }

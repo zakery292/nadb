@@ -75,6 +75,11 @@ Each statement of the body is confirmed by itself, by the same rules as outside 
 - A lost transaction is lost whole. The CALL ends with the error, unless a handler of the body catches it. What earlier transactions of the same CALL committed stays.
 - **Three errors are not caught by any handler:** that it is not known whether the statement ran (1053), that it was stopped with `KILL` (1317), and that its time was over (3024).
   Else a `CONTINUE HANDLER FOR SQLEXCEPTION` would go on as if nothing had been written, and might write it again.
+- **A handler that takes 1213 goes on outside the transaction.** If the leader is killed inside a transaction of the body, the next statement gets 1213 and all of the transaction is gone.
+  If a `CONTINUE HANDLER` takes that (for 1213, `SQLSTATE '40001'` or `SQLEXCEPTION`), the statements behind it run with no transaction open: with autocommit on, a later `INSERT` commits by itself, a later
+  `COMMIT` has nothing to do, and the CALL says OK, though the first half is missing. MySQL 9.7.4 does the same after a deadlock of its own (tried: the row written before is gone, the one written
+  after is there for others at once, the CALL says OK, a `ROLLBACK` takes nothing back). In nadb a change of leader is one more cause for it. Who wants all or nothing uses an `EXIT HANDLER` with `ROLLBACK` and `RESIGNAL`, or none.
+- An error after a part of a result set went to the client ends the whole CALL. No handler takes it, in an outer procedure neither: nothing else can follow on the connection.
 - Result sets that were sent stay with the client. They say what was read, not that all after them was done: only the last OK says that.
 
 A client that runs a CALL again after an error does what it does with any run of several statements: it has to know whether it may. One transaction around it makes that
@@ -123,9 +128,10 @@ that is dropped. So it is kept out in the same way.
 - A mistake in the syntax of a body is told as 1235 with the place, not as 1064.
 - `DECLARE v CHAR(5) COLLATE ...` without a `CHARACTER SET` is taken. MySQL refuses it.
 - The title of a column that is only a variable with an odd name is shown in backticks, also where `ANSI_QUOTES` had it written in `"`.
+- `CALL` has to be the first word of the statement: with a comment before it, it is refused (1235). MySQL takes it.
 - `EXECUTE ... USING` as a statement (not the drivers' way) gives no value back for a `?` of an `OUT` parameter: 1414. Use `@variables`.
 - In the row of the `OUT` parameters the last status says that an OK follows. MySQL does not say it there, and some drivers lose the connection by that.
 
 ## 7. Tests
 
-`crates/nadb-sql/src/procedure_tests.rs` (reading), `procs_tests.rs` (what is kept reads back), `compat/procedures.js` (beside MySQL 9.7.4: answers, errors, row counts, drivers' prepared CALL), `scripts/procedures-kill.js` (a leader killed during CALLs, three nodes).
+`crates/nadb-sql/src/procedure_tests.rs` (reading), `procs_tests.rs` (what is kept reads back), `crates/nadb/tests/one_statement.rs` (what a client reads when a CALL breaks off or does not begin), `compat/procedures.js` (beside MySQL 9.7.4: answers, errors, row counts, drivers' prepared CALL), `scripts/procedures-kill.js` (a leader killed during CALLs, three nodes).

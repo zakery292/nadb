@@ -996,12 +996,20 @@ impl<'a> Parser<'a> {
         let (mut out, mut at) = (String::new(), self.toks[first].start);
         for i in first..self.p {
             let t = &self.toks[i];
-            let as_written = if self.param(i).is_some() { "?" } else if t.tok == Tok::Sym("|\u{1}") { "||" } else { continue };
+            let (as_written, end) = if self.param(i).is_some() {
+                ("?".into(), t.end)
+            } else if t.tok == Tok::Sym("|\u{1}") {
+                ("||".into(), t.end)
+            } else if let Some((word, n)) = self.src.get(t.end..).and_then(crate::ansi::sent).filter(|(w, _)| crate::ansi::changed(w)) {
+                (word, t.end + n)
+            } else {
+                continue;
+            };
             out.push_str(&self.src[at..t.start]);
-            out.push_str(as_written);
-            at = t.end;
+            out.push_str(&as_written);
+            at = end;
         }
-        out + &self.src[at..last.end + blanks]
+        out + self.src.get(at..last.end + blanks).unwrap_or("")
     }
 
     /// Of 'a' 'b' the first names the column.
@@ -1442,7 +1450,12 @@ impl<'a> Parser<'a> {
             }
             return Ok(Show::Index(table));
         }
-        if self.eat_kw("ENGINE") {
+        // (What MySQL has and nadb has not is refused as that, below, and not
+        // as a mistake: a PREPARE of it is then taken, as in MySQL.)
+        let whole = ["STATUS", "MUTEX", "LOGS"].iter().any(|w| self.is_kw_at(2, w));
+        let has = self.is_kw_at(2, "STATUS") && (self.is_kw_at(1, "INNODB") || self.is_kw_at(1, "NADB"));
+        if self.is_kw("ENGINE") && (has || !whole) {
+            self.bump();
             if !(self.eat_kw("INNODB") || self.eat_kw("NADB")) || !self.eat_kw("STATUS") {
                 return self.err("only SHOW ENGINE INNODB STATUS and SHOW ENGINE NADB STATUS are supported");
             }

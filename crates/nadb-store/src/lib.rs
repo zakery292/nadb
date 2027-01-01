@@ -2544,6 +2544,80 @@ mod gap_tests {
         assert!(t.elapsed().as_millis() < 400, "{:?} for 200 reads", t.elapsed());
     }
 
+    /// Closing the last row between two known empty stretches should let
+    /// the next reads cross both with one seek, even for a one-row delete.
+    #[test]
+    fn short_deletes_join_empty_stretches() {
+        for back in [false, true] {
+            let dir = std::env::temp_dir().join(format!("nadb-join-gaps-{}-{back}", std::process::id()));
+            let mut st = Store::open(&dir, Options { mem_limit: 1, ..Default::default() }).unwrap();
+            let read = |v: &View| {
+                if back { v.scan_rev(&[0], &[161], 200) } else { v.scan(&[0], &[161], 200) }
+            };
+            for i in 1..=160 {
+                st.write(vec![i], 1, (i % 10 == 0).then_some(vec![i]));
+            }
+            st.set_applied(1);
+            st.run_jobs_now().unwrap();
+            // One pass asks for notes, the next records the gaps.
+            assert_eq!(read(&st.view(1).unwrap()).len(), 16);
+            let old = st.view(1).unwrap();
+            let before = read(&old);
+            for i in (10..=160).step_by(10) {
+                st.write(vec![i], 2, None);
+            }
+            st.set_applied(2);
+            let empty = st.view(2).unwrap();
+            assert!(read(&empty).is_empty());
+            let tally = Arc::new(cpu::Tally::default());
+            let counted = cpu::tally_by(Some(tally.clone()));
+            assert!(read(&empty).is_empty());
+            drop(counted);
+            let visits = tally.visited.load(AtOrd::Relaxed);
+            assert!(visits <= 4, "back={back}, {visits} block visits for one empty stretch");
+
+            // A put splits the stretch. Even a late read of the empty
+            // version must leave the newly written row visible.
+            st.write(vec![80], 3, Some(vec![42]));
+            st.set_applied(3);
+            assert!(read(&empty).is_empty());
+            assert_eq!(read(&st.view(3).unwrap()), vec![(vec![80], vec![42])]);
+            assert_eq!(read(&old), before);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Newer puts cut a long gap into pieces. An old scan can still
+    /// jump over the pieces, but cannot join them across those puts.
+    #[test]
+    fn old_scan_stops_searching_puts_after_a_conflict() {
+        let dir = std::env::temp_dir().join(format!("nadb-old-gaps-{}", std::process::id()));
+        let mut st = Store::open(&dir, Options::default()).unwrap();
+        for i in 1..=200 {
+            st.write(vec![i], 1, None);
+        }
+        st.set_applied(1);
+        let scan = |v: &View| v.scan(&[0], &[201], 201);
+        assert!(scan(&st.view(1).unwrap()).is_empty());
+        let old = st.view(1).unwrap();
+        assert!(scan(&old).is_empty());
+        for i in (5..200).step_by(5) {
+            st.write(vec![i], 2, Some(vec![i]));
+        }
+        st.set_applied(2);
+        for back in [false, true] {
+            let searches = st.gaps.put_searches();
+            let hops = st.gaps.hops();
+            let rows = if back { old.scan_rev(&[0], &[201], 201) } else { scan(&old) };
+            assert!(rows.is_empty());
+            assert!(st.gaps.hops() - hops > 30, "still uses the known gaps");
+            assert_eq!(st.gaps.put_searches() - searches, 1, "back={back}");
+        }
+        let want: Vec<_> = (5..200).step_by(5).map(|i| (vec![i], vec![i])).collect();
+        assert_eq!(scan(&st.view(2).unwrap()), want);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Reads of old and new versions, both ways, while rows come and go in
     /// long empty stretches: the same rows as a model, notes or not.
     #[test]

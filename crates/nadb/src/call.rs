@@ -31,19 +31,31 @@ pub(super) struct State {
     names: Vec<String>,
     /// The variables of the innermost, by their key.
     cols: HashMap<String, ColDef>,
-    /// The error its last statement ended with, and whether the client has
-    /// part of an answer already: then no handler takes it.
+    /// The error its last statement ended with.
     told: Option<Told>,
-    cut: bool,
+    one: One,
     /// The rows of a cursor go here, not to the client.
     grab: Option<Rows>,
     /// Whose rights count, and who USER() is.
     acting: Option<(Who, String)>,
     /// What the client said it reads.
     caps: u32,
-    /// Of a prepared CALL: the arguments sent as `?`.
+    /// While a prepared statement runs: which arguments of a CALL are its `?`.
     sent: Vec<bool>,
+    /// The port itself asks for a procedure's text.
+    loads: bool,
     read: HashMap<String, Arc<Procedure>>,
+}
+
+/// What belongs to one CALL of the client, with all CALLs inside it. It is new
+/// with each, and gone when it ends, however it ends (`Conn::call`).
+#[derive(Default)]
+struct One {
+    /// The client has a part of an answer that failed: no handler of any of
+    /// them takes an error from then on, since nothing can follow but that.
+    cut: bool,
+    /// The row that is sent holds the OUT parameters.
+    out: bool,
 }
 
 #[derive(Default)]
@@ -70,7 +82,7 @@ impl State {
 
     /// An answer of which the client has a part has failed.
     pub(super) fn cut(&mut self) {
-        self.cut = self.runs();
+        self.one.cut |= self.runs();
     }
 
     pub(super) fn acting(&self) -> bool {
@@ -112,19 +124,16 @@ impl State {
         }
     }
 
-    /// SHOW PROCEDURE CODE is this port's own.
-    pub(super) fn hides(&self, sql: &str) -> bool {
-        use nadb_sql::lexer::{tokenize, Tok};
-        let word = |t: &Tok, of: &[&str]| matches!(t, Tok::Word(w) if of.iter().any(|x| w.eq_ignore_ascii_case(x)));
-        sql.len() < 1000 && tokenize(sql).is_ok_and(|t| t.len() > 2 && word(&t[1].tok, &["PROCEDURE", "FUNCTION"]) && word(&t[2].tok, &["CODE"]))
+    /// Said beside the statement that asks for a procedure's text: only then is
+    /// it answered (procs::show_code).
+    pub(super) fn asks(&self) -> &'static str {
+        if self.loads { " calls:1" } else { "" }
     }
 
-    /// A prepared statement of this text is executed.
-    /// Its `?` are at `at`.
-    pub(super) fn sends(&mut self, text: &str, at: &[usize]) {
-        self.sent.clear();
+    /// Of a CALL prepared as `text`, with its `?` at `at`: which arguments are one.
+    fn marks(text: &str, at: &[usize]) -> Vec<bool> {
         if !text.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("CALL")) {
-            return;
+            return Vec::new();
         }
         // (A name in the place of each: the reader knows no `?`.)
         const MARK: &str = "@nadb.sent";
@@ -135,7 +144,7 @@ impl State {
             from = i + 1;
         }
         told += &text[from..];
-        self.sent = procedure::call(&told, "x").map(|c| c.args.iter().map(|a| a == MARK).collect()).unwrap_or_default();
+        procedure::call(&told, "x").map(|c| c.args.iter().map(|a| a == MARK).collect()).unwrap_or_default()
     }
 }
 
@@ -190,9 +199,29 @@ fn fits(h: &Handler, code: u16, state: &str) -> u8 {
 }
 
 impl Conn {
+    /// Run what the client prepared as `text`. (Whether its CALL is reached or
+    /// not, nothing of it is left for the next statement.)
+    pub(super) fn with_marks<R>(&mut self, text: &str, at: &[usize], run: impl FnOnce(&mut Self) -> R) -> R {
+        self.call.sent = State::marks(text, at);
+        let ran = run(self);
+        self.call.sent.clear();
+        ran
+    }
+
     pub(super) fn call(&mut self, sql: &str, binary: bool, more: bool) -> bool {
+        if self.call.runs() {
+            return self.call_here(sql, binary, more);
+        }
+        self.call.one = One::default();
+        let ok = self.call_here(sql, binary, more);
+        self.call.one = One::default();
+        ok
+    }
+
+    fn call_here(&mut self, sql: &str, binary: bool, more: bool) -> bool {
         self.typed_at = None;
-        let sent = std::mem::take(&mut self.call.sent);
+        // (A `?` is the client's own, not of a CALL in a body.)
+        let sent = if self.call.runs() { Vec::new() } else { self.call.sent.clone() };
         let c = match procedure::call(sql, &self.db) {
             Ok(c) => c,
             Err(e) => {
@@ -320,14 +349,14 @@ impl Conn {
     fn out_params(&mut self, row: &[(procedure::Var, Value)]) {
         let set = nadb_sql::query::ResultSet { columns: row.iter().map(|(v, _)| nadb_sql::query::Column { kind: Some(v.col.kind.clone()), ..nadb_sql::query::Column::computed(v.name.clone()) }).collect(), rows: vec![row.iter().map(|r| r.1.clone()).collect()], ..Default::default() };
         let json = crate::server::result_json(&set, 0, 0, &Default::default());
-        self.call.sent = vec![true]; // (`status`: the mark)
+        self.call.one.out = true; // (`status`: the mark)
         self.answer(&json, true, true, false);
-        self.call.sent = Vec::new();
+        self.call.one.out = false;
     }
 
     /// The bits of a status that a CALL gives.
     pub(super) fn call_status(&self) -> u16 {
-        if !self.call.runs() && !self.call.sent.is_empty() && self.call.sent[0] { ST_OUT_PARAMS | ST_MORE_RESULTS } else { 0 }
+        if self.call.one.out { ST_OUT_PARAMS | ST_MORE_RESULTS } else { 0 }
     }
 
     /// The procedure of that name, if it may be run: asked each time, read
@@ -341,7 +370,9 @@ impl Conn {
         let q = |n: &str| format!("`{}`", n.replace('`', "``"));
         let sql = format!("SHOW PROCEDURE CODE {}", name.splitn(2, '.').map(q).collect::<Vec<_>>().join("."));
         self.sql.who = self.of_me(false);
+        self.call.loads = true;
         let ans = self.run_checked(&db, &sql, None);
+        self.call.loads = false;
         self.sql.who.clear();
         self.lost_tx(&ans);
         let j = parse_json(&ans).filter(|j| j.get("ok") == Some(&J::Bool(true)));
@@ -704,7 +735,7 @@ impl Conn {
     /// The error that was told finds its handler, or ends the CALL.
     fn raise(&mut self, f: &mut Frame<'_>) -> Flow {
         let Some(t) = self.call.told.take() else { return Flow::Fail };
-        let over = is_final(t.0) || self.closing || std::mem::take(&mut self.call.cut);
+        let over = is_final(t.0) || self.closing || self.call.one.cut;
         match if over { None } else { self.handled(&t, f) } {
             Some(flow) => flow,
             None => {
