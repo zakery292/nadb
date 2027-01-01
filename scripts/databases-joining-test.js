@@ -50,14 +50,16 @@ async function startAll(bin) {
   await until(() => ask(1 - l, 'SELECT 1'));
   return l;
 }
-// As in 0.1.5: nothing is refused, and no name is kept.
+// As in 0.1.5: nothing is refused, and no name is listed.
 async function plain(i, name) {
   const c = await mysql.createConnection({ host: '127.0.0.1', port: port + 6 + i, user: 'root', rowsAsArray: true });
   try {
     assert.equal((await c.query('CREATE DATABASE ' + name))[0].warningStatus, 1, name);
-    assert.match((await c.query('SHOW WARNINGS'))[0][0][2], /kept once it has a table/);
+    assert.match((await c.query('SHOW WARNINGS'))[0][0][2], /listed once it has a table/);
     await c.query('USE ' + name);
     assert(!(await names(i)).includes(name), name);
+    await c.query(`ALTER DATABASE ${name} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`);
+    await c.query('ALTER DATABASE DEFAULT CHARACTER SET = utf8mb4');
     await assert.rejects(c.query(`ALTER DATABASE ${name} CHARACTER SET latin1`), e => e.errno === 1235);
     assert.equal((await c.query('DROP DATABASE nothing'))[0].affectedRows, 0);
   } finally { await c.end(); }
@@ -83,6 +85,9 @@ async function joining() {
   boot(other, old, port + 9);
   await until(() => ask(other, 'SELECT 1'));
   await plain(l, 'early');
+  await ask(l, 'CREATE DATABASE fourth CHARACTER SET latin1');
+  await ask(l, 'CREATE DATABASE gone');
+  await ask(l, 'DROP DATABASE gone');
   await ask(l, 'CREATE TABLE early.t (id INT PRIMARY KEY)');
   await ask(other, 'CREATE DATABASE second');
   await ask(other, 'CREATE TABLE second.t (id INT PRIMARY KEY)');
@@ -104,12 +109,28 @@ async function joining() {
   for (const i of [l, other]) {
     await until(async () => (await names(i)).includes('late') || undefined);
     await ask(i, 'USE early');
-    assert.deepEqual((await names(i)).filter(n => ['one', 'second', 'third'].includes(n)), []);
-    await assert.rejects(ask(i, 'USE third'), e => e.errno === 1049);
+    await ask(i, 'USE third');
+    await until(async () => (await names(i)).includes('third') && (await names(i)).includes('fourth') || undefined);
+    assert.match((await ask(i, 'SHOW CREATE DATABASE fourth'))[0][1], /latin1/);
+    assert.deepEqual((await names(i)).filter(n => ['one', 'second', 'gone'].includes(n)), []);
   }
   await ask(l, 'CREATE TABLE third.t (id INT PRIMARY KEY)');
   await ask(other, 'USE third');
-  console.log('ok    the new version there: at once again');
+  await ask(l, 'DROP DATABASE third');
+  await wait(2500);
+  assert(!(await names(l)).includes('third'));
+  console.log('ok    the new version there: at once again, with the names of the time before');
+
+  // Silence is no word: a node that stands still has what it had.
+  for (let n = 0; n < 3; n++) {
+    nodes[other].kill('SIGSTOP');
+    const thaw = setTimeout(() => nodes[other].kill('SIGCONT'), n === 2 ? 8000 : 2600);
+    assert.equal((await ask(l, 'CREATE DATABASE still' + n)).warningStatus, 0);
+    clearTimeout(thaw);
+    nodes[other].kill('SIGCONT');
+    for (const i of [l, other]) await until(() => ask(i, 'USE still' + n));
+  }
+  console.log('ok    the other node stands still meanwhile: kept all the same');
   await stop(other);
   await stop(l);
   boot(l, current);

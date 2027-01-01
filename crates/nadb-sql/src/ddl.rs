@@ -22,6 +22,15 @@ fn encryption(value: &str) -> Result<bool, String> {
     }
 }
 
+impl crate::ast::DatabaseOptions {
+    /// What a table has that names nothing: up to 0.1.5 ALTER DATABASE took
+    /// only this.
+    pub fn is_default(&self) -> bool {
+        let is = |o: &Option<String>, d: &str| o.as_ref().is_none_or(|o| o.eq_ignore_ascii_case(d));
+        self.encryption.is_none() && (self.charset.is_some() || self.collation.is_some()) && is(&self.charset, "utf8mb4") && is(&self.collation, "utf8mb4_0900_ai_ci")
+    }
+}
+
 impl Database {
     pub fn changed(mut self, opts: &crate::ast::DatabaseOptions) -> Result<Self, String> {
         if let Some(value) = &opts.encryption {
@@ -330,7 +339,7 @@ pub fn keep_databases(all: bool) {
 
 /// The answer to CREATE DATABASE meanwhile.
 pub fn not_kept(name: &str) -> String {
-    format!("Database '{name}' is kept once it has a table: a node of an older version is in the cluster, or one has not been heard yet")
+    format!("Database '{name}' is listed once it has a table or every data node has the new version: one is older, or has not been heard yet")
 }
 
 pub const NO_ALTER: &str = "ALTER DATABASE is not supported yet by nadb while a node of an older version is in the cluster, or one has not been heard yet. Write the character set and collation on each table.";

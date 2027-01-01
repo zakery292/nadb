@@ -73,6 +73,8 @@ async function run() {
   assert.deepEqual([made.affectedRows, made.warningStatus], [1, 1]);
   assert.equal((await ask(1 - l, 'DROP DATABASE missing')).affectedRows, 0);
   await ask(1 - l, 'USE missing');
+  await ask(1 - l, 'ALTER DATABASE missing CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci');
+  await assert.rejects(ask(1 - l, 'ALTER DATABASE missing CHARACTER SET latin1'), e => e.errno === 1235);
   await ask(1 - l, 'USE legacy');
   const existing = await ask(1 - l, 'CREATE DATABASE IF NOT EXISTS legacy');
   assert.equal(existing.affectedRows, 1);
@@ -86,6 +88,7 @@ async function run() {
   await stopAll();
   l = await startAll(current);
   assert.deepEqual(await ask(l, "SHOW DATABASES LIKE 'legacy'"), [['legacy']]);
+  await until(async () => (await ask(l, "SHOW DATABASES LIKE 'missing'")).length || undefined);
   await ask(l, 'DROP TABLE legacy.t');
   assert.deepEqual(await ask(1 - l, "SHOW DATABASES LIKE 'legacy'"), [['legacy']]);
   await until(() => ask(l, 'CREATE DATABASE IF NOT EXISTS emptydb CHARACTER SET latin1'));

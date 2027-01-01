@@ -1723,7 +1723,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             opts.check(&stmt, &cat, &now_cat.acl, gen, &db)?;
                             if let Stmt::Use(name) = &stmt {
                                 // (As up to 0.1.5 unless all of them keep names.)
-                                if !now_cat.database_exists(name) && crate::voters::all() {
+                                if !now_cat.database_exists(name) && !crate::voters::promised(name) && crate::voters::all() {
                                     return Err(Denied { code: 1049, text: format!("Unknown database '{}'", name) });
                                 }
                             }
@@ -1973,7 +1973,14 @@ pub fn serve(opts: ServeOpts) -> ! {
                     if (named || leaves) && opts.tx.is_none() && opts.voters.is_none_or(|v| v.0.elapsed() > Duration::from_secs(5)) {
                         let (ev, to) = (ask_tx.clone(), reply.clone());
                         let began = crate::limits::thread("voters", SMALL_STACK, move || {
-                            let voters = Some((Instant::now(), crate::voters::all()));
+                            let all = crate::voters::all();
+                            match &stmt {
+                                Stmt::CreateDatabase { name, options, .. } if !all => crate::voters::promise(name, options),
+                                Stmt::AlterDatabase { name, options } if !all && options.is_default() => crate::voters::altered(name.as_ref().unwrap_or(&db), options),
+                                Stmt::DropDatabase { name, .. } => crate::voters::forget(name),
+                                _ => {}
+                            }
+                            let voters = Some((Instant::now(), all));
                             let _ = ev.send(Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, tx: SqlOpts { voters, ..opts } });
                         });
                         if began.is_err() {

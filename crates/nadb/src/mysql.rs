@@ -4138,12 +4138,20 @@ impl Conn {
         self.sql.typed_at = None;
         self.sql.who.clear();
         // (A Peacekeeper of up to 0.1.5 passes it over.)
-        if let (Ok(Some(Stmt::CreateDatabase { name, .. })), Some("CREATE")) = (&parsed, crate::field(&ans, "ignored")) {
+        if let (Ok(Some(Stmt::CreateDatabase { name, options, .. })), Some("CREATE")) = (&parsed, crate::field(&ans, "ignored")) {
             let mut w = Warned::default();
             if crate::direct::HOME.get().and_then(|h| h.1.catalog()).is_none_or(|c| !c.1.database_exists(name)) {
                 w.add(Level::Warning, 1105, nadb_sql::ddl::not_kept(name));
             }
+            crate::voters::promise(name, options);
             ans = format!(r#"{{"ok":true,"affected":1,"index":null{}}}"#, crate::warnings::json(&w));
+        }
+        // (Its own port answered this one.)
+        if let Ok(Some(Stmt::AlterDatabase { name, options })) = &parsed {
+            if options.is_default() && crate::field(&ans, "detail").is_some_and(|d| d.starts_with("ALTER is not supported yet")) {
+                crate::voters::altered(name.as_ref().unwrap_or(&self.db), options);
+                ans = r#"{"ok":true,"affected":0,"index":null}"#.into();
+            }
         }
         if ans.starts_with("{\"ok\":false") && crate::field(&ans, "error") == Some(crate::server::MOVED) {
             // (Nothing ran, nothing is answered yet: `typed_again`.)
@@ -4175,6 +4183,9 @@ impl Conn {
             let shown = parsed.as_ref().ok().and_then(Option::as_ref).and_then(|st| crate::plan_format::present(st, format, &ans));
             self.answer(shown.as_deref().unwrap_or(&ans), binary, more, delete)
         };
+        if let (true, Ok(Some(Stmt::DropDatabase { name, .. }))) = (done, &parsed) {
+            crate::voters::forget(name);
+        }
         if done && matches!(&parsed, Ok(Some(Stmt::DropDatabase { name, .. })) if name == self.aside.as_ref().map_or(&self.db, |a| &a.db)) {
             self.use_db(String::new());
             self.database_collation = None;

@@ -752,7 +752,7 @@ pub fn count_range(t: &TableDef, allows: impl Fn(Option<usize>) -> bool, force: 
 
 /// The character set is determined by the collation. The flag is a
 /// default for new tables, never a claim about existing data.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Database {
     pub collation: String,
     pub encrypted: bool,

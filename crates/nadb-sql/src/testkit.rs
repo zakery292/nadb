@@ -627,7 +627,12 @@ fn beside_an_older_node_databases_are_as_in_0_1_5() {
         assert_eq!(db.ok(sql).affected, 1, "{sql}");
     }
     assert_eq!((db.ok("DROP DATABASE f").affected, db.ok("DROP DATABASE IF EXISTS f").affected), (0, 0));
-    assert!(db.err("ALTER DATABASE before_it CHARACTER SET utf8mb4").contains("ALTER DATABASE is not supported yet"));
+    for sql in ["ALTER DATABASE f CHARACTER SET utf8mb4", "ALTER DATABASE COLLATE = UTF8MB4_0900_AI_CI", "ALTER SCHEMA f DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci"] {
+        assert_eq!(db.ok(sql).affected, 0, "{sql}");
+    }
+    for o in ["CHARACTER SET latin1", "COLLATE utf8mb4_bin", "CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", "ENCRYPTION 'N'", "CHARACTER SET utf8mb4 ENCRYPTION 'N'"] {
+        assert!(db.err(&format!("ALTER DATABASE f {o}")).contains("ALTER DATABASE is not supported yet"), "{o}");
+    }
     assert_eq!(db.data(), was, "nothing is written");
     // A name is there by its tables, and goes with them.
     db.ok("CREATE TABLE f.t (a INT)");

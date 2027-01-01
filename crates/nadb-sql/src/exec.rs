@@ -676,7 +676,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
                 return Err(format!("Access denied for user to database '{}'", name));
             }
             if !crate::ddl::kept_for(s) {
-                return Err(crate::ddl::NO_ALTER.into());
+                return if options.is_default() { Ok((batch, Outcome::default())) } else { Err(crate::ddl::NO_ALTER.into()) };
             }
             if !cat.database_exists(name) {
                 return Err(format!("Database '{}' doesn't exist", name));
