@@ -26,6 +26,8 @@ fn pressure(limit: u64, rss: u64, used: u64) -> Option<u64> {
 // Give repeated bursts time to show up. Even if reads immediately fill a
 // step, it is at most a quarter of the gap from 3/4 to the 7/8 trigger.
 // Growth raises the limit only. It never fetches blocks in the background.
+// It goes on up to half of that gap: a cut aims for 3/4, so a cache that
+// grew only below 3/4 stayed small for as long as the node was busy.
 const QUIET: Duration = Duration::from_secs(120);
 const STEP: Duration = Duration::from_secs(15);
 
@@ -44,16 +46,21 @@ impl Recovery {
             self.next = None;
             return cap;
         };
-        if rss >= limit - limit / 4 {
+        if rss > limit - limit / 8 {
             self.next = None;
             return pressure(limit, rss, used()).unwrap_or(cap);
+        }
+        let step = self.ceiling.div_ceil(32);
+        if rss.saturating_add(step) > limit - limit / 16 * 3 {
+            self.next = None;
+            return cap;
         }
         if cap >= self.ceiling || now < *self.next.get_or_insert(now + QUIET) {
             return cap;
         }
         // Do not catch up in one jump after a delayed sample.
         self.next = Some(now + STEP);
-        cap.saturating_add(self.ceiling.div_ceil(32)).min(self.ceiling)
+        cap.saturating_add(step).min(self.ceiling)
     }
 }
 
@@ -69,24 +76,37 @@ fn reduce(bytes: u64) {
     }
 }
 
-/// Ask the allocator to give free pages back to the system. It keeps what
-/// large answers and sorts have freed, which counts as the node's memory.
+/// How jemalloc begins: four arenas (each keeps free memory of its own; more
+/// of them only held more), free pages go back after about a second, and a
+/// thread of its own does that.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[export_name = "_rjem_malloc_conf"]
+pub static SETTINGS: Option<&'static std::ffi::c_char> = {
+    // Safety: a text that ends with a zero, for as long as the process runs.
+    Some(unsafe { &*c"background_thread:true,narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0".as_ptr() })
+};
+
+/// Ask the allocator to give free pages back to the system at once. It keeps
+/// what large answers and sorts have freed for about a second, which counts
+/// as the node's memory. (jemalloc does it without the lock of the arena.)
 fn hand_back() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        extern "C" { fn malloc_trim(pad: usize) -> i32; }
-        // Safety: no arguments to get wrong, callable from any thread.
-        unsafe { malloc_trim(0); }
+        use std::ptr::null_mut;
+        // 4096: all arenas (MALLCTL_ARENAS_ALL).
+        // Safety: a name that exists, nothing to read or write.
+        let no = unsafe { tikv_jemalloc_sys::mallctl(c"arena.4096.purge".as_ptr(), null_mut(), null_mut(), null_mut(), 0) };
+        debug_assert_eq!(no, 0);
     }
 }
 
-/// When the allocator may be asked again. It walks all it has and locks an
-/// arena while it does, so this stays within a twentieth of the time.
+/// When the allocator may be asked again. It costs the system's time for each
+/// page, so this stays within a twentieth of the time.
 fn ask_again(done: Instant, took: Duration) -> Instant {
     done + (took * 19).max(Duration::from_secs(1))
 }
 
-// Walking allocator free lists can take locks in every arena. Sample
+// Adding up the allocator's figures takes locks in every arena. Sample
 // away from the event loop, even when the cache has been turned off.
 static ALLOCATOR: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 
@@ -137,29 +157,21 @@ pub fn watch() {
     }
 }
 
-/// glibc 2.33 and later. Older systems can still run the binary and
-/// omit the two allocator gauges. Free arena space can include pages
-/// already given back to the kernel.
+/// Bytes in use, and what the allocator holds in memory beside them.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn allocator() -> Option<(usize, usize)> {
-    use std::ffi::{c_char, c_void};
-    #[repr(C)]
-    struct Info {
-        arena: usize, ordblks: usize, smblks: usize, hblks: usize, hblkhd: usize,
-        usmblks: usize, fsmblks: usize, uordblks: usize, fordblks: usize, keepcost: usize,
-    }
-    #[link(name = "dl")]
-    extern "C" { fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void; }
-    type Read = unsafe extern "C" fn() -> Info;
-    static READ: std::sync::OnceLock<Option<Read>> = std::sync::OnceLock::new();
-    // Safety: RTLD_DEFAULT on glibc, with the C layout and signature
-    // of mallinfo2. Only call it when the allocator exports the symbol.
-    let read = (*READ.get_or_init(|| unsafe {
-        let p = dlsym(std::ptr::null_mut(), c"mallinfo2".as_ptr());
-        (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, Read>(p))
-    }))?;
-    let info = unsafe { read() };
-    Some((info.uordblks + info.hblkhd, info.fordblks))
+    use std::ptr::{from_mut, null_mut};
+    let mut now = 1u64;
+    // Its figures are those of the last time this was set.
+    // Safety: the name of a number of 64 bits, and its size.
+    unsafe { tikv_jemalloc_sys::mallctl(c"epoch".as_ptr(), null_mut(), null_mut(), from_mut(&mut now).cast(), 8) };
+    let read = |name: &std::ffi::CStr| {
+        let (mut n, mut size) = (0usize, size_of::<usize>());
+        // Safety: both names are of a size_t.
+        (unsafe { tikv_jemalloc_sys::mallctl(name.as_ptr(), from_mut(&mut n).cast(), &mut size, null_mut(), 0) } == 0).then_some(n)
+    };
+    let used = read(c"stats.allocated")?;
+    Some((used, read(c"stats.resident")?.saturating_sub(used)))
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
@@ -202,6 +214,17 @@ mod tests {
         // A slow answer of the allocator is asked for less often.
         assert_eq!(ask_again(start, Duration::from_millis(3)), start + Duration::from_secs(1));
         assert_eq!(ask_again(start, Duration::from_millis(400)), start + Duration::from_millis(7600));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "alloc-trace")))]
+    #[test]
+    fn the_allocator_has_our_settings_and_counts() {
+        let (mut n, mut size) = (0u32, 4);
+        // Safety: a number of 32 bits, and its size.
+        assert_eq!(unsafe { tikv_jemalloc_sys::mallctl(c"opt.narenas".as_ptr(), std::ptr::from_mut(&mut n).cast(), &mut size, std::ptr::null_mut(), 0) }, 0);
+        assert_eq!(n, 4);
+        let kept = vec![1u8; 200 << 20];
+        assert!(allocator().unwrap().0 > kept.len());
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -249,7 +272,7 @@ mod tests {
         let mut sample = |sec, rss, cap| recovery.target(start + Duration::from_secs(sec), 1024, rss, cap, || cap);
         assert_eq!(sample(0, Some(960), 128), 0);
         for sec in 1..=900 {
-            let rss = if sec % 100 == 0 { Some(768) } else { Some(640) };
+            let rss = if sec % 100 == 0 { Some(832) } else { Some(640) };
             assert_eq!(sample(sec, rss, 0), 0);
         }
         assert_eq!(sample(901, Some(640), 0), 0);
@@ -262,6 +285,25 @@ mod tests {
         assert_eq!(sample(1600, Some(640), 20), 30);
         assert_eq!(sample(1601, Some(960), 30), 0);
         assert_eq!(sample(1616, Some(640), 0), 0);
+    }
+
+    #[test]
+    fn a_cache_cut_to_three_quarters_grows_again() {
+        // A busy node of 4 GiB: 1,200 MiB beside the cache. One burst.
+        let (limit, max, start) = (4096 * MIB, 2048 * MIB, Instant::now());
+        let mut recovery = Recovery::new(max);
+        let mut cap = recovery.target(start, limit, Some(3700 * MIB), max, || max);
+        assert_eq!(cap, max - 628 * MIB);
+        // What is beside it then leaves it at 3/4, and it stayed there.
+        let rest = 3072 * MIB - cap;
+        for sec in 1..=3600 {
+            let next = recovery.target(start + Duration::from_secs(sec), limit, Some(cap + rest), cap, || cap);
+            assert!(next >= cap && next - cap <= 64 * MIB, "{} then {} MiB", cap / MIB, next / MIB);
+            cap = next;
+            // Half of the way to the next cut stays free for a burst.
+            assert!(cap + rest <= limit / 16 * 13);
+        }
+        assert!(cap + rest > limit / 16 * 13 - 64 * MIB, "{} MiB", cap / MIB);
     }
 
     #[test]

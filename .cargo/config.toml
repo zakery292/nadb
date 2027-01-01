@@ -1,0 +1,4 @@
+# Pages of 64 KiB (some systems on ARM): jemalloc otherwise takes the size of
+# the machine it is built on, and does not run where pages are larger.
+[env]
+AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"
