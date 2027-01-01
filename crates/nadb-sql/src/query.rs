@@ -9125,11 +9125,16 @@ fn distinct_key_in(vals: &[Value], modes: &[Option<crate::value::TextMode>]) -> 
 }
 
 fn key_part(k: &mut String, v: &Value, mode: Option<TextMode>) {
-    use std::fmt::Write;
     let mut part = |tag: char, body: &str| {
-        let _ = write!(k, "{}{}:{}", tag, body.len(), body);
+        k.push(tag);
+        k.push_str(itoa::Buffer::new().format(body.len()));
+        k.push(':');
+        k.push_str(body);
     };
     match v {
+        // Match number_key exactly, but avoid an owned String per row.
+        Value::Int(i) => part('V', itoa::Buffer::new().format(*i)),
+        Value::UInt(u) => part('V', itoa::Buffer::new().format(*u)),
         Value::Null => part('N', ""),
         Value::Text(t) => part('T', &crate::eval::text_key(t, mode)),
         Value::Json(t) => part('J', &jsonfn::key(t)),
@@ -9138,10 +9143,15 @@ fn key_part(k: &mut String, v: &Value, mode: Option<TextMode>) {
     }
 }
 
+#[cfg(test)]
+thread_local!(static OWNED_NUMBER_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 /// A number as the same text for every equal value: 1, 1.0, 1.00 and 1e0
 /// agree, and integers stay exact (review of dfbd0c0: through f64,
 /// 9007199254740992 and ...993 were one group).
 pub(crate) fn number_key(v: &Value) -> String {
+    #[cfg(test)]
+    OWNED_NUMBER_KEYS.set(OWNED_NUMBER_KEYS.get() + 1);
     // A decimal from integer digits and a scale, trailing zeros dropped.
     fn dec(mut x: i128, mut scale: u8) -> String {
         while scale > 0 && x % 10 == 0 {
@@ -10779,6 +10789,36 @@ mod tests {
         }
         fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
             self.0.borrow().range(s.to_vec()..e.to_vec()).take(limit).map(|(k, v)| (k.clone(), v.clone())).collect()
+        }
+    }
+
+    #[test]
+    fn integer_group_keys_reuse_the_output_and_match_other_numbers() {
+        let mut values = vec![Value::Int(i64::MIN), Value::Int(i64::MAX), Value::UInt(u64::MAX)];
+        for e in 0..=19 {
+            let n = 10u64.pow(e);
+            for x in [n - 1, n, n + 1] {
+                values.push(Value::UInt(x));
+                if let Ok(i) = i64::try_from(x) {
+                    values.extend([Value::Int(i), Value::Int(-i)]);
+                }
+            }
+        }
+        let mut want = String::new();
+        for v in &values {
+            let body = number_key(v);
+            want.push_str(&format!("V{}:{}", body.len(), body));
+        }
+        let mut key = String::with_capacity(want.len());
+        OWNED_NUMBER_KEYS.set(0);
+        for v in &values {
+            key_part(&mut key, v, None);
+        }
+        assert_eq!(key, want);
+        assert_eq!(OWNED_NUMBER_KEYS.get(), 0);
+        let one = distinct_key_in(&[Value::Int(1)], &[]);
+        for v in [Value::UInt(1), Value::Dec(100, 2), Value::Float(1.0)] {
+            assert_eq!(distinct_key_in(&[v], &[]), one);
         }
     }
 

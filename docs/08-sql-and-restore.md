@@ -219,6 +219,11 @@ since: doc 10.
   Filters, HAVING, joins, ungrouped output columns, floats and text use
   ordinary grouping. A periodic sample can switch back to scanning when
   groups are small.
+- **Group keys.** Each part starts with a type and the byte length of
+  its text. Integer digits and lengths go straight from a stack buffer
+  into the key. Grouping reuses that key buffer across rows. The decimal
+  text of an integer is exact even above 2⁵³, and equal numbers such as
+  `1`, `1.00` and `1e0` still have the same key.
 - **Grouping on several threads.** `GROUP BY` and aggregates over a long
   range of one table's rows are computed by several threads, each taking
   the next stretch of the table when done with one, and put together at the

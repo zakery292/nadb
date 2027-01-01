@@ -439,6 +439,7 @@ dependencies = [
 name = "nadb-sql"
 version = "0.1.4"
 dependencies = [
+ "itoa",
  "regex",
 ]
 
