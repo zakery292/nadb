@@ -291,7 +291,7 @@ fn a_row_of_two_ranges_comes_once() {
     let cat = db.cat();
     let t = cat.tables.values().find(|t| t.name.ends_with("k")).unwrap().clone();
     let all = (prefix(t.id, 0), prefix(t.id, 1));
-    let found = Found::Ranges(Plan { index: None, ranges: vec![all.clone(), all], score: (0, true, false), nulls: false });
+    let found = Found::Ranges(Plan { index: None, ranges: vec![all.clone(), all], score: (0, true, false), nulls: false, any: false });
     let mut n = 0;
     found.one_by_one(&t, &Pick::default(), &db, &mut |_, _| { n += 1; Ok(true) }).unwrap();
     assert_eq!(n, 60);

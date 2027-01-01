@@ -96,6 +96,11 @@ know of no program that sends one, other databases differ more, and to match MyS
   servers read each other's output. Compare `UNCOMPRESS` results when moving
   data between them.
 
+- **A strict `UPDATE` or `DELETE` can pass over a text that does not fit, where MySQL refuses it (1292).** MySQL looks at a constant such as `'x'` beside a number
+  before it reads a row, nadb at the first row that comes to it. With `s = 2 AND s IS NULL` on a text column with a key nadb reads only the NULLs, and no text
+  is found that is no number. An `OR` never narrows such a write ([doc 08](08-sql-and-restore.md)).
+- **`d IS NULL` does not find the date `0000-00-00`.** In MySQL it does if `d` is a `DATE` or `DATETIME` that is `NOT NULL` and the condition stands by itself
+  or beside others with `AND` (not within an `OR`). Such dates exist only if `sql_mode` allows them. Write `d = '0000-00-00'`.
 - **What a prepared statement works out from a parameter can be another text than in MySQL.** Of 1,980 pairs of an expression and a value (ten column
   types; `+ - * /`, `COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST` and others with one parameter, each answered and stored) 314 differ, before the
   repairs of 1 January 2027 485. What is left: beside a date sent as a date MySQL works with six digits after the point, nadb with a `DOUBLE`; a
@@ -419,6 +424,10 @@ know of no program that sends one, other databases differ more, and to match MyS
   `(a, b) <=> (1, 2)` and in a join; with a NULL, the entries that hold one ([doc 08](08-sql-and-restore.md)). In older versions write `=` where the
   value is known not to be NULL. Still read whole: `IS NULL` with no other key, and a
   joined table for the rows before it whose value is NULL.
+- **`c IS NULL OR c > x` beside an equality did not use the key for `c`.** The answers were right, but with `KEY (a, c)` nadb read every row with that `a`,
+  and an `UPDATE` locked them. In a table of 500,000 rows one such query looked at some 18,200 blocks for 29 rows; now it looks at 34. This goes for every
+  OR about one column (`c < 3 OR c > 9`), for columns with NULLs and without. In older versions leave out `c IS NULL` if the column is `NOT NULL`, else
+  write two queries with `UNION ALL` ([doc 08](08-sql-and-restore.md)). [null-or.js](../compat/null-or.js) compares random ones with MySQL.
 - **With two keys to choose from, `ORDER BY ... LIMIT` took the one defined first**, even if nearly every row has that value (`a = 77 AND f = 0 ORDER BY id LIMIT
   5` with `KEY(f)` before `KEY(a)`): it takes the one that finds fewer rows. And a joined table with such a condition of its own (`y.a = x.b AND y.f = 0`)
   was read whole even for a few rows before it.
