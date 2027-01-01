@@ -383,6 +383,11 @@ final comparison. The leader stayed up and kept its term in all six.
 | Paced 2 | 1 | 34 | 34,711 | 38.1 s | 2,425 |
 | Paced 3 | 4 | 62 | 17,740 | 53.3 s | 2,726 |
 
+Three more runs of the same test after this was merged into newer code needed 3, 3 and 1 copies, and the code before the merge 5. In
+the two with 3 the leader gave up pacing after 23 to 25 s, because the follower took less than it needed (`cannot catch up at this
+rate`). Rows were equal and the leader stayed in all of them. 29 to 42 large and about 35,000 to 39,000 small rows were written,
+103 and 18 before the merge.
+
 Before the change each copy already needed another until writes ended.
 All three [paced runs](07-storage-engine.md#keeping-the-log-after-a-snapshot)
 made progress from the first copy. In run 3 the relay saw the 30 MiB
