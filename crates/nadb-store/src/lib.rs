@@ -2578,6 +2578,37 @@ mod gap_tests {
         }
     }
 
+    /// Newer puts cut a long gap into pieces. An old scan can still
+    /// jump over the pieces, but cannot join them across those puts.
+    #[test]
+    fn old_scan_stops_searching_puts_after_a_conflict() {
+        let dir = std::env::temp_dir().join(format!("nadb-old-gaps-{}", std::process::id()));
+        let mut st = Store::open(&dir, Options::default()).unwrap();
+        for i in 1..=200 {
+            st.write(vec![i], 1, None);
+        }
+        st.set_applied(1);
+        let scan = |v: &View| v.scan(&[0], &[201], 201);
+        assert!(scan(&st.view(1).unwrap()).is_empty());
+        let old = st.view(1).unwrap();
+        assert!(scan(&old).is_empty());
+        for i in (5..200).step_by(5) {
+            st.write(vec![i], 2, Some(vec![i]));
+        }
+        st.set_applied(2);
+        for back in [false, true] {
+            let searches = st.gaps.put_searches();
+            let hops = st.gaps.hops();
+            let rows = if back { old.scan_rev(&[0], &[201], 201) } else { scan(&old) };
+            assert!(rows.is_empty());
+            assert!(st.gaps.hops() - hops > 30, "still uses the known gaps");
+            assert_eq!(st.gaps.put_searches() - searches, 1, "back={back}");
+        }
+        let want: Vec<_> = (5..200).step_by(5).map(|i| (vec![i], vec![i])).collect();
+        assert_eq!(scan(&st.view(2).unwrap()), want);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Reads of old and new versions, both ways, while rows come and go in
     /// long empty stretches: the same rows as a model, notes or not.
     #[test]

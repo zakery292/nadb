@@ -350,6 +350,10 @@ stretch. The read records the part it just crossed even if it saw fewer
 than 64 markers. Later reads can then cross both stretches in one jump.
 Each part keeps its own version until the usual merging of old notes.
 The same check for intervening puts applies in either direction.
+If a newer put prevents a scan from recording a stretch, the scan keeps
+using the stretches it already knows but records no more. Otherwise an
+old snapshot could search thousands of recent puts under the lock at
+every jump. The next scan can record stretches again.
 
 A key written many times is not walked through either: after 8 versions of no
 use a read jumps to the one it wants, by the index of blocks in a table.

@@ -46,6 +46,8 @@ struct Known {
     idle: usize,
     #[cfg(test)]
     hops: usize,
+    #[cfg(test)]
+    put_searches: usize,
 }
 
 fn after(k: &[u8]) -> Vec<u8> {
@@ -95,14 +97,22 @@ impl Gaps {
         }
     }
 
-    /// Nothing in [lo, hi) is live at `at`.
-    fn note(&self, lo: &[u8], hi: &[u8], at: Version) {
+    /// Nothing in [lo, hi) is live at `at`. True if the note was accepted.
+    fn note(&self, lo: &[u8], hi: &[u8], at: Version) -> bool {
         if !self.armed.load(Relaxed) {
-            return self.wanted.store(true, Relaxed);
+            self.wanted.store(true, Relaxed);
+            return false;
         }
         let mut k = self.known();
-        if lo >= hi || at < k.floor || k.puts.iter().any(|(v, p)| *v > at && p.as_slice() >= lo && p.as_slice() < hi) {
-            return;
+        if at < k.floor {
+            return false;
+        }
+        #[cfg(test)]
+        {
+            k.put_searches += 1;
+        }
+        if k.puts.iter().any(|(v, p)| *v > at && p.as_slice() >= lo && p.as_slice() < hi) {
+            return false;
         }
         k.idle = 0;
         if k.gaps.len() >= KEPT {
@@ -130,6 +140,7 @@ impl Gaps {
                 _ => last = Some((a, b, v)),
             }
         }
+        true
     }
 
     /// The empty interval containing `key` at `at`, extended in the read direction.
@@ -157,6 +168,11 @@ impl Gaps {
     }
 
     #[cfg(test)]
+    pub fn put_searches(&self) -> usize {
+        self.known().put_searches
+    }
+
+    #[cfg(test)]
     pub fn hops(&self) -> usize {
         self.known().hops
     }
@@ -177,21 +193,22 @@ pub struct Walk {
     /// Nothing is live from here to the key the read is at.
     from: Option<Vec<u8>>,
     dead: usize,
+    /// After a refusal, keep jumping but stop searching recent puts
+    /// under the lock at every gap a newer write cut in two.
+    may_note: bool,
 }
 
 impl Walk {
     /// `from`: where the read starts (going back: the key it stays below).
     pub fn new(gaps: &std::sync::Arc<Gaps>, at: Version, from: &[u8], back: bool) -> Walk {
-        Walk { gaps: gaps.clone(), at, back, from: Some(from.to_vec()), dead: 0 }
+        Walk { gaps: gaps.clone(), at, back, from: Some(from.to_vec()), dead: 0, may_note: true }
     }
 
-    fn note(&self, to: &[u8]) {
-        if let Some(from) = self.from.as_ref().filter(|_| self.dead >= RUN) {
-            if self.back {
-                self.gaps.note(to, from, self.at);
-            } else {
-                self.gaps.note(from, to, self.at);
-            }
+    fn note(&mut self, to: &[u8]) {
+        let Some(from) = self.from.as_deref() else { return };
+        let (lo, hi) = if self.back { (to, from) } else { (from, to) };
+        if self.may_note && lo < hi {
+            self.may_note = self.gaps.note(lo, hi, self.at);
         }
     }
 
@@ -220,25 +237,17 @@ impl Walk {
         // A few deletes can join two long gaps. If we forget them at
         // each jump because we saw fewer than RUN, every later read
         // has to seek all its sources again for each separate gap.
-        let from = self.from.as_deref()?;
-        let to = if self.back {
-            if hi.as_slice() < from {
-                self.gaps.note(&hi, from, self.at);
-            }
-            lo
-        } else {
-            if from < lo.as_slice() {
-                self.gaps.note(from, &lo, self.at);
-            }
-            hi
-        };
+        let (near, to) = if self.back { (hi, lo) } else { (lo, hi) };
+        self.note(&near);
         (self.from, self.dead) = (Some(to.clone()), 0);
         Some(to)
     }
 
     /// The read came to its end: no live row before `end`.
     pub fn end(&mut self, end: &[u8]) {
-        self.note(end);
+        if self.dead >= RUN {
+            self.note(end);
+        }
         (self.from, self.dead) = (None, 0);
     }
 }

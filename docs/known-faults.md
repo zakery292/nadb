@@ -245,6 +245,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Reading the first open jobs grew slower when jobs closed out of order.** Each short run of deletes
   between two long runs could cost a fresh search of every table in the scan. Reads now
   [join those runs](07-storage-engine.md#stretches-without-a-live-row) when they cross them.
+  If a newer write prevents a join, an old scan stops trying to record more runs, saving repeated
+  searches through recent writes under the lock.
 - **A node killed while it wrote a large change could take minutes to start.** It looked for good log records behind the torn one and
   checksummed up to the whole rest at every byte. 95 seconds were seen once. It looks at the length and number of a record first.
 - **ALTER ADD FULLTEXT could silently make a BTREE.** Rebuild those explicitly using `DROP INDEX f, ADD FULLTEXT f(body)` in one ALTER after upgrading all data nodes ([doc 19](19-fulltext.md)).
