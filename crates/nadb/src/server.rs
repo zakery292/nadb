@@ -9,6 +9,8 @@
 //!
 //! Every queue is bounded, so a slow or dead peer cannot grow memory.
 
+mod large;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::net::TcpListener;
@@ -24,7 +26,7 @@ use nadb_core::{Config, Durability, Entry, HardState, Index, Input, Message, Nod
 use crate::tls::Stream;
 use crate::cluster::Member;
 use crate::sysinfo::{Counted, Routed, SENT_PEERS};
-use crate::codec::{decode_frame, Frame, read_frame, write_frame};
+use crate::codec::{read_peer, Frame, read_frame, write_frame};
 use crate::kv;
 use crate::quick::Line;
 use std::collections::{HashMap, HashSet};
@@ -415,12 +417,11 @@ pub fn serve(opts: ServeOpts) -> ! {
     // The clearing of dropped tables: the answer awaited, and when next.
     let mut sweeping: Option<std::sync::mpsc::Receiver<crate::answer::Answer>> = None;
     let mut next_sweep = Instant::now();
-    // Committed entries a follower has yet to apply: applied in 5 ms slices
-    // between other work, not all in the turn they commit in (a full
-    // pipeline of eight prepared batches held a follower's loop for 168 ms
-    // in an 8 M-row load). The Peacekeeper applies at once: its acks go out
-    // in the same turn, and a read after an ack must see the write.
-    let mut apply_q: std::collections::VecDeque<Entry> = std::collections::VecDeque::new();
+    // The committed suffix is already in the log. Keep one private
+    // result at most, and no second queue of entries or decoded batches.
+    let mut worker = large::Worker::new();
+    let mut confirming = large::Confirmations::default();
+    let mut window = large::Window::default();
     let querying = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // Answers decided against the overlay with nothing of their own to write
     // (an error, an INSERT IGNORE that skipped every row): held until the
@@ -473,11 +474,13 @@ pub fn serve(opts: ServeOpts) -> ! {
     // SQL statement. At most one client command can arrive per slice, so
     // even a maximum-sized entry holds at most 32 other proposals.
     let mut draft: Option<(nadb_core::Draft, Box<Running>, u64)> = None;
-    let mut after_draft = std::collections::VecDeque::new();
+    let mut held_proposals = std::collections::VecDeque::new();
     macro_rules! apply_one {
-        ($entry:expr) => {{
+        ($entry:expr, $notes:expr) => {{
             let entry: Entry = $entry;
-            if entry.index > store.applied() {
+            let notes: Option<Batch> = $notes;
+            let installed = notes.is_some();
+            if installed || entry.index > store.applied() {
                 // (Another Peacekeeper: by its rules rows are written now.)
                 if terms.apply(entry.term) {
                     if let Some(c) = catalog.as_mut() {
@@ -489,7 +492,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Some(p) if p.first() == Some(&Batch::TAG) => {
                         // An entry the leader proposed itself: its writes are
                         // at hand in the overlay, not decoded again.
-                        let b = match overlay.take(entry.index, entry.term) {
+                        let b = match notes.or_else(|| overlay.take(entry.index, entry.term)) {
                             Some(b) => b,
                             None => Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e))),
                         };
@@ -515,7 +518,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                             crate::mysql::typed::moved(moved, entry.index);
                             tables_at = entry.index;
                         }
-                        store.write_batch(entry.index, b.changes);
+                        if !installed {
+                            store.write_batch(entry.index, b.changes);
+                        }
                         if accounts {
                             crate::accounts::changed();
                         }
@@ -527,7 +532,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     None => {}
                 }
-                store.set_applied(entry.index);
+                if !installed {
+                    store.set_applied(entry.index);
+                }
+                overlay.applied(entry.index);
                 APPLIED.store(entry.index, Ordering::Release);
             }
         }};
@@ -598,7 +606,10 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         keep.leader_term.store(if node.role() == Role::Leader { node.term() } else { 0 }, Ordering::Relaxed);
         // (A deadline: one of an earlier turn is earlier, never wrong.)
-        let proof = (node.role() == Role::Leader).then(|| node.read_proof(now()));
+        // A newly elected leader cannot serve before its first local
+        // publication in this term. Existing streams retain the ordinary
+        // lease checks on their frozen views.
+        let proof = (node.is_leader() && terms.last == Some(node.term())).then(|| node.read_proof(now()));
         keep.lease_until.store(match proof {
             Some(nadb_core::ReadProof::Lease { until }) => until.saturating_add(start),
             _ => 0,
@@ -626,7 +637,13 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         crate::links::leads(node.leader_hint());
         // Entries left to apply: look for events, but do not sleep.
-        let wait = if draft.is_none() && apply_q.is_empty() { next_tick.saturating_sub(now()) } else { 0 };
+        let behind = large::behind(&node, &store);
+        let pressure = store.backlogged();
+        if !behind && !pressure {
+            window = large::Window::default();
+        }
+        let ready = behind && !worker.busy() && !pressure;
+        let wait = if draft.is_none() && !ready { next_tick.saturating_sub(now()) } else { 0 };
         let paused = matches!(install, Some(Install::Draining { .. } | Install::Committing));
         let ev = if let Some(ev) = (!paused).then(|| released.pop_front()).flatten() {
             Some(ev)
@@ -700,7 +717,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             // A late message of a link that is no longer the peer's: as lost.
             Some(Ev::Peer { from, link, .. }) if links_now.get(&from) != Some(&link) => {}
-            Some(Ev::Peer { from, msg, at, .. }) => {
+            Some(Ev::Peer { from, mut msg, at, .. }) => {
                 heard.insert(from, Instant::now());
                 if matches!(msg, Message::RecoveryProbe { nonce, .. } if nadb_core::still_recovers(nonce)) {
                     crashed.insert(from, Instant::now());
@@ -710,6 +727,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                 if waited >= Duration::from_millis(100) && last_wait_note.elapsed() >= Duration::from_secs(1) {
                     last_wait_note = Instant::now();
                     eprintln!("nadb: a message from node {} waited {} ms for the loop", from, waited.as_millis());
+                }
+                if worker.busy() || pressure || behind {
+                    window.limit(node.applied_index(), &mut msg);
                 }
                 outs = node.step(now(), Input::Receive { from, msg })
             }
@@ -754,6 +774,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::SnapFetched { index, result }) => match result {
                 Ok((at, term)) if node.wants_copy(at, term, store.applied()) => {
                     // (It works in the folder that is to go.)
+                    store.cancel_stage();
                     old_files.stop();
                     install = Some(Install::Draining { index: at, term });
                 }
@@ -878,11 +899,16 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let _ = reply.send(not_leader_json(&node, &client_addr));
                     }
                     // No lease: it waits for a round (below), as a SELECT does.
-                    _ if present && proof == nadb_core::ReadProof::Round => {
+                    _ if present && (proof == nadb_core::ReadProof::Round || behind) => {
                         console_held.push(Held { line, reply, who, came: now(), confirmed: None });
                     }
-                    Cmd::Write { .. } | Cmd::Web(_) | Cmd::Barrier | Cmd::Rebuild { .. } if draft.is_some() => {
-                        after_draft.push_back(Ev::Client { line, reply, who, current });
+                    cmd @ (Cmd::Write { .. } | Cmd::Web(_) | Cmd::Barrier | Cmd::Rebuild { .. })
+                        if draft.is_some() || (node.is_leader() && behind && !matches!(cmd, Cmd::Rebuild { .. })) => {
+                        if held_proposals.len() < 32 {
+                            held_proposals.push_back(Ev::Client { line, reply, who, current });
+                        } else {
+                            let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
+                        }
                     }
                     Cmd::Write { op, level } => {
                         let payload = kv::encode(&op);
@@ -1178,6 +1204,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             if let Some((_, r, _)) = draft.take() {
                 // Nothing was appended. The next leader may reuse the slot.
                 let _ = r.reply.send(not_leader_json(&node, &client_addr));
+                let _ = nadb_store::threads::detached(thread::Builder::new().name("free".into()), move || drop(r));
             }
             for r in searching.drain(..).chain(sql_running.take()) {
                 let _ = r.reply.send(not_leader_json(&node, &client_addr)); // never proposed: safe to retry
@@ -1221,7 +1248,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             } else {
                 draft = Some((bytes, r, req));
             }
-        } else if !store.backlogged() && !node.is_recovering() {
+        } else if !store.backlogged() && !node.is_recovering() && !behind {
             if acked == u64::MAX {
                 acked = node.last_index();
             }
@@ -2491,8 +2518,8 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             }
         }
-        if draft.is_none() && !after_draft.is_empty() {
-            released.append(&mut after_draft);
+        if draft.is_none() && (!node.is_leader() || !behind) && !held_proposals.is_empty() {
+            released.append(&mut held_proposals);
         }
         if let Some(Install::Draining { index, term }) = install {
             if !store.busy() && old_files.ended() {
@@ -2560,10 +2587,14 @@ pub fn serve(opts: ServeOpts) -> ! {
                 went_on = true;
                 crate::waiting::went_on(&opts.dir);
             }
-            crate::accounts::set_in_step(node.kind() == NodeKind::Data && led && (node.is_leader() || apply_q.is_empty()));
+            crate::accounts::set_in_step(node.kind() == NodeKind::Data && led && !large::behind(&node, &store));
         }
+        confirming.release(store.applied(), node.is_leader(), &mut outs);
         for out in outs {
             match out {
+                ack @ Output::Ack { index, level, .. } if level != Durability::Fast && index > store.applied() => {
+                    confirming.hold(index, ack);
+                }
                 Output::Send { to, msg } => {
                     if let Some(tx) = peers.get(&to) {
                         // An empty Append is a heartbeat: the send thread may repeat it.
@@ -2644,36 +2675,27 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                 }
                 Output::Apply { entry } => {
-                    what = "applying log entries";
-                    if node.role() == Role::Leader && apply_q.is_empty() {
-                        apply_one!(entry);
-                    } else {
-                        apply_q.push_back(entry);
+                    if node.is_leader() && entry.index == store.applied() + 1 && !worker.busy() && !large::large(&entry) {
+                        what = "applying log entries";
+                        apply_one!(entry, None);
                     }
-                    overlay.applied(store.applied());
                 }
                 Output::Rollback { to } => {
-                    // Queued entries up to the rollback point are kept; the
-                    // rest are what is being rolled back.
-                    #[allow(unused_assignments)] // the catalog is reset just below anyway
-                    while apply_q.front().is_some_and(|e| e.index <= to) {
-                        let e = apply_q.pop_front().unwrap();
-                        apply_one!(e);
-                    }
-                    apply_q.clear();
+                    // The core has already truncated the tail. Any earlier
+                    // unpublished prefix remains in the log in order.
                     eprintln!("nadb: rolling the state back to index {} (failures beyond the durability guarantee)", to);
                     store.rollback(to).unwrap_or_else(|e| die(&format!("store rollback: {}", e)));
-                    tables_at = to;
-                    terms = crate::rules::Terms::from(node.term_of(to));
+                    tables_at = store.applied();
+                    terms = crate::rules::Terms::from(node.term_of(tables_at));
                     send_disk(&disk_tx, DiskOp::StoreIs(store.durable_number()));
                     overlay.clear();
                     DEFINED.store(0, Ordering::Release);
                     fail_deferred(&mut deferred);
                     catalog = None;
                     forget_catalog(&shared_catalog);
-                    crate::mysql::typed::moved_all(to);
+                    crate::mysql::typed::moved_all(tables_at);
                     crate::accounts::changed();
-                    APPLIED.store(to, Ordering::Release);
+                    APPLIED.store(tables_at, Ordering::Release);
                 }
                 Output::LogBase { index, term } => send_disk(&disk_tx, DiskOp::Base(index, term, store.durable_number())),
                 Output::FetchSnapshot { from, index, .. } => {
@@ -2696,19 +2718,29 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }
             }
         }
-        if !apply_q.is_empty() {
-            // A follower that has just become Peacekeeper applies the lot
-            // before it serves.
-            let all = node.role() == Role::Leader;
+        if let Some((entry, notes)) = worker.finish(&mut store) {
+            what = "publishing a log entry";
+            apply_one!(entry, Some(notes));
+        }
+        if !worker.busy() && large::behind(&node, &store) && !matches!(install, Some(Install::Draining { .. } | Install::Committing)) {
             let t0 = Instant::now();
-            what = "applying log entries";
-            while let Some(e) = apply_q.pop_front() {
-                apply_one!(e);
-                if !all && t0.elapsed() >= Duration::from_millis(5) {
+            // Give peers another turn after 5 ms of small entries. A large
+            // one starts exactly where that prefix ends. Permit a pending
+            // flush to catch up before reserving another active root.
+            while large::behind(&node, &store) && !store.backlogged() {
+                let entry = node.entry(store.applied() + 1).expect("unpublished log entry was compacted").clone();
+                if large::large(&entry) {
+                    what = "starting a private merge";
+                    let batch = overlay.take(entry.index, entry.term);
+                    worker.start(&mut store, entry, batch);
+                    break;
+                }
+                what = "applying log entries";
+                apply_one!(entry, None);
+                if t0.elapsed() >= Duration::from_millis(5) {
                     break;
                 }
             }
-            overlay.applied(store.applied());
         }
         if node.term() != seen_term {
             let quiet: Vec<String> = heard.iter().map(|(id, t)| format!("{}:{}ms", id, t.elapsed().as_millis())).collect();
@@ -3284,17 +3316,7 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSe
         }
         let _unproven = Unproven(new, ev.clone(), from, link);
         loop {
-            let frame = match read_frame(&mut r) {
-                Ok(f) => f,
-                // Said, not a silent reconnect: a frame this node will not
-                // read leaves it behind for as long as it is resent.
-                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    eprintln!("nadb: refusing a message from node {}: {} (over {} MiB); this node stays behind until it is sent smaller", from, e, crate::codec::MAX_PEER_FRAME >> 20);
-                    return;
-                }
-                Err(_) => return,
-            };
-            match decode_frame(frame) {
+            match read_peer(&mut r) {
                 Ok(msg) => {
                     // A higher term ends this node's heartbeat repeats at
                     // once, before the loop has read the message.
@@ -3322,6 +3344,7 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSe
                         let _ = wake.try_send(Ev::Wake);
                     }
                 }
+                Err(e) if e.kind() != std::io::ErrorKind::InvalidData => return,
                 Err(e) => {
                     eprintln!("nadb: dropping connection from node {}: {}", from, e);
                     return;

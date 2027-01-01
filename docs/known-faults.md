@@ -16,6 +16,8 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 
 ## Open: the cluster
 
+- An unrelated write waited **1,238 ms** behind one 49 MB FULLTEXT UPDATE in a three-node trial on two CPUs. The leader kept log order while it prepared and published the changes. Smaller transactions shorten that wait.
+- With three data nodes on two CPUs, the same 49 MB UPDATE can keep a heartbeat in the send queue for 310 ms. Two of three runs changed leaders and returned error 1053 before confirmation. The write may have taken effect.
 - A bulk `DELETE` in a transaction can hold the main loop long enough for an election. Deleting 100,000 indexed rows took a loop turn of up to one second on two CPUs before the next statement ran. Applying the changes at COMMIT took a turn of 162 ms.
 - **A write that makes several 100,000 FULLTEXT entries at once can hold the main loop up to about a second and set off an election** (three of the five
   below, two CPUs shared by three nodes, election 300 ms). Nothing is lost. Tables without a FULLTEXT index are not affected. The entries of one

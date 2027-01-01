@@ -352,6 +352,7 @@ const MAX_QUEUE: usize = 100_000;
 const CLIENT_TIMEOUT: Micros = 500_000;
 
 pub struct Sim {
+    engine: Option<Box<dyn Engine>>,
     /// The highest index a client was told is written for good, or that a
     /// Peacekeeper committed, by the term of the one that said so (to find
     /// a stale read).
@@ -407,7 +408,24 @@ pub struct Sim {
     compact_ppm: u64,
 }
 
+/// Optional driver for testing an actual application with virtual time.
+/// The ordinary checker still sees every log entry and checks every ack.
+/// Starting a batch and making it visible are distinct events when a
+/// follower's engine is slow. A restart or snapshot can intervene.
+pub trait Engine {
+    fn encode(&mut self, value: Vec<u8>) -> Vec<u8>;
+    fn start(&mut self, id: NodeId, entry: &Entry);
+    fn apply(&mut self, id: NodeId, entry: &Entry);
+    fn replace(&mut self, id: NodeId, at: Index);
+    fn ack(&mut self, id: NodeId, at: Index, level: Durability);
+}
+
 impl Sim {
+    pub fn with_engine(mut self, engine: impl Engine + 'static) -> Self {
+        self.engine = Some(Box::new(engine));
+        self
+    }
+
     pub fn new(cfg: SimConfig) -> Self {
         let mut rng = SmallRng::new(cfg.seed);
         let members: Vec<(NodeId, NodeKind)> =
@@ -472,6 +490,7 @@ impl Sim {
             }
         }
         let mut sim = Sim {
+            engine: None,
             cfg,
             core_cfg,
             members,
@@ -901,6 +920,11 @@ impl Sim {
                     // (A Peacekeeper applies all of it before it serves.)
                     let slow = !n.node.as_ref().is_some_and(|x| x.is_leader()) && (now < n.slow_store_until || !n.apply_q.is_empty());
                     let (first, inc) = (n.apply_q.is_empty(), n.inc);
+                    if first {
+                        if let Some(engine) = &mut self.engine {
+                            engine.start(id, &entry);
+                        }
+                    }
                     n.apply_q.push_back(entry);
                     if !slow {
                         self.apply_some(id, usize::MAX);
@@ -911,6 +935,9 @@ impl Sim {
                 Output::Rollback { to } => {
                     self.nodes[id as usize].apply_q.retain(|e| e.index <= to);
                     self.nodes[id as usize].applied.truncate(to as usize);
+                    if let Some(engine) = &mut self.engine {
+                        engine.replace(id, self.nodes[id as usize].applied.len() as Index);
+                    }
                     self.checker.on_rollback(self.now, id, to);
                 }
                 Output::LogBase { index, term } => {
@@ -1051,7 +1078,10 @@ impl Sim {
             return;
         }
         self.clients[c].counter += 1;
-        let payload = format!("c{}-{}", c, self.clients[c].counter).into_bytes();
+        let mut payload = format!("c{}-{}", c, self.clients[c].counter).into_bytes();
+        if let Some(engine) = &mut self.engine {
+            payload = engine.encode(payload);
+        }
         let req = self.next_req;
         self.next_req += 1;
         self.requests.insert(req, payload.clone());
@@ -1067,6 +1097,9 @@ impl Sim {
     }
 
     fn on_ack(&mut self, node: NodeId, req: u64, index: Index, level: Durability, degraded: bool) {
+        if let Some(engine) = &mut self.engine {
+            engine.ack(node, index, level);
+        }
         let payload = self.requests.get(&req).cloned().unwrap_or_default();
         let entry = self.nodes[node as usize].node.as_ref().and_then(|n| n.entry(index)).cloned();
         self.log(|| format!("ack req {} idx {} {:?} degraded={} from {}", req, index, level, degraded, node));
@@ -1208,6 +1241,9 @@ impl Sim {
         n.rejoin_at = group_commit;
         // The engine restarts from its checkpoint (the log base) and replays the log after it.
         n.applied = rec.state;
+        if let Some(engine) = &mut self.engine {
+            engine.replace(id, n.applied.len() as Index);
+        }
         let start = if n.clean { Node::restore_clean } else { Node::restore };
         let mut cfg = Config { election_timeout: n.et, ..self.core_cfg.clone() };
         let lose = std::mem::take(&mut n.lose_next);
@@ -1306,6 +1342,9 @@ impl Sim {
         self.checker.stats.snapshots += 1;
         self.log(|| format!("node {} installs snapshot {} (term {}) from {}", node, index, term, from));
         self.nodes[node as usize].applied = state;
+        if let Some(engine) = &mut self.engine {
+            engine.replace(node, index);
+        }
         self.step(node, Input::SnapshotInstalled { index, term });
     }
 
@@ -1338,6 +1377,9 @@ impl Sim {
         let (at, term, state) = n.copy.take().expect("the copy that is taken over");
         n.disk.set_base((at, term), state.clone(), Vec::new());
         n.applied = state.clone();
+        if let Some(engine) = &mut self.engine {
+            engine.replace(node, at);
+        }
         self.checker.on_install(self.now, node, &state);
         self.checker.stats.snapshots += 1;
         self.log(|| format!("node {node} installs snapshot {at} (term {term})"));
@@ -1355,6 +1397,12 @@ impl Sim {
             }
             if entry.index as usize != have + 1 {
                 self.checker.fail(self.now, format!("node {} applied index {} after {}", id, entry.index, have));
+            }
+            if let Some(engine) = &mut self.engine {
+                engine.apply(id, &entry);
+                if let Some(next) = n.apply_q.front() {
+                    engine.start(id, next);
+                }
             }
             n.applied.push((entry.term, entry.checksum));
             self.checker.on_apply(self.now, id, &entry);

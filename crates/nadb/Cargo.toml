@@ -21,6 +21,7 @@ lz4_flex = { version = "0.11", default-features = false, features = ["safe-encod
 nadb-power = { path = "../nadb-power", optional = true }
 
 [dev-dependencies]
+nadb-sim = { path = "../nadb-sim" }
 nadb-power = { path = "../nadb-power" }
 
 [[bin]]

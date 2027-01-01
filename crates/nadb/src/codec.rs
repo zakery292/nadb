@@ -345,15 +345,72 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Vec<u8>> {
     read_frame_max(r, MAX_PEER_FRAME)
 }
 
-/// As `read_frame`, refusing bodies over `max` bytes.
-pub fn read_frame_max(r: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
+fn frame_len(r: &mut impl Read, max: usize) -> io::Result<usize> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let n = u32::from_le_bytes(len) as usize;
     if n > max {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
     }
-    let mut body = vec![0u8; n];
+    Ok(n)
+}
+
+/// On the peer reader, overlap verification with transfer. For one
+/// large entry, receive straight into the final payload. No prefix or
+/// progress report reaches the core until the entire frame is valid.
+pub fn read_peer(r: &mut impl Read) -> io::Result<Message> {
+    let n = frame_len(r, MAX_PEER_FRAME)?;
+    if n < nadb_core::LARGE_PAYLOAD {
+        let mut buf = vec![0; n];
+        r.read_exact(&mut buf)?;
+        return decode_frame(buf);
+    }
+    // Append through entry count, then the first entry through field length.
+    const HEADER: usize = 1 + 6 * 8 + 4 + 3 * 8 + 1 + 4;
+    let mut header = [0; HEADER];
+    r.read_exact(&mut header)?;
+    let mut d = Dec::new(&header);
+    let tag = d.u8()?;
+    let (term, prev_index, prev_term) = (d.u64()?, d.u64()?, d.u64()?);
+    let (commit, leader_last, durable) = (d.u64()?, d.u64()?, d.u64()?);
+    if tag != 3 || d.u32()? != 1 {
+        let mut buf = vec![0; n];
+        buf[..HEADER].copy_from_slice(&header);
+        r.read_exact(&mut buf[HEADER..])?;
+        return decode_frame(buf);
+    }
+    let (entry_term, index, checksum) = (d.u64()?, d.u64()?, d.u64()?);
+    if d.u8()? != 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad payload flag"));
+    }
+    let bytes = d.u32()? as usize;
+    let trailing = (n - HEADER).checked_sub(bytes).ok_or_else(short)?;
+    if trailing != 0 && trailing != 8 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "trailing bytes"));
+    }
+    let mut digest = nadb_core::EntryDigest::new(entry_term, index);
+    let mut payload = vec![0; bytes];
+    for chunk in payload.chunks_mut(256 << 10) {
+        r.read_exact(chunk)?;
+        digest.add(chunk);
+    }
+    if digest.checksum() != checksum {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "entry checksum mismatch"));
+    }
+    let sent = if trailing == 8 {
+        let mut when = [0; 8];
+        r.read_exact(&mut when)?;
+        Some(u64::from_le_bytes(when))
+    } else {
+        None
+    };
+    let entry = Entry { term: entry_term, index, checksum, payload: Some(std::sync::Arc::new(payload)) };
+    Ok(Message::Append { term, prev_index, prev_term, entries: vec![entry], commit, leader_last, durable, sent })
+}
+
+/// As `read_frame`, refusing bodies over `max` bytes.
+pub fn read_frame_max(r: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
+    let mut body = vec![0u8; frame_len(r, max)?];
     r.read_exact(&mut body)?;
     Ok(body)
 }
@@ -388,6 +445,28 @@ mod tests {
             assert!(decode_frame(wire[4..wire.len() - 1].to_vec()).is_err());
             wire.push(1);
             assert!(decode_frame(wire[4..].to_vec()).is_err());
+        }
+    }
+
+    #[test]
+    fn check_while_receiving_preserves_the_next_frame_and_rejects_corruption() {
+        for sent in [None, Some(71)] {
+            let e = Entry::new(2, 4, vec![7; (3 << 20) + 1]);
+            for entries in [vec![e.clone()], vec![e.clone(), Entry::new(2, 5, vec![9])]] {
+                let msg = Message::Append { term: 3, prev_index: 3, prev_term: 2, entries, commit: 2, leader_last: 5, durable: 1, sent };
+                let mut buf = Vec::new();
+                Frame::new(msg.clone()).write(&mut buf).unwrap();
+                let end = buf.len();
+                let next = Message::Vote { term: 4, granted: true };
+                Frame::new(next.clone()).write(&mut buf).unwrap();
+                let mut stream = &buf[..];
+                assert_eq!(read_peer(&mut stream).unwrap(), msg);
+                assert_eq!(read_peer(&mut stream).unwrap(), next);
+                assert!(stream.is_empty());
+                assert!(read_peer(&mut &buf[..end - 1]).is_err());
+                buf[2 << 20] ^= 1;
+                assert!(read_peer(&mut &buf[..]).is_err());
+            }
         }
     }
 

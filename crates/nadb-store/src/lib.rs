@@ -1462,7 +1462,31 @@ mod scan_tests {
     }
 }
 
+/// One committed version being prepared away from the event loop. No
+/// reader, snapshot or flush can get at its new records. A job can be
+/// finished only once, and the store accepts only its own current ticket.
+pub struct Stage {
+    ticket: Arc<()>,
+    mem: Mem,
+    version: Version,
+}
+
+/// A completely built root. Only Stage::build can produce one.
+pub struct Prepared(Stage);
+
+impl Stage {
+    /// Consume a stream of distinct keys in ascending order. Even a
+    /// partially decoded entry cannot escape if the decoder fails.
+    pub fn build<E>(mut self, feed: impl FnOnce(&mut dyn FnMut(Vec<u8>, Option<Vec<u8>>)) -> Result<(), E>) -> Result<Prepared, E> {
+        let mut merge = mem::Merge::new(&self.mem);
+        feed(&mut |key, val| merge.write(Rec { key, ver: self.version, val }))?;
+        self.mem = merge.finish();
+        Ok(Prepared(self))
+    }
+}
+
 pub struct Store {
+    staging: Option<Arc<()>>,
     dir: PathBuf,
     opts: Options,
     mem: Mem,
@@ -1579,6 +1603,7 @@ impl Store {
             force_flush: false,
             gets: AtomicU64::new(0),
             written: 0,
+            staging: None,
             gaps: Default::default(),
         };
         match read_manifest(&dir.into(), s.opts.order)? {
@@ -1748,6 +1773,7 @@ impl Store {
 
     /// Record a change at `ver` (None = delete). `ver` must be above `applied`.
     pub fn write(&mut self, key: Vec<u8>, ver: Version, val: Option<Vec<u8>>) {
+        assert!(self.staging.is_none(), "write during a private merge");
         assert!(ver > self.applied, "nadb-store: write at {} but already applied {}", ver, self.applied);
         self.written = self.written.max(ver);
         if val.is_some() {
@@ -1761,6 +1787,7 @@ impl Store {
     /// the old records. Overlapping versions still need insert's replacement
     /// rule. Previous views keep both their original root and gap notes.
     pub fn write_batch(&mut self, ver: Version, changes: BTreeMap<Vec<u8>, Option<Vec<u8>>>) {
+        assert!(self.staging.is_none(), "batch during a private merge");
         if changes.len() <= 10_000 || ver <= self.written || self.mem.bytes() / 256 > changes.len() {
             for (key, val) in changes {
                 self.write(key, ver, val);
@@ -1777,8 +1804,44 @@ impl Store {
         self.written = ver;
     }
 
+    /// Hold the active root while the worker builds the next version.
+    /// Completing a previous flush may retire its own immutable root.
+    pub fn stage(&mut self, version: Version) -> Stage {
+        assert!(self.staging.is_none() && version == self.applied + 1 && self.written <= self.applied);
+        let ticket = Arc::new(());
+        self.staging = Some(ticket.clone());
+        Stage { ticket, mem: self.mem.clone(), version }
+    }
+
+    /// Discard any private result when taking over a snapshot. A new
+    /// store cannot accept the old ticket even if it reuses the index.
+    pub fn cancel_stage(&mut self) {
+        self.staging = None;
+    }
+
+    /// Swap the root, gap state and visible version in one exclusive
+    /// operation. The event loop publishes its matching catalog before
+    /// it can answer another request or advertise the new index.
+    pub fn publish(&mut self, Prepared(stage): Prepared) -> bool {
+        if !self.staging.as_ref().is_some_and(|t| Arc::ptr_eq(t, &stage.ticket)) {
+            free(stage);
+            return false;
+        }
+        assert_eq!(stage.version, self.applied + 1);
+        self.staging = None;
+        self.written = stage.version;
+        self.gaps = Default::default();
+        let old = std::mem::replace(&mut self.mem, stage.mem);
+        self.set_applied(stage.version);
+        if old.bytes() >= 1 << 20 {
+            free(old);
+        }
+        true
+    }
+
     /// Everything up to `ver` has been written; may schedule a flush or compaction.
     pub fn set_applied(&mut self, ver: Version) {
+        assert!(self.staging.is_none(), "passed a private merge");
         assert!(ver >= self.applied, "nadb-store: applied moved backwards");
         self.applied = ver;
         self.schedule();
@@ -1811,7 +1874,7 @@ impl Store {
     }
 
     fn schedule(&mut self) {
-        if !self.flushing && self.imm.is_none() && (self.mem.bytes() >= self.opts.mem_limit || (self.force_flush && !self.mem.is_empty())) {
+        if self.staging.is_none() && !self.flushing && self.imm.is_none() && (self.mem.bytes() >= self.opts.mem_limit || (self.force_flush && !self.mem.is_empty())) {
             self.force_flush = false;
             let data = std::mem::take(&mut self.mem);
             self.imm = Some(data.clone());
@@ -2130,6 +2193,9 @@ impl Store {
     /// Forget every version above `to` (doc 02: failures beyond the durability
     /// guarantee). Jobs already running are discarded when they come back.
     pub fn rollback(&mut self, to: Version) -> io::Result<()> {
+        if to <= self.applied {
+            self.cancel_stage();
+        }
         if to >= self.applied {
             return Ok(());
         }
@@ -2219,6 +2285,76 @@ fn install_manifest(dir: &Path, seq: u64, bytes: &[u8], delete: &[(u64, Marker)]
 #[cfg(test)]
 mod gap_tests {
     use super::*;
+    #[test]
+    fn private_merge_is_invisible_to_readers_and_concurrent_flush() {
+        let dir = std::env::temp_dir().join(format!("nadb-private-{}", std::process::id()));
+        let opts = Options { mem_limit: 1, ..Options::default() };
+        let mut st = Store::open(&dir, opts.clone()).unwrap();
+        st.write(vec![1], 1, Some(vec![1]));
+        st.set_applied(1);
+        let flush = st.take_jobs().pop().unwrap().run(&dir);
+        st.write(vec![2], 2, Some(vec![2]));
+        st.set_applied(2);
+        let old = st.view(2).unwrap();
+        let root = st.stage(3).build(|write| {
+            write(vec![1], None);
+            st.finish(flush).unwrap();
+            st.run_jobs_now().unwrap();
+            assert_eq!(st.checkpoint(), 1);
+            assert!(st.take_jobs().is_empty());
+            assert_eq!(st.applied(), 2);
+            assert!(st.view(3).is_err());
+            assert_eq!(st.view(2).unwrap().rows().collect::<Vec<_>>(), old.clone().rows().collect::<Vec<_>>());
+            write(vec![2], Some(vec![3]));
+            write(vec![3], Some(vec![3]));
+            Ok::<_, ()>(())
+        }).unwrap();
+        assert_eq!(st.applied(), 2);
+        assert!(Arc::ptr_eq(&old.gaps, &st.gaps));
+        assert!(st.publish(root));
+        assert_eq!(st.applied(), 3);
+        assert!(!Arc::ptr_eq(&old.gaps, &st.gaps));
+        assert_eq!(old.get(&[1]), Some(vec![1]));
+        assert_eq!(old.get(&[2]), Some(vec![2]));
+        assert_eq!(old.get(&[3]), None);
+        assert!(st.take_jobs_upto(2).is_empty());
+        let expected = vec![(vec![2], vec![3]), (vec![3], vec![3])];
+        assert_eq!(st.view(3).unwrap().rows().collect::<Vec<_>>(), expected);
+        st.run_jobs_now().unwrap();
+        assert_eq!(st.durable_checkpoint(), 3);
+        drop(st);
+        let reopened = Store::open(&dir, opts).unwrap();
+        assert_eq!(reopened.view(3).unwrap().rows().collect::<Vec<_>>(), expected);
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn private_tickets_cannot_survive_rollback_or_a_snapshot_swap() {
+        let dir = std::env::temp_dir().join(format!("nadb-tickets-{}", std::process::id()));
+        let mut st = Store::open(&dir.join("old"), Options::default()).unwrap();
+        let prepare = |st: &mut Store, value| st.stage(2).build(|write| {
+            write(vec![2], Some(vec![value]));
+            Ok::<_, ()>(())
+        }).unwrap();
+        st.set_applied(1);
+        let stale = prepare(&mut st, 1);
+        st.rollback(1).unwrap();
+        let next = prepare(&mut st, 2);
+        assert!(!st.publish(stale));
+        assert_eq!(st.applied(), 1);
+        let mut copy = Store::open(&dir.join("new"), Options::default()).unwrap();
+        copy.load(vec![1], 1, vec![4]);
+        copy.finish_load(1).unwrap();
+        let good = prepare(&mut copy, 3);
+        assert!(!copy.publish(next));
+        assert!(copy.publish(good));
+        assert_eq!(copy.view(2).unwrap().get(&[1]), Some(vec![4]));
+        assert_eq!(copy.view(2).unwrap().get(&[2]), Some(vec![3]));
+        drop((st, copy));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn bulk_merge_replaces_gap_notes_and_keeps_every_version() {
         let dir = std::env::temp_dir().join(format!("nadb-bulk-{}", std::process::id()));

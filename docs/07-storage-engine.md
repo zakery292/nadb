@@ -320,7 +320,8 @@ Before proposing an entry of at least 1 MiB the leader sends a round to its
 peers. A caught-up peer gets a heartbeat before it reads the frame. A peer
 catching up follows the ordinary replication limits. For one large entry
 the sender writes the frame header, the log's shared bytes and any trailing
-timestamp. The receiver checks the checksum and keeps the receive buffer.
+timestamp. The receiver checks the checksum in 256 KiB pieces while
+reading into the final buffer. Only a complete valid frame goes to the loop.
 Both ends use the existing wire format.
 
 For a sorted batch of more than 10,000 distinct keys, the store can merge
@@ -328,4 +329,25 @@ the batch with the active memtable in one pass. The new version goes
 before any old version of the same key. The new chunks share old records,
 and old views retain their own gap notes. For a repeated version or a
 small change beside a large memtable, the store inserts key by key.
-Application still finishes on the event loop before the index advances.
+On a data node, an SQL entry of at least 1 MiB or more than 10,000
+changes takes a separate path once committed. One worker builds a private
+root from the active memtable and the sorted changes. The leader can hand
+over its batch. A follower decodes straight into the merge. The old root
+stays readable. An older flush can finish, but the active root cannot
+freeze until the merge finishes. Smaller entries still apply on the loop.
+
+The loop publishes the root, new gap cache, catalog invalidations and
+applied index together. A rollback past the entry or a snapshot swap
+invalidates its ticket even if the index is reused. A snapshot can go
+only as far as both publication and durability allow. New SQL work waits
+for publication. The leader holds default and instant confirmations until
+then and reports an indeterminate result if it steps down in between.
+Fast keeps its earlier acknowledgement.
+
+Later committed entries stay in the log. While publication or flushing
+holds up a follower, it admits at most another 64 MiB of payload or
+4,096 entries, whichever comes first, until it catches up. This bounds
+the additional suffix. It excludes the current merge, log already held,
+peer buffers, older views and table caches. The follower checks the
+usual prefix and accepts only whole entries. The leader resends the rest.
+A large frame can still delay the next heartbeat on its connection.

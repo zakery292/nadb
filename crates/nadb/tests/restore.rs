@@ -403,3 +403,18 @@ fn times_and_tables_of_others() {
         assert!(n.contains("[[1]]") || n.contains("[[\"1\"]]"), "{}", n);
     });
 }
+
+#[test]
+fn a_large_restore_and_an_index_copy_keep_all_the_rows() {
+    with_node("publication", |run, dir| {
+        let rows = (1..=12_000).map(|i| format!("({i},1)")).collect::<Vec<_>>().join(",");
+        let dump = format!("DROP TABLE IF EXISTS keep;\nCREATE TABLE keep (a INT PRIMARY KEY, b INT);\nINSERT INTO keep VALUES {rows};\n");
+        let (ok, out) = restore(run, dir, dump.as_bytes(), &[]);
+        assert!(ok, "{out}");
+        let sql = |s: &str| run(&["sql", s, "--db", "a"]);
+        let (ok, out) = sql("ALTER TABLE keep ADD INDEX ix (b)");
+        assert!(ok && out.contains("\"ok\":true"), "{out}");
+        let (ok, out) = sql("SELECT CONCAT('kept', COUNT(*), '-', SUM(a)) FROM keep WHERE b=1");
+        assert!(ok && out.contains("kept12000-72006000"), "{out}");
+    });
+}
