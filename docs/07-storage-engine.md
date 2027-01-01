@@ -392,3 +392,5 @@ the additional suffix. It excludes the current merge, log already held,
 peer buffers, older views and table caches. The follower checks the
 usual prefix and accepts only whole entries. The leader resends the rest.
 A large frame can still delay the next heartbeat on its connection.
+Peers with [return heartbeats](16-read-lease.md#heartbeats-during-a-large-transfer)
+can also receive an empty Append on the opposite connection.

@@ -885,7 +885,8 @@ impl Sim {
     fn execute(&mut self, id: NodeId, outs: Vec<Output>) {
         for out in outs {
             match out {
-                Output::Send { to, msg } => self.net_send(id, to, msg),
+                Output::Send { to, msg } => self.net_send(id, to, msg, false),
+                Output::ReturnHeartbeat { to, msg } => self.net_send(id, to, msg, true),
                 Output::SaveHardState(h) => self.nodes[id as usize].disk.hard = h,
                 Output::SavePromise(us) => self.nodes[id as usize].disk.promise = us,
                 Output::AppendLog { entries } => {
@@ -974,7 +975,7 @@ impl Sim {
         }
     }
 
-    fn net_send(&mut self, from: NodeId, to: NodeId, msg: Message) {
+    fn net_send(&mut self, from: NodeId, to: NodeId, msg: Message, returning: bool) {
         let me = &self.nodes[from as usize];
         if matches!(msg, Message::Vote { granted: true, .. }) && self.members[from as usize].1 == NodeKind::Data && me.node.as_ref().is_some_and(|n| n.is_recovering()) {
             self.checker.stats.votes_again += 1;
@@ -982,6 +983,8 @@ impl Sim {
         }
         // (The version before does not say that it reads `led`, and has none.)
         let msg = match msg {
+            Message::AppendResp { term, success: true, received, flushed, rejected, echo } if me.old =>
+                Message::AppendResp { term, success: true, received, flushed, rejected: rejected & !nadb_core::FEATURE_RETURN_HEARTBEAT, echo },
             Message::RecoveryProbe { term, nonce } if me.old && nadb_core::still_recovers(nonce) => Message::RecoveryProbe { term, nonce: nonce & !nadb_core::READS_LED },
             Message::RecoveryResp { term, nonce, recovering, last_index, last_term } if self.nodes[to as usize].old => Message::RecoveryResp { term, nonce: nonce | nadb_core::READS_LED, recovering, last_index, last_term },
             Message::RequestVote { term, last_index, last_term, .. } if me.old => Message::RequestVote { term, last_index, last_term, led: 0 },
@@ -1009,7 +1012,10 @@ impl Sim {
                 let more = if self.rng.chance(700_000) { 0 } else { self.rng.between(0, 20_000) };
                 self.still = Some((l, until.min(self.now + more)));
             }
-            let lat = lat + self.late.get(&(from, to)).copied().unwrap_or(0);
+            // A return heartbeat travels on the opposite connection.
+            // It has its own loss draw and can pass a delayed data frame.
+            let path = if returning { (to, from) } else { (from, to) };
+            let lat = lat + self.late.get(&path).copied().unwrap_or(0);
             self.trace_msg(from, to, &msg, Some(self.now + lat));
             self.schedule(self.now + lat, Event::Deliver { from, to, msg: msg.clone() });
         }
@@ -2070,4 +2076,58 @@ fn a_probe_discarded_after_a_version_change_leaves_the_link() {
     sim.handle(Event::Deliver { from: 0, to: 1, msg });
     assert_eq!(sim.queue.len(), queued, "the old link's probe must not be answered");
     assert_eq!(sim.flying[&(0, 1)], 0);
+}
+
+#[test]
+fn a_return_round_passes_a_stalled_connection_even_after_loss_on_both_paths() {
+    fn until(sim: &mut Sim, end: Micros) {
+        while sim.queue.first_key_value().is_some_and(|((t, _), _)| *t <= end) {
+            let ((at, _), ev) = sim.queue.pop_first().unwrap();
+            sim.now = at;
+            sim.handle(ev);
+        }
+        sim.now = end;
+    }
+
+    for lose_data in [false, true] {
+        let mut sim = Sim::new(SimConfig::new(7, Mode::SingleFault, parse_topology("3d").unwrap()));
+        sim.queue.retain(|_, ev| matches!(ev, Event::Tick { .. }));
+        sim.compact_ppm = 0;
+        until(&mut sim, 1_000_000);
+        let l = sim.current_leader().unwrap();
+        fn current(s: &Sim, l: NodeId) -> &Node { s.nodes[l as usize].node.as_ref().unwrap() }
+        let term = current(&sim, l).term();
+        let at = current(&sim, l).last_index();
+        for id in sim.data_nodes() {
+            if id != l {
+                sim.late.insert((l, id), 700_000);
+            }
+        }
+        let payload = vec![8; 1 << 20];
+        sim.requests.insert(1, payload.clone());
+        sim.drop_ppm = if lose_data { 1_000_000 } else { 0 };
+        sim.step(l, Input::Write { req: 1, payload, level: Durability::Instant });
+        // Lose a whole round including the extra heartbeats.
+        sim.drop_ppm = 1_000_000;
+        let now = sim.now;
+        let outs = sim.nodes[l as usize].node.as_mut().unwrap().round(now);
+        assert!(outs.iter().any(|o| matches!(o, Output::ReturnHeartbeat { .. })));
+        sim.execute(l, outs);
+        sim.drop_ppm = 0;
+        until(&mut sim, 1_600_000);
+        assert_eq!(sim.current_leader(), Some(l));
+        assert_eq!(current(&sim, l).term(), term);
+        assert_eq!(current(&sim, l).commit_index(), at);
+        assert!(current(&sim, l).confirmed(1_400_000));
+        assert!(!sim.confirmed.contains_key(&1));
+        for node in &sim.nodes {
+            assert_eq!(node.applied.len() as u64, at);
+        }
+        sim.late.clear();
+        until(&mut sim, 2_500_000);
+        assert_eq!(sim.current_leader(), Some(l));
+        assert_eq!(current(&sim, l).term(), term);
+        assert!(sim.confirmed.contains_key(&1));
+        assert!(sim.checker.violations.is_empty(), "{:?}", sim.checker.violations);
+    }
 }
