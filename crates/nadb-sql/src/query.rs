@@ -4756,7 +4756,7 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
         };
         let plan = Plan { index: which, ranges: vec![(lo, hi)], score, nulls };
         // As many conditions: the key that holds fewer rows for them.
-        let better = |b: &Plan| score > b.score || score == b.score && score.0 > 0 && !same_rows(t, &plan, b) && part_of(t, &plan, rd).zip(part_of(t, b, rd)).is_some_and(|(x, y)| x < y);
+        let better = |b: &Plan| score > b.score || score == b.score && score.0 > 0 && !within(t, &plan, b) && part_of(t, &plan, rd).zip(part_of(t, b, rd)).is_some_and(|(x, y)| x < y);
         if good && best.as_ref().is_none_or(|(b, _)| better(b)) {
             best = Some((plan, back.unwrap_or(false)));
         }
@@ -4771,7 +4771,7 @@ const ENTRY: f64 = 24.0;
 /// `want` of them are met on the way along another key? (As often there as
 /// anywhere; a doubt is for the way in order.)
 fn sorts_sooner(t: &TableDef, u: &Plan, along: &Plan, want: u64, rd: &dyn Reader) -> bool {
-    let Some(i) = u.index.filter(|_| !same_rows(t, u, along)) else { return false };
+    let Some(i) = u.index.filter(|_| !within(t, u, along)) else { return false };
     let (Some(part), Some(way), Some(all)) = (part_of(t, u, rd), part_of(t, along, rd), rough_all(t, Some(i), rd)) else { return false };
     let entries = all as f64 / ENTRY;
     let found = (part * entries).max(1.0);
@@ -4779,17 +4779,24 @@ fn sorts_sooner(t: &TableDef, u: &Plan, along: &Plan, want: u64, rd: &dyn Reader
     walked > 2.0 * found && finds_few(t, u, rd)
 }
 
-/// Do both plans look for the same conditions, so that they find the same rows?
-/// Then what the store says of their keys, in whole blocks, differs by chance.
-fn same_rows(t: &TableDef, p: &Plan, q: &Plan) -> bool {
-    let by = |p: &Plan| -> Option<Vec<usize>> {
-        let parts = p.index.map_or(&t.pk[..], |i| &t.indexes[i].parts[..]);
+/// Does `q` look for all that `p` looks for, in no more pieces? Then `p` finds
+/// every row that `q` finds, and where the store says less of its key, in whole
+/// blocks, that is chance. (The rows themselves can be read for less than an
+/// index that finds fewer: they count only when both look for the same.)
+fn within(t: &TableDef, p: &Plan, q: &Plan) -> bool {
+    let by = |p: &Plan| -> Option<(Vec<usize>, Option<usize>)> {
+        // (The primary key ends every entry of an index.)
+        let own = p.index.map_or(&[][..], |i| &t.indexes[i].parts[..]);
+        let parts: Vec<&Part> = own.iter().chain(t.pk.iter().filter(|k| own.iter().all(|x| x.col != k.col))).collect();
         let used = parts.get(..p.score.0 + usize::from(p.score.1))?;
-        let mut cols: Vec<usize> = used.iter().map(|x| x.prefix.is_none().then_some(x.col)).collect::<Option<_>>()?;
-        cols[..p.score.0].sort_unstable();
-        Some(cols)
+        if used.iter().any(|x| x.prefix.is_some()) { return None; }
+        let (eq, range) = used.split_at(p.score.0);
+        Some((eq.iter().map(|x| x.col).collect(), range.first().map(|x| x.col)))
     };
-    p.score.0 == q.score.0 && p.score.1 == q.score.1 && by(p).is_some_and(|c| !c.is_empty() && by(q) == Some(c))
+    let (Some((a, x)), Some((b, y))) = (by(p), by(q)) else { return false };
+    let all = a.iter().all(|c| b.contains(c)) && x.is_none_or(|c| y == Some(c) || b.contains(&c));
+    let same = a.len() == b.len() && x == y;
+    (!a.is_empty() || x.is_some()) && all && (same || p.index.is_some() && q.ranges.len() <= p.ranges.len())
 }
 
 fn rough_all(t: &TableDef, index: Option<usize>, rd: &dyn Reader) -> Option<u64> {
@@ -5123,7 +5130,7 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
     let Some(old_cost) = cost(&old) else { return Some(old) };
     let mut winner = (old_cost, old.clone());
     for p in choices {
-        if p.index == old.index || same_rows(t, &p, &old) { continue; }
+        if p.index == old.index || within(t, &p, &old) || within(t, &p, &winner.1) { continue; }
         let Some(c) = cost(&p) else { return Some(old) };
         if c < winner.0 { winner = (c, p); }
     }
@@ -13383,6 +13390,7 @@ mod tests {
     #[test]
     fn of_keys_that_find_the_same_rows_the_one_in_order() {
         /// A block begins at every 70th record: of one value there are one or two.
+        /// Counts the records read, and one for each look.
         struct Blocks<'a>(&'a Mem, std::cell::Cell<usize>);
         impl Reader for Blocks<'_> {
             fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
@@ -13391,12 +13399,12 @@ mod tests {
             }
             fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
                 let rows = self.0.scan(s, e, limit);
-                self.1.set(self.1.get() + rows.len());
+                self.1.set(self.1.get() + 1 + rows.len());
                 rows
             }
             fn scan_rev(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
                 let rows = self.0.scan_rev(s, e, limit);
-                self.1.set(self.1.get() + rows.len());
+                self.1.set(self.1.get() + 1 + rows.len());
                 rows
             }
             fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
@@ -13424,6 +13432,29 @@ mod tests {
                     assert!(!first || c.1.get() <= 12, "{keys}: {sql}: {} records read", c.1.get());
                 }
             }
+        }
+        // Of keys that serve fewer of the conditions too, none wins by chance.
+        for (keys, sql, most) in [
+            ("KEY ac (a, c), KEY abd (a, b, d)", "SELECT MAX(d) FROM k WHERE a = {} AND b = 0", 20), ("KEY abd (a, b, d), KEY ac (a, c)", "SELECT d FROM k WHERE a = {} AND b = 0 ORDER BY d DESC LIMIT 1", 20),
+            ("KEY ad (a, d), KEY a1 (a)", "SELECT MAX(d) FROM k WHERE a = {} AND d < 2900", 20), ("KEY a1 (a), KEY ad (a, d)", "SELECT MAX(d) FROM k WHERE a = {} AND d < 2900", 20),
+            ("KEY ac (a, c), KEY a1 (a)", "SELECT id FROM k WHERE a = {} AND id > 500 ORDER BY id LIMIT 2", 20), ("KEY a1 (a), KEY ac (a, c)", "SELECT id FROM k WHERE a = {} AND id > 500 ORDER BY id LIMIT 2", 20),
+            // But one that is read in one piece, not in hundreds, can.
+            ("KEY ca (c, a), KEY a1 (a)", "SELECT id FROM k WHERE a = {} AND c IN (MANY)", 400),
+        ] {
+            let db = Mem::default();
+            run(&db, &format!("CREATE TABLE k (id INT PRIMARY KEY, a INT, b INT, c INT, d INT, {keys})")).unwrap();
+            let rows: Vec<String> = (1..=3000).map(|i| format!("({i}, {}, {}, {}, {})", i % 31, i / 31 % 2, i * 7 % 1000, i * 11 % 3001)).collect();
+            run(&db, &format!("INSERT INTO k VALUES {}", rows.join(", "))).unwrap();
+            let cat = Catalog::load(&db).unwrap();
+            let many = (0..600).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+            let worst = (0..31).map(|a| {
+                let Stmt::Select(sel) = crate::parse_script(&sql.replace("{}", &a.to_string()).replace("MANY", &many)).unwrap().remove(0).stmt else { panic!() };
+                let c = Blocks(&db, 0.into());
+                select(&sel, &cat, &c, &mut Ctx::default(), &sess()).unwrap();
+                c.1.get()
+            }).collect::<Vec<_>>();
+            let good = |n: &usize| *n <= most;
+            assert!(if sql.contains("MANY") { worst.iter().any(good) } else { worst.iter().all(good) }, "{keys}: {sql}: records read {worst:?}");
         }
     }
 
