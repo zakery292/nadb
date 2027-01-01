@@ -50,6 +50,32 @@ Two other trials of `1a10b62e` with six and twelve writers ended when
 the kernel killed the leader for lack of memory. See [the subsequent
 snapshot and log replay tests](16-read-lease.md#replaying-the-log-after-a-large-copy).
 
+### Short reads: more of them, and a later slowest 1 %
+
+Since 0.1.6 a short read can run on the
+[thread of its own connection](10-mysql-protocol.md#who-runs-a-select).
+100 connections on four CPUs, a cache of 512 MiB that held everything, one
+node. Statements each second, the median of three rounds:
+
+| Load | Before (`6fea7fb2`) | With it (`93855f02`) | MySQL 9.7.4 |
+|---|---:|---:|---:|
+| One row by its key | 75,000 | 162,706 | 292,355 |
+| A join of few rows | 51,228 | 82,645 | 220,406 |
+| A range of 50 rows | 19,398 | 33,190 | 143,710 |
+| Reads with 10 % updates | 41,953 | 64,784 | 90,880 |
+
+The price is in the mixed load. The slowest 1 % took longer than this, in ms
+(median of three rounds, run by themselves):
+
+| Mixed load | Before (`6fea7fb2`) | With it (`66c401c0`) | MySQL 9.7.4 |
+|---|---:|---:|---:|
+| Reads, nothing else on the CPUs | 4.6 | 12.2 | 1.1 |
+| Writes, nothing else on the CPUs | 4.4 | 6.0 | 39.8 |
+| Reads, other programs take 90 % of the CPUs | 69 | 99 | 21 |
+| Writes, other programs take 90 % of the CPUs | 70 | 169 | 90 |
+
+The single rounds of the last row were 91 to 212 ms, and 58 to 80 ms before.
+
 ### Planned hand-over
 
 In the [50-connection trial](16-read-lease.md#continuous-writes-after-the-repair)

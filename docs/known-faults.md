@@ -312,6 +312,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Make no FULLTEXT index while nodes of 0.1.5 and 0.1.6 run together.** While a node of 0.1.5 leads, `ALTER TABLE ... ADD FULLTEXT INDEX` is taken, also through a node of 0.1.6, and makes
   an ordinary index without a word; `MATCH` then says 1191. What to do with such an index: `ALTER TABLE t DROP INDEX f, ADD FULLTEXT f(body)` once all nodes are on 0.1.6 ([docs/19](19-fulltext.md)).
   While a node of 0.1.6 leads it is refused, and the error names the node that is waited for.
+- **While a node of 0.1.5 leads, prepared SELECTs of programs with the C client library fail as in 0.1.5 alone** (2014, or an error 0), through a node of 0.1.6 too: the
+  leader answers the prepare. It ends when a node of 0.1.6 leads. Until then send statements as text.
 - **Before you put a node back from 0.1.6 to an older version, drop all FULLTEXT indexes.** A node that cannot read them ends as soon as it should lead.
 - `nadb hand-over` works once **all** nodes, the witness too, run 0.1.6. During the upgrade it is refused and the lead goes over by an election.
 - Create a database before naming it at login or in `USE`. A missing name
