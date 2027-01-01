@@ -616,3 +616,31 @@ fn legacy_database_grants_are_inferred_once_and_do_not_resurrect_a_drop() {
         assert_eq!(db.q("SELECT COUNT(*) FROM nadb_system.grants WHERE db='bill'"), "1");
     }
 }
+
+#[test]
+fn beside_an_older_node_databases_are_as_in_0_1_5() {
+    let mut db = Db::new();
+    db.ok("CREATE DATABASE before_it CHARACTER SET latin1");
+    db.s.databases_kept = Some(false);
+    let was = db.data();
+    for sql in ["CREATE DATABASE f", "CREATE DATABASE f CHARACTER SET nothing", "CREATE DATABASE before_it", "CREATE DATABASE IF NOT EXISTS f"] {
+        assert_eq!(db.ok(sql).affected, 1, "{sql}");
+    }
+    assert_eq!((db.ok("DROP DATABASE f").affected, db.ok("DROP DATABASE IF EXISTS f").affected), (0, 0));
+    assert!(db.err("ALTER DATABASE before_it CHARACTER SET utf8mb4").contains("ALTER DATABASE is not supported yet"));
+    assert_eq!(db.data(), was, "nothing is written");
+    // A name is there by its tables, and goes with them.
+    db.ok("CREATE TABLE f.t (a INT)");
+    assert!(db.cat().database_exists("f"));
+    db.ok("DROP TABLE f.t");
+    assert!(!db.cat().database_exists("f"));
+    db.ok("CREATE TABLE f.t (a INT)");
+    assert_eq!(db.ok("DROP DATABASE f").affected, 1);
+    // What was kept before goes for good.
+    db.ok("DROP DATABASE before_it");
+    assert!(!db.cat().database_exists("before_it"));
+    db.s.databases_kept = Some(true);
+    db.ok("CREATE TABLE f.t (a INT)");
+    db.ok("DROP TABLE f.t");
+    assert!(db.cat().database_exists("f"), "from now on the name stays");
+}

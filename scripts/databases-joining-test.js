@@ -1,6 +1,6 @@
 // node scripts/databases-joining-test.js NEW OLD [first port] [restores]
-// An old data node that is joining: no database is made from its first answer
-// on, and a restore that has begun ends whole on it too. Private cluster, two
+// An old data node that is joining: from its first answer on databases are as
+// in 0.1.5, and a restore that has begun ends whole on it too. Private cluster, two
 // data nodes and a witness, in a directory of its own.
 'use strict';
 const assert = require('node:assert/strict');
@@ -50,7 +50,18 @@ async function startAll(bin) {
   await until(() => ask(1 - l, 'SELECT 1'));
   return l;
 }
-const gated = e => e.errno === 1235 && e.message.includes('every data node');
+// As in 0.1.5: nothing is refused, and no name is kept.
+async function plain(i, name) {
+  const c = await mysql.createConnection({ host: '127.0.0.1', port: port + 6 + i, user: 'root', rowsAsArray: true });
+  try {
+    assert.equal((await c.query('CREATE DATABASE ' + name))[0].warningStatus, 1, name);
+    assert.match((await c.query('SHOW WARNINGS'))[0][0][2], /kept once it has a table/);
+    await c.query('USE ' + name);
+    assert(!(await names(i)).includes(name), name);
+    await assert.rejects(c.query(`ALTER DATABASE ${name} CHARACTER SET latin1`), e => e.errno === 1235);
+    assert.equal((await c.query('DROP DATABASE nothing'))[0].affectedRows, 0);
+  } finally { await c.end(); }
+}
 const names = async i => (await ask(i, 'SHOW DATABASES')).flat();
 
 async function joining() {
@@ -71,21 +82,33 @@ async function joining() {
   await once(slow, 'listening');
   boot(other, old, port + 9);
   await until(() => ask(other, 'SELECT 1'));
-  await assert.rejects(ask(l, 'CREATE DATABASE early'), gated);
-  await assert.rejects(ask(l, 'DROP DATABASE one'), gated);
+  await plain(l, 'early');
+  await ask(l, 'CREATE TABLE early.t (id INT PRIMARY KEY)');
+  await ask(other, 'CREATE DATABASE second');
+  await ask(other, 'CREATE TABLE second.t (id INT PRIMARY KEY)');
+  await ask(l, 'DROP TABLE second.t');
+  assert(!(await names(l)).includes('second'));
+  await ask(l, 'DROP DATABASE one');
   await stop(other);
-  await assert.rejects(ask(l, 'CREATE DATABASE early'), gated);
+  await plain(l, 'third');
   await stop(l);
   boot(l, current);
   await until(() => ask(l, 'SELECT 1'));
-  await assert.rejects(ask(l, 'CREATE DATABASE early'), gated);
+  await plain(l, 'third');
   late.forEach(s => s.destroy());
   slow.close();
   console.log('ok    an old node is old from its first answer on, also when it is away again');
   boot(other, current);
-  await until(() => ask(l, 'CREATE DATABASE late'));
-  await until(async () => (await names(other)).includes('late') || undefined);
-  assert(!(await names(l)).includes('early'));
+  await until(() => ask(other, 'SELECT 1'));
+  assert.equal((await ask(l, 'CREATE DATABASE late')).warningStatus, 0);
+  for (const i of [l, other]) {
+    await until(async () => (await names(i)).includes('late') || undefined);
+    await ask(i, 'USE early');
+    assert.deepEqual((await names(i)).filter(n => ['one', 'second', 'third'].includes(n)), []);
+    await assert.rejects(ask(i, 'USE third'), e => e.errno === 1049);
+  }
+  await ask(l, 'CREATE TABLE third.t (id INT PRIMARY KEY)');
+  await ask(other, 'USE third');
   console.log('ok    the new version there: at once again');
   await stop(other);
   await stop(l);
@@ -122,7 +145,6 @@ async function restoring() {
     store = 'r' + n + '-';
     l = await startAll(current);
     const away = 1 - l;
-    await until(() => fs.existsSync(path.join(dir, store + l, 'databases-known')) && / ?\d/.test(fs.readFileSync(path.join(dir, store + l, 'databases-known'), 'utf8').split('\n')[1]) || undefined);
     await stop(away);
     const run = () => {
       const p = spawn(current, ['backup', 'restore', file], { env: env(), stdio: ['ignore', 'pipe', 'pipe'] });
@@ -143,7 +165,7 @@ async function restoring() {
     }
     if (p.exitCode === null) await once(p, 'exit');
     if (n % 2) assert.equal(p.exitCode, 0, p.said);
-    else assert(p.exitCode === 0 || /not empty/.test(p.said), p.said);
+    else assert(p.exitCode === 0 || /not empty/.test(p.said), p.said); // (it had ended just before)
     const want = [[100, 100 * 800000 + 190]].map(String);
     for (const i of [l, away]) assert.deepEqual((await until(() => ask(i, sum))).map(String), want, 'node ' + i);
     assert((await names(l)).includes('bare'));

@@ -264,11 +264,9 @@ know of no program that sends one, other databases differ more, and to match MyS
   Check the names once after upgrading, especially if grants were changed
   during a downgrade.
 
-- Upgrade every data node before changing databases. A 0.1.4 or 0.1.5
-  Peacekeeper ignores [empty names and database defaults](10-mysql-protocol.md#databases),
-  including ENCRYPTION. Old MySQL ports can accept CREATE DATABASE locally
-  without storing it. Changes made while downgraded can leave old defaults
+- During an upgrade [databases behave as in 0.1.5](10-mysql-protocol.md#databases): a name without a table is not kept, and a data node that has never been heard counts as old. Changes made while downgraded can leave old defaults
   or names that reappear on upgrade.
+- A restore of a backup with triggers or FULLTEXT indexes stops if an older data node joins meanwhile. Upgrade that node and run the same command again.
 
 - **Since 0.1.4 new database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.
   Existing databases work as in 0.1.3 and share table names with the database before the dot, so `` `m.n`.`t` `` and `` `m`.`n.t` `` name the same table.

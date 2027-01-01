@@ -131,19 +131,23 @@ names. New grants and grants retained by DROP do not create databases.
 Dropping or renaming the last object keeps the name. As in earlier versions, creating a table in a missing schema
 can implicitly create that schema. Create databases explicitly for portability.
 
-Upgrade all data nodes before using database DDL. A new MySQL port checks
-the destination before forwarding a change. A new Peacekeeper checks
-feature bit 59 before changing an explicit database or restoring its record.
-A data node that has shown support to this Peacekeeper may go offline.
-On reconnection it must show support again. An unknown node still blocks
-these changes. Dropping a database inferred from tables on a new Peacekeeper
-needs no new feature. During an upgrade a repeated `CREATE DATABASE IF NOT
-EXISTS` can succeed on a new port with an older Peacekeeper when the database
-already exists and no change is needed.
-Versions 0.1.4 and 0.1.5 ignore the record, including any encryption default.
-They can read ordinary tables with their inherited character sets. Avoid
-schema changes while running an older version. Empty names and defaults
-reappear after upgrading again if the records are intact.
+While an upgrade is under way databases behave as in 0.1.5. This holds as
+long as a data node runs an older version or has not said yet what it has.
+`CREATE DATABASE` succeeds with a warning (1105) and stores nothing: the name
+is there once it has a table, and goes with its last one. `ALTER DATABASE`
+gives 1235, `DROP DATABASE` of an unknown name succeeds, and login and `USE`
+refuse no name. Names, defaults and checks begin when every data node has
+them. A name created before that and still without a table is unknown then:
+run `CREATE DATABASE` again.
+
+The Peacekeeper asks each data node at every such statement. One that is away
+counts by what it said last, which every data node keeps in the file
+`databases-known`, also across a restart. One that was never heard, or that
+was older when last heard, counts as old.
+Versions 0.1.4 and 0.1.5 ignore the records, including any encryption default.
+They can read ordinary tables with their inherited character sets. After a
+downgrade, empty names and defaults reappear on the next upgrade.
+A restore copies the records to an older node too, which keeps them unread.
 
 ## Transactions
 

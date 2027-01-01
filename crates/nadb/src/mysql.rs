@@ -1511,12 +1511,6 @@ fn still(acl: &nadb_sql::acl::Acl, open: bool, me: &nadb_sql::acl::Who, born: &s
     crate::hosts::still(acl, me, Some(born), ip).map_err(|e| (1045, e))
 }
 
-pub(crate) fn existing_database(name: &str) -> String {
-    let mut w = Warned::default();
-    w.add(Level::Note, 1007, format!("Can't create database '{}'; database exists", name));
-    format!(r#"{{"ok":true,"affected":1,"index":null{}}}"#, crate::warnings::json(&w))
-}
-
 /// What a connection may do, by `acl`.
 fn access(acl: &nadb_sql::acl::Acl, open: bool, me: &nadb_sql::acl::Who, roles: &str) -> Arc<nadb_sql::acl::Access> {
     if open {
@@ -2913,28 +2907,14 @@ impl Conn {
             if let Some(co) = parse_json(&ans).and_then(|j| j.get("database_collation")?.str().map(String::from)) {
                 return Ok(co);
             }
-            // A pre-0.1.6 leader checked the grant only. As for LOAD DATA,
-            // bind the local catalog to a read barrier from the leader.
-            let cat = self.legacy_catalog()?;
-            if !cat.database_exists(db) {
-                return Err((1049, format!("Unknown database '{}'", db)));
-            }
-            return Ok(cat.database(db).collation);
+            // (A Peacekeeper of up to 0.1.5 keeps no names: none is refused.)
+            return Ok(nadb_sql::catalog::Database::default().collation);
         }
         // A timeout or a leader change is not evidence that the name exists.
         let j = parse_json(&ans);
         let code = j.as_ref().and_then(|j| j.get("code")).map_or(1105, |c| c.u64() as u16);
         let msg = j.as_ref().and_then(|j| j.get("detail")).and_then(|d| d.str()).unwrap_or("Cannot check the database now, try again");
         Err((code, msg.to_string()))
-    }
-
-    fn legacy_catalog(&mut self) -> Result<Arc<nadb_sql::catalog::Catalog>, (u16, String)> {
-        let at = self.tables_at().map_err(|(code, _, msg)| (code, msg))?;
-        let (_, home) = crate::direct::HOME.get().ok_or_else(|| (1205, typed::BEHIND.to_string()))?;
-        crate::server::DEFINED.fetch_max(at, Ordering::AcqRel);
-        let (_, cat) = home.catalog().filter(|(g, c)| home.applied() >= at && home.still(*g) && c.unfinished.is_none())
-            .ok_or_else(|| (1205, typed::BEHIND.to_string()))?;
-        Ok(cat)
     }
 
     /// Accounts, roles and grants as they are (in the open transaction, if
@@ -3848,6 +3828,14 @@ impl Conn {
             self.err(1059, "42000", &format!("Identifier name '{}' is too long", name));
             return false;
         }
+        // (Here too: a Peacekeeper of up to 0.1.5 does not look.)
+        if let Ok(Some(st @ (Stmt::CreateDatabase { .. } | Stmt::AlterDatabase { .. } | Stmt::DropDatabase { .. }))) = &parsed {
+            let may = || crate::direct::HOME.get().and_then(|h| h.1.catalog()).is_none_or(|c| nadb_sql::access::check(st, &c.1, &c.1.acl, &self.session(), &self.my_access(&c.1.acl)).is_ok());
+            if let Some(d) = nadb_sql::guard::statement(st, &self.session()).filter(|_| may()) {
+                self.err(d.code, state_of(d.code), &d.text);
+                return false;
+            }
+        }
         // (Prepared while no database was chosen: it never takes a later one.)
         // An unnamed ALTER DATABASE must never target the internal
         // fallback database that a connection without a selection uses.
@@ -4149,29 +4137,13 @@ impl Conn {
         self.sql.stream = false;
         self.sql.typed_at = None;
         self.sql.who.clear();
-        // The old leader has received no DDL. Only a no-op is safe on
-        // the new port, after a read barrier and the usual CREATE check.
-        if let Ok(Some(st @ Stmt::CreateDatabase { name, if_not_exists: true, options })) = &parsed {
-            if crate::field(&ans, "old_database_ddl") == Some("true") && !self.call.acting() && self.token_now().is_none()
-                && nadb_sql::catalog::Database::default().changed(options).is_ok()
-            {
-                let cat = match self.legacy_catalog() {
-                    Ok(cat) => cat,
-                    Err((code, why)) => { self.err(code, state_of(code), &why); return false; }
-                };
-                if let Err((code, why)) = self.still(&cat.acl) {
-                    self.err(code, state_of(code), &why);
-                    return false;
-                }
-                let may = nadb_sql::access::check(st, &cat, &cat.acl, &self.session(), &self.my_access(&cat.acl));
-                if let Err(d) = may.and_then(|()| nadb_sql::guard::statement(st, &self.session()).map_or(Ok(()), Err)) {
-                    self.err(d.code, state_of(d.code), &d.text);
-                    return false;
-                }
-                if cat.databases.contains_key(name) {
-                    ans = existing_database(name);
-                }
+        // (A Peacekeeper of up to 0.1.5 passes it over.)
+        if let (Ok(Some(Stmt::CreateDatabase { name, .. })), Some("CREATE")) = (&parsed, crate::field(&ans, "ignored")) {
+            let mut w = Warned::default();
+            if crate::direct::HOME.get().and_then(|h| h.1.catalog()).is_none_or(|c| !c.1.database_exists(name)) {
+                w.add(Level::Warning, 1105, nadb_sql::ddl::not_kept(name));
             }
+            ans = format!(r#"{{"ok":true,"affected":1,"index":null{}}}"#, crate::warnings::json(&w));
         }
         if ans.starts_with("{\"ok\":false") && crate::field(&ans, "error") == Some(crate::server::MOVED) {
             // (Nothing ran, nothing is answered yet: `typed_again`.)

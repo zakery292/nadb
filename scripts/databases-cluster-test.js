@@ -60,29 +60,29 @@ async function startAll(bin) {
   await until(() => ask(1 - l, 'SELECT 1'));
   return l;
 }
-const gated = e => e.errno === 1235 && e.message.includes('every data node');
+const gated = e => e.errno === 1235 && e.message.includes('ALTER DATABASE');
 async function run() {
   let l = await startAll(old);
   await ask(l, 'CREATE TABLE legacy.t (id INT PRIMARY KEY)');
   await ask(l, 'INSERT INTO legacy.t VALUES (7)');
-  // An old SQL server will silently acknowledge CREATE. Even after
-  // forwarding, our client must refuse it on the actual link it uses.
+  // While a node is old, databases are as up to 0.1.5, by either port.
   await stop(1 - l);
   boot(1 - l, current);
   await until(() => ask(1 - l, 'SELECT 1'));
-  await assert.rejects(ask(1 - l, '/* upgrade */ CREATE SCHEMA missing'), gated);
-  await assert.rejects(ask(1 - l, 'DROP DATABASE legacy'), gated);
-  await assert.rejects(ask(1 - l, 'USE missing'), e => e.errno === 1049);
+  const made = await ask(1 - l, 'CREATE SCHEMA missing');
+  assert.deepEqual([made.affectedRows, made.warningStatus], [1, 1]);
+  assert.equal((await ask(1 - l, 'DROP DATABASE missing')).affectedRows, 0);
+  await ask(1 - l, 'USE missing');
   await ask(1 - l, 'USE legacy');
   const existing = await ask(1 - l, 'CREATE DATABASE IF NOT EXISTS legacy');
   assert.equal(existing.affectedRows, 1);
-  assert.equal(existing.warningStatus, 1);
-  assert.equal(JSON.parse(cli("sql", "CREATE DATABASE IF NOT EXISTS legacy")).affected, 1);
-  assert.equal(JSON.parse(cli("sql", "CREATE DATABASE IF NOT EXISTS missing")).code, 1235);
-  await assert.rejects(ask(1 - l, 'CREATE DATABASE IF NOT EXISTS missing'), gated);
+  assert.equal(existing.warningStatus, 0);
+  assert.equal(JSON.parse(cli("sql", "CREATE DATABASE IF NOT EXISTS legacy")).ok, true);
+  assert.equal(JSON.parse(cli("sql", "CREATE DATABASE IF NOT EXISTS missing")).ok, true);
+  assert.equal((await ask(1 - l, 'CREATE DATABASE IF NOT EXISTS missing')).warningStatus, 1);
   console.log('a repeated CREATE works through the new port on the old leader');
   assert.deepEqual(await ask(l, 'SELECT * FROM legacy.t'), [[7]]);
-  console.log('new follower refused schema changes on the old leader');
+  console.log('a new follower passes them to the old leader as 0.1.5 does');
   await stopAll();
   l = await startAll(current);
   assert.deepEqual(await ask(l, "SHOW DATABASES LIKE 'legacy'"), [['legacy']]);
@@ -141,11 +141,12 @@ async function run() {
   await stop(1 - l);
   boot(1 - l, old);
   await until(() => ask(1 - l, 'SELECT * FROM useddb.t'));
-  await assert.rejects(ask(l, 'CREATE DATABASE blocked'), gated);
+  assert.equal((await ask(l, 'CREATE DATABASE blocked')).warningStatus, 1);
+  assert.deepEqual(await ask(l, "SHOW DATABASES LIKE 'blocked'"), []);
   assert.equal((await ask(l, 'DROP DATABASE implicit')).affectedRows, 1);
-  await assert.rejects(ask(l, 'USE implicit'), e => e.errno === 1049);
+  await ask(l, 'USE implicit');
   await assert.rejects(ask(l, 'ALTER DATABASE emptydb CHARACTER SET ascii'), gated);
-  await assert.rejects(ask(l, 'DROP DATABASE emptydb'), gated);
+  assert.equal((await ask(l, 'DROP DATABASE nothing')).affectedRows, 0);
   await check(l);
   await stopAll();
   l = await startAll(old);
@@ -155,7 +156,7 @@ async function run() {
   await stopAll();
   l = await startAll(current);
   await check(l);
-  console.log('mixed cluster refused DDL, old release read table, upgrade recovered empty name');
+  console.log('mixed cluster: DDL as in 0.1.5, old release read table, upgrade recovered empty name');
 
   await stopAll();
   store = 'restored';
@@ -163,16 +164,15 @@ async function run() {
   await stop(1 - l);
   boot(1 - l, old);
   await until(() => ask(1 - l, 'SELECT 1'));
-  assert.throws(() => cli('backup', 'restore', file), /every data node/);
+  cli('backup', 'restore', file);
   assert.deepEqual(await ask(l, 'SELECT 1'), [[1]]);
   await stop(1 - l);
   boot(1 - l, current);
   await until(() => ask(1 - l, 'SELECT 1'));
-  await until(() => cli('backup', 'restore', file));
   await check(0);
   await check(1);
   assert.deepEqual(await ask(0, "SHOW DATABASES LIKE 'legacy'"), [['legacy']]);
-  console.log('mixed restore refused before mark, backup restored on both nodes');
+  console.log('backup restored beside an old node, whole on both');
   await stopAll();
   store = 'grants';
   l = await startAll(old);

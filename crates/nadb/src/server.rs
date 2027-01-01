@@ -1722,7 +1722,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let may = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             opts.check(&stmt, &cat, &now_cat.acl, gen, &db)?;
                             if let Stmt::Use(name) = &stmt {
-                                if !now_cat.database_exists(name) {
+                                // (As up to 0.1.5 unless all of them keep names.)
+                                if !now_cat.database_exists(name) && crate::voters::all() {
                                     return Err(Denied { code: 1049, text: format!("Unknown database '{}'", name) });
                                 }
                             }
@@ -1963,6 +1964,22 @@ pub fn serve(opts: ServeOpts) -> ! {
                             leave(&node, now(), &mut proving, reply, no);
                             continue;
                         }
+                    }
+                    // As many data nodes as there are say first whether they
+                    // keep databases: on a thread, then its turn comes again.
+                    let named = matches!(stmt, Stmt::CreateDatabase { .. } | Stmt::AlterDatabase { .. } | Stmt::DropDatabase { .. });
+                    // (The last table of a database leaves its name.)
+                    let leaves = !stmt.of_temporary() && matches!(stmt, Stmt::DropTable { .. } | Stmt::DropView { .. } | Stmt::RenameTable(_)) && !nadb_sql::ddl::databases_kept();
+                    if (named || leaves) && opts.tx.is_none() && opts.voters.is_none_or(|v| v.0.elapsed() > Duration::from_secs(5)) {
+                        let (ev, to) = (ask_tx.clone(), reply.clone());
+                        let began = crate::limits::thread("voters", SMALL_STACK, move || {
+                            let voters = Some((Instant::now(), crate::voters::all()));
+                            let _ = ev.send(Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, tx: SqlOpts { voters, ..opts } });
+                        });
+                        if began.is_err() {
+                            let _ = to.send("{\"ok\":false,\"error\":\"busy\"}".into());
+                        }
+                        continue;
                     }
                     // (Not BEGIN and COMMIT: the connection counts on them.)
                     if opts.stop.load(Ordering::Relaxed) && matches!(stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) {
@@ -2561,21 +2578,6 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     // Check at proposal, after the worker has prepared the
                     // actual row values. Replicas never evaluate ordinary DML.
-                    // (The other data nodes are asked on a thread, then it runs again.)
-                    Ok(true) if nadb_sql::ddl::needs_databases(&r.stmt, cat) && r.opts.voters.is_none_or(|v| v.0.elapsed() > Duration::from_secs(5)) => {
-                        let (ev, reply) = (ask_tx.clone(), r.reply.clone());
-                        let began = crate::limits::thread("voters", SMALL_STACK, move || {
-                            let voters = Some((Instant::now(), crate::voters::all()));
-                            let _ = ev.send(Ev::Sql { db: r.db, text: r.text, stmt: Ok(Some(r.stmt)), prep: None, reply: r.reply, tx: SqlOpts { voters, ..r.opts } });
-                        });
-                        if began.is_err() {
-                            let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
-                        }
-                    }
-                    Ok(true) if nadb_sql::ddl::needs_databases(&r.stmt, cat) && !r.opts.voters.is_some_and(|v| v.1) => {
-                        let text = "Cannot change or restore databases until every data node has shown support for database defaults";
-                        answer(&r.reply, denied(&Denied { code: 1235, text: text.into() }), &mut deferred, &mut proving);
-                    }
                     Ok(true) if r.opts.stores_functions && !node.lacking(nadb_core::FEATURE_SQL_FUNCTIONS).is_empty() => {
                         let text = "Cannot store expressions using COMPRESS or VALIDATE_PASSWORD_STRENGTH until every data node is up and supports them";
                         answer(&r.reply, denied(&Denied { code: 1235, text: text.into() }), &mut deferred, &mut proving);
@@ -4670,7 +4672,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"version\":\"{}\",\"kind\":\"{}\",\"role\":\"{}\",\"start\":{},\"term\":{},\"database_ddl\":true,\"databases\":\"{databases}\",\"retained_files\":{retained_files},\"retained_bytes\":{retained_bytes},\"answer_bytes\":{answer_bytes},\"select_streams\":{select_streams},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"memory\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{},\"short_rows\":\"{}\",\"steps\":{}}}",
+        "{{\"ok\":true,\"node\":{},\"version\":\"{}\",\"kind\":\"{}\",\"role\":\"{}\",\"start\":{},\"term\":{},\"databases\":\"{databases}\",\"retained_files\":{retained_files},\"retained_bytes\":{retained_bytes},\"answer_bytes\":{answer_bytes},\"select_streams\":{select_streams},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"memory\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{},\"short_rows\":\"{}\",\"steps\":{}}}",
         n.id(),
         // (For the order of an upgrade; 0.1.2 and before do not say it.)
         env!("CARGO_PKG_VERSION"),
@@ -5375,7 +5377,7 @@ fn detects_sql_functions() {
 /// in) and `nofk` (SET FOREIGN_KEY_CHECKS = 0 on that connection).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SqlOpts {
-    /// Whether every data node keeps databases, and when they were asked.
+    /// When the other data nodes were asked and whether all keep databases.
     voters: Option<(Instant, bool)>,
     needs_functions: bool,
     stores_functions: bool,
@@ -5665,7 +5667,7 @@ impl SqlOpts {
         let anew = if self.acts.is_some() { (false, false) } else { who.anew };
         // (`via`: from a MySQL port, whose connections have a number.)
         let untold = self.port && who.connection_id == 0;
-        Session { database: db.to_string(), no_fk_checks: self.nofk, anew, untold, calls: self.calls, ..who }
+        Session { database: db.to_string(), no_fk_checks: self.nofk, anew, untold, calls: self.calls, databases_kept: self.voters.map(|v| v.1), ..who }
     }
 }
 

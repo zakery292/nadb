@@ -14,31 +14,6 @@ pub(crate) fn system_db(name: &str) -> bool {
     SYSTEM_DBS.contains(&name) || crate::infoschema::is_info_schema(name)
 }
 
-/// Does this command require a server that knows explicit schemas?
-/// The SQL client also runs raw text, including dumps with leading comments.
-pub fn database_ddl(text: &str) -> bool {
-    if !matches!(text.trim_start().as_bytes().first().map(u8::to_ascii_uppercase), Some(b'C' | b'D' | b'A' | b'/' | b'-' | b'#')) {
-        return false;
-    }
-    let mut tokens = Vec::new();
-    let _ = crate::lexer::lex(text, 2, &mut tokens);
-    matches!(tokens.as_slice(), [crate::lexer::Token { tok: Tok::Word(a), .. }, crate::lexer::Token { tok: Tok::Word(b), .. }]
-        if ["CREATE", "DROP", "ALTER"].iter().any(|v| a.eq_ignore_ascii_case(v)) && (b.eq_ignore_ascii_case("DATABASE") || b.eq_ignore_ascii_case("SCHEMA")))
-}
-
-/// A restore is checked before its unfinished mark and not after it: once
-/// begun it can end, on an older node too, which copies the records unread.
-pub fn needs_databases(stmt: &crate::ast::Stmt, cat: &Catalog) -> bool {
-    use crate::ast::Stmt;
-    match stmt {
-        Stmt::CreateDatabase { .. } | Stmt::AlterDatabase { .. } => true,
-        // Removing ordinary tables and views needs no database defaults.
-        Stmt::DropDatabase { name, .. } => cat.databases.get(name).is_some_and(Option::is_some),
-        Stmt::Load(l) if matches!(l.step, crate::load::Step::BeginDatabases { .. }) => true,
-        _ => false,
-    }
-}
-
 fn encryption(value: &str) -> Result<bool, String> {
     match value {
         "Y" | "y" => Ok(true),
@@ -334,6 +309,32 @@ pub fn rename(pairs: &[(String, String)], cat: &Catalog, s: &Session) -> Result<
     Ok((batch, Outcome::default()))
 }
 
+/// Do all data nodes keep databases by name and defaults? As long as one is
+/// old, or has not said it, they are as up to 0.1.5: a name is there by its
+/// tables, no name is refused and nothing is written that an old one does not
+/// know. (A server sets it, voters.rs.)
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn databases_kept() -> bool {
+    KEPT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The same for one statement, for which they were just asked.
+pub(crate) fn kept_for(s: &Session) -> bool {
+    s.databases_kept.unwrap_or_else(databases_kept)
+}
+
+pub fn keep_databases(all: bool) {
+    KEPT.store(all, std::sync::atomic::Ordering::Release);
+}
+
+/// The answer to CREATE DATABASE meanwhile.
+pub fn not_kept(name: &str) -> String {
+    format!("Database '{name}' is kept once it has a table: a node of an older version is in the cluster, or one has not been heard yet")
+}
+
+pub const NO_ALTER: &str = "ALTER DATABASE is not supported yet by nadb while a node of an older version is in the cluster, or one has not been heard yet. Write the character set and collation on each table.";
+
 /// Drop the database and its objects together. Refuse if another
 /// database has a foreign key into it.
 pub fn drop_database(name: &str, cat: &Catalog, s: &Session) -> Result<(Batch, Outcome), String> {
@@ -343,7 +344,9 @@ pub fn drop_database(name: &str, cat: &Catalog, s: &Session) -> Result<(Batch, O
     let pre = format!("{}.", name);
     let names: Vec<String> = cat.tables.keys().filter(|n| n.starts_with(&pre)).cloned().collect();
     let mut batch = Batch::default();
-    cat.acl.keep_legacy_names(&mut batch);
+    if kept_for(s) {
+        cat.acl.keep_legacy_names(&mut batch);
+    }
     batch.del(database_key(name));
     for n in &names {
         let t = &cat.tables[n];

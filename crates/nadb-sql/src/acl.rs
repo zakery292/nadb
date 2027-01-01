@@ -120,6 +120,8 @@ pub struct Acl {
     // Stores from before explicit databases kept the names of some
     // otherwise empty databases only in their grants.
     pub(crate) legacy_names: Option<BTreeSet<String>>,
+    /// The mark is at 2: grants name no database any more.
+    pub(crate) names_fixed: bool,
     made: Mutex<HashMap<(Who, Option<String>), Arc<Access>>>,
 }
 
@@ -340,6 +342,7 @@ impl Acl {
             }
         })?;
         acl.web = web;
+        acl.names_fixed = rd.get(&mark_key()).as_deref() == Some(&[2]);
         if rd.get(&mark_key()).as_deref() == Some(&[1]) {
             let names = acl.accounts.values().flat_map(|a| {
                 a.grants.iter().map(|g| &g.0).chain(a.columns.iter().map(|c| &c.db))
@@ -666,8 +669,11 @@ pub fn mark(batch: &mut crate::exec::Batch, acl: &Acl) {
         batch.changes.range(start..end).next().is_some()
     });
     if touched {
-        acl.keep_legacy_names(batch);
-        batch.put(mark_key(), vec![2]);
+        let kept = crate::ddl::databases_kept();
+        if kept {
+            acl.keep_legacy_names(batch);
+        }
+        batch.put(mark_key(), vec![if acl.names_fixed || kept { 2 } else { 1 }]);
     }
 }
 

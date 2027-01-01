@@ -1,6 +1,6 @@
 //! Which of the other data nodes keep databases by name and defaults
 //! (FEATURE_DATABASES). A statement that makes such a record asks each of
-//! them at that moment. One that cannot be reached counts by what it said
+//! them at that moment; while one has it not, databases are as in 0.1.5. One that cannot be reached counts by what it said
 //! last over its last link, as long as the cluster has the same members; that
 //! is kept in a file of this node, so that it holds after a restart too. One
 //! that is there and does not say it, or is just joining, does not have it.
@@ -71,8 +71,15 @@ impl Voters {
                 s.1 = now.then_some(link);
             }
         }
+        self.tell();
         self.keep().unwrap_or_else(|e| crate::link::say(FILE, &format!("cannot write {}: {e}", self.file.display())));
         now || !up && self.known(m.id)
+    }
+
+    fn tell(&self) {
+        if HERE.get().is_some_and(|h| std::ptr::eq(h, self)) {
+            nadb_sql::ddl::keep_databases(self.others.iter().all(|m| self.known(m.id)));
+        }
     }
 
     fn says(&self, id: NodeId, status: &str) -> bool {
@@ -99,6 +106,7 @@ impl Voters {
 /// Asks who has not said it yet, as soon as there is a link and every second.
 pub fn watch(me: NodeId, members: &[Member], dir: &Path) {
     let v = HERE.get_or_init(|| Voters::new(me, members, dir));
+    v.tell();
     if members.iter().any(|m| m.id == me && m.kind == NodeKind::Data) && !v.others.is_empty() {
         crate::server::kept("voters", crate::server::SMALL_STACK, move || loop {
             let _ = v.asker.set(std::thread::current());
@@ -114,6 +122,7 @@ pub fn joins(id: NodeId) {
     if let Some(s) = v.said.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&id) {
         s.0 += 1;
     }
+    v.tell();
     v.asker.get().inspect(|t| t.unpark());
 }
 

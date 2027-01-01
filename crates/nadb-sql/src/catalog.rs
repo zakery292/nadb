@@ -919,8 +919,8 @@ impl Catalog {
 
     /// Materialize an inferred database in the same batch that removes
     /// (or renames) a possibly last object. Never overwrite explicit defaults.
-    pub(crate) fn track_databases(&self, batch: &mut crate::exec::Batch, stmt: &Stmt) {
-        if matches!(stmt, Stmt::DropDatabase { .. } | Stmt::Load(_)) {
+    pub(crate) fn track_databases(&self, batch: &mut crate::exec::Batch, stmt: &Stmt, s: &crate::exec::Session) {
+        if matches!(stmt, Stmt::DropDatabase { .. } | Stmt::Load(_)) || !crate::ddl::kept_for(s) {
             return;
         }
         for prefix in [catalog_table_key(""), crate::views::view_key("")] {

@@ -243,6 +243,9 @@ pub struct Outcome {
 
 #[derive(Clone, Debug, Default)]
 pub struct Session {
+    /// Whether all data nodes keep databases, if they were asked for this
+    /// statement (ddl::databases_kept).
+    pub databases_kept: Option<bool>,
     /// Database that unqualified table names belong to.
     pub database: String,
     /// For a table-free SELECT or SHOW answered on the connection itself.
@@ -538,7 +541,7 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
     }
     let (mut batch, out) = execute_made(stmt, sql, cat, rd, ctx, s)?;
     if stmt.is_ddl() {
-        cat.track_databases(&mut batch, stmt);
+        cat.track_databases(&mut batch, stmt, s);
     }
     Ok((batch, out))
 }
@@ -648,18 +651,22 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
             if !if_not_exists && name == "mysql" {
                 return Err("Access to system schema 'mysql' is rejected.".into());
             }
-            let defaults = Database::default().changed(options)?;
             if name.contains('.') {
                 return Err("database names containing a dot are not supported".into());
             }
-            if cat.database_exists(name) {
+            if !crate::ddl::kept_for(s) {
+                if !cat.database_exists(name) {
+                    ctx.more.warn(1105, crate::ddl::not_kept(name));
+                }
+            } else if cat.database_exists(name) {
+                Database::default().changed(options)?;
                 let msg = format!("Can't create database '{}'; database exists", name);
                 if !if_not_exists {
                     return Err(msg);
                 }
                 ctx.more.note(1007, msg);
             } else {
-                batch.put(database_key(name), defaults.encode());
+                batch.put(database_key(name), Database::default().changed(options)?.encode());
             }
             Outcome { affected: 1, ..Default::default() }
         }
@@ -667,6 +674,9 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
             let name = name.as_deref().unwrap_or(&s.database);
             if crate::ddl::system_db(name) || name.contains('.') {
                 return Err(format!("Access denied for user to database '{}'", name));
+            }
+            if !crate::ddl::kept_for(s) {
+                return Err(crate::ddl::NO_ALTER.into());
             }
             if !cat.database_exists(name) {
                 return Err(format!("Database '{}' doesn't exist", name));
@@ -678,6 +688,9 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::DropDatabase { name, if_exists } => {
             if cat.database_exists(name) {
                 return crate::ddl::drop_database(name, cat, s);
+            }
+            if !crate::ddl::kept_for(s) {
+                return Ok((batch, Outcome::default()));
             }
             let msg = format!("Can't drop database '{}'; database doesn't exist", name);
             if !if_exists {
