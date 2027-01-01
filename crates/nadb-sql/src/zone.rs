@@ -658,6 +658,12 @@ impl Reader for Local<'_> {
             Some(_) => self.rd.rd().rough(&self.of.bound(start), &self.of.bound(end)),
         }
     }
+    fn inside(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        match self.of.table(start) {
+            None => self.rd.rd().inside(start, end),
+            Some(_) => self.rd.rd().inside(&self.of.bound(start), &self.of.bound(end)),
+        }
+    }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.rd.rd().count(&self.of.bound(start), &self.of.bound(end))
     }
@@ -898,6 +904,9 @@ impl Reader for Over<'_> {
     }
     fn rough(&self, start: &[u8], end: &[u8]) -> Option<u64> {
         self.rd.rough(start, end)
+    }
+    fn inside(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        self.rd.inside(start, end)
     }
 }
 

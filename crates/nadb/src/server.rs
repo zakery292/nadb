@@ -4345,6 +4345,9 @@ impl Reader for ViewReader {
     fn about(&self, start: &[u8], end: &[u8]) -> Option<u64> {
         Some(self.0.about(start, end))
     }
+    fn inside(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        Some(self.0.inside(start, end))
+    }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.0.count_range(start, end)
     }
@@ -5816,6 +5819,9 @@ impl Reader for OwnBase<'_> {
     fn rough(&self, start: &[u8], end: &[u8]) -> Option<u64> {
         self.tx().rough(start, end)
     }
+    fn inside(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        self.tx().inside(start, end)
+    }
 }
 
 impl Reader for TxReader<'_> {
@@ -5917,6 +5923,9 @@ impl Reader for TxReader<'_> {
 
     fn rough(&self, start: &[u8], end: &[u8]) -> Option<u64> {
         self.base.rough(start, end)
+    }
+    fn inside(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        self.base.inside(start, end)
     }
 
     fn visit_until(&self, start: &[u8], end: &[u8], until: Instant, f: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> Option<Vec<u8>> {

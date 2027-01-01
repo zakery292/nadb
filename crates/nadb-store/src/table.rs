@@ -790,8 +790,13 @@ impl Table {
     /// About how many bytes of the file are in [start, end): whole blocks.
     /// (Not records: a block holds a few rows or hundreds of index entries.)
     pub(super) fn about(&self, start: &[u8], end: &[u8]) -> u64 {
+        self.about_less(start, end, 0)
+    }
+
+    /// `about`, less so many blocks.
+    pub(super) fn about_less(&self, start: &[u8], end: &[u8], less: usize) -> u64 {
         let at = |key: &[u8]| self.index.partition_point(|e| e.key.as_slice() < key);
-        let blocks = at(end).saturating_sub(at(start)) as u64;
+        let blocks = at(end).saturating_sub(at(start) + less) as u64;
         (blocks as u128 * self.size as u128 / self.index.len().max(1) as u128) as u64
     }
 

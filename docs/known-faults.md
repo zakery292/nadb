@@ -258,8 +258,10 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **`column <=> value` in a WHERE or ON read the whole table, even the primary key.** The answers were right, but an UPDATE with such a condition beside
   others read every row, and locked it. Now it reads the keys that `=` reads, also several parts of one, either way round, in a row
   `(a, b) <=> (1, 2)` and in a join; with a NULL, the entries that hold one ([doc 08](08-sql-and-restore.md)). In older versions write `=` where the
-  value is known not to be NULL. Still read whole: `IS NULL` with no other key, and a
-  joined table for the rows before it whose value is NULL.
+  value is known not to be NULL. Still read whole: a joined table for the rows
+  before it whose value is NULL.
+- **`column IS NULL` was never looked up in an index.** With no other condition that has a key it read the whole table. It reads the entries with a NULL
+  now, also as an arm of an OR, unless they are more than about a twelfth of the index ([doc 08](08-sql-and-restore.md)).
 - **With two keys to choose from, `ORDER BY ... LIMIT` took the one defined first**, even if nearly every row has that value (`a = 77 AND f = 0 ORDER BY id LIMIT
   5` with `KEY(f)` before `KEY(a)`): it takes the one that finds fewer rows. And a joined table with such a condition of its own (`y.a = x.b AND y.f = 0`)
   was read whole even for a few rows before it.
@@ -353,7 +355,7 @@ Version 0.1.3 and older have these faults, unless it says otherwise.
   pairs, and `at < x OR (at = x AND id < y)` with `ORDER BY at DESC LIMIT 20`. The answers were right, but the time grew with the
   table: two ranges of the primary key took 2.6 seconds in 1.6 million rows, and an `UPDATE` locked every row. Now each arm is
   read by its key ([doc 08](08-sql-and-restore.md)). In 0.1.0 and 0.1.1 write `IN` where it says the same, or one query for each
-  arm, put together with `UNION`. Still read whole: an arm without a key, or with `IS NULL`, `<>` or a function of the column.
+  arm, put together with `UNION`. Still read whole: an arm without a key, or with `<>` or a function of the column (and `IS NULL`, until the version after 0.1.4).
   [or-keys.js](../compat/or-keys.js) compares random conditions with the same table without keys and with MySQL.
 
 ## Fixed in 0.1.1

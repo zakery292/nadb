@@ -90,7 +90,8 @@ fn which_keys_serve_an_or() {
     is("id BETWEEN 1 AND 9 OR id BETWEEN 5 AND 20", "PRIMARY1");
     is("a = 1 OR a = NULL OR 1 = 0", "ka1");
     is("a = 1 OR (c = 1 AND (b = 2 OR s = 'b'))", "ka1 kb1 ks1");
-    for w in ["a = 1 OR c = 2", "a = 1 OR 1 = 1", "a = 1 OR b IS NULL", "a = 1 OR b <> 2", "a = 1 OR RAND() < 0.5", "a = 1 OR a + 0 = 2", "a = 1 XOR b = 1", "NOT (a = 1 OR b = 1)"] {
+    is("a = 1 OR b IS NULL", "ka1 kb1");
+    for w in ["a = 1 OR c = 2", "a = 1 OR 1 = 1", "a = 1 OR c IS NULL", "a = 1 OR b IS NOT NULL", "a = 1 OR b <> 2", "a = 1 OR RAND() < 0.5", "a = 1 OR a + 0 = 2", "a = 1 XOR b = 1", "NOT (a = 1 OR b = 1)"] {
         assert_eq!(keys(w), None, "{w}");
     }
 }
