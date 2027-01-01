@@ -66,6 +66,21 @@ async function main() {
         tables.push({table, composite, value, numeric});
       }
     }
+    // The transaction tracks the rows a SELECT reads. EXPLAIN itself is
+    // a SHOW and must still describe the SELECT in this transaction.
+    const plan = 'EXPLAIN FORMAT=TRADITIONAL SELECT SUM(k) FROM ' + tables[0].table +
+      ' FORCE INDEX (probe) WHERE k BETWEEN -10 AND 10';
+    const covered = async () => (await query(a, plan)).some(row => /Using index(?:;|$)/.test(row[11]));
+    const ordinary = await covered();
+    await query(a, "SET SESSION transaction_isolation='SERIALIZABLE'");
+    await query(a, 'BEGIN');
+    try {
+      if (await covered()) throw Error('SERIALIZABLE read advertised as covered');
+    } finally {
+      await query(a, 'ROLLBACK');
+      await query(a, "SET SESSION transaction_isolation='REPEATABLE-READ'");
+    }
+    if (await covered() !== ordinary) throw Error('plan did not recover after ROLLBACK');
     function canonical(rows, ordered) {
       const values = rows.map(row => JSON.stringify(row.map(x =>
         x == null ? null : Buffer.isBuffer(x) ? 'bytes:' + x.toString('hex') : String(x))));

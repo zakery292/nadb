@@ -1865,7 +1865,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &stmt {
                             Stmt::Select(sel) if out.is_some() => nadb_sql::query::stream::select_to(sel, &cat, &rd, &mut ctx, &session, out.as_mut().unwrap()),
                             Stmt::Select(sel) => nadb_sql::query::select_limited(sel, &cat, &rd, &mut ctx, &session),
-                            Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &rd, &mut ctx, &session),
+                            Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => {
+                                // Plan with the same reader restrictions as a SELECT.
+                                // No planner lookup belongs in the COMMIT read set.
+                                let scratch = std::cell::RefCell::default();
+                                let plan = TxReader { log: logged.then_some(&scratch), ..rd };
+                                nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &plan, &mut ctx, &session)
+                            }
                             Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(sh) => nadb_sql::query::show_with_context(sh, &cat, &rd, &session, &mut ctx).map(|mut r| {
                                 // (A list that MySQL SELECTs: sql_select_limit cuts it too.)
