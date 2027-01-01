@@ -163,7 +163,7 @@ If you get something worse than what we say, please tell us: [README](../README.
 
 ## What none of these tests shows
 
-- **That there are no faults.** The [client answer tests](mutants/answer-20261231.md) cover up to six events in a model with one proposed write. Longer histories and the network can expose other faults.
+- **That there are no faults.** The [client answer tests](mutants/answer-20261231.md) cover all permitted orders of up to six events with one proposed write. Separate tests interleave two writes. Longer histories and the network can expose other faults.
 - **A real power cut.** They kill programs and compute from recorded files what a cut can leave. Nobody has pulled the plug, nor cut the power of a virtual machine.
 - **Wrong clocks and slow networks between real servers.** The simulator has them; Jepsen's runs do not.
 - **Nodes on separate machines, over months.** All of this runs on one machine, for minutes or hours.
