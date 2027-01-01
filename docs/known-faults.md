@@ -89,10 +89,11 @@ know of no program that sends one, other databases differ more, and to match MyS
   `IF(g = 1, ?, i)` a decimal sent as text can give the right values with a DOUBLE column type instead of DECIMAL(30).
   In a kept `TIMEDIFF(c, ?)`, with a TIME column, sending a datetime and then a time can give a
   difference where MySQL gives NULL. A text parameter in a nested CASE can also take the wrong WHEN arm.
-- **Turning one type into another can store a wrong value.** Of 45,570 such writes and `ALTER`s in strict mode, every
-  type into every type, 719 stored something else than MySQL, and 3,681 were refused. Without strict mode: 2,130 and
-  9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
-  into their own type were equal in 310 of 312. All numbers: [compat/receipts/matrix.md](../compat/receipts/matrix.md).
+- **Turning one type into another can still be refused, and without strict mode store another value.** Of 45864 `UPDATE`s, `INSERT ... SELECT`s and
+  `ALTER`s in strict mode, every type into every type, 12 stored something else than MySQL (719 before 1 January 2027; five of them are right since that count, the smallest `DOUBLE`s into a
+  `DOUBLE(10,3)` are most of the others) and 695 were refused that MySQL takes (3,681). Without strict mode 238 (2,106) and 6,255 (9,765): most of the refused are
+  `ALTER`s, which nadb does as in strict mode, and most of the others texts that are no date and time into a `DATETIME`. A value from `(SELECT ...)` in
+  place of a column is still converted without its type: an `ENUM` or a `TIME` is refused there. All numbers: [compat/receipts/matrix.md](../compat/receipts/matrix.md).
 - **Through a node that has lost its leader, a prepared statement answers late and with the wrong error.** After 3 seconds it says 1205, `this node does
   not have the last change to a table yet`, though the reason is that nobody leads. Nothing was done; send it again. Other statements say it rightly, with 1053.
 - **While tables are created, altered or dropped without a pause, a prepared statement can be refused with error 1205.**

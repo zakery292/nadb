@@ -150,7 +150,7 @@ pub(crate) fn given(v: Value, from: &Origin, to: &Kind, way: Way, today: &str) -
         (Value::UInt(y), Kind::Year) if as_shown => Value::Text(format!("{:04}", y)),
         (Value::UInt(n), Kind::Bit { bits }) if is_long(to) => bytes(n.to_be_bytes()[8 - (*bits as usize).div_ceil(8)..].to_vec(), to),
         (Value::Float(f), Kind::Float { single, .. }) if as_shown => Value::Text(float_text(f, *single, from.shown)),
-        (v @ (Value::Int(_) | Value::Dec(..) | Value::Big(_)), Kind::Int { .. } | Kind::Dec { .. }) if altered && members => Value::Text(v.to_text().unwrap_or_default()),
+        (v @ (Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Big(_)), Kind::Int { .. } | Kind::Dec { .. }) if altered && members => Value::Text(v.to_text().unwrap_or_default()),
         // (All its 64 bits, whatever they stand for.)
         (Value::Int(n), Kind::Int { .. }) if matches!(to, Kind::Bit { bits: 64 }) => Value::UInt(n as u64),
         (Value::Float(f), Kind::Float { .. }) if altered && matches!(to, Kind::Year) => Value::Float(f.round_ties_even()),
@@ -391,6 +391,10 @@ mod tests {
             d.ok(sql);
             assert_eq!(d.q("SELECT HEX(bl) FROM o"), "0031", "{sql}");
         }
+        d.ok("CREATE TABLE w (id INT PRIMARY KEY, u INT UNSIGNED)");
+        d.ok("INSERT INTO w VALUES (1, 12)");
+        d.ok("ALTER TABLE w MODIFY u SET('b','a','12','x')");
+        assert_eq!(d.q("SELECT u FROM w"), "12");
         assert_eq!(d.err("ALTER TABLE s MODIFY j INT"), "Incorrect integer value: '\"12\"' for column 'j' at row 1");
         d.ok("UPDATE s SET j = '\"2024-02-29\"'");
         assert_eq!(d.err("UPDATE o, s SET o.dt = s.j"), "Incorrect datetime value: '2024-02-29' for column 'dt' at row 1");
