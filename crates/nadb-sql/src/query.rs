@@ -9283,7 +9283,10 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                             charge.take(part_charge);
                             out_rows = rows;
                         }
-                        None if calm_read && calm && !(early && want.is_some()) && order::join(&sources, &filter, sel.limit.is_some(), rd, ctx, &mut |row| emit(row, early, &mut c2)) => {}
+                        None if calm_read && calm && !(early && want.is_some()) => {
+                            drop(part_charge);
+                            order::join(&sources, &filter, sel.limit.is_some(), true, rd, ctx, &mut |row| emit(row, early, &mut c2))?;
+                        }
                         None => {
                             drop(part_charge);
                             join_rows(&sources, &filter, sel.limit.is_some(), rd, ctx, &mut |row| emit(Some(row), early, &mut c2))?;
@@ -9353,15 +9356,17 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                         walk(e, &mut |x| ok &= !matches!(x, Expr::Col(q, _) if q.as_deref() != Some("\u{1}agg")) || group_exprs.contains(x));
                         ok || group_exprs.contains(e)
                     });
-                    if !(calm_read && group_exprs.iter().chain(&aggs).all(join::pure) && order::join(&sources, &filter, sel.limit.is_some() || !steady, rd, ctx, &mut |row| match row {
+                    if calm_read && group_exprs.iter().chain(&aggs).all(join::pure) {
+                        order::join(&sources, &filter, sel.limit.is_some(), steady, rd, ctx, &mut |row| match row {
                         Some(row) => groups.feed(&how, &sources, row, 0, &mut c2, &part_charge).map(|()| true),
                         None => {
                             groups = Groups::default();
                             part_charge.sub(part_charge.0.load(Ordering::Acquire));
                             Ok(true)
                         }
-                    })) {
-                    join_rows(&sources, &filter, sel.limit.is_some(), rd, ctx, &mut |row| groups.feed(&how, &sources, row, 0, &mut c2, &charge).map(|()| true))?;
+                        })?;
+                    } else {
+                        join_rows(&sources, &filter, sel.limit.is_some(), rd, ctx, &mut |row| groups.feed(&how, &sources, row, 0, &mut c2, &charge).map(|()| true))?;
                     }
                 }
             }

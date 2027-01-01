@@ -138,8 +138,8 @@ the written order if that is more; rows found in memory count too. Subqueries in
 asked last. With a `LIMIT` the rows are put back in the written order. This
 is for a `SELECT` whose reads need not be recorded: not in a `SERIALIZABLE`
 transaction, nor in one that has written, and not in `INSERT ... SELECT`.
-A join that reads no more than 200 rows is done in the written order before
-any of this is worked out. A join in a subquery runs for each row outside. After each look for another
+Every join starts in the written order, and none of this is worked out before
+it has read 5,000 rows. A join in a subquery runs for each row outside. After each look for another
 order that was in vain, it goes twice as many runs without one.
 
 `(a.x = b.x AND a.y = 1) OR (a.x = b.x AND b.z = 2)` is joined by
