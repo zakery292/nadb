@@ -673,7 +673,7 @@ Peacekeeper:
 At most 16 reads run at once, on whatever threads, as before. A try that did
 not fit is run again from the start as in 3. A statement like it (the same but
 for its numbers and texts) is not tried for 500 times what that took, at most
-10 s, so the tries that come to nothing stay below a few per cent of a CPU.
+10 s: each wastes at most a 500th of a CPU, all of them together a fifth.
 
 ## Who served a statement
 
