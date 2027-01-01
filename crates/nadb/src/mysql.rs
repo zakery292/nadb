@@ -1350,6 +1350,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("incorrect arguments to regexp") => (1210, "HY000"),
         _ if d.starts_with("field of view '") && d.ends_with("underlying table doesn't have a default value") => (1423, "HY000"),
         _ if d.contains("doesn't have a default value") => (1364, "HY000"),
+        _ if d.starts_with("statement is unsafe because") => (1674, "HY000"),
         _ if d.starts_with("key '") && d.contains("doesn't exist in table '") => (1176, "42000"),
         _ if d.starts_with("column '") && d.ends_with("' specified twice") => (1110, "42000"),
         _ if d.starts_with("key column '") => (1072, "42000"),
@@ -1534,8 +1535,9 @@ struct Conn {
     /// Where the parameters of the next statement were typed, and what the
     /// Peacekeeper said when a table has changed since (`typed_again`).
     typed_at: Option<u64>,
-    /// Its writes set off a trigger that asks who writes (triggers::UNTOLD).
-    tells: bool,
+    /// Its writes, its reads: some met a trigger, a default or a view that
+    /// asks who it is (triggers::UNTOLD), so it says that with each.
+    tells: (bool, bool),
     moved: Option<u64>,
     moves: u8,
     process: crate::processes::Entry,
@@ -1792,7 +1794,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     named: HashMap::new(),
                     aside: None,
                     typed_at: None,
-                    tells: false,
+                    tells: (false, false),
                     moved: None,
                     moves: 0,
                     refused: 0,
@@ -2730,13 +2732,15 @@ impl Conn {
     /// that where it runs, as of one parsed there.)
     fn run_checked(&mut self, db: &str, sql: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
         let silent = self.sql.who.is_empty();
-        if silent && self.tells && !sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) {
+        let reads = sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select"));
+        let known = if reads { self.tells.1 } else { self.tells.0 };
+        if silent && known {
             self.sql.who = self.of_me(false);
         }
         let mut ans = self.run_as_asked(db, sql, given);
         // (Nothing was written. From now on this connection says it at once.)
-        if silent && !self.tells && ans.starts_with("{\"ok\":false") && ans.contains(nadb_sql::triggers::UNTOLD) {
-            self.tells = true;
+        if silent && !known && ans.starts_with("{\"ok\":false") && ans.contains(nadb_sql::triggers::UNTOLD) {
+            *(if reads { &mut self.tells.1 } else { &mut self.tells.0 }) = true;
             self.sql.who = self.of_me(false);
             ans = self.run_as_asked(db, sql, None);
         }

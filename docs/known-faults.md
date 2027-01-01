@@ -121,10 +121,9 @@ know of no program that sends one, other databases differ more, and to match MyS
   SQL any more. `SHOW CREATE TRIGGER`, which mysqldump reads, is the same on both.
 - **A `SIGNAL` text of more than 128 characters is cut, outside STRICT, without MySQL's warning 1647** in `SHOW WARNINGS`. The error itself is the same.
 - **An upsert that a trigger brings back to the row as it was counts 1 row, in MySQL 2.** The row is the same.
-- **A column's default that asks for `CONNECTION_ID()` or `USER()`** (`c INT DEFAULT (CONNECTION_ID())`) gets 0 or `root@%`, with a trigger or without.
-  Give the value in the statement. Older than triggers. Found 31 December 2026.
-- **A view that asks for `CONNECTION_ID()` or `USER()` can give 0 and `root@%`,** read by a `SELECT` or by an `INSERT ... SELECT`, unless a trigger's
-  body reads it. Name the function in the statement itself. Older than triggers. Found 31 December 2026.
+- **While a cluster is being upgraded, a client of a node of 0.1.5 or older gets error 1105** ("a trigger asks who writes, and that was not said")
+  where a column's default or a view asks for `CONNECTION_ID()` or `USER()`, if a newer node leads. Nothing is written. Before it was 0 and `root@%`.
+- **`CURRENT_USER()` in a view is the account that reads it.** In MySQL it is the view's definer, unless the view says `SQL SECURITY INVOKER`.
 - **Random statements answered otherwise than by MySQL 9.7.4, sorted on 31 December 2026** (`compat/compare.js`, 28 parts, 644 differences
   that were in no list). In 427 nadb answers as MySQL 8.0.46 did and MySQL has changed since; in 158 both versions of MySQL agree against nadb;
   52 are between the two, and 7 come from the test. What changes data is mostly a statement that MySQL refuses and nadb carries out: a joined `UPDATE` that reads
@@ -240,6 +239,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.4, not released yet
 
+- **A column's default or a view that asks for `CONNECTION_ID()` or `USER()` gave 0 and `root@%`,** and `DATABASE()` in a default NULL. The node that
+  writes is now told whose connection it is, as it is for a trigger. `ALTER TABLE ... ADD` of a column with such a default is refused when the table has
+  rows, with MySQL's 1674: nobody can say whose connection those rows should name. Rows written before stay as they are.
 - **A node killed while it wrote a large change could take minutes to start.** It looked for good log records behind the torn one and
   checksummed up to the whole rest at every byte. 95 seconds were seen once. It looks at the length and number of a record first.
 - **ALTER ADD FULLTEXT could silently make a BTREE.** Rebuild those explicitly using `DROP INDEX f, ADD FULLTEXT f(body)` in one ALTER after upgrading all data nodes ([doc 19](19-fulltext.md)).

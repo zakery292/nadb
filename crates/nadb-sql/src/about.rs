@@ -217,7 +217,7 @@ pub(crate) fn of_table<'a>(e: &'a Expr, t: &crate::catalog::TableDef, ctx: &mut 
 /// NULL or the zero date.
 fn default_of(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> {
     match &c.default {
-        Some(Dflt::Value(_)) => crate::exec::default_value(c, ctx),
+        Some(Dflt::Value(_)) => crate::exec::default_value(c, ctx, &crate::exec::Session::default()),
         Some(Dflt::Expr(_)) => Err("DEFAULT function cannot be used with default value expressions".into()),
         _ if c.auto_increment => Ok(Value::Int(0)),
         Some(Dflt::Keyword(..)) if !c.nullable => match c.kind {

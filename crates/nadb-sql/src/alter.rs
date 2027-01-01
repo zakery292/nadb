@@ -1220,7 +1220,12 @@ fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8],
             // (One that has lost its primary key: each row a new id.)
             None if c.name == HIDDEN_ROW => Value::Bytes(ctx.hidden_row_id(row)),
             None => {
-                let d = default_value(c, ctx)?;
+                // (MySQL refuses it too: whose connection the rows that are there
+                // should name, nobody can say.)
+                if matches!(&c.default, Some(Default::Expr(e)) if crate::exec::asks_connection(e)) {
+                    return Err("Statement is unsafe because it uses a system function that may return a different value on the replica.".into());
+                }
+                let d = default_value(c, ctx, &Session::default())?;
                 if d.is_null() && !c.nullable {
                     implicit_default(&c.kind).map(|v| v.coerce(&c.kind)).transpose()?.ok_or_else(|| format!("Invalid use of NULL value: column '{}' has no default for the existing rows", c.name))?
                 } else {

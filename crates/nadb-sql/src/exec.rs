@@ -420,7 +420,7 @@ fn row_columns(e: &Expr, t: &TableDef, vals: &[Option<Value>], ctx: &mut Ctx) ->
         Ok((i, match (&vals[i], &c.default) {
             (Some(v), _) => v.clone(),
             _ if c.auto_increment => Value::Int(0),
-            (_, Some(ast::Default::Value(_))) => default_value(c, ctx)?,
+            (_, Some(ast::Default::Value(_))) => default_value(c, ctx, &Session::default())?,
             (_, None) if c.nullable && c.generated.is_none() => Value::Null,
             _ => return Err(format!("a value that names column {} before it has one is not supported yet", c.name)),
         }))
@@ -437,7 +437,7 @@ pub(crate) fn omitted_required(c: &ColDef) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> {
+pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx, s: &Session) -> Result<Value, String> {
     match &c.default {
         Some(Dflt::Value(l)) => match lit_value(l).into_column(&c.kind)? {
             Value::Text(t) if c.stamp => Ok(Value::Text(crate::zone::shown(&t))),
@@ -456,14 +456,27 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
             }
         }
         Some(Dflt::Expr(e)) => {
+            // (Of the connection that writes: it is to say who it is.)
+            if s.untold && asks_connection(e) {
+                return Err(crate::triggers::UNTOLD.into());
+            }
             let _usual = crate::rare::Digits::usual();
-            eval(crate::query::for_values(e, &c.kind, &Session::default())?.as_ref(), &|_, _| None, ctx)?.coerce(&c.kind)
+            eval(crate::query::for_values(e, &c.kind, s)?.as_ref(), &|_, _| None, ctx)?.coerce(&c.kind)
         }
         Some(Dflt::None) => Err(format!("Field '{}' doesn't have a default value", c.name)),
         // (An ENUM's is its first member.)
         None if !c.nullable && crate::describe::is_enum(&c.kind) => crate::adjust::implicit(c),
         None => Ok(Value::Null),
     }
+}
+
+/// Does `e` call a function that only the connection of the client can answer
+/// (CONNECTION_ID(), USER())? A statement that names one says who sent it; one
+/// that meets it in a column's default or in a view does not.
+pub(crate) fn asks_connection(e: &Expr) -> bool {
+    let mut any = false;
+    crate::query::walk(e, &mut |x| any |= matches!(x, Expr::Func(n, a) if a.is_empty() && matches!(n.as_str(), "connection_id" | "user" | "session_user" | "system_user" | "current_user" | "current_role" | "last_insert_id" | "found_rows" | "row_count")));
+    any
 }
 
 /// Execute one write statement. Returns the batch to replicate and the result.
@@ -893,7 +906,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 lacking.push((ci, None));
                 continue;
             }
-            vals[ci] = Some(default_value(c, ctx).map_err(|e| format!("column {}: {}", c.name, e))?);
+            vals[ci] = Some(default_value(c, ctx, s).map_err(|e| format!("column {}: {}", c.name, e))?);
         }
         if let Some(f) = fires.as_ref().filter(|_| fire_first) {
             // NEW: an id that is not made yet is 0, a value left out is NULL
@@ -1435,7 +1448,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
         if let Err(e) = omitted_required(c) {
             return if loose { Ok(None) } else { Err(e) };
         }
-        vals[ci] = Some(default_value(c, ctx).map_err(|e| format!("column {}: {}", c.name, e))?);
+        vals[ci] = Some(default_value(c, ctx, s).map_err(|e| format!("column {}: {}", c.name, e))?);
     }
     // (What there is to say, the serial path says in the order of the rows.)
     if loose && ctx.more.warned().n > 0 {

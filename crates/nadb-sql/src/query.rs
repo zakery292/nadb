@@ -9995,7 +9995,7 @@ fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str)
             if !at.ignore && !s.lax {
                 crate::exec::omitted_required(&t.columns[ci])?;
             }
-            default_value(&t.columns[ci], ctx)?
+            default_value(&t.columns[ci], ctx, s)?
         }
         // (A TIMESTAMP set to itself stays the moment it is.)
         Expr::Col(q, n) if t.columns[ci].stamp && crate::zone::named() && t.column(n) == Some(ci) && crate::zone::is_second(q.as_deref(), n, look) => {

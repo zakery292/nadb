@@ -336,6 +336,27 @@ fn a_body_that_asks_who_writes() {
     d.ok("INSERT INTO t VALUES (2, 1)");
 }
 
+/// A column's default and a view that ask who is there: of the connection, and
+/// not done at all while that is not said (it was 0 and root@%).
+#[test]
+fn defaults_and_views_that_ask_who_is_there() {
+    let mut d = db(&["CREATE TABLE t (id INT PRIMARY KEY, c INT DEFAULT (CONNECTION_ID()), w VARCHAR(80) DEFAULT (USER()), b VARCHAR(20) DEFAULT (DATABASE()))", "CREATE TABLE l (id INT PRIMARY KEY, c INT)", "CREATE VIEW v AS SELECT id, CONNECTION_ID() AS c FROM l", "INSERT INTO l VALUES (1, 1)"]);
+    d.s.untold = true;
+    for q in ["INSERT INTO t (id) VALUES (1)", "INSERT INTO t (id) SELECT id FROM l", "INSERT INTO t (id, c) SELECT id, c FROM v", "UPDATE l JOIN v USING (id) SET l.c = 5"] {
+        assert!(d.err(q).contains(crate::triggers::UNTOLD), "{}", q);
+    }
+    d.ok("INSERT INTO t VALUES (9, 1, 'x', 'y')"); // (asks nothing)
+    (d.s.untold, d.s.user, d.s.from, d.s.connection_id) = (false, "ann".into(), "10.0.0.9".into(), 7);
+    d.ok("INSERT INTO t (id) VALUES (1)");
+    d.ok("INSERT INTO t (id, c) SELECT id + 1, c * 10 FROM v");
+    d.ok("UPDATE t SET c = DEFAULT, w = DEFAULT WHERE id = 9");
+    assert_eq!(d.q("SELECT id, c, w FROM t ORDER BY id"), "1|7|ann@10.0.0.9, 2|70|ann@10.0.0.9, 9|7|ann@10.0.0.9");
+    assert_eq!(d.q("SELECT b = DATABASE() FROM t WHERE id = 1"), "1");
+    assert_eq!(d.q("SELECT c FROM v"), "7");
+    // (MySQL 9.7.4: 1674. Which connection the old rows should name, nobody knows.)
+    assert!(d.err("ALTER TABLE l ADD w INT DEFAULT (CONNECTION_ID())").starts_with("Statement is unsafe"));
+}
+
 /// A table with a dot in its name, on both sides, and an index hint in a body.
 #[test]
 fn a_dot_in_a_name_and_a_hint() {
