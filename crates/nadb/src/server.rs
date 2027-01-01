@@ -1646,7 +1646,6 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let mut ctx = Ctx::new(wall, seed);
                 let back = ev_tx.clone();
                 let asked = Instant::now();
-                let came = opts.received.unwrap_or(asked);
                 // max_execution_time: a SELECT's reads end then.
                 let due = match &opts.console {
                     Some(job) => Some(asked + job.remaining()),
@@ -1803,11 +1802,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                     None
                 };
                 if let Some(to) = to {
-                    let (shelf, line) = (shelf.clone(), if short { &queries.1 } else { &queries.0 }.clone());
+                    let line = if short { &queries.1 } else { &queries.0 }.clone();
                     to.here(Box::new(move || {
-                        // (It has its view and the proof: without a turn in
-                        // time it runs all the same.)
-                        let _turn = shelf.turn(came, due);
                         let began = Instant::now();
                         if let Some((whole, took)) = work(true) {
                             if let Some(inside) = here {
@@ -3998,7 +3994,7 @@ impl Asker {
         }
         let (shelf, asked) = (&self.home.shelf, Instant::now());
         let due = opts.due.and_then(|d| opts.received.unwrap_or(asked).checked_add(d));
-        let Some(_turn) = shelf.turn(opts.received.unwrap_or(asked), due) else { return false };
+        let Some(_turn) = shelf.turn(due) else { return false };
         // The state first, then the proof that this node still leads.
         let Some(r) = shelf.take() else { return false };
         if opts.moved(r.tables_at).is_some() || !self.home.keep.streams.leased(r.term) {

@@ -59,12 +59,11 @@ impl Shelf {
         Shelf { turns: Turns::new(few, few.max(MANY)), ready: Mutex::new(None), line, querying }
     }
 
-    /// Wait for a turn to run a statement that came at `came`. None: not in
-    /// time.
-    pub fn turn(&self, came: Instant, due: Option<Instant>) -> Option<Turn<'_>> {
+    /// Wait for a turn. None: not in time.
+    pub fn turn(&self, due: Option<Instant>) -> Option<Turn<'_>> {
         let limit = crate::quick::TIME;
         let wait = due.map_or(limit, |t| t.saturating_duration_since(Instant::now()).min(limit));
-        self.turns.enter(came, wait)
+        self.turns.enter(wait)
     }
 
     pub fn take(&self) -> Option<Arc<Ready>> {
@@ -99,13 +98,12 @@ const MANY: usize = 16;
 const WAITS: usize = 500;
 
 /// Connections that read take turns. Otherwise a hundred runnable threads
-/// compete with the loop and the workers it just woke. The statement that
-/// came first goes first, also one that the loop gave back to its
-/// connection: it waited before. The loop and the workers never wait here.
+/// compete with the loop and the workers it just woke. Who came first goes
+/// first. The loop and the workers never wait here, nor does a read that the
+/// loop gave back to its connection: it has waited, and holds its view.
 #[derive(Default)]
 struct Queue {
     running: usize,
-    /// By the time they came.
     waiting: VecDeque<Arc<Waiter>>,
 }
 
@@ -131,7 +129,6 @@ struct Turns {
 }
 
 struct Waiter {
-    came: Instant,
     ready: AtomicBool,
     thread: std::thread::Thread,
 }
@@ -156,16 +153,15 @@ impl Turns {
         self.queue.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn enter(&self, came: Instant, limit: Duration) -> Option<Turn<'_>> {
+    fn enter(&self, limit: Duration) -> Option<Turn<'_>> {
         let most = self.now();
         let mut q = self.queue();
         if q.running < most && q.waiting.is_empty() {
             q.running += 1;
             return Some(Turn(self));
         }
-        let mine = Arc::new(Waiter { came, ready: AtomicBool::new(false), thread: std::thread::current() });
-        let at = q.waiting.iter().rposition(|w| w.came <= came).map_or(0, |i| i + 1);
-        q.waiting.insert(at, mine.clone());
+        let mine = Arc::new(Waiter { ready: AtomicBool::new(false), thread: std::thread::current() });
+        q.waiting.push_back(mine.clone());
         // (More may run than when the last one ended.)
         let next = q.next(most);
         drop(q);
@@ -218,22 +214,20 @@ mod tests {
         }
     }
 
-    /// Whatever the order in which they ask: the oldest statement first, so
-    /// none waits for one that came after it.
+    /// None waits for one that came after it.
     #[test]
-    fn the_statement_that_came_first_goes_first() {
+    fn who_came_first_goes_first() {
         let turns = Turns::new(1, 1);
-        let first = turns.enter(Instant::now(), Duration::ZERO).unwrap();
+        let first = turns.enter(Duration::ZERO).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let t0 = Instant::now();
         std::thread::scope(|scope| {
-            for (n, id) in [2, 4, 1, 3].into_iter().enumerate() {
+            for id in 1..=4 {
                 let (tx, turns) = (tx.clone(), &turns);
                 scope.spawn(move || {
-                    let _turn = turns.enter(t0 + Duration::from_micros(id), LONG).unwrap();
+                    let _turn = turns.enter(LONG).unwrap();
                     tx.send(id).unwrap();
                 });
-                until(|| turns.queue().waiting.len() == n + 1);
+                until(|| turns.queue().waiting.len() == id);
             }
             drop(first);
             let order: Vec<_> = (0..4).map(|_| rx.recv_timeout(LONG).unwrap()).collect();
@@ -245,21 +239,20 @@ mod tests {
     #[test]
     fn a_timeout_leaves_the_others_their_turns() {
         let turns = Turns::new(1, 1);
-        let first = turns.enter(Instant::now(), Duration::ZERO).unwrap();
+        let first = turns.enter(Duration::ZERO).unwrap();
         std::thread::scope(|scope| {
-            let next = scope.spawn(|| turns.enter(Instant::now(), LONG).is_some());
+            let next = scope.spawn(|| turns.enter(LONG).is_some());
             until(|| turns.queue().waiting.len() == 1);
-            // (Older than the one that waits: it stood before it.)
             let began = Instant::now();
-            assert!(turns.enter(began - LONG, Duration::from_millis(20)).is_none());
+            assert!(turns.enter(Duration::from_millis(20)).is_none());
             assert!(began.elapsed() >= Duration::from_millis(20));
             assert_eq!(turns.queue().waiting.len(), 1);
             drop(first);
             assert!(next.join().unwrap());
         });
         assert_eq!(turns.queue().running, 0);
-        let _last = turns.enter(Instant::now(), Duration::ZERO).unwrap();
-        assert!(turns.enter(Instant::now(), Duration::ZERO).is_none());
+        let _last = turns.enter(Duration::ZERO).unwrap();
+        assert!(turns.enter(Duration::ZERO).is_none());
     }
 
     #[test]
@@ -269,8 +262,7 @@ mod tests {
         let same = Turns::new(24, 24);
         assert_eq!([0, 1000].map(|w| same.most(w)), [24, 24]);
         // More than may run: who ends makes room for nobody. Then for two.
-        let now = Instant::now();
-        let waiter = || Arc::new(Waiter { came: now, ready: AtomicBool::new(false), thread: std::thread::current() });
+        let waiter = || Arc::new(Waiter { ready: AtomicBool::new(false), thread: std::thread::current() });
         let mut q = Queue { running: 4, waiting: (0..3).map(|_| waiter()).collect() };
         assert!(q.next(4).is_none() && q.waiting.len() == 3);
         assert!(q.next(6).is_some() && q.next(6).is_some() && q.next(6).is_none());
