@@ -53,6 +53,21 @@ pub fn must_be_there<'a>(st: &'a Stmt, db: &'a str) -> Vec<(&'a str, &'a str)> {
     out
 }
 
+/// The tables whose columns decide those of its answer. Beside the ones above
+/// that of SHOW COLUMNS, DESCRIBE and SHOW INDEX: MySQL takes their prepare
+/// without it.
+pub fn read_by(st: &Stmt, db: &str) -> Vec<String> {
+    fn described(s: &Show) -> Option<&TableRef> {
+        match s {
+            Show::Columns { table, .. } | Show::Index(table) => Some(table),
+            Show::Only { show, .. } => described(show),
+            _ => None,
+        }
+    }
+    let shown = if let Stmt::Show(s) = st { described(s) } else { None };
+    must_be_there(st, db).into_iter().chain(shown.map(|t| (t.db.as_deref().unwrap_or(db), t.name.as_str()))).map(|(d, t)| format!("{}.{}", d, t)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

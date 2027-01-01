@@ -27,6 +27,8 @@ pub struct Rare {
     pub row_wait: Option<u32>,
     /// lock_wait_timeout, in seconds; None: a year.
     pub table_wait: Option<u32>,
+    /// wait_timeout, in seconds; None: 8 hours. Open cursors end after it.
+    pub idle: Option<u32>,
 }
 
 impl Rare {
@@ -35,14 +37,17 @@ impl Rare {
     pub fn waits(&self, table: bool) -> u64 {
         if table { self.table_wait.unwrap_or(31_536_000).into() } else { self.row_wait.unwrap_or(50).into() }
     }
+    pub fn idles(&self) -> u64 {
+        self.idle.unwrap_or(28_800).into()
+    }
     /// The word (without its name) for a frame; None: all defaults.
     pub fn word(&self) -> Option<String> {
-        (*self != Rare::default()).then(|| format!("{}/{}/{}/{}/{}/{}/{}/{}/{}", self.locale, self.week, self.div.map_or(-1, i64::from), self.depth.map_or(-1, i64::from), self.insert_id, self.names, self.row_wait.map_or(-1, i64::from), self.table_wait.map_or(-1, i64::from), self.shown.map_or(-1, i64::from)))
+        (*self != Rare::default()).then(|| format!("{}/{}/{}/{}/{}/{}/{}/{}/{}/{}", self.locale, self.week, self.div.map_or(-1, i64::from), self.depth.map_or(-1, i64::from), self.insert_id, self.names, self.row_wait.map_or(-1, i64::from), self.table_wait.map_or(-1, i64::from), self.shown.map_or(-1, i64::from), self.idle.map_or(-1, i64::from)))
     }
     pub fn read(w: &str) -> Option<Rare> {
         let mut p = w.split('/');
         let mut next = || p.next();
-        Some(Rare { locale: next()?.parse().ok()?, week: next()?.parse().ok()?, div: next()?.parse().ok(), depth: next()?.parse().ok(), insert_id: next()?.parse().ok()?, names: next()?.parse().ok()?, row_wait: next().and_then(|v| v.parse().ok()), table_wait: next().and_then(|v| v.parse().ok()), shown: next().and_then(|v| v.parse().ok()) })
+        Some(Rare { locale: next()?.parse().ok()?, week: next()?.parse().ok()?, div: next()?.parse().ok(), depth: next()?.parse().ok(), insert_id: next()?.parse().ok()?, names: next()?.parse().ok()?, row_wait: next().and_then(|v| v.parse().ok()), table_wait: next().and_then(|v| v.parse().ok()), shown: next().and_then(|v| v.parse().ok()), idle: next().and_then(|v| v.parse().ok()) })
     }
 }
 
@@ -57,6 +62,7 @@ pub(crate) fn variable(n: &str, r: &Rare) -> Option<Value> {
         "insert_id" => Value::UInt(r.insert_id),
         "innodb_lock_wait_timeout" => Value::UInt(r.waits(false)),
         "lock_wait_timeout" => Value::UInt(r.waits(true)),
+        "wait_timeout" => Value::UInt(r.idles()),
         "collation_connection" => Value::Text(named(names).into()),
         "character_set_connection" | "character_set_client" | "character_set_results" if names != 0 => Value::Text(named(names).split('_').next().unwrap_or("").into()),
         _ => return None,

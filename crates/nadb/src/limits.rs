@@ -122,6 +122,19 @@ pub fn files() -> u64 {
     0
 }
 
+/// Files that only wait to be read (mysql/cursor.rs): a sixteenth, and at most 1,024.
+pub fn waiting_files() -> usize {
+    (files().max(256) / 16).min(1024) as usize
+}
+
+/// Is a quarter of the files still free? (A node that cannot open one of its own
+/// files stops.)
+pub fn files_to_spare() -> bool {
+    let most = files();
+    let open = std::fs::read_dir("/proc/self/fd").map_or(0, |d| d.count() as u64);
+    most == 0 || open <= most - most / 4
+}
+
 /// First thing in a server, before it starts threads.
 pub fn keep() {
     // What the C library itself asks for does not go to jemalloc (memory.rs)

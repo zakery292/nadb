@@ -9,19 +9,86 @@ use super::*;
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 
-/// Kept in memory for one cursor; a connection has at most MAX_STMTS of them.
+/// Kept in memory for one cursor; those of the node share a part of its
+/// budget for answers (`Waiting`).
 const IN_MEMORY: usize = 64 << 10;
-/// Cursors of one connection whose rows are in a file.
+/// What a cursor takes beside its rows, and the buffer of one with a file.
+const BESIDE: usize = 1 << 10;
+const BUFFER: usize = 16 << 10;
+/// Cursors of one connection whose rows are in a file, and the part of the
+/// node's that it may have.
 const FILES: usize = 64;
+const PART: usize = 4;
 const READ_ONLY: u8 = 1;
 const ST_CURSOR_EXISTS: u16 = 0x0040;
 const ST_LAST_ROW_SENT: u16 = 0x0080;
+
+/// Why the rows of a cursor cannot wait here.
+const NO_MEMORY: &str = "Out of memory for the rows of open cursors on this node: read cursors to their end or close them";
+const NO_FILE: &str = "Too many open cursors with large results: read cursors to their end or close them";
+const NO_DISK: &str = "Disk full for the rows of open cursors: read cursors to their end or close them, or run the query without a cursor";
+
+/// A file of rows, and how long it is. Both are counted for the node.
+struct Spilled {
+    f: File,
+    len: u64,
+}
+static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ON_DISK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Spilled {
+    /// `mine`: how many this connection has.
+    fn new(mine: usize) -> Result<Spilled, &'static str> {
+        let most = crate::limits::waiting_files();
+        if mine >= FILES.min((most / PART).max(1)) || !crate::limits::files_to_spare() {
+            return Err(NO_FILE);
+        }
+        OPEN.try_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n + 1).filter(|n| *n <= most)).map_err(|_| NO_FILE)?;
+        // (24 and 23: no more files for this process, or for the machine.)
+        nameless().map(|f| Spilled { f, len: 0 }).map_err(|e| {
+            OPEN.fetch_sub(1, Ordering::AcqRel);
+            if matches!(e.raw_os_error(), Some(23 | 24)) { NO_FILE } else { NO_DISK }
+        })
+    }
+
+    fn write(&mut self, b: &[u8]) -> Result<(), &'static str> {
+        let more = b.len() as u64;
+        if !crate::room::for_waiting(ON_DISK.load(Ordering::Acquire), more) {
+            return Err(NO_DISK);
+        }
+        ON_DISK.fetch_add(more, Ordering::AcqRel);
+        self.len += more;
+        self.f.write_all(b).map_err(|_| NO_DISK)
+    }
+}
+
+impl Drop for Spilled {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, Ordering::AcqRel);
+        ON_DISK.fetch_sub(self.len, Ordering::AcqRel);
+    }
+}
+
+impl Read for Spilled {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.f.read(b)
+    }
+}
+
+impl Seek for Spilled {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.f.seek(to)
+    }
+}
 
 /// The packets of an answer that do not go to the client yet.
 #[derive(Default)]
 pub(super) struct Held {
     bytes: Vec<u8>,
-    file: Option<File>,
+    memory: crate::answer::Waiting,
+    file: Option<Spilled>,
+    /// The connection's cursors with a file.
+    mine: usize,
     /// Why some are missing: nothing of them may be used then.
     failed: Option<&'static str>,
 }
@@ -30,35 +97,48 @@ impl Held {
     pub(super) fn add(&mut self, b: &[u8]) -> Result<(), &'static str> {
         if self.failed.is_none() {
             self.failed = self.write(b).err();
+            if self.failed.is_some() {
+                // (The query may run on for a while: nothing waits for it.)
+                (self.bytes, self.file) = (Vec::new(), None);
+                self.memory.holds(0);
+            }
         }
         self.failed.map_or(Ok(()), Err)
     }
 
     fn write(&mut self, b: &[u8]) -> Result<(), &'static str> {
-        const DISK: &str = crate::stream::DISK;
-        if self.file.is_none() && self.bytes.len() + b.len() <= IN_MEMORY {
+        let len = self.bytes.len() + b.len();
+        if self.file.is_none() && len <= IN_MEMORY {
+            if len > self.bytes.capacity() {
+                let room = len.next_power_of_two();
+                if !self.memory.holds(room + BESIDE) {
+                    return Err(NO_MEMORY);
+                }
+                self.bytes.reserve_exact(room - self.bytes.len());
+            }
             self.bytes.extend_from_slice(b);
             return Ok(());
         }
-        if crate::room::here().is_some_and(|h| h.2) {
-            return Err(DISK);
-        }
         if self.file.is_none() {
-            let mut f = nameless().map_err(|_| DISK)?;
-            f.write_all(&std::mem::take(&mut self.bytes)).map_err(|_| DISK)?;
+            let mut f = Spilled::new(self.mine)?;
+            f.write(&std::mem::take(&mut self.bytes))?;
+            if !self.memory.holds(BUFFER + BESIDE) {
+                return Err(NO_MEMORY);
+            }
             self.file = Some(f);
         }
-        self.file.as_mut().unwrap().write_all(b).map_err(|_| DISK)
+        self.file.as_mut().unwrap().write(b)
     }
 
     fn read(self) -> std::io::Result<Cursor> {
-        Ok(match self.file {
+        let rows = match self.file {
             Some(mut f) => {
                 f.seek(SeekFrom::Start(0))?;
-                Cursor::File(BufReader::with_capacity(16 << 10, f))
+                Rows::File(BufReader::with_capacity(BUFFER, f))
             }
-            None => Cursor::Memory(std::io::Cursor::new(self.bytes)),
-        })
+            None => Rows::Memory(std::io::Cursor::new(self.bytes)),
+        };
+        Ok(Cursor { rows, _memory: self.memory })
     }
 }
 
@@ -74,31 +154,40 @@ fn nameless() -> std::io::Result<File> {
 }
 
 /// Packets as they were queued, up to and with the end of the rows.
-pub(super) enum Cursor {
+pub(super) struct Cursor {
+    rows: Rows,
+    _memory: crate::answer::Waiting,
+}
+
+enum Rows {
     Memory(std::io::Cursor<Vec<u8>>),
-    File(BufReader<File>),
+    File(BufReader<Spilled>),
 }
 
 impl Cursor {
     fn packet(&mut self) -> std::io::Result<Vec<u8>> {
         let mut seq = 0;
-        match self {
-            Cursor::Memory(m) => read_packet(m, &mut seq, usize::MAX),
-            Cursor::File(f) => read_packet(f, &mut seq, usize::MAX),
+        match &mut self.rows {
+            Rows::Memory(m) => read_packet(m, &mut seq, usize::MAX),
+            Rows::File(f) => read_packet(f, &mut seq, usize::MAX),
         }
     }
 
+    fn in_file(&self) -> bool {
+        matches!(self.rows, Rows::File(_))
+    }
+
     fn at(&mut self) -> std::io::Result<u64> {
-        match self {
-            Cursor::Memory(m) => Ok(m.position()),
-            Cursor::File(f) => f.stream_position(),
+        match &mut self.rows {
+            Rows::Memory(m) => Ok(m.position()),
+            Rows::File(f) => f.stream_position(),
         }
     }
 
     fn go(&mut self, to: u64) -> std::io::Result<()> {
-        match self {
-            Cursor::Memory(m) => m.set_position(to),
-            Cursor::File(f) => drop(f.seek(SeekFrom::Start(to))?),
+        match &mut self.rows {
+            Rows::Memory(m) => m.set_position(to),
+            Rows::File(f) => drop(f.seek(SeekFrom::Start(to))?),
         }
         Ok(())
     }
@@ -146,7 +235,7 @@ fn look(c: &mut Cursor, no_eof: bool) -> std::io::Result<Answer> {
 impl Conn {
     /// Before a statement runs with these flags of its execute.
     pub(super) fn hold_answer(&mut self, flags: u8) {
-        self.io.held = (flags & READ_ONLY != 0).then(Held::default);
+        self.io.held = (flags & READ_ONLY != 0).then(|| Held { mine: self.cursors().filter(|c| c.in_file()).count(), ..Held::default() });
     }
 
     /// After it ran: its cursor is open, or its answer is queued after all.
@@ -161,15 +250,13 @@ impl Conn {
             return;
         }
         if let Some(e) = held.failed {
-            return self.err(1021, "HY000", e);
+            // (Said once, whatever the query made of it.)
+            self.warned = Warned::default();
+            return self.err(if e == NO_DISK { 1021 } else { 1041 }, "HY000", e);
         }
-        let in_file = held.file.is_some();
         let found = held.read().and_then(|mut c| look(&mut c, self.no_eof).map(|a| (c, a)));
         match found {
             Ok((c, Answer::Rows(columns))) => {
-                if in_file && self.stmts.values().filter(|s| matches!(s.cursor, Some(Cursor::File(_)))).count() >= FILES {
-                    return self.err(1041, "HY000", "Too many open cursors with large results on this connection: read them to their end or close them");
-                }
                 let mut p = Vec::new();
                 lenenc(&mut p, columns.len() as u64);
                 self.io.put(&p);
@@ -189,6 +276,27 @@ impl Conn {
             }
             Err(e) => self.err(1105, "HY000", &format!("the rows of the cursor cannot be read: {e}")),
         }
+    }
+
+    fn cursors(&self) -> impl Iterator<Item = &Cursor> {
+        self.stmts.values().filter_map(|s| s.cursor.as_ref())
+    }
+
+    /// Cursors wait for their client as long as `wait_timeout` says. Then they are
+    /// closed; the connection goes on.
+    pub(super) fn wait_with_cursors(&mut self) -> std::io::Result<()> {
+        use std::io::{BufRead, ErrorKind};
+        if self.cursors().next().is_none() {
+            return Ok(());
+        }
+        self.io.w.sock().set_read_timeout(Some(Duration::from_secs(self.set.rare.idles())))?;
+        let came = self.io.r.fill_buf().map(|_| ());
+        self.io.w.sock().set_read_timeout(None)?;
+        match came {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => self.stmts.values_mut().for_each(|s| s.cursor = None),
+            other => other?,
+        }
+        Ok(())
     }
 
     /// COM_STMT_FETCH.

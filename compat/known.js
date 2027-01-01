@@ -343,7 +343,7 @@ module.exports = [
     reason: 'MD5 runs; MySQL 9.7.4 as it comes has it no more' },
   { id: 'concat-of-variables-collation', open: true, part: 'variables', kind: ['wrong', 'refused'], sql: /CONCAT\(@v\d, @v\d\)/, when: (d) => d.kind === 'wrong' ? every(d, (c) => c.column === 'b' && c.nadb === '1' && c.mysql === '7') : /^ERR 1267 .*\(utf8mb4_bin,NONE\)/.test(d.nadb),
     reason: 'CONCAT of two user variables, one of which MySQL leaves out of the choice of a collation (7), has none here (1): beside a text it is refused, 1267' },
-  { id: 'order-by-minus-a-using-column', open: true, part: 'titles', kind: ['wrong', 'accepted'], sql: /^SELECT .*-t[ab]\.(id|n)\b.* (LEFT|RIGHT) JOIN tb USING .* ORDER BY -(id|n), /,
+  { id: 'order-by-minus-a-using-column', open: true, part: 'titles', kind: ['wrong', 'accepted'], sql: /^SELECT .*-t[ab]\.(id|n)\b.* (LEFT|RIGHT) JOIN tb USING .* ORDER BY -(id|n), /, when: (d) => d.kind === 'accepted' || d.sameRows === true,
     reason: 'ORDER BY -id after an outer join with USING (id) sorts by the selected -ta.id or -tb.id, in MySQL by the joined column; an ambiguous -n is not refused' },
   { id: 'text-column-to-double', open: true, part: 'kept', kind: 'code', sql: /^ALTER TABLE \{db\}\.k[pq] MODIFY v DOUBLE$/, nadb: /^ERR 1265 /, mysql: /^ERR 1366 Incorrect DOUBLE value/,
     reason: 'ALTER of a column of texts to DOUBLE is refused with 1265, in MySQL with 1366' },

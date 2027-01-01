@@ -133,7 +133,7 @@ impl Conn {
             (Some((_, home)), None) => home.catalog_here().unwrap_or_default(),
             (None, _) => Default::default(),
         };
-        let tables: Vec<String> = nadb_sql::placed::must_be_there(&st, &self.db).into_iter().map(|(d, t)| format!("{}.{}", d, t)).collect();
+        let tables = nadb_sql::placed::read_by(&st, &self.db);
         let mut beside = std::borrow::Cow::Borrowed(&*cat);
         for name in &tables {
             if !self.temps.has(name) {

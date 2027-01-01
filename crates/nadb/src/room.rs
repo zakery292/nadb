@@ -172,6 +172,20 @@ pub fn no_room(dir: &Path) -> Option<String> {
     too_full(dir, kept_here(dir)?, 0)
 }
 
+/// May files that only wait to be read (mysql/cursor.rs) have `more` bytes
+/// beside the data, when they have `had` already? They end where a backup does, above
+/// the limit for writes, and get a quarter of what is free above that: so
+/// the data still has most of it, also while `free` is some seconds old.
+pub fn for_waiting(had: u64, more: u64) -> bool {
+    let Some((free, _)) = DATA.get().and_then(|d| room(d)) else { return had + more <= 1 << 30 };
+    let least = LEAST.load(Relaxed);
+    quarter(free, least + margin(least), had, more)
+}
+
+fn quarter(free: u64, keep: u64, had: u64, more: u64) -> bool {
+    had + more <= (free + had).saturating_sub(keep) / 4
+}
+
 /// What stays free without `--min-free-mb`: a twentieth of the disk, at most 1 GiB.
 fn usual(total: u64) -> u64 {
     (total / 20).min(1 << 30)
@@ -282,6 +296,15 @@ mod tests {
         assert!(too_full(Path::new("/"), u64::MAX, 1).unwrap().contains("stay free"));
         assert_eq!(too_full(Path::new("/"), 0, u64::MAX), None);
         assert_eq!(disk(Path::new("/")), disk(Path::new("/")));
+    }
+
+    #[test]
+    fn rows_that_wait_leave_most_of_the_room_to_the_data() {
+        // (100 MiB and more above the limit for writes, never at it.)
+        assert!(quarter(500, 100, 0, 100) && !quarter(500, 100, 0, 101));
+        assert!(quarter(400, 100, 100, 0) && !quarter(400, 100, 100, 1), "what they have counts as theirs");
+        assert!(!quarter(99, 100, 0, 1) && !quarter(100, 100, 0, 1));
+        assert!(margin(1 << 30) > 1 << 26);
     }
 
     #[test]

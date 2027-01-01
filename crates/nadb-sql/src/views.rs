@@ -23,6 +23,8 @@ use crate::query::{expr_text, has_agg, map_cols, select, tables_read, walk, wind
 
 /// Views read through views read through views: more than MySQL allows too.
 pub(crate) const DEEPEST: usize = 32;
+/// Views put in for their names in one statement (a WITH has the same number).
+const MOST_PUT: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub struct View {
@@ -425,7 +427,7 @@ fn homes(sel: &Select, cat: &Catalog, s: &Session) -> Result<Vec<(String, String
 
 /// Why the view cannot be read, if so.
 pub fn trouble(v: &View, cat: &Catalog, s: &Session) -> Option<String> {
-    v.query(cat, s).and_then(|q| expand_at(&q, cat, s, 1)).err().map(|_| v.broken())
+    v.query(cat, s).and_then(|q| expand_at(&q, cat, s, 1, &mut 0)).err().map(|_| v.broken())
 }
 
 /// What an item is called.
@@ -571,10 +573,12 @@ pub fn named(sel: &Select, cat: &Catalog, s: &Session) -> bool {
 
 /// `sel` with no view left in it.
 pub fn expand(sel: &Select, cat: &Catalog, s: &Session) -> Result<Select, String> {
-    expand_at(sel, cat, s, 0)
+    expand_at(sel, cat, s, 0, &mut 0)
 }
 
-fn expand_at(sel: &Select, cat: &Catalog, s: &Session, depth: usize) -> Result<Select, String> {
+/// `put`: the views put in so far. Views that each name the one before twice
+/// double with each.
+fn expand_at(sel: &Select, cat: &Catalog, s: &Session, depth: usize, put: &mut usize) -> Result<Select, String> {
     if depth > DEEPEST {
         return Err(format!("views are read through more than {} others", DEEPEST));
     }
@@ -583,8 +587,12 @@ fn expand_at(sel: &Select, cat: &Catalog, s: &Session, depth: usize) -> Result<S
         if let Some(h) = t.hints.iter().flat_map(|h| &h.names).next() {
             return Err(format!("Key '{}' doesn't exist in table '{}'", h, crate::fullname::shown(t.alias.as_deref().unwrap_or(&t.name))));
         }
+        *put += 1;
+        if *put > MOST_PUT {
+            return Err(format!("views are read more than {} times in one statement: simplify the query", MOST_PUT));
+        }
         // (The one that is named is told, not one below it.)
-        let q = expand_at(&v.query(cat, s)?, cat, s, depth + 1).map_err(|e| if e.starts_with("View '") { v.broken() } else { e })?;
+        let q = expand_at(&v.query(cat, s)?, cat, s, depth + 1, put).map_err(|e| if e.starts_with("View '") { v.broken() } else { e })?;
         let binding = t.alias.clone().unwrap_or_else(|| t.name.clone());
         Ok(Some(TableRef { db: None, name: binding.clone(), alias: Some(binding), sub: Some(Box::new(q)), cols: Some(v.def.columns.iter().map(|c| c.name.clone()).collect()), shared: None, lateral: false, hints: Vec::new() }))
     })?;

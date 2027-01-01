@@ -34,7 +34,7 @@ pub fn room(bytes: usize) -> bool {
     // One answer at a time is always allowed, so a value larger than the
     // budget can still be read.
     let alive = ALIVE.load(Ordering::Acquire);
-    alive == 0 || alive + bytes <= budget()
+    alive == 0 || alive + CURSORS.load(Ordering::Acquire) + bytes <= budget()
 }
 
 pub struct Answer {
@@ -165,7 +165,7 @@ mod tests {
 pub struct Reservation(usize);
 impl Reservation {
     pub fn take(n: usize) -> Result<Self, String> {
-        ALIVE.try_update(Ordering::AcqRel, Ordering::Acquire, |live| live.checked_add(n).filter(|&new| new <= budget()))
+        ALIVE.try_update(Ordering::AcqRel, Ordering::Acquire, |live| live.checked_add(n).filter(|&new| new + CURSORS.load(Ordering::Acquire) <= budget()))
             .map(|_| Self(n)).map_err(|_| crate::stream::LARGE.to_string())
     }
 }
@@ -173,4 +173,24 @@ impl Drop for Reservation {
     fn drop(&mut self) { ALIVE.fetch_sub(self.0, Ordering::AcqRel); }
 }
 
-pub fn alive() -> usize { ALIVE.load(Ordering::Acquire) }
+/// Memory of the rows that wait for a cursor (mysql/cursor.rs). They can wait
+/// for hours, so all of them together may have a quarter of the budget, and
+/// answers that go out at once keep the rest.
+static CURSORS: AtomicUsize = AtomicUsize::new(0);
+#[derive(Default)]
+pub struct Waiting(usize);
+impl Waiting {
+    /// It holds `n` bytes now; false: there is no room for that.
+    pub fn holds(&mut self, n: usize) -> bool {
+        let ok = CURSORS.try_update(Ordering::AcqRel, Ordering::Acquire, |all| Some(all - self.0 + n).filter(|&new| n <= self.0 || new <= budget() / 4)).is_ok();
+        if ok {
+            self.0 = n;
+        }
+        ok
+    }
+}
+impl Drop for Waiting {
+    fn drop(&mut self) { CURSORS.fetch_sub(self.0, Ordering::AcqRel); }
+}
+
+pub fn alive() -> usize { ALIVE.load(Ordering::Acquire) + CURSORS.load(Ordering::Acquire) }

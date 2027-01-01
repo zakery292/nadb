@@ -1160,9 +1160,17 @@ point read there. A program that prepares once and runs often does not notice.
 **Cursors.** An execute with `CURSOR_TYPE_READ_ONLY` opens a cursor, and `COM_STMT_FETCH` gets
 as many rows as it asks for (Connector/J: `useCursorFetch=true` with a fetch size). As in MySQL the
 query runs to its end at the execute, so the rows are those of that moment. They wait on the
-node: up to 64 KiB in memory, more in a file without a name in the data folder, which is gone when
-the cursor is closed, read to its end, or the connection ends. A connection can have 64
-cursors with such a file (then 1041). On a disk that is nearly full they are refused (1021).
+node: up to 64 KiB in memory, more in a file without a name in the data folder.
+
+| What open cursors may take of a node | Above it, the execute is refused, and the connection goes on |
+|---|---|
+| Memory: together a quarter of the budget for answers (64 MiB with 2 GiB of memory or more) | 1041 |
+| Files: together a sixteenth of the files the node may have open (`ulimit -n`), at most 1,024; one connection a quarter of that, at most 64; none while less than a quarter of the node's files is free | 1041 |
+| Disk: together a quarter of what is free above the limit for writes (`--min-free-mb`) plus a tenth and 64 MiB, where a backup stops too | 1021 |
+
+A cursor ends with its last row, a new run or the close of its statement, `COM_STMT_RESET`, a reset or the
+end of the connection, and when its client says nothing for `wait_timeout` (8 hours; `SET SESSION wait_timeout`). Then
+only the cursor ends (1421 at the next fetch); MySQL ends the connection.
 A large result without a cursor is sent as it is read and needs no file.
 
 - A query that reads a table asks the Peacekeeper for the last change first, now also without
