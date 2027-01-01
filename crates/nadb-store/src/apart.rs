@@ -79,9 +79,11 @@ pub(crate) fn beside(dir: &Still, id: u64, foot: &[u8; FOOTER as usize], n: usiz
 /// Remove a table's file and what is beside it.
 pub(crate) fn remove_table(dir: &Path, id: u64) -> io::Result<()> {
     disk::remove_file(&table_path(dir, id))?;
-    let own = dir.join(name(id));
-    if own.exists() {
-        let _ = disk::remove_file(&own); // (else at the next start)
+    for own in [name(id), crate::slim::name(id)] {
+        let own = dir.join(own);
+        if own.exists() {
+            let _ = disk::remove_file(&own); // (else at the next start)
+        }
     }
     Ok(())
 }
@@ -132,6 +134,33 @@ impl Pace {
         let now = BLOCKS_READ.load(std::sync::atomic::Ordering::Relaxed);
         if now != std::mem::replace(read, now) {
             sleep(rest * 2);
+        }
+    }
+}
+
+/// How long this thread was ready to run and had no CPU. (None known: 0.)
+fn waited() -> Duration {
+    let s = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+    Duration::from_nanos(s.split(' ').nth(1).and_then(|n| n.parse().ok()).unwrap_or(0))
+}
+
+/// A piece of work that shall take a fixed share of the time, however busy
+/// the machine is: one part of `rest` + 1. What counts is the time it used
+/// the CPU or the disk; that it had to wait for a CPU is rest already.
+pub(crate) struct Share {
+    began: Instant,
+    waited: Duration,
+}
+
+impl Share {
+    pub fn begin() -> Share {
+        Share { began: Instant::now(), waited: waited() }
+    }
+    pub fn rest(self, pace: Pace, stop: &AtomicBool) {
+        let took = self.began.elapsed().saturating_sub(waited().saturating_sub(self.waited));
+        let end = self.began + took + (took * pace.rest).clamp(pace.least, Duration::from_secs(5));
+        while !stop.load(Ordering::Acquire) && Instant::now() < end {
+            std::thread::sleep(end.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)));
         }
     }
 }
@@ -193,6 +222,22 @@ fn why(file: &str, t: &Trouble) -> (bool, String) {
 pub struct Work(Option<(Arc<AtomicBool>, Arc<AtomicBool>)>);
 
 impl Work {
+    pub(crate) fn on_a_thread(name: &str, work: impl FnOnce(&AtomicBool) + Send + 'static) -> io::Result<Work> {
+        struct End(Arc<AtomicBool>);
+        impl Drop for End {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let (stop, ended) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (asked, end) = (stop.clone(), End(ended.clone()));
+        crate::threads::detached(std::thread::Builder::new().name(name.into()).stack_size(256 << 10), move || {
+            let _end = end;
+            work(&asked);
+        })?;
+        Ok(Work(Some((stop, ended))))
+    }
+
     /// It shall end, soon and without a word: its store goes away. (Not waited
     /// for here: it may be in a read or a write that takes a while.)
     pub fn stop(&self) {
@@ -215,37 +260,40 @@ pub fn start(dir: &Path, tables: Vec<Weak<Table>>, pace: Pace, first: fn(), say:
         steps::forget(STEP); // (of the store before)
         return Ok(Work::default());
     }
-    struct End(Arc<AtomicBool>);
-    impl Drop for End {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-    let (stop, ended) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-    let (dir, asked, end) = (dir.to_path_buf(), stop.clone(), End(ended.clone()));
-    let sizes = begin(&tables);
-    let started = crate::threads::detached(std::thread::Builder::new().name("old-files".into()).stack_size(256 << 10), move || {
-        let _end = end;
+    let dir = dir.to_path_buf();
+    let sizes = begin(STEP, &tables);
+    let started = Work::on_a_thread("old-files", move |stop| {
         first();
-        work_out(&dir, tables, sizes, pace, &asked, say);
+        work_out(&dir, tables, sizes, pace, stop, say);
     });
     if started.is_err() {
         steps::forget(STEP);
     }
-    started.map(|()| Work(Some((stop, ended))))
+    started
 }
 
 /// The size of each.
-fn begin(tables: &[Weak<Table>]) -> Vec<u64> {
+fn begin(step: &'static str, tables: &[Weak<Table>]) -> Vec<u64> {
     let sizes: Vec<u64> = tables.iter().map(|t| t.upgrade().map_or(0, |t| t.size)).collect();
-    steps::begin(STEP, tables.len() as u64, sizes.iter().sum());
+    steps::begin(step, tables.len() as u64, sizes.iter().sum());
     sizes
 }
 
-fn work_out(dir: &Path, tables: Vec<Weak<Table>>, sizes: Vec<u64>, pace: Pace, stop: &AtomicBool, mut say: impl FnMut(&steps::Step)) {
+fn work_out(dir: &Path, tables: Vec<Weak<Table>>, sizes: Vec<u64>, pace: Pace, stop: &AtomicBool, say: impl FnMut(&steps::Step)) {
+    each(STEP, tables, sizes, stop, say, &mut |t, done| one(dir, t, pace, stop, done).map_err(|e| why(&table::table_name(t.id), &e)));
+}
+
+/// `work` for each table, and `steps` told of it. An error: is it serious?
+type OnTable<'a> = dyn FnMut(&Arc<Table>, &mut dyn FnMut(u64)) -> Result<bool, (bool, String)> + 'a;
+pub(crate) fn told(step: &'static str, tables: Vec<Weak<Table>>, stop: &AtomicBool, say: impl FnMut(&steps::Step), work: &mut OnTable) {
+    let sizes = begin(step, &tables);
+    each(step, tables, sizes, stop, say, work);
+}
+
+fn each(step: &'static str, tables: Vec<Weak<Table>>, sizes: Vec<u64>, stop: &AtomicBool, mut say: impl FnMut(&steps::Step), work: &mut OnTable) {
     let mut tell = |f: &mut dyn FnMut(&mut steps::Step)| {
         let mut now = None;
-        steps::change(STEP, |s| {
+        steps::change(step, |s| {
             f(s);
             now = Some(s.clone());
         });
@@ -258,13 +306,13 @@ fn work_out(dir: &Path, tables: Vec<Weak<Table>>, sizes: Vec<u64>, pace: Pace, s
         let mut read = 0;
         let r = match t.upgrade() {
             None => Ok(false),
-            Some(t) => one(dir, &t, pace, stop, &mut |n| {
+            Some(t) => work(&t, &mut |n| {
                 read += n;
                 tell(&mut |s| s.bytes += n);
-            }).map_err(|e| why(&table::table_name(t.id), &e)),
+            }),
         };
         if stop.load(Ordering::Acquire) {
-            return steps::forget(STEP);
+            return steps::forget(step);
         }
         // (Its index and what was not read count as well.)
         tell(&mut |s| {

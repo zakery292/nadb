@@ -23,6 +23,7 @@ pub mod cpu;
 pub mod disk;
 mod gaps;
 mod mem;
+pub mod slim;
 pub mod steps;
 pub mod still;
 mod table;
@@ -387,6 +388,8 @@ pub struct View {
     l0: Vec<Arc<Table>>,
     levels: Vec<Vec<Arc<Table>>>,
     gaps: Arc<gaps::Gaps>,
+    /// Of a narrow view (`narrow`): the tables whose companions it reads.
+    _whole: Vec<Arc<Table>>,
 }
 
 type Marker = std::sync::Weak<std::sync::atomic::AtomicBool>;
@@ -405,6 +408,37 @@ impl Pins {
 }
 
 impl View {
+    /// This view for a read of the rows of `table` (first four bytes of the
+    /// keys, the next two are 0) that wants the columns `need` only: rows may
+    /// come in their short form, without long values it does not want. None:
+    /// it would read the same as this one. Other keys are not to be read by it.
+    pub fn narrow(&self, table: u32, need: &[bool]) -> Option<View> {
+        let lo = [&table.to_be_bytes()[..], &[0, 0]].concat();
+        let hi = [&table.to_be_bytes()[..], &[0, 1]].concat();
+        let short = |t: &Table| t.slim().is_some_and(|s| s.serves(table, need));
+        let run = |v: &[Arc<Table>]| (v.partition_point(|t| t.last_key < lo), v.partition_point(|t| t.first_key < hi));
+        let levels: Vec<&[Arc<Table>]> = self.levels.iter().map(|l| {
+            let (a, b) = run(l);
+            l.get(a..b).unwrap_or(&[])
+        }).collect();
+        let l0 = || self.l0.iter().filter(|t| t.overlaps(&lo, &hi));
+        if !levels.iter().copied().flatten().chain(l0()).any(|t| short(t)) {
+            return None;
+        }
+        let mut whole = Vec::new();
+        let mut of = |t: &Arc<Table>| match t.slim().filter(|_| short(t)) {
+            Some(s) => {
+                s.rows.whole.get_or_init(|| Arc::downgrade(t));
+                whole.push(t.clone());
+                s.rows.clone()
+            }
+            None => t.clone(),
+        };
+        let l0 = l0().map(&mut of).collect();
+        let levels = levels.iter().map(|l| l.iter().map(&mut of).collect()).collect();
+        Some(View { at: self.at, mems: self.mems.clone(), l0, levels, gaps: self.gaps.clone(), _whole: whole })
+    }
+
     pub fn pins(&self) -> Pins {
         Pins(self.l0.iter().chain(self.levels.iter().flatten()).map(|t| Arc::downgrade(&t.unlinked)).collect())
     }
@@ -1592,7 +1626,7 @@ impl Store {
         }
         let named: Vec<u64> = s.l0.iter().chain(s.levels.iter().flatten()).map(|t| t.id).collect();
         // (What is beside a table that is gone goes too.)
-        let beside: Vec<String> = s.all_tables().map(|t| apart::name(t.id)).collect();
+        let beside: Vec<String> = s.all_tables().flat_map(|t| [apart::name(t.id), slim::name(t.id)]).collect();
         // A table the manifest does not name is a leftover of a crash (it was
         // written, and the manifest was not yet; the log has its rows). But
         // if it is the manifest that is wrong, it may be all there is: it
@@ -1675,6 +1709,11 @@ impl Store {
         self.levels.iter().rev().flatten().chain(&self.l0).filter(|t| !t.parts_known()).map(Arc::downgrade).collect()
     }
 
+    /// The tables for `slim::start`, the lowest levels first.
+    pub fn without_slim(&self) -> Vec<std::sync::Weak<Table>> {
+        self.levels.iter().rev().flatten().chain(&self.l0).filter(|t| !t.slim_known()).map(Arc::downgrade).collect()
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -1754,6 +1793,27 @@ impl Store {
             self.gaps.put(&key, ver);
         }
         self.mem.insert(Rec { key, ver, val });
+    }
+
+    /// One ordered batch, followed by the usual set_applied. Repack full
+    /// chunks only when the new run is large enough to pay for visiting
+    /// the old records. Overlapping versions still need insert's replacement
+    /// rule. Previous views keep both their original root and gap notes.
+    pub fn write_batch(&mut self, ver: Version, changes: BTreeMap<Vec<u8>, Option<Vec<u8>>>) {
+        if changes.len() <= 10_000 || ver <= self.written || self.mem.bytes() / 256 > changes.len() {
+            for (key, val) in changes {
+                self.write(key, ver, val);
+            }
+            return;
+        }
+        assert!(ver > self.applied);
+        let mut merge = mem::Merge::new(&self.mem);
+        for (key, val) in changes {
+            merge.write(Rec { key, ver, val });
+        }
+        self.mem = merge.finish();
+        self.gaps = Default::default();
+        self.written = ver;
     }
 
     /// Everything up to `ver` has been written; may schedule a flush or compaction.
@@ -2103,7 +2163,7 @@ impl Store {
         if self.written <= self.applied {
             self.gaps.arm(self.applied);
         }
-        Ok(View { at, mems, l0: self.l0.clone(), levels: self.levels.clone(), gaps: self.gaps.clone() })
+        Ok(View { at, mems, l0: self.l0.clone(), levels: self.levels.clone(), gaps: self.gaps.clone(), _whole: Vec::new() })
     }
 
     /// Forget every version above `to` (doc 02: failures beyond the durability
@@ -2198,6 +2258,43 @@ fn install_manifest(dir: &Path, seq: u64, bytes: &[u8], delete: &[(u64, Marker)]
 #[cfg(test)]
 mod gap_tests {
     use super::*;
+    #[test]
+    fn bulk_merge_replaces_gap_notes_and_keeps_every_version() {
+        let dir = std::env::temp_dir().join(format!("nadb-bulk-{}", std::process::id()));
+        let mut st = Store::open(&dir, Options::default()).unwrap();
+        let key = |n: u32| n.to_be_bytes().to_vec();
+        for n in 0..12_000 {
+            st.write(key(n), 1, (n % 11 == 0).then(|| vec![1]));
+        }
+        st.set_applied(1);
+        let old = st.view(1).unwrap();
+        let before = old.scan(&[], &[255], usize::MAX);
+        let mut reference = st.mem.clone();
+        let changes = (0..12_345).map(|n| {
+            let val = (n % 3 != 0).then(|| vec![2]);
+            reference.insert(Rec { key: key(n), ver: 2, val: val.clone() });
+            (key(n), val)
+        }).collect();
+        st.write_batch(2, changes);
+        assert!(!Arc::ptr_eq(&st.gaps, &old.gaps), "old readers must not note gaps in the new root");
+        assert_eq!(st.mem.bytes(), reference.bytes());
+        assert!(st.mem.iter().eq(reference.iter()));
+        st.set_applied(2);
+        assert_eq!(old.scan(&[], &[255], usize::MAX), before);
+        assert_eq!(st.view(1).unwrap().scan(&[], &[255], usize::MAX), before);
+        let now = st.view(2).unwrap();
+        let expected = (0..12_345).rev().filter(|n| n % 3 != 0).map(|n| (key(n), vec![2]));
+        assert!(now.scan_rev(&[], &[255], usize::MAX).into_iter().eq(expected));
+        // A second write at the same version must still replace the first.
+        st.write(key(1), 3, Some(vec![3]));
+        st.write_batch(3, (0..10_001).map(|n| (key(n), None)).collect());
+        st.set_applied(3);
+        assert_eq!(st.view(3).unwrap().get(&key(1)), None);
+        assert_eq!(now.get(&key(1)), Some(vec![2]));
+        drop(st);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn retained_files_count_once_until_last_view_drops() {
         let dir = std::env::temp_dir().join(format!("nadb-pinned-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));

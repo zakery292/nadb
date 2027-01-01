@@ -632,12 +632,7 @@ impl Node {
                     // A heartbeat continues from `next`; it does not resend what is in
                     // flight. A lost Append shows up as a refusal of a later one, and
                     // the probe path then resends from where the logs agree.
-                    for p in self.others() {
-                        if let Some(peer) = self.peers.get_mut(&p) {
-                            peer.paused = false;
-                        }
-                        self.send_append_inner(p, true);
-                    }
+                    self.heartbeat_round();
                 }
                 if !stalled {
                     self.check_quorum();
@@ -859,15 +854,18 @@ impl Node {
     pub fn round(&mut self, now: Micros) -> Vec<Output> {
         self.now = self.now.max(now);
         if self.role == Role::Leader {
-            // (As the heartbeat of on_tick: also to a peer that is probing.)
-            for p in self.others() {
-                if let Some(peer) = self.peers.get_mut(&p) {
-                    peer.paused = false;
-                }
-                self.send_append_inner(p, true);
-            }
+            self.heartbeat_round();
         }
         std::mem::take(&mut self.out)
+    }
+
+    fn heartbeat_round(&mut self) {
+        for p in self.others() {
+            if let Some(peer) = self.peers.get_mut(&p) {
+                peer.paused = false;
+            }
+            self.send_append_inner(p, true);
+        }
     }
 
     /// A clean stop of the Peacekeeper: its lease is given up (the driver
@@ -1012,7 +1010,10 @@ impl Node {
     // ------------------------------------------------------------------ writes
 
     fn local_append(&mut self, payload: Vec<u8>) -> Index {
-        let e = Entry::new(self.term, self.last_index() + 1, payload);
+        self.append_entry(Entry::new(self.term, self.last_index() + 1, payload))
+    }
+
+    fn append_entry(&mut self, e: Entry) -> Index {
         let idx = e.index;
         self.log.push(e.clone());
         self.out.push(Output::AppendLog { entries: vec![e] });
@@ -1026,7 +1027,29 @@ impl Node {
             self.out.push(Output::Reject { req, reason: RejectReason::NotLeader { hint } });
             return;
         }
-        let index = self.local_append(payload);
+        self.propose(req, Entry::new(self.term, self.last_index() + 1, payload), level);
+    }
+
+    /// As Input::Write, with a checksum calculated over several turns.
+    /// Only the leader that started the draft may submit it. Send a normal
+    /// round before the large frame occupies the peer links.
+    pub fn write_draft(&mut self, now: Micros, req: RequestId, draft: Draft, level: Durability) -> Vec<Output> {
+        assert!(self.is_leader());
+        let e = draft.finish(self.term, self.last_index() + 1);
+        self.now = self.now.max(now);
+        self.propose(req, e, level);
+        self.check_invariants();
+        std::mem::take(&mut self.out)
+    }
+
+    fn propose(&mut self, req: RequestId, e: Entry, level: Durability) {
+        // Give a caught-up peer a fresh election interval before it has
+        // to read and verify a large frame. Use the ordinary round so that
+        // a lagging peer still obeys probing and inflight limits.
+        if Self::payload_len(&e) >= LARGE_PAYLOAD {
+            self.heartbeat_round();
+        }
+        let index = self.append_entry(e);
         if level == Durability::Fast {
             self.out.push(Output::Ack { req, index, level, degraded: false });
         } else {

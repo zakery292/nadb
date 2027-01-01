@@ -241,3 +241,52 @@ fn a_feature_counts_only_when_every_data_node_shows_it() {
     }
     assert_eq!((n.role(), n.term() >= term, lacks(&n)), (Role::Leader, true, vec![1]));
 }
+
+#[test]
+fn large_write_slices_before_appending_and_sends_a_round_first() {
+    use nadb_core::{Draft, Durability, Entry};
+
+    let (mut n, t) = leader();
+    answer(&mut n, t + 1, 1, true, Some(t));
+    let next = n.last_index() + 1;
+    let payload = vec![71; (4 << 20) + 1];
+    let expected = Entry::new(n.term(), next, payload.clone());
+    let mut draft = Draft::new(n.term(), next, payload);
+    for turn in 1..=2 {
+        assert!(!draft.advance());
+        drive(&mut n, t + 1 + turn, Input::Tick);
+        assert_eq!(n.last_index(), next - 1);
+    }
+    assert!(draft.advance());
+    let out = n.write_draft(t + 4, 7, draft, Durability::Instant);
+    assert_eq!(n.entry(next), Some(&expected));
+    let frames: Vec<_> = out.iter().filter_map(|o| match o {
+        Output::Send { to: 1, msg: Message::Append { entries, prev_index, sent, .. } } => {
+            Some((*prev_index, entries.len(), *sent))
+        }
+        _ => None,
+    }).collect();
+    assert_eq!(frames, [(next - 1, 0, Some(t + 4)), (next - 1, 1, Some(t + 4))]);
+    assert!(!out.iter().any(|o| matches!(o, Output::Ack { req: 7, .. })));
+    let confirmed = answer(&mut n, t + 5, 1, true, Some(t + 4));
+    assert!(!confirmed.iter().any(|o| matches!(o, Output::Ack { req: 7, .. })));
+    let seq = out.iter().find_map(|o| if let Output::Flush { seq } = o { Some(*seq) } else { None }).unwrap();
+    assert!(drive(&mut n, t + 6, Input::FlushDone { seq }).iter().any(|o| {
+        matches!(o, Output::Ack { req: 7, index, level: Durability::Instant, .. } if *index == next)
+    }));
+}
+
+#[test]
+fn ordinary_append_sends_an_extra_round_only_for_large_payloads() {
+    use nadb_core::{Durability, LARGE_PAYLOAD};
+    for len in [LARGE_PAYLOAD - 1, LARGE_PAYLOAD] {
+        let (mut n, t) = leader();
+        answer(&mut n, t + 1, 1, true, Some(t));
+        let out = n.step(t + 2, Input::Write { req: 1, level: Durability::Default, payload: vec![0; len] });
+        let frames: Vec<_> = out.iter().filter_map(|o| match o {
+            Output::Send { to: 1, msg: Message::Append { entries, .. } } => Some(entries.len()),
+            _ => None,
+        }).collect();
+        assert_eq!(frames, if len == LARGE_PAYLOAD { vec![0, 1] } else { vec![1] });
+    }
+}
