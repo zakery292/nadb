@@ -172,6 +172,12 @@ async function run() {
     await q('START TRANSACTION READ ONLY');
     await assert.rejects(q(binary), { errno: 1792 });
     await q('ROLLBACK');
+    // One statement has one time, in every page of a long file and for \N too.
+    await q('CREATE TABLE times (id INT PRIMARY KEY, ts TIMESTAMP(6) NOT NULL, d DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6), e DATETIME(6))');
+    file = Array.from({length: 20}, (_, p) => Buffer.from(Array.from({length: 500}, (_, i) => `${p * 500 + i}\t\\N\n`).join('')));
+    info(await q(load + 'INTO TABLE times (id, ts) SET e=NOW(6)'), 10000, 0, 0, 0);
+    const [times] = await q('SELECT COUNT(DISTINCT ts) a, COUNT(DISTINCT d) b, COUNT(DISTINCT e) c, NOW(6) > MAX(e) later FROM times');
+    assert.deepEqual(Object.values(times).map(Number), [1, 1, 1, 1]);
     file = [];
     info(await q(load + into), 0, 0, 0, 0);
     await assert.rejects(q("LOAD DATA LOCAL INFILE @filename INTO TABLE t"), { errno: 1064 });

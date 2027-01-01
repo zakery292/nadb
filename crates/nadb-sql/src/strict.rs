@@ -41,8 +41,15 @@ pub(super) fn text(e: &Expr, sources: &Sources) -> bool {
     }
 }
 
+/// A TEXT or BLOB column: MySQL reads a number from it without a word of what
+/// is none. (Of a TINYBLOB nobody knows here that it is no VARBINARY(255).)
+pub(super) fn silent(x: &Expr, sources: &Sources) -> bool {
+    let Some((s, i)) = Some(x).filter(|x| matches!(x, Expr::Col(..))).and_then(|x| cell_of(x, sources)) else { return false };
+    matches!(sources[s].def.columns[i].kind, Kind::Text { max_chars: None, members: None, fixed: false, .. } | Kind::Bytes { max: None | Some(65_535 | 16_777_215), fixed: false })
+}
+
 fn check(x: Expr, sources: &Sources) -> Expr {
-    if text(&x, sources) {
+    if text(&x, sources) && !silent(&x, sources) {
         Expr::Func(crate::eval::READ_AS_DOUBLE.into(), vec![x])
     } else {
         x

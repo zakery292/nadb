@@ -114,6 +114,16 @@ pub struct Param {
     pub dated: Option<Ty>,
     /// What comes of it is written, not answered.
     pub stored: bool,
+    /// By itself for a column, or compared with one, that reads a number in a
+    /// way of its own.
+    pub column: Option<Reads>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reads {
+    Year,
+    /// A BIT, ENUM or SET: a number is its bits or its member.
+    Bits,
 }
 
 impl Param {
@@ -216,7 +226,7 @@ pub fn stands_on(st: &Stmt, cat: &Catalog, s: &Session, temps: &Temps, last: imp
 /// None: they cannot be told (a table that is not there).
 pub fn infer(st: &Stmt, n: usize, cat: &Catalog, s: &Session, temps: &Temps) -> Option<(Vec<Param>, Vec<super::bound::Bound>)> {
     let none = Temps::new();
-    let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None, stored: false }; n], told: vec![false; n], unsigned: false, year: false, asked: Asked::Number, beside: false, bound: Vec::new() };
+    let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None, stored: false, column: None }; n], told: vec![false; n], unsigned: false, year: false, asked: Asked::Number, beside: false, bound: Vec::new() };
     // (A view is a table of its columns here. It reads no temporary table.)
     if !cat.views.is_empty() {
         i.temps = &none;
@@ -372,7 +382,7 @@ impl Infer<'_> {
                 for (t, c, e) in &u.sets {
                     let ty = locate(&of, t.as_deref(), c).map(|(si, ci)| into_ty(&of[si].def.columns[ci].kind));
                     self.settle(e, ty, At::Column, &of);
-                    self.for_year(e, locate(&of, t.as_deref(), c).map(|(si, ci)| &of[si].def.columns[ci].kind));
+                    self.for_column(e, locate(&of, t.as_deref(), c).map(|(si, ci)| &of[si].def.columns[ci].kind));
                 }
                 if !u.ignore { self.bound = super::bound::places(&u.filter, &u.joins, &of); }
                 self.clauses(&u.filter, &u.order_by, &u.joins, &of)
@@ -419,7 +429,7 @@ impl Infer<'_> {
         for row in &i.rows {
             for (k, e) in row.iter().enumerate() {
                 self.settle(e, ty(k), At::Column, &of);
-                self.for_year(e, kind(k));
+                self.for_column(e, kind(k));
             }
         }
         if let Some(sel) = &i.select {
@@ -430,15 +440,19 @@ impl Infer<'_> {
         for (c, e) in &i.on_duplicate {
             let ty = def.column(c).map(|c| into_ty(&def.columns[c].kind));
             self.settle(e, ty, At::Column, &of);
-            self.for_year(e, def.column(c).map(|c| &def.columns[c].kind));
+            self.for_column(e, def.column(c).map(|c| &def.columns[c].kind));
         }
         Some(())
     }
 
-    /// A parameter by itself for a YEAR column is read in a way of its own.
-    fn for_year(&mut self, e: &Expr, kind: Option<&Kind>) {
-        if let (Some(p), Some(Kind::Year)) = (marked(e).and_then(|i| self.out.get_mut(i)), kind) {
-            p.year = true;
+    /// A parameter by itself for a column of this kind.
+    fn for_column(&mut self, e: &Expr, kind: Option<&Kind>) {
+        if let Some(p) = marked(e).and_then(|i| self.out.get_mut(i)) {
+            p.column = match kind {
+                Some(Kind::Year) => Some(Reads::Year),
+                Some(Kind::Bit { .. } | Kind::Text { members: Some(_), .. }) => Some(Reads::Bits),
+                _ => None,
+            };
         }
     }
 
@@ -696,6 +710,7 @@ impl Infer<'_> {
             if x.is_none() {
                 self.asked = if at == At::Branch { asked } else { Asked::Number };
                 *x = Some(self.settle(e, Some(ty.unwrap_or(none)), at, of));
+                if year && at == At::Compare { self.for_column(e, Some(&Kind::Year)); }
             }
         }
         (self.unsigned, self.year, self.beside) = before;
@@ -722,7 +737,7 @@ impl Infer<'_> {
             // (Written once, read twice: `(?, 1) IN ((a, b), (c, d))` is two
             // comparisons here. The first says it.)
             if let Some(p) = self.out.get_mut(i).filter(|_| !std::mem::replace(&mut self.told[i], true)) {
-                *p = Param { ty, at, unsigned: self.unsigned && ty == Ty::Int, year: self.year && ty == Ty::Int, asked, beside: self.beside, dated: None, stored: false };
+                *p = Param { ty, at, unsigned: self.unsigned && ty == Ty::Int, year: self.year && ty == Ty::Int, asked, beside: self.beside, dated: None, stored: false, column: None };
             }
             return null_of(ty);
         }
@@ -1114,7 +1129,7 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
 pub fn write_in_mode(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: &[String], again: bool, mode: &str) -> Vec<String> {
     let types: Vec<Ty> = params.iter().enumerate().map(|(i, p)| held.as_ref().and_then(|h| h.get(i).copied()).unwrap_or(p.ty)).collect();
     // (A long text that stays one is not looked at.)
-    let vals: Vec<std::borrow::Cow<str>> = lits.iter().enumerate().map(|(i, l)| if params[i].at == At::Column && matches!(sent[i], Sent::Text | Sent::Int | Sent::Bytes) && (types[i], sent[i]) != (Ty::Int, Sent::Text) || !matches!(params[i].at, At::Column | At::Sum | At::Ratio | At::Apart | At::NullIfMoment) && matches!((types[i], sent[i]), (Ty::Text | Ty::Bytes | Ty::Json, Sent::Text | Sent::Bytes)) { "".into() } else { bare(sent[i], l) }).collect();
+    let vals: Vec<std::borrow::Cow<str>> = lits.iter().enumerate().map(|(i, l)| if params[i].at == At::Column && matches!(sent[i], Sent::Text | Sent::Int | Sent::Bytes) && !(matches!(types[i], Ty::Int | Ty::Dec | Ty::Double) && sent[i] == Sent::Text) || !matches!(params[i].at, At::Column | At::Sum | At::Ratio | At::Apart | At::NullIfMoment) && matches!((types[i], sent[i]), (Ty::Text | Ty::Bytes | Ty::Json, Sent::Text | Sent::Bytes)) { "".into() } else { bare(sent[i], l) }).collect();
     // An inferred DATE reads the calendar fields, including a zero
     // month or an impossible day. Zero and a number containing a clock
     // instead establish DATETIME(6) for subsequent executions.
@@ -1129,7 +1144,15 @@ pub fn write_in_mode(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent]
         }
         Some(crate::dates::list_date(&digits, &Kind::Date, false))
     };
-    let mut now: Vec<Ty> = (0..lits.len()).map(|i| if params[i].at == At::Column { types[i] } else { match (types[i], sent[i], params[i].at) {
+    let mut now: Vec<Ty> = (0..lits.len()).map(|i| if params[i].at == At::Column {
+        // (A YEAR's stays what a DOUBLE or DECIMAL made of it.)
+        match sent[i] {
+            Sent::Double if params[i].column == Some(Reads::Year) => Ty::Double,
+            Sent::Dec if params[i].column == Some(Reads::Year) => Ty::Dec,
+            _ if again => params[i].ty,
+            _ => types[i],
+        }
+    } else { match (types[i], sent[i], params[i].at) {
                 // Repreparing after a table change starts from the field
                 // again. A failed temporal binding then compares as text.
                 (_, Sent::Double | Sent::Dec | Sent::Int, At::DateExtremum) if again => match numeric_day(i) {
@@ -1489,15 +1512,27 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
         // with a number past any DOUBLE. What is no number stays the text, and
         // is read as one written in the statement. For a YEAR only a number
         // that is none of its years is, and space after another is too much.
+        // Where a DOUBLE or DECIMAL came before, it is a number like those.
+        if sent == Sent::Text && p.column == Some(Reads::Year) && matches!(ty, Ty::Dec | Ty::Double) {
+            return match leading_number(v) {
+                (Some(n), false) if ty == Ty::Dec && !n.contains(['e', 'E']) => plain_decimal(n),
+                (Some(n), false) if n.parse::<f64>().is_ok_and(|f| f.is_finite()) => format!("{:e}", n.parse::<f64>().unwrap_or(0.0)),
+                _ => lit.into(),
+            };
+        }
+        if sent == Sent::Double && p.column == Some(Reads::Bits) && !lit.starts_with('\'') {
+            // (Cut, not rounded, and no more than a BIGINT.)
+            return v.parse::<f64>().map_or(lit.into(), |f| (f as i64).to_string());
+        }
         if sent == Sent::Text && ty == Ty::Int {
             let bare = v.trim_matches(crate::adjust::blank);
             let (Some(digits), more) = leading_number(bare) else { return lit.into() };
             let (n, whole) = (digits.parse::<f64>().unwrap_or(0.0), !more);
-            let taken = n.is_infinite() || whole && (!p.year || n <= -0.5 || n.abs() >= 1e19);
+            let taken = n.is_infinite() || whole && (p.column != Some(Reads::Year) || n <= -0.5 || n.abs() >= 1e19);
             return match () {
                 // (Of one past any DOUBLE only that is told, not what follows.)
                 _ if bare.len() < v.len() && taken => format!("'{}'", digits),
-                _ if p.year && whole && !v.ends_with(bare) => format!("'{} .'", v.trim_end_matches(crate::adjust::blank)),
+                _ if p.column == Some(Reads::Year) && whole && !v.ends_with(bare) => format!("'{} .'", v.trim_end_matches(crate::adjust::blank)),
                 _ => lit.into(),
             };
         }
@@ -1516,6 +1551,16 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
             (_, Ty::Int) if p.unsigned => "CAST(NULL AS UNSIGNED)".into(),
             _ => format!("CAST(NULL AS {})", type_name(ty)),
         };
+    }
+    if p.at == At::Compare && matches!(sent, Sent::Int | Sent::Dec | Sent::Double) {
+        // The number 0 is the zero date.
+        if matches!(ty, Ty::Date | Ty::DateTime) && v.parse::<f64>() == Ok(0.0) {
+            return "0".into();
+        }
+        // ('1' in a statement is the year 2001, a DOUBLE or DECIMAL is not.)
+        if p.column == Some(Reads::Year) && matches!(sent, Sent::Dec | Sent::Double) {
+            return format!("CAST({lit} AS DOUBLE)");
+        }
     }
     // With a date and a time, as ADDTIME and TIMEDIFF look at it.
     let dated = sent == Sent::DateTime || text && v.len() > 10 && v.as_bytes()[4] == b'-';
@@ -2141,6 +2186,30 @@ pub(super) mod tests {
         let with = |d| told(&cat, "SELECT 1 FROM pt WHERE d = ?", &Temps::from([(name.clone(), d)])).map(|p| p[0].ty);
         assert_eq!(with(Some(Arc::new(def))), Some(Date));
         assert_eq!(with(None), None);
+    }
+
+    #[test]
+    fn a_bound_number_is_read_as_its_column_reads_one() {
+        let db = Db::new();
+        db.ok("CREATE TABLE n (id INT PRIMARY KEY, b BIT(8), e ENUM('a','b','1'), s SET('a','b'), y YEAR, d DATE, dt DATETIME)");
+        let cat = Catalog::load(&db).unwrap();
+        for (sql, sent, v, want) in [
+            ("INSERT INTO n (b) VALUES (?)", Sent::Double, "0", "0"), ("UPDATE n SET b = ?", Sent::Double, "1", "1"), ("UPDATE n SET b = ?", Sent::Double, "2.5", "2"),
+            ("INSERT INTO n (id) VALUES (1) ON DUPLICATE KEY UPDATE b = ?", Sent::Double, "48", "48"), ("INSERT INTO n (b) VALUES (?)", Sent::Text, "'0'", "'0'"),
+            ("INSERT INTO n (e) VALUES (?)", Sent::Double, "1", "1"), ("INSERT INTO n (e) VALUES (?)", Sent::Text, "'1'", "'1'"), ("UPDATE n SET s = ?", Sent::Double, "1.5", "1"),
+            ("SELECT 1 FROM n WHERE d = ?", Sent::Double, "0", "0"), ("DELETE FROM n WHERE dt = ?", Sent::Int, "0", "0"),
+            ("DELETE FROM n WHERE y = ?", Sent::Double, "1", "CAST(1 AS DOUBLE)"), ("DELETE FROM n WHERE y = ?", Sent::Int, "1", "1"),
+        ] {
+            let p = told(&cat, sql, &Temps::new()).unwrap();
+            assert_eq!(write(&p, &mut None, &[sent], &[v.to_string()], false), [want], "{} {}", sql, v);
+        }
+        // A DOUBLE or DECIMAL makes the parameter of a YEAR one, an integer does not.
+        let p = told(&cat, "INSERT INTO n (y) VALUES (?)", &Temps::new()).unwrap();
+        for (before, v, kept, want) in [(Sent::Double, "2024", "'\n2031'", "2.031e3"), (Sent::Dec, "2024", "'31 '", "31"), (Sent::Int, "2024", "'\n2031'", "'\n2031'"), (Sent::Double, "2024", "'31x'", "'31x'")] {
+            let mut held = None;
+            write(&p, &mut held, &[before], &[v.to_string()], false);
+            assert_eq!(write(&p, &mut held, &[Sent::Text], &[kept.to_string()], false), [want], "{:?} {}", before, kept);
+        }
     }
 
     #[test]
@@ -3067,7 +3136,7 @@ pub(super) mod tests {
 
     #[test]
     fn what_a_kept_type_becomes_when_its_table_changed() {
-        let p = |ty| Param { ty, at: At::Compare, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None, stored: false };
+        let p = |ty| Param { ty, at: At::Compare, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None, stored: false, column: None };
         // (Prepared beside an INT; the column is a VARCHAR now.)
         let after = |vals: &[(Sent, &str)]| {
             let mut held = Some(vec![Ty::Int]);
@@ -3101,7 +3170,7 @@ pub(super) mod tests {
     fn a_kept_date_beside_a_column_of_another_type() {
         // (Prepared beside a date or a time; the column is a `now`.)
         let after = |was: Ty, now: Ty, v: &str| {
-            let p = Param { ty: now, at: At::Compare, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: Some(was), stored: false };
+            let p = Param { ty: now, at: At::Compare, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: Some(was), stored: false, column: None };
             write(&[p], &mut Some(vec![was]), &[if v.starts_with('\'') { Sent::Text } else { Sent::Int }], &[v.to_string()], true).remove(0)
         };
         for v in ["'2024-5-6'", "'20240506'", "20240506"] {

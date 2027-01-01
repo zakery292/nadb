@@ -54,12 +54,12 @@ const at = (x, t) => TYPES[x.k].includes(t);
 const KNOWN = [
   { name: 'a date or time into a number column is refused (1235) where it would be cut', is: (x, want, got) => got.error?.[0] === 1235 && /\d[-:]\d/.test(x.text) },
   { name: 'the same warning twice', is: (x, want, got) => want.told && got.told && want.value === got.value && once(want.told) === once(got.told) },
-  { name: 'a BIT column takes the bytes of a bound text, MySQL its number', is: (x, want, got, bound) => bound && at(x, 'BIT') },
   { name: 'a BIT column tells of a text with another code', is: (x, want, got) => at(x, 'BIT') && within(want, [1264, 1265, 1406]) && within(got, [1264, 1265, 1406]) },
   { name: '5e, with no digits after the e, is 5 without a warning in MySQL', is: (x, want, got) => at(x, 'INT') && /\de[+-]?\s*$/i.test(x.text.replace(/\.e/i, '0e')) && want.told?.length === 0 && within(got, [1265]) },
   { name: '0x1F is read as a number, MySQL stops at the x', is: (x) => /^\s*0x1F/.test(x.text) },
   { name: 'a bound fraction below zero for an UNSIGNED', is: (x, want, got, bound) => bound && at(x, 'INT UNSIGNED') && /^\s*-/.test(x.text) && within(want, [1264]) && got.told?.length === 0 && Number(got.value) === 0 },
   { name: 'a number past 1e81 for a DECIMAL: 1366, not 1264', is: (x, want, got) => at(x, 'DECIMAL') && /e[3-9]\d\d/i.test(x.text) && want.error?.[0] === 1366 && got.error?.[0] === 1264 },
+  { name: 'a kept statement whose last texts were below zero or past 2^64', is: (x, want, got, bound) => bound && KEPT && (at(x, 'YEAR') ? /^(0+|\s.*)$/.test(x.text) : at(x, 'INT') && /^\s+-?1e400/.test(x.text)) },
   { name: 'a YEAR from a text with a sign, a fraction, an exponent or space around it', is: (x, want, got) => at(x, 'YEAR') && /[-+.e]|^\s|\s$/i.test(x.text) && within(want, [1264, 1265, 1366]) && within(got, [1264, 1265, 1366]) },
   { name: '1e 7, bound, is 10000000 in MySQL', is: (x, want, got, bound) => bound && /\de[+-]?\s+\d+\s*$/i.test(x.text) && want.told && within(got, [1265, 1366]) },
 ];

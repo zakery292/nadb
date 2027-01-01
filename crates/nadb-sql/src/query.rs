@@ -2614,7 +2614,7 @@ fn texts_compared(e: &Expr, sources: &Sources) -> Expr {
             }
         }
         let x2 = on(x);
-        if (text(x) || STRICT_WRITE.get() && strict::text(x, sources) && !others.iter().any(|o| strict::year_bound(x, o, sources)))
+        if !strict::silent(x, sources) && (text(x) || STRICT_WRITE.get() && strict::text(x, sources) && !others.iter().any(|o| strict::year_bound(x, o, sources)))
             && others.iter().any(|o| number(o) || STRICT_WRITE.get() && strict::number(o, sources)) {
             // (A constant says it once for the statement, not once a row.)
             let mut fixed = true;

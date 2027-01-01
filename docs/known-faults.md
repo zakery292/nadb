@@ -100,11 +100,17 @@ know of no program that sends one, other databases differ more, and to match MyS
   `IF(g = 1, ?, i)` a decimal sent as text can give the right values with a DOUBLE column type instead of DECIMAL(30).
   In a kept `TIMEDIFF(c, ?)`, with a TIME column, sending a datetime and then a time can give a
   difference where MySQL gives NULL. A text parameter in a nested CASE can also take the wrong WHEN arm.
-- **Some texts for a number column are still read otherwise than by MySQL 9.7.4** ([random texts](../compat/number-texts-random.js)). In a prepared
-  statement a text bound to a `BIT` column gives its bytes, so `'0'` is stored as 48 where MySQL stores 0: bind a number. `'0x1F'` is 31, where MySQL
-  stops at the x. `'5e'` for a whole number is refused or gives warning 1265 where MySQL takes 5, and a bound `'1e 7'` where it takes 10000000. A `YEAR` from a text with a sign, a fraction, an exponent
+- **Some texts for a number column are still read otherwise than by MySQL 9.7.4** ([random texts](../compat/number-texts-random.js)). `'0x1F'` is 31, where MySQL
+  stops at the x. (A bound text `'0'` for a `BIT` is stored as 48 in MySQL too, it gives its bytes: bind a number.) `'5e'` for a whole number is refused or gives warning 1265 where MySQL takes 5, and a bound `'1e 7'` where it takes 10000000. A `YEAR` from a text with a sign, a fraction, an exponent
   or space around it can be another year. A bound `'-0.08'` for an `UNSIGNED` is 0 without error 1264. A number past 1e81 for a `DECIMAL` is refused with
   1264, not 1366. MySQL can give the same warning twice, nadb gives it once.
+- **Some bound numbers are still treated otherwise than by MySQL 9.7.4** ([every type of number into every type of column](../compat/number-binds.js)).
+  Stored: -0 is 0; a DOUBLE too long for a short CHAR or BINARY is refused or cut where MySQL writes it shorter (`2e7`); a DECIMAL out of range for a
+  `BIT` has error 1264, not 1406, and -1 is refused where MySQL fills a `BIT(64)`; a BIGINT UNSIGNED past 2^63 for a `TIME` is refused, not a second
+  below zero. In WHERE: a number that is no date or time (300, 0.5, 1e20) finds no row and a strict UPDATE or DELETE refuses it, MySQL compares
+  some of them; `d IN (?)` with the number 0 does not find the zero date (`d = ?` does); a FLOAT of 14 digits is no date; a `TIME` beside a number
+  that is a date finds other rows, and a lax UPDATE finds a row for 1e20 beside a `TIME`; `y < 24` on a `YEAR` compares the number itself; the texts `'0'` beside a `YEAR`
+  and `'1.5'` beside a `YEAR` or `BIT`, and `y IN (0)` with a DOUBLE, can find other rows. The number of equal warnings can differ.
 - **An `UPDATE` or `DELETE ... LIMIT` that finds its rows early does not look at a value it never needs:** with `... OR a < '2024-13-01'` on an `INT` column
   MySQL refuses the whole statement (1292) where nadb changes the rows that the other condition found.
 - **A prepared comparison of a date with something that is none gives NULL where MySQL gives 0:** `SELECT d = ?` or `d < ?` with `6` or `''`, and
@@ -266,6 +272,11 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 - **MySQL clients could not send a file with [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).** Both client and server must enable it. Start the node with `--local-infile` or use SET GLOBAL until restart. The file goes through one transaction. A failed import now reports the loss of an open transaction and waits for the end of the upload before answering. KILL QUERY cancels the import. Unfinished rows now count towards the memory shared by open transactions.
 - **A text that is no number gave other errors than MySQL 9.7.4.** For a DOUBLE or FLOAT it is 1366 now, not 1265. A text for a whole number that begins with a line end is refused (1366), or 0 under IGNORE, if it stands in the statement. As the parameter of a prepared statement it is the number, as in MySQL. A whole number too big with more after it gives 1264, and a vertical tab counts as space.
+- **The number 0 of a Node program was stored in a `BIT` column as 48.** mysql2 sends every JavaScript number as a DOUBLE, and nadb stored the bytes of its
+  text: a `BIT(1)` flag was refused or wrong. A bound DOUBLE for a `BIT`, `ENUM` or `SET` is the whole number now. Numbers for date and time columns
+  follow MySQL too (0 is the zero date, 300 is a day of zero, 20240203040506 for a `DATE`), a `YEAR` keeps reading texts as numbers after a DOUBLE or
+  DECIMAL was bound, and a TEXT or BLOB column beside a number no longer fails a strict UPDATE or DELETE with 1292.
+- **The rows of one LOAD DATA got different times.** `NOW()`, `CURRENT_TIMESTAMP` defaults and `\N` for a `TIMESTAMP NOT NULL` are the start of the statement in every row.
 - **A newly elected Peacekeeper could spend seconds reading the catalog on its main loop.** One turn took 7.9 s on a cold disk during an upgrade, and
   writes stood still for 13 s. A follower now prepares the catalog on a thread of its own. If it is still missing or has changed, SQL waits while the
   loop goes on ([doc 02](02-write-path.md)).

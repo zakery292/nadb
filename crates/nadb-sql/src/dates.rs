@@ -747,6 +747,48 @@ pub fn store_date(s: &str, fsp: Option<u8>) -> Result<String, String> {
     Ok(x.text())
 }
 
+/// The digits of a number before the point and the billionths after it. None:
+/// it is below zero.
+fn whole_and_part(v: &Value) -> Option<(i128, i64)> {
+    let t = if let Value::Float(f) = v { format!("{:.9}", f) } else { v.to_text()? };
+    let (whole, part) = t.split_once('.').unwrap_or((&t, ""));
+    let part = format!("{:0<9.9}", part).parse().ok()?;
+    let n = whole.parse::<i128>().ok()?;
+    (n > 0 || n == 0 && !(whole.starts_with('-') && part > 0)).then_some((n, part))
+}
+
+/// A number as a DATE (`fsp` None) or DATETIME(fsp) column stores it, by
+/// MySQL's rule: [YY]YYMMDD or [YY]YYMMDDhhmmss with zeros before it left out,
+/// 0 is the zero date, and a day or month may be zero (what the sql_mode says
+/// to that is looked at afterwards).
+pub fn store_number(v: &Value, fsp: Option<u8>) -> Result<String, String> {
+    let bad = || format!("Incorrect {} value: '{}'", if fsp.is_some() { "datetime" } else { "date" }, v.to_text().unwrap_or_default());
+    let (n, part) = whole_and_part(v).ok_or_else(bad)?;
+    let us = round_us((part + 500) / 1000, fsp.unwrap_or(0));
+    let n = match n {
+        // (Less than a second that does not round away is no zero date.)
+        0 if us > 0 => return Err(bad()),
+        0 | 10_000_101_000_000..=99_999_999_999_999 => n,
+        101..=691_231 => (n + 20_000_000) * 1_000_000,
+        700_101..=991_231 => (n + 19_000_000) * 1_000_000,
+        10_000_101..=99_991_231 => n * 1_000_000,
+        101_000_000..=691_231_235_959 => n + 20_000_000_000_000,
+        700_101_000_000..=991_231_235_959 => n + 19_000_000_000_000,
+        _ => return Err(bad()),
+    };
+    let at = |by: i128, of: i128| (n / by % of) as i64;
+    let (y, m, d, h, i, s) = (at(10_000_000_000, 10_000), at(100_000_000, 100), at(1_000_000, 100), at(10_000, 100), at(100, 100), at(1, 100));
+    if m > 12 || d > 31 || h > 23 || i > 59 || s > 59 || m > 0 && d > month_len(y, m) {
+        return Err(bad());
+    }
+    let digits = fsp.unwrap_or(0).into();
+    let x = Dt { y, m, d, t: (h * 3600 + i * 60 + s) * 1_000_000, timed: fsp.is_some(), fsp: digits };
+    match x.micros() {
+        Some(t) if us > 0 && fsp.is_some() => Dt::at(t + us, true, digits).map(|x| x.text()).ok_or_else(bad),
+        _ => Ok(x.text()),
+    }
+}
+
 /// What a text says that is compared with a date column (valid.rs).
 /// None: it is no date and time from its start to its end.
 pub(crate) struct Written {
@@ -781,10 +823,19 @@ pub fn store_time(v: &Value, fsp: u8) -> Result<String, String> {
     if s.is_empty() {
         return Ok(time_text(0, fsp as usize));
     }
+    if let Some(t) = clock_of_number(v, fsp) {
+        return Ok(t);
+    }
     match time_all(v) {
         Some((t, _, true)) if round_us(t, fsp).abs() <= MAX_TIME => Ok(time_text(round_us(t, fsp), fsp as usize)),
         _ => Err(format!("Incorrect time value: '{}'", s)),
     }
+}
+
+/// A number of more digits than a time has is a date and time: its clock.
+fn clock_of_number(v: &Value, fsp: u8) -> Option<String> {
+    if !matches!(v, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_)) || v.as_f64()? < 1e10 { return None; }
+    store_number(v, Some(fsp)).ok()?.split_once(' ').map(|(_, t)| t.to_string())
 }
 
 /// What of a value a column cannot hold: in the way of a warning.
@@ -803,6 +854,9 @@ pub enum Lost {
 pub(crate) fn nearest_date(v: &Value, fsp: Option<u8>) -> (String, Lost) {
     let s = v.to_text().unwrap_or_default();
     let written = matches!(v, Value::Text(_));
+    if !written && whole_and_part(v).is_some_and(|(n, part)| n > 99_999_999_999_999 || n == 0 && part > 0) {
+        return (zero_date(fsp), Lost::Range);
+    }
     let Some((x, _)) = Dt::parse_all(&s) else {
         let low = if written { s.trim() == "0" || no_such_day(&s) } else { s.starts_with('-') || s.trim_matches(['0', '.']).is_empty() };
         return (zero_date(fsp), if low { Lost::Range } else { Lost::Text });
@@ -834,7 +888,16 @@ fn no_such_day(s: &str) -> bool {
 
 /// Has a value for a DATE column a time, which it loses?
 pub(crate) fn has_time(v: &Value) -> bool {
-    matches!(v, Value::Text(s) if s.len() > 10) && Dt::parse(v).is_some_and(|x| x.t != 0)
+    dropped_time(v).is_some()
+}
+
+/// The date and time that a DATE column takes the date of.
+pub(crate) fn dropped_time(v: &Value) -> Option<String> {
+    match v {
+        Value::Text(s) if s.len() > 10 => Dt::parse(v).filter(|x| x.t != 0).map(|_| s.clone()),
+        Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_) => store_number(v, Some(0)).ok().filter(|t| !t.ends_with("00:00:00")),
+        _ => None,
+    }
 }
 
 /// The same for TIME; also what it loses of a value it takes.
@@ -843,6 +906,9 @@ pub(crate) fn nearest_time(v: &Value, fsp: u8) -> (String, Option<Lost>) {
     let s = v.to_text().unwrap_or_default();
     if s.is_empty() {
         return (text(0), None);
+    }
+    if let Some(t) = clock_of_number(v, fsp) {
+        return (t, None);
     }
     let unsigned = s.trim().trim_start_matches('-');
     if let Some((t, _, all)) = time_all(v) {

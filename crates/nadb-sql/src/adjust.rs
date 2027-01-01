@@ -111,11 +111,15 @@ pub(crate) fn strict(v: Value, c: &ColDef, row: usize, ctx: &mut Ctx, s: &Sessio
     let part = match (&v, &c.kind) {
         (Value::Text(t), Kind::Date) if t.trim().len() > 10 => Some((1292, format!("Incorrect date value: '{}'", t))),
         (Value::Text(t), Kind::Dec { scale, .. }) if t.split_once('.').is_some_and(|(_, f)| f.trim().len() > *scale as usize) => Some((1265, "Data truncated".to_string())),
+        (Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_), Kind::Date) => crate::dates::dropped_time(&v).map(|t| (1292, format!("Incorrect date value: '{}'", t))),
         (Value::Float(f), Kind::Dec { scale, .. }) if (f * 10f64.powi(*scale as i32)).fract() != 0.0 => Some((1265, "Data truncated".to_string())),
         _ => None,
     }
     .filter(|_| matches!(nearest(v.clone(), c, s), Ok((_, Some(Told::Lost(Lost::Part))))));
     let v = narrowed(&v, &c.kind).unwrap_or(v);
+    if unheld(&v, c) {
+        return Err(format!("Incorrect datetime value: '{}' for column '{}' at row {}", v.to_text().unwrap_or_default(), c.name, row));
+    }
     let out = || Err(format!("Out of range value for column '{}' at row {}", c.name, row));
     let no_number = match &v {
         Value::Text(t) if matches!(c.kind, Kind::Float { .. }) && endless(t) => return out(),
@@ -233,6 +237,11 @@ pub(crate) fn leading_number(t: &str) -> (Option<&str>, bool) {
         }
     }
     (Some(&t[..at]), at < t.len())
+}
+
+/// Is it a number for a TIMESTAMP that gives a day or month of zero?
+fn unheld(v: &Value, c: &ColDef) -> bool {
+    c.stamp && !matches!(v, Value::Text(_) | Value::Bytes(_)) && crate::dates::store_number(v, Some(0)).is_ok_and(|t| t.contains("-00") && !t.starts_with("0000-00-00"))
 }
 
 /// Does a text begin with a number that no DOUBLE holds?
@@ -465,6 +474,7 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
             let fsp = if let Kind::DateTime { fsp } = kind { Some(*fsp) } else { None };
             let v = if let Value::Json(t) = v { Value::Text(crate::jsonfn::unquoted(&t)) } else { v };
             match v.clone().coerce(kind) {
+                Ok(_) if unheld(&v, c) => Ok((Value::Text(crate::dates::zero_date(fsp)), lost(Range))),
                 Ok(d) if c.stamp && crate::zone::jumped(&d).is_some() => Ok((crate::zone::jumped(&d).unwrap_or(d), Some(Told::Words(1299, "Invalid TIMESTAMP value".into())))),
                 Ok(d) if crate::session::check_date(c, &d, s, false).is_ok() => Ok((if c.stamp { crate::zone::exact(&v, d) } else { d }, if fsp.is_none() && crate::dates::has_time(&v) { lost(Part) } else { None })),
                 Ok(_) => Ok((Value::Text(crate::dates::zero_date(fsp)), lost(Range))),
@@ -495,6 +505,30 @@ mod tests {
 
     fn said(o: crate::exec::Outcome) -> String {
         o.warned.list.iter().map(|w| format!("{} {}", w.code, w.text)).collect::<Vec<_>>().join("; ")
+    }
+
+    /// Measured on MySQL 9.7.4, in the sql_mode ''.
+    #[test]
+    fn a_number_is_a_date_or_a_time() {
+        let mut d = Db::new();
+        d.ok("CREATE TABLE t (id INT PRIMARY KEY, d DATE, dt DATETIME, ts TIMESTAMP NULL, tm TIME, tx TEXT)");
+        d.s.modes = crate::session::mode_bits("");
+        d.s.lax = true;
+        for (i, (c, v, want)) in [
+            ("d", "0", "0000-00-00"), ("d", "0e0", "0000-00-00"), ("d", "127", "2000-01-27"), ("d", "300", "2000-03-00"), ("d", "1e10", "2001-00-00"), ("d", "20240203040506", "2024-02-03"),
+            ("dt", "0e0", "0000-00-00 00:00:00"), ("dt", "991231", "1999-12-31 00:00:00"), ("dt", "20240203040506", "2024-02-03 04:05:06"),
+            ("ts", "0e0", "0000-00-00 00:00:00"), ("ts", "300", "0000-00-00 00:00:00"), ("ts", "1e10", "0000-00-00 00:00:00"), ("tm", "1e10", "00:00:00"),
+        ].into_iter().enumerate() {
+            d.ok(&format!("INSERT INTO t (id, {}) VALUES ({}, {})", c, i, v));
+            let got = d.q(&format!("SELECT {} FROM t WHERE id = {}", c, i));
+            assert!(got.contains(want), "{} {}: {}", c, v, got);
+        }
+        // A strict TIMESTAMP has no day of zero; a TEXT beside a number is read in silence.
+        d.s.modes = crate::session::mode_bits("STRICT_TRANS_TABLES");
+        d.s.lax = false;
+        assert!(d.err("INSERT INTO t (id, ts) VALUES (90, 300)").contains("Incorrect datetime value: '300'"));
+        d.ok("INSERT INTO t (id, tx) VALUES (91, 'x')");
+        d.ok("UPDATE t SET d = NULL WHERE tx = 0");
     }
 
     /// Measured on MySQL 8.0.45: what is stored and what is said of it.
