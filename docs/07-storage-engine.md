@@ -505,6 +505,14 @@ for publication. The leader holds default and instant confirmations until
 then and reports an indeterminate result if it steps down in between.
 Fast keeps its earlier acknowledgement.
 
+The wait for publication, or for a flush that is behind, does not count
+towards the limit a read has for [its proof of leadership](16-read-lease.md):
+no proof is asked for in that time. A Peacekeeper knows which entries wait.
+While they are all its own and none changes an account, its connections go
+on with the accounts they know. Otherwise they look again, and that look
+waits for publication. `scripts/in-step-test.js` checks both, and how soon an
+account that is dropped beside a large entry is refused on each node.
+
 `scripts/large-entry-test.js` stops publication on one test node. It sets
 `NADB_TEST_PAUSE_LARGE` to the name of a file in the test directory and
 creates that file on the chosen node before the insert. After building a

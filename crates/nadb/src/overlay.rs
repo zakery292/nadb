@@ -140,6 +140,15 @@ impl Overlay {
         self.entries.iter().any(|e| e.accounts)
     }
 
+    /// Is every entry from `from` to `to` one of them, and does none of
+    /// them change accounts? (False for what this node does not know: an
+    /// entry of an earlier Peacekeeper, say.)
+    pub fn leaves_accounts(&self, from: u64, to: u64) -> bool {
+        let i = self.entries.partition_point(|e| e.index < from);
+        (from..=to).zip(self.entries.iter().skip(i).map(Some).chain(std::iter::repeat(None)))
+            .all(|(at, e)| e.is_some_and(|e| e.index == at && !e.accounts))
+    }
+
     /// May a statement run over them?
     pub fn open(&self) -> bool {
         self.closed == 0
@@ -442,6 +451,37 @@ mod tests {
         fn scan(&self, s: &[u8], e: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
             self.0.range(s.to_vec()..e.to_vec()).take(n).map(|(k, v)| (k.clone(), v.clone())).collect()
         }
+    }
+
+    /// While a large entry waits, a Peacekeeper knows the accounts unless
+    /// one of those that wait changes them, or is not its own.
+    #[test]
+    fn who_changes_accounts_among_those_that_wait() {
+        let with = |k: Vec<u8>, n: usize| {
+            let mut b = Batch::default();
+            b.changes.insert(k, Some(vec![1]));
+            (1..n).for_each(|i| drop(b.changes.insert(format!("k{i}").into_bytes(), None)));
+            b
+        };
+        let account = || [nadb_sql::catalog::prefix(0, 0), b"Tnadb_system.users".to_vec()].concat();
+        assert!(with(account(), 1).touches_accounts());
+        let mut o = Overlay::default();
+        o.push(5, 2, 1, with(b"k".to_vec(), LARGE + 1));
+        o.push(6, 2, 1, with(b"k".to_vec(), 1));
+        assert!(o.leaves_accounts(5, 6) && o.leaves_accounts(6, 6));
+        assert!(!o.leaves_accounts(4, 6) && !o.leaves_accounts(5, 7), "one it does not hold");
+        // (Also once the store's thread has its rows.)
+        o.take(5, 2);
+        assert!(o.leaves_accounts(5, 6));
+        o.push(7, 2, 1, with(account(), LARGE + 1));
+        o.push(8, 2, 1, with(b"k".to_vec(), 1));
+        assert!(o.leaves_accounts(5, 6) && !o.leaves_accounts(5, 7) && !o.leaves_accounts(5, 8));
+        o.take(7, 2);
+        assert!(!o.leaves_accounts(7, 7));
+        o.applied(7);
+        assert!(o.leaves_accounts(8, 8));
+        o.clear();
+        assert!(!o.leaves_accounts(8, 8));
     }
 
     /// Its store stops for the time after two keys, also where the last sweep
