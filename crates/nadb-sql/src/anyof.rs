@@ -69,7 +69,7 @@ fn split<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
 
 /// Can no row make this an error? A strict write is refused by a row that
 /// is one: then every row must be looked at, as before.
-fn calm(e: &Expr, si: usize, sources: &Sources, ctx: &mut Ctx) -> bool {
+pub(super) fn calm(e: &Expr, si: usize, sources: &Sources, ctx: &mut Ctx) -> bool {
     match e {
         Expr::Binary(op, a, b) if op == "or" || op == "and" => calm(a, si, sources, ctx) && calm(b, si, sources, ctx),
         // (As an error, `<=>` is `=`.)

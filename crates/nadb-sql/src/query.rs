@@ -363,6 +363,9 @@ fn unrestricted(_def: &TableDef) -> [HintRule; 3] {
 pub(crate) struct Sources {
     list: Vec<Source>,
     found: std::cell::RefCell<Vec<(Option<String>, String, (usize, usize))>>,
+    /// No row can make a condition of the statement an error (`nullor::heed`).
+    /// Until that is known, a strict write reads all that it did without ORs.
+    calm: std::cell::Cell<bool>,
 }
 
 impl std::ops::Deref for Sources {
@@ -508,7 +511,7 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
     }
     shared_columns(&mut out)?;
     in_brackets(&mut out);
-    Ok(Sources { list: out, found: Vec::new().into() })
+    Ok(Sources { list: out, found: Vec::new().into(), calm: false.into() })
 }
 
 /// The tables of a SELECT. (Rows it locks are those it could UPDATE.)
@@ -2546,7 +2549,7 @@ pub(crate) fn for_values<'a>(e: &'a Expr, kind: &Kind, s: &Session) -> Result<st
 fn one_source(t: &Arc<TableDef>) -> Sources {
     let (db, short) = t.name.split_once('.').unwrap_or(("", &t.name));
     let src = Source { def: t.clone(), hints: unrestricted(t), binding: short.to_ascii_lowercase(), db: db.into(), short: short.into(), left: false, on: None, groups: Vec::new(), outer: false, narrow: Vec::new(), using: Vec::new(), need: None, policy: None };
-    Sources { list: vec![src], found: Vec::new().into() }
+    Sources { list: vec![src], found: Vec::new().into(), calm: false.into() }
 }
 
 /// An expression with its dates and its JSON made plain.
@@ -4579,17 +4582,19 @@ fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sou
         walk(e, &mut |x| of_row |= matches!(x, Expr::Col(..)));
         if of_row { of(ctx) } else { ahead(ctx, of) }.ok()
     };
+    // (Nor may a strict write pass a row that must refuse it.)
+    let heed = sources.calm.get() || !STRICT_WRITE.get() && ctx.div0.is_none();
     for c in conds {
         match c {
             // (What a constant in it warns of is said where rows are read.)
-            Expr::Unary("not", _) | Expr::Binary(..) if matches!(c, Expr::Unary(..)) || matches!(c, Expr::Binary(op, ..) if op == "or") => {
+            Expr::Unary("not", _) | Expr::Binary(..) if heed && (matches!(c, Expr::Unary(..)) || matches!(c, Expr::Binary(op, ..) if op == "or")) => {
                 let leaf = |e: &Expr, ctx: &mut Ctx| ahead_quietly(ctx, &mut Vec::new(), |ctx| conditions_with(si, std::iter::once(e), sources, bound, true, ctx, scalar));
                 for (col, said) in nullor::said(c, si, sources, ctx, &leaf) {
                     by_col.entry(col).or_default().extend(said);
                 }
             }
             // (A date of zeros is NULL to MySQL where this is all that is asked.)
-            Expr::Is { e, what: Lit::Null, not: false } if matches!(**e, Expr::Col(..)) && colof(e).is_some_and(|c| nullor::never_null(&sources[si], c) && (arm || !matches!(sources[si].def.columns[c].kind, Kind::Date | Kind::DateTime { .. }))) => {
+            Expr::Is { e, what: Lit::Null, not: false } if heed && matches!(**e, Expr::Col(..)) && colof(e).is_some_and(|c| nullor::never_null(&sources[si], c) && (arm || !matches!(sources[si].def.columns[c].kind, Kind::Date | Kind::DateTime { .. }))) => {
                 by_col.entry(0).or_default().push(Cond::Never);
             }
             // Only an ordering constraint. A deleted_at IS NULL slot
@@ -6526,7 +6531,7 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
     let zone = crate::zone::here();
     let work = |rows: &mut crate::catalog::ParRows| {
         let _zone = zone.enter();
-        let sources = Sources { list: list.clone(), found: Vec::new().into() };
+        let sources = Sources { list: list.clone(), found: Vec::new().into(), calm: false.into() };
         let src = &sources[0];
         let mut ctx = Ctx { rng: 0, ..base.clone() };
         let (pick, tested) = Pick::new(0, filter.iter(), &sources, &mut ctx);
@@ -7359,7 +7364,7 @@ fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx, outer: &Sourc
     let (cat, sub) = held.as_ref().map_or((cat, sub), |h| (&h.0, &h.1));
     let sources = match &sub.from {
         Some(f) => resolve_sources(f, &sub.joins, cat, s).ok()?,
-        None => Sources { list: Vec::new(), found: Vec::new().into() },
+        None => Sources { list: Vec::new(), found: Vec::new().into(), calm: false.into() },
     };
     let item = with_session(item, s);
     Some(match &item {
@@ -8912,6 +8917,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         }
         other => std::borrow::Cow::Borrowed(other.as_slice()),
     };
+    nullor::heed(&sources, &filter, ctx);
     let matching = search::bind(&sources, &filter, ctx)?;
     // Stop early when nothing needs every row.
     let want = sel.limit.map(|l| l.saturating_add(sel.offset));
@@ -10023,6 +10029,7 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
         let filter = typed_for(&f, &sources, true, DateUse::WriteFilter)?;
         conjuncts(&filter, &mut conds);
     }
+    nullor::heed(&sources, &conds, ctx);
     order_by.iter().try_for_each(|(e, _)| check_names(e, &sources, "order clause"))?;
     let order_by: &[(Expr, bool)] = &order_by.iter().map(|(e, d)| (as_json(as_members(by_number(e, &sources), &sources), &sources), *d)).collect::<Vec<_>>();
     let order_by = &order_by.iter().map(|(e, d)| (crate::zone::moment(e, cell_of(e, &sources).is_some_and(|(_, c)| sources[0].def.columns[c].stamp)), *d)).collect::<Vec<_>>();
@@ -10467,6 +10474,7 @@ fn open_join(table: &TableRef, joins: &[Join], filter: &Option<Expr>, cat: &Cata
         check_names(&f, &sources, "where clause")?;
         conjuncts(&f, &mut conds);
     }
+    nullor::heed(&sources, &conds, ctx);
     Ok((sources, conds))
 }
 

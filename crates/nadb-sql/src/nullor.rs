@@ -29,6 +29,40 @@ pub(super) fn never_null(src: &Source, col: usize) -> bool {
     src.db != DERIVED_DB && !is_info_schema(&src.db) && !src.def.columns[col].nullable
 }
 
+/// Before rows are read for `conds` and the ONs of `sources`: may an OR narrow
+/// that in a strict write? Not if a row can make one of the conditions an error:
+/// a row that is passed would not refuse the write.
+pub(super) fn heed(sources: &Sources, conds: &[Expr], ctx: &mut Ctx) {
+    if !STRICT_WRITE.get() && ctx.div0.is_none() {
+        return;
+    }
+    let calm = conds.iter().all(|c| quiet(c, sources, ctx))
+        && sources.iter().all(|s| s.on.iter().chain(s.groups.iter().filter_map(|g| g.on.as_ref())).chain(s.policy.iter().flatten()).all(|c| quiet(c, sources, ctx)));
+    sources.calm.set(calm);
+}
+
+fn quiet(c: &Expr, sources: &Sources, ctx: &mut Ctx) -> bool {
+    match c {
+        Expr::Unary("not", a) => quiet(a, sources, ctx),
+        Expr::Binary(op, a, b) if op == "and" || op == "or" => quiet(a, sources, ctx) && quiet(b, sources, ctx),
+        Expr::Is { e, what: Lit::Null, .. } if matches!(**e, Expr::Col(..)) => true,
+        c if is_steady(c) => {
+            let mut said = Vec::new();
+            ahead_quietly(ctx, &mut said, |ctx| eval(c, &|_, _| None, ctx)).is_ok() && said.is_empty() && !join::may_fail(c, ctx)
+        }
+        c => {
+            // (Two columns of one kind: nothing is made into anything.)
+            if let Expr::Binary(op, a, b) = c {
+                if let (Some((s, a)), Some((t, b))) = (cell_of(a, sources), cell_of(b, sources)) {
+                    let (a, b) = (&sources[s].def.columns[a].kind, &sources[t].def.columns[b].kind);
+                    return matches!(op.as_str(), "=" | "<=>" | "<>" | "<" | "<=" | ">" | ">=") && !matches!(a, Kind::Json) && std::mem::discriminant(a) == std::mem::discriminant(b);
+                }
+            }
+            (0..sources.len()).any(|si| anyof::calm(c, si, sources, ctx))
+        }
+    }
+}
+
 enum Tree<'e> {
     Never,
     /// Always true, or nothing is known.
