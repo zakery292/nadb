@@ -199,6 +199,11 @@ pub(crate) fn has_read(blocks: usize) {
     TALLY.with_borrow(|t| t.as_ref().map(|t| t.read.fetch_add(blocks as u64, Relaxed)));
 }
 
+/// How many blocks this thread's statement has looked into.
+pub(crate) fn looked() -> Option<u64> {
+    TALLY.with_borrow(|t| t.as_ref().map(|t| t.visited.load(Relaxed)))
+}
+
 /// What a read past its statement's time unwinds with (MySQL's 3024).
 pub const TIMED_OUT: &str = "Query execution was interrupted, maximum statement execution time exceeded";
 

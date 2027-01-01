@@ -209,6 +209,13 @@ know of no program that sends one, other databases differ more, and to match MyS
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
 
+## Fixed since 0.1.4, not released yet
+
+- **Ranges were read from disk again and again.** Of most only the first block stayed in the block cache, of walks none. Those of a range that is
+  not very long stay now, and new blocks begin in a small part of the cache, so that what is read once does not push out what is used
+  often. Blocks read by a compaction counted as misses in the status, which showed as dips every few minutes; they are not
+  counted any more ([doc 07](07-storage-engine.md)).
+
 ## Fixed in 0.1.4
 
 Version 0.1.3 and older have these faults, unless it says otherwise.
