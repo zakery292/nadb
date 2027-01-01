@@ -92,7 +92,7 @@ impl Db {
 
 /// Read in the written order before another is thought about, and what is then
 /// looked at. (The written orders below would read up to 3 million rows.)
-const FIRST: usize = 6000;
+const FIRST: usize = 11_000;
 
 /// Orders of 2000 people, 3000 rows of 300 bytes, no index but the keys.
 fn shop() -> Db {
@@ -248,4 +248,22 @@ fn an_order_given_up_in_a_subquery_is_not_tried_for_each_row() {
     assert_eq!(rows, ["20"]);
     // (20 times 12,000 in the written order, and five tries.)
     assert!(read < 1_000_000, "{read}");
+}
+
+/// A range in the middle of a table, where the ends of it say nothing, is
+/// thought to be as long as it is.
+#[test]
+fn a_range_in_the_middle_is_joined_as_one_at_the_start() {
+    let mut db = Db::new();
+    db.run("CREATE TABLE firms (id INT PRIMARY KEY, label VARCHAR(60))");
+    db.run("CREATE TABLE items (id INT PRIMARY KEY, firm INT, pad VARCHAR(60))");
+    db.fill("firms", 10_000, &|i| format!("{i}, '{}'", "f".repeat(50)));
+    db.fill("items", 60_000, &|i| format!("{i}, {}, '{}'", i * 7 % 10_000, "g".repeat(50)));
+    let read = |from: usize| {
+        let (rows, read) = db.read(&format!("SELECT i.id, f.label FROM firms f JOIN items i ON f.id = i.firm WHERE i.id BETWEEN {from} AND {}", from + 9_999));
+        assert_eq!(rows.len(), 10_000);
+        read
+    };
+    let (start, middle) = (read(1), read(30_000));
+    assert!(middle < start + 500, "{start} {middle}");
 }
