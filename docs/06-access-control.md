@@ -4,8 +4,8 @@ Status: layer 1 is built (accounts, passwords, roles, grants on tables and
 columns: doc 10) on the MySQL port, the console and the HTTP API, and so is
 layer 2 (row policies and tokens, §3). The nodes' own ports take the cluster
 key, and TLS is under all of them (§6). Not built: the offline feed (§4).
-Status of the work: `ROADMAP.md`. The owner chose the layered approach: MySQL-style
-users and grants first, then Postgres/Supabase-style row policies on top.
+This page describes the source beside it. **New in 0.1.6, not in 0.1.5:** codes at the console's login, approving changes with
+a code, `nadb login`, SQL and *Check for updates* in the console, and the rights `EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE`.
 
 ## 0. What nadb does and does not do
 
@@ -37,7 +37,7 @@ For the reference application the identity service issues tokens; nadb only chec
 
 | Method | Used by | Notes |
 |---|---|---|
-| `mysql_native_password` | MySQL clients and drivers (the reference application services today) | A client that begins with `caching_sha2_password`, MySQL's default, is asked to switch, so existing drivers work unchanged. Stored as MySQL's hash for it (SHA-1 twice, no salt), never the password. `caching_sha2_password` itself is not built |
+| `mysql_native_password` | MySQL clients and drivers | A client that begins with `caching_sha2_password`, MySQL's default, is asked to switch, so existing drivers work unchanged. Stored as MySQL's hash for it (SHA-1 twice, no salt), never the password. `caching_sha2_password` itself is not built: `CREATE USER ... IDENTIFIED WITH caching_sha2_password` is taken without a warning and makes a `mysql_native_password` account |
 | `token` (JWT) | Services that act for a user, over the MySQL port | Beside an account, not instead of one: the service logs in with its password and sends the user's token with its statements (§3.3). A login with a token alone is not built |
 | `cluster key` (built); mTLS | Node to node, nadb's own commands | The peer and client ports refuse anything else (§6) |
 
@@ -652,7 +652,7 @@ out makes the browser forget its own.
 `GET /api/cluster` needs a logged-in account. The server asks only its configured members
 for STATUS and returns the warnings of `nadb status`. It does not acknowledge a warning.
 The same report includes the upgrade order and what each node must wait for. With
-`?to=0.1.5` the order is for that release. Without a target, it assumes a release
+`?to=0.1.6` the order is for that release. Without a target, it assumes a release
 newer than every node. Neither request downloads anything or starts an upgrade.
 
 A logged-in user can choose *Check for updates* (`POST /api/updates` with an empty
@@ -712,7 +712,7 @@ MySQL clients still follow the MySQL login and grant rules.
    returned `ticket` and a fresh six-digit `code`. The ticket expires in 60 seconds.
    It is bound to this login and every byte of the action, including the target.
    A recovery code can log you in but cannot approve a change. If the old
-   phone is lost, have root run nadb login reset NAME on a node before you
+   phone is lost, have root run `nadb login reset NAME` on a node before you
    set up another authenticator.
 
 Check names in both dialogs. The console shows hidden characters as escapes
