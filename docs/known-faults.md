@@ -83,6 +83,8 @@ Jepsen's tests are run by us; this is not a review by the Jepsen company. The re
 
 ## Open: SQL and restore
 
+- **A query of WITH names, or views, that multiply each other can end a node for lack of memory,** also from a user who may only SELECT, and also when it is only
+  prepared. Give the right to SELECT only to those you trust with the node. Found 1 January 2027; 0.1.7 is to limit it.
 - **A session variable in WHERE can be read as its default.** After `SET div_precision_increment = 7`, `SELECT 1 FROM DUAL WHERE @@div_precision_increment = 7` finds no row;
   `SELECT @@div_precision_increment` is right. Put the value in the program. Found 1 January 2027.
 - **`ORDER BY -id` after a LEFT or RIGHT JOIN with `USING (id)` can give the wrong order** when the query also selects `-a.id` or `-b.id`: nadb sorts by that one,
@@ -337,9 +339,6 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
-- **A query of WITH names that each name the one before more than once could end the node for lack of memory,** also from a user who may only SELECT: each mention was
-  a copy, so they doubled with each name. More than 1,024 copies, or 250,000 words of them, are refused now: 4169, as in MySQL 9.7.4, at the prepare too. Views that
-  name each other like that have the same limit.
 - **Java: MySQL Connector/J 9.5 with `useServerPrepStmts=true` saw no rows,** without an error: every prepared SELECT looked empty. It reads them only from a
   server with `CLIENT_DEPRECATE_EOF`, which nadb has now. With `useCursorFetch=true` it also needs cursors: nadb
   has them too ([doc 10](10-mysql-protocol.md#parameters)). Connector/J 8 and the default of 9.5 (`useServerPrepStmts=false`) read the rows before. Found in the code after 0.1.5; 0.1.4 and 0.1.5 do not offer `CLIENT_DEPRECATE_EOF` either.

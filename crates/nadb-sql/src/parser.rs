@@ -74,8 +74,6 @@ pub struct Parser<'a> {
     places: u64,
     /// The WITH names in scope, innermost last.
     ctes: Vec<Cte>,
-    /// WITH queries put in where their names stand, and their tokens, so far.
-    put: Put,
     /// How many queries around what is read see the rows around them.
     asked: usize,
     /// Where the statement began, and whether it says SQL_CALC_FOUND_ROWS.
@@ -115,19 +113,7 @@ struct Cte {
     used: bool,
     /// `Parser::asked` where it stands.
     asked: usize,
-    /// What one more mention of it puts in.
-    size: Put,
 }
-
-#[derive(Clone, Copy, Default)]
-struct Put {
-    queries: usize,
-    tokens: usize,
-}
-
-/// A name of a WITH is its query, copied: 20 queries that each name the one
-/// before twice are a million. MySQL ends at the same number (4169).
-const MOST_PUT: Put = Put { queries: 1024, tokens: 250_000 };
 
 /// A number for a WITH query's result, unique in the process.
 pub(crate) fn next_cte_id() -> u64 {
@@ -218,7 +204,7 @@ impl<'a> Parser<'a> {
 
     /// Of a text whose tokens are at hand (the last is `Tok::End`).
     fn of(src: &'a str, toks: Vec<Token>) -> Self {
-        Parser { src, toks, p: 0, fulltext: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, db: None, three: false, told_db: false, own: false, ctes: Vec::new(), put: Put::default(), asked: 0, begin: 0, calc: false, said_id: false, params: &[], variables: &[], titles: Vec::new(), into: None }
+        Parser { src, toks, p: 0, fulltext: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, db: None, three: false, told_db: false, own: false, ctes: Vec::new(), asked: 0, begin: 0, calc: false, said_id: false, params: &[], variables: &[], titles: Vec::new(), into: None }
     }
 
     /// Its statements are read for a session whose database is `db` ("": none).
@@ -662,12 +648,6 @@ impl<'a> Parser<'a> {
                 if let Some(h) = t.hints.iter().flat_map(|h| &h.names).next() {
                     return Err(ParseError { pos: NOWHERE, msg: format!("Key '{}' doesn't exist in table '{}'", h, alias) });
                 }
-                if c.body.is_some() {
-                    self.put = Put { queries: self.put.queries + c.size.queries, tokens: self.put.tokens + c.size.tokens };
-                    if self.put.queries > MOST_PUT.queries || self.put.tokens > MOST_PUT.tokens {
-                        return Err(ParseError { pos: NOWHERE, msg: "Common table expression expansion exceeded an implementation limit. Simplify the query.".into() });
-                    }
-                }
                 return Ok(match &c.body {
                     Some(b) => TableRef { db: None, name: alias.clone(), alias: Some(alias), sub: Some(Box::new(b.clone())), cols: c.cols.clone(), shared: Some(deeper_by(c.id, self.asked.saturating_sub(c.asked))), lateral: false, hints: Vec::new() },
                     None => {
@@ -724,13 +704,9 @@ impl<'a> Parser<'a> {
                 self.expect_kw("AS")?;
                 self.expect_sym("(")?;
                 if recursive {
-                    self.ctes.push(Cte { id: 0, name: name.clone(), cols: cols.clone(), body: None, used: false, asked: self.asked, size: Put::default() });
+                    self.ctes.push(Cte { id: 0, name: name.clone(), cols: cols.clone(), body: None, used: false, asked: self.asked });
                 }
-                // (What is put into it counts where it is named.)
-                let (before, from) = (std::mem::take(&mut self.put), self.p);
                 let body = self.select();
-                let inner = std::mem::replace(&mut self.put, before);
-                let size = Put { queries: inner.queries + 1, tokens: inner.tokens + self.p.saturating_sub(from) };
                 let used = recursive && self.ctes.pop().is_some_and(|c| c.used);
                 let body = body?;
                 self.expect_sym(")")?;
@@ -738,7 +714,7 @@ impl<'a> Parser<'a> {
                     return self.err(format!("Recursive Common Table Expression '{}' should contain a UNION", name));
                 }
                 let id = next_cte_id() | if self.asked == 0 { CTE_CLOSED } else { 0 };
-                self.ctes.push(Cte { id, name, cols, body: Some(body), used, asked: self.asked, size });
+                self.ctes.push(Cte { id, name, cols, body: Some(body), used, asked: self.asked });
                 if !self.eat_sym(",") {
                     break;
                 }

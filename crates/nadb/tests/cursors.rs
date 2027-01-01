@@ -274,16 +274,3 @@ fn a_prepare_of_show_knows_temporary_tables() {
         }
     }
 }
-
-/// Queries of a WITH that each name the one before twice double with each.
-#[test]
-fn a_with_that_doubles_is_refused() {
-    let (_node, mut c) = start(4096, &[]);
-    let q = |n: usize| format!("WITH c0 AS (SELECT 1 x){} SELECT * FROM c{n}", (1..=n).map(|i| format!(", c{i} AS (SELECT a.x FROM c{} a JOIN c{} b ON a.x = b.x)", i - 1, i - 1)).collect::<String>());
-    // (MySQL takes 9 and refuses 10.)
-    assert_eq!((c.prepare(&q(9)).map(|p| p.1), c.ask(&q(9))), (Ok(1), Ok(1)));
-    for n in [10, 12] {
-        assert_eq!((c.prepare(&q(n)), c.ask(&q(n))), (Err(4169), Err(4169)), "{n}");
-    }
-    assert_eq!(c.ask("SELECT 1"), Ok(1));
-}

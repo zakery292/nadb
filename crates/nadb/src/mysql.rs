@@ -1180,7 +1180,6 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("implicit commit is not allowed in stored function or trigger", 1422, "HY000"),
         ("flush is not allowed in stored function or trigger", 1336, "0A000"),
         ("unknown system variable '", 1193, "HY000"),
-        ("common table expression expansion exceeded", 4169, "HY000"),
         ("not allowed to return a result set from a trigger", 1415, "0A000"),
         ("updating of new row is not allowed in", 1362, "HY000"),
         ("updating of old row is not allowed in", 1362, "HY000"),
@@ -2206,7 +2205,6 @@ impl Conn {
             Err(_) if crate::auth::parse(&filled).or_else(|| crate::auth::parse_grant(&filled)).is_some() => Vec::new(),
             Err(_) if !named && !matches!(first.as_str(), "SELECT" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE" | "WITH") => Vec::new(),
             Err(e) if e.msg.starts_with(nadb_sql::fulltext::UNSUPPORTED) => return Err((1235, "42000", e.to_string())),
-            Err(e) if error_code("syntax", &e.msg).0 == 4169 => return Err((4169, "HY000", e.msg)),
             Err(e) => return Err((1064, "42000", format!("You have an error in your SQL syntax: {}", e))),
         };
         for q in asks {
