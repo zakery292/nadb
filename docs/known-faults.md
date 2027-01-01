@@ -17,7 +17,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 
 ## Open: the cluster
 
-- With [concurrent 30 MiB inserts](16-read-lease.md#concurrent-30-mib-inserts) a small write waited up to 9.645 s on the current build. On 1 Gbit/s links the leader once stepped down and won again. In two other runs the leader ran out of memory at 4 GiB while sending snapshots to a lagging follower.
+- With [concurrent 30 MiB inserts](16-read-lease.md#concurrent-30-mib-inserts) a small write waited up to 9.645 s on the current build. On 1 Gbit/s links the leader once stepped down and won again. Two 4 GiB leaders ran out of memory sending snapshots. [Merge memory and log retention](07-storage-engine.md#keeping-the-log-after-a-snapshot) are now bounded. A slow follower can still need more than one copy, and large concurrent statements still take memory.
 - An unrelated write waited **1,238 ms** behind one 49 MB FULLTEXT UPDATE in a three-node trial on two CPUs. The leader kept log order while it prepared and published the changes. Smaller transactions shorten that wait.
 - When a stopped transfer resumes on a new connection, the sender can send the same large entry several times. In the one-follower stall test the relay saw four complete copies after reconnect. The table checksums agreed.
 - On a connection without [return heartbeats](16-read-lease.md#heartbeats-during-a-large-transfer), a heartbeat can wait behind the whole frame. Before this change the same UPDATE delayed it by 310 ms. Two of three runs changed leaders and returned error 1053 before confirmation. The write may have taken effect. With return heartbeats all ten runs kept their leader, but an unrelated write still waited up to 2,821 ms.
@@ -238,6 +238,16 @@ know of no program that sends one, other databases differ more, and to match MyS
   pass for the same. By chance that is about one in 2^64 for each comparison; it is no protection against values made for it.
 - **"Identical" in the report of `nadb restore` means: nadb holds the rows of the file as nadb read it.** The MySQL server is
   not asked. Compare some rows of your own before you rely on it.
+- **Many large values at once can end a node that has little memory.** A value is in memory about six times while it is written (packet, text, value,
+  row, log entry, memtable) and up to eight times while it is read, and nothing bounds how many such statements run at once. With a limit of 1 GiB,
+  24 clients that each write and read back a row of 1 to 8 MiB every 2 seconds did it after about 1.5 minutes, 12 seconds before merges held less
+  (`scripts/large-values-test.js`). Give such a node more memory, or send it fewer of them at once. Turns for these statements were tried. In the
+  first form they made statements wait for each other for ever, and in the second a random mix of packets, `CALL`, transactions and clients that stop
+  reading still ended the node after 7 minutes, so they are not in. What was counted in that mix: a `SELECT` in a procedure or in a packet of several
+  statements makes its whole answer in one piece before the answer budget counts it (306 MiB in 12 answers), and the connection's own copy of it is
+  not counted (189 MiB). With those in turns, too, 850 MiB were held most of the time. What took the last 150 MiB is not known.
+- **Large values that are overwritten often take much disk.** Old versions stay for the last 100,000 log entries, however large they are. 2,452 writes
+  of 1 to 8 MiB over about 1 GiB of live rows left 16 GiB of files: 11 GiB of versions and 5 GiB of a merge that was not finished.
 
 ## Upgrading
 
@@ -296,6 +306,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 ## Fixed since 0.1.5, not released yet
 
 - **Empty databases were missing.** CREATE and ALTER DATABASE now keep names and defaults in the catalog. Login, USE and COM_INIT_DB check the name. DROP DATABASE counts tables and views and clears the current selection. See [databases](10-mysql-protocol.md#databases).
+- A snapshot and a compaction could each hold a large row and its decoded block for every table they read. [Merge inputs](07-storage-engine.md#memory-for-a-merge) now share a budget and take a value when its key wins.
+
 - **The peer queue reserved space for SQL jobs it never carried.** Smaller slots save about 48 MiB per node on a 64-bit build.
   Peer writers also share the log buffer for small single-entry messages ([doc 02](02-write-path.md)).
 - **MySQL clients could not send a file with [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).** Both client and server must enable it. Start the node with `--local-infile` or use SET GLOBAL until restart. The file goes through one transaction. A failed import now reports the loss of an open transaction and waits for the end of the upload before answering. KILL QUERY cancels the import. Unfinished rows now count towards the memory shared by open transactions.

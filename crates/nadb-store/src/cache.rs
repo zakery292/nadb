@@ -104,7 +104,7 @@ pub struct Cache {
 
 /// Default size: a quarter of the machine's memory, at most 4 GiB (64 MiB
 /// when memory cannot be read). `set_capacity` changes it at any time.
-fn default_capacity() -> u64 {
+pub(crate) fn default_capacity() -> u64 {
     let host = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|m| m.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|k| k.parse::<u64>().ok()))

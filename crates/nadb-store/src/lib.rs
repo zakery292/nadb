@@ -22,6 +22,8 @@ pub mod cache;
 pub mod cpu;
 pub mod disk;
 mod gaps;
+mod merge_memory;
+pub use merge_memory::merging;
 mod mem;
 pub mod slim;
 pub mod steps;
@@ -247,6 +249,7 @@ pub enum Done {
 impl Job {
     /// Runs on any thread: reads only immutable inputs, writes one new file.
     pub fn run(self, dir: &Path) -> Done {
+        let _merging = merging();
         match self {
             Job::Flush { gen, id, data, applied } => {
                 let recs = data.iter().map(Arc::unwrap_or_clone);
@@ -254,8 +257,8 @@ impl Job {
             }
             Job::Compact { gen, inputs, target, horizon, bottom, ids, table_size } => {
                 let input_ids = inputs.iter().map(|t| t.id).collect();
-                let srcs: Vec<Box<dyn Iterator<Item = Rec>>> = inputs.iter().map(|t| Box::new(t.merging()) as Box<dyn Iterator<Item = Rec>>).collect();
-                let tables = write_tables(dir, &ids, Gc::new(Merge::new(srcs), horizon, bottom), table_size);
+                let merge = Merge::of(inputs.iter().map(|t| Source::Table(t.merging())).collect());
+                let tables = write_tables(dir, &ids, Gc::new(merge, horizon, bottom), table_size);
                 Done::Compacted { gen, input_ids, target, horizon, tables }
             }
             Job::Manifest { seq, bytes, delete, aside, written } => {
@@ -272,13 +275,34 @@ impl Job {
 /// K-way merge in engine order; on an exact (key, version) tie the
 /// lower-numbered (newer) source wins and the others are skipped.
 pub struct Merge<'a> {
-    srcs: Vec<Box<dyn Iterator<Item = Rec> + 'a>>,
+    srcs: Vec<Source<'a>>,
     heap: BinaryHeap<HeapItem>,
+}
+
+enum Source<'a> {
+    Any(Box<dyn Iterator<Item = Rec> + 'a>),
+    Table(table::TableIter),
+    Range(Box<LevelIter>, Version),
+    Memory(Box<table::Visible<mem::MemIter>>, Option<Arc<Rec>>),
+}
+
+impl Source<'_> {
+    fn take_due(&mut self, r: &mut Rec) {
+        match self {
+            Self::Range(t, _) => t.take_due(r),
+            Self::Table(t) => t.take_due(r),
+            Self::Memory(_, next) => r.val = next.take().unwrap().val.clone(),
+            Self::Any(_) => unreachable!(),
+        }
+    }
 }
 
 struct HeapItem {
     rec: Rec,
     src: usize,
+    /// Only key and version: the record is taken when its turn comes. (A
+    /// merge of 27 tables held 27 values of 4 MiB, each in its block too.)
+    due: bool,
 }
 
 impl Ord for HeapItem {
@@ -300,34 +324,57 @@ impl PartialEq for HeapItem {
 impl Eq for HeapItem {}
 
 impl<'a> Merge<'a> {
-    pub fn new(mut srcs: Vec<Box<dyn Iterator<Item = Rec> + 'a>>) -> Self {
-        let mut heap = BinaryHeap::new();
-        for (i, s) in srcs.iter_mut().enumerate() {
-            if let Some(rec) = s.next() {
-                heap.push(HeapItem { rec, src: i });
+    pub fn new(srcs: Vec<Box<dyn Iterator<Item = Rec> + 'a>>) -> Self {
+        Merge::of(srcs.into_iter().map(Source::Any).collect())
+    }
+
+    fn of(srcs: Vec<Source<'a>>) -> Self {
+        let mut m = Merge { heap: BinaryHeap::with_capacity(srcs.len()), srcs };
+        (0..m.srcs.len()).for_each(|i| m.queue(i, None));
+        m
+    }
+
+    /// The next record of a source, or what is known of it, takes its place.
+    fn queue(&mut self, src: usize, previous: Option<&[u8]>) {
+        let head = match &mut self.srcs[src] {
+            Source::Table(t) => t.due(),
+            Source::Range(t, at) => t.due(*at, previous),
+            Source::Memory(it, next) => {
+                *next = it.next();
+                next.as_ref().map(|r| (r.key.as_slice(), r.ver))
             }
+            Source::Any(i) => {
+                if let Some(rec) = i.next() {
+                    self.heap.push(HeapItem { rec, src, due: false });
+                }
+                return;
+            }
+        };
+        if let Some((key, ver)) = head {
+            self.heap.push(HeapItem { rec: Rec { key: key.to_vec(), ver, val: None }, src, due: true });
         }
-        Merge { srcs, heap }
     }
 }
 
 impl Iterator for Merge<'_> {
     type Item = Rec;
     fn next(&mut self) -> Option<Rec> {
-        let top = self.heap.pop()?;
-        if let Some(rec) = self.srcs[top.src].next() {
-            self.heap.push(HeapItem { rec, src: top.src });
+        let HeapItem { mut rec, src, due } = self.heap.pop()?;
+        if due {
+            self.srcs[src].take_due(&mut rec);
         }
+        self.queue(src, Some(&rec.key));
         while let Some(dup) = self.heap.peek() {
-            if dup.rec.key != top.rec.key || dup.rec.ver != top.rec.ver {
+            if dup.rec.key != rec.key || dup.rec.ver != rec.ver {
                 break;
             }
-            let dup = self.heap.pop().unwrap();
-            if let Some(rec) = self.srcs[dup.src].next() {
-                self.heap.push(HeapItem { rec, src: dup.src });
+            let mut dup = self.heap.pop().unwrap();
+            if dup.due {
+                self.srcs[dup.src].take_due(&mut dup.rec);
             }
+            self.queue(dup.src, Some(&rec.key));
         }
-        Some(top.rec)
+        Some(rec)
     }
 }
 
@@ -549,8 +596,9 @@ impl View {
 
     /// `scan_page` of a few rows (what an index gives for one value, the
     /// first of a long range): read where they lie, without a merge of
-    /// everything. None: too much to look at.
-    fn short(&self, start: &[u8], end: &[u8], limit: usize, bytes: usize) -> Option<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
+    /// everything. None: too much to look at, or there are large values: it
+    /// would hold the blocks of every place until the last one is read (`wide`).
+    fn short(&self, start: &[u8], end: &[u8], limit: usize, bytes: usize, wide: &mut bool) -> Option<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
         // (A block is held once, not by each of its records: the counts of
         // blocks that all readers use are what the cores wait for.)
         #[derive(Clone, Copy)]
@@ -590,7 +638,10 @@ impl View {
         for run in self.l0.iter().map(std::slice::from_ref).chain(self.levels.iter().map(|l| &l[..])) {
             let mut n = 0;
             for t in &run[run.partition_point(|t| t.last_key.as_slice() < start)..] {
-                let on = t.first_key.as_slice() < end && t.walk(start, &mut |b, i| {
+                if t.first_key.as_slice() >= end {
+                    break;
+                }
+                let on = t.walk(start, &mut |b, i| {
                     let k = b.key(i).0;
                     let go = k < end && !last(&mut n, k);
                     if go {
@@ -601,7 +652,8 @@ impl View {
                     }
                     go
                 });
-                if !on {
+                *wide = on.is_none();
+                if !on? {
                     break;
                 }
             }
@@ -647,21 +699,35 @@ impl View {
     /// `scan` that also stops once the rows hold `bytes`; and may there be
     /// more?
     pub fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, bytes: usize) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
-        if let Some((page, more)) = self.short(start, end, limit, bytes) {
+        let mut wide = false;
+        if let Some((page, more)) = self.short(start, end, limit, bytes, &mut wide) {
             cpu::rows(page.len() + 1);
             return (page, more);
         }
         let (mut page, mut held) = (Vec::new(), 0);
-        for (k, v) in self.clone().range(start, Some(end)) {
+        let mut full = |page: &[_], k: &[u8], v: &[u8]| {
             held += k.len() + v.len();
+            page.len() + 1 >= limit || held >= bytes
+        };
+        let mut more = false;
+        if wide {
+            // (It opens one large value at a time.)
+            self.visit(start, end, |k, v| {
+                more = full(&page, k, v);
+                page.push((k.to_vec(), v.to_vec()));
+                !more
+            });
+            return (page, more);
+        }
+        for (k, v) in self.clone().range(start, Some(end)) {
+            more = full(&page, &k, &v);
             page.push((k, v));
-            if page.len() >= limit || held >= bytes {
-                cpu::rows(page.len() + 1);
-                return (page, true);
+            if more {
+                break;
             }
         }
         cpu::rows(page.len() + 1);
-        (page, false)
+        (page, more)
     }
 
     /// The last `limit` live keys in [start, end), last first.
@@ -869,19 +935,26 @@ impl View {
 
     /// Some: nothing is live from where it was to there.
     fn visit_to(&self, start: &[u8], end: &[u8], f: &mut impl FnMut(&[u8], &[u8]) -> bool, walk: &mut gaps::Walk, late: &mut impl FnMut(&[u8]) -> bool) -> Option<Vec<u8>> {
-        enum Source<'a> {
+        enum From<'a> {
             Mem(table::Visible<mem::MemIter>, Option<Arc<Rec>>),
             Disk(table::Keys<'a>),
         }
-        impl Source<'_> {
-            fn next(&mut self, key: &mut Vec<u8>) -> Option<(Version, bool)> {
+        impl From<'_> {
+            fn next(&mut self, key: &mut Vec<u8>) -> Option<(Version, Option<bool>)> {
                 match self {
                     Self::Mem(rows, cur) => {
                         let r = cur.insert(rows.next()?);
                         key.clone_from(&r.key);
-                        Some((r.ver, r.val.is_some()))
+                        Some((r.ver, Some(r.val.is_some())))
                     }
                     Self::Disk(keys) => keys.next(key),
+                }
+            }
+            /// Is the record live that `next` gave without saying so?
+            fn open(&mut self) -> bool {
+                match self {
+                    Self::Mem(..) => unreachable!("it says so"),
+                    Self::Disk(keys) => keys.open(),
                 }
             }
             /// The value of the record `next` last gave.
@@ -895,13 +968,13 @@ impl View {
 
         let mut sources = Vec::new();
         for m in &self.mems {
-            sources.push(Source::Mem(table::Visible::new(m.seek(start, Version::MAX), self.at), None));
+            sources.push(From::Mem(table::Visible::new(m.seek(start, Version::MAX), self.at), None));
         }
         for t in &self.l0 {
-            sources.push(Source::Disk(table::Keys::new(std::slice::from_ref(t), start)));
+            sources.push(From::Disk(table::Keys::new(std::slice::from_ref(t), start)));
         }
         for lv in &self.levels {
-            sources.push(Source::Disk(table::Keys::new(lv, start)));
+            sources.push(From::Disk(table::Keys::new(lv, start)));
         }
         // Key ascending, version descending, newest source first on ties.
         let mut heap = BinaryHeap::new();
@@ -935,7 +1008,10 @@ impl View {
             }
             // A visible tombstone also decides the key, hiding older puts.
             if *ver <= self.at && decided.as_ref() != Some(key) {
-                if *live {
+                if live.unwrap_or_else(|| sources[*i].open()) {
+                    if let From::Mem(_, Some(r)) = &sources[*i] {
+                        cpu::bytes(r.val.as_ref().map_or(0, |v| v.len()));
+                    }
                     walk.live(key);
                     if !f(key, sources[*i].val()) {
                         cpu::rows(seen);
@@ -949,8 +1025,10 @@ impl View {
                 waste[*i] = 0;
             } else {
                 waste[*i] += 1;
-                if let (0, Source::Disk(keys)) = (waste[*i] % 8, &mut sources[*i]) {
-                    keys.goto(key, if *ver > self.at { self.at } else { 0 });
+                if let From::Disk(keys) = &mut sources[*i] {
+                    if waste[*i] % 8 == 0 || live.is_none() {
+                        keys.goto(key, if *ver > self.at { self.at } else { 0 });
+                    }
                 }
             }
             if let Some(next) = sources[*i].next(key) {
@@ -1087,19 +1165,22 @@ impl View {
 
     /// The records from `start` on, those a read at `at` needs at least.
     fn recs(&self, start: &[u8]) -> Merge<'static> {
-        let at = self.at;
-        let mut srcs: Vec<Box<dyn Iterator<Item = Rec>>> = Vec::new();
-        for m in &self.mems {
-            srcs.push(Box::new(table::Visible::new(m.seek(start, Version::MAX), at).map(Arc::unwrap_or_clone)));
-        }
-        for t in &self.l0 {
-            srcs.push(Box::new(table::Visible::new(t.seek(start, u64::MAX), at)));
-        }
-        for lv in &self.levels {
-            srcs.push(Box::new(table::Visible::new(LevelIter::new(lv.clone(), start), at)));
-        }
-        Merge::new(srcs)
+        read_merge(self.mems.iter(), &self.l0, &self.levels, start, self.at)
     }
+}
+
+fn read_merge<'a>(mems: impl Iterator<Item = &'a Mem>, l0: &[Arc<Table>], levels: &[Vec<Arc<Table>>], start: &[u8], at: Version) -> Merge<'static> {
+    let mut srcs = Vec::new();
+    for m in mems {
+        srcs.push(Source::Memory(Box::new(table::Visible::new(m.seek(start, Version::MAX), at)), None));
+    }
+    for t in l0 {
+        srcs.push(Source::Range(Box::new(LevelIter::new(vec![t.clone()], start)), at));
+    }
+    for lv in levels {
+        srcs.push(Source::Range(Box::new(LevelIter::new(lv.clone(), start)), at));
+    }
+    Merge::of(srcs)
 }
 
 /// Shows a function a thread's rows (`View::parallel`).
@@ -2200,19 +2281,9 @@ impl Store {
         }
         // Walk memtables in place: copying their whole range per call cost
         // ~0.4 s per page while a big load had a large memtable (dev restore).
-        let mut srcs: Vec<Box<dyn Iterator<Item = Rec> + '_>> = vec![Box::new(table::Visible::new(self.mem.seek(start, Version::MAX), at).map(Arc::unwrap_or_clone))];
-        if let Some(imm) = &self.imm {
-            srcs.push(Box::new(table::Visible::new(imm.seek(start, Version::MAX), at).map(Arc::unwrap_or_clone)));
-        }
-        for t in &self.l0 {
-            srcs.push(Box::new(table::Visible::new(t.seek(start, u64::MAX), at)));
-        }
-        for lv in &self.levels {
-            srcs.push(Box::new(table::Visible::new(LevelIter::new(lv.clone(), start), at)));
-        }
         let mut out = Vec::new();
         let mut decided: Option<Vec<u8>> = None;
-        for r in Merge::new(srcs) {
+        for r in read_merge(std::iter::once(&self.mem).chain(&self.imm), &self.l0, &self.levels, start, at) {
             if end.is_some_and(|e| r.key.as_slice() >= e) || out.len() >= limit {
                 break;
             }

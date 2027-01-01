@@ -101,6 +101,31 @@ that every read had to consult. A row count took a minute on a disk doing
   merge touches tens of MB, never the store; space overhead is about 10%
   rather than 2×.
 
+### Memory for a merge
+
+A compaction and a snapshot can both read the same long list of tables.
+Each input puts its next key and version into the heap. A table index
+already gives the first key in a block. Only the winning input copies a
+value. A range starting inside a block may first need to read it to find
+its place. An input drops any decoded page larger than 64 KiB before
+yielding. If an old block ends with a large value, the little records
+before it can share one short page. The last record is read again when
+its turn comes. A new table puts values over 64 KiB in their own blocks.
+The block format is unchanged.
+
+Statements read such inputs too, but neither wait for this budget nor count in
+it. The inputs of compactions and snapshots together use a quarter of the available memory as their
+budget, up to 4 GiB, taking the container limit into account. One quarter
+of that budget is for keeping pages between turns. If there is no room,
+an input keeps its place and reads the block again. The rest pays for
+opening blocks, including the packed bytes, expansion and a copy of the
+value. A read that needs more runs alone. A thread waiting for space gives
+up its CPU slot. It cannot hold a reservation for opening a block while
+waiting for another one. No such reservation crosses a return to the
+caller. Keys, the ordinary block cache, the value given to the caller and
+the sender's queue of output frames have separate lifetimes. This budget
+does not cap the size of the whole process.
+
 ## 4. Reads
 
 `get(key, at)`: memtables first, then level-0 tables newest to oldest, then
@@ -150,6 +175,42 @@ The core keeps the base `(index, term)` so that elections and the Append
 consistency check still work at the cut. A Peacekeeper keeps the newest
 ~64 MB (at most 50k entries) behind its checkpoint, so a peer that is a
 little behind catches up from the log.
+
+### Keeping the log after a snapshot
+
+Three 30 MiB entries cross the usual 64 MiB allowance. With six writers
+the base used to pass a snapshot while the receiver was still reading
+it. Installing that copy left a hole before the first available entry.
+The receiver had to start another copy.
+
+When a live data peer is below the base and a snapshot starts, the
+Peacekeeper keeps the log after the snapshot index. A backup does not
+start this protection. The request has no peer id. The first of the
+lagging peers to report that index identifies the receiver. Only the
+core's accepted replication progress can advance the cut. Sending a
+frame counts as activity only. Loss of the term ends protection. The
+usual checkpoint, flush and durable commit checks still apply to every
+cut. No vote, write acknowledgement or file format changes.
+
+While the tail builds up, the Peacekeeper slows admission of large SQL
+writes. It uses the bytes of the statement, transaction or encoded result
+available at scheduling time. A short INSERT that computes a large row
+can run on a worker and wait before the usual conflict check. Small
+writes can go past it within the normal rules for locks and connection
+order. Reads, replication and the event loop continue.
+
+A large admission waits for the time the follower took to receive that
+many bytes plus about 20%, up to three seconds. Before the first sample
+the allowance is three seconds. A request ten seconds old passes this
+gate. Its other waits, such as replication itself, can take longer.
+In particular, to avoid a burst of CPU work, a computed INSERT can
+wait for a running search before it reaches the gate.
+The Peacekeeper gives up when the measured rate cannot fit the bounds,
+after five seconds without progress, after one minute in all, or if the
+protected tail passes 256 MiB or 50,000 entries. The normal policy then
+applies and that peer gets no new protection for three minutes. A very
+slow peer may still need several snapshots. This bounds what a stalled
+peer can cost the other writers.
 
 **On disk.** The log is a directory of 64 MB segments plus a small `logbase`
 file (two checksummed slots, one fdatasync). The base is written before any
