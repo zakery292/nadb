@@ -492,30 +492,42 @@ fn shifted(left: bool, a: &[u8], by: u64) -> Vec<u8> {
 /// The four-byte little-endian length is outside the zlib stream. MySQL
 /// protects a trailing space from CHAR padding by adding a period.
 fn compress(input: &[u8], ctx: &Ctx) -> Result<Value, String> {
-    use std::os::raw::{c_int, c_ulong};
-    #[link(name = "z", kind = "static", modifiers = "-bundle")]
-    unsafe extern "C" {
-        fn compressBound(len: c_ulong) -> c_ulong;
-        #[link_name = "compress"]
-        fn z_compress(dest: *mut u8, len: *mut c_ulong, source: *const u8, n: c_ulong) -> c_int;
-    }
+    use miniz_oxide::deflate::core::{compress_to_output, create_comp_flags_from_zip_params, CompressorOxide, TDEFLFlush, TDEFLStatus};
     if input.len() > crate::packet::MAX {
         return Ok(crate::packet::overflow(ctx, "compress"));
     }
-    let n = input.len() as c_ulong;
-    // SAFETY: n is at most 64 MiB. compressBound takes no pointers.
-    let mut len = unsafe { compressBound(n) };
-    let size = len as usize + 5;
+    // Level 6 with a zlib header and Adler-32 trailer. The batch carries
+    // the resulting bytes, never a request for a replica to recompress.
+    let mut encoder = CompressorOxide::new(create_comp_flags_from_zip_params(6, 15, 0));
     let room = crate::query::Charge::default();
-    room.add(size)?;
-    let mut dest = vec![0; size];
-    dest[..4].copy_from_slice(&(n as u32).to_le_bytes());
-    // SAFETY: input and dest are distinct, live buffers. len excludes the
-    // length prefix and the spare byte. zlib retains no pointers.
-    if unsafe { z_compress(dest[4..].as_mut_ptr(), &mut len, input.as_ptr(), n) } != 0 {
+    let mut dest = (input.len() as u32).to_le_bytes().to_vec();
+    let mut error = Ok(());
+    let (status, used) = compress_to_output(&mut encoder, input, TDEFLFlush::Finish, |chunk| {
+        let needed = dest.len() + chunk.len() + 1;
+        if needed > crate::packet::MAX + 1 {
+            return false;
+        }
+        error = ctx.more.go_on();
+        if error.is_ok() && needed > dest.capacity() {
+            let size = needed.max(dest.capacity() * 2).min(crate::packet::MAX + 1);
+            error = room.add(size - dest.capacity());
+            if error.is_ok() {
+                dest.reserve_exact(size - dest.len());
+            }
+        }
+        if error.is_err() {
+            return false;
+        }
+        dest.extend_from_slice(chunk);
+        true
+    });
+    error?;
+    if status == TDEFLStatus::PutBufFailed {
+        return Ok(crate::packet::overflow(ctx, "compress"));
+    }
+    if status != TDEFLStatus::Done || used != input.len() {
         return Err("ZLIB: Compression failed".into());
     }
-    dest.truncate(4 + len as usize);
     if dest.last() == Some(&b' ') {
         dest.push(b'.');
     }
@@ -1065,6 +1077,25 @@ fn in_units(x: f64, units: &[(f64, &str)], width: usize, least: &str) -> String 
 #[cfg(test)]
 mod tests {
     use crate::testkit::Db;
+
+    #[test]
+    fn compressed_streams_span_output_blocks() {
+        // Incompressible input forces several passes through the output callback.
+        let mut x = 17u32;
+        let input: Vec<u8> = (0..150_000).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        }).collect();
+        let super::Value::Bytes(bytes) = super::compress(&input, &super::Ctx::default()).unwrap() else { panic!() };
+        assert_eq!(&bytes[..4], &(input.len() as u32).to_le_bytes());
+        assert_eq!(crate::inflate::zlib(&bytes[4..], input.len(), &mut false), Some(input));
+
+        // A change here means a change of bytes in stored expressions.
+        let d = Db::new();
+        assert_eq!(d.q("SELECT HEX(COMPRESS(REPEAT('abc ',30)))"), "78000000789CC5C3C100000000C24095D456FE0E61EC7174417013A72635");
+    }
 
     /// (Answers of MySQL 8.0.45.)
     #[test]

@@ -8,3 +8,5 @@ license.workspace = true
 [dependencies]
 # REGEXP and the REGEXP_ functions (regexpfn.rs).
 regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }
+# The zlib stream in COMPRESS. Pin the encoder for stored expressions.
+miniz_oxide = "=0.8.9"

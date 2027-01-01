@@ -516,9 +516,12 @@ as MySQL names them (the first column, then `_2`, `_3`).
 
 `COMPRESS` returns a little-endian length followed by zlib data. If that
 ends in a space it adds a period, as MySQL does. Empty input stays empty.
-`UNCOMPRESS` warns on bad data or a wrong length. The build needs the static
-zlib library (`zlib1g-dev` on Debian and Ubuntu). Different zlib releases
-can encode the same input differently.
+`UNCOMPRESS` warns on bad data or a wrong length. NULL stays NULL.
+The encoder is pure Rust (`miniz_oxide` 0.8.9 with `adler2` 2.0.1, both
+available under Apache 2.0). No system zlib is needed to build or run nadb.
+MySQL and nadb can read each other's streams. Their compressed bytes may
+differ, so compare the uncompressed values. For a write the Peacekeeper
+sends the resulting bytes in the batch. Replicas do not recompress them.
 
 `VALIDATE_PASSWORD_STRENGTH` gives 0 for any non-NULL argument, as on MySQL
 9.7.4 without its optional password validation component. It gives NULL for

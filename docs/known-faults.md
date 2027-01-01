@@ -83,6 +83,10 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ### Other differences
 
+- `COMPRESS` can choose different DEFLATE blocks from MySQL 9.7.4. Both
+  servers read each other's output. Compare `UNCOMPRESS` results when moving
+  data between them.
+
 - **What a prepared statement works out from a parameter can be stored as another text than in MySQL.** Of 3,332
   prepared statements (`COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST`, `+` of a column of each kind and a parameter) 415
   answer or store something else; in 305 of them only zeros at the end differ. `UPDATE t SET o = n + ?`, a `DECIMAL` given
@@ -244,7 +248,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 - `CREATE TABLE ... IGNORE` and `REPLACE` before a SELECT now use the duplicate handling of the corresponding insert.
 
-- `COMPRESS` writes MySQL zlib data and `UNCOMPRESS` warns on bad input. The password strength function reports that no validation component is installed.
+- `COMPRESS` writes MySQL-compatible zlib data and `UNCOMPRESS` warns on bad input. The password strength function reports that no validation component is installed.
 
 - Monitoring clients can read engine status, plugins, privileges and a redacted user definition. `SHOW ENGINES` reports savepoint support.
 
