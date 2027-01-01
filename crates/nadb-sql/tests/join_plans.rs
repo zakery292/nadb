@@ -232,3 +232,20 @@ fn a_short_join_reads_its_rows_only() {
         assert!(read <= 2 * n + 10, "{n}: {read}");
     }
 }
+
+/// An order that is given up is not tried again for each row outside: the rows
+/// at both ends of `marks`, which are looked at, say that few have f = 1.
+#[test]
+fn an_order_given_up_in_a_subquery_is_not_tried_for_each_row() {
+    let mut db = Db::new();
+    db.run("CREATE TABLE outside (id INT PRIMARY KEY)");
+    db.run("CREATE TABLE marks (id INT PRIMARY KEY, f INT, pad VARCHAR(60))");
+    db.run("CREATE TABLE calls (id INT PRIMARY KEY, mark INT, pad VARCHAR(60), KEY m (mark))");
+    db.fill("outside", 20, &|i| format!("{i}"));
+    db.fill("marks", 20_000, &|i| format!("{i}, {}, '{}'", i32::from((200..19_800).contains(&i)), "m".repeat(40)));
+    db.fill("calls", 40_000, &|i| format!("{i}, {}, '{}'", i * 7 % 20_000, "c".repeat(40)));
+    let (rows, read) = db.read("SELECT COUNT(*) FROM outside o WHERE (SELECT COUNT(DISTINCT c.id) FROM calls c JOIN marks k ON k.id = c.mark WHERE k.f = 1 AND c.id < 6000 AND c.mark <> o.id) > 1");
+    assert_eq!(rows, ["20"]);
+    // (20 times 12,000 in the written order, and five tries.)
+    assert!(read < 1_000_000, "{read}");
+}
