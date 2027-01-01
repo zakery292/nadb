@@ -16,6 +16,9 @@ pub fn fnv64(data: &[u8]) -> u64 {
     h
 }
 
+// Term, index, checksum, payload flag and (when present) length.
+pub const ENTRY_HEADER: usize = 3 * 8 + 1 + 4;
+
 pub struct Enc(pub Vec<u8>);
 
 impl Enc {
@@ -146,10 +149,11 @@ pub fn encode_message(m: &Message) -> Vec<u8> {
     encode(m, false)
 }
 
-// For a single large entry, only emit the bytes preceding the payload.
+// For a single entry, only emit the bytes preceding the payload.
 // Frame::write supplies the payload and the optional trailing timestamp.
 fn encode(m: &Message, prefix_only: bool) -> Vec<u8> {
-    let mut e = Enc::new();
+    // The single-entry prefix is the Append header and the entry header.
+    let mut e = if prefix_only { Enc(Vec::with_capacity(1 + 6 * 8 + 4 + ENTRY_HEADER)) } else { Enc::new() };
     match m {
         // (`led` trails, and only if there is one: see its sender.)
         Message::RequestVote { term, last_index, last_term, led } => {
@@ -209,7 +213,7 @@ fn encode(m: &Message, prefix_only: bool) -> Vec<u8> {
 }
 
 /// Holds precisely the ordinary wire bytes, with a shared middle for a
-/// large Append. The sender can then write directly from the log buffer.
+/// single-entry Append. The sender can then write directly from the log buffer.
 pub struct Frame {
     head: Vec<u8>,
     rest: Option<Box<(std::sync::Arc<Vec<u8>>, Option<u64>)>>,
@@ -219,9 +223,7 @@ impl Frame {
     pub fn new(m: Message) -> Self {
         if let Message::Append { entries, sent, .. } = &m {
             if let [Entry { payload: Some(p), .. }] = entries.as_slice() {
-                if p.len() >= nadb_core::LARGE_PAYLOAD {
-                    return Frame { head: encode(&m, true), rest: Some(Box::new((p.clone(), *sent))) };
-                }
+                return Frame { head: encode(&m, true), rest: Some(Box::new((p.clone(), *sent))) };
             }
         }
         Frame { head: encode_message(&m), rest: None }
@@ -467,6 +469,32 @@ mod tests {
                 buf[2 << 20] ^= 1;
                 assert!(read_peer(&mut &buf[..]).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn two_peer_frames_share_a_49_mib_entry() {
+        let entry = Entry::new(3, 7, vec![17; 49 << 20]);
+        let bytes = entry.payload.clone().unwrap();
+        let msg = Message::Append { term: 5, prev_index: 6, prev_term: 2, entries: vec![entry], commit: 4, leader_last: 9, durable: 3, sent: Some(123) };
+        for frame in [Frame::new(msg.clone()), Frame::new(msg)] {
+            assert!(frame.rest.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(&r.0, &bytes)));
+            assert_eq!(frame.head.len(), 1 + 6 * 8 + 4 + ENTRY_HEADER);
+            assert_eq!(frame.len(), frame.head.len() + bytes.len() + 8);
+        }
+    }
+
+    #[test]
+    fn small_append_shares_the_payload_and_writes_the_same_bytes() {
+        for sent in [None, Some(123)] {
+            let e = Entry::new(3, 7, vec![17; 384]);
+            let bytes = e.payload.clone().unwrap();
+            let m = Message::Append { term: 5, prev_index: 6, prev_term: 2, entries: vec![e], commit: 4, leader_last: 9, durable: 3, sent };
+            let frame = Frame::new(m.clone());
+            let mut wire = Vec::new();
+            frame.write(&mut wire).unwrap();
+            assert_eq!(read_frame(&mut &wire[..]).unwrap(), encode_message(&m));
+            assert!(frame.rest.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(&r.0, &bytes)));
         }
     }
 

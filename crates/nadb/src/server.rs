@@ -43,14 +43,26 @@ use crate::rowlocks::Locks;
 use nadb_sql::exec::{self, Batch, Session};
 use crate::wal::{self, Wal};
 
-pub(crate) enum Ev {
+// The peer queue never carries statements or completed SQL jobs. Keep
+// those large variants out of every slot and every peer handoff.
+pub(crate) enum PeerEvent {
     /// `at`: when the listener read it off the wire (to measure how long
     /// it waits for the loop).
-    Peer { from: NodeId, msg: Message, at: Instant, link: u64 },
+    Message { from: NodeId, msg: Message, at: Instant, link: u64 },
     ReturnHeartbeat { from: NodeId, pair: heartbeat::Pair, msg: Message },
     /// A link from a peer began (`up`) or ended: what came over another
     /// one is dropped, and the core forgets what the link proved.
     Link { from: NodeId, link: u64, up: bool },
+}
+
+#[test]
+fn peer_queue_slots_stay_small() {
+    // At most 16 MiB of event bodies for the bounded queue.
+    assert!(std::mem::size_of::<PeerEvent>() <= 256);
+}
+
+pub(crate) enum Ev {
+    Peer(PeerEvent),
     /// A peer's message waits, and the loop slept.
     Wake,
     /// `who`: an account, whose rights count (the HTTP API). `current`: its
@@ -89,7 +101,7 @@ pub(crate) enum Ev {
 enum DiskOp {
     Append(Vec<Entry>),
     Truncate(Index),
-    Flush(u64),
+    Flush { entries: Vec<Entry>, seq: u64 },
     /// Log compaction: entries up to here are in the engine's durable state.
     Base(Index, Term, u64),
     /// The vote file was saved for the so-manieth time.
@@ -266,7 +278,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // the one shared channel heartbeats waited 117-191 ms behind SQL, client
     // and store events on a busy node, past the election timeout (150 ms then),
     // and a loaded cluster changed leader every few seconds.
-    let (peer_tx, peer_rx) = mpsc::sync_channel::<Ev>(65_536);
+    let (peer_tx, peer_rx) = mpsc::sync_channel::<PeerEvent>(65_536);
 
     // Disk thread.
     let (disk_tx, disk_rx) = mpsc::sync_channel::<DiskOp>(65_536);
@@ -401,7 +413,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut last_wait_note = Instant::now() - Duration::from_secs(10);
     let mut peer_streak = 0u32;
     // Taken off its channel for the next turn.
-    let mut peer_next: Option<Ev> = None;
+    let mut peer_next: Option<PeerEvent> = None;
     // When a write last began.
     let mut wrote_at = Instant::now();
     let mut tick_deferred = false;
@@ -462,7 +474,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let (mut lock_term, mut lock_sure) = (0u64, false);
     keep.lock_epoch.store(1, Ordering::Relaxed);
     let mut proving: Vec<Proving> = Vec::new();
-    // The link each peer's messages come over now (Ev::Link).
+    // The link each peer's messages come over now (PeerEvent::Link).
     let mut next_link_check = Instant::now();
     let mut links_now: BTreeMap<NodeId, u64> = BTreeMap::new();
     // The term in which reads without proof were last logged.
@@ -670,15 +682,15 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(ev)
         } else if let Some(ev) = peer_next.take().or_else(|| peer_rx.try_recv().ok()) {
             peer_streak += 1;
-            Some(ev)
+            Some(Ev::Peer(ev))
         } else {
             peer_streak = 0;
             // A peer's message wakes it: a write waits for one on each side,
             // and each lay up to a millisecond until the next tick.
             keep.asleep.store(true, Ordering::SeqCst);
             let idle = Instant::now();
-            let ev = peer_rx.try_recv().ok().or_else(|| match ev_rx.recv_timeout(Duration::from_micros(wait.max(1))) {
-                Ok(Ev::Wake) => peer_rx.try_recv().ok(),
+            let ev = peer_rx.try_recv().ok().map(Ev::Peer).or_else(|| match ev_rx.recv_timeout(Duration::from_micros(wait.max(1))) {
+                Ok(Ev::Wake) => peer_rx.try_recv().ok().map(Ev::Peer),
                 Ok(ev) => Some(ev),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => die("event channel closed"),
@@ -691,7 +703,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         };
         // While an install has the core paused, its inputs wait.
         let ev = match ev {
-            Some(ev @ (Ev::Peer { .. } | Ev::ReturnHeartbeat { .. } | Ev::Link { .. } | Ev::Flushed { .. })) if paused => {
+            Some(ev @ (Ev::Peer(_) | Ev::Flushed { .. })) if paused => {
                 held.push_back(ev);
                 None
             }
@@ -703,8 +715,8 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         what = match &ev {
             Some(Ev::Wake) => "idle",
-            Some(Ev::Peer { .. } | Ev::ReturnHeartbeat { .. }) => "peer message",
-            Some(Ev::Link { .. }) => "peer link",
+            Some(Ev::Peer(PeerEvent::Message { .. } | PeerEvent::ReturnHeartbeat { .. })) => "peer message",
+            Some(Ev::Peer(PeerEvent::Link { .. })) => "peer link",
             Some(Ev::Flushed { .. }) => "flush done",
             Some(Ev::Store(_)) => "store job done",
             Some(Ev::Sql { .. }) => "sql received",
@@ -720,7 +732,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             None => what,
         };
         match ev {
-            Some(Ev::Link { from, link, up }) => {
+            Some(Ev::Peer(PeerEvent::Link { from, link, up })) => {
                 if (up && keep.routes[&from].current(link)) || (!up && links_now.get(&from) == Some(&link)) {
                     if up {
                         links_now.insert(from, link);
@@ -731,8 +743,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }
             }
             // A late message of a link that is no longer the peer's: as lost.
-            Some(Ev::Peer { from, link, .. }) if links_now.get(&from) != Some(&link) => {}
-            Some(Ev::ReturnHeartbeat { from, pair, msg }) => {
+            Some(Ev::Peer(PeerEvent::Message { from, link, .. })) if links_now.get(&from) != Some(&link) => {}
+            Some(Ev::Peer(PeerEvent::ReturnHeartbeat { from, pair, msg })) => {
                 if links_now.get(&from) == Some(&pair.incoming)
                     && keep.routes[&from].accepts(pair, from, &node, &msg)
                 {
@@ -740,7 +752,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     outs = node.step(now(), Input::Receive { from, msg });
                 }
             }
-            Some(Ev::Peer { from, mut msg, at, link }) => {
+            Some(Ev::Peer(PeerEvent::Message { from, mut msg, at, link })) => {
                 keep.routes[&from].observe(link, &msg);
                 heard.insert(from, Instant::now());
                 if matches!(msg, Message::RecoveryProbe { nonce, .. } if nadb_core::still_recovers(nonce)) {
@@ -2649,7 +2661,8 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         keep.leader_term.store(if node.is_leader() { node.term() } else { 0 }, Ordering::Release);
         confirming.release(store.applied(), node.is_leader(), &mut outs);
-        for out in outs {
+        let mut outs = outs.into_iter().peekable();
+        while let Some(out) = outs.next() {
             match out {
                 ack @ Output::Ack { index, level, .. } if level != Durability::Fast && index > store.applied() => {
                     confirming.hold(index, ack);
@@ -2690,9 +2703,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         send_disk(&disk_tx, DiskOp::Voted(n));
                     }
                 }
-                Output::AppendLog { entries } => send_disk(&disk_tx, DiskOp::Append(entries)),
+                Output::AppendLog { entries } => send_disk(&disk_tx, append_op(entries, &mut outs)),
                 Output::TruncateLog { from } => send_disk(&disk_tx, DiskOp::Truncate(from)),
-                Output::Flush { seq } => send_disk(&disk_tx, DiskOp::Flush(seq)),
+                Output::Flush { seq } => send_disk(&disk_tx, DiskOp::Flush { entries: Vec::new(), seq }),
                 Output::Ack { req, index, level, degraded } if sql_inflight.iter().any(|f| f.0 == req) => {
                     crate::metrics::confirmed(level, degraded);
                     let i = sql_inflight.iter().position(|f| f.0 == req).unwrap();
@@ -2993,6 +3006,64 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
     p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown".into())
 }
 
+// One trip through the queue for an append and its own flush. Never look
+// past another output or change which writes a flush covers.
+fn append_op(entries: Vec<Entry>, outs: &mut std::iter::Peekable<impl Iterator<Item = Output>>) -> DiskOp {
+    match outs.next_if(|o| matches!(o, Output::Flush { .. })) {
+        Some(Output::Flush { seq }) => DiskOp::Flush { entries, seq },
+        _ => DiskOp::Append(entries),
+    }
+}
+
+#[test]
+fn only_an_immediately_following_flush_shares_the_disk_request() {
+    let entry = Entry::new(2, 9, vec![1, 2]);
+    let mut outs = vec![Output::Flush { seq: 7 }, Output::Flush { seq: 8 }].into_iter().peekable();
+    let op = append_op(vec![entry.clone()], &mut outs);
+    assert!(matches!(op, DiskOp::Flush { entries, seq: 7 } if entries == [entry.clone()]));
+    assert_eq!(outs.next(), Some(Output::Flush { seq: 8 }));
+
+    let later = [Output::TruncateLog { from: 9 }, Output::Flush { seq: 9 }];
+    let mut outs = later.clone().into_iter().peekable();
+    assert!(matches!(append_op(vec![entry.clone()], &mut outs), DiskOp::Append(es) if es == [entry]));
+    assert!(outs.eq(later));
+}
+
+#[test]
+fn flush_replies_cover_the_append_and_respect_a_truncate() {
+    let dir = std::env::temp_dir().join(format!("nadb-flush-order-{}", std::process::id()));
+    let (wal, _, _) = Wal::open(&dir).unwrap();
+    let (disk, rx) = mpsc::sync_channel(4);
+    let (ev, replies) = mpsc::sync_channel(0);
+    let writer = thread::spawn(move || disk_loop(wal, rx, ev));
+    let check = |want, last| {
+        assert!(matches!(replies.recv_timeout(Duration::from_secs(10)), Ok(Ev::Flushed { seq }) if seq == want));
+        let log = wal::look(&nadb_store::still::Still::from(&dir)).unwrap();
+        assert_eq!(log.damage, None);
+        assert_eq!(log.last, last);
+        assert_eq!(log.synced, last.0);
+    };
+
+    let first = Entry::new(1, 1, vec![1]);
+    let mut outs = [Output::Flush { seq: 7 }].into_iter().peekable();
+    send_disk(&disk, append_op(vec![first.clone()], &mut outs));
+    check(7, (1, 1));
+
+    // The flush after a conflicting tail was cut must see only the prefix.
+    send_disk(&disk, DiskOp::Append(vec![Entry::new(1, 2, vec![2])]));
+    send_disk(&disk, DiskOp::Truncate(2));
+    send_disk(&disk, DiskOp::Flush { entries: Vec::new(), seq: 8 });
+    check(8, (1, 1));
+
+    let replacement = Entry::new(2, 2, vec![3]);
+    send_disk(&disk, DiskOp::Flush { entries: vec![replacement.clone()], seq: 9 });
+    check(9, (2, 2));
+    drop(disk);
+    writer.join().unwrap();
+    assert_eq!(Wal::open(&dir).unwrap().2, [first, replacement]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn send_disk(tx: &SyncSender<DiskOp>, op: DiskOp) {
     if tx.send(op).is_err() {
         die("disk thread stopped");
@@ -3022,7 +3093,7 @@ fn disk_loop(mut wal: Wal, rx: Receiver<DiskOp>, ev: SyncSender<Ev>) {
             DiskOp::Install(index, term) => wal.install_base((index, term)).map(|_| {
                 let _ = ev.send(Ev::BaseInstalled { index, term });
             }),
-            DiskOp::Flush(seq) => wal.sync().map(|_| {
+            DiskOp::Flush { entries, seq } => wal.append(&entries).and_then(|_| wal.sync()).map(|_| {
                 let _ = ev.send(Ev::Flushed { seq });
             }),
             DiskOp::Stop(done) => wal.sync().and_then(|_| wal.sync_mark()).map(|_| {
@@ -3127,7 +3198,7 @@ const KEEPALIVE_EVERY: Duration = Duration::from_millis(30);
 const KEEPALIVE_FOR: u64 = 1_000;
 const KEEPALIVE_QUORUM: u64 = 300;
 
-fn outbound(addr: String, my_id: NodeId, to: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepalive>, ev: SyncSender<Ev>, wake: SyncSender<Ev>) {
+fn outbound(addr: String, my_id: NodeId, to: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepalive>, ev: SyncSender<PeerEvent>, wake: SyncSender<Ev>) {
     let mut last_hb: Option<(u64, Vec<u8>)> = None;
     // How long a message sat in this queue before it went out (logged at
     // most once a second, over 100 ms): heartbeats behind log entries.
@@ -3410,7 +3481,7 @@ fn addr_label(a: &str) -> &str {
     a
 }
 
-fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc<Keepalive>) {
+fn peer_listener(l: TcpListener, ev: SyncSender<PeerEvent>, wake: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc<Keepalive>) {
     let gate = crate::link::Gate::new(crate::limits::unproven());
     for stream in l.incoming().flatten() {
         let (ev, wake, ids, keep) = (ev.clone(), wake.clone(), ids.clone(), keep.clone());
@@ -3419,7 +3490,7 @@ fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: 
 }
 
 /// One connection to the peer port, on a thread of its own.
-fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc<Keepalive>) {
+fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<PeerEvent>, wake: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc<Keepalive>) {
     let started = nadb_store::threads::detached(thread::Builder::new().name("peer".into()).stack_size(SMALL_STACK), move || {
         let _ = stream.sock().set_nodelay(true);
         let return_stream = stream.clone();
@@ -3437,16 +3508,16 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSe
             return;
         }
         // What this link proves of the peer's version ends with it, here
-        // and in the core (Ev::Link, after its last message).
+        // and in the core (PeerEvent::Link, after its last message).
         static LINKS: AtomicU64 = AtomicU64::new(1);
         let link = LINKS.fetch_add(1, Ordering::Relaxed);
-        struct Unproven<'a>(Option<&'a std::sync::atomic::AtomicBool>, SyncSender<Ev>, NodeId, u64);
+        struct Unproven<'a>(Option<&'a std::sync::atomic::AtomicBool>, SyncSender<PeerEvent>, NodeId, u64);
         impl Drop for Unproven<'_> {
             fn drop(&mut self) {
                 if let Some(n) = self.0 {
                     n.store(false, Ordering::Release);
                 }
-                let _ = self.1.send(Ev::Link { from: self.2, link: self.3, up: false });
+                let _ = self.1.send(PeerEvent::Link { from: self.2, link: self.3, up: false });
             }
         }
         let _return_writer = heartbeat::incoming(return_stream, from, link, &keep);
@@ -3454,7 +3525,7 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSe
         if let Some(n) = new {
             n.store(false, Ordering::Release);
         }
-        if ev.send(Ev::Link { from, link, up: true }).is_err() {
+        if ev.send(PeerEvent::Link { from, link, up: true }).is_err() {
             return;
         }
         let _unproven = Unproven(new, ev.clone(), from, link);
@@ -3480,7 +3551,7 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSe
                     if let Some(at) = keep.heard.get(&from) {
                         at.store(keep.since.elapsed().as_millis() as u64, Ordering::Relaxed);
                     }
-                    if ev.send(Ev::Peer { from, msg, at: Instant::now(), link }).is_err() {
+                    if ev.send(PeerEvent::Message { from, msg, at: Instant::now(), link }).is_err() {
                         return;
                     }
                     if keep.asleep.swap(false, Ordering::SeqCst) {

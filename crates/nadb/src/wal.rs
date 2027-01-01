@@ -80,6 +80,8 @@ pub struct Wal {
     segs: Vec<Segment>,
     /// The last segment, open for appends.
     file: BufWriter<File>,
+    /// Scratch space for ordinary records, owned by the disk thread.
+    record: Enc,
     base: (Index, Term),
     /// Older segments written since the last sync (a roll happened).
     unsynced: Vec<File>,
@@ -513,7 +515,7 @@ impl Wal {
         let file = File::open(&p)?;
         file.write_sector_at(&marked.bytes(), 0)?;
         file.sync_data()?;
-        let w = Wal { dir: dir.to_path_buf(), segs, file: BufWriter::with_capacity(1 << 20, f), base, unsynced: Vec::new(), dir_dirty: false, seg_limit, room, synced, terms, flushed: last, cuts, votes, number, mark: file, marked, mark_synced: true };
+        let w = Wal { dir: dir.to_path_buf(), segs, file: BufWriter::with_capacity(1 << 20, f), record: Enc(Vec::new()), base, unsynced: Vec::new(), dir_dirty: false, seg_limit, room, synced, terms, flushed: last, cuts, votes, number, mark: file, marked, mark_synced: true };
         debug_assert_eq!(w.last_index(), last);
         Ok((w, base, entries))
     }
@@ -590,17 +592,26 @@ impl Wal {
             }
             // The whole size at once: growing a buffer of many MB copies it under a
             // lock of the allocator, for which the main loop then waits (60 ms seen).
-            let mut enc = Enc(Vec::with_capacity(e.payload.as_ref().map_or(0, |p| p.len()) + 128));
+            let size = crate::codec::ENTRY_HEADER + e.payload.as_ref().map_or(0, |p| p.len()) + 3 * 8;
+            let mut large;
+            let enc = if size > 64 * 1024 {
+                large = Enc(Vec::with_capacity(size));
+                &mut large
+            } else {
+                self.record.0.clear();
+                self.record.0.reserve_exact(size);
+                &mut self.record
+            };
             enc.entry(e).u64(self.flushed).u64(self.cuts).u64(self.terms.last().unwrap().1);
-            let body = enc.0;
+            let body = &enc.0;
             if self.terms.last().unwrap().1 != e.term {
                 self.terms.push((e.index, e.term));
             }
             let seg = self.segs.last_mut().unwrap();
             seg.offsets.push(seg.end);
             self.file.write_all(&(body.len() as u32).to_le_bytes())?;
-            self.file.write_all(&body)?;
-            self.file.write_all(&fnv64(&body).to_le_bytes())?;
+            self.file.write_all(body)?;
+            self.file.write_all(&fnv64(body).to_le_bytes())?;
             seg.end += 4 + body.len() as u64 + 8;
         }
         Ok(())
@@ -1128,6 +1139,34 @@ mod tests {
         let mut v: Vec<String> = fs::read_dir(d.join("wal")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn record_buffer_is_reused_and_bounded() {
+        let d = tmpdir("record-buffer");
+        let (mut w, _, _) = Wal::open(&d).unwrap();
+        let mut entries = es(1, 2, 1);
+        entries.push(Entry::new(2, 3, vec![5; 128 * 1024]));
+        entries.push(Entry::new(2, 4, vec![6; 17]));
+        w.append(&entries[..1]).unwrap();
+        let first = w.record.0.as_ptr();
+        w.append(&entries[1..2]).unwrap();
+        assert_eq!(w.record.0.as_ptr(), first);
+        w.append(&entries[2..3]).unwrap();
+        assert_eq!(w.record.0.as_ptr(), first);
+        assert!(w.record.0.capacity() <= 64 * 1024);
+        w.append(&entries[3..]).unwrap();
+        w.sync().unwrap();
+        drop(w);
+        let (mut w, _, restored) = Wal::open(&d).unwrap();
+        assert_eq!(restored, entries);
+        // Growing from 40 to 60 KiB must not double to an 80 KiB buffer.
+        for (index, kib) in [(5, 40), (6, 60)] {
+            w.append(&[Entry::new(2, index, vec![0; kib * 1024])]).unwrap();
+            assert!(w.record.0.capacity() <= 64 * 1024);
+        }
+        drop(w);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
