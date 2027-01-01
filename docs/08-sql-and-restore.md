@@ -165,6 +165,11 @@ since: doc 10.
   best LIMIT + OFFSET rows (at most about twice that) are held.
   Of several such keys the one that finds fewer rows is walked. If a key in
   another order finds so few that they are read and sorted sooner, that is done.
+- **`UPDATE` and `DELETE ... ORDER BY ... LIMIT n`** walk such a key too, and stop
+  at the n-th row (`ordered_write`). What lies behind is not read, so it is not
+  locked and in no conflict. Two sessions that take the first open job read the
+  same row: the second waits or is done again, and takes the next. For rows that
+  are equal by ORDER BY, which ones go is open, as in MySQL.
 - **`<=>`** reads the keys that `=` reads, in the same types and collations. With
   a NULL it reads the entries that hold one, which in a unique key may be many.
   Between two tables (`a.x <=> b.y`) it finds the rows of the later one by a key

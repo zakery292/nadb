@@ -527,7 +527,7 @@ pub(super) struct From0 {
     pub ordered: Option<(Plan, bool, u64)>,
     /// Rows looked at, all tables together, before giving up.
     pub most: usize,
-    read: Cell<usize>,
+    pub read: Cell<usize>,
 }
 
 const GAVE_UP: &str = "too many rows for this order";

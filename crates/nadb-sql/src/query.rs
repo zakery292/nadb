@@ -9896,6 +9896,26 @@ fn places_of(v: &Value) -> u8 {
 pub const UNSAFE: &str = "You are using safe update mode and you tried to update a table without a WHERE that uses a KEY column. ";
 const UNSAFE_JOINED: &str = "an UPDATE or DELETE of joined tables with sql_safe_updates = 1 is not supported yet";
 
+/// The key along which UPDATE and DELETE find the first `limit` rows in the
+/// order asked for, as SELECT does: what lies behind is not read, not locked
+/// and in no conflict.
+#[allow(clippy::too_many_arguments)]
+fn ordered_write(src: &Source, conds: &[Expr], order_by: &[(Expr, bool)], limit: Option<u64>, sources: &Sources, usual: Option<&Plan>, rd: &dyn Reader, ctx: &mut Ctx) -> Option<(Plan, bool)> {
+    let want = limit.filter(|_| !order_by.is_empty())?;
+    let order: Vec<(usize, bool)> = order_by.iter().map(|(e, d)| match e {
+        Expr::Col(q, n) if !n.starts_with('@') => locate(sources, q.as_deref(), n).map(|(_, c)| (c, *d)),
+        _ => None,
+    }).collect::<Option<_>>()?;
+    let by_col = conditions(0, conds, sources, &vec![None], ctx);
+    let given = conds.len() + src.policy.as_ref().map_or(0, |p| p.len());
+    let found = ordered_plan(&src.def, &by_col, &order, given, want, usual, rd, &src.hints[1])?;
+    // (Past rows that no arm of an OR finds.)
+    if found.0.index.is_none() && found.0.score == (0, false, false) && anyof::sooner(src, conds, sources, want, rd, ctx) {
+        return None;
+    }
+    Some(found)
+}
+
 /// Rows of one table matching a WHERE, in ORDER BY order, up to LIMIT.
 fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[(Expr, bool)], limit: Option<u64>, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Arc<TableDef>, Vec<(Vec<u8>, Vec<Value>)>), String> {
     let mut sources = resolve_sources(t, &[], cat, s)?;
@@ -9915,21 +9935,26 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
     let order_by = &order_by.iter().map(|(e, d)| (crate::zone::moment(e, cell_of(e, &sources).is_some_and(|(_, c)| sources[0].def.columns[c].stamp)), *d)).collect::<Vec<_>>();
     let def = crate::zone::without_seconds(&sources[0].def);
     if explain::on() {
-        explain::written(&sources, &conds, order_by, rd, ctx)?;
+        let plan = plan_for_cost(&sources[0], 0, &conds, &sources, &vec![None], rd, ctx);
+        let ordered = ordered_write(&sources[0], &conds, order_by, limit, &sources, plan.as_ref(), rd, ctx);
+        explain::written(&sources, &conds, order_by, ordered, rd, ctx)?;
         return Ok((def, Vec::new()));
     }
     let plan = plan_for_cost(&sources[0], 0, &conds, &sources, &vec![None], rd, ctx);
-    let any = if plan.is_none() { anyof::plan(&sources[0], 0, &conds, &sources, &vec![None], rd, ctx) } else { None };
+    let ordered = ordered_write(&sources[0], &conds, order_by, limit, &sources, plan.as_ref(), rd, ctx);
+    let any = if plan.is_none() && ordered.is_none() { anyof::plan(&sources[0], 0, &conds, &sources, &vec![None], rd, ctx) } else { None };
     if s.safe_updates && limit.is_none() && plan.is_none() && !any.as_ref().is_some_and(|a| a.arms.len() == 1) {
         return Err(UNSAFE.into());
     }
     let mut out: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)> = Vec::new();
     let mut err = None;
-    let early = order_by.is_empty();
+    // (In the order of a key: the first ones are all.)
+    let early = order_by.is_empty() || ordered.is_some();
     let (pick, tested) = Pick::new(0, conds.iter(), &sources, ctx);
     let found = any.map(|a| a.find(&sources[0].def, rd, ctx)).transpose()?.flatten();
     let mut row: Row = vec![None];
-    scan_bound(&sources[0].def, plan.as_ref(), found.as_ref(), None, Late::new(&sources, conds.get(tested), ctx), &pick, rd, &mut |pk, vals| {
+    let (way, back) = ordered.map_or((plan, None), |(p, back)| (Some(p), limit.map(|n| (back, n))));
+    scan_bound(&sources[0].def, way.as_ref(), found.as_ref(), back, Late::new(&sources, conds.get(tested), ctx), &pick, rd, &mut |pk, vals| {
         lend_to(&mut row[0], vals);
         let r = (|| -> Result<Option<Vec<Value>>, String> {
             for c in &conds[tested..] {
@@ -13462,6 +13487,45 @@ mod tests {
             let (rows, n) = ask(&format!("SELECT {sql}"));
             assert_eq!(rows, ask(&format!("SELECT {}", sql.replace("FROM k", "FROM p").replace("JOIN k", "JOIN p"))).0, "{sql}");
             assert!(n <= most, "{sql}: {n} entries read");
+        }
+    }
+
+    /// UPDATE and DELETE ... ORDER BY a key LIMIT n walk the key and stop:
+    /// what they read is what they lock. The rows are those of a table
+    /// without keys.
+    #[test]
+    fn writes_walk_a_key_until_the_limit() {
+        let db = Mem::default();
+        let cols = "id INT PRIMARY KEY, done INT, state INT, at INT, z INT DEFAULT 0";
+        run(&db, &format!("CREATE TABLE k ({cols}, KEY kd (done), KEY ks (state, at DESC), KEY ka (at))")).unwrap();
+        run(&db, &format!("CREATE TABLE p ({cols})")).unwrap();
+        for t in ["k", "p"] {
+            let rows: Vec<String> = (1..=1000).map(|r| format!("({r}, {}, {}, {}, 0)", if r % 3 == 0 { "1" } else { "NULL" }, r % 4, r * 7 % 1009)).collect();
+            run(&db, &format!("INSERT INTO {t} VALUES {}", rows.join(", "))).unwrap();
+        }
+        for (rest, most) in [
+            ("ORDER BY id LIMIT 1", 9), ("ORDER BY id DESC LIMIT 5", 30), ("WHERE done <=> NULL ORDER BY id LIMIT 5", 60), ("WHERE done IS NULL ORDER BY id LIMIT 5", 60), ("WHERE z < 9 ORDER BY id LIMIT 3", 60),
+            ("WHERE state = 2 ORDER BY at LIMIT 3", 30), ("WHERE state = 2 ORDER BY at DESC LIMIT 3", 30), ("WHERE at < 500 ORDER BY at LIMIT 7", 40), ("WHERE at > 20 AND state = 1 ORDER BY at, id DESC LIMIT 7", 60), ("WHERE id > 990 ORDER BY id LIMIT 50", 30),
+            ("ORDER BY at LIMIT 4", 30), ("WHERE id = 77 ORDER BY id LIMIT 1", 3), ("WHERE z < 9 ORDER BY at + 1 LIMIT 3", 9999), ("ORDER BY id LIMIT 0", 9), ("WHERE id IN (5, 9, 700) ORDER BY id DESC LIMIT 2", 20),
+        ] {
+            for verb in ["UPDATE {} SET z = z + 1, done = 1", "DELETE FROM {}"] {
+                let n = {
+                    let (c, sql) = (Costing(&db, 0.into(), 0.into()), format!("{} {rest}", verb.replace("{}", "k")));
+                    let cat = Catalog::load(&db).unwrap();
+                    let mut ctx = Ctx::default();
+                    match crate::parse_script(&sql).unwrap().remove(0).stmt {
+                        Stmt::Update(u) => drop(matching(&u.table, policy::Use::Update, &u.filter, &u.order_by, u.limit, &cat, &c, &mut ctx, &sess()).unwrap()),
+                        Stmt::Delete(d) => drop(matching(&d.table, policy::Use::Delete, &d.filter, &d.order_by, d.limit, &cat, &c, &mut ctx, &sess()).unwrap()),
+                        _ => panic!(),
+                    }
+                    c.2.get()
+                };
+                assert!(n <= most, "{verb} {rest}: {n} entries read");
+                for t in ["k", "p"] {
+                    run(&db, &format!("{} {rest}", verb.replace("{}", t))).unwrap();
+                }
+                assert_eq!(q(&db, "SELECT * FROM k ORDER BY id"), q(&db, "SELECT * FROM p ORDER BY id"), "{verb} {rest}");
+            }
         }
     }
 

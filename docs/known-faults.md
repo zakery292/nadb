@@ -262,6 +262,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   before it whose value is NULL.
 - **`column IS NULL` was never looked up in an index.** With no other condition that has a key it read the whole table. It reads the entries with a NULL
   now, also as an arm of an OR, unless they are more than about a twelfth of the index ([doc 08](08-sql-and-restore.md)).
+- **`UPDATE` and `DELETE ... ORDER BY key LIMIT n` read, sorted and locked every row that fits the WHERE**: a job queue (`ORDER BY id LIMIT 1`) or old rows
+  deleted in pieces took as long as the table is large, and sessions blocked each other. They walk the key and stop at the n-th row now.
 - **With two keys to choose from, `ORDER BY ... LIMIT` took the one defined first**, even if nearly every row has that value (`a = 77 AND f = 0 ORDER BY id LIMIT
   5` with `KEY(f)` before `KEY(a)`): it takes the one that finds fewer rows. And a joined table with such a condition of its own (`y.a = x.b AND y.f = 0`)
   was read whole even for a few rows before it.
