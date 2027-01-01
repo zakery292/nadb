@@ -92,67 +92,76 @@ nadb made the table, and the value of the second column was stored as that of th
 | 5 | A | `SELECT * FROM t` | 1 | 1 |
 
 <a id="date-into-bigint-refused"></a>
-## A date or time set into a BIGINT, DOUBLE or DECIMAL: MySQL stores it as a number, nadb refuses
+## A date or time set into a BIGINT, DOUBLE or DECIMAL is stored as a number
 
-MySQL writes 2024-01-01 10:11:12 as 20240101101112. nadb gives an error and changes nothing.
+Both write 2024-01-01 10:11:12 as 20240101101112, and refuse it where the column is too small (1264). nadb up to 0.1.5 gave an error and changed nothing.
 
-**Claim: they differ: a fault of nadb, open.** Steps that differ: 3, 4, 5, 6.
+**Claim: the same on both.** Steps that differ: none.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
 | 1 | A | `CREATE TABLE t (a BIGINT, b DOUBLE, d DECIMAL(20,2), c DATETIME)` | ok | ok |
 | 2 | A | `INSERT INTO t VALUES (1, 1, 1, '2024-01-01 10:11:12')` | ok, 1 row(s) | ok, 1 row(s) |
-| 3 | A | `UPDATE t SET a = c` | ERROR 1265: Data truncated for column 'a' at row 1 | ok, 1 row(s) |
-| 4 | A | `UPDATE t SET b = c` | ERROR 1265: Data truncated for column 'b' at row 1 | ok, 1 row(s) |
-| 5 | A | `UPDATE t SET d = c` | ERROR 1366: Incorrect decimal value: '2024-01-01 10:11:12' for column 'd' at row 1 | ok, 1 row(s) |
-| 6 | A | `SELECT * FROM t` | 1, 1, 1.00, 2024-01-01 10:11:12 | 20240101101112, 20240101101112, 20240101101112.00, 2024-01-01 10:11:12 |
+| 3 | A | `UPDATE t SET a = c` | ok, 1 row(s) | ok, 1 row(s) |
+| 4 | A | `UPDATE t SET b = c` | ok, 1 row(s) | ok, 1 row(s) |
+| 5 | A | `UPDATE t SET d = c` | ok, 1 row(s) | ok, 1 row(s) |
+| 6 | A | `SELECT * FROM t` | 20240101101112, 20240101101112, 20240101101112.00, 2024-01-01 10:11:12 | 20240101101112, 20240101101112, 20240101101112.00, 2024-01-01 10:11:12 |
+| 7 | A | `CREATE TABLE u (i INT, s SMALLINT, b BIGINT, f DOUBLE, m DECIMAL(20,2), d DATE, h TIME(3), c DATETIME)` | ok | ok |
+| 8 | A | `INSERT INTO u VALUES (1, 1, 1, 1, 1, '2024-01-01', '-01:02:03.567', '2024-01-01 10:11:12')` | ok, 1 row(s) | ok, 1 row(s) |
+| 9 | A | `UPDATE u SET i = d, b = d, f = d, m = d` | ok, 1 row(s) | ok, 1 row(s) |
+| 10 | A | `SELECT * FROM u` | 20240101, 1, 20240101, 20240101, 20240101.00, 2024-01-01, -01:02:03.567, 2024-01-01 10:11:12 | 20240101, 1, 20240101, 20240101, 20240101.00, 2024-01-01, -01:02:03.567, 2024-01-01 10:11:12 |
+| 11 | A | `UPDATE u SET i = h, s = h, b = h, f = h, m = h` | ok, 1 row(s) | ok, 1 row(s) |
+| 12 | A | `SELECT * FROM u` | -10204, -10204, -10204, -10203.567, -10203.57, 2024-01-01, -01:02:03.567, 2024-01-01 10:11:12 | -10204, -10204, -10204, -10203.567, -10203.57, 2024-01-01, -01:02:03.567, 2024-01-01 10:11:12 |
+| 13 | A | `UPDATE u SET i = c` | ERROR 1264: Out of range value for column 'i' at row 1 | ERROR 1264: Out of range value for column 'i' at row 1 |
+| 14 | A | `UPDATE u SET s = d` | ERROR 1264: Out of range value for column 's' at row 1 | ERROR 1264: Out of range value for column 's' at row 1 |
+| 15 | A | `SELECT * FROM u` | -10204, -10204, -10204, -10203.567, -10203.57, 2024-01-01, -01:02:03.567, 2024-01-01 10:11:12 | -10204, -10204, -10204, -10203.567, -10203.57, 2024-01-01, -01:02:03.567, 2024-01-01 10:11:12 |
 
 <a id="float-shown-with-more-digits"></a>
-## FLOAT: both store the same number, nadb shows more of its digits
+## FLOAT is shown with six digits
 
-MySQL shows a FLOAT with six digits, nadb with as many as tell it apart from its neighbours. The last step shows that the stored number is the same. A prepared statement gets the same on both.
+The last step shows that more digits are stored, and a prepared statement gets them all. nadb up to 0.1.5 showed as many digits as tell the number apart from its neighbours.
 
-**Claim: they differ: a fault of nadb, open.** Steps that differ: 3.
+**Claim: the same on both.** Steps that differ: none.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
 | 1 | A | `CREATE TABLE t (id INT PRIMARY KEY, a FLOAT)` | ok | ok |
 | 2 | A | `INSERT INTO t VALUES (1, 4.134917993754883E8), (2, 1234.5678)` | ok, 2 row(s) | ok, 2 row(s) |
-| 3 | A | `SELECT a FROM t ORDER BY id` | 413491800 / 1234.5677 | 413492000 / 1234.57 |
+| 3 | A | `SELECT a FROM t ORDER BY id` | 413492000 / 1234.57 | 413492000 / 1234.57 |
 | 4 | A | `prepare all: SELECT a FROM t ORDER BY id` | ok | ok |
 | 5 | A | `execute all []` | 413491808 / 1234.5677490234375 | 413491808 / 1234.5677490234375 |
 | 6 | A | `SELECT a + 0e0 FROM t ORDER BY id` | 413491808 / 1234.5677490234375 | 413491808 / 1234.5677490234375 |
 
 <a id="float-as-text"></a>
-## FLOAT made into text: 0.1 becomes 0.10000000149011612
+## FLOAT made into text: 0.1 stays 0.1
 
-CONCAT, CAST AS CHAR and GROUP_CONCAT show the digits of the stored number as a DOUBLE. MySQL gives 0.1.
+In CONCAT, CAST AS CHAR and GROUP_CONCAT. nadb up to 0.1.5 gave the digits of the stored number as a DOUBLE, 0.10000000149011612.
 
-**Claim: they differ: a fault of nadb, open.** Steps that differ: 3, 4, 5, 6.
+**Claim: the same on both.** Steps that differ: none.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
 | 1 | A | `CREATE TABLE t (a FLOAT)` | ok | ok |
 | 2 | A | `INSERT INTO t VALUES (0.1)` | ok, 1 row(s) | ok, 1 row(s) |
-| 3 | A | `SELECT CONCAT(a) FROM t` | 0.10000000149011612 | 0.1 |
-| 4 | A | `SELECT CAST(a AS CHAR) FROM t` | 0.10000000149011612 | 0.1 |
-| 5 | A | `SELECT GROUP_CONCAT(a) FROM t` | 0.10000000149011612 | 0.1 |
-| 6 | A | `SELECT a = 0.1, CONCAT(a) = '0.1' FROM t` | 0, 0 | 0, 1 |
+| 3 | A | `SELECT CONCAT(a) FROM t` | 0.1 | 0.1 |
+| 4 | A | `SELECT CAST(a AS CHAR) FROM t` | 0.1 | 0.1 |
+| 5 | A | `SELECT GROUP_CONCAT(a) FROM t` | 0.1 | 0.1 |
+| 6 | A | `SELECT a = 0.1, CONCAT(a) = '0.1' FROM t` | 0, 1 | 0, 1 |
 
 <a id="float-with-decimals-not-rounded"></a>
-## FLOAT(10,3): nadb stores the number without rounding it to three decimals
+## FLOAT(10,3) is rounded to three decimals when it is stored
 
-MySQL rounds when it stores. nadb keeps more than the column was made for, so sums and comparisons can differ.
+nadb up to 0.1.5 kept more than the column was made for. Rows written then keep their value.
 
-**Claim: they differ: a fault of nadb, open.** Steps that differ: 3, 4, 5.
+**Claim: the same on both.** Steps that differ: none.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
 | 1 | A | `CREATE TABLE t (a FLOAT(10,3))` | ok | ok |
 | 2 | A | `INSERT INTO t VALUES (1234.56789)` | ok, 1 row(s) | ok, 1 row(s) |
-| 3 | A | `SELECT a FROM t` | 1234.5679 | 1234.568 |
-| 4 | A | `SELECT a + 0e0 FROM t` | 1234.56787109375 | 1234.5679931640625 |
-| 5 | A | `SELECT COUNT(*) FROM t WHERE a + 0e0 > 1234.5679` | 0 | 1 |
+| 3 | A | `SELECT a FROM t` | 1234.568 | 1234.568 |
+| 4 | A | `SELECT a + 0e0 FROM t` | 1234.5679931640625 | 1234.5679931640625 |
+| 5 | A | `SELECT COUNT(*) FROM t WHERE a + 0e0 > 1234.5679` | 1 | 1 |
 
 <a id="json-last-digit"></a>
 ## A number in a JSON text is read to its last digit

@@ -93,6 +93,12 @@ command('SHOW reports the facilities of this server', async q => {
   assert.deepEqual(Object.keys(status), ['Type', 'Name', 'Status']);
   assert.equal(status.Type, 'nadb');
   assert.match(status.Status, /LSM/);
+  // What nadb has not is missing, not a mistake: a PREPARE of it is taken, as in MySQL.
+  for (const missing of ['INNODB MUTEX', 'PERFORMANCE_SCHEMA STATUS']) {
+    await q(`PREPARE p FROM 'SHOW ENGINE ${missing}'`);
+    await assert.rejects(q(`SHOW ENGINE ${missing}`), { errno: 1235 });
+  }
+  await assert.rejects(q('SHOW ENGINE INNODB'), { errno: 1064 });
   const [engine] = await q('SHOW ENGINES');
   assert.equal(engine.Engine, 'nadb');
   assert.equal(engine.Savepoints, 'YES');

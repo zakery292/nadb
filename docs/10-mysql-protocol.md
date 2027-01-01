@@ -738,7 +738,7 @@ would fail, with a warning for each (`crates/nadb-sql/src/adjust.rs`):
   value at all in a NOT NULL column become the type's 0 (1048, 1364).
 
 Still an error with IGNORE: a subquery that gives several rows (1242: MySQL goes
-on), a date or time given to a number column, bytes given to a number column or to
+on), bytes given to a number column or to
 one of another character set than UTF-8, a DOUBLE that is too long for a text column, and
 a text in JSON given to a number column. In a joined UPDATE the warnings of all values
 come before those of all rows.
@@ -1089,7 +1089,7 @@ The 16 that differ:
 
 - `LOCK TABLES` is taken and holds nothing back. Use `SELECT ... FOR UPDATE` or `GET_LOCK`.
 - Every `ENGINE` is taken and is nadb's own: a MEMORY table is kept, and a BLACKHOLE table holds its rows (3 lines of the list).
-- `FLOAT(7,3)` does not round to three digits.
+- `FLOAT(7,3)` did not round to three digits (fixed since this run).
 - In that run, `EXPLAIN` gave a table for queries and writes. See [EXPLAIN](#explain) for current formats.
 - `SHOW INDEX` and `SHOW KEYS` have no `Cardinality`, `SHOW OPEN TABLES` is empty, `SHOW PROCEDURE STATUS` (fixed since this run) and `SHOW FUNCTION STATUS` lack the
   column `Language`, and `information_schema.PARTITIONS` has other columns.

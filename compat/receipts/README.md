@@ -5,19 +5,15 @@ see [the AI-generated queries](../AI-GENERATED-QUERIES.md).
 
 Each line was run on both databases by `compat/receipts.js`; nobody typed the answers. A line opens every step of its run.
 
-Measured 2026-12-30: MySQL 9.7.4, nadb built from 4f57fb6. They are asked again every night; a changed answer is reported there:
+Measured 2027-01-01: MySQL 9.7.4, nadb built from 80287003. They are asked again every night; a changed answer is reported there:
 [![tests](https://github.com/zakery292/nadb/actions/workflows/tests.yml/badge.svg)](https://github.com/zakery292/nadb/actions/workflows/tests.yml)
 
-## Faults of nadb, open: 14
+## Faults of nadb, open: 10
 
 nadb answers otherwise than MySQL, and MySQL is right.
 
 | What | Result | The step that shows it | nadb | MySQL |
 |---|---|---|---|---|
-| [A date or time set into a BIGINT, DOUBLE or DECIMAL: MySQL stores it as a number, nadb refuses](steps.md#date-into-bigint-refused) | they differ: a fault of nadb, open | `UPDATE t SET a = c` | ERROR 1265: Data truncated for column 'a' at row 1 | ok, 1 row(s) |
-| [FLOAT: both store the same number, nadb shows more of its digits](steps.md#float-shown-with-more-digits) | they differ: a fault of nadb, open | `SELECT a FROM t ORDER BY id` | 413491800 / 1234.5677 | 413492000 / 1234.57 |
-| [FLOAT made into text: 0.1 becomes 0.10000000149011612](steps.md#float-as-text) | they differ: a fault of nadb, open | `SELECT CONCAT(a) FROM t` | 0.10000000149011612 | 0.1 |
-| [FLOAT(10,3): nadb stores the number without rounding it to three decimals](steps.md#float-with-decimals-not-rounded) | they differ: a fault of nadb, open | `SELECT a FROM t` | 1234.5679 | 1234.568 |
 | [A foreign key to a column that no index of the other table begins with: MySQL refuses it, nadb makes it](steps.md#key-to-a-column-without-an-index) | they differ: a fault of nadb, open | `CREATE TABLE a (x INT, CONSTRAINT at FOREIGN KEY (x) REFERENCES p (t))` | ok | ERROR 6125: Failed to add the foreign key constraint. Missing unique key for constraint 'at' in the referenced table 'p' |
 | [CREATE TABLE ... AS SELECT makes columns of other types: TEXT for a number, a time or a VARCHAR](steps.md#create-table-as-types) | they differ: a fault of nadb, open | `SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'a' ORDER BY ORDINAL_POSITION` | plus, text / n, text / twice, decimal(65,2) / joined, text / nothing, text | plus, bigint / n, bigint / twice, decimal(10,2) / joined, varchar(11) / nothing, varbinary(0) |
 | [SUM of DOUBLEs: 1 where MySQL gives 0](steps.md#sum-of-doubles) | they differ: a fault of nadb, open | `SELECT SUM(f), AVG(f) FROM t` | 0.6, 0.19999999999999998 | 0.6000000000000001, 0.20000000000000004 |
@@ -40,7 +36,7 @@ Each names a step in which MySQL gives the other answer itself.
 | [UPDATE of two tables where one SET reads what the other writes: 12, 12, 12 or 12, 13, 13 or 13, 13, 13](steps.md#joined-update-reads-own-write) | they differ: either is allowed | `SELECT * FROM b ORDER BY id` | 1, 1, 12 / 2, 1, 12 / 3, 1, 12 | 1, 1, 12 / 2, 1, 13 / 3, 1, 13 |
 | [The hour that is there twice when summer time ends: MySQL finds one row by an index and two without](steps.md#by-clock-or-by-key) | they differ: either is allowed | `SELECT id FROM t WHERE ts = '2026-10-25 01:30:00' ORDER BY id` | 1 / 2 | 1 |
 
-## The same on both: 17
+## The same on both: 21
 
 Asked because somebody doubted it, or because it was once a fault.
 
@@ -50,6 +46,10 @@ Asked because somebody doubted it, or because it was once a fault.
 | [Two transfers at the default isolation level lose an update](steps.md#lost-update-default-level) | the same on both | `SELECT SUM(n) FROM t` | 310 | 310 |
 | [ALTER VIEW keeps the definer, the SQL SECURITY and the ALGORITHM it does not name](steps.md#alter-view-keeps-its-definer) | the same on both | `SELECT REPLACE(DEFINER, CURRENT_USER(), 'the one logged in') AS definer, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'` | the one logged in, DEFINER, NONE, YES | the one logged in, DEFINER, NONE, YES |
 | [CREATE TABLE with two columns, or two keys, of one name is refused](steps.md#names-given-twice) | the same on both | `SELECT * FROM t` | 1 | 1 |
+| [A date or time set into a BIGINT, DOUBLE or DECIMAL is stored as a number](steps.md#date-into-bigint-refused) | the same on both | `SELECT * FROM u` | -10204, -10204, -10204, -10203.567, -10203.57, 2024-01-01, -01:02:03.567, 2024-01-01 10:11:12 | -10204, -10204, -10204, -10203.567, -10203.57, 2024-01-01, -01:02:03.567, 2024-01-01 10:11:12 |
+| [FLOAT is shown with six digits](steps.md#float-shown-with-more-digits) | the same on both | `SELECT a + 0e0 FROM t ORDER BY id` | 413491808 / 1234.5677490234375 | 413491808 / 1234.5677490234375 |
+| [FLOAT made into text: 0.1 stays 0.1](steps.md#float-as-text) | the same on both | `SELECT a = 0.1, CONCAT(a) = '0.1' FROM t` | 0, 1 | 0, 1 |
+| [FLOAT(10,3) is rounded to three decimals when it is stored](steps.md#float-with-decimals-not-rounded) | the same on both | `SELECT COUNT(*) FROM t WHERE a + 0e0 > 1234.5679` | 1 | 1 |
 | [A number in a JSON text is read to its last digit](steps.md#json-last-digit) | the same on both | `SELECT CAST(CAST(25e119 AS JSON) AS CHAR), CAST(CAST(18446744073719551615e0 AS JSON) AS CHAR)` | 2.5e120, 1.844674407371955e19 | 2.5e120, 1.844674407371955e19 |
 | [A joined UPDATE matches four rows in either order and changes four or three](steps.md#joined-update-count) | the same on both | `counts: UPDATE wa STRAIGHT_JOIN wb ON wb.id=wa.x SET wa.y=COALESCE(wb.v,-1), wb.v=wb.v+1` | matched 4, changed 4 | matched 4, changed 4 |
 | [DROP COLUMN a, ADD COLUMN a in one ALTER: the keys of the old column are left to the new one, a UNIQUE one too](steps.md#alter-loses-a-key) | the same on both | `INSERT INTO t VALUES (3, 3, 7), (4, 4, 7)` | ERROR 1062: Duplicate entry '7' for key 't.ua' | ERROR 1062: Duplicate entry '7' for key 't.ua' |

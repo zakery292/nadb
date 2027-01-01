@@ -41,6 +41,26 @@ fn variables_are_found_by_what_the_statement_says() {
     assert_eq!(as_written(&named(3, "Odd name.")), "`Odd name.`");
 }
 
+/// What the sql_mode changed stands in a title as it was sent, and a text or a
+/// comment of the client's that holds the same bytes stays what it is.
+#[test]
+fn titles_keep_the_bytes_of_the_client() {
+    let titles = |sql: &str, mode: &str| {
+        let text = crate::ansi::read(sql, Some(mode)).unwrap().into_owned();
+        let from = text.find("SELECT").unwrap();
+        let Stmt::Select(s) = crate::parse_script(&text[from..]).unwrap().pop().unwrap().stmt else { panic!() };
+        s.items.iter().map(|i| if let SelItem::Expr(_, Some(t)) = i { titled(t).into_owned() } else { panic!("{:?}", i) }).collect::<Vec<_>>()
+    };
+    let items = ["CONCAT('|\u{1}', 1)", "1/*\u{1}61*/ + 2"];
+    assert_eq!(titles(&format!("SELECT {}", items.join(", ")), ""), items);
+    // (A text by itself is its own title.)
+    for t in ["x|\u{1}y", "/*\u{1}61*/"] {
+        assert_eq!(titled(t), t);
+    }
+    let sent = ["\"a b\" || '|\u{1}'", "1 + \"a b\"", "CAST(\"a b\" AS REAL)"];
+    assert_eq!(titles(&format!("CREATE PROCEDURE p() SELECT {}", sent.join(", ")), "ANSI,ANSI_QUOTES,PIPES_AS_CONCAT,REAL_AS_FLOAT"), sent);
+}
+
 #[test]
 fn a_block_has_its_own_names() {
     let Step::Block { body, .. } = body("BEGIN DECLARE v INT DEFAULT k; BEGIN DECLARE v INT DEFAULT v; SET v = v; END; SET v = 2, @a = v, r = 1; END") else { panic!() };
