@@ -117,7 +117,12 @@ impl Delivery {
                 if let Some(input) = input {
                     input.control.release(ready)?;
                 }
-                held.add(&c.io.out)?;
+                // (From another node the rest is read all the same: to cut that
+                // link would end the transaction there. `held` keeps the reason.)
+                match held.add(&c.io.out) {
+                    Err(e) if input.is_some() => return Err(e),
+                    _ => {}
+                }
                 self.progress.wrote(self.delivery + start.elapsed(), c.io.out.len());
                 return Ok(());
             }

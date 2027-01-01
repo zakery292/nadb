@@ -274,3 +274,39 @@ fn a_prepare_of_show_knows_temporary_tables() {
         }
     }
 }
+
+/// On the node that is not the Peacekeeper a refused cursor cut the link its
+/// transaction ran on: it was rolled back, and the next statement got 1213.
+#[test]
+fn a_refused_cursor_leaves_the_transaction_on_either_node() {
+    let p = common::ports(8);
+    let spec = format!("0=D@127.0.0.1:{}:{},1=D@127.0.0.1:{}:{},2=W@127.0.0.1:{}:{}", p[0], p[1], p[2], p[3], p[4], p[5]);
+    let _nodes: Vec<Node> = (0..3)
+        .map(|id| {
+            let dir = std::env::temp_dir().join(format!("nadb-cursors-{}-{}-{id}", std::process::id(), p[0]));
+            std::fs::create_dir(&dir).unwrap();
+            // (320 files: a connection has 5 cursors with a file.)
+            let mut c = Command::new("sh");
+            c.args(["-c", "ulimit -n 320; exec \"$@\"", "sh", env!("CARGO_BIN_EXE_nadb"), "serve", "--new-cluster", "--id", &id.to_string(), "--dir"]).arg(&dir);
+            if id < 2 {
+                c.args(["--mysql", &format!("127.0.0.1:{}", p[6 + id])]);
+            }
+            Node(c.env("NADB_CLUSTER", &spec).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap(), dir, 0)
+        })
+        .collect();
+    let mut both: Vec<Client> = (0..2).map(|n| (0..100).find_map(|_| Client::login(p[6 + n]).or_else(|| { std::thread::sleep(Duration::from_millis(200)); None })).expect("no login")).collect();
+    assert!((0..100).any(|_| both[0].ask("CREATE DATABASE IF NOT EXISTS ready").map_err(|_| std::thread::sleep(Duration::from_millis(200))).is_ok()));
+    tables(&mut both[0]);
+    for (n, c) in both.iter_mut().enumerate() {
+        assert_eq!(c.ask("BEGIN"), Ok(0));
+        assert_eq!(c.ask(&format!("INSERT INTO d.s VALUES ({}, 'first')", 10 + n)), Ok(0));
+        let refused = (0..10).find_map(|_| c.cursor("SELECT * FROM d.t").err());
+        assert_eq!(refused, Some(1041), "node {n}");
+        assert_eq!(c.ask(&format!("INSERT INTO d.s VALUES ({}, 'second')", 20 + n)), Ok(0), "node {n}");
+        assert_eq!(c.ask(&format!("SELECT id FROM d.s WHERE id IN ({}, {})", 10 + n, 20 + n)), Ok(2), "node {n}");
+        assert_eq!(c.ask("COMMIT"), Ok(0), "node {n}");
+    }
+    for c in &mut both {
+        assert_eq!(c.ask("SELECT id FROM d.s WHERE id >= 10"), Ok(4));
+    }
+}
