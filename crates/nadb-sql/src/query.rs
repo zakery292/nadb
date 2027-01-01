@@ -4362,6 +4362,8 @@ struct Plan {
     /// How well it narrows: leading key parts given by equality, then
     /// whether a range follows, and whether it is one unique row.
     score: (usize, bool, bool),
+    /// A part of the key is asked for its NULLs: they may be most of it.
+    nulls: bool,
 }
 
 /// A condition on one column of the table being read.
@@ -4642,8 +4644,9 @@ fn orders(kind: &Kind) -> bool {
 /// A key whose entries are already in the order asked for (columns and
 /// whether descending), so a LIMIT can stop reading: its leading parts fixed
 /// by equality, then the ORDER BY columns. Returns the plan, reading
-/// backwards if true.
-fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usize, bool)], filtered: bool, usual: Option<&Plan>, rd: &dyn Reader, rule: &HintRule) -> Option<(Plan, bool)> {
+/// backwards if true. `want`: so many rows are enough.
+#[allow(clippy::too_many_arguments)]
+fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usize, bool)], filtered: bool, want: u64, usual: Option<&Plan>, rd: &dyn Reader, rule: &HintRule) -> Option<(Plan, bool)> {
     let mut best: Option<(Plan, bool)> = None;
     'keys: for which in std::iter::once(None).chain(t.seen().map(|(i, _)| Some(i))) {
         if !rule.allows(which) { continue; }
@@ -4656,6 +4659,7 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
             parts.extend(t.pk.iter().cloned());
         }
         let mut fixed: Vec<usize> = Vec::new();
+        let mut nulls = false;
         for p in &parts {
             let kind = &t.columns[p.col].kind;
             let Some(v) = by_col.get(&p.col).and_then(|cs| cs.iter().find_map(|c| match c {
@@ -4665,6 +4669,12 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
             })) else { break };
             if p.prefix.is_some() {
                 break;
+            }
+            if v.is_null() {
+                key_encode(&mut pre, v, kind, None, p.desc);
+                fixed.push(p.col);
+                nulls = true;
+                continue;
             }
             match text_key(kind) {
                 TextKey::Never => break,
@@ -4744,11 +4754,61 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
             None => which.is_none() || !filtered,
             Some(u) => !u.score.2 && (score.0, score.1) >= (u.score.0, u.score.1),
         };
-        if good && best.as_ref().is_none_or(|(b, _)| score > b.score) {
-            best = Some((Plan { index: which, ranges: vec![(lo, hi)], score }, back.unwrap_or(false)));
+        let plan = Plan { index: which, ranges: vec![(lo, hi)], score, nulls };
+        // As many conditions: the key that holds fewer rows for them.
+        let better = |b: &Plan| score > b.score || score == b.score && score.0 > 0 && part_of(t, &plan, rd).zip(part_of(t, b, rd)).is_some_and(|(x, y)| x < y);
+        if good && best.as_ref().is_none_or(|(b, _)| better(b)) {
+            best = Some((plan, back.unwrap_or(false)));
         }
     }
-    best
+    best.filter(|(p, _)| usual.is_none_or(|u| u.index == p.index || !sorts_sooner(t, u, p, want, rd)))
+}
+
+/// About how many bytes an entry of an index takes.
+const ENTRY: f64 = 24.0;
+
+/// Does the plan find so few rows that they are read and sorted before
+/// `want` of them are met on the way along another key? (As often there as
+/// anywhere; a doubt is for the way in order.)
+fn sorts_sooner(t: &TableDef, u: &Plan, along: &Plan, want: u64, rd: &dyn Reader) -> bool {
+    let Some(i) = u.index else { return false };
+    let (Some(part), Some(way), Some(all)) = (part_of(t, u, rd), part_of(t, along, rd), rough_all(t, Some(i), rd)) else { return false };
+    let entries = all as f64 / ENTRY;
+    let found = (part * entries).max(1.0);
+    let walked = (want as f64 * entries / found).min(way * entries);
+    walked > 2.0 * found && finds_few(t, u, rd)
+}
+
+fn rough_all(t: &TableDef, index: Option<usize>, rd: &dyn Reader) -> Option<u64> {
+    let base = prefix(t.id, index.map_or(0, |i| t.indexes[i].id));
+    rd.rough(&base, &prefix_end(&base)).filter(|&n| n > 0)
+}
+
+/// What part of its key a plan reads, from the store's block index in memory.
+/// None: not known.
+fn part_of(t: &TableDef, p: &Plan, rd: &dyn Reader) -> Option<f64> {
+    let total = rough_all(t, p.index, rd)?;
+    let read = if let [(a, b)] = &p.ranges[..] { rd.rough(a, b)? } else {
+        merge_ranges(&p.ranges).iter().try_fold(0u64, |sum, (a, b)| rd.rough(a, b).map(|n| sum.saturating_add(n)))?
+    };
+    Some(read as f64 / total as f64)
+}
+
+/// Do the NULLs a plan asks for make it read so much of its key (a third, as
+/// for an OR whose rows are locked) that they narrow nothing?
+fn mostly_null(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
+    part_of(t, p, rd).is_some_and(|x| x * 3.0 > 1.0)
+}
+
+/// The key that serves these conditions best, by what the store says of the
+/// keys where there is a choice. NULLs that are much of a key narrow nothing:
+/// then it is the plan of the other conditions.
+fn chosen(src: &Source, by_col: &HashMap<usize, Vec<Cond>>, rd: &dyn Reader) -> Option<Plan> {
+    let hint = &src.hints[0];
+    let pick = |nulls: bool| plan_from_allowed_with(&src.def, by_col, |i| hint.allows(i), nulls, Some(rd).filter(|_| !hint.hinted));
+    let p = pick(true)?;
+    // (Of a table under policies the store says nothing: as before.)
+    if p.nulls && !hint.force && (src.policy.is_some() || mostly_null(&src.def, &p, rd)) { pick(false) } else { Some(p) }
 }
 
 fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &mut Ctx) -> Option<Plan> {
@@ -4757,11 +4817,7 @@ fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &
 
 fn plan_for_cost(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
     let by_col = conditions(si, conds, sources, bound, ctx);
-    if src.hints[0].hinted {
-        plan_from_allowed(&src.def, &by_col, |i| src.hints[0].allows(i))
-    } else {
-        plan_from_allowed_cost(&src.def, &by_col, rd)
-    }
+    chosen(src, &by_col, rd)
 }
 
 /// `plan_for`, but None where the plan would read so much of an index that
@@ -4819,14 +4875,11 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
 }
 
 fn plan_from_allowed(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: impl Fn(Option<usize>) -> bool) -> Option<Plan> {
-    plan_from_allowed_with(t, by_col, allows, None)
+    plan_from_allowed_with(t, by_col, allows, true, None)
 }
 
-fn plan_from_allowed_cost(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, rd: &dyn Reader) -> Option<Plan> {
-    plan_from_allowed_with(t, by_col, |_| true, Some(rd))
-}
-
-fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: impl Fn(Option<usize>) -> bool, rd: Option<&dyn Reader>) -> Option<Plan> {
+/// `by_nulls`: a key may be read for its NULLs.
+fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: impl Fn(Option<usize>) -> bool, by_nulls: bool, rd: Option<&dyn Reader>) -> Option<Plan> {
     if by_col.is_empty() {
         return None;
     }
@@ -4855,14 +4908,14 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
             if let Some(vals) = eq.filter(|v| v.is_empty()) {
                 let _ = vals;
                 // Never true: an empty read.
-                let plan = Plan { index: which, ranges: Vec::new(), score: (usize::MAX, false, true) };
+                let plan = Plan { index: which, ranges: Vec::new(), score: (usize::MAX, false, true), nulls: false };
                 best = Some((usize::MAX, false, true, plan));
                 break 'keys;
             }
             if tk == TextKey::Never {
                 break;
             }
-            if eq.is_none() && conds.is_some_and(|cs| cs.iter().any(|c| matches!(c, Cond::Null))) {
+            if by_nulls && eq.is_none() && conds.is_some_and(|cs| cs.iter().any(|c| matches!(c, Cond::Null))) {
                 // One byte, whatever the type, its prefix and its spaces.
                 prefixes.iter_mut().for_each(|k| key_encode(k, &Value::Null, kind, None, p.desc));
                 (eqs, nulls) = (eqs + 1, true);
@@ -5040,7 +5093,7 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
             None => true,
             Some((e, r, u, _)) => (score.2 && !*u) || (score.2 == *u && (score.0, score.1) > (*e, *r)),
         };
-        let plan = Plan { index: which, ranges, score: (eqs, range.is_some() && !spaces, full_unique) };
+        let plan = Plan { index: which, ranges, score: (eqs, range.is_some() && !spaces, full_unique), nulls };
         if rd.is_some() { choices.push(plan.clone()); }
         if better { best = Some((eqs, range.is_some(), full_unique, plan)); }
     }
@@ -5049,16 +5102,10 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
     // Only in-memory block indexes are consulted here. A missing estimate
     // keeps the old choice. What a transaction wrote itself is not in it.
     let cost = |p: &Plan| -> Option<f64> {
-        let base = prefix(t.id, p.index.map_or(0, |i| t.indexes[i].id));
-        let total = rd.rough(&base, &prefix_end(&base))?;
-        if total == 0 { return None; }
-        let read = if let [(a, b)] = &p.ranges[..] { rd.rough(a, b)? } else {
-            merge_ranges(&p.ranges).iter().try_fold(0u64, |sum, (a, b)| rd.rough(a, b).map(|n| sum.saturating_add(n)))?
-        };
         // Secondary entries require a separate row lookup. Fractions make
         // different key widths comparable; the table bytes cancel out. (The
         // same for every reader, or EXPLAIN would name another key than a write takes.)
-        Some(read as f64 / total as f64 * if p.index.is_some() { 12.0 } else { 1.0 })
+        Some(part_of(t, p, rd)? * if p.index.is_some() { 12.0 } else { 1.0 })
     };
     let Some(old_cost) = cost(&old) else { return Some(old) };
     let mut winner = (old_cost, old.clone());
@@ -5589,7 +5636,7 @@ fn scan_bound(t: &TableDef, plan: Option<&Plan>, found: Option<&anyof::Found>, o
             }
         }
         if lo >= hi { return Ok(()) }
-        return read(Some(&Plan { index, ranges: vec![(lo, hi)], score: (0, true, false) }), f);
+        return read(Some(&Plan { index, ranges: vec![(lo, hi)], score: (0, true, false), nulls: false }), f);
     }
     Ok(())
 }
@@ -6048,7 +6095,7 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         })) {
         return None;
     }
-    let (which, mut ranges, fixed) = match plan_from_allowed(t, &by_col, |i| src.hints[0].allows(i)) {
+    let (which, mut ranges, fixed) = match chosen(src, &by_col, rd) {
         Some(plan) => {
             let (eqs, range, unique) = plan.score;
             if single && (unique || plan.ranges.len() != 1 || eqs + usize::from(range) != by_col.len()) {
@@ -8766,22 +8813,22 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             .collect();
         if let Some(order) = order {
             let mut by_col = conditions(0, &filter, &sources, &vec![None], ctx);
-            let usual = plan_from_allowed(&src.def, &by_col, |i| src.hints[0].allows(i));
+            let usual = chosen(src, &by_col, rd);
             // A wider primary scan can replace a sort only if the plans
             // differ in cost alone. A truncated text key can select a
             // different set of matches under the column collation.
             let prefix = usual.as_ref().and_then(|p| p.index)
                 .is_some_and(|i| src.def.indexes[i].parts.iter().any(|p| p.prefix.is_some()));
-            ordered = ordered_plan(&src.def, &by_col, &order, !filter.is_empty(), usual.as_ref(), rd, &src.hints[1])
+            ordered = ordered_plan(&src.def, &by_col, &order, !filter.is_empty(), w, usual.as_ref(), rd, &src.hints[1])
                 .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
-                .or_else(|| sink.as_ref().filter(|_| !prefix && !usual.as_ref().is_some_and(|p| finds_few(&src.def, p, rd))).and_then(|_| ordered_plan(&src.def, &by_col, &order, true, None, rd, &src.hints[1])))
+                .or_else(|| sink.as_ref().filter(|_| !prefix && !usual.as_ref().is_some_and(|p| finds_few(&src.def, p, rd))).and_then(|_| ordered_plan(&src.def, &by_col, &order, true, w, None, rd, &src.hints[1])))
                 .map(|(p, back)| (p, back, w));
             // (With what the arms of an OR bound together, if that is better.)
             let hull = if prefix { Vec::new() } else { anyof::hull(&filter, &sources, ctx) };
             if !hull.is_empty() {
                 hull.into_iter().for_each(|(c, x)| by_col.entry(c).or_default().push(x));
-                let usual = plan_from_allowed(&src.def, &by_col, |i| src.hints[0].allows(i));
-                ordered = ordered_plan(&src.def, &by_col, &order, true, usual.as_ref(), rd, &src.hints[1])
+                let usual = chosen(src, &by_col, rd);
+                ordered = ordered_plan(&src.def, &by_col, &order, true, w, usual.as_ref(), rd, &src.hints[1])
                     .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
                     .filter(|(p, _)| p.score.1 && (p.score.0 > 0 || w <= PAGE as u64) && ordered.as_ref().is_none_or(|(o, ..)| p.score > o.score))
                     .map(|(p, back)| (p, back, w))
@@ -13241,6 +13288,40 @@ mod tests {
                 run(&db, &format!("DELETE FROM {t} WHERE {c} ORDER BY ABS(CAST(u AS SIGNED) - 9), id LIMIT 3")).unwrap();
             }
             assert_eq!(q(&db, "SELECT * FROM k ORDER BY id"), q(&db, "SELECT * FROM p ORDER BY id"), "DELETE {c}");
+        }
+    }
+
+    /// Between keys that serve as many conditions the one that finds fewer
+    /// rows is read, whichever is defined first: alone, in the order of a key
+    /// and joined. NULLs that most rows have take no key.
+    #[test]
+    fn the_key_that_finds_fewer_rows() {
+        let db = Mem::default();
+        let cols = "id INT PRIMARY KEY, del INT, f INT NOT NULL, a INT, few INT, g INT, c INT, z INT DEFAULT 0";
+        run(&db, &format!("CREATE TABLE k ({cols}, KEY kdel (del), KEY kf (f), KEY ka (a), KEY kfew (few), KEY kg (g, c), KEY kc (c))")).unwrap();
+        run(&db, &format!("CREATE TABLE p ({cols})")).unwrap();
+        for t in ["k", "p"] {
+            let rows: Vec<String> = (1..=2000).map(|r| format!("({r}, {}, {}, {}, {}, {}, {}, 0)", if r % 50 == 0 { "1" } else { "NULL" }, i32::from(r % 40 == 0), r * 7 % 400, if r % 100 == 0 { "NULL" } else { "5" }, if r % 3 == 0 { "NULL" } else { "2" }, r * 13 % 2003)).collect();
+            run(&db, &format!("INSERT INTO {t} VALUES {}", rows.join(", "))).unwrap();
+        }
+        let cat = Catalog::load(&db).unwrap();
+        let ask = |sql: &str| {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            let c = Costing(&db, 0.into(), 0.into());
+            let rows = select(&sel, &cat, &c, &mut Ctx::default(), &sess()).unwrap().rows;
+            (format!("{rows:?}"), c.2.get())
+        };
+        for (sql, most) in [
+            ("* FROM k WHERE a = 77 AND del <=> NULL ORDER BY id LIMIT 3", 20), ("* FROM k WHERE a = 77 AND del <=> NULL ORDER BY id LIMIT 3", 20), ("* FROM k WHERE a = 77 AND f = 0 ORDER BY id LIMIT 3", 20),
+            ("* FROM k WHERE f = 0 AND a = 77 ORDER BY c LIMIT 3", 20), ("* FROM k WHERE a = 77 AND del <=> NULL ORDER BY c DESC LIMIT 3", 20),
+            ("* FROM k WHERE del <=> NULL ORDER BY id LIMIT 10", 60), ("SUM(z) FROM k WHERE few <=> NULL", 60), ("SUM(z) FROM k WHERE del <=> NULL", 2100), ("SUM(z) FROM k WHERE (a = 5 AND del <=> NULL) OR (a = 6 AND del <=> NULL)", 60),
+            ("COUNT(*), SUM(y.id) FROM p x JOIN k y ON y.a = x.a AND y.f = 0 WHERE x.id < 8", 2300), ("COUNT(*), SUM(y.id) FROM p x JOIN k y ON y.a = x.a AND y.del <=> NULL WHERE x.id < 8", 2300),
+            ("COUNT(*), SUM(y.id) FROM p x LEFT JOIN k y ON y.a = x.a AND y.del <=> NULL WHERE x.id < 8", 2300), ("COUNT(*), SUM(y.id) FROM p x LEFT JOIN k y ON y.a = x.a AND y.f = 0 WHERE x.id < 8", 2300),
+            ("COUNT(*), SUM(y.id) FROM p x JOIN k y ON y.a = x.a AND y.f = 0", 9999),
+        ] {
+            let (rows, n) = ask(&format!("SELECT {sql}"));
+            assert_eq!(rows, ask(&format!("SELECT {}", sql.replace("FROM k", "FROM p").replace("JOIN k", "JOIN p"))).0, "{sql}");
+            assert!(n <= most, "{sql}: {n} entries read");
         }
     }
 
