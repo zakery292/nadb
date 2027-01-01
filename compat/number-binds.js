@@ -7,7 +7,9 @@
 // of the types (mysql2 sends a JavaScript number as a DOUBLE). Each statement
 // is prepared anew; --kept: once for all values of a column. --before: an nadb
 // of an earlier build; what was right there and is wrong now is a fault, known
-// or not. All on this machine, root without a password. Makes the database
+// or not. --random: that many statements by chance instead, with and without an
+// index, one value or several of any type in turn; there only what --before had
+// right is a fault. All on this machine, root without a password. Makes the database
 // w_number_binds and drops it.
 'use strict';
 const net = require('node:net');
@@ -15,7 +17,8 @@ const net = require('node:net');
 const arg = (n, d) => { const i = process.argv.indexOf(n); return i < 0 ? d : process.argv[i + 1]; };
 const [MY, NADB] = process.argv.slice(2, 4).map(Number);
 const BEFORE = Number(arg('--before', 0)), ONLY = arg('--only'), KEPT = process.argv.includes('--kept'), ALL = process.argv.includes('-v');
-const DB = 'w_number_binds';
+const RANDOM = Number(arg('--random', 0)), SEED = Number(arg('--seed', 1));
+const DB = `w_number_binds${RANDOM ? SEED : KEPT ? '_kept' : ''}`;
 if (!MY || !NADB) throw Error('expected MYSQL_PORT NADB_PORT');
 
 // As much of a client as this needs.
@@ -132,21 +135,29 @@ for (const v of [0, -0, 1, 2, -1, 0.5, 1.5, 2.5, -0.4, 48, 255, 2024, 20240203, 
 const words = (name, type, l) => l.forEach((v) => BINDS.push({ name: `${name} ${JSON.stringify(v)}`, type, data: Buffer.concat([Buffer.from([v.length]), Buffer.from(v)]) }));
 words('NEWDECIMAL', 246, ['0', '0.00', '1', '1.5', '2.50', '-1', '48', '2024', '20240203', '20240203040506', '18446744073709551615', '99999999999999999999']);
 words('VAR_STRING', 253, ['0', '1', '48', '2024', '1.5']);
+words('NEWDECIMAL', 246, ['2000.4', '2000.5', '2000.6', '0.1']);
+for (const v of [2000.4, 2000.5, 2000.6, 2001.5]) { const d = Buffer.alloc(8); d.writeDoubleLE(v); BINDS.push({ name: `DOUBLE ${v}`, type: 5, data: d }); }
+// Texts that are no number and bytes (in mysql2 a Buffer, as it reads a BIT).
+if (RANDOM) {
+  words('VAR_STRING', 253, ['\0', '\x01', '\0\x01', '\0\0\0\0\0\0\0\x01', '', '01', 'a']);
+  words('BLOB', 252, ['\0', '\x01', '1', '0', '\0\0\0\0\0\0\0\x01']);
+  BINDS.push({ name: 'BLOB ff', type: 252, data: Buffer.from([1, 255]) }, { name: 'VAR_STRING ff', type: 253, data: Buffer.from([1, 255]) });
+}
 
 const FORMS = [
   ['INSERT', 'INSERT INTO t (id, v) VALUES (1, ?)'], ['INSERT IGNORE', 'INSERT IGNORE INTO t (id, v) VALUES (1, ?)'],
   ['UPDATE', 'UPDATE t SET v = ? WHERE id = 1', 'INSERT INTO t VALUES (1, NULL)'],
   ['ON DUPLICATE', 'INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE v = ?', 'INSERT INTO t VALUES (1, NULL)'],
-  ['=', 'SELECT id FROM f WHERE v = ? ORDER BY id'], ['<', 'SELECT id FROM f WHERE v < ? ORDER BY id'], ['IN', 'SELECT id FROM f WHERE v IN (?, ?) ORDER BY id'],
+  ['=', 'SELECT id FROM f WHERE v = ? ORDER BY id'], ['<', 'SELECT id FROM f WHERE v < ? ORDER BY id'], ['>', 'SELECT id FROM f WHERE v > ? ORDER BY id'], ['>=', 'SELECT id FROM f WHERE v >= ? ORDER BY id'], ['IN', 'SELECT id FROM f WHERE v IN (?, ?) ORDER BY id'],
   ['UPDATE WHERE', 'UPDATE f SET n = n + 1 WHERE v = ?'],
 ];
 
 // What nadb does otherwise and says so in docs/known-faults.md.
-const MOMENT = ['DATE', 'TIME', 'DATETIME', 'TIMESTAMP'], READS = ['=', '<', 'IN'];
+const MOMENT = ['DATE', 'TIME', 'DATETIME', 'TIMESTAMP'], READS = ['=', '<', '>', '>=', 'IN'];
 const DATES = / "?(-?0|20240203|121011|20240203040506)"?$/;
 const less = (r) => JSON.stringify({ ...r, told: r.told?.length ? 'some' : 'none' });
 const KNOWN = [
-  { name: 'the same warning twice, or another number of them in a SELECT', is: (x, want, got) => want.told && got.told && less(want) === less(got) && (READS.includes(x.form) || x.form === 'UPDATE WHERE' || new Set(want.told.map(String)).size === new Set(got.told.map(String)).size) },
+  { name: 'the same warning twice, or another number of them in a SELECT', is: (x, want, got) => want.told && got.told && less(want) === less(got) && (READS.includes(x.form) || x.op || x.form === 'UPDATE WHERE' || new Set(want.told.map(String)).size === new Set(got.told.map(String)).size) },
   { name: 'words of an error or warning', is: (x, want, got) => want.error && want.error[0] === got.error?.[0] },
   { name: 'a number that is no date or time in WHERE gives no row, or 1292', is: (x, want, got) => MOMENT.includes(x.type) && !DATES.test(x.bind) && (got.error ? got.error[0] === 1292 && x.form === 'UPDATE WHERE' : READS.includes(x.form) || x.form === 'UPDATE WHERE' && got.rows === 0) },
   { name: 'a date or time IN (0) does not find the zero date', is: (x) => MOMENT.includes(x.type) && x.form === 'IN' && / "?-?0"?$/.test(x.bind) },
@@ -157,10 +168,10 @@ const KNOWN = [
   { name: 'a DOUBLE too long for a short text is not written shorter', is: (x, want, got) => /CHAR|BINARY/.test(x.type) && /^(DOUBLE|FLOAT)/.test(x.bind) && (got.error?.[0] === 1406 || got.told?.some((w) => w[1] === '1265')) },
   { name: 'a DECIMAL out of range for a BIT: another code, and -1 fits a BIT(64)', is: (x) => /^BIT/.test(x.type) && /^NEWDECIMAL "(-1|9{20})"/.test(x.bind) },
   { name: 'the text 1.5 beside a BIT or YEAR', is: (x) => /^BIT|^YEAR/.test(x.type) && x.bind === 'VAR_STRING "1.5"' },
-  { name: 'YEAR < a whole number is not that number of years in MySQL', is: (x) => x.type === 'YEAR' && x.form === '<' },
+  { name: 'YEAR > or <> 1 to 99 is that year of this century, in MySQL only by an index', is: (x) => x.type === 'YEAR' && /^[<>]?[>=]/.test((x.op || x.form).replace('? =', '-')) && !['=', '<='].includes(x.op || x.form) && / "?\d\d?(\.\d+)?"?$/.test(x.bind) },
+  { name: 'an integer past 32767 beside a YEAR, which MySQL wraps', is: (x) => x.type === 'YEAR' && /^(LONG|VAR)/.test(x.bind) && Number(x.bind.match(/(\d+)"?$/)?.[1]) > 32767 },
   { name: 'a DOUBLE too big for a TIME finds a row in a lax UPDATE', is: (x) => x.type === 'TIME' && x.form === 'UPDATE WHERE' && x.mode === '' && /^(DOUBLE|FLOAT) 1e?[+0]/.test(x.bind) },
   { name: "the text '0' = a YEAR is 2000 in MySQL, 0000 in an IN", is: (x) => x.type === 'YEAR' && x.bind === 'VAR_STRING "0"' },
-  { name: 'YEAR IN with a DOUBLE 0', is: (x) => x.type === 'YEAR' && x.form === 'IN' && /^(DOUBLE|FLOAT) -?0$/.test(x.bind) },
 ];
 
 async function run(c, form, kept, b) {
@@ -174,13 +185,59 @@ async function run(c, form, kept, b) {
   return r;
 }
 
+// Statements by chance, each given one value or (every other one) several of
+// any type in turn, on a column with an index and one without.
+async function random(each, judge) {
+  let seed = SEED >>> 0, done = 0;
+  const pick = (l) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return l[Math.floor(seed / 2 ** 32 * l.length)]; };
+  const types = Object.keys(COLUMNS).filter((t) => !ONLY || ONLY === t);
+  await each((c) => c.ok("SET sql_mode = ''"));
+  for (const [n, t] of types.entries()) for (const k of ['f', 'k']) await each(async (c) => {
+    await c.ok(`CREATE TABLE ${k}${n} (id INT PRIMARY KEY, v ${t} NULL, n INT NOT NULL DEFAULT 0${k === 'k' && !/TEXT|BLOB|JSON/.test(t) ? ', KEY (v)' : ''})`);
+    await c.ok(`INSERT INTO ${k}${n} (id, v) VALUES ${[...COLUMNS[t], 'NULL'].map((v, i) => `(${i + 1}, ${v})`).join(', ')}`);
+  });
+  while (done < RANDOM) {
+    const type = pick(types), t = pick(['f', 'k']) + types.indexOf(type), mode = pick(['STRICT_TRANS_TABLES', '']);
+    const form = pick(['=', '<>', '<', '<=', '>', '>=', 'IN', 'NOT IN', 'BETWEEN', '? =', 'SET', 'INSERT']), verb = form === 'SET' ? 'UPDATE' : form === 'INSERT' ? form : pick(['SELECT', 'UPDATE', 'DELETE']);
+    const where = { IN: 'v IN (?, ?)', 'NOT IN': 'v NOT IN (?, ?)', BETWEEN: 'v BETWEEN ? AND ?', '? =': '? = v' }[form] || `v ${form} ?`;
+    const sql = form === 'SET' ? `UPDATE ${t} SET v = ? WHERE id = 1` : form === 'INSERT' ? `INSERT INTO ${t} (id, v) VALUES (99, ?)` : { SELECT: `SELECT id FROM ${t} WHERE ${where} ORDER BY id`, UPDATE: `UPDATE ${t} SET n = n + 1 WHERE ${where}`, DELETE: `DELETE FROM ${t} WHERE ${where}` }[verb];
+    await each((c) => c.ok(`SET sql_mode = '${mode}'`));
+    const kept = await each((c) => c.prepare(sql)), told = [];
+    for (let k = pick([1, 1, 1, 4, 5, 6]); k > 0; k--) {
+      const b = pick(BINDS);
+      told.push(b.name);
+      const r = await each(async (c, i) => {
+        if (verb !== 'SELECT') await c.ok('BEGIN');
+        const r = await c.execute(kept[i], b);
+        if (!r.error) r.told = await c.ok('SHOW WARNINGS');
+        if (['SET', 'INSERT'].includes(form)) r.value = (await c.ok(`SELECT v FROM ${t} WHERE id IN (1, 99) ORDER BY id DESC LIMIT 1`))[0];
+        else if (verb !== 'SELECT' && !r.error) r.left = (await c.ok(`SELECT id, n FROM ${t} ORDER BY id`)).join(' ');
+        if (verb !== 'SELECT') await c.ok('ROLLBACK');
+        return r;
+      });
+      judge({ type, mode, form: verb === 'SELECT' || verb === 'INSERT' ? form : form === 'SET' ? 'UPDATE' : 'UPDATE WHERE', op: form, bind: b.name, before: told.slice(0, -1) }, r, ` ${sql} after [${told.slice(0, -1).join(', ')}]`);
+      done++;
+    }
+    await each((c, i) => c.close(kept[i]));
+  }
+}
+
 (async () => {
   const all = await Promise.all([MY, NADB, ...(BEFORE ? [BEFORE] : [])].map(Client.open));
   const each = (f) => Promise.all(all.map(f));
   await each(async (c) => { await c.ok(`DROP DATABASE IF EXISTS ${DB}`); await c.ok(`CREATE DATABASE ${DB}`); await c.ok(`USE ${DB}`); });
   const known = new Map();
   let wrong = 0, worse = 0, same = 0;
-  for (const [type, rows] of Object.entries(COLUMNS)) {
+  const judge = (x, [want, got, was], note = '') => {
+    const [a, b, z] = [want, got, was].map((r) => JSON.stringify(r));
+    if (a === b) { same++; return; }
+    const why = KNOWN.find((k) => k.is(x, want, got)), lost = BEFORE && a === z;
+    if (lost) worse++;
+    if (why) known.set(why.name, (known.get(why.name) || 0) + 1); else wrong++;
+    if (!why || lost || ALL) console.log(`${lost ? 'WORSE ' : ''}${why ? `known (${why.name})` : 'DIFFERENT'} | ${x.type} | ${x.form} | ${x.bind} | '${x.mode}'${note}\n  MySQL  ${a}\n  nadb   ${b}${z && z !== b ? `\n  before ${z}` : ''}`);
+  };
+  if (RANDOM) await random(each, judge);
+  for (const [type, rows] of RANDOM ? [] : Object.entries(COLUMNS)) {
     if (ONLY && ONLY !== type) continue;
     await each(async (c) => {
       await c.ok("SET sql_mode = ''");
@@ -194,13 +251,7 @@ async function run(c, form, kept, b) {
       for (const form of FORMS) {
         const kept = KEPT ? await each((c) => c.prepare(form[1])) : [];
         for (const b of BINDS) {
-          const [want, got, was] = await each((c, i) => run(c, form, kept[i], b));
-          const [x, y, z] = [want, got, was].map((r) => JSON.stringify(r));
-          if (x === y) { same++; continue; }
-          const why = KNOWN.find((k) => k.is({ type, mode, form: form[0], bind: b.name }, want, got)), lost = BEFORE && x === z;
-          if (lost) worse++;
-          if (why) known.set(why.name, (known.get(why.name) || 0) + 1); else wrong++;
-          if (!why || lost || ALL) console.log(`${lost ? 'WORSE ' : ''}${why ? `known (${why.name})` : 'DIFFERENT'} | ${type} | ${form[0]} | ${b.name} | '${mode}'\n  MySQL  ${x}\n  nadb   ${y}${z && z !== y ? `\n  before ${z}` : ''}`);
+          judge({ type, mode, form: form[0], bind: b.name }, await each((c, i) => run(c, form, kept[i], b)));
         }
         kept.forEach((s, i) => all[i].close(s));
       }
@@ -209,5 +260,5 @@ async function run(c, form, kept, b) {
   await each(async (c) => { await c.ok(`DROP DATABASE ${DB}`); c.socket.destroy(); });
   for (const [n, k] of known) console.log(`known: ${n}: ${k}`);
   console.log(`${same} of ${same + wrong + [...known.values()].reduce((a, b) => a + b, 0)} the same, ${wrong} different and not known${BEFORE ? `, ${worse} right before and wrong now` : ''}`);
-  process.exit(wrong || worse ? 1 : 0);
+  process.exit(worse || wrong && !RANDOM ? 1 : 0);
 })().catch((e) => { console.error(e); process.exit(2); });

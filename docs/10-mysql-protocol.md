@@ -974,8 +974,8 @@ a VARCHAR, a number changes nothing: the next text is one.) So `price * ?` given
 the same with user variables, and a parameter may count the rows of `LIMIT`,
 `ROWS ? PRECEDING`, `NTILE` and `LAG`.
 A `YEAR` reads later texts as numbers once a DOUBLE or DECIMAL was bound; in MySQL a text below zero or past 2^64 does that
-too (and for an INT, with a line end before `1e400`), here not. A `BIT`, `ENUM`, `SET` or `JSON` column takes a text sent after a number by the same kept
-statement as a number in MySQL, here as a text: `'1'` for a `BIT(1)` is refused (1406).
+too (and for an INT, with a line end before `1e400`), here not. A `BIT`, `ENUM` or `SET` column takes
+a text sent after a number by the same kept statement as a number, as in MySQL. A `JSON` column does so only in MySQL, which then refuses it (3140).
 
 The value before a parameter matters too. Beside a `YEAR`, a text can be
 read as a whole number and a DOUBLE can keep its fraction. A parameter in

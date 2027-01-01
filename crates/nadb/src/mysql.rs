@@ -3122,6 +3122,7 @@ impl Conn {
                                 match lits {
                                     Ok(l) => {
                                         let sent: Vec<_> = st.types.iter().zip(&l).map(|(t, l)| typed::sent(t.0, l)).collect();
+                                        st.typed.unsigned = st.types.iter().map(|t| t.1).collect();
                                         while let Some(st) = self.stmts.get_mut(&id) {
                                             let l = if n == 0 { Vec::new() } else {
                                                 match st.typed.literals(st.of.text(), &st.at, &st.places, st.of.db(), &self.temps, &sent, l.clone(), self.set.sql_mode.as_deref()) {

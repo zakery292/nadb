@@ -109,8 +109,13 @@ know of no program that sends one, other databases differ more, and to match MyS
   `BIT` has error 1264, not 1406, and -1 is refused where MySQL fills a `BIT(64)`; a BIGINT UNSIGNED past 2^63 for a `TIME` is refused, not a second
   below zero. In WHERE: a number that is no date or time (300, 0.5, 1e20) finds no row and a strict UPDATE or DELETE refuses it, MySQL compares
   some of them; `d IN (?)` with the number 0 does not find the zero date (`d = ?` does); a FLOAT of 14 digits is no date; a `TIME` beside a number
-  that is a date finds other rows, and a lax UPDATE finds a row for 1e20 beside a `TIME`; `y < 24` on a `YEAR` compares the number itself; the texts `'0'` beside a `YEAR`
-  and `'1.5'` beside a `YEAR` or `BIT`, and `y IN (0)` with a DOUBLE, can find other rows. The number of equal warnings can differ.
+  that is a date finds other rows, and a lax UPDATE finds a row for 1e20 beside a `TIME`.
+  Beside a `YEAR`, `y > 1` is after 2001, with and without an index, where MySQL without one compares 1 itself and finds more;
+  an integer past 32767 is compared as it is, where MySQL wraps it; `y <= '0'` can find other rows. Beside a `BIT`, the bytes of a BIT that a program
+  has read before (a Buffer in mysql2) find their row by `b = ?` in a SELECT if an index begins with the column. Without one, and for `<>` and `IN`, MySQL
+  reads them as the number 0 and so does nadb (a strict write is refused, 1292): use a number, or `b = b'1'`. A text `'1'` as the first value is
+  the number 1 here, in MySQL by an index the bits of the character. A text that is a number below zero or past 2^64 is stored in a `BIT` with another code.
+  The number of equal warnings can differ.
 - **An `UPDATE` or `DELETE ... LIMIT` that finds its rows early does not look at a value it never needs:** with `... OR a < '2024-13-01'` on an `INT` column
   MySQL refuses the whole statement (1292) where nadb changes the rows that the other condition found.
 - **A prepared comparison of a date with something that is none gives NULL where MySQL gives 0:** `SELECT d = ?` or `d < ?` with `6` or `''`, and
@@ -275,7 +280,11 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **The number 0 of a Node program was stored in a `BIT` column as 48.** mysql2 sends every JavaScript number as a DOUBLE, and nadb stored the bytes of its
   text: a `BIT(1)` flag was refused or wrong. A bound DOUBLE for a `BIT`, `ENUM` or `SET` is the whole number now. Numbers for date and time columns
   follow MySQL too (0 is the zero date, 300 is a day of zero, 20240203040506 for a `DATE`), a `YEAR` keeps reading texts as numbers after a DOUBLE or
-  DECIMAL was bound, and a TEXT or BLOB column beside a number no longer fails a strict UPDATE or DELETE with 1292.
+  DECIMAL was bound, and a TEXT or BLOB column beside a number no longer fails a strict UPDATE or DELETE with 1292. After a number, a text `'1'` (a BigInt
+  in mysql2) is the number for a `BIT`, `ENUM` or `SET` too.
+- **A `YEAR` beside a bound number found or deleted other rows than in MySQL.** `DELETE ... WHERE y < 1` took the years up to 2000. Now only `=`, `>` and
+  `>=` read 1 to 99 as years of two digits, a fraction is cut (2000.5 is 2000), and BETWEEN compares the numbers themselves. Bytes that are no text are no number
+  for a comparison (they were the number of their hexadecimal digits), a strict write refuses them.
 - **The rows of one LOAD DATA got different times.** `NOW()`, `CURRENT_TIMESTAMP` defaults and `\N` for a `TIMESTAMP NOT NULL` are the start of the statement in every row.
 - **A newly elected Peacekeeper could spend seconds reading the catalog on its main loop.** One turn took 7.9 s on a cold disk during an upgrade, and
   writes stood still for 13 s. A follower now prepares the catalog on a thread of its own. If it is still missing or has changed, SQL waits while the
