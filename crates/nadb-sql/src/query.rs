@@ -4756,7 +4756,7 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
         };
         let plan = Plan { index: which, ranges: vec![(lo, hi)], score, nulls };
         // As many conditions: the key that holds fewer rows for them.
-        let better = |b: &Plan| score > b.score || score == b.score && score.0 > 0 && part_of(t, &plan, rd).zip(part_of(t, b, rd)).is_some_and(|(x, y)| x < y);
+        let better = |b: &Plan| score > b.score || score == b.score && score.0 > 0 && !same_rows(t, &plan, b) && part_of(t, &plan, rd).zip(part_of(t, b, rd)).is_some_and(|(x, y)| x < y);
         if good && best.as_ref().is_none_or(|(b, _)| better(b)) {
             best = Some((plan, back.unwrap_or(false)));
         }
@@ -4771,12 +4771,25 @@ const ENTRY: f64 = 24.0;
 /// `want` of them are met on the way along another key? (As often there as
 /// anywhere; a doubt is for the way in order.)
 fn sorts_sooner(t: &TableDef, u: &Plan, along: &Plan, want: u64, rd: &dyn Reader) -> bool {
-    let Some(i) = u.index else { return false };
+    let Some(i) = u.index.filter(|_| !same_rows(t, u, along)) else { return false };
     let (Some(part), Some(way), Some(all)) = (part_of(t, u, rd), part_of(t, along, rd), rough_all(t, Some(i), rd)) else { return false };
     let entries = all as f64 / ENTRY;
     let found = (part * entries).max(1.0);
     let walked = (want as f64 * entries / found).min(way * entries);
     walked > 2.0 * found && finds_few(t, u, rd)
+}
+
+/// Do both plans look for the same conditions, so that they find the same rows?
+/// Then what the store says of their keys, in whole blocks, differs by chance.
+fn same_rows(t: &TableDef, p: &Plan, q: &Plan) -> bool {
+    let by = |p: &Plan| -> Option<Vec<usize>> {
+        let parts = p.index.map_or(&t.pk[..], |i| &t.indexes[i].parts[..]);
+        let used = parts.get(..p.score.0 + usize::from(p.score.1))?;
+        let mut cols: Vec<usize> = used.iter().map(|x| x.prefix.is_none().then_some(x.col)).collect::<Option<_>>()?;
+        cols[..p.score.0].sort_unstable();
+        Some(cols)
+    };
+    p.score.0 == q.score.0 && p.score.1 == q.score.1 && by(p).is_some_and(|c| !c.is_empty() && by(q) == Some(c))
 }
 
 fn rough_all(t: &TableDef, index: Option<usize>, rd: &dyn Reader) -> Option<u64> {
@@ -5110,7 +5123,7 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
     let Some(old_cost) = cost(&old) else { return Some(old) };
     let mut winner = (old_cost, old.clone());
     for p in choices {
-        if p.index == old.index { continue; }
+        if p.index == old.index || same_rows(t, &p, &old) { continue; }
         let Some(c) = cost(&p) else { return Some(old) };
         if c < winner.0 { winner = (c, p); }
     }
@@ -13362,6 +13375,55 @@ mod tests {
             let (rows, n) = ask(&format!("SELECT {sql}"));
             assert_eq!(rows, ask(&format!("SELECT {}", sql.replace("FROM k", "FROM p").replace("JOIN k", "JOIN p"))).0, "{sql}");
             assert!(n <= most, "{sql}: {n} entries read");
+        }
+    }
+
+    /// The store counts whole blocks: what it says of keys that find the same
+    /// rows differs by chance, and must not take the one without the order.
+    #[test]
+    fn of_keys_that_find_the_same_rows_the_one_in_order() {
+        /// A block begins at every 70th record: of one value there are one or two.
+        struct Blocks<'a>(&'a Mem, std::cell::Cell<usize>);
+        impl Reader for Blocks<'_> {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+                self.1.set(self.1.get() + 1);
+                self.0.get(k)
+            }
+            fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                let rows = self.0.scan(s, e, limit);
+                self.1.set(self.1.get() + rows.len());
+                rows
+            }
+            fn scan_rev(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                let rows = self.0.scan_rev(s, e, limit);
+                self.1.set(self.1.get() + rows.len());
+                rows
+            }
+            fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
+                Some(self.0.0.borrow().keys().enumerate().filter(|(i, k)| i % 70 == 0 && k.as_slice() >= s && k.as_slice() < e).count() as u64 * 1200)
+            }
+        }
+        for keys in ["KEY ad (a, d), KEY ar (a, r), KEY a1 (a)", "KEY a1 (a), KEY ar (a, r), KEY ad (a, d)", "KEY ar (a, r), KEY a1 (a), KEY ad (a, d)"] {
+            let db = Mem::default();
+            run(&db, &format!("CREATE TABLE k (id INT PRIMARY KEY, a INT, r INT, d INT, {keys})")).unwrap();
+            let rows: Vec<String> = (1..=3000).map(|i| format!("({i}, {}, {}, {})", i % 31, i * 7 % 1000, i * 11 % 3001)).collect();
+            run(&db, &format!("INSERT INTO k VALUES {}", rows.join(", "))).unwrap();
+            let cat = Catalog::load(&db).unwrap();
+            for a in 0..31 {
+                let best = (1..=3000).filter(|i| i % 31 == a).map(|i| i * 11 % 3001).max().unwrap();
+                for (sql, first) in [
+                    (format!("SELECT d FROM k WHERE a = {a} ORDER BY d DESC LIMIT 1"), true), (format!("SELECT d, r FROM k WHERE a <=> {a} ORDER BY d DESC LIMIT 1"), true),
+                    (format!("SELECT MAX(d) FROM k WHERE a = {a}"), keys.starts_with("KEY ad")), (format!("SELECT id FROM k WHERE a = {a} ORDER BY id LIMIT 2"), true),
+                ] {
+                    let Stmt::Select(sel) = crate::parse_script(&sql).unwrap().remove(0).stmt else { panic!() };
+                    let c = Blocks(&db, 0.into());
+                    let got = select(&sel, &cat, &c, &mut Ctx::default(), &sess()).unwrap().rows;
+                    if sql.contains("d DESC") || sql.contains("MAX") {
+                        assert_eq!(got[0][0].to_text().as_deref(), Some(&*best.to_string()), "{keys}: {sql}");
+                    }
+                    assert!(!first || c.1.get() <= 12, "{keys}: {sql}: {} records read", c.1.get());
+                }
+            }
         }
     }
 
