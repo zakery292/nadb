@@ -38,6 +38,16 @@ Rules:
 - **Lease** (built, doc 16). The Peacekeeper holds a time-limited lease, renewed by the answers of a majority. Once it could have expired, a read waits for a round to a majority. Leases use a clock that goes on in a suspend, plus a margin for clock drift (tested in T1 and T3).
 - (Not built.) Voters can have a **priority**, so the Peacekeeper role prefers nodes close to the writers. This is placement, not regions: the operator sets it.
 
+### Handing over the lead
+
+On `nadb hand-over` the Peacekeeper drains its proposals and waits for
+the whole log to be flushed locally, on a majority and on a successor.
+It then gives up its lease and asks that data node to stand at once.
+SIGTERM spends no time on these checks. It can invite a successor if
+the log is already drained and flushed, otherwise it uses the ordinary
+release. The ordinary voting and confirmation rules still apply.
+See [the steps, fallback and measurements](16-read-lease.md#handing-over-the-lead).
+
 ### The first SQL statement after an election
 
 After an election the first call to `renew` could load the whole catalog

@@ -12,6 +12,7 @@
 //!     votes asked for in its absence are on their way over slow links
 //!   --again (chaos): again and again, one node crashes and others lose their
 //!     files while the Peacekeeper stays up, or is cut off and another leads
+//!   --hand-overs: request a hand-over at random during the fault phase
 //!   --mixed-versions: each start is of this version or of the one before `led`
 //!   --doubles: messages are doubled on a full link too, as until 29 December
 //!     2026 (a storm of the simulator's own making in some seeds)
@@ -85,6 +86,7 @@ fn main() {
     let wipes = flag("--wipes");
     let spent = flag("--spent");
     let copies = flag("--copies");
+    let hand_overs = flag("--hand-overs");
     let late = flag("--late");
     let plant_no_flush = flag("--plant-no-flush");
     let ask_silent = get("--ask-silent-ms").map(|v| if v == "never" { u64::MAX } else { v.parse::<u64>().unwrap() * 1_000 });
@@ -106,6 +108,7 @@ fn main() {
         c.wipes = wipes;
         c.spent = spent;
         c.copies = copies;
+        c.hand_overs = hand_overs;
         c.late = late;
         c.doubles = doubles;
         c.cut = cut;
@@ -175,6 +178,10 @@ fn main() {
                 t.rebuilds += r.stats.rebuilds;
                 t.waits += r.stats.waits;
                 t.votes_again += r.stats.votes_again;
+                t.hand_over_requests += r.stats.hand_over_requests;
+                t.hand_overs += r.stats.hand_overs;
+                t.fast_handed += r.stats.fast_handed;
+                t.successions += r.stats.successions;
                 t.stalls += r.stats.stalls;
                 t.quiet_spans += r.stats.quiet_spans;
                 t.quiet_us += r.stats.quiet_us;
@@ -202,6 +209,10 @@ fn main() {
         t.acks_fast, t.acks_default, t.acks_instant, t.acks_degraded, t.crashes, t.lost_unflushed_ops,
         t.rollbacks, t.overwritten_default, t.overwritten_fast, t.compactions, t.snapshots, t.rebuilds, t.waits, t.votes_again, t.stalls, t.events
     );
+    if hand_overs {
+        println!("  hand-overs requested {}, released {}, target won next term {}, Fast confirmations in released terms {}",
+            t.hand_over_requests, t.hand_overs, t.successions, t.fast_handed);
+    }
     println!("  no write confirmed for 1 s or more, during the faults: {} times, {:.0} s of {:.0} s, longest {:.1} s",
         t.quiet_spans, t.quiet_us as f64 / 1e6, (seeds * fault_ms) as f64 / 1e3, t.quiet_longest as f64 / 1e6);
     // (First the runs with something wrong or lost: one that only stands still
