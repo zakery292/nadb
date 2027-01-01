@@ -158,14 +158,17 @@ mod tests {
     fn away_counts_by_its_last_word_and_there_by_this_one() {
         let d = std::env::temp_dir().join(format!("nadb-voters-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let l = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let first = l();
-        let port = first.local_addr().unwrap().port();
-        let m = |id, kind, client_port| Member { id, kind, host: "127.0.0.1".into(), peer_port: 1, client_port };
+        // An address of its own and a port the system gives to nobody: a test
+        // beside this one that listens on port 0 must not take the place of
+        // the node that is away.
+        let pid = std::process::id();
+        let (host, port) = (format!("127.{}.{}.7", 1 + (pid >> 8) % 250, pid % 256), 20_001);
+        let first = std::net::TcpListener::bind((host.as_str(), port)).unwrap();
+        let m = |id, kind, client_port| Member { id, kind, host: host.clone(), peer_port: 1, client_port };
         let members = [m(0, NodeKind::Data, 1), m(1, NodeKind::Data, port), m(2, NodeKind::Witness, 1)];
         let new = || Voters::new(0, &members, &d);
         let v = new();
-        let at = || std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let at = || std::net::TcpListener::bind((host.as_str(), port)).unwrap();
         let yes = r#"{"node":1,"databases":"0D1D2W"}"#;
         let run = |v: &Voters, l, says: &str| { let t = node(l, says.into()); let h = v.has(&members[1]); t.join().unwrap(); h };
 
