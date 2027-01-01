@@ -586,10 +586,36 @@ mod maintenance {
     }
 
     #[test]
+    fn two_indexes_and_varchar() {
+        let d = Db::new();
+        d.ok("CREATE TABLE m(id INT PRIMARY KEY, a VARCHAR(40), b TEXT, FULLTEXT f(a), FULLTEXT g(b), FULLTEXT h(b))");
+        d.ok("INSERT INTO m VALUES (1,'red fox','blue'),(2,'blue','red fox'),(3,NULL,'green')");
+        let find = |hint: &str, c: &str, w: &str| {
+            let q = format!("SELECT id FROM m {hint} WHERE MATCH({c}) AGAINST('{w}' IN BOOLEAN MODE)");
+            let rs = crate::query::explain::explain(&Db::stmt(&q), None, &d.cat(), &d, &mut crate::eval::Ctx::new(1, 1), &d.s).unwrap();
+            (d.q(&q), rs.rows[0][6].to_text().unwrap().to_string())
+        };
+        assert_eq!(find("", "a", "red"), ("1".into(), "f".into()));
+        assert_eq!(find("", "b", "red"), ("2".into(), "g".into()));
+        assert_eq!(find("USE INDEX(h)", "b", "red"), ("2".into(), "h".into()));
+        let words = |d: &Db| { let id = d.cat().get("app.m").unwrap().id; (1..4).map(|i| d.count(&prefix(id, i), &prefix(id, i + 1))).collect::<Vec<_>>() };
+        assert_eq!(words(&d), [3, 4, 4]);
+        // A change of one column leaves the words of the other alone.
+        d.ok("UPDATE m SET a='grey fox' WHERE id=1");
+        assert_eq!(find("", "a", "red").0, "");
+        assert_eq!(find("", "b", "blue").0, "1");
+        d.ok("ALTER TABLE m DROP INDEX h, MODIFY a VARCHAR(80)");
+        assert_eq!(find("", "a", "gre*").0, "1");
+        assert_eq!(d.show_check("m"), "status|OK");
+        d.ok("DELETE FROM m");
+        assert_eq!(words(&d), [0, 0, 0]);
+    }
+
+    #[test]
     fn deferred_forms_are_refused() {
         let d = Db::new();
         for sql in ["CREATE TABLE m(b INT, FULLTEXT f(b))", "CREATE TABLE m(b TEXT COLLATE utf8mb4_bin, FULLTEXT f(b))",
-            "CREATE TABLE m(b TEXT,c TEXT,FULLTEXT f(b,c))", "CREATE TABLE m(b TEXT,FULLTEXT f(b),FULLTEXT g(b))"] {
+            "CREATE TABLE m(b TEXT,c TEXT,FULLTEXT f(b,c))", "CREATE TABLE m(b CHAR(9),FULLTEXT f(b))", "CREATE TABLE m(b VARCHAR(9) COLLATE utf8mb4_bin, FULLTEXT f(b))"] {
             assert!(d.err(sql).contains("not supported"));
         }
     }

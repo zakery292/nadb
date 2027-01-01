@@ -34,7 +34,7 @@ open. See R3 and R9 below.
 | M3.5 | In work | [Database names and defaults](10-mysql-protocol.md#databases) survive without tables. Check database selection at login and on `USE`. |
 | M3.6 | In work | TREE and JSON plans, session plan format and [EXPLAIN](10-mysql-protocol.md#explain) on the MySQL port. |
 | M5.4 | In work | [Triggers](14-triggers.md) and [stored procedures](20-procedures.md), including dump restore. |
-| M5.5 | In work | [Boolean full-text search](19-fulltext.md) on one TEXT column. |
+| M5.5 | In work | [Boolean full-text search](19-fulltext.md) on one TEXT or VARCHAR column for each index. |
 | M5.5 | In work | [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) from the client in one transaction. |
 | M5.8 | In work | Engine, plugin and privilege information, redacted account definitions and `CHECKSUM TABLE`. |
 | M5.10 | In work | `COMPRESS`, `UNCOMPRESS` and `VALIDATE_PASSWORD_STRENGTH`. See [compatibility limits](10-mysql-protocol.md#compression-and-password-validation). |
@@ -209,7 +209,7 @@ See [access control](06-access-control.md) and [network roles](09-network-and-ro
 | P10 | Open | Allow writes throughout a table rewrite. Today a copying ALTER holds back writes to that table. |
 | P11 | Done in 0.1.2 | Read the arms of an OR using different keys. |
 | P11 | Done in 0.1.5 | Use keys for null-safe equality and compare keys serving the same ordering. |
-| P12 | Open | Reduce long main loop turns during table copies and large inserts. |
+| P12 | In work | Reduce long main loop turns during table copies and large inserts. An `UPDATE` or `DELETE` of very many rows [no longer does its work there](02-write-path.md#a-statement-that-changes-very-many-rows). |
 | P13 | Open | Resolve more uncertain restore replies where the stored rows already match. |
 | P14 | Open | Extend the short read path to transactions and forwarded reads. |
 | P15 | Open | Verify allocator behaviour on ARM and under tight address-space limits. |

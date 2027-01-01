@@ -373,3 +373,46 @@ fn a_rebuilt_node_waits_out_the_longest_promise() {
     }
     let _ = fs::remove_dir_all(&d);
 }
+
+/// The start goes on in the same process once the copy is in place: nothing may
+/// still be at work on the directory then. (A thread that removed `store.old`
+/// met the removal in `open`, and the node ended with "No such file".)
+#[test]
+fn a_rebuilt_node_leaves_nobody_at_its_files() {
+    let d = test_dir("start-rebuilt-alone");
+    rebuild::begin(&d).unwrap();
+    order::claim(&d).unwrap();
+    // So many that a thread would still be busy with them.
+    for i in 0..3_000 {
+        fs::write(d.join(format!("store/{i}.tmp")), b"").unwrap();
+    }
+    make(&snapshot::incoming_dir(&d), Some((20, None)), &[(20, store(20))].into_iter().collect());
+    snapshot::write_marker(&d, 20, 1).unwrap();
+    rebuild::complete(&d, 0, NodeKind::Data, (20, 1), 4).unwrap();
+    assert!(!d.join("store.old").exists(), "somebody still removes it");
+    let seen = look(&Still::from(&*d), 0, NodeKind::Data).unwrap().unwrap();
+    open(&d, 0, NodeKind::Data, 700, seen).unwrap();
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Snapshots soon after each other on a running node: the store before the
+/// last may still be on its way out when the next needs its place. (Many: the
+/// moment in which that ended the node, or took the wrong store, is short.)
+#[test]
+fn the_next_snapshot_waits_for_the_store_that_still_goes() {
+    let d = test_dir("start-many-snapshots");
+    let _ = fs::remove_dir_all(&d);
+    let files = store(20);
+    put(&d.join("store"), &files);
+    for round in 0..1_000 {
+        put(&snapshot::incoming_dir(&d), &files);
+        snapshot::write_marker(&d, 20, 1).unwrap();
+        snapshot::swap(&d).unwrap_or_else(|e| panic!("round {round}: {e}"));
+        // The one before stays until the new one was opened.
+        for _ in 0..20 {
+            assert!(d.join("store.old/MANIFEST").exists(), "round {round}: gone too early");
+        }
+        snapshot::settled(&d, false).unwrap();
+    }
+    let _ = fs::remove_dir_all(&d);
+}

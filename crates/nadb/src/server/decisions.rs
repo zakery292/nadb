@@ -204,6 +204,7 @@ pub(super) struct Writes<'a> {
     pub overlay: &'a mut Overlay,
     pub shelf: &'a crate::own::Shelf,
     pub confirming: &'a mut large::Confirmations,
+    pub joining: &'a mut [Joining],
     pub deferred: &'a mut Deferred,
     pub proving: &'a mut Vec<Proving>,
     pub client_addr: &'a BTreeMap<NodeId, String>,
@@ -211,7 +212,7 @@ pub(super) struct Writes<'a> {
 
 impl Writes<'_> {
     pub(super) fn respond(self, out: Output, node: &Node, applied: Index, now: impl Fn() -> u64) {
-        let Self { sql_inflight, pending, acked, overlay, shelf, confirming, deferred, proving, client_addr } = self;
+        let Self { sql_inflight, pending, acked, overlay, shelf, confirming, joining, deferred, proving, client_addr } = self;
         match out {
             ack @ Output::Ack { index, level, .. } if level != Durability::Fast && index > applied => {
                 confirming.hold(index, ack);
@@ -244,6 +245,7 @@ impl Writes<'_> {
                 overlay.clear();
                 DEFINED.store(0, Ordering::Release);
                 fail_deferred(deferred);
+                joining.iter_mut().for_each(|j| j.failed |= j.depends_on.is_some());
                 let _ = reply.send("{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed before the statement was confirmed; it may or may not have committed\"}".into());
             }
             Output::Ack { req, index, level, degraded } => {

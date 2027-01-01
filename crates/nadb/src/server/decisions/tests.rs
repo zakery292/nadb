@@ -184,7 +184,7 @@ impl Server {
     fn respond(&mut self, out: Output, node: &Node, h: History) {
         Writes {
             sql_inflight: &mut self.sql, pending: &mut self.pending, acked: &mut self.acked,
-            overlay: &mut self.overlay, confirming: &mut self.confirming,
+            overlay: &mut self.overlay, joining: &mut [], confirming: &mut self.confirming,
             shelf: &crate::own::Shelf::new(Arc::default(), Arc::default()),
             proving: &mut self.proving, deferred: &mut self.deferred, client_addr: &self.addresses,
         }.respond(out, node, h.applied, || h.t);

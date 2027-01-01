@@ -251,8 +251,7 @@ impl Drop for Input {
     }
 }
 
-pub struct Output<'a> {
-    loose: &'a std::collections::HashSet<(u32, u16)>,
+pub struct Output {
     reply: Reply,
     control: Arc<Control>,
     // Until the first page overflows, a local answer can travel with
@@ -268,13 +267,13 @@ pub struct Output<'a> {
     page: bool,
 }
 
-impl<'a> Output<'a> {
-    pub fn new(reply: Reply, control: Arc<Control>, at: u64, loose: &'a std::collections::HashSet<(u32, u16)>) -> Self {
-        Self { reply, control, at, loose, pending: None, header: None, send: None, kinds: Vec::new(), count: 0, page: false }
+impl Output {
+    pub fn new(reply: Reply, control: Arc<Control>, at: u64) -> Self {
+        Self { reply, control, at, pending: None, header: None, send: None, kinds: Vec::new(), count: 0, page: false }
     }
 
-    pub fn page(reply: Reply, control: Arc<Control>, at: u64, loose: &'a std::collections::HashSet<(u32, u16)>) -> Self {
-        Self { page: true, ..Self::new(reply, control, at, loose) }
+    pub fn page(reply: Reply, control: Arc<Control>, at: u64) -> Self {
+        Self { page: true, ..Self::new(reply, control, at) }
     }
 
     fn put(&self, mut f: Frame) -> Result<(), String> {
@@ -379,14 +378,7 @@ impl<'a> Output<'a> {
     }
 }
 
-impl Sink for Output<'_> {
-    fn orders(&self, table: u32, index: u16) -> bool {
-        // A value visible twice in a transaction has one bare entry and
-        // another with the older primary key appended. This index still
-        // exists for hints and lookups, but cannot prove primary-key order.
-        !self.loose.contains(&(table, index))
-    }
-
+impl Sink for Output {
     fn fields(&mut self, rs: &ResultSet) -> Result<(), String> {
         self.begin(rs, self.page)
     }

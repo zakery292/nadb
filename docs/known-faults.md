@@ -25,7 +25,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - An unrelated write waited **1,238 ms** behind one 49 MB FULLTEXT UPDATE in a three-node trial on two CPUs. The leader kept log order while it prepared and published the changes. Smaller transactions shorten that wait.
 - When a stopped transfer resumes on a new connection, the sender can send the same large entry several times. In the one-follower stall test the relay saw four complete copies after reconnect. The table checksums agreed.
 - On a connection without [return heartbeats](16-read-lease.md#heartbeats-during-a-large-transfer), a heartbeat can wait behind the whole frame. Before this change the same UPDATE delayed it by 310 ms. Two of three runs changed leaders and returned error 1053 before confirmation. The write may have taken effect. With return heartbeats all ten runs kept their leader, but an unrelated write still waited up to 2,821 ms.
-- A bulk `DELETE` in a transaction can hold the main loop long enough for an election. Deleting 100,000 indexed rows took a loop turn of up to one second on two CPUs before the next statement ran. Applying the changes at COMMIT took a turn of 162 ms.
+- **Some work on very many rows still runs on the main loop,** and others wait for it. Measured on two CPUs shared by three nodes: `ALTER TABLE ... ADD CONSTRAINT ... CHECK` reads the whole table there, 91 ms for 100,000 short rows, 122 ms with four indexes, 338 ms for 20,000 rows of 8 KB, and it grows with the table. `ROLLBACK TO SAVEPOINT` over 50,000 rows with four indexes took 109 ms, one INSERT of 40,000 such rows in a transaction 101 ms at its end. An `UPDATE` and a `DELETE` [no longer do](02-write-path.md#a-statement-that-changes-very-many-rows).
 - **A write that makes several 100,000 FULLTEXT entries at once can hold the main loop up to about a second and set off an election** (three of the five
   below, two CPUs shared by three nodes, election 300 ms). Nothing is lost. Tables without a FULLTEXT index are not affected. The entries of one
   write are applied in one go; they are to be applied in pieces. Until then write long texts a few at a time. The longest that other writes waited,
@@ -93,6 +93,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ### Other differences
 
+- A transaction that took over a `UNIQUE` value which another one gave up after its first read sees two rows with it. Until it ends, `information_schema` takes that key for an ordinary one:
+  `STATISTICS.NON_UNIQUE` is 1, `COLUMNS.COLUMN_KEY` is `MUL`, and the key is missing in `TABLE_CONSTRAINTS` and `KEY_COLUMN_USAGE`. The key itself stays unique.
 - [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) defaults to utf8mb4. Enclosure and escape characters must each fit one byte. Fixed widths use the column widths reported by nadb for supported types. Use separated fields for other types. The global switch uses the CREATE USER right. MySQL has a separate administration right.
 - LOCAL runs ordinary inserts in groups within one transaction. Time functions and auto-increment allocation can reflect the groups. SHOW WARNINGS can put field-count warnings before conversion warnings and number rows within a group. A file that MySQL accepts may exceed nadb's current **63 MiB of encoded transaction writes** or its shared memory budget. An older leader checks entry size only at COMMIT.
 
@@ -193,12 +195,12 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Limits
 
-- **Sequelize 6's MySQL integration suite has four remaining kinds of difference** ([paired results](sequelize-v6-integration.md)).
-  FULLTEXT supports one TEXT column and a [subset of Boolean searches](19-fulltext.md). A MyISAM
-  table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
+- **Sequelize 6's MySQL integration suite has three remaining kinds of difference** ([paired results](sequelize-v6-integration.md)).
+  A MyISAM table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
   come only when somebody asks for them, so their setup also blocks tests that follow. SERIALIZABLE
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
+- **Full-text search** is a first form: a `FULLTEXT` index has one `TEXT` or `VARCHAR` column, and a search takes [some of the Boolean mode only](19-fulltext.md).
 - [Database defaults](10-mysql-protocol.md#databases) support the character sets and collations nadb can order. An encrypted table is refused. Creating or moving a table into a missing database can create it implicitly. The global SHOW DATABASES grant is unsupported.
 - **A plain `CREATE USER ... IDENTIFIED WITH caching_sha2_password` gives no warning,** though the account is made with `mysql_native_password`. Clients log in all the same.
 - **`SHOW PRIVILEGES` leaves out `EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE`,** which can be granted.
@@ -328,6 +330,18 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
+- **`ORDER BY` could be wrong, and with `LIMIT` the wrong row came, in a transaction that had read before.** It took three things: the transaction (at
+  REPEATABLE READ) had read; then another one gave up a value of a `UNIQUE` key; then this one wrote that value into another row. It sees both rows
+  ([doc 10](10-mysql-protocol.md)), and `WHERE u = 7 ORDER BY id` could give them as 2, 1, or with `LIMIT 1` give row 2. nadb took the order of the key for
+  the order of the rows. It happened in tables with a row policy, and without one in a subquery or view, or with a `LIMIT`. With a bound from a subquery
+  (`u >= 2 AND id <= (SELECT ...)`) a row could also come, and be counted, twice. Nothing stored was changed by the read
+  itself; a program that wrote back what it had read that way could pick the wrong row. Locking reads, `UPDATE` and `DELETE` with `ORDER BY ... LIMIT` were right.
+  Tried and wrong in 0.1.5; older versions were not tried. In those write `ORDER BY id + 0`. In the same moment `GROUP BY u` with other columns was
+  refused (1055); it runs now. [moved-order-test.js](../scripts/moved-order-test.js) asks each statement with and without the key.
+- **A node that had lost its files could end by itself right after it had its copy** (`No such file or directory`), now and then, on a busy machine. Two threads removed
+  the same empty folder `store.old`. Nothing was lost: the next start, which systemd makes, worked.
+  A running node that took two snapshots soon after each other could end in the same way.
+- **An `UPDATE` or `DELETE` of very many rows in a transaction held the main loop, and could cost the Peacekeeper its lead.** 100,000 rows with four indexes took one turn of 1.3 to 1.6 s on two CPUs shared by three nodes. All others waited that long, and one UPDATE of three failed because the lead was lost. Its row locks and its writes are now [put together on threads](02-write-path.md#a-statement-that-changes-very-many-rows), and so is the COMMIT. No turn reached 50 ms after that, with short rows, with four indexes and with rows of 8 KB.
 - **Statements were refused while a large entry or a slow disk held up the Peacekeeper.** A read that had waited 3 s for the node itself got "no majority confirmed this node as Peacekeeper", although the lease held and no majority had been asked. This came with the large entries that a thread applies. With no account defined, a look at the accounts could fail in the same way and refuse the statement (1205, or 1105 at a login). The time a node holds statements back itself no longer counts. A Peacekeeper also needs no such look while what waits changes no account ([doc 07](07-storage-engine.md)). On a witness 0.1.5 has the fault too.
 - **`nadb backup` into a folder on the disk of the data could fill it until the cluster refused writes (1021),** and tried again from the next node. It now stops before that and says why ([doc 11](11-backup.md#console-backups)). With an older `nadb`, back up to another disk. A `nadb backup` that is stopped with Ctrl-C or `kill` still leaves its unfinished `.part` file: delete it. A node that is stopped does not protect its own disk from a backup written there.
 - **An upgrade of the package could put a service file that was changed by hand back to ours.** The changed one is kept now, as `/etc/systemd/system/nadb.service`.

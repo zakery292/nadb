@@ -24,16 +24,6 @@
       "reason": "Spatial column types are outside the NADB roadmap; the table creation is refused."
     },
     {
-      "id": "test/integration/model.test.js\u0000[MYSQL] Model constructor should allow the user to specify indexes in options\u00000",
-      "fingerprint": {
-        "name": "AssertionError",
-        "message": "expected 'BTREE' to equal 'FULLTEXT'",
-        "code": null,
-        "sql": null
-      },
-      "reason": "FULLTEXT is deferred as a whole feature; NADB reports the index as BTREE."
-    },
-    {
       "id": "test/integration/model.test.js\u0000[MYSQL] Model constructor descending indices (MySQL 8 specific) complains about missing support for descending indexes\u00000",
       "fingerprint": {
         "name": "AssertionError",
@@ -42,16 +32,6 @@
         "sql": null
       },
       "reason": "Accepted difference: NADB accepts a MyISAM descending index that MySQL 9.7.4 refuses."
-    },
-    {
-      "id": "test/integration/sequelize/query.test.js\u0000[MYSQL] Sequelize query executes stored procedures\u00000",
-      "fingerprint": {
-        "name": "SequelizeDatabaseError",
-        "message": "a stored routine is not supported yet by nadb. nadb runs no stored routines. Send the statements from the application, in one transaction.",
-        "code": "ER_NOT_SUPPORTED_YET",
-        "sql": "CREATE PROCEDURE foo()\nSELECT * FROM Users;"
-      },
-      "reason": "Stored procedures are deferred; NADB refuses CREATE PROCEDURE."
     },
     {
       "id": "test/integration/transaction.test.js\u0000[MYSQL] Transaction isolation levels should block updates after reading a row using SERIALIZABLE\u00000",

@@ -527,7 +527,7 @@ fn pk_order(sources: &Sources, step: &Step, j: usize, rd: &dyn Reader, ctx: &mut
         }
     }
     let led = |parts: &[Part]| parts.first().is_some_and(|p| joined[p.col]);
-    !led(&t.pk) && t.seen().filter(|(_, ix)| led(&ix.parts)).all(|(i, ix)| step.fast.as_ref().is_some_and(|f| f.index == Some(i) && f.parts.len() == ix.parts.len() && !ix.unique))
+    !led(&t.pk) && t.seen().filter(|(_, ix)| led(&ix.parts)).all(|(i, ix)| step.fast.as_ref().is_some_and(|f| f.index == Some(i) && f.parts.len() == ix.parts.len() && ix.then_by_pk()))
 }
 
 /// How the first table is read, if not as its conditions say.
