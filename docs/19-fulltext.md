@@ -1,6 +1,6 @@
 # 19. Full-text search
 
-Status: a first form, comes with 0.1.6. **0.1.5 has no full-text search**: it refuses `FULLTEXT` in `CREATE TABLE` and `MATCH`, and its `ALTER TABLE ... ADD FULLTEXT INDEX` makes an
+Status: a first form, new in 0.1.6. **0.1.5 has no full-text search**: it refuses `FULLTEXT` in `CREATE TABLE` and `MATCH`, and its `ALTER TABLE ... ADD FULLTEXT INDEX` makes an
 ordinary index without saying so.
 
 ## 0. Using it

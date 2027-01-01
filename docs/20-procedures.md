@@ -1,6 +1,6 @@
 # 20. Stored procedures
 
-Status: built, comes with 0.1.6; **0.1.5 has no procedures** and refuses them. Procedures only: no stored functions, no events. What is said of MySQL here was tried on 9.7.4 on 1 January 2027, unless it says "not tried".
+Status: built, new in 0.1.6; **0.1.5 has no procedures** and refuses them. Procedures only: no stored functions, no events. What is said of MySQL here was tried on 9.7.4 on 1 January 2027, unless it says "not tried".
 
 **To use them** nothing has to be switched on, but every node with data has to run 0.1.6 and be up when a procedure is made (section 5). An example, for the `mysql` client:
 

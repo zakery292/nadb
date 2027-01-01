@@ -388,8 +388,16 @@ pub(super) struct Step {
     spare: OnceCell<Option<Arc<Buffer>>>,
 }
 
-#[cfg(test)]
 impl Step {
+    /// One entry per row, disjoint ranges. This reduction needs no sort.
+    pub(super) fn direct_ranges(&self, src: &Source, a: &anyof::AnyOf) -> bool {
+        src.cover == Some(cover::Order::Either)
+            && self.conds.len() == 1 && self.here.len() == 1
+            && matches!(&self.pick.tests[..], [Test { op: TestOp::Intervals(_), .. }])
+            && a.arms.len() == 1 && cover::serves(src, &a.arms[0])
+    }
+
+    #[cfg(test)]
     pub(super) fn fast_index(&self) -> Option<Option<usize>> {
         self.fast.as_ref().map(|f| f.index)
     }
@@ -534,11 +542,25 @@ fn pk_order(sources: &Sources, step: &Step, j: usize, rd: &dyn Reader, ctx: &mut
 pub(super) struct From0 {
     /// In the order of a key (backwards if true), about so many rows at first.
     pub ordered: Option<(Plan, bool, u64)>,
-    /// Rows looked at, all tables together, before giving up.
+    /// Rows looked at, all tables together, before giving up. If it is
+    /// `long`, those found in memory too: they may be far more.
     pub most: usize,
     pub read: Cell<usize>,
     /// Goes to the end, if it can: a table may be held on the way.
     pub long: bool,
+}
+
+impl From0 {
+    fn one_more(&self) -> Result<(), String> {
+        self.read.set(self.read.get() + 1);
+        if self.read.get() > self.most { Err(GAVE_UP.to_string()) } else { Ok(()) }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Rows taken from memory, in any order of a join.
+    pub(super) static HELD_ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
 const GAVE_UP: &str = "too many rows for this order";
@@ -1170,6 +1192,7 @@ impl<'b> Joins<'b> {
             let seen = step.seen.borrow();
             if let Some(rows) = seen.rows.get(k) {
                 for r in rows {
+                    self.found_held()?;
                     row[j] = Some(Cells::Shared(r.clone()));
                     if !self.bound(j, stop, row, ctx, then, &mut matched)? {
                         return Ok(false);
@@ -1201,7 +1224,10 @@ impl<'b> Joins<'b> {
             None if j > 0 && !settled => anyof::inner(src, j, &step.conds, sources, row, self.rd, ctx),
             _ => None,
         };
-        let any = any.map(|a| a.find(&src.def, self.rd, ctx)).transpose()?.flatten();
+        let (plan, any) = match any {
+            Some(mut a) if step.direct_ranges(src, &a) => (a.arms.pop(), None),
+            a => (plan, a.map(|a| a.find_for(src, self.rd, ctx)).transpose()?.flatten()),
+        };
         if let (Some(f), Some(Key::Bytes(_)), None) = (&step.fast, &key, step.agreed.get()) {
             step.agreed.set(Some(plan.as_ref().is_some_and(|p| f.is(p))));
         }
@@ -1238,10 +1264,7 @@ impl<'b> Joins<'b> {
         };
         let mut each = |_: &[u8], vals: &mut Vec<Value>| {
             if let Some(f) = self.from {
-                f.read.set(f.read.get() + 1);
-                if f.read.get() > f.most {
-                    return Err(GAVE_UP.to_string());
-                }
+                f.one_more()?;
             }
             step.found.set(step.found.get() + 1);
             row[j] = Some(match &mut list {
@@ -1320,6 +1343,13 @@ impl<'b> Joins<'b> {
         Ok(true)
     }
 
+    /// A row is taken from memory.
+    fn found_held(&self) -> Result<(), String> {
+        #[cfg(test)]
+        HELD_ROWS.set(HELD_ROWS.get() + 1);
+        self.from.filter(|f| f.long).map_or(Ok(()), From0::one_more)
+    }
+
     /// `run` for a table whose rows are held.
     fn run_held(&self, b: &'b Buffer, j: usize, stop: usize, row: &mut Row<'b>, ctx: &mut Ctx, then: Then<'_, 'b>) -> Result<bool, String> {
         let found = b.find(self.sources, row, ctx)?;
@@ -1331,6 +1361,7 @@ impl<'b> Joins<'b> {
         let mut matched = false;
         'rows: while (i as usize) < b.rows.len() {
             ctx.more.go_on()?;
+            self.found_held()?;
             b.rows.show(i as usize, &mut row[j]);
             let this = i;
             i = if all { i + 1 } else { b.next[i as usize] };

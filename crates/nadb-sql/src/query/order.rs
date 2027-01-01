@@ -8,8 +8,10 @@
 //! keys, and a few rows from both ends of each table, which tell how long a
 //! row is and how many meet the table's own conditions. Another order is
 //! taken only if it reads far less, and is given up once it has read more
-//! than the written one was thought to.
+//! than the written one was thought to. Rows found in memory count as read.
 
+#[cfg(test)]
+use super::join::HELD_ROWS;
 use super::join::{attempt, clear_around, equal_cells, loops_in_key_order, movable, moved, own, pure, From0};
 use super::*;
 use std::cell::Cell;
@@ -112,7 +114,7 @@ fn placed(j: usize, before: &[usize], tables: &[About], ties: &[Tie], sources: &
     let by_key = keys.filter(|(i, _)| sources[j].hints[0].allows(*i)).map(|(_, parts)| led(parts)).filter(|l| !l.is_empty()).map(|l| (1.0 + with(&l)) / 2.0 * BY_KEY).fold(f64::INFINITY, f64::min);
     let (each, once) = match (by_key.is_finite(), me.fits) {
         (true, false) => (by_key, 0.0),
-        (false, true) => (1.0, me.read * HOLD),
+        (false, true) => (1.0 + go, me.read * HOLD),
         (false, false) => (me.read, 0.0),
         // (Held only once that is less.)
         (true, true) => (by_key, me.read * HOLD),
@@ -133,7 +135,8 @@ fn cost(order: &[usize], tables: &[About], ties: &[Tie], sources: &Sources) -> (
 /// The work of one more table for so many rows, and the rows after it.
 fn step(j: usize, before: &[usize], rows: f64, tables: &[About], ties: &[Tie], sources: &Sources) -> (f64, f64) {
     let (each, once, go) = placed(j, before, tables, ties, sources);
-    let held = once + rows;
+    // (Each asks once, and goes through the rows it finds.)
+    let held = once + rows * (1.0 + go);
     let work = if once > 0.0 && each > 1.0 && go != tables[j].left { (rows * each).min(held) } else { once + rows * each };
     (work, rows * go)
 }
@@ -273,4 +276,52 @@ pub(super) fn join(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Re
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::{Db, NOW};
+
+    /// Knows how long its ranges are, as a store does.
+    struct Long<'a>(&'a Db);
+
+    impl Reader for Long<'_> {
+        fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+            self.0.get(k)
+        }
+        fn scan(&self, lo: &[u8], hi: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+            self.0.scan(lo, hi, limit)
+        }
+        fn about(&self, lo: &[u8], hi: &[u8]) -> Option<u64> {
+            Some(self.0.scan(lo, hi, usize::MAX).iter().map(|(k, v)| (k.len() + v.len()) as u64).sum())
+        }
+    }
+
+    /// Most of its work is rows found in memory: calls with agents, of three
+    /// teams only, before the codes, which few calls have.
+    #[test]
+    fn an_order_is_given_up_for_rows_found_in_memory_too() {
+        let db = Db::new();
+        db.ok("create table agents (id int primary key, team int)");
+        db.ok("create table codes (code int primary key, label varchar(20))");
+        db.ok("create table calls (id int primary key, team int, code int, note varchar(40))");
+        db.ok("create table bans (id int primary key, agent int)");
+        let fill = |t: &str, n: usize, row: &dyn Fn(usize) -> String| {
+            db.ok(&format!("insert into {t} values {}", (0..n).map(|i| format!("({})", row(i))).collect::<Vec<_>>().join(",")));
+        };
+        fill("agents", 300, &|i| format!("{i},{}", i % 3));
+        fill("codes", 300, &|i| format!("{},'c{i}'", i * 1000));
+        fill("calls", 10_000, &|i| format!("{i},{},{i},'a note of some length'", i % 3));
+        fill("bans", 5, &|i| format!("{i},{}", i * 50));
+        let Stmt::Select(sel) = Db::stmt("select count(*), sum(c.id) from agents a, codes k, calls c where c.team = a.team and c.code = k.code and not exists (select 1 from bans b where b.agent = a.id)") else { panic!() };
+        HELD_ROWS.set(0);
+        let r = select(&sel, &db.cat(), &Long(&db), &mut Ctx::new(NOW, 1), &db.s).unwrap();
+        // (Of 10 calls: 100 agents each, less the banned.)
+        assert_eq!(r.rows[0][0].as_i128(), Some(983));
+        // 300 agents with 300 codes are 90,000; 10,000 calls with 100 agents
+        // each are a million.
+        let held = HELD_ROWS.get();
+        assert!(held < 400_000, "{held}");
+    }
 }

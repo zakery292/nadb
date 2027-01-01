@@ -74,7 +74,7 @@ write is outside this SQL guarantee.
 
 ### Handing over the lead
 
-In the 0.1.6 development tree, run `nadb hand-over --config FILE` to move the lead without stopping
+Since 0.1.6, run `nadb hand-over --config FILE` to move the lead without stopping
 the node. With `NADB_CLUSTER` or `--cluster SPEC` the same command works
 without a settings file. The command uses the cluster client port with
 its usual access rules. A node logs the request and its outcome,
@@ -397,12 +397,12 @@ connection, or carry its own fencing value.
 
 ## 16.8 Old and new versions together
 
-All published tags from 0.1.0 through 0.1.5 support the lease. A mixed
+All published tags from 0.1.0 through 0.1.6 support the lease. A mixed
 0.1.5 and 0.1.6 cluster still uses the lease or a majority round.
 Each successful Append reply advertises capabilities. The low 48 bits
 carry the promise in microseconds and bit 63 marks the reply.
 [The core definitions](../crates/nadb-core/src/types.rs) assign these
-bits in the 0.1.6 tree.
+bits.
 
 | Bit | Capability |
 |---:|---|

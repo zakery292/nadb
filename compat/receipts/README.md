@@ -5,7 +5,7 @@ see [the AI-generated queries](../AI-GENERATED-QUERIES.md).
 
 Each line was run on both databases by `compat/receipts.js`; nobody typed the answers. A line opens every step of its run.
 
-Measured 2027-01-01: MySQL 9.7.4, nadb built from 80287003. They are asked again every night; a changed answer is reported there:
+Measured 2027-01-01: MySQL 9.7.4, nadb built from 80287003; MySQL 9.7.4, nadb built from e4a454f8. They are asked again every night; a changed answer is reported there:
 [![tests](https://github.com/zakery292/nadb/actions/workflows/tests.yml/badge.svg)](https://github.com/zakery292/nadb/actions/workflows/tests.yml)
 
 ## Faults of nadb, open: 10
@@ -20,7 +20,7 @@ nadb answers otherwise than MySQL, and MySQL is right.
 | [d + INTERVAL '5' SECOND: MySQL writes six digits after the second, nadb none](steps.md#seconds-with-digits) | they differ: a fault of nadb, open | `SELECT d + INTERVAL '5' SECOND FROM t` | 2024-01-01 10:00:05 | 2024-01-01 10:00:05.000000 |
 | [JSON_TYPE says DOUBLE for a DECIMAL](steps.md#json-type-of-a-decimal) | they differ: a fault of nadb, open | `SELECT JSON_TYPE(CAST(1.5 AS JSON))` | DOUBLE | DECIMAL |
 | [Bytes in JSON (JSON_ARRAY, JSON_OBJECT, JSON_ARRAYAGG of a VARBINARY or BLOB): refused](steps.md#json-of-bytes-refused) | they differ: a fault of nadb, open | `SELECT CAST(JSON_ARRAY(b) AS CHAR) FROM t` | ERROR 3144: Cannot create a JSON value from a string with CHARACTER SET 'binary'. | ["base64:type15:QUI="] |
-| [PREPARE of a statement with an unknown column is taken](steps.md#prepare-looks-up-no-names) | they differ: a fault of nadb, open | `prepare q: SELECT nope` | ok | ERROR 1054: Unknown column 'nope' in 'field list' |
+| [PREPARE of a write with an unknown column is taken](steps.md#prepare-looks-up-no-names) | they differ: a fault of nadb, open | `prepare r: UPDATE t SET nope = 1` | ok | ERROR 1054: Unknown column 'nope' in 'field list' |
 | [UPDATE or DELETE with a subquery on the same table: nadb does it, MySQL refuses](steps.md#write-reads-its-own-table) | they differ: a fault of nadb, open | `DELETE FROM t WHERE v = (SELECT MIN(v) FROM t)` | ok, 1 row(s) | ERROR 1093: You can't specify target table 't' for update in FROM clause |
 | [SHOW CREATE VIEW and information_schema.VIEWS give the text as it was written](steps.md#view-as-it-was-written) | they differ: a fault of nadb, open | `SELECT VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE()` | SELECT id, COUNT(*) c FROM t GROUP BY id | select `nadb_receipt`.`t`.`id` AS `id`,count(0) AS `c` from `nadb_receipt`.`t` group by `nadb_receipt`.`t`.`id` |
 | [After an INSERT that failed MySQL leaves a gap in the ids, nadb does not](steps.md#counter-after-failure) | they differ: a fault of nadb, open | `INSERT INTO t (k) VALUES (3)` | ok, 1 row(s), insert id 2 | ok, 1 row(s), insert id 4 |

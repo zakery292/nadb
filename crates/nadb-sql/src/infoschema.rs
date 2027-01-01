@@ -143,6 +143,9 @@ pub struct InfoSchema<'a> {
 }
 
 impl Reader for InfoSchema<'_> {
+    fn index_only(&self, table: u32) -> bool {
+        !virtual_key(&table.to_be_bytes()) && self.base.index_only(table)
+    }
     fn recorded(&self) -> bool {
         self.base.recorded()
     }
@@ -349,6 +352,18 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
     if let Some(rows) = PROCESSES.with(|p| p.borrow().clone()) {
         data.insert(PROCESSLIST, rows);
     }
+    hold(&mut out, data);
+    out
+}
+
+/// Its tables without their rows, for who asks for columns only.
+pub(crate) fn empty<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
+    let mut out = InfoSchema { cat: cat.clone(), rows: BTreeMap::new(), base };
+    hold(&mut out, BTreeMap::new());
+    out
+}
+
+fn hold(out: &mut InfoSchema, mut data: BTreeMap<&str, Vec<Vec<Value>>>) {
     for (ti, (tname, cols)) in TABLES.iter().enumerate() {
         if *tname == PROCESSLIST && !data.contains_key(tname) {
             continue;
@@ -382,7 +397,6 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
         }
         Arc::make_mut(&mut out.cat.tables).insert(def.name.clone(), Arc::new(def));
     }
-    out
 }
 
 /// "information_schema.TABLES" → the key the virtual table is under.

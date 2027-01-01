@@ -22,6 +22,7 @@ const WORK: usize = 20_000;
 /// table is read.
 const HELD: usize = 16 << 20;
 const EACH: usize = 48;
+const ESTIMATED_ENTRY: f64 = 24.0;
 /// Rows of an inner table are asked for by OR once for each row before them:
 /// not of a table so small that it is better held.
 const LONG: u64 = WIDE_FROM;
@@ -42,6 +43,8 @@ pub(super) enum Found {
     /// All by the primary key: ranges of the rows themselves, ascending and
     /// apart in the order in which they are stored.
     Ranges(Plan),
+    /// One covering index, in primary key order.
+    Covered(cover::Held),
     /// Keys of rows, ascending, each once.
     Keys(Vec<Vec<u8>>, #[allow(dead_code)] Charge),
 }
@@ -282,7 +285,7 @@ fn size(t: &TableDef, arms: &[Plan], rd: &dyn Reader) -> Option<Size> {
         };
         part += read / of.max(1.0);
         // (An entry takes some 24 bytes, a row more.)
-        rows += read / 24.0;
+        rows += read / ESTIMATED_ENTRY;
     }
     Some(Size { part, rows, bytes: part * table })
 }
@@ -350,6 +353,25 @@ pub(super) fn along(src: &Source, conds: &[Expr], sources: &Sources, want: u64, 
 }
 
 impl AnyOf {
+    /// To keep primary order we would hold every entry. Skip the first
+    /// pass if the estimate already exceeds the budget. The actual charge
+    /// still applies when the estimate is low or missing.
+    pub(super) fn buffered_index(&self, src: &Source) -> Option<usize> {
+        let [p] = &self.arms[..] else { return None };
+        let bytes = ESTIMATED_ENTRY + cover::ENTRY_OVERHEAD as f64;
+        p.index.filter(|_| cover::serves(src, p) && self.size.is_none_or(|s| s.rows * bytes <= HELD as f64))
+    }
+
+    pub fn find_for(self, src: &Source, rd: &dyn Reader, ctx: &Ctx) -> Result<Option<Found>, String> {
+        if let Some(i) = self.buffered_index(src) {
+            if let Some(held) = cover::collect(&src.def, i, &self.arms[0].ranges, rd, ctx, HELD)? {
+                return Ok(Some(Found::Covered(held)));
+            }
+            // Retry with just primary keys. No row has been returned.
+        }
+        self.find(&src.def, rd, ctx)
+    }
+
     /// Read the keys. None: more than may be held; read the table.
     pub fn find(self, t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<Option<Found>, String> {
         let mut arms = self.arms;
@@ -413,6 +435,7 @@ impl Found {
         let by = RowsBy::new(t, pick.need.as_deref(), rd);
         let rd = by.rd();
         let ranges = match self {
+            Found::Covered(held) => return held.rows(t, pick, rd, f),
             Found::Ranges(p) => &p.ranges,
             Found::Keys(keys, _) => {
                 for key in keys {
@@ -443,6 +466,7 @@ impl Found {
     /// `scan_rows` of what was found.
     pub fn rows(&self, t: &TableDef, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
         let keys = match self {
+            Found::Covered(held) => return held.rows(t, pick, rd, f),
             Found::Ranges(p) => return scan_rows(t, Some(p), pick, rd, &mut rising(f)),
             Found::Keys(keys, _) => keys,
         };

@@ -11,7 +11,7 @@ python3 scripts/sequelize-suite.py
 
 ## Result
 
-The state of 1 January 2027 that becomes 0.1.6, with triggers, procedures and full-text search:
+0.1.6, as of 1 January 2027, with triggers, procedures and full-text search:
 
 | Outcome | Tests |
 |---|---:|

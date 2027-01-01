@@ -60,7 +60,7 @@ pub(super) fn walk(sink: &mut dyn Sink, sel: &Select, cat: &Catalog, rd: &dyn Re
                 (p.index, merge_owned(p.ranges), false)
             }
             None => {
-                any = anyof::plan(&sources[0], 0, filter, sources, &vec![None], rd, ctx).map(|a| a.find(t, rd, ctx)).transpose()?.flatten();
+                any = anyof::plan(&sources[0], 0, filter, sources, &vec![None], rd, ctx).map(|a| a.find_for(&sources[0], rd, ctx)).transpose()?.flatten();
                 (None, vec![(prefix(t.id, 0), prefix(t.id, 1))], false)
             }
         },

@@ -23,6 +23,12 @@ const sameText = (x, y) => x !== null && y !== null && typeof x !== typeof y && 
 const bare = (v) => (/^-?[\d:. -]*\.\d+$/.test(v) ? String(v).replace(/\.?0+$/, '') : String(v));
 const sameButDigits = (c) => c.nadb !== null && c.mysql !== null && bare(c.nadb) === bare(c.mysql);
 
+/** Are they the same rows, each as often, in whatever order? */
+const sameRows = (a, b) => {
+  const all = (rows) => rows.map((r) => JSON.stringify(r.map((v) => (v === null ? null : String(v))))).sort().join('\n');
+  return all(a) === all(b);
+};
+
 /** null when both gave the same, else { kind, nadb, mysql } as text, with the
  *  cells that differ and the number of rows when only values do, or the lengths when those do. */
 function compare(a, b, { tol = {}, names = false, close } = {}) {
@@ -47,7 +53,10 @@ function compare(a, b, { tol = {}, names = false, close } = {}) {
     else if (close && floating(k) && Number.isFinite(v) && Number.isFinite(w) && !Object.is(v, w)) close(i, k, v, w);
   }));
   for (const c of cells) c.digits = sameButDigits(c);
-  if (cells.length) return { ...diff(cells.every((c) => c.digits) ? 'digits' : 'wrong', a, b, cells[0].row), cells, rows: a.rows.length };
+  if (cells.length) {
+    const d = { ...diff(cells.every((c) => c.digits) ? 'digits' : 'wrong', a, b, cells[0].row), cells, rows: a.rows.length };
+    return sameRows(a.rows, b.rows) ? { ...d, sameRows: true } : d;
+  }
   if (a.types.join() !== b.types.join()) return { kind: 'type', nadb: types(a, b), mysql: types(b, a) };
   if (names && a.names.join('\n') !== b.names.join('\n')) return { kind: 'name', nadb: a.names.join(' | '), mysql: b.names.join(' | ') };
   return null;

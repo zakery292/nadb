@@ -1,7 +1,7 @@
 # Where we are
 
-**0.1.5 was published on 1 January 2027.** Its tag is `v0.1.5`.
-**0.1.6 is in development.** See the [roadmap](ROADMAP.md#next) for
+**0.1.6 is the newest release.** Its tag is `v0.1.6`. 0.1.5 was
+published on 1 January 2027. See the [roadmap](ROADMAP.md#next) for
 work still open and the [testing charter](00-testing-charter.md) for
 what decides a pass. The SQL reference is MySQL 9.7.4.
 
@@ -31,9 +31,9 @@ first three runs used three times as much data as the cache held.
 These are reads from table files. The operating system may already have
 the bytes in memory.
 
-## 0.1.6 in development
+## 0.1.6
 
-This tree includes [triggers](14-triggers.md), [procedures](20-procedures.md),
+It adds [triggers](14-triggers.md), [procedures](20-procedures.md),
 [Boolean full-text search](19-fulltext.md), [empty databases](10-mysql-protocol.md#databases)
 and [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).
 The MySQL greeting and version queries report `9.7.4-nadb`. The console
@@ -49,6 +49,84 @@ using new definitions in a mixed cluster.
 Two other trials of `1a10b62e` with six and twelve writers ended when
 the kernel killed the leader for lack of memory. See [the subsequent
 snapshot and log replay tests](16-read-lease.md#replaying-the-log-after-a-large-copy).
+
+### 0.1.5, 0.1.6 and MySQL on general loads
+
+1 January 2027, published 0.1.5, 0.1.6 (`6616c532`) and MySQL 9.7.4. Three nodes of
+nadb shared four CPUs; MySQL, one server, had four alone. NVMe disk, the tables
+smaller than the cache, median of three rounds. sysbench 1.0.20 with ten tables, statements sent as text.
+
+Each second: statements for rows by their key and counts, new orders for TPC-C,
+transactions for the others.
+
+| Load | Connections | 0.1.5 | 0.1.6 | MySQL 9.7.4 | MySQL, log written once a second |
+|---|---:|---:|---:|---:|---:|
+| One row by its key | 16 | 56,444 | 82,135 | 156,645 | – |
+| One row by its key | 100 | 33,012 | 59,756 | 123,308 | – |
+| Reads only, 16 queries in each transaction | 16 | 1,103 | 1,563 | 6,734 | – |
+| Reads only, 16 queries in each transaction | 100 | 1,021 | 1,480 | 4,722 | – |
+| Reads and writes, 20 in each transaction | 16 | 682 | 1,078 | 394 | 3,458 |
+| Reads and writes, 20 in each transaction | 100 | 651 | 885 | 2,917 | 2,804 |
+| Writes only, 6 in each transaction | 16 | 2,784 | 3,480 | 696 | 10,284 |
+| Writes only, 6 in each transaction | 100 | 2,225 | 2,868 | 2,103 | 6,786 |
+| Count over ten short ranges | 16 | 14,124 | 19,007 | 66,670 | – |
+| Count over ten short ranges | 100 | 11,590 | 13,103 | 56,612 | – |
+| TPC-C, two warehouses | 16 | 207 | 257 | 162 | 1,473 |
+| TPC-C, two warehouses | 64 | 186 | 258 | 120 | 1,082 |
+
+The slowest 1 % of the same took longer than this, in ms:
+
+| Load | Connections | 0.1.5 | 0.1.6 | MySQL 9.7.4 | MySQL, log written once a second |
+|---|---:|---:|---:|---:|---:|
+| One row by its key | 16 | 0.8 | 0.4 | 0.2 | – |
+| One row by its key | 100 | 3.8 | 11.4 | 1.5 | – |
+| Reads only, 16 queries in each transaction | 16 | 22.3 | 16.1 | 3.6 | – |
+| Reads only, 16 queries in each transaction | 100 | 116.8 | 94.1 | 33.1 | – |
+| Reads and writes, 20 in each transaction | 16 | 35.6 | 23.9 | 176.7 | 30.8 |
+| Reads and writes, 20 in each transaction | 100 | 207.8 | 170.5 | 92.4 | 132.5 |
+| Writes only, 6 in each transaction | 16 | 11.9 | 6.9 | 114.7 | 16.1 |
+| Writes only, 6 in each transaction | 100 | 71.8 | 52.9 | 267.4 | 147.6 |
+| Count over ten short ranges | 16 | 3.9 | 2.4 | 0.5 | – |
+| Count over ten short ranges | 100 | 16.4 | 20.7 | 4.0 | – |
+| TPC-C, two warehouses | 16 | 113.2 | 88.1 | 121.6 | 26.2 |
+| TPC-C, two warehouses | 64 | 671.1 | 486.5 | 906.0 | 184.5 |
+
+The last column is `innodb_flush_log_at_trx_commit=2` and `sync_binlog=0`. It was
+measured only where the load writes. What each setting keeps after a crash is different,
+so neither column is the same promise as nadb's `default`.
+
+0.1.6 did more than 0.1.5 in all 46 cells that were compared, with one node and with
+three, by 5 to 81 %, and used less CPU for each statement. In six cells the slowest 1 %
+came later, in every round: one row by its key with three nodes (64 connections 2.1 to
+2.8 ms, 100 connections 3.8 to 11.4 ms), and the count over ranges with 64 and 100
+connections, with one node and with three (26 to 41 % later). One row by its key with one node and
+64 or 100 connections came 7 and 24 % later in the median, but not in every round.
+
+### Short reads: more of them, and a later slowest 1 %
+
+Since 0.1.6 a short read can run on the
+[thread of its own connection](10-mysql-protocol.md#who-runs-a-select).
+100 connections on four CPUs, a cache of 512 MiB that held everything, one
+node. Statements each second, the median of three rounds:
+
+| Load | Before (`6fea7fb2`) | With it (`93855f02`) | MySQL 9.7.4 |
+|---|---:|---:|---:|
+| One row by its key | 75,000 | 162,706 | 292,355 |
+| A join of few rows | 51,228 | 82,645 | 220,406 |
+| A range of 50 rows | 19,398 | 33,190 | 143,710 |
+| Reads with 10 % updates | 41,953 | 64,784 | 90,880 |
+
+The price is in the mixed load. The slowest 1 % took longer than this, in ms
+(median of three rounds, run by themselves):
+
+| Mixed load | Before (`6fea7fb2`) | With it (`66c401c0`) | MySQL 9.7.4 |
+|---|---:|---:|---:|
+| Reads, nothing else on the CPUs | 4.6 | 12.2 | 1.1 |
+| Writes, nothing else on the CPUs | 4.4 | 6.0 | 39.8 |
+| Reads, other programs take 90 % of the CPUs | 69 | 99 | 21 |
+| Writes, other programs take 90 % of the CPUs | 70 | 169 | 90 |
+
+The single rounds of the last row were 91 to 212 ms, and 58 to 80 ms before.
 
 ### Planned hand-over
 

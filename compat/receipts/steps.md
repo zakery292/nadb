@@ -507,17 +507,19 @@ Every name of an ALTER is read as it was before the statement. nadb went clause 
 | 4 | A | `SELECT GROUP_CONCAT(COLUMN_NAME, DATA_TYPE ORDER BY ORDINAL_POSITION) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()` | idint,bint,avarchar | idint,bint,avarchar |
 
 <a id="prepare-looks-up-no-names"></a>
-## PREPARE of a statement with an unknown column is taken
+## PREPARE of a write with an unknown column is taken
 
-MySQL refuses the PREPARE, nadb each EXECUTE. (An unknown table is refused at the PREPARE by both.)
+MySQL refuses the PREPARE, nadb each EXECUTE. An unknown table, and an unknown column of a SELECT, are refused at the PREPARE by both.
 
-**Claim: they differ: a fault of nadb, open.** Steps that differ: 3.
+**Claim: they differ: a fault of nadb, open.** Steps that differ: 5.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
 | 1 | A | `PREPARE p FROM 'SELECT * FROM nowhere'` | ERROR 1146: Table 'nadb_receipt.nowhere' doesn't exist | ERROR 1146: Table 'nadb_receipt.nowhere' doesn't exist |
 | 2 | A | `EXECUTE p` | ERROR 1243: Unknown prepared statement handler (p) given to EXECUTE | ERROR 1243: Unknown prepared statement handler (p) given to EXECUTE |
-| 3 | A | `prepare q: SELECT nope` | ok | ERROR 1054: Unknown column 'nope' in 'field list' |
+| 3 | A | `prepare q: SELECT nope` | ERROR 1054: Unknown column 'nope' in 'field list' | ERROR 1054: Unknown column 'nope' in 'field list' |
+| 4 | A | `CREATE TABLE t (id INT PRIMARY KEY)` | ok | ok |
+| 5 | A | `prepare r: UPDATE t SET nope = 1` | ok | ERROR 1054: Unknown column 'nope' in 'field list' |
 
 <a id="write-reads-its-own-table"></a>
 ## UPDATE or DELETE with a subquery on the same table: nadb does it, MySQL refuses

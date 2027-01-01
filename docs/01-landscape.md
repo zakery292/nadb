@@ -1,6 +1,6 @@
 # 01 — What a cluster can survive
 
-This guide describes the 0.1.6 development tree. For the published version see
+This guide describes 0.1.6. For measured results see
 [release status](STATUS.md). A **Peacekeeper** is the elected leader of one
 replication group. It orders writes for every database in the cluster.
 

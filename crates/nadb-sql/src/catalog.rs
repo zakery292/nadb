@@ -576,6 +576,12 @@ pub type ParWork<'a> = dyn Fn(&mut ParRows) + Sync + 'a;
 pub const PAGE_BYTES: usize = 1 << 20;
 
 pub trait Reader {
+    /// May a SELECT read a secondary entry without reading its row? Only
+    /// ordinary snapshots opt in. In particular readers that watch or lock
+    /// primary keys and readers that supply a different row must see the get.
+    fn index_only(&self, _table: u32) -> bool {
+        false
+    }
     /// A reader for the rows of `table` (not for its indexes, nor any other
     /// key) that may give them without long values, if those are none of the
     /// columns `need` (value::shorten). None: the rows are read as ever. Who
@@ -589,6 +595,11 @@ pub trait Reader {
         false
     }
     fn get(&self, key: &[u8]) -> Option<Vec<u8>>;
+    /// Surely no key in [start, end), or of `start` alone without an end,
+    /// was written after version `since`? False: not known without a read.
+    fn unwritten(&self, _start: &[u8], _end: Option<&[u8]>, _since: u64) -> bool {
+        false
+    }
     /// `get` of each of `keys` at once, when the range they span holds at
     /// most `most` rows (one descent for a run of near keys); recorded as
     /// a `get` of each would be, no range. None: ask them one by one.

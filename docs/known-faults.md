@@ -1,7 +1,7 @@
 # Known faults of nadb
 
-Everything we know to be wrong, with what to do about it. The newest release is 0.1.5; what it repairs is under [Fixed in 0.1.5](#fixed-in-015).
-This page describes the source beside it, on its way to 0.1.6. **If you run 0.1.5, everything under [Fixed since 0.1.5](#fixed-since-015-not-released-yet) is still wrong there.**
+Everything we know to be wrong, with what to do about it. The newest release is 0.1.6; what it repairs is under [Fixed in 0.1.6](#fixed-in-016).
+**If you run 0.1.5, everything under it is still wrong there.**
 Faults of triggers, procedures, full-text search and `LOAD DATA LOCAL` concern 0.1.6 only: 0.1.5 does not have them.
 Each repair has a test. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
 
@@ -9,7 +9,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
-- [Fixed since 0.1.5, not released yet](#fixed-since-015-not-released-yet)
+- [Fixed in 0.1.6](#fixed-in-016)
 - [Fixed in 0.1.5](#fixed-in-015)
 - [Fixed in 0.1.4](#fixed-in-014)
 - [Fixed in 0.1.3](#fixed-in-013)
@@ -83,6 +83,15 @@ Jepsen's tests are run by us; this is not a review by the Jepsen company. The re
 
 ## Open: SQL and restore
 
+- **A query of WITH names, or views, that multiply each other can end a node for lack of memory,** also from a user who may only SELECT, and also when it is only
+  prepared. Give the right to SELECT only to those you trust with the node. Found 1 January 2027; 0.1.7 is to limit it.
+- **A session variable in WHERE can be read as its default.** After `SET div_precision_increment = 7`, `SELECT 1 FROM DUAL WHERE @@div_precision_increment = 7` finds no row;
+  `SELECT @@div_precision_increment` is right. Put the value in the program. Found 1 January 2027.
+- **`ORDER BY -id` after a LEFT or RIGHT JOIN with `USING (id)` can give the wrong order** when the query also selects `-a.id` or `-b.id`: nadb sorts by that one,
+  MySQL by the joined column. Write `ORDER BY -a.id` with the table you mean. Found 1 January 2027 by compare.js, in 0.1.5 too.
+- `UPDATE t SET v = DATABASE()`, prepared, still writes the name of a database that was dropped after the prepare; MySQL writes NULL. A table of a database that is
+  gone is 1146 in nadb, 1049 in MySQL. `CONCAT(@a, @b)` beside a text can be refused with 1267 where MySQL answers.
+  A date with a time as the parameter of `ADDTIME` or `TIMEDIFF` beside a TIME, and a number as that of `COALESCE(date, ?)`, give NULL, in MySQL a value.
 - `/*!80000 a /*!80000 b */ */`, one executable comment within another, runs. MySQL refuses it (1064).
 - MySQL 9.7.4 rejects nested executable comments (1064) when mysqldump wraps a trigger containing `/*!90704 … */` in `/*!50003 … */`. For MySQL, dump with `--skip-triggers` and run the triggers’ SHOW CREATE statements separately after loading the rows.
 
@@ -93,6 +102,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ### Other differences
 
+- When a collation treats two spellings as equal, GROUP BY and MAX can return a different spelling from MySQL 9.7.4. The [range comparison](../compat/index-ranges.js) with seed 48172 shows this on 0.1.5 too.
+  In runs with three differences, MAX chose another spelling at 1781 and 2271. GROUP BY at 5094 returned `Ä22` for `a22` with the same minimum and maximum IDs.
+  In runs with nine differences these three were among them.
 - A transaction that took over a `UNIQUE` value which another one gave up after its first read sees two rows with it. Until it ends, `information_schema` takes that key for an ordinary one:
   `STATISTICS.NON_UNIQUE` is 1, `COLUMNS.COLUMN_KEY` is `MUL`, and the key is missing in `TABLE_CONSTRAINTS` and `KEY_COLUMN_USAGE`. The key itself stays unique.
 - [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) defaults to utf8mb4. Enclosure and escape characters must each fit one byte. Fixed widths use the column widths reported by nadb for supported types. Use separated fields for other types. The global switch uses the CREATE USER right. MySQL has a separate administration right.
@@ -192,6 +204,29 @@ know of no program that sends one, other databases differ more, and to match MyS
   zeros: there MySQL shows `1.500` and `00007`, nadb `1.5` and `7`. A `ZEROFILL` column by itself is shown without zeros too, and so is a `DECIMAL` one.
 - **`nadb restore` does not make a view with a dot in its name again.** The import says so (`already exists`, NOT at parity) and ends with an error; the
   tables are restored. Make the view by hand. (The `nadb restore` of 0.1.3 loads no table or view with such a name.) Found 31 December 2026.
+- **A strict `UPDATE` or `DELETE` can change rows where MySQL refuses it (1292) because a text is no number.** It happens when the text comes out of a `CASE`
+  that gives a text in one row and a number in another: `DELETE FROM t WHERE n IN (CASE g WHEN 1 THEN name WHEN 2 THEN f END, 5)` with the name `'x'`.
+  Also in 0.1.5. Way round: compare each column by itself, `(g = 1 AND n = name) OR (g = 2 AND n = f)`; then both refuse the `'x'`.
+- **Without strict mode, a text looked for in a list of dates and other values can find other rows:** `'7.0' IN (IF(g = 1, DATE'2024-05-06', e), d)`, with `e` an
+  `ENUM` and `d` a `DATE`, finds no row where MySQL finds one. Also in 0.1.5. Way round: compare each column with a value of its own kind, joined with `OR`.
+- **A prepared `LEAST(d, ?)` on a date, given the empty text, is NULL without strict mode;** MySQL gives the date, and an `UPDATE` stores it. Also in 0.1.5. Way
+  round: `IF(? = '', d, LEAST(d, ?))`, or write the value into the statement.
+- **A prepared statement keeps the database it was prepared in as its `DATABASE()`, also when that database has been dropped since.** MySQL gives NULL then. So
+  `UPDATE other.t SET v = DATABASE()` stores the old name. Also in 0.1.5. Way round: prepare it again after the `DROP DATABASE`.
+- **`REPLACE` is refused (1451) for a row that is its own parent** (`up` refers to `id` in the same table, and the row holds its own id). MySQL takes it. Nothing is
+  changed. Also in 0.1.5. Way round: `INSERT ... ON DUPLICATE KEY UPDATE`.
+- **A new row that is its own parent is refused (1452) if the table names the unique key of the child column before that of the parent column:**
+  `UNIQUE KEY (b), UNIQUE KEY (a), FOREIGN KEY (b) REFERENCES t (a)`. MySQL takes it. In such a table nadb also deletes or renumbers a row that is its own
+  parent, where MySQL refuses (1451); no child is left without a parent. Also in 0.1.5. Way round: name the key of the parent column, `a`, first.
+- **An `ALTER TABLE` that makes MySQL write the whole table again does not check the foreign keys of rows that are there already,** such as `MODIFY x BIGINT` on an
+  `INT`, or `ALGORITHM=COPY`. If rows without a parent were loaded with `foreign_key_checks=0`, MySQL refuses the change (1452), nadb makes it. The rows stay as they were. Also in 0.1.5. To find them:
+  `SELECT c.n FROM c LEFT JOIN p ON p.n = c.n WHERE c.n IS NOT NULL AND p.n IS NULL`.
+- **A subquery that compares a date with `IFNULL(date, number)` can be refused (1525), also without strict mode:**
+  `(SELECT COUNT(*) FROM b WHERE b.m = IFNULL(a.d, 0.50))`. MySQL answers, and a `DELETE` with it runs there. Nothing is changed. Also in 0.1.5. Way round: give
+  `IFNULL` a date as its second value.
+- **Some refused statements have another error number than in MySQL.** A table in a database that does not exist: 1146, MySQL 1049. `GREATEST` of a JSON value and a
+  date in the `WHERE` of a write: 1292, MySQL 3156. `ALTER TABLE ... MODIFY c DOUBLE` over a text that is no number: 1265, MySQL 1366. Nothing is changed
+  in either. Also in 0.1.5. A program that looks for 1049 should look for 1146 too.
 
 ## Limits
 
@@ -211,6 +246,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   for one of 16 places when that many long reads run.
 - **Of several indexes nadb can still take the worse one.** It keeps no statistics. Since 0.1.4 it estimates from the index in memory how much each would
   read; the estimate is rough and leaves out what the transaction itself has written. `EXPLAIN` shows which one it takes, `FORCE INDEX` names another.
+  If the estimate is low, an [OR over a covering index](08-sql-and-restore.md#or-by-keys) that needs primary key order may exceed the 16 MiB budget. The reader then tries again with primary keys. EXPLAIN warns when it may do this.
 - **A read of a range also loads and copies the row after its end,** which may be the first of another table. If that is a value of many MB, a short
   read beside it is slow, and is not answered before its turn (see below). Found in the code and in a load of our own, not repaired.
 - **Damage to the last write, together with a power cut, is not seen.** A node that finds its log
@@ -280,6 +316,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Make no FULLTEXT index while nodes of 0.1.5 and 0.1.6 run together.** While a node of 0.1.5 leads, `ALTER TABLE ... ADD FULLTEXT INDEX` is taken, also through a node of 0.1.6, and makes
   an ordinary index without a word; `MATCH` then says 1191. What to do with such an index: `ALTER TABLE t DROP INDEX f, ADD FULLTEXT f(body)` once all nodes are on 0.1.6 ([docs/19](19-fulltext.md)).
   While a node of 0.1.6 leads it is refused, and the error names the node that is waited for.
+- **While a node of 0.1.5 leads, prepared SELECTs of programs with the C client library fail as in 0.1.5 alone** (2014, or an error 0), through a node of 0.1.6 too: the
+  leader answers the prepare. It ends when a node of 0.1.6 leads. Until then send statements as text.
 - **Before you put a node back from 0.1.6 to an older version, drop all FULLTEXT indexes.** A node that cannot read them ends as soon as it should lead.
 - `nadb hand-over` works once **all** nodes, the witness too, run 0.1.6. During the upgrade it is refused and the lead goes over by an election.
 - Create a database before naming it at login or in `USE`. A missing name
@@ -328,7 +366,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Drop all triggers before you put a node back from 0.1.6 to an older version.** Those cannot run them, so with a trigger in the database such a
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
-## Fixed since 0.1.5, not released yet
+## Fixed in 0.1.6
 
 - **Some joins and subqueries over large tables took minutes, or never ended.** The answers were right. Five kinds are repaired:
   an `OR` whose arms all hold the same join condition (it joined every row with every row); a join of several tables of which one is too large
@@ -337,6 +375,14 @@ know of no program that sends one, other databases differ more, and to match MyS
   and `<>` or `<` beside the `=` that ties an `EXISTS` to the row outside. TPC-H 2, 9, 17, 19, 20, 21 and 22 are of these kinds. How it is
   decided is in [doc 08](08-sql-and-restore.md#joins-and-grouping). Still slow: a tie by anything but whole numbers or texts of one collation, a
   subquery with several tables and no index, and such an `OR` if it holds a `LIKE` or a comparison that could raise a warning (a text with a number). In older versions write the join condition once, before the `OR`.
+- **Java: MySQL Connector/J 9.5 with `useServerPrepStmts=true` saw no rows,** without an error: every prepared SELECT looked empty. It reads them only from a
+  server with `CLIENT_DEPRECATE_EOF`, which nadb has now. With `useCursorFetch=true` it also needs cursors: nadb
+  has them too ([doc 10](10-mysql-protocol.md#parameters)). Connector/J 8 and the default of 9.5 (`useServerPrepStmts=false`) read the rows before. Found in the code after 0.1.5; 0.1.4 and 0.1.5 do not offer `CLIENT_DEPRECATE_EOF` either.
+- **Programs of the C client library could fail with prepared SELECTs: 2014, "Commands out of sync", or an error 0 without a text.** The answer to a prepare
+  always said 0 columns. A program that asks for their number (`mysql_stmt_field_count`, `mysql_stmt_result_metadata`) then fetched no rows, and its next
+  command found them in the way. sysbench does this with its default settings. Nothing wrong was stored. Versions up to 0.1.5 have it, 0.1.4 and 0.1.5 were
+  tried; 0.1.6 repairs it. Until then send statements as text (sysbench: `--db-ps-mode=disable`). mysql2 was not affected. The prepare
+  now names the columns as MySQL 9.7.4 does, and refuses a query with an unknown column. It costs more: see [doc 10](10-mysql-protocol.md#parameters).
 - **`ORDER BY` could be wrong, and with `LIMIT` the wrong row came, in a transaction that had read before.** It took three things: the transaction (at
   REPEATABLE READ) had read; then another one gave up a value of a `UNIQUE` key; then this one wrote that value into another row. It sees both rows
   ([doc 10](10-mysql-protocol.md)), and `WHERE u = 7 ORDER BY id` could give them as 2, 1, or with `LIMIT 1` give row 2. nadb took the order of the key for
@@ -362,7 +408,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **The peer queue reserved space for SQL jobs it never carried.** Smaller slots save about 48 MiB per node on a 64-bit build.
   Peer writers also share the log buffer for small single-entry messages ([doc 02](02-write-path.md)).
 - **MySQL clients could not send a file with [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).** Both client and server must enable it. Start the node with `--local-infile` or use SET GLOBAL until restart. The file goes through one transaction. A failed import now reports the loss of an open transaction and waits for the end of the upload before answering. KILL QUERY cancels the import. Unfinished rows now count towards the memory shared by open transactions.
-- **A text that is no number gave other errors than MySQL 9.7.4.** For a DOUBLE or FLOAT it is 1366 now, not 1265. A text for a whole number that begins with a line end is refused (1366), or 0 under IGNORE, if it stands in the statement. As the parameter of a prepared statement it is the number, as in MySQL. A whole number too big with more after it gives 1264, and a vertical tab counts as space.
+- **A text that is no number gave other errors than MySQL 9.7.4.** For a DOUBLE or FLOAT it is 1366 now, not 1265, but `ALTER TABLE ... MODIFY` to one of them still gives 1265. A text for a whole number that begins with a line end is refused (1366), or 0 under IGNORE, if it stands in the statement. As the parameter of a prepared statement it is the number, as in MySQL. A whole number too big with more after it gives 1264, and a vertical tab counts as space.
 - **A short SELECT woke three threads, and more if its rows were streamed.** It went from its connection to the main loop, to a query thread and back,
   and a column with an ENUM or an `IN` list added about two waits. With other programs on the same CPUs each of them waited for its turn to run.
   On a MySQL port of the Peacekeeper the connection runs it itself now, within the bounds of a try; in a transaction only the loop is asked first.

@@ -956,6 +956,9 @@ impl Guarded<'_> {
 }
 
 impl Reader for Guarded<'_> {
+    fn index_only(&self, table: u32) -> bool {
+        self.of(&table.to_be_bytes()).is_none() && self.rd.index_only(table)
+    }
     fn recorded(&self) -> bool {
         self.rd.recorded()
     }

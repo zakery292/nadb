@@ -38,6 +38,9 @@ pub mod explain;
 mod arms;
 mod order;
 mod search;
+mod cover;
+#[cfg(test)]
+mod cover_tests;
 pub mod light;
 pub mod stream;
 pub mod console;
@@ -325,6 +328,8 @@ pub(crate) struct Source {
     /// The columns the statement reads, when known: the rest of a row is
     /// not decoded (and reads as NULL).
     need: Option<Vec<bool>>,
+    /// A single, non-locking SELECT with all required columns known.
+    cover: Option<cover::Order>,
     /// It is under row policies: what they ask of its columns.
     policy: Option<Vec<Expr>>,
 }
@@ -495,7 +500,7 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
         }
         let hints = hinted(t, &def)?;
         let real = def.clone();
-        out.push(Source { def, hints, binding, using: Vec::new(), db, short: t.name.clone(), left, on, groups: Vec::new(), outer: left, narrow: Vec::new(), need: None, policy: None });
+        out.push(Source { def, hints, binding, using: Vec::new(), db, short: t.name.clone(), left, on, groups: Vec::new(), outer: left, narrow: Vec::new(), need: None, cover: None, policy: None });
         let src = out.last_mut().unwrap();
         policy::narrow(src, policy::Use::Read, cat, s)?;
         // (One under policies has them from `narrow`.)
@@ -2563,7 +2568,7 @@ pub(crate) fn for_values<'a>(e: &'a Expr, kind: &Kind, s: &Session) -> Result<st
 
 fn one_source(t: &Arc<TableDef>) -> Sources {
     let (db, short) = t.name.split_once('.').unwrap_or(("", &t.name));
-    let src = Source { def: t.clone(), hints: unrestricted(t), binding: short.to_ascii_lowercase(), db: db.into(), short: short.into(), left: false, on: None, groups: Vec::new(), outer: false, narrow: Vec::new(), using: Vec::new(), need: None, policy: None };
+    let src = Source { def: t.clone(), hints: unrestricted(t), binding: short.to_ascii_lowercase(), db: db.into(), short: short.into(), left: false, on: None, groups: Vec::new(), outer: false, narrow: Vec::new(), using: Vec::new(), need: None, cover: None, policy: None };
     Sources { list: vec![src], found: Vec::new().into(), calm: false.into() }
 }
 
@@ -4956,7 +4961,11 @@ fn plan_for_cost(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bou
 /// reading the rows as they lie costs less: each entry leads to a row
 /// elsewhere, some four times the work of a row read in passing.
 fn plan_worth(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
-    plan_for_cost(src, si, conds, sources, bound, rd, ctx).filter(|p| src.hints[0].force || !too_wide(&src.def, p, rd))
+    plan_for_cost(src, si, conds, sources, bound, rd, ctx).filter(|p| worth_range(src, p, conds, sources, rd))
+}
+
+fn worth_range(src: &Source, p: &Plan, conds: &[Expr], sources: &Sources, rd: &dyn Reader) -> bool {
+    src.hints[0].force || !too_wide(&src.def, p, rd) || cover::worth(src, p, conds, sources, rd)
 }
 
 /// An index of fewer bytes is read either way in no time (some 20,000
@@ -5303,6 +5312,7 @@ enum TestOp {
     /// Which of less, equal, greater pass.
     Cmp([bool; 3], Value),
     Between(Value, Value, bool),
+    Intervals(Vec<(i128, i128)>),
     In(Vec<Value>, bool),
     Null(bool),
 }
@@ -5386,9 +5396,27 @@ impl Test {
         }
         let mut whole = None; // the value, once a comparison needs it
         let mut cmp = |to: &Value| -> Result<Option<O>, String> {
+            // BETWEEN, short lists and mixed signedness use the same
+            // integer order as eval::compare, without materialising the cell.
+            match (cell, to) {
+                (Raw::Int(x), Value::Int(y)) => return Ok(Some(x.cmp(y))),
+                (Raw::UInt(x), Value::UInt(y)) => return Ok(Some(x.cmp(y))),
+                (Raw::Int(x), Value::UInt(y)) => return Ok(Some(i128::from(x).cmp(&i128::from(*y)))),
+                (Raw::UInt(x), Value::Int(y)) => return Ok(Some(i128::from(x).cmp(&i128::from(*y)))),
+                // A binary column compares the original bytes, including
+                // trailing spaces. Text columns keep their own collation.
+                (Raw::Bytes(x), Value::Bytes(y)) => return Ok(Some(x.cmp(y))),
+                (Raw::Bytes(x), Value::Text(y)) if self.mode == Some(TextMode::Exact { pad: false }) => {
+                    return Ok(Some(x.cmp(y.as_bytes())));
+                }
+                _ => {}
+            }
             if let (Raw::Text(a), Value::Text(b)) = (cell, to) {
-                // (A text or bytes: never a time with a mark, zone.rs.)
-                let clock = if self.mode.is_none() { crate::zone::clock_text(a) } else { None };
+                if let Some(mode) = self.mode {
+                    return Ok(Some(mode.compare(std::str::from_utf8(a).map_err(|_| "corrupt row")?, b)));
+                }
+                // A temporal value can carry a mark, zone.rs.
+                let clock = crate::zone::clock_text(a);
                 let a = clock.as_deref().unwrap_or(a);
                 if a.is_ascii() && b.is_ascii() {
                     return Ok(Some(compare_ascii(a, b.as_bytes(), self.mode)));
@@ -5406,6 +5434,15 @@ impl Test {
                 _ => return Err("corrupt full-text column".into()),
             },
             TestOp::Null(want) => !want,
+            TestOp::Intervals(ranges) => {
+                let x = match cell {
+                    Raw::Int(i) => i128::from(i),
+                    Raw::UInt(i) => i128::from(i),
+                    _ => return Err("corrupt integer column".into()),
+                };
+                let at = ranges.partition_point(|&(_, hi)| hi < x);
+                ranges.get(at).is_some_and(|&(lo, _)| lo <= x)
+            }
             TestOp::Cmp(pass, v) => match cmp(v)? {
                 Some(o) => pass[(o as i8 + 1) as usize],
                 None => false,
@@ -5542,6 +5579,7 @@ fn compare_ascii(a: &[u8], b: &[u8], mode: Option<TextMode>) -> std::cmp::Orderi
 /// What a scan does with each stored row before giving it out.
 #[derive(Default)]
 struct Pick {
+    cover: bool,
     need: Option<Vec<bool>>,
     /// zone::unmark; empty but in a named zone.
     seconds: Vec<(usize, usize)>,
@@ -5571,10 +5609,21 @@ impl Pick {
     /// (they are ANDed in order, so none after an unsimple one: that one may
     /// be an error the row must still raise).
     fn new<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &Sources, ctx: &mut Ctx) -> (Pick, usize) {
-        let mut tests: Vec<Test> = conds.map_while(|c| Test::new(c, si, sources, ctx)).collect();
+        let mut tests = Vec::new();
+        for c in conds {
+            if let Some(test) = Test::new(c, si, sources, ctx) {
+                tests.push(test);
+            } else {
+                // Don't move any later condition ahead of the original OR.
+                if sources[si].cover.is_some() {
+                    tests.extend(cover::intervals(c, sources));
+                }
+                break;
+            }
+        }
         let n = tests.len();
         tests.sort_by_key(|t| t.col);
-        (Pick { need: sources[si].need.clone(), tests, most: None, spare: std::sync::Mutex::new(Vec::new()), seconds: crate::zone::seconds_in(&sources[si].def) }, n)
+        (Pick { cover: sources[si].cover.is_some(), need: sources[si].need.clone(), tests, most: None, spare: std::sync::Mutex::new(Vec::new()), seconds: crate::zone::seconds_in(&sources[si].def) }, n)
     }
 
     /// `work` with the row to read into. What it is shown to may take it, to
@@ -5590,6 +5639,7 @@ impl Pick {
     }
 
     /// Into the row that another was read into (or an empty one).
+    #[inline(always)]
     fn decode_into(&self, b: &[u8], ncols: usize, row: &mut Vec<Value>) -> Result<(), String> {
         crate::value::row_decode_into(b, ncols, self.need.as_deref(), row)?;
         crate::zone::unmark(&self.seconds, row);
@@ -5823,6 +5873,14 @@ fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], p
 }
 
 fn visit_into(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], pick: &Pick, rd: &dyn Reader, ahead: &mut usize, row: &mut Vec<Value>, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<bool, String> {
+    if let Some(i) = index.filter(|&i| cover::picked(t, i, pick)) {
+        for (k, v) in page {
+            if !cover::give(t, i, pick, rd, k, v, row, f)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
     let ncols = t.columns.len();
     let mut show = |key: &[u8], pk: &[u8], bytes: &[u8]| {
         if !pick.passes(bytes)? {
@@ -5886,6 +5944,9 @@ fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f:
     };
     if let Some(i) = index.filter(|&i| t.indexes[i].fulltext) {
         return search::read(t, i, &ranges, pick, rd, f);
+    }
+    if let Some(i) = index.filter(|&i| cover::picked(t, i, pick)) {
+        return cover::scan(t, i, pick, &ranges, rd, f);
     }
     let mut ahead = 0;
     let by = RowsBy::new(t, pick.need.as_deref(), rd);
@@ -7568,6 +7629,36 @@ pub fn select_limited(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     }
 }
 
+/// What its columns are called, without looking at a table. None: that
+/// depends on one (`*`).
+pub fn titles(sel: &Select) -> Option<Vec<String>> {
+    sel.items.iter().map(|i| matches!(i, SelItem::Expr(..)).then(|| crate::views::title(i))).collect()
+}
+
+/// The columns of a statement's answer, as the tables are now: a run that
+/// finds no row, waits for nothing and changes nothing. `cat` has the
+/// connection's temporary tables. Rights and policies are not looked at.
+pub fn shape(st: &Stmt, cat: &Catalog, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    ctx.more.shape = true;
+    match st {
+        // (Without a table its one row says of what kind a computed value is.)
+        Stmt::Select(sel) if sel.from.is_some() && sel.union.is_empty() && sel.limit != Some(0) => select(&Select { limit: Some(0), ..sel.clone() }, cat, &Nothing, ctx, s),
+        Stmt::Select(sel) => select(sel, cat, &Nothing, ctx, s),
+        Stmt::Show(sh) => show_with_context(sh, cat, &Nothing, s, ctx),
+        _ => Err("it answers no rows".into()),
+    }
+}
+
+struct Nothing;
+impl Reader for Nothing {
+    fn get(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        Vec::new()
+    }
+}
+
 pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     select_to(sel, cat, rd, ctx, s, None)
 }
@@ -8039,6 +8130,9 @@ fn derived_key(k: &[u8]) -> bool {
 }
 
 impl Reader for Derived<'_> {
+    fn index_only(&self, table: u32) -> bool {
+        !derived_key(&table.to_be_bytes()) && self.base.index_only(table)
+    }
     fn recorded(&self) -> bool {
         self.base.recorded()
     }
@@ -8184,6 +8278,9 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         ctx.modes = saved;
         drop(alone);
         let mut rs = rs?;
+        if ctx.more.shape {
+            rs.rows.truncate(1);
+        }
         if names.as_ref().is_some_and(|n| n.len() != rs.columns.len()) {
             return Err("In definition of view, derived table or common table expression, SELECT list and column names list have different column counts".into());
         }
@@ -8366,7 +8463,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
     }
     let mut last = 0;
     let mut round = 0;
-    while last < rows.len() {
+    while last < rows.len() && !(ctx.more.shape && round > 0) {
         round += 1;
         if round > s.rare.depth.unwrap_or(1000) {
             return Err(format!("Recursive query aborted after {} iterations. Try increasing @@cte_max_recursion_depth to a larger value.", round));
@@ -8682,7 +8779,7 @@ fn select_top_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     };
     let names_info = sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).any(|t| crate::infoschema::is_info_schema(t.db.as_deref().unwrap_or(&s.database)));
     if names_info {
-        let is = crate::infoschema::build(cat, rd, s.access.as_deref());
+        let is = if ctx.more.shape { crate::infoschema::empty(cat, rd) } else { crate::infoschema::build(cat, rd, s.access.as_deref()) };
         return select_from(sel, &is.cat, &is, ctx, s);
     }
     select_from_to(sel, cat, rd, ctx, s, sink)
@@ -8903,6 +9000,12 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         // (A subquery may read any column of the outer row.)
         for (src, n) in sources.list.iter_mut().zip(need) {
             src.need = Some(n);
+        }
+        if let [src] = &sources[..] {
+            if sel.lock.is_none() && src.policy.is_none() && !src.def.indexes.is_empty()
+                && !rd.takes() && !rd.recorded() && rd.index_only(src.def.id) {
+                sources.list[0].cover = Some(cover::order(sel, &exprs, &sources));
+            }
         }
     }
     let expressions = select_exprs(sel);
@@ -13967,6 +14070,24 @@ mod tests {
     /// Conditions tested on the stored row against `eval` of the same
     /// condition (`(c) IS TRUE` is not simple, so it is evaluated), for
     /// every kind of column and value, NULLs and collations included.
+    #[test]
+    fn the_shape_of_a_query_waits_for_nothing_and_ends_at_once() {
+        let of = |q: &str| {
+            let mut ctx = Ctx::new(0, 1);
+            shape(&crate::parse_script(q).unwrap().remove(0).stmt, &Catalog::default(), &mut ctx, &Session::default())
+        };
+        // (SLEEP and BENCHMARK are refused where nothing may wait.)
+        for (q, n) in [("SELECT SLEEP(1000), BENCHMARK(1e15, MD5('a'))", 2), ("WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i + 1 FROM n) SELECT i, i + 1, 'a' FROM n", 3), ("SELECT COUNT(*) FROM (SELECT 1 a UNION SELECT 2) x JOIN (SELECT 1 b UNION SELECT 2) y", 1)] {
+            let r = of(q).unwrap_or_else(|e| panic!("{}: {}", q, e));
+            assert_eq!(r.columns.len(), n, "{}", q);
+        }
+        assert!(of("SELECT nope").unwrap_err().contains("nope"));
+        let Stmt::Select(sel) = crate::parse_script("SELECT a, b AS c, 1 + 2 FROM t").unwrap().remove(0).stmt else { panic!() };
+        assert_eq!(titles(&sel).unwrap(), ["a", "c", "1 + 2"]);
+        let Stmt::Select(sel) = crate::parse_script("SELECT a, t.* FROM t").unwrap().remove(0).stmt else { panic!() };
+        assert_eq!(titles(&sel), None);
+    }
+
     #[test]
     fn tests_on_stored_rows_decide_as_eval_does() {
         let db = Mem::default();

@@ -207,7 +207,7 @@ mod tests {
         let cat = Catalog::default();
         let opts = SqlOpts::default();
         let mark = Stmt::Rules(nadb_sql::rules::Step { term: 2, before: Some(1), clean: Vec::new() });
-        assert!(on_a_thread(&mark, &cat, &opts, &opts.session("main")));
+        assert!(on_a_thread(&mark, &cat, &opts, &opts.session("main"), &Default::default()));
         assert!(!searches_beside(&mark, &opts, Some(&cat), "main"));
     }
 }

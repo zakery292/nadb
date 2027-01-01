@@ -2767,9 +2767,9 @@
  },
  "prepare-looks-up-no-names": {
   "claim": "differs",
-  "nadb_built_from": "80287003",
+  "nadb_built_from": "e4a454f8",
   "mysql_version": "9.7.4",
-  "made": "2027-01-01T04:18Z",
+  "made": "2027-01-01T13:17Z",
   "steps": [
    [
     "A",
@@ -2783,16 +2783,29 @@
     "A",
     "prepare q",
     "SELECT nope"
+   ],
+   [
+    "A",
+    "CREATE TABLE t (id INT PRIMARY KEY)"
+   ],
+   [
+    "A",
+    "prepare r",
+    "UPDATE t SET nope = 1"
    ]
   ],
   "nadb": [
    "ERROR 1146: Table 'nadb_receipt.nowhere' doesn't exist",
    "ERROR 1243: Unknown prepared statement handler (p) given to EXECUTE",
+   "ERROR 1054: Unknown column 'nope' in 'field list'",
+   "ok",
    "ok"
   ],
   "mysql": [
    "ERROR 1146: Table 'nadb_receipt.nowhere' doesn't exist",
    "ERROR 1243: Unknown prepared statement handler (p) given to EXECUTE",
+   "ERROR 1054: Unknown column 'nope' in 'field list'",
+   "ok",
    "ERROR 1054: Unknown column 'nope' in 'field list'"
   ]
  },

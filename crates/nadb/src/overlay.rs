@@ -184,6 +184,18 @@ impl Reader for OverlayReader<'_> {
         }
     }
 
+    fn unwritten(&self, start: &[u8], end: Option<&[u8]>, since: u64) -> bool {
+        use std::ops::Bound::{Excluded, Included};
+        let waits = |i: &u64| *i > since;
+        // (A large entry's keys are not in `top`.)
+        self.overlay.open()
+            && !match end {
+                None => self.overlay.top.get(start).is_some_and(waits),
+                Some(end) => start < end && self.overlay.top.range::<[u8], _>((Included(start), Excluded(end))).any(|(_, i)| waits(i)),
+            }
+            && self.base.unwritten(start, end, since)
+    }
+
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         if self.overlay.top.is_empty() || start >= end {
             return self.base.scan(start, end, limit);

@@ -45,7 +45,7 @@ impl Delivery {
             let kind = col.get("type").and_then(J::str).ok_or(BAD)?;
             self.column(c, &mut p, name, table, kind, col.get("flags").ok_or(BAD)?.u64() as u16);
         }
-        c.io.queue(&c.eof_packet(false));
+        if !c.no_eof { c.io.queue(&c.end_packet(false)); }
         Ok(())
     }
 
@@ -87,7 +87,7 @@ impl Delivery {
                 }
                 c.hear_json(&j);
                 if let Some(n) = j.get("said_id") { c.last_insert_id = n.u64(); }
-                c.io.queue(&c.eof_packet(self.more));
+                c.io.queue(&c.end_packet(self.more));
                 return Ok(Some(true));
             }
             b'X' => {
@@ -112,6 +112,20 @@ impl Delivery {
         let start = Instant::now();
         self.progress.pending(self.delivery);
         let result = (|| {
+            if let Some(held) = &mut c.io.held {
+                // (Nobody waits for the client: its rows are kept for a cursor.)
+                if let Some(input) = input {
+                    input.control.release(ready)?;
+                }
+                // (From another node the rest is read all the same: to cut that
+                // link would end the transaction there. `held` keeps the reason.)
+                match held.add(&c.io.out) {
+                    Err(e) if input.is_some() => return Err(e),
+                    _ => {}
+                }
+                self.progress.wrote(self.delivery + start.elapsed(), c.io.out.len());
+                return Ok(());
+            }
             while sent < c.io.out.len() {
                 if !self.progress.allowed(self.delivery + start.elapsed(), true) { return Err(STALL); }
                 if let Some(input) = input {
@@ -165,12 +179,12 @@ impl Delivery {
                 let kind = crate::server::result_type(col).ok_or(BAD)?;
                 self.column(c, &mut p, &col.name, nadb_sql::fullname::shown(&col.table), &kind, flags);
             }
-            c.io.queue(&c.eof_packet(false));
+            if !c.no_eof { c.io.queue(&c.end_packet(false)); }
             if let Some(rows) = &result.rows { self.data(&mut c.io, &rows.bytes, p)?; }
             if result.count != self.rows { return Err(BAD); }
             c.hear(result.warned.clone());
             if let Some(n) = result.last_id { c.last_insert_id = n; }
-            c.io.queue(&c.eof_packet(self.more));
+            c.io.queue(&c.end_packet(self.more));
             self.send(c, Some(input))?;
             (c.row_count, c.rows_found) = (-1, self.rows);
             Ok(true)

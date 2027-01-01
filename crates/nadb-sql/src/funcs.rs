@@ -33,9 +33,16 @@ pub struct Extra {
     /// sql_mode without ERROR_FOR_DIVISION_BY_ZERO: 1/0 is NULL and says
     /// nothing (P309).
     pub quiet_division: bool,
+    /// Only the columns are asked for, at a prepare: nothing waits, and what
+    /// the statement works out on the way ends with its first row.
+    pub shape: bool,
     /// Which statement this is (`next_serial`), for what `eval` remembers;
     /// 0: none, nothing is remembered.
     pub serial: u64,
+    /// The caller knows that no ALTER copies a table now, and looks again
+    /// before it takes what this statement writes: `exec::execute` need not
+    /// read the store for it.
+    pub no_copies: bool,
     pub(crate) search: Option<Arc<crate::fulltext::Search>>,
     kept: Arc<Mutex<Kept>>,
 }
@@ -733,6 +740,7 @@ pub fn func(name: &str, a: &[Value], ctx: &mut Ctx) -> Option<Result<Value, Stri
                 _ => ["%Y-%m-%d %H.%i.%s", "%Y-%m-%d %H.%i.%s", "%Y-%m-%d %H:%i:%s", "%Y-%m-%d %H:%i:%s", "%Y%m%d%H%i%s"][i],
             }.to_string())
         })),
+        "sleep" if ctx.more.shape => Value::Int(0),
         "sleep" => {
             let Some(pause) = &ctx.more.pause else { return Some(Err(NOT_HERE.replace("{}", "SLEEP()"))) };
             if let Err(e) = ctx.more.go_on() {

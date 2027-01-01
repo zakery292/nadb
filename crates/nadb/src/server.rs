@@ -10,6 +10,7 @@
 //! Every queue is bounded, so a slow or dead peer cannot grow memory.
 
 mod catchup;
+mod decisions;
 mod catalog;
 mod large;
 mod heartbeat;
@@ -402,8 +403,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut web = crate::factor::Gate::default();
     let mut pending: BTreeMap<u64, crate::answer::Reply> = BTreeMap::new();
     let mut next_req: u64 = 1;
-    #[allow(clippy::type_complexity)]
-    let mut sql_queue: std::collections::VecDeque<(String, String, Stmt, Option<(u64, exec::Prepared)>, crate::answer::Reply, SqlOpts)> = std::collections::VecDeque::new();
+    let mut sql_queue = decisions::Queue::new();
     // Open transactions on this Peacekeeper (doc 10): their writes and the
     // shared state their writes read, checked again at COMMIT.
     let mut txs: HashMap<u64, Tx> = HashMap::new();
@@ -489,7 +489,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut catalog: Option<Catalog> = None;
     let mut install: Option<Install> = None;
     // A round to a majority for reads without a lease: when it began.
-    let mut read_round: Option<(u64, u64, u64)> = None;
+    let mut read_round = decisions::Round::default();
     // When statements last had to wait for this node itself (a large entry
     // to publish, a flush to catch up with): `proof_late`.
     let (mut shut, mut was_shut) = (0u64, false);
@@ -1374,21 +1374,11 @@ pub fn serve(opts: ServeOpts) -> ! {
             for r in searching.drain(..).chain(sql_running.take()) {
                 let _ = r.reply.send(not_leader_json(&node, &client_addr)); // never proposed: safe to retry
             }
-            while let Some((_, _, _, _, reply, _)) = sql_queue.pop_front() {
-                let _ = reply.send(not_leader_json(&node, &client_addr));
-            }
+            decisions::refuse_sql(&node, &client_addr, &mut sql_queue);
             for w in waiting.drain(..) {
                 let _ = w.reply.send(not_leader_json(&node, &client_addr));
             }
-            // Answers and console reads held for proof of leadership: there
-            // is none now. Nothing of theirs was proposed: safe to retry on
-            // the new Peacekeeper (the section below runs only on this one).
-            for p in proving.drain(..) {
-                let _ = p.reply.send(not_leader_json(&node, &client_addr));
-            }
-            for h in console_held.drain(..) {
-                let _ = h.reply.send(not_leader_json(&node, &client_addr));
-            }
+            decisions::lost(&node, &client_addr, &mut proving, &mut console_held);
             // Open transactions lived on this node's turn as Peacekeeper.
             txs.clear();
             ai_reserved.clear();
@@ -1486,7 +1476,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             // Leave reads queued and the write gate closed until the
             // catalog of the applied state is ready, including its rights.
-            let applied = store.applied() >= acked && !overlay.touches_catalog()
+            let applied = decisions::caught_up(store.applied(), acked, &overlay)
                 && loader.required(&mut catalog, &mut accounts_changed, &store, terms.last).unwrap_or_else(|e| die(&format!("catalog: {}", e)));
             if applied {
                 publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
@@ -1519,121 +1509,30 @@ pub fn serve(opts: ServeOpts) -> ! {
             // that waits too long is given up, never answered from here.
             // A change of role or term ends every round and confirmation.
             let leading = (node.role() == Role::Leader).then(|| node.term());
-            if read_round.is_some_and(|(_, term, _)| Some(term) != leading) {
-                read_round = None;
-            }
-            for q in sql_queue.iter_mut() {
-                if q.5.confirmed.is_some_and(|(term, _)| Some(term) != leading) {
-                    q.5.confirmed = None;
-                }
-            }
-            if let Some((began, term, _)) = read_round {
-                if node.confirmed(began) {
+            read_round.finish(leading, &mut sql_queue, &mut console_held, &mut proving, |began, term| {
+                node.confirmed(began).then(|| {
                     keep.streams.confirmed(term, start.saturating_add(began));
-                    // (Any commit known now is committed: reading at least it
-                    // is reading all that was confirmed before the round.)
-                    let c = node.commit_index();
-                    for q in sql_queue.iter_mut().filter(|q| is_read(&q.2) && q.5.turn.is_some_and(|t| t <= began)) {
-                        q.5.confirmed = Some((term, c));
-                    }
-                    for h in console_held.iter_mut().filter(|h| h.came <= began) {
-                        h.confirmed = Some((term, c));
-                    }
-                    for p in proving.iter_mut().filter(|p| p.came <= began) {
-                        p.confirmed = Some(term);
-                    }
-                    read_round = None;
-                }
-            }
+                    node.commit_index()
+                })
+            });
             let limit = read_round_limit(opts.election_ms);
-            // Answers held for proof: out once a round from after them is
-            // confirmed, or a lease holds now; refused when this node stops
-            // leading or no majority answers in time.
-            if !proving.is_empty() {
-                let lease = leading.is_some() && !matches!(node.read_proof(now()), nadb_core::ReadProof::Round);
-                let t = now();
-                proving.retain_mut(|p| {
-                    if p.confirmed.is_some_and(|term| Some(term) != leading) {
-                        p.confirmed = None;
-                    }
-                    if leading != Some(p.term) {
-                        let _ = p.reply.send(not_leader_json(&node, &client_addr));
-                    } else if lease || p.confirmed == Some(p.term) {
-                        let _ = p.reply.send(std::mem::take(&mut p.text));
-                    } else if proof_late(p.came, shut, t, limit) {
-                        READS_ROUND_FAILED.fetch_add(1, Ordering::Relaxed);
-                        let _ = p.reply.send(round_failed(&node, limit, "the statement was not answered"));
-                    } else {
-                        return true;
-                    }
-                    false
-                });
-            }
-            // Console reads: answered once confirmed and applied that far
-            // (any state from that commit on is the present of some moment
-            // of the read), refused when this node stops leading.
-            let mut i = 0;
-            while i < console_held.len() {
-                let h = &mut console_held[i];
-                if h.confirmed.is_some_and(|(term, _)| Some(term) != leading) {
-                    h.confirmed = None;
-                }
-                let ready = h.confirmed.is_some_and(|(_, c)| store.applied() >= c);
-                if leading.is_none() || ready || proof_late(h.came, shut, now(), limit) {
-                    let h = console_held.swap_remove(i);
-                    if leading.is_none() {
-                        let _ = h.reply.send(not_leader_json(&node, &client_addr));
-                    } else if ready {
-                        released.push_back(Ev::Client { line: h.line, reply: h.reply, who: h.who, current: false });
-                    } else {
-                        READS_ROUND_FAILED.fetch_add(1, Ordering::Relaxed);
-                        let _ = h.reply.send(round_failed(&node, limit, "the read was not answered"));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
+            decisions::Gate { node: &node, client_addr: &client_addr, shut, limit }
+                .release(&mut proving, &mut console_held, &mut released, store.applied(), now);
             if (keep.streams.requested() || console_held.iter().any(|h| h.confirmed.is_none()) || proving.iter().any(|p| p.confirmed.is_none())) && leading.is_some() {
                 let t = now();
-                if read_round.is_none_or(|(b, _, _)| t >= b + opts.election_ms * 1000 / 5) {
-                    read_round = Some((t, node.term(), 0));
-                    READS_ROUND.fetch_add(1, Ordering::Relaxed);
+                if read_round.ask(t, node.term(), opts.election_ms) {
                     outs.extend(node.round(t));
                 }
             }
-            let mut i = 0;
-            while i < sql_queue.len() {
-                let q = &sql_queue[i];
-                if q.5.console.is_some() && q.5.stop.load(Ordering::Relaxed) {
-                    let (_, _, _, _, reply, _) = sql_queue.remove(i).unwrap();
-                    let _ = reply.send(stopped_json());
-                } else if is_read(&q.2) && q.5.confirmed.is_none() && proof_late(q.5.came, shut, now(), limit) {
-                    let (_, _, _, _, reply, _) = sql_queue.remove(i).unwrap();
-                    READS_ROUND_FAILED.fetch_add(1, Ordering::Relaxed);
-                    let _ = reply.send(round_failed(&node, limit, "the read was not answered"));
-                } else {
-                    i += 1;
-                }
-            }
+            decisions::Gate { node: &node, client_addr: &client_addr, shut, limit }.expire(&mut sql_queue, now);
             while applied {
                 let proof = node.read_proof(now());
-                let unproven = |o: &SqlOpts| o.confirmed.is_none() && proof == nadb_core::ReadProof::Round;
-                let mut before: HashSet<u64> = sql_running.iter().chain(&searching).map(|r| r.opts.conn).chain(joining.iter().map(|j| j.conn)).collect();
+                let before = sql_running.iter().chain(&searching).map(|r| r.opts.conn)
+                    .chain(joining.iter().map(|j| j.conn)).collect();
                 let t = now();
-                let mut waits = false;
-                let next = sql_queue.iter_mut().position(|q| {
-                    let turn = is_read(&q.2) && !before.contains(&q.5.conn) && !overlay.of(q.5.conn);
-                    before.insert(q.5.conn);
-                    if turn && unproven(&q.5) {
-                        q.5.turn.get_or_insert(t);
-                        waits = true;
-                    }
-                    turn && !unproven(&q.5)
-                });
+                let (next, waits) = decisions::next_read(&mut sql_queue, &overlay, before, proof, t);
                 if waits && node.role() == Role::Leader {
-                    if read_round.is_none_or(|(b, _, _)| t >= b + opts.election_ms * 1000 / 5) {
-                        read_round = Some((t, node.term(), 0));
-                        READS_ROUND.fetch_add(1, Ordering::Relaxed);
+                    if read_round.ask(t, node.term(), opts.election_ms) {
                         outs.extend(node.round(t));
                     }
                 }
@@ -1674,10 +1573,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                 };
                 // The proof that counts, after the view: a loop that stood
                 // still between the two would have taken an old one.
-                let still = opts.confirmed.is_some_and(|(term, c)| node.role() == Role::Leader && node.term() == term && store.applied() >= c);
-                if !still {
-                    opts.confirmed = None;
-                    match node.read_proof(now()) {
+                if let Some(proof) = decisions::after_view(&mut opts, &node, store.applied(), now) {
+                    match proof {
                         nadb_core::ReadProof::Lease { .. } => {}
                         nadb_core::ReadProof::AsBefore => {
                             READS_UNPROVEN.fetch_add(1, Ordering::Relaxed);
@@ -1853,7 +1750,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // COMMIT: a value read then written back stays right.
                         let logged = tx.is_some() && level == Isolation::Serializable;
                         let report = tx.filter(|_| logged && long_read).map(|id| (id, back.clone()));
-                        let log = std::cell::RefCell::new(TxLog { report, ..TxLog::default() });
+                        let log = std::cell::RefCell::new(TxLog { report, since: at, ..TxLog::default() });
                         let moved = later.filter(|_| reads_rows && !tb.is_empty()).map(|l| l.lock().unwrap_or_else(|p| p.into_inner()).seen_from(&vr, &tb, &cat)).unwrap_or_default();
                         // (REPEATABLE READ after a write of its own: its rows may be
                         // newer than the moment it reads the others from.)
@@ -1865,7 +1762,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &stmt {
                             Stmt::Select(sel) if out.is_some() => nadb_sql::query::stream::select_to(sel, &cat, &rd, &mut ctx, &session, out.as_mut().unwrap()),
                             Stmt::Select(sel) => nadb_sql::query::select_limited(sel, &cat, &rd, &mut ctx, &session),
-                            Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &rd, &mut ctx, &session),
+                            Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => {
+                                // Plan with the same reader restrictions as a SELECT.
+                                // No planner lookup belongs in the COMMIT read set.
+                                let scratch = std::cell::RefCell::default();
+                                let plan = TxReader { log: logged.then_some(&scratch), ..rd };
+                                nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &plan, &mut ctx, &session)
+                            }
                             Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(sh) => nadb_sql::query::show_with_context(sh, &cat, &rd, &session, &mut ctx).map(|mut r| {
                                 // (A list that MySQL SELECTs: sql_select_limit cuts it too.)
@@ -2029,9 +1932,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                     (Some(r), _) => (&r.stmt, false),
                     (None, Some(i)) => {
                         let q = &sql_queue[i];
-                        let on_thread = catalog.as_ref().is_some_and(|c| on_a_thread(&q.2, c, &q.5, &q.5.session(&q.0)));
+                        // (That one searches on a thread is asked only where it
+                        // may not do so beside others: the plan costs as much as
+                        // the statement, and this is looked at every turn.)
+                        let on_thread = || !may_search_beside(&q.2, &q.5) && catalog.as_ref().is_some_and(|c| on_a_thread(&q.2, c, &q.5, &q.5.session(&q.0), &Default::default()));
                         let last_try = q.5.tries >= SEARCH_TRIES && long_commit(&q.2, &q.5, &txs);
-                        (&q.2, q.2.is_ddl() || q.2.of_temporary() || q.5.temp().is_some() || last_try || on_thread && !searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0))
+                        (&q.2, q.2.is_ddl() || q.2.of_temporary() || q.5.temp().is_some() || last_try || on_thread())
                     }
                     (None, None) => break,
                 };
@@ -2240,7 +2146,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 }
                                 t.writes_as(&opts, &stmt, cat, &db);
                             }
-                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), log: TxLog::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
+                            let mut ctx = Ctx::new(wall, random_seed());
+                            // (Asked again of what it writes, below: an ALTER
+                            // may begin while a thread works at this.)
+                            ctx.more.no_copies = !copying;
+                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), log: TxLog::default(), ctx, reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
                         }
                     }
                 }
@@ -2320,11 +2230,12 @@ pub fn serve(opts: ServeOpts) -> ! {
             // thread, over a frozen view: no write starts until it is back,
             // so what it read still holds, and heartbeats and reads go on.
             // (INSERT ... SELECT reads like one: off this loop too.)
+            let point = std::cell::OnceCell::new();
             if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none()) {
                 let mine = r.own_catalog(&mut temps, &shared_catalog, &rd);
                 let cat = mine.as_deref().or(catalog.as_ref()).unwrap();
                 let session = r.opts.session(&r.db);
-                if r.back.is_none() && on_a_thread(&r.stmt, cat, &r.opts, &session) {
+                if r.back.is_none() && on_a_thread(&r.stmt, cat, &r.opts, &session, &point) {
                     if let Ok(view) = store.view(store.applied()) {
                         what = "starting a write";
                         write_seq += 1;
@@ -2347,7 +2258,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let _cpu = nadb_store::cpu::Share::join();
                             let _stop = nadb_store::cpu::stop_by(stop);
                             let _tally = nadb_store::cpu::tally_by(tally);
-                            let log = std::cell::RefCell::new(TxLog::default());
+                            let log = std::cell::RefCell::new(TxLog { since: view.at, ..TxLog::default() });
                             let mut encoded = None;
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let none = Batch::default();
@@ -2404,7 +2315,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let budget = Instant::now();
                 // In a transaction: read through its writes, and note what the
                 // shared state said, to check again at COMMIT.
-                let tx_log = std::cell::RefCell::new(TxLog::default());
+                // (The overlay holds every entry that is not applied:
+                // `sql_may_start`.)
+                let tx_log = std::cell::RefCell::new(TxLog { since: overlay.last().unwrap_or(base.at), ..TxLog::default() });
                 let empty_batch = Batch::default();
                 let note = notes_reads(&r, &txs);
                 let mut seen = ReadRanges::default();
@@ -2412,7 +2325,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // (review of 56dc6bc: an overflow in SUBSTRING killed a thread).
                 // (What a trigger's body reads is known only when it runs.)
                 let fires = r.back.is_none() && nadb_sql::triggers::sets_off(&r.stmt, cat, &session);
-                let trial = r.back.is_none() && (fires || matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) && !looked(true, || nadb_sql::query::is_point_write(&r.stmt, cat, &session)));
+                let trial = r.back.is_none() && (fires || matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) && !*point.get_or_init(|| looked(true, || nadb_sql::query::is_point_write(&r.stmt, cat, &session))));
                 let most = if fires || trial && tried_here(&r.stmt, cat, &r.opts, &session) { TRIAL_ROWS } else { usize::MAX };
                 // Nor may it wait for the disk here: with all others the
                 // heartbeats would wait too, and the messages of the peers.
@@ -2530,15 +2443,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // worked out from rows a Peacekeeper cut off may hold old:
                 // it leaves with proof of leadership after the statement ran,
                 // as a read (P477, P482; the table in docs/16-read-lease.md).
-                let proven = node.role() == Role::Leader && !matches!(node.read_proof(now()), nadb_core::ReadProof::Round);
-                let worked_in = node.term();
-                let answer = |reply: &crate::answer::Reply, text: String, deferred: &mut std::collections::VecDeque<(u64, crate::answer::Reply, String)>, proving: &mut Vec<Proving>| match depends_on {
-                    Some(req) => deferred.push_back((req, reply.clone(), text)),
-                    None if proven => {
-                        let _ = reply.send(text);
-                    }
-                    None => proving.push(Proving { reply: reply.clone(), text, came: now(), term: worked_in, confirmed: None }),
-                };
+                let answer = decisions::answer(&node, depends_on, now);
                 // Rows it wants that another transaction holds: it waits for
                 // that one to end, and is then run from the start.
                 let mut want = Locks::default();
@@ -2676,7 +2581,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 let full = t.lend(weighs.unwrap_or_else(|| batch_bytes(&r.batch)), r.log.bytes + tx_log.borrow().bytes);
                                 joining.push(Joining {
                                     seq: write_seq, id: r.tx.unwrap(), conn: r.opts.conn, reply: r.reply, insert: matches!(r.stmt, Stmt::Insert(_)),
-                                    result: r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), depends_on, term: worked_in, failed: false,
+                                    result: r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), depends_on, term: node.term(), failed: false,
                                 });
                                 released.extend(join(write_seq, full, r.batch, [r.log, tx_log.into_inner()], ev_tx.clone()));
                                 continue;
@@ -2781,9 +2686,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // Answers held for proof: a round now, not at the next tick.
                 if proving.iter().any(|p| p.confirmed.is_none()) && node.role() == Role::Leader {
                     let t = now();
-                    if read_round.is_none_or(|(b, _, _)| t >= b + opts.election_ms * 1000 / 5) {
-                        read_round = Some((t, node.term(), 0));
-                        READS_ROUND.fetch_add(1, Ordering::Relaxed);
+                    if read_round.ask(t, node.term(), opts.election_ms) {
                         outs.extend(node.round(t));
                     }
                 }
@@ -2900,8 +2803,12 @@ pub fn serve(opts: ServeOpts) -> ! {
         let mut outs = outs.into_iter().peekable();
         while let Some(out) = outs.next() {
             match out {
-                ack @ Output::Ack { index, level, .. } if level != Durability::Fast && index > store.applied() => {
-                    confirming.hold(index, ack);
+                out @ (Output::Ack { .. } | Output::Reject { .. }) => {
+                    decisions::Writes {
+                        sql_inflight: &mut sql_inflight, pending: &mut pending, acked: &mut acked,
+                        overlay: &mut overlay, shelf: &shelf, confirming: &mut confirming, joining: &mut joining,
+                        deferred: &mut deferred, proving: &mut proving, client_addr: &client_addr,
+                    }.respond(out, &node, store.applied(), now);
                 }
                 Output::ReturnHeartbeat { to, msg } => {
                     if node.is_leader() && msg.term() == node.term() {
@@ -2942,59 +2849,6 @@ pub fn serve(opts: ServeOpts) -> ! {
                 Output::AppendLog { entries } => send_disk(&disk_tx, append_op(entries, &mut outs)),
                 Output::TruncateLog { from } => send_disk(&disk_tx, DiskOp::Truncate(from)),
                 Output::Flush { seq } => send_disk(&disk_tx, DiskOp::Flush { entries: Vec::new(), seq }),
-                Output::Ack { req, index, level, degraded } if sql_inflight.iter().any(|f| f.0 == req) => {
-                    crate::metrics::confirmed(level, degraded);
-                    let i = sql_inflight.iter().position(|f| f.0 == req).unwrap();
-                    let (_, ok, reply) = sql_inflight.remove(i).unwrap();
-                    acked = if acked == u64::MAX { acked } else { acked.max(index) };
-                    if store.applied() < index { shelf.clear(); }
-                    if overlay.touches_accounts() {
-                        crate::accounts::changed();
-                    }
-                    let _ = reply.send(ok);
-                    // (Its own entry confirmed: answers that waited for it
-                    // still need proof from after they were worked out.)
-                    let proven = node.role() == Role::Leader && !matches!(node.read_proof(now()), nadb_core::ReadProof::Round);
-                    while deferred.front().is_some_and(|d| d.0 <= req) {
-                        let (_, reply, text) = deferred.pop_front().unwrap();
-                        if proven {
-                            let _ = reply.send(text);
-                        } else {
-                            proving.push(Proving { reply, text, came: now(), term: node.term(), confirmed: None });
-                        }
-                    }
-                }
-                Output::Reject { req, .. } if sql_inflight.iter().any(|f| f.0 == req) => {
-                    let i = sql_inflight.iter().position(|f| f.0 == req).unwrap();
-                    let (_, _, reply) = sql_inflight.remove(i).unwrap();
-                    overlay.clear();
-                    DEFINED.store(0, Ordering::Release);
-                    fail_deferred(&mut deferred);
-                    joining.iter_mut().for_each(|j| j.failed |= j.depends_on.is_some());
-                    let _ = reply.send("{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed before the statement was confirmed; it may or may not have committed\"}".into());
-                }
-                Output::Ack { req, index, level, degraded } => {
-                    crate::metrics::confirmed(level, degraded);
-                    acked = if acked == u64::MAX { acked } else { acked.max(index) };
-                    if store.applied() < index { shelf.clear(); }
-                    if let Some(r) = pending.remove(&req) {
-                        let _ = r.send(format!(
-                            "{{\"ok\":true,\"index\":{},\"level\":\"{:?}\",\"degraded\":{},\"node\":{}}}",
-                            index, level, degraded, node.id()));
-                    }
-                }
-                Output::Reject { req, reason } => {
-                    if let Some(r) = pending.remove(&req) {
-                        let _ = r.send(match reason {
-                            RejectReason::NotLeader { hint } => format!(
-                                "{{\"ok\":false,\"error\":\"not_leader\",\"leader\":{}}}",
-                                hint.and_then(|h| client_addr.get(&h)).map(|a| format!("\"{}\"", a)).unwrap_or("null".into())),
-                            RejectReason::Indeterminate => {
-                                "{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed before the write was confirmed; it may or may not have committed\"}".to_string()
-                            }
-                        });
-                    }
-                }
                 Output::Apply { entry } => {
                     if node.is_leader() && entry.index == store.applied() + 1 && !worker.busy() && !large::large(&entry) {
                         what = "applying log entries";
@@ -4078,6 +3932,12 @@ impl Home {
         None
     }
 
+    /// ... if it is there already: never waited for.
+    pub(crate) fn catalog_here(&self) -> Option<Arc<Catalog>> {
+        self.catalog_number()?;
+        self.shared.lock().unwrap_or_else(|p| p.into_inner()).1.clone()
+    }
+
     /// The term this node leads in, 0 when it does not.
     fn term(&self) -> u64 {
         self.keep.leader_term.load(Ordering::Relaxed)
@@ -4656,7 +4516,6 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
         let _ = spare.write_all(NO_ROOM);
     }
 }
-/// A console read waiting for a round to a majority (docs/16-read-lease.md).
 /// An answer worked out from rows, with no entry of its own: out now while
 /// a lease holds (or the voters are of a version before it), else held in
 /// `proving` for a round from after now, in this term.
@@ -4680,6 +4539,7 @@ struct Proving {
     confirmed: Option<u64>,
 }
 
+/// A console read waiting for a round to a majority (docs/16-read-lease.md).
 struct Held {
     line: String,
     reply: crate::answer::Reply,
@@ -4895,14 +4755,20 @@ pub fn esc_into(o: &mut String, s: &str) {
 }
 
 pub(crate) fn random_seed() -> u64 {
-    let mut b = [0u8; 8];
-    // (Kept open: every statement asks for one.)
+    // (Kept open, and read 64 at a time: every statement asks for one.)
     static SOURCE: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
-    if let Some(mut f) = SOURCE.get_or_init(|| std::fs::File::open("/dev/urandom").ok()).as_ref() {
-        use std::io::Read;
-        if f.read_exact(&mut b).is_ok() {
-            return u64::from_le_bytes(b);
+    thread_local!(static READY: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) });
+    let next = READY.with_borrow_mut(|ready| {
+        if ready.is_empty() {
+            use std::io::Read;
+            let mut b = [0u8; 512];
+            SOURCE.get_or_init(|| std::fs::File::open("/dev/urandom").ok()).as_ref()?.read_exact(&mut b).ok()?;
+            ready.extend(b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())));
         }
+        ready.pop()
+    });
+    if let Some(n) = next {
+        return n;
     }
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1)
 }
@@ -4924,6 +4790,9 @@ impl ViewReader {
 }
 
 impl Reader for ViewReader {
+    fn index_only(&self, _table: u32) -> bool {
+        true
+    }
     fn narrow<'a>(&'a self, table: u32, need: &[bool]) -> Option<Box<dyn Reader + 'a>> {
         let mut had = self.1.borrow_mut();
         let i = had.iter().position(|(t, n, _)| *t == table && n == need).unwrap_or_else(|| {
@@ -5114,7 +4983,12 @@ fn sql_may_start(node: &Node, store: &Store, overlay: &Overlay, inflight: usize,
 
 /// Does it look for its rows on a thread while other writes go on?
 fn searches_beside(st: &Stmt, opts: &SqlOpts, cat: Option<&Catalog>, db: &str) -> bool {
-    !matches!(st, Stmt::Rules(_)) && opts.tries < SEARCH_TRIES && opts.temp().is_none() && !st.is_ddl() && !st.of_temporary() && cat.is_some_and(|c| on_a_thread(st, c, opts, &opts.session(db)))
+    may_search_beside(st, opts) && cat.is_some_and(|c| on_a_thread(st, c, opts, &opts.session(db), &Default::default()))
+}
+
+/// If it does look for its rows on a thread, may other writes go on?
+fn may_search_beside(st: &Stmt, opts: &SqlOpts) -> bool {
+    !matches!(st, Stmt::Rules(_)) && opts.tries < SEARCH_TRIES && opts.temp().is_none() && !st.is_ddl() && !st.of_temporary()
 }
 
 /// `work` of a statement on the loop: with `here` it does not wait for the disk.
@@ -5282,8 +5156,10 @@ fn bulk_words(i: &nadb_sql::ast::Insert, cat: &Catalog, session: &Session) -> bo
     i.rows.len() >= 256 && cat.get(&exec::qualify(session, &i.table)).is_some_and(|t| t.indexes.iter().any(|ix| ix.fulltext))
 }
 
-/// Does a write look for its rows on a thread (it may take long)?
-fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> bool {
+/// Does a write look for its rows on a thread (it may take long)? `point`:
+/// what `is_point_write` says of this statement, catalog and session, once
+/// it was asked.
+fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session, point: &std::cell::OnceCell<bool>) -> bool {
     if opts.needs_functions {
         return true;
     }
@@ -5306,7 +5182,7 @@ fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> b
     if nadb_sql::triggers::sets_off(st, cat, session) && (opts.long || matches!(st, Stmt::Insert(i) if i.rows.len() > FIRED_ROWS)) {
         return true;
     }
-    looks && !looked(true, || nadb_sql::query::is_point_write(st, cat, session)) && !tried_here(st, cat, opts, session)
+    looks && !*point.get_or_init(|| looked(true, || nadb_sql::query::is_point_write(st, cat, session))) && !tried_here(st, cat, opts, session)
 }
 
 /// Is this the COMMIT of a transaction that wrote, and read so much that a
@@ -5324,14 +5200,20 @@ impl Reader for StoreReader<'_> {
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         self.store.get(key, self.at).ok().flatten().map(|(_, v)| v)
     }
+    fn unwritten(&self, start: &[u8], end: Option<&[u8]>, since: u64) -> bool {
+        self.store.unwritten(start, end, since)
+    }
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let found: Vec<_> = self.store.scan(start, Some(end), self.at, limit).unwrap_or_default().into_iter().map(|(k, _, v)| (k, v)).collect();
+        let found = self.store.rows(start, end, self.at, limit).unwrap_or_default();
         // (A view counts what it reads; this did not, and a trigger's body
         // read a whole table on the loop.)
         nadb_store::cpu::rows(found.len() + 1);
         found
     }
     fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        if !back {
+            return self.store.scan_page(start, end, self.at, limit, nadb_sql::catalog::PAGE_BYTES).unwrap_or_default();
+        }
         self.store.view(self.at).map(|v| ViewReader::new(v).scan_page(start, end, limit, back)).unwrap_or_default()
     }
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
@@ -6475,6 +6357,10 @@ fn infile_transaction_size_tracks_replacements_and_undo() {
 /// they held. COMMIT reads them again; any difference fails it.
 #[derive(Default)]
 pub(crate) struct TxLog {
+    /// Everything noted here was read from the shared state at this version
+    /// or a later one (0: not known). What was not written since is as it
+    /// was, and COMMIT need not read it again.
+    since: u64,
     // Only for a SERIALIZABLE read worker. Deliver bounded chunks to the
     // transaction owner before scanning further or sending a terminal event.
     report: Option<(u64, SyncSender<Ev>)>,
@@ -6500,6 +6386,7 @@ impl TxLog {
     fn deliver(&mut self) {
         let Some((tx, back)) = self.report.take() else { return };
         let log = std::mem::take(self);
+        self.since = log.since;
         let accepted = nadb_store::cpu::blocking(|| {
             let (sent, rx) = mpsc::channel();
             back.send(Ev::TxReads { tx, log, accepted: Some(sent) }).is_ok() && rx.recv().unwrap_or(false)
@@ -6514,8 +6401,17 @@ impl TxLog {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.gets.is_empty() && self.scans.is_empty()
+    }
+
     fn absorb(&mut self, mut o: TxLog) {
         self.stale |= o.stale;
+        self.since = match (self.is_empty(), o.is_empty()) {
+            (true, _) => o.since,
+            (_, true) => self.since,
+            _ => self.since.min(o.since),
+        };
         self.read += o.read;
         if self.gets.is_empty() && self.scans.is_empty() && !self.stale && self.report.is_none() && !nadb_sql::tz::looking_up() {
             // (As if each was noted; only the locks asked for the zones.)
@@ -6555,7 +6451,7 @@ impl TxLog {
 
     /// Is any of it no longer so?
     fn changed(&self, now: &dyn Reader) -> Option<&'static str> {
-        if self.gets.iter().any(|(k, (v, _))| now.get(k).map(|x| value_hash(&x)) != *v) {
+        if self.gets.iter().any(|(k, (v, _))| !now.unwritten(k, None, self.since) && now.get(k).map(|x| value_hash(&x)) != *v) {
             return Some("a row this transaction read was changed by another transaction that committed first; it was rolled back, try it again");
         }
         // Long ones without a copy: COMMIT copied all that was read again, and
@@ -6572,7 +6468,7 @@ impl TxLog {
             });
             h.0
         };
-        if self.scans.iter().any(|((s, e, limit), (h, _, bytes, _))| again(s, e, *limit, *bytes) != *h) {
+        if self.scans.iter().any(|((s, e, limit), (h, _, bytes, _))| !now.unwritten(s, Some(e), self.since) && again(s, e, *limit, *bytes) != *h) {
             return Some("rows this transaction scanned were changed by another transaction that committed first; it was rolled back, try it again");
         }
         None
@@ -6866,6 +6762,9 @@ impl Reader for OwnBase<'_> {
 }
 
 impl Reader for TxReader<'_> {
+    fn index_only(&self, table: u32) -> bool {
+        self.log.is_none() && self.batch.is_empty() && self.base.index_only(table)
+    }
     /// (What is noted for COMMIT is compared with whole rows there, so it is
     /// read whole. Its own rows are whole, those of `base` may be short.)
     fn narrow<'b>(&'b self, table: u32, need: &[bool]) -> Option<Box<dyn Reader + 'b>> {
@@ -7366,7 +7265,7 @@ mod count_tests {
     #[test]
     fn a_dropped_tables_rows_are_cleared_beside_the_writes() {
         let (cat, opts) = (Catalog::default(), SqlOpts { conn: u64::MAX, ..Default::default() });
-        assert!(on_a_thread(&Stmt::Sweep, &cat, &opts, &opts.session("main")));
+        assert!(on_a_thread(&Stmt::Sweep, &cat, &opts, &opts.session("main"), &Default::default()));
         assert!(searches_beside(&Stmt::Sweep, &opts, Some(&cat), "main"));
         assert_eq!(kind_and_table(&Stmt::Sweep), "clearing a dropped table's rows");
         // On its thread it reads through these, and each hands its time limit
@@ -7441,6 +7340,73 @@ mod count_tests {
         }
     }
 
+    /// COMMIT finds what it found when it read everything again: what was
+    /// read of the store and of waiting writes, by key and by range, with
+    /// writes, flushes and applied entries since.
+    #[test]
+    fn a_commit_that_reads_less_again_finds_the_same() {
+        use crate::overlay::{Overlay, OverlayReader};
+        let dir = std::env::temp_dir().join(format!("nadb-reads-less-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::open(&dir, Default::default()).unwrap();
+        let mut overlay = Overlay::default();
+        let mut x = 3u64;
+        let mut roll = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        let key = |n: u64| vec![0, 0, 0, 9, 0, 0, n as u8];
+        let (mut last, mut changed, mut spared) = (0, 0, 0);
+        let mut write = |store: &mut Store, overlay: &mut Overlay, roll: &mut dyn FnMut(u64) -> u64| {
+            last += 1;
+            let mut b = Batch::default();
+            for _ in 0..roll(3) + 1 {
+                // (Two values: one may come back to what it was.)
+                let v = (roll(4) > 0).then(|| vec![roll(2) as u8]);
+                b.changes.insert(key(roll(60)), v);
+            }
+            overlay.push(last, 1, 1, b);
+            while overlay.len() as u64 > roll(4) {
+                let at = store.applied() + 1;
+                store.write_batch(at, overlay.take(at, 1).unwrap().changes);
+                store.set_applied(at);
+                overlay.applied(at);
+            }
+        };
+        for round in 0..6_000 {
+            write(&mut store, &mut overlay, &mut roll);
+            let mut all = TxLog::default();
+            for _ in 0..roll(3) + 1 {
+                let base = StoreReader { store: &store, at: store.applied() };
+                let now = OverlayReader { base: &base, overlay: &overlay };
+                let log = std::cell::RefCell::new(TxLog { since: overlay.last().unwrap_or(base.at), ..TxLog::default() });
+                let (none, own) = (HashMap::new(), Batch::default());
+                let rd = TxReader { base: &now, batch: &own, reserved: &none, log: Some(&log) };
+                for _ in 0..roll(3) {
+                    rd.get(&key(roll(60)));
+                    let lo = roll(60);
+                    rd.scan(&key(lo), &key(lo + roll(6)), 1 + roll(4) as usize);
+                    rd.scan_page(&key(lo), &key(lo + roll(6)), 1 + roll(4) as usize, roll(2) == 0);
+                }
+                all.absorb(log.into_inner());
+                (0..roll(3)).for_each(|_| write(&mut store, &mut overlay, &mut roll));
+            }
+            if round % 500 == 0 {
+                store.run_jobs_now().unwrap();
+            }
+            let base = StoreReader { store: &store, at: store.applied() };
+            let now = OverlayReader { base: &base, overlay: &overlay };
+            let short = all.changed(&now).is_some();
+            spared += all.gets.keys().filter(|k| now.unwritten(k, None, all.since)).count();
+            all.since = 0;
+            assert_eq!(all.changed(&now).is_some(), short, "round {round}");
+            changed += usize::from(short);
+        }
+        assert!(changed > 500 && spared > 1_000, "{changed} {spared}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// However a statement reads on the loop, it is given up at so many rows
     /// (a trigger's body that scanned by pages held the loop for 40 s).
     #[test]
@@ -7481,11 +7447,11 @@ mod count_tests {
         let (here, disk) = (SqlOpts::default(), SqlOpts { on_disk: true, ..Default::default() });
         for sql in ["INSERT INTO t VALUES (1), (2)", "UPDATE t SET a = 1 WHERE id = 1", "DELETE FROM t WHERE id = 1"] {
             let st = parsed(sql);
-            assert!(on_a_thread(&st, &cat, &disk, &disk.session("d")), "{sql}");
+            assert!(on_a_thread(&st, &cat, &disk, &disk.session("d"), &Default::default()), "{sql}");
             assert!(searches_beside(&st, &disk, Some(&cat), "d"), "{sql}");
         }
         let st = parsed("INSERT INTO t VALUES (1), (2)");
-        assert!(!on_a_thread(&st, &cat, &here, &here.session("d")));
+        assert!(!on_a_thread(&st, &cat, &here, &here.session("d"), &Default::default()));
         assert_eq!(kind_and_table(&st), "INSERT into t");
         assert!(without_disk(|| 1) == Some(1) && without_disk(|| std::panic::resume_unwind(Box::new(nadb_store::cpu::WOULD_WAIT))).is_none_or(|()| false));
 
@@ -7782,6 +7748,28 @@ mod count_tests {
         assert!(proof_late(1, 9_000, 12_001, 3_000));
         // Never shut, or before it came: from when it came.
         assert!(proof_late(1, 0, 3_002, 3_000) && !proof_late(5_000, 9, 8_000, 3_000));
+    }
+
+    #[test]
+    fn only_plain_snapshots_can_skip_the_primary_row() {
+        struct Snapshot;
+        impl Reader for Snapshot {
+            fn index_only(&self, table: u32) -> bool { table == 3 }
+            fn get(&self, _: &[u8]) -> Option<Vec<u8>> { unreachable!() }
+            fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> { unreachable!() }
+        }
+        let reserved = HashMap::new();
+        let batch = Batch::default();
+        let plain = TxReader { base: &Snapshot, batch: &batch, reserved: &reserved, log: None };
+        assert!(plain.index_only(3));
+        assert!(!plain.index_only(4));
+        let log = std::cell::RefCell::new(TxLog::default());
+        assert!(!TxReader { log: Some(&log), ..plain }.index_only(3));
+        let mut staged = Batch::default();
+        staged.put(b"k".to_vec(), vec![]);
+        let own = TxReader { batch: &staged, ..plain };
+        assert!(!own.index_only(3));
+        assert!(!TxReader { base: &own, ..plain }.index_only(3));
     }
 
     #[test]
