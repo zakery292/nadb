@@ -7,6 +7,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
+- [Fixed since 0.1.4, not released yet](#fixed-since-014-not-released-yet)
 - [Fixed in 0.1.4](#fixed-in-014)
 - [Fixed in 0.1.3](#fixed-in-013)
 - [Fixed in 0.1.2](#fixed-in-012)
@@ -211,10 +212,22 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.4, not released yet
 
+- **A read that wanted a small column of a row with long texts read the texts too.** Table files that are mostly long values have a second, small
+  file beside them without these; old files get theirs in the background after the start ([doc 07](07-storage-engine.md)).
+- **A node killed while it wrote a large change could take minutes to start.** It looked for good log records behind the torn one and
+  checksummed up to the whole rest at every byte. 95 seconds were seen once. It looks at the length and number of a record first.
 - **Ranges were read from disk again and again.** Of most only the first block stayed in the block cache, of walks none. Those of a range that is
   not very long stay now, and new blocks begin in a small part of the cache, so that what is read once does not push out what is used
   often. Blocks read by a compaction counted as misses in the status, which showed as dips every few minutes; they are not
   counted any more ([doc 07](07-storage-engine.md)).
+- **`column <=> value` in a WHERE or ON read the whole table, even the primary key.** The answers were right, but an UPDATE with such a condition beside
+  others read every row, and locked it. Now it reads the keys that `=` reads, also several parts of one, either way round, in a row
+  `(a, b) <=> (1, 2)` and in a join; with a NULL, the entries that hold one ([doc 08](08-sql-and-restore.md)). In older versions write `=` where the
+  value is known not to be NULL. Still read whole: `IS NULL` with no other key, and a
+  joined table for the rows before it whose value is NULL.
+- **With two keys to choose from, `ORDER BY ... LIMIT` took the one defined first**, even if nearly every row has that value (`a = 77 AND f = 0 ORDER BY id LIMIT
+  5` with `KEY(f)` before `KEY(a)`): it takes the one that finds fewer rows. And a joined table with such a condition of its own (`y.a = x.b AND y.f = 0`)
+  was read whole even for a few rows before it.
 
 ## Fixed in 0.1.4
 
