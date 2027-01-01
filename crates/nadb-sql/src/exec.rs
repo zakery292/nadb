@@ -125,7 +125,9 @@ impl Batch {
         o
     }
 
-    pub fn decode(b: &[u8]) -> Result<Batch, String> {
+    /// Feed the encoded changes directly to a private destination. Discard
+    /// that destination on error, as a prefix may already have been seen.
+    pub fn decode_into(b: &[u8], mut change: impl FnMut(Vec<u8>, Option<Vec<u8>>)) -> Result<(), String> {
         let bad = || "corrupt change batch".to_string();
         if b.first() != Some(&Self::TAG) || b.len() < 5 {
             return Err(bad());
@@ -140,13 +142,9 @@ impl Batch {
             p += k;
             Ok(s)
         };
-        let mut batch = Batch::default();
-        // Encoded batches are already sorted. Bulk-build the map rather
-        // than searching it for every key. Never trust a corrupt count.
         if n > (b.len() - 5) / 5 {
             return Err(bad());
         }
-        let mut sorted = (n >= 32).then(|| Vec::with_capacity(n.min(65536)));
         for _ in 0..n {
             let kl = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
             let k = take(kl)?.to_vec();
@@ -158,11 +156,21 @@ impl Batch {
                 }
                 _ => return Err(bad()),
             };
+            change(k, v);
+        }
+        Ok(())
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Batch, String> {
+        let mut batch = Batch::default();
+        let n = b.get(1..5).map_or(0, |n| u32::from_le_bytes(n.try_into().unwrap()) as usize);
+        let mut sorted = (n >= 32).then(|| Vec::with_capacity(n.min(65536)));
+        Self::decode_into(b, |k, v| {
             match &mut sorted {
                 Some(keys) => keys.push((k, v)),
                 None => { batch.changes.insert(k, v); }
             }
-        }
+        })?;
         if let Some(keys) = sorted {
             batch.changes = keys.into_iter().collect();
         }

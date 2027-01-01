@@ -109,7 +109,10 @@ impl Overlay {
     }
 
     pub fn clear(&mut self) {
-        *self = Overlay::default();
+        let old = std::mem::take(self);
+        if old.entries.iter().any(|e| e.large && e.batch.is_some()) {
+            let _ = nadb_store::threads::detached(std::thread::Builder::new().name("free".into()), move || drop(old));
+        }
         CATALOG_AHEAD.store(false, Ordering::Release);
     }
 

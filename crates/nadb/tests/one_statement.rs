@@ -68,7 +68,20 @@ impl Client {
                 }
                 0 => {
                     out.push("ok".into());
-                    p[3] & 8 != 0
+                    // In an OK packet, affected rows and last insert id
+                    // are length-encoded integers before the status flags.
+                    // For 12,000 rows byte 3 is part of the count (0x2e).
+                    let mut status = 1;
+                    for _ in 0..2 {
+                        status += match p[status] {
+                            0..=250 => 1,
+                            252 => 3,
+                            253 => 4,
+                            254 => 9,
+                            _ => panic!("invalid integer in OK packet"),
+                        };
+                    }
+                    p[status] & 8 != 0
                 }
                 _ => {
                     // (Columns up to one EOF, rows up to the next.)
@@ -180,4 +193,27 @@ fn for_update_does_not_lock_the_session_time_zone_exclusively() {
     assert_eq!(a.ask("SELECT * FROM mysql.time_zone_name WHERE Name='Etc/UTC' FOR UPDATE"), ["1 rows"]);
     assert_eq!(b.ask("SELECT * FROM mysql.time_zone_name FOR SHARE NOWAIT"), ["3572"]);
     assert_eq!(a.ask("COMMIT"), ["ok"]);
+}
+
+#[test]
+fn a_large_commit_and_delete_are_visible_together_on_another_connection() {
+    let (_node, port, mut a) = start();
+    let mut b = Client::login(port, 0).unwrap();
+    assert_eq!(a.ask("CREATE DATABASE ft"), ["ok"]);
+    assert_eq!(a.ask("CREATE TABLE ft.d (id INT PRIMARY KEY, c INT, b TEXT, KEY ix(c))"), ["ok"]);
+    let rows = (1..=12_000).map(|i| format!("({i},1,'text')")).collect::<Vec<_>>().join(",");
+    assert_eq!(a.ask("BEGIN"), ["ok"]);
+    assert_eq!(a.ask(&format!("INSERT INTO ft.d VALUES {rows}")), ["ok"]);
+    assert_eq!(b.ask("SELECT id FROM ft.d LIMIT 1"), ["0 rows"]);
+    assert_eq!(a.ask("COMMIT"), ["ok"]);
+    assert_eq!(b.ask("SELECT id FROM ft.d WHERE c=1"), ["12000 rows"]);
+    assert_eq!(a.ask("BEGIN"), ["ok"]);
+    assert_eq!(a.ask("DELETE FROM ft.d"), ["ok"]);
+    assert_eq!(b.ask("SELECT id FROM ft.d WHERE c=1"), ["12000 rows"]);
+    assert_eq!(a.ask("ROLLBACK"), ["ok"]);
+    assert_eq!(b.ask("SELECT id FROM ft.d WHERE c=1"), ["12000 rows"]);
+    assert_eq!(a.ask("BEGIN"), ["ok"]);
+    assert_eq!(a.ask("DELETE FROM ft.d"), ["ok"]);
+    assert_eq!(a.ask("COMMIT"), ["ok"]);
+    assert_eq!(b.ask("SELECT id FROM ft.d WHERE c=1"), ["0 rows"]);
 }

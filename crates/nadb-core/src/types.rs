@@ -70,17 +70,23 @@ pub fn entry_checksum(term: Term, index: Index, payload: &[u8]) -> u64 {
     h.0
 }
 
-struct EntryDigest(u64);
+/// Check a log entry as its bytes arrive. A digest alone is never a
+/// proposal or proof of receipt.
+pub struct EntryDigest(u64);
 
 impl EntryDigest {
-    fn new(term: Term, index: Index) -> Self {
+    pub fn new(term: Term, index: Index) -> Self {
         let mut h = Self(0xcbf2_9ce4_8422_2325);
         h.add(&term.to_le_bytes());
         h.add(&index.to_le_bytes());
         h
     }
 
-    fn add(&mut self, bytes: &[u8]) {
+    pub fn checksum(self) -> u64 {
+        self.0
+    }
+
+    pub fn add(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.0 ^= b as u64;
             self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);

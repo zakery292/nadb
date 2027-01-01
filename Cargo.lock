@@ -409,6 +409,7 @@ dependencies = [
  "lz4_flex",
  "nadb-core",
  "nadb-power",
+ "nadb-sim",
  "nadb-sql",
  "nadb-store",
  "qrcode",
