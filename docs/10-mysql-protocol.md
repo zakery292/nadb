@@ -46,7 +46,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | UNION | `UNION [ALL | DISTINCT]`, parenthesized members, ORDER BY / LIMIT on the union (names and positions of its result columns), in subqueries and derived tables. Names come from the first member; a DISTINCT member removes duplicates from everything before it. DISTINCT compares values exactly (case and accents count, unlike a `_ci` column) |
 | String functions | `SUBSTRING`/`SUBSTR`/`MID` (also `FROM ... FOR ...`, negative positions), `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REPEAT`, `SPACE`, `LOCATE`, `INSTR`, `POSITION`, `REPLACE`, `INSERT`, `REVERSE`, `TRIM` (`BOTH`/`LEADING`/`TRAILING ... FROM`), `LTRIM`, `RTRIM`, `CONCAT_WS`, `ASCII`, `STRCMP`: 44 expressions answered as MySQL does (compared on a MySQL server). `GROUP_CONCAT(... ORDER BY ... SEPARATOR '...')` likewise (7 of 7) |
 | Bits | `&`, `\|`, `^`, `~`, `<<`, `>>` over numbers and over binary strings of one length (3513 otherwise), `BIT_COUNT`, `BIT_LENGTH`; `BIT_AND`, `BIT_OR`, `BIT_XOR`, also as window functions over numbers |
-| Codes and addresses | `ORD`, `CHAR(... USING cs)`, `HEX`, `QUOTE`, `SOUNDEX`, `SOUNDS LIKE`, `MAKE_SET`, `EXPORT_SET`, `INTERVAL()`, `INET_ATON` / `INET_NTOA` / `INET6_ATON` / `INET6_NTOA`, `IS_IPV4`, `IS_IPV6`, `IS_IPV4_COMPAT`, `IS_IPV4_MAPPED`, `UUID_TO_BIN` / `BIN_TO_UUID` / `IS_UUID` with the swap flag, `UUID_SHORT`, `RANDOM_BYTES`, `UNCOMPRESS`, `FORMAT_BYTES`, `FORMAT_PICO_TIME` |
+| Codes and addresses | `ORD`, `CHAR(... USING cs)`, `HEX`, `QUOTE`, `SOUNDEX`, `SOUNDS LIKE`, `MAKE_SET`, `EXPORT_SET`, `INTERVAL()`, `INET_ATON` / `INET_NTOA` / `INET6_ATON` / `INET6_NTOA`, `IS_IPV4`, `IS_IPV6`, `IS_IPV4_COMPAT`, `IS_IPV4_MAPPED`, `UUID_TO_BIN` / `BIN_TO_UUID` / `IS_UUID` with the swap flag, `UUID_SHORT`, `RANDOM_BYTES`, `COMPRESS`, `UNCOMPRESS`, `FORMAT_BYTES`, `FORMAT_PICO_TIME` |
 | `AES_ENCRYPT`, `AES_DECRYPT` | Modes ecb and cbc with keys of 128, 192 and 256 bits, by `block_encryption_mode`. The modes cfb and ofb, and a key derivation function, are refused |
 | `RAND(seed)` | MySQL's generator: the same numbers for the same seed, one sequence for each call written in the statement. A seed that is read from the row starts anew for each |
 | `SLEEP`, `BENCHMARK` | In what only reads: on the connection's own thread, or on a reader's. They end when the client is gone. In a write, or a `SELECT ... FOR UPDATE`, they are refused (1235): all writes share one thread |
@@ -511,6 +511,23 @@ Give a big table a primary key.
 
 `SHOW CREATE TABLE` is written in MySQL's words (`describe.rs`), or as it was made where those would not make the same table again. Unnamed keys are now named
 as MySQL names them (the first column, then `_2`, `_3`).
+
+## Compression and password validation
+
+`COMPRESS` returns a little-endian length followed by zlib data. If that
+ends in a space it adds a period, as MySQL does. Empty input stays empty.
+`UNCOMPRESS` warns on bad data or a wrong length. The build needs the static
+zlib library (`zlib1g-dev` on Debian and Ubuntu). Different zlib releases
+can encode the same input differently.
+
+`VALIDATE_PASSWORD_STRENGTH` gives 0 for any non-NULL argument, as on MySQL
+9.7.4 without its optional password validation component. It gives NULL for
+NULL. nadb has no such component. This function cannot assess password strength.
+
+Before the Peacekeeper accepts calls of these two new functions it must have
+seen feature bit 54 from every other data node on the current links. In a
+local SET expression use the Peacekeeper, which knows the other nodes' bits.
+The functions are `COMPRESS` and `VALIDATE_PASSWORD_STRENGTH`.
 
 ## Engine and account information
 
@@ -1245,9 +1262,9 @@ Other than MySQL:
   - Dates: fractions of a second of dates made from texts; a strict `UPDATE` or
     `DELETE` with `tm IN (s, '10:0')` where `s` holds no time is done, MySQL
     refuses it with 1292.
-- Functions that are not there say so (1235): `WEIGHT_STRING`, `COMPRESS`, `EXTRACTVALUE`, `UPDATEXML`,
+- Functions that are not there say so (1235): `WEIGHT_STRING`, `EXTRACTVALUE`, `UPDATEXML`,
   `JSON_SCHEMA_VALID` and its report, `LOAD_FILE`, `ICU_VERSION`,
-  `STATEMENT_DIGEST` and `_TEXT`, `VALIDATE_PASSWORD_STRENGTH`,
+  `STATEMENT_DIGEST` and `_TEXT`,
   `ROLES_GRAPHML`, `PS_THREAD_ID`, `PS_CURRENT_THREAD_ID`, everything about GTIDs and replication, everything
   spatial. So are `BIT_AND`, `BIT_OR` and `BIT_XOR` of a binary string that is
   worked out by a function such as `UNHEX` (a column of one is fine; `CONCAT` of one

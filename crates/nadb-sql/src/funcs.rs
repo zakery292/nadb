@@ -267,7 +267,7 @@ const ANY: u8 = u8::MAX;
 const NATIVE: &[(&str, u8, u8)] = &[
     ("abs", 1, 1), ("acos", 1, 1), ("adddate", 2, 3), ("addtime", 2, 2), ("aes_decrypt", 2, 6), ("aes_encrypt", 2, 6), ("any_value", 1, 1), ("ascii", 1, 1), ("asin", 1, 1), ("atan", 1, 2), ("atan2", 1, 2), ("avg", 1, ANY),
     ("benchmark", 2, 2), ("bin", 1, 1), ("bin_to_uuid", 1, 2), ("bit_and", 1, 1), ("bit_count", 1, 1), ("bit_length", 1, 1), ("bit_or", 1, 1), ("bit_xor", 1, 1),
-    ("ceil", 1, 1), ("ceiling", 1, 1), ("char", 1, ANY), ("char_length", 1, 1), ("charset", 1, 1), ("coercibility", 1, 1), ("collation", 1, 1), ("character_length", 1, 1), ("coalesce", 1, ANY), ("concat", 1, ANY), ("concat_ws", 2, ANY), ("connection_id", 0, 0), ("conv", 3, 3), ("convert_tz", 3, 3), ("cos", 1, 1), ("cot", 1, 1),
+    ("ceil", 1, 1), ("ceiling", 1, 1), ("char", 1, ANY), ("char_length", 1, 1), ("charset", 1, 1), ("coercibility", 1, 1), ("compress", 1, 1), ("collation", 1, 1), ("character_length", 1, 1), ("coalesce", 1, ANY), ("concat", 1, ANY), ("concat_ws", 2, ANY), ("connection_id", 0, 0), ("conv", 3, 3), ("convert_tz", 3, 3), ("cos", 1, 1), ("cot", 1, 1),
     ("count", 1, ANY), ("crc32", 1, 1), ("cume_dist", 0, 0), ("curdate", 0, 0), ("current_date", 0, 0), ("current_role", 0, 0), ("current_time", 0, 1), ("current_timestamp", 0, 1), ("current_user", 0, 0), ("curtime", 0, 1),
     ("database", 0, 0), ("date", 1, 1), ("date_add", 2, 3), ("date_format", 2, 2), ("date_sub", 2, 3), ("datediff", 2, 2), ("day", 1, 1), ("default", 1, 2), ("dayname", 1, 1), ("dayofmonth", 1, 1), ("dayofweek", 1, 1), ("dayofyear", 1, 1), ("degrees", 1, 1), ("dense_rank", 0, 0),
     ("elt", 2, ANY), ("exp", 1, 1), ("export_set", 3, 5), ("extract", 1, 2), ("field", 2, ANY), ("find_in_set", 2, 2), ("first_value", 1, 1), ("floor", 1, 1), ("format", 2, 3), ("format_bytes", 1, 1), ("format_pico_time", 1, 1), ("found_rows", 0, 0),
@@ -286,7 +286,7 @@ const NATIVE: &[(&str, u8, u8)] = &[
     ("starts_with", 2, 2), ("std", 1, ANY), ("stddev", 1, ANY), ("stddev_pop", 1, ANY), ("stddev_samp", 1, ANY), ("str_to_date", 2, 2), ("strcmp", 2, 2), ("subdate", 2, 3), ("substr", 2, 3), ("substring", 2, 3), ("substring_index", 3, 3), ("subtime", 2, 2), ("sum", 1, ANY), ("sysdate", 0, 1),
     ("system_user", 0, 0), ("tan", 1, 1), ("time", 1, 1), ("time_format", 2, 2), ("time_to_sec", 1, 1), ("timediff", 2, 2), ("timestamp", 1, 2), ("timestampadd", 3, 3), ("timestampdiff", 3, 3), ("to_base64", 1, 1), ("to_days", 1, 1), ("to_seconds", 1, 1),
     ("trim", 1, 3), ("truncate", 2, 2), ("ucase", 1, 1), ("uncompress", 1, 1), ("uncompressed_length", 1, 1), ("unhex", 1, 1), ("unix_timestamp", 0, 1), ("upper", 1, 1), ("user", 0, 0), ("utc_date", 0, 0), ("utc_time", 0, 1), ("utc_timestamp", 0, 1),
-    ("uuid", 0, 0), ("uuid_short", 0, 0), ("uuid_to_bin", 1, 2), ("values", 1, 1), ("var_pop", 1, ANY), ("var_samp", 1, ANY), ("variance", 1, ANY), ("version", 0, 0), ("week", 1, 2), ("weekday", 1, 1), ("weekofyear", 1, 1), ("year", 1, 1), ("yearweek", 1, 2),
+    ("uuid", 0, 0), ("uuid_short", 0, 0), ("uuid_to_bin", 1, 2), ("validate_password_strength", 1, 1), ("values", 1, 1), ("var_pop", 1, ANY), ("var_samp", 1, ANY), ("variance", 1, ANY), ("version", 0, 0), ("week", 1, 2), ("weekday", 1, 1), ("weekofyear", 1, 1), ("year", 1, 1), ("yearweek", 1, 2),
 ];
 
 /// Those whose call the grammar spells out: MySQL's error for a wrong
@@ -301,10 +301,10 @@ const GRAMMAR: &[&str] = &["row_number", "rank", "dense_rank", "percent_rank", "
 /// Functions MySQL has and nadb has not (all of ST_... and MBR... too).
 #[rustfmt::skip]
 const MISSING: &[&str] = &[
-    "asymmetric_decrypt", "asymmetric_derive", "asymmetric_encrypt", "asymmetric_sign", "asymmetric_verify", "can_access_column", "can_access_database", "can_access_table", "can_access_user", "can_access_view", "compress",
+    "asymmetric_decrypt", "asymmetric_derive", "asymmetric_encrypt", "asymmetric_sign", "asymmetric_verify", "can_access_column", "can_access_database", "can_access_table", "can_access_user", "can_access_view",
     "create_asymmetric_priv_key", "create_asymmetric_pub_key", "create_dh_parameters", "create_digest", "extractvalue", "geomcollection", "geometrycollection", "get_dd_column_privileges", "get_dd_create_options", "get_dd_index_sub_part_length",
     "gtid_subset", "gtid_subtract", "icu_version", "json_schema_valid", "json_schema_validation_report", "json_table", "linestring", "load_file", "master_pos_wait", "match", "multilinestring", "multipoint", "multipolygon", "point", "polygon",
-    "ps_current_thread_id", "ps_thread_id", "roles_graphml", "source_pos_wait", "statement_digest", "statement_digest_text", "updatexml", "validate_password_strength", "wait_for_executed_gtid_set", "wait_until_sql_thread_after_gtids", "weight_string",
+    "ps_current_thread_id", "ps_thread_id", "roles_graphml", "source_pos_wait", "statement_digest", "statement_digest_text", "updatexml", "wait_for_executed_gtid_set", "wait_until_sql_thread_after_gtids", "weight_string",
 ];
 
 /// Why a call is refused before anything runs, if it is: an unknown name,
@@ -331,7 +331,7 @@ pub fn unknown(name: &str) -> Option<String> {
 pub fn bytes_kind(name: &str) -> Option<Kind> {
     match name {
         "inet6_aton" | "uuid_to_bin" => Some(Kind::Bytes { max: Some(16), fixed: false }),
-        "aes_encrypt" | "aes_decrypt" | "random_bytes" | "uncompress" | "char" | "unhex" | "from_base64" => Some(Kind::Bytes { max: None, fixed: false }),
+        "aes_encrypt" | "aes_decrypt" | "random_bytes" | "compress" | "uncompress" | "char" | "unhex" | "from_base64" => Some(Kind::Bytes { max: None, fixed: false }),
         _ => None,
     }
 }
@@ -341,7 +341,7 @@ pub fn kind(name: &str) -> Option<Kind> {
     Some(match name {
         "acos" | "asin" | "atan" | "atan2" | "cos" | "cot" | "degrees" | "radians" | "sin" | "tan" => Kind::Float { single: false, unsigned: false },
         "benchmark" | "bit_count" | "bit_length" | "grouping" | "interval" | "is_ipv4" | "is_ipv4_compat" | "is_ipv4_mapped" | "is_ipv6" | "is_uuid" | "json_storage_free" | "json_storage_size" | "ord" | "period_add" | "period_diff" | "sleep" | "to_seconds"
-        | "uncompressed_length" => Kind::Int { bits: 64, unsigned: false },
+        | "uncompressed_length" | "validate_password_strength" => Kind::Int { bits: 64, unsigned: false },
         _ if unsigned(name) => Kind::Int { bits: 64, unsigned: true },
         _ => return None,
     })
@@ -489,6 +489,42 @@ fn shifted(left: bool, a: &[u8], by: u64) -> Vec<u8> {
         .collect()
 }
 
+/// The four-byte little-endian length is outside the zlib stream. MySQL
+/// protects a trailing space from CHAR padding by adding a period.
+fn compress(input: &[u8], ctx: &Ctx) -> Result<Value, String> {
+    use std::os::raw::{c_int, c_ulong};
+    #[link(name = "z", kind = "static", modifiers = "-bundle")]
+    unsafe extern "C" {
+        fn compressBound(len: c_ulong) -> c_ulong;
+        #[link_name = "compress"]
+        fn z_compress(dest: *mut u8, len: *mut c_ulong, source: *const u8, n: c_ulong) -> c_int;
+    }
+    if input.len() > crate::packet::MAX {
+        return Ok(crate::packet::overflow(ctx, "compress"));
+    }
+    let n = input.len() as c_ulong;
+    // SAFETY: n is at most 64 MiB. compressBound takes no pointers.
+    let mut len = unsafe { compressBound(n) };
+    let size = len as usize + 5;
+    let room = crate::query::Charge::default();
+    room.add(size)?;
+    let mut dest = vec![0; size];
+    dest[..4].copy_from_slice(&(n as u32).to_le_bytes());
+    // SAFETY: input and dest are distinct, live buffers. len excludes the
+    // length prefix and the spare byte. zlib retains no pointers.
+    if unsafe { z_compress(dest[4..].as_mut_ptr(), &mut len, input.as_ptr(), n) } != 0 {
+        return Err("ZLIB: Compression failed".into());
+    }
+    dest.truncate(4 + len as usize);
+    if dest.last() == Some(&b' ') {
+        dest.push(b'.');
+    }
+    if dest.len() > crate::packet::MAX {
+        return Ok(crate::packet::overflow(ctx, "compress"));
+    }
+    Ok(Value::Bytes(dest))
+}
+
 /// One of the functions here; None for any other name.
 pub fn func(name: &str, a: &[Value], ctx: &mut Ctx) -> Option<Result<Value, String>> {
     let null = Value::Null;
@@ -633,6 +669,12 @@ pub fn func(name: &str, a: &[Value], ctx: &mut Ctx) -> Option<Result<Value, Stri
             Some(_) => return Some(Err("length value is out of range in 'random_bytes'".into())),
         },
         "aes_encrypt" | "aes_decrypt" => return Some(cipher(name, a, ctx.more.cipher)),
+        // MySQL without the optional password validation component.
+        "validate_password_strength" => whole((!arg(0).is_null()).then_some(0)),
+        "compress" => return Some(match bytes(arg(0)) {
+            Some(b) if !b.is_empty() => compress(&b, ctx),
+            other => Ok(blob(other)),
+        }),
         "uncompressed_length" => whole(bytes(arg(0)).map(|b| if b.len() <= 4 { 0 } else { i64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 0x3FFF_FFFF) })),
         "uncompress" => {
             let Some(b) = bytes(arg(0)) else { return Some(Ok(Value::Null)) };
@@ -641,10 +683,12 @@ pub fn func(name: &str, a: &[Value], ctx: &mut Ctx) -> Option<Result<Value, Stri
                 return Some(Ok(Value::Bytes(b)));
             }
             // (No longer than max_allowed_packet.)
-            if long > crate::packet::MAX {
-                return Some(Ok(crate::packet::overflow(ctx, name)));
+            if b.len() <= 4 {
+                ctx.more.warn(1259, "ZLIB: Input data corrupted");
+                return Some(Ok(Value::Null));
             }
-            if b.len() < 4 {
+            if long > crate::packet::MAX {
+                ctx.more.warn(1256, format!("Uncompressed data size too large; the maximum size is {} (probably, length of uncompressed data was corrupted)", crate::packet::MAX));
                 return Some(Ok(Value::Null));
             }
             // There must be room before a byte of it is made (P229).
@@ -652,7 +696,16 @@ pub fn func(name: &str, a: &[Value], ctx: &mut Ctx) -> Option<Result<Value, Stri
             if let Err(e) = room.add(long) {
                 return Some(Err(e));
             }
-            blob(crate::inflate::zlib(&b[4..], long))
+            let mut full = false;
+            let output = crate::inflate::zlib(&b[4..], long, &mut full);
+            if output.is_none() {
+                if full {
+                    ctx.more.warn(1258, "ZLIB: Not enough room in the output buffer (probably, length of uncompressed data was corrupted)");
+                } else {
+                    ctx.more.warn(1259, "ZLIB: Input data corrupted");
+                }
+            }
+            blob(output)
         }
         "format_bytes" => made(as_float(arg(0)).map(|x| {
             let units = [(60, "EiB"), (50, "PiB"), (40, "TiB"), (30, "GiB"), (20, "MiB"), (10, "KiB")].map(|(p, u)| ((1u64 << p) as f64, u));

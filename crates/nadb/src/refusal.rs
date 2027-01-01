@@ -63,7 +63,7 @@ const LIST: &[(&str, &str, &str)] = &[
     ("EXTRACTVALUE (|UPDATEXML (", "the XML functions", "Read the XML in the application."),
     ("AES_ENCRYPT (|AES_DECRYPT (", "AES_ENCRYPT() with a key derivation function", "Make the key in the application (PBKDF2 or HKDF) and give it as it is."),
     ("CAST ( .. ARRAY )", "an index over the members of an array", "Keep the members as rows of a table of their own, with an index."),
-    ("COMPRESS (|ICU_VERSION (|WEIGHT_STRING (|STATEMENT_DIGEST (|STATEMENT_DIGEST_TEXT (|VALIDATE_PASSWORD_STRENGTH (|FORMAT_BYTES (|FORMAT_PICO_TIME (|PS_THREAD_ID (|PS_CURRENT_THREAD_ID (|JSON_SCHEMA_VALID (|JSON_SCHEMA_VALIDATION_REPORT (|MASTER_POS_WAIT (|SOURCE_POS_WAIT (|ASYMMETRIC_ENCRYPT (|ROLES_GRAPHML (", "this function", "Do it in the application."),
+    ("ICU_VERSION (|WEIGHT_STRING (|STATEMENT_DIGEST (|STATEMENT_DIGEST_TEXT (|PS_THREAD_ID (|PS_CURRENT_THREAD_ID (|JSON_SCHEMA_VALID (|JSON_SCHEMA_VALIDATION_REPORT (|MASTER_POS_WAIT (|SOURCE_POS_WAIT (|ASYMMETRIC_ENCRYPT (|ROLES_GRAPHML (", "this function", "Do it in the application."),
     ("=SELECT: VALUES (", "VALUES() outside ON DUPLICATE KEY UPDATE", "Leave it out: it is always NULL there."),
     ("PERFORMANCE_SCHEMA|SYS .", "performance_schema and sys", "nadb has its own page of numbers: open its console, or ask GET /status."),
     ("MYSQL . USER|MYSQL . DB|MYSQL . PROC", "MySQL's own tables", "SHOW GRANTS tells what an account may do."),

@@ -104,3 +104,15 @@ command('SHOW reports the facilities of this server', async q => {
   assert.ok(rights.some(p => p.Privilege === 'Select'));
   await assert.rejects(q("SHOW CREATE USER 'missing'@'%'"), { errno: 1396 });
 });
+
+command('COMPRESS matches MySQL zlib bytes and UNCOMPRESS warns on damaged input', async q => {
+  const [r] = await q("SELECT HEX(COMPRESS(REPEAT('abc ',30))) z, HEX(COMPRESS(0x1f)) pad, HEX(COMPRESS('')) empty_z, COMPRESS(NULL) n");
+  assert.deepEqual(r, { z: '78000000789C4B4C4A56481C000C0013A72635', pad: '01000000789C930700002000202E', empty_z: '', n: null });
+  assert.equal((await q("SELECT UNCOMPRESS(COMPRESS('abc')) AS v"))[0].v.toString(), 'abc');
+  await q("SELECT UNCOMPRESS('x')");
+  assert.equal(Number((await q('SHOW WARNINGS'))[0].Code), 1259);
+  const [f] = await q("SELECT FORMAT_BYTES(512) b, FORMAT_PICO_TIME(188732396662000) t, VALIDATE_PASSWORD_STRENGTH('example') v");
+  assert.equal(f.b, ' 512 bytes');
+  assert.equal(f.t, '3.15 min');
+  assert.equal(Number(f.v), 0);
+});

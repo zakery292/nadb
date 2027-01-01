@@ -598,6 +598,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             crate::metrics::turn(us as u64, at);
         }
         keep.leader_term.store(if node.role() == Role::Leader { node.term() } else { 0 }, Ordering::Relaxed);
+        LOCAL_FUNCTIONS.store(node.is_leader() && node.lacking(nadb_core::FEATURE_SQL_FUNCTIONS).is_empty(), Ordering::Relaxed);
         // (A deadline: one of an earlier turn is earlier, never wrong.)
         let proof = (node.role() == Role::Leader).then(|| node.read_proof(now()));
         keep.lease_until.store(match proof {
@@ -1408,7 +1409,10 @@ pub fn serve(opts: ServeOpts) -> ! {
             let mut i = 0;
             while i < sql_queue.len() {
                 let q = &sql_queue[i];
-                if q.5.console.is_some() && q.5.stop.load(Ordering::Relaxed) {
+                if q.5.needs_functions && !node.lacking(nadb_core::FEATURE_SQL_FUNCTIONS).is_empty() {
+                    let (_, _, _, _, reply, _) = sql_queue.remove(i).unwrap();
+                    let _ = reply.send(denied(&Denied { code: 1235, text: NEED_FUNCTIONS.into() }));
+                } else if q.5.console.is_some() && q.5.stop.load(Ordering::Relaxed) {
                     let (_, _, _, _, reply, _) = sql_queue.remove(i).unwrap();
                     let _ = reply.send(stopped_json());
                 } else if is_read(&q.2) && q.5.confirmed.is_none() && now().saturating_sub(q.5.came) > limit {
@@ -3797,6 +3801,7 @@ impl Asker {
                 })(),
             };
             if let Ok(Some(st)) = &stmt {
+                tx.needs_functions = needs_sql_functions(&text);
                 tx.maker(st);
             }
             if let (Ok(Some(st)), true) = (&stmt, tx.acts.is_some() && tx.temp().is_none()) {
@@ -4659,6 +4664,9 @@ fn bulk_words(i: &nadb_sql::ast::Insert, cat: &Catalog, session: &Session) -> bo
 
 /// Does a write look for its rows on a thread (it may take long)?
 fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> bool {
+    if opts.needs_functions {
+        return true;
+    }
     let looks = match st {
         Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_) | Stmt::CreateView(_) => true,
         Stmt::Insert(i) if bulk_words(i, cat, session) => return true,
@@ -4886,10 +4894,40 @@ fn pass_over<T>(skip: &crate::skip::Skip, plain: &dyn Reader, noted: &dyn Reader
 
 const TX_LOST: &str = "{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\"the transaction is no longer open (the Peacekeeper changed, it was idle for 10 minutes, or it never began); it was rolled back\"}";
 
+/// The connection thread marks calls before queueing. Strings and comments
+/// which happen to contain the name do not require a newer cluster.
+pub(crate) fn needs_sql_functions(sql: &str) -> bool {
+    use nadb_sql::lexer::{tokenize, Tok};
+    if !sql.contains('(') || !sql.match_indices(['c', 'C', 'v', 'V']).any(|(i, _)| {
+        let s = &sql.as_bytes()[i..];
+        s.get(..8).is_some_and(|w| w.eq_ignore_ascii_case(b"compress")) ||
+            s.get(..26).is_some_and(|w| w.eq_ignore_ascii_case(b"validate_password_strength"))
+    }) {
+        return false;
+    }
+    tokenize(sql).is_ok_and(|tokens| tokens.windows(2).any(|p| {
+        matches!(&p[0].tok, Tok::Word(w) | Tok::Quoted(w) if w.eq_ignore_ascii_case("compress") || w.eq_ignore_ascii_case("validate_password_strength")) && p[1].tok == Tok::Sym("(")
+    }))
+}
+
+pub(crate) const NEED_FUNCTIONS: &str = "COMPRESS and VALIDATE_PASSWORD_STRENGTH are not supported until every data node is up and supports these functions";
+/// Only for expressions evaluated by the local MySQL connection (SET).
+pub(crate) static LOCAL_FUNCTIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+#[test]
+fn detects_sql_functions() {
+    assert!(needs_sql_functions("SELECT CoMpReSs /* bytes */ ('a')"));
+    assert!(needs_sql_functions("SELECT VALIDATE_PASSWORD_STRENGTH(NULL)"));
+    assert!(!needs_sql_functions("SELECT UNCOMPRESS('COMPRESS(x)')"));
+    assert!(!needs_sql_functions("SELECT 1 /* COMPRESS(x) */"));
+}
+
 /// Per-statement options from the frame: `tx:<id>` (the transaction it is
 /// in) and `nofk` (SET FOREIGN_KEY_CHECKS = 0 on that connection).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SqlOpts {
+    needs_functions: bool,
     // Only the HTTP handler can set this. Never read it from a SQL frame.
     console: Option<Arc<crate::console_sql::Job>>,
     stream: bool,

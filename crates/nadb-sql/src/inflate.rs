@@ -63,7 +63,7 @@ const LENGTHS: [(u16, u32); 29] = [
 ];
 
 /// The data in a zlib stream; None where it is none, or longer than `most`.
-pub fn zlib(b: &[u8], most: usize) -> Option<Vec<u8>> {
+pub fn zlib(b: &[u8], most: usize, full: &mut bool) -> Option<Vec<u8>> {
     let (head, body) = b.split_at_checked(2)?;
     if head[0] & 15 != 8 || head[0] >> 4 > 7 || (u32::from(head[0]) << 8 | u32::from(head[1])) % 31 != 0 || head[1] & 32 != 0 {
         return None;
@@ -78,7 +78,11 @@ pub fn zlib(b: &[u8], most: usize) -> Option<Vec<u8>> {
                 (r.held, r.n) = (0, 0);
                 let h = body.get(r.at..r.at + 4)?;
                 let n = usize::from(u16::from_le_bytes([h[0], h[1]]));
-                if u16::from_le_bytes([h[2], h[3]]) != !(n as u16) || out.len() + n > most {
+                if u16::from_le_bytes([h[2], h[3]]) != !(n as u16) {
+                    return None;
+                }
+                if out.len() + n > most {
+                    *full = true;
                     return None;
                 }
                 out.extend(body.get(r.at + 4..r.at + 4 + n)?);
@@ -120,14 +124,21 @@ pub fn zlib(b: &[u8], most: usize) -> Option<Vec<u8>> {
             match lit.read(&mut r)? {
                 256 => break,
                 v @ 0..=255 if out.len() < most => out.push(v as u8),
-                0..=255 => return None,
+                0..=255 => {
+                    *full = true;
+                    return None;
+                }
                 v => {
                     let (base, more) = *LENGTHS.get(usize::from(v) - 257)?;
                     let n = usize::from(base) + r.take(more)? as usize;
                     let d = u32::from(dist.read(&mut r)?);
                     let more = (d / 2).saturating_sub(1);
                     let d = if d < 4 { d + 1 } else { ((2 + d % 2) << more) + 1 + r.take(more)? } as usize;
-                    if d > out.len() || out.len() + n > most {
+                    if d > out.len() {
+                        return None;
+                    }
+                    if out.len() + n > most {
+                        *full = true;
                         return None;
                     }
                     // (A copy may reach into itself: what is there repeats.)

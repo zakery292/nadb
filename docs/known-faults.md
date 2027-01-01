@@ -240,6 +240,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.4, not released yet
 
+- `COMPRESS` writes MySQL zlib data and `UNCOMPRESS` warns on bad input. The password strength function reports that no validation component is installed.
+
 - Monitoring clients can read engine status, plugins, privileges and a redacted user definition. `SHOW ENGINES` reports savepoint support.
 
 - The MySQL port defaults to TREE for `EXPLAIN` and accepts JSON and TRADITIONAL, per statement or per connection.
