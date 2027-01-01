@@ -751,4 +751,37 @@ mod tests {
         }
         assert!(told * 2 > asked, "{} of {}", told, asked);
     }
+
+    /// From the 16th row outside on a subquery is answered by a key or by rows
+    /// held. Rows 1 to 15 at a time are answered by running it: both are the
+    /// same, for conditions that name no column, or only one of them, too.
+    #[test]
+    fn many_rows_outside_get_what_few_get() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE o (id INT PRIMARY KEY, g INT, s VARCHAR(9))");
+        let cols = "(id INT PRIMARY KEY, g INT, v INT, s VARCHAR(9)";
+        db.ok(&format!("CREATE TABLE k {cols}, KEY (g), KEY (s))"));
+        db.ok(&format!("CREATE TABLE n {cols})"));
+        let or = |v: i32, none: bool| if none { "NULL".into() } else { v.to_string() };
+        let rows = |n: i32, f: &dyn Fn(i32) -> String| (0..n).map(f).collect::<Vec<_>>().join(", ");
+        db.ok(&format!("INSERT INTO o VALUES {}", rows(60, &|i| format!("({i}, {}, 's{}')", or(i % 7, i % 9 == 8), i % 7))));
+        for t in ["k", "n"] {
+            db.ok(&format!("INSERT INTO {t} VALUES {}", rows(120, &|i| format!("({i}, {}, {}, 'S{}')", or(i % 6, i % 13 == 0), or(i % 11, i % 5 == 0), i % 6))));
+        }
+        let constant = ["0", "1 = 0", "FALSE", "NULL", "NOT 1", "'0'", "5 IS NULL", "(0 OR 1 = 0)", "NULL = NULL", "CURDATE() < '2000-01-01'", "1", "1 = 1", "(NULL IS NULL OR x.v = 3)", "(5 IS NULL OR x.v = 3)", "x.v > 3", "(x.v IS NULL OR x.v < 2)", "x.v = NULL", "x.v > 3 AND 0", "x.v > 3 AND 2", "x.v / 0 > 1",
+            // (Of the row outside alone, and beside a column.)
+            "o.g IS NULL", "o.g IS NOT NULL", "o.g > 3", "(o.g IS NULL OR x.v > o.g)", "(x.v > 3 OR o.g > 3)", "(o.g IS NULL OR 1 = 0)", "o.g > 3 AND 1 = 0"];
+        for t in ["k", "n"] {
+            for (i, c) in constant.iter().enumerate() {
+                let tie = ["x.g = o.g", "o.s = x.s", "x.g = o.g AND x.s = o.s", "x.id = o.id"][i % 4];
+                for w in [format!("x.g = o.g AND {c}"), format!("{c} AND {tie}")] {
+                    for before in ["(SELECT COUNT(*)", "(SELECT SUM(x.v)", "EXISTS (SELECT 1", "NOT EXISTS (SELECT x.v", "o.id IN (SELECT x.v"] {
+                        let q = format!("SELECT o.id, {before} FROM {t} x WHERE {w}) FROM o");
+                        let few: Vec<String> = (0..60).step_by(15).map(|i| db.q(&format!("{q} WHERE o.id >= {i} AND o.id < {} ORDER BY o.id", i + 15))).collect();
+                        assert_eq!(db.q(&format!("{q} ORDER BY o.id")), few.join(", "), "{q}");
+                    }
+                }
+            }
+        }
+    }
 }

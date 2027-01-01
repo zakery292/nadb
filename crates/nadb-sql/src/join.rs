@@ -300,7 +300,7 @@ impl Fast {
     /// Show `f` the rows of a key.
     fn read(&self, t: &TableDef, k: Vec<u8>, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
         if !self.full || self.spaces {
-            return scan_rows(t, Some(&Plan { index: self.index, ranges: vec![self.range(k)], score: (0, false, false), nulls: false }), pick, rd, f);
+            return scan_rows(t, Some(&Plan { index: self.index, ranges: vec![self.range(k)], score: (0, false, false), nulls: false, any: false }), pick, rd, f);
         }
         let k = match self.index {
             None => k,
@@ -465,22 +465,31 @@ fn run_steps<'b>(sources: &'b Sources, filter: &[Expr], steps: &'b [Step], stabl
 /// another: a subquery that reads the row outside as `column = its column`.
 pub(super) struct Again {
     sources: Sources,
-    filter: Vec<Expr>,
     steps: Vec<Step>,
 }
 
 impl Again {
     /// None: no key finds the rows.
     pub fn new(sources: Sources, filter: Vec<Expr>, ctx: &mut Ctx) -> Option<Again> {
+        // (Each condition belongs to a step, or nothing would ask it.)
+        if at_levels(&sources, &filter).iter().any(Option::is_none) {
+            return None;
+        }
         let steps = steps(&sources, &filter, ctx);
         steps[1].fast.as_ref()?;
-        Some(Again { sources, filter, steps })
+        Some(Again { sources, steps })
     }
 
     /// Give `emit` each row that goes with `first`, until it says false.
     pub fn rows(&self, first: Vec<Value>, stable: bool, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(&[Value], &mut Ctx) -> Result<bool, String>) -> Result<(), String> {
-        debug_assert!(at_levels(&self.sources, &self.filter).iter().all(Option::is_some));
         let mut row: Row = vec![Some(first.into()), None];
+        // The row before the table is given, not read: what is asked of it
+        // alone, and what names no column (`AND 1 = 0`), is asked here.
+        for c in &self.steps[0].checks {
+            if !c.passes(&self.sources, &row, ctx)? {
+                return Ok(());
+            }
+        }
         let jn = Joins { sources: &self.sources, steps: &self.steps, stable, rd, from: None, nth: Cell::new(0) };
         jn.run(1, 0, 2, &mut row, ctx, &mut |row, ctx| emit(row[1].as_deref().expect("bound"), ctx)).map(|_| ())
     }
@@ -1372,7 +1381,7 @@ fn moved(sources: &Sources, filter: &[Expr], order: &[usize]) -> Option<(Sources
         return None;
     }
     let list = order.iter().map(|&i| if i < m { Source { on: None, ..sources[i].clone() } } else { sources[i].clone() }).collect();
-    Some((Sources { list, found: Vec::new().into() }, conds))
+    Some((Sources { list, found: Vec::new().into(), calm: sources.calm.clone() }, conds))
 }
 
 /// Give `emit` a row joined in another order as if it were in the written one.
@@ -1503,7 +1512,7 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
         return false;
     }
     let (order, s, f) = if d == 0 {
-        ((0..sources.len()).collect(), Sources { list: sources.list.clone(), found: Vec::new().into() }, filter.to_vec())
+        ((0..sources.len()).collect(), Sources { list: sources.list.clone(), found: Vec::new().into(), calm: sources.calm.clone() }, filter.to_vec())
     } else {
         match led_by(sources, filter, d, ctx) {
             Some(x) if d < movable(sources) => x,
@@ -1602,7 +1611,7 @@ pub(super) fn spread(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn 
         }
         if left && (!stable || as_nested) && plain[1].here.iter().all(|c| refs(c, sources).is_some()) {
             let list = vec![Source { on: None, left: false, outer: false, ..sources[1].clone() }, Source { on: sources[1].on.clone(), ..sources[0].clone() }];
-            let s = Sources { list, found: Vec::new().into() };
+            let s = Sources { list, found: Vec::new().into(), calm: sources.calm.clone() };
             // What the first table's rows must meet narrows them; the rest of
             // the WHERE is for the joined rows, with NULLs or not.
             let mine = own(0, filter, sources);
@@ -1866,7 +1875,7 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
             let all = AtomicUsize::new(0);
             by.rd().parallel(&start, &end, &|rows| {
                 let _zone = zone.enter();
-                let sources = Sources { list: list.clone(), found: Vec::new().into() };
+                let sources = Sources { list: list.clone(), found: Vec::new().into(), calm: false.into() };
                 let mut ctx = Ctx { rng: 0, ..base.clone() };
                 let step = steps(&sources, filter, &mut ctx).swap_remove(0);
                 let mut n = 0;
@@ -1917,10 +1926,10 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
     let read = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let moves = order.iter().enumerate().any(|(a, b)| a != *b);
-    let written = || Sources { list: (0..n).map(|i| list[order.iter().position(|&o| o == i).unwrap()].clone()).collect(), found: Vec::new().into() };
+    let written = || Sources { list: (0..n).map(|i| list[order.iter().position(|&o| o == i).unwrap()].clone()).collect(), found: Vec::new().into(), calm: false.into() };
     let ran = by.rd().parallel(&start, &end, &|rows| {
         let _zone = zone.enter();
-        let sources = Sources { list: list.clone(), found: Vec::new().into() };
+        let sources = Sources { list: list.clone(), found: Vec::new().into(), calm: false.into() };
         let written = written();
         let mut ctx = Ctx { rng: 0, ..base.clone() };
         let steps = steps(&sources, filter, &mut ctx);
