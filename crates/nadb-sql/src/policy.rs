@@ -1020,6 +1020,9 @@ impl Reader for Guarded<'_> {
     fn rough(&self, start: &[u8], end: &[u8]) -> Option<u64> {
         if self.of(start).is_some() { None } else { self.rd.rough(start, end) }
     }
+    fn inside(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        if self.of(start).is_some() { None } else { self.rd.inside(start, end) }
+    }
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         match self.of(start) {
             None => self.rd.scan(start, end, limit),

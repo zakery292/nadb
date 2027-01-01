@@ -737,6 +737,12 @@ impl View {
         levels.chain(mems).chain(self.l0.iter().map(|t| t.about(start, end))).sum()
     }
 
+    /// `about`, without the blocks that may be in the range in part only.
+    pub fn inside(&self, start: &[u8], end: &[u8]) -> u64 {
+        let files = self.levels.iter().flatten().chain(&self.l0).filter(|t| t.first_key.as_slice() < end && t.last_key.as_slice() >= start);
+        self.mems.iter().map(|m| m.about_less(start, end, 1)).chain(files.map(|t| t.about_less(start, end, 1))).sum()
+    }
+
     /// So many records, old versions too, are in [start, end) at least, or
     /// about `most`. From what is in memory: of files, whole blocks.
     pub fn at_least(&self, start: &[u8], end: &[u8], most: usize) -> usize {
@@ -1275,6 +1281,9 @@ mod scan_tests {
             }
             // (Counted no further than asked.)
             assert!((1000..9000).contains(&v.at_least(b"k", b"l", 1000)) || place == "in a table");
+            // Of the bytes: nearly all of a large range, nothing of one row.
+            assert!(v.inside(b"k", b"l") <= v.about(b"k", b"l") && v.inside(b"k", b"l") * 10 > v.about(b"k", b"l") * 8, "{place}");
+            assert_eq!(v.inside(b"k00000", b"k00001"), 0, "{place}");
         }
         drop(s);
         let _ = fs::remove_dir_all(&dir);

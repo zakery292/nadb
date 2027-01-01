@@ -414,7 +414,8 @@ pub(super) fn joins(sources: &Sources, filter: &[Expr], steps: &[Step], tried: O
         if targets.as_ref().is_some_and(|t| !t.contains(&j)) {
             l.kind = "SIMPLE".into();
         }
-        if let (0, Some((_, from))) = (j, tried) {
+        // (0: an UPDATE or DELETE along a key, for good.)
+        if let (0, Some((_, from))) = (j, tried.filter(|(_, f)| f.most > 0)) {
             l.extra.push(format!("Tried first, up to {} rows", from.most));
         }
         one &= unique;
@@ -435,15 +436,16 @@ pub(super) fn held(plan: Option<super::Plan>) {
 }
 
 /// `matching` would read the one table of an UPDATE or DELETE.
-pub(super) fn written(sources: &Sources, conds: &[Expr], order_by: &[(Expr, bool)], rd: &dyn Reader, ctx: &mut Ctx) -> Result<(), String> {
+pub(super) fn written(sources: &Sources, conds: &[Expr], order_by: &[(Expr, bool)], ordered: Option<(super::Plan, bool)>, rd: &dyn Reader, ctx: &mut Ctx) -> Result<(), String> {
     trace(|t| {
-        if !order_by.is_empty() {
+        if !order_by.is_empty() && ordered.is_none() {
             t.after = vec!["Using filesort"];
         }
     });
     let all: Vec<&Expr> = order_by.iter().map(|(e, _)| e).collect();
     subqueries(&all, sources, ctx)?;
-    joins(sources, conds, &steps(sources, conds, ctx), None, rd, ctx)
+    let from = ordered.map(|(p, back)| From0 { ordered: Some((p, back, 0)), most: 0, read: std::cell::Cell::new(0) });
+    joins(sources, conds, &steps(sources, conds, ctx), from.as_ref().map(|f| (&[0][..], f)), rd, ctx)
 }
 
 /// `group_extrema` would seek the ends of each group in the index `id`
@@ -560,8 +562,12 @@ fn points(plan: &super::Plan) -> usize {
 
 /// The other side of `column = value`, for this column of table `j`.
 fn equals<'a>(c: &'a Expr, sources: &Sources, j: usize, col: usize) -> Option<&'a Expr> {
-    let Expr::Binary(op, a, b) = c else { return None };
+    const NULL: &Expr = &Expr::Lit(Lit::Null);
     let is = |e: &Expr| matches!(e, Expr::Col(q, n) if locate(sources, q.as_deref(), n) == Some((j, col)));
+    if let Expr::Is { e, what: Lit::Null, not: false } = c {
+        return is(e).then_some(NULL);
+    }
+    let Expr::Binary(op, a, b) = c else { return None };
     let known = |e: &Expr| refs(e, sources).is_some_and(|r| r.iter().all(|&x| x < j));
     match matches!(op.as_str(), "=" | "<=>") {
         true if is(a) && known(b) => Some(&**b),
@@ -717,6 +723,9 @@ impl Reader for NoRows<'_> {
     }
     fn rough(&self, s: &[u8], e: &[u8]) -> Option<u64> {
         self.0.rough(s, e)
+    }
+    fn inside(&self, s: &[u8], e: &[u8]) -> Option<u64> {
+        self.0.inside(s, e)
     }
     fn scan_rev(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         Vec::new()
@@ -997,6 +1006,11 @@ mod tests {
             ("SELECT * FROM a LEFT JOIN b ON b.g = a.id WHERE b.x <=> NULL", vec!["SIMPLE|a|ALL|-|-|-|-", "SIMPLE|b|ref|PRIMARY|4|app.a.id|Using where"]),
             ("UPDATE a SET y = 1 WHERE x <=> 1 AND y = 2 ORDER BY ABS(y), id DESC LIMIT 1", vec!["UPDATE|a|ref|kx|5|const|Using where; Using filesort"]),
             ("DELETE FROM a WHERE x <=> 1 OR u <=> NULL", vec!["DELETE|a|index_merge|kx,ku|5,9|-|Using union(kx,ku); Using where"]),
+            ("SELECT * FROM a WHERE x IS NULL AND y = 1", vec!["SIMPLE|a|ref|kx|5|const|Using where"]),
+            ("SELECT * FROM a WHERE id IS NULL", vec!["SIMPLE|a|ALL|-|-|-|Using where"]),
+            ("UPDATE a SET y = 1 ORDER BY id LIMIT 1", vec!["UPDATE|a|index|PRIMARY|4|-|-"]),
+            ("DELETE FROM a WHERE x IS NULL ORDER BY d DESC LIMIT 2", vec!["DELETE|a|ref|kx|5|const|Backward index scan"]),
+            ("DELETE FROM a WHERE y = 1 ORDER BY d LIMIT 2", vec!["DELETE|a|ALL|-|-|-|Using where; Using filesort"]),
             ("INSERT INTO a (id, d) SELECT g + 100, d FROM b WHERE x = 1", vec!["INSERT|a|ALL|-|-|-|-", "SIMPLE|b|ref|kx|5|const|-"]),
         ] {
             assert_eq!(short(&db, sql), want, "{}", sql);

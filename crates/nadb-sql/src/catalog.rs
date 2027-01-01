@@ -650,6 +650,11 @@ pub trait Reader {
     fn rough(&self, start: &[u8], end: &[u8]) -> Option<u64> {
         self.about(start, end)
     }
+    /// `rough` of what surely lies within: without the blocks that only begin
+    /// or end there. Where keys are few, that is another number.
+    fn inside(&self, _start: &[u8], _end: &[u8]) -> Option<u64> {
+        None
+    }
     /// How many keys are in [start, end). Readers over a store walk the
     /// keys; others page through `scan` (so overlays see their own writes
     /// and record what they read).

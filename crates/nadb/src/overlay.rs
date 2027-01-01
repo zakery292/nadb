@@ -165,6 +165,9 @@ impl Reader for OverlayReader<'_> {
     fn rough(&self, start: &[u8], end: &[u8]) -> Option<u64> {
         self.base.rough(start, end)
     }
+    fn inside(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        self.base.inside(start, end)
+    }
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         match self.overlay.top.get(key) {
             Some(&i) => self.overlay.value(key, i).cloned(),
@@ -362,6 +365,9 @@ impl Watched<'_> {
 impl Reader for Watched<'_> {
     fn rough(&self, start: &[u8], end: &[u8]) -> Option<u64> {
         self.base.rough(start, end)
+    }
+    fn inside(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        self.base.inside(start, end)
     }
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         self.note(key, &[key, &[0]].concat());

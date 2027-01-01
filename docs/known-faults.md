@@ -248,6 +248,10 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
+- **`column IS NULL` was never looked up in an index.** With no other condition that has a key it read the whole table. It reads the entries with a NULL
+  now, also as an arm of an OR, unless they are more than about a twelfth of the index ([doc 08](08-sql-and-restore.md)).
+- **`UPDATE` and `DELETE ... ORDER BY key LIMIT n` read, sorted and locked every row that fits the WHERE**: a job queue (`ORDER BY id LIMIT 1`) or old rows
+  deleted in pieces took as long as the table is large, and sessions blocked each other. They walk the key and stop at the n-th row now.
 - `nadb check` no longer warns that `SET explain_format` has no effect or that `SHOW ENGINE INNODB STATUS` returns no rows.
 
 - `CREATE TABLE ... IGNORE` and `REPLACE` before a SELECT now use the duplicate handling of the corresponding insert.
@@ -414,7 +418,7 @@ Version 0.1.3 and older have these faults, unless it says otherwise.
   pairs, and `at < x OR (at = x AND id < y)` with `ORDER BY at DESC LIMIT 20`. The answers were right, but the time grew with the
   table: two ranges of the primary key took 2.6 seconds in 1.6 million rows, and an `UPDATE` locked every row. Now each arm is
   read by its key ([doc 08](08-sql-and-restore.md)). In 0.1.0 and 0.1.1 write `IN` where it says the same, or one query for each
-  arm, put together with `UNION`. Still read whole: an arm without a key, or with `IS NULL`, `<>` or a function of the column.
+  arm, put together with `UNION`. Still read whole: an arm without a key, or with `<>` or a function of the column (and `IS NULL`, before 0.1.6).
   [or-keys.js](../compat/or-keys.js) compares random conditions with the same table without keys and with MySQL.
 
 ## Fixed in 0.1.1

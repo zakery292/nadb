@@ -527,7 +527,7 @@ pub(super) struct From0 {
     pub ordered: Option<(Plan, bool, u64)>,
     /// Rows looked at, all tables together, before giving up.
     pub most: usize,
-    read: Cell<usize>,
+    pub read: Cell<usize>,
 }
 
 const GAVE_UP: &str = "too many rows for this order";
@@ -1518,7 +1518,7 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
     let cols: Vec<(usize, bool)> = cols.iter().map(|((_, c), desc)| (*c, *desc)).collect();
     // (`filtered` false: rows it refuses count against `most`.)
     let usual = chosen(&s[0], &by_col, rd);
-    let Some((p, back)) = ordered_plan(&s[0].def, &by_col, &cols, false, *want, usual.as_ref(), rd, &s[0].hints[1]) else { return false };
+    let Some((p, back)) = ordered_plan(&s[0].def, &by_col, &cols, 0, *want, usual.as_ref(), rd, &s[0].hints[1]) else { return false };
     let most = (*want).saturating_mul(50).min(10 * TRY as u64).max(TRY as u64) as usize;
     let from = From0 { ordered: Some((p, back, *want)), most, read: Cell::new(0) };
     if attempt(&order, &s, &f, &from, rd, ctx, &mut |r| emit(Some(r), true)) {

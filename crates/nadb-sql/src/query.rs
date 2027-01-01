@@ -4404,7 +4404,7 @@ struct Plan {
 /// A condition on one column of the table being read.
 enum Cond {
     Eq(Vec<Value>),
-    /// `<=>` with a NULL: the entries that hold one.
+    /// IS NULL, or `<=>` with a NULL: the entries that hold one.
     Null,
     Range { lo: Option<(Value, bool)>, hi: Option<(Value, bool)> },
     /// Text keys that begin with these bytes.
@@ -4573,6 +4573,13 @@ fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sou
                     by_col.entry(col).or_default().push(Cond::Eq(vec![Value::Null]));
                 }
             }
+            // (Of a column that may hold one: a date of zeros IS NULL too,
+            // where there is none.)
+            Expr::Is { e, what: Lit::Null, not: false } => {
+                if let Some(col) = colof(e).filter(|&c| sources[si].def.columns[c].nullable) {
+                    by_col.entry(col).or_default().push(Cond::Null);
+                }
+            }
             Expr::Binary(op, a, b) if matches!(op.as_str(), "=" | "<=>" | "<" | "<=" | ">" | ">=") => {
                 let equal = matches!(op.as_str(), "=" | "<=>");
                 let (col, other, flip) = match (colof(a), colof(b)) {
@@ -4686,9 +4693,11 @@ fn orders(kind: &Kind) -> bool {
 /// A key whose entries are already in the order asked for (columns and
 /// whether descending), so a LIMIT can stop reading: its leading parts fixed
 /// by equality, then the ORDER BY columns. Returns the plan, reading
-/// backwards if true. `want`: so many rows are enough.
+/// backwards if true. `conds`: how many conditions there are (0: what they
+/// refuse is not to be thought of). `want`: so many rows are enough.
 #[allow(clippy::too_many_arguments)]
-fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usize, bool)], filtered: bool, want: u64, usual: Option<&Plan>, rd: &dyn Reader, rule: &HintRule) -> Option<(Plan, bool)> {
+fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usize, bool)], conds: usize, want: u64, usual: Option<&Plan>, rd: &dyn Reader, rule: &HintRule) -> Option<(Plan, bool)> {
+    let filtered = conds > 0;
     let mut best: Option<(Plan, bool)> = None;
     'keys: for which in std::iter::once(None).chain(t.seen().map(|(i, _)| Some(i))) {
         if !rule.allows(which) { continue; }
@@ -4793,12 +4802,17 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
         let good = match usual {
             // Nothing narrows: walking the rows themselves costs no more than
             // the full read; walking an index does if most rows are refused.
-            None => which.is_none() || !filtered,
+            // (By NULLs that are too many to narrow: if no row is refused.)
+            None => which.is_none() || !filtered || nulls && conds == fixed.len(),
             Some(u) => !u.score.2 && (score.0, score.1) >= (u.score.0, u.score.1),
         };
         let plan = Plan { index: which, ranges: vec![(lo, hi)], score, nulls };
-        // As many conditions: the key that holds fewer rows for them.
-        let better = |b: &Plan| score > b.score || score == b.score && score.0 > 0 && !within(t, &plan, b) && part_of(t, &plan, rd).zip(part_of(t, b, rd)).is_some_and(|(x, y)| x < y);
+        let better = |b: &Plan| match usual {
+            // The rows themselves, unless most are passed for nothing.
+            None if nulls && b.index.is_none() && score.0 > 0 => want <= PAGE as u64 && part_of(t, &plan, rd).is_some_and(|x| x < 0.5),
+            // As many conditions: the key that holds fewer rows for them.
+            _ => score > b.score || score == b.score && score.0 > 0 && !within(t, &plan, b) && part_of(t, &plan, rd).zip(part_of(t, b, rd)).is_some_and(|(x, y)| x < y),
+        };
         if good && best.as_ref().is_none_or(|(b, _)| better(b)) {
             best = Some((plan, back.unwrap_or(false)));
         }
@@ -4856,10 +4870,14 @@ fn part_of(t: &TableDef, p: &Plan, rd: &dyn Reader) -> Option<f64> {
     Some(read as f64 / total as f64)
 }
 
-/// Do the NULLs a plan asks for make it read so much of its key (a third, as
-/// for an OR whose rows are locked) that they narrow nothing?
+/// Do the NULLs a plan asks for make it read so much of its key that they
+/// narrow nothing? Counted are the blocks that surely lie within the range. Of
+/// a key of a few blocks those that it only begins or ends in say most: half.
 fn mostly_null(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
-    part_of(t, p, rd).is_some_and(|x| x * 3.0 > 1.0)
+    let Some(most) = part_of(t, p, rd) else { return false };
+    let inside = merge_ranges(&p.ranges).iter().map(|(a, b)| rd.inside(a, b)).sum::<Option<u64>>();
+    let least = inside.zip(rough_all(t, p.index, rd)).map_or(most, |(n, all)| n as f64 / all as f64);
+    (if most - least > 0.25 { (most + least) / 2.0 } else { least }) * 12.0 > 1.0
 }
 
 /// The key that serves these conditions best, by what the store says of the
@@ -7992,6 +8010,9 @@ impl Reader for Derived<'_> {
     fn rough(&self, s: &[u8], e: &[u8]) -> Option<u64> {
         if derived_key(s) { None } else { self.base.rough(s, e) }
     }
+    fn inside(&self, s: &[u8], e: &[u8]) -> Option<u64> {
+        if derived_key(s) { None } else { self.base.inside(s, e) }
+    }
     fn visit_where(&self, s: &[u8], e: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         if derived_key(s) {
             self.visit(s, e, &mut |k, v| !keep(v) || f(k, v))
@@ -8911,21 +8932,22 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         if let Some(order) = order {
             let mut by_col = conditions(0, &filter, &sources, &vec![None], ctx);
             let usual = chosen(src, &by_col, rd);
+            let given = filter.len() + src.policy.as_ref().map_or(0, |p| p.len());
             // A wider primary scan can replace a sort only if the plans
             // differ in cost alone. A truncated text key can select a
             // different set of matches under the column collation.
             let prefix = usual.as_ref().and_then(|p| p.index)
                 .is_some_and(|i| src.def.indexes[i].parts.iter().any(|p| p.prefix.is_some()));
-            ordered = ordered_plan(&src.def, &by_col, &order, !filter.is_empty(), w, usual.as_ref(), rd, &src.hints[1])
+            ordered = ordered_plan(&src.def, &by_col, &order, filter.len().min(1) * given, w, usual.as_ref(), rd, &src.hints[1])
                 .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
-                .or_else(|| sink.as_ref().filter(|_| !prefix && !usual.as_ref().is_some_and(|p| finds_few(&src.def, p, rd))).and_then(|_| ordered_plan(&src.def, &by_col, &order, true, w, None, rd, &src.hints[1])))
+                .or_else(|| sink.as_ref().filter(|_| !prefix && !usual.as_ref().is_some_and(|p| finds_few(&src.def, p, rd))).and_then(|_| ordered_plan(&src.def, &by_col, &order, given.max(1), w, None, rd, &src.hints[1])))
                 .map(|(p, back)| (p, back, w));
             // (With what the arms of an OR bound together, if that is better.)
             let hull = if prefix { Vec::new() } else { anyof::hull(&filter, &sources, ctx) };
             if !hull.is_empty() {
                 hull.into_iter().for_each(|(c, x)| by_col.entry(c).or_default().push(x));
                 let usual = chosen(src, &by_col, rd);
-                ordered = ordered_plan(&src.def, &by_col, &order, true, w, usual.as_ref(), rd, &src.hints[1])
+                ordered = ordered_plan(&src.def, &by_col, &order, usize::MAX, w, usual.as_ref(), rd, &src.hints[1])
                     .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
                     .filter(|(p, _)| p.score.1 && (p.score.0 > 0 || w <= PAGE as u64) && ordered.as_ref().is_none_or(|(o, ..)| p.score > o.score))
                     .map(|(p, back)| (p, back, w))
@@ -9935,6 +9957,26 @@ fn places_of(v: &Value) -> u8 {
 pub const UNSAFE: &str = "You are using safe update mode and you tried to update a table without a WHERE that uses a KEY column. ";
 const UNSAFE_JOINED: &str = "an UPDATE or DELETE of joined tables with sql_safe_updates = 1 is not supported yet";
 
+/// The key along which UPDATE and DELETE find the first `limit` rows in the
+/// order asked for, as SELECT does: what lies behind is not read, not locked
+/// and in no conflict.
+#[allow(clippy::too_many_arguments)]
+fn ordered_write(src: &Source, conds: &[Expr], order_by: &[(Expr, bool)], limit: Option<u64>, sources: &Sources, usual: Option<&Plan>, rd: &dyn Reader, ctx: &mut Ctx) -> Option<(Plan, bool)> {
+    let want = limit.filter(|_| !order_by.is_empty())?;
+    let order: Vec<(usize, bool)> = order_by.iter().map(|(e, d)| match e {
+        Expr::Col(q, n) if !n.starts_with('@') => locate(sources, q.as_deref(), n).map(|(_, c)| (c, *d)),
+        _ => None,
+    }).collect::<Option<_>>()?;
+    let by_col = conditions(0, conds, sources, &vec![None], ctx);
+    let given = conds.len() + src.policy.as_ref().map_or(0, |p| p.len());
+    let found = ordered_plan(&src.def, &by_col, &order, given, want, usual, rd, &src.hints[1])?;
+    // (Past rows that no arm of an OR finds.)
+    if found.0.index.is_none() && found.0.score == (0, false, false) && anyof::sooner(src, conds, sources, want, rd, ctx) {
+        return None;
+    }
+    Some(found)
+}
+
 /// Rows of one table matching a WHERE, in ORDER BY order, up to LIMIT.
 fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[(Expr, bool)], limit: Option<u64>, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Arc<TableDef>, Vec<(Vec<u8>, Vec<Value>)>), String> {
     let mut sources = resolve_sources(t, &[], cat, s)?;
@@ -9954,21 +9996,26 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
     let order_by = &order_by.iter().map(|(e, d)| (crate::zone::moment(e, cell_of(e, &sources).is_some_and(|(_, c)| sources[0].def.columns[c].stamp)), *d)).collect::<Vec<_>>();
     let def = crate::zone::without_seconds(&sources[0].def);
     if explain::on() {
-        explain::written(&sources, &conds, order_by, rd, ctx)?;
+        let plan = plan_for_cost(&sources[0], 0, &conds, &sources, &vec![None], rd, ctx);
+        let ordered = ordered_write(&sources[0], &conds, order_by, limit, &sources, plan.as_ref(), rd, ctx);
+        explain::written(&sources, &conds, order_by, ordered, rd, ctx)?;
         return Ok((def, Vec::new()));
     }
     let plan = plan_for_cost(&sources[0], 0, &conds, &sources, &vec![None], rd, ctx);
-    let any = if plan.is_none() { anyof::plan(&sources[0], 0, &conds, &sources, &vec![None], rd, ctx) } else { None };
+    let ordered = ordered_write(&sources[0], &conds, order_by, limit, &sources, plan.as_ref(), rd, ctx);
+    let any = if plan.is_none() && ordered.is_none() { anyof::plan(&sources[0], 0, &conds, &sources, &vec![None], rd, ctx) } else { None };
     if s.safe_updates && limit.is_none() && plan.is_none() && !any.as_ref().is_some_and(|a| a.arms.len() == 1) {
         return Err(UNSAFE.into());
     }
     let mut out: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)> = Vec::new();
     let mut err = None;
-    let early = order_by.is_empty();
+    // (In the order of a key: the first ones are all.)
+    let early = order_by.is_empty() || ordered.is_some();
     let (pick, tested) = Pick::new(0, conds.iter(), &sources, ctx);
     let found = any.map(|a| a.find(&sources[0].def, rd, ctx)).transpose()?.flatten();
     let mut row: Row = vec![None];
-    scan_bound(&sources[0].def, plan.as_ref(), found.as_ref(), None, Late::new(&sources, conds.get(tested), ctx), &pick, rd, &mut |pk, vals| {
+    let (way, back) = ordered.map_or((plan, None), |(p, back)| (Some(p), limit.map(|n| (back, n))));
+    scan_bound(&sources[0].def, way.as_ref(), found.as_ref(), back, Late::new(&sources, conds.get(tested), ctx), &pick, rd, &mut |pk, vals| {
         lend_to(&mut row[0], vals);
         let r = (|| -> Result<Option<Vec<Value>>, String> {
             for c in &conds[tested..] {
@@ -13558,6 +13605,8 @@ mod tests {
             ("LOWER(t) <=> 'a7'", 9999), ("LOWER(t) <=> NULL", 9999),
             ("i <=> 7.5", 9999), ("NOT (i <=> 7)", 9999), ("NOT (i <=> NULL)", 9999), ("i <=> u", 9999), ("t <=> 7", 9999), ("t COLLATE utf8mb4_bin <=> 'A7'", 9999), ("b COLLATE utf8mb4_0900_ai_ci <=> 'A7'", 9999), ("e <=> 'q'", 9999), ("(i <=> NULL) = 0", 9999),
             ("i <=> NULL AND i = 7", 60), ("i <=> NULL AND i > 7", 60),
+            ("i IS NULL", 60), ("u IS NULL", 60), ("t IS NULL", 60), ("b IS NULL", 60), ("d IS NULL", 60), ("a IS NULL", 60), ("x IS NULL", 60), ("e IS NULL", 60), ("q IS NULL AND i = 8", 10), ("q IS NULL AND i IS NULL", 10), ("i IS NULL AND t = 'a6' AND d > '2024-01-01'", 60),
+            ("i = 7 OR u IS NULL", 90), ("i IS NULL OR u IS NULL", 90), ("i IS NULL AND i = 7", 60), ("id IS NULL", 9999), ("i IS NOT NULL", 9999), ("NOT (i IS NULL)", 9999), ("(i IS NULL) = 0", 9999), ("i + 1 IS NULL", 9999),
         ];
         for (c, most) in conds {
             for end in ["ORDER BY id", "ORDER BY t, id DESC LIMIT 4", "ORDER BY i DESC, id LIMIT 3"] {
@@ -13575,7 +13624,8 @@ mod tests {
         }
         // Joined, where a NULL of the one finds the NULLs of the other. A
         // LEFT JOINed table is not narrowed by what WHERE asks of it.
-        for from in ["{} l JOIN {} r ON r.q <=> l.n - 0.5", "{} l LEFT JOIN {} r ON r.q <=> l.u AND r.i <=> l.i", "{} l LEFT JOIN {} r ON r.q = l.id WHERE r.q <=> NULL AND l.i < 9", "{} l LEFT JOIN {} r ON r.id = l.id + 300 AND r.i <=> 7 WHERE r.i <=> NULL", "{} l LEFT JOIN ({} r JOIN p s ON s.id <=> r.id) ON r.t <=> l.t AND r.q <=> l.q"] {
+        for from in ["{} l JOIN {} r ON r.q <=> l.n - 0.5", "{} l LEFT JOIN {} r ON r.q <=> l.u AND r.i <=> l.i", "{} l LEFT JOIN {} r ON r.q = l.id WHERE r.q <=> NULL AND l.i < 9", "{} l LEFT JOIN {} r ON r.id = l.id + 300 AND r.i <=> 7 WHERE r.i <=> NULL", "{} l LEFT JOIN ({} r JOIN p s ON s.id <=> r.id) ON r.t <=> l.t AND r.q <=> l.q",
+            "{} l LEFT JOIN {} r ON r.q = l.id WHERE r.q IS NULL AND l.i < 9", "{} l LEFT JOIN {} r ON r.q = l.id AND r.i IS NULL", "{} l LEFT JOIN {} r ON r.i = l.i AND r.q IS NULL WHERE r.i IS NULL", "{} l JOIN {} r ON r.i = l.q AND r.q IS NULL"] {
             let ask = |t: &str| q(&db, &format!("SELECT l.id, r.id FROM {} ORDER BY 1, 2", from.replace("{}", t)));
             assert_eq!(ask("k"), ask("p"), "{from}");
         }
@@ -13608,11 +13658,13 @@ mod tests {
             (format!("{rows:?}"), c.2.get())
         };
         for (sql, most) in [
-            ("* FROM k WHERE a = 77 AND del <=> NULL ORDER BY id LIMIT 3", 20), ("* FROM k WHERE a = 77 AND del <=> NULL ORDER BY id LIMIT 3", 20), ("* FROM k WHERE a = 77 AND f = 0 ORDER BY id LIMIT 3", 20),
-            ("* FROM k WHERE f = 0 AND a = 77 ORDER BY c LIMIT 3", 20), ("* FROM k WHERE a = 77 AND del <=> NULL ORDER BY c DESC LIMIT 3", 20),
-            ("* FROM k WHERE del <=> NULL ORDER BY id LIMIT 10", 60), ("SUM(z) FROM k WHERE few <=> NULL", 60), ("SUM(z) FROM k WHERE del <=> NULL", 2100), ("SUM(z) FROM k WHERE (a = 5 AND del <=> NULL) OR (a = 6 AND del <=> NULL)", 60),
+            ("* FROM k WHERE a = 77 AND del <=> NULL ORDER BY id LIMIT 3", 20), ("* FROM k WHERE a = 77 AND del IS NULL ORDER BY id LIMIT 3", 20), ("* FROM k WHERE a = 77 AND f = 0 ORDER BY id LIMIT 3", 20),
+            ("* FROM k WHERE f = 0 AND a = 77 ORDER BY c LIMIT 3", 20), ("* FROM k WHERE a = 77 AND del IS NULL ORDER BY c DESC LIMIT 3", 20),
+            ("* FROM k WHERE del IS NULL ORDER BY id LIMIT 10", 60), ("* FROM k WHERE del IS NULL AND z = 0 ORDER BY id LIMIT 10", 60), ("* FROM k WHERE g IS NULL ORDER BY c LIMIT 10", 60), ("* FROM k WHERE few IS NULL ORDER BY id LIMIT 4", 30),
+            ("SUM(z) FROM k WHERE del IS NULL", 2100), ("SUM(z) FROM k WHERE few IS NULL", 60), ("SUM(z) FROM k WHERE few IS NULL OR a = 5", 60), ("SUM(z) FROM k WHERE (a = 5 AND del IS NULL) OR (a = 6 AND del IS NULL)", 60),
             ("COUNT(*), SUM(y.id) FROM p x JOIN k y ON y.a = x.a AND y.f = 0 WHERE x.id < 8", 2300), ("COUNT(*), SUM(y.id) FROM p x JOIN k y ON y.a = x.a AND y.del <=> NULL WHERE x.id < 8", 2300),
-            ("COUNT(*), SUM(y.id) FROM p x LEFT JOIN k y ON y.a = x.a AND y.del <=> NULL WHERE x.id < 8", 2300), ("COUNT(*), SUM(y.id) FROM p x LEFT JOIN k y ON y.a = x.a AND y.f = 0 WHERE x.id < 8", 2300),
+            ("COUNT(*), SUM(y.id) FROM p x LEFT JOIN k y ON y.a = x.a AND y.del IS NULL WHERE x.id < 8", 2300), ("COUNT(*), SUM(y.id) FROM p x LEFT JOIN k y ON y.a = x.a AND y.f = 0 WHERE x.id < 8", 2300),
+            ("* FROM k WHERE a = 77 AND del <=> NULL ORDER BY c DESC LIMIT 3", 20), ("* FROM k WHERE del <=> NULL ORDER BY id LIMIT 10", 60), ("SUM(z) FROM k WHERE few <=> NULL", 60), ("SUM(z) FROM k WHERE del <=> NULL", 2100), ("SUM(z) FROM k WHERE (a = 5 AND del <=> NULL) OR (a = 6 AND del <=> NULL)", 60), ("COUNT(*), SUM(y.id) FROM p x LEFT JOIN k y ON y.a = x.a AND y.del <=> NULL WHERE x.id < 8", 2300),
             ("COUNT(*), SUM(y.id) FROM p x JOIN k y ON y.a = x.a AND y.f = 0", 9999),
         ] {
             let (rows, n) = ask(&format!("SELECT {sql}"));
@@ -13691,6 +13743,45 @@ mod tests {
             }).collect::<Vec<_>>();
             let good = |n: &usize| *n <= most;
             assert!(if sql.contains("MANY") { worst.iter().any(good) } else { worst.iter().all(good) }, "{keys}: {sql}: records read {worst:?}");
+        }
+    }
+
+    /// UPDATE and DELETE ... ORDER BY a key LIMIT n walk the key and stop:
+    /// what they read is what they lock. The rows are those of a table
+    /// without keys.
+    #[test]
+    fn writes_walk_a_key_until_the_limit() {
+        let db = Mem::default();
+        let cols = "id INT PRIMARY KEY, done INT, state INT, at INT, z INT DEFAULT 0";
+        run(&db, &format!("CREATE TABLE k ({cols}, KEY kd (done), KEY ks (state, at DESC), KEY ka (at))")).unwrap();
+        run(&db, &format!("CREATE TABLE p ({cols})")).unwrap();
+        for t in ["k", "p"] {
+            let rows: Vec<String> = (1..=1000).map(|r| format!("({r}, {}, {}, {}, 0)", if r % 3 == 0 { "1" } else { "NULL" }, r % 4, r * 7 % 1009)).collect();
+            run(&db, &format!("INSERT INTO {t} VALUES {}", rows.join(", "))).unwrap();
+        }
+        for (rest, most) in [
+            ("ORDER BY id LIMIT 1", 9), ("ORDER BY id DESC LIMIT 5", 30), ("WHERE done <=> NULL ORDER BY id LIMIT 5", 60), ("WHERE done IS NULL ORDER BY id LIMIT 5", 60), ("WHERE z < 9 ORDER BY id LIMIT 3", 60),
+            ("WHERE state = 2 ORDER BY at LIMIT 3", 30), ("WHERE state = 2 ORDER BY at DESC LIMIT 3", 30), ("WHERE at < 500 ORDER BY at LIMIT 7", 40), ("WHERE at > 20 AND state = 1 ORDER BY at, id DESC LIMIT 7", 60), ("WHERE id > 990 ORDER BY id LIMIT 50", 30),
+            ("ORDER BY at LIMIT 4", 30), ("WHERE id = 77 ORDER BY id LIMIT 1", 3), ("WHERE z < 9 ORDER BY at + 1 LIMIT 3", 9999), ("ORDER BY id LIMIT 0", 9), ("WHERE id IN (5, 9, 700) ORDER BY id DESC LIMIT 2", 20),
+        ] {
+            for verb in ["UPDATE {} SET z = z + 1, done = 1", "DELETE FROM {}"] {
+                let n = {
+                    let (c, sql) = (Costing(&db, 0.into(), 0.into()), format!("{} {rest}", verb.replace("{}", "k")));
+                    let cat = Catalog::load(&db).unwrap();
+                    let mut ctx = Ctx::default();
+                    match crate::parse_script(&sql).unwrap().remove(0).stmt {
+                        Stmt::Update(u) => drop(matching(&u.table, policy::Use::Update, &u.filter, &u.order_by, u.limit, &cat, &c, &mut ctx, &sess()).unwrap()),
+                        Stmt::Delete(d) => drop(matching(&d.table, policy::Use::Delete, &d.filter, &d.order_by, d.limit, &cat, &c, &mut ctx, &sess()).unwrap()),
+                        _ => panic!(),
+                    }
+                    c.2.get()
+                };
+                assert!(n <= most, "{verb} {rest}: {n} entries read");
+                for t in ["k", "p"] {
+                    run(&db, &format!("{} {rest}", verb.replace("{}", t))).unwrap();
+                }
+                assert_eq!(q(&db, "SELECT * FROM k ORDER BY id"), q(&db, "SELECT * FROM p ORDER BY id"), "{verb} {rest}");
+            }
         }
     }
 

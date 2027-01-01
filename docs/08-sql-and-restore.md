@@ -165,18 +165,28 @@ since: doc 10.
   best LIMIT + OFFSET rows (at most about twice that) are held.
   Of several such keys the one that finds fewer rows is walked. If a key in
   another order finds so few that they are read and sorted sooner, that is done.
-- **A joined table with conditions of its own** (`y.a = x.b AND y.f = 0`) is looked
-  up by its key for each row before it, and held only once those lookups have
-  cost about a quarter of reading it (`Buffer::too_soon`). Asked at 2, 4, 8 ...
-  rows, as how many will come is not known.
+- **`UPDATE` and `DELETE ... ORDER BY ... LIMIT n`** walk such a key too, and stop
+  at the n-th row (`ordered_write`). What lies behind is not read, so it is not
+  locked and in no conflict. Two sessions that take the first open job read the
+  same row: the second waits or is done again, and takes the next. For rows that
+  are equal by ORDER BY, which ones go is open, as in MySQL.
 - **`<=>`** reads the keys that `=` reads, in the same types and collations. With
   a NULL it reads the entries that hold one, which in a unique key may be many.
   Between two tables (`a.x <=> b.y`) it finds the rows of the later one by a key
   in the order written, if no `=` ties them (then that one does); for a NULL of
   the earlier table the later one is read whole and held, as the NULLs may be
-  most of it (EXPLAIN does not say so). NULLs that seem to be more than a third
-  of a key narrow nothing (`mostly_null`): then the plan is that of the other
-  conditions. `IS NULL` itself reads by no key yet.
+  most of it (EXPLAIN does not say so).
+- **`IS NULL`** reads the entries that hold a NULL, alone, with other conditions
+  and as an arm of an OR, if the column may hold one. NULLs that seem to be more
+  than a twelfth of the key narrow nothing (`mostly_null`): then the plan is that
+  of the other conditions. So `deleted_at IS NULL ORDER BY id LIMIT 10` walks the
+  primary key where most rows are not deleted. The same goes for `<=> NULL`. A
+  table with row policies is read for NULLs by no key: the store's numbers would
+  tell of rows not to be seen.
+- **A joined table with conditions of its own** (`y.a = x.b AND y.f = 0`) is looked
+  up by its key for each row before it, and held only once those lookups have
+  cost about a quarter of reading it (`Buffer::too_soon`). Asked at 2, 4, 8 ...
+  rows, as how many will come is not known.
 - **OR by keys** (`anyof.rs`). If no one key serves the WHERE but one serves
   each arm of an OR (with what is ANDed to it), the arms are read by their
   keys: `a = 1 OR b = 2`, `a IN (..) OR s LIKE 'x%'`, a list of pairs,
@@ -191,7 +201,7 @@ since: doc 10.
   rows than the full read, each still fitting the WHERE. The whole
   WHERE is checked on every row. An arm without a column (`? IS NULL OR
   a = ?`) is worked out first. The table is read as before if one arm has no
-  key (`IS NULL`, `<>`, a function of the column), beyond 2,000 arms or a
+  key (`<>`, `IS NOT NULL`, a function of the column), beyond 2,000 arms or a
   bound on what planning costs (what is ANDed to the OR is worked out once for
   all arms, and a list of over 1,000 values narrows no key), if the
   keys found would take more than 16 MiB, or if they would find too much: over
