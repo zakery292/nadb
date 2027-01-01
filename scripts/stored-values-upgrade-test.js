@@ -88,7 +88,7 @@ const MADE = [
   "INSERT INTO u.x VALUES (1, '2'), (2, '3')",
 ];
 const count = async (q, t) => (await q(`SELECT COUNT(*) n FROM u.${t} WHERE ${KEY} = 'ab'`))[0].n;
-const uses = async (q, t) => (await q(`EXPLAIN SELECT id FROM u.${t} WHERE ${KEY} = 'ab'`))[0].key === 'e';
+const uses = async (q, t) => (await q(`EXPLAIN FORMAT=TRADITIONAL SELECT id FROM u.${t} WHERE ${KEY} = 'ab'`))[0].key === 'e';
 const RIGHT = { a: 2, big: 120, x: 1 };
 
 /** Every row is found, on each of these nodes; is the key used? */
