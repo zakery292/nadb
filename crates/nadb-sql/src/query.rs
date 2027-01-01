@@ -5112,9 +5112,9 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
             }
             if let Some(cs) = conds.filter(|cs| eq.is_none() && p.prefix.is_none() && cs.iter().any(|c| matches!(c, Cond::Any(_)))) {
                 let Some((pieces, points)) = nullor::pieces(cs, &t.columns[p.col], p.desc).filter(|x| prefixes.len() * x.0.len() <= 1000) else { break };
-                // (With nothing before it that is for anyof.rs, unless there is
-                // another key to be compared with.)
-                (any, alone) = (true, alone || eqs == 0);
+                // (With nothing before it or beside it that is for anyof.rs,
+                // unless there is another key to be compared with.)
+                (any, alone) = (true, alone || eqs == 0 && !cs.iter().any(|c| matches!(c, Cond::Range { .. } | Cond::Begins(_))));
                 if points {
                     prefixes = prefixes.iter().flat_map(|pre| pieces.iter().map(move |(k, _)| [&pre[..], k].concat())).collect();
                     eqs += 1;

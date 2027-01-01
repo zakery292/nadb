@@ -187,6 +187,25 @@ since: doc 10.
   up by its key for each row before it, and held only once those lookups have
   cost about a quarter of reading it (`Buffer::too_soon`). Asked at 2, 4, 8 ...
   rows, as how many will come is not known.
+- **An OR about one column** (`nullor.rs`) gives a key its ranges, after the parts
+  that an equality fixes. With `KEY (a, c)`, `a = 1 AND (c IS NULL OR c > 5)` reads
+  two ranges: the NULLs, and from 5 on. The same goes for `<`, `=`, `IN`, `BETWEEN`
+  and `LIKE 'x%'`, for more arms, and for a `NOT` around them. At most 64 ranges
+  for one part of the key. If the OR is all that a key is asked for, the next
+  point applies, unless there is another key to compare it with.
+  In a time zone that changes its clocks a `TIMESTAMP` takes one range and the
+  NULLs, no more.
+- **A column that cannot be NULL**: `c IS NULL` is never true and `c IS NOT NULL`
+  always. This is worked out before the key is chosen, also within `AND`, `OR`
+  and `NOT`. So `c IS NULL OR c > 5` is the range `c > 5`, and `c IS NULL` alone
+  reads nothing (EXPLAIN: `Impossible WHERE`; for a `DATE` or `DATETIME` the table
+  is still read). It says nothing of the NULLs that a LEFT JOIN, a ROLLUP or a
+  derived table adds: those are found as before. Every row read is still asked
+  the whole condition.
+- **Two keys with the same equalities and one range each**: the block index in
+  memory says how much of each key lies in its range, and the smaller part wins.
+  Nothing is read for that. Ranges that lie within one block look the same: then
+  the key defined first is taken.
 - **OR by keys** (`anyof.rs`). If no one key serves the WHERE but one serves
   each arm of an OR (with what is ANDed to it), the arms are read by their
   keys: `a = 1 OR b = 2`, `a IN (..) OR s LIKE 'x%'`, a list of pairs,

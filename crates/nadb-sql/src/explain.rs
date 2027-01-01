@@ -1007,7 +1007,7 @@ mod tests {
             ("UPDATE a SET y = 1 WHERE x <=> 1 AND y = 2 ORDER BY ABS(y), id DESC LIMIT 1", vec!["UPDATE|a|ref|kx|5|const|Using where; Using filesort"]),
             ("DELETE FROM a WHERE x <=> 1 OR u <=> NULL", vec!["DELETE|a|index_merge|kx,ku|5,9|-|Using union(kx,ku); Using where"]),
             ("SELECT * FROM a WHERE x IS NULL AND y = 1", vec!["SIMPLE|a|ref|kx|5|const|Using where"]),
-            ("SELECT * FROM a WHERE id IS NULL", vec!["SIMPLE|a|ALL|-|-|-|Using where"]),
+            ("SELECT * FROM a WHERE id IS NULL", vec!["SIMPLE|-|-|-|-|-|Impossible WHERE"]),
             ("UPDATE a SET y = 1 ORDER BY id LIMIT 1", vec!["UPDATE|a|index|PRIMARY|4|-|-"]),
             ("DELETE FROM a WHERE x IS NULL ORDER BY d DESC LIMIT 2", vec!["DELETE|a|ref|kx|5|const|Backward index scan"]),
             ("DELETE FROM a WHERE y = 1 ORDER BY d LIMIT 2", vec!["DELETE|a|ALL|-|-|-|Using where; Using filesort"]),
