@@ -244,6 +244,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   not very long stay now, and new blocks begin in a small part of the cache, so that what is read once does not push out what is used
   often. Blocks read by a compaction counted as misses in the status, which showed as dips every few minutes; they are not
   counted any more ([doc 07](07-storage-engine.md)).
+- **After each compaction what was read often was read from disk again.** The blocks of the new files that replace blocks in the cache are put there
+  while they are written ([doc 07](07-storage-engine.md)).
 - **A node killed while it wrote a large change could take minutes to start.** It looked for good log records behind the torn one and
   checksummed up to the whole rest at every byte. 95 seconds were seen once. It looks at the length and number of a record first.
 - **ALTER ADD FULLTEXT could silently make a BTREE.** Rebuild those explicitly using `DROP INDEX f, ADD FULLTEXT f(body)` in one ALTER after upgrading all data nodes ([doc 19](19-fulltext.md)).

@@ -166,11 +166,14 @@ pub struct TableWriter {
     count: u64,
     min_ver: Version,
     max_ver: Version,
+    /// (A companion has none.)
+    early: Option<crate::cache::Early>,
 }
 
 impl TableWriter {
     pub fn new(dir: &Path, id: u64) -> io::Result<TableWriter> {
-        TableWriter::named(dir, id, table_name(id))
+        let w = TableWriter::named(dir, id, table_name(id))?;
+        Ok(TableWriter { early: Some(crate::cache::Early::new()), ..w })
     }
 
     pub(crate) fn named(dir: &Path, id: u64, name: String) -> io::Result<TableWriter> {
@@ -194,6 +197,7 @@ impl TableWriter {
             count: 0,
             min_ver: u64::MAX,
             max_ver: 0,
+            early: None,
         })
     }
 
@@ -247,6 +251,9 @@ impl TableWriter {
         self.w.write_all(&disk)?;
         self.w.write_all(&sum64(&disk).to_le_bytes())?;
         let (key, ver) = self.first.take().expect("block without a first record");
+        if let Some(e) = &mut self.early {
+            e.block(self.index.len(), &self.block);
+        }
         apart::note(&mut self.apart, self.index.len(), self.parts);
         self.index.push(IdxEntry { key, ver, off: self.off, len: disk.len() as u32 });
         self.off += disk.len() as u64 + 8;
@@ -256,12 +263,20 @@ impl TableWriter {
 
     /// Seal the file (durable, renamed into place). None if it holds no
     /// records (no file is left behind).
-    pub fn finish(self) -> io::Result<Option<Table>> {
+    pub fn finish(mut self) -> io::Result<Option<Table>> {
         let (dir, id) = (Still::from(&self.dir), self.id);
+        if !self.block.is_empty() {
+            self.finish_block()?;
+        }
+        let early = self.early.take();
         if !self.seal(&[])? {
             return Ok(None);
         }
-        open_table(&dir, id).map(Some)
+        let mut t = open_table(&dir, id)?;
+        if let Some(e) = early {
+            t.uid = e.keep();
+        }
+        Ok(Some(t))
     }
 
     /// It is not wanted after all: no file is left behind.
@@ -628,6 +643,14 @@ impl Page {
         }
         at.shrink_to_fit();
         Ok(Page { data, at })
+    }
+
+    /// Of a block that is being written. None: it is not as it should be (who
+    /// reads the file will say so).
+    pub(crate) fn copied(block: &[u8]) -> Option<Page> {
+        let mut data = buffer(block.len());
+        data.extend_from_slice(block);
+        Page::new(data).ok()
     }
 
     #[cfg(test)]
@@ -1010,12 +1033,12 @@ impl Table {
         let i = self.block_at(key, ver);
         let blk = self.load(i, Fill::Yes);
         let pos = blk.partition(|k, v| order(k, v, key, ver) == Ordering::Less);
-        TableIter { t: self.clone(), next_block: i + 1, blk, pos, fill: Fill::Range }
+        TableIter { t: self.clone(), next_block: i + 1, blk, pos, fill: Fill::Range, warm: Default::default() }
     }
 
     /// Every record.
     pub fn iter(self: &Arc<Self>) -> TableIter {
-        TableIter { t: self.clone(), next_block: 0, blk: Arc::default(), pos: 0, fill: Fill::Range }
+        TableIter { t: self.clone(), next_block: 0, blk: Arc::default(), pos: 0, fill: Fill::Range, warm: Default::default() }
     }
 
     /// Every record, for a compaction: uses cached blocks but adds none.
@@ -1218,6 +1241,8 @@ pub struct TableIter {
     blk: crate::cache::Block,
     pos: usize,
     fill: Fill,
+    /// For a compaction: of this block.
+    warm: crate::cache::Warmth,
 }
 
 impl Iterator for TableIter {
@@ -1226,10 +1251,16 @@ impl Iterator for TableIter {
         loop {
             if self.pos < self.blk.len() {
                 self.pos += 1;
+                if self.fill == Fill::No {
+                    self.warm.record();
+                }
                 return Some(self.blk.rec(self.pos - 1));
             }
             if self.next_block >= self.t.index.len() {
                 return None;
+            }
+            if self.fill == Fill::No {
+                self.warm = crate::cache::Warmth::of(self.t.uid, self.next_block as u32);
             }
             self.blk = self.t.load(self.next_block, self.fill);
             self.pos = 0;
@@ -1484,6 +1515,43 @@ mod tests {
         NOT_IN_MEMORY.set(false);
         assert_eq!(keys.next(&mut key), Some((4, true)));
         assert_eq!(keys.val(), vec![4; BLOCK]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// After a compaction all that was read often was read from the file again.
+    #[test]
+    fn blocks_that_replace_warm_ones_are_warm_and_others_are_not() {
+        let dir = std::env::temp_dir().join(format!("nadb-warm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = crate::cache::global();
+        let row = |i: u32| Rec { key: i.to_be_bytes().to_vec(), ver: 1, val: Some(vec![i as u8; 300]) };
+        let flushed = Arc::new(write_table(&dir, 1, (0..4000).map(row)).unwrap().unwrap());
+        let there = |t: &Table, i: u32| cache.contains(t.uid, t.block_at(&i.to_be_bytes(), 1) as u32);
+        // Only the middle is asked for.
+        let ask = |t: &Arc<Table>| (1000..3000).for_each(|i| assert_eq!(t.get(&row(i).key, 9).unwrap().1, row(i).val));
+        ask(&flushed);
+        // A few rows from another table, which is cold, go in between.
+        let few = Arc::new(write_table(&dir, 2, (0..4000).step_by(100).map(|i| Rec { ver: 2, ..row(i) })).unwrap().unwrap());
+        let srcs: Vec<Box<dyn Iterator<Item = Rec>>> = vec![Box::new(few.merging()), Box::new(flushed.merging())];
+        let made: Vec<_> = write_tables(&dir, &AtomicU64::new(3), crate::Merge::new(srcs), 6 << 10).unwrap().into_iter().map(Arc::new).collect();
+        assert!(made.len() > 2);
+        let of = |i: u32| made.iter().find(|t| t.last_key >= row(i).key).unwrap();
+        // (A block holds 52 rows.)
+        assert!((1100..2900).all(|i| there(of(i), i)));
+        assert!((0..900).chain(3100..4000).all(|i| !there(of(i), i)));
+        let tally = Arc::new(crate::cpu::Tally::default());
+        let _by = crate::cpu::tally_by(Some(tally.clone()));
+        (1100..2900).for_each(|i| assert_eq!(of(i).get(&row(i).key, 1).unwrap().1, row(i).val));
+        assert_eq!(tally.read.load(AtOrd::Relaxed), 0);
+        // What is not finished leaves nothing.
+        let mut w = TableWriter::new(&dir, 99).unwrap();
+        let uid = w.early.as_ref().unwrap().table;
+        made.iter().flat_map(|t| t.merging()).for_each(|r| w.add(&r).unwrap());
+        let n = w.index.len() as u32;
+        let blocks = || (0..n).filter(|b| cache.contains(uid, *b)).count();
+        assert!(blocks() > 20);
+        drop(w);
+        assert_eq!(blocks(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
