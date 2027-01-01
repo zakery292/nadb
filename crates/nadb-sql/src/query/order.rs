@@ -28,7 +28,7 @@ const BY_KEY: f64 = 16.0;
 const HOLD: f64 = 2.0;
 /// Less than this is read as soon as it is thought about: so many rows are
 /// read in the written order first.
-const SHORT: f64 = if cfg!(test) { 200.0 } else { 5000.0 };
+const SHORT: f64 = if cfg!(test) { 200.0 } else { 10_000.0 };
 
 /// What is known of a table.
 struct About {
@@ -65,15 +65,30 @@ fn about(j: usize, sources: &Sources, conds: &[Expr], rd: &dyn Reader, ctx: &mut
     };
     let mine = own(j, conds, sources);
     let none: Row = vec![None; sources.len()];
+    let mut within = None;
     let part = match plan_worth(src, j, &mine, sources, &none, rd, ctx) {
         // (No row can meet them: the written order is done at once.)
         Some(p) if p.ranges.is_empty() => return None,
-        Some(p) => if all { 1.0 } else { part_of(&src.def, &p, rd)? },
+        Some(p) => {
+            within = p.ranges.first().zip(p.ranges.last()).filter(|_| p.index.is_none()).map(|(a, b)| (a.0.clone(), b.1.clone()));
+            if all { 1.0 } else { part_of(&src.def, &p, rd)? }
+        }
         None => 1.0,
+    };
+    // What the primary key's range holds says more than the ends of the table.
+    let (looked, inside) = match &within {
+        Some((a, b)) if !all => {
+            let mut some = rd.scan(a, b, LOOK);
+            if some.len() == LOOK {
+                some.extend(rd.scan_rev(a, b, LOOK));
+            }
+            (some, true)
+        }
+        _ => (some, false),
     };
     let (pick, _) = Pick::new(j, std::iter::empty(), sources, ctx);
     let (mut met, mut bytes) = (0, 0);
-    for (_, v) in &some {
+    for (_, v) in &looked {
         let mut vals = Vec::new();
         pick.decode_into(v, src.def.columns.len(), &mut vals).ok()?;
         bytes += row_bytes(&vals) + 64;
@@ -83,9 +98,16 @@ fn about(j: usize, sources: &Sources, conds: &[Expr], rd: &dyn Reader, ctx: &mut
         let (pass, clean) = nullor::trial(ctx, |ctx| mine.iter().try_fold(true, |ok, c| Ok::<_, String>(ok && truthy(&eval(c, &|q, n| lookup(sources, &row, q, n), ctx)?))));
         met += usize::from(pass.ok().filter(|_| clean)?);
     }
-    let n = some.len().max(1) as f64;
+    let (met, n) = (met as f64, looked.len().max(1) as f64);
     // (None of those looked at is not none of all.)
-    let left = if all { met as f64 } else { (rows * (met as f64).max(0.5) / n).min(rows * part).max(1.0) };
+    let left = match all {
+        true => met,
+        // (Rows of the range only: of those read, so many meet them.)
+        false if inside => (rows * part * met.max(0.5) / n).max(1.0),
+        // (A key finds them where nobody looked: all it finds, if none was seen.)
+        false if met == 0.0 && part < 1.0 => (rows * part).max(1.0),
+        false => (rows * met.max(0.5) / n).min(rows * part).max(1.0),
+    };
     let fits = left * bytes as f64 / n <= (RESULT_LIMIT.load(Ordering::Acquire) / 4) as f64;
     Some(About { rows, read: rows * part, left, fits })
 }
