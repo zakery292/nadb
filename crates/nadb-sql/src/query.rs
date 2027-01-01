@@ -74,6 +74,8 @@ pub(crate) use join::may_fail;
 pub mod policy;
 #[path = "anyof.rs"]
 mod anyof;
+#[path = "nullor.rs"]
+mod nullor;
 use join::{cell, cell_of, join_rows, value_at, Cells};
 
 /// One column of a result.
@@ -361,6 +363,9 @@ fn unrestricted(_def: &TableDef) -> [HintRule; 3] {
 pub(crate) struct Sources {
     list: Vec<Source>,
     found: std::cell::RefCell<Vec<(Option<String>, String, (usize, usize))>>,
+    /// No row can make a condition of the statement an error (`nullor::heed`).
+    /// Until that is known, a strict write reads all that it did without ORs.
+    calm: std::cell::Cell<bool>,
 }
 
 impl std::ops::Deref for Sources {
@@ -506,7 +511,7 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
     }
     shared_columns(&mut out)?;
     in_brackets(&mut out);
-    Ok(Sources { list: out, found: Vec::new().into() })
+    Ok(Sources { list: out, found: Vec::new().into(), calm: false.into() })
 }
 
 /// The tables of a SELECT. (Rows it locks are those it could UPDATE.)
@@ -2557,7 +2562,7 @@ pub(crate) fn for_values<'a>(e: &'a Expr, kind: &Kind, s: &Session) -> Result<st
 fn one_source(t: &Arc<TableDef>) -> Sources {
     let (db, short) = t.name.split_once('.').unwrap_or(("", &t.name));
     let src = Source { def: t.clone(), hints: unrestricted(t), binding: short.to_ascii_lowercase(), db: db.into(), short: short.into(), left: false, on: None, groups: Vec::new(), outer: false, narrow: Vec::new(), using: Vec::new(), need: None, policy: None };
-    Sources { list: vec![src], found: Vec::new().into() }
+    Sources { list: vec![src], found: Vec::new().into(), calm: false.into() }
 }
 
 /// An expression with its dates and its JSON made plain.
@@ -4418,6 +4423,9 @@ struct Plan {
     score: (usize, bool, bool),
     /// A part of the key is asked for its NULLs: they may be most of it.
     nulls: bool,
+    /// An OR gives the ranges (nullor.rs): another way in the order asked for
+    /// may be shorter.
+    any: bool,
 }
 
 /// A condition on one column of the table being read.
@@ -4428,6 +4436,10 @@ enum Cond {
     Range { lo: Option<(Value, bool)>, hi: Option<(Value, bool)> },
     /// Text keys that begin with these bytes.
     Begins(Vec<u8>),
+    /// An OR: one of these holds, each with all of its own.
+    Any(Vec<Vec<Cond>>),
+    /// The whole condition is never true (of whatever column it is given).
+    Never,
 }
 
 /// How the key of a text-like column stands to the values looked for.
@@ -4556,10 +4568,10 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
 /// clock (moments.rs tells the hours apart only where all must be true), so
 /// a key looks for both moments of a time that is there twice.
 fn conditions_of<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &Sources, bound: &Row, arm: bool, ctx: &mut Ctx) -> HashMap<usize, Vec<Cond>> {
-    conditions_with(si, conds, sources, bound, arm, ctx, |_| None)
+    conditions_with(si, conds, sources, bound, arm, ctx, &|_| None)
 }
 
-fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &Sources, bound: &Row, arm: bool, ctx: &mut Ctx, scalar: impl Fn(&Expr) -> Option<&'v Value>) -> HashMap<usize, Vec<Cond>> {
+fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &Sources, bound: &Row, arm: bool, ctx: &mut Ctx, scalar: &dyn Fn(&Expr) -> Option<&'v Value>) -> HashMap<usize, Vec<Cond>> {
     let mut by_col: HashMap<usize, Vec<Cond>> = HashMap::new();
     // (RAND() and UUID() have another value for each row: no key.)
     let known = |e: &Expr| scalar(e).is_some() || join::pure(e) && refs(e, sources).is_some_and(|r| r.iter().all(|&x| x < si));
@@ -4583,8 +4595,21 @@ fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sou
         walk(e, &mut |x| of_row |= matches!(x, Expr::Col(..)));
         if of_row { of(ctx) } else { ahead(ctx, of) }.ok()
     };
+    // (Nor may a strict write pass a row that must refuse it.)
+    let heed = sources.calm.get() || !STRICT_WRITE.get() && ctx.div0.is_none();
     for c in conds {
         match c {
+            // (What a constant in it warns of is said where rows are read.)
+            Expr::Unary("not", _) | Expr::Binary(..) if heed && (matches!(c, Expr::Unary(..)) || matches!(c, Expr::Binary(op, ..) if op == "or")) => {
+                let leaf = |e: &Expr, ctx: &mut Ctx| nullor::trial(ctx, |ctx| conditions_with(si, std::iter::once(e), sources, bound, true, ctx, scalar)).0;
+                for (col, said) in nullor::said(c, si, sources, ctx, &leaf) {
+                    by_col.entry(col).or_default().extend(said);
+                }
+            }
+            // (A date of zeros is NULL to MySQL where this is all that is asked.)
+            Expr::Is { e, what: Lit::Null, not: false } if heed && matches!(**e, Expr::Col(..)) && colof(e).is_some_and(|c| nullor::never_null(&sources[si], c) && (arm || !matches!(sources[si].def.columns[c].kind, Kind::Date | Kind::DateTime { .. }))) => {
+                by_col.entry(0).or_default().push(Cond::Never);
+            }
             // Only an ordering constraint. A deleted_at IS NULL slot
             // between org and created_at is constant for every hit.
             Expr::Is { e, what: Lit::Null, not: false } if si == 0 && ctx.more.search.is_some() => {
@@ -4823,9 +4848,10 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
             // the full read; walking an index does if most rows are refused.
             // (By NULLs that are too many to narrow: if no row is refused.)
             None => which.is_none() || !filtered || nulls && conds == fixed.len(),
-            Some(u) => !u.score.2 && (score.0, score.1) >= (u.score.0, u.score.1),
+            // (Beside ranges of an OR: if that is not sooner sorted, below.)
+            Some(u) => !u.score.2 && (score.0, score.1 || u.any) >= (u.score.0, u.score.1),
         };
-        let plan = Plan { index: which, ranges: vec![(lo, hi)], score, nulls };
+        let plan = Plan { index: which, ranges: vec![(lo, hi)], score, nulls, any: false };
         let better = |b: &Plan| match usual {
             // The rows themselves, unless most are passed for nothing.
             None if nulls && b.index.is_none() && score.0 > 0 => want <= PAGE as u64 && part_of(t, &plan, rd).is_some_and(|x| x < 0.5),
@@ -4836,7 +4862,7 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
             best = Some((plan, back.unwrap_or(false)));
         }
     }
-    best.filter(|(p, _)| usual.is_none_or(|u| u.index == p.index || !sorts_sooner(t, u, p, want, rd)))
+    best.filter(|(p, _)| usual.is_none_or(|u| u.index == p.index && !u.any || !sorts_sooner(t, u, p, want, rd)))
 }
 
 /// About how many bytes an entry of an index takes.
@@ -4846,7 +4872,7 @@ const ENTRY: f64 = 24.0;
 /// `want` of them are met on the way along another key? (As often there as
 /// anywhere; a doubt is for the way in order.)
 fn sorts_sooner(t: &TableDef, u: &Plan, along: &Plan, want: u64, rd: &dyn Reader) -> bool {
-    let Some(i) = u.index.filter(|_| !within(t, u, along)) else { return false };
+    let Some(i) = u.index.filter(|_| u.any || !within(t, u, along)) else { return false };
     let (Some(part), Some(way), Some(all)) = (part_of(t, u, rd), part_of(t, along, rd), rough_all(t, Some(i), rd)) else { return false };
     let entries = all as f64 / ENTRY;
     let found = (part * entries).max(1.0);
@@ -4904,7 +4930,7 @@ fn mostly_null(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
 /// then it is the plan of the other conditions.
 fn chosen(src: &Source, by_col: &HashMap<usize, Vec<Cond>>, rd: &dyn Reader) -> Option<Plan> {
     let hint = &src.hints[0];
-    let pick = |nulls: bool| plan_from_allowed_with(&src.def, by_col, |i| hint.allows(i), nulls, Some(rd).filter(|_| !hint.hinted));
+    let pick = |nulls: bool| plan_from_allowed_with(&src.def, by_col, |i| hint.allows(i), nulls, false, Some(rd).filter(|_| !hint.hinted));
     let p = pick(true)?;
     // (Of a table under policies the store says nothing: as before.)
     if p.nulls && !hint.force && (src.policy.is_some() || mostly_null(&src.def, &p, rd)) { pick(false) } else { Some(p) }
@@ -4975,22 +5001,95 @@ fn too_wide(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
     part * worth > 1.0 && (part * 3.0 > 1.0 || part * worth > all(0).map_or(0.0, |rows| rows as f64 / index as f64 / 40.0))
 }
 
+/// From where to where in one part of a key the values lie that the ranges
+/// among `conds` allow (None: open), without NULLs. Of numbers the bounds as
+/// given; of texts and dates from the low form (inclusive whatever was asked)
+/// to past every key starting with the high form: rows are checked again.
+#[allow(clippy::type_complexity)]
+fn part_range<'c>(conds: impl Iterator<Item = &'c Cond>, kind: &Kind, desc: bool) -> Option<(Option<Vec<u8>>, Option<Vec<u8>>)> {
+    let tk = text_key(kind);
+    if matches!(tk, TextKey::Never | TextKey::Exact) {
+        return None;
+    }
+    if tk != TextKey::No {
+        let (mut lo, mut hi): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
+        for c in conds {
+            if let Cond::Begins(k) = c {
+                lo = lo.max(Some(k.clone()));
+                hi = Some(hi.map_or(prefix_end(k), |h| h.min(prefix_end(k))));
+            }
+            if let Cond::Range { lo: l, hi: h } = c {
+                if let Some((v, _)) = l {
+                    lo = lo.max(Some(text_form(v, kind, None)?));
+                }
+                if let Some((v, _)) = h {
+                    let e = prefix_end(&text_form(v, kind, None)?);
+                    hi = Some(hi.map_or(e.clone(), |h| h.min(e)));
+                }
+            }
+        }
+        return (lo.is_some() || hi.is_some()).then(|| text_range(lo, hi, desc));
+    }
+    // The tightest bounds given.
+    let (mut lo, mut hi): (Option<(Value, bool)>, Option<(Value, bool)>) = (None, None);
+    for c in conds {
+        if let Cond::Range { lo: l, hi: h } = c {
+            if let Some(l) = l {
+                lo = match lo {
+                    Some(x) if compare(&x.0, &l.0) != Some(std::cmp::Ordering::Less) => Some(x),
+                    _ => Some(l.clone()),
+                };
+            }
+            if let Some(h) = h {
+                hi = match hi {
+                    Some(x) if compare(&x.0, &h.0) != Some(std::cmp::Ordering::Greater) => Some(x),
+                    _ => Some(h.clone()),
+                };
+            }
+        }
+    }
+    if lo.is_none() && hi.is_none() {
+        return None;
+    }
+    let enc = |b: Option<(Value, bool)>| -> Option<Option<(Vec<u8>, bool)>> {
+        let Some((v, incl)) = b else { return Some(None) };
+        let mut k = Vec::new();
+        key_encode(&mut k, &exact(&v, kind)?, kind, None, desc);
+        Some(Some((k, incl)))
+    };
+    let (l, h) = (enc(lo)?, enc(hi)?);
+    Some(if desc {
+        // Every byte is the complement: the greatest comes first, from 0xFE
+        // on, and NULLs (0xFF) last.
+        (Some(h.map_or(vec![0xFE], |(k, incl)| if incl { k } else { prefix_end(&k) })),
+         Some(l.map_or(vec![0xFF], |(k, incl)| if incl { prefix_end(&k) } else { k })))
+    } else {
+        // No lower bound: skip NULLs (they compare false), which encode as 0.
+        (Some(l.map_or(vec![1], |(k, incl)| if incl { k } else { prefix_end(&k) })),
+         h.map(|(k, incl)| if incl { prefix_end(&k) } else { k }))
+    })
+}
+
 fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
     plan_from_allowed(t, by_col, |_| true)
 }
 
 fn plan_from_allowed(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: impl Fn(Option<usize>) -> bool) -> Option<Plan> {
-    plan_from_allowed_with(t, by_col, allows, true, None)
+    plan_from_allowed_with(t, by_col, allows, true, false, None)
 }
 
-/// `by_nulls`: a key may be read for its NULLs.
-fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: impl Fn(Option<usize>) -> bool, by_nulls: bool, rd: Option<&dyn Reader>) -> Option<Plan> {
+/// `by_nulls`: a key may be read for its NULLs. `by_or`: also where an OR is all
+/// that the key is asked for.
+fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: impl Fn(Option<usize>) -> bool, by_nulls: bool, by_or: bool, rd: Option<&dyn Reader>) -> Option<Plan> {
     if by_col.is_empty() {
         return None;
     }
     // Candidate keys: primary key (None), then each index.
     let mut best: Option<(usize, bool, bool, Plan)> = None; // (eq parts, range, unique full, plan)
     let mut choices = Vec::new();
+    if by_col.values().flatten().any(|c| matches!(c, Cond::Never)) {
+        return Some(Plan { index: None, ranges: Vec::new(), score: (usize::MAX, false, true), nulls: false, any: false });
+    }
     let keys: Vec<(Option<usize>, &[Part], bool)> = std::iter::once((None, t.pk.as_slice(), true)).chain(t.seen().map(|(i, ix)| (Some(i), ix.parts.as_slice(), ix.unique))).collect();
     'keys: for (which, parts, unique) in keys {
         if !allows(which) { continue; }
@@ -5005,6 +5104,9 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
         let mut range: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = None;
         // The range only allows for trailing spaces: an equality, really.
         let mut spaces = false;
+        // Those of an OR: one or more.
+        let mut several: Option<Vec<(Vec<u8>, Option<Vec<u8>>)>> = None;
+        let (mut any, mut alone) = (false, false);
         for p in parts {
             let kind = &t.columns[p.col].kind;
             let conds = by_col.get(&p.col);
@@ -5013,7 +5115,7 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
             if let Some(vals) = eq.filter(|v| v.is_empty()) {
                 let _ = vals;
                 // Never true: an empty read.
-                let plan = Plan { index: which, ranges: Vec::new(), score: (usize::MAX, false, true), nulls: false };
+                let plan = Plan { index: which, ranges: Vec::new(), score: (usize::MAX, false, true), nulls: false, any: false };
                 best = Some((usize::MAX, false, true, plan));
                 break 'keys;
             }
@@ -5025,6 +5127,19 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
                 prefixes.iter_mut().for_each(|k| key_encode(k, &Value::Null, kind, None, p.desc));
                 (eqs, nulls) = (eqs + 1, true);
                 continue;
+            }
+            if let Some(cs) = conds.filter(|cs| eq.is_none() && p.prefix.is_none() && cs.iter().any(|c| matches!(c, Cond::Any(_)))) {
+                let Some((pieces, points)) = nullor::pieces(cs, &t.columns[p.col], p.desc).filter(|x| prefixes.len() * x.0.len() <= 1000) else { break };
+                // (With nothing before it or beside it that is for anyof.rs,
+                // unless there is another key to be compared with.)
+                (any, alone) = (true, alone || eqs == 0 && !cs.iter().any(|c| matches!(c, Cond::Range { .. } | Cond::Begins(_))));
+                if points {
+                    prefixes = prefixes.iter().flat_map(|pre| pieces.iter().map(move |(k, _)| [&pre[..], k].concat())).collect();
+                    eqs += 1;
+                    continue;
+                }
+                several = Some(pieces);
+                break;
             }
             if tk == TextKey::Exact && (p.prefix.is_some() || eq.is_none()) {
                 break;
@@ -5060,38 +5175,8 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
                     spaces = true;
                     break;
                 }
-                // A range: from the low form (inclusive whatever was asked)
-                // to past every key starting with the high form.
-                let (mut lo, mut hi): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
-                let mut ok = true;
-                for c in conds.into_iter().flatten() {
-                    if let Cond::Begins(k) = c {
-                        lo = lo.max(Some(k.clone()));
-                        hi = Some(hi.map_or(prefix_end(k), |h| h.min(prefix_end(k))));
-                    }
-                    if let Cond::Range { lo: l, hi: h } = c {
-                        if let Some((v, _)) = l {
-                            match text_form(v, kind, None) {
-                                Some(f) if lo.as_ref().is_none_or(|x| f > *x) => lo = Some(f),
-                                Some(_) => {}
-                                None => ok = false,
-                            }
-                        }
-                        if let Some((v, _)) = h {
-                            match text_form(v, kind, None) {
-                                Some(f) => {
-                                    let e = prefix_end(&f);
-                                    if hi.as_ref().is_none_or(|x| e < *x) {
-                                        hi = Some(e);
-                                    }
-                                }
-                                None => ok = false,
-                            }
-                        }
-                    }
-                }
-                if ok && p.prefix.is_none() && (lo.is_some() || hi.is_some()) {
-                    range = Some(text_range(lo, hi, p.desc));
+                if p.prefix.is_none() {
+                    range = part_range(conds.into_iter().flatten(), kind, p.desc);
                 }
                 break;
             }
@@ -5119,88 +5204,30 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
             if p.prefix.is_some() {
                 break;
             }
-            // Range: the tightest bounds given.
-            let (mut lo, mut hi): (Option<(Value, bool)>, Option<(Value, bool)>) = (None, None);
-            for c in conds.into_iter().flatten() {
-                if let Cond::Range { lo: l, hi: h } = c {
-                    if let Some(l) = l {
-                        lo = match lo {
-                            Some(x) if compare(&x.0, &l.0) != Some(std::cmp::Ordering::Less) => Some(x),
-                            _ => Some(l.clone()),
-                        };
-                    }
-                    if let Some(h) = h {
-                        hi = match hi {
-                            Some(x) if compare(&x.0, &h.0) != Some(std::cmp::Ordering::Greater) => Some(x),
-                            _ => Some(h.clone()),
-                        };
-                    }
-                }
-            }
-            if lo.is_some() || hi.is_some() {
-                let enc = |b: &Option<(Value, bool)>| -> Option<Option<(Vec<u8>, bool)>> {
-                    match b {
-                        None => Some(None),
-                        Some((v, incl)) => {
-                            let v = exact(v, kind)?;
-                            let mut k = Vec::new();
-                            key_encode(&mut k, &v, kind, None, p.desc);
-                            Some(Some((k, *incl)))
-                        }
-                    }
-                };
-                if let (true, Some(l), Some(h)) = (p.desc, enc(&lo), enc(&hi)) {
-                    // Every byte is the complement: the greatest comes first,
-                    // from 0xFE on, and NULLs (0xFF) last.
-                    range = Some((
-                        Some(h.map_or(vec![0xFE], |(k, incl)| if incl { k } else { prefix_end(&k) })),
-                        Some(l.map_or(vec![0xFF], |(k, incl)| if incl { prefix_end(&k) } else { k })),
-                    ));
-                } else if let (Some(l), Some(h)) = (enc(&lo), enc(&hi)) {
-                    range = Some((
-                        // No lower bound: skip NULLs (they compare false), which encode as 0.
-                        Some(match l {
-                            Some((k, true)) => k,
-                            Some((k, false)) => prefix_end(&k),
-                            None => vec![1],
-                        }),
-                        h.map(|(k, incl)| if incl { prefix_end(&k) } else { k }),
-                    ));
-                }
-            }
+            range = part_range(conds.into_iter().flatten(), kind, p.desc);
             break;
         }
-        if eqs == 0 && range.is_none() {
+        if eqs == 0 && range.is_none() && several.is_none() {
             continue;
         }
-        let full_unique = unique && eqs == parts.len() && !nulls;
-        let mut ranges = Vec::new();
+        let full_unique = unique && eqs == parts.len() && !nulls && !any;
+        let ranged = range.is_some() || several.is_some();
+        let several = several.unwrap_or_else(|| vec![range.map_or((Vec::new(), None), |(lo, hi)| (lo.unwrap_or_default(), hi))]);
+        let mut ranges = Vec::with_capacity(prefixes.len() * several.len());
         for pre in &prefixes {
-            match &range {
-                None => ranges.push((pre.clone(), prefix_end(pre))),
-                Some((lo, hi)) => {
-                    let mut s = pre.clone();
-                    s.extend_from_slice(lo.as_deref().unwrap_or(&[]));
-                    let e = match hi {
-                        Some(h) => {
-                            let mut e = pre.clone();
-                            e.extend_from_slice(h);
-                            e
-                        }
-                        None => prefix_end(pre),
-                    };
-                    ranges.push((s, e));
-                }
+            for (lo, hi) in &several {
+                let end = hi.as_ref().map_or_else(|| prefix_end(pre), |h| [&pre[..], h].concat());
+                ranges.push(([&pre[..], lo].concat(), end));
             }
         }
-        let score = (eqs, range.is_some(), full_unique);
+        let score = (eqs, ranged, full_unique);
         let better = match &best {
             None => true,
             Some((e, r, u, _)) => (score.2 && !*u) || (score.2 == *u && (score.0, score.1) > (*e, *r)),
         };
-        let plan = Plan { index: which, ranges, score: (eqs, range.is_some() && !spaces, full_unique), nulls };
+        let plan = Plan { index: which, ranges, score: (eqs, ranged && !spaces, full_unique), nulls, any };
         if rd.is_some() { choices.push(plan.clone()); }
-        if better { best = Some((eqs, range.is_some(), full_unique, plan)); }
+        if better && (by_or || !alone) { best = Some((eqs, ranged, full_unique, plan)); }
     }
     let old = best.map(|b| b.3)?;
     let Some(rd) = rd.filter(|_| !old.score.2 && choices.len() > 1) else { return Some(old) };
@@ -5661,7 +5688,7 @@ impl<'a> Late<'a> {
             }
         }
         let known = |e: &Expr| self.operands.iter().position(|&x| std::ptr::eq(e, x)).map(|i| &values[i].0);
-        let by_col = conditions_with(0, std::iter::once(self.comparison), self.sources, &vec![None], false, &mut self.ctx, known);
+        let by_col = conditions_with(0, std::iter::once(self.comparison), self.sources, &vec![None], false, &mut self.ctx, &known);
         plan_from_allowed(&self.sources[0].def, &by_col, |i| self.sources[0].hints[0].allows(i))
     }
 }
@@ -5750,7 +5777,7 @@ fn scan_bound(t: &TableDef, plan: Option<&Plan>, found: Option<&anyof::Found>, o
             }
         }
         if lo >= hi { return Ok(()) }
-        return read(Some(&Plan { index, ranges: vec![(lo, hi)], score: (0, true, false), nulls: false }), f);
+        return read(Some(&Plan { index, ranges: vec![(lo, hi)], score: (0, true, false), nulls: false, any: false }), f);
     }
     Ok(())
 }
@@ -6199,6 +6226,10 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         let kind = &t.columns[p.col].kind;
         p.prefix.is_none() && orders(kind) && !matches!(kind, Kind::Float { .. } | Kind::Text { .. })
     };
+    // (What an OR or a NOT says to a key may be less than all it asks.)
+    if single && filter.iter().any(|e| matches!(e, Expr::Unary("not", _)) || matches!(e, Expr::Binary(op, ..) if op == "or")) {
+        return None;
+    }
     let by_col = conditions(0, filter, sources, &vec![None], ctx);
     // Only call the table optimized away if the key covers the entire
     // filter. A residual test (NOT BETWEEN, for example) can reject every
@@ -6513,7 +6544,7 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
     let zone = crate::zone::here();
     let work = |rows: &mut crate::catalog::ParRows| {
         let _zone = zone.enter();
-        let sources = Sources { list: list.clone(), found: Vec::new().into() };
+        let sources = Sources { list: list.clone(), found: Vec::new().into(), calm: false.into() };
         let src = &sources[0];
         let mut ctx = Ctx { rng: 0, ..base.clone() };
         let (pick, tested) = Pick::new(0, filter.iter(), &sources, &mut ctx);
@@ -7346,7 +7377,7 @@ fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx, outer: &Sourc
     let (cat, sub) = held.as_ref().map_or((cat, sub), |h| (&h.0, &h.1));
     let sources = match &sub.from {
         Some(f) => resolve_sources(f, &sub.joins, cat, s).ok()?,
-        None => Sources { list: Vec::new(), found: Vec::new().into() },
+        None => Sources { list: Vec::new(), found: Vec::new().into(), calm: false.into() },
     };
     let item = with_session(item, s);
     Some(match &item {
@@ -8899,6 +8930,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         }
         other => std::borrow::Cow::Borrowed(other.as_slice()),
     };
+    nullor::heed(&sources, &filter, ctx);
     let matching = search::bind(&sources, &filter, ctx)?;
     // Stop early when nothing needs every row.
     let want = sel.limit.map(|l| l.saturating_add(sel.offset));
@@ -10010,6 +10042,7 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
         let filter = typed_for(&f, &sources, true, DateUse::WriteFilter)?;
         conjuncts(&filter, &mut conds);
     }
+    nullor::heed(&sources, &conds, ctx);
     order_by.iter().try_for_each(|(e, _)| check_names(e, &sources, "order clause"))?;
     let order_by: &[(Expr, bool)] = &order_by.iter().map(|(e, d)| (as_json(as_members(by_number(e, &sources), &sources), &sources), *d)).collect::<Vec<_>>();
     let order_by = &order_by.iter().map(|(e, d)| (crate::zone::moment(e, cell_of(e, &sources).is_some_and(|(_, c)| sources[0].def.columns[c].stamp)), *d)).collect::<Vec<_>>();
@@ -10454,6 +10487,7 @@ fn open_join(table: &TableRef, joins: &[Join], filter: &Option<Expr>, cat: &Cata
         check_names(&f, &sources, "where clause")?;
         conjuncts(&f, &mut conds);
     }
+    nullor::heed(&sources, &conds, ctx);
     Ok((sources, conds))
 }
 

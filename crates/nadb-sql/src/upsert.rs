@@ -273,6 +273,7 @@ impl Upsert {
         let sources = Sources {
             list: tables.iter().enumerate().map(|(i, x)| Source { def: x.def.clone(), hints: unrestricted(&x.def), binding: name(i), using: Vec::new(), db: x.db.clone(), short: x.binding.clone(), left: false, on: None, groups: Vec::new(), outer: i > 0, narrow: Vec::new(), need: None, policy: None }).collect(),
             found: Vec::new().into(),
+            calm: false.into(),
         };
         let scope = Scope(Arc::new(tables));
         let modes = {
