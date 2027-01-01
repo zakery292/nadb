@@ -6,6 +6,7 @@ use std::io::{BufRead, Read};
 
 #[derive(Default)]
 pub(super) struct Input {
+    pub(super) stop: nadb_store::cpu::Stop,
     bytes: VecDeque<u8>,
     left: usize,
     continued: bool,
@@ -49,9 +50,19 @@ impl Input {
         Ok(())
     }
 
+    // Check between socket reads, including while skipping lines or
+    // reading one large field. Draining after an error ignores the stop.
+    pub(super) fn check(&self) -> Result<()> {
+        if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::Sql(1317, "70100", nadb_store::cpu::STOPPED.into()));
+        }
+        Ok(())
+    }
+
     fn peek(&mut self, io: &mut Io) -> Result<Option<u8>> {
         if self.bytes.is_empty() {
             self.fill(io, 1)?;
+            self.check()?;
         }
         Ok(self.bytes.front().copied())
     }

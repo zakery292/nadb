@@ -769,8 +769,12 @@ Records, Deleted, Skipped and Warnings.
 **One file is one transaction in autocommit.** In an open transaction the
 server sets a private savepoint. A failed import rolls back to it, leaving
 earlier statements for the caller to commit or roll back. If that rollback
-cannot be confirmed the server abandons the transaction. Losing the transaction
-itself, for example during a change of leader, loses the earlier work too.
+or the release of the savepoint cannot be confirmed, the server abandons the
+whole transaction. Error 1213 means you must retry the earlier work too.
+
+`KILL QUERY` during the upload cancels the import with error 1317. The client
+must finish sending the file packets, including the empty end packet, before
+it can read the error and use the connection again.
 A missing end packet, a bad packet number or a 30-second pause waiting for file
 data ends the connection. An empty packet ends the file normally. If the client
 sends it early there is no way to tell that it meant to send more.

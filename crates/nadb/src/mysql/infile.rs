@@ -349,12 +349,15 @@ impl Conn {
             sql.push(')');
             // Work units only. No commit between pages.
             if sql.len() >= 256 * 1024 || counts.records % 512 == 0 {
+                input.check()?;
                 self.file_page(plan, &sql, &mut counts)?;
                 sql.truncate(plan.insert.len());
             }
         }
+        input.check()?;
         if sql.len() > plan.insert.len() {
             self.file_page(plan, &sql, &mut counts)?;
+            input.check()?;
         }
         if !vars.is_empty() {
             let old = self.vars.clone();
@@ -389,23 +392,33 @@ impl Conn {
             self.file_control(&plan.db, &format!("SAVEPOINT {}", mark))?;
         }
         let mut input = input::Input::default();
+        input.stop = self.process.stopper();
         let mut result = self.read_file(&plan, &mut input);
         crate::look::begin();
-        let mut answered = false;
-        if own {
-            if self.sql.tx.is_some() {
-                answered = !self.end_tx(if result.is_ok() { "COMMIT" } else { "ROLLBACK" }, false);
-            }
-        } else if self.sql.tx.is_some() {
+        // A KILL of the upload must not cancel its rollback. Keep any
+        // transaction error here until the last packet sets the reply number.
+        let key = self.sql.key.take();
+        let cleanup = if self.sql.tx.is_none() {
+            // file_page already returned the loss of the transaction.
+            Ok(())
+        } else if own {
+            self.finish_tx(if result.is_ok() { "COMMIT" } else { "ROLLBACK" }).map_err(Error::Answer)
+        } else {
             let undo = if result.is_err() { self.file_control(&plan.db, &format!("ROLLBACK TO SAVEPOINT {}", mark)) } else { Ok(()) };
-            if let Err(e) = undo.and_then(|_| self.file_control(&plan.db, &format!("RELEASE SAVEPOINT {}", mark))) {
-                // Never leave part of this statement available to COMMIT.
+            undo.and_then(|_| self.file_control(&plan.db, &format!("RELEASE SAVEPOINT {}", mark))).map_err(|_| {
+                // Even a successful fallback rollback discards the caller's
+                // earlier writes. Report the loss now, before a later COMMIT
+                // can succeed with no transaction open.
                 if self.sql.tx.is_some() {
-                    answered = !self.end_tx("ROLLBACK", false);
+                    let _ = self.finish_tx("ROLLBACK");
                 }
-                if !matches!(result, Err(Error::Broken)) {
-                    result = Err(e);
-                }
+                Error::Sql(1213, "40001", "LOAD DATA could not restore its savepoint. The whole transaction was abandoned. Retry the transaction".into())
+            })
+        };
+        self.sql.key = key;
+        if let Err(e) = cleanup {
+            if !matches!(result, Err(Error::Broken)) {
+                result = Err(e);
             }
         }
         // Drop the buffers and release the writes before draining a rejected
@@ -414,16 +427,14 @@ impl Conn {
             return Err(Error::Broken);
         }
         input.drain(&mut self.io)?;
-        if !answered {
-            let c = result?;
-            if c.id > 0 {
-                self.last_insert_id = c.id;
-            }
-            let info = format!("Records: {}  Deleted: {}  Skipped: {}  Warnings: {}", c.records, c.affected.saturating_sub(c.records), c.records.saturating_sub(c.affected), self.warned.n);
-            // MySQL 9.7.4 updates LAST_INSERT_ID(), but sends zero in
-            // the LOAD DATA OK packet even for an auto-increment column.
-            self.ok(c.affected, 0, false, &info);
+        let c = result?;
+        if c.id > 0 {
+            self.last_insert_id = c.id;
         }
+        let info = format!("Records: {}  Deleted: {}  Skipped: {}  Warnings: {}", c.records, c.affected.saturating_sub(c.records), c.records.saturating_sub(c.affected), self.warned.n);
+        // MySQL 9.7.4 updates LAST_INSERT_ID(), but sends zero in
+        // the LOAD DATA OK packet even for an auto-increment column.
+        self.ok(c.affected, 0, false, &info);
         Ok(())
     }
 

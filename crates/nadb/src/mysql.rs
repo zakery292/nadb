@@ -4197,10 +4197,18 @@ impl Conn {
 
     /// COMMIT or ROLLBACK the open transaction; on an error, answer it.
     fn end_tx(&mut self, what: &str, more: bool) -> bool {
+        match self.finish_tx(what) {
+            Ok(()) => true,
+            Err(ans) => self.answer(&ans, false, more, false),
+        }
+    }
+
+    // LOAD must finish reading file packets before it can send an error.
+    fn finish_tx(&mut self, what: &str) -> Result<(), String> {
         if self.sql.begin.is_some() && !self.sql.begun {
             // Nothing was asked in it.
             (self.sql.tx, self.sql.begin, self.in_tx) = (None, None, false);
-            return true;
+            return Ok(());
         }
         let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
         if self.open_login {
@@ -4214,12 +4222,12 @@ impl Conn {
             crate::accounts::changed();
         }
         if ans.contains("\"ok\":true") {
-            return true;
+            return Ok(());
         }
         if what == "ROLLBACK" && ans.contains("transaction_lost") {
-            return true; // gone already: rolled back either way
+            return Ok(()); // gone already: rolled back either way
         }
-        self.answer(&ans, false, more, false)
+        Err(ans)
     }
 
     /// SET insert_id is of one INSERT that makes a value.

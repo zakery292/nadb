@@ -54,6 +54,24 @@ def check(port, large, stall, schema):
             q.execute("SELECT * FROM " + table)
             assert q.fetchall() == ((0, "kept"),)
             q.execute("COMMIT")
+            # The client may still be writing packets when KILL QUERY
+            # succeeds. Roll back already processed pages as well.
+            for in_tx in (False, True):
+                if in_tx:
+                    q.execute("BEGIN")
+                    q.execute("INSERT INTO " + table + " VALUES (-2,'earlier')")
+                request(c, table)
+                c.write_packet(good)
+                with connect(port) as admin, admin.cursor() as kill:
+                    kill.execute("KILL QUERY %d" % c.thread_id())
+                c.write_packet(b"1030\tafter kill\n")
+                c.write_packet(b"")
+                refused(c._read_query_result, 1317)
+                q.execute("SELECT id FROM " + table + " ORDER BY id")
+                assert q.fetchall() == (((-2,), (0,)) if in_tx else ((0,),))
+                if in_tx:
+                    q.execute("ROLLBACK")
+            print("ok KILL QUERY undoes only the upload and preserves framing")
             # End on a packet boundary, but without an end-of-file packet.
             # Neither a disconnect nor a sequence error may commit a page.
             for wrong in (False, True):
