@@ -15,7 +15,7 @@
 /// Those that take a value.
 const VALUED: &[&str] = &["id", "dir", "cluster", "key-file", "tls", "tls-cert", "tls-key", "http-origin", "durability", "cache-mb", "min-free-mb", "election-ms", "slow-ms", "http", "ui", "mysql"];
 /// Those that are given alone; here `= true` or `= false`.
-const FLAGS: &[&str] = &["insecure-lan"];
+const FLAGS: &[&str] = &["insecure-lan", "local-infile"];
 /// What a command that only talks to a cluster needs of it.
 const FOR_COMMANDS: &[&str] = &["cluster", "key-file", "tls"];
 
@@ -194,6 +194,21 @@ mod tests {
         }
         assert!(parse("node.0 = data h:1:2\ncluster = 0=D@h:1:2").unwrap_err().contains("keep one"));
         assert!(parse("node.0 = witness h:1:2").unwrap_err().contains("at least one data node"));
+    }
+
+    #[test]
+    fn local_infile_is_an_opt_in_for_serve_only() {
+        let file = std::env::temp_dir().join(format!("nadb-infile-conf-{}", std::process::id()));
+        for (text, enabled) in [("", false), ("local-infile = false", false), ("local-infile = true", true)] {
+            std::fs::write(&file, text).unwrap();
+            for command in ["serve", "status"] {
+                let mut a = vec![command.into(), "--config".into(), file.to_str().unwrap().into()];
+                into_args(&mut a).unwrap();
+                assert_eq!(a.iter().any(|v| v == "--local-infile"), enabled && command == "serve");
+            }
+        }
+        std::fs::remove_file(file).unwrap();
+        assert!(parse("local-infile = yes").unwrap_err().contains("true or false"));
     }
 
     #[test]

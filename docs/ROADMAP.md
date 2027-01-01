@@ -41,7 +41,7 @@ Decided on 31 December 2026 and 1 January 2027. 0.1.4 and 0.1.5 hold repairs onl
 | | The main loop in parts that can be read alone | R13 |
 | | [Stored procedures](20-procedures.md) | M5.4 |
 | | Known faults: a column of one type into one of another, digits of `FLOAT`, what a prepared statement stores, listeners that begin again, a node without room for its copy ([list](known-faults.md#fixed-since-015-not-released-yet)) | R1, M5.5 |
-| | [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) from a MySQL client in one transaction | M5.5 |
+| | [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) from a MySQL client in one transaction, enabled per node at startup or with SET GLOBAL | M5.5 |
 | After it | Stored functions, events | M5.4 |
 | When a real program needs it | Server-side `LOAD DATA INFILE`, `JSON_TABLE` | M5.5 |
 | When somebody asks for it | Partitions, spatial types | M5.3, M5.5 |

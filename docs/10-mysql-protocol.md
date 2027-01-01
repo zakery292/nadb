@@ -727,11 +727,16 @@ database defaults to inherit. Set the character set on each new table.
 
 A MySQL client can send a file from its own machine. Enable local files in the
 client (for example, `mysql --local-infile=1`) **only when you trust the server**.
-On the node receiving the connection, an administrator runs
-`SET GLOBAL local_infile = ON`. This needs the global `CREATE USER` right once
-there are accounts. The switch starts OFF, lasts until restart and is separate
-on each node. Check it with `SELECT @@global.local_infile`. With either side
-disabled the server refuses the request with error 3948.
+Each node starts with local files OFF unless you give `nadb serve` the
+`--local-infile` flag or set `local-infile = true` in its configuration file.
+Behind a proxy, set it on every node that can receive imports. During an
+upgrade, add the option only on nodes that understand it.
+
+An administrator can run `SET GLOBAL local_infile = ON` or `OFF` to change
+the switch on the connected node until its next restart. This needs the
+global `CREATE USER` right once there are accounts. Check the current node
+with `SELECT @@global.local_infile`. With either side disabled the server
+refuses the request with error 3948.
 
 For example, a client can send a CSV with a heading and two fields per row.
 
