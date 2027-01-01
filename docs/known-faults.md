@@ -83,6 +83,9 @@ Jepsen's tests are run by us; this is not a review by the Jepsen company. The re
 
 ## Open: SQL and restore
 
+- **A join that is given up costs time.** If a look at some rows says that another order reads far less, and it does not, the join starts again as
+  written. Measured in a debug-build example: about twice the time of the written order alone. In a subquery it is tried ever more seldom.
+- **`MIN` and `MAX` of texts that are equal but for their case** (`Ab0`, `aB0`) may show either one after such a join. MySQL showed the first it met.
 - **A query of WITH names, or views, that multiply each other can end a node for lack of memory,** also from a user who may only SELECT, and also when it is only
   prepared. Give the right to SELECT only to those you trust with the node. Found 1 January 2027; 0.1.7 is to limit it.
 - **A session variable in WHERE can be read as its default.** After `SET div_precision_increment = 7`, `SELECT 1 FROM DUAL WHERE @@div_precision_increment = 7` finds no row;

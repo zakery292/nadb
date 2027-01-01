@@ -214,7 +214,9 @@ pub(super) fn join(sources: &Sources, filter: &[Expr], limit: bool, steady: bool
             return false;
         }
         let b = better(sources, filter, stable, rd, ctx);
-        ctx.more.looked(me, b.is_some());
+        if b.is_none() {
+            ctx.more.looked(me, false);
+        }
         *found.borrow_mut() = b.map(|b| (me, b));
         found.borrow().is_some()
     };
@@ -224,10 +226,11 @@ pub(super) fn join(sources: &Sources, filter: &[Expr], limit: bool, steady: bool
     let Some((me, b)) = found.take() else { return done };
     ctx.more.go_back(before.clone());
     emit(None)?;
-    if b.run(sources, stable, rd, ctx, emit) {
+    let done = b.run(sources, stable, rd, ctx, emit);
+    ctx.more.looked(me, done);
+    if done {
         return Ok(());
     }
-    ctx.more.looked(me, false);
     ctx.more.go_back(before);
     join::join_rows(sources, filter, limit, rd, ctx, &mut |r| emit(Some(r)))
 }
