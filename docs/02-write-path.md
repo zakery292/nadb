@@ -32,6 +32,44 @@ Rules:
 - **Lease** (built, doc 16). The Peacekeeper holds a time-limited lease, renewed by the answers of a majority. Once it could have expired, a read waits for a round to a majority. Leases use a clock that goes on in a suspend, plus a margin for clock drift (tested in T1 and T3).
 - (Not built.) Voters can have a **priority**, so the Peacekeeper role prefers nodes close to the writers. This is placement, not regions: the operator sets it.
 
+### The first SQL statement after an election
+
+After an election the first call to `renew` could load the whole catalog
+on the main loop. Even the scan for table definitions could wait for
+unrelated rows. `Store::scan` seeks into table files before checking
+the end of the range. With two data nodes, a witness and a restarted
+follower in a 14 MB sample of the upgrade rehearsal, two cold blocks
+at 220 ms each held up the loop for 440 ms. With the change and the
+same simulated delay, the loop read zero blocks from the election to
+the first confirmed insert in all three runs. From killing the old
+Peacekeeper to that confirmation the median went from 2.642 s to
+2.048 s. Election time varies. The regression test counts blocks on
+each thread.
+
+A follower that has caught up prepares its catalog on a query thread.
+At most one such job per node reads table definitions, views, triggers,
+accounts and rule marks from a frozen view at the applied index. The
+main loop can still handle votes, heartbeats and log entries. If that
+read fails, the follower stops preparing ahead. A node that needs the
+catalog asks again and treats a failure as it did before.
+
+Only the loop can use the result. It checks the catalog generation it
+gave the job. Applying a change to the schema, accounts or marks, or
+applying the first entry of a different term, changes that generation.
+So does installing a snapshot or rolling back. The loop discards a
+result from an older generation and asks again. Ordinary row changes
+can go on while the job runs because the catalog does not supply the
+rows of a statement.
+
+The new Peacekeeper still waits for the log it inherited to be applied.
+The catalog must include the latest grants and the marks must have been
+checked against the term of the last entry applied. Until then SQL waits.
+A proposed catalog change still holds up statements that depend on it.
+The new term's mark reads the previous marks on a write thread, alone
+among writes. It goes through the normal log. A read still takes its
+own view and needs the proof in [doc 16](16-read-lease.md). A write
+still needs the confirmations in section 2.
+
 ## 4. Reads (correction 6)
 
 - A read on the Peacekeeper sees everything confirmed: the engine plus any confirmed buffer entries not yet applied.
