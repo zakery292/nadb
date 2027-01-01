@@ -762,8 +762,13 @@ each time, by the tables as they are then.
 
 - The parsed form of a statement is kept by its text without its numbers and
   texts (`template.rs`), and the new values are put in. It is made the second
-  time such a text comes. What is read otherwise, a comment or a variable, say,
-  goes to the parser. At most 4,096 texts are kept, 4 MiB in all.
+  time such a text comes. What is read otherwise, a comment, a variable or
+  `LIKE ... ESCAPE`, say, goes to the parser. Only a value the parser takes as
+  it is, whatever it says, is put in: a side of a comparison, or one of an
+  INSERT. One in a function or in what is selected belongs to the text. At most
+  4,096 texts are kept, 4 MiB in all with their parsed forms (by estimate). To
+  make them may cost only what they save, so texts that never come again are
+  soon left to the parser.
 - A condition that compares an INT or a text column with its like takes none
   of the passes for dates, JSON, years and so on (`settled.rs`).
 - `id = 5` on the whole primary key, and a join that primary keys narrow to one
