@@ -716,7 +716,7 @@ fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'sta
         "SHOW" if at("INDEX").or(at("INDEXES")).or(at("KEYS")).is_some() => Some(("SHOW INDEX gives no Cardinality (NULL): nadb keeps no such numbers.", "COUNT(DISTINCT column) says it.")),
         "SHOW" if at("OPEN").is_some() && at("TABLES").is_some() => Some(("SHOW OPEN TABLES gives no row: nadb has no table cache.", "")),
         "OPTIMIZE TABLE" | "OPTIMIZE" => Some(("OPTIMIZE TABLE does nothing, and its answer says so in another note than MySQL's: nadb gives space back by itself.", "Leave it out.")),
-        "SHOW" if at("STATUS").is_some() && at("ENGINE").is_none() && at("TABLE").is_none() && at("FUNCTION").is_none() && at("PROCEDURE").is_none() => Some(("SHOW STATUS gives no row: MySQL's counters are not nadb's.", "nadb has its own page of numbers: open its console, or ask GET /status.")),
+        "SHOW" if at("STATUS").is_some() && at("ENGINE").is_none() && at("TABLE").is_none() && at("FUNCTION").is_none() && at("PROCEDURE").is_none() => Some(("SHOW STATUS gives no row: MySQL's counters are not nadb's.", "nadb has its own page of numbers: open its console, or ask GET /api/status.")),
         // (A dump locks each table around its rows: nothing is lost there.)
         "LOCK" if !dump => Some(("LOCK TABLES is accepted and locks nothing.", "Use a transaction with SELECT ... FOR UPDATE, or GET_LOCK().")),
         "FLUSH" if !dump && at("LOCK").is_some() => Some(("FLUSH TABLES WITH READ LOCK is accepted and locks nothing.", "A backup of one moment is `nadb backup`, or START TRANSACTION WITH CONSISTENT SNAPSHOT.")),

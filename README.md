@@ -9,6 +9,10 @@
 A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
 speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.5, experimental.
 
+**0.1.5 is the version you can download** ([releases](https://github.com/zakery292/nadb/releases)). This page and the documents beside it describe the source
+code here, which is on its way to **0.1.6**. What 0.1.5 does not have yet is marked "0.1.6". The documents of 0.1.5 are at the
+[tag v0.1.5](https://github.com/zakery292/nadb/tree/v0.1.5).
+
 [![Public SQL suite: the result of the last nightly run](https://raw.githubusercontent.com/zakery292/nadb/results/public-suite.svg)](https://github.com/zakery292/nadb/actions/workflows/check.yml)
 
 The number is written by the nightly test, not by hand. `sqllogictest` is the public SQL test suite of the SQLite project: 5.7 million
@@ -22,7 +26,7 @@ Sequelize's [paired MySQL integration comparison](docs/sequelize-v6-integration.
 ## 1. Can I drop it in and replace MySQL?
 
 **For some applications, to try it. Not yet for data that you cannot lose.** Your program keeps its MySQL driver (`mysql2` and Sequelize are
-tested) and `mysqldump` files load. It will not work without changes if the program needs something from the "No" list below. `nadb check` reads your dump,
+tested) and `mysqldump` files load. It will not work without changes if the program needs something that your version does not have ("What can it do?" below). `nadb check` reads your dump,
 migrations or query log and names what would have to change ([doc 12](docs/12-check.md)). What an application can meet that differs:
 [compat/receipts](compat/receipts/README.md).
 
@@ -42,18 +46,23 @@ gives a score for each version of MySQL.
 
 ## 3. What can it do?
 
-| Yes | No |
-|---|---|
-| Transactions, savepoints, row locks, `GET_LOCK` | Triggers, stored procedures and functions, events |
-| Joins, subqueries, `WITH RECURSIVE`, window functions | Full-text search, spatial types |
-| JSON columns and functions | `JSON_TABLE` |
-| Foreign keys, `CHECK`, generated columns, views, temporary tables | Partitions |
-| `ALTER TABLE`, prepared statements, `EXPLAIN` | `LOAD DATA`, `XA` |
-| Accounts and rights, TLS, web console | Feeding a MySQL replica (binary log) |
-| Switches over by itself when a machine dies; backup and restore | One table spread over many machines |
+| In 0.1.5, to download now | Comes with 0.1.6, not in 0.1.5 | In neither |
+|---|---|---|
+| Transactions, savepoints, row locks, `GET_LOCK` | [Triggers](docs/14-triggers.md) | Stored functions, events |
+| Joins, subqueries, `WITH RECURSIVE`, window functions | [Stored procedures](docs/20-procedures.md), with `CALL` | Partitions |
+| JSON columns and functions | `LOAD DATA LOCAL INFILE`, [off until you switch it on](docs/10-mysql-protocol.md#load-data-local-infile) | `LOAD DATA` of a file on the server, `LOAD XML` |
+| Foreign keys, `CHECK`, generated columns, views, temporary tables | [Full-text search](docs/19-fulltext.md), a first form: one `TEXT` column, `IN BOOLEAN MODE`, words without operators | The other modes of full-text search, its scores |
+| `ALTER TABLE`, prepared statements, `EXPLAIN` | [Databases without tables](docs/10-mysql-protocol.md#databases), and their default character set | Spatial types, `JSON_TABLE` |
+| Accounts and rights, TLS, backup and restore | The server says it is `9.7.4-nadb` (0.1.5 names an older MySQL) | `XA` |
+| [Web console](ui/README.md) | In the console: versions of the nodes, a button that looks for updates, SQL that only reads, [codes at the login](docs/console-security.md) | Feeding a MySQL replica (binary log) |
+| Another machine takes over when one dies | [`nadb hand-over`](docs/16-read-lease.md#handing-over-the-lead): the lead goes to another machine before a planned stop | One table spread over many machines; adding a machine while the cluster runs |
 
-What is on the "No" list is refused with an error, mostly one that says what to do instead. Two things are taken and do less than in MySQL:
-`LOCK TABLES` locks nothing, and `ALTER TABLE ... ADD FULLTEXT INDEX` makes an ordinary index (a search with `MATCH` is refused). Details: [doc 10](docs/10-mysql-protocol.md).
+What is missing is refused with an error, mostly one that says what to do instead. Some things are taken and do less than in MySQL: `LOCK TABLES` locks nothing,
+an `ENGINE` is ignored, and **in 0.1.5 `ALTER TABLE ... ADD FULLTEXT INDEX` makes an ordinary index** (a search with `MATCH` is refused there). Details:
+[doc 10](docs/10-mysql-protocol.md).
+
+Triggers, procedures, full-text indexes and database defaults can be made once **every** machine with data runs 0.1.6. Before you put a machine back to 0.1.5, drop
+the triggers, procedures and full-text indexes ([upgrading](docs/known-faults.md#upgrading)).
 
 ## 4. Jepsen's tests
 
@@ -66,6 +75,7 @@ this is not a review by the Jepsen company.**
 | 0.1.2 | [30 December 2026](https://github.com/zakery292/nadb/actions/runs/52843112243) | 56 | 569,683 | **0** | **0** |
 | 0.1.3 | [31 December 2026](https://github.com/zakery292/nadb/actions/runs/52897607679) | 56 | 603,517 | **0** | **0** |
 | 0.1.4 | [31 December 2026](https://github.com/zakery292/nadb/actions/runs/53022697809) | 56 | 620,895 | **0** | **0** |
+| 0.1.5 | [1 January 2027](https://github.com/zakery292/nadb/actions/runs/53136131270) | not finished when this was written | | | |
 
 - At the isolation level `REPEATABLE READ` six runs of each version failed Jepsen's check. At that level two overlapping transactions can each act on what the other
   is changing. A program that needs protection from this uses `SERIALIZABLE` or `SELECT ... FOR UPDATE`.
@@ -94,7 +104,7 @@ Each has 2 processors (Intel Xeon E5-2690 v3), 4 GiB of memory with 2 GB of cach
 
 ---
 
-**What is done and what is next: [`docs/ROADMAP.md`](docs/ROADMAP.md). All numbers: [`docs/STATUS.md`](docs/STATUS.md).** Design: `docs/00` to `17`; start with
+**What is done and what is next: [`docs/ROADMAP.md`](docs/ROADMAP.md). All numbers: [`docs/STATUS.md`](docs/STATUS.md).** Design: `docs/00` to `20`; start with
 `00-testing-charter.md` and `02-write-path.md`.
 
 Do not keep data in it that you cannot lose, and do not expose it to an
@@ -104,19 +114,17 @@ reads everything, passwords for the console included (docs/06, part 6).
 
 ## Known faults
 
-**Fixed in 0.1.5:** reads of rows with long texts pushed what is used often out of the memory; `<=>` read the whole table; of several keys
-one that finds many rows was taken; a node killed in a large write could take minutes to start ([list](docs/known-faults.md#fixed-in-015)).
-**Fixed in 0.1.4:** a second statement hidden in a query ran for every client, which helps an SQL injection; every `UPDATE` failed in MySQL
-Connector/J 9.5; after dropping or altering a large table a node could stand still for seconds; short reads waited behind long ones; `USE INDEX`,
-`FORCE INDEX` and `IGNORE INDEX` were not followed; a quoted table name with a dot was not found ([list](docs/known-faults.md#fixed-in-014)).
-**Fixed in 0.1.3:** with a slow disk the leader could lose the lead over one statement; a node whose storage thread had ended went on
-as if nothing was wrong ([list](docs/known-faults.md#fixed-in-013)).
-**Fixed in 0.1.2:** a confirmed `default` write could be lost if a machine crashed and the leader was cut off soon after;
-a prepared `UPDATE` or `DELETE` given a value that is no date or time is refused instead of run; `NOT BETWEEN` with a `NULL` end missed rows; `OR` of
-several ranges of a key reads by the key instead of the whole table; a join of many tables no longer runs for ever ([list](docs/known-faults.md#fixed-in-012)).
-**Fixed in 0.1.1:** many strict writes that MySQL refuses because a value is no date or time ran and removed rows ([list](docs/known-faults.md#fixed-in-011)).
-**Fixed in 0.1.0**, so upgrade from anything older: confirmed writes could be lost when a node's files were damaged or gone; a former leader
-could answer with old data; prepared statements could write other rows after a table was changed; `nadb restore` could run pieces of a dump.
+What each version repaired, and what is still wrong, is in [`docs/known-faults.md`](docs/known-faults.md). **Use the newest release.** The gravest faults of older ones:
+
+| Up to and with | What could happen |
+|---|---|
+| 0.1.4 | In a subquery tied to the outer row by a key, a condition that names no column (`AND 1 = 0`, `AND NULL`, a parameter that is false) was left out from the 16th outer row on: wrong answers, and wrong rows changed by `UPDATE` and `DELETE`, without an error |
+| 0.1.4 | An account with wide rights on all databases could change or drop the one that holds the accounts. Without accounts, clients got in without a password |
+| 0.1.3 | A second statement hidden in a query ran for every client, which helps an SQL injection. Every `UPDATE` failed in MySQL Connector/J 9.5 |
+| 0.1.2 | A node whose storage had stopped went on as if nothing was wrong |
+| 0.1.1 | A confirmed `default` write could be lost if a machine crashed and the leader was cut off soon after |
+| 0.1.0 | Strict `UPDATE`s and `DELETE`s that MySQL refuses, because a value is no date or time, ran and changed rows |
+| before 0.1.0 | Confirmed writes could be lost when files were damaged or gone; old data could be answered; `nadb restore` could run pieces of a dump |
 
 **Still open, the ones to know before you try it:**
 
@@ -174,8 +182,8 @@ Please do. A fault that you can show helps more than praise.
 
 ## Install
 
-One file, no dependencies: server, commands and web console. From the releases
-page, for Linux on x86_64 or aarch64:
+One file, no dependencies: server, commands and web console. Download `nadb-0.1.5-linux-x86_64` (or `-aarch64`) and `SHA256SUMS`
+from the [releases page](https://github.com/zakery292/nadb/releases), then in that folder:
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS
@@ -272,9 +280,9 @@ rollback under a single fault, failure to make progress, an event storm or a pan
 
 ## Real cluster (crates/nadb)
 
-The same core, driven by real TCP and a real write-ahead log, behind a
-`nadb` binary that is both server and CLI. Membership is fixed at start-up
-for now.
+The same core with real TCP and a real log, in one program `nadb` that is both the server
+and the commands. Which machines belong to the cluster is set at the start and cannot change while it runs.
+This is how to run it from the source; to install a release see "Install" above.
 
 ```bash
 cargo build --release
@@ -302,12 +310,7 @@ between nodes is encrypted; MySQL clients and browsers can ask for TLS too, and
 `--tls require` makes them. Whose certificate they must trust, and how to change
 the key: `docs/06-access-control.md`, section 6.
 
-First numbers (sim box, one machine, 16 connections, 100 B values):
-fast 27k writes/s (p50 0.53 ms), default 20k/s (p50 0.76 ms),
-instant 5.3k/s (p50 2.9 ms). Failover after `kill -9` of the Peacekeeper:
-writes accepted again in ~300 ms (bench reconnects: longest stall 261 ms,
-150,000/150,000 writes verified). Eight kill rounds under load with
-`--verify`: every acknowledged write present on the new Peacekeeper.
+`nadb bench` measures your own cluster; with `--verify` it reads every confirmed write back.
 
 `kill -9` keeps the OS page cache, so it does not test power loss. That is
 `scripts/power.sh` (docs/00, T4): it records the file changes of real runs and
@@ -327,11 +330,8 @@ nadb scan job: --limit 50       # prefix scan; '*' for everything
 scripts/store-mutants.sh        # planted engine bugs the model test must catch
 ```
 
-Model test: 200 seeds × 600 random steps (writes, deletes, flushes,
-compactions, crashes mid-job, reopen + replay, rollbacks) against a plain
-in-memory reference. Cluster: 400k writes at 28k/s with flushes and
-compactions; `kill -9` of all three nodes; both data nodes return identical
-scans at the same index before and after.
+The store has a model test: random writes, deletes, flushes, compactions, crashes and restarts, compared with a plain table in memory
+([doc 07](docs/07-storage-engine.md)).
 
 ## Keeping copies on several machines: what works
 

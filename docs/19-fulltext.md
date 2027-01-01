@@ -1,8 +1,43 @@
-Step 1 covers Boolean WHERE on one TEXT column. Other modes are design targets.
+# 19. Full-text search
 
-# 19. Full-text search for 0.1.6
+Status: a first form, comes with 0.1.6. **0.1.5 has no full-text search**: it refuses `FULLTEXT` in `CREATE TABLE` and `MATCH`, and its `ALTER TABLE ... ADD FULLTEXT INDEX` makes an
+ordinary index without saying so.
 
-**1. [First test](../compat/fulltext.js).** Run both SELECTs together on `txt TEXT NULL, FULLTEXT f(txt)`.
+## 0. Using it
+
+```sql
+CREATE TABLE messages (id INT PRIMARY KEY, body TEXT, FULLTEXT KEY f (body));
+INSERT INTO messages VALUES (1, 'the red fox'), (2, 'a blue foxglove'), (3, 'green');
+SELECT id FROM messages WHERE MATCH(body) AGAINST('red fox*' IN BOOLEAN MODE) ORDER BY id;   -- 1 and 2
+```
+
+A row is found if it has **any** of the words. `*` after the last word finds all words that begin so. Words of fewer than 3 or more than 84 characters, and the 36 stop words of InnoDB (`the`, `of`, ...; the
+list is in section 1), are not in the index and find nothing.
+
+| | Works | Refused (1235) |
+|---|---|---|
+| The index | One on a table, on one column of type `TEXT`, with or without `NOT NULL`, in `utf8mb4_0900_ai_ci`. In `CREATE TABLE`, `ALTER TABLE ... ADD FULLTEXT` or `CREATE FULLTEXT INDEX` | `VARCHAR`, `MEDIUMTEXT`, `LONGTEXT`, several columns, a second one on the table, other collations, `WITH PARSER` |
+| The search | `MATCH(column) AGAINST(text or ? IN BOOLEAN MODE)` in the `WHERE` of a `SELECT`, by itself or joined to other conditions with `AND`; also with joins, `COUNT(*)`, `ORDER BY`, `LIMIT` | Natural language mode (what MySQL does when no mode is written), `WITH QUERY EXPANSION`, `MATCH` in the select list or `ORDER BY` (the score), under `OR` or `NOT`, in a derived table or `WITH`, in `UPDATE` and `DELETE` |
+| The text | Words, and one `*` at the very end | The operators `+ - ~ < > ( ) @` and quoted phrases |
+
+`MATCH` on a column without such an index is 1191. To change or delete what a search finds, select the keys first and then use them. A search sees what its own transaction has changed; MySQL's does not
+before `COMMIT`.
+
+**Upgrading from 0.1.5.**
+
+- An index that 0.1.5 or older made from `ADD FULLTEXT` is an ordinary one and stays so. `SHOW INDEX` says `BTREE`. Make it anew: `ALTER TABLE t DROP INDEX f, ADD FULLTEXT f(body)`.
+- An `ALTER TABLE ... ADD FULLTEXT` that 0.1.5 took, on a `VARCHAR` or on several columns, is refused by 0.1.6.
+- **Make no full-text index while versions are mixed.** If a node of 0.1.6 leads, it is refused (1235) until every data node is up and has it. If a node of 0.1.5 still leads, `ALTER TABLE ... ADD FULLTEXT`
+  is taken, also through a node of 0.1.6, and makes an ordinary index without a word.
+- Before you put a node back to 0.1.5, drop the full-text indexes: a node that cannot read them ends as soon as it should lead, and nothing is written until a node of 0.1.6 leads.
+
+What is known to be slow or wrong: [known faults](known-faults.md#open-the-cluster) (writes that make several 100,000 entries at once).
+
+**The rest of this page is the design**: what was measured on MySQL, how it is built, and what may come later. Where it describes other modes, scores and operators, those are targets and not there.
+
+## 1. What was measured on MySQL
+
+**[First test](../compat/fulltext.js).** Run both SELECTs together on `txt TEXT NULL, FULLTEXT f(txt)`.
 
 ```sql
 FROM messages m INNER JOIN members x ON x.channel=m.channel
@@ -79,15 +114,14 @@ Match red exactly and random scores to one binary32 step (~7 significant digits)
 
 **Deliberate difference.** In MySQL’s `transaction.test`, after inserting 4 in BEGIN, `SELECT id,N('request') FROM t1` gave (4,0). WHERE found 4 only after COMMIT. Editing hid both versions until COMMIT. DELETE hid 8 locally. An open REPEATABLE READ can lose hits others changed. NADB uses normal reads in both plans, including own inserts and edits, excluding own deletes, retaining the snapshot for others. No masks. Test `own_writes` and `repeatable_read_external_change` separately from MySQL comparisons.
 
-**Rolling upgrade.** At `9de6dae` inline CREATE returned 1235. Both ALTER ADD and CREATE FULLTEXT INDEX stored ordinary BTREE keys because `alter::index_sql` prints KEY. Their original intent is lost. Keep them ordinary until an explicit `ALTER TABLE t DROP INDEX f, ADD FULLTEXT f(b)` rebuilds them.
-
+**Rolling upgrade.** What a user meets is in section 0.
 [14 §5](14-triggers.md) applies with bit 51. Creation, copy and restore require every data peer current and connected (1235 otherwise). Avoid FULLTEXT DDL during rollout. A 0.1.4 node elected with a FULLTEXT table exits. Data survived when 0.1.5 returned. Finish copies and drop FULLTEXT indexes before downgrade.
 
 <div style="break-before: page"></div>
 
 ## 3. Implementation and acceptance
 
-**Step 1.** One nullable TEXT, `utf8mb4_0900_ai_ci`, defaults. Boolean WHERE only. Compile literal or bound text once. OR all terms. NULL or no terms misses.
+**Step 1.** One TEXT, `utf8mb4_0900_ai_ci`, defaults. Boolean WHERE only. Compile literal or bound text once. OR all terms. NULL or no terms misses.
 
 **Words.** [Generator](../compat/fulltext-words.py) measured `qqq<c>zzz` on 9.7.4 for all 63,488 BMP scalars. [Table v1](../crates/nadb-sql/src/weights/fulltext-v1.bin) has 48,109 word characters, including 603/1065 Mn and 149/260 Mc marks, ² and Ⅷ. U+0371 and sampled supplementary letters split them. Treat all above U+FFFF as separators. Record version 1 in the catalog when creating the index. On storage, count 3–84 raw characters. Of equivalent words the first spelling decides the case-only stoplist test. Query `the` matches `thé`, `ab` matches a + U+0301 + b.
 

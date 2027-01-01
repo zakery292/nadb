@@ -1,7 +1,8 @@
 # 10 — MySQL wire protocol and driver compatibility
 
-Status: in use by mysql2 and Sequelize; not complete. What is missing, in
-order: `ROADMAP.md` M.
+Status: describes the source beside it, on its way to 0.1.6. In 0.1.5, the version to download, triggers, procedures, full-text
+indexes, `LOAD DATA LOCAL INFILE`, databases without tables, `COMPRESS` and `UNCOMPRESS` are not there, and the server calls itself an older version of MySQL.
+What is missing, in order: [roadmap](ROADMAP.md).
 
 ## What it is
 
@@ -36,7 +37,9 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `database.table.column` | In every clause of a SELECT, INSERT, REPLACE, UPDATE, DELETE and CREATE VIEW, and `database.table.*`; the names of a database and a table match exactly (1054 otherwise). Two tables of one name in two databases can stand in one FROM: `t.c` is then the one that has the column, 1052 if both have it, and after USING or NATURAL the last one, as in MySQL. In CHECK, generated columns and defaults what stands before a column is not looked at (as MySQL). Not in `SHOW ... WHERE` (1235) |
 | `USING`, `NATURAL` | `NATURAL [LEFT \| RIGHT] JOIN`; `SELECT *` gives each shared column once, first |
 | `LATERAL` | A derived table that names columns of the tables before it. Run once for each different set of values they have, and held with them as the key: many different values mean many runs. In a `LEFT JOIN` too. `EXPLAIN` of one that names such columns is refused (1235), and one inside brackets that names a table outside them |
-| Full-text search | One FULLTEXT index on one TEXT column under `utf8mb4_0900_ai_ci`. Use `WHERE MATCH(body) AGAINST(? IN BOOLEAN MODE)` with optional words and at most one trailing prefix star. Direct WHERE conjunct only. Other modes, operators and scores return 1235. Reads see this transaction’s changes. During upgrade wait for all data nodes before creating or rebuilding indexes. Rebuild a pre-0.1.5 BTREE explicitly with `ALTER TABLE messages DROP INDEX f, ADD FULLTEXT f(body)` ([doc 19](19-fulltext.md)). |
+| Full-text search | One FULLTEXT index on one TEXT column under `utf8mb4_0900_ai_ci`. Use `WHERE MATCH(body) AGAINST(? IN BOOLEAN MODE)` with optional words and at most one trailing prefix star. Direct WHERE conjunct only. Other modes, operators and scores return 1235. Reads see this transaction’s changes. During upgrade wait for all data nodes before creating or rebuilding indexes. An index that 0.1.5 or older made from `ADD FULLTEXT` is an ordinary one and stays so until you run `ALTER TABLE messages DROP INDEX f, ADD FULLTEXT f(body)` ([doc 19](19-fulltext.md)). |
+| Triggers | `BEFORE` and `AFTER` `INSERT`, `UPDATE` and `DELETE`, for each row ([doc 14](14-triggers.md)) |
+| Stored procedures | `CREATE PROCEDURE`, `CALL` with `IN`, `OUT` and `INOUT`, several result sets ([doc 20](20-procedures.md)). Stored functions and events are refused (1235) |
 | Index hints | `USE`, `FORCE`, `IGNORE INDEX \| KEY [FOR JOIN \| ORDER BY \| GROUP BY]` are checked (1176, 1221) and, since 0.1.4, constrain key choice for reads, joins, UPDATE and DELETE (0.1.3 only checks them); `PRIMARY` can be named. `EXPLAIN` shows the chosen key. Known differences: `FORCE INDEX FOR ORDER BY` without LIMIT, or with WHERE on another column; `FOR GROUP BY` with `COUNT(*)`; `USE INDEX ()` beside `USE INDEX (k)` (MySQL lets the empty list win); `FOR JOIN` / `FOR GROUP BY` with MIN per group. |
 | `TABLE`, `VALUES` | `TABLE t`, `VALUES ROW(...), ...` wherever a query may stand, with `ORDER BY` and `LIMIT`. As in MySQL, a `VALUES` statement by itself ignores its `ORDER BY` |
 | `INSERT ... SET` | Also `REPLACE`, `ON DUPLICATE KEY UPDATE`, and values that name columns set before |
@@ -78,7 +81,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | COUNT(*) | `SELECT COUNT(*) FROM t` with no WHERE / JOIN / GROUP BY walks the narrowest index's keys and reads no rows (2.55 M rows: 0.95 s, against 4.2 s reading rows) |
 | Foreign keys | enforced (doc 04): 1452 for a child without its parent, 1451 for a parent with children under RESTRICT / NO ACTION; CASCADE and SET NULL on delete and update, 15 levels deep. `SET FOREIGN_KEY_CHECKS = 0` turns checks off for the connection, as in MySQL; restore loads that way, as dumps do |
 | [Databases](#databases) | CREATE, ALTER and DROP DATABASE or SCHEMA, USE, SHOW DATABASES, SHOW CREATE DATABASE and information_schema.SCHEMATA, including empty databases |
-| information_schema | `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS` made from the catalog per query (`crates/nadb-sql/src/infoschema.rs`); `KEYWORDS` (MySQL's 751 words), `PLUGINS` (nadb's own two rows), `USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`, `TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES` (what the account may see); `VIEWS`; `TRIGGERS`, `ROUTINES` empty |
+| information_schema | `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS` made from the catalog per query (`crates/nadb-sql/src/infoschema.rs`); `KEYWORDS` (MySQL's 751 words), `PLUGINS` (nadb's own two rows), `USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`, `TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES` (what the account may see); `VIEWS`, `TRIGGERS`, `ROUTINES` (procedures), `PARAMETERS`; `EVENTS` is empty. The tables of `information_schema` itself are not listed in `TABLES` |
 
 ## Databases
 
@@ -306,8 +309,10 @@ section 2.1).
 Login: the handshake scramble comes from `/dev/urandom`; the client's answer
 is checked against the stored hash (constant-time compare). A MySQL 8
 client that answers for `caching_sha2_password` is asked to switch to
-`mysql_native_password` (AuthSwitchRequest), which mysql2, the mysql CLI and
-Connector/J all accept. Wrong or missing password, unknown account: 1045 as
+`mysql_native_password` (AuthSwitchRequest), which mysql2, the mysql CLI (that
+of MySQL 9.7.4 too) and Connector/J all accept. `CREATE USER ... IDENTIFIED WITH
+caching_sha2_password BY` is taken without a warning and makes an account with
+`mysql_native_password`. Wrong or missing password, unknown account: 1045 as
 MySQL. Reading the accounts is retried for up to 10 s through an election;
 if they still cannot be read the login is refused with 1105 "accounts
 cannot be read now; try again" (not 1045: the password was never checked),
@@ -345,7 +350,8 @@ a login is for, and when a connection ends with it: docs/06, 2.1.
 [WITH GRANT OPTION]`, `REVOKE priv [(col, ...)], ... ON level FROM acct`,
 `REVOKE ALL PRIVILEGES, GRANT OPTION FROM acct`, `SHOW GRANTS [FOR acct [USING
 role, ...]]`. Privileges checked: SELECT, INSERT, UPDATE, DELETE, CREATE, DROP,
-ALTER, INDEX, REFERENCES, TRIGGER (since 0.1.4, doc 14), CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
+ALTER, INDEX, REFERENCES, TRIGGER (since 0.1.4, doc 14), EXECUTE, CREATE ROUTINE and ALTER ROUTINE (on `*.*` or `db.*`, since
+0.1.6, doc 20; `SHOW PRIVILEGES` does not list these three yet), CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
 `ALL [PRIVILEGES]` is all but GRANT OPTION. SELECT, INSERT, UPDATE and REFERENCES can be given on
 columns. Rows of `nadb_system.grants` (db and tbl `*` = every) and
 `column_grants`.
@@ -800,8 +806,8 @@ CONDITION @n @s = RETURNED_SQLSTATE, @e = MYSQL_ERRNO, @m = MESSAGE_TEXT`
 to read the last condition. The first is number 1. An invalid number adds
 error 1758 and leaves the variables alone. The origin fields say ISO 9075.
 The names of constraints, catalogs, schemas, tables, columns and cursors are
-empty. The state of a warning with no known mapping is HY000. This is for a
-session, outside stored programs. MySQL refuses PREPARE for it (1295).
+empty. The state of a warning with no known mapping is HY000. In a procedure
+it knows fewer names ([doc 20](20-procedures.md), section 6). MySQL refuses PREPARE for it (1295).
 
 ## CREATE TABLE from a query
 
@@ -812,8 +818,8 @@ first with a warning for each duplicate. REPLACE keeps the last and counts
 both the deletion and the insertion. Use ORDER BY to specify the order.
 Without either option a duplicate fails the statement and leaves no table.
 
-`ALTER DATABASE ... CHARACTER SET` remains unsupported. nadb has no stored
-database defaults to inherit. Set the character set on each new table.
+A new table without a character set of its own takes the default of its
+[database](#databases).
 
 ## LOAD DATA LOCAL INFILE
 
@@ -1249,7 +1255,8 @@ would refuse to create today (MySQL would have too) stays off, and
 
 ## Measured compatibility
 
-Main of 31 December 2026 beside MySQL 9.7.4. Both ran on one machine, nadb as two data nodes and a witness.
+Drivers and features: the source of 0.1.6 on 1 January 2027 (commit f5d68a65, a build without optimisation) beside MySQL 9.7.4. Both ran on one
+machine, nadb as two data nodes and a witness.
 How to repeat it: [doc 18](18-repeat-the-tests.md).
 
 **Drivers.** `compat/check.js` does what applications do through two drivers of Node.js, and wants the same result from both servers:
@@ -1259,7 +1266,7 @@ How to repeat it: [doc 18](18-repeat-the-tests.md).
 | mysql2 | 37 / 38 |
 | Sequelize | 23 / 23 |
 
-In that run, plain `EXPLAIN` failed because nadb gave the table of older versions. The port now defaults to TREE.
+The one that fails expects the table of older MySQL versions from a plain `EXPLAIN`; nadb answers with a tree, as MySQL 9.7.4 does.
 Sequelize's own tests, 1,812 of them, are on [their page](sequelize-v6-integration.md).
 
 **Features.** The same program goes through `compat/features.js`, a few statements for each feature:
@@ -1272,38 +1279,40 @@ Sequelize's own tests, 1,812 of them, are on [their page](sequelize-v6-integrati
 | Window functions | 19 | 0 | 0 |
 | JSON | 33 | 0 | 4 |
 | Numbers | 61 | 0 | 0 |
-| Text | 71 | 0 | 9 |
+| Text | 73 | 0 | 7 |
 | Dates and times | 69 | 0 | 1 |
-| Writes | 35 | 0 | 4 |
+| Writes | 35 | 1 | 3 |
 | Transactions and locks | 13 | 1 | 0 |
-| Schema | 49 | 4 | 26 |
-| Session and information | 85 | 9 | 37 |
+| Schema | 54 | 4 | 21 |
+| Session and information | 95 | 6 | 31 |
 | Comparing and deciding | 42 | 0 | 0 |
 | Aggregates | 19 | 0 | 0 |
-| Information and others | 42 | 1 | 5 |
-| Types | 39 | 1 | 0 |
+| Information and others | 43 | 0 | 5 |
+| Types | 40 | 0 | 0 |
 | Partitions | 0 | 0 | 5 |
-| Programs in the server | 0 | 0 | 8 |
-| **All 785** | 642 | 16 | 103 |
+| Programs in the server | 3 | 0 | 5 |
+| **All 785** | 664 | 12 | 88 |
 
-The other 24: 3 the list marks `never` (spatial types, which come only when somebody asks for them; XA; being a replication source), 16 are not asked (most of them accounts), and 5 this MySQL does not have itself.
+The other 21: 3 the list marks `never` (spatial types, which come only when somebody asks for them; XA; being a replication source), 14 are not asked (most of them accounts), and 4 this MySQL refuses itself.
 
-The 16 that differ:
+Of the 5 refused "programs in the server" two are real: stored functions, and `SIGNAL` outside a procedure. The other three (loops, cursors, handlers) are a
+fault of the list: it makes the same procedure twice. They run; [compat/procedures.js](../compat/procedures.js) compares them.
+
+The 12 that differ:
 
 - `LOCK TABLES` is taken and holds nothing back. Use `SELECT ... FOR UPDATE` or `GET_LOCK`.
 - Every `ENGINE` is taken and is nadb's own: a MEMORY table is kept, and a BLACKHOLE table holds its rows (3 lines of the list).
-- `FLOAT(7,3)` did not round to three digits (fixed since this run).
-- In that run, `EXPLAIN` gave a table for queries and writes. See [EXPLAIN](#explain) for current formats.
-- `SHOW INDEX` and `SHOW KEYS` have no `Cardinality`, `SHOW OPEN TABLES` is empty, `SHOW PROCEDURE STATUS` (fixed since this run) and `SHOW FUNCTION STATUS` lack the
+- `LOAD DATA LOCAL`: both end with the same error of the driver; only its text differs. [Random files](../compat/load-data-random.js) compare the loading itself.
+- `SHOW INDEX` and `SHOW KEYS` have no `Cardinality`, `SHOW OPEN TABLES` is empty, `SHOW FUNCTION STATUS` lacks the
   column `Language`, and `information_schema.PARTITIONS` has other columns.
-- A named `CHECK` is shown as it was written, `OPTIMIZE TABLE` words its note differently, and the server then reported an older version in `VERSION()` (fixed since this run).
+- A named `CHECK` is shown as it was written, and `OPTIMIZE TABLE` words its note differently.
 
 The list has a line for every function, statement, type and clause of MySQL that we know of, or a reason why not (`check.js --coverage` goes through the
-topics of MySQL's own help and names those without a line). Each line weighs the same, common or rare, so 642 of 785 is no measure of how many applications run:
+topics of MySQL's own help and names those without a line). Each line weighs the same, common or rare, so 664 of 785 is no measure of how many applications run:
 for that ask `nadb check` about your own dump and code ([doc 12](12-check.md)).
 
 **Random statements.** `compat/compare.js` asks both servers the same random and fixed statements: joins, nesting, numbers, dates, JSON, windows, `UNION`,
-views, `GROUP BY`, writes, row locks. 366,379 statements (seed 1, 220 seconds):
+views, `GROUP BY`, writes, row locks. Main of 31 December 2026, 366,379 statements (seed 1, 220 seconds):
 
 | | Statements |
 |---|---:|
@@ -1513,10 +1522,10 @@ Other than MySQL:
   every pair of column types, those that differ compare whole numbers above 2^53
   with a `DOUBLE`, or a `_bin` with a `_0900_` column where only trailing spaces
   differ.
-- Grants: no `EXECUTE`/`EVENT`/`PROCESS`/`SHOW VIEW`...; `CREATE`
-  stands for `CREATE VIEW`. The internal client port takes the cluster key
+- Grants: `EVENT`, `PROCESS`, `SHOW VIEW` and the other rights that are not under [Grants](#grants) are refused (1064), and so is
+  `GRANT ... ON PROCEDURE`; `CREATE` stands for `CREATE VIEW`. `RENAME USER` is refused (1235). The internal client port takes the cluster key
   instead of a login; the HTTP API takes these accounts (doc 06 §6).
-- `REQUIRE SSL` on an account is not there. `@@have_ssl`, `@@ssl_cert`,
+- `REQUIRE SSL` on an account is refused (1235). `@@have_ssl`, `@@ssl_cert`,
   `@@require_secure_transport` and the like say what the node has, and `SHOW
   STATUS LIKE 'Ssl_cipher'` what the connection has (`SHOW STATUS` holds
   `Ssl_cipher` and `Ssl_version`, nothing else).
@@ -1558,7 +1567,7 @@ Other than MySQL:
 - `ANY` and `ALL` of a window function (`ROW_NUMBER() OVER () > ALL (...)`)
   and a function that gives another value each time, such as `RAND()`, in a
   comparison of rows are refused (1235).
-- `VALUES ... INTO @a` is refused.
+- `VALUES ... INTO @a` is refused. So is `SIGNAL` as a statement by itself (1235): it runs in triggers and procedures.
 - A variable read in arithmetic keeps its own digits (`@n + 1` is `4.00`;
   MySQL pads to 30), and one set to a NULL of a number is a text.
 - Whole features that are missing, and what comes when: [roadmap](ROADMAP.md#next), and M5 there.
