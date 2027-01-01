@@ -106,6 +106,8 @@ impl Delivery {
 
     fn send(&mut self, c: &mut Conn, input: Option<&Input>) -> Result<(), &'static str> {
         let mut sent = 0;
+        // (Without `input` it came from another node, which proved it as it
+        // sent it: a change of Peacekeeper since then takes nothing away.)
         let ready = crate::server::boot_us();
         let start = Instant::now();
         self.progress.pending(self.delivery);
@@ -114,15 +116,11 @@ impl Delivery {
                 if !self.progress.allowed(self.delivery + start.elapsed(), true) { return Err(STALL); }
                 if let Some(input) = input {
                     input.control.release(ready)?;
-                } else if c.sql.moved() {
-                    return Err(crate::stream::LOST);
                 }
                 let write = c.io.w.write_checked(&c.io.out[sent..], || {
                     if !self.progress.allowed(self.delivery + start.elapsed(), true) { return Err(std::io::Error::other(STALL)); }
                     if let Some(input) = input {
                         input.control.release(ready).map_err(std::io::Error::other)?;
-                    } else if c.sql.moved() {
-                        return Err(std::io::Error::other(crate::stream::LOST));
                     }
                     Ok(())
                 });

@@ -230,7 +230,7 @@ data, so its disk and the backup (R2) matter then.
 |---|---|---|
 | ✅ H1 | What a node costs: CPU seconds, average cores, bytes sent to nodes and to clients, on the console | 07 |
 | ⬜ H2 | A node that copies everything and does not vote (needs R3) | 09 |
-| ⬜ H3 | Hand over the lead on request, without lost writes | 02 |
+| ✅ H3 | [Hand over the lead](16-read-lease.md#handing-over-the-lead) on request, or invite a flushed successor during SIGTERM without delaying the stop for probes |
 | ⬜ H4 | One command for the switch to maintenance and back, which refuses until the cloud node has caught up; the simulator runs it | 02, 09 |
 | ⬜ H5 | Send less over a paid line: compress what goes to a far node | 09 |
 | ⬜ H6 | Drill: home network off for an hour under load, then back | 00 |

@@ -121,12 +121,15 @@ impl crate::SqlConn {
         loop {
             let f = decode(|mut dest| {
                 while !dest.is_empty() {
-                    if self.moved() || crate::mysql::LED.quiet() >= self.quiet_limit { return Err(LOST); }
+                    if crate::mysql::LED.quiet() >= self.quiet_limit { return Err(LOST); }
                     let (_, r) = self.conn.as_mut().ok_or(BROKEN)?;
                     match r.read(dest) {
                         Ok(0) => return Err(BROKEN),
                         Ok(n) => dest = &mut dest[n..],
                         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                            // (Only once nothing comes: what the old Peacekeeper
+                            // sent, it proved as it sent it.)
+                            if self.moved() { return Err(LOST); }
                             if self.client.as_ref().is_some_and(|c| c.gone()) { return Err(BROKEN); }
                         }
                         Err(_) => return Err(BROKEN),
@@ -135,6 +138,8 @@ impl crate::SqlConn {
                 Ok(())
             })?;
             if let Some(f) = f { return Ok(f); }
+            // (A beat: no row yet.)
+            if self.moved() { return Err(LOST); }
             if self.client.as_ref().is_some_and(|c| c.gone()) { return Err(BROKEN); }
         }
     }
@@ -163,5 +168,31 @@ mod tests {
         bytes[BATCH + 5] = b'R';
         let frame = read(&bytes).unwrap().unwrap();
         assert_eq!(&frame.bytes[BATCH..], &[2,3]);
+    }
+
+    /// A read failed at a planned hand-over though its answer was here: this
+    /// node had just heard of the new Peacekeeper (1 run of 10 under load).
+    #[test]
+    fn an_answer_that_has_come_outlives_the_change_of_peacekeeper() {
+        let member = |id, client_port| crate::cluster::Member { id, kind: nadb_core::NodeKind::Data, host: "127.0.0.1".into(), peer_port: 1, client_port };
+        let at = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let old = member(0, at.local_addr().unwrap().port());
+        let here = std::net::TcpStream::connect(old.client_addr()).unwrap();
+        here.set_read_timeout(Some(POLL)).unwrap();
+        let (mut there, _) = at.accept().unwrap();
+        let s = crate::tls::Stream::Plain(Arc::new(here));
+        let mut c = crate::SqlConn::of_node(vec![old, member(1, 2)], 2);
+        (c.at, c.quiet_limit) = (c.members[0].client_addr(), Duration::MAX);
+        c.conn = Some((s.clone(), io::BufReader::new(s)));
+        there.write_all(&header(b'E', 2)).unwrap();
+        there.write_all(b"ok").unwrap();
+        crate::links::leads(Some(1));
+        assert!(c.moved());
+        assert_eq!(c.receive_frame().map(|f| f.bytes), Ok(b"ok".to_vec()));
+        // Nothing more comes from there: no wait for it, nor for beats.
+        assert_eq!(c.receive_frame().map(|f| f.bytes), Err(LOST));
+        there.write_all(&header(b'H', 0)).unwrap();
+        assert_eq!(c.receive_frame().map(|f| f.bytes), Err(LOST));
+        crate::links::leads(None);
     }
 }
