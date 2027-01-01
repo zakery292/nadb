@@ -147,3 +147,23 @@ fn local_page_overflow_keeps_every_row_in_order() {
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A read on its connection's own thread goes by the lease alone.
+#[test]
+fn a_lease_ends_with_its_time_its_term_and_a_higher_one() {
+    let (g, later) = (Gate::default(), boot_us() + 60_000_000);
+    assert!(!g.leased(0) && !g.leased(3));
+    g.publish(3, later);
+    assert!(g.leased(3) && !g.leased(2) && !g.leased(4));
+    g.publish(3, boot_us());
+    assert!(!g.leased(3), "its time is over");
+    g.confirmed(3, later);
+    assert!(!g.leased(3), "a round is no lease");
+    g.publish(3, later);
+    g.heard.store(4, Ordering::Release);
+    assert!(!g.leased(3), "another one may lead");
+    g.heard.store(3, Ordering::Release);
+    assert!(g.leased(3));
+    g.publish(0, 0);
+    assert!(!g.leased(3) && !g.leased(0), "it was given up");
+}

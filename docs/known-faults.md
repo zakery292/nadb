@@ -269,6 +269,10 @@ know of no program that sends one, other databases differ more, and to match MyS
   Peer writers also share the log buffer for small single-entry messages ([doc 02](02-write-path.md)).
 - **MySQL clients could not send a file with [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).** Both client and server must enable it. Start the node with `--local-infile` or use SET GLOBAL until restart. The file goes through one transaction. A failed import now reports the loss of an open transaction and waits for the end of the upload before answering. KILL QUERY cancels the import. Unfinished rows now count towards the memory shared by open transactions.
 - **A text that is no number gave other errors than MySQL 9.7.4.** For a DOUBLE or FLOAT it is 1366 now, not 1265. A text for a whole number that begins with a line end is refused (1366), or 0 under IGNORE, if it stands in the statement. As the parameter of a prepared statement it is the number, as in MySQL. A whole number too big with more after it gives 1264, and a vertical tab counts as space.
+- **A short SELECT woke three threads, and more if its rows were streamed.** It went from its connection to the main loop, to a query thread and back,
+  and a column with an ENUM or an `IN` list added about two waits. With other programs on the same CPUs each of them waited for its turn to run.
+  On a MySQL port of the Peacekeeper the connection runs it itself now, within the bounds of a try; in a transaction only the loop is asked first.
+  Longer reads, and reads through another node, go the old way ([doc 10](10-mysql-protocol.md#who-runs-a-select)).
 - **A newly elected Peacekeeper could spend seconds reading the catalog on its main loop.** One turn took 7.9 s on a cold disk during an upgrade, and
   writes stood still for 13 s. A follower now prepares the catalog on a thread of its own. If it is still missing or has changed, SQL waits while the
   loop goes on ([doc 02](02-write-path.md)).
