@@ -28,7 +28,6 @@ const LIST: &[(&str, &str, &str)] = &[
     ("=CREATE PROCEDURE|=CREATE FUNCTION|=ALTER PROCEDURE|=ALTER FUNCTION|=CALL|=SIGNAL|=RESIGNAL", "a stored routine", ROUTINES),
     ("=DROP PROCEDURE|=DROP FUNCTION|=DROP EVENT", "a stored routine or event", "There are none: leave it out, or write IF EXISTS."),
     ("=CREATE EVENT|=ALTER EVENT", "an event", "nadb has no event scheduler. Run it from cron or the application's own scheduler, from one place at a time."),
-    ("=GET", "GET DIAGNOSTICS", "Take the error's number, state and text from the driver, or from SHOW WARNINGS."),
     ("=LOAD: LOAD INDEX", "LOAD INDEX INTO CACHE", "Leave it out: it only warms MyISAM's cache."),
     ("=LOAD", "LOAD DATA and LOAD XML", "Send the rows as INSERT ... VALUES (...), (...) of about a thousand each."),
     ("=IMPORT", "IMPORT TABLE", "Load the table's dump (CREATE TABLE and INSERT) with nadb restore."),

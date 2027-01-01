@@ -97,6 +97,7 @@ mod snapshot;
 mod start;
 mod sysinfo;
 mod wal;
+mod diagnostics;
 mod warnings;
 #[cfg(test)]
 mod power_tests;

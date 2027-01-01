@@ -240,6 +240,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.4, not released yet
 
+- A connection can read statement and condition information into user variables with `GET [CURRENT] DIAGNOSTICS`.
+
 - `CHECKSUM TABLE` now returns a checksum of the visible columns, or NULL for QUICK, a missing table, a view or a table subject to a row policy.
 
 - **A node killed while it wrote a large change could take minutes to start.** It looked for good log records behind the torn one and

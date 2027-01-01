@@ -42,3 +42,25 @@ command('CHECKSUM reads the transaction without committing it', async (q, db) =>
   await q('ROLLBACK');
   assert.equal(BigInt((await q('CHECKSUM TABLE t'))[0].Checksum), 0n);
 });
+
+command('GET DIAGNOSTICS keeps conditions across assignments', async (q, db) => {
+  await q('CREATE TABLE t (id INT PRIMARY KEY)');
+  await q('INSERT IGNORE INTO t VALUES (1), (1), (2)');
+  await q('GET CURRENT DIAGNOSTICS @n=NUMBER, @r=ROW_COUNT');
+  await q('GET DIAGNOSTICS CONDITION @n @s=RETURNED_SQLSTATE, @e=MYSQL_ERRNO, @m=MESSAGE_TEXT');
+  await q('GET DIAGNOSTICS CONDITION 1 @origin=CLASS_ORIGIN, @col=COLUMN_NAME');
+  const [row] = await q('SELECT @n n, @r r, @s s, @e e, @m m, @origin o, @col c');
+  assert.equal(Number(row.n), 1);
+  assert.equal(Number(row.r), 2);
+  assert.equal(row.s, '23000');
+  assert.equal(Number(row.e), 1062);
+  assert.match(row.m, /Duplicate entry/i);
+  assert.equal(row.o, 'ISO 9075');
+  assert.equal(row.c, '');
+  await assert.rejects(q('SELECT * FROM missing'), { errno: 1146 });
+  await q('GET DIAGNOSTICS CONDITION 1 @s=RETURNED_SQLSTATE, @m=MESSAGE_TEXT');
+  await q('GET DIAGNOSTICS CONDITION 0 @s=RETURNED_SQLSTATE');
+  const warnings = await q('SHOW WARNINGS');
+  assert.deepEqual(warnings.map(w => Number(w.Code)), [1146, 1758]);
+  assert.deepEqual((await q('SELECT @s s, @m m'))[0], { s: '42S02', m: "Table '" + db + ".missing' doesn't exist" });
+});

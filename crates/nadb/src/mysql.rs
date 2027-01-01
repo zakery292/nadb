@@ -1442,7 +1442,7 @@ const MAX_STMT_TEXT: usize = 64 << 20;
 const MAX_LONG_DATA: usize = 64 << 20;
 
 /// Memory the user variables of one connection may take.
-const MAX_VARS: usize = 16 << 20;
+pub(crate) const MAX_VARS: usize = 16 << 20;
 
 const NO_ACCOUNT: &str = "Access denied; a token goes with an account, and none was logged in with (there are no accounts yet)";
 
@@ -1496,6 +1496,7 @@ struct Conn {
     /// What SHOW WARNINGS shows: of the last statement that was none of
     /// these questions; and how many there were (all, errors) before it.
     warned: Warned,
+    error_state: Option<(usize, String)>,
     warned_before: (u64, u64),
     /// The user variables that the next answer's last row sets: column,
     /// counted from the last one?, name; and whether that row is certain.
@@ -1783,6 +1784,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     autocommit: true,
                     set: Default::default(),
                     warned: Default::default(),
+                    error_state: None,
                     warned_before: (0, 0),
                     tx_read_only: false,
                     vars: HashMap::new(),
@@ -2442,6 +2444,7 @@ impl Conn {
         self.refused = code;
         let mine = (code == 1146).then(|| msg.strip_prefix("table ")?.strip_suffix(" does not exist")).flatten().map(|t| format!("Table '{}' doesn't exist", t));
         let msg = mine.as_deref().unwrap_or(msg);
+        self.error_state = Some((self.warned.list.len(), state.into()));
         self.warned.add(Level::Error, code, msg);
         crate::metrics::failed(code);
         let mut p = vec![0xff];
@@ -2950,6 +2953,7 @@ impl Conn {
                     self.in_tx = false;
                     self.autocommit = true;
                     self.set = Default::default();
+                    self.error_state = None;
                     self.warned = Default::default();
                     self.sql.opts.clear();
                     self.vars.clear();
@@ -2993,6 +2997,7 @@ impl Conn {
                     match self.prepare(&sent, false) {
                     Err((code, state, msg)) => self.err(code, state, &msg),
                     Ok((of, at, places, typed)) => {
+                    self.error_state = None;
                     self.warned = said_by_words(of.text());
                     let n = at.len();
                     let id = self.next_stmt;
@@ -3049,6 +3054,7 @@ impl Conn {
                                                     Err((code, state, e)) => {
                                                         // (As one_here does for a statement that runs.)
                                                         self.warned_before = (self.warned.n, self.warned.errors);
+                                                        self.error_state = None;
                                                         self.warned = Warned::default();
                                                         self.err(code, state, &e);
                                                         break;
@@ -3434,6 +3440,39 @@ impl Conn {
     }
 
     fn one_here(&mut self, sql: &str, binary: bool, more: bool) -> bool {
+        if let Some(answer) = crate::diagnostics::asked(sql, &self.vars, &self.warned, self.set.errors_kept.unwrap_or(crate::warnings::SHOWN), self.row_count, self.error_state.as_ref()) {
+            use crate::diagnostics::Answer;
+            let mut rows = self.row_count;
+            match answer {
+                Answer::Set(changes) => {
+                    let before = self.vars.clone();
+                    self.vars.extend(changes);
+                    if let Err(e) = self.hold_vars() {
+                        self.vars = before;
+                        let _ = self.hold_vars();
+                        self.err(1038, "HY001", &e);
+                        return false;
+                    }
+                }
+                Answer::Invalid => {
+                    self.warned.add(Level::Error, 1758, "Invalid condition number");
+                    rows = -1;
+                }
+                Answer::Syntax | Answer::Stacked | Answer::TooBig => {
+                    self.warned = Warned::default();
+                    let (code, state, text) = match answer {
+                        Answer::Stacked => (3004, "0Z002", "GET STACKED DIAGNOSTICS when handler not active"),
+                        Answer::TooBig => (1038, "HY001", "Too much data for user variables"),
+                        _ => (1064, "42000", "You have an error in your GET DIAGNOSTICS syntax"),
+                    };
+                    self.err(code, state, text);
+                    return false;
+                }
+            }
+            self.ok(0, 0, more, "");
+            self.row_count = rows;
+            return true;
+        }
         if let Some(ask) = crate::warnings::asked(sql) {
             let ask = match ask {
                 _ if binary => {
@@ -3453,6 +3492,7 @@ impl Conn {
             self.warned = kept;
             return done;
         }
+        self.error_state = None;
         self.warned_before = (self.warned.n, self.warned.errors);
         self.warned = Warned::default();
         // (Of a prepared statement, PREPARE said it.)

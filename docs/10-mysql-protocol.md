@@ -619,7 +619,8 @@ transaction wrote itself is in its answers and in no entry yet.
 
 `SHOW WARNINGS`, `SHOW ERRORS` (both with `LIMIT`), `SHOW COUNT(*) WARNINGS |
 ERRORS`, `@@warning_count`, `@@error_count` and the count in the OK and EOF
-packets tell of the last statement; every other statement begins a new list.
+packets tell of the last statement. `GET [CURRENT] DIAGNOSTICS` reads that
+same list without clearing it. Every other statement begins a new list.
 1024 are kept, the others counted; `sql_notes = 0` leaves notes out.
 There is a warning, with MySQL's code and words, for:
 
@@ -643,6 +644,15 @@ or leaves rows out may work a value out more or fewer times than MySQL, and
 warns as often. `max_error_count` over 1024 is refused. For accounts that do
 not manage accounts, a warning about a value read through a view does not show
 that value (doc 06 §3.5).
+
+`GET DIAGNOSTICS @n = NUMBER, @r = ROW_COUNT` sets user variables to the
+number of conditions kept and the last row count. Use `GET DIAGNOSTICS
+CONDITION @n @s = RETURNED_SQLSTATE, @e = MYSQL_ERRNO, @m = MESSAGE_TEXT`
+to read the last condition. The first is number 1. An invalid number adds
+error 1758 and leaves the variables alone. The origin fields say ISO 9075.
+The names of constraints, catalogs, schemas, tables, columns and cursors are
+empty. The state of a warning with no known mapping is HY000. This is for a
+session, outside stored programs. MySQL refuses PREPARE for it (1295).
 
 ## IGNORE
 
