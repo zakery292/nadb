@@ -207,6 +207,8 @@ pub(super) fn scan(t: &TableDef, i: usize, pick: &Pick, ranges: &[(Vec<u8>, Vec<
 
 /// Across OR arms the old reader gives primary key order, even without
 /// ORDER BY. Keep it for LIMIT, the first row of a group and error order.
+pub(super) const ENTRY_OVERHEAD: usize = 2 * std::mem::size_of::<Entry>();
+
 struct Entry {
     bytes: Vec<u8>,
     at: usize,
@@ -262,7 +264,7 @@ pub(super) fn collect(t: &TableDef, index: usize, ranges: &[(Vec<u8>, Vec<u8>)],
                     bytes.extend_from_slice(&v);
                     at
                 };
-                size += bytes.capacity() + 2 * std::mem::size_of::<Entry>();
+                size += bytes.capacity() + ENTRY_OVERHEAD;
                 entries.push(Entry { bytes, at });
             }
             held += size;

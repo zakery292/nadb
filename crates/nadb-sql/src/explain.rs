@@ -406,9 +406,12 @@ pub(super) fn joins(sources: &Sources, filter: &[Expr], steps: &[Step], tried: O
                 possible(sources, j, conds, of, ctx).into_iter().for_each(|k| if !l.possible.contains(&k) { l.possible.push(k) });
             }
             where_and_more(&mut l, sources, j, &here, plan.as_ref());
-            let one = any.as_ref().and_then(|a| match &a.arms[..] { [p] => Some(p), _ => None });
-            if plan.as_ref().or(one).is_some_and(|p| cover::serves(src, p)) {
+            if plan.as_ref().is_some_and(|p| cover::serves(src, p))
+                || any.as_ref().is_some_and(|a| steps[j].direct_ranges(src, a)) {
                 l.extra.push(cover::explain(src).into());
+            } else if any.as_ref().is_some_and(|a| a.buffered_index(src).is_some()) {
+                l.extra.push(cover::explain(src).into());
+                l.extra.push("Row lookups if index entries exceed memory budget".into());
             }
             l.extra.extend(join.map(String::from));
         }

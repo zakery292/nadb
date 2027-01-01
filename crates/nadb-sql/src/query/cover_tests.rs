@@ -207,3 +207,35 @@ fn a_covering_range_costs_no_primary_seeks() {
     // Table order matters here. Do not trade it for a cheaper index scan.
     assert_eq!(run("select k from t where k between 1 and 5 limit 1", 0, 6), 4);
 }
+
+#[test]
+fn large_or_skips_the_entry_buffer_only_when_it_would_be_needed() {
+    // The store estimates many entries. A few real rows suffice to check
+    // both the chosen access path and the resulting primary key order.
+    struct Large<'a>(Count<'a>);
+    impl Reader for Large<'_> {
+        fn index_only(&self, _: u32) -> bool { true }
+        fn about(&self, _: &[u8], _: &[u8]) -> Option<u64> { Some(32 << 20) }
+        fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k) }
+        fn scan(&self, lo: &[u8], hi: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+            self.0.scan(lo, hi, limit)
+        }
+    }
+    let db = Db::new();
+    db.ok("create table t (id int primary key, k int, key ix(k))");
+    db.ok("insert into t values (1,4),(2,1),(3,3),(4,2)");
+    let run = |what: &str, direct: bool| {
+        let sql = format!("select {what} from t force index(ix) where k between 1 and 2 or k = 4");
+        let stmt = Db::stmt(&sql);
+        let rd = Large(Count { db: &db, tracked: false, primary: Cell::new(0), entries: Cell::new(0) });
+        let plan = explain::explain(&stmt, None, &db.cat(), &rd, &mut Ctx::new(NOW, 1), &db.s).unwrap();
+        assert_eq!(plan.rows[0][11].to_text().unwrap_or_default().contains("Using index"), direct);
+        let Stmt::Select(sel) = stmt else { panic!() };
+        let r = select(&sel, &db.cat(), &rd, &mut Ctx::new(NOW, 1), &db.s).unwrap();
+        assert_eq!(rd.0.entries.get(), 3);
+        assert_eq!(rd.0.primary.get(), if direct { 0 } else { 3 });
+        r.rows.into_iter().map(|row| row[0].as_i128().unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(run("id", false), vec![1, 2, 4]);
+    assert_eq!(run("sum(k)", true), vec![7]);
+}

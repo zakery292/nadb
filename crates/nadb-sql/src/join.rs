@@ -388,8 +388,16 @@ pub(super) struct Step {
     spare: OnceCell<Option<Arc<Buffer>>>,
 }
 
-#[cfg(test)]
 impl Step {
+    /// One entry per row, disjoint ranges. This reduction needs no sort.
+    pub(super) fn direct_ranges(&self, src: &Source, a: &anyof::AnyOf) -> bool {
+        src.cover == Some(cover::Order::Either)
+            && self.conds.len() == 1 && self.here.len() == 1
+            && matches!(&self.pick.tests[..], [Test { op: TestOp::Intervals(_), .. }])
+            && a.arms.len() == 1 && cover::serves(src, &a.arms[0])
+    }
+
+    #[cfg(test)]
     pub(super) fn fast_index(&self) -> Option<Option<usize>> {
         self.fast.as_ref().map(|f| f.index)
     }
@@ -1199,13 +1207,8 @@ impl<'b> Joins<'b> {
             None if j > 0 && !settled => anyof::inner(src, j, &step.conds, sources, row, self.rd, ctx),
             _ => None,
         };
-        // One ordinary entry per row, disjoint ranges. For a reduction
-        // with an exact integer test there is no reason to sort by PK first.
         let (plan, any) = match any {
-            Some(mut a) if src.cover == Some(cover::Order::Either)
-                && step.conds.len() == 1 && step.here.len() == 1
-                && matches!(&step.pick.tests[..], [Test { op: TestOp::Intervals(_), .. }])
-                && a.arms.len() == 1 && cover::serves(src, &a.arms[0]) => (a.arms.pop(), None),
+            Some(mut a) if step.direct_ranges(src, &a) => (a.arms.pop(), None),
             a => (plan, a.map(|a| a.find_for(src, self.rd, ctx)).transpose()?.flatten()),
         };
         if let (Some(f), Some(Key::Bytes(_)), None) = (&step.fast, &key, step.agreed.get()) {
