@@ -595,6 +595,11 @@ pub trait Reader {
         false
     }
     fn get(&self, key: &[u8]) -> Option<Vec<u8>>;
+    /// Surely no key in [start, end), or of `start` alone without an end,
+    /// was written after version `since`? False: not known without a read.
+    fn unwritten(&self, _start: &[u8], _end: Option<&[u8]>, _since: u64) -> bool {
+        false
+    }
     /// `get` of each of `keys` at once, when the range they span holds at
     /// most `most` rows (one descent for a run of near keys); recorded as
     /// a `get` of each would be, no range. None: ask them one by one.

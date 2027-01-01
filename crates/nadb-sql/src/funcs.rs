@@ -39,6 +39,10 @@ pub struct Extra {
     /// Which statement this is (`next_serial`), for what `eval` remembers;
     /// 0: none, nothing is remembered.
     pub serial: u64,
+    /// The caller knows that no ALTER copies a table now, and looks again
+    /// before it takes what this statement writes: `exec::execute` need not
+    /// read the store for it.
+    pub no_copies: bool,
     pub(crate) search: Option<Arc<crate::fulltext::Search>>,
     kept: Arc<Mutex<Kept>>,
 }

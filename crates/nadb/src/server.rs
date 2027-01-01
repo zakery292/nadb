@@ -1750,7 +1750,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // COMMIT: a value read then written back stays right.
                         let logged = tx.is_some() && level == Isolation::Serializable;
                         let report = tx.filter(|_| logged && long_read).map(|id| (id, back.clone()));
-                        let log = std::cell::RefCell::new(TxLog { report, ..TxLog::default() });
+                        let log = std::cell::RefCell::new(TxLog { report, since: at, ..TxLog::default() });
                         let moved = later.filter(|_| reads_rows && !tb.is_empty()).map(|l| l.lock().unwrap_or_else(|p| p.into_inner()).seen_from(&vr, &tb, &cat)).unwrap_or_default();
                         // (REPEATABLE READ after a write of its own: its rows may be
                         // newer than the moment it reads the others from.)
@@ -1932,9 +1932,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                     (Some(r), _) => (&r.stmt, false),
                     (None, Some(i)) => {
                         let q = &sql_queue[i];
-                        let on_thread = catalog.as_ref().is_some_and(|c| on_a_thread(&q.2, c, &q.5, &q.5.session(&q.0)));
+                        // (That one searches on a thread is asked only where it
+                        // may not do so beside others: the plan costs as much as
+                        // the statement, and this is looked at every turn.)
+                        let on_thread = || !may_search_beside(&q.2, &q.5) && catalog.as_ref().is_some_and(|c| on_a_thread(&q.2, c, &q.5, &q.5.session(&q.0), &Default::default()));
                         let last_try = q.5.tries >= SEARCH_TRIES && long_commit(&q.2, &q.5, &txs);
-                        (&q.2, q.2.is_ddl() || q.2.of_temporary() || q.5.temp().is_some() || last_try || on_thread && !searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0))
+                        (&q.2, q.2.is_ddl() || q.2.of_temporary() || q.5.temp().is_some() || last_try || on_thread())
                     }
                     (None, None) => break,
                 };
@@ -2143,7 +2146,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 }
                                 t.writes_as(&opts, &stmt, cat, &db);
                             }
-                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), log: TxLog::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
+                            let mut ctx = Ctx::new(wall, random_seed());
+                            // (Asked again of what it writes, below: an ALTER
+                            // may begin while a thread works at this.)
+                            ctx.more.no_copies = !copying;
+                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), log: TxLog::default(), ctx, reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
                         }
                     }
                 }
@@ -2223,11 +2230,12 @@ pub fn serve(opts: ServeOpts) -> ! {
             // thread, over a frozen view: no write starts until it is back,
             // so what it read still holds, and heartbeats and reads go on.
             // (INSERT ... SELECT reads like one: off this loop too.)
+            let point = std::cell::OnceCell::new();
             if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none()) {
                 let mine = r.own_catalog(&mut temps, &shared_catalog, &rd);
                 let cat = mine.as_deref().or(catalog.as_ref()).unwrap();
                 let session = r.opts.session(&r.db);
-                if r.back.is_none() && on_a_thread(&r.stmt, cat, &r.opts, &session) {
+                if r.back.is_none() && on_a_thread(&r.stmt, cat, &r.opts, &session, &point) {
                     if let Ok(view) = store.view(store.applied()) {
                         what = "starting a write";
                         write_seq += 1;
@@ -2250,7 +2258,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let _cpu = nadb_store::cpu::Share::join();
                             let _stop = nadb_store::cpu::stop_by(stop);
                             let _tally = nadb_store::cpu::tally_by(tally);
-                            let log = std::cell::RefCell::new(TxLog::default());
+                            let log = std::cell::RefCell::new(TxLog { since: view.at, ..TxLog::default() });
                             let mut encoded = None;
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let none = Batch::default();
@@ -2307,7 +2315,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let budget = Instant::now();
                 // In a transaction: read through its writes, and note what the
                 // shared state said, to check again at COMMIT.
-                let tx_log = std::cell::RefCell::new(TxLog::default());
+                // (The overlay holds every entry that is not applied:
+                // `sql_may_start`.)
+                let tx_log = std::cell::RefCell::new(TxLog { since: overlay.last().unwrap_or(base.at), ..TxLog::default() });
                 let empty_batch = Batch::default();
                 let note = notes_reads(&r, &txs);
                 let mut seen = ReadRanges::default();
@@ -2315,7 +2325,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // (review of 56dc6bc: an overflow in SUBSTRING killed a thread).
                 // (What a trigger's body reads is known only when it runs.)
                 let fires = r.back.is_none() && nadb_sql::triggers::sets_off(&r.stmt, cat, &session);
-                let trial = r.back.is_none() && (fires || matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) && !looked(true, || nadb_sql::query::is_point_write(&r.stmt, cat, &session)));
+                let trial = r.back.is_none() && (fires || matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) && !*point.get_or_init(|| looked(true, || nadb_sql::query::is_point_write(&r.stmt, cat, &session))));
                 let most = if fires || trial && tried_here(&r.stmt, cat, &r.opts, &session) { TRIAL_ROWS } else { usize::MAX };
                 // Nor may it wait for the disk here: with all others the
                 // heartbeats would wait too, and the messages of the peers.
@@ -4745,14 +4755,20 @@ pub fn esc_into(o: &mut String, s: &str) {
 }
 
 pub(crate) fn random_seed() -> u64 {
-    let mut b = [0u8; 8];
-    // (Kept open: every statement asks for one.)
+    // (Kept open, and read 64 at a time: every statement asks for one.)
     static SOURCE: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
-    if let Some(mut f) = SOURCE.get_or_init(|| std::fs::File::open("/dev/urandom").ok()).as_ref() {
-        use std::io::Read;
-        if f.read_exact(&mut b).is_ok() {
-            return u64::from_le_bytes(b);
+    thread_local!(static READY: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) });
+    let next = READY.with_borrow_mut(|ready| {
+        if ready.is_empty() {
+            use std::io::Read;
+            let mut b = [0u8; 512];
+            SOURCE.get_or_init(|| std::fs::File::open("/dev/urandom").ok()).as_ref()?.read_exact(&mut b).ok()?;
+            ready.extend(b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())));
         }
+        ready.pop()
+    });
+    if let Some(n) = next {
+        return n;
     }
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1)
 }
@@ -4967,7 +4983,12 @@ fn sql_may_start(node: &Node, store: &Store, overlay: &Overlay, inflight: usize,
 
 /// Does it look for its rows on a thread while other writes go on?
 fn searches_beside(st: &Stmt, opts: &SqlOpts, cat: Option<&Catalog>, db: &str) -> bool {
-    !matches!(st, Stmt::Rules(_)) && opts.tries < SEARCH_TRIES && opts.temp().is_none() && !st.is_ddl() && !st.of_temporary() && cat.is_some_and(|c| on_a_thread(st, c, opts, &opts.session(db)))
+    may_search_beside(st, opts) && cat.is_some_and(|c| on_a_thread(st, c, opts, &opts.session(db), &Default::default()))
+}
+
+/// If it does look for its rows on a thread, may other writes go on?
+fn may_search_beside(st: &Stmt, opts: &SqlOpts) -> bool {
+    !matches!(st, Stmt::Rules(_)) && opts.tries < SEARCH_TRIES && opts.temp().is_none() && !st.is_ddl() && !st.of_temporary()
 }
 
 /// `work` of a statement on the loop: with `here` it does not wait for the disk.
@@ -5135,8 +5156,10 @@ fn bulk_words(i: &nadb_sql::ast::Insert, cat: &Catalog, session: &Session) -> bo
     i.rows.len() >= 256 && cat.get(&exec::qualify(session, &i.table)).is_some_and(|t| t.indexes.iter().any(|ix| ix.fulltext))
 }
 
-/// Does a write look for its rows on a thread (it may take long)?
-fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> bool {
+/// Does a write look for its rows on a thread (it may take long)? `point`:
+/// what `is_point_write` says of this statement, catalog and session, once
+/// it was asked.
+fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session, point: &std::cell::OnceCell<bool>) -> bool {
     if opts.needs_functions {
         return true;
     }
@@ -5159,7 +5182,7 @@ fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> b
     if nadb_sql::triggers::sets_off(st, cat, session) && (opts.long || matches!(st, Stmt::Insert(i) if i.rows.len() > FIRED_ROWS)) {
         return true;
     }
-    looks && !looked(true, || nadb_sql::query::is_point_write(st, cat, session)) && !tried_here(st, cat, opts, session)
+    looks && !*point.get_or_init(|| looked(true, || nadb_sql::query::is_point_write(st, cat, session))) && !tried_here(st, cat, opts, session)
 }
 
 /// Is this the COMMIT of a transaction that wrote, and read so much that a
@@ -5177,14 +5200,20 @@ impl Reader for StoreReader<'_> {
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         self.store.get(key, self.at).ok().flatten().map(|(_, v)| v)
     }
+    fn unwritten(&self, start: &[u8], end: Option<&[u8]>, since: u64) -> bool {
+        self.store.unwritten(start, end, since)
+    }
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let found: Vec<_> = self.store.scan(start, Some(end), self.at, limit).unwrap_or_default().into_iter().map(|(k, _, v)| (k, v)).collect();
+        let found = self.store.rows(start, end, self.at, limit).unwrap_or_default();
         // (A view counts what it reads; this did not, and a trigger's body
         // read a whole table on the loop.)
         nadb_store::cpu::rows(found.len() + 1);
         found
     }
     fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        if !back {
+            return self.store.scan_page(start, end, self.at, limit, nadb_sql::catalog::PAGE_BYTES).unwrap_or_default();
+        }
         self.store.view(self.at).map(|v| ViewReader::new(v).scan_page(start, end, limit, back)).unwrap_or_default()
     }
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
@@ -6328,6 +6357,10 @@ fn infile_transaction_size_tracks_replacements_and_undo() {
 /// they held. COMMIT reads them again; any difference fails it.
 #[derive(Default)]
 pub(crate) struct TxLog {
+    /// Everything noted here was read from the shared state at this version
+    /// or a later one (0: not known). What was not written since is as it
+    /// was, and COMMIT need not read it again.
+    since: u64,
     // Only for a SERIALIZABLE read worker. Deliver bounded chunks to the
     // transaction owner before scanning further or sending a terminal event.
     report: Option<(u64, SyncSender<Ev>)>,
@@ -6353,6 +6386,7 @@ impl TxLog {
     fn deliver(&mut self) {
         let Some((tx, back)) = self.report.take() else { return };
         let log = std::mem::take(self);
+        self.since = log.since;
         let accepted = nadb_store::cpu::blocking(|| {
             let (sent, rx) = mpsc::channel();
             back.send(Ev::TxReads { tx, log, accepted: Some(sent) }).is_ok() && rx.recv().unwrap_or(false)
@@ -6367,8 +6401,17 @@ impl TxLog {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.gets.is_empty() && self.scans.is_empty()
+    }
+
     fn absorb(&mut self, mut o: TxLog) {
         self.stale |= o.stale;
+        self.since = match (self.is_empty(), o.is_empty()) {
+            (true, _) => o.since,
+            (_, true) => self.since,
+            _ => self.since.min(o.since),
+        };
         self.read += o.read;
         if self.gets.is_empty() && self.scans.is_empty() && !self.stale && self.report.is_none() && !nadb_sql::tz::looking_up() {
             // (As if each was noted; only the locks asked for the zones.)
@@ -6408,7 +6451,7 @@ impl TxLog {
 
     /// Is any of it no longer so?
     fn changed(&self, now: &dyn Reader) -> Option<&'static str> {
-        if self.gets.iter().any(|(k, (v, _))| now.get(k).map(|x| value_hash(&x)) != *v) {
+        if self.gets.iter().any(|(k, (v, _))| !now.unwritten(k, None, self.since) && now.get(k).map(|x| value_hash(&x)) != *v) {
             return Some("a row this transaction read was changed by another transaction that committed first; it was rolled back, try it again");
         }
         // Long ones without a copy: COMMIT copied all that was read again, and
@@ -6425,7 +6468,7 @@ impl TxLog {
             });
             h.0
         };
-        if self.scans.iter().any(|((s, e, limit), (h, _, bytes, _))| again(s, e, *limit, *bytes) != *h) {
+        if self.scans.iter().any(|((s, e, limit), (h, _, bytes, _))| !now.unwritten(s, Some(e), self.since) && again(s, e, *limit, *bytes) != *h) {
             return Some("rows this transaction scanned were changed by another transaction that committed first; it was rolled back, try it again");
         }
         None
@@ -7222,7 +7265,7 @@ mod count_tests {
     #[test]
     fn a_dropped_tables_rows_are_cleared_beside_the_writes() {
         let (cat, opts) = (Catalog::default(), SqlOpts { conn: u64::MAX, ..Default::default() });
-        assert!(on_a_thread(&Stmt::Sweep, &cat, &opts, &opts.session("main")));
+        assert!(on_a_thread(&Stmt::Sweep, &cat, &opts, &opts.session("main"), &Default::default()));
         assert!(searches_beside(&Stmt::Sweep, &opts, Some(&cat), "main"));
         assert_eq!(kind_and_table(&Stmt::Sweep), "clearing a dropped table's rows");
         // On its thread it reads through these, and each hands its time limit
@@ -7297,6 +7340,73 @@ mod count_tests {
         }
     }
 
+    /// COMMIT finds what it found when it read everything again: what was
+    /// read of the store and of waiting writes, by key and by range, with
+    /// writes, flushes and applied entries since.
+    #[test]
+    fn a_commit_that_reads_less_again_finds_the_same() {
+        use crate::overlay::{Overlay, OverlayReader};
+        let dir = std::env::temp_dir().join(format!("nadb-reads-less-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::open(&dir, Default::default()).unwrap();
+        let mut overlay = Overlay::default();
+        let mut x = 3u64;
+        let mut roll = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        let key = |n: u64| vec![0, 0, 0, 9, 0, 0, n as u8];
+        let (mut last, mut changed, mut spared) = (0, 0, 0);
+        let mut write = |store: &mut Store, overlay: &mut Overlay, roll: &mut dyn FnMut(u64) -> u64| {
+            last += 1;
+            let mut b = Batch::default();
+            for _ in 0..roll(3) + 1 {
+                // (Two values: one may come back to what it was.)
+                let v = (roll(4) > 0).then(|| vec![roll(2) as u8]);
+                b.changes.insert(key(roll(60)), v);
+            }
+            overlay.push(last, 1, 1, b);
+            while overlay.len() as u64 > roll(4) {
+                let at = store.applied() + 1;
+                store.write_batch(at, overlay.take(at, 1).unwrap().changes);
+                store.set_applied(at);
+                overlay.applied(at);
+            }
+        };
+        for round in 0..6_000 {
+            write(&mut store, &mut overlay, &mut roll);
+            let mut all = TxLog::default();
+            for _ in 0..roll(3) + 1 {
+                let base = StoreReader { store: &store, at: store.applied() };
+                let now = OverlayReader { base: &base, overlay: &overlay };
+                let log = std::cell::RefCell::new(TxLog { since: overlay.last().unwrap_or(base.at), ..TxLog::default() });
+                let (none, own) = (HashMap::new(), Batch::default());
+                let rd = TxReader { base: &now, batch: &own, reserved: &none, log: Some(&log) };
+                for _ in 0..roll(3) {
+                    rd.get(&key(roll(60)));
+                    let lo = roll(60);
+                    rd.scan(&key(lo), &key(lo + roll(6)), 1 + roll(4) as usize);
+                    rd.scan_page(&key(lo), &key(lo + roll(6)), 1 + roll(4) as usize, roll(2) == 0);
+                }
+                all.absorb(log.into_inner());
+                (0..roll(3)).for_each(|_| write(&mut store, &mut overlay, &mut roll));
+            }
+            if round % 500 == 0 {
+                store.run_jobs_now().unwrap();
+            }
+            let base = StoreReader { store: &store, at: store.applied() };
+            let now = OverlayReader { base: &base, overlay: &overlay };
+            let short = all.changed(&now).is_some();
+            spared += all.gets.keys().filter(|k| now.unwritten(k, None, all.since)).count();
+            all.since = 0;
+            assert_eq!(all.changed(&now).is_some(), short, "round {round}");
+            changed += usize::from(short);
+        }
+        assert!(changed > 500 && spared > 1_000, "{changed} {spared}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// However a statement reads on the loop, it is given up at so many rows
     /// (a trigger's body that scanned by pages held the loop for 40 s).
     #[test]
@@ -7337,11 +7447,11 @@ mod count_tests {
         let (here, disk) = (SqlOpts::default(), SqlOpts { on_disk: true, ..Default::default() });
         for sql in ["INSERT INTO t VALUES (1), (2)", "UPDATE t SET a = 1 WHERE id = 1", "DELETE FROM t WHERE id = 1"] {
             let st = parsed(sql);
-            assert!(on_a_thread(&st, &cat, &disk, &disk.session("d")), "{sql}");
+            assert!(on_a_thread(&st, &cat, &disk, &disk.session("d"), &Default::default()), "{sql}");
             assert!(searches_beside(&st, &disk, Some(&cat), "d"), "{sql}");
         }
         let st = parsed("INSERT INTO t VALUES (1), (2)");
-        assert!(!on_a_thread(&st, &cat, &here, &here.session("d")));
+        assert!(!on_a_thread(&st, &cat, &here, &here.session("d"), &Default::default()));
         assert_eq!(kind_and_table(&st), "INSERT into t");
         assert!(without_disk(|| 1) == Some(1) && without_disk(|| std::panic::resume_unwind(Box::new(nadb_store::cpu::WOULD_WAIT))).is_none_or(|()| false));
 
