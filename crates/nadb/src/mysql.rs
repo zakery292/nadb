@@ -1320,6 +1320,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.contains("table") && d.contains("does not exist") => (1146, "42S02"),
         _ if d.contains("already exists") => (1050, "42S01"),
         _ if d.starts_with("cannot truncate a table referenced in a foreign key constraint") => (1701, "42000"),
+        _ if d.starts_with("access to system schema '") => (3552, "HY000"),
+        _ if d.starts_with("access to system table '") => (3554, "HY000"),
         _ if d.starts_with("access denied for user to database") => (1044, "42000"),
         _ if d.starts_with("invalid default value for '") => (1067, "42000"),
         _ if d.starts_with("illegal argument to a regular expression") => (3685, "HY000"),
@@ -3795,6 +3797,10 @@ impl Conn {
             Ok(Some(Stmt::Other(w))) => {
                 let second = sql.split_whitespace().nth(1).unwrap_or("").to_ascii_uppercase();
                 let w = w.as_str();
+                if let Some(d) = nadb_sql::guard::database(sql) {
+                    self.err(d.code, "HY000", &d.text);
+                    return false;
+                }
                 // (ALTER TABLE t DISABLE | ENABLE KEYS: around the rows of
                 // every table in a mysqldump file.)
                 if matches!(w, "LOCK" | "UNLOCK" | "SAVEPOINT" | "RELEASE" | "FLUSH") || (w == "ALTER" && (crate::restore::harmless(w, sql) || as_it_is(sql))) || (w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA")) {

@@ -533,6 +533,11 @@ cluster is open. The first account gets every right and ends this at once,
 as any change of accounts (6.4). (A proxy on the node's machine makes everybody look local: create the
 account first.)
 
+No client may change the database `nadb_system`, whatever its rights (3552
+and 3554, as MySQL answers for its own). Use the statements for accounts,
+roles, grants and policies. The command `nadb sql` with the cluster key is
+the operator's and is not held back.
+
 ### 6.4 Logins on the HTTP API and the console
 
 `POST /api/login` with `{"user": ..., "password": ...}` of a MySQL account

@@ -27,6 +27,7 @@ pub mod ddl;
 pub mod fsum;
 pub mod fullname;
 pub mod funcs;
+pub mod guard;
 pub mod hashfn;
 mod inflate;
 pub mod infoschema;

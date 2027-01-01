@@ -2227,6 +2227,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Ok(true) if copying && !matches!(r.stmt, Stmt::AlterStep | Stmt::Load(_)) => nadb_sql::alter::refuse_while_copying(&r.batch, &rd).map(|_| true),
                     s => s,
                 };
+                // A client's write that got to the system database by a view
+                // or a key (guard.rs; its name was asked before).
+                let step = match step {
+                    Ok(true) if r.opts.acts.is_some() || r.opts.open => nadb_sql::guard::rows(&r.stmt, &r.batch, cat).map(|_| true),
+                    s => s,
+                };
                 let held = matches!(&step, Err(e) if nadb_sql::alter::is_copying(e));
                 if held || matches!(r.stmt, Stmt::AlterStep) {
                     want = Locks::default();
@@ -4890,8 +4896,10 @@ impl SqlOpts {
             return Err(Denied { code: 1045, text: crate::auth::NOW_CLOSED.into() });
         }
         let Some(acts) = &self.acts else {
-            self.checked = gen.map(|g| (g, Ok(())));
-            return Ok(());
+            // (What nadb asks for itself says neither.)
+            let r = if self.open { nadb_sql::guard::statement(stmt, &self.session(db)).map_or(Ok(()), Err) } else { Ok(()) };
+            self.checked = gen.map(|g| (g, r.clone()));
+            return r;
         };
         // (What its connection's temporary tables hide may be another table
         // the next time.)
@@ -4939,7 +4947,8 @@ impl SqlOpts {
         }
         let who = self.who.get_or_insert_default();
         (who.access, who.roles, who.claims) = (Some(a.clone()), Some(roles), claims);
-        let r = nadb_sql::access::check(stmt, cat, acl, &self.session(db), &a);
+        let s = self.session(db);
+        let r = nadb_sql::access::check(stmt, cat, acl, &s, &a).and_then(|()| nadb_sql::guard::statement(stmt, &s).map_or(Ok(()), Err));
         self.checked = gen.map(|g| (g, r.clone()));
         r
     }
