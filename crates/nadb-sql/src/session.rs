@@ -212,6 +212,8 @@ pub fn variable(name: &str, s: &Session) -> Option<Value> {
         crate::fire::asked();
     }
     Some(match n {
+        "explain_format" => Value::Text(s.explain_format.unwrap_or("TREE").into()),
+        "global.explain_format" => Value::Text("TREE".into()),
         "autocommit" => Value::Int(!s.manual_commit as i64),
         "foreign_key_checks" => Value::Int(!s.no_fk_checks as i64),
         "transaction_read_only" | "tx_read_only" => Value::Int(s.read_only as i64),

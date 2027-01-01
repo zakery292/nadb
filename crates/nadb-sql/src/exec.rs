@@ -214,6 +214,8 @@ pub struct Session {
     pub database: String,
     /// The client chose none (`database` is one of the server's then).
     pub no_database: bool,
+    /// Only the port formats EXPLAIN. Other nodes get explicit values.
+    pub explain_format: Option<&'static str>,
     /// LAST_INSERT_ID() of this connection.
     pub last_insert_id: u64,
     /// ROW_COUNT() and FOUND_ROWS() of this connection's last statement.

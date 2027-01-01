@@ -34,6 +34,7 @@ pub struct Settings {
     pub safe_updates: bool,
     /// max_execution_time, in milliseconds; 0: none.
     pub exec_max: u64,
+    pub explain: crate::plan_format::Format,
     pub rare: Rare,
 }
 
@@ -95,6 +96,7 @@ impl Settings {
         s.read_only = self.read_only;
         s.isolation = self.isolation;
         s.stamp = self.stamp;
+        s.explain_format = Some(self.explain.name());
         s.rare = self.rare;
         (s.select_limit, s.safe_updates) = (self.select_limit, self.safe_updates);
         (s.concat_max, s.no_notes, s.errors_kept, s.exec_max) = (self.concat_max, self.no_notes, self.errors_kept, self.exec_max);
@@ -137,6 +139,7 @@ pub fn set_rare(r: &mut Rare, name: &str, n: u64) {
 pub enum Change {
     Autocommit(bool),
     ForeignKeys(bool),
+    Explain(crate::plan_format::Format),
     SqlMode(String),
     Cipher(u8),
     TimeZone(String, i32),
@@ -287,7 +290,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
         }
         let unchanging = UNCHANGING.iter().find(|(n, _)| *n == name);
         let rare = RARE.iter().find(|(n, ..)| *n == name);
-        if unchanging.is_none() && rare.is_none() && !matches!(name.as_str(), "collation_connection" | "character_set_connection" | "lc_time_names" | "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
+        if unchanging.is_none() && rare.is_none() && !matches!(name.as_str(), "collation_connection" | "character_set_connection" | "lc_time_names" | "explain_format" | "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
             continue;
         }
         if p.len() < 3 || !matches!(toks[p[1]].tok, Tok::Sym("=" | ":=")) {
@@ -383,6 +386,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 }
                 Change::Stamp((secs * 1e6).round() as u64)
             }
+            "explain_format" => Change::Explain(if default { Default::default() } else { crate::plan_format::Format::setting(&v).ok_or_else(|| bad(&shown_value))? }),
             "lc_time_names" => Change::Rare("lc_time_names", if default { 0 } else { nadb_sql::rare::locale(&v).map_err(|e| (1649, "HY000", e))?.into() }),
             "collation_connection" => Change::Rare("names", if default { 0 } else { connection("default", Some(&shown_value.to_ascii_lowercase()))?.into() }),
             "character_set_connection" => Change::Rare("names", if default { 0 } else { connection(&shown_value.to_ascii_lowercase(), None)?.into() }),
@@ -421,6 +425,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 Change::Autocommit(on) | Change::ForeignKeys(on) => *on,
                 Change::ReadOnly { on, .. } => !on,
                 Change::Isolation { level, .. } => *level == Isolation::default(),
+                Change::Explain(f) => *f == Default::default(),
                 Change::SqlMode(m) => m == rules::DEFAULT_SQL_MODE,
                 Change::TimeZone(_, off) => *off == 0,
                 Change::Cipher(m) => *m == 0,

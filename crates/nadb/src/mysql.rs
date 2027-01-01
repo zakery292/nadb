@@ -3585,7 +3585,20 @@ impl Conn {
                 }
             }
         }
-        let with_vars = if acct.is_some() { None } else { put_named(sql, &self.vars, true) };
+        // Resolve the connection's EXPLAIN setting before sending a query
+        // to another node. SET expressions use the local Session directly.
+        let with_vars = if acct.is_some() {
+            None
+        } else if sql.contains("@@") && contains_ci(sql, "explain_format") {
+            let mut vars = self.vars.clone();
+            for scope in ["", "session.", "local.", "global."] {
+                let name = if scope == "global." { "TREE" } else { self.set.explain.name() };
+                vars.insert(format!("@@{}explain_format", scope), quote(name.as_bytes()));
+            }
+            put_named(sql, &vars, true)
+        } else {
+            put_named(sql, &self.vars, true)
+        };
         let sql = with_vars.as_deref().unwrap_or(sql);
         if self.sql.lost_locks() {
             self.err(1053, "08S01", crate::LOCKS_LOST);
@@ -3634,6 +3647,8 @@ impl Conn {
             }
             return self.account_stmt(st, more);
         }
+        let (format, traditional) = crate::plan_format::request(sql, self.set.explain);
+        let sql = traditional.as_deref().unwrap_or(sql);
         let mut parsed = nadb_store::cpu::in_turn(sql.len() >= LARGE_TEXT, || nadb_sql::Parser::new(sql).and_then(|p| p.in_db(&self.db).next_stmt()).map(|o| o.map(|p| p.stmt)));
         let parsed_text = sql;
         use nadb_sql::ast::Stmt;
@@ -3644,10 +3659,21 @@ impl Conn {
             }
         }
         if let Ok(Some(st)) = &parsed {
+            if let Stmt::Show(sh @ nadb_sql::ast::Show::Variables { .. }) = st {
+                let s = self.session();
+                if let Ok(mut rs) = nadb_sql::query::show_stmt(sh, &Default::default(), &Empty, &s) {
+                    rs.rows.truncate(s.select_limit.unwrap_or(u64::MAX) as usize);
+                    return self.answer(&crate::server::result_json(&rs, 0, 0, &Default::default()), binary, more, false);
+                }
+            }
             let may = !matches!(st, Stmt::Insert(i) if i.select.is_none());
             match if may && contains_ci(sql, "PROCESSLIST") { self.processlist(st) } else { None } {
                 None => {}
-                Some(Ok(rs)) => return self.answer(&crate::server::result_json(&rs, 0, 0, &Default::default()), binary, more, false),
+                Some(Ok(rs)) => {
+                    let ans = crate::server::result_json(&rs, 0, 0, &Default::default());
+                    let shown = crate::plan_format::present(st, format, &ans);
+                    return self.answer(shown.as_deref().unwrap_or(&ans), binary, more, false);
+                }
                 Some(Err(e)) => {
                     let (code, state) = error_code("statement", &e);
                     self.err(code, state, &e);
@@ -3814,6 +3840,7 @@ impl Conn {
                         Change::SelectLimit(n) => self.set.select_limit = (n < u64::MAX).then_some(n),
                         Change::SafeUpdates(on) => self.set.safe_updates = on,
                         Change::Stamp(n) => self.set.stamp = n,
+                        Change::Explain(format) => self.set.explain = format,
                         Change::Rare("names", n) => self.use_names(n as u16),
                         Change::Rare(name, n) => crate::settings::set_rare(&mut self.set.rare, name, n),
                         Change::ExecMax(n) => self.set.exec_max = n,
@@ -3983,7 +4010,8 @@ impl Conn {
             let input = self.sql.here.as_mut().and_then(|d| d.stream.take());
             self.deliver(input, binary, more)
         } else {
-            self.answer(&ans, binary, more, delete)
+            let shown = parsed.as_ref().ok().and_then(Option::as_ref).and_then(|st| crate::plan_format::present(st, format, &ans));
+            self.answer(shown.as_deref().unwrap_or(&ans), binary, more, delete)
         };
         if done && self.sql.tx.is_none() {
             (self.set.next, self.set.next_isolation) = (None, None); // it was a transaction of its own

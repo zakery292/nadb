@@ -64,3 +64,26 @@ command('GET DIAGNOSTICS keeps conditions across assignments', async (q, db) => 
   assert.deepEqual(warnings.map(w => Number(w.Code)), [1146, 1758]);
   assert.deepEqual((await q('SELECT @s s, @m m'))[0], { s: '42S02', m: "Table '" + db + ".missing' doesn't exist" });
 });
+
+command('EXPLAIN reports the chosen access without running a write', async (q, db, c) => {
+  await q('CREATE TABLE t (id INT PRIMARY KEY, v TEXT)');
+  await q("INSERT INTO t VALUES (1,'a')");
+  assert.equal((await q('SELECT @@session.explain_format AS f'))[0].f, 'TREE');
+  const [plan] = await q('EXPLAIN SELECT * FROM t');
+  assert.deepEqual(Object.keys(plan), ['EXPLAIN']);
+  assert.match(plan.EXPLAIN, /-> Table scan on t/);
+  const [json] = await q('EXPLAIN FORMAT=JSON SELECT * FROM t');
+  const doc = JSON.parse(json.EXPLAIN);
+  assert.equal(doc.query_type, 'select');
+  assert.equal(doc.query_plan.table_name, 't');
+  assert.equal(doc.query_plan.access_type, 'table');
+  assert.equal(doc.query_plan.estimated_total_cost, undefined);
+  await q("SET SESSION explain_format='TRADITIONAL'");
+  assert.equal((await q('EXPLAIN SELECT * FROM t WHERE id=1'))[0].key, 'PRIMARY');
+  const [[tree]] = await c.execute('EXPLAIN FORMAT=TREE DELETE FROM t WHERE id=?', [1]);
+  assert.match(tree.EXPLAIN, /PRIMARY/);
+  assert.equal((await q('SELECT v FROM t'))[0].v, 'a');
+  await q('SET explain_format=DEFAULT');
+  assert.equal((await q("SHOW VARIABLES LIKE 'explain_format'"))[0].Value, 'TREE');
+  await assert.rejects(q("SET explain_format='bogus'"), { errno: 1231 });
+});

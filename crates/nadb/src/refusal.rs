@@ -50,7 +50,7 @@ const LIST: &[(&str, &str, &str)] = &[
     ("SHOW CREATE PROCEDURE|SHOW CREATE FUNCTION|SHOW CREATE EVENT|SHOW PROCEDURE CODE|SHOW FUNCTION CODE", "a stored routine or event", "There are none of these on nadb: leave it out."),
     ("ANALYZE TABLE .. HISTOGRAM", "a histogram", "Leave it out: it changes no answer."),
     ("=HELP", "HELP", "Read the manual of MySQL 8.0: nadb takes the same SQL."),
-    ("=EXPLAIN|=DESCRIBE|=DESC", "this form of EXPLAIN", "Use plain EXPLAIN SELECT ..."),
+    ("=EXPLAIN|=DESCRIBE|=DESC", "this form of EXPLAIN", "Use EXPLAIN SELECT ... with FORMAT=TREE, JSON or TRADITIONAL."),
     ("=CREATE TABLE: PARTITION BY|=ALTER TABLE: PARTITION|=ALTER TABLE: PARTITIONING|PARTITION (|=ALTER TABLE: PARTITIONS", "partitions", PARTITIONS),
     ("FULLTEXT KEY|FULLTEXT INDEX|FULLTEXT (|ADD FULLTEXT|=CREATE TABLE: FULLTEXT|MATCH ( .. AGAINST (|MATCH .. AGAINST (", "full-text search", SEARCH),
     ("JSON_TABLE (", "JSON_TABLE()", "Take the values out in the application, or keep them as rows of a table of their own."),

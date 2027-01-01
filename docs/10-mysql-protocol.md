@@ -515,7 +515,21 @@ as MySQL names them (the first column, then `_2`, `_3`).
 ## EXPLAIN
 
 `crates/nadb-sql/src/explain.rs`. `EXPLAIN` (or `DESCRIBE`, `DESC`) before a
-SELECT, INSERT, REPLACE, UPDATE or DELETE answers MySQL's 12 columns. The
+SELECT, INSERT, REPLACE, UPDATE or DELETE on the MySQL port gives one column
+called `EXPLAIN`. As in MySQL 9.7.4 the default is TREE. Set the session's
+`explain_format` to TREE, JSON, TRADITIONAL or TRADITIONAL_STRICT. The last
+two give the 12 columns described below. `EXPLAIN FORMAT=JSON`, `FORMAT=TREE`
+or `FORMAT=TRADITIONAL` chooses the format for just that statement.
+
+The port reads the same plan for all three formats. TREE shows the operations
+in order. JSON gives `query_type`, `query_plan`, the operation, access type
+and any known table, index and row estimate. When the planner reports several
+accesses, they appear together under the statement in order. nadb does not
+know MySQL's cost or the full nesting of iterator steps. It omits those and
+the rewritten SQL. Its JSON is a subset and has no schema version. The
+internal SQL interface still uses the traditional columns.
+
+The
 statement goes through the code that runs it, up to where rows would be read;
 there the chosen plan is noted. Nothing is read, written or locked, and a
 transaction does not depend on it at COMMIT.
@@ -552,8 +566,7 @@ What to know when reading it:
   Also not told: foreign keys that are checked or cascade.
 
 A unit test runs 4,000 random queries and compares the keys walked with those
-told. `FORMAT=JSON`, `FORMAT=TREE` and `EXPLAIN ANALYZE` are refused (1235),
-an unknown format is 1791.
+told. `EXPLAIN ANALYZE` is refused (1235). An unknown format is 1791.
 
 It takes the rights the statement takes. A view is told by the tables under
 it, so that takes SELECT on them for the one who asks, not for the view's
@@ -987,7 +1000,7 @@ How to repeat it: [doc 18](18-repeat-the-tests.md).
 | mysql2 | 37 / 38 |
 | Sequelize | 23 / 23 |
 
-The one that fails is a plain `EXPLAIN`: MySQL answers with a tree in one column, nadb with the table of older versions.
+In that run, plain `EXPLAIN` failed because nadb gave the table of older versions. The port now defaults to TREE.
 Sequelize's own tests, 1,812 of them, are on [their page](sequelize-v6-integration.md).
 
 **Features.** The same program goes through `compat/features.js`, a few statements for each feature:
@@ -1021,7 +1034,7 @@ The 16 that differ:
 - `LOCK TABLES` is taken and holds nothing back. Use `SELECT ... FOR UPDATE` or `GET_LOCK`.
 - Every `ENGINE` is taken and is nadb's own: a MEMORY table is kept, and a BLACKHOLE table holds its rows (3 lines of the list).
 - `FLOAT(7,3)` does not round to three digits.
-- `EXPLAIN`, of a query and of a write, is a table and not a tree.
+- In that run, `EXPLAIN` gave a table for queries and writes. See [EXPLAIN](#explain) for current formats.
 - `SHOW INDEX` and `SHOW KEYS` have no `Cardinality`, `SHOW OPEN TABLES` is empty, `SHOW PROCEDURE STATUS` and `SHOW FUNCTION STATUS` lack the
   column `Language`, and `information_schema.PARTITIONS` has other columns.
 - A named `CHECK` is shown as it was written, `OPTIMIZE TABLE` words its note differently, and the server then reported an older version in `VERSION()` (fixed since this run).
