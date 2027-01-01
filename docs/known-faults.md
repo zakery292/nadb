@@ -97,6 +97,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   `IF(g = 1, ?, i)` a decimal sent as text can give the right values with a DOUBLE column type instead of DECIMAL(30).
   In a kept `TIMEDIFF(c, ?)`, with a TIME column, sending a datetime and then a time can give a
   difference where MySQL gives NULL. A text parameter in a nested CASE can also take the wrong WHEN arm.
+- **An `UPDATE` or `DELETE ... LIMIT` that finds its rows early does not look at a value it never needs:** with `... OR a < '2024-13-01'` on an `INT` column
+  MySQL refuses the whole statement (1292) where nadb changes the rows that the other condition found.
 - **A prepared comparison of a date with something that is none gives NULL where MySQL gives 0:** `SELECT d = ?` or `d < ?` with `6` or `''`, and
   `UPDATE ... SET o = (d = ?)` stores it. The same in 0.1.4.
 - **When a date or time column was made a text column, a kept `h IN (?, ?)` or `NOT IN` compares texts at once,** as one prepared after the change does in
@@ -254,6 +256,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
+- **A newly elected Peacekeeper could spend seconds reading the catalog on its main loop.** One turn took 7.9 s on a cold disk during an upgrade, and
+  writes stood still for 13 s. A follower now prepares the catalog on a thread of its own. If it is still missing or has changed, SQL waits while the
+  loop goes on ([doc 02](02-write-path.md)).
 - **Reading the first open jobs grew slower when jobs closed out of order.** Each short run of deletes
   between two long runs could cost a fresh search of every table in the scan. Reads now
   [join those runs](07-storage-engine.md#stretches-without-a-live-row) when they cross them.

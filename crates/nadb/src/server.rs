@@ -9,6 +9,7 @@
 //!
 //! Every queue is bounded, so a slow or dead peer cannot grow memory.
 
+mod catalog;
 mod large;
 mod heartbeat;
 
@@ -450,6 +451,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut write_seq = 0u64;
     // Row counts run on their own threads over a frozen view (exact, at one version).
     let counting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut loader = catalog::Loader::new(&shared_catalog);
+    let mut prefetch = true;
     let mut catalog: Option<Catalog> = None;
     let mut install: Option<Install> = None;
     // A round to a majority for reads without a lease: when it began.
@@ -859,8 +862,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                     // (With the accounts of now: a change to them alone leaves
                     // the catalog in place, and the old rights were published
                     // as the new ones, until the next change.)
-                    renew(&mut catalog, &mut accounts_changed, &store, terms.last).unwrap_or_else(|e| die(&format!("catalog: {}", e)));
-                    publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
+                    if loader.required(&mut catalog, &mut accounts_changed, &store, terms.last).unwrap_or_else(|e| die(&format!("catalog: {}", e))) {
+                        publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
+                    }
                 }
             }
             Some(Ev::Stopped) => waiting.retain(|w| {
@@ -1047,8 +1051,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                     cmd @ (Cmd::Rows { .. } | Cmd::Count(_)) if who.is_some() => {
                         // (The accounts too as they are now: nobody else
                         // reads them again on a node that does not lead.)
-                        let known = renew(&mut catalog, &mut accounts_changed, &store, terms.last).is_ok();
                         let at = store.applied();
+                        let known = renew(&mut catalog, &mut accounts_changed, &StoreReader { store: &store, at }, terms.last).is_ok();
                         match (catalog.as_ref().filter(|_| known), store.view(at)) {
                             _ if counting.load(std::sync::atomic::Ordering::SeqCst) >= 4 => {
                                 let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
@@ -1257,6 +1261,11 @@ pub fn serve(opts: ServeOpts) -> ! {
             for (_, reply) in altering.drain(..) {
                 let _ = reply.send("{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed while the table was altered; the ALTER goes on, look at the table before you run it again\"}".into());
             }
+            // Keep a private copy ready. A speculative failure only stops
+            // prefetch. A caller that needs the catalog will ask again.
+            if prefetch && node.kind() == NodeKind::Data && store.applied() != 0 && !behind && install.is_none() {
+                prefetch = loader.ready(&mut catalog, &mut accounts_changed, &store, terms.last).is_ok();
+            }
             (stepping, copying) = (None, true);
         } else if let Some((mut bytes, r, req)) = draft.take() {
             what = "checksumming a log entry";
@@ -1337,9 +1346,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Err(_) => break,
                 }
             }
-            let applied = store.applied() >= acked && !overlay.touches_catalog();
+            // Leave reads queued and the write gate closed until the
+            // catalog of the applied state is ready, including its rights.
+            let applied = store.applied() >= acked && !overlay.touches_catalog()
+                && loader.required(&mut catalog, &mut accounts_changed, &store, terms.last).unwrap_or_else(|e| die(&format!("catalog: {}", e)));
             if applied {
-                renew(&mut catalog, &mut accounts_changed, &store, terms.last).unwrap_or_else(|e| die(&format!("catalog: {}", e)));
                 publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
                 if !looked_for_spaces {
                     looked_for_spaces = true;
@@ -4665,7 +4676,7 @@ fn sql_may_start(node: &Node, store: &Store, overlay: &Overlay, inflight: usize,
 
 /// Does it look for its rows on a thread while other writes go on?
 fn searches_beside(st: &Stmt, opts: &SqlOpts, cat: Option<&Catalog>, db: &str) -> bool {
-    opts.tries < SEARCH_TRIES && opts.temp().is_none() && !st.is_ddl() && !st.of_temporary() && cat.is_some_and(|c| on_a_thread(st, c, opts, &opts.session(db)))
+    !matches!(st, Stmt::Rules(_)) && opts.tries < SEARCH_TRIES && opts.temp().is_none() && !st.is_ddl() && !st.of_temporary() && cat.is_some_and(|c| on_a_thread(st, c, opts, &opts.session(db)))
 }
 
 /// `work` of a statement on the loop: with `here` it does not wait for the disk.
@@ -4838,6 +4849,9 @@ fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> b
         // (Before the first row that is left it passes all that were deleted
         // and are still in the files: on the loop that took 32 s once.)
         Stmt::AlterStep | Stmt::Sweep => true,
+        // The first term mark scans the old marks. Keep its turn alone
+        // (searches_beside) but do the reads on the write thread.
+        Stmt::Rules(_) => true,
         _ => false,
     };
     if (opts.on_disk || opts.long) && matches!(st, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) {
@@ -6427,20 +6441,18 @@ pub(crate) fn value_json(v: &nadb_sql::value::Value, kind: &nadb_sql::value::Kin
     }
 }
 
-/// One page of a table's rows in primary-key order, with column metadata.
 /// The catalog, with its accounts, as of the last entry applied.
 /// (`term`: of that entry, if it is known.)
-fn renew(catalog: &mut Option<Catalog>, accounts_changed: &mut bool, store: &Store, term: Option<u64>) -> Result<(), String> {
-    let base = StoreReader { store, at: store.applied() };
+fn renew(catalog: &mut Option<Catalog>, accounts_changed: &mut bool, base: &dyn Reader, term: Option<u64>) -> Result<(), String> {
     if catalog.is_none() || *accounts_changed {
         *catalog = Some(match catalog.take() {
-            Some(c) => nadb_sql::acl::Acl::load(&base, &c).map(|a| Catalog { acl: Arc::new(a), ..c })?,
-            None => Catalog::load(&base)?,
+            Some(c) => nadb_sql::acl::Acl::load(base, &c).map(|a| Catalog { acl: Arc::new(a), ..c })?,
+            None => Catalog::load(base)?,
         });
         *accounts_changed = false;
     }
     if let Some(c) = catalog.as_mut().filter(|c| c.judged.is_none()) {
-        nadb_sql::rules::judge(c, &base, term);
+        nadb_sql::rules::judge(c, base, term);
     }
     Ok(())
 }
