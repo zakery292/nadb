@@ -2230,11 +2230,12 @@ pub fn serve(opts: ServeOpts) -> ! {
             // thread, over a frozen view: no write starts until it is back,
             // so what it read still holds, and heartbeats and reads go on.
             // (INSERT ... SELECT reads like one: off this loop too.)
-            let point = std::cell::OnceCell::new();
+            let mut point = std::cell::OnceCell::new();
             if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none()) {
                 let mine = r.own_catalog(&mut temps, &shared_catalog, &rd);
                 let cat = mine.as_deref().or(catalog.as_ref()).unwrap();
                 let session = r.opts.session(&r.db);
+                point = FewKeys::known(&r.opts, &shared_catalog, &session);
                 if r.back.is_none() && on_a_thread(&r.stmt, cat, &r.opts, &session, &point) {
                     if let Ok(view) = store.view(store.applied()) {
                         what = "starting a write";
@@ -4263,6 +4264,11 @@ impl Asker {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.check(st, &cat, &cat.acl, Some(g), &db)));
                 }
             }
+            // (A loop with nothing to do asks as fast for itself, and then
+            // one thread less has the plan to read into its CPU's cache.)
+            if let (Ok(Some(st)), false) = (&stmt, self.home.keep.asleep.load(Ordering::Relaxed)) {
+                tx.few = FewKeys::ask(st, &self.home.shared, &tx, &db);
+            }
             let prep = match &stmt {
                 // (Not into a temporary table: the shared catalog has none.
                 // Nor at a time that SET timestamp says.)
@@ -5158,7 +5164,7 @@ fn bulk_words(i: &nadb_sql::ast::Insert, cat: &Catalog, session: &Session) -> bo
 
 /// Does a write look for its rows on a thread (it may take long)? `point`:
 /// what `is_point_write` says of this statement, catalog and session, once
-/// it was asked.
+/// it was asked (here, or by its connection: `FewKeys`).
 fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session, point: &std::cell::OnceCell<bool>) -> bool {
     if opts.needs_functions {
         return true;
@@ -5602,6 +5608,8 @@ pub(crate) struct SqlOpts {
     /// when, and may it go now?
     waits_since: Option<(Instant, bool)>,
     woken: bool,
+    /// Whether it finds its rows by a few keys, as its connection found.
+    few: Option<Box<FewKeys>>,
     /// It read more rows than a write may here (`tried_here`).
     long: bool,
     /// It has to wait for the disk (`no_wait`): not on the loop.
@@ -5612,6 +5620,49 @@ pub(crate) struct SqlOpts {
     tried: bool,
     /// A SELECT of the client's: how long it may run (max_execution_time).
     due: Option<Duration>,
+}
+
+/// What `is_point_write` said of a statement on its connection's thread, and
+/// of what: the catalog of this number, and the session it runs with. (The
+/// statement itself goes with it and is never changed.) It says only where
+/// the statement runs, never what it does.
+#[derive(Clone, Debug)]
+struct FewKeys {
+    gen: u64,
+    session: Session,
+    few: bool,
+}
+
+impl FewKeys {
+    /// Asked before the statement goes to the loop, which then need not plan
+    /// it for this. None: the loop asks (temporary tables hide others, and
+    /// only the loop knows the catalog with them; no catalog is here yet).
+    fn ask(st: &Stmt, shared: &SharedCatalog, opts: &SqlOpts, db: &str) -> Option<Box<FewKeys>> {
+        let looks = match st {
+            Stmt::Update(_) | Stmt::Delete(_) => true,
+            Stmt::Select(_) => locks_rows(st),
+            _ => false,
+        };
+        if !looks || opts.needs_functions || opts.temp().is_some() {
+            return None;
+        }
+        let (gen, cat) = match &*shared.lock().unwrap_or_else(|p| p.into_inner()) {
+            (g, Some(c)) => (*g, c.clone()),
+            _ => return None,
+        };
+        let session = opts.session(db);
+        let few = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_sql::query::is_point_write(st, &cat, &session))).ok()?;
+        Some(Box::new(FewKeys { gen, session, few }))
+    }
+
+    /// The answer as the loop may use it, now that the statement runs with
+    /// `session`: only if catalog, rights and settings are still the same.
+    /// Empty: the loop asks for itself.
+    fn known(opts: &SqlOpts, shared: &SharedCatalog, session: &Session) -> std::cell::OnceCell<bool> {
+        let gen = || shared.lock().unwrap_or_else(|p| p.into_inner()).0;
+        let known = opts.few.as_ref().filter(|f| f.gen == gen() && f.session.same(session));
+        known.map_or_else(Default::default, |f| f.few.into())
+    }
 }
 
 /// The catalogs of connections with temporary tables: each beside the one
@@ -7301,6 +7352,96 @@ mod count_tests {
         assert!(o.session("d").untold && !SqlOpts::default().session("d").untold);
         o.who.get_or_insert_default().connection_id = 7;
         assert!(!o.session("d").untold);
+    }
+
+    /// What a connection found out about its statement counts on the loop
+    /// only while all that it was found with is the same.
+    #[test]
+    fn what_a_connection_found_out_counts_only_if_nothing_changed() {
+        let parse = |sql: &str| nadb_sql::parse_script(sql).unwrap().remove(0).stmt;
+        let with = |sql: &str| {
+            let Stmt::CreateTable(ct) = parse(sql) else { unreachable!() };
+            let mut cat = Catalog::default();
+            let t = nadb_sql::catalog::TableDef::new(&ct, 1, "d.t").unwrap();
+            Arc::make_mut(&mut cat.tables).insert("d.t".into(), Arc::new(t));
+            cat
+        };
+        let keyed = with("CREATE TABLE t(id INT PRIMARY KEY, u INT, v INT, UNIQUE KEY (u))");
+        let bare = with("CREATE TABLE t(id INT PRIMARY KEY, u INT, v INT)");
+        let shared = SharedCatalog::default();
+        let who = |f: &dyn Fn(&mut Session)| {
+            let mut s = Session::default();
+            f(&mut s);
+            SqlOpts { who: Some(Box::new(s)), ..Default::default() }
+        };
+        let plain = || who(&|_| {});
+        let st = parse("UPDATE t SET v = 1 WHERE u = 5");
+        // No catalog is here yet.
+        assert!(FewKeys::ask(&st, &shared, &plain(), "d").is_none());
+        publish_catalog(&shared, &keyed);
+
+        // It says what the loop would, of each statement by its own values.
+        let many = (0..65).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        for (sql, few) in [
+            ("UPDATE t SET v = 1 WHERE u = 5".to_string(), true),
+            ("UPDATE t SET v = 1 WHERE id IN (1, 2)".into(), true),
+            (format!("UPDATE t SET v = 1 WHERE id IN ({many})"), false),
+            ("UPDATE t SET v = 1 WHERE v = 5".into(), false),
+            ("UPDATE t SET v = (SELECT 1) WHERE id = 5".into(), false),
+            ("DELETE FROM t WHERE id = 5".into(), true),
+            ("DELETE FROM t".into(), false),
+            ("SELECT * FROM t WHERE id = 5 FOR UPDATE".into(), true),
+            ("SELECT * FROM t WHERE v = 5 FOR UPDATE".into(), false),
+        ] {
+            let (st, mut opts) = (parse(&sql), plain());
+            opts.few = FewKeys::ask(&st, &shared, &opts, "d");
+            let session = opts.session("d");
+            assert_eq!(FewKeys::known(&opts, &shared, &session).get(), Some(&few), "{sql}");
+            assert_eq!(nadb_sql::query::is_point_write(&st, &keyed, &session), few, "{sql}");
+        }
+        // Not asked: what the loop never asks it of, and what it alone can say.
+        for sql in ["SELECT * FROM t WHERE id = 5", "INSERT INTO t VALUES (1, 1, 1)", "COMMIT"] {
+            assert!(FewKeys::ask(&parse(sql), &shared, &plain(), "d").is_none(), "{sql}");
+        }
+        assert!(FewKeys::ask(&st, &shared, &who(&|s| s.temp = Some(1)), "d").is_none());
+        assert!(FewKeys::ask(&st, &shared, &SqlOpts { needs_functions: true, ..plain() }, "d").is_none());
+
+        // The session it runs with is another than the one it was asked for.
+        let few = || FewKeys::ask(&st, &shared, &plain(), "d");
+        let known = |opts: &SqlOpts, db: &str| FewKeys::known(opts, &shared, &opts.session(db)).get().copied();
+        assert_eq!(known(&SqlOpts { few: few(), ..plain() }, "d"), Some(true));
+        let claims = || {
+            let mapping = nadb_sql::policy::Mapping { name: "m".into(), issuer: String::new(), audience: String::new(), algorithm: "HS256".into(), key: String::new(), values: Vec::new(), role: None, role_claim: None, leeway: 0 };
+            Arc::new(nadb_sql::policy::Claims { values: Default::default(), until: 7, mapping: Arc::new(mapping) })
+        };
+        let rights = |s: &mut Session| s.access = Some(Default::default());
+        let changes: [(&str, &dyn Fn(&mut Session)); 6] = [
+            ("rights", &rights),
+            ("roles", &|s| s.roles = Some("r".into())),
+            ("a token", &|s| s.claims = Some(claims())),
+            ("sql_mode", &|s| s.modes ^= 1),
+            ("the time zone", &|s| (s.time_zone, s.offset) = ("+02:00".into(), 120)),
+            ("temporary tables", &|s| s.temp = Some(1)),
+        ];
+        for (what, change) in changes {
+            assert_eq!(known(&SqlOpts { few: few(), ..who(change) }, "d"), None, "{what}");
+        }
+        assert_eq!(known(&SqlOpts { few: few(), ..plain() }, "e"), None, "USE");
+        assert_eq!(known(&SqlOpts { few: few(), nofk: true, ..plain() }, "d"), None, "foreign_key_checks");
+        // (The same rights, asked for anew: not looked into, the loop asks.)
+        let mut opts = who(&rights);
+        opts.few = FewKeys::ask(&st, &shared, &opts, "d");
+        assert_eq!(known(&opts, "d"), Some(true));
+        rights(opts.who.as_mut().unwrap());
+        assert_eq!(known(&opts, "d"), None);
+
+        // DDL while it was on its way, or waited for a row: u has no key now.
+        let opts = SqlOpts { few: few(), ..plain() };
+        forget_catalog(&shared);
+        assert_eq!(known(&opts, "d"), None, "no catalog");
+        publish_catalog(&shared, &bare);
+        assert_eq!(known(&opts, "d"), None, "another catalog");
+        assert!(!nadb_sql::query::is_point_write(&st, &bare, &opts.session("d")));
     }
 
     #[test]
