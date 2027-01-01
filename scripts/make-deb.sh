@@ -31,7 +31,7 @@ mkdir -m755 "$d/DEBIAN"
   echo "Installed-Size: $(du -sk "$d/usr" | cut -f1)"
   [ -z "$depends" ] || echo "$depends"
   echo "Description: Not Another Database, a replicated SQL database (experimental)"
-  echo " Three machines, no single one that must not fail, and the protocol of MySQL."
+  echo " Three machines hold one database: when one fails, the others go on. MySQL programs can connect."
   echo " Make this machine a node with: nadb install --new-cluster --id N --config FILE (without --new-cluster if other nodes have data)"
 } > "$d/DEBIAN/control"
 cat > "$d/DEBIAN/postinst" <<'END'
