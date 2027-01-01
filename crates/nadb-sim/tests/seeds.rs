@@ -77,6 +77,38 @@ fn a_copy_while_the_peacekeeper_changes() {
     assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
 }
 
+/// Copies, lost files, and a node cut off in the take-over, one failure at a
+/// time: the group goes on and every node catches up. (Until 1 January 2027
+/// 25 of 300 such runs of three stood still: the cut came while another node
+/// was down. And with five, seeds 104 and 176, a node without files was given
+/// the older copy it had been taking over, which was on the lost disk too.)
+#[test]
+fn a_copy_and_lost_files() {
+    let run = |topo, s, cut_second| run_seed(SimConfig { copies: true, wipes: true, cut: Some(false), cut_second, ..SimConfig::new(s, Mode::SingleFault, parse_topology(topo).unwrap()) });
+    let (mut failed, mut cuts, mut copies) = (Vec::new(), 0, 0);
+    for (topo, seeds) in [("3d", (1..=60).collect::<Vec<u64>>()), ("2d1w", (1..=30).collect()), ("3d2w", vec![104, 176])] {
+        for s in seeds {
+            let r = run(topo, s, false);
+            (cuts, copies) = (cuts + r.stats.cuts, copies + r.stats.snapshots);
+            failed.extend(r.violations.first().map(|v| (topo, s, v.clone())));
+        }
+    }
+    assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
+    assert!(cuts > 30 && copies > 100, "only {cuts} cuts and {copies} copies");
+    // Two at once, and the files of one or both gone: nobody can lead, as
+    // fewer than a majority know what they confirmed (docs/02 §5, `nadb
+    // go-on`). Each run that stands still has to be one of those.
+    let mut waits = 0;
+    for s in (2..=60).step_by(2) {
+        let r = run("3d", s, true);
+        if !r.ok() {
+            waits += 1;
+            assert!(r.stats.sure < 2 && r.stats.stalls == 0, "seed {s} stands still with {} nodes that may vote: {:?}", r.stats.sure, r.violations);
+        }
+    }
+    assert!(waits > 0, "no run has the case any more: find other seeds");
+}
+
 /// The Peacekeeper stands still and is back while votes asked for in its
 /// absence are on their way: no old answer under its lease (until 29 December
 /// 2026: 3 of the 60 seeds and 2 of the 80 failed).

@@ -80,6 +80,11 @@ pub struct Stats {
     /// Runs that ended without a Peacekeeper though the vote of a node that
     /// recovers would have been right (`Sim::could_go_on`).
     pub stalls: u64,
+    /// At the end: nodes that run, have files and know all they confirmed.
+    /// Without a majority of them nobody can lead.
+    pub sure: u64,
+    /// Nodes cut off in the take-over of a copy.
+    pub cuts: u64,
     /// Runs that ended waiting for a person: see `Sim::nobody_has_it`.
     pub waits: u64,
     /// Gaps of a second or more during the faults in which no write was
