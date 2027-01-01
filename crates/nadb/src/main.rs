@@ -8,6 +8,7 @@
 //!   nadb uninstall [--data] [--dry-run]      the service away again; with --data its data too
 //!   nadb serve  --id N --dir PATH --cluster SPEC [--mysql ADDR [--local-infile]]
 //!   nadb status [--cluster SPEC]
+//!   nadb hand-over [--cluster SPEC]          ask a caught-up data node to stand for election
 //!   nadb go-on                               nobody leads, and a node will not come back with its files: what is lost
 //!                                            without it, and how to go on (--give-up-node N --code CODE)
 //!   nadb short-rows stop|go|faster [--node N]   companions of older table files: make none, a tenth, half of the time (docs/07)
@@ -130,6 +131,7 @@ mod check_page;
 mod upgrade;
 mod updates;
 mod uservars;
+mod voters;
 mod waiting;
 mod goon;
 mod rebuild;
@@ -206,6 +208,7 @@ fn real_main() {
             Some("setup") => &["--plan", "--yes", "--check", "--undo", "--user", "--password-file", "--json", "--web"],
             Some("reach") => &["--config", "--cluster", "--key-file", "--tls", "--id", "--run", "--listen", "--json"],
             Some("log") => &["--config", "--cluster", "--key-file", "--tls", "--dir", "--drop"],
+            Some("hand-over") => &["--config", "--cluster", "--key-file", "--tls"],
             Some("go-on") => &["--config", "--cluster", "--key-file", "--tls", "--give-up-node", "--code"],
             Some("short-rows") => &["--config", "--cluster", "--key-file", "--tls", "--node"],
             Some("wait") => &["--config", "--cluster", "--key-file", "--tls", "--secs", "--write", "--json"],
@@ -428,6 +431,18 @@ fn real_main() {
                 _ => Err("usage: nadb log --dir DIR | nadb log compare | nadb log cut --dir DIR --drop FROM..TO".into()),
             };
             println!("{}", said.unwrap_or_else(|e| die(&e)));
+        }
+        Some("hand-over") => {
+            if !positional.is_empty() {
+                die("usage: nadb hand-over [--config FILE | --cluster SPEC]");
+            }
+            let leader = find_leader(&cluster()).unwrap_or_else(|| die("no Peacekeeper found"));
+            let r = request(&leader.client_addr(), "HANDOVER").unwrap_or_else(|e| die(&format!("hand-over outcome unknown ({e}), check nadb status")));
+            if field(&r, "ok") != Some("true") {
+                die(field(&r, "detail").unwrap_or("hand-over refused, check that all voters support it"));
+            }
+            println!("Node {} handed over to node {} in term {}.", leader.id,
+                field(&r, "node").unwrap_or("?"), field(&r, "term").unwrap_or("?"));
         }
         Some("go-on") => println!("{}", goon::run(&cluster(), get("--give-up-node"), get("--code")).unwrap_or_else(|e| die(&e))),
         Some("top") => top::run(cluster(), flag("--once")),
@@ -1235,7 +1250,9 @@ impl SqlConn {
     fn run_given(&mut self, db: &str, text: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
         self.again = self.tx.is_none() && given.as_ref().is_some_and(server::is_read);
         self.given = given;
-        let ans = self.ask(|c| c.once(db, text));
+        let ans = self.ask(|c| {
+            c.once(db, text)
+        });
         (self.given, self.again) = (None, false);
         if self.tx.is_some() && self.begin.is_some() {
             self.begun = true;

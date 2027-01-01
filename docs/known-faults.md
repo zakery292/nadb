@@ -36,6 +36,10 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
   loop. The cause is not known. A slow turn will say in the log which part of it took the time (roadmap P12).
 - **With more than three nodes, never let two be without their files at the same time.** Each waits to hear all the others first, so
   neither gets a copy. The others go on with every confirmed row, but with five nodes they stop at the next failure. We know no way out yet.
+- **Stopping the Peacekeeper under load can interrupt writes for over a second.** SIGTERM can invite a
+  successor without waiting for readers or probes. If a write is still pending it can fall back to an ordinary
+  election. Even through a surviving node the client may lose the answer to a write that did reach the table.
+  For planned stops use [`nadb hand-over`](16-read-lease.md#handing-over-the-lead) first and check `nadb status`.
 - **When two of three nodes crash within moments of each other, the last confirmed `default` writes can be lost.**
   The client can even hear success after both crashes. One node was already down. The second received the write in
   memory and sent a reply, then crashed before flushing it. The reply reached the Peacekeeper after the crash.
@@ -182,8 +186,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   come only when somebody asks for them, so their setup also blocks tests that follow. Stored procedures were not supported then. SERIALIZABLE
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
-- **A database exists by its tables.** `CREATE DATABASE` is taken and makes nothing, so `SHOW DATABASES` does not list a database without tables, and
-  `USE` or `DROP DATABASE` of one that is not there is no error. For 0.1.6 ([roadmap](ROADMAP.md#next)).
+- [Database defaults](10-mysql-protocol.md#databases) support the character sets and collations nadb can order. An encrypted table is refused. Creating or moving a table into a missing database can create it implicitly. The global SHOW DATABASES grant is unsupported.
+- A new column grant took effect on the open nadb connection. In the MySQL 9.7.4 test with a default role, the account needed to reconnect before it could use the database.
 - **Many clients on few CPUs with a slow disk.** 0.1.3 had three faults that made statements wait for each other, found with 400 users on 2 CPUs,
   where most requests failed in the end. They are [repaired in 0.1.4](#fixed-in-014). What is left: subqueries, `UNION`, views and some others still wait
   for one of 16 places when that many long reads run.
@@ -254,6 +258,20 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Going back to 0.1.4** blocks accounts marked for authenticator codes or denied web access on both HTTP and MySQL. See [going back](13-setup.md#4a-upgrading-nadb-upgrade).
 
 - In the upgrade test on the minimal Ubuntu image, `dpkg --verify nadb` reported a missing `/usr/share/doc/nadb/NOTICE` but exited successfully. The package includes the file.
+
+- Create a database before naming it at login or in `USE`. A missing name
+  now gives 1049, even with global CREATE. An upgraded store recovers
+  databases from tables, views and explicit grants. An empty database with
+  no such record cannot be distinguished from a typo. Connect without a
+  database and run `CREATE DATABASE IF NOT EXISTS` for those names.
+  An old grant may also name a database that was planned or already dropped.
+  Check the names once after upgrading, especially if grants were changed
+  during a downgrade.
+
+- During an upgrade [databases behave as in 0.1.5](10-mysql-protocol.md#databases): a database created while nodes of different versions run is kept once it has a table; if it is still empty after the upgrade, create it again. A data node that has never been heard counts as old. Changes made while downgraded can leave old defaults
+  or names that reappear on upgrade.
+- A restore of a backup with triggers or FULLTEXT indexes stops if an older data node joins meanwhile. Upgrade that node and run the same command again.
+
 - **Since 0.1.4 new database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.
   Existing databases work as in 0.1.3 and share table names with the database before the dot, so `` `m.n`.`t` `` and `` `m`.`n.t` `` name the same table.
   During the upgrade, quote both parts separately when writing to these tables, since a new node reads `` `n.t` `` as one table name in the current database.
@@ -292,7 +310,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Statements were refused while a large entry or a slow disk held up the Peacekeeper.** A read that had waited 3 s for the node itself got "no majority confirmed this node as Peacekeeper", although the lease held and no majority had been asked. This came with the large entries that a thread applies. With no account defined, a look at the accounts could fail in the same way and refuse the statement (1205, or 1105 at a login). The time a node holds statements back itself no longer counts. A Peacekeeper also needs no such look while what waits changes no account ([doc 07](07-storage-engine.md)). On a witness 0.1.5 has the fault too.
 - A snapshot and a compaction could each hold a large row and its decoded block for every table they read. [Merge inputs](07-storage-engine.md#memory-for-a-merge) now share a budget and take a value when its key wins.
 
+- **Empty databases were missing.** CREATE and ALTER DATABASE now keep names and defaults in the catalog. Login, USE and COM_INIT_DB check the name. DROP DATABASE counts tables and views and clears the current selection. See [databases](10-mysql-protocol.md#databases).
 - **The system database was not protected from accounts with wide rights on every database.** Clients can no longer change it (3552, 3554), and a cluster whose accounts are gone lets nobody in ([doc 06](06-access-control.md#63-before-the-first-account)). The Peacekeeper checks this, so it holds once the Peacekeeper is upgraded.
+- A snapshot and a compaction could each hold a large row and its decoded block for every table they read. [Merge inputs](07-storage-engine.md#memory-for-a-merge) now share a budget and take a value when its key wins.
 - **The peer queue reserved space for SQL jobs it never carried.** Smaller slots save about 48 MiB per node on a 64-bit build.
   Peer writers also share the log buffer for small single-entry messages ([doc 02](02-write-path.md)).
 - **MySQL clients could not send a file with [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).** Both client and server must enable it. Start the node with `--local-infile` or use SET GLOBAL until restart. The file goes through one transaction. A failed import now reports the loss of an open transaction and waits for the end of the upload before answering. KILL QUERY cancels the import. Unfinished rows now count towards the memory shared by open transactions.

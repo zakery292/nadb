@@ -81,6 +81,8 @@ pub struct SimConfig {
     pub again: bool,
     /// Every start of a node is of this version, or of the one before `led`.
     pub mixed_versions: bool,
+    /// Ask for hand-overs while the network and disks are still subject to faults.
+    pub hand_overs: bool,
 }
 
 impl SimConfig {
@@ -111,6 +113,7 @@ impl SimConfig {
             ask_silent: None,
             again: false,
             mixed_versions: false,
+            hand_overs: false,
         }
     }
 }
@@ -399,6 +402,8 @@ pub struct Sim {
     again: Option<Again>,
     /// Candidates that got the vote of a node that recovers, by term.
     voted_again: BTreeSet<(Term, NodeId)>,
+    successors: BTreeSet<(Term, NodeId)>,
+    handed_over: BTreeSet<Term>,
     version_rng: SmallRng,
     /// How many messages are on their way, by link.
     flying: BTreeMap<(NodeId, NodeId), usize>,
@@ -522,6 +527,8 @@ impl Sim {
             copy: None,
             again: None,
             voted_again: BTreeSet::new(),
+            successors: BTreeSet::new(),
+            handed_over: BTreeSet::new(),
             version_rng: SmallRng::new(cfg_seed ^ 0x7665_7273_696f),
             flying: BTreeMap::new(),
             late: BTreeMap::new(),
@@ -707,6 +714,13 @@ impl Sim {
             Event::Tick { node, inc } => {
                 if self.alive(node) && self.nodes[node as usize].inc == inc {
                     self.step(node, Input::Tick);
+                    if self.cfg.hand_overs && self.faults_on && !self.nodes[node as usize].old
+                        && self.nodes[node as usize].node.as_ref().is_some_and(|n| n.is_leader() && !n.handing_over())
+                        && self.rng.chance(2_000)
+                    {
+                        self.checker.stats.hand_over_requests += 1;
+                        self.step(node, Input::HandOver { until: self.local(node) + 500_000 });
+                    }
                     if self.compact_ppm > 0 && self.copy.is_none() && self.rng.chance(self.compact_ppm) && self.alive(node) {
                         let n = self.nodes[node as usize].node.as_ref().unwrap();
                         let mut upto = n.applied_index().max(n.commit_index()).saturating_sub(self.rng.below(4));
@@ -866,6 +880,9 @@ impl Sim {
                 // (What it has committed counts as confirmed: a client may be told of it.)
                 let committed = n.commit_index();
                 self.checker.on_leader(self.now, id, t);
+                if self.successors.remove(&(t, id)) {
+                    self.checker.stats.successions += 1;
+                }
                 if self.voted_again.remove(&(t, id)) {
                     self.leads_again(id, t);
                 }
@@ -981,6 +998,24 @@ impl Sim {
 
     fn net_send(&mut self, from: NodeId, to: NodeId, msg: Message, returning: bool) {
         let me = &self.nodes[from as usize];
+        if let Message::HandOver { term, last, target } = &msg {
+            if *target == to {
+                self.checker.stats.hand_overs += 1;
+                self.successors.insert((*term + 1, to));
+                self.handed_over.insert(*term);
+                let n = me.node.as_ref().unwrap();
+                if n.is_leader() || n.read_proof(self.local(from)) != nadb_core::ReadProof::Round
+                    || self.members[to as usize].1 != NodeKind::Data || n.flushed_index() != *last || n.commit_index() != *last
+                {
+                    self.checker.fail(self.now, format!("unsafe hand-over from node {from} to {to} in term {term}"));
+                }
+            }
+        }
+        if matches!(msg, Message::Ready { .. }) && me.node.as_ref().is_some_and(|n|
+            n.is_recovering() || n.start_wait_left() != 0 || n.flushed_index() != n.last_index() || n.kind() != NodeKind::Data)
+        {
+            self.checker.fail(self.now, format!("node {from} offered to lead before ready"));
+        }
         if matches!(msg, Message::Vote { granted: true, .. }) && self.members[from as usize].1 == NodeKind::Data && me.node.as_ref().is_some_and(|n| n.is_recovering()) {
             self.checker.stats.votes_again += 1;
             self.voted_again.insert((msg.term(), to));
@@ -988,7 +1023,7 @@ impl Sim {
         // (The version before does not say that it reads `led`, and has none.)
         let msg = match msg {
             Message::AppendResp { term, success: true, received, flushed, rejected, echo } if me.old =>
-                Message::AppendResp { term, success: true, received, flushed, rejected: rejected & !nadb_core::FEATURE_RETURN_HEARTBEAT, echo },
+                Message::AppendResp { term, success: true, received, flushed, rejected: rejected & !(nadb_core::FEATURE_RETURN_HEARTBEAT | nadb_core::FEATURE_HAND_OVER), echo },
             Message::RecoveryProbe { term, nonce } if me.old && nadb_core::still_recovers(nonce) => Message::RecoveryProbe { term, nonce: nonce & !nadb_core::READS_LED },
             Message::RecoveryResp { term, nonce, recovering, last_index, last_term } if self.nodes[to as usize].old => Message::RecoveryResp { term, nonce: nonce | nadb_core::READS_LED, recovering, last_index, last_term },
             Message::RequestVote { term, last_index, last_term, .. } if me.old => Message::RequestVote { term, last_index, last_term, led: 0 },
@@ -1041,6 +1076,9 @@ impl Sim {
             Message::RecoveryProbe { .. } => ("Probe", String::new()),
             Message::RecoveryResp { .. } => ("ProbeResp", String::new()),
             Message::Snapshot { index, .. } => ("Snapshot", format!(",\"si\":{}", index)),
+            Message::CanLead { .. } => ("CanLead", String::new()),
+            Message::Ready { .. } => ("Ready", String::new()),
+            Message::HandOver { target, .. } => ("HandOver", format!(",\"target\":{target}")),
             Message::Release { .. } => ("Release", String::new()),
         };
         let r = match recv {
@@ -1975,6 +2013,11 @@ impl Sim {
     fn count_losses(&mut self, longest: &[(Term, u64)]) {
         let (mut bad, mut told) = (Vec::new(), Vec::new());
         for (&req, d) in &self.confirmed {
+            // Even Fast is on a majority of disks once this term was
+            // voluntarily handed over. Check that prefix separately from
+            // Fast writes exposed to a crash before a hand-over.
+            let handed = d.level == Durability::Fast && self.handed_over.contains(&d.term);
+            self.checker.stats.fast_handed += u64::from(handed);
             let applied = longest.get(d.index as usize - 1);
             if applied.is_some_and(|x| x.1 == d.checksum) { continue; }
             let strict = self.checker.strict(d.level);
@@ -1987,6 +2030,9 @@ impl Sim {
             let counts = match d.level {
                 Durability::Fast => {
                     stats.lost_fast += (word == "LOST") as u64;
+                    if handed && word == "LOST" {
+                        bad.push(format!("LOST Fast WRITE req {req} at index {} after hand-over of term {}", d.index, d.term));
+                    }
                     continue;
                 }
                 Durability::Default => &mut stats.default_losses,

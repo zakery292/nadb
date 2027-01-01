@@ -88,6 +88,13 @@ pub struct Control {
     pub disk: AtomicBool,
 }
 
+/// The producer may have given its query slot back while the writer
+/// still needs this term's proof for a queued batch. Only the node loop
+/// admits a new stream, and during hand-over it has closed admission.
+pub fn drained() -> bool {
+    ACTIVE.try_lock().is_ok_and(|all| all.iter().all(|c| c.strong_count() == 0))
+}
+
 pub fn active(tx: u64) -> bool {
     ACTIVE.lock().unwrap().iter().filter_map(Weak::upgrade).any(|c| c.tx == Some(tx))
 }

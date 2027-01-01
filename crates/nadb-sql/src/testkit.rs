@@ -514,3 +514,138 @@ fn selects_read_rows_without_what_they_do_not_want() {
         assert_eq!(CUTS.get() > 0, short, "{sql}");
     }
 }
+
+#[test]
+fn databases_outlive_the_last_table_or_view() {
+    let db = Db::new();
+    db.ok("CREATE DATABASE kk DEFAULT CHARACTER SET utf8mb4");
+    assert_eq!(db.q("SHOW DATABASES LIKE 'kk'"), "kk");
+    assert!(db.err("CREATE SCHEMA kk").contains("database exists"));
+    db.ok("CREATE DATABASE IF NOT EXISTS kk");
+    db.ok("CREATE TABLE kk.t (id INT PRIMARY KEY)");
+    db.ok("RENAME TABLE kk.t TO archive.t");
+    db.ok("CREATE VIEW kk.v AS SELECT id FROM archive.t");
+    db.ok("DROP VIEW kk.v");
+    db.ok("DROP TABLE archive.t");
+    assert_eq!(db.q("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME IN ('archive','kk') ORDER BY SCHEMA_NAME"), "archive, kk");
+    assert!(db.q("SHOW CREATE DATABASE kk").contains("CREATE DATABASE `kk`"));
+    db.ok("DROP SCHEMA kk");
+    assert!(db.q("SHOW CREATE DATABASE kk").contains("Unknown database"));
+    assert!(db.err("DROP DATABASE kk").contains("doesn't exist"));
+    db.ok("DROP DATABASE IF EXISTS kk");
+    assert!(db.err("CREATE DATABASE `a.b`").contains("dot"));
+}
+
+#[test]
+fn failed_database_drop_keeps_the_tables_and_name() {
+    let db = Db::new();
+    db.ok("CREATE TABLE archive.t (id INT PRIMARY KEY)");
+    db.ok("CREATE TABLE app.ref_t (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES archive.t(id))");
+    db.err("DROP DATABASE archive");
+    assert_eq!(db.q("SHOW DATABASES LIKE 'archive'"), "archive");
+    db.ok("DROP TABLE app.ref_t");
+    db.ok("DROP DATABASE archive");
+    assert_eq!(db.q("SHOW DATABASES LIKE 'archive'"), "");
+}
+
+#[test]
+fn database_defaults_are_captured_at_table_creation() {
+    let db = Db::new();
+    db.ok("CREATE DATABASE app CHARACTER SET latin1");
+    db.ok("CREATE TABLE old (v VARCHAR(10)) /* trailing comment */");
+    db.ok("ALTER SCHEMA DEFAULT COLLATE utf8mb4_bin");
+    db.ok("CREATE TABLE fresh (v VARCHAR(10))");
+    db.ok("CREATE TABLE src.t(v VARCHAR(10))");
+    db.ok("CREATE TABLE copied LIKE src.t");
+    assert!(db.q("SHOW CREATE TABLE copied").contains("DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"));
+    db.ok("CREATE TABLE explicit_cs (v TEXT) DEFAULT CHARSET=ascii");
+    db.ok("CREATE DATABASE IF NOT EXISTS app CHARACTER SET ascii");
+    assert!(db.q("SHOW CREATE TABLE old").contains("DEFAULT CHARSET=latin1"));
+    assert!(db.q("SHOW CREATE TABLE fresh").contains("COLLATE=utf8mb4_bin"));
+    assert!(db.q("SHOW CREATE TABLE explicit_cs").contains("DEFAULT CHARSET=ascii"));
+    db.ok("DROP TABLE old, fresh, explicit_cs, copied");
+    assert_eq!(db.q("SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='app'"), "utf8mb4_bin");
+    db.err("ALTER DATABASE app CHARACTER SET ascii COLLATE utf8mb4_bin");
+    db.err("ALTER DATABASE app CHARACTER SET madeup");
+    db.err("ALTER DATABASE missing DEFAULT CHARSET ascii");
+    db.ok("ALTER DATABASE app DEFAULT ENCRYPTION='Y'");
+    assert!(db.q("SHOW CREATE DATABASE app").contains("COLLATE utf8mb4_bin */ /*!80016 DEFAULT ENCRYPTION='Y'"));
+    assert!(db.err("CREATE TABLE refused (id INT)").contains("keyring"));
+    db.ok("CREATE TABLE plain (id INT) ENCRYPTION='N'");
+}
+
+#[test]
+fn database_case_and_dependent_objects() {
+    let db = Db::new();
+    db.ok("CREATE DATABASE app");
+    db.ok("CREATE DATABASE App");
+    db.ok("CREATE DATABASE MySQL");
+    assert!(db.q("SHOW CREATE DATABASE MySQL").contains("`MySQL`"));
+    db.ok("DROP DATABASE MySQL");
+    assert!(db.cat().database_exists("mysql"));
+    assert_eq!(db.q("SHOW DATABASES LIKE 'App'"), "App");
+    assert_eq!(db.q("SHOW DATABASES WHERE `Database`='app'"), "app");
+    assert_eq!(db.q("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='app'"), "app");
+    db.ok("CREATE TABLE t (i INT PRIMARY KEY)");
+    db.ok("CREATE VIEW v AS SELECT * FROM t");
+    db.ok("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.i = NEW.i + 1");
+    db.ok("CREATE PROCEDURE p() SELECT 1");
+    assert_eq!(db.ok("DROP DATABASE app").affected, 2);
+    let cat = db.cat();
+    assert!(cat.triggers.is_empty() && cat.views.is_empty() && cat.procedures.is_empty());
+    assert!(!cat.database_exists("app") && cat.database_exists("App"));
+}
+
+#[test]
+fn legacy_database_grants_are_inferred_once_and_do_not_resurrect_a_drop() {
+    for change_grants_first in [false, true] {
+        let db = Db::new();
+        db.ok("CREATE TABLE nadb_system.grants (user TEXT, host TEXT, db TEXT, tbl TEXT, privs TEXT)");
+        db.ok("INSERT INTO nadb_system.grants VALUES ('app','%','bill','*','SELECT'),('app','%','sound','*','CREATE'),('app','%','*','*','SELECT')");
+        assert!(!db.cat().database_exists("bill"));
+        db.put(crate::acl::mark_key(), vec![1]); // the grant mark in the old store
+        assert!(db.cat().database_exists("bill"));
+        assert!(!db.cat().database_exists("*"));
+        if change_grants_first {
+            db.ok("INSERT INTO nadb_system.grants VALUES ('app','%','later','*','SELECT')");
+            assert!(!db.cat().database_exists("later"));
+        }
+        db.ok("DROP DATABASE bill");
+        assert!(!db.cat().database_exists("bill"));
+        assert!(db.cat().database_exists("sound"));
+        assert_eq!(db.q("SELECT COUNT(*) FROM nadb_system.grants WHERE db='bill'"), "1");
+    }
+}
+
+#[test]
+fn beside_an_older_node_databases_are_as_in_0_1_5() {
+    let mut db = Db::new();
+    db.ok("CREATE DATABASE before_it CHARACTER SET latin1");
+    db.s.databases_kept = Some(false);
+    let was = db.data();
+    for sql in ["CREATE DATABASE f", "CREATE DATABASE f CHARACTER SET nothing", "CREATE DATABASE before_it", "CREATE DATABASE IF NOT EXISTS f"] {
+        assert_eq!(db.ok(sql).affected, 1, "{sql}");
+    }
+    assert_eq!((db.ok("DROP DATABASE f").affected, db.ok("DROP DATABASE IF EXISTS f").affected), (0, 0));
+    for sql in ["ALTER DATABASE f CHARACTER SET utf8mb4", "ALTER DATABASE COLLATE = UTF8MB4_0900_AI_CI", "ALTER SCHEMA f DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci"] {
+        assert_eq!(db.ok(sql).affected, 0, "{sql}");
+    }
+    for o in ["CHARACTER SET latin1", "COLLATE utf8mb4_bin", "CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", "ENCRYPTION 'N'", "CHARACTER SET utf8mb4 ENCRYPTION 'N'"] {
+        assert!(db.err(&format!("ALTER DATABASE f {o}")).contains("ALTER DATABASE is not supported yet"), "{o}");
+    }
+    assert_eq!(db.data(), was, "nothing is written");
+    // A name is there by its tables, and goes with them.
+    db.ok("CREATE TABLE f.t (a INT)");
+    assert!(db.cat().database_exists("f"));
+    db.ok("DROP TABLE f.t");
+    assert!(!db.cat().database_exists("f"));
+    db.ok("CREATE TABLE f.t (a INT)");
+    assert_eq!(db.ok("DROP DATABASE f").affected, 1);
+    // What was kept before goes for good.
+    db.ok("DROP DATABASE before_it");
+    assert!(!db.cat().database_exists("before_it"));
+    db.s.databases_kept = Some(true);
+    db.ok("CREATE TABLE f.t (a INT)");
+    db.ok("DROP TABLE f.t");
+    assert!(db.cat().database_exists("f"), "from now on the name stays");
+}

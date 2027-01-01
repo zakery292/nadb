@@ -154,10 +154,14 @@ pub const FEATURE_PROCEDURES: u64 = 1 << 53;
 pub const FEATURE_RETURN_HEARTBEAT: u64 = 1 << 54;
 /// COMPRESS and VALIDATE_PASSWORD_STRENGTH in stored SQL expressions.
 pub const FEATURE_SQL_FUNCTIONS: u64 = 1 << 55;
+/// Knows the election hand-over messages. All voters must advertise this.
+pub const FEATURE_HAND_OVER: u64 = 1 << 58;
+/// Explicit databases, including their defaults and empty names.
+pub const FEATURE_DATABASES: u64 = 1 << 59;
 /// Every bit this version sends. A new one gets a line here and a number of
 /// 48..62 that no version ever had: 0.1.4 sends 49 for triggers it does not
 /// run (docs/14).
-pub const FEATURES: [u64; 7] = [FEATURE_LEASE, FEATURE_TRIGGERS, FEATURE_FULLTEXT, FEATURE_WEB_LOGIN, FEATURE_PROCEDURES, FEATURE_RETURN_HEARTBEAT, FEATURE_SQL_FUNCTIONS];
+pub const FEATURES: [u64; 9] = [FEATURE_LEASE, FEATURE_TRIGGERS, FEATURE_FULLTEXT, FEATURE_WEB_LOGIN, FEATURE_PROCEDURES, FEATURE_RETURN_HEARTBEAT, FEATURE_SQL_FUNCTIONS, FEATURE_HAND_OVER, FEATURE_DATABASES];
 pub const PROMISE_BITS: u64 = (1 << 48) - 1;
 
 pub fn mark(promise: Micros) -> u64 {
@@ -210,6 +214,11 @@ pub enum Message {
     /// The Peacekeeper of `term` gives up its lease and frees the voters
     /// from their promise to it (a clean stop). Only to nodes proven new.
     Release { term: Term },
+    /// A check and its echo. Neither releases a promise nor grants a vote.
+    CanLead { term: Term, last: Index, sent: Micros },
+    Ready { term: Term, last: Index, sent: Micros },
+    /// Release for a specific successor. Only that node starts a pre-vote.
+    HandOver { term: Term, last: Index, target: NodeId },
     /// "Would you vote for me in `term`?" — asked before a real election and
     /// changes no one's term (Raft thesis §9.6). Refused by anyone who heard a
     /// live Peacekeeper within the election timeout, so a node coming back
@@ -228,6 +237,9 @@ impl Message {
             | Message::Vote { term, .. }
             | Message::Append { term, .. }
             | Message::AppendResp { term, .. }
+            | Message::CanLead { term, .. }
+            | Message::Ready { term, .. }
+            | Message::HandOver { term, .. }
             | Message::Release { term, .. }
             | Message::Snapshot { term, .. }
             | Message::PreVote { term, .. }
@@ -242,6 +254,9 @@ impl Message {
 pub enum Input {
     /// Time has passed; the node checks its timers.
     Tick,
+    /// The driver has stopped admitting proposals. Keep replicating until
+    /// a successor proves ready or this local deadline expires.
+    HandOver { until: Micros },
     Receive { from: NodeId, msg: Message },
     /// The link from `peer` to us ended, or a new one began: what its
     /// answers proved of the peer's version is forgotten (docs/16-read-lease.md).
@@ -349,6 +364,7 @@ fn stored_sql_functions_have_their_own_bit() {
     let heartbeat_only = MARK | (1u64 << 54) | PROMISE_BITS;
     assert_eq!(heartbeat_only & FEATURE_SQL_FUNCTIONS, 0);
     assert_eq!(mark(0) & FEATURE_SQL_FUNCTIONS, 1u64 << 55);
+    assert_eq!(mark(0) & FEATURE_DATABASES, 1u64 << 59);
 }
 
 #[test]

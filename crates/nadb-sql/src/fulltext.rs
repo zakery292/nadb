@@ -49,7 +49,7 @@ pub fn makes(stmt: &crate::ast::Stmt, batch: &crate::exec::Batch) -> bool {
     use crate::ast::Stmt;
     match stmt {
         Stmt::AlterStep => false,
-        Stmt::Load(l) if l.step == crate::load::Step::BeginFulltext => true,
+        Stmt::Load(l) if matches!(l.step, crate::load::Step::BeginFulltext) => true,
         _ => batch.changes.iter().take_while(|(k, _)| k.starts_with(&[0; 6]))
             .any(|(k, v)| v.as_deref().is_some_and(|v| needs_feature(k, v))),
     }

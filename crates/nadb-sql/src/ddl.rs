@@ -8,7 +8,68 @@ use crate::exec::{qualify, Batch, Outcome, Session};
 use crate::lexer::{tokenize, Tok};
 
 /// Databases a statement may not drop.
-const SYSTEM_DBS: &[&str] = &["information_schema", "mysql", "performance_schema", "sys"];
+pub(crate) const SYSTEM_DBS: &[&str] = &["information_schema", "mysql", "performance_schema", "sys"];
+
+pub(crate) fn system_db(name: &str) -> bool {
+    SYSTEM_DBS.contains(&name) || crate::infoschema::is_info_schema(name)
+}
+
+fn encryption(value: &str) -> Result<bool, String> {
+    match value {
+        "Y" | "y" => Ok(true),
+        "N" | "n" => Ok(false),
+        _ => Err(format!("Incorrect argument (should be Y or N) value: '{}'", value)),
+    }
+}
+
+impl crate::ast::DatabaseOptions {
+    /// What a table has that names nothing: up to 0.1.5 ALTER DATABASE took
+    /// only this.
+    pub fn is_default(&self) -> bool {
+        let is = |o: &Option<String>, d: &str| o.as_ref().is_none_or(|o| o.eq_ignore_ascii_case(d));
+        self.encryption.is_none() && (self.charset.is_some() || self.collation.is_some()) && is(&self.charset, "utf8mb4") && is(&self.collation, "utf8mb4_0900_ai_ci")
+    }
+}
+
+impl Database {
+    pub fn changed(mut self, opts: &crate::ast::DatabaseOptions) -> Result<Self, String> {
+        if let Some(value) = &opts.encryption {
+            self.encrypted = encryption(value)?;
+        }
+        if opts.charset.is_some() || opts.collation.is_some() {
+            let cs = opts.charset.as_deref().filter(|s| !s.eq_ignore_ascii_case("default"));
+            let co = opts.collation.as_deref().filter(|s| !s.eq_ignore_ascii_case("default"));
+            crate::value::charset_pair(cs, co)?;
+            let mut co = co.map(str::to_ascii_lowercase).unwrap_or_else(|| default_collation(cs.unwrap_or("utf8mb4")));
+            if co.starts_with("utf8_") {
+                co.insert_str(4, "mb3");
+            }
+            if !crate::value::known_collation(&co) {
+                return Err(crate::value::not_ordered(&co));
+            }
+            self.collation = co;
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn table_defaults(&self, ct: &crate::ast::CreateTable) -> Result<Option<String>, String> {
+        if !ct.temporary && ct.option("ENCRYPTION").map(encryption).transpose()?.unwrap_or(self.encrypted) {
+            return Err("Cannot create an encrypted table: nadb has no encryption keyring. Use ENCRYPTION='N' only if plaintext is acceptable".into());
+        }
+        if ["DEFAULT CHARSET", "COLLATE", "DEFAULT COLLATE"].iter().any(|k| ct.option(k).is_some()) {
+            return Ok(None);
+        }
+        // Older readers only recognized DEFAULT CHARSET. Resolve a
+        // bare CHARSET on new tables without changing existing keys.
+        if let Some(cs) = ct.option("CHARSET") {
+            return Ok(crate::value::known_charset(&cs.to_ascii_lowercase()).then(|| format!(" COLLATE={}", default_collation(cs))));
+        }
+        if self.collation == "utf8mb4_0900_ai_ci" {
+            return Ok(None);
+        }
+        Ok(Some(format!(" DEFAULT CHARSET={} COLLATE={}", self.charset(), self.collation)))
+    }
+}
 
 fn qi(n: &str) -> String {
     format!("`{}`", n.replace('`', "``"))
@@ -224,7 +285,7 @@ pub fn rename(pairs: &[(String, String)], cat: &Catalog, s: &Session) -> Result<
         let Some((id, sql)) = state.remove(&f) else {
             return Err(format!("table {} does not exist", f));
         };
-        if SYSTEM_DBS.iter().any(|d| d.eq_ignore_ascii_case(db_of(&t))) {
+        if system_db(db_of(&t)) {
             return Err(format!("Access denied: tables cannot be moved into database '{}'", db_of(&t)));
         }
         let map = |x: &str| if x == f { t.clone() } else { x.to_string() };
@@ -257,16 +318,45 @@ pub fn rename(pairs: &[(String, String)], cat: &Catalog, s: &Session) -> Result<
     Ok((batch, Outcome::default()))
 }
 
-/// DROP {DATABASE | SCHEMA} [IF EXISTS] db: every table in it. Databases
-/// exist in nadb by having tables, so one with none drops nothing and is
-/// no error. Refused when a table elsewhere has a foreign key into it.
+/// Do all data nodes keep databases by name and defaults? As long as one is
+/// old, or has not said it, they are as up to 0.1.5: a name is there by its
+/// tables, no name is refused and nothing is written that an old one does not
+/// know. (A server sets it, voters.rs.)
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn databases_kept() -> bool {
+    KEPT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The same for one statement, for which they were just asked.
+pub(crate) fn kept_for(s: &Session) -> bool {
+    s.databases_kept.unwrap_or_else(databases_kept)
+}
+
+pub fn keep_databases(all: bool) {
+    KEPT.store(all, std::sync::atomic::Ordering::Release);
+}
+
+/// The answer to CREATE DATABASE meanwhile.
+pub fn not_kept(name: &str) -> String {
+    format!("Database '{name}' is kept once it has a table: a data node has an older version, or has not been heard yet. If it is still empty after the upgrade, create it again")
+}
+
+pub const NO_ALTER: &str = "ALTER DATABASE is not supported yet by nadb while a node of an older version is in the cluster, or one has not been heard yet. Write the character set and collation on each table.";
+
+/// Drop the database and its objects together. Refuse if another
+/// database has a foreign key into it.
 pub fn drop_database(name: &str, cat: &Catalog, s: &Session) -> Result<(Batch, Outcome), String> {
-    if SYSTEM_DBS.iter().any(|d| d.eq_ignore_ascii_case(name)) {
+    if system_db(name) {
         return Err(format!("Access denied for user to database '{}'", name));
     }
     let pre = format!("{}.", name);
     let names: Vec<String> = cat.tables.keys().filter(|n| n.starts_with(&pre)).cloned().collect();
     let mut batch = Batch::default();
+    if kept_for(s) {
+        cat.acl.keep_legacy_names(&mut batch);
+    }
+    batch.del(database_key(name));
     for n in &names {
         let t = &cat.tables[n];
         if !s.no_fk_checks {
@@ -277,9 +367,11 @@ pub fn drop_database(name: &str, cat: &Catalog, s: &Session) -> Result<(Batch, O
         leave_rows(t.id, &mut batch);
         crate::triggers::drop_of(n, cat, &mut batch);
     }
+    let mut affected = names.len() as u64;
     for v in cat.views.keys().filter(|n| n.starts_with(&pre)) {
+        affected += 1;
         batch.del(crate::views::view_key(v));
     }
     crate::procs::drop_of(name, cat, &mut batch);
-    Ok((batch, Outcome { affected: names.len() as u64, ..Default::default() }))
+    Ok((batch, Outcome { affected, ..Default::default() }))
 }

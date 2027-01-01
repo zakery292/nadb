@@ -46,9 +46,17 @@ async function startAll(bin) { ids.forEach((i) => boot(i, bin)); const l = await
 const code = (p) => p.then(() => 0, (e) => e.errno);
 
 // (Their own certificates, made for this test.)
-const web = (i, at) => new Promise((yes, no) => require('node:https').get({ host: '127.0.0.1', port: port + 9 + i, path: at, rejectUnauthorized: false }, (r) => { r.resume(); yes(r.statusCode); }).on('error', no));
+const http = (i, at, body, token) => new Promise((yes, no) => {
+  const q = require('node:https').request({ host: '127.0.0.1', port: port + 9 + i, path: at, method: body ? 'POST' : 'GET', rejectUnauthorized: false, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) } }, (r) => {
+    let text = '';
+    r.on('data', (d) => { text += d; }).on('end', () => { let j = {}; try { j = JSON.parse(text); } catch { /* not ours */ } yes({ status: r.statusCode, ...j }); });
+  }).on('error', no);
+  q.end(body ? JSON.stringify(body) : undefined);
+});
+const web = async (i, at) => (await http(i, at)).status;
 
-const DATABASE = ['DROP DATABASE nadb_system', 'DROP SCHEMA IF EXISTS nadb_system', 'CREATE DATABASE nadb_system', 'CREATE DATABASE IF NOT EXISTS NADB_SYSTEM', 'ALTER DATABASE nadb_system CHARACTER SET latin1', 'CREATE PROCEDURE nadb_system.p() SELECT 1'];
+const DATABASE = ['nadb_system', '`nadb_system`', 'NADB_SYSTEM', 'Nadb_System'].flatMap((n) => ['DROP DATABASE #', 'DROP SCHEMA IF EXISTS #', 'CREATE DATABASE #', 'CREATE DATABASE IF NOT EXISTS # COLLATE utf8mb4_bin', 'ALTER DATABASE # CHARACTER SET latin1', "ALTER SCHEMA # ENCRYPTION 'Y'"].map((s) => s.replace('#', n)))
+  .concat('CREATE PROCEDURE nadb_system.p() SELECT 1');
 const TABLE = ['DROP TABLE nadb_system.users', 'DROP TABLE IF EXISTS `nadb_system`.`grants`', 'TRUNCATE nadb_system.users', 'RENAME TABLE nadb_system.users TO app.u', 'RENAME TABLE app.t TO nadb_system.t', 'ALTER TABLE app.t RENAME nadb_system.t', 'ALTER TABLE nadb_system.users DROP COLUMN id', 'CREATE INDEX i ON nadb_system.users (host)',
   'CREATE TABLE nadb_system.x (a INT)', 'CREATE TABLE nadb_system.x LIKE app.t', 'CREATE TABLE nadb_system.x AS SELECT 1 a', 'CREATE VIEW nadb_system.x AS SELECT 1 a', "INSERT INTO nadb_system.users (user, host) VALUES ('x', '%')", 'REPLACE INTO nadb_system.users SELECT * FROM nadb_system.users', "UPDATE nadb_system.users SET auth_string = ''", 'DELETE FROM nadb_system.users',
   'DELETE u FROM app.t JOIN nadb_system.users u', "UPDATE app.t JOIN nadb_system.users u SET u.auth_string = ''", 'DELETE FROM app.v', "UPDATE app.v SET auth_string = ''", 'INSERT INTO app.g VALUES (1)', 'CALL app.p()'];
@@ -64,7 +72,7 @@ async function refuses(i, user, password) {
           await c.query('SET @s = ?', [sql]);
           const prepared = (await code(c.query('PREPARE s FROM @s'))) || (await code(c.query('EXECUTE s')));
           assert([want, 1295].includes(prepared), `${user} prepared ${sql}: ${prepared}`);
-          if (!/^(CREATE|ALTER) DATABASE|PROCEDURE|CALL/.test(sql)) assert.equal(await code(c.execute(sql)), want, `${user} binary ${sql}`);
+          assert([want, 1295].includes(await code(c.execute(sql))), `${user} binary ${sql}`);
         }
       }
     }
@@ -108,13 +116,33 @@ async function run() {
   for (const sql of ["CREATE USER a IDENTIFIED BY 'x'", "ALTER USER a IDENTIFIED BY 'y'", 'CREATE ROLE r', 'GRANT SELECT ON app.* TO r', 'GRANT r TO a', 'SET DEFAULT ROLE r TO a', 'GRANT SELECT (id) ON app.t TO a', "SET PASSWORD FOR a = 'z'", 'CREATE POLICY p ON app.t USING (id > 0)', 'ALTER TABLE app.t ENABLE ROW SECURITY', 'RENAME TABLE app.t TO app.t2', 'ALTER TABLE app.t2 RENAME app.t', 'DROP POLICY p ON app.t', 'ALTER TABLE app.t DISABLE ROW SECURITY', 'REVOKE r FROM a', 'DROP USER a', 'DROP ROLE r']) await ask(1 - l, sql).catch((e) => { throw Error(sql + ': ' + e.message); });
   console.log('ok    the statements for accounts, roles, grants and policies');
 
+  // The web page: what it reads with, and what it changes accounts with (an
+  // authenticator first, as people have to).
+  const { token } = await http(l, '/api/login', { user: 'much', password: 'pw' });
+  const query = (sql) => http(l, '/api/sql', { id: require('node:crypto').randomUUID(), db: 'nadb_system', sql }, token);
+  assert((await query('SELECT COUNT(*) FROM users')).ok);
+  for (const sql of [...DATABASE, ...TABLE]) { const r = await query(sql); assert(!r.ok && r.status < 500, `/api/sql ${sql}: ${JSON.stringify(r)}`); }
+  const otp = require('./console-otp'), now = () => Math.floor(Date.now() / 30000);
+  const setup = await http(l, '/api/factor', { password: 'pw' }, token);
+  const { recovery } = await http(l, '/api/factor', { ticket: setup.ticket, code: otp(setup.secret, now() - 1) }, token);
+  const mine = (await http(l, '/api/login', { user: 'much', password: 'pw', code: recovery[0] })).token;
+  for (const [n, sql] of ['DROP DATABASE Nadb_System', 'ALTER DATABASE nadb_system CHARACTER SET latin1'].entries()) {
+    const action = JSON.stringify({ sql });
+    const { ticket } = await http(l, '/api/access', { action }, mine);
+    const r = await http(l, '/api/access', { action, ticket, code: otp(setup.secret, now() + n) }, mine);
+    assert.deepEqual([r.status, r.error], [400, 'statement'], sql);
+  }
+  await ask(l, "DROP USER much"); await ask(l, "CREATE USER much IDENTIFIED BY 'pw'");
+  const after = JSON.stringify(await ask(l, 'SELECT * FROM nadb_system.users ORDER BY user'));
+  console.log('ok    nor by the web page: its query page and its page for accounts');
+
   const file = path.join(dir, 'b');
   cli('backup', '--to', file);
   await stopAll();
   store = 'b';
   l = await startAll(current);
   await until(() => { cli('backup', 'restore', file); return 1; });
-  assert.equal(JSON.stringify(await ask(l, 'SELECT * FROM nadb_system.users ORDER BY user')), before);
+  assert.equal(JSON.stringify(await ask(l, 'SELECT * FROM nadb_system.users ORDER BY user')), after);
   assert.equal(await code(ask(l, 'SELECT 1', 'nobody', '')), 1045);
   console.log('ok    a backup with accounts, restored');
 

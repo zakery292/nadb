@@ -13,11 +13,15 @@ scripts/backup-drill.sh                # all of this proved, in about a minute
 ## 1. What a backup is
 
 One file with the cluster data at one log index, including rows,
-index entries, table definitions, views, AUTO_INCREMENT counters, accounts and
+index entries, empty databases, database defaults, table definitions, views, AUTO_INCREMENT counters, accounts and
 grants, and the notes of dropped tables whose rows are not cleared yet. Not in
 it: older versions of rows (time travel starts anew), the log, the
 cluster's own settings (members, start options), and which tables were found
 clean (doc 10): a restored table is looked through anew.
+
+For backups with database records, use the current restore command and upgrade
+all data nodes first. A new Peacekeeper checks for support before the restore
+starts. An old version can read the tables but ignores the database records.
 
 The backup omits console authenticator secrets and recovery codes. Account
 markers remain. After restoring, root must run `nadb login reset NAME` on a node
@@ -145,9 +149,13 @@ MySQL too when it is given one.
   mysqldump's other way, is accepted by nadb and locks nothing. The SELECTs of
   a transaction that writes nothing all read one moment, and it always commits
   (doc 10).
-- **Name the databases. `--all-databases` gives an empty dump without an error:**
-  mysqldump 8.0.46 dumps nothing until it has seen a database called `mysql`,
-  and nadb has none.
+- Name the databases to export with `--databases`. With `--all-databases`,
+  mysqldump 8.0.46 dumps nothing until it sees a database called `mysql`.
+  Older nodes can therefore give an empty dump without an error. Fully
+  upgraded nodes list `mysql` and include empty databases.
+- To recreate an empty database, load its dump with the MySQL client.
+  `nadb restore` creates the database named by `--db` but reports a nonzero
+  exit status when there are no tables to verify.
 - Accounts are not in it (they are not where MySQL keeps them): make them anew.
 - A view and a trigger keep their definer: that account must exist where they are loaded.
 - A backup taken while an ALTER copies a big table holds the table as it was and

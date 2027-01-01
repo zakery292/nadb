@@ -26,22 +26,6 @@ pub fn schema(db: &str) -> Option<Denied> {
     is_system(db).then(|| Denied { code: 3552, text: format!("Access to system schema '{}' is rejected.", SYSTEM_DB) })
 }
 
-/// CREATE and ALTER DATABASE (and SCHEMA), which the port answers from their words.
-pub fn database(sql: &str) -> Option<Denied> {
-    use crate::lexer::Tok;
-    let mut words = Vec::new();
-    let _ = crate::lexer::lex(sql, 6, &mut words);
-    let word = |i: usize| match words.get(i).map(|t| &t.tok) {
-        Some(Tok::Word(w) | Tok::Quoted(w)) => w.as_str(),
-        _ => "",
-    };
-    let is = |i: usize, of: &[&str]| of.iter().any(|w| word(i).eq_ignore_ascii_case(w));
-    if !is(0, &["CREATE", "ALTER"]) || !is(1, &["DATABASE", "SCHEMA"]) {
-        return None;
-    }
-    schema(word(if is(2, &["IF"]) && is(3, &["NOT"]) { 5 } else { 2 }))
-}
-
 fn table(full: &str) -> String {
     format!("Access to system table '{}' is rejected.", full)
 }
@@ -60,7 +44,8 @@ pub fn statement(st: &Stmt, s: &Session) -> Option<Denied> {
         })
     };
     match st {
-        Stmt::DropDatabase { name, .. } => schema(name),
+        Stmt::CreateDatabase { name, .. } | Stmt::DropDatabase { name, .. } => schema(name),
+        Stmt::AlterDatabase { name, .. } => schema(name.as_deref().unwrap_or(&s.database)),
         Stmt::CreateTable(c) if c.temporary => None,
         Stmt::CreateTable(c) => named(&c.name).or_else(|| parents(&c.name, &c.foreign_keys)),
         Stmt::DropTable { temporary: true, .. } => None,
@@ -144,9 +129,16 @@ mod tests {
             assert_eq!(code(&db, &sql.replace('#', "app.other")), None, "{sql} elsewhere");
             assert_eq!(code(&db, &sql.replace('#', "`nadb_system.users`")), None, "{sql}: one name of database app");
         }
-        for (sql, want) in [("CREATE DATABASE nadb_system", true), ("create schema if not exists `NADB_SYSTEM` charset latin1", true), ("/* x */ ALTER DATABASE nadb_system CHARACTER SET latin1", true), ("CREATE DATABASE app", false), ("CREATE TABLE nadb_system (a INT)", false)] {
-            assert_eq!(super::database(sql).map(|d| d.code), want.then_some(3552), "{sql}");
+        for name in ["nadb_system", "`nadb_system`", "NADB_SYSTEM", "`Nadb_System`"] {
+            for sql in ["CREATE DATABASE #", "CREATE SCHEMA IF NOT EXISTS # CHARACTER SET latin1", "/* x */ ALTER DATABASE # CHARACTER SET latin1", "ALTER SCHEMA # ENCRYPTION = 'Y'", "DROP DATABASE #", "DROP SCHEMA IF EXISTS #"] {
+                assert_eq!(code(&db, &sql.replace('#', name)), Some(3552), "{sql} {name}");
+                assert_eq!(code(&db, &sql.replace('#', "other")), None, "{sql}");
+            }
         }
+        assert_eq!(code(&db, "ALTER DATABASE CHARACTER SET latin1"), None);
+        db.s.database = "nadb_system".into();
+        assert_eq!(code(&db, "ALTER DATABASE CHARACTER SET latin1"), Some(3552));
+        db.s.database = "app".into();
         for (sql, want) in [("DROP DATABASE nadb_system", Some(3552)), ("DROP SCHEMA IF EXISTS `Nadb_System`", Some(3552)), ("DROP DATABASE app", None), ("CREATE PROCEDURE nadb_system.p() SELECT 1", Some(3552)), ("SELECT * FROM nadb_system.users", None), ("UPDATE app.t JOIN nadb_system.users u ON u.n = t.id SET t.id = 1", None), ("DELETE t FROM app.t JOIN nadb_system.users u ON u.n = t.id", None)] {
             assert_eq!(code(&db, sql), want, "{sql}");
         }
