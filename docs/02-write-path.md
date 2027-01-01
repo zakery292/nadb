@@ -40,10 +40,12 @@ Rules:
 
 ### Handing over the lead
 
-On `nadb hand-over` or SIGTERM the Peacekeeper can drain its proposals,
-wait for the whole log to be flushed locally, on a majority and on a
-successor, then give up its lease and ask that data node to stand at
-once. The ordinary voting and confirmation rules still apply.
+On `nadb hand-over` the Peacekeeper drains its proposals and waits for
+the whole log to be flushed locally, on a majority and on a successor.
+It then gives up its lease and asks that data node to stand at once.
+SIGTERM spends no time on these checks. It can invite a successor if
+the log is already drained and flushed, otherwise it uses the ordinary
+release. The ordinary voting and confirmation rules still apply.
 See [the steps, fallback and measurements](16-read-lease.md#handing-over-the-lead).
 
 ### The first SQL statement after an election

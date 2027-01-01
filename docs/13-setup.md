@@ -269,11 +269,13 @@ The change to the 64 MiB limit on function results also means that the cluster c
 **How long writes wait.** Connections to a node that stops must reconnect.
 A client using another node can keep its connection. When all voters
 support [hand-over](16-read-lease.md#handing-over-the-lead), a Peacekeeper
-receiving SIGTERM first tries to move the lead to a data node that has
-flushed the whole log. With an older voter it still stops the old way.
-If you want to move the lead without stopping a node, use
-`nadb hand-over --config FILE`. Check `nadb status` before restarting
-anything. Open transactions and named locks do not move.
+receiving SIGTERM can invite a data node that has already flushed the
+whole log. It stops without waiting for a successor. An older voter or
+a pending write can mean an ordinary election.
+To move the lead before stopping a node, use `nadb hand-over --config FILE`.
+The command lets existing reads finish for up to five seconds while
+still taking writes. Check `nadb status` before restarting anything.
+Open transactions and named locks do not move.
 
 | Option | |
 |---|---|

@@ -77,55 +77,76 @@ the port then asks the new Peacekeeper.
 
 Run `nadb hand-over --config FILE` to move the lead without stopping
 the node. With `NADB_CLUSTER` or `--cluster SPEC` the same command works
-without a settings file. On SIGTERM the Peacekeeper tries this itself.
-The command uses the cluster client port, with its usual access rules.
+without a settings file. The command uses the cluster client port with
+its usual access rules. A node logs the request and its outcome,
+including refusals, with the client's address or the forwarding node.
+For a stop it logs the signal and whether it invited a successor.
+
 Keep the [order of upgrades](13-setup.md#4a-upgrading-nadb-upgrade).
-While a voter still runs 0.1.4 or 0.1.5, or a link has yet to prove support,
-the command refuses and a stop follows the old path.
+All voters, including the witness, must have advertised bit 58 in this
+term on their current links. A broken link clears that evidence. With
+a 0.1.4 or 0.1.5 voter the command refuses and a stop uses the ordinary
+release.
 
-1. All voters, including the witness, must have set bit 58 in a successful
-   Append answer in this term on the current link. Losing a link clears
-   that evidence. The Peacekeeper holds incoming SQL and new proposals
-   while the work already admitted finishes. The loop still handles
-   heartbeats, disk replies and read rounds. It waits for the query
-   workers and also the stream writers, which need proof through the last
-   batch of a SELECT.
-2. Even a `fast` write at the end must now be on the Peacekeeper's disk
-   and on a majority of disks before the hand-over goes ahead. This
-   changes no confirmation rule. Only other data nodes whose reported
-   flush reaches the last index are asked whether they can lead. All
-   those nodes are tied for furthest ahead.
-3. A node replies to `CanLead` only while following this sender in this
-   term, with exactly that last index verified and flushed. No node
-   recovering, fetching a snapshot, waiting out a promise from before
-   startup, or behind its voting bar can reply. A paused node cannot
-   answer the fresh probe. The first matching `Ready` wins the invitation.
-   Neither message frees a voter from its promise.
-4. The Peacekeeper becomes a follower and invalidates its published lease
-   and read rounds **before** sending `HandOver` to the voters. Each frees
-   only its promise to that sender in that term. A late heartbeat cannot
-   bind it again. As with Release, the promise from before startup stays.
-   Only the chosen node checks its eligibility again and starts a pre-vote
-   immediately. It still needs the usual majority, a vote saved on disk
-   before it asks others, and the first entry committed and applied in
-   its own term before it can use a read lease.
-5. The command reports success when the old Peacekeeper has heard the
-   chosen node lead in a higher term. The waiting requests were never
-   proposed. A MySQL port on a surviving node can send them on using the
-   new address. Nothing of uncertain outcome is retried. On a successful
-   hand-over for SIGTERM the old process spends a further 150 ms answering
-   redirects before the ordinary clean stop.
+#### On request
 
-The attempt has a 500 ms deadline. If the checks time out before release,
-the command fails and the Peacekeeper resumes work, provided it still
-leads. SIGTERM goes on with the ordinary stop. **After release it cannot
-resume its old term.** If a message is lost or the successor fails, normal
-elections take over. Check `nadb status` if the command could not confirm
-who won. Clients connected directly to a process that exits must reconnect.
-As on every change of Peacekeeper, open transactions and named locks do
-not move.
+1. While query workers or stream writers are busy, the Peacekeeper
+   keeps accepting proposals. After five seconds without a quiet moment
+   it refuses the command. A stream needs proof through its last batch.
+2. Once quiet it holds new SQL and proposals while earlier work drains.
+   This and the readiness check have 500 ms between them. The loop still
+   handles heartbeats, disk replies and read rounds. It checks again for
+   active readers. Even a `fast` write at the end must now be on the
+   Peacekeeper's disk and a majority of disks. This changes no rule for
+   confirming a write.
+3. The Peacekeeper sends `CanLead` to other data nodes whose reported
+   flush reaches its last index. Retries keep the same probe number so
+   that a reply can take longer than one heartbeat. The first matching
+   `Ready` wins. Only a follower of this sender in this term with exactly
+   this last index verified and flushed can reply. Recovery, fetching a
+   snapshot, a promise from before startup or a voting bar can prevent
+   that. A frozen node cannot reply. Neither message frees a voter.
+4. The Peacekeeper steps down and revokes published proofs, including
+   those for streams and short reads, before sending `HandOver` to the
+   voters. A voter releases only its promise to that sender in that
+   term. A late heartbeat cannot bind it again. Promises from before
+   startup stand.
+5. The command allows another 500 ms to hear the chosen node lead in a
+   higher term. The waiting requests have never been proposed. A MySQL
+   port on a surviving node can forward them to the new leader. Nothing
+   of uncertain outcome is retried.
 
-#### A local trial
+Before release a timeout lets the node resume work if it still leads.
+It claims to be leading only under a current lease. **After release it
+cannot resume its old term.** If the command could not confirm who won,
+check `nadb status`. Open transactions and named locks do not move.
+
+#### On SIGTERM
+
+The Peacekeeper gives up its lease and clears published read proofs
+immediately. It spends none of the command's time waiting for readers,
+a flush, a probe or an election. Clients on this process must reconnect.
+If the log is already drained and flushed locally and on a majority, it
+can send one data node `HandOver` in place of `Release`. That node must
+have reported the last index flushed, with an answer in the last two
+heartbeat intervals. With several possible successors the observed round
+trip must also be at most half a heartbeat, to reduce competing elections.
+Everyone else gets the ordinary release and starts the usual short
+election timer. Without a suitable target all get that release. When
+sending an invitation the node can answer votes and redirects in the
+usual 50 ms allowed for sending before the clean stop.
+
+In either case the invited node checks its eligibility on receipt.
+Only then does it start a pre-vote immediately. An idle connection to a
+restarted voter may lose the first frame. The invited candidate repeats
+missing requests after a quarter heartbeat and then once per heartbeat,
+within that campaign only. This neither adds votes nor extends the
+election timer. It still needs the usual majority, its own vote saved on
+disk before asking others, and the first entry committed and applied in
+its own term before it can use a read lease. Normal elections take over
+on failure.
+
+#### The original local trial at `11f52cca`, before the stop changed
 
 We kept 50 MySQL connections on the witness, forwarding to one of two
 data nodes. Each connection aimed for one insert followed by a read of
@@ -173,6 +194,73 @@ Another 100 seeds from 1,001 with
 `--topology 4d1w --mixed-timeouts --clock-skew 20 --doubles` passed.
 The chosen successor won the next term in 70 of 80 releases. All 1,960
 fast confirmations in released terms survived.
+
+#### Stops after the repair
+
+`node scripts/hand-over-links.js BIN PORT TOPOLOGY RTT_MS 20 MODE`
+runs the trial with TCP relays between peers and a direct client. The
+figures below are **median/maximum milliseconds** from signalling the
+Peacekeeper to a successful `default` write on another node. They include
+polling for the new leader every 5 ms and the write itself. The final
+leader returned every test value. We used development builds without
+debug information, comparing `66c401c0` with the repair at `17752da3`.
+
+D means data node and W means witness. The two modes are `stop` and
+`read`. The latter starts a two-second SELECT on the leader 50 ms before
+the signal. The driver restarts one data follower before the first stop,
+then restarts each outgoing leader before the next stop. It waits for
+agreement on the leader and for all logs to be flushed. With more than
+two data nodes the leader may choose another follower.
+
+| Nodes | RTT ms | Main | Repair | Main with SELECT | Repair with SELECT |
+|---|---:|---:|---:|---:|---:|
+| 2D1W | 1 | 914/1156 | 14/31 | 931/1156 | 16/30 |
+| 2D1W | 20 | 1007/1280 | 96/1057 | 1092/1253 | 96/262 |
+| 2D1W | 65 | 1220/1519 | 1266/1403 | 1195/1440 | 369/379 |
+| 2D1W | 120 | 1391/1665 | 1374/1717 | 1377/1530 | 1527/2001 |
+| 3D | 1 | 449/569 | 16/526 | 429/630 | 33/534 |
+| 3D | 20 | 481/956 | 528/687 | 460/1000 | 460/646 |
+| 3D | 65 | 697/1846 | 684/1570 | 675/1305 | 669/1789 |
+| 3D | 120 | 680/2017 | 526/1429 | 922/2804 | 815/1626 |
+| 4D1W | 1 | 59/530 | 46/463 | 209/520 | 42/443 |
+| 4D1W | 20 | 127/543 | 137/514 | 133/508 | 110/544 |
+| 4D1W | 65 | 326/776 | 333/386 | 328/766 | 317/353 |
+| 4D1W | 120 | 505/1077 | 532/1058 | 517/1685 | 519/995 |
+
+On five nodes at 1 ms the invitation went to the most recently
+restarted node seven times across the two modes. Six of those stops took
+22–43 ms, one took 424 ms. Removing the probe and reader waits puts
+no extra deadline on shutdown. It cannot bound the election. Even the
+ordinary release can be slower in another run. For example, in the
+2D1W 120 ms trial with a SELECT, 19 of 20 stops used ordinary release,
+including the 2,001 ms stop.
+
+In `command` mode all eight attempts at each of 65 and 120 ms RTT on
+2D1W succeeded. Median/maximum times through the first confirmed write
+were 365/404 and 667/668 ms. Run `drain` and `freeze` on 2D1W at 1 ms
+for the long reader, a write while it runs, refusal logs and the answer
+when a frozen node resumes after another node has won.
+
+#### Overlapping crashes
+
+With `--hand-overs` in single-fault mode, seeds 1–500 on each of 2D1W,
+3D and 4D1W passed. Of 1,996 releases, the target won the next term
+1,967 times. No `default` or `instant` confirmation was lost.
+
+The simulator reports a failure for `--seed 20563 --mode chaos
+--topology 2d1w --clock-skew 20 --short-restarts --hand-overs`.
+Five of 2,355 `default` writes were lost and all 760 `instant` writes
+survived. The same happened before this repair. For request 6463 the
+witness went down at 6.424 s. The data follower reported receipt through
+index 630, flushed through 616, at 6.843 s. It crashed at 6.845 s.
+The leader got the reply and confirmed 630 at 6.867 s. The leader was
+then cut off and the two restarted nodes elected a leader without 630.
+This is the [two-failure limit of default](known-faults.md).
+
+The first hand-over release was at 9.698 s. With `--fault-ms 9400` there
+were no releases and the same five losses. Removing `--hand-overs`
+changes random draws and thus the failures. That run lost 0 of 2,107
+`default` writes on 0.1.4, main and both versions of the hand-over code.
 
 ## 16.3 The lease (the Peacekeeper)
 
