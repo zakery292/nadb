@@ -10646,6 +10646,7 @@ fn answers(show: &Show) -> Option<&'static str> {
         Show::Databases => "SCHEMATA",
         Show::Tables { .. } => "TABLES",
         Show::Triggers { .. } => "TRIGGERS",
+        Show::Procedures { .. } => "PROCEDURE STATUS",
         Show::Columns { .. } => "COLUMNS",
         Show::Index(_) => "SHOW_STATISTICS",
         Show::Variables { global: true, .. } => "global_variables",
@@ -10748,6 +10749,9 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
             simple(&["Table", "Create Table"], vec![vec![text(tr.name.clone()), text(sql)]])
         }
         Show::Triggers { db, like } => simple(crate::triggers::COLUMNS, crate::triggers::show(db.as_deref().unwrap_or(&s.database), like, cat, s)),
+        Show::Procedures { like } => simple(crate::procs::COLUMNS, crate::procs::show(like, cat, s)),
+        Show::CreateProcedure(n) => simple(crate::procs::CREATE_COLUMNS, vec![crate::procs::show_create(n, cat, s)?]),
+        Show::ProcedureCode(n) => simple(crate::procs::CODE_COLUMNS, vec![crate::procs::show_code(n, cat, s)?]),
         Show::CreateTrigger(n) => simple(crate::triggers::CREATE_COLUMNS, vec![crate::triggers::show_create(n, cat, s)?]),
         Show::Index(tr) => {
             let t = table_of(tr)?;

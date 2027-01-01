@@ -37,7 +37,7 @@ impl Delivery {
             let mut t = computed_long(col_type(Some(kind), &[]), table);
             t.flags = col.get("flags").ok_or(BAD)?.u64() as u16 | t.flags & UNSIGNED_FLAG;
             p.clear();
-            column_def(&mut p, if table.is_empty() { "" } else { &c.db }, table, name, &t);
+            column_def(&mut p, if table.is_empty() { "" } else { &c.db }, table, &nadb_sql::parser::procedure::as_written(name), &t);
             c.io.queue(&p);
             self.types.push(t);
         }
@@ -91,6 +91,8 @@ impl Delivery {
                 let error = std::str::from_utf8(&f.bytes).map_err(|_| BAD)?;
                 if crate::field(error, "ok") != Some("false") { return Err(BAD); }
                 c.lost_tx(error);
+                // (Its columns are sent: this error ends the CALL.)
+                if !self.types.is_empty() { c.call.cut(); }
                 c.answer(error, self.binary, self.more, false);
                 return Ok(Some(false));
             }
@@ -196,6 +198,7 @@ impl Conn {
             Ok(ok) => ok,
             Err(e) => {
                 self.closing |= e == STALL || e == BAD;
+                if !d.types.is_empty() { self.call.cut(); }
                 if !self.closing {
                     let (code, state) = if e == DISK { (1021, "HY000") } else { error_code("statement", e) };
                     self.err(code, state, e);

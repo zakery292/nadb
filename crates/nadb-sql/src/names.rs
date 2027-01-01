@@ -103,7 +103,7 @@ pub(crate) fn show_collation() -> Vec<Vec<Value>> {
 pub(crate) fn nothing_of(what: &str) -> Option<&'static [&'static str]> {
     Some(match what {
         "EVENTS" => &["Db", "Name", "Definer", "Time zone", "Type", "Execute at", "Interval value", "Interval field", "Starts", "Ends", "Status", "Originator", "character_set_client", "collation_connection", "Database Collation"],
-        "FUNCTION" | "PROCEDURE" => &["Db", "Name", "Type", "Definer", "Modified", "Created", "Security_type", "Comment", "character_set_client", "collation_connection", "Database Collation"],
+        "FUNCTION" => &["Db", "Name", "Type", "Definer", "Modified", "Created", "Security_type", "Comment", "character_set_client", "collation_connection", "Database Collation"],
         "OPEN" => &["Database", "Table", "In_use", "Name_locked"],
         "PROFILES" => &["Query_ID", "Duration", "Query"],
         // (Its counters are not MySQL's.)

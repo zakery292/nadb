@@ -139,10 +139,11 @@ impl Plan<'_> {
     }
 
     /// Those of `privs` to answer for. Who could give ALL before there was
-    /// TRIGGER still can: without it, if they do not have it.
+    /// TRIGGER, and EXECUTE and the like, still can: without what of them
+    /// they do not have.
     fn own(&self, all: bool, privs: &[String], db: &str, tbl: Option<&str>) -> Vec<String> {
-        let without = all && !self.me.allows(acl::TRIGGER, db, tbl);
-        privs.iter().filter(|p| !(without && *p == acl::TRIGGER)).cloned().collect()
+        let later = |p: &str| p == acl::TRIGGER || acl::ROUTINE.contains(&p);
+        privs.iter().filter(|p| !(all && later(p) && !self.me.allows(p, db, tbl))).cloned().collect()
     }
 
     fn put_grant(w: &Who, db: &str, tbl: &str, privs: &[String]) -> String {

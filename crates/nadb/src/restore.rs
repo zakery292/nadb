@@ -179,6 +179,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
     // A verify writes nothing to the cluster, so it keeps no import record.
     let journal = if verify_only { None } else { Journal::start(&members, file, db) };
     let mut triggers = crate::dumptrig::Triggers::default();
+    let mut procedures = crate::dumpproc::Procedures::default();
     // What the dump has and nadb has not (routines, events): kind, names.
     let mut left_out: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut databases = std::collections::BTreeSet::new();
@@ -239,7 +240,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
             }
             if let Some((kind, name)) = left(&shape) {
                 stats.statements += 1;
-                if kind == "trigger" {
+                if kind == "trigger" || kind == "procedure" {
                     let read = match bad {
                         Some(e) => Err(e),
                         None => one(&text),
@@ -249,7 +250,11 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
                         stopped = Some((line, why.clone(), seen()));
                         break;
                     }
-                    triggers.keep(line, name, text, read, &reading);
+                    if kind == "trigger" {
+                        triggers.keep(line, name, text, read, &reading);
+                    } else {
+                        procedures.keep(line, text, name, read, &reading);
+                    }
                     continue;
                 }
                 left_out.entry(kind).or_default().push(name);
@@ -346,7 +351,11 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
             Stmt::Insert(i) if i.select.is_some() => Stmt::Other("INSERT ... SELECT".into()),
             Stmt::CreateTable(c) if c.select.is_some() || c.like.is_some() || c.temporary => Stmt::Other("CREATE TABLE ... SELECT, LIKE or TEMPORARY".into()),
             Stmt::DropTable { temporary: true, .. } => Stmt::Other("DROP TEMPORARY TABLE".into()),
-            Stmt::CreateTrigger(_) => Stmt::Other("CREATE".into()), // (kept above)
+            Stmt::CreateTrigger(_) | Stmt::CreateProcedure(_) => Stmt::Other("CREATE".into()), // (kept above)
+            Stmt::DropProcedure { name, .. } => {
+                procedures.drop(&name, line);
+                Stmt::Other("DROP".into())
+            }
             Stmt::DropTrigger { name, .. } => {
                 triggers.drop(&name, line);
                 Stmt::Other("DROP".into())
@@ -387,7 +396,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
                 }
                 continue;
             }
-            Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. } | Stmt::Sweep | Stmt::AlterStep | Stmt::Rules(_) | Stmt::Load(_) | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::EndTemporary { .. } => unreachable!("mapped to Other above"),
+            Stmt::CreateProcedure(_) | Stmt::DropProcedure { .. } | Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. } | Stmt::Sweep | Stmt::AlterStep | Stmt::Rules(_) | Stmt::Load(_) | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::EndTemporary { .. } => unreachable!("mapped to Other above"),
             // (No rows of its own: created, or told as an error.)
             Stmt::CreateView(v) => {
                 // (mysqldump makes a stand-in first: the last one counts.)
@@ -516,6 +525,9 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
     let (triggers_wrong, to_know, right) = triggers.finish(&mut conn, db, verify_only, |t| tally.get(t).is_some_and(|t| t.blocked.is_some()));
     stats.remarks.extend(to_know);
     stats.triggers = right;
+    let (procedures_wrong, to_know, right) = procedures.finish(&mut conn, db, verify_only);
+    stats.remarks.extend(to_know);
+    stats.procedures = right;
     stats.sent = sent;
     stats.load_s = secs;
     let views_wrong: Vec<String> = stats.views.values().filter_map(|v| view_differs(&mut conn, db, v)).collect();
@@ -579,6 +591,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
     other_errors.extend(views_wrong);
     // (First, as the routines: they are what an application misses.)
     other_errors.splice(0..0, triggers_wrong);
+    other_errors.splice(0..0, procedures_wrong);
     let (at_parity, json) = report(&members, db, &tally, &skipped, &other_errors, verify_only, &stats);
     if let Some(j) = journal {
         j.finish(if at_parity { "done" } else { "failed" }, &json);
@@ -1319,6 +1332,9 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
     if !stats.views.is_empty() {
         println!("  {:>5} views              → read-only, with the columns they were created with", stats.views.len());
     }
+    if stats.procedures > 0 {
+        println!("  {:>5} procedures         → as in the dump", stats.procedures);
+    }
     if stats.triggers > 0 {
         println!("  {:>5} triggers           → as in the dump, and run on every write from now on", stats.triggers);
     }
@@ -1416,6 +1432,7 @@ struct RunStats {
     /// Views the dump defines.
     views: BTreeMap<String, nadb_sql::ast::CreateView>,
     triggers: usize,
+    procedures: usize,
     t0: Option<Instant>,
     /// Every statement read from the dump (applied, skipped or not).
     statements: u64,

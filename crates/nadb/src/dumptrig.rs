@@ -10,7 +10,7 @@ use nadb_sql::parser::trigger::{CreateTrigger, Event};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How CREATE TRIGGER warns (1449).
-const NO_DEFINER: &str = "The user specified as a definer";
+pub(crate) const NO_DEFINER: &str = "The user specified as a definer";
 
 struct Kept {
     line: u64,
@@ -130,7 +130,7 @@ impl Triggers {
     }
 }
 
-fn name(n: &str) -> String {
+pub(crate) fn name(n: &str) -> String {
     format!("`{}`", plain(n).replace('`', "``"))
 }
 
@@ -138,7 +138,7 @@ fn text(t: &str) -> String {
     format!("'{}'", t.replace('\\', "\\\\").replace('\'', "''"))
 }
 
-fn cells(ans: &str) -> Vec<Vec<String>> {
+pub(crate) fn cells(ans: &str) -> Vec<Vec<String>> {
     let Some(J::Arr(rows)) = crate::mysql::parse_json(ans).and_then(|j| j.get("rows").cloned()) else { return Vec::new() };
     let cell = |v: &J| match v {
         J::Num(n) => n.to_string(),

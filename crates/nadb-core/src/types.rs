@@ -141,10 +141,14 @@ pub const FEATURE_TRIGGERS: u64 = 1 << 50;
 pub const FEATURE_FULLTEXT: u64 = 1 << 51;
 /// Verifies a second factor on the HTTP port, including on witnesses.
 pub const FEATURE_WEB_LOGIN: u64 = 1 << 52;
+/// It keeps the procedures of the catalog, and runs what a CALL of another
+/// node sends with the rights of their definers (docs/20-procedures.md).
+/// (Bit 53 stands for what no node knows in tests/lease.rs.)
+pub const FEATURE_PROCEDURES: u64 = 1 << 54;
 pub const PROMISE_BITS: u64 = (1 << 48) - 1;
 
 pub fn mark(promise: Micros) -> u64 {
-    MARK | FEATURE_LEASE | FEATURE_TRIGGERS | FEATURE_FULLTEXT | FEATURE_WEB_LOGIN | promise.min(PROMISE_BITS)
+    MARK | FEATURE_LEASE | FEATURE_TRIGGERS | FEATURE_FULLTEXT | FEATURE_WEB_LOGIN | FEATURE_PROCEDURES | promise.min(PROMISE_BITS)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -617,6 +617,18 @@ impl<'c> Check<'c> {
                 }
                 Ok(())
             }
+            Stmt::CreateProcedure(c) => {
+                let (db, name) = c.place(&Session { database: self.db.into(), ..Session::default() });
+                self.routine("CREATE ROUTINE", &db, &format!("{}.{}", db, name), false)?;
+                if c.definer.as_ref().and_then(|d| d.as_ref()).is_some_and(|d| *d != format!("{}@{}", self.a.who.0, self.a.who.1)) && !self.a.allows("CREATE USER", "*", None) {
+                    return Err(global("CREATE USER"));
+                }
+                Ok(())
+            }
+            Stmt::DropProcedure { name, .. } => {
+                let (db, n) = self.split(name);
+                self.routine("ALTER ROUTINE", db, &format!("{}.{}", db, n), true)
+            }
             // (One that is not there is told when it runs, as MySQL.)
             Stmt::DropTrigger { name, .. } => match self.trigger(name) {
                 Some(t) => self.need_there("TRIGGER", t).and_then(|()| self.whole_table("TRIGGER", t)),
@@ -654,6 +666,17 @@ impl<'c> Check<'c> {
             Stmt::Show(sh) => self.show(sh),
             _ => Ok(()),
         }
+    }
+
+    /// May it make (`there` false), run or drop this procedure?
+    fn routine(&self, what: &str, db: &str, full: &str, there: bool) -> R {
+        if self.a.allows(what, db, None) || there && crate::procs::may(self.a, what, full, self.cat) {
+            return Ok(());
+        }
+        if !there {
+            return Err(self.on_db(db));
+        }
+        Err(Denied { code: 1370, text: format!("{} command denied to user '{}'@'{}' for routine '{}'", what.to_ascii_lowercase(), self.a.who.0, self.a.who.1, full) })
     }
 
     /// The table of the trigger of that name.
@@ -821,6 +844,10 @@ impl<'c> Check<'c> {
                     }
                 }
                 Ok(())
+            }
+            Show::ProcedureCode(n) => {
+                let (db, name) = self.split(n);
+                self.routine("EXECUTE", db, &format!("{}.{}", db, name), true)
             }
             Show::CreateTrigger(n) => match self.trigger(n) {
                 Some((db, t)) if !self.a.allows("TRIGGER", db, Some(t)) => Err(global("TRIGGER")),

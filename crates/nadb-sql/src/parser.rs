@@ -8,6 +8,8 @@ use crate::lexer::{tokenize, Tok, Token};
 
 #[path = "rows.rs"]
 pub(crate) mod rows;
+#[path = "procedure.rs"]
+pub mod procedure;
 #[path = "trigger.rs"]
 pub mod trigger;
 
@@ -1403,6 +1405,21 @@ impl<'a> Parser<'a> {
             self.bump();
             return Ok(Show::CreateTrigger(self.table_name()?));
         }
+        if self.is_kw("CREATE") && self.is_kw_at(1, "PROCEDURE") {
+            self.bump();
+            self.bump();
+            return Ok(Show::CreateProcedure(self.table_name()?));
+        }
+        if self.is_kw("PROCEDURE") && self.is_kw_at(1, "STATUS") {
+            self.bump();
+            self.bump();
+            return Ok(Show::Procedures { like: like(self)? });
+        }
+        if self.is_kw("PROCEDURE") && self.is_kw_at(1, "CODE") {
+            self.bump();
+            self.bump();
+            return Ok(Show::ProcedureCode(self.table_name()?));
+        }
         if self.is_kw("CREATE") && self.is_kw_at(1, "TABLE") {
             self.bump();
             self.bump();
@@ -1466,7 +1483,14 @@ impl<'a> Parser<'a> {
             }
             let _ = self.eat_kw("RESTRICT") || self.eat_kw("CASCADE");
             Stmt::DropTable { names, if_exists, temporary }
-        } else if self.trigger_next() {
+        } else if self.trigger_next() == Some(trigger::Head::Procedure) {
+            let c = self.create_procedure()?;
+            (self.rows, self.three, self.told_db) = (0, false, false);
+            if !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
+                return self.err("expected the end of the statement");
+            }
+            Stmt::CreateProcedure(Box::new(c))
+        } else if self.trigger_next().is_some() {
             let t = self.create_trigger()?;
             (self.rows, self.three, self.told_db) = (0, false, false);
             if !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
@@ -1483,6 +1507,14 @@ impl<'a> Parser<'a> {
                 self.expect_kw("EXISTS")?;
             }
             Stmt::DropTrigger { name: self.table_name()?, if_exists }
+        } else if self.is_kw("DROP") && self.is_kw_at(1, "PROCEDURE") {
+            self.bump();
+            self.bump();
+            let if_exists = self.eat_kw("IF");
+            if if_exists {
+                self.expect_kw("EXISTS")?;
+            }
+            Stmt::DropProcedure { name: self.table_name()?, if_exists }
         } else if self.is_kw("DROP") && self.is_kw_at(1, "VIEW") {
             self.bump();
             self.bump();

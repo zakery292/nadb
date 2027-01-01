@@ -36,7 +36,7 @@ pub const CREATE_OPTIONS: &str = "CREATE TABLE IF NOT EXISTS account_options (us
 pub use nadb_sql::acl::LOCKED;
 pub const NOW_CLOSED: &str = "Access denied: accounts were created after this connection logged in without one; log in again";
 
-pub use nadb_sql::acl::{COLUMN_PRIVS, CREATE_TEMPORARY, PRIVS, SYSTEM_DB};
+pub use nadb_sql::acl::{COLUMN_PRIVS, CREATE_TEMPORARY, PRIVS, ROUTINE, SYSTEM_DB};
 
 /// SHA-1 (FIPS 180-4). MySQL's native password scheme is built on it.
 pub fn sha1(data: &[u8]) -> [u8; 20] {
@@ -730,10 +730,10 @@ pub fn parse_grant(sql: &str) -> Option<Result<UserStmt, String>> {
         privs.retain(|x| x != "CREATE USER");
     }
     if tbl != "*" {
-        if named.contains(&CREATE_TEMPORARY) {
+        if named.contains(&CREATE_TEMPORARY) || ROUTINE.iter().any(|x| named.contains(x)) {
             return Some(Err("Illegal GRANT/REVOKE command; please consult the manual to see which privileges can be used".into()));
         }
-        privs.retain(|x| x != CREATE_TEMPORARY);
+        privs.retain(|x| x != CREATE_TEMPORARY && !ROUTINE.contains(&x.as_str()));
     }
     if privs.iter().any(|x| x == "CREATE USER") && !(db.as_deref() == Some("*") && tbl == "*") {
         return Some(Err("Illegal GRANT/REVOKE command: CREATE USER is a global privilege (ON *.*)".into()));
@@ -855,7 +855,13 @@ mod tests {
         for sql in ["GRANT DELETE (c) ON t TO a", "GRANT ALL (c) ON t TO a", "GRANT SELECT () ON t TO a", "GRANT SELECT (c ON t TO a", "GRANT SELECT (c) ON d.* TO a", "GRANT SELECT (c) ON *.* TO a"] {
             assert!(matches!(parse_grant(sql), Some(Err(_))), "{}", sql);
         }
-        assert!(matches!(parse_grant("GRANT EXECUTE ON *.* TO a"), Some(Err(_))));
+        // (EVENT is not there yet; those of procedures are never of a table.)
+        for sql in ["GRANT EVENT ON *.* TO a", "GRANT EXECUTE ON d.t TO a", "GRANT CREATE ROUTINE ON d.t TO a", "GRANT EXECUTE ON PROCEDURE d.p TO a"] {
+            assert!(matches!(parse_grant(sql), Some(Err(_))), "{}", sql);
+        }
+        for (sql, what) in [("GRANT EXECUTE ON *.* TO a", "EXECUTE"), ("GRANT CREATE ROUTINE ON d.* TO a", "CREATE ROUTINE"), ("REVOKE ALTER ROUTINE ON d.* FROM a", "ALTER ROUTINE")] {
+            assert!(matches!(parse_grant(sql), Some(Ok(UserStmt::Grant { privs, .. } | UserStmt::Revoke { privs, .. })) if privs == [what]), "{}", sql);
+        }
         assert!(matches!(parse_grant("REVOKE ALL PRIVILEGES, GRANT OPTION FROM a"), Some(Ok(UserStmt::Revoke { .. }))));
         for sql in ["REVOKE SELECT, GRANT OPTION FROM a", "REVOKE USAGE, GRANT OPTION FROM a", "REVOKE GRANT OPTION FROM a", "REVOKE ALL FROM a", "REVOKE ALL PRIVILEGES FROM a", "GRANT USAGE (c) ON t TO a"] {
             assert!(matches!(parse_grant(sql), Some(Err(_))), "{}", sql);

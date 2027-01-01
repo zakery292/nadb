@@ -31,6 +31,8 @@ use crate::tls::{self, Stream};
 #[path = "typed.rs"]
 pub(crate) mod typed;
 mod rows;
+#[path = "call.rs"]
+mod call;
 use crate::SqlConn;
 
 // ---------- a small JSON reader (answers come from our own server) ----------
@@ -1099,6 +1101,12 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     if d.contains("identifier name '") && d.contains("is too long") {
         return (1059, "42000");
     }
+    if d.starts_with("procedure ") && d.ends_with(" does not exist") {
+        return (1305, "42000");
+    }
+    if d.starts_with("procedure ") && d.ends_with(" already exists") {
+        return (1304, "42000");
+    }
     // Row policies (their texts hold names, which could look like others).
     if d.starts_with("new row violates row policy") || d.starts_with("a row with this key is there, and a row policy") {
         return (1369, "44000");
@@ -1165,6 +1173,23 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("bad sqlstate: '", 1407, "42000"),
         ("duplicate condition information item '", 1641, "42000"),
         ("is not allowed in stored procedures", 1314, "0A000"),
+        ("from within another stored routine", 1303, "2F003"),
+        ("return is only allowed in a function", 1313, "42000"),
+        ("with no matching label: ", 1308, "42000"),
+        ("redefining label ", 1309, "42000"),
+        ("end-label ", 1310, "42000"),
+        ("undefined cursor: ", 1324, "42000"),
+        ("undefined condition: ", 1319, "42000"),
+        ("duplicate parameter: ", 1330, "42000"),
+        ("duplicate condition: ", 1332, "42000"),
+        ("duplicate cursor: ", 1333, "42000"),
+        ("variable or condition declaration after cursor or handler declaration", 1337, "42000"),
+        ("cursor declaration after handler declaration", 1338, "42000"),
+        ("duplicate handler declared in the same block", 1413, "42000"),
+        ("incorrect condition value: '", 3020, "HY000"),
+        ("signal/resignal can only use a condition defined with sqlstate", 1646, "HY000"),
+        ("in a procedure yet", 1235, "42000"),
+        ("no procedure can be made now", 1235, "42000"),
         ("' is not view", 1347, "HY000"),
         ("select contains a variable or parameter", 1351, "HY000"),
         ("select refers to a temporary table '", 1352, "HY000"),
@@ -1396,7 +1421,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
 /// The SQLSTATE of an error of accounts and rights.
 fn state_of(code: u16) -> &'static str {
     match code {
-        1044 | 1064 | 1141 | 1142 | 1143 | 1144 | 1147 | 1227 | 1231 | 1235 | 1410 => "42000",
+        1044 | 1064 | 1305 | 1318 | 1370 | 1141 | 1142 | 1143 | 1144 | 1147 | 1227 | 1231 | 1235 | 1410 => "42000",
         1045 => "28000",
         1046 => "3D000",
         1054 => "42S22",
@@ -1411,7 +1436,15 @@ fn said_by_words(sql: &str) -> Warned {
         return Warned::default();
     }
     match nadb_sql::lexer::tokenize(sql) {
-        Ok(t) => nadb_sql::deprecated::notes(&t),
+        Ok(t) => {
+            let mut w = nadb_sql::deprecated::notes(&t);
+            // (MySQL says that of VALUES() when a body runs.)
+            if nadb_sql::parser::trigger::begins(sql) {
+                w.list.retain(|x| !x.text.starts_with("'VALUES function'"));
+                w.n = w.list.len() as u64;
+            }
+            w
+        }
         Err(_) => Warned::default(),
     }
 }
@@ -1544,6 +1577,8 @@ struct Conn {
     token_here: Option<Token>,
     token_tx: Option<(u64, Token)>,
     token: Option<Token>,
+    /// The CALL that runs.
+    call: call::State,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -1800,6 +1835,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     token_here: None,
                     token_tx: None,
                     token: None,
+                    call: Default::default(),
                 };
                 let place = c.handshake(&gate, pass);
                 if place.is_ok() {
@@ -1830,7 +1866,7 @@ impl Conn {
     }
 
     fn status(&self) -> u16 {
-        (if self.autocommit { ST_AUTOCOMMIT } else { 0 }) | if self.in_tx { ST_IN_TRANS } else { 0 }
+        (if self.autocommit { ST_AUTOCOMMIT } else { 0 }) | if self.in_tx { ST_IN_TRANS } else { 0 } | self.call_status()
     }
 
     /// Count the user variables' memory: a connection keeps them.
@@ -2343,6 +2379,7 @@ impl Conn {
         let mut s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), host: self.host.clone(), from: self.from.clone(), roles: Some(self.roles.clone()), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit, ..Default::default() };
         self.set.fill(&mut s);
         s.warnings = self.warned_before;
+        self.call.fill(&mut s);
         s.tls = self.tls().map(Arc::new);
         if s.offset == nadb_sql::tz::NAMED {
             s.offset = 0;
@@ -2383,6 +2420,10 @@ impl Conn {
 
     fn ok(&mut self, affected: u64, insert_id: u64, more: bool, info: &str) {
         self.row_count = affected as i64;
+        // (A CALL has one OK, at its end.)
+        if self.call.runs() {
+            return;
+        }
         let mut p = vec![0u8];
         lenenc(&mut p, affected);
         lenenc(&mut p, insert_id);
@@ -2439,6 +2480,9 @@ impl Conn {
         self.refused = code;
         let mine = (code == 1146).then(|| msg.strip_prefix("table ")?.strip_suffix(" does not exist")).flatten().map(|t| format!("Table '{}' doesn't exist", t));
         let msg = mine.as_deref().unwrap_or(msg);
+        if self.call.runs() {
+            return self.call.caught(code, state, msg);
+        }
         self.warned.add(Level::Error, code, msg);
         crate::metrics::failed(code);
         let mut p = vec![0xff];
@@ -2509,6 +2553,7 @@ impl Conn {
         }
         self.found_rows = caps(&r)? & 0x2 != 0;
         self.several = caps(&r)? & 0x0001_0000 != 0;
+        self.call.client(caps(&r)?);
         // (Not at the gate from here on: with no Peacekeeper the accounts
         // take a while to read, and a whole pool of honest clients waits.)
         let mut place = self.place()?;
@@ -2653,7 +2698,7 @@ impl Conn {
             return UNNAMED.into();
         }
         let hex = |s: &str| crate::server::hex(s.as_bytes());
-        format!(" as:{}@{} ip:{} born:{} roles:{}{}", hex(&self.user), hex(&self.host), self.ip, hex(&self.born), hex(&self.roles), self.token_now().map(|t| format!(" token:{}", t.text())).unwrap_or_default())
+        format!(" as:{}@{} ip:{} born:{} roles:{}{}", hex(&self.user), hex(&self.host), self.ip, hex(&self.born), hex(&self.roles), self.token_now().map(|t| format!(" token:{}", t.text())).unwrap_or_default()) + &self.call.acts()
     }
 
     /// The token that counts now: the statement's, else the open
@@ -2731,6 +2776,10 @@ impl Conn {
     fn run_checked(&mut self, db: &str, sql: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
         let silent = self.sql.who.is_empty();
         if silent && self.tells && !sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) {
+            self.sql.who = self.of_me(false);
+        }
+        // (The Peacekeeper says who it is then: the definer.)
+        if silent && self.sql.who.is_empty() && self.call.acting() {
             self.sql.who = self.of_me(false);
         }
         let mut ans = self.run_as_asked(db, sql, given);
@@ -3053,6 +3102,7 @@ impl Conn {
                                             let sql = bind(st.of.text(), &st.at, &st.places, &l, &st.typed.titles);
                                             let of = st.of.clone();
                                             self.refused = 0;
+                                            self.call.sends(of.text());
                                             self.as_prepared(of, |c| c.query(&sql, Some(())));
                                             let (again, undo) = self.ran_with();
                                             if let (Some(unknown), Some(st)) = (undo, self.stmts.get_mut(&id)) {
@@ -3412,7 +3462,11 @@ impl Conn {
                 return false;
             }
         };
-        self.process.runs(command, &self.db, &sql);
+        if self.call.runs() {
+            self.process.runs(command, &self.db, &nadb_sql::parser::procedure::as_written(&sql));
+        } else {
+            self.process.runs(command, &self.db, &sql);
+        }
         if token.is_some() && self.open_login {
             self.err(1227, "42000", NO_ACCOUNT);
             return false;
@@ -3500,6 +3554,13 @@ impl Conn {
                 }
             }
         }
+        if first == "CALL" {
+            return self.call(sql, binary, more);
+        }
+        if first == "SHOW" && self.call.hides(sql) {
+            self.err(1289, "HY000", "The 'SHOW PROCEDURE|FUNCTION CODE' feature is disabled; you need MySQL built with '--with-debug' to have it working");
+            return false;
+        }
         if first == "KILL" {
             return match self.kill(sql) {
                 Ok(()) => {
@@ -3512,7 +3573,9 @@ impl Conn {
                 }
             };
         }
-        if acct.is_none() {
+        // (A body keeps its @variables: they are what they are when it runs.)
+        let body = first == "CREATE" && nadb_sql::parser::trigger::begins(sql);
+        if acct.is_none() && !body {
             match crate::uservars::plan(sql) {
                 None => {}
                 Some(Err(())) => {
@@ -3539,7 +3602,7 @@ impl Conn {
                 }
             }
         }
-        let with_vars = if acct.is_some() { None } else { put_named(sql, &self.vars, true) };
+        let with_vars = if acct.is_some() || body { None } else { put_named(sql, &self.vars, true) };
         let sql = with_vars.as_deref().unwrap_or(sql);
         if self.sql.lost_locks() {
             self.err(1053, "08S01", crate::LOCKS_LOST);
@@ -3848,7 +3911,7 @@ impl Conn {
                     return true;
                 }
                 let verb = crate::check::shape(&crate::check::words(sql.as_bytes())).verb;
-                if w == "DROP" && matches!(verb.as_str(), "DROP TRIGGER" | "DROP PROCEDURE" | "DROP FUNCTION" | "DROP EVENT") && contains_ci(sql, "IF EXISTS") {
+                if w == "DROP" && matches!(verb.as_str(), "DROP TRIGGER" | "DROP FUNCTION" | "DROP EVENT") && contains_ci(sql, "IF EXISTS") {
                     // There are none (mysqldump writes it before each CREATE).
                     self.ok(0, 0, more, "");
                     return true;
@@ -3900,7 +3963,7 @@ impl Conn {
         let given = if same && matches!(parsed, Ok(Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)))) { std::mem::replace(&mut parsed, Ok(None)).ok().flatten() } else { None };
         // (Not one whose named locks were taken: it would take them again.)
         self.sql.typed_at = self.typed_at.take().filter(|_| !contains_ci(sql, "_LOCK"));
-        self.sql.stream = self.assigns.is_none() && self.into.is_none() && matches!(&given, Some(Stmt::Select(_)));
+        self.sql.stream = self.assigns.is_none() && self.into.is_none() && self.call.streams(binary) && matches!(&given, Some(Stmt::Select(_)));
         if self.sql.stream {
             if let Some(ms) = self.sql.due {
                 self.sql.due = Some(ms.saturating_sub(began.elapsed().as_millis() as u64));
@@ -4171,6 +4234,19 @@ impl Conn {
             self.ok(rows.len() as u64, 0, more, "");
             return true;
         }
+        if self.call.grabs() {
+            let kind = |c: &J| c.get("type").and_then(|t| t.str()).unwrap_or_default().to_string();
+            let kept = rows.iter().map(|r| r.iter().zip(cols).map(|(v, c)| self.kept(literal(Some(v), &kind(c)), Some(c))).collect()).collect();
+            if let Err(e) = self.call.grabbed(cols.len(), kept) {
+                self.err(1038, "HY001", &e);
+                return false;
+            }
+            return true;
+        }
+        if let Err((code, state, msg)) = self.call.may_answer(binary) {
+            self.err(code, state, &msg);
+            return false;
+        }
         let types: Vec<ColType> = cols
             .iter()
             .enumerate()
@@ -4194,10 +4270,10 @@ impl Conn {
         self.io.put(&p);
         for (c, t) in cols.iter().zip(&types) {
             let mut d = Vec::new();
-            let name = c.get("name").and_then(|v| v.str()).unwrap_or("");
+            let name = nadb_sql::parser::procedure::as_written(c.get("name").and_then(|v| v.str()).unwrap_or(""));
             let table = c.get("table").and_then(|v| v.str()).unwrap_or("");
             let db = if table.is_empty() { "" } else { &self.db };
-            column_def(&mut d, db, table, name, t);
+            column_def(&mut d, db, table, &name, t);
             self.io.put(&d);
         }
         self.eof(false);
@@ -4642,8 +4718,12 @@ fn put_named(sql: &str, vars: &HashMap<String, String>, titles: bool) -> Option<
                 let last = toks.get(i + 1).is_none_or(|t| matches!(t.tok, Tok::End | Tok::Sym("," | ";")) || word(&t.tok, "FROM"));
                 // (Not a LIMIT: MySQL takes no variable there.)
                 let comparison = |t: &nadb_sql::lexer::Token| matches!(t.tok, Tok::Sym("=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" | "<=>"));
+                let own = w.starts_with(nadb_sql::parser::procedure::VAR);
                 let value = match place(&toks, i) {
                     Place::Item => "NULL".into(),
+                    // (A procedure's has a type, and may be a LIMIT.)
+                    Place::Limit if own => v.trim_matches(['(', ')']).to_string(),
+                    _ if own && !v.starts_with("0x") && (coll.is_none() || coll != Some("binary") && !v.starts_with('\'') && v != "NULL") => v.to_string(),
                     // (Its own collation: not that of a constant.)
                     // (NULL since it was bytes.)
                     _ if coll == Some("binary") => format!("CAST({} AS BINARY)", v),

@@ -136,7 +136,7 @@ pub(crate) fn sets_off(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
 }
 
 /// These tables (`db.name`), and for a view those under it.
-fn under(names: Vec<String>, cat: &Catalog) -> Vec<String> {
+pub(crate) fn under(names: Vec<String>, cat: &Catalog) -> Vec<String> {
     let (mut next, mut out, mut seen) = (names, Vec::new(), Vec::new());
     while let Some(n) = next.pop() {
         if out.contains(&n) || seen.contains(&n) {
@@ -446,14 +446,7 @@ impl Frame<'_, '_> {
         if let Some(c) = self.ready.vars.borrow().get(&at) {
             return Ok(c.clone());
         }
-        let mut ct = CreateTable::empty(self.on.t.name.clone());
-        ct.columns = names
-            .iter()
-            .map(|n| Column { name: n.clone(), ty: ty.clone(), charset: charset.clone(), collate: collate.clone(), generated: None, null: None, default: None, on_update: None, auto_increment: false, comment: None, inline_primary: false, inline_unique: false, not_yet: None })
-            .collect();
-        let mut cols = TableDef::new(&ct, 0, &self.on.t.name)?.columns;
-        cols.truncate(names.len());
-        let cols = Rc::new(cols);
+        let cols = Rc::new(columns_of(names, ty, charset, collate, &self.on.t.name)?);
         self.ready.vars.borrow_mut().insert(at, cols.clone());
         Ok(cols)
     }
@@ -664,6 +657,18 @@ impl Frame<'_, '_> {
             _ => Err("expected a statement of the trigger".into()),
         }
     }
+}
+
+/// The columns that variables of this type are.
+pub(crate) fn columns_of(names: &[String], ty: &Type, charset: &Option<String>, collate: &Option<String>, table: &str) -> Result<Vec<ColDef>, String> {
+    let mut ct = CreateTable::empty(table.to_string());
+    ct.columns = names
+        .iter()
+        .map(|n| Column { name: n.clone(), ty: ty.clone(), charset: charset.clone(), collate: collate.clone(), generated: None, null: None, default: None, on_update: None, auto_increment: false, comment: None, inline_primary: false, inline_unique: false, not_yet: None })
+        .collect();
+    let mut cols = TableDef::new(&ct, 0, table)?.columns;
+    cols.truncate(names.len());
+    Ok(cols)
 }
 
 /// The tables a statement of a body writes to, `db.name`.
