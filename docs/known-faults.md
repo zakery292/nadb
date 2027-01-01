@@ -214,8 +214,6 @@ know of no program that sends one, other databases differ more, and to match MyS
   round: `IF(? = '', d, LEAST(d, ?))`, or write the value into the statement.
 - **A prepared statement keeps the database it was prepared in as its `DATABASE()`, also when that database has been dropped since.** MySQL gives NULL then. So
   `UPDATE other.t SET v = DATABASE()` stores the old name. Also in 0.1.5. Way round: prepare it again after the `DROP DATABASE`.
-- **`REPLACE` is refused (1451) for a row that is its own parent** (`up` refers to `id` in the same table, and the row holds its own id). MySQL takes it. Nothing is
-  changed. Also in 0.1.5. Way round: `INSERT ... ON DUPLICATE KEY UPDATE`.
 - **Rows that are their own parent: where nadb differs from MySQL on purpose, or by more than an error number.** If a key of two or more columns refers to its own table,
   MySQL 9.7.4 stores a row such as `(a, b) = (3, 3)` with `(c, d) = (3, 4)`, which has no parent; nadb refuses it (1452). A new row that names the
   `AUTO_INCREMENT` id it is about to get as its parent is stored by nadb, refused by MySQL (1452). An `UPDATE` of a parent's text that changes only
@@ -374,6 +372,11 @@ know of no program that sends one, other databases differ more, and to match MyS
   refused `(1, 1, 1)` (1452), and it deleted such a row where MySQL 9.7.4 refuses (1451). In which order a table names its keys makes no difference now.
   An `UPDATE` that gives a row a new key and makes it its own parent by it at once (`SET id = 7, up = 7`) is refused now as in MySQL 9.7.4 (1452; 1451
   if the row was its own parent before). Set `up` to NULL first. Where a row would lose both its children and its parent the error is 1451, as in MySQL.
+
+- **`REPLACE` of a parent row deleted its children, or was refused.** nadb took it for a `DELETE` also where the new row has the same key values: with
+  `ON DELETE CASCADE` the children went, with `SET NULL` they lost their parent, else 1451, also for a row that is its own parent. MySQL 9.7.4 leaves the
+  children alone as long as the values they refer to stay, and nadb does so now. If the values change, `ON DELETE` counts as before. Older versions of nadb: use
+  `INSERT ... ON DUPLICATE KEY UPDATE`. Still different: MySQL stores a row whose parent was the row it takes the place of, without a parent; nadb refuses it (1452).
 
 ## Fixed in 0.1.6
 

@@ -14521,9 +14521,12 @@ mod tests {
         let o = run(&db, "DELETE FROM node WHERE id = 1").unwrap();
         assert_eq!(o.affected, 1);
         assert_eq!(q(&db, "SELECT id FROM node"), vec![vec!["5"]]);
-        // A REPLACE that deletes a parent applies its ON DELETE.
+        // A REPLACE that deletes a parent applies its ON DELETE, key by key:
+        // where the new row holds the same value nothing is lost (MySQL 9).
         run(&db, "INSERT INTO team VALUES (7, 5, 20)").unwrap();
         run(&db, "REPLACE INTO org VALUES (5, 21)").unwrap();
+        assert_eq!(q(&db, "SELECT org_id, org_code FROM team WHERE id = 7"), vec![vec!["5", "NULL"]]);
+        run(&db, "REPLACE INTO org VALUES (6, 21)").unwrap();
         assert_eq!(q(&db, "SELECT id FROM team ORDER BY id"), vec![vec!["3"]], "teams of the replaced org cascaded");
         // Checks off: anything goes, as MySQL with FOREIGN_KEY_CHECKS=0.
         // Review (4a5d546): a missing parent table refused at CREATE, and on

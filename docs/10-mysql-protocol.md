@@ -555,6 +555,10 @@ or one large enough to be copied in pieces, it is refused (1235). Rows
 written with `foreign_key_checks = 0` are asked for their parent only by an
 ALTER that adds the key or changes a type in it.
 
+A `REPLACE` deletes the row it takes the place of, so `ON DELETE` counts for its
+children, but only for the keys whose values the new row does not have: those
+who still find their parent stay as they are, as in MySQL 9.
+
 A row may be its own parent (`up = id`). As in MySQL such a row cannot be
 deleted while the key is `RESTRICT` (1451: set `up` to NULL first), and no
 UPDATE cascades within one table: a referred value that changes is 1451 there,

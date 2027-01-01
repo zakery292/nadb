@@ -394,7 +394,20 @@ pub(crate) fn check_child(cat: &Catalog, t: &Arc<TableDef>, row: &[Value], old: 
 /// referencing key's action to its children, writing into `batch`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parent_changes(cat: &Catalog, t: &TableDef, old: &[Value], new: Option<&[Value]>, rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx, depth: usize) -> Result<(), String> {
-    let links = incoming(cat, t);
+    apply(incoming(cat, t), cat, t, old, new, rd, batch, ctx, depth)
+}
+
+/// REPLACE takes `old` away for `new`: as a delete, but for the keys whose
+/// values `new` holds too, to the byte. Their children keep their parent, as
+/// in MySQL 9, whatever ON DELETE says.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replaced(cat: &Catalog, t: &TableDef, old: &[Value], new: &[Value], rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx) -> Result<(), String> {
+    let links = incoming(cat, t).into_iter().filter(|l| l.ref_cols.iter().any(|&c| old[c] != new[c])).collect();
+    apply(links, cat, t, old, None, rd, batch, ctx, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply(links: Vec<Link>, cat: &Catalog, t: &TableDef, old: &[Value], new: Option<&[Value]>, rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx, depth: usize) -> Result<(), String> {
     if links.is_empty() {
         return Ok(());
     }
@@ -511,6 +524,39 @@ mod tests {
             assert!(d.err("INSERT INTO m VALUES (3,3,3,3,4)").starts_with("Cannot add or update a child row"));
             d.ok("DELETE FROM m WHERE id = 1");
             assert_eq!(d.q("SELECT id FROM m"), "2");
+        }
+    }
+
+    #[test]
+    fn a_replace_keeps_the_children_of_a_parent_that_stays() {
+        let d = Db::new();
+        d.ok("CREATE TABLE own (id INT PRIMARY KEY, up INT, x INT, FOREIGN KEY (up) REFERENCES own (id))");
+        d.ok("INSERT INTO own VALUES (1,1,1),(2,1,2)");
+        assert_eq!(d.ok("REPLACE INTO own VALUES (1,1,5)").affected, 2);
+        assert_eq!(d.ok("REPLACE INTO own VALUES (1,1,5)").affected, 2);
+        assert!(d.err("REPLACE INTO own VALUES (1,9,5)").starts_with("Cannot add or update a child row"));
+        assert_eq!(d.q("SELECT * FROM own ORDER BY id"), "1|1|5, 2|1|2");
+        for (action, by_a) in [("", false), ("ON DELETE CASCADE", false), ("ON DELETE SET NULL", false), ("", true), ("ON DELETE CASCADE", true), ("ON DELETE SET NULL", true)] {
+            let d = Db::new();
+            d.ok("CREATE TABLE p (id INT PRIMARY KEY, a VARCHAR(5), x INT, UNIQUE KEY (a))");
+            d.ok(&match by_a {
+                false => format!("CREATE TABLE c (id INT PRIMARY KEY, r INT, FOREIGN KEY (r) REFERENCES p (id) {})", action),
+                true => format!("CREATE TABLE c (id INT PRIMARY KEY, r VARCHAR(5), FOREIGN KEY (r) REFERENCES p (a) {})", action),
+            });
+            d.ok("INSERT INTO p VALUES (1,'1',1),(2,'2',2)");
+            d.ok("INSERT INTO c VALUES (1,1)");
+            d.ok("REPLACE INTO p VALUES (3,'3',3),(1,'1',7)");
+            d.ok(if by_a { "REPLACE INTO p VALUES (9,'1',8)" } else { "REPLACE INTO p VALUES (1,NULL,8)" });
+            assert_eq!(d.q("SELECT * FROM c"), "1|1", "{} {}", action, by_a);
+            // Another key value: what ON DELETE says.
+            let sql = if by_a { "REPLACE INTO p VALUES (9,'5',8)" } else { "REPLACE INTO p VALUES (8,'1',8),(1,'8',8),(4,'8',8)" };
+            match action {
+                "" => assert!(d.err(sql).starts_with("Cannot delete or update a parent row"), "{}", by_a),
+                _ => {
+                    d.ok(sql);
+                    assert_eq!(d.q("SELECT * FROM c"), if action.ends_with("NULL") { "1|NULL" } else { "" }, "{} {}", action, by_a);
+                }
+            }
         }
     }
 }

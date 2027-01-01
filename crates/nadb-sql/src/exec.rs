@@ -1356,10 +1356,11 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                     }
                 }
                 if !s.no_fk_checks {
-                    // A REPLACE deletes: the deleted row's children see a delete.
+                    // A REPLACE deletes: the deleted row's children see a delete,
+                    // unless the new row is their parent as well.
                     if let Some(b) = (Layered { base: rd, batch }).get(&g) {
                         let old = row_decode(&b, t.columns.len())?;
-                        crate::fk::parent_changes(cat, &t, &old, None, rd, batch, ctx, 0)?;
+                        crate::fk::replaced(cat, &t, &old, &vals, rd, batch, ctx)?;
                     }
                 }
                 // (Gone by a cascade that its own trigger set off counts too.)
@@ -1420,7 +1421,7 @@ fn given_id(v: &Value, s: &Session) -> Option<i128> {
 /// not 2)? Where it updates in place: the primary key is the only unique
 /// key and no foreign key points here.
 fn replaces_in_place(cat: &Catalog, t: &TableDef) -> bool {
-    !t.indexes.iter().any(|ix| ix.unique) && crate::fk::referrers(cat, t).is_empty()
+    !t.indexes.iter().any(|ix| ix.unique) && crate::fk::children(cat, t).is_empty()
 }
 
 /// One INSERT row made ready off the Peacekeeper's loop: values converted,

@@ -435,7 +435,7 @@ fn rows_after_a_cascade_are_read_as_they_are() {
 /// thread goes on, and nothing of the body may be left standing.
 #[test]
 fn a_body_given_up_leaves_nothing_behind() {
-    let mut d = db(&["CREATE TABLE p (id INT PRIMARY KEY, n INT)", "CREATE TABLE c (id INT PRIMARY KEY, pid INT, n INT, FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE)", "INSERT INTO p VALUES (1, 1)", "INSERT INTO c VALUES (1, 1, 0)",
+    let mut d = db(&["CREATE TABLE p (id INT PRIMARY KEY, n INT UNIQUE)", "CREATE TABLE c (id INT PRIMARY KEY, pid INT, n INT, FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE)", "INSERT INTO p VALUES (1, 1)", "INSERT INTO c VALUES (1, 1, 0)",
         "CREATE TABLE w (id INT PRIMARY KEY, u VARCHAR(80))", "CREATE TRIGGER w BEFORE INSERT ON w FOR EACH ROW SET NEW.u = USER()",
         "CREATE TRIGGER c BEFORE UPDATE ON c FOR EACH ROW BEGIN DECLARE u VARCHAR(80); SET u = USER(); SET NEW.n = (SELECT COUNT(*) FROM w); END"]);
     d.s.untold = true;
@@ -459,7 +459,7 @@ fn a_body_given_up_leaves_nothing_behind() {
     assert!(!ASKED.get() && HELD.with(|h| h.borrow().is_empty()) && USED.with(|u| u.borrow().is_empty()));
     (d.s.untold, d.s.connection_id) = (false, 7);
     d.ok("INSERT INTO w VALUES (1, '')");
-    d.ok("REPLACE INTO p VALUES (1, 2)");
+    d.ok("REPLACE INTO p VALUES (2, 1)");
     assert_eq!(d.q("SELECT COUNT(*) FROM c"), "0");
 }
 
