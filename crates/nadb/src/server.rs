@@ -2920,6 +2920,21 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }
             }
         }
+        // The new state for the reads that come (own.rs), by the rules of a
+        // read that this loop takes up: all that anyone was told of is in it,
+        // the catalog is the one of it, and after the view a lease holds.
+        if shelf.wants() && node.role() == Role::Leader && install.is_none() && !accounts_changed
+            && catalog.as_ref().is_some_and(|c| c.judged.is_some()) && decisions::caught_up(store.applied(), acked, &overlay)
+        {
+            if let Ok(view) = store.view(store.applied()) {
+                let (gen, cat) = match &*shared_catalog.lock().unwrap_or_else(|p| p.into_inner()) {
+                    (g, c) => (*g, c.clone()),
+                };
+                if let (Some(cat), nadb_core::ReadProof::Lease { .. }) = (cat.filter(|c| c.unfinished.is_none()), node.read_proof(now())) {
+                    shelf.put(crate::own::Ready { since: Instant::now(), view, cat, gen, tables_at, term: node.term(), limit: read_round_limit(opts.election_ms) });
+                }
+            }
+        }
         if node.term() != seen_term {
             let quiet: Vec<String> = heard.iter().map(|(id, t)| format!("{}:{}ms", id, t.elapsed().as_millis())).collect();
             if seen_term != 0 {
@@ -4066,7 +4081,7 @@ impl Asker {
         }
         let (shelf, asked) = (&self.home.shelf, Instant::now());
         // The state first, then the proof that this node still leads.
-        let Some(r) = shelf.take() else { return false };
+        let Some(r) = shelf.ask() else { return false };
         if opts.moved(r.tables_at).is_some() || !self.home.keep.streams.leased(r.term) {
             return false;
         }
