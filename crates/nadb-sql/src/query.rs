@@ -64,6 +64,8 @@ pub(crate) mod whole;
 mod years;
 #[path = "behind.rs"]
 mod behind;
+#[path = "settled.rs"]
+mod settled;
 #[path = "about.rs"]
 pub(crate) mod about;
 pub use about::{named, VARIABLE};
@@ -2576,6 +2578,17 @@ fn typed(e: &Expr, sources: &Sources, condition: bool) -> Result<Expr, String> {
 }
 
 fn typed_for(e: &Expr, sources: &Sources, condition: bool, usage: DateUse) -> Result<Expr, String> {
+    if settled::settled(e, sources, condition) {
+        if crate::template::checking() {
+            let full = typed_fully(e, sources, condition, usage);
+            assert!(full.as_ref() == Ok(e), "settled: {e:?}\n  passes: {full:?}");
+        }
+        return Ok(e.clone());
+    }
+    typed_fully(e, sources, condition, usage)
+}
+
+fn typed_fully(e: &Expr, sources: &Sources, condition: bool, usage: DateUse) -> Result<Expr, String> {
     // Keep the guard for unresolved clock and timestamp combinations.
     let mut unstable = false;
     walk(e, &mut |x| {
@@ -4942,10 +4955,22 @@ fn chosen(src: &Source, by_col: &HashMap<usize, Vec<Cond>>, rd: &dyn Reader) -> 
 }
 
 fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &mut Ctx) -> Option<Plan> {
+    if let Some(p) = settled::by_id(src, si, conds, sources) {
+        if crate::template::checking() {
+            settled::same_plan(&p, plan_from_allowed(&src.def, &conditions(si, conds, sources, bound, ctx), |i| src.hints[0].allows(i)), conds);
+        }
+        return Some(p);
+    }
     plan_from_allowed(&src.def, &conditions(si, conds, sources, bound, ctx), |i| src.hints[0].allows(i))
 }
 
 fn plan_for_cost(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
+    if let Some(p) = settled::by_id(src, si, conds, sources).filter(|_| ctx.more.search.is_none()) {
+        if crate::template::checking() {
+            settled::same_plan(&p, chosen(src, &conditions(si, conds, sources, bound, ctx), rd), conds);
+        }
+        return Some(p);
+    }
     let by_col = conditions(si, conds, sources, bound, ctx);
     let usual = chosen(src, &by_col, rd);
     if si == 0 && ctx.more.search.is_some() {
@@ -8720,7 +8745,7 @@ fn select_top_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     // Session settings read the connection's values (review of dee7926:
     // @@autocommit was always 1).
     let owned;
-    let sel = if format!("{:?}", sel.items).to_ascii_lowercase().contains("@@") {
+    let sel = if settled::asks_settings(&sel.items) {
         let mut b = sel.clone();
         for it in b.items.iter_mut() {
             if let SelItem::Expr(e, name) = it {

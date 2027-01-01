@@ -339,6 +339,30 @@ impl Output {
     }
     pub fn started(&self) -> bool { self.header.is_some() || self.send.is_some() }
 
+    /// A try's answer that was made as a whole (a join, a sum): its rows go the
+    /// same way, not by JSON. Ok with `started` unset: they do not fit, or
+    /// JSON tells more of them (a column without a type, FOUND_ROWS), and `rs` is as it
+    /// was. An error: nothing is sent, and nothing is left of the answer.
+    pub fn whole(&mut self, rs: &mut ResultSet) -> Result<(), String> {
+        let typed = |c: &nadb_sql::query::Column| c.kind.is_some() || c.whole.is_some();
+        if !self.page || self.started() || rs.found.is_some() || rs.columns.is_empty() || rs.columns.len() != rs.flags.len() || !rs.columns.iter().all(typed) {
+            return Ok(());
+        }
+        let mut size = 0;
+        for row in &rs.rows {
+            size += width(row).ok_or(LARGE)?;
+            // (Of a whole number without a type of its own only such are known.)
+            let known = row.iter().zip(&rs.columns).all(|(v, c)| c.kind.is_some() || matches!(v, Value::Null | Value::Int(_) | Value::UInt(_)));
+            if size > BATCH / 2 || row.len() != rs.columns.len() || !known { return Ok(()); }
+        }
+        let rows = std::mem::take(&mut rs.rows);
+        if self.begin(rs, true).is_err() {
+            rs.rows = rows;
+            return Ok(());
+        }
+        rows.into_iter().try_for_each(|row| self.row(row))
+    }
+
     /// The producer calls this only after it handed back the transaction's
     /// read set. A missing terminal event is a failed statement.
     pub fn finish(mut self, result: Result<ResultSet, String>, extra: &nadb_sql::funcs::Extra) {
@@ -378,6 +402,15 @@ impl Output {
     }
 }
 
+/// The bytes that the cells of a row may take.
+fn width(cells: &[Value]) -> Option<usize> {
+    cells.iter().try_fold(0usize, |n, v| n.checked_add(4 + match v {
+        Value::Text(s) | Value::Json(s) => s.capacity(),
+        Value::Bytes(b) => b.capacity(),
+        _ => 128,
+    }))
+}
+
 impl Sink for Output {
     fn fields(&mut self, rs: &ResultSet) -> Result<(), String> {
         self.begin(rs, self.page)
@@ -400,11 +433,7 @@ impl Sink for Output {
 
     fn row(&mut self, cells: Vec<Value>) -> Result<(), String> {
         self.control.check()?;
-        let width = cells.iter().try_fold(0usize, |n, v| n.checked_add(4 + match v {
-            Value::Text(s) | Value::Json(s) => s.capacity(),
-            Value::Bytes(b) => b.capacity(),
-            _ => 128,
-        })).ok_or(LARGE)?;
+        let width = width(&cells).ok_or(LARGE)?;
         let _scratch = Reservation::take(width)?;
         let need = self.pending.as_ref().map_or(0, |f| f.bytes.len()).checked_add(width).ok_or(LARGE)?;
         if need > BATCH / 2 {

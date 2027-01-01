@@ -164,3 +164,38 @@ fn a_lease_ends_with_its_time_its_term_and_a_higher_one() {
     g.publish(0, 0);
     assert!(!g.leased(3) && !g.leased(0), "it was given up");
 }
+
+/// A joined or summed answer goes as typed rows if it fits one page; what only
+/// JSON can tell, or is too much, is left as it was.
+#[test]
+fn an_answer_made_as_a_whole_goes_without_json() {
+    let col = |kind, whole| nadb_sql::query::Column { kind, whole, ..nadb_sql::query::Column::computed("v".into()) };
+    let int = Some(Kind::Int { bits: 64, unsigned: false });
+    let of = |c: nadb_sql::query::Column, rows: Vec<Vec<Value>>| ResultSet { columns: vec![c], flags: vec![0], rows, ..Default::default() };
+    let try_it = |rs: &ResultSet| {
+        let control = Control::alone(Default::default(), 1, 0, None, Default::default());
+        control.gate.publish(1, u64::MAX);
+        let (reply, answers) = crate::answer::local_channel();
+        let (mut out, mut left) = (Output::page(reply, control, 1), rs.clone());
+        out.whole(&mut left).unwrap();
+        if !out.started() {
+            assert_eq!(&left, rs);
+            return None;
+        }
+        assert!(answers.try_recv().is_err());
+        out.finish(Ok(left), &Default::default());
+        let input = answers.recv().unwrap().stream.take().unwrap();
+        let c = input.complete().unwrap();
+        Some((c.count, c.rows.as_ref().map(|f| f.bytes.clone()).unwrap_or_default()))
+    };
+    let cells = |n: i64| vec![vec![Value::Int(n)], vec![Value::Null]];
+    let bytes = [&2u32.to_le_bytes()[..], b"42", &u32::MAX.to_le_bytes()].concat();
+    assert_eq!(try_it(&of(col(int.clone(), None), cells(42))), Some((2, bytes.clone())));
+    assert_eq!(try_it(&of(col(None, Some(false)), cells(42))), Some((2, bytes)));
+    assert_eq!(try_it(&of(col(int.clone(), None), vec![])), Some((0, vec![])));
+    // Not known what it is; FOUND_ROWS(); more than a page.
+    assert_eq!(try_it(&of(col(None, None), cells(1))), None);
+    assert_eq!(try_it(&of(col(None, Some(false)), vec![vec![Value::Text("5".into())]])), None);
+    assert_eq!(try_it(&ResultSet { found: Some(9), ..of(col(int.clone(), None), cells(1)) }), None);
+    assert_eq!(try_it(&of(col(int, None), vec![vec![Value::Int(1)]; 1000])), None);
+}

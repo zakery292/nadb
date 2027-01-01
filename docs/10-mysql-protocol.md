@@ -754,6 +754,27 @@ not fit is run again from the start as in 3. A statement like it (the same but
 for its numbers and texts) is not tried for 500 times what that took, at most
 10 s: each wastes at most a 500th of a CPU, all of them together a fifth.
 
+### What is not prepared again
+
+Most of what a small statement costs is not its rows but making it ready. Four
+short ways save a part of that. None of them keeps a plan: the key is chosen
+each time, by the tables as they are then.
+
+- The parsed form of a statement is kept by its text without its numbers and
+  texts (`template.rs`), and the new values are put in. It is made the second
+  time such a text comes. What is read otherwise, a comment or a variable, say,
+  goes to the parser. At most 4,096 texts are kept, 4 MiB in all.
+- A condition that compares an INT or a text column with its like takes none
+  of the passes for dates, JSON, years and so on (`settled.rs`).
+- `id = 5` on the whole primary key, and a join that primary keys narrow to one
+  row, are not compared with other ways.
+- The answer of a join or a sum that fits one page goes to the client as typed
+  rows, as that of a SELECT from one table does, not by way of JSON.
+
+`NADB_TEMPLATES=check` takes the long way as well each time for the parsed form,
+the passes and the key of `id = 5`, and stops the statement if they differ;
+`off` turns the first of them off. Both are for tests.
+
 ## Who served a statement
 
 `SELECT v, @@nadb_node, @@nadb_term, @@nadb_applied FROM t` says of this very

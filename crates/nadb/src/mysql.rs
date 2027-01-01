@@ -3850,7 +3850,7 @@ impl Conn {
         }
         let (format, traditional) = crate::plan_format::request(sql, self.set.explain);
         let sql = traditional.as_deref().unwrap_or(sql);
-        let mut parsed = nadb_store::cpu::in_turn(sql.len() >= LARGE_TEXT, || nadb_sql::Parser::new(sql).and_then(|p| p.in_db(&self.db).next_stmt()).map(|o| o.map(|p| p.stmt)));
+        let mut parsed = nadb_store::cpu::in_turn(sql.len() >= LARGE_TEXT, || nadb_sql::template::parse(sql, &self.db));
         let parsed_text = sql;
         use nadb_sql::ast::Stmt;
         if matches!(&parsed, Ok(Some(Stmt::Select(_)))) && contains_ci(sql, "STATUS") {

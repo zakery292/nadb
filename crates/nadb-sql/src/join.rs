@@ -1468,7 +1468,7 @@ const FEW_DERIVED: usize = if cfg!(test) { 6 } else { 1000 };
 /// a LIMIT gives the same rows each time.
 pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(Option<&Row>, bool) -> Result<bool, String>) -> bool {
     let (sources, filter) = (wish.sources, wish.filter);
-    if sources.len() < 2 || !sources[0].groups.is_empty() || !filter.iter().all(pure) {
+    if sources.len() < 2 || !sources[0].groups.is_empty() || wish.order.is_none() && settled::one_row(sources, filter) || !filter.iter().all(pure) {
         return false;
     }
     if !sources.iter().all(|s| s.on.iter().chain(&s.narrow).chain(s.groups.iter().filter_map(|g| g.on.as_ref())).all(pure)) {
@@ -1590,7 +1590,7 @@ pub(super) type Rows<'r> = dyn FnMut(&mut Each) -> bool + 'r;
 /// is not for that, or anything went wrong: one thread then does it. (`again`
 /// is called when it starts anew: what `work` gave before does not count.)
 pub(super) fn spread(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Reader, ctx: &mut Ctx, again: &dyn Fn(), work: &(dyn Fn(&mut Rows) + Sync)) -> bool {
-    if explain::on() || sources.len() < 2 || !sources[0].groups.is_empty() || !filter.iter().all(pure) {
+    if explain::on() || sources.len() < 2 || !sources[0].groups.is_empty() || settled::one_row(sources, filter) || !filter.iter().all(pure) {
         return false;
     }
     if !sources.iter().all(|s| s.on.iter().chain(&s.narrow).chain(s.groups.iter().filter_map(|g| g.on.as_ref())).all(pure)) {
