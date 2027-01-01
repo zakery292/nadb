@@ -289,6 +289,47 @@ old row.
 
 The log, `nadb status` and `nadb_step_*` in the metrics say how far it is.
 
+## Rows without their long values, beside the table
+
+A row lies in one piece, so who wanted a number of it read the 64 KB beside
+that number too. A table file that is mostly long values now has a companion,
+`000123.slim.apart` (`slim.rs`): the same keys and versions, each value of
+1 KB or more left out (its place says how long it was, and nothing may be decided on that). A SELECT that wants
+none of the columns left out in a file reads the companion of that file
+(`View::narrow`, `Reader::narrow`); all else reads the table.
+
+- **Written with the table** by a flush or a compaction, if it is at most a
+  quarter of it. For files from before, one thread makes them after a start,
+  one after the other: it uses the CPU and the disk a tenth of the time, but
+  that also when the node is busy (waiting for a CPU counts as rest). 617 MB
+  took about 25 s on 2 CPUs under full load; reads lost nothing that could be
+  measured, small writes 6 to 10 %, about as much as two runs differ. The log
+  and `nadb_step_*` say how far it is.
+- **Never what fills the disk.** None is made unless two margins stay free
+  above `--min-free-mb`; with less than one margin all are deleted, before a
+  write is refused (looked at each second). A margin is a fiftieth of the
+  disk, at least 1 GiB and at most 16. For want of room nothing is noted: it
+  is tried again, and the log has a line.
+- **Never needed.** It ends with the footer of its table and a checksum: one
+  that is missing, cut off or another table's is as none. A block of it that
+  cannot be read is made again from the table while reading, with a line in
+  the log. It is no part of the MANIFEST, of a copy for another node or of a
+  backup, and goes with its table.
+- **0.1.4 and before** remove it at the start (they know the ending, not the
+  name). After going back up it is made again.
+- **A value that was left out is an error if it is asked for**, never NULL,
+  and a short row cannot be written (`Batch::put`).
+- **Whole rows are read** in a transaction that notes what it reads for its
+  COMMIT, for UPDATE and DELETE, under a row policy, by a SELECT with a
+  subquery, and where a wanted column is long in some row of the file. Not
+  built; transactions would need another way to tell that a row is unchanged.
+- **What is left.** 20,000 rows of 65 KB, a cache of 200 MB, 32 connections, 2
+  CPUs, one run: the newest row by an index 3.2 -> 628 per second (MySQL 9.7.4:
+  258), a list of 50 rows 7.5 -> 1956 (2783), a filter over all rows 2.1 -> 116
+  (242). In the middle the list takes 3.1 times as long as in MySQL, and 3.9
+  times on the same table without the long column: that is what nadb needs for
+  a row, not the long values. The same goes for the filter.
+
 ## Stretches without a live row
 
 A delete leaves a marker until a compaction, and so does an index entry of a
@@ -305,3 +346,27 @@ one look at a flag. The first read after a large delete still walks it once
 
 A key written many times is not walked through either: after 8 versions of no
 use a read jumps to the one it wants, by the index of blocks in a table.
+
+## Large log entries
+
+An ordinary INSERT, UPDATE, DELETE or COMMIT with at least 1 MiB of encoded
+changes can spend several turns preparing its log checksum. Each turn
+consumes at most 2 MiB. After validation the leader holds the next log
+slot for that statement, including its term and index in the checksum.
+Other proposals wait, including rebuild barriers. Peer traffic and ticks
+continue. Losing leadership discards the draft without appending anything.
+Account protection, restore and ALTER keep their original proposal path.
+
+Before proposing an entry of at least 1 MiB the leader sends a round to its
+peers. A caught-up peer gets a heartbeat before it reads the frame. A peer
+catching up follows the ordinary replication limits. For one large entry
+the sender writes the frame header, the log's shared bytes and any trailing
+timestamp. The receiver checks the checksum and keeps the receive buffer.
+Both ends use the existing wire format.
+
+For a sorted batch of more than 10,000 distinct keys, the store can merge
+the batch with the active memtable in one pass. The new version goes
+before any old version of the same key. The new chunks share old records,
+and old views retain their own gap notes. For a repeated version or a
+small change beside a large memtable, the store inserts key by key.
+Application still finishes on the event loop before the index advances.

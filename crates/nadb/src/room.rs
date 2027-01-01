@@ -104,8 +104,15 @@ fn is_low(was: bool, free: u64, least: u64) -> bool {
 pub fn watch(me: NodeId, dir: &Path, least: Option<u64>, others: Vec<(NodeId, String)>) {
     let dir = dir.to_path_buf();
     let look = move || {
-        let Some((free, total)) = room(&dir) else { return };
+        let Some((_, total)) = room(&dir) else { return };
         let least = least.unwrap_or_else(|| usual(total));
+        // What is not needed goes before anything is refused.
+        nadb_store::slim::keep(least);
+        let (files, bytes) = nadb_store::slim::make_room(&dir);
+        if files > 0 {
+            eprintln!("nadb: little room on the disk here: {files} files of rows without long values ({} MiB) were deleted, reads go on without them; they are made again when there is room", bytes >> 20);
+        }
+        let Some((free, _)) = room(&dir) else { return };
         FREE.store(free, Relaxed);
         LEAST.store(least, Relaxed);
         let was = LOW.load(Relaxed);
