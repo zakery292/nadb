@@ -72,6 +72,14 @@ or a higher term aborts. No streaming under `AsBefore`. Bytes already released
 can arrive late. Never retry once the stream starts, including via
 `ask_within` (`main.rs:1223`).
 
+**Small local answers.** A direct MySQL read of one range with light
+expressions can hold the first page until the worker returns its read set.
+Limit the field estimate and the row buffer to 32 KiB each. Switch to the
+normal stream on overflow, before another page, or when the first page
+cannot satisfy the limit. Send a complete answer as one batch through the
+same proof and progress checks, including on short writes. Forwarded reads
+and expressions that can wait still stream immediately.
+
 **Bound the wait.** Use a one-slot channel with 64 KiB batches. Allow one more
 batch at each end. Cap scan pages at 1 MiB plus one row, including overlays.
 Reserve actual buffer capacity against each node's answer budget before

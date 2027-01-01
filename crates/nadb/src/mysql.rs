@@ -2416,11 +2416,14 @@ impl Conn {
         self.io.put(&p);
     }
 
+    fn eof_packet(&self, more: bool) -> [u8; 5] {
+        let [a, b] = self.warnings().to_le_bytes();
+        let [c, d] = (self.status() | if more { ST_MORE_RESULTS } else { 0 }).to_le_bytes();
+        [0xfe, a, b, c, d]
+    }
+
     fn eof(&mut self, more: bool) {
-        let mut p = vec![0xfe];
-        p.extend_from_slice(&self.warnings().to_le_bytes());
-        p.extend_from_slice(&(self.status() | if more { ST_MORE_RESULTS } else { 0 }).to_le_bytes());
-        self.io.put(&p);
+        self.io.put(&self.eof_packet(more));
     }
 
     /// The client's login has arrived: a place for it.

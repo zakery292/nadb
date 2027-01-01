@@ -19,7 +19,7 @@ const LIGHT: &[&str] = &[
     "date_add", "date_sub", "adddate", "subdate", "datediff", "timestampdiff", "last_day", "date_format", "time_format", crate::parser::INTERVAL,
 ];
 
-fn light(e: &Expr) -> bool {
+pub(super) fn light(e: &Expr) -> bool {
     match e {
         Expr::Lit(_) | Expr::Star | Expr::Keyword(..) => true,
         // (Not a variable.)

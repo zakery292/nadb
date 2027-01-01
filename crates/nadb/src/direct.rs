@@ -41,7 +41,7 @@ impl Direct {
     /// A line of the client port and the text that goes with it (`given`: the
     /// text's statement, if it was parsed already), answered.
     pub fn ask(&mut self, line: &str, text: &str, given: Option<nadb_sql::ast::Stmt>, client: Option<&Stream>) -> std::io::Result<String> {
-        let (reply, answer) = crate::answer::channel();
+        let (reply, answer) = crate::answer::local_channel();
         let stop = nadb_store::cpu::Stop::default();
         let (ev, wait) = match self.asker.ask(line, &mut |_| Some(text.to_string()), given, &reply, &stop) {
             Asked::This(ev, wait) => (ev, wait),
