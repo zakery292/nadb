@@ -93,6 +93,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ### Other differences
 
+- A transaction that took over a `UNIQUE` value which another one gave up after its first read sees two rows with it. Until it ends, `information_schema` takes that key for an ordinary one:
+  `STATISTICS.NON_UNIQUE` is 1, `COLUMNS.COLUMN_KEY` is `MUL`, and the key is missing in `TABLE_CONSTRAINTS` and `KEY_COLUMN_USAGE`. The key itself stays unique.
 - [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) defaults to utf8mb4. Enclosure and escape characters must each fit one byte. Fixed widths use the column widths reported by nadb for supported types. Use separated fields for other types. The global switch uses the CREATE USER right. MySQL has a separate administration right.
 - LOCAL runs ordinary inserts in groups within one transaction. Time functions and auto-increment allocation can reflect the groups. SHOW WARNINGS can put field-count warnings before conversion warnings and number rows within a group. A file that MySQL accepts may exceed nadb's current **63 MiB of encoded transaction writes** or its shared memory budget. An older leader checks entry size only at COMMIT.
 
@@ -328,6 +330,14 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
+- **`ORDER BY` could be wrong, and with `LIMIT` the wrong row came, in a transaction that had read before.** It took three things: the transaction (at
+  REPEATABLE READ) had read; then another one gave up a value of a `UNIQUE` key; then this one wrote that value into another row. It sees both rows
+  ([doc 10](10-mysql-protocol.md)), and `WHERE u = 7 ORDER BY id` could give them as 2, 1, or with `LIMIT 1` give row 2. nadb took the order of the key for
+  the order of the rows. It happened in tables with a row policy, and without one in a subquery or view, or with a `LIMIT`. With a bound from a subquery
+  (`u >= 2 AND id <= (SELECT ...)`) a row could also come, and be counted, twice. Nothing stored was changed by the read
+  itself; a program that wrote back what it had read that way could pick the wrong row. Locking reads, `UPDATE` and `DELETE` with `ORDER BY ... LIMIT` were right.
+  Tried and wrong in 0.1.5; older versions were not tried. In those write `ORDER BY id + 0`. In the same moment `GROUP BY u` with other columns was
+  refused (1055); it runs now. [moved-order-test.js](../scripts/moved-order-test.js) asks each statement with and without the key.
 - **A node that had lost its files could end by itself right after it had its copy** (`No such file or directory`), now and then, on a busy machine. Two threads removed
   the same empty folder `store.old`. Nothing was lost: the next start, which systemd makes, worked.
   A running node that took two snapshots soon after each other could end in the same way.
