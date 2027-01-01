@@ -343,6 +343,35 @@ fn a_large_commit_and_delete_are_visible_together_on_another_connection() {
     assert_eq!(b.ask("SELECT id FROM ft.d WHERE c=1"), ["0 rows"]);
 }
 
+/// What a SERIALIZABLE transaction read is looked at again at COMMIT only if it
+/// was written since: the server must say from when. (What a statement that
+/// writes has read is locked, and nobody else can write it.)
+#[test]
+fn commit_sees_a_row_written_since_it_was_read() {
+    let (_node, port, mut a) = start();
+    let mut b = Client::login(port, 0).unwrap();
+    assert_eq!(a.ask("CREATE DATABASE cs"), ["ok"]);
+    assert_eq!(a.ask("CREATE TABLE cs.s (id INT PRIMARY KEY, v INT)"), ["ok"]);
+    assert_eq!(a.ask("CREATE TABLE cs.t (id INT PRIMARY KEY, v INT)"), ["ok"]);
+    assert_eq!(a.ask("INSERT INTO cs.s VALUES (1,1),(2,2),(5,5)"), ["ok"]);
+    assert_eq!(a.ask("INSERT INTO cs.t VALUES (1,0)"), ["ok"]);
+    assert_eq!(a.ask("SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE"), ["ok"]);
+    for (read, written, end) in [
+        ("SELECT v FROM cs.s WHERE id = 1", "UPDATE cs.s SET v = v + 1 WHERE id = 1", "1213"),
+        ("SELECT v FROM cs.s WHERE id = 1", "UPDATE cs.s SET v = v + 1 WHERE id = 2", "ok"),
+        // (A range, and a row that was not there.)
+        ("SELECT COUNT(*) FROM cs.s WHERE id < 4", "INSERT INTO cs.s VALUES (3,3)", "1213"),
+        ("SELECT COUNT(*) FROM cs.s WHERE id < 4", "INSERT INTO cs.s VALUES (9,9)", "ok"),
+    ] {
+        assert_eq!(a.ask("BEGIN"), ["ok"]);
+        assert_eq!(a.ask(read), ["1 rows"]);
+        // (Before the next statement, which notes a later version.)
+        assert_eq!(b.ask(written), ["ok"]);
+        assert_eq!(a.ask("UPDATE cs.t SET v = v + 1 WHERE id = 1"), ["ok"]);
+        assert_eq!(a.ask("COMMIT"), [end], "{read}; {written}");
+    }
+}
+
 /// The answer to a prepare names the columns that an execute sends: a program
 /// of the C library told 0 fetches no row, and its next command was out of step.
 #[test]
