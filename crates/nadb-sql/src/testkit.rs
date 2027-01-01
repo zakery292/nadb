@@ -515,6 +515,37 @@ fn selects_read_rows_without_what_they_do_not_want() {
     }
 }
 
+/// A write reads the store for a copying ALTER, unless the caller knows that
+/// there is none.
+#[test]
+fn a_write_looks_for_a_copying_alter_only_where_there_may_be_one() {
+    struct Seen<'a>(&'a Db, std::cell::Cell<usize>);
+    impl Reader for Seen<'_> {
+        fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+            self.0.get(k)
+        }
+        fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+            self.1.set(self.1.get() + usize::from(s.starts_with(&crate::catalog::catalog_altering_prefix())));
+            self.0.scan(s, e, limit)
+        }
+    }
+    let db = Db::new();
+    db.ok("CREATE TABLE t (id INT PRIMARY KEY, a INT)");
+    db.ok("INSERT INTO t VALUES (1, 5)");
+    for sql in ["INSERT INTO t VALUES (2, 6)", "UPDATE t SET a = 7 WHERE id = 1", "DELETE FROM t WHERE id = 1"] {
+        let run = |no_copies| {
+            let rd = Seen(&db, Default::default());
+            let mut ctx = Ctx::new(NOW, 42);
+            ctx.more.no_copies = no_copies;
+            let (batch, _) = execute(&Db::stmt(sql), sql, &db.cat(), &rd, &mut ctx, &db.s).unwrap();
+            (format!("{:?}", batch.changes), rd.1.get())
+        };
+        let (looked, not) = (run(false), run(true));
+        assert_eq!((looked.1, not.1), (1, 0), "{sql}");
+        assert_eq!(looked.0, not.0, "{sql}");
+    }
+}
+
 #[test]
 fn databases_outlive_the_last_table_or_view() {
     let db = Db::new();
