@@ -167,13 +167,13 @@ pub(crate) fn alter_and_rename(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, c
     let rename = |to: &String, cat: &Catalog| crate::ddl::rename(&[(a.name.clone(), to.clone())], cat, s);
     let Some(to) = to else {
         return match cat.get(&name) {
-            None => Err(format!("table {} does not exist", name)),
+            None => Err(cat.missing(&name)),
             Some(_) if rest.actions.is_empty() => Ok(Default::default()),
             Some(_) => crate::alter::alter(&rest, cat, rd, ctx, s),
         };
     };
     if cat.get(&name).is_none() && !cat.views.contains_key(&name) {
-        return Err(format!("table {} does not exist", name));
+        return Err(cat.missing(&name));
     }
     let alone = rename(to, cat)?;
     if rest.actions.is_empty() {

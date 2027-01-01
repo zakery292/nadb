@@ -62,7 +62,6 @@ const LIST = [
 // Different in another way, and why.
 const KNOWN = {
   'SELECT @x := 1, @y := ?': 'the title of an assigned parameter is its value, also when it runs',
-  'SELECT * FROM missing.t': '1146 for a table of a database that is not there, MySQL 1049',
 };
 
 const shape = (c) => ({ type: c.columnType, flags: typeof c.flags === 'number' ? c.flags : 0, length: c.columnLength, decimals: c.decimals, charset: c.characterSet });

@@ -493,7 +493,7 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
             let full = format!("{}.{}", db, t.name);
             (db, full)
         };
-        let def = cat.get(&full).cloned().ok_or_else(|| format!("table {} does not exist", full))?;
+        let def = cat.get(&full).cloned().ok_or_else(|| cat.missing(&full))?;
         let binding = binding(t).to_ascii_lowercase();
         if out.iter().any(|x| x.binding == binding && x.db.eq_ignore_ascii_case(&db)) {
             return Err(format!("Not unique table/alias: '{}'", shown(self::binding(t))));
@@ -11144,7 +11144,14 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
     let table_of = |t: &TableRef| -> Result<Arc<TableDef>, String> {
         let db = t.db.clone().unwrap_or_else(|| s.database.clone());
         let full = format!("{}.{}", db, t.name);
-        cat.get(&full).cloned().or_else(|| cat.views.get(&full).map(|v| v.def.clone())).ok_or_else(|| if crate::infoschema::is_info_schema(&db) { "SHOW and DESCRIBE of a table of information_schema are not supported yet".into() } else { format!("table {} does not exist", full) })
+        cat.get(&full).cloned().or_else(|| cat.views.get(&full).map(|v| v.def.clone())).ok_or_else(|| if crate::infoschema::is_info_schema(&db) {
+            "SHOW and DESCRIBE of a table of information_schema are not supported yet".into()
+        } else if s.access.as_ref().is_some_and(|a| !a.sees_db(&db)) {
+            // (Whether the database is there is not for this account.)
+            format!("table {} does not exist", full)
+        } else {
+            cat.missing(&full)
+        })
     };
     Ok(match sh {
         Show::CreateDatabase { name, if_not_exists } => {

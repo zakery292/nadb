@@ -180,7 +180,7 @@ impl Check {
             // Read, not run: does it fail as soon as it has values?
             if rows && marks && f.as_ref().is_some_and(|f| f.why.starts_with("It has ?")) {
                 if let Some(t) = with_values(&p.text) {
-                    if let Ok(Answer::Error(code @ (1235 | 1146 | 1054 | 1305), msg)) = conn.ask(3, &t, WAIT) {
+                    if let Ok(Answer::Error(code @ (1235 | 1049 | 1146 | 1054 | 1305), msg)) = conn.ask(3, &t, WAIT) {
                         let g = self.judge(conn, file, &Piece { line: p.line, text: t, marks: false }, false, true);
                         self.total -= 1;
                         if let Some(g) = g {

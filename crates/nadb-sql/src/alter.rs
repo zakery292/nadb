@@ -947,7 +947,7 @@ fn table_keys(rd: &dyn Reader, id: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let name = qualify(s, &a.name);
-    let old = cat.get(&name).cloned().ok_or_else(|| format!("table {} does not exist", name))?;
+    let old = cat.get(&name).cloned().ok_or_else(|| cat.missing(&name))?;
     let old_sql = cat.create_sql.get(&name).cloned().unwrap_or_default();
     let Some(Stmt::CreateTable(ct)) = crate::parse_script(&old_sql).map_err(|e| e.to_string())?.into_iter().next().map(|p| p.stmt) else {
         return Err(format!("catalog entry for {} is not a CREATE TABLE", name));

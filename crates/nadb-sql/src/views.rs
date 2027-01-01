@@ -475,7 +475,7 @@ fn star(q: &Select, of: Option<&str>, cat: &Catalog, s: &Session) -> Result<Vec<
                 if is_info(&full) {
                     return Err("a view with * over information_schema is not supported yet: name the columns".into());
                 }
-                let def = cat.get(&full).cloned().or_else(|| cat.views.get(&full).map(|v| v.def.clone())).ok_or_else(|| format!("table {} does not exist", full))?;
+                let def = cat.get(&full).cloned().or_else(|| cat.views.get(&full).map(|v| v.def.clone())).ok_or_else(|| cat.missing(&full))?;
                 def.shown().iter().map(|c| c.name.clone()).collect()
             }
         };
@@ -809,7 +809,7 @@ pub fn create(cv: &CreateView, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     }
     match (cat.views.contains_key(&name), cv.replace, cv.alter) {
         (true, false, _) => return Err(format!("table {} already exists", name)),
-        (false, _, true) => return Err(format!("table {} does not exist", name)),
+        (false, _, true) => return Err(cat.missing(&name)),
         _ => {}
     }
     // Without the view itself: it cannot read itself.

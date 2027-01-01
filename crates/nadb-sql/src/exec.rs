@@ -955,7 +955,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
     if cat.views.contains_key(&name) {
         return Err(format!("The target table {} of the INSERT is not insertable-into", name.rsplit('.').next().unwrap_or(&name)));
     }
-    let t = cat.get(&name).ok_or_else(|| format!("table {} does not exist", name))?.clone();
+    let t = cat.get(&name).ok_or_else(|| cat.missing(&name))?.clone();
     let targets: Vec<usize> = match &ins.columns {
         Some(cols) => {
             if let Some((_, c)) = cols.iter().enumerate().find(|(i, c)| cols[..*i].iter().any(|x| x.eq_ignore_ascii_case(c))) {
@@ -1724,7 +1724,7 @@ impl Committing {
 /// when the statement is complete.
 pub fn commit_step(ins: &ast::Insert, c: &mut Committing, cat: &Catalog, rd: &dyn Reader, batch: &mut Batch, budget: std::time::Duration) -> Result<bool, String> {
     let started = std::time::Instant::now();
-    let t = cat.get(&c.p.table).ok_or_else(|| format!("table {} does not exist", c.p.table))?.clone();
+    let t = cat.get(&c.p.table).ok_or_else(|| cat.missing(&c.p.table))?.clone();
     let ai_key = catalog_autoinc_key(t.id);
     if c.counter.is_none() {
         let l = Layered { base: rd, batch };
@@ -1873,8 +1873,8 @@ fn create_like(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut 
     if cat.views.contains_key(&from) {
         return Err(format!("'{}' is not BASE TABLE", from));
     }
-    let def = cat.get(&from).ok_or_else(|| format!("table {} does not exist", from))?;
-    let sql = cat.create_sql.get(&from).ok_or_else(|| format!("table {} does not exist", from))?;
+    let def = cat.get(&from).ok_or_else(|| cat.missing(&from))?;
+    let sql = cat.create_sql.get(&from).ok_or_else(|| cat.missing(&from))?;
     let (db, short) = name.split_once('.').unwrap_or(("", &name));
     // LIKE takes the source table's character set, but must still
     // honour the destination database's encryption requirement.
