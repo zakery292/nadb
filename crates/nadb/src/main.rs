@@ -130,6 +130,7 @@ mod check_page;
 mod upgrade;
 mod updates;
 mod uservars;
+mod voters;
 mod waiting;
 mod goon;
 mod rebuild;

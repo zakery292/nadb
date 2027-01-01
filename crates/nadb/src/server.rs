@@ -247,6 +247,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         eprintln!("nadb: TLS{}: {}", if crate::tls::mode() == crate::tls::Mode::Require { " (required of MySQL clients and browsers)" } else { "" }, what);
     }
     crate::rebuild::prepare(&opts.dir, &me, &opts.cluster, opts.new_cluster).unwrap_or_else(|e| die(&e));
+    crate::voters::watch(me.id, &opts.cluster, &opts.dir);
     crate::room::watch(me.id, &opts.dir, opts.min_free, opts.cluster.iter().filter(|m| m.id != me.id).map(|m| (m.id, m.client_addr())).collect());
     let seen = seen.or_else(look).unwrap_or_else(|| die(&format!("{} was filled and is empty", opts.dir.display())));
     let (hard, wal, base, log) = crate::start::open(&opts.dir, me.id, me.kind, wal::SEGMENT_BYTES, seen).unwrap_or_else(|e| die(&format!("{}: {}", opts.dir.display(), e)));
@@ -277,6 +278,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     );
 
     let (ev_tx, ev_rx) = mpsc::sync_channel::<Ev>(65_536);
+    let ask_tx = ev_tx.clone();
     // Peer messages have their own channel, read before anything else: in
     // the one shared channel heartbeats waited 117-191 ms behind SQL, client
     // and store events on a busy node, past the election timeout (150 ms then),
@@ -481,10 +483,6 @@ pub fn serve(opts: ServeOpts) -> ! {
     // The link each peer's messages come over now (PeerEvent::Link).
     let mut next_link_check = Instant::now();
     let mut links_now: BTreeMap<NodeId, u64> = BTreeMap::new();
-    // Database keys are opaque to older stores. Remember a successful
-    // advertisement while a peer is offline. A replacement connection
-    // must prove itself afresh, even under the same node number.
-    let mut offline_databases = std::collections::BTreeSet::new();
     // The term in which reads without proof were last logged.
     let mut unproven_said = 0;
     // Core inputs held back while a snapshot install has the core paused.
@@ -748,12 +746,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                 if (up && keep.routes[&from].current(link)) || (!up && links_now.get(&from) == Some(&link)) {
                     if up {
                         links_now.insert(from, link);
-                        offline_databases.remove(&from);
                     } else {
                         links_now.remove(&from);
-                        if node.is_leader() && !node.lacking(nadb_core::FEATURE_DATABASES).contains(&from) {
-                            offline_databases.insert(from);
-                        }
                     }
                     outs = node.step(now(), Input::LinkReset { peer: from });
                 }
@@ -2567,8 +2561,18 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     // Check at proposal, after the worker has prepared the
                     // actual row values. Replicas never evaluate ordinary DML.
-                    Ok(true) if nadb_sql::ddl::needs_databases(&r.stmt, &r.batch, cat)
-                        && node.lacking(nadb_core::FEATURE_DATABASES).iter().any(|id| !offline_databases.contains(id)) => {
+                    // (The other data nodes are asked on a thread, then it runs again.)
+                    Ok(true) if nadb_sql::ddl::needs_databases(&r.stmt, cat) && r.opts.voters.is_none_or(|v| v.0.elapsed() > Duration::from_secs(5)) => {
+                        let (ev, reply) = (ask_tx.clone(), r.reply.clone());
+                        let began = crate::limits::thread("voters", SMALL_STACK, move || {
+                            let voters = Some((Instant::now(), crate::voters::all()));
+                            let _ = ev.send(Ev::Sql { db: r.db, text: r.text, stmt: Ok(Some(r.stmt)), prep: None, reply: r.reply, tx: SqlOpts { voters, ..r.opts } });
+                        });
+                        if began.is_err() {
+                            let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
+                        }
+                    }
+                    Ok(true) if nadb_sql::ddl::needs_databases(&r.stmt, cat) && !r.opts.voters.is_some_and(|v| v.1) => {
                         let text = "Cannot change or restore databases until every data node has shown support for database defaults";
                         answer(&r.reply, denied(&Denied { code: 1235, text: text.into() }), &mut deferred, &mut proving);
                     }
@@ -3676,6 +3680,7 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<PeerEvent>, wake:
                 let _ = self.1.send(PeerEvent::Link { from: self.2, link: self.3, up: false });
             }
         }
+        crate::voters::joins(from);
         let _return_writer = heartbeat::incoming(return_stream, from, link, &keep);
         let new = keep.proven_new.get(&from);
         if let Some(n) = new {
@@ -4655,6 +4660,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
     let log = (first..n.last_index()).filter_map(|i| n.entry(i + 1)?.payload.as_ref()).map(|p| p.len()).sum();
     let (retained_files, retained_bytes) = store.retained();
     let answer_bytes = crate::answer::alive();
+    let databases = crate::voters::mine();
     let select_streams = crate::stream::STARTED.load(Ordering::Relaxed);
     let lp: Vec<String> = spent.iter().map(|(k, (us, n))| format!("\"{}\":{{\"ms\":{},\"turns\":{}}}", k, us / 1000, n)).collect();
     let peers: Vec<String> = n
@@ -4664,7 +4670,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"version\":\"{}\",\"kind\":\"{}\",\"role\":\"{}\",\"start\":{},\"term\":{},\"database_ddl\":true,\"retained_files\":{retained_files},\"retained_bytes\":{retained_bytes},\"answer_bytes\":{answer_bytes},\"select_streams\":{select_streams},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"memory\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{},\"short_rows\":\"{}\",\"steps\":{}}}",
+        "{{\"ok\":true,\"node\":{},\"version\":\"{}\",\"kind\":\"{}\",\"role\":\"{}\",\"start\":{},\"term\":{},\"database_ddl\":true,\"databases\":\"{databases}\",\"retained_files\":{retained_files},\"retained_bytes\":{retained_bytes},\"answer_bytes\":{answer_bytes},\"select_streams\":{select_streams},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"memory\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{},\"short_rows\":\"{}\",\"steps\":{}}}",
         n.id(),
         // (For the order of an upgrade; 0.1.2 and before do not say it.)
         env!("CARGO_PKG_VERSION"),
@@ -5369,6 +5375,8 @@ fn detects_sql_functions() {
 /// in) and `nofk` (SET FOREIGN_KEY_CHECKS = 0 on that connection).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SqlOpts {
+    /// Whether every data node keeps databases, and when they were asked.
+    voters: Option<(Instant, bool)>,
     needs_functions: bool,
     stores_functions: bool,
     // Only the HTTP handler can set this. Never read it from a SQL frame.

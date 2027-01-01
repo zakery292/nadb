@@ -26,19 +26,15 @@ pub fn database_ddl(text: &str) -> bool {
         if ["CREATE", "DROP", "ALTER"].iter().any(|v| a.eq_ignore_ascii_case(v)) && (b.eq_ignore_ascii_case("DATABASE") || b.eq_ignore_ascii_case("SCHEMA")))
 }
 
-/// Check a restore before the unfinished mark, and check the actual
-/// records too (an older backup client knows only the original begin).
-pub fn needs_databases(stmt: &crate::ast::Stmt, batch: &Batch, cat: &Catalog) -> bool {
+/// A restore is checked before its unfinished mark and not after it: once
+/// begun it can end, on an older node too, which copies the records unread.
+pub fn needs_databases(stmt: &crate::ast::Stmt, cat: &Catalog) -> bool {
     use crate::ast::Stmt;
     match stmt {
         Stmt::CreateDatabase { .. } | Stmt::AlterDatabase { .. } => true,
         // Removing ordinary tables and views needs no database defaults.
         Stmt::DropDatabase { name, .. } => cat.databases.get(name).is_some_and(Option::is_some),
         Stmt::Load(l) if matches!(l.step, crate::load::Step::BeginDatabases { .. }) => true,
-        Stmt::Load(_) => {
-            let start = database_key("");
-            batch.changes.range(start.clone()..prefix_end(&start)).next().is_some()
-        }
         _ => false,
     }
 }
