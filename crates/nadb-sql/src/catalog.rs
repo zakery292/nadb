@@ -26,6 +26,13 @@ pub fn catalog_table_key(name: &str) -> Vec<u8> {
     k.extend_from_slice(name.as_bytes());
     k
 }
+/// Only empty databases need a record. Older nodes ignore this prefix.
+pub fn database_key(name: &str) -> Vec<u8> {
+    let mut k = prefix(0, 0);
+    k.push(b'D');
+    k.extend_from_slice(name.as_bytes());
+    k
+}
 pub fn catalog_next_id_key() -> Vec<u8> {
     let mut k = prefix(0, 0);
     k.push(b'N');
@@ -745,6 +752,8 @@ pub fn count_range(t: &TableDef, allows: impl Fn(Option<usize>) -> bool, force: 
 
 #[derive(Default, Clone)]
 pub struct Catalog {
+    /// Counts of permanent tables and views, including zero for an empty database.
+    pub databases: Arc<BTreeMap<String, usize>>,
     pub tables: Arc<BTreeMap<String, Arc<TableDef>>>,
     /// The CREATE TABLE each table was made with (SHOW CREATE TABLE).
     pub create_sql: Arc<BTreeMap<String, String>>,
@@ -810,10 +819,69 @@ impl Catalog {
             }
         }
         cat.views = Arc::new(crate::views::load(rd)?);
+        let dbs = Arc::make_mut(&mut cat.databases);
+        let start = database_key("");
+        rd.visit(&start, &prefix_end(&start), &mut |key, _| {
+            dbs.insert(String::from_utf8_lossy(&key[start.len()..]).into_owned(), 0);
+            true
+        });
+        for name in cat.tables.keys().chain(cat.views.keys()) {
+            if let Some((db, _)) = name.split_once('.') {
+                *dbs.entry(db.to_string()).or_default() += 1;
+            }
+        }
         cat.triggers = Arc::new(crate::triggers::load(rd)?);
         cat.procedures = Arc::new(crate::procs::load(rd)?);
         cat.acl = Arc::new(crate::acl::Acl::load(rd, &cat)?);
         Ok(cat)
+    }
+
+    pub fn database_exists(&self, name: &str) -> bool {
+        if crate::ddl::system_db(name) || self.databases.contains_key(name) {
+            return true;
+        }
+        // A legacy dotted name can still address the same flat keys.
+        if !name.contains('.') {
+            return false;
+        }
+        let p = format!("{}.", name);
+        self.tables.range(p.clone()..).next().is_some_and(|(n, _)| n.starts_with(&p)) || self.views.range(p.clone()..).next().is_some_and(|(n, _)| n.starts_with(&p))
+    }
+
+    pub(crate) fn visible_databases(&self, access: Option<&crate::acl::Access>) -> Vec<String> {
+        let mut names: Vec<_> = self.databases.keys().map(String::as_str).chain(crate::ddl::SYSTEM_DBS.iter().copied())
+            .filter(|d| *d != crate::acl::SYSTEM_DB && access.is_none_or(|a| a.sees_db(d))).map(String::from).collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Maintain the empty marker in the very batch that changes the count.
+    /// A rename can replace an object and touch two databases at once.
+    pub(crate) fn track_databases(&self, batch: &mut crate::exec::Batch, stmt: &Stmt) {
+        let mut counts = BTreeMap::new();
+        let mut moved = batch.moved_tables();
+        moved.sort();
+        moved.dedup();
+        for name in &moved {
+            let Some((db, _)) = name.split_once('.') else { continue };
+            let count = counts.entry(db).or_insert_with(|| self.databases.get(db).copied().unwrap_or(0));
+            for (key, had) in [(catalog_table_key(name), self.tables.contains_key(name)), (crate::views::view_key(name), self.views.contains_key(name))] {
+                if let Some(change) = batch.changes.get(&key) {
+                    *count = *count + usize::from(change.is_some()) - usize::from(had);
+                }
+            }
+        }
+        for (db, count) in counts {
+            if crate::ddl::system_db(db) || matches!(stmt, Stmt::DropDatabase { name, .. } if name == db) {
+                continue;
+            }
+            if count == 0 {
+                batch.put(database_key(db), vec![1]);
+            } else if self.databases.get(db) == Some(&0) {
+                batch.del(database_key(db));
+            }
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<TableDef>> {

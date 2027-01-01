@@ -211,10 +211,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
     let n = |x: u64| Value::UInt(x);
     let null = Value::Null;
     let mut data: BTreeMap<&str, Vec<Vec<Value>>> = BTreeMap::new();
-    let mut dbs: Vec<String> = cat.tables.keys().filter(|k| sees(k)).filter_map(|k| k.split_once('.').map(|(d, _)| d.to_string())).collect();
-    dbs.sort();
-    dbs.dedup();
-    for d in std::iter::once("information_schema".to_string()).chain(dbs) {
+    for d in cat.visible_databases(access) {
         data.entry("schemata").or_default().push(vec![s("def"), s(&d), s("utf8mb4"), s("utf8mb4_0900_ai_ci"), null.clone(), s("NO")]);
     }
     data.entry("engines").or_default().push(vec![s("nadb"), s("DEFAULT"), s("replicated LSM store"), s("YES"), s("NO"), s("NO")]);

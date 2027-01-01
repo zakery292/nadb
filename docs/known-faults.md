@@ -230,6 +230,16 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Going back to 0.1.4** blocks accounts marked for authenticator codes or denied web access on both HTTP and MySQL. See [going back](13-setup.md#4a-upgrading-nadb-upgrade).
 
 - In the upgrade test on the minimal Ubuntu image, `dpkg --verify nadb` reported a missing `/usr/share/doc/nadb/NOTICE` but exited successfully. The package includes the file.
+
+- Create a database before naming it at login or in `USE`. A missing name
+  now gives 1049. For a fresh cluster, connect without a database first and
+  run `CREATE DATABASE IF NOT EXISTS` with the intended name.
+
+- Wait until every node is upgraded before changing databases. A 0.1.3 Peacekeeper
+  ignores the new entries for empty databases. During a mixed upgrade or after
+  going back, empty names can disappear or reappear as tables change. Tables
+  and views keep their old keys and remain readable.
+
 - **Since 0.1.4 new database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.
   Existing databases work as in 0.1.3 and share table names with the database before the dot, so `` `m.n`.`t` `` and `` `m`.`n.t` `` name the same table.
   During the upgrade, quote both parts separately when writing to these tables, since a new node reads `` `n.t` `` as one table name in the current database.

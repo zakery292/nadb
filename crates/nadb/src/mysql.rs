@@ -1388,6 +1388,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("column '") && d.ends_with("' specified twice") => (1110, "42000"),
         _ if d.starts_with("key column '") => (1072, "42000"),
         _ if d.starts_with("you are using safe update mode") => (1175, "HY000"),
+        _ if d.starts_with("can't create database '") => (1007, "HY000"),
+        _ if d.starts_with("can't drop database '") => (1008, "HY000"),
         _ if d.starts_with("unknown database '") => (1049, "42000"),
         _ if d.contains("unknown column") => (1054, "42S22"),
         _ if d.starts_with("column '") && d.ends_with("is ambiguous") => (1052, "23000"),
@@ -1430,7 +1432,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
 /// The SQLSTATE of an error of accounts and rights.
 fn state_of(code: u16) -> &'static str {
     match code {
-        1044 | 1064 | 1305 | 1318 | 1370 | 1141 | 1142 | 1143 | 1144 | 1147 | 1227 | 1231 | 1235 | 1410 => "42000",
+        1044 | 1049 | 1064 | 1305 | 1318 | 1370 | 1141 | 1142 | 1143 | 1144 | 1147 | 1227 | 1231 | 1235 | 1410 => "42000",
         1045 => "28000",
         1046 => "3D000",
         1054 => "42S22",
@@ -2644,18 +2646,18 @@ impl Conn {
                 return Err(std::io::Error::other("access denied"));
             }
             (self.host, self.born) = found.map(|a| (a.host, a.born)).unwrap_or_else(|| ("%".into(), String::new()));
-            let db = self.db.clone();
-            if let Err((code, msg)) = self.start_roles().and_then(|_| if db.is_empty() { Ok(()) } else { self.may_use(&db) }) {
-                self.err(code, state_of(code), &msg);
-                self.io.flush()?;
-                return Err(std::io::Error::other("no right on the database"));
-            }
         } else if !crate::link::open_lan() && !crate::link::ip_of(self.io.w.sock()).is_loopback() {
             self.err(1045, "28000", "Access denied: there are no accounts yet, and until then only this node's own machine may connect. Create the first account there (or start the nodes with --insecure-lan)");
             self.io.flush()?;
             return Err(std::io::Error::other("no accounts yet"));
         } else {
             self.open_login = true;
+        }
+        let db = self.db.clone();
+        if let Err((code, msg)) = self.start_roles().and_then(|_| if db.is_empty() { Ok(()) } else { self.may_use(&db) }) {
+            self.err(code, state_of(code), &msg);
+            self.io.flush()?;
+            return Err(std::io::Error::other("database unavailable"));
         }
         self.io.w.sock().set_read_timeout(None)?;
         self.process.login(&self.user, &self.host);
@@ -2867,15 +2869,17 @@ impl Conn {
 
     /// May it make this database its own? Any right in it will do.
     fn may_use(&mut self, db: &str) -> Result<(), (u16, String)> {
-        if self.open_login {
-            return Ok(());
+        // The Peacekeeper checks rights and existence together. This node
+        // can be behind a CREATE or DROP just acknowledged on another one.
+        let ans = self.run_checked("main", &format!("USE `{}`", db.replace('`', "``")), Some(nadb_sql::ast::Stmt::Use(db.into())));
+        if let Some(j) = parse_json(&ans) {
+            if let Some(code @ (1044 | 1049)) = j.get("code").map(|c| c.u64()) {
+                return Err((code as u16, j.get("detail").and_then(|d| d.str()).unwrap_or("").to_string()));
+            }
         }
-        let ans = self.run_checked("main", &format!("USE `{}`", db.replace('`', "``")), None);
-        // (Another failure passes: every statement is checked for itself.)
-        match parse_json(&ans) {
-            Some(j) if j.get("code").map(|c| c.u64()) == Some(1044) => Err((1044, j.get("detail").and_then(|d| d.str()).unwrap_or("").to_string())),
-            _ => Ok(()),
-        }
+        // No answer during an election tells us nothing about the name.
+        // Every subsequent statement still has its own permission check.
+        Ok(())
     }
 
     /// Accounts, roles and grants as they are (in the open transaction, if
@@ -4012,18 +4016,11 @@ impl Conn {
                 }
             }
             Ok(Some(Stmt::Other(w))) => {
-                let second = sql.split_whitespace().nth(1).unwrap_or("").to_ascii_uppercase();
                 let w = w.as_str();
                 // (ALTER TABLE t DISABLE | ENABLE KEYS: around the rows of
                 // every table in a mysqldump file.)
-                if matches!(w, "LOCK" | "UNLOCK" | "SAVEPOINT" | "RELEASE" | "FLUSH") || (w == "ALTER" && (crate::restore::harmless(w, sql) || as_it_is(sql))) || (w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA")) {
-                    if w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA") && nadb_sql::lexer::tokenize(sql).ok().is_some_and(|t| t.iter().any(|t| matches!(&t.tok, nadb_sql::lexer::Tok::Quoted(n) if n.contains('.')))) {
-                        self.err(1105, "HY000", "database names containing a dot are not supported");
-                        return false;
-                    }
-                    // Databases exist as soon as a table names them; locks
-                    // and savepoints have nothing to hold without transactions.
-                    self.ok((w == "CREATE").into(), 0, more, "");
+                if matches!(w, "LOCK" | "UNLOCK" | "SAVEPOINT" | "RELEASE" | "FLUSH") || (w == "ALTER" && (crate::restore::harmless(w, sql) || as_it_is(sql))) {
+                    self.ok(0, 0, more, "");
                     return true;
                 }
                 let verb = crate::check::shape(&crate::check::words(sql.as_bytes())).verb;
@@ -4119,6 +4116,9 @@ impl Conn {
             let shown = parsed.as_ref().ok().and_then(Option::as_ref).and_then(|st| crate::plan_format::present(st, format, &ans));
             self.answer(shown.as_deref().unwrap_or(&ans), binary, more, delete)
         };
+        if done && matches!(&parsed, Ok(Some(Stmt::DropDatabase { name, .. })) if name == self.aside.as_ref().map_or(&self.db, |a| &a.db)) {
+            self.use_db(String::new());
+        }
         if done && self.sql.tx.is_none() {
             (self.set.next, self.set.next_isolation) = (None, None); // it was a transaction of its own
         }

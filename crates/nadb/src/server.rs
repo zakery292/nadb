@@ -1714,6 +1714,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let gen = Some(gen).filter(|_| then.is_none());
                         let may = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             opts.check(&stmt, &cat, &now_cat.acl, gen, &db)?;
+                            if let Stmt::Use(name) = &stmt {
+                                if !now_cat.database_exists(name) {
+                                    return Err(Denied { code: 1049, text: format!("Unknown database '{}'", name) });
+                                }
+                            }
                             let s = opts.session(&db);
                             if opts.console.is_some() {
                                 nadb_sql::query::console::check_views(&stmt, &cat, &s).map_err(|text| Denied { code: 1235, text })?;

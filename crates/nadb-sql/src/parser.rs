@@ -1576,6 +1576,23 @@ impl<'a> Parser<'a> {
                 }
             }
             Stmt::RenameTable(pairs)
+        } else if self.is_kw("CREATE") && (self.is_kw_at(1, "DATABASE") || self.is_kw_at(1, "SCHEMA")) {
+            self.bump();
+            self.bump();
+            let if_not_exists = self.eat_kw("IF");
+            if if_not_exists {
+                self.expect_kw("NOT")?;
+                self.expect_kw("EXISTS")?;
+            }
+            let name = self.table()?;
+            // Accept the options in SHOW CREATE and mysqldump. The defaults
+            // are still the same for every database.
+            while let Some((opt, _)) = self.alter_option()? {
+                if !matches!(opt.as_str(), "DEFAULT CHARSET" | "COLLATE" | "ENCRYPTION") {
+                    return self.err("expected a database option");
+                }
+            }
+            Stmt::CreateDatabase { name, if_not_exists }
         } else if self.is_kw("DROP") && (self.is_kw_at(1, "DATABASE") || self.is_kw_at(1, "SCHEMA")) {
             self.bump();
             self.bump();

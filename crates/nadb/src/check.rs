@@ -920,7 +920,13 @@ impl Check {
     fn open(&self, db: &str) -> Result<Client, String> {
         let mut c = Client::connect(self.node.port, Some(&self.node.password)).map_err(|e| format!("the nadb to check with is gone: {}", e))?;
         c.db = db.to_lowercase();
-        c.ask(3, format!("USE `{}`", db.replace('`', "``")).as_bytes(), WAIT).map_err(|e| e.to_string())?;
+        let name = db.replace('`', "``");
+        for sql in [format!("CREATE DATABASE IF NOT EXISTS `{}`", name), format!("USE `{}`", name)] {
+            match c.ask(3, sql.as_bytes(), WAIT).map_err(|e| e.to_string())? {
+                Answer::Fine => {}
+                Answer::Error(_, why) | Answer::Lost(why) => return Err(why),
+            }
+        }
         if let Some(b) = &self.beside {
             let mut twin = b.at.open()?;
             if let Some(e) = &b.lost {
@@ -930,7 +936,6 @@ impl Check {
                 return Err(not_ours(db));
             }
             b.made.borrow_mut().insert(db.to_string());
-            let name = db.replace('`', "``");
             for sql in [format!("CREATE DATABASE IF NOT EXISTS `{}`", name), format!("USE `{}`", name), "SET time_zone = '+00:00'".into(), "SET innodb_lock_wait_timeout = 10".into(), "SET lock_wait_timeout = 10".into()] {
                 twin.run(3, sql.as_bytes(), WAIT).map_err(|e| format!("the MySQL beside it: {}", e))?;
                 if let Some((code, e)) = twin.reply.error.as_ref().filter(|_| !sql.contains("_timeout")) {
