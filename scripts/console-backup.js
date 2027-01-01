@@ -166,6 +166,12 @@ async function pictures(i, code) {
     await box.getByText('No answer from the Peacekeeper.').waitFor();
     await box.locator('tbody tr').first().waitFor();
     console.log('The page recovered from a change of Peacekeeper without a click');
+    // Something in the way: said, and no start is offered.
+    await page.route('**/api/backup', async r => { const a = await r.fetch(); await r.fulfill({response:a,json:{...await a.json(),hindrance:'Not on this disk.'}}); }, {times:1});
+    await box.getByRole('button',{name:'Refresh'}).click();
+    await box.getByText('Not on this disk.').waitFor();
+    assert(await box.getByRole('button',{name:'Make a backup'}).isDisabled());
+    assert(await box.locator('tbody tr').count() > 0);
   } finally { await browser.close(); }
 }
 test().catch(e => { console.error(e.message, e.stack.split('\n').find(x => x.includes('at test'))); process.exitCode=1; })
