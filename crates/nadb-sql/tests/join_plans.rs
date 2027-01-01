@@ -90,6 +90,10 @@ impl Db {
     }
 }
 
+/// Read in the written order before another is thought about, and what is then
+/// looked at. (The written orders below would read up to 3 million rows.)
+const FIRST: usize = 6000;
+
 /// Orders of 2000 people, 3000 rows of 300 bytes, no index but the keys.
 fn shop() -> Db {
     let mut db = Db::new();
@@ -109,7 +113,7 @@ fn what_every_arm_of_an_or_says_joins_the_tables() {
     let mut db = shop();
     let arms = "(o.person = p.id AND p.town = 3 AND o.state IN (1, 2)) OR (o.sent < 4 AND p.id = o.person AND p.town = 5)";
     db.with_little(&format!("SELECT COUNT(*), SUM(o.id) FROM orders o, people p WHERE {arms}"), 32, 8000);
-    db.with_little(&format!("SELECT COUNT(*), SUM(o.id) FROM people p JOIN orders o ON {arms}"), 128, 8000);
+    db.with_little(&format!("SELECT COUNT(*), SUM(o.id) FROM people p JOIN orders o ON {arms}"), 128, 8000 + FIRST);
     // A write reads no more.
     let want = db.read(&format!("SELECT COUNT(*) FROM orders o, people p WHERE {arms}")).0;
     set_result_limit(1 << 20);
@@ -124,9 +128,9 @@ fn a_subquery_beside_a_join_leaves_the_order_free() {
     // Written so that the long table is read for each of the short one.
     let joined = "people p, orders o, towns t WHERE p.id = o.person AND o.sent > o.due AND p.town = t.id AND t.name = 'town7'";
     for asks in ["EXISTS (SELECT * FROM parts x WHERE x.ord = o.id AND x.seller <> p.id)", "NOT EXISTS (SELECT * FROM parts x WHERE x.ord = o.id AND x.seller <> p.id AND x.late > 3)", "o.state >= (SELECT MIN(x.late) FROM parts x WHERE x.ord = o.id)"] {
-        db.with_little(&format!("SELECT COUNT(*), SUM(o.id) FROM {joined} AND {asks}"), 600, 15_000);
+        db.with_little(&format!("SELECT COUNT(*), SUM(o.id) FROM {joined} AND {asks}"), 600, 15_000 + FIRST);
         // With a LIMIT the rows are those of the written order.
-        db.with_little(&format!("SELECT p.id, o.id FROM {joined} AND {asks} ORDER BY p.town LIMIT 5"), 1024, 15_000);
+        db.with_little(&format!("SELECT p.id, o.id FROM {joined} AND {asks} ORDER BY p.town LIMIT 5"), 1024, 15_000 + FIRST);
     }
 }
 
@@ -221,4 +225,10 @@ fn a_short_join_reads_its_rows_only() {
     let (rows, read) = db.read("SELECT COUNT(*), SUM(g.id) FROM firms f, goods g WHERE g.firm = f.id AND f.id BETWEEN 10 AND 14");
     assert_eq!(rows.len(), 1);
     assert!(read <= 30, "{read}");
+    // Nor is anything read twice, or looked at, for one of some hundreds.
+    for n in [100, 250, 500, 1000, 2000] {
+        let (rows, read) = db.read(&format!("SELECT g.id, f.name FROM goods g JOIN firms f ON f.id = g.firm WHERE g.id BETWEEN 1 AND {n}"));
+        assert_eq!(rows.len(), n);
+        assert!(read <= 2 * n + 10, "{n}: {read}");
+    }
 }

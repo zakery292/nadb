@@ -446,14 +446,18 @@ pub(super) fn steps(sources: &Sources, filter: &[Expr], ctx: &mut Ctx) -> Vec<St
 /// Every joined row passing the WHERE; `emit` returns false to stop.
 /// `stable`: always in the same order (it matters for a LIMIT).
 pub(super) fn join_rows(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(&Row) -> Result<bool, String>) -> Result<(), String> {
+    join_rows_from(sources, filter, stable, rd, None, ctx, emit)
+}
+
+pub(super) fn join_rows_from(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Reader, from: Option<&From0>, ctx: &mut Ctx, emit: &mut dyn FnMut(&Row) -> Result<bool, String>) -> Result<(), String> {
     let steps = steps(sources, filter, ctx);
     if explain::on() {
         return explain::joins(sources, filter, &steps, None, rd, ctx);
     }
-    run_steps(sources, filter, &steps, stable, rd, None, ctx, &mut |row| emit(row)).map(|_| ())
+    run_steps(sources, filter, &steps, stable, rd, from, ctx, &mut |row| emit(row)).map(|_| ())
 }
 
-fn run_steps<'b>(sources: &'b Sources, filter: &[Expr], steps: &'b [Step], stable: bool, rd: &'b dyn Reader, from: Option<&'b From0>, ctx: &mut Ctx, emit: &mut dyn FnMut(&mut Row<'b>) -> Result<bool, String>) -> Result<bool, String> {
+fn run_steps<'b>(sources: &'b Sources, filter: &[Expr], steps: &'b [Step], stable: bool, rd: &'b dyn Reader, from: Option<&'b From0<'b>>, ctx: &mut Ctx, emit: &mut dyn FnMut(&mut Row<'b>) -> Result<bool, String>) -> Result<bool, String> {
     let at = at_levels(sources, filter);
     // Last, the conditions not checked on the way (on LEFT JOINed tables).
     let last: Vec<Check> = filter.iter().zip(&at).filter(|(_, l)| l.is_none()).map(|(c, _)| Check::new(c, sources, ctx)).collect();
@@ -539,21 +543,33 @@ fn pk_order(sources: &Sources, step: &Step, j: usize, rd: &dyn Reader, ctx: &mut
 }
 
 /// How the first table is read, if not as its conditions say.
-pub(super) struct From0 {
+pub(super) struct From0<'t> {
     /// In the order of a key (backwards if true), about so many rows at first.
     pub ordered: Option<(Plan, bool, u64)>,
     /// Rows looked at, all tables together, before giving up. If it is
     /// `long`, those found in memory too: they may be far more.
-    pub most: usize,
+    pub most: Cell<usize>,
     pub read: Cell<usize>,
+    /// Asked then, once: is it to be given up? Else it goes on to the end.
+    pub think: Option<&'t dyn Fn() -> bool>,
     /// Goes to the end, if it can: a table may be held on the way.
     pub long: bool,
 }
 
-impl From0 {
+impl From0<'_> {
+    #[inline]
     fn one_more(&self) -> Result<(), String> {
         self.read.set(self.read.get() + 1);
-        if self.read.get() > self.most { Err(GAVE_UP.to_string()) } else { Ok(()) }
+        if self.read.get() > self.most.get() { self.enough() } else { Ok(()) }
+    }
+
+    #[cold]
+    fn enough(&self) -> Result<(), String> {
+        if self.think.is_none_or(|think| think()) {
+            return Err(GAVE_UP.to_string());
+        }
+        self.most.set(usize::MAX);
+        Ok(())
     }
 }
 
@@ -571,7 +587,7 @@ struct Joins<'a> {
     steps: &'a [Step],
     stable: bool,
     rd: &'a dyn Reader,
-    from: Option<&'a From0>,
+    from: Option<&'a From0<'a>>,
     /// Which row of the second table is bound, if it is held.
     nth: Cell<u32>,
 }
@@ -1580,7 +1596,7 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
             // (A range may have many rows: less is staked on it. More where
             // the written order multiplies.)
             let most = if loose(&order) < written { 100 * TRY } else { most };
-            let from = From0 { ordered: None, most, read: Cell::new(0), long: false };
+            let from = From0 { ordered: None, most: Cell::new(most), read: Cell::new(0), think: None, long: false };
             if attempt(&order, &s, &f, &from, rd, ctx, &mut |r| emit(Some(r), false)) {
                 return true;
             }
@@ -1610,7 +1626,7 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
     let usual = chosen(&s[0], &by_col, rd);
     let Some((p, back)) = ordered_plan(&s[0].def, &by_col, &cols, 0, *want, usual.as_ref(), rd, &s[0].hints[1]) else { return false };
     let most = (*want).saturating_mul(50).min(10 * TRY as u64).max(TRY as u64) as usize;
-    let from = From0 { ordered: Some((p, back, *want)), most, read: Cell::new(0), long: false };
+    let from = From0 { ordered: Some((p, back, *want)), most: Cell::new(most), read: Cell::new(0), think: None, long: false };
     if attempt(&order, &s, &f, &from, rd, ctx, &mut |r| emit(Some(r), true)) {
         return true;
     }

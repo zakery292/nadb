@@ -11,14 +11,14 @@
 //! what was thought, or a quarter of what the written one was thought to if that
 //! is more, and never more than that one. Rows found in memory count as read.
 //! A join in a subquery runs again and again: after each look in vain it goes
-//! twice as many runs without one. And most joins are short: they are done in
-//! the written order before anything is worked out.
+//! twice as many runs without one. And most joins are short: nothing is worked
+//! out before the written order has read a good many rows.
 
 #[cfg(test)]
 use super::join::HELD_ROWS;
 use super::join::{attempt, clear_around, equal_cells, loops_in_key_order, movable, moved, own, pure, From0};
 use super::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 /// Rows looked at, from each end of a table.
 const LOOK: usize = 100;
@@ -26,11 +26,9 @@ const LOOK: usize = 100;
 const BY_KEY: f64 = 16.0;
 /// A row put in memory and its key, likewise.
 const HOLD: f64 = 2.0;
-/// Less than this is read as soon as it is thought about.
-const SHORT: f64 = if cfg!(test) { 200.0 } else { 2000.0 };
-
-/// So many rows are read in the written order before another is thought about.
-const AT_ONCE: usize = if cfg!(test) { 50 } else { 200 };
+/// Less than this is read as soon as it is thought about: so many rows are
+/// read in the written order first.
+const SHORT: f64 = if cfg!(test) { 200.0 } else { 5000.0 };
 
 /// What is known of a table.
 struct About {
@@ -180,45 +178,68 @@ fn which(sources: &Sources, filter: &[Expr]) -> u64 {
     h.finish()
 }
 
-/// Join in another order if that reads far less. `emit` is told each row, and
-/// None to start again; false: the join is still to be done. `stable`: the rows
-/// are given as the written order gives them (or it is not done here).
-pub(super) fn join(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(Option<&Row>) -> Result<bool, String>) -> bool {
+/// The tables in an order that reads far less.
+struct Better {
+    order: Vec<usize>,
+    sources: Sources,
+    filter: Vec<Expr>,
+    /// Rows to read before it is given up.
+    most: usize,
+}
+
+/// Joins the tables. In the written order at first: most joins are short, and
+/// nothing is worked out for them. Once it has read a good many rows, another
+/// order is thought about, once: if one reads far less, the join starts again
+/// in that, else it goes on. `emit` is told each row, and None to start again.
+/// `limit`: only so many rows are wanted. Unless `steady`, what is made of the
+/// rows depends on which comes first.
+pub(super) fn join(sources: &Sources, filter: &[Expr], limit: bool, steady: bool, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(Option<&Row>) -> Result<bool, String>) -> Result<(), String> {
     if movable(sources) < 2 {
-        return false;
+        return join::join_rows(sources, filter, limit, rd, ctx, &mut |r| emit(Some(r)));
     }
-    let me = which(sources, filter);
-    if !ctx.more.look(me) {
-        return false;
-    }
-    let found = reordered(sources, filter, stable, rd, ctx, emit);
-    ctx.more.looked(me, found);
-    found
-}
-
-/// The join in the written order, if it reads few rows.
-fn at_once(sources: &Sources, filter: &[Expr], rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(Option<&Row>) -> Result<bool, String>) -> bool {
+    let stable = limit || !steady;
     if explain::on() {
-        return false;
+        if let Some(b) = better(sources, filter, stable, rd, ctx) {
+            if b.run(sources, stable, rd, ctx, emit) {
+                return Ok(());
+            }
+        }
+        return join::join_rows(sources, filter, limit, rd, ctx, &mut |r| emit(Some(r)));
     }
+    let (found, its) = (RefCell::new(None), RefCell::new(ctx.clone()));
+    let think = || {
+        let me = which(sources, filter);
+        let ctx = &mut *its.borrow_mut();
+        if !ctx.more.look(me) {
+            return false;
+        }
+        let b = better(sources, filter, stable, rd, ctx);
+        ctx.more.looked(me, b.is_some());
+        *found.borrow_mut() = b.map(|b| (me, b));
+        found.borrow().is_some()
+    };
     let before = ctx.more.warned_yet();
-    let as_it_is: Vec<usize> = (0..sources.len()).collect();
-    let from = From0 { ordered: None, most: AT_ONCE, read: Cell::new(0), long: false };
-    if attempt(&as_it_is, sources, filter, &from, rd, ctx, &mut |r| emit(Some(r))) {
-        return true;
+    let from = From0 { ordered: None, most: Cell::new(SHORT as usize), read: Cell::new(0), think: Some(&think), long: true };
+    let done = join::join_rows_from(sources, filter, limit, rd, Some(&from), ctx, &mut |r| emit(Some(r)));
+    let Some((me, b)) = found.take() else { return done };
+    ctx.more.go_back(before.clone());
+    emit(None)?;
+    if b.run(sources, stable, rd, ctx, emit) {
+        return Ok(());
     }
+    ctx.more.looked(me, false);
     ctx.more.go_back(before);
-    let _ = emit(None);
-    false
+    join::join_rows(sources, filter, limit, rd, ctx, &mut |r| emit(Some(r)))
 }
 
-fn reordered(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(Option<&Row>) -> Result<bool, String>) -> bool {
+/// `stable`: the rows are to come as the written order gives them.
+fn better(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Better> {
     let m = movable(sources);
     if m < 2 || rd.recorded() || rd.takes() || ctx.more.search.is_some() {
-        return false;
+        return None;
     }
     if !sources.iter().all(|s| s.on.iter().chain(&s.narrow).chain(s.groups.iter().filter_map(|g| g.on.as_ref())).all(pure)) {
-        return false;
+        return None;
     }
     // What subqueries are asked of comes last: of no more rows than before.
     let (asks, mut late): (Vec<Expr>, Vec<Expr>) = filter.iter().cloned().partition(pure);
@@ -229,12 +250,12 @@ fn reordered(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Reader, 
         _ => false,
     }));
     if vary || !clear_around(sources, &late) {
-        return false;
+        return None;
     }
     let mut conds = asks.clone();
     sources[..m].iter().filter_map(|s| s.on.as_ref()).for_each(|on| conjuncts(on, &mut conds));
     if STRICT_WRITE.get() && !conds.iter().all(|c| nullor::quiet(c, sources, ctx)) {
-        return false;
+        return None;
     }
     let ties = equal_cells(&conds, sources, m);
     // (A table that is tied by something else may be read by that: not known.)
@@ -242,28 +263,22 @@ fn reordered(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Reader, 
     let written: Vec<usize> = (0..m).collect();
     let tied = |i: usize| ties.iter().any(|(a, b)| a.0 == i && b.0 < i || b.0 == i && a.0 < i);
     if (1..m).any(|i| !tied(i) && conds.iter().any(|c| loose(c) && refs(c, sources).is_none_or(|r| r.contains(&i) && r.iter().all(|&x| x <= i)))) {
-        return false;
+        return None;
     }
     // Each table is read once at most, and all of them in hardly more time than
     // it takes to look at some rows of each?
     let all = |s: &Source| if s.db == DERIVED_DB { Some(0) } else { rd.about(&prefix(s.def.id, 0), &prefix_end(&prefix(s.def.id, 0))) };
-    let Some(bytes) = sources[..m].iter().map(all).sum::<Option<u64>>() else { return false };
+    let bytes = sources[..m].iter().map(all).sum::<Option<u64>>()?;
     if (1..m).all(tied) && bytes < (m as u64 * 20 * 2 * LOOK as u64 * 100).min(RESULT_LIMIT.load(Ordering::Acquire) as u64 / 16) {
-        return false;
-    }
-    if at_once(sources, filter, rd, ctx, emit) {
-        return true;
+        return None;
     }
     let mut tables = Vec::new();
     for j in 0..m {
-        match about(j, sources, &conds, rd, ctx) {
-            Some(a) => tables.push(a),
-            None => return false,
-        }
+        tables.push(about(j, sources, &conds, rd, ctx)?);
     }
     let (usual, _) = cost(&written, &tables, &ties, sources);
     if usual < SHORT {
-        return false;
+        return None;
     }
     let mut best: Option<(f64, f64, Vec<usize>)> = None;
     for first in 0..m {
@@ -278,16 +293,15 @@ fn reordered(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Reader, 
             best = Some((sum, rows, order));
         }
     }
-    let Some((sum, rows, mut order)) = best else { return false };
+    let (sum, rows, mut order) = best?;
     if sum * 2.0 >= usual || order == written {
-        return false;
+        return None;
     }
-    let room = RESULT_LIMIT.load(Ordering::Acquire) / 16;
-    if stable && (rows * 100.0 > room as f64 || !loops_in_key_order(sources, filter, m, rd, ctx)) {
-        return false;
+    if stable && (rows * 100.0 > room() as f64 || !loops_in_key_order(sources, filter, m, rd, ctx)) {
+        return None;
     }
     order.extend(m..sources.len());
-    let Some((mut s, mut f)) = moved(sources, &asks, &order) else { return false };
+    let (mut s, mut f) = moved(sources, &asks, &order)?;
     f.append(&mut late);
     if stable {
         for (src, &at) in s.list.iter_mut().zip(&order) {
@@ -299,43 +313,56 @@ fn reordered(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Reader, 
     // (What is tried in vain comes on top of the written order: a quarter of
     // it is risked, more only if that much was expected.)
     let most = (4.0 * sum).max(usual / 4.0).min(usual).min(1e15) as usize;
-    let from = From0 { ordered: None, most, read: Cell::new(0), long: true };
-    if !stable {
-        if attempt(&order, &s, &f, &from, rd, ctx, &mut |r| emit(Some(r))) {
-            return true;
+    Some(Better { order, sources: s, filter: f, most })
+}
+
+/// Bytes for the rows that are put back in order.
+fn room() -> usize {
+    RESULT_LIMIT.load(Ordering::Acquire) / 16
+}
+
+impl Better {
+    /// False: given up, and `emit` was told to start again.
+    fn run(&self, sources: &Sources, stable: bool, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(Option<&Row>) -> Result<bool, String>) -> bool {
+        let (order, s, f, m) = (&self.order, &self.sources, &self.filter, movable(sources));
+        let from = From0 { ordered: None, most: Cell::new(self.most), read: Cell::new(0), think: None, long: true };
+        if !stable {
+            if attempt(order, s, f, &from, rd, ctx, &mut |r| emit(Some(r))) {
+                return true;
+            }
+            let _ = emit(None);
+            return false;
         }
-        let _ = emit(None);
-        return false;
-    }
-    // In the order of the keys, one table after the other, as the written
-    // loops would have met them.
-    let (charge, mut held) = (Charge::default(), Vec::new());
-    let kept = attempt(&order, &s, &f, &from, rd, ctx, &mut |r| {
-        let place: Vec<Vec<u8>> = sources[..m].iter().zip(r).map(|(s, r)| r.as_deref().map_or_else(Vec::new, |r| read_key(&s.def, r))).collect();
-        let n = r.iter().map(|r| r.as_deref().map_or(8, |r| row_bytes(r) + 24)).sum::<usize>() + place.iter().map(|p| p.len() + 24).sum::<usize>();
-        charge.add(n)?;
-        if charge.0.load(Ordering::Acquire) > room {
-            return Err("too many rows to put in order".into());
+        // In the order of the keys, one table after the other, as the written
+        // loops would have met them.
+        let (charge, mut held) = (Charge::default(), Vec::new());
+        let kept = attempt(order, s, f, &from, rd, ctx, &mut |r| {
+            let place: Vec<Vec<u8>> = sources[..m].iter().zip(r).map(|(s, r)| r.as_deref().map_or_else(Vec::new, |r| read_key(&s.def, r))).collect();
+            let n = r.iter().map(|r| r.as_deref().map_or(8, |r| row_bytes(r) + 24)).sum::<usize>() + place.iter().map(|p| p.len() + 24).sum::<usize>();
+            charge.add(n)?;
+            if charge.0.load(Ordering::Acquire) > room() {
+                return Err("too many rows to put in order".into());
+            }
+            held.push((place, join::kept(r)));
+            Ok(true)
+        });
+        if !kept {
+            return false;
         }
-        held.push((place, join::kept(r)));
-        Ok(true)
-    });
-    if !kept {
-        return false;
-    }
-    held.sort_by(|a, b| a.0.cmp(&b.0));
-    for (_, r) in &held {
-        match emit(Some(r)) {
-            Ok(true) => {}
-            Ok(false) => return true,
-            // (One thread in the written order says what is wrong.)
-            Err(_) => {
-                let _ = emit(None);
-                return false;
+        held.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, r) in &held {
+            match emit(Some(r)) {
+                Ok(true) => {}
+                Ok(false) => return true,
+                // (One thread in the written order says what is wrong.)
+                Err(_) => {
+                    let _ = emit(None);
+                    return false;
+                }
             }
         }
+        true
     }
-    true
 }
 
 #[cfg(test)]
