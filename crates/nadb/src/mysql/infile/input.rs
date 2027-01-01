@@ -139,7 +139,9 @@ impl Input {
                     } else if self.take(io, &f.field)? {
                         break false;
                     }
-                } else if Some(b) == f.escape {
+                } else if Some(b) == f.escape && (f.escape != f.enclosure || self.peek(io)? == Some(b)) {
+                    // With the same escape and enclosure, an unquoted
+                    // field only treats a doubled enclosure as an escape.
                     if let Some(next) = self.peek(io)? {
                         self.bytes.pop_front();
                         null |= next == b'N' && field.is_empty();

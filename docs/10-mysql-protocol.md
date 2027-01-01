@@ -761,7 +761,14 @@ utf8mb3, utf8, ascii, latin1 and binary. An empty field separator with no
 enclosure reads fixed widths in bytes for common integer, character, binary
 and date columns. Use separators with other types and with user variables.
 
-The account needs INSERT and, for `REPLACE`, DELETE. The same row policies,
+When the escape and enclosure are the same, double that character to escape
+it. A generated column consumes a field but the server computes its value.
+A missing input variable becomes NULL. In a short row, a missing column that
+starts as NULL stays NULL. Otherwise text starts empty and numbers start at
+zero. Columns omitted from the input list keep their declared defaults.
+
+You can also load through a view that accepts inserts. The account needs
+INSERT and, for `REPLACE`, DELETE. The same row policies,
 constraints and triggers apply as for ordinary writes. Plain LOCAL and IGNORE
 skip duplicate keys with a warning. REPLACE can remove rows. The answer gives
 Records, Deleted, Skipped and Warnings.

@@ -81,6 +81,8 @@ struct Plan {
     insert: String,
     // An input field, or an expression from the SET clause.
     values: Vec<Source>,
+    // How each input column handles a short row.
+    targets: Vec<Target>,
     // Empty for separated fields. Fixed-width files count bytes.
     widths: Vec<usize>,
 }
@@ -103,6 +105,34 @@ fn width(kind: &nadb_sql::value::Kind) -> Result<usize> {
         return Err(Error::Sql(1235, "42000", "This column needs a field separator in LOAD DATA".into()));
     }
     Ok(n)
+}
+
+enum Target {
+    Variable,
+    Generated,
+    Column(&'static str),
+}
+
+fn target(c: &nadb_sql::catalog::ColDef) -> Target {
+    use nadb_sql::ast::{Default, Lit};
+    use nadb_sql::value::Kind;
+    // MySQL consumes the field even for a generated column. A missing
+    // field resets the column, keeping its initial NULL bit. An omitted
+    // column (absent from the list) still gets its declared default.
+    if c.generated.is_some() {
+        return Target::Generated;
+    }
+    if c.auto_increment || c.nullable && matches!(c.default, None | Some(Default::None | Default::Value(Lit::Null))) {
+        return Target::Column("NULL");
+    }
+    Target::Column(match c.kind {
+        Kind::Text { .. } | Kind::Bytes { .. } => "''",
+        Kind::Date => "'0000-00-00'",
+        Kind::DateTime { .. } => "'0000-00-00 00:00:00'",
+        Kind::Time { .. } => "'00:00:00'",
+        Kind::Json => "'null'",
+        _ => "0",
+    })
 }
 
 enum Source {
@@ -187,7 +217,13 @@ impl Conn {
         let (_, home) = crate::direct::HOME.get().ok_or_else(behind)?;
         crate::server::DEFINED.fetch_max(at, Ordering::AcqRel);
         let (_, cat) = home.catalog().filter(|_| home.applied() >= at).ok_or_else(behind)?;
-        let def = if self.temps.has(&full) { self.temps.table(&full) } else { cat.get(&full) }.cloned();
+        // Use the view's columns for input only. Keep the view name on
+        // the INSERT so its rights, checks and mapping run as usual.
+        let def = if self.temps.has(&full) {
+            self.temps.table(&full)
+        } else {
+            cat.get(&full).or_else(|| cat.views.get(&full).map(|v| &v.def))
+        }.cloned();
         if let Some(t) = &def {
             if file.columns.is_empty() {
                 file.columns.extend(t.shown().iter().map(|c| c.name.clone()));
@@ -241,17 +277,24 @@ impl Conn {
             }
         }
         self.wrote_accounts |= schema.eq_ignore_ascii_case(crate::auth::SYSTEM_DB);
+        let fixed = file.field.is_empty() && file.enclosure.is_none();
         let mut widths = Vec::new();
-        if file.field.is_empty() && file.enclosure.is_none() {
-            for name in &file.columns {
-                if name.starts_with('@') {
+        let mut targets = Vec::with_capacity(file.columns.len());
+        for name in &file.columns {
+            if name.starts_with('@') {
+                if fixed {
                     return Err(Error::Sql(1409, "HY000", "Can't load value from file with fixed size rows to variable".into()));
                 }
+                targets.push(Target::Variable);
+            } else {
                 let i = t.column(name).ok_or_else(|| Error::Sql(1054, "42S22", format!("Unknown column '{}' in 'field list'", name)))?;
-                widths.push(width(&t.columns[i].kind)?);
+                targets.push(target(&t.columns[i]));
+                if fixed {
+                    widths.push(width(&t.columns[i].kind)?);
+                }
             }
         }
-        Ok(Plan { file, at, db, insert, values, widths })
+        Ok(Plan { file, at, db, insert, values, targets, widths })
     }
 
     fn file_page(&mut self, plan: &Plan, sql: &str, counts: &mut Counts) -> Result<()> {
@@ -294,16 +337,21 @@ impl Conn {
         while let Some(row) = input.row(&mut self.io, f, &plan.widths)? {
             counts.records += 1;
             let mut fields = Vec::with_capacity(f.columns.len());
-            for (i, name) in f.columns.iter().enumerate() {
+            for (i, target) in plan.targets.iter().enumerate() {
                 let value = match row.get(i) {
+                    None if matches!(target, Target::Variable) => "NULL".into(),
                     None => {
                         let message = format!("Row {} doesn't contain data for all columns", counts.records);
                         if strict {
                             return Err(Error::Sql(1261, "01000", message));
                         }
                         self.warned.add(Level::Warning, 1261, message);
-                        if name.starts_with('@') { "NULL".into() } else if !plan.widths.is_empty() { "''".into() } else { "DEFAULT".into() }
+                        match target {
+                            Target::Column(reset) => (*reset).into(),
+                            _ => "DEFAULT".into(),
+                        }
                     }
+                    Some(_) if matches!(target, Target::Generated) => "DEFAULT".into(),
                     Some(None) => "NULL".into(),
                     Some(Some(bytes)) => literal(bytes, &f.charset)?,
                 };

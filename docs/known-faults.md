@@ -84,7 +84,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ### Other differences
 
-- [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) defaults to utf8mb4. Enclosure and escape characters must each fit one byte. Fixed widths use the column widths reported by nadb for supported types. Use separated fields for other types. The target must be a table. The global switch uses the CREATE USER right. MySQL has a separate administration right.
+- [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) defaults to utf8mb4. Enclosure and escape characters must each fit one byte. Fixed widths use the column widths reported by nadb for supported types. Use separated fields for other types. The global switch uses the CREATE USER right. MySQL has a separate administration right.
 - LOCAL runs ordinary inserts in groups within one transaction. Time functions and auto-increment allocation can reflect the groups. SHOW WARNINGS can put field-count warnings before conversion warnings and number rows within a group. A file that MySQL accepts may exceed nadb's current **63 MiB of encoded transaction writes** or its shared memory budget. An older leader checks entry size only at COMMIT.
 
 - `COMPRESS` can choose different DEFLATE blocks from MySQL 9.7.4. Both

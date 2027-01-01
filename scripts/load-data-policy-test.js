@@ -27,6 +27,8 @@ async function run() {
     await q('CREATE USER loader');
     await q('ALTER TABLE files.t ENABLE ROW SECURITY');
     await q('CREATE POLICY positive ON files.t TO loader USING (n>0)');
+    await q('CREATE TABLE files.base (id INT PRIMARY KEY, x INT)');
+    await q('CREATE VIEW files.v AS SELECT id, x AS n FROM files.base WHERE x>0 WITH CHECK OPTION');
     const c = await open('loader');
     const load = "LOAD DATA LOCAL INFILE 'rows' ";
     const into = 'INTO TABLE files.t';
@@ -44,6 +46,14 @@ async function run() {
       await assert.rejects(c.query(load + into), { errno: 1369 });
       assert.equal(sent, 2);
       assert.deepEqual(await q('SELECT * FROM files.t'), [{id:1,n:5}]);
+      await assert.rejects(c.query(load + 'INTO TABLE files.v'), { errno: 1142 });
+      assert.equal(sent, 2);
+      await q('GRANT INSERT ON files.v TO loader');
+      data = '3\t5\n';
+      await c.query(load + 'INTO TABLE files.v');
+      await assert.rejects(c.query(load + 'INTO TABLE files.base'), { errno: 1142 });
+      assert.equal(sent, 3);
+      assert.deepEqual(await q('SELECT * FROM files.base'), [{id:3,x:5}]);
       console.log('ok admin, INSERT and DELETE rights, server file refusal and row checks');
     } finally { await c.end(); }
   } finally {

@@ -90,6 +90,29 @@ async function run() {
     assert.deepEqual(await q('SELECT * FROM t WHERE i>=26'), [{i:27,s:null}]);
     await assert.rejects(q('SELECT @@session.local_infile'), { errno: 1238 });
     await q('SET @@GLOBAL.local_infile=ON');
+    // A quote that also serves as the escape only escapes another quote.
+    // Split every pair across packets, including the field and line endings.
+    await q("CREATE TABLE csv (id INT PRIMARY KEY, s VARCHAR(12) DEFAULT 'fallback', n INT DEFAULT 42, z INT)");
+    const csv = load + 'INTO TABLE csv';
+    file = Array.from(Buffer.from('1,5"x,8\n2,5",8\n3,5""x,8\n4,"5""x",8\n5,5"n,8\n6,5"\n7\n'), x => Buffer.from([x]));
+    info(await q(csv + " FIELDS TERMINATED BY ',' ENCLOSED BY '\"' ESCAPED BY '\"' (id,s,n)"), 7, 0, 0, 3);
+    assert.deepEqual((await q('SELECT id,s,n FROM csv ORDER BY id')).map(r => [r.id,r.s,r.n]),
+      [[1,'5"x',8],[2,'5"',8],[3,'5"x',8],[4,'5"x',8],[5,'5"n',8],[6,'5"',0],[7,'',0]]);
+    file = ['8\n'];
+    info(await q(csv), 1, 0, 0, 3);
+    assert.deepEqual(await q('SELECT s,n,z FROM csv WHERE id=8'), [{s:'',n:0,z:null}]);
+    file = ['9\n'];
+    info(await q(load + 'REPLACE INTO TABLE csv (id,@txt) SET s=@txt'), 1, 0, 0, 0);
+    assert.deepEqual(await q('SELECT s,n,@txt AS v FROM csv WHERE id=9'), [{s:null,n:42,v:null}]);
+
+    await q('CREATE TABLE computed (a INT, b INT AS (a+1) STORED, c INT)');
+    file = ['10\t999\t12\n'];
+    info(await q(load + 'INTO TABLE computed'), 1, 0, 0, 0);
+    assert.deepEqual(await q('SELECT * FROM computed'), [{a:10,b:11,c:12}]);
+    await q('CREATE VIEW named AS SELECT id, s AS label FROM csv');
+    file = ['11\tthrough\n'];
+    info(await q(load + 'INTO TABLE named'), 1, 0, 0, 0);
+    assert.deepEqual(await q('SELECT s,n FROM csv WHERE id=11'), [{s:'through',n:42}]);
     await q('CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, s VARBINARY(80))');
     await q('SET autocommit=0');
     file = [Buffer.from("'single'\n\\0\\Z\\\\\n\xff\x80\n\\N\n", 'latin1')];
