@@ -83,6 +83,9 @@ Jepsen's tests are run by us; this is not a review by the Jepsen company. The re
 
 ## Open: SQL and restore
 
+- **Java: MySQL Connector/J 9.5 with `useServerPrepStmts=true` sees no rows,** without an error: every prepared SELECT looks empty. It expects the end of the
+  columns as servers with `CLIENT_DEPRECATE_EOF` send it, which nadb does not have yet. The versions 8.0.33 and 8.4.0 read the rows, and so does 9.5 with its
+  default (`useServerPrepStmts=false`). 0.1.5 and earlier have it too. Found 1 January 2027.
 - `/*!80000 a /*!80000 b */ */`, one executable comment within another, runs. MySQL refuses it (1064).
 - MySQL 9.7.4 rejects nested executable comments (1064) when mysqldump wraps a trigger containing `/*!90704 … */` in `/*!50003 … */`. For MySQL, dump with `--skip-triggers` and run the triggers’ SHOW CREATE statements separately after loading the rows.
 
@@ -324,6 +327,11 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
+- **Programs of the C client library could fail with prepared SELECTs: 2014, "Commands out of sync", or an error 0 without a text.** The answer to a prepare
+  always said 0 columns. A program that asks for their number (`mysql_stmt_field_count`, `mysql_stmt_result_metadata`) then fetched no rows, and its next
+  command found them in the way. sysbench does this with its default settings. Nothing wrong was stored. Versions up to 0.1.5 have it, 0.1.4 and 0.1.5 were
+  tried; 0.1.6 repairs it. Until then send statements as text (sysbench: `--db-ps-mode=disable`). mysql2 was not affected. The prepare
+  now names the columns as MySQL 9.7.4 does, and refuses a query with an unknown column. It costs more: see [doc 10](10-mysql-protocol.md#parameters).
 - **Statements were refused while a large entry or a slow disk held up the Peacekeeper.** A read that had waited 3 s for the node itself got "no majority confirmed this node as Peacekeeper", although the lease held and no majority had been asked. This came with the large entries that a thread applies. With no account defined, a look at the accounts could fail in the same way and refuse the statement (1205, or 1105 at a login). The time a node holds statements back itself no longer counts. A Peacekeeper also needs no such look while what waits changes no account ([doc 07](07-storage-engine.md)). On a witness 0.1.5 has the fault too.
 - A snapshot and a compaction could each hold a large row and its decoded block for every table they read. [Merge inputs](07-storage-engine.md#memory-for-a-merge) now share a budget and take a value when its key wins.
 

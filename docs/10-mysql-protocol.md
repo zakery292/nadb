@@ -70,7 +70,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Too large | Whole numbers past 64 bits, and decimals past 81 digits (nine groups of nine, as MySQL reckons; a column has up to 65, 30 of them behind the point), are error 1690, never a wrong number. Where MySQL puts an answer into a type without room for it (`MAX(a * b)`, a `UNION` of `DECIMAL(65,0)` and `DECIMAL(65,30)`) it gives that type's largest number, nadb the answer |
 | Decimals | Exact, with the digits of MySQL: `AVG(int)` has 4, `/` adds 4, `(1/3)*3` is 1.0000 (MySQL rounds the quotient first: 0.9999). A text in a sum is the number it starts with |
 | Sums of DOUBLEs | `SUM` and `AVG` of DOUBLE values are added without the rounding of each addition; MySQL adds one by one. The answers differ, and not only in the last digit: 1e16, 1, -1e16 add up to 1, in MySQL to 0, and `SUM(f) = 0.6e0` can be true here and false there. A known fault ([receipt](../compat/receipts/steps.md#sum-of-doubles)). DECIMAL sums are MySQL's to the digit, a GROUP BY that MySQL runs through a temporary table included (its running sum is held at the argument's digits) |
-| Column flags | A result's column definitions (text protocol, prepared EXECUTE) carry MySQL's flags: of a table's column, also through an alias, a view or a derived table, its keys (PRI_KEY, UNIQUE_KEY, MULTIPLE_KEY, PART_KEY), AUTO_INCREMENT, NO_DEFAULT_VALUE, TIMESTAMP and ON_UPDATE_NOW and its type's; of a computed one NOT_NULL as MySQL works it out and BINARY for numbers and dates; never NUM_FLAG, as MySQL. A derived table MySQL works out first (LIMIT, GROUP BY, DISTINCT, UNION) and a query with a window function lose the key flags, as there. The PREPARE answer sends no columns (they come with each EXECUTE) |
+| Column flags | A result's column definitions (text protocol, prepared EXECUTE) carry MySQL's flags: of a table's column, also through an alias, a view or a derived table, its keys (PRI_KEY, UNIQUE_KEY, MULTIPLE_KEY, PART_KEY), AUTO_INCREMENT, NO_DEFAULT_VALUE, TIMESTAMP and ON_UPDATE_NOW and its type's; of a computed one NOT_NULL as MySQL works it out and BINARY for numbers and dates; never NUM_FLAG, as MySQL. A derived table MySQL works out first (LIMIT, GROUP BY, DISTINCT, UNION) and a query with a window function lose the key flags, as there. The answer to a prepare has the columns too ("Columns at the prepare" below) |
 | Order of a joined UPDATE | `UPDATE a JOIN b ... SET a.x = b.v, b.v = ...` where several rows of a join one row of b: which rows read the new value turns on the order of the tables, in MySQL on its plan too. MySQL promises no order; do not write one statement that needs it ([receipt](../compat/receipts/steps.md#joined-update-reads-own-write)) |
 | ONLY_FULL_GROUP_BY | On in the default sql_mode, as in MySQL: in a query that groups or aggregates, the select list, ORDER BY and the windows' PARTITION BY and ORDER BY may show only what is grouped, aggregated or fixed by the groups: a GROUP BY column, a column WHERE (or an inner join's ON) sets equal to a constant or to a fixed column, all columns of a table whose primary key, or unique key of NOT NULL columns (or columns an equality fixes), is fixed, also through a merged derived table; a LEFT JOIN's ON fixes only its own table. 1140 without GROUP BY, 1055 with it, 1054 for a HAVING column that is neither selected nor grouped, 3065 for DISTINCT with an ORDER BY column not selected. An aggregate in a subquery that names only the outer query's columns is the outer query's (`SELECT (SELECT SUM(c.g) FROM d LIMIT 1) FROM c` is one row). Without the mode, ungrouped columns show their group's first row, and DISTINCT may be ordered by what is not selected: the first row of the doubles decides. Which of them MySQL takes depends on its plan (with `ORDER BY id DESC LIMIT n` it can be the last one), so for "the latest first" write `GROUP BY author ORDER BY MAX(id) DESC`: that is the same everywhere. Where nadb cannot tell (deeper subqueries, a named window) it lets the query run |
 | `COLLATE` in a query | Decides the comparison or the order; no index then. A collation of another character set than the text's is 1253 |
@@ -1011,8 +1011,9 @@ it is the default: nadb would forget it.
   that needs a database when none is chosen (1046), and one that reads or writes a table
   that is not there (1146). If this node does not have the table, the Peacekeeper is
   asked first. An account without a right to the table hears of that at the execute,
-  whether it is there or not. An unknown column (1054) and a wrong value in a `SET` are
-  still found at the execute only. On a fresh connection without a database,
+  whether it is there or not. A query with an unknown column (1054), a name that two tables have (1052,
+  1060, 1066) or a UNION of unequal members (1222) is refused there too. An unknown
+  column in a write and a wrong value in a `SET` are still found at the execute only. On a fresh connection without a database,
   unprepared statements can use `main` implicitly. MySQL says 1046. After the
   current database has been dropped, both give 1046.
 - **time_zone**: an offset from -13:59 to +14:00, `SYSTEM` or `UTC` (nadb's own
@@ -1132,6 +1133,32 @@ this node is more than 10 s behind. Two gaps: a former Peacekeeper that
 was cut off and does not know it yet answers with its own last entry, until it
 must prove for each read that it still leads; and nodes of an older version.
 Test: `node scripts/prepare-after-ddl-test.js BINARY`.
+
+**Columns at the prepare.** The answer to `COM_STMT_PREPARE` says how many columns
+the statement answers, and describes them, as MySQL does: for every query (SELECT,
+UNION, WITH, TABLE, VALUES) and for each SHOW that MySQL reads as a query (TABLES,
+COLUMNS, INDEX, DATABASES, VARIABLES, STATUS, TABLE STATUS, TRIGGERS, PROCEDURE STATUS, COLLATION, ...). It
+says 0 for a write, and also where MySQL says 0 although rows come: EXPLAIN, SHOW CREATE,
+SHOW GRANTS, SHOW ENGINES, SHOW PROCESSLIST, ANALYZE TABLE, CALL. Programs of the C
+client library need the number: told 0, many do not fetch the rows, and their next
+command fails with 2014, "Commands out of sync". Up to 0.1.5 nadb always said 0.
+
+The columns are those of a run without rows (`query::shape`, `mysql/columns.rs`) over this
+node's tables: no row is read, `SLEEP` and lock functions do nothing, a recursive
+WITH ends after one round. Each parameter is a NULL of its type. So they are what an execute
+sends when it finds no row. An execute can send other types, as in MySQL: `SELECT ?`
+is a text at the prepare and a number once one is sent. A computed column whose type
+nadb tells only from its values (`DATEDIFF`) is a text at the prepare. Widths differ from MySQL as in any answer.
+
+- A query that reads a table asks the Peacekeeper for the last change first, now also without
+  parameters, and is refused with 1205 if this node does not get that change.
+- If it cannot be worked out (a value that no example fits), but each item has a name, the
+  number and the names are right and the types are texts. Only with a `*` as well does nadb say 0. An account without a right
+  to the table gets 0 too, and the error at the execute.
+- A table that changes after the prepare: the execute sends the columns of now. If their
+  number changed, the C library says 2057, also with MySQL.
+
+Test: `node compat/prepare-columns.js NADB MYSQL` asks both servers about 148 statements.
 
 **No ALTER, CREATE, DROP or RENAME while the nodes have different versions**, from a
 version without this to one with it. A statement prepared through a node that is not

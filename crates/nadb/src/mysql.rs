@@ -32,6 +32,8 @@ use crate::tls::{self, Stream};
 pub(crate) mod typed;
 mod infile;
 mod rows;
+mod columns;
+use columns::{column_types, rows_of};
 #[path = "call.rs"]
 mod call;
 use crate::SqlConn;
@@ -1484,6 +1486,8 @@ struct Prepared {
 /// Per connection (MySQL: max_prepared_stmt_count, max_allowed_packet).
 /// First words of MySQL's statements that nadb does not run (all of them).
 const KNOWN: &[&str] = &["ALTER", "TRUNCATE", "GRANT", "REVOKE", "CREATE", "DROP", "RENAME", "REPLACE", "CALL", "LOAD", "DO", "HANDLER", "PREPARE", "EXECUTE", "DEALLOCATE", "CHECKSUM", "CHECK", "REPAIR", "OPTIMIZE", "ANALYZE", "WITH", "VALUES", "TABLE", "INSTALL", "UNINSTALL", "XA", "RESET", "PURGE", "CHANGE", "SIGNAL", "RESIGNAL", "GET", "CACHE", "SHUTDOWN", "RESTART", "CLONE", "IMPORT", "HELP", "BINLOG"];
+/// The functions of named locks: the connection makes their calls itself.
+const LOCK_CALLS: [(&str, &str); 5] = [("GET_LOCK", "get"), ("RELEASE_LOCK", "release"), ("RELEASE_ALL_LOCKS", "all"), ("IS_FREE_LOCK", "free"), ("IS_USED_LOCK", "used")];
 const MAX_STMTS: usize = 1024;
 const MAX_STMT_TEXT: usize = 64 << 20;
 const MAX_LONG_DATA: usize = 64 << 20;
@@ -2090,7 +2094,7 @@ impl Conn {
                 }
                 // The name is free from here on, also if the new text is refused.
                 self.named.remove(&key);
-                let (of, _, _, typed) = self.prepare(&text, true)?;
+                let (of, _, _, typed, _) = self.prepare(&text, true)?;
                 self.named.insert(key, (typed, of));
                 Ok(Some(None))
             }
@@ -2135,8 +2139,9 @@ impl Conn {
     /// A client prepares `sent`: the only place where what a statement keeps of
     /// the session is read from it. Then where its parameters stand, and their
     /// types. Like MySQL it refuses what could not run now, so a program
-    /// that tries again prepares it again. `named`: with PREPARE.
-    fn prepare(&mut self, sent: &str, named: bool) -> Result<(Kept, Vec<usize>, Vec<Place>, typed::Typed), (u16, &'static str, String)> {
+    /// that tries again prepares it again. `named`: with PREPARE. Last: its
+    /// columns (columns.rs).
+    fn prepare(&mut self, sent: &str, named: bool) -> Result<(Kept, Vec<usize>, Vec<Place>, typed::Typed, Option<J>), (u16, &'static str, String)> {
         let text = nadb_sql::ansi::read(sent, self.set.sql_mode.as_deref()).map_err(|e| (unread(&e), "42000", e))?.into_owned();
         // (Kept for later EXECUTEs, it would give them its token.)
         let plain = match crate::rowsec::take_hint(&text) {
@@ -2161,6 +2166,8 @@ impl Conn {
             None => filled,
         };
         use nadb_sql::ast::Stmt;
+        // (Does it answer rows of a table? Then its columns are that table's.)
+        let (mut reads, mut answers) = (false, false);
         let asks = match nadb_store::cpu::in_turn(filled.len() >= LARGE_TEXT, || nadb_sql::parse_in(&filled, &self.db)) {
             // (Those of a SET and a DO are read where they run.)
             Ok(mut s) if s.len() == 1 => match s.remove(0).stmt {
@@ -2169,6 +2176,8 @@ impl Conn {
                 Stmt::Other(w) if !KNOWN.contains(&w.as_str()) && !matches!(w.as_str(), "FLUSH" | "KILL" | "START" | "STOP") => return Err((1064, "42000", format!("You have an error in your SQL syntax near '{}'", text.chars().take(60).collect::<String>()))),
                 st => {
                     self.all_there(&st)?;
+                    answers = columns::told(&st);
+                    reads = answers && !nadb_sql::placed::must_be_there(&st, &self.db).is_empty();
                     Vec::new()
                 }
             },
@@ -2191,8 +2200,11 @@ impl Conn {
         }
         let at = placeholders(&text);
         let places = places(&text, &at);
-        let typed = self.typed_now(&text, &at, &places)?;
-        Ok((Kept::at_prepare(&self.db, self.set.rare.names, text), at, places, typed))
+        // (Both typed by the same tables, those of now.)
+        let index = if at.is_empty() && !reads { None } else { Some(self.tables_at()?) };
+        let typed = self.typed_now(index, &text, &at, &places)?;
+        let columns = if answers { self.columns_now(index.filter(|_| reads), &text, &at, &places, &typed)? } else { None };
+        Ok((Kept::at_prepare(&self.db, self.set.rare.names, text), at, places, typed, columns))
     }
 
     /// Are the tables there that a statement needs when it is prepared? One
@@ -2243,7 +2255,6 @@ impl Conn {
     /// their values in their place. They run once, before the statement.
     fn with_locks(&mut self, sql: &str) -> Result<Option<String>, (u16, &'static str, String)> {
         use nadb_sql::lexer::Tok;
-        const CALLS: [(&str, &str); 5] = [("GET_LOCK", "get"), ("RELEASE_LOCK", "release"), ("RELEASE_ALL_LOCKS", "all"), ("IS_FREE_LOCK", "free"), ("IS_USED_LOCK", "used")];
         if !contains_ci(sql, "_LOCK") {
             return Ok(None);
         }
@@ -2254,14 +2265,14 @@ impl Conn {
         if (word(0, "CREATE") && !word(1, "TEMPORARY")) || word(0, "ALTER") {
             return Ok(None);
         }
-        let once = CALLS.iter().take(3).map(|c| c.0).collect::<Vec<_>>();
+        let once = LOCK_CALLS.iter().take(3).map(|c| c.0).collect::<Vec<_>>();
         if (0..toks.len()).any(|i| once.iter().any(|c| word(i, c)) && sym(i + 1, "(")) {
             if !runs_once(&toks, &once) {
                 return Err((1235, "42000", "GET_LOCK and RELEASE_LOCK are only supported yet in a SELECT, DO or SET that reads no table, outside CASE, AND, OR and WHERE".into()));
             }
             // Does the rest of the statement work? (A lock taken by one that
             // then fails would stay.)
-            let dry = fill(sql, &toks, &CALLS.map(|c| c.0));
+            let dry = fill(sql, &toks, &LOCK_CALLS.map(|c| c.0));
             let texts = if word(0, "SET") { var_sets(&dry).into_iter().map(|v| put_vars(&v.1, &self.vars).unwrap_or(v.1)).collect() } else { vec![format!("SELECT {}", dry[toks[0].end..].trim_end_matches(';'))] };
             for t in texts {
                 let t = if word(0, "SET") { format!("SELECT ({})", t) } else { t };
@@ -2279,7 +2290,7 @@ impl Conn {
         }
         let (mut out, mut at, mut i, mut depth) = (String::new(), 0, 0, 0i32);
         while i < toks.len() {
-            let Some((name, op)) = CALLS.into_iter().find(|c| word(i, c.0) && sym(i + 1, "(")) else {
+            let Some((name, op)) = LOCK_CALLS.into_iter().find(|c| word(i, c.0) && sym(i + 1, "(")) else {
                 depth += i32::from(sym(i, "(")) - i32::from(sym(i, ")"));
                 i += 1;
                 continue;
@@ -3107,7 +3118,7 @@ impl Conn {
                     let sent = crate::rawtext::text(body).unwrap_or_default();
                     match self.prepare(&sent, false) {
                     Err((code, state, msg)) => self.err(code, state, &msg),
-                    Ok((of, at, places, typed)) => {
+                    Ok((of, at, places, typed, columns)) => {
                     self.error_state = None;
                     self.warned = said_by_words(of.text());
                     let n = at.len();
@@ -3116,7 +3127,11 @@ impl Conn {
                     self.stmts.insert(id, Prepared { of, typed, places, at, types: Vec::new(), long: HashMap::new(), too_long: false, long_lost: false });
                     let mut r = vec![0u8];
                     r.extend_from_slice(&id.to_le_bytes());
-                    r.extend_from_slice(&0u16.to_le_bytes()); // columns: sent with each execute
+                    let cols = match columns.as_ref().and_then(|j| j.get("columns")) {
+                        Some(J::Arr(c)) => c.as_slice(),
+                        _ => &[],
+                    };
+                    r.extend_from_slice(&(cols.len() as u16).to_le_bytes());
                     r.extend_from_slice(&(n as u16).to_le_bytes());
                     r.push(0);
                     r.extend_from_slice(&self.warnings().to_le_bytes());
@@ -3128,6 +3143,10 @@ impl Conn {
                             column_def(&mut d, "", "", "?", &t);
                             self.io.put(&d);
                         }
+                        self.eof(false);
+                    }
+                    if let Some(j) = columns.as_ref().filter(|_| !cols.is_empty()) {
+                        self.column_defs(cols, &column_types(cols, &rows_of(j), &[]));
                         self.eof(false);
                     }
                     }
@@ -3495,10 +3514,9 @@ impl Conn {
 
     /// A statement that another one became: what was said so far stays.
     /// The parameters of a statement that is prepared now, typed.
-    fn typed_now(&mut self, sql: &str, at: &[usize], places: &[Place]) -> Result<typed::Typed, (u16, &'static str, String)> {
+    fn typed_now(&mut self, index: Option<u64>, sql: &str, at: &[usize], places: &[Place]) -> Result<typed::Typed, (u16, &'static str, String)> {
         let mut typed = typed::Typed::default();
-        if !at.is_empty() {
-            let index = self.tables_at()?;
+        if let Some(index) = index.filter(|_| !at.is_empty()) {
             typed.first(index, sql, at, places, &self.db, &self.temps).map_err(|e| (1205, "HY000", e.to_string()))?;
         }
         Ok(typed)
@@ -3628,6 +3646,28 @@ impl Conn {
         self.one_told(sql, binary, more)
     }
 
+    /// `sql` with the values of its variables. None: as it is.
+    fn with_variables(&self, sql: &str) -> Result<Option<String>, (u16, &'static str, String)> {
+        // Resolve this connection's EXPLAIN setting and this node's file
+        // switch before sending a query to another node.
+        if !(sql.contains("@@") && (contains_ci(sql, "explain_format") || contains_ci(sql, "local_infile"))) {
+            return Ok(put_named(sql, &self.vars, true));
+        }
+        if nadb_sql::lexer::tokenize(sql).is_ok_and(|ts| ts.iter().any(|t| matches!(&t.tok, nadb_sql::lexer::Tok::Word(w) if w.eq_ignore_ascii_case("@@session.local_infile") || w.eq_ignore_ascii_case("@@local.local_infile")))) {
+            return Err((1238, "HY000", "Variable 'local_infile' is a GLOBAL variable".into()));
+        }
+        let mut vars = self.vars.clone();
+        let enabled = nadb_sql::query::LOCAL_INFILE.load(Ordering::Relaxed) as u8;
+        for name in ["@@local_infile", "@@global.local_infile"] {
+            vars.insert(name.into(), enabled.to_string());
+        }
+        for scope in ["", "session.", "local.", "global."] {
+            let name = if scope == "global." { "TREE" } else { self.set.explain.name() };
+            vars.insert(format!("@@{}explain_format", scope), quote(name.as_bytes()));
+        }
+        Ok(put_named(sql, &vars, true))
+    }
+
     fn one_told(&mut self, sql: &str, binary: bool, more: bool) -> bool {
         let began = Instant::now();
         let acct = crate::auth::parse(sql).or_else(|| crate::auth::parse_grant(sql));
@@ -3716,27 +3756,13 @@ impl Conn {
                 }
             }
         }
-        // Resolve this connection's EXPLAIN setting and this node's file
-        // switch before sending a query to another node.
-        let with_vars = if acct.is_some() || body {
-            None
-        } else if sql.contains("@@") && (contains_ci(sql, "explain_format") || contains_ci(sql, "local_infile")) {
-            if nadb_sql::lexer::tokenize(sql).is_ok_and(|ts| ts.iter().any(|t| matches!(&t.tok, nadb_sql::lexer::Tok::Word(w) if w.eq_ignore_ascii_case("@@session.local_infile") || w.eq_ignore_ascii_case("@@local.local_infile")))) {
-                self.err(1238, "HY000", "Variable 'local_infile' is a GLOBAL variable");
+        let with_vars = if acct.is_some() || body { Ok(None) } else { self.with_variables(sql) };
+        let with_vars = match with_vars {
+            Ok(v) => v,
+            Err((code, state, msg)) => {
+                self.err(code, state, &msg);
                 return false;
             }
-            let mut vars = self.vars.clone();
-            let enabled = nadb_sql::query::LOCAL_INFILE.load(Ordering::Relaxed) as u8;
-            for name in ["@@local_infile", "@@global.local_infile"] {
-                vars.insert(name.into(), enabled.to_string());
-            }
-            for scope in ["", "session.", "local.", "global."] {
-                let name = if scope == "global." { "TREE" } else { self.set.explain.name() };
-                vars.insert(format!("@@{}explain_format", scope), quote(name.as_bytes()));
-            }
-            put_named(sql, &vars, true)
-        } else {
-            put_named(sql, &self.vars, true)
         };
         let sql = with_vars.as_deref().unwrap_or(sql);
         if self.sql.lost_locks() {
@@ -4374,10 +4400,7 @@ impl Conn {
         if let Some(n) = j.get("said_id") {
             self.last_insert_id = n.u64();
         }
-        let rows: Vec<&Vec<J>> = match j.get("rows") {
-            Some(J::Arr(r)) => r.iter().filter_map(|x| if let J::Arr(v) = x { Some(v) } else { None }).collect(),
-            _ => Vec::new(),
-        };
+        let rows = rows_of(&j);
         (self.row_count, self.rows_found) = (-1, j.get("found").map_or(rows.len() as u64, |n| n.u64()));
         let assigned: Vec<usize> = self.assigns.iter().flat_map(|a| &a.0).map(|(i, back, _)| if *back { cols.len().saturating_sub(i + 1) } else { *i }).collect();
         if let Some((sets, many)) = self.assigns.take() {
@@ -4441,35 +4464,11 @@ impl Conn {
             self.err(code, state, &msg);
             return false;
         }
-        let types: Vec<ColType> = cols
-            .iter()
-            .enumerate()
-            .map(|(ci, c)| {
-                let sample: Vec<&J> = rows.iter().filter_map(|r| r.get(ci)).filter(|v| **v != J::Null).take(64).collect();
-                // (An assigned date or JSON is a text, as every variable.)
-                let kind = c.get("type").and_then(|t| t.str()).map(|t| if assigned.contains(&ci) && (t.starts_with("date") || t.starts_with("time") || t.starts_with("json")) { "text" } else { t });
-                let t = computed_long(col_type(kind, &sample), c.get("table").and_then(|v| v.str()).unwrap_or(""));
-                // The flags MySQL gives the column (keys, NOT NULL, ...: P250);
-                // without them, its type's but NUM, which MySQL never sends.
-                match c.get("flags").map(|f| f.u64()) {
-                    // (Unsigned is the type's to say, of a computed column
-                    // too: a driver reads 2^63 and up as negative without.)
-                    Some(f) => ColType { flags: f as u16 | t.flags & UNSIGNED_FLAG, ..t },
-                    None => ColType { flags: t.flags & !NUM_FLAG, ..t },
-                }
-            })
-            .collect();
+        let types = column_types(cols, &rows, &assigned);
         let mut p = Vec::new();
         lenenc(&mut p, cols.len() as u64);
         self.io.put(&p);
-        for (c, t) in cols.iter().zip(&types) {
-            let mut d = Vec::new();
-            let name = nadb_sql::parser::procedure::titled(c.get("name").and_then(|v| v.str()).unwrap_or(""));
-            let table = c.get("table").and_then(|v| v.str()).unwrap_or("");
-            let db = if table.is_empty() { "" } else { &self.db };
-            column_def(&mut d, db, table, &name, t);
-            self.io.put(&d);
-        }
+        self.column_defs(cols, &types);
         self.eof(false);
         for r in rows {
             let mut p = Vec::new();
