@@ -205,13 +205,18 @@ pub struct Node {
     rebuilding: BTreeMap<NodeId, (u64, Index)>,
     pending: Vec<Pending>,
     transfer: Option<Transfer>,
+    /// Repeat missing asks during the first campaign after a clean release.
+    campaign_retry: Option<Micros>,
 
     out: Vec<Output>,
 }
 
 struct Transfer {
     until: Micros,
+    // One nonce per attempt. A heartbeat retries it without invalidating
+    // an answer still travelling back on a slower link.
     probe: Option<Micros>,
+    retry_at: Micros,
 }
 
 impl Node {
@@ -337,6 +342,7 @@ impl Node {
             rebuilding: BTreeMap::new(),
             pending: Vec::new(),
             transfer: None,
+            campaign_retry: None,
             out: Vec::new(),
         };
         n.reset_election_timer();
@@ -448,7 +454,7 @@ impl Node {
         match input {
             Input::HandOver { until } => {
                 if self.transfer.is_none() && now < until && self.can_hand_over() {
-                    self.transfer = Some(Transfer { until, probe: None });
+                    self.transfer = Some(Transfer { until, probe: None, retry_at: 0 });
                     self.heartbeat_round();
                 }
             }
@@ -608,6 +614,7 @@ impl Node {
             self.elections.ended += 1;
         }
         self.transfer = None;
+        self.campaign_retry = None;
         self.role = Role::Follower;
         self.leader_hint = leader;
         self.votes.clear();
@@ -665,8 +672,33 @@ impl Node {
                     }
                 } else if self.kind == NodeKind::Data && self.now >= self.election_due {
                     self.start_pre_vote();
+                } else if self.campaign_retry.is_some_and(|due| self.now >= due) {
+                    self.retry_campaign();
                 }
             }
+        }
+    }
+
+    // Follower connections can have been idle since the last election.
+    // Repeat only missing messages in this campaign. No new term, new
+    // vote or timer reset. A normal election timeout ends the retries.
+    fn retry_campaign(&mut self) {
+        self.campaign_retry = Some(self.now + self.cfg.heartbeat);
+        if self.prevotes.is_some() {
+            for p in self.others() {
+                if !self.prevotes.as_ref().unwrap().contains(&p) {
+                    self.send(p, Message::PreVote { term: self.term + 1, last_index: self.last_index(),
+                        last_term: self.last_term(), led: self.led_for(p) });
+                }
+            }
+        } else if self.role == Role::Candidate {
+            for p in self.others() {
+                if !self.votes.contains(&p) {
+                    self.ask_vote(p);
+                }
+            }
+        } else {
+            self.campaign_retry = None;
         }
     }
 
@@ -731,6 +763,7 @@ impl Node {
     }
 
     fn start_pre_vote(&mut self) {
+        let after_release = self.campaign_retry.take() == Some(Micros::MAX);
         if !self.may_stand() {
             return;
         }
@@ -744,6 +777,9 @@ impl Node {
             for p in self.read_led.difference(&self.votes).copied().collect::<Vec<_>>() {
                 self.ask_vote(p);
             }
+        }
+        if after_release {
+            self.campaign_retry = Some(self.now + self.cfg.heartbeat / 4);
         }
         let mut yes = BTreeSet::new();
         yes.insert(self.id);
@@ -912,15 +948,18 @@ impl Node {
             return;
         }
         let transfer = self.transfer.as_mut().unwrap();
-        if transfer.probe.is_some_and(|sent| self.now.saturating_sub(sent) < self.cfg.heartbeat) {
+        if self.now < transfer.retry_at {
             return;
         }
-        let (term, last, sent) = (self.term, self.last_index(), self.now);
+        let sent = transfer.probe.unwrap_or(self.now);
+        let (term, last) = (self.term, self.last_index());
         // Only nodes tied at the very end of the log can be chosen. Probe
         // them together so a frozen node cannot keep a live one waiting.
         for (&to, peer) in &self.peers {
             if self.kind_of(to) == NodeKind::Data && peer.match_flushed == last && !peer.probing {
-                self.transfer.as_mut().unwrap().probe = Some(sent);
+                let t = self.transfer.as_mut().unwrap();
+                t.probe = Some(sent);
+                t.retry_at = self.now + self.cfg.heartbeat;
                 self.out.push(Output::Send { to, msg: Message::CanLead { term, last, sent } });
             }
         }
@@ -950,17 +989,35 @@ impl Node {
         }
     }
 
-    /// A clean stop of the Peacekeeper: its lease is given up (the driver
-    /// stopped every read under it first), the voters are freed from their
-    /// promise, and it leads no more.
+    /// A stop has no time for a probe. Use a recent echo only to give
+    /// one data node a head start on a short link. The receiver must
+    /// check readiness itself. Everybody else gets the ordinary Release,
+    /// with the same short election timer even if the target is frozen.
+    fn stop_target(&self) -> Option<NodeId> {
+        if !self.can_hand_over() || !self.drained() {
+            return None;
+        }
+        self.peers.iter().filter(|(id, p)| {
+            self.kind_of(**id) == NodeKind::Data && !p.probing && p.match_flushed == self.last_index()
+                && p.echoed != 0 && self.now.saturating_sub(p.last_heard) <= self.cfg.heartbeat * 2
+                && p.last_heard.saturating_sub(p.echoed) <= self.cfg.heartbeat / 2
+        }).max_by_key(|(_, p)| p.echoed).map(|(&id, _)| id)
+    }
+
+    /// The caller revokes all published proofs before sending these frames.
     pub fn resign(&mut self, now: Micros) -> Vec<Output> {
         self.now = self.now.max(now);
         if self.role == Role::Leader {
-            let t = self.term;
+            let (term, last, target) = (self.term, self.last_index(), self.stop_target());
+            self.become_follower(term, None);
             for p in self.others() {
-                self.send(p, Message::Release { term: t });
+                let msg = if Some(p) == target {
+                    Message::HandOver { term, last, target: p }
+                } else {
+                    Message::Release { term }
+                };
+                self.send(p, msg);
             }
-            self.become_follower(t, None);
         }
         std::mem::take(&mut self.out)
     }
@@ -1013,6 +1070,9 @@ impl Node {
         self.term += 1;
         self.voted_for = Some(self.id);
         self.save_hard_state();
+        if self.campaign_retry.is_some() {
+            self.campaign_retry = Some(self.now + self.cfg.heartbeat / 4);
+        }
         self.role = Role::Candidate;
         self.leader_hint = None;
         self.votes.clear();
@@ -1029,6 +1089,7 @@ impl Node {
     fn become_leader(&mut self) {
         debug_assert_eq!(self.kind, NodeKind::Data);
         self.elections.won += 1;
+        self.campaign_retry = None;
         self.role = Role::Leader;
         self.led = self.term;
         self.leader_hint = Some(self.id);
@@ -1355,10 +1416,18 @@ impl Node {
 
     // ---------------------------------------------------------------- messages
 
+    fn election_soon(&mut self) {
+        if self.kind == NodeKind::Data {
+            self.election_due = self.election_due.min(self.now + self.rng.below(self.cfg.election_timeout / 5 + 1));
+        }
+    }
+
     fn release_promise(&mut self, term: Term, from: NodeId) {
         self.leader_seen = None;
         self.last_sent = None;
         self.released = Some((term, from));
+        // Arm only the first campaign. The pre-vote sets its first deadline.
+        self.campaign_retry = Some(Micros::MAX);
     }
 
     fn on_message(&mut self, from: NodeId, msg: Message) {
@@ -1442,6 +1511,8 @@ impl Node {
                     self.release_promise(term, from);
                     if stand {
                         self.start_pre_vote();
+                    } else if target == self.id {
+                        self.election_soon();
                     }
                 }
             }
@@ -1453,10 +1524,7 @@ impl Node {
                     // Its Peacekeeper left on purpose: a data node asks for
                     // the role soon (a short random wait, so two do not tie)
                     // instead of a whole election timeout.
-                    if self.kind == NodeKind::Data {
-                        let et = self.cfg.election_timeout;
-                        self.election_due = self.election_due.min(self.now + self.rng.below(et / 5 + 1));
-                    }
+                    self.election_soon();
                 }
             }
             Message::Snapshot { term, index, last_term } => self.on_snapshot(from, term, index, last_term),
@@ -1517,7 +1585,8 @@ impl Node {
         assert_ne!(self.role, Role::Leader, "two Peacekeepers in term {}", term);
         if self.role != Role::Follower || self.leader_hint != Some(from) {
             self.become_follower(term, Some(from));
-        } else {
+        } else if self.released != Some((term, from)) {
+            // A heartbeat queued before release cannot cancel the election.
             self.reset_election_timer();
             self.prevotes = None;
         }
@@ -1626,7 +1695,8 @@ impl Node {
         assert_ne!(self.role, Role::Leader, "two Peacekeepers in term {}", term);
         if self.role != Role::Follower || self.leader_hint != Some(from) {
             self.become_follower(term, Some(from));
-        } else {
+        } else if self.released != Some((term, from)) {
+            // A heartbeat queued before release cannot cancel the election.
             self.reset_election_timer();
             self.prevotes = None;
         }

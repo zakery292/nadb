@@ -64,7 +64,7 @@ fn peer_queue_slots_stay_small() {
 
 pub(crate) enum Ev {
     Peer(PeerEvent),
-    HandOver(crate::answer::Reply),
+    HandOver(crate::answer::Reply, String),
     /// A peer's message waits, and the loop slept.
     Wake,
     /// `who`: an account, whose rights count (the HTTP API). `current`: its
@@ -583,24 +583,43 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut spent: BTreeMap<&'static str, (u128, u64)> = BTreeMap::new();
     let stop = crate::check::on_stop();
     let mut hand = handover::HandOver::default();
+    let mut stop_by = None;
     loop {
-        if stop.load(Ordering::Relaxed) && hand.stopping(&node, now()) {
-            // A Peacekeeper gives up its lease (every read checks it in this
-            // loop, which reads no more) and frees the voters at once, so a
-            // clean stop does not make them wait out their promise. The
-            // senders repeat no heartbeat from here on: one that passed its
-            // check is written before the Release (same thread, same queue),
-            // and a voter takes no promise from a released term anyway.
+        if stop_by.is_none() && stop.load(Ordering::Relaxed) {
+            // Spend no part of shutdown waiting for reads or a probe.
+            // Revoke proofs before any release leaves this thread, just as
+            // for a command. The ordinary stop gives senders 50 ms.
+            let deadline = now() + 50_000;
+            hand.stop(&mut released);
             keep.streams.publish(0, 0);
-            keep.leader_term.store(0, Ordering::Relaxed);
+            keep.lease_until.store(0, Ordering::Release);
+            keep.leader_term.store(0, Ordering::Release);
+            shelf.clear();
+            let was_leader = node.is_leader();
+            let mut invited = None;
             for out in node.resign(now()) {
-                if let Output::Send { to, msg: msg @ Message::Release { .. } } = out {
+                if let Output::Send { to, msg } = out {
                     if let (Some(tx), true) = (peers.get(&to), keep.proven_new.get(&to).is_some_and(|n| n.load(Ordering::Acquire))) {
-                        let _ = tx.try_send((Instant::now(), Frame::new(msg), 0));
+                        let offer = matches!(msg, Message::HandOver { .. });
+                        if tx.try_send((Instant::now(), Frame::new(msg), 0)).is_ok() && offer {
+                            invited = Some(to);
+                        }
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(50));
+            if let Some(target) = invited {
+                eprintln!("nadb: hand-over requested by stop signal, invited node {target} in term {}", node.term());
+                // Use the existing send grace for votes and redirects.
+                stop_by = Some(deadline);
+            } else {
+                if was_leader {
+                    eprintln!("nadb: hand-over requested by stop signal skipped, no immediately ready successor, ordinary release");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                stop_by = Some(0);
+            }
+        }
+        if stop_by.is_some_and(|at| now() >= at) {
             // Everything this node said is with the disk thread by now, and
             // from here on it says nothing more.
             if install.is_none() && node.may_stop_clean() {
@@ -723,7 +742,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         what = match &ev {
             Some(Ev::Wake) => "idle",
-            Some(Ev::HandOver(_)) => "hand-over request",
+            Some(Ev::HandOver(..)) => "hand-over request",
             Some(Ev::Peer(PeerEvent::Message { .. } | PeerEvent::ReturnHeartbeat { .. })) => "peer message",
             Some(Ev::Peer(PeerEvent::Link { .. })) => "peer link",
             Some(Ev::Flushed { .. }) => "flush done",
@@ -780,7 +799,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 outs = node.step(now(), Input::Receive { from, msg })
             }
             Some(Ev::Wake) => {}
-            Some(Ev::HandOver(reply)) => hand.start(&node, now(), Some(reply)),
+            Some(Ev::HandOver(reply, caller)) => hand.start(&node, now(), reply, caller),
             Some(Ev::Flushed { seq }) => outs = node.step(now(), Input::FlushDone { seq }),
             Some(Ev::Store(done)) => {
                 // (Else it would keep files that are to go.)
@@ -1239,7 +1258,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         // Those that waited for a transaction that has ended run again, each
         // before others that want the same rows.
-        if !hand.active() && relook && !waiting.is_empty() && !sql_queue.iter().any(|q| q.5.woken) && !searching.iter().chain(&sql_running).any(|r| r.opts.woken) {
+        if !hand.holding() && relook && !waiting.is_empty() && !sql_queue.iter().any(|q| q.5.woken) && !searching.iter().chain(&sql_running).any(|r| r.opts.woken) {
             relook = false;
             let mut go: Vec<Waiting> = Vec::new();
             for w in std::mem::take(&mut waiting) {
@@ -1334,7 +1353,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         next_sweep = Instant::now() + Duration::from_millis(if more { 20 } else { 1_000 });
                     }
                 }
-            } else if !hand.active() && Instant::now() >= next_sweep && sql_queue.len() < 1024 {
+            } else if !hand.holding() && Instant::now() >= next_sweep && sql_queue.len() < 1024 {
                 let (reply, back) = crate::answer::channel();
                 sql_queue.push_back(("main".into(), String::new(), Stmt::Sweep, None, reply, SqlOpts { conn: u64::MAX, ..Default::default() }));
                 sweeping = Some(back);
@@ -1360,7 +1379,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                     }
                 }
-            } else if !hand.active() && copying && !crate::room::low() && Instant::now() >= next_step && sql_queue.len() < 1024 {
+            } else if !hand.holding() && copying && !crate::room::low() && Instant::now() >= next_step && sql_queue.len() < 1024 {
                 let (reply, back) = crate::answer::channel();
                 sql_queue.push_back(("main".into(), String::new(), Stmt::AlterStep, None, reply, SqlOpts { conn: u64::MAX - 1, ..Default::default() }));
                 stepping = Some(back);
@@ -1371,7 +1390,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             // to be seen at all (P270). (Not for INSERTs of many rows alone:
             // those are 10 % slower with it.)
             let small_ones = small_at.is_some_and(|t| t.elapsed() < SMALL_ONES);
-            while !hand.active() && small_ones && released.is_empty() && sql_queue.len() < 1024 {
+            while !hand.holding() && small_ones && released.is_empty() && sql_queue.len() < 1024 {
                 match ev_rx.try_recv() {
                     Ok(Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, tx }) if !matches!(stmt, Stmt::Other(_)) => {
                         if is_small(&stmt) {
@@ -2701,9 +2720,9 @@ pub fn serve(opts: ServeOpts) -> ! {
             // The core additionally waits for the local and majority flush.
             let drained = pending.is_empty() && draft.is_none() && searching.is_empty() && sql_running.is_none()
                 && sql_queue.is_empty() && sql_inflight.is_empty() && deferred.is_empty() && proving.is_empty()
-                && altering.is_empty() && store.applied() == node.last_index() && install.is_none()
-                && querying.load(Ordering::SeqCst) == 0 && crate::stream::drained();
-            hand.advance(&mut node, now(), drained, &mut outs, &mut released);
+                && altering.is_empty() && store.applied() == node.last_index() && install.is_none();
+            let quiet = querying.load(Ordering::SeqCst) == 0 && crate::stream::drained();
+            hand.advance(&mut node, now(), quiet, drained, &mut outs, &mut released);
         }
         keep.leader_term.store(if node.is_leader() { node.term() } else { 0 }, Ordering::Release);
         confirming.release(store.applied(), node.is_leader(), &mut outs);
@@ -4382,7 +4401,8 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
                     // An administrative command on the cluster client port
                     // only. It is neither a SQL statement nor an HTTP request.
                     let event = if l == "HANDOVER" {
-                        Ev::HandOver(tx_reply)
+                        let addr = r.get_ref().sock().peer_addr().map_or_else(|_| "unknown".into(), |a| a.to_string());
+                        Ev::HandOver(tx_reply, from.map_or_else(|| format!("client {addr}"), |id| format!("node {id} at {addr}")))
                     } else {
                         Ev::Client { line: l, reply: tx_reply, who: None, current: false }
                     };

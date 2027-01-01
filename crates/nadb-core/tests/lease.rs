@@ -505,3 +505,60 @@ fn hand_over_never_bypasses_recovery_or_the_promise_from_before_start() {
         assert_eq!(v.role(), Role::Follower);
     }
 }
+
+#[test]
+fn hand_over_accepts_a_round_trip_longer_than_one_heartbeat() {
+    let (mut l, _, t) = hand_over_pair();
+    let begin = drive(&mut l, t, Input::HandOver { until: t + ET });
+    let probe = |out: &Output| match out {
+        Output::Send { to: 1, msg: Message::CanLead { term, last, sent } } => Some((*term, *last, *sent)),
+        _ => None,
+    };
+    let (term, last, sent) = begin.iter().find_map(probe).unwrap();
+    let again = drive(&mut l, t + cfg().heartbeat, Input::Tick);
+    assert!(again.iter().any(|o| probe(o).is_some()));
+    drive(&mut l, t + 120_000, Input::Receive { from: 1, msg: Message::Ready { term, last, sent } });
+    assert!(!l.is_leader(), "a retry must not invalidate a reply already in flight");
+}
+
+#[test]
+fn hand_over_repeats_lost_election_frames_in_the_same_campaign() {
+    let (l, mut v, t) = hand_over_pair();
+    let term = l.term();
+    let turn = Message::HandOver { term, last: 1, target: 1 };
+    drive(&mut v, t, Input::Receive { from: 0, msg: turn });
+    // A stale connection to the restarted voter lost the first pre-vote.
+    let again = drive(&mut v, t + 30_000, Input::Tick);
+    assert!(again.iter().any(|o| matches!(o, Output::Send { to: 2, msg: Message::PreVote { .. } })));
+    assert_eq!(v.term(), term);
+    drive(&mut v, t + 31_000, Input::Receive { from: 2,
+        msg: Message::PreVoteResp { term: term + 1, granted: true, current: term } });
+    assert_eq!(v.term(), term + 1);
+    let again = drive(&mut v, t + 60_000, Input::Tick);
+    assert!(again.iter().any(|o| matches!(o, Output::Send { to: 2, msg: Message::RequestVote { term: n, .. } } if *n == term + 1)));
+    assert_eq!(v.role(), Role::Candidate);
+    drive(&mut v, t + 61_000, Input::Receive { from: 2, msg: Message::Vote { term: term + 1, granted: true } });
+    assert!(v.is_leader());
+    let after = drive(&mut v, t + 95_000, Input::Tick);
+    assert!(!after.iter().any(|o| matches!(o, Output::Send { msg: Message::RequestVote { .. } | Message::PreVote { .. }, .. })));
+}
+
+#[test]
+fn stop_spends_no_round_trip_and_keeps_the_normal_fallback() {
+    for stale in [true, false] {
+        let (mut l, mut v, t) = hand_over_pair();
+        let now = t + if stale { ET } else { 1 };
+        let outs = l.resign(now);
+        assert!(!l.is_leader());
+        assert_eq!(l.read_proof(now), ReadProof::Round);
+        assert!(outs.iter().any(|o| matches!(o, Output::Send { to: 2, msg: Message::Release { .. } })));
+        let msg = outs.into_iter().find_map(|o| match o { Output::Send { to: 1, msg } => Some(msg), _ => None }).unwrap();
+        assert_eq!(matches!(msg, Message::HandOver { target: 1, .. }), !stale);
+        let next = drive(&mut v, now + 1, Input::Receive { from: 0, msg });
+        assert_eq!(next.iter().any(|o| matches!(o, Output::Send { msg: Message::PreVote { .. }, .. })), !stale);
+    }
+    let (mut l, _, t) = hand_over_pair();
+    l.step(t, Input::Write { req: 7, payload: vec![1], level: nadb_core::Durability::Fast });
+    let outs = l.resign(t + 1);
+    assert_eq!(outs.iter().filter(|o| matches!(o, Output::Send { msg: Message::Release { .. }, .. })).count(), 2);
+}

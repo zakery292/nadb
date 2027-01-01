@@ -7,65 +7,64 @@ use crate::answer::Reply;
 use std::collections::VecDeque;
 
 const LIMIT: u64 = 500_000;
-// Keep redirecting on the existing client connections while the other
-// nodes learn the new address. The peer and disk loops keep running.
-const REDIRECT: u64 = 150_000;
+const READ_WAIT: u64 = 5_000_000;
 
 #[derive(Default)]
 pub(super) struct HandOver {
     request: Option<Request>,
-    stop_at: Option<u64>,
     waiting: VecDeque<Ev>,
 }
 
 struct Request {
     term: Term,
     until: u64,
-    reply: Option<Reply>,
+    reply: Reply,
+    caller: String,
     phase: Phase,
 }
 
 enum Phase {
+    Reading,
     Draining,
     Checking,
     Released(NodeId),
 }
 
 impl HandOver {
+    pub(super) fn holding(&self) -> bool {
+        self.request.as_ref().is_some_and(|r| !matches!(r.phase, Phase::Reading))
+    }
+
     pub(super) fn active(&self) -> bool {
         self.request.is_some()
     }
 
-    pub(super) fn stopping(&mut self, node: &Node, now: u64) -> bool {
-        if self.stop_at.is_none() {
-            self.stop_at = Some(now);
-            if !self.active() {
-                self.start(node, now, None);
-            }
+    pub(super) fn stop(&mut self, released: &mut VecDeque<Ev>) {
+        if let Some(r) = self.request.take() {
+            fail(&r.reply, &r.caller, "node stopping, check nadb status");
+            released.append(&mut self.waiting);
         }
-        !self.active() && now >= self.stop_at.unwrap()
     }
 
-    pub(super) fn start(&mut self, node: &Node, now: u64, reply: Option<Reply>) {
-        let why = if self.active() || (reply.is_some() && self.stop_at.is_some()) {
-            "a hand-over or stop is already in progress"
+    pub(super) fn start(&mut self, node: &Node, now: u64, reply: Reply, caller: String) {
+        let why = if self.active() {
+            "a hand-over is already in progress"
         } else if !node.is_leader() {
             "this node is not the Peacekeeper"
         } else if !node.can_hand_over() {
             "hand-over needs another data node and support from every voter on its current link"
         } else {
-            self.request = Some(Request { term: node.term(), until: now + LIMIT, reply, phase: Phase::Draining });
+            eprintln!("nadb: hand-over requested by {caller} in term {}", node.term());
+            self.request = Some(Request { term: node.term(), until: now + READ_WAIT, reply, caller, phase: Phase::Reading });
             return;
         };
-        if let Some(r) = reply {
-            fail(&r, why);
-        }
+        fail(&reply, &caller, why);
     }
 
     /// Keep the loop free for votes, confirmations, status and completions.
     /// As at the ordinary SQL queue, refuse overflow before execution.
     pub(super) fn admit(&mut self, ev: Ev) -> Option<Ev> {
-        if !self.active() {
+        if !self.holding() {
             return Some(ev);
         }
         let reply = match &ev {
@@ -82,7 +81,7 @@ impl HandOver {
         None
     }
 
-    pub(super) fn advance(&mut self, node: &mut Node, now: u64, drained: bool, outs: &mut Vec<Output>, released: &mut VecDeque<Ev>) {
+    pub(super) fn advance(&mut self, node: &mut Node, now: u64, quiet: bool, drained: bool, outs: &mut Vec<Output>, released: &mut VecDeque<Ev>) {
         let Some(r) = self.request.as_mut() else { return };
         if matches!(r.phase, Phase::Checking) {
             if let Some(target) = outs.iter().find_map(|o| match o {
@@ -90,6 +89,9 @@ impl HandOver {
                 _ => None,
             }) {
                 r.phase = Phase::Released(target);
+                // Once released, allow the pre-vote, election and first
+                // Append their own time even on long links.
+                r.until = now + LIMIT;
             }
         }
         let result = match r.phase {
@@ -98,11 +100,22 @@ impl HandOver {
             Phase::Released(_) => Err("gave up the lease but did not see the successor lead in time, check nadb status"),
             _ if !node.is_leader() || node.term() != r.term => Err("leadership changed before hand-over"),
             _ if !node.can_hand_over() => Err("a voter lost its link or lacks hand-over support"),
-            Phase::Checking if node.handing_over() => return,
-            _ if now >= r.until => Err("no ready successor in time, still leading"),
-            Phase::Checking => Err("hand-over cancelled before release, still leading"),
+            Phase::Reading if now >= r.until => Err("reads still running, no hand-over attempted"),
+            Phase::Reading if !quiet => return,
+            Phase::Reading => {
+                r.until = now + LIMIT;
+                r.phase = Phase::Draining;
+                return;
+            }
+            Phase::Checking if node.handing_over() && now < r.until => return,
+            _ if now >= r.until => Err(if matches!(node.read_proof(now), nadb_core::ReadProof::Lease { .. }) {
+                "no ready successor in time, still leading under a current lease"
+            } else {
+                "no ready successor in time, check nadb status"
+            }),
+            Phase::Checking => Err("hand-over cancelled before release, check nadb status"),
             Phase::Draining => {
-                if drained {
+                if quiet && drained {
                     outs.extend(node.step(now, Input::HandOver { until: r.until }));
                     r.phase = Phase::Checking;
                 }
@@ -110,26 +123,18 @@ impl HandOver {
             }
         };
         let r = self.request.take().unwrap();
-        if let Some(reply) = r.reply {
-            match result {
-                Ok(target) => {
-                    let _ = reply.send(format!(r#"{{"ok":true,"node":{target},"term":{}}}"#, node.term()));
-                }
-                Err(why) => fail(&reply, why),
+        match result {
+            Ok(target) => {
+                let _ = r.reply.send(format!(r#"{{"ok":true,"node":{target},"term":{}}}"#, node.term()));
+                eprintln!("nadb: handed over to node {target} in term {}, requested by {}", node.term(), r.caller);
             }
+            Err(why) => fail(&r.reply, &r.caller, why),
         }
-        if let Ok(target) = result {
-            eprintln!("nadb: handed over to node {target} in term {}", node.term());
-            if self.stop_at.is_some() {
-                self.stop_at = Some(now + REDIRECT);
-            }
-        }
-        // On success the ordinary not_leader reply now carries the new
-        // address. On cancellation (still leader) run them here, in order.
         released.append(&mut self.waiting);
     }
 }
 
-fn fail(reply: &Reply, why: &str) {
+fn fail(reply: &Reply, caller: &str, why: &str) {
+    eprintln!("nadb: hand-over requested by {caller} refused: {why}");
     let _ = reply.send(format!(r#"{{"ok":false,"error":"hand_over","detail":"{why}"}}"#));
 }
