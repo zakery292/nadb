@@ -58,6 +58,20 @@ impl Client {
     /// Of each answer: "ok", its error number, or how many rows.
     fn ask(&mut self, sql: &str) -> Vec<String> {
         self.send(0, &[&[3], sql.as_bytes()].concat());
+        self.answers()
+    }
+
+    /// A statement with one `?`, which is the number 1, prepared and run.
+    fn run_prepared(&mut self, sql: &str) -> Vec<String> {
+        self.send(0, &[&[0x16], sql.as_bytes()].concat());
+        let p = self.packet();
+        assert_eq!((p[0], p[7]), (0, 1), "{sql}: {}", String::from_utf8_lossy(&p));
+        while self.packet()[0] != 0xfe {}
+        self.send(0, &[&[0x17][..], &p[1..5], &[0, 1, 0, 0, 0, 0, 1, 8, 0], &1i64.to_le_bytes()].concat());
+        self.answers()
+    }
+
+    fn answers(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         loop {
             let p = self.packet();
@@ -90,6 +104,11 @@ impl Client {
                     let mut rows = 0;
                     let last = loop {
                         let p = self.packet();
+                        // (Broken off.)
+                        if p[0] == 0xff {
+                            out.push(u16::from_le_bytes([p[1], p[2]]).to_string());
+                            return out;
+                        }
                         if is_end(&p) {
                             break p;
                         }
@@ -161,6 +180,107 @@ fn a_second_statement_runs_only_for_a_client_that_asked_for_several() {
     one.send(0, &[0x1b, 1, 0]);
     assert_eq!(one.packet()[0], 0xfe);
     assert_eq!(one.ask("SELECT 1; SELECT 2"), ["1064"]);
+}
+
+/// 40,000 rows of 200 bytes, of which the one before the last cannot be read,
+/// and a procedure for each thing that is asked below.
+fn with_rows(one: &mut Client) {
+    for sql in [
+        "CREATE DATABASE d",
+        "USE d",
+        "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(200))",
+        "CREATE TABLE done (a INT PRIMARY KEY)",
+        "INSERT INTO t WITH RECURSIVE n (i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 199) SELECT a.i * 200 + b.i, REPEAT('x', 200) FROM n a, n b",
+        "CREATE PROCEDURE breaks() SELECT IF(id = 39998, 9223372036854775807 + id, 1), s FROM t",
+        "CREATE PROCEDURE outside() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END; CALL breaks(); INSERT INTO done VALUES (1); END",
+        "CREATE PROCEDURE long_() BEGIN SELECT s, s, s, s, s, s, s, s, s, s FROM t; END",
+        "CREATE PROCEDURE twice() BEGIN DECLARE CONTINUE HANDLER FOR 1062 BEGIN END; INSERT INTO done VALUES (7); INSERT INTO done VALUES (7); INSERT INTO done VALUES (8); END",
+        "CREATE PROCEDURE one(IN a INT) SELECT a",
+        "CREATE PROCEDURE gives(OUT a INT) SET a = 5",
+    ] {
+        assert_eq!(one.ask(sql), ["ok"], "{sql}");
+    }
+}
+
+/// Rows went to the client and then the error: it is the last that it gets, in
+/// however many procedures the handlers stand.
+#[test]
+fn no_handler_around_an_inner_call_hides_a_broken_answer() {
+    let (_node, port, mut one) = start();
+    with_rows(&mut one);
+    let mut c = Client::login(port, SEVERAL).unwrap();
+    assert_eq!(c.ask("USE d"), ["ok"]);
+    assert_eq!(c.ask("CALL outside()"), ["1690"]);
+    assert_eq!(c.ask("SELECT * FROM done"), ["0 rows"]);
+    assert_eq!(c.ask("CALL twice()"), ["ok"]);
+    assert_eq!(c.ask("SELECT * FROM done"), ["2 rows"]);
+}
+
+/// What one CALL leaves does not reach the next.
+#[test]
+fn a_call_that_was_stopped_leaves_nothing_to_the_next() {
+    let (_node, port, mut one) = start();
+    with_rows(&mut one);
+    let mut c = Client::login(port, SEVERAL).unwrap();
+    assert_eq!(c.ask("USE d"), ["ok"]);
+    c.send(0, b"\x03SELECT CONNECTION_ID()");
+    c.packet();
+    c.packet();
+    c.packet();
+    let row = c.packet();
+    c.packet();
+    let id = String::from_utf8(row[1..].to_vec()).unwrap();
+    // (More than fits between the two: it runs until somebody reads all or stops it.)
+    c.send(0, b"\x03CALL long_()");
+    let first = c.packet();
+    assert_eq!(first, [10]);
+    assert_eq!(one.ask(&format!("KILL QUERY {id}")), ["ok"]);
+    let end = loop {
+        let p = c.packet();
+        if p[0] == 0xff {
+            break u16::from_le_bytes([p[1], p[2]]);
+        }
+    };
+    assert_eq!(end, 1317);
+    assert_eq!(c.ask("CALL twice()"), ["ok"]);
+    assert_eq!(c.ask("SELECT * FROM done"), ["2 rows"]);
+}
+
+/// A prepared CALL that is refused before it begins: the OK of the next
+/// statement does not say that another answer follows, which nobody sends.
+#[test]
+fn a_prepared_call_that_did_not_begin_leaves_nothing() {
+    let (_node, port, mut one) = start();
+    with_rows(&mut one);
+    let mut c = Client::login(port, SEVERAL | 0x0004_0000).unwrap();
+    assert_eq!(c.ask("USE d"), ["ok"]);
+    assert_eq!(c.run_prepared("CALL one(?)"), ["1 rows", "ok"]);
+    // (No account exists, so a token is refused.)
+    assert_eq!(c.run_prepared("CALL /*+ NADB_TOKEN('a.b.c') */ one(?)"), ["1227"]);
+    assert_eq!(c.ask("SET @a = 1"), ["ok"]);
+    assert_eq!(c.ask("SELECT 1"), ["1 rows"]);
+    // (The parameter that comes back is a row, and only that says so.)
+    assert_eq!(c.run_prepared("CALL gives(?)"), ["1 rows", "ok"]);
+    assert_eq!(c.ask("SET @a = 1"), ["ok"]);
+}
+
+/// What the port asks to run a CALL gives the whole text: no client gets it,
+/// however it writes that.
+#[test]
+fn the_text_of_a_procedure_is_not_for_who_may_only_run_it() {
+    let (_node, port, mut one) = start();
+    with_rows(&mut one);
+    let mut c = Client::login(port, SEVERAL).unwrap();
+    assert_eq!(c.ask("USE d"), ["ok"]);
+    let far = format!("SHOW PROCEDURE{}CODE one", " ".repeat(1100));
+    for sql in ["SHOW PROCEDURE CODE one", "/* x */ SHOW PROCEDURE CODE one", "/*! SHOW */ PROCEDURE CODE one", "-- x\nSHOW PROCEDURE CODE d.one", &far] {
+        assert_eq!(c.ask(sql), ["1289"], "{sql}");
+        assert_eq!(c.ask(&format!("PREPARE s FROM '{sql}'")), ["ok"]);
+        assert_eq!(c.ask("EXECUTE s"), ["1289"], "{sql}");
+    }
+    assert_eq!(c.ask("CREATE PROCEDURE shows() SHOW PROCEDURE CODE one"), ["ok"]);
+    assert_eq!(c.ask("CALL shows()"), ["1289"]);
+    assert_eq!(c.ask("CALL one(1)"), ["1 rows", "ok"]);
 }
 
 #[test]

@@ -3863,6 +3863,8 @@ impl Asker {
                     tx.definer = Some(Box::new(((name(u), name(h)), String::new())));
                 } else if let (Some(v), Some(d)) = (t.strip_prefix("caller:"), tx.definer.as_mut()) {
                     d.1 = String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned();
+                } else if t == "calls:1" {
+                    tx.calls = true;
                 } else if let Some(b) = t.strip_prefix("born:") {
                     tx.born = Some(String::from_utf8_lossy(&unhex(b).unwrap_or_default()).into_owned());
                 } else if let Some(ip) = t.strip_prefix("ip:") {
@@ -5118,6 +5120,8 @@ pub(crate) struct SqlOpts {
     /// In a procedure with SQL SECURITY DEFINER: whose rights count for it
     /// (`acts` has to be good as well), and what USER() says.
     definer: Option<Box<(nadb_sql::acl::Who, String)>>,
+    /// A CALL on a MySQL port asks: it may have a procedure's text whole.
+    calls: bool,
     /// From a client that logged in while no account could: it may do
     /// everything until one can.
     open: bool,
@@ -5362,7 +5366,7 @@ impl SqlOpts {
         let anew = if self.acts.is_some() { (false, false) } else { who.anew };
         // (`via`: from a MySQL port, whose connections have a number.)
         let untold = self.port && who.connection_id == 0;
-        Session { database: db.to_string(), no_fk_checks: self.nofk, anew, untold, ..who }
+        Session { database: db.to_string(), no_fk_checks: self.nofk, anew, untold, calls: self.calls, ..who }
     }
 }
 
