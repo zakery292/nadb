@@ -247,8 +247,16 @@ now runs on its own thread over a view.
 
 ## Reading long ranges cheaply
 
-A scan reads up to 256 KiB of neighbouring blocks per system call (one
-block first, then twice as many each time), unpacks into one buffer, and
+A range visitor first looks for an already verified block in the node's
+cache. It holds that page while reading the records, even if another thread
+evicts the page. A hit leaves the CLOCK reference bit unchanged. A miss
+does not fill the cache. This protects frequently used lookup pages, but a
+scan alone can read the same file again on its next pass, even when the
+operating system keeps the file in memory.
+
+On a miss, the visitor reads up to 256 KiB of neighbouring blocks per
+system call, stopping before the next cached block. It starts with one
+block, then requests twice the number just read, reuses one buffer and
 checks each block with a checksum of 64-bit words. The first format's
 byte-at-a-time FNV took as long as LZ4: over 1.9 GB of blocks (13.8 GB
 unpacked), read 1.1 s, checksum 2.6 s, unpack 4.2 s; the new sum takes

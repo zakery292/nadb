@@ -699,10 +699,12 @@ impl Page {
 }
 
 /// One disjoint run of tables. Keep only the current unpacked block and
-/// reuse the caller's key buffer. Long counts leave the block cache alone.
+/// reuse the caller's key buffer. A scan never fills the cache.
 pub(super) struct Keys<'a> {
     tables: &'a [Arc<Table>],
     block: usize,
+    /// Either borrow an immutable page or unpack into our own buffer.
+    cached: Option<crate::cache::Block>,
     data: Vec<u8>,
     pos: usize,
     /// Blocks as read from the file, up to `ahead_end`, the next one at
@@ -711,20 +713,24 @@ pub(super) struct Keys<'a> {
     ahead_pos: usize,
     ahead_end: usize,
     more: usize,
-    /// Of the current record, in `data`.
+    /// Of the current record, in the current block.
     val: std::ops::Range<usize>,
 }
 
 impl<'a> Keys<'a> {
+    fn bytes(&self) -> &[u8] {
+        self.cached.as_ref().map_or(&self.data, |b| &b.data)
+    }
+
     /// The current record's value (empty for a delete).
     pub fn val(&self) -> &[u8] {
-        &self.data[self.val.clone()]
+        &self.bytes()[self.val.clone()]
     }
 
     pub fn new(tables: &'a [Arc<Table>], start: &[u8]) -> Self {
         let tables = &tables[tables.partition_point(|t| t.last_key.as_slice() < start)..];
         let block = tables.first().map_or(0, |t| t.block_at(start, Version::MAX));
-        Self { tables, block, data: Vec::new(), pos: 0, ahead: Vec::new(), ahead_pos: 0, ahead_end: block, more: 1, val: 0..0 }
+        Self { tables, block, cached: None, data: Vec::new(), pos: 0, ahead: Vec::new(), ahead_pos: 0, ahead_end: block, more: 1, val: 0..0 }
     }
 
     /// Go on in the block that holds (key, version), if that is not this one:
@@ -733,13 +739,14 @@ impl<'a> Keys<'a> {
         let Some(t) = self.tables.first() else { return };
         let block = t.block_at(key, ver);
         if block >= self.block {
+            self.cached = None;
             self.data.clear();
             (self.block, self.pos, self.ahead_end, self.more) = (block, 0, block, 1);
         }
     }
 
     pub fn next(&mut self, key: &mut Vec<u8>) -> Option<(Version, bool)> {
-        while self.pos == self.data.len() {
+        while self.pos == self.bytes().len() {
             let t = self.tables.first()?;
             if self.block == t.index.len() {
                 self.tables = &self.tables[1..];
@@ -748,16 +755,27 @@ impl<'a> Keys<'a> {
                 continue;
             }
             crate::cpu::visited();
-            let read = if self.block == self.ahead_end {
+            self.cached = None;
+            let mut read = Ok(());
+            if self.block == self.ahead_end {
+                let cache = crate::cache::global();
+                if let Some(b) = cache.for_scan(t.uid, self.block as u32) {
+                    // The same per-block budget as read_blocks plus unpack.
+                    crate::cpu::bytes(b.data.len().max(t.on_disk(self.block)));
+                    self.cached = Some(b);
+                    self.pos = 0;
+                    self.block += 1;
+                    self.ahead_end = self.block;
+                    continue;
+                }
                 self.ahead_pos = 0;
-                t.read_blocks(self.block, self.more, &mut self.ahead).map(|n| {
+                read = t.read_blocks(self.block, self.more, &mut self.ahead).map(|n| {
+                    cache.misses.fetch_add(n as u64, AtOrd::Relaxed);
                     self.ahead_end = self.block + n;
                     self.more = (n * 2).max(1);
-                })
-            } else {
-                Ok(())
-            };
-            let len = t.index[self.block].len as usize + 8;
+                });
+            }
+            let len = t.on_disk(self.block);
             match read.and_then(|()| unpack(&self.ahead[self.ahead_pos..self.ahead_pos + len], &mut self.data)) {
                 Ok(()) => self.ahead_pos += len,
                 Err(e) => {
@@ -768,14 +786,16 @@ impl<'a> Keys<'a> {
             self.block += 1;
             self.pos = 0;
         }
-        let (k, ver, val) = record(&self.data, &mut self.pos).unwrap_or_else(|e| {
+        let mut pos = self.pos;
+        let (k, ver, val) = record(self.bytes(), &mut pos).unwrap_or_else(|e| {
             broken(self.tables[0].id, self.block - 1, &e)
         });
         key.clear();
         key.extend_from_slice(k);
         let live = val.is_some();
         // A record ends with its value.
-        self.val = self.pos - val.map_or(0, <[u8]>::len)..self.pos;
+        self.val = pos - val.map_or(0, <[u8]>::len)..pos;
+        self.pos = pos;
         Some((ver, live))
     }
 }
@@ -829,13 +849,15 @@ impl Table {
     }
 
     /// Read up to `want` blocks from block `i` on, as they are on disk, in
-    /// one go; gives how many.
+    /// one go. Only range visitors ask for several. A cached page ends
+    /// the batch. The visitor checks again when it reaches that page.
     fn read_blocks(&self, i: usize, want: usize, buf: &mut Vec<u8>) -> io::Result<usize> {
         let from = self.index[i].off;
         let (mut n, mut len) = (0, 0);
         for e in self.index[i..].iter().take(want) {
             let end = len + e.len as usize + 8;
-            if n > 0 && (end > AHEAD || e.off != from + len as u64) {
+            if n > 0 && (end > AHEAD || e.off != from + len as u64
+                || crate::cache::global().contains(self.uid, (i + n) as u32)) {
                 break;
             }
             (n, len) = (n + 1, end);
@@ -1305,6 +1327,81 @@ mod tests {
         cpu::rows(600);
         assert!(cpu::has_slot(), "much to compute: in line again");
         drop(_share);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn range_reads_skip_resident_blocks_even_in_the_middle_of_read_ahead() {
+        let dir = std::env::temp_dir().join(format!("nadb-range-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two records per block, one of them a delete. Some hits split a
+        // read-ahead batch, others are consecutive or cross a table boundary.
+        let mut tables = Vec::new();
+        let warm = [2, 3, 7, 15, 16, 28, 31];
+        for id in 0..2u8 {
+            let rows = (id * 32..id * 32 + 32).map(|i| Rec {
+                key: vec![i], ver: 3, val: (i % 2 == 1).then(|| vec![i; BLOCK]),
+            });
+            let t = Arc::new(write_table(&dir, id as u64 + 1, rows).unwrap().unwrap());
+            assert_eq!(t.blocks(), 16);
+            for b in 0..16 {
+                if warm.contains(&(16 * id + b)) {
+                    assert_eq!(t.get(&[id * 32 + b * 2 + 1], 3).unwrap().0, 3);
+                }
+            }
+            tables.push(t);
+        }
+        let tally = Arc::new(crate::cpu::Tally::default());
+        let _tally = crate::cpu::tally_by(Some(tally.clone()));
+        let mut keys = Keys::new(&tables, &[]);
+        let mut key = Vec::new();
+        for i in 0..64u8 {
+            assert_eq!(keys.next(&mut key), Some((3, i % 2 == 1)));
+            assert_eq!(key, [i]);
+            if i % 2 == 0 {
+                assert!(keys.val().is_empty());
+            } else {
+                assert_eq!(keys.val(), vec![i; BLOCK]);
+            }
+        }
+        assert_eq!(keys.next(&mut key), None);
+        for (i, t) in tables.iter().enumerate() {
+            for b in 0..16 {
+                assert_eq!(crate::cache::global().get(t.uid, b).is_some(), warm.contains(&(16 * i as u8 + b as u8)));
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(tally.visited.load(AtOrd::Relaxed), 32);
+        assert_eq!(tally.read.load(AtOrd::Relaxed), 32 - warm.len() as u64);
+    }
+
+    #[test]
+    fn a_scan_can_seek_past_a_cached_version_and_still_obeys_its_limits() {
+        use crate::cpu;
+        let dir = std::env::temp_dir().join(format!("nadb-range-version-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = (1..=12).rev().map(|ver| Rec { key: vec![1], ver, val: Some(vec![ver as u8; BLOCK]) });
+        let table = Arc::new(write_table(&dir, 1, rows).unwrap().unwrap());
+        for ver in [12, 5] {
+            assert_eq!(table.get(&[1], ver).unwrap().0, ver);
+        }
+        let tables = [table];
+        let first = || Keys::new(&tables, &[1]).next(&mut Vec::new());
+        let over = std::panic::catch_unwind(|| cpu::within(100, BLOCK - 1, first)).unwrap_err();
+        assert_eq!(over.downcast_ref::<&str>(), Some(&cpu::TOO_LONG));
+
+        NOT_IN_MEMORY.set(true);
+        let mut keys = Keys::new(&tables, &[1]);
+        let mut key = Vec::new();
+        cpu::no_wait(|| {
+            assert_eq!(keys.next(&mut key), Some((12, true)));
+            keys.goto(&key, 5);
+            assert_eq!(keys.next(&mut key), Some((5, true)));
+            assert_eq!(keys.val(), vec![5; BLOCK]);
+        });
+        NOT_IN_MEMORY.set(false);
+        assert_eq!(keys.next(&mut key), Some((4, true)));
+        assert_eq!(keys.val(), vec![4; BLOCK]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

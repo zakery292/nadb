@@ -116,6 +116,23 @@ impl Cache {
         }
     }
 
+    /// A range may borrow a block, but should not give every block in
+    /// the range a second chance at the expense of frequently used ones.
+    pub(crate) fn for_scan(&self, table: u64, block: u32) -> Option<Block> {
+        let key = (table, block);
+        let s = self.shard(key).lock().unwrap();
+        let page = s.map.get(&key)?.block.clone();
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(page)
+    }
+
+    /// A hint for where to stop reading ahead. Do not hold the page or
+    /// count a hit until the scan actually reaches it.
+    pub(crate) fn contains(&self, table: u64, block: u32) -> bool {
+        let key = (table, block);
+        self.shard(key).lock().unwrap().map.contains_key(&key)
+    }
+
     pub fn insert(&self, table: u64, block: u32, b: Block) {
         let bytes = block_bytes(&b);
         let mut s = self.shard((table, block)).lock().unwrap();
@@ -206,6 +223,29 @@ mod tests {
 
     fn blk(n: usize) -> Block {
         Arc::new(Page::of(&(0..n).map(|i| crate::table::Rec { key: vec![i as u8; 100], ver: 1, val: Some(vec![0; 836]) }).collect::<Vec<_>>()))
+    }
+
+    #[test]
+    fn scanning_a_cold_block_does_not_displace_a_hot_one() {
+        let b = blk(1);
+        let c = Cache {
+            shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
+            capacity: AtomicU64::new(SHARDS as u64 * 2 * block_bytes(&b)),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            inserts: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+        };
+        let mut same = (1..).filter(|i| std::ptr::eq(c.shard((1, *i)), c.shard((1, 0))));
+        let (cold, next) = (same.next().unwrap(), same.next().unwrap());
+        c.insert(1, 0, b.clone());
+        c.insert(1, cold, b.clone());
+        assert!(c.get(1, 0).is_some());
+        assert!(c.for_scan(1, cold).is_some());
+        c.insert(1, next, b);
+        assert!(c.contains(1, 0));
+        assert!(!c.contains(1, cold));
+        assert!(c.contains(1, next));
     }
 
     #[test]
