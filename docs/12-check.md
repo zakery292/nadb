@@ -8,7 +8,7 @@ nadb check shop.sql migrations/ --queries general.log
 MYSQL_PWD=... nadb check shop.sql --queries general.log --beside mysql://root@127.0.0.1:3307
 ```
 
-It starts a nadb of its own in a temporary folder, reachable from this
+(`nadb check --page` does the same [on a page](#on-a-page) in the browser.) It starts a nadb of its own in a temporary folder, reachable from this
 machine only, runs every statement on it over the MySQL protocol, prints a
 report and removes the folder. Without `--beside` nothing is sent anywhere, and
 neither your MySQL nor a running nadb is touched. `--report FILE` writes
@@ -29,7 +29,7 @@ Leave out `--no-data` when you can: rows that nadb would refuse are found too.
 |---|---|
 | Must change | nadb refused it. File, line, the reason and, where there is one, what to do instead |
 | Needs one of those | it names a table or routine that must change |
-| Runs, but not as in MySQL | accepted, and part of it has no effect: `LOCK TABLES`, `ENGINE=MEMORY`, `FLOAT(7,3)`, a setting nadb ignores, a write to a table whose trigger does not run |
+| Runs, but not as in MySQL | accepted, and part of it has no effect: `LOCK TABLES`, `ENGINE=MEMORY`, a setting nadb ignores (`FLOAT(7,3)` is still named here too, though 0.1.6 rounds it as MySQL does), a write to a table whose trigger was refused |
 | Not known | not tried, or refused for a reason MySQL would have too (a table that is in no file, `?` without its value, accounts). Never counted as good |
 | Ran | it was not refused. That is all it means |
 
