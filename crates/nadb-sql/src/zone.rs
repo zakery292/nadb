@@ -553,6 +553,9 @@ struct Local<'a> {
 }
 
 impl Reader for Local<'_> {
+    fn index_only(&self, table: u32) -> bool {
+        self.of.table(&table.to_be_bytes()).is_none() && self.rd.rd().index_only(table)
+    }
     fn recorded(&self) -> bool {
         self.rd.rd().recorded()
     }

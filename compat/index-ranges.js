@@ -66,8 +66,11 @@ async function main() {
         tables.push({table, composite, value, numeric});
       }
     }
-    const canonical = rows => JSON.stringify(rows.map(row => JSON.stringify(row.map(x =>
-      x == null ? null : Buffer.isBuffer(x) ? 'bytes:' + x.toString('hex') : String(x)))).sort());
+    function canonical(rows, ordered) {
+      const values = rows.map(row => JSON.stringify(row.map(x =>
+        x == null ? null : Buffer.isBuffer(x) ? 'bytes:' + x.toString('hex') : String(x))));
+      return JSON.stringify(ordered ? values : values.sort());
+    }
     for (let i = 0; i < total; ++i) {
       const {table, composite, value, numeric} = tables[below(tables.length)];
       function term() {
@@ -101,17 +104,21 @@ async function main() {
         stmt = (kind === 13 ? 'UPDATE target SET v=v+1' : 'DELETE FROM target') + ' WHERE id IN (SELECT id' + from + ')';
       }
       counts[kind] = (counts[kind] || 0) + 1;
-      if (i % 7 === 0 && !tx) {
+      if (i % 7 === 0) {
         const plan = await query(a, 'EXPLAIN FORMAT=TRADITIONAL ' + stmt);
-        plans++;
+        if (tx && plan.some(row => /Using index(?:;|$| )/.test(row[11]))) {
+          throw Error('locking read or write advertised as covered: ' + stmt);
+        }
+        if (!tx) plans++;
         if (plan.some(row => /Using index(?:;|$)/.test(row[11]))) covers++;
       }
       if (tx) await both('BEGIN');
       let got = await both(stmt);
       if (write) got = await both('SELECT * FROM target');
       if (tx) await both('ROLLBACK');
-      if (canonical(got[0]) !== canonical(got[1])) {
-        if (++wrong <= 10) console.log(JSON.stringify({i, stmt, got: got.map(canonical)}));
+      const answers = got.map(rows => canonical(rows, kind === 10));
+      if (answers[0] !== answers[1]) {
+        if (++wrong <= 10) console.log(JSON.stringify({i, stmt, got: answers}));
       }
     }
     console.log({db, seed, total, lossless, counts, plans, covers, wrong});

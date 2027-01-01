@@ -1199,7 +1199,15 @@ impl<'b> Joins<'b> {
             None if j > 0 && !settled => anyof::inner(src, j, &step.conds, sources, row, self.rd, ctx),
             _ => None,
         };
-        let any = any.map(|a| a.find(&src.def, self.rd, ctx)).transpose()?.flatten();
+        // One ordinary entry per row, disjoint ranges. For a reduction
+        // with an exact integer test there is no reason to sort by PK first.
+        let (plan, any) = match any {
+            Some(mut a) if src.cover == Some(cover::Order::Either)
+                && step.conds.len() == 1 && step.here.len() == 1
+                && matches!(&step.pick.tests[..], [Test { op: TestOp::Intervals(_), .. }])
+                && a.arms.len() == 1 && cover::serves(src, &a.arms[0]) => (a.arms.pop(), None),
+            a => (plan, a.map(|a| a.find_for(src, self.rd, ctx)).transpose()?.flatten()),
+        };
         if let (Some(f), Some(Key::Bytes(_)), None) = (&step.fast, &key, step.agreed.get()) {
             step.agreed.set(Some(plan.as_ref().is_some_and(|p| f.is(p))));
         }

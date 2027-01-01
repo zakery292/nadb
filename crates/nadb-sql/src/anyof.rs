@@ -42,6 +42,8 @@ pub(super) enum Found {
     /// All by the primary key: ranges of the rows themselves, ascending and
     /// apart in the order in which they are stored.
     Ranges(Plan),
+    /// One covering index, in primary key order.
+    Covered(cover::Held),
     /// Keys of rows, ascending, each once.
     Keys(Vec<Vec<u8>>, #[allow(dead_code)] Charge),
 }
@@ -350,6 +352,19 @@ pub(super) fn along(src: &Source, conds: &[Expr], sources: &Sources, want: u64, 
 }
 
 impl AnyOf {
+    pub fn find_for(self, src: &Source, rd: &dyn Reader, ctx: &Ctx) -> Result<Option<Found>, String> {
+        if let [p] = &self.arms[..] {
+            if let Some(i) = p.index.filter(|_| cover::serves(src, p)) {
+                if let Some(held) = cover::collect(&src.def, i, &p.ranges, rd, ctx, HELD)? {
+                    return Ok(Some(Found::Covered(held)));
+                }
+                // Whole entries did not fit. Retry with just the primary keys,
+                // as before. No row has been offered to the caller yet.
+            }
+        }
+        self.find(&src.def, rd, ctx)
+    }
+
     /// Read the keys. None: more than may be held; read the table.
     pub fn find(self, t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<Option<Found>, String> {
         let mut arms = self.arms;
@@ -413,6 +428,7 @@ impl Found {
         let by = RowsBy::new(t, pick.need.as_deref(), rd);
         let rd = by.rd();
         let ranges = match self {
+            Found::Covered(held) => return held.rows(t, pick, rd, f),
             Found::Ranges(p) => &p.ranges,
             Found::Keys(keys, _) => {
                 for key in keys {
@@ -443,6 +459,7 @@ impl Found {
     /// `scan_rows` of what was found.
     pub fn rows(&self, t: &TableDef, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
         let keys = match self {
+            Found::Covered(held) => return held.rows(t, pick, rd, f),
             Found::Ranges(p) => return scan_rows(t, Some(p), pick, rd, &mut rising(f)),
             Found::Keys(keys, _) => keys,
         };

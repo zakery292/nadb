@@ -4826,6 +4826,9 @@ impl ViewReader {
 }
 
 impl Reader for ViewReader {
+    fn index_only(&self, _table: u32) -> bool {
+        true
+    }
     fn narrow<'a>(&'a self, table: u32, need: &[bool]) -> Option<Box<dyn Reader + 'a>> {
         let mut had = self.1.borrow_mut();
         let i = had.iter().position(|(t, n, _)| *t == table && n == need).unwrap_or_else(|| {
@@ -6505,6 +6508,9 @@ impl Reader for OwnBase<'_> {
 }
 
 impl Reader for TxReader<'_> {
+    fn index_only(&self, table: u32) -> bool {
+        self.log.is_none() && self.batch.is_empty() && self.base.index_only(table)
+    }
     /// (What is noted for COMMIT is compared with whole rows there, so it is
     /// read whole. Its own rows are whole, those of `base` may be short.)
     fn narrow<'b>(&'b self, table: u32, need: &[bool]) -> Option<Box<dyn Reader + 'b>> {
@@ -7421,6 +7427,28 @@ mod count_tests {
         assert!(proof_late(1, 9_000, 12_001, 3_000));
         // Never shut, or before it came: from when it came.
         assert!(proof_late(1, 0, 3_002, 3_000) && !proof_late(5_000, 9, 8_000, 3_000));
+    }
+
+    #[test]
+    fn only_plain_snapshots_can_skip_the_primary_row() {
+        struct Snapshot;
+        impl Reader for Snapshot {
+            fn index_only(&self, table: u32) -> bool { table == 3 }
+            fn get(&self, _: &[u8]) -> Option<Vec<u8>> { unreachable!() }
+            fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> { unreachable!() }
+        }
+        let reserved = HashMap::new();
+        let batch = Batch::default();
+        let plain = TxReader { base: &Snapshot, batch: &batch, reserved: &reserved, log: None };
+        assert!(plain.index_only(3));
+        assert!(!plain.index_only(4));
+        let log = std::cell::RefCell::new(TxLog::default());
+        assert!(!TxReader { log: Some(&log), ..plain }.index_only(3));
+        let mut staged = Batch::default();
+        staged.put(b"k".to_vec(), vec![]);
+        let own = TxReader { batch: &staged, ..plain };
+        assert!(!own.index_only(3));
+        assert!(!TxReader { base: &own, ..plain }.index_only(3));
     }
 
     #[test]

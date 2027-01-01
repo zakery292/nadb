@@ -44,6 +44,7 @@ open. See R3 and R9 below.
 | H3 | In work | [Hand over leadership](16-read-lease.md#handing-over-the-lead) on request. Try a quick transfer at an orderly stop. |
 | P2.1 | In work | [Skip stretches of deleted keys](07-storage-engine.md#stretches-without-a-live-row) during range reads. |
 | P3 | In work | Share a single log payload with peer writers and send an append and its adjacent flush to the disk thread together. |
+| P11 | In work | [Covering ranges](08-sql-and-restore.md#planner) for projections and aggregates on one table, including overlapping ranges and primary key columns. |
 | P11 | In work | Key ranges for an OR on one column after equality, `IS NULL` lookups and ordered writes that stop at a limit. |
 | P12 | In work | [Share merge memory](07-storage-engine.md#memory-for-a-merge), [pace catch-up](07-storage-engine.md#keeping-the-log-after-a-snapshot) and allow [return heartbeats](16-read-lease.md#heartbeats-during-a-large-transfer) during long transfers. |
 | P14 | In work | Eligible short reads run on the [leader's MySQL connection thread](10-mysql-protocol.md#who-runs-a-select). |
