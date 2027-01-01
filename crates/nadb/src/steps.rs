@@ -78,6 +78,28 @@ fn line(s: &Step, told: &mut Option<(u64, u64)>) -> Option<String> {
     })
 }
 
+/// `nadb short-rows`: the making of companions on this node, until its next
+/// start. False: no such word.
+pub fn short_rows(how: &str) -> bool {
+    let Some((_, m, says)) = MAKING.iter().find(|m| m.0 == how) else { return false };
+    eprintln!("nadb: {}: {says}, by nadb short-rows, until the next start of this node", nadb_store::slim::STEP);
+    nadb_store::slim::set_making(*m);
+    true
+}
+
+use nadb_store::slim::Making;
+const MAKING: [(&str, Making, &str); 3] = [
+    ("stop", Making::Stopped, "no more are made; those there are stay in use"),
+    ("go", Making::Usual, "made for older files in a tenth of the time"),
+    ("faster", Making::Faster, "made for older files in half of the time"),
+];
+
+/// For STATUS: what `nadb short-rows` said last (`go` if nothing).
+pub fn making() -> &'static str {
+    let now = nadb_store::slim::making();
+    MAKING.iter().find(|m| m.1 == now).map_or("go", |m| m.0)
+}
+
 /// For STATUS.
 pub fn json() -> String {
     let mut o = String::from("[");

@@ -66,6 +66,9 @@ impl Report {
             if let Some(error) = text("went_on_error") {
                 out.notes.push(format!("node {id}: {error}"));
             }
+            if let Some(how) = text("short_rows").filter(|h| *h != "go") {
+                out.notes.push(format!("node {id}: nadb short-rows {how} holds until its next start"));
+            }
             if let Some(last) = number("went_on").filter(|v| *v > 0) {
                 went_on.push((id, last, number("went_on_times").unwrap_or(1).max(1)));
             }

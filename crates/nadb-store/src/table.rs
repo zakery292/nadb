@@ -699,10 +699,13 @@ impl Page {
 }
 
 /// One disjoint run of tables. Keep only the current unpacked block and
-/// reuse the caller's key buffer. Long counts leave the block cache alone.
+/// reuse the caller's key buffer. What it reads stays in the cache as for
+/// any range (`Cache::keeps`).
 pub(super) struct Keys<'a> {
     tables: &'a [Arc<Table>],
     block: usize,
+    /// Either borrow an immutable page or unpack into our own buffer.
+    cached: Option<crate::cache::Block>,
     data: Vec<u8>,
     pos: usize,
     /// Blocks as read from the file, up to `ahead_end`, the next one at
@@ -711,20 +714,24 @@ pub(super) struct Keys<'a> {
     ahead_pos: usize,
     ahead_end: usize,
     more: usize,
-    /// Of the current record, in `data`.
+    /// Of the current record, in the current block.
     val: std::ops::Range<usize>,
 }
 
 impl<'a> Keys<'a> {
+    fn bytes(&self) -> &[u8] {
+        self.cached.as_ref().map_or(&self.data, |b| &b.data)
+    }
+
     /// The current record's value (empty for a delete).
     pub fn val(&self) -> &[u8] {
-        &self.data[self.val.clone()]
+        &self.bytes()[self.val.clone()]
     }
 
     pub fn new(tables: &'a [Arc<Table>], start: &[u8]) -> Self {
         let tables = &tables[tables.partition_point(|t| t.last_key.as_slice() < start)..];
         let block = tables.first().map_or(0, |t| t.block_at(start, Version::MAX));
-        Self { tables, block, data: Vec::new(), pos: 0, ahead: Vec::new(), ahead_pos: 0, ahead_end: block, more: 1, val: 0..0 }
+        Self { tables, block, cached: None, data: Vec::new(), pos: 0, ahead: Vec::new(), ahead_pos: 0, ahead_end: block, more: 1, val: 0..0 }
     }
 
     /// Go on in the block that holds (key, version), if that is not this one:
@@ -733,13 +740,14 @@ impl<'a> Keys<'a> {
         let Some(t) = self.tables.first() else { return };
         let block = t.block_at(key, ver);
         if block >= self.block {
+            self.cached = None;
             self.data.clear();
             (self.block, self.pos, self.ahead_end, self.more) = (block, 0, block, 1);
         }
     }
 
     pub fn next(&mut self, key: &mut Vec<u8>) -> Option<(Version, bool)> {
-        while self.pos == self.data.len() {
+        while self.pos == self.bytes().len() {
             let t = self.tables.first()?;
             if self.block == t.index.len() {
                 self.tables = &self.tables[1..];
@@ -748,18 +756,43 @@ impl<'a> Keys<'a> {
                 continue;
             }
             crate::cpu::visited();
-            let read = if self.block == self.ahead_end {
+            self.cached = None;
+            let cache = crate::cache::global();
+            let (keep, key) = (cache.keeps(crate::cpu::looked()), self.block as u32);
+            let mut read = Ok(());
+            if self.block == self.ahead_end {
+                if let Some(b) = if keep { cache.used(t.uid, key) } else { cache.for_scan(t.uid, key) } {
+                    // The same per-block budget as read_blocks plus unpack.
+                    crate::cpu::bytes(b.data.len().max(t.on_disk(self.block)));
+                    self.cached = Some(b);
+                    self.pos = 0;
+                    self.block += 1;
+                    self.ahead_end = self.block;
+                    continue;
+                }
                 self.ahead_pos = 0;
-                t.read_blocks(self.block, self.more, &mut self.ahead).map(|n| {
+                read = t.read_blocks(self.block, self.more, &mut self.ahead).map(|n| {
+                    cache.misses.fetch_add(n as u64, AtOrd::Relaxed);
                     self.ahead_end = self.block + n;
                     self.more = (n * 2).max(1);
-                })
-            } else {
-                Ok(())
-            };
-            let len = t.index[self.block].len as usize + 8;
+                });
+            }
+            let len = t.on_disk(self.block);
+            if keep {
+                // (As it is in the cache, if it gets there.)
+                let raw = self.ahead.get(self.ahead_pos + 1..self.ahead_pos + 5).map_or(0, |n| u32::from_le_bytes(n.try_into().unwrap()));
+                self.data = buffer(raw as usize);
+            }
             match read.and_then(|()| unpack(&self.ahead[self.ahead_pos..self.ahead_pos + len], &mut self.data)) {
-                Ok(()) => self.ahead_pos += len,
+                Ok(()) => {
+                    self.ahead_pos += len;
+                    if keep {
+                        let b = Page::new(std::mem::take(&mut self.data)).unwrap_or_else(|e| broken(t.id, self.block, &e));
+                        let b = Arc::new(b);
+                        cache.insert(t.uid, key, b.clone());
+                        self.cached = Some(b);
+                    }
+                }
                 Err(e) => {
                     self.data = t.mended(self.block, &e);
                     (self.ahead_end, self.more) = (self.block + 1, 1); // read anew from the next on
@@ -768,14 +801,16 @@ impl<'a> Keys<'a> {
             self.block += 1;
             self.pos = 0;
         }
-        let (k, ver, val) = record(&self.data, &mut self.pos).unwrap_or_else(|e| {
+        let mut pos = self.pos;
+        let (k, ver, val) = record(self.bytes(), &mut pos).unwrap_or_else(|e| {
             broken(self.tables[0].id, self.block - 1, &e)
         });
         key.clear();
         key.extend_from_slice(k);
         let live = val.is_some();
         // A record ends with its value.
-        self.val = self.pos - val.map_or(0, <[u8]>::len)..self.pos;
+        self.val = pos - val.map_or(0, <[u8]>::len)..pos;
+        self.pos = pos;
         Some((ver, live))
     }
 }
@@ -829,13 +864,15 @@ impl Table {
     }
 
     /// Read up to `want` blocks from block `i` on, as they are on disk, in
-    /// one go; gives how many.
+    /// one go. Only range visitors ask for several. A cached page ends
+    /// the batch. The visitor checks again when it reaches that page.
     fn read_blocks(&self, i: usize, want: usize, buf: &mut Vec<u8>) -> io::Result<usize> {
         let from = self.index[i].off;
         let (mut n, mut len) = (0, 0);
         for e in self.index[i..].iter().take(want) {
             let end = len + e.len as usize + 8;
-            if n > 0 && (end > AHEAD || e.off != from + len as u64) {
+            if n > 0 && (end > AHEAD || e.off != from + len as u64
+                || crate::cache::global().contains(self.uid, (i + n) as u32)) {
                 break;
             }
             (n, len) = (n + 1, end);
@@ -967,24 +1004,27 @@ impl Table {
     }
 
     /// Iterate from the first record at or after (key, version) in engine
-    /// order. The first block goes through the block cache (a range read
-    /// usually stays near its start); later blocks are only looked up in it,
-    /// so one long scan cannot push the hot blocks out.
+    /// order. The blocks go through the block cache, and stay there if
+    /// the statement has not read very much (`Cache::keeps`).
     pub fn seek(self: &Arc<Self>, key: &[u8], ver: Version) -> TableIter {
         let i = self.block_at(key, ver);
         let blk = self.load(i, Fill::Yes);
         let pos = blk.partition(|k, v| order(k, v, key, ver) == Ordering::Less);
-        TableIter { t: self.clone(), next_block: i + 1, blk, pos, fill: Fill::No }
+        TableIter { t: self.clone(), next_block: i + 1, blk, pos, fill: Fill::Range }
     }
 
-    /// Every record, for compaction: uses cached blocks but adds none.
+    /// Every record.
     pub fn iter(self: &Arc<Self>) -> TableIter {
-        TableIter { t: self.clone(), next_block: 0, blk: Arc::default(), pos: 0, fill: Fill::No }
+        TableIter { t: self.clone(), next_block: 0, blk: Arc::default(), pos: 0, fill: Fill::Range }
+    }
+
+    /// Every record, for a compaction: uses cached blocks but adds none.
+    pub fn merging(self: &Arc<Self>) -> TableIter {
+        TableIter { fill: Fill::No, ..self.iter() }
     }
 
     /// Newest version of `key` at or below `at`, if this table holds one
     /// (its value None: a delete).
-    /// Point reads fill the block cache.
     pub fn get(self: &Arc<Self>, key: &[u8], at: Version) -> Option<(Version, Option<Vec<u8>>)> {
         if self.min_ver > at || key < self.first_key.as_slice() || key > self.last_key.as_slice() || !self.may_contain(key) {
             return None;
@@ -1012,7 +1052,7 @@ impl Table {
     pub(super) fn walk(&self, start: &[u8], f: &mut impl FnMut(&crate::cache::Block, usize) -> bool) -> bool {
         let first = self.block_at(start, Version::MAX);
         for i in first..self.index.len() {
-            let blk = self.load(i, if i == first { Fill::Yes } else { Fill::No });
+            let blk = self.load(i, if i == first { Fill::Yes } else { Fill::Range });
             let from = if i == first { blk.partition(|k, _| k < start) } else { 0 };
             if !(from..blk.len()).all(|n| f(&blk, n)) {
                 return false;
@@ -1094,13 +1134,23 @@ impl Table {
         }
         crate::cpu::visited();
         let cache = crate::cache::global();
-        if let Some(b) = cache.get(self.uid, i as u32) {
+        let keep = fill == Fill::Yes || fill == Fill::Range && cache.keeps(crate::cpu::looked());
+        let b = match fill {
+            _ if keep => cache.get(self.uid, i as u32),
+            Fill::No => cache.peek(self.uid, i as u32),
+            _ => {
+                let b = cache.for_scan(self.uid, i as u32);
+                cache.misses.fetch_add(b.is_none() as u64, AtOrd::Relaxed);
+                b
+            }
+        };
+        if let Some(b) = b {
             // (One of rows costs nothing here; a large value will be copied.)
             crate::cpu::bytes(b.bytes().saturating_sub(4 * BLOCK));
             return b;
         }
         let b = Arc::new(self.read_block(i).unwrap_or_else(|e| Page::new(self.mended(i, &e)).unwrap_or_else(|e| broken(self.id, i, &e))));
-        if fill == Fill::Yes {
+        if keep {
             cache.insert(self.uid, i as u32, b.clone());
         }
         b
@@ -1127,7 +1177,7 @@ fn first_not<T>(v: &[T], mut is: impl FnMut(&T) -> bool) -> usize {
 }
 
 /// Records of keys below `end` in one run of disjoint tables, last first.
-/// Blocks go through the cache as for `seek`: only the first is kept there.
+/// Blocks go through the cache as for `seek`.
 pub fn back(tables: Vec<Arc<Table>>, end: &[u8]) -> impl Iterator<Item = Rec> {
     let mut left = tables.partition_point(|t| t.first_key.as_slice() < end);
     let end = end.to_vec();
@@ -1144,7 +1194,7 @@ pub fn back(tables: Vec<Arc<Table>>, end: &[u8]) -> impl Iterator<Item = Rec> {
             }
             blocks -= 1;
             blk = tables[left].load(blocks, fill);
-            fill = Fill::No;
+            fill = Fill::Range;
             i = blk.partition(|k, _| k < end.as_slice());
         }
         i -= 1;
@@ -1154,7 +1204,11 @@ pub fn back(tables: Vec<Arc<Table>>, end: &[u8]) -> impl Iterator<Item = Rec> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Fill {
+    /// A read by key, or where a range begins.
     Yes,
+    /// What a range reads after that: as much as `Cache::keeps`.
+    Range,
+    /// What a compaction reads: no use of the cache.
     No,
 }
 
@@ -1305,6 +1359,131 @@ mod tests {
         cpu::rows(600);
         assert!(cpu::has_slot(), "much to compute: in line again");
         drop(_share);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Of a range only the first block was kept: the next statement over the
+    /// same read all others again.
+    #[test]
+    fn a_range_read_twice_is_read_from_the_file_once_but_not_a_very_long_one() {
+        use crate::cpu::{tally_by, Tally};
+        let dir = std::env::temp_dir().join(format!("nadb-range-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = Arc::new(write_table(&dir, 1, (0..2000u32).map(|i| Rec { key: i.to_be_bytes().to_vec(), ver: 1, val: Some(vec![7; 300]) })).unwrap().unwrap());
+        let n = t.blocks() as u64;
+        assert!(n > 30 && crate::cache::global().keeps(Some(2 * n)));
+        // What a statement reads from files, if it has looked into `before` blocks.
+        let read = |before: u64, f: &dyn Fn() -> usize| {
+            let tally = Arc::new(Tally::default());
+            tally.visited.store(before, AtOrd::Relaxed);
+            let _by = tally_by(Some(tally.clone()));
+            assert_eq!(f(), 2000);
+            tally.read.load(AtOrd::Relaxed)
+        };
+        let merge = || t.merging().count();
+        let forwards = || t.seek(&[], Version::MAX).count();
+        let backwards = || back(vec![t.clone()], &[255]).count();
+        let walk = || {
+            let mut n = 0;
+            t.walk(&[], &mut |_, _| { n += 1; true });
+            n
+        };
+        let keys = || {
+            let (one, mut key, mut n) = ([t.clone()], Vec::new(), 0);
+            let mut keys = Keys::new(&one, &[]);
+            while keys.next(&mut key).is_some() {
+                assert_eq!((&key[..], keys.val()), (&(n as u32).to_be_bytes()[..], &[7; 300][..]));
+                n += 1;
+            }
+            n
+        };
+        let cold = || crate::cache::global().forget(t.uid, n as u32);
+        let much = 1 << 40;
+        for (f, first) in [(&forwards as &dyn Fn() -> usize, 1), (&backwards, 1), (&walk, 1), (&keys, 0)] {
+            cold();
+            assert_eq!((read(0, &merge), read(0, &merge)), (n, n), "a compaction keeps nothing");
+            assert_eq!((read(much, f), read(much, f)), (n, n - first), "of a long one the first block at most");
+            assert_eq!((read(0, f), read(0, f)), (n - first, 0));
+            assert_eq!((read(0, &merge), read(much, f)), (0, 0), "all use what is there");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn range_reads_skip_resident_blocks_even_in_the_middle_of_read_ahead() {
+        let dir = std::env::temp_dir().join(format!("nadb-range-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two records per block, one of them a delete. Some hits split a
+        // read-ahead batch, others are consecutive or cross a table boundary.
+        let mut tables = Vec::new();
+        let warm = [2, 3, 7, 15, 16, 28, 31];
+        for id in 0..2u8 {
+            let rows = (id * 32..id * 32 + 32).map(|i| Rec {
+                key: vec![i], ver: 3, val: (i % 2 == 1).then(|| vec![i; BLOCK]),
+            });
+            let t = Arc::new(write_table(&dir, id as u64 + 1, rows).unwrap().unwrap());
+            assert_eq!(t.blocks(), 16);
+            for b in 0..16 {
+                if warm.contains(&(16 * id + b)) {
+                    assert_eq!(t.get(&[id * 32 + b * 2 + 1], 3).unwrap().0, 3);
+                }
+            }
+            tables.push(t);
+        }
+        // (Of a statement that has read so much that it keeps nothing.)
+        const MUCH: u64 = 1 << 40;
+        let tally = Arc::new(crate::cpu::Tally::default());
+        tally.visited.store(MUCH, AtOrd::Relaxed);
+        let _tally = crate::cpu::tally_by(Some(tally.clone()));
+        let mut keys = Keys::new(&tables, &[]);
+        let mut key = Vec::new();
+        for i in 0..64u8 {
+            assert_eq!(keys.next(&mut key), Some((3, i % 2 == 1)));
+            assert_eq!(key, [i]);
+            if i % 2 == 0 {
+                assert!(keys.val().is_empty());
+            } else {
+                assert_eq!(keys.val(), vec![i; BLOCK]);
+            }
+        }
+        assert_eq!(keys.next(&mut key), None);
+        for (i, t) in tables.iter().enumerate() {
+            for b in 0..16 {
+                assert_eq!(crate::cache::global().get(t.uid, b).is_some(), warm.contains(&(16 * i as u8 + b as u8)));
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(tally.visited.load(AtOrd::Relaxed), MUCH + 32);
+        assert_eq!(tally.read.load(AtOrd::Relaxed), 32 - warm.len() as u64);
+    }
+
+    #[test]
+    fn a_scan_can_seek_past_a_cached_version_and_still_obeys_its_limits() {
+        use crate::cpu;
+        let dir = std::env::temp_dir().join(format!("nadb-range-version-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = (1..=12).rev().map(|ver| Rec { key: vec![1], ver, val: Some(vec![ver as u8; BLOCK]) });
+        let table = Arc::new(write_table(&dir, 1, rows).unwrap().unwrap());
+        for ver in [12, 5] {
+            assert_eq!(table.get(&[1], ver).unwrap().0, ver);
+        }
+        let tables = [table];
+        let first = || Keys::new(&tables, &[1]).next(&mut Vec::new());
+        let over = std::panic::catch_unwind(|| cpu::within(100, BLOCK - 1, first)).unwrap_err();
+        assert_eq!(over.downcast_ref::<&str>(), Some(&cpu::TOO_LONG));
+
+        NOT_IN_MEMORY.set(true);
+        let mut keys = Keys::new(&tables, &[1]);
+        let mut key = Vec::new();
+        cpu::no_wait(|| {
+            assert_eq!(keys.next(&mut key), Some((12, true)));
+            keys.goto(&key, 5);
+            assert_eq!(keys.next(&mut key), Some((5, true)));
+            assert_eq!(keys.val(), vec![5; BLOCK]);
+        });
+        NOT_IN_MEMORY.set(false);
+        assert_eq!(keys.next(&mut key), Some((4, true)));
+        assert_eq!(keys.val(), vec![4; BLOCK]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

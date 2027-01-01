@@ -245,11 +245,40 @@ now runs on its own thread over a view.
 5. ~~A simulated filesystem, so that crashes in the engine are covered~~ (done
    otherwise: real files, recorded and cut, doc 00 T4).
 
+## The block cache
+
+Blocks are kept unpacked, in 16 parts with a lock each. In each part (this is
+S3-FIFO):
+
+- A block read for a statement begins in the small part, a tenth of the room.
+- When room is needed and the small part is full, its oldest block goes. If it
+  was used again since it came, it moves to the main part instead.
+- In the main part the oldest goes, unless it was used since it was last
+  looked at: then it stays for up to three more rounds.
+- The names of blocks that went from the small part are kept for a while. One
+  that is read again in that time begins in the main part.
+
+A range uses the cache the same way, until its statement has looked into as
+many blocks as fill half the small part. After that it only borrows what is
+there: a block it finds is not "used again", one it reads does not stay. So
+the same month asked for again and again stays in memory, and one long walk
+takes little from others. (Before 0.1.5 a range kept its first block only.)
+A compaction borrows too, and what it asks for is not counted.
+
+InnoDB counts more than this one: each page on the way from the root of the
+index counts as found there, and pages it read ahead do not count as missed.
+To compare the two, take blocks read per statement, not the shares found.
+
 ## Reading long ranges cheaply
 
-A scan reads up to 256 KiB of neighbouring blocks per system call (one
-block first, then twice as many each time), unpacks into one buffer, and
-checks each block with a checksum of 64-bit words. The first format's
+A range visitor first looks for an already verified block in the node's
+cache. It holds that page while reading the records, even if another thread
+evicts the page.
+
+On a miss, the visitor reads up to 256 KiB of neighbouring blocks per
+system call, stopping before the next cached block. It starts with one
+block, then requests twice the number just read, reuses one buffer for
+blocks that do not stay, and checks each block with a checksum of 64-bit words. The first format's
 byte-at-a-time FNV took as long as LZ4: over 1.9 GB of blocks (13.8 GB
 unpacked), read 1.1 s, checksum 2.6 s, unpack 4.2 s; the new sum takes
 0.16 s and one reused buffer brings unpacking to 3.3 s. A filter over
@@ -305,6 +334,8 @@ none of the columns left out in a file reads the companion of that file
   took about 25 s on 2 CPUs under full load; reads lost nothing that could be
   measured, small writes 6 to 10 %, about as much as two runs differ. The log
   and `nadb_step_*` say how far it is.
+- `nadb short-rows stop` ends the making on running nodes, `faster` gives it half of the time, `go` the tenth again. Those there
+  are stay in use. It holds until the node's next start; `nadb status` and `nadb_step_share` show it.
 - **Never what fills the disk.** None is made unless two margins stay free
   above `--min-free-mb`; with less than one margin all are deleted, before a
   write is refused (looked at each second). A margin is a fiftieth of the

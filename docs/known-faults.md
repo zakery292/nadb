@@ -7,7 +7,8 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
-- [Fixed since 0.1.4, not released yet](#fixed-since-014-not-released-yet)
+- [Fixed since 0.1.5, not released yet](#fixed-since-015-not-released-yet)
+- [Fixed in 0.1.5](#fixed-in-015)
 - [Fixed in 0.1.4](#fixed-in-014)
 - [Fixed in 0.1.3](#fixed-in-013)
 - [Fixed in 0.1.2](#fixed-in-012)
@@ -149,7 +150,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
 - **A database exists by its tables.** `CREATE DATABASE` is taken and makes nothing, so `SHOW DATABASES` does not list a database without tables, and
-  `USE` or `DROP DATABASE` of one that is not there is no error. For 0.1.5 ([roadmap](ROADMAP.md#next)).
+  `USE` or `DROP DATABASE` of one that is not there is no error. For 0.1.6 ([roadmap](ROADMAP.md#next)).
 - **Many clients on few CPUs with a slow disk.** 0.1.3 had three faults that made statements wait for each other, found with 400 users on 2 CPUs,
   where most requests failed in the end. They are [repaired in 0.1.4](#fixed-in-014). What is left: subqueries, `UNION`, views and some others still wait
   for one of 16 places when that many long reads run.
@@ -237,13 +238,11 @@ know of no program that sends one, other databases differ more, and to match MyS
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
 
-- **Drop all triggers before you put a node back from 0.1.5 to an older version.** Those cannot run them, so with a trigger in the database such a
-  node ends as soon as it should lead, and writes stop until a node of 0.1.5 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
+- **Drop all triggers before you put a node back from 0.1.6 to an older version.** Those cannot run them, so with a trigger in the database such a
+  node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
-## Fixed since 0.1.4, not released yet
+## Fixed since 0.1.5, not released yet
 
-- **A node killed while it wrote a large change could take minutes to start.** It looked for good log records behind the torn one and
-  checksummed up to the whole rest at every byte. 95 seconds were seen once. It looks at the length and number of a record first.
 - **ALTER ADD FULLTEXT could silently make a BTREE.** Rebuild those explicitly using `DROP INDEX f, ADD FULLTEXT f(body)` in one ALTER after upgrading all data nodes ([doc 19](19-fulltext.md)).
 - **Clients saw an older MySQL version.** The greeting and SQL now report `9.7.4-nadb`. On input, executable comments for
   newer versions are skipped. Existing definitions retain their meaning, and are shown
@@ -256,6 +255,26 @@ know of no program that sends one, other databases differ more, and to match MyS
   `CONCAT()`. One made before stays as it is: make it again.
 - **`CREATE TRIGGER` was refused.** Triggers run now, and `nadb restore` makes those of a dump
   ([docs/14](14-triggers.md)).
+## Fixed in 0.1.5
+
+0.1.5 is not released yet. Version 0.1.4 and older have these faults, unless it says otherwise.
+
+- **A read that wanted a small column of a row with long texts read the texts too.** Table files that are mostly long values have a second, small
+  file beside them without these; old files get theirs in the background after the start ([doc 07](07-storage-engine.md)).
+- **A node killed while it wrote a large change could take minutes to start.** It looked for good log records behind the torn one and
+  checksummed up to the whole rest at every byte. 95 seconds were seen once. It looks at the length and number of a record first.
+- **Ranges were read from disk again and again.** Of most only the first block stayed in the block cache, of walks none. Those of a range that is
+  not very long stay now, and new blocks begin in a small part of the cache, so that what is read once does not push out what is used
+  often. Blocks read by a compaction counted as misses in the status, which showed as dips every few minutes; they are not
+  counted any more ([doc 07](07-storage-engine.md)).
+- **`column <=> value` in a WHERE or ON read the whole table, even the primary key.** The answers were right, but an UPDATE with such a condition beside
+  others read every row, and locked it. Now it reads the keys that `=` reads, also several parts of one, either way round, in a row
+  `(a, b) <=> (1, 2)` and in a join; with a NULL, the entries that hold one ([doc 08](08-sql-and-restore.md)). In older versions write `=` where the
+  value is known not to be NULL. Still read whole: `IS NULL` with no other key, and a
+  joined table for the rows before it whose value is NULL.
+- **With two keys to choose from, `ORDER BY ... LIMIT` took the one defined first**, even if nearly every row has that value (`a = 77 AND f = 0 ORDER BY id LIMIT
+  5` with `KEY(f)` before `KEY(a)`): it takes the one that finds fewer rows. And a joined table with such a condition of its own (`y.a = x.b AND y.f = 0`)
+  was read whole even for a few rows before it.
 
 ## Fixed in 0.1.4
 

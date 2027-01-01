@@ -219,6 +219,10 @@ pub fn page(status: &J, (open, busy): (usize, usize)) -> String {
             let _ = writeln!(p.0, "nadb_loop_seconds_total{{step=\"{}\"}} {}", crate::server::esc(step), ms / 1000.0);
         }
     }
+    if let Some(how) = at("short_rows").and_then(J::str) {
+        p.head("nadb_step_share", "gauge", "The part of the time this work may take; 0: stopped (nadb short-rows).");
+        let _ = writeln!(p.0, "nadb_step_share{{step=\"{}\"}} {}", nadb_store::slim::STEP, match how { "stop" => "0", "faster" => "0.5", _ => "0.1" });
+    }
     if let Some(J::Arr(steps)) = at("steps").filter(|j| matches!(j, J::Arr(a) if !a.is_empty())) {
         for (field, name, help) in [
             ("files", "nadb_step_files_done", "Work beside normal use, such as after an upgrade: files done since this node started."),
@@ -353,9 +357,9 @@ mod tests {
         ran("SELECT 1", Duration::from_micros(300));
         ran("SELECT 1", Duration::from_secs(60));
         failed(1062);
-        let j = crate::mysql::parse_json(r#"{"node":1,"kind":"data","role":"peacekeeper","leader":1,"term":7,"peers":[{"id":0,"received":5,"flushed":4}],"loop":{"flush done":{"ms":1500,"turns":2}},"sys":{"cpu_seconds":2.5,"load1":null},"steps":[{"name":"old: files","files":3,"of_files":9,"bytes":5,"of_bytes":8,"over":false,"failed":null},{"name":"b","over":true,"failed":"x"}]}"#).unwrap();
+        let j = crate::mysql::parse_json(r#"{"node":1,"kind":"data","role":"peacekeeper","leader":1,"term":7,"short_rows":"stop","peers":[{"id":0,"received":5,"flushed":4}],"loop":{"flush done":{"ms":1500,"turns":2}},"sys":{"cpu_seconds":2.5,"load1":null},"steps":[{"name":"old: files","files":3,"of_files":9,"bytes":5,"of_bytes":8,"over":false,"failed":null},{"name":"b","over":true,"failed":"x"}]}"#).unwrap();
         let p = page(&j, (3, 1));
-        for line in ["nadb_info{node=\"1\",kind=\"data\",role=\"peacekeeper\"} 1", "nadb_peacekeeper 1", "nadb_term 7", "nadb_peer_flushed{peer=\"0\"} 4", "nadb_loop_seconds_total{step=\"flush done\"} 1.5", "nadb_cpu_seconds_total 2.5", "nadb_connections 3", "nadb_step_files_done{step=\"old: files\"} 3", "nadb_step_bytes{step=\"old: files\"} 8", "nadb_step_over{step=\"old: files\"} 0", "nadb_step_failed{step=\"old: files\"} 0", "nadb_step_over{step=\"b\"} 1", "nadb_step_failed{step=\"b\"} 1", "nadb_connections_running 1"] {
+        for line in ["nadb_info{node=\"1\",kind=\"data\",role=\"peacekeeper\"} 1", "nadb_peacekeeper 1", "nadb_term 7", "nadb_peer_flushed{peer=\"0\"} 4", "nadb_loop_seconds_total{step=\"flush done\"} 1.5", "nadb_cpu_seconds_total 2.5", "nadb_connections 3", "nadb_step_files_done{step=\"old: files\"} 3", "nadb_step_bytes{step=\"old: files\"} 8", "nadb_step_over{step=\"old: files\"} 0", "nadb_step_failed{step=\"old: files\"} 0", "nadb_step_over{step=\"b\"} 1", "nadb_step_share{step=\"rows without long values\"} 0", "nadb_step_failed{step=\"b\"} 1", "nadb_connections_running 1"] {
             assert!(p.lines().any(|l| l == line), "{line}\n{p}");
         }
         assert!(!p.contains("load1") && p.contains("nadb_errors_total{code=\"1062\"}"));

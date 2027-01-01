@@ -5,7 +5,7 @@ hold the design; when a doc and this page disagree about status, this page is
 right. Update the row in the same commit as the work.
 
 Status: ✅ done · 🔨 in progress · ◐ partly done · ⬜ to do · ⏸ parked. Done means in `main`; the newest release is 0.1.4; what it repairs is listed in
-[known faults](known-faults.md#fixed-in-014). Last reviewed 2026-12-31; numbers against MySQL: [STATUS](STATUS.md).
+[known faults](known-faults.md#fixed-in-015). Last reviewed 2027-01-01; numbers against MySQL: [STATUS](STATUS.md).
 
 ## Where it stands
 
@@ -27,18 +27,19 @@ environment before H is complete. Speed (P) is good enough for S and goes on bes
 
 ## Next
 
-Decided on 31 December 2026. 0.1.4 held repairs only.
+Decided on 31 December 2026 and 1 January 2027. 0.1.4 and 0.1.5 hold repairs only.
 
 | Version | What | Rows |
 |---|---|---|
-| 0.1.5 | Triggers | M5.4 |
+| 0.1.5 | Repairs only: the block cache, which key is read, rows with long values ([list](known-faults.md#fixed-in-015)) | |
+| 0.1.6 | Triggers | M5.4 |
 | | Databases created, dropped and switched between as in MySQL, also empty ones | M3.5 |
 | | The greeting and SQL report `9.7.4-nadb`, matching the [MySQL target](../compat/mysql-versions.json) | |
 | | Web console: versions, a “Check for updates” button, progress after an upgrade, every warning of `nadb status`, a checklist before an upgrade, SQL that only reads, a second factor at the login, and after that the upgrade from the page | B8 |
 | | [Full-text search](19-fulltext.md) · Boolean WHERE on one TEXT column, with joined searches and rolling upgrade checks. | M5.5 |
 | | What still holds others up: an `ALTER` that reads its table on the main loop, a `DELETE` of very many rows at once. The memory that very long texts put together take | P10, P12 |
 | | The main loop in parts that can be read alone | R13 |
-| 0.1.6 | Stored procedures, stored functions, events | M5.4 |
+| After it | Stored procedures, stored functions, events | M5.4 |
 | When a real program needs it | `LOAD DATA`, `JSON_TABLE` | M5.5 |
 | When somebody asks for it | Partitions, spatial types | M5.3, M5.5 |
 | Beside these, in no fixed version | Reads on every node (doc 02); the tests of Prisma, Django, Laravel and Hibernate | M6.3 |
@@ -238,7 +239,7 @@ data, so its disk and the backup (R2) matter then.
 | Id | What |
 |---|---|
 | ✅ P1 | Filters and grouping over 2.55 M rows: about 0.3 s and 0.55 s on three CPUs |
-| ⬜ P2 | CPU per scanned row: about three times that of a B-tree database on narrow rows |
+| 🔨 P2 | CPU per scanned row. Range visitors reuse resident blocks and read ahead over misses (07). What a range reads stays in the cache, which has a small part for what comes new. Integer grouping keys use a stack buffer for their digits (08). Narrow rows still cost about three times as much as in a B-tree database |
 | 🔨 P3 | Done: writes by key start while up to 512 earlier ones wait for confirmation (`overlay.rs`). An `UPDATE` or `DELETE` that searches for its rows does so beside other writes: what it read is compared with what was written meanwhile, it looks again if they meet, and runs alone after three times. Any write that needs a block which is not in memory does the same, so the event loop does not wait for the disk (`ALTER` and some other kinds still do). A peer's message wakes the event loop at once (one connection: about 890 instead of 510 inserts a second). Log files are filled ahead, so a sync takes about a third of the time. `--durability instant` confirms a write when a majority has it on disk. Open: several whole-table updates of one table at once mostly repeat each other's search; the event loop is one thread |
 | ✅ P4 | Joins on several threads, by a better order and with keys worked out once (08) |
 | ⬜ P6 | Transaction reads on several threads |

@@ -98,6 +98,8 @@ reads everything, passwords for the console included (docs/06, part 6).
 
 ## Known faults
 
+**Fixed in 0.1.5, not released yet:** reads of rows with long texts pushed what is used often out of the memory; `<=>` read the whole table; of several keys
+one that finds many rows was taken; a node killed in a large write could take minutes to start ([list](docs/known-faults.md#fixed-in-015)).
 **Fixed in 0.1.4:** a second statement hidden in a query ran for every client, which helps an SQL injection; every `UPDATE` failed in MySQL
 Connector/J 9.5; after dropping or altering a large table a node could stand still for seconds; short reads waited behind long ones; `USE INDEX`,
 `FORCE INDEX` and `IGNORE INDEX` were not followed; a quoted table name with a dot was not found ([list](docs/known-faults.md#fixed-in-014)).

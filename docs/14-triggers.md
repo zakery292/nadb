@@ -1,6 +1,6 @@
 # 14. Triggers
 
-Status: being built for 0.1.5, in the steps of section 8. Done: all five (1 and 2 are in 0.1.4: accounts can hold the right `TRIGGER`, and `CREATE TRIGGER` is refused there). Triggers run, and `nadb restore` makes those of a dump. Triggers only: no procedures, functions or events.
+Status: being built for 0.1.6, in the steps of section 8. Done: all five (1 and 2 are in 0.1.4: accounts can hold the right `TRIGGER`, and `CREATE TRIGGER` is refused there). Triggers run, and `nadb restore` makes those of a dump. Triggers only: no procedures, functions or events.
 
 What is said of MySQL here was tried on 9.7.4 on 31 December 2026, unless it says "not tried".
 
@@ -145,14 +145,11 @@ one more feature bit in `AppendResp` (`FEATURE_TRIGGERS`), as the read lease has
 the Peacekeeper has not had that bit from every other data node over its present link. The error names the nodes. A witness does not count: it never leads.
 So a data node that is down also holds up `CREATE TRIGGER`. Existing triggers go on.
 
-**0.1.4 counts as a version without triggers,** though it sends a bit for them already (49), because its code keeps triggers and runs none. 0.1.5 therefore has to ask
-for a bit of its own and to write entries of another version, which 0.1.4 refuses as 0.1.3 does. Not tried yet with a 0.1.4.
-
 **Second: an older node cannot read the catalog once there is a trigger.** Its entry stands among those of the views (`V`), under a name no view
 can have and with a version number that 0.1.3 and before do not know. These versions load the whole catalog before they run any statement. They
 fail on that entry, and the node ends with an error instead of running the write. A node does this when it begins to lead, at the latest.
 
-**0.1.4 counts as a version without triggers.** It has the code that keeps them, closed, and says so with a bit of its own (49). 0.1.5 asks for
+**0.1.4 counts as a version without triggers.** It has the code that keeps them, closed, and says so with a bit of its own (49). 0.1.6 asks for
 another bit (50) and writes entries of another version, so what is said here of 0.1.3 holds for 0.1.4 too. Tried on
 31 December 2026 with nodes built from `main` before 0.1.4: `CREATE TRIGGER` refused while one of them was there; with a trigger made, one put back
 followed, ended itself when it was elected, and wrote nothing.
@@ -178,17 +175,17 @@ What follows from it:
 
 | Situation | What happens |
 |---|---|
-| Nodes of 0.1.3 or 0.1.4 and of 0.1.5 together, no trigger yet | All as today. `CREATE TRIGGER` is refused. |
-| All on 0.1.5, a trigger made, then one node put back to 0.1.3 by hand | It follows as long as another leads. If it is elected it ends at once, and writes stop until a 0.1.5 leads. With two data nodes and a witness it cannot stand in for the other. Nothing is written without its trigger. |
-| All put back to 0.1.3 | None can lead, so no statement runs. Go to 0.1.5 again, or drop all triggers **before** going back. |
+| Nodes of 0.1.3 or 0.1.4 and of 0.1.6 together, no trigger yet | All as today. `CREATE TRIGGER` is refused. |
+| All on 0.1.6, a trigger made, then one node put back to 0.1.3 by hand | It follows as long as another leads. If it is elected it ends at once, and writes stop until a 0.1.6 leads. With two data nodes and a witness it cannot stand in for the other. Nothing is written without its trigger. |
+| All put back to 0.1.3 | None can lead, so no statement runs. Go to 0.1.6 again, or drop all triggers **before** going back. |
 | All triggers dropped, then back to 0.1.3 | Works: the entries are gone. |
 | A backup with triggers, put back with 0.1.3 | Refused before anything is written. |
 
-`nadb upgrade` needs no change: while it runs not all nodes are on 0.1.5, so there can be no trigger yet.
+`nadb upgrade` needs no change: while it runs not all nodes are on 0.1.6, so there can be no trigger yet.
 
 That an account has everything at a level but `TRIGGER` is kept as a mark, `NO TRIGGER`, in its row of `grants`. A node of 0.1.3 that leads and rewrites
 that row (a `GRANT` or `REVOKE` for the same account and level) drops the mark, and the account has `TRIGGER` there again: give and take such rights
-when all nodes are on 0.1.5.
+when all nodes are on 0.1.6.
 
 ## 6. Cost without triggers
 
@@ -205,7 +202,7 @@ Measured in two ways, before each merge:
    mode are compared, since two starts of one version differ by more than what is looked for.
 
    Step 3, three starts on a busy machine: INSERT +5 %, UPDATE +4 %, DELETE 0 %, 1000 rows in one INSERT +2 %. For an INSERT that is 0.2 millionths of a
-   second, of about 280 that the whole statement takes on one node. These were taken before the review; the cluster comparison is made before 0.1.5 goes out.
+   second, of about 280 that the whole statement takes on one node. These were taken before the review; the cluster comparison is made before 0.1.6 goes out.
 
 With triggers the cost is told and not promised. One client, one node, INSERTs of one row a second: 3,580 without a trigger, 2,950 with a `SET NEW`,
 2,780 with one UPDATE of a parent row in the body, 1,200 when the client sends that UPDATE itself in a transaction. 10,000 rows in one INSERT: 42 ms without, 640 ms with

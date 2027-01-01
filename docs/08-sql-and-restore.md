@@ -163,6 +163,20 @@ since: doc 10.
   the collation of the column. Not used with
   GROUP BY or DISTINCT. Otherwise every match is read, and only the
   best LIMIT + OFFSET rows (at most about twice that) are held.
+  Of several such keys the one that finds fewer rows is walked. If a key in
+  another order finds so few that they are read and sorted sooner, that is done.
+- **A joined table with conditions of its own** (`y.a = x.b AND y.f = 0`) is looked
+  up by its key for each row before it, and held only once those lookups have
+  cost about a quarter of reading it (`Buffer::too_soon`). Asked at 2, 4, 8 ...
+  rows, as how many will come is not known.
+- **`<=>`** reads the keys that `=` reads, in the same types and collations. With
+  a NULL it reads the entries that hold one, which in a unique key may be many.
+  Between two tables (`a.x <=> b.y`) it finds the rows of the later one by a key
+  in the order written, if no `=` ties them (then that one does); for a NULL of
+  the earlier table the later one is read whole and held, as the NULLs may be
+  most of it (EXPLAIN does not say so). NULLs that seem to be more than a third
+  of a key narrow nothing (`mostly_null`): then the plan is that of the other
+  conditions. `IS NULL` itself reads by no key yet.
 - **OR by keys** (`anyof.rs`). If no one key serves the WHERE but one serves
   each arm of an OR (with what is ANDed to it), the arms are read by their
   keys: `a = 1 OR b = 2`, `a IN (..) OR s LIKE 'x%'`, a list of pairs,
@@ -219,6 +233,11 @@ since: doc 10.
   Filters, HAVING, joins, ungrouped output columns, floats and text use
   ordinary grouping. A periodic sample can switch back to scanning when
   groups are small.
+- **Group keys.** Each part starts with a type and the byte length of
+  its text. Integer digits and lengths go straight from a stack buffer
+  into the key. Grouping reuses that key buffer across rows. The decimal
+  text of an integer is exact even above 2⁵³, and equal numbers such as
+  `1`, `1.00` and `1e0` still have the same key.
 - **Grouping on several threads.** `GROUP BY` and aggregates over a long
   range of one table's rows are computed by several threads, each taking
   the next stretch of the table when done with one, and put together at the

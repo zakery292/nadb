@@ -4381,11 +4381,15 @@ struct Plan {
     /// How well it narrows: leading key parts given by equality, then
     /// whether a range follows, and whether it is one unique row.
     score: (usize, bool, bool),
+    /// A part of the key is asked for its NULLs: they may be most of it.
+    nulls: bool,
 }
 
 /// A condition on one column of the table being read.
 enum Cond {
     Eq(Vec<Value>),
+    /// `<=>` with a NULL: the entries that hold one.
+    Null,
     Range { lo: Option<(Value, bool)>, hi: Option<(Value, bool)> },
     /// Text keys that begin with these bytes.
     Begins(Vec<u8>),
@@ -4553,7 +4557,8 @@ fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sou
                     by_col.entry(col).or_default().push(Cond::Eq(vec![Value::Null]));
                 }
             }
-            Expr::Binary(op, a, b) if matches!(op.as_str(), "=" | "<" | "<=" | ">" | ">=") => {
+            Expr::Binary(op, a, b) if matches!(op.as_str(), "=" | "<=>" | "<" | "<=" | ">" | ">=") => {
+                let equal = matches!(op.as_str(), "=" | "<=>");
                 let (col, other, flip) = match (colof(a), colof(b)) {
                     (Some(c), _) if known(b) => (c, b, false),
                     (_, Some(c)) if known(a) => (c, a, true),
@@ -4561,16 +4566,25 @@ fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sou
                 };
                 // A key of the bytes serves only a comparison of the bytes
                 // (bin_col = 'a' COLLATE utf8mb4_0900_ai_ci matches 'A').
-                if !crate::eval::serves(&sources[si].def.columns[col].kind, &[a, b], op == "=", ctx) {
+                if !crate::eval::serves(&sources[si].def.columns[col].kind, &[a, b], equal, ctx) {
                     continue;
                 }
                 // (In a key a TIMESTAMP finds its own moment.)
-                let own = if op == "=" && !arm && sources[si].def.columns[col].stamp { crate::zone::sought(other, &look) } else { None };
+                let own = if equal && !arm && sources[si].def.columns[col].stamp { crate::zone::sought(other, &look) } else { None };
                 // (One that is there twice, found by what is no TIMESTAMP,
                 // is both; a range goes to the later: P286, P302.)
                 let twice = own.is_none() && sources[si].def.columns[col].stamp && crate::zone::named();
                 let Some(v) = own.or_else(|| val(other, ctx).map(|v| if twice { crate::zone::clock(v) } else { v })) else { continue };
                 let (later, end) = if twice { (crate::zone::later(&v), crate::zone::range_end(&v)) } else { (None, None) };
+                if v.is_null() && op == "<=>" {
+                    // (Of the row of a table before it: the NULLs may be most
+                    // of this one, for each such row. They are held once.)
+                    if si > 0 && refs(other, sources).is_some_and(|r| !r.is_empty()) {
+                        continue;
+                    }
+                    by_col.entry(col).or_default().push(Cond::Null);
+                    continue;
+                }
                 if v.is_null() {
                     // col = NULL / col < NULL is never true.
                     by_col.entry(col).or_default().push(Cond::Eq(Vec::new()));
@@ -4588,7 +4602,7 @@ fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sou
                     op.as_str()
                 };
                 let cond = match op {
-                    "=" => Cond::Eq(std::iter::once(v).chain(later).collect()),
+                    "=" | "<=>" => Cond::Eq(std::iter::once(v).chain(later).collect()),
                     "<" => Cond::Range { lo: None, hi: Some((end.unwrap_or(v), false)) },
                     "<=" => Cond::Range { lo: None, hi: Some((end.unwrap_or(v), true)) },
                     ">" => Cond::Range { lo: Some((v, false)), hi: None },
@@ -4656,8 +4670,9 @@ fn orders(kind: &Kind) -> bool {
 /// A key whose entries are already in the order asked for (columns and
 /// whether descending), so a LIMIT can stop reading: its leading parts fixed
 /// by equality, then the ORDER BY columns. Returns the plan, reading
-/// backwards if true.
-fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usize, bool)], filtered: bool, usual: Option<&Plan>, rd: &dyn Reader, rule: &HintRule) -> Option<(Plan, bool)> {
+/// backwards if true. `want`: so many rows are enough.
+#[allow(clippy::too_many_arguments)]
+fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usize, bool)], filtered: bool, want: u64, usual: Option<&Plan>, rd: &dyn Reader, rule: &HintRule) -> Option<(Plan, bool)> {
     let mut best: Option<(Plan, bool)> = None;
     'keys: for which in std::iter::once(None).chain(t.seen().map(|(i, _)| Some(i))) {
         if !rule.allows(which) { continue; }
@@ -4670,15 +4685,21 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
             parts.extend(t.pk.iter().cloned());
         }
         let mut fixed: Vec<usize> = Vec::new();
+        let mut nulls = false;
         for p in &parts {
             let kind = &t.columns[p.col].kind;
-            let Some(v) = by_col.get(&p.col).and_then(|cs| cs.iter().find_map(|c| if let Cond::Eq(v) = c { (v.len() == 1).then(|| &v[0]) } else { None })) else { break };
+            let Some(v) = by_col.get(&p.col).and_then(|cs| cs.iter().find_map(|c| match c {
+                Cond::Eq(v) if v.len() == 1 => Some(&v[0]),
+                Cond::Null => Some(&Value::Null),
+                _ => None,
+            })) else { break };
             if p.prefix.is_some() {
                 break;
             }
             if v.is_null() {
                 key_encode(&mut pre, v, kind, None, p.desc);
                 fixed.push(p.col);
+                nulls = true;
                 continue;
             }
             match text_key(kind) {
@@ -4759,11 +4780,81 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
             None => which.is_none() || !filtered,
             Some(u) => !u.score.2 && (score.0, score.1) >= (u.score.0, u.score.1),
         };
-        if good && best.as_ref().is_none_or(|(b, _)| score > b.score) {
-            best = Some((Plan { index: which, ranges: vec![(lo, hi)], score }, back.unwrap_or(false)));
+        let plan = Plan { index: which, ranges: vec![(lo, hi)], score, nulls };
+        // As many conditions: the key that holds fewer rows for them.
+        let better = |b: &Plan| score > b.score || score == b.score && score.0 > 0 && !within(t, &plan, b) && part_of(t, &plan, rd).zip(part_of(t, b, rd)).is_some_and(|(x, y)| x < y);
+        if good && best.as_ref().is_none_or(|(b, _)| better(b)) {
+            best = Some((plan, back.unwrap_or(false)));
         }
     }
-    best
+    best.filter(|(p, _)| usual.is_none_or(|u| u.index == p.index || !sorts_sooner(t, u, p, want, rd)))
+}
+
+/// About how many bytes an entry of an index takes.
+const ENTRY: f64 = 24.0;
+
+/// Does the plan find so few rows that they are read and sorted before
+/// `want` of them are met on the way along another key? (As often there as
+/// anywhere; a doubt is for the way in order.)
+fn sorts_sooner(t: &TableDef, u: &Plan, along: &Plan, want: u64, rd: &dyn Reader) -> bool {
+    let Some(i) = u.index.filter(|_| !within(t, u, along)) else { return false };
+    let (Some(part), Some(way), Some(all)) = (part_of(t, u, rd), part_of(t, along, rd), rough_all(t, Some(i), rd)) else { return false };
+    let entries = all as f64 / ENTRY;
+    let found = (part * entries).max(1.0);
+    let walked = (want as f64 * entries / found).min(way * entries);
+    walked > 2.0 * found && finds_few(t, u, rd)
+}
+
+/// Does `q` look for all that `p` looks for, in no more pieces? Then `p` finds
+/// every row that `q` finds, and where the store says less of its key, in whole
+/// blocks, that is chance. (The rows themselves can be read for less than an
+/// index that finds fewer: they count only when both look for the same.)
+fn within(t: &TableDef, p: &Plan, q: &Plan) -> bool {
+    let by = |p: &Plan| -> Option<(Vec<usize>, Option<usize>)> {
+        // (The primary key ends every entry of an index.)
+        let own = p.index.map_or(&[][..], |i| &t.indexes[i].parts[..]);
+        let parts: Vec<&Part> = own.iter().chain(t.pk.iter().filter(|k| own.iter().all(|x| x.col != k.col))).collect();
+        let used = parts.get(..p.score.0 + usize::from(p.score.1))?;
+        if used.iter().any(|x| x.prefix.is_some()) { return None; }
+        let (eq, range) = used.split_at(p.score.0);
+        Some((eq.iter().map(|x| x.col).collect(), range.first().map(|x| x.col)))
+    };
+    let (Some((a, x)), Some((b, y))) = (by(p), by(q)) else { return false };
+    let all = a.iter().all(|c| b.contains(c)) && x.is_none_or(|c| y == Some(c) || b.contains(&c));
+    let same = a.len() == b.len() && x == y;
+    (!a.is_empty() || x.is_some()) && all && (same || p.index.is_some() && q.ranges.len() <= p.ranges.len())
+}
+
+fn rough_all(t: &TableDef, index: Option<usize>, rd: &dyn Reader) -> Option<u64> {
+    let base = prefix(t.id, index.map_or(0, |i| t.indexes[i].id));
+    rd.rough(&base, &prefix_end(&base)).filter(|&n| n > 0)
+}
+
+/// What part of its key a plan reads, from the store's block index in memory.
+/// None: not known.
+fn part_of(t: &TableDef, p: &Plan, rd: &dyn Reader) -> Option<f64> {
+    let total = rough_all(t, p.index, rd)?;
+    let read = if let [(a, b)] = &p.ranges[..] { rd.rough(a, b)? } else {
+        merge_ranges(&p.ranges).iter().try_fold(0u64, |sum, (a, b)| rd.rough(a, b).map(|n| sum.saturating_add(n)))?
+    };
+    Some(read as f64 / total as f64)
+}
+
+/// Do the NULLs a plan asks for make it read so much of its key (a third, as
+/// for an OR whose rows are locked) that they narrow nothing?
+fn mostly_null(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
+    part_of(t, p, rd).is_some_and(|x| x * 3.0 > 1.0)
+}
+
+/// The key that serves these conditions best, by what the store says of the
+/// keys where there is a choice. NULLs that are much of a key narrow nothing:
+/// then it is the plan of the other conditions.
+fn chosen(src: &Source, by_col: &HashMap<usize, Vec<Cond>>, rd: &dyn Reader) -> Option<Plan> {
+    let hint = &src.hints[0];
+    let pick = |nulls: bool| plan_from_allowed_with(&src.def, by_col, |i| hint.allows(i), nulls, Some(rd).filter(|_| !hint.hinted));
+    let p = pick(true)?;
+    // (Of a table under policies the store says nothing: as before.)
+    if p.nulls && !hint.force && (src.policy.is_some() || mostly_null(&src.def, &p, rd)) { pick(false) } else { Some(p) }
 }
 
 fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &mut Ctx) -> Option<Plan> {
@@ -4772,11 +4863,7 @@ fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &
 
 fn plan_for_cost(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
     let by_col = conditions(si, conds, sources, bound, ctx);
-    let usual = if src.hints[0].hinted {
-        plan_from_allowed(&src.def, &by_col, |i| src.hints[0].allows(i))
-    } else {
-        plan_from_allowed_cost(&src.def, &by_col, rd)
-    };
+    let usual = chosen(src, &by_col, rd);
     if si == 0 && ctx.more.search.is_some() {
         search::choose(src, conds, sources, rd, ctx, usual)
     } else {
@@ -4840,14 +4927,11 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
 }
 
 fn plan_from_allowed(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: impl Fn(Option<usize>) -> bool) -> Option<Plan> {
-    plan_from_allowed_with(t, by_col, allows, None)
+    plan_from_allowed_with(t, by_col, allows, true, None)
 }
 
-fn plan_from_allowed_cost(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, rd: &dyn Reader) -> Option<Plan> {
-    plan_from_allowed_with(t, by_col, |_| true, Some(rd))
-}
-
-fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: impl Fn(Option<usize>) -> bool, rd: Option<&dyn Reader>) -> Option<Plan> {
+/// `by_nulls`: a key may be read for its NULLs.
+fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allows: impl Fn(Option<usize>) -> bool, by_nulls: bool, rd: Option<&dyn Reader>) -> Option<Plan> {
     if by_col.is_empty() {
         return None;
     }
@@ -4863,6 +4947,8 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
         };
         let mut prefixes: Vec<Vec<u8>> = vec![base];
         let mut eqs = 0;
+        // (A unique key holds as many NULLs as there are.)
+        let mut nulls = false;
         let mut range: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = None;
         // The range only allows for trailing spaces: an equality, really.
         let mut spaces = false;
@@ -4874,12 +4960,18 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
             if let Some(vals) = eq.filter(|v| v.is_empty()) {
                 let _ = vals;
                 // Never true: an empty read.
-                let plan = Plan { index: which, ranges: Vec::new(), score: (usize::MAX, false, true) };
+                let plan = Plan { index: which, ranges: Vec::new(), score: (usize::MAX, false, true), nulls: false };
                 best = Some((usize::MAX, false, true, plan));
                 break 'keys;
             }
             if tk == TextKey::Never {
                 break;
+            }
+            if by_nulls && eq.is_none() && conds.is_some_and(|cs| cs.iter().any(|c| matches!(c, Cond::Null))) {
+                // One byte, whatever the type, its prefix and its spaces.
+                prefixes.iter_mut().for_each(|k| key_encode(k, &Value::Null, kind, None, p.desc));
+                (eqs, nulls) = (eqs + 1, true);
+                continue;
             }
             if tk == TextKey::Exact && (p.prefix.is_some() || eq.is_none()) {
                 break;
@@ -5028,7 +5120,7 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
         if eqs == 0 && range.is_none() {
             continue;
         }
-        let full_unique = unique && eqs == parts.len();
+        let full_unique = unique && eqs == parts.len() && !nulls;
         let mut ranges = Vec::new();
         for pre in &prefixes {
             match &range {
@@ -5053,7 +5145,7 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
             None => true,
             Some((e, r, u, _)) => (score.2 && !*u) || (score.2 == *u && (score.0, score.1) > (*e, *r)),
         };
-        let plan = Plan { index: which, ranges, score: (eqs, range.is_some() && !spaces, full_unique) };
+        let plan = Plan { index: which, ranges, score: (eqs, range.is_some() && !spaces, full_unique), nulls };
         if rd.is_some() { choices.push(plan.clone()); }
         if better { best = Some((eqs, range.is_some(), full_unique, plan)); }
     }
@@ -5062,21 +5154,15 @@ fn plan_from_allowed_with(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, allo
     // Only in-memory block indexes are consulted here. A missing estimate
     // keeps the old choice. What a transaction wrote itself is not in it.
     let cost = |p: &Plan| -> Option<f64> {
-        let base = prefix(t.id, p.index.map_or(0, |i| t.indexes[i].id));
-        let total = rd.rough(&base, &prefix_end(&base))?;
-        if total == 0 { return None; }
-        let read = if let [(a, b)] = &p.ranges[..] { rd.rough(a, b)? } else {
-            merge_ranges(&p.ranges).iter().try_fold(0u64, |sum, (a, b)| rd.rough(a, b).map(|n| sum.saturating_add(n)))?
-        };
         // Secondary entries require a separate row lookup. Fractions make
         // different key widths comparable; the table bytes cancel out. (The
         // same for every reader, or EXPLAIN would name another key than a write takes.)
-        Some(read as f64 / total as f64 * if p.index.is_some() { 12.0 } else { 1.0 })
+        Some(part_of(t, p, rd)? * if p.index.is_some() { 12.0 } else { 1.0 })
     };
     let Some(old_cost) = cost(&old) else { return Some(old) };
     let mut winner = (old_cost, old.clone());
     for p in choices {
-        if p.index == old.index { continue; }
+        if p.index == old.index || within(t, &p, &old) || within(t, &p, &winner.1) { continue; }
         let Some(c) = cost(&p) else { return Some(old) };
         if c < winner.0 { winner = (c, p); }
     }
@@ -5611,7 +5697,7 @@ fn scan_bound(t: &TableDef, plan: Option<&Plan>, found: Option<&anyof::Found>, o
             }
         }
         if lo >= hi { return Ok(()) }
-        return read(Some(&Plan { index, ranges: vec![(lo, hi)], score: (0, true, false) }), f);
+        return read(Some(&Plan { index, ranges: vec![(lo, hi)], score: (0, true, false), nulls: false }), f);
     }
     Ok(())
 }
@@ -6073,7 +6159,7 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         })) {
         return None;
     }
-    let (which, mut ranges, fixed) = match plan_from_allowed(t, &by_col, |i| src.hints[0].allows(i)) {
+    let (which, mut ranges, fixed) = match chosen(src, &by_col, rd) {
         Some(plan) => {
             let (eqs, range, unique) = plan.score;
             if single && (unique || plan.ranges.len() != 1 || eqs + usize::from(range) != by_col.len()) {
@@ -8807,22 +8893,22 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             .collect();
         if let Some(order) = order {
             let mut by_col = conditions(0, &filter, &sources, &vec![None], ctx);
-            let usual = plan_from_allowed(&src.def, &by_col, |i| src.hints[0].allows(i));
+            let usual = chosen(src, &by_col, rd);
             // A wider primary scan can replace a sort only if the plans
             // differ in cost alone. A truncated text key can select a
             // different set of matches under the column collation.
             let prefix = usual.as_ref().and_then(|p| p.index)
                 .is_some_and(|i| src.def.indexes[i].parts.iter().any(|p| p.prefix.is_some()));
-            ordered = ordered_plan(&src.def, &by_col, &order, !filter.is_empty(), usual.as_ref(), rd, &src.hints[1])
+            ordered = ordered_plan(&src.def, &by_col, &order, !filter.is_empty(), w, usual.as_ref(), rd, &src.hints[1])
                 .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
-                .or_else(|| sink.as_ref().filter(|_| !prefix && !usual.as_ref().is_some_and(|p| finds_few(&src.def, p, rd))).and_then(|_| ordered_plan(&src.def, &by_col, &order, true, None, rd, &src.hints[1])))
+                .or_else(|| sink.as_ref().filter(|_| !prefix && !usual.as_ref().is_some_and(|p| finds_few(&src.def, p, rd))).and_then(|_| ordered_plan(&src.def, &by_col, &order, true, w, None, rd, &src.hints[1])))
                 .map(|(p, back)| (p, back, w));
             // (With what the arms of an OR bound together, if that is better.)
             let hull = if prefix { Vec::new() } else { anyof::hull(&filter, &sources, ctx) };
             if !hull.is_empty() {
                 hull.into_iter().for_each(|(c, x)| by_col.entry(c).or_default().push(x));
-                let usual = plan_from_allowed(&src.def, &by_col, |i| src.hints[0].allows(i));
-                ordered = ordered_plan(&src.def, &by_col, &order, true, usual.as_ref(), rd, &src.hints[1])
+                let usual = chosen(src, &by_col, rd);
+                ordered = ordered_plan(&src.def, &by_col, &order, true, w, usual.as_ref(), rd, &src.hints[1])
                     .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
                     .filter(|(p, _)| p.score.1 && (p.score.0 > 0 || w <= PAGE as u64) && ordered.as_ref().is_none_or(|(o, ..)| p.score > o.score))
                     .map(|(p, back)| (p, back, w))
@@ -9193,11 +9279,16 @@ fn distinct_key_in(vals: &[Value], modes: &[Option<crate::value::TextMode>]) -> 
 }
 
 fn key_part(k: &mut String, v: &Value, mode: Option<TextMode>) {
-    use std::fmt::Write;
     let mut part = |tag: char, body: &str| {
-        let _ = write!(k, "{}{}:{}", tag, body.len(), body);
+        k.push(tag);
+        k.push_str(itoa::Buffer::new().format(body.len()));
+        k.push(':');
+        k.push_str(body);
     };
     match v {
+        // Match number_key exactly, but avoid an owned String per row.
+        Value::Int(i) => part('V', itoa::Buffer::new().format(*i)),
+        Value::UInt(u) => part('V', itoa::Buffer::new().format(*u)),
         Value::Null => part('N', ""),
         Value::Text(t) => part('T', &crate::eval::text_key(t, mode)),
         Value::Json(t) => part('J', &jsonfn::key(t)),
@@ -9206,10 +9297,15 @@ fn key_part(k: &mut String, v: &Value, mode: Option<TextMode>) {
     }
 }
 
+#[cfg(test)]
+thread_local!(static OWNED_NUMBER_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 /// A number as the same text for every equal value: 1, 1.0, 1.00 and 1e0
 /// agree, and integers stay exact (review of dfbd0c0: through f64,
 /// 9007199254740992 and ...993 were one group).
 pub(crate) fn number_key(v: &Value) -> String {
+    #[cfg(test)]
+    OWNED_NUMBER_KEYS.set(OWNED_NUMBER_KEYS.get() + 1);
     // A decimal from integer digits and a scale, trailing zeros dropped.
     fn dec(mut x: i128, mut scale: u8) -> String {
         while scale > 0 && x % 10 == 0 {
@@ -10894,6 +10990,36 @@ mod tests {
         }
         fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
             self.0.borrow().range(s.to_vec()..e.to_vec()).take(limit).map(|(k, v)| (k.clone(), v.clone())).collect()
+        }
+    }
+
+    #[test]
+    fn integer_group_keys_reuse_the_output_and_match_other_numbers() {
+        let mut values = vec![Value::Int(i64::MIN), Value::Int(i64::MAX), Value::UInt(u64::MAX)];
+        for e in 0..=19 {
+            let n = 10u64.pow(e);
+            for x in [n - 1, n, n + 1] {
+                values.push(Value::UInt(x));
+                if let Ok(i) = i64::try_from(x) {
+                    values.extend([Value::Int(i), Value::Int(-i)]);
+                }
+            }
+        }
+        let mut want = String::new();
+        for v in &values {
+            let body = number_key(v);
+            want.push_str(&format!("V{}:{}", body.len(), body));
+        }
+        let mut key = String::with_capacity(want.len());
+        OWNED_NUMBER_KEYS.set(0);
+        for v in &values {
+            key_part(&mut key, v, None);
+        }
+        assert_eq!(key, want);
+        assert_eq!(OWNED_NUMBER_KEYS.get(), 0);
+        let one = distinct_key_in(&[Value::Int(1)], &[]);
+        for v in [Value::UInt(1), Value::Dec(100, 2), Value::Float(1.0)] {
+            assert_eq!(distinct_key_in(&[v], &[]), one);
         }
     }
 
@@ -13292,6 +13418,172 @@ mod tests {
         // Join uses the inner table's index.
         let j = reads(&db, "SELECT p.title FROM users u JOIN posts p ON p.user_id = u.id WHERE u.id = 1");
         assert!(j < 10, "join through ku ({})", j);
+    }
+
+    /// `<=>` reads the keys that `=` reads, and with a NULL those that hold
+    /// one: the rows of a full read, in every type, either way round, in
+    /// SELECT, UPDATE, DELETE and a join.
+    #[test]
+    fn null_safe_equal_reads_by_a_key() {
+        let db = Mem::default();
+        let cols = "id INT PRIMARY KEY, i INT, u BIGINT UNSIGNED, n DECIMAL(8,2), f DOUBLE, t VARCHAR(20), b VARCHAR(20) COLLATE utf8mb4_bin, d DATE, a DATETIME, h TIME, y YEAR, x VARBINARY(8), e ENUM('p','q'), q INT, z INT DEFAULT 0";
+        let keys = "KEY (i), KEY (u DESC), KEY (n), KEY (f), KEY (t), KEY (b), KEY (d), KEY (a DESC), KEY (h), KEY (y), KEY (x), KEY (e), UNIQUE KEY two (q, i), KEY three (i, t(2), d), KEY ((LOWER(t)))";
+        run(&db, &format!("CREATE TABLE k ({cols}, {keys})")).unwrap();
+        run(&db, &format!("CREATE TABLE p ({cols})")).unwrap();
+        for t in ["k", "p"] {
+            let rows: Vec<String> = (1..=600).map(|r| {
+                let or = |v: String, m: i32| if r % m == 0 { "NULL".into() } else { v };
+                let day = 1 + r % 28;
+                let month = 1 + r % 12;
+                format!("({r}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 0)", or((r % 50).to_string(), 51), or((r % 60).to_string(), 61), or(format!("{}.5", r % 70), 71), or(format!("{}.25", r % 40), 41),
+                    or(format!("'{}{}'", ["a", "A", "b"][r as usize % 3], r % 45), 47), or(format!("'{}{}'", ["a", "A"][r as usize % 2], r % 45), 53), or(format!("'2024-{month:02}-{day:02}'"), 59), or(format!("'2024-{month:02}-{day:02} 10:00:00'"), 61),
+                    or(format!("'10:{:02}:00'", r % 60), 67), or((1990 + r % 40).to_string(), 43), or(format!("'x{}'", r % 50), 57), or("'p'".into(), 37), or(r.to_string(), 29))
+            }).collect();
+            run(&db, &format!("INSERT INTO {t} VALUES {}", rows.join(", "))).unwrap();
+        }
+        let conds = [
+            ("id <=> 7", 3), ("7 <=> id", 3), ("i <=> 7", 60), ("'7' <=> i", 60), ("i <=> NULL", 60), ("NULL <=> i", 60), ("u <=> 7", 60), ("u <=> NULL", 60), ("n <=> 7.5", 60), ("n <=> NULL", 60), ("f <=> 7.25", 60), ("f <=> NULL", 60),
+            ("t <=> 'A7'", 60), ("t <=> NULL", 60), ("b <=> 'a7'", 60), ("b <=> NULL", 60), ("d <=> '2024-03-15'", 60), ("d <=> NULL", 60), ("a <=> '2024-03-15 10:00:00'", 60), ("a <=> NULL", 60), ("h <=> '10:07:00'", 60), ("h <=> NULL", 60),
+            ("y <=> 1995", 60), ("y <=> NULL", 60), ("x <=> 'x7'", 60), ("x <=> NULL", 60), ("e <=> NULL", 60), ("q <=> 7 AND i <=> 7", 3), ("q <=> NULL AND i <=> 8", 10), ("q <=> NULL AND i <=> NULL", 10), ("q <=> NULL", 60), ("(q, i) <=> (7, 7)", 3), ("(q, i) <=> (NULL, 8)", 10),
+            ("i <=> 7 AND t <=> NULL AND d <=> NULL", 60), ("i <=> NULL AND t <=> 'a6' AND d > '2024-01-01'", 60), ("id <=> NULL", 3), ("i <=> 7 OR u <=> NULL", 90),
+            // (Not by a key; the keys of an expression are not trusted here.)
+            ("LOWER(t) <=> 'a7'", 9999), ("LOWER(t) <=> NULL", 9999),
+            ("i <=> 7.5", 9999), ("NOT (i <=> 7)", 9999), ("NOT (i <=> NULL)", 9999), ("i <=> u", 9999), ("t <=> 7", 9999), ("t COLLATE utf8mb4_bin <=> 'A7'", 9999), ("b COLLATE utf8mb4_0900_ai_ci <=> 'A7'", 9999), ("e <=> 'q'", 9999), ("(i <=> NULL) = 0", 9999),
+            ("i <=> NULL AND i = 7", 60), ("i <=> NULL AND i > 7", 60),
+        ];
+        for (c, most) in conds {
+            for end in ["ORDER BY id", "ORDER BY t, id DESC LIMIT 4", "ORDER BY i DESC, id LIMIT 3"] {
+                let ask = |t: &str| q(&db, &format!("SELECT * FROM {t} WHERE {c} {end}"));
+                assert_eq!(ask("k"), ask("p"), "{c} {end}");
+            }
+            let n = reads(&db, &format!("SELECT z FROM k WHERE {c}"));
+            assert!(n <= most, "{c}: {n} reads");
+            let ask = |t: &str| q(&db, &format!("SELECT i, MAX(u), MIN(t) FROM {t} WHERE {c} GROUP BY i ORDER BY i"));
+            assert_eq!(ask("k"), ask("p"), "{c} GROUP BY");
+            // (A text that is no number refuses a write, in both.)
+            let write = |t: &str| ["z = z + 1", "z = z + 10"].map(|set| run(&db, &format!("UPDATE {t} SET {set} WHERE {c} {}", if set.ends_with("10") { "ORDER BY ABS(CAST(u AS SIGNED) - 9), id DESC LIMIT 2" } else { "" })).err());
+            assert_eq!(write("k"), write("p"), "UPDATE {c}");
+            assert_eq!(q(&db, "SELECT * FROM k ORDER BY id"), q(&db, "SELECT * FROM p ORDER BY id"), "UPDATE {c}");
+        }
+        // Joined, where a NULL of the one finds the NULLs of the other. A
+        // LEFT JOINed table is not narrowed by what WHERE asks of it.
+        for from in ["{} l JOIN {} r ON r.q <=> l.n - 0.5", "{} l LEFT JOIN {} r ON r.q <=> l.u AND r.i <=> l.i", "{} l LEFT JOIN {} r ON r.q = l.id WHERE r.q <=> NULL AND l.i < 9", "{} l LEFT JOIN {} r ON r.id = l.id + 300 AND r.i <=> 7 WHERE r.i <=> NULL", "{} l LEFT JOIN ({} r JOIN p s ON s.id <=> r.id) ON r.t <=> l.t AND r.q <=> l.q"] {
+            let ask = |t: &str| q(&db, &format!("SELECT l.id, r.id FROM {} ORDER BY 1, 2", from.replace("{}", t)));
+            assert_eq!(ask("k"), ask("p"), "{from}");
+        }
+        for c in ["q <=> NULL AND i <=> 8", "t <=> 'a7'", "i <=> NULL"] {
+            for t in ["k", "p"] {
+                run(&db, &format!("DELETE FROM {t} WHERE {c} ORDER BY ABS(CAST(u AS SIGNED) - 9), id LIMIT 3")).unwrap();
+            }
+            assert_eq!(q(&db, "SELECT * FROM k ORDER BY id"), q(&db, "SELECT * FROM p ORDER BY id"), "DELETE {c}");
+        }
+    }
+
+    /// Between keys that serve as many conditions the one that finds fewer
+    /// rows is read, whichever is defined first: alone, in the order of a key
+    /// and joined. NULLs that most rows have take no key.
+    #[test]
+    fn the_key_that_finds_fewer_rows() {
+        let db = Mem::default();
+        let cols = "id INT PRIMARY KEY, del INT, f INT NOT NULL, a INT, few INT, g INT, c INT, z INT DEFAULT 0";
+        run(&db, &format!("CREATE TABLE k ({cols}, KEY kdel (del), KEY kf (f), KEY ka (a), KEY kfew (few), KEY kg (g, c), KEY kc (c))")).unwrap();
+        run(&db, &format!("CREATE TABLE p ({cols})")).unwrap();
+        for t in ["k", "p"] {
+            let rows: Vec<String> = (1..=2000).map(|r| format!("({r}, {}, {}, {}, {}, {}, {}, 0)", if r % 50 == 0 { "1" } else { "NULL" }, i32::from(r % 40 == 0), r * 7 % 400, if r % 100 == 0 { "NULL" } else { "5" }, if r % 3 == 0 { "NULL" } else { "2" }, r * 13 % 2003)).collect();
+            run(&db, &format!("INSERT INTO {t} VALUES {}", rows.join(", "))).unwrap();
+        }
+        let cat = Catalog::load(&db).unwrap();
+        let ask = |sql: &str| {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            let c = Costing(&db, 0.into(), 0.into());
+            let rows = select(&sel, &cat, &c, &mut Ctx::default(), &sess()).unwrap().rows;
+            (format!("{rows:?}"), c.2.get())
+        };
+        for (sql, most) in [
+            ("* FROM k WHERE a = 77 AND del <=> NULL ORDER BY id LIMIT 3", 20), ("* FROM k WHERE a = 77 AND del <=> NULL ORDER BY id LIMIT 3", 20), ("* FROM k WHERE a = 77 AND f = 0 ORDER BY id LIMIT 3", 20),
+            ("* FROM k WHERE f = 0 AND a = 77 ORDER BY c LIMIT 3", 20), ("* FROM k WHERE a = 77 AND del <=> NULL ORDER BY c DESC LIMIT 3", 20),
+            ("* FROM k WHERE del <=> NULL ORDER BY id LIMIT 10", 60), ("SUM(z) FROM k WHERE few <=> NULL", 60), ("SUM(z) FROM k WHERE del <=> NULL", 2100), ("SUM(z) FROM k WHERE (a = 5 AND del <=> NULL) OR (a = 6 AND del <=> NULL)", 60),
+            ("COUNT(*), SUM(y.id) FROM p x JOIN k y ON y.a = x.a AND y.f = 0 WHERE x.id < 8", 2300), ("COUNT(*), SUM(y.id) FROM p x JOIN k y ON y.a = x.a AND y.del <=> NULL WHERE x.id < 8", 2300),
+            ("COUNT(*), SUM(y.id) FROM p x LEFT JOIN k y ON y.a = x.a AND y.del <=> NULL WHERE x.id < 8", 2300), ("COUNT(*), SUM(y.id) FROM p x LEFT JOIN k y ON y.a = x.a AND y.f = 0 WHERE x.id < 8", 2300),
+            ("COUNT(*), SUM(y.id) FROM p x JOIN k y ON y.a = x.a AND y.f = 0", 9999),
+        ] {
+            let (rows, n) = ask(&format!("SELECT {sql}"));
+            assert_eq!(rows, ask(&format!("SELECT {}", sql.replace("FROM k", "FROM p").replace("JOIN k", "JOIN p"))).0, "{sql}");
+            assert!(n <= most, "{sql}: {n} entries read");
+        }
+    }
+
+    /// The store counts whole blocks: what it says of keys that find the same
+    /// rows differs by chance, and must not take the one without the order.
+    #[test]
+    fn of_keys_that_find_the_same_rows_the_one_in_order() {
+        /// A block begins at every 70th record: of one value there are one or two.
+        /// Counts the records read, and one for each look.
+        struct Blocks<'a>(&'a Mem, std::cell::Cell<usize>);
+        impl Reader for Blocks<'_> {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+                self.1.set(self.1.get() + 1);
+                self.0.get(k)
+            }
+            fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                let rows = self.0.scan(s, e, limit);
+                self.1.set(self.1.get() + 1 + rows.len());
+                rows
+            }
+            fn scan_rev(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                let rows = self.0.scan_rev(s, e, limit);
+                self.1.set(self.1.get() + 1 + rows.len());
+                rows
+            }
+            fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
+                Some(self.0.0.borrow().keys().enumerate().filter(|(i, k)| i % 70 == 0 && k.as_slice() >= s && k.as_slice() < e).count() as u64 * 1200)
+            }
+        }
+        for keys in ["KEY ad (a, d), KEY ar (a, r), KEY a1 (a)", "KEY a1 (a), KEY ar (a, r), KEY ad (a, d)", "KEY ar (a, r), KEY a1 (a), KEY ad (a, d)"] {
+            let db = Mem::default();
+            run(&db, &format!("CREATE TABLE k (id INT PRIMARY KEY, a INT, r INT, d INT, {keys})")).unwrap();
+            let rows: Vec<String> = (1..=3000).map(|i| format!("({i}, {}, {}, {})", i % 31, i * 7 % 1000, i * 11 % 3001)).collect();
+            run(&db, &format!("INSERT INTO k VALUES {}", rows.join(", "))).unwrap();
+            let cat = Catalog::load(&db).unwrap();
+            for a in 0..31 {
+                let best = (1..=3000).filter(|i| i % 31 == a).map(|i| i * 11 % 3001).max().unwrap();
+                for (sql, first) in [
+                    (format!("SELECT d FROM k WHERE a = {a} ORDER BY d DESC LIMIT 1"), true), (format!("SELECT d, r FROM k WHERE a <=> {a} ORDER BY d DESC LIMIT 1"), true),
+                    (format!("SELECT MAX(d) FROM k WHERE a = {a}"), keys.starts_with("KEY ad")), (format!("SELECT id FROM k WHERE a = {a} ORDER BY id LIMIT 2"), true),
+                ] {
+                    let Stmt::Select(sel) = crate::parse_script(&sql).unwrap().remove(0).stmt else { panic!() };
+                    let c = Blocks(&db, 0.into());
+                    let got = select(&sel, &cat, &c, &mut Ctx::default(), &sess()).unwrap().rows;
+                    if sql.contains("d DESC") || sql.contains("MAX") {
+                        assert_eq!(got[0][0].to_text().as_deref(), Some(&*best.to_string()), "{keys}: {sql}");
+                    }
+                    assert!(!first || c.1.get() <= 12, "{keys}: {sql}: {} records read", c.1.get());
+                }
+            }
+        }
+        // Of keys that serve fewer of the conditions too, none wins by chance.
+        for (keys, sql, most) in [
+            ("KEY ac (a, c), KEY abd (a, b, d)", "SELECT MAX(d) FROM k WHERE a = {} AND b = 0", 20), ("KEY abd (a, b, d), KEY ac (a, c)", "SELECT d FROM k WHERE a = {} AND b = 0 ORDER BY d DESC LIMIT 1", 20),
+            ("KEY ad (a, d), KEY a1 (a)", "SELECT MAX(d) FROM k WHERE a = {} AND d < 2900", 20), ("KEY a1 (a), KEY ad (a, d)", "SELECT MAX(d) FROM k WHERE a = {} AND d < 2900", 20),
+            ("KEY ac (a, c), KEY a1 (a)", "SELECT id FROM k WHERE a = {} AND id > 500 ORDER BY id LIMIT 2", 20), ("KEY a1 (a), KEY ac (a, c)", "SELECT id FROM k WHERE a = {} AND id > 500 ORDER BY id LIMIT 2", 20),
+            // But one that is read in one piece, not in hundreds, can.
+            ("KEY ca (c, a), KEY a1 (a)", "SELECT id FROM k WHERE a = {} AND c IN (MANY)", 400),
+        ] {
+            let db = Mem::default();
+            run(&db, &format!("CREATE TABLE k (id INT PRIMARY KEY, a INT, b INT, c INT, d INT, {keys})")).unwrap();
+            let rows: Vec<String> = (1..=3000).map(|i| format!("({i}, {}, {}, {}, {})", i % 31, i / 31 % 2, i * 7 % 1000, i * 11 % 3001)).collect();
+            run(&db, &format!("INSERT INTO k VALUES {}", rows.join(", "))).unwrap();
+            let cat = Catalog::load(&db).unwrap();
+            let many = (0..600).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+            let worst = (0..31).map(|a| {
+                let Stmt::Select(sel) = crate::parse_script(&sql.replace("{}", &a.to_string()).replace("MANY", &many)).unwrap().remove(0).stmt else { panic!() };
+                let c = Blocks(&db, 0.into());
+                select(&sel, &cat, &c, &mut Ctx::default(), &sess()).unwrap();
+                c.1.get()
+            }).collect::<Vec<_>>();
+            let good = |n: &usize| *n <= most;
+            assert!(if sql.contains("MANY") { worst.iter().any(good) } else { worst.iter().all(good) }, "{keys}: {sql}: records read {worst:?}");
+        }
     }
 
     /// One known end is enough to rule a value out, NOT or not, tested on the

@@ -3940,6 +3940,13 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
                 }
                 continue;
             }
+            if let Some(how) = l.strip_prefix("SHORTROWS ").filter(|_| writer.is_none()) {
+                let said = if crate::steps::short_rows(how) { "{\"ok\":true}\n" } else { "{\"ok\":false,\"error\":\"usage: SHORTROWS stop|go|faster\"}\n" };
+                if w.write_all(said.as_bytes()).and_then(|_| w.flush()).is_err() {
+                    return;
+                }
+                continue;
+            }
             if l == "SNAPSHOT" && writer.is_none() {
                 // Stream our state as frames until the loop closes the channel.
                 let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
@@ -4238,7 +4245,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"version\":\"{}\",\"kind\":\"{}\",\"role\":\"{}\",\"start\":{},\"term\":{},\"retained_files\":{retained_files},\"retained_bytes\":{retained_bytes},\"answer_bytes\":{answer_bytes},\"select_streams\":{select_streams},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"memory\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{},\"steps\":{}}}",
+        "{{\"ok\":true,\"node\":{},\"version\":\"{}\",\"kind\":\"{}\",\"role\":\"{}\",\"start\":{},\"term\":{},\"retained_files\":{retained_files},\"retained_bytes\":{retained_bytes},\"answer_bytes\":{answer_bytes},\"select_streams\":{select_streams},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"memory\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{},\"short_rows\":\"{}\",\"steps\":{}}}",
         n.id(),
         // (For the order of an upgrade; 0.1.2 and before do not say it.)
         env!("CARGO_PKG_VERSION"),
@@ -4277,6 +4284,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         peers.join(","),
         client_addr.iter().map(|(id, a)| format!("{{\"id\":{},\"addr\":\"{}\"}}", id, esc(a))).collect::<Vec<_>>().join(","),
         crate::sysinfo::snapshot(dir),
+        crate::steps::making(),
         crate::steps::json()
     )
 }

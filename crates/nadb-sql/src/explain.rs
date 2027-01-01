@@ -385,8 +385,10 @@ pub(super) fn joins(sources: &Sources, filter: &[Expr], steps: &[Step], tried: O
                 return Ok(());
             }
             // Read again for each row before it, unless its rows are held.
-            let held = (!one && any.is_none()).then(|| Buffer::build(sources, &steps[j], j, rd, plan.as_ref(), None, None, ctx)).flatten();
+            let soon = plan.as_ref().is_some_and(|p| Buffer::too_soon(sources, &steps[j], j, rd, p, ctx));
+            let held = (!one && !soon && any.is_none()).then(|| Buffer::build(sources, &steps[j], j, rd, plan.as_ref(), None, None, ctx)).flatten();
             let join = held.map(|b| if b.probe.is_empty() { "Using join buffer (Block Nested Loop)" } else { "Using join buffer (hash join)" });
+            let first = row;
             let (plan, row) = if join.is_some() { (trace(|t| t.held.take()).flatten(), &alone) } else { (plan, row) };
             l = match &plan {
                 None if any.is_some() => by_arms(sources, j, &any.unwrap().arms),
@@ -396,7 +398,10 @@ pub(super) fn joins(sources: &Sources, filter: &[Expr], steps: &[Step], tried: O
                 }
                 None => Line { table: Some(table_name(sources, j)), how: Some("ALL"), ..Line::default() },
             };
-            possible(sources, j, conds, row, ctx).into_iter().for_each(|k| if !l.possible.contains(&k) { l.possible.push(k) });
+            // (`a.x <=> b.y` by a row that has a value: of a NULL there is no key.)
+            for of in [row, first] {
+                possible(sources, j, conds, of, ctx).into_iter().for_each(|k| if !l.possible.contains(&k) { l.possible.push(k) });
+            }
             where_and_more(&mut l, sources, j, &here, plan.as_ref());
             l.extra.extend(join.map(String::from));
         }
@@ -558,7 +563,7 @@ fn equals<'a>(c: &'a Expr, sources: &Sources, j: usize, col: usize) -> Option<&'
     let Expr::Binary(op, a, b) = c else { return None };
     let is = |e: &Expr| matches!(e, Expr::Col(q, n) if locate(sources, q.as_deref(), n) == Some((j, col)));
     let known = |e: &Expr| refs(e, sources).is_some_and(|r| r.iter().all(|&x| x < j));
-    match op == "=" {
+    match matches!(op.as_str(), "=" | "<=>") {
         true if is(a) && known(b) => Some(&**b),
         true if is(b) && known(a) => Some(&**a),
         _ => None,
@@ -980,6 +985,18 @@ mod tests {
             ("UPDATE a SET y = (SELECT MAX(x) FROM b) WHERE id > 4", vec!["UPDATE|a|range|PRIMARY|4|-|Using where", "SUBQUERY|-|-|-|-|-|Select tables optimized away"]),
             ("UPDATE a JOIN b ON b.g = a.id SET b.x = 1 WHERE a.id = 2", vec!["SIMPLE|a|const|PRIMARY|4|const|-", "UPDATE|b|ref|PRIMARY|4|app.a.id|-"]),
             ("DELETE FROM a WHERE u = 4", vec!["DELETE|a|const|ku|9|const|-"]),
+            // `<=>` by the keys of `=`. Of NULLs a unique key may hold many.
+            ("SELECT * FROM a WHERE id <=> 3", vec!["SIMPLE|a|const|PRIMARY|4|const|-"]),
+            ("SELECT * FROM a WHERE 4 <=> u", vec!["SIMPLE|a|const|ku|9|const|-"]),
+            ("SELECT * FROM a WHERE u <=> NULL", vec!["SIMPLE|a|ref|ku|9|const|-"]),
+            ("SELECT * FROM a WHERE x <=> NULL AND d > '2026-01-05' AND y = 1", vec!["SIMPLE|a|range|kx|10|-|Using where"]),
+            ("SELECT * FROM a WHERE x <=> NULL ORDER BY d DESC LIMIT 2", vec!["SIMPLE|a|ref|kx|5|const|Backward index scan"]),
+            ("SELECT * FROM a WHERE (x, d) <=> (1, '2026-01-05')", vec!["SIMPLE|a|ref|kx|10|const,const|-"]),
+            ("SELECT * FROM a WHERE NOT (x <=> 1)", vec!["SIMPLE|a|ALL|-|-|-|Using where"]),
+            ("SELECT * FROM a JOIN b ON b.x <=> a.x", vec!["SIMPLE|a|ALL|-|-|-|-", "SIMPLE|b|ref|kx|5|app.a.x|-"]),
+            ("SELECT * FROM a LEFT JOIN b ON b.g = a.id WHERE b.x <=> NULL", vec!["SIMPLE|a|ALL|-|-|-|-", "SIMPLE|b|ref|PRIMARY|4|app.a.id|Using where"]),
+            ("UPDATE a SET y = 1 WHERE x <=> 1 AND y = 2 ORDER BY ABS(y), id DESC LIMIT 1", vec!["UPDATE|a|ref|kx|5|const|Using where; Using filesort"]),
+            ("DELETE FROM a WHERE x <=> 1 OR u <=> NULL", vec!["DELETE|a|index_merge|kx,ku|5,9|-|Using union(kx,ku); Using where"]),
             ("INSERT INTO a (id, d) SELECT g + 100, d FROM b WHERE x = 1", vec!["INSERT|a|ALL|-|-|-|-", "SIMPLE|b|ref|kx|5|const|-"]),
         ] {
             assert_eq!(short(&db, sql), want, "{}", sql);
@@ -1073,6 +1090,7 @@ mod tests {
                         1 => format!("t{j}.d = t{i}.d"),
                         2 => format!("t{j}.{c} = t{i}.{o} + 1"),
                         3 => format!("t{j}.{c} > t{i}.{o}"),
+                        4 if o == "x" => format!("t{j}.{c} <=> t{i}.{o}"),
                         _ => format!("t{i}.{o} = t{j}.{c}"),
                     };
                 }
@@ -1147,6 +1165,10 @@ mod tests {
                 }
                 let id = named(&l[6]);
                 told.insert((def.id, id));
+                if sql.contains("<=>") {
+                    // (For a NULL of a table before it the table is read.)
+                    told.insert((def.id, 0));
+                }
                 if l[11].contains("join buffer") {
                     // (Held from the second row before it on: the first is
                     // looked up as it comes, maybe by another key.)

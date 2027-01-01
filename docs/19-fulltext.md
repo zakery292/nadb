@@ -1,6 +1,6 @@
 Step 1 covers Boolean WHERE on one TEXT column. Other modes are design targets.
 
-# 19. Full-text search for 0.1.5
+# 19. Full-text search for 0.1.6
 
 **1. [First test](../compat/fulltext.js).** Run both SELECTs together on `txt TEXT NULL, FULLTEXT f(txt)`.
 

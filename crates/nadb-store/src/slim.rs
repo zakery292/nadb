@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
@@ -144,6 +144,29 @@ fn later(e: &io::Error) -> Option<String> {
         SAY.store(now + 600, Ordering::Relaxed);
     }
     say.then(|| format!("{STEP}: no room for them on the disk, reads go on as before and it is tried again: {e}"))
+}
+
+// ---------- what the operator wants ----------
+
+/// Until the next start. Those there are stay in use in any case.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Making {
+    /// None is made, neither with a new table nor for an old one.
+    Stopped,
+    /// For old ones a tenth of the time.
+    Usual,
+    /// For old ones half of the time.
+    Faster,
+}
+
+static MAKING: AtomicU8 = AtomicU8::new(1);
+
+pub fn set_making(m: Making) {
+    MAKING.store(m as u8, Ordering::Release);
+}
+
+pub fn making() -> Making {
+    [Making::Stopped, Making::Usual, Making::Faster][MAKING.load(Ordering::Acquire) as usize]
 }
 
 // ---------- what a table knows of its companion ----------
@@ -327,6 +350,7 @@ impl Beside {
         if tests::NOT_AT_ONCE.get() {
             return None;
         }
+        (making() != Making::Stopped).then_some(())?;
         Some(Beside::new(dir, id, *SHORTEN.get()?))
     }
 
@@ -407,6 +431,10 @@ fn one(dir: &Path, t: &Arc<Table>, short: Shorten, pace: Pace, stop: &AtomicBool
         let mut out = Beside::new(dir, t.id, short);
         let (mut buf, mut data, mut i) = (Vec::new(), Vec::new(), 0);
         while i < t.blocks() && out.out.is_some() {
+            let how = making();
+            if how == Making::Stopped {
+                stop.store(true, Ordering::Release);
+            }
             if t.is_gone() || stop.load(Ordering::Acquire) {
                 out.give_up();
                 return Ok(false);
@@ -421,7 +449,7 @@ fn one(dir: &Path, t: &Arc<Table>, short: Shorten, pace: Pace, stop: &AtomicBool
             }
             i += got;
             done(at as u64);
-            share.rest(pace, stop);
+            share.rest(if how == Making::Faster { Pace { rest: 1.min(pace.rest), ..pace } } else { pace }, stop);
         }
         slim = out.seal(dir, t)?;
     }
@@ -438,7 +466,7 @@ fn one(dir: &Path, t: &Arc<Table>, short: Shorten, pace: Pace, stop: &AtomicBool
     Ok(true)
 }
 
-const STEP: &str = "rows without long values";
+pub const STEP: &str = "rows without long values";
 
 /// Make those of `tables`, one after the other. `first` is done on the new
 /// thread before all else. `told`: `steps` and `say` hear how far it is
@@ -449,7 +477,7 @@ const STEP: &str = "rows without long values";
 pub fn start(dir: &Path, tables: Vec<Weak<Table>>, pace: Pace, first: fn(), told: bool, say: impl FnMut(&crate::steps::Step) + Send + 'static, failed: fn(String)) -> io::Result<Work> {
     static AGAIN: AtomicBool = AtomicBool::new(false);
     AGAIN.fetch_or(told, Ordering::Relaxed);
-    let Some(short) = SHORTEN.get().copied().filter(|_| !tables.is_empty() && seconds() >= LATER.load(Ordering::Relaxed)) else { return Ok(Work::default()) };
+    let Some(short) = SHORTEN.get().copied().filter(|_| making() != Making::Stopped && !tables.is_empty() && seconds() >= LATER.load(Ordering::Relaxed)) else { return Ok(Work::default()) };
     let told = AGAIN.swap(false, Ordering::Relaxed);
     let dir = dir.to_path_buf();
     Work::on_a_thread("slim-files", move |stop| {
@@ -467,7 +495,10 @@ pub fn start(dir: &Path, tables: Vec<Weak<Table>>, pace: Pace, first: fn(), told
             })
         };
         if told {
-            return crate::apart::told(STEP, tables, stop, say, &mut work);
+            crate::apart::told(STEP, tables, stop, say, &mut work);
+            // (Let go on, it tells again how far it is.)
+            AGAIN.fetch_or(making() == Making::Stopped, Ordering::Relaxed);
+            return;
         }
         for t in tables.iter().filter_map(Weak::upgrade) {
             if stop.load(Ordering::Acquire) {
