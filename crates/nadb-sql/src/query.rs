@@ -14153,7 +14153,9 @@ mod tests {
             assert!(q(&db, "SHOW CREATE VIEW v")[0][1].contains("DEFINER=`root`@`%`"), "{}", sql);
         }
         // (No view: a routine whose text has the word.)
-        assert!(run(&mut db, "CREATE DEFINER=CURRENT_USER() PROCEDURE p() SELECT 1 AS view").is_err());
+        assert!(run(&mut db, "CREATE DEFINER=CURRENT_USER() FUNCTION f() RETURNS INT RETURN (SELECT 1 AS view)").is_err());
+        run(&mut db, "CREATE DEFINER=CURRENT_USER() PROCEDURE p() SELECT 1 AS view").unwrap();
+        assert!(q(&db, "SHOW CREATE PROCEDURE p")[0][2].starts_with("CREATE DEFINER=`root`@`%` PROCEDURE"));
     }
 
     /// ALTER VIEW keeps the definer, the SQL SECURITY and the ALGORITHM it

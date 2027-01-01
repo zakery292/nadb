@@ -128,4 +128,4 @@ that is dropped. So it is kept out in the same way.
 
 ## 7. Tests
 
-`crates/nadb-sql/src/procedure_tests.rs` (reading), `compat/procedures.js` (beside MySQL 9.7.4: answers, errors, row counts, drivers' prepared CALL), `scripts/procedures-kill.js` (a leader killed during CALLs, three nodes).
+`crates/nadb-sql/src/procedure_tests.rs` (reading), `procs_tests.rs` (what is kept reads back), `compat/procedures.js` (beside MySQL 9.7.4: answers, errors, row counts, drivers' prepared CALL), `scripts/procedures-kill.js` (a leader killed during CALLs, three nodes).

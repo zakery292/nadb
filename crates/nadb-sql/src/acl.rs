@@ -714,10 +714,17 @@ mod tests {
         let all = "GRANT ALL PRIVILEGES".to_string();
         let every = format!("{},CREATE USER", ALL);
         for (db, t, p) in [("app", "*", ALL), ("*", "*", &every), ("app", "t", ALL.strip_suffix(",CREATE TEMPORARY TABLES").unwrap())] {
-            assert_eq!(of(db, t, p), (true, all.clone(), format!("{},TRIGGER", p)));
+            // (Those of procedures came after it: they go the same way, but not to a table.)
+            let routine = if t == "*" { ",EXECUTE,CREATE ROUTINE,ALTER ROUTINE" } else { "" };
+            assert_eq!(of(db, t, p), (true, all.clone(), format!("{},TRIGGER{}", p, routine)));
+            if t == "*" {
+                let row = format!("{},TRIGGER,CREATE ROUTINE,NO EXECUTE,NO ALTER ROUTINE", p);
+                let some = of(db, t, &row);
+                assert!(some.1.ends_with("TRIGGER, CREATE ROUTINE") && some.2 == row, "{:?}", some);
+            }
             // Taken away, it stays away: also when that row is read again.
             let less = of(db, t, &format!("{},NO TRIGGER", p));
-            assert!(!less.0 && less.1 != all && !less.1.contains("TRIGGER") && less.2 == format!("{},NO TRIGGER", p), "{:?}", less);
+            assert!(!less.0 && less.1 != all && !less.1.contains("TRIGGER") && less.2 == format!("{}{},NO TRIGGER", p, routine), "{:?}", less);
         }
         // Not all of its level.
         assert_eq!(of("*", "*", ALL), (false, format!("GRANT {}", ALL.replace(',', ", ")), ALL.into()));

@@ -347,7 +347,13 @@ impl Conn {
         let j = parse_json(&ans).filter(|j| j.get("ok") == Some(&J::Bool(true)));
         let row = j.as_ref().and_then(|j| if let Some(J::Arr(r)) = j.get("rows") { r.first() } else { None });
         let Some(J::Arr(row)) = row else {
-            self.answer(&ans, false, false, false);
+            // (A Peacekeeper from before procedures finds none, and says no more.)
+            match j {
+                Some(_) => self.err(1235, "42000", "CALL is not supported yet: the node that leads runs a version without procedures. Upgrade every node."),
+                None => {
+                    self.answer(&ans, false, false, false);
+                }
+            };
             return None;
         };
         let text = |i: usize| row.get(i).and_then(|t| t.str()).unwrap_or_default().to_string();
