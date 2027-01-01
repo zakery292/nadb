@@ -2029,9 +2029,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                     (Some(r), _) => (&r.stmt, false),
                     (None, Some(i)) => {
                         let q = &sql_queue[i];
-                        let on_thread = catalog.as_ref().is_some_and(|c| on_a_thread(&q.2, c, &q.5, &q.5.session(&q.0)));
+                        // (That one searches on a thread is asked only where it
+                        // may not do so beside others: the plan costs as much as
+                        // the statement, and this is looked at every turn.)
+                        let on_thread = || !may_search_beside(&q.2, &q.5) && catalog.as_ref().is_some_and(|c| on_a_thread(&q.2, c, &q.5, &q.5.session(&q.0), &Default::default()));
                         let last_try = q.5.tries >= SEARCH_TRIES && long_commit(&q.2, &q.5, &txs);
-                        (&q.2, q.2.is_ddl() || q.2.of_temporary() || q.5.temp().is_some() || last_try || on_thread && !searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0))
+                        (&q.2, q.2.is_ddl() || q.2.of_temporary() || q.5.temp().is_some() || last_try || on_thread())
                     }
                     (None, None) => break,
                 };
@@ -2320,11 +2323,12 @@ pub fn serve(opts: ServeOpts) -> ! {
             // thread, over a frozen view: no write starts until it is back,
             // so what it read still holds, and heartbeats and reads go on.
             // (INSERT ... SELECT reads like one: off this loop too.)
+            let point = std::cell::OnceCell::new();
             if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none()) {
                 let mine = r.own_catalog(&mut temps, &shared_catalog, &rd);
                 let cat = mine.as_deref().or(catalog.as_ref()).unwrap();
                 let session = r.opts.session(&r.db);
-                if r.back.is_none() && on_a_thread(&r.stmt, cat, &r.opts, &session) {
+                if r.back.is_none() && on_a_thread(&r.stmt, cat, &r.opts, &session, &point) {
                     if let Ok(view) = store.view(store.applied()) {
                         what = "starting a write";
                         write_seq += 1;
@@ -2412,7 +2416,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // (review of 56dc6bc: an overflow in SUBSTRING killed a thread).
                 // (What a trigger's body reads is known only when it runs.)
                 let fires = r.back.is_none() && nadb_sql::triggers::sets_off(&r.stmt, cat, &session);
-                let trial = r.back.is_none() && (fires || matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) && !looked(true, || nadb_sql::query::is_point_write(&r.stmt, cat, &session)));
+                let trial = r.back.is_none() && (fires || matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) && !*point.get_or_init(|| looked(true, || nadb_sql::query::is_point_write(&r.stmt, cat, &session))));
                 let most = if fires || trial && tried_here(&r.stmt, cat, &r.opts, &session) { TRIAL_ROWS } else { usize::MAX };
                 // Nor may it wait for the disk here: with all others the
                 // heartbeats would wait too, and the messages of the peers.
@@ -5120,7 +5124,12 @@ fn sql_may_start(node: &Node, store: &Store, overlay: &Overlay, inflight: usize,
 
 /// Does it look for its rows on a thread while other writes go on?
 fn searches_beside(st: &Stmt, opts: &SqlOpts, cat: Option<&Catalog>, db: &str) -> bool {
-    !matches!(st, Stmt::Rules(_)) && opts.tries < SEARCH_TRIES && opts.temp().is_none() && !st.is_ddl() && !st.of_temporary() && cat.is_some_and(|c| on_a_thread(st, c, opts, &opts.session(db)))
+    may_search_beside(st, opts) && cat.is_some_and(|c| on_a_thread(st, c, opts, &opts.session(db), &Default::default()))
+}
+
+/// If it does look for its rows on a thread, may other writes go on?
+fn may_search_beside(st: &Stmt, opts: &SqlOpts) -> bool {
+    !matches!(st, Stmt::Rules(_)) && opts.tries < SEARCH_TRIES && opts.temp().is_none() && !st.is_ddl() && !st.of_temporary()
 }
 
 /// `work` of a statement on the loop: with `here` it does not wait for the disk.
@@ -5288,8 +5297,10 @@ fn bulk_words(i: &nadb_sql::ast::Insert, cat: &Catalog, session: &Session) -> bo
     i.rows.len() >= 256 && cat.get(&exec::qualify(session, &i.table)).is_some_and(|t| t.indexes.iter().any(|ix| ix.fulltext))
 }
 
-/// Does a write look for its rows on a thread (it may take long)?
-fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> bool {
+/// Does a write look for its rows on a thread (it may take long)? `point`:
+/// what `is_point_write` says of this statement, catalog and session, once
+/// it was asked.
+fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session, point: &std::cell::OnceCell<bool>) -> bool {
     if opts.needs_functions {
         return true;
     }
@@ -5312,7 +5323,7 @@ fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> b
     if nadb_sql::triggers::sets_off(st, cat, session) && (opts.long || matches!(st, Stmt::Insert(i) if i.rows.len() > FIRED_ROWS)) {
         return true;
     }
-    looks && !looked(true, || nadb_sql::query::is_point_write(st, cat, session)) && !tried_here(st, cat, opts, session)
+    looks && !*point.get_or_init(|| looked(true, || nadb_sql::query::is_point_write(st, cat, session))) && !tried_here(st, cat, opts, session)
 }
 
 /// Is this the COMMIT of a transaction that wrote, and read so much that a
@@ -7372,7 +7383,7 @@ mod count_tests {
     #[test]
     fn a_dropped_tables_rows_are_cleared_beside_the_writes() {
         let (cat, opts) = (Catalog::default(), SqlOpts { conn: u64::MAX, ..Default::default() });
-        assert!(on_a_thread(&Stmt::Sweep, &cat, &opts, &opts.session("main")));
+        assert!(on_a_thread(&Stmt::Sweep, &cat, &opts, &opts.session("main"), &Default::default()));
         assert!(searches_beside(&Stmt::Sweep, &opts, Some(&cat), "main"));
         assert_eq!(kind_and_table(&Stmt::Sweep), "clearing a dropped table's rows");
         // On its thread it reads through these, and each hands its time limit
@@ -7487,11 +7498,11 @@ mod count_tests {
         let (here, disk) = (SqlOpts::default(), SqlOpts { on_disk: true, ..Default::default() });
         for sql in ["INSERT INTO t VALUES (1), (2)", "UPDATE t SET a = 1 WHERE id = 1", "DELETE FROM t WHERE id = 1"] {
             let st = parsed(sql);
-            assert!(on_a_thread(&st, &cat, &disk, &disk.session("d")), "{sql}");
+            assert!(on_a_thread(&st, &cat, &disk, &disk.session("d"), &Default::default()), "{sql}");
             assert!(searches_beside(&st, &disk, Some(&cat), "d"), "{sql}");
         }
         let st = parsed("INSERT INTO t VALUES (1), (2)");
-        assert!(!on_a_thread(&st, &cat, &here, &here.session("d")));
+        assert!(!on_a_thread(&st, &cat, &here, &here.session("d"), &Default::default()));
         assert_eq!(kind_and_table(&st), "INSERT into t");
         assert!(without_disk(|| 1) == Some(1) && without_disk(|| std::panic::resume_unwind(Box::new(nadb_store::cpu::WOULD_WAIT))).is_none_or(|()| false));
 
