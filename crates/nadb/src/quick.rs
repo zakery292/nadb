@@ -28,6 +28,9 @@ const TIME: Duration = Duration::from_millis(200);
 /// nothing (CPU and waits for the disk): after one, there is none for so many
 /// times what it took.
 const WASTE: u32 = 100;
+/// The same for a connection's own thread, where a try that ends saves two
+/// thread switches.
+const WASTE_HERE: u32 = 20;
 /// What was not used of that is kept for so long.
 const SAVED: Duration = Duration::from_secs(2);
 /// ... and no pause is longer, whatever one try took: short reads that come
@@ -48,6 +51,10 @@ struct Waiting {
     fresh: BTreeMap<u64, Fresh>,
     /// No try before this moment.
     from: Option<Instant>,
+    /// The same for tries on the connections' own threads.
+    here: Option<Instant>,
+    /// How many of these reads run now, on any thread but those of `try_next`.
+    running: usize,
 }
 
 impl Waiting {
@@ -60,12 +67,65 @@ impl Waiting {
 
 #[derive(Default)]
 pub struct Line {
+    /// So many run at once (0: as many as threads come for them).
+    most: usize,
     waiting: Mutex<Waiting>,
     any: Condvar,
     fresh: Condvar,
 }
 
+/// One of those that run: over when this is dropped.
+pub struct Inside(Arc<Line>);
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        let waits = {
+            let mut w = self.0.waiting.lock().unwrap_or_else(|p| p.into_inner());
+            w.running -= 1;
+            !w.whole.is_empty() || !w.fresh.is_empty()
+        };
+        if waits {
+            self.0.any.notify_one();
+        }
+    }
+}
+
 impl Line {
+    pub fn of(most: usize) -> Line {
+        Line { most, ..Line::default() }
+    }
+
+    /// May a read run now on a thread that is none of the line's? Not before
+    /// one that waits, nor beside as many as may run.
+    pub fn enter(self: &Arc<Self>) -> Option<Inside> {
+        let mut w = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
+        if w.running >= self.most || !w.whole.is_empty() || !w.fresh.is_empty() || w.here.is_some_and(|t| t > Instant::now()) {
+            return None;
+        }
+        w.running += 1;
+        Some(Inside(self.clone()))
+    }
+
+    /// A connection's own try came to nothing after `took`.
+    pub fn wasted_here(&self, took: Duration) {
+        let mut w = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
+        w.here = w.here.max(Some(Instant::now() + (took * WASTE_HERE).min(PAUSE)));
+    }
+
+    /// Wait for the next in line and run it. (Its end wakes nobody: this
+    /// thread comes back for what waits.)
+    pub fn work(&self) {
+        struct Over<'a>(&'a Line);
+        impl Drop for Over<'_> {
+            fn drop(&mut self) {
+                self.0.waiting.lock().unwrap_or_else(|p| p.into_inner()).running -= 1;
+            }
+        }
+        let work = self.next();
+        let _over = Over(self);
+        work();
+    }
+
     fn change(&self, f: impl FnOnce(&mut Waiting)) {
         f(&mut self.waiting.lock().unwrap_or_else(|p| p.into_inner()));
         self.any.notify_one();
@@ -92,16 +152,22 @@ impl Line {
         }
     }
 
-    /// Wait for the next in line.
-    pub fn next(&self) -> Whole {
+    /// Wait for the next in line; it counts as running.
+    fn next(&self) -> Whole {
         let mut w = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
         loop {
+            if self.most > 0 && w.running >= self.most {
+                w = self.any.wait(w).unwrap_or_else(|p| p.into_inner());
+                continue;
+            }
             let (a, b) = (w.whole.keys().next(), w.fresh.keys().next());
             if b.is_some_and(|b| a.is_none_or(|a| b < a)) {
                 let work = w.fresh.pop_first().unwrap().1;
+                w.running += 1;
                 return Box::new(move || drop(work(false)));
             }
             if let Some((_, work)) = w.whole.pop_first() {
+                w.running += 1;
                 return work;
             }
             w = self.any.wait(w).unwrap_or_else(|p| p.into_inner());
@@ -233,6 +299,38 @@ mod tests {
         // (One more for each thread: they may have begun together.)
         let most = (began.elapsed() + SAVED).as_millis() / (took * WASTE).as_millis() + 3;
         assert!(n >= 4 && n as u128 <= most, "{n} tries, at most {most}");
+    }
+
+    /// Reads on their connections' threads and on those of the line are
+    /// together as many as may run, and nobody passes one that waits.
+    #[test]
+    fn reads_on_other_threads_count_with_those_of_the_line() {
+        let line = Arc::new(Line::of(2));
+        let (a, b) = (line.enter().unwrap(), line.enter().unwrap());
+        assert!(line.enter().is_none(), "a third beside two");
+        let (ran, runs) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        for _ in 0..2 {
+            let line = line.clone();
+            std::thread::spawn(move || loop {
+                line.work();
+            });
+        }
+        line.put(Box::new(move || {
+            ran.send(()).unwrap();
+            let _ = wait.recv();
+        }));
+        assert!(runs.recv_timeout(Duration::from_millis(200)).is_err(), "it ran beside two others");
+        drop(a);
+        runs.recv_timeout(Duration::from_secs(10)).expect("a place that is free wakes who waits for it");
+        assert!(line.enter().is_none(), "b and the one of the line");
+        drop(b);
+        let c = line.enter().expect("one place is free");
+        drop(c);
+        go.send(()).unwrap();
+        // A try that came to nothing: none for a while.
+        line.wasted_here(Duration::from_secs(1));
+        assert!(line.enter().is_none());
     }
 
     #[test]

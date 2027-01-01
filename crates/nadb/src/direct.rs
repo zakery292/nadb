@@ -50,14 +50,20 @@ impl Direct {
         };
         drop(reply);
         self.asker.runs(&stop);
-        if ev.is_some_and(|ev| !self.asker.give(ev)) {
+        if ev.and_then(|ev| self.asker.own(ev)).is_some_and(|ev| !self.asker.give(ev)) {
             return Err(std::io::Error::other("the node is closing"));
         }
-        let Some(mut a) = wait.receive(&answer, &stop, LOOK, || {
-            (!client.is_some_and(|c| c.gone())).then(|| self.asker.term())
-        }) else {
-            self.left = true;
-            return Err(std::io::Error::other("the client is gone"));
+        let mut a = loop {
+            let Some(mut a) = wait.receive(&answer, &stop, LOOK, || {
+                (!client.is_some_and(|c| c.gone())).then(|| self.asker.term())
+            }) else {
+                self.left = true;
+                return Err(std::io::Error::other("the client is gone"));
+            };
+            // A short read, which this thread does itself (quick.rs). What it
+            // does not get done is in the line then, and waited for.
+            let Some(run) = a.run.take() else { break a };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
         };
         self.stream = a.stream.take();
         Ok(a.into_string())
