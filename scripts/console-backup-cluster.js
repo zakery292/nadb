@@ -1,7 +1,7 @@
 // A console backup on a cluster that changes meanwhile, on disposable nodes:
 // what the copy holds (empty databases too), a cluster without accounts, a
 // hand-over and a planned stop during a copy, and older nodes beside new ones.
-//   NADB_BIN=... [NADB_OLD=...] node scripts/console-backup-cluster.js
+//   NADB_BIN=... [NADB_OLD=...] [NADB_AS_ROOT='sudo -E'] node scripts/console-backup-cluster.js
 'use strict';
 const assert = require('node:assert/strict');
 const { execFileSync, spawnSync } = require('node:child_process');
@@ -134,6 +134,26 @@ async function test() {
     assert.equal((await ready(other)).message, 'Backup made and verified.');
     console.log('Stopped during its copy: held until it is back, then said, cleaned and free');
   }
+
+  // Its machine does not come back: root lets go of exactly that job.
+  const [as, ...how] = (process.env.NADB_AS_ROOT || 'unshare -r').split(' ');
+  const root = (...args) => spawnSync(as, [...how, ...args], { env, encoding: 'utf8', timeout: 20000 });
+  if (root('true').status === 0) {
+    const from = await leader(), [source, other] = ids.filter(i => i !== from);
+    await during(from, source, () => stop(from, 'SIGKILL'));
+    const held = await until(async () => { const l = await list(other); return l.ok && l; });
+    assert(held.busy && held.owner === from);
+    const clear = id => root(bin, 'backup', 'clear-job', id, '--config', conf(other));
+    assert.match(clear(held.id.replace(/.{4}$/, x => x === '0000' ? '1111' : '0000')).stderr, /no longer current/);
+    assert((await list(other)).busy);
+    const r = clear(held.id);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /by uid \d+, holder of the cluster key/);
+    await ready(other);
+    boot(from, false);
+    await ready(from);
+    console.log('Killed for good: clear-job ends that job and no other');
+  } else console.log('not checked: clear-job (set NADB_AS_ROOT, sudo -E for instance)');
 
   if (old) {
     const lead = async (want, binary) => {
