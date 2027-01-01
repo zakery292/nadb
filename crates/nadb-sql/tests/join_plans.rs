@@ -206,3 +206,19 @@ fn a_short_join_in_a_subquery_is_not_thought_about_for_each_row() {
     // (3 bills of 10 items for each of 500 buyers.)
     assert!(read < 40_000, "{read}");
 }
+
+/// A join of a few rows is done before anything is worked out about it.
+#[test]
+fn a_short_join_reads_its_rows_only() {
+    let mut db = Db::new();
+    db.run("CREATE TABLE firms (id INT PRIMARY KEY, name VARCHAR(60))");
+    db.run("CREATE TABLE goods (id INT PRIMARY KEY, firm INT, name VARCHAR(60), KEY f (firm))");
+    db.fill("firms", 10_000, &|i| format!("{i}, '{}'", "f".repeat(50)));
+    db.fill("goods", 20_000, &|i| format!("{i}, {}, '{}'", i % 10_000, "g".repeat(50)));
+    let (rows, read) = db.read("SELECT g.id, f.name FROM goods g JOIN firms f ON f.id = g.firm WHERE g.id = 777");
+    assert_eq!(rows.len(), 1);
+    assert!(read <= 4, "{read}");
+    let (rows, read) = db.read("SELECT COUNT(*), SUM(g.id) FROM firms f, goods g WHERE g.firm = f.id AND f.id BETWEEN 10 AND 14");
+    assert_eq!(rows.len(), 1);
+    assert!(read <= 30, "{read}");
+}
