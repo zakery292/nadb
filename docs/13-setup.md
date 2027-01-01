@@ -272,9 +272,11 @@ support [hand-over](16-read-lease.md#handing-over-the-lead), a Peacekeeper
 receiving SIGTERM can invite a data node that has already flushed the
 whole log. It stops without waiting for a successor. An older voter or
 a pending write can mean an ordinary election.
-To move the lead before stopping a node, use `nadb hand-over --config FILE`.
-The command lets existing reads finish for up to five seconds while
-still taking writes. Check `nadb status` before restarting anything.
+For a planned stop under load, first use `nadb hand-over --config FILE`
+and check with `nadb status` that another node leads. The command lets
+existing reads finish for up to five seconds while still taking writes.
+A direct stop can leave the result of a write unknown even through
+another node.
 Open transactions and named locks do not move.
 
 | Option | |

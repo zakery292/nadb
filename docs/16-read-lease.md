@@ -241,6 +241,50 @@ were 365/404 and 667/668 ms. Run `drain` and `freeze` on 2D1W at 1 ms
 for the long reader, a write while it runs, refusal logs and the answer
 when a frozen node resumes after another node has won.
 
+We repeated the multi-candidate cases with `RESTART_ALL=1`. The driver
+restarts all data followers one at a time before each stop, waiting for
+agreement and flush after each restart. Thus every possible successor
+has just restarted. Units and sample sizes are the same as above.
+
+| Nodes | RTT ms | Main | Repair | Main with SELECT | Repair with SELECT |
+|---|---:|---:|---:|---:|---:|
+| 3D | 1 | 480/581 | 378/993 | 447/557 | 16/537 |
+| 3D | 20 | 475/740 | 431/1031 | 495/649 | 463/1024 |
+| 3D | 65 | 708/1855 | 737/1693 | 726/1732 | 816/1427 |
+| 3D | 120 | 978/2729 | 1457/3587 | 912/1981 | 1006/2926 |
+| 4D1W | 1 | 450/583 | 376/548 | 429/621 | 380/538 |
+| 4D1W | 20 | 473/1017 | 181/610 | 493/675 | 171/883 |
+| 4D1W | 65 | 721/1339 | 715/1340 | 700/1128 | 699/784 |
+| 4D1W | 120 | 938/1546 | 885/2068 | 888/1378 | 911/1895 |
+
+The 3D trial at 120 ms had both a higher median and a longer worst
+gap on the repair. All 40 stops there used ordinary release. These
+trials measure the gap a client saw, including random election timeouts.
+They do not establish that a stop always costs less than before.
+
+#### Continuous writes after the repair
+
+We repeated the 50-connection trial above on release builds with the
+same limits. The driver restarts the stopped node immediately. It can
+win again, unlike in the relay trial where the driver waits for a write
+on another node first. Each run verified every confirmed row.
+
+| Action 20 times | Leader changes | Confirmed writes | Longest write / read gaps (ms) | Uncertain writes / failed reads |
+|---|---:|---:|---:|---:|
+| SIGTERM on `66c401c0` | 19 | 15,832 | 1546 / 1492 | 757 / 20 |
+| SIGTERM on `17752da3` | 18 | 12,799 | 1007 / 1011 | 457 / 6 |
+| SIGTERM on `17752da3`, repeat | 17 | 13,055 | 1123 / 1128 | 509 / 5 |
+| `nadb hand-over` on `17752da3` | 20 | 8,576 | 30 / 41 | 0 / 0 |
+
+All three SIGTERM runs failed the test for 20 changes. Under load,
+stopping immediately gives up the chance to wait for pending writes
+that the original trial relied on. A stop logs only whether it sent an
+invitation. It cannot count that as a completed hand-over. In the two
+runs on the repair, 10 and 17 of the uncertain writes were in the final
+table. Do not blindly repeat a write after a lost reply. For a planned
+restart under load, run `nadb hand-over` first and check the new leader
+with `nadb status`.
+
 #### Overlapping crashes
 
 With `--hand-overs` in single-fault mode, seeds 1–500 on each of 2D1W,

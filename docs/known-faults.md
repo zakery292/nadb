@@ -36,6 +36,10 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
   loop. The cause is not known. A slow turn will say in the log which part of it took the time (roadmap P12).
 - **With more than three nodes, never let two be without their files at the same time.** Each waits to hear all the others first, so
   neither gets a copy. The others go on with every confirmed row, but with five nodes they stop at the next failure. We know no way out yet.
+- **Stopping the Peacekeeper under load can interrupt writes for over a second.** SIGTERM can invite a
+  successor without waiting for readers or probes. If a write is still pending it can fall back to an ordinary
+  election. Even through a surviving node the client may lose the answer to a write that did reach the table.
+  For planned stops use [`nadb hand-over`](16-read-lease.md#handing-over-the-lead) first and check `nadb status`.
 - **When two of three nodes crash within moments of each other, the last confirmed `default` writes can be lost.**
   The client can even hear success after both crashes. One node was already down. The second received the write in
   memory and sent a reply, then crashed before flushing it. The reply reached the Peacekeeper after the crash.
@@ -265,10 +269,6 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
-- **Stopping the Peacekeeper could interrupt writes for over a second.** With all voters upgraded it now tries to
-  [hand over](16-read-lease.md#handing-over-the-lead) during the ordinary stop. A running SELECT no longer adds
-  a wait to SIGTERM. Elections can still take seconds, particularly on slow links or after a restart.
-  Use a surviving node's MySQL port to keep the connection.
 - **The peer queue reserved space for SQL jobs it never carried.** Smaller slots save about 48 MiB per node on a 64-bit build.
   Peer writers also share the log buffer for small single-entry messages ([doc 02](02-write-path.md)).
 - **MySQL clients could not send a file with [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).** Both client and server must enable it. Start the node with `--local-infile` or use SET GLOBAL until restart. The file goes through one transaction. A failed import now reports the loss of an open transaction and waits for the end of the upload before answering. KILL QUERY cancels the import. Unfinished rows now count towards the memory shared by open transactions.
