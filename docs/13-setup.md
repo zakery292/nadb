@@ -43,6 +43,7 @@ with the console's address and a `mysql` command.
 three with the data. Two are not enough: when one is gone, the other cannot
 know whether it was cut off itself. Setup says so if the choice could be
 better, and does it all the same.
+Allow 256 MiB of RAM for a witness. Each full 64 MiB log file has about 8.4 MiB of offsets in memory, which the witness can reuse once it removes the file.
 
 **How it gets there.** With the system's `ssh`, and so with your keys, agent,
 `~/.ssh/config` and known hosts. It never takes a password: log in once yourself
