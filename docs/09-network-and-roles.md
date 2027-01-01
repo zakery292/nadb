@@ -81,8 +81,8 @@ state does not change the set of voters.
 ## 4. How reads get CPU time
 
 The server starts up to 16 regular read workers, two workers for short
-reads and two that can try waiting reads. A local MySQL connection in the
-0.1.6 tree can also try eligible reads on its own thread. It needs an
+reads and two that can try waiting reads. Since 0.1.6 a local
+MySQL connection can also try eligible reads on its own thread. It needs an
 available slot and an eligible view. The normal read proof still applies.
 
 A trial is limited to 1,024 rows, 4 MiB and 200 ms. Only statements safe

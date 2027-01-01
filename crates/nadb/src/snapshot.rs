@@ -17,6 +17,8 @@
 
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use nadb_core::{Index, Term};
@@ -167,6 +169,10 @@ pub fn swap(dir: &Path) -> io::Result<()> {
     if has != marked {
         return Err(io::Error::other(format!("store.incoming is marked as a copy at index {marked}, and has the rows up to {has}")));
     }
+    // (One that still goes has the name that is needed.)
+    for h in LEAVING.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        let _ = h.join();
+    }
     if live.exists() {
         // (With a store in place and a copy to follow it, nobody goes back to it.)
         if old.exists() {
@@ -177,6 +183,10 @@ pub fn swap(dir: &Path) -> io::Result<()> {
     disk::rename(&copy, &live)?;
     disk::sync_dir(dir)
 }
+
+/// The threads that remove a store.old. The next swap waits for them: with two at
+/// it one finds it gone, and a late one would take the next store.old.
+static LEAVING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
 /// The store in place was opened: the one before may go. `wait`: at a start.
 /// Else not on the caller's thread, a big one takes a while.
@@ -192,9 +202,10 @@ pub fn settled(dir: &Path, wait: bool) -> io::Result<()> {
     if wait {
         return disk::remove_dir_all(&old);
     }
-    let _ = nadb_store::threads::detached(std::thread::Builder::new().name("remove-old".into()), move || {
+    let gone = std::thread::Builder::new().name("remove-old".into()).spawn(move || {
         let _ = disk::remove_dir_all(&old);
     });
+    LEAVING.lock().unwrap_or_else(|e| e.into_inner()).extend(gone);
     Ok(())
 }
 

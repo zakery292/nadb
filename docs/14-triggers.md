@@ -1,6 +1,6 @@
 # 14. Triggers
 
-Status: built, comes with 0.1.6. **0.1.5 has no triggers**: it knows the right `TRIGGER` and refuses `CREATE TRIGGER`.
+Status: built, new in 0.1.6. **0.1.5 has no triggers**: it knows the right `TRIGGER` and refuses `CREATE TRIGGER`.
 
 What is said of MySQL here was tried on 9.7.4 on 31 December 2026, unless it says "not tried".
 

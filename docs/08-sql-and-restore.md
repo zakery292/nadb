@@ -2,7 +2,7 @@
 
 ## 1. Which interface to use
 
-This describes the 0.1.6 development tree. For a MySQL client, use the
+This describes 0.1.6. For a MySQL client, use the
 [MySQL port](10-mysql-protocol.md). It greets clients as `9.7.4-nadb`.
 Check the [known differences](known-faults.md) before moving an application.
 

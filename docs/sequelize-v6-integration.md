@@ -11,17 +11,17 @@ python3 scripts/sequelize-suite.py
 
 ## Result
 
-`main` of 1 January 2027 (commit `7f9d0ae`, after 0.1.5, with triggers, procedures and full-text search):
+0.1.6, as of 1 January 2027, with triggers, procedures and full-text search:
 
 | Outcome | Tests |
 |---|---:|
-| Passed on both | **1,792** |
-| Failed only on nadb | 5 |
+| Passed on both | **1,793** |
+| Failed only on nadb | 4 |
 | Passed on MySQL, not reached on nadb because the step before them failed | 15 |
 | Failed on both, or only on MySQL | 0 |
 | Switched off by Sequelize itself (deadlock tests) | 3 |
 
-So nadb passes 1,792 of the 1,812 that MySQL passes. With 0.1.4 it was 1,791: the test with a stored procedure failed there. With 0.1.3 it was 1,743, mostly because table names with a dot in them were not
+So nadb passes 1,793 of the 1,812 that MySQL passes. With 0.1.4 it was 1,791: the test with a stored procedure and the one with two full-text indexes failed there. With 0.1.3 it was 1,743, mostly because table names with a dot in them were not
 found ([fixed in 0.1.4](known-faults.md#fixed-in-014)).
 
 ## What fails, and why
@@ -29,7 +29,6 @@ found ([fixed in 0.1.4](known-faults.md#fixed-in-014)).
 | Statement | MySQL 9.7.4 | nadb | Tests |
 |---|---|---|---:|
 | `CREATE TABLE` with `GEOMETRY`, `POINT` and the like | Makes the table | Refuses it (1235): there are no spatial types, and none are planned until somebody asks for them | 2, and the 15 not reached |
-| A model with a `FULLTEXT` index among others | Takes it | The test still fails. nadb has one form of [full-text index](19-fulltext.md): one `TEXT` column | 1 |
 | A descending index on a MyISAM table | Refuses it | Takes it: `ENGINE` is ignored | 1 |
 | `UPDATE` of a row that an open `SERIALIZABLE` transaction has read | Waits for that transaction | Runs at once. The reading transaction is checked at its `COMMIT` and gets 1213 if what it read has changed and it wrote something | 1 |
 
@@ -47,7 +46,8 @@ The failures we know are listed with their reasons in [`sequelize-known-failures
 | 2 | Not complete: tests did not run and the list does not say why |
 | 3 | The setup failed |
 
-On 1 January 2027 it ended with 1: the test with the procedure passes and was still on the list, and the one with the full-text index fails with another error than before.
+In the night to 1 January 2027 it ended with 1: the test with the procedure passed and was still on the list, and the one with two full-text indexes on `VARCHAR` columns was refused, where 0.1.5 had
+made ordinary indexes of them. Both pass now and are off the list.
 
 ## Review follow-up: foreign keys and older catalogs
 

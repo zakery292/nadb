@@ -56,8 +56,7 @@ fn a_taken_frame_wakes_the_producer() {
     let (reply, answers) = crate::answer::channel();
     let c = control.clone();
     let made = std::thread::spawn(move || {
-        let loose = Default::default();
-        let mut out = Output::new(reply, c, 1, &loose);
+        let mut out = Output::new(reply, c, 1);
         out.fields(&ResultSet::default()).unwrap();
         // As long as nobody takes a frame, the slot stays full.
         let mut waits = Vec::new();
@@ -88,13 +87,12 @@ fn local_page_waits_for_completion_and_still_needs_a_live_proof() {
         flags: vec![0],
         ..Default::default()
     };
-    let loose = Default::default();
     for rows in [0, 1, 50] {
         let pins = store.view(0).ok().unwrap().pins();
         let control = Arc::new(Control { gate: Default::default(), term: 1, timeout: 0, tx: None, due: None, pins, stop: Default::default(), disk: AtomicBool::new(false) });
         control.gate.publish(1, u64::MAX);
         let (reply, answers) = crate::answer::local_channel();
-        let mut out = Output::new(reply, control.clone(), 1, &loose);
+        let mut out = Output::new(reply, control.clone(), 1);
         out.page_fields(&meta).unwrap();
         for _ in 0..rows {
             out.row(vec![Value::Bytes(vec![42; 384])]).unwrap();
@@ -127,8 +125,7 @@ fn local_page_overflow_keeps_every_row_in_order() {
     let control = Arc::new(Control { gate: Default::default(), term: 1, timeout: 0, tx: None, due: None, pins, stop: Default::default(), disk: AtomicBool::new(false) });
     let (reply, answers) = crate::answer::local_channel();
     let made = std::thread::spawn(move || {
-        let loose = Default::default();
-        let mut out = Output::new(reply, control, 1, &loose);
+        let mut out = Output::new(reply, control, 1);
         let meta = ResultSet { columns: vec![nadb_sql::query::Column::computed("v".into())], flags: vec![0], ..Default::default() };
         out.page_fields(&meta).unwrap();
         out.row(vec![Value::Bytes(vec![1])]).unwrap();

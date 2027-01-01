@@ -1062,7 +1062,7 @@ fn full_group_by(sel: &Select, cat: &Catalog, s: &Session) -> Result<(), String>
                 DERIVED_FLAGS.with(|d| d.borrow().get(&src.short).is_some_and(|f| f.iter().any(|(n, fl)| fl & (2 | 4) != 0 && src.def.column(n).is_some_and(|c| fixed.contains(&(si, c))))))
             } else {
                 (!src.def.hidden_key() && !src.def.pk.is_empty() && all(src.def.pk.iter().map(|p| p.col).collect()))
-                    || src.def.indexes.iter().any(|ix| ix.unique && !ix.parts.is_empty() && ix.parts.iter().all(|p| p.prefix.is_none() && src.def.columns.get(p.col).is_some_and(|c| !c.nullable || sure.contains(&(si, p.col)))) && all(ix.parts.iter().map(|p| p.col).collect()))
+                    || src.def.indexes.iter().any(|ix| (ix.unique || ix.twice) && !ix.parts.is_empty() && ix.parts.iter().all(|p| p.prefix.is_none() && src.def.columns.get(p.col).is_some_and(|c| !c.nullable || sure.contains(&(si, p.col)))) && all(ix.parts.iter().map(|p| p.col).collect()))
             };
             if keyed {
                 for c in 0..src.def.columns.len() {
@@ -4755,7 +4755,7 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
             Some(i) => (prefix(t.id, t.indexes[i].id), t.indexes[i].parts.clone()),
         };
         // Other index entries end with the primary key.
-        if which.is_some_and(|i| !t.indexes[i].unique) {
+        if which.is_some_and(|i| t.indexes[i].then_by_pk()) {
             parts.extend(t.pk.iter().cloned());
         }
         let mut fixed: Vec<usize> = Vec::new();
@@ -5793,9 +5793,10 @@ fn scan_bound(t: &TableDef, plan: Option<&Plan>, found: Option<&anyof::Found>, o
                     hi = hi.min(b.clone());
                 } else if plan.is_some_and(|old| old.score.0 != 0) || !finds_few(t, &p, rd) {
                     // Keep a selective lookup and avoid probing wide ranges.
-                } else if let (Some(i), None) = (index, p.index) {
+                } else if let (Some(i), None) = (index.filter(|&i| !t.indexes[i].twice), p.index) {
                     // An earlier condition chose an index. A short run of
-                    // primary rows can be put in that same index order.
+                    // primary rows can be put in that same index order. (Not if
+                    // an entry is not what its row alone says: `twice`.)
                     let (rows, more) = rd.scan_page(a, b, PAGE, false);
                     if !more {
                         let mut page = Vec::new();
@@ -6199,7 +6200,7 @@ fn distinct_as_groups(sel: &Select, sources: &Sources) -> Option<Select> {
     one.sort_unstable();
     one.dedup();
     let starts = |parts: &[Part]| parts.len() > one.len() && one.iter().all(|c| parts[..one.len()].iter().any(|p| p.col == *c && heads_key(t, p)));
-    if !starts(&t.pk) && !t.seen().any(|(_, ix)| starts(&ix.parts) || !ix.unique && ix.parts.len() == one.len() && starts(&[&ix.parts[..], &t.pk[..1]].concat())) {
+    if !starts(&t.pk) && !t.seen().any(|(_, ix)| starts(&ix.parts) || ix.then_by_pk() && ix.parts.len() == one.len() && starts(&[&ix.parts[..], &t.pk[..1]].concat())) {
         return None;
     }
     let group_by = one.iter().map(|&c| Expr::Col(Some(src.binding.clone()), t.columns[c].name.clone())).collect();
@@ -7587,6 +7588,36 @@ pub fn select_limited(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     }
 }
 
+/// What its columns are called, without looking at a table. None: that
+/// depends on one (`*`).
+pub fn titles(sel: &Select) -> Option<Vec<String>> {
+    sel.items.iter().map(|i| matches!(i, SelItem::Expr(..)).then(|| crate::views::title(i))).collect()
+}
+
+/// The columns of a statement's answer, as the tables are now: a run that
+/// finds no row, waits for nothing and changes nothing. `cat` has the
+/// connection's temporary tables. Rights and policies are not looked at.
+pub fn shape(st: &Stmt, cat: &Catalog, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    ctx.more.shape = true;
+    match st {
+        // (Without a table its one row says of what kind a computed value is.)
+        Stmt::Select(sel) if sel.from.is_some() && sel.union.is_empty() && sel.limit != Some(0) => select(&Select { limit: Some(0), ..sel.clone() }, cat, &Nothing, ctx, s),
+        Stmt::Select(sel) => select(sel, cat, &Nothing, ctx, s),
+        Stmt::Show(sh) => show_with_context(sh, cat, &Nothing, s, ctx),
+        _ => Err("it answers no rows".into()),
+    }
+}
+
+struct Nothing;
+impl Reader for Nothing {
+    fn get(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        Vec::new()
+    }
+}
+
 pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     select_to(sel, cat, rd, ctx, s, None)
 }
@@ -8206,6 +8237,9 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         ctx.modes = saved;
         drop(alone);
         let mut rs = rs?;
+        if ctx.more.shape {
+            rs.rows.truncate(1);
+        }
         if names.as_ref().is_some_and(|n| n.len() != rs.columns.len()) {
             return Err("In definition of view, derived table or common table expression, SELECT list and column names list have different column counts".into());
         }
@@ -8388,7 +8422,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
     }
     let mut last = 0;
     let mut round = 0;
-    while last < rows.len() {
+    while last < rows.len() && !(ctx.more.shape && round > 0) {
         round += 1;
         if round > s.rare.depth.unwrap_or(1000) {
             return Err(format!("Recursive query aborted after {} iterations. Try increasing @@cte_max_recursion_depth to a larger value.", round));
@@ -8704,7 +8738,7 @@ fn select_top_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     };
     let names_info = sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).any(|t| crate::infoschema::is_info_schema(t.db.as_deref().unwrap_or(&s.database)));
     if names_info {
-        let is = crate::infoschema::build(cat, rd, s.access.as_deref());
+        let is = if ctx.more.shape { crate::infoschema::empty(cat, rd) } else { crate::infoschema::build(cat, rd, s.access.as_deref()) };
         return select_from(sel, &is.cat, &is, ctx, s);
     }
     select_from_to(sel, cat, rd, ctx, s, sink)
@@ -9059,7 +9093,6 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             let prefix = usual.as_ref().and_then(|p| p.index)
                 .is_some_and(|i| src.def.indexes[i].parts.iter().any(|p| p.prefix.is_some()));
             ordered = ordered_plan(&src.def, &by_col, &order, filter.len().min(1) * given, w, usual.as_ref(), rd, &src.hints[1])
-                .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
                 .or_else(|| sink.as_ref().filter(|_| !prefix && !usual.as_ref().is_some_and(|p| finds_few(&src.def, p, rd))).and_then(|_| ordered_plan(&src.def, &by_col, &order, given.max(1), w, None, rd, &src.hints[1])))
                 .map(|(p, back)| (p, back, w));
             // (With what the arms of an OR bound together, if that is better.)
@@ -9068,7 +9101,6 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                 hull.into_iter().for_each(|(c, x)| by_col.entry(c).or_default().push(x));
                 let usual = chosen(src, &by_col, rd);
                 ordered = ordered_plan(&src.def, &by_col, &order, usize::MAX, w, usual.as_ref(), rd, &src.hints[1])
-                    .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
                     .filter(|(p, _)| p.score.1 && (p.score.0 > 0 || w <= PAGE as u64) && ordered.as_ref().is_none_or(|(o, ..)| p.score > o.score))
                     .map(|(p, back)| (p, back, w))
                     .or(ordered);
@@ -13954,6 +13986,24 @@ mod tests {
     /// Conditions tested on the stored row against `eval` of the same
     /// condition (`(c) IS TRUE` is not simple, so it is evaluated), for
     /// every kind of column and value, NULLs and collations included.
+    #[test]
+    fn the_shape_of_a_query_waits_for_nothing_and_ends_at_once() {
+        let of = |q: &str| {
+            let mut ctx = Ctx::new(0, 1);
+            shape(&crate::parse_script(q).unwrap().remove(0).stmt, &Catalog::default(), &mut ctx, &Session::default())
+        };
+        // (SLEEP and BENCHMARK are refused where nothing may wait.)
+        for (q, n) in [("SELECT SLEEP(1000), BENCHMARK(1e15, MD5('a'))", 2), ("WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i + 1 FROM n) SELECT i, i + 1, 'a' FROM n", 3), ("SELECT COUNT(*) FROM (SELECT 1 a UNION SELECT 2) x JOIN (SELECT 1 b UNION SELECT 2) y", 1)] {
+            let r = of(q).unwrap_or_else(|e| panic!("{}: {}", q, e));
+            assert_eq!(r.columns.len(), n, "{}", q);
+        }
+        assert!(of("SELECT nope").unwrap_err().contains("nope"));
+        let Stmt::Select(sel) = crate::parse_script("SELECT a, b AS c, 1 + 2 FROM t").unwrap().remove(0).stmt else { panic!() };
+        assert_eq!(titles(&sel).unwrap(), ["a", "c", "1 + 2"]);
+        let Stmt::Select(sel) = crate::parse_script("SELECT a, t.* FROM t").unwrap().remove(0).stmt else { panic!() };
+        assert_eq!(titles(&sel), None);
+    }
+
     #[test]
     fn tests_on_stored_rows_decide_as_eval_does() {
         let db = Mem::default();

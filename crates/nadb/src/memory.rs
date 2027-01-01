@@ -232,11 +232,13 @@ mod tests {
     fn the_allocator_gives_freed_pages_back() {
         // Small blocks on another thread's arena, every hundredth kept, so
         // that nothing at the top of the arena can be returned by itself.
-        let kept = std::thread::spawn(|| {
+        // (Looked at while all are there: the allocator gives back by itself
+        // too, after a second, which a busy machine can take to free them.)
+        let (kept, before) = std::thread::spawn(|| {
             let all: Vec<Vec<u8>> = (0..120_000).map(|_| vec![1u8; 2000]).collect();
-            all.into_iter().enumerate().filter(|(i, _)| i % 100 == 0).map(|(_, v)| v).collect::<Vec<_>>()
+            let before = crate::sysinfo::resident().unwrap();
+            (all.into_iter().enumerate().filter(|(i, _)| i % 100 == 0).map(|(_, v)| v).collect::<Vec<_>>(), before)
         }).join().unwrap();
-        let before = crate::sysinfo::resident().unwrap();
         hand_back();
         let after = crate::sysinfo::resident().unwrap();
         assert!(before > after + 100 * MIB, "{} MiB, then {}", before / MIB, after / MIB);

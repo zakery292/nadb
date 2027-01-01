@@ -7,11 +7,10 @@
 [![Same answers as MySQL on random statements](https://raw.githubusercontent.com/zakery292/nadb/results/same-answers.svg)](docs/10-mysql-protocol.md#measured-compatibility)
 
 A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
-speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.5, experimental.
+speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.6, experimental.
 
-**0.1.5 is the version you can download** ([releases](https://github.com/zakery292/nadb/releases)). This page and the documents beside it describe the source
-code here, which is on its way to **0.1.6**. What 0.1.5 does not have yet is marked "0.1.6". The documents of 0.1.5 are at the
-[tag v0.1.5](https://github.com/zakery292/nadb/tree/v0.1.5).
+**0.1.6 is the version you can download** ([releases](https://github.com/zakery292/nadb/releases)). This page and the documents beside it describe it. What came with it
+is marked "0.1.6". The documents of 0.1.5 are at the [tag v0.1.5](https://github.com/zakery292/nadb/tree/v0.1.5).
 
 [![Public SQL suite: the result of the last nightly run](https://raw.githubusercontent.com/zakery292/nadb/results/public-suite.svg)](https://github.com/zakery292/nadb/actions/workflows/check.yml)
 
@@ -46,19 +45,19 @@ gives a score for each version of MySQL.
 
 ## 3. What can it do?
 
-| In 0.1.5, to download now | Comes with 0.1.6, not in 0.1.5 | In neither |
+| In 0.1.5 and 0.1.6 | New in 0.1.6 | Not there |
 |---|---|---|
 | Transactions, savepoints, row locks, `GET_LOCK` | [Triggers](docs/14-triggers.md) | Stored functions, events |
 | Joins, subqueries, `WITH RECURSIVE`, window functions | [Stored procedures](docs/20-procedures.md), with `CALL` | Partitions |
 | JSON columns and functions | `LOAD DATA LOCAL INFILE`, [off until you switch it on](docs/10-mysql-protocol.md#load-data-local-infile) | `LOAD DATA` of a file on the server, `LOAD XML` |
-| Foreign keys, `CHECK`, generated columns, views, temporary tables | [Full-text search](docs/19-fulltext.md), a first form: one `TEXT` column, `IN BOOLEAN MODE`, words without operators | The other modes of full-text search, its scores |
+| Foreign keys, `CHECK`, generated columns, views, temporary tables | [Full-text search](docs/19-fulltext.md), a first form: one `TEXT` or `VARCHAR` column for each index, `IN BOOLEAN MODE`, words without operators | The other modes of full-text search, its scores |
 | `ALTER TABLE`, prepared statements, `EXPLAIN` | [Databases without tables](docs/10-mysql-protocol.md#databases), and their default character set | Spatial types, `JSON_TABLE` |
 | Accounts and rights, TLS, backup and restore | The server says it is `9.7.4-nadb` (0.1.5 names an older MySQL) | `XA` |
 | [Web console](ui/README.md) | In the console: versions of the nodes, a button that looks for updates, SQL that only reads, [backups](docs/11-backup.md#console-backups), [codes at the login](docs/console-security.md) | Feeding a MySQL replica (binary log) |
 | Another machine takes over when one dies | [`nadb hand-over`](docs/16-read-lease.md#handing-over-the-lead): the lead goes to another machine before a planned stop | One table spread over many machines; adding a machine while the cluster runs |
 
 What is missing is refused with an error, mostly one that says what to do instead. Some things are taken and do less than in MySQL: `LOCK TABLES` locks nothing,
-an `ENGINE` is ignored, and **in 0.1.5 `ALTER TABLE ... ADD FULLTEXT INDEX` makes an ordinary index** (a search with `MATCH` is refused there). Details:
+an `ENGINE` is ignored, and in 0.1.5 `ALTER TABLE ... ADD FULLTEXT INDEX` made an ordinary index (a search with `MATCH` is refused there). Details:
 [doc 10](docs/10-mysql-protocol.md).
 
 Triggers, procedures, full-text indexes and database defaults can be made once **every** machine with data runs 0.1.6. Before you put a machine back to 0.1.5, drop
@@ -75,7 +74,7 @@ this is not a review by the Jepsen company.**
 | 0.1.2 | [30 December 2026](https://github.com/zakery292/nadb/actions/runs/52843112243) | 56 | 569,683 | **0** | **0** |
 | 0.1.3 | [31 December 2026](https://github.com/zakery292/nadb/actions/runs/52897607679) | 56 | 603,517 | **0** | **0** |
 | 0.1.4 | [31 December 2026](https://github.com/zakery292/nadb/actions/runs/53022697809) | 56 | 620,895 | **0** | **0** |
-| 0.1.5 | [1 January 2027](https://github.com/zakery292/nadb/actions/runs/53136131270) | not finished when this was written | | | |
+| 0.1.5 | [1 January 2027](https://github.com/zakery292/nadb/actions/runs/53136131270) | 56 | 603,758 | **0** | **0** |
 
 - At the isolation level `REPEATABLE READ` six runs of each version failed Jepsen's check. At that level two overlapping transactions can each act on what the other
   is changing. A program that needs protection from this uses `SERIALIZABLE` or `SELECT ... FOR UPDATE`.
@@ -182,7 +181,7 @@ Please do. A fault that you can show helps more than praise.
 
 ## Install
 
-One file, no dependencies: server, commands and web console. Download `nadb-0.1.5-linux-x86_64` (or `-aarch64`) and `SHA256SUMS`
+One file, no dependencies: server, commands and web console. Download `nadb-0.1.6-linux-x86_64` (or `-aarch64`) and `SHA256SUMS`
 from the [releases page](https://github.com/zakery292/nadb/releases), then in that folder:
 
 ```bash

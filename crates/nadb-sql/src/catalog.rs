@@ -218,9 +218,29 @@ pub struct IdxDef {
     /// Kept up to date, but no query reads by it.
     pub invisible: bool,
     pub comment: Option<String>,
+    /// For one statement of a transaction: a unique key read as one that is
+    /// not, as some value of it is two rows' (`read_twice`).
+    pub twice: bool,
 }
 
-// shape() hashes Debug. Keep the exact representation of older BTREEs.
+impl IdxDef {
+    /// A transaction that reads an earlier moment can see one value of a
+    /// unique key in two rows (P245). Then there is the one entry without a
+    /// primary key, and another with the older row's: both are found by the
+    /// value, but not in the order of their primary keys.
+    pub fn read_twice(&mut self) {
+        self.twice |= self.unique;
+        self.unique = false;
+    }
+    /// Are the entries of equal values in the order of the primary key? (Asked
+    /// of the definition, which every copy of a table carries with it: a
+    /// stand-in under row policies has another number than its table.)
+    pub(crate) fn then_by_pk(&self) -> bool {
+        !self.unique && !self.twice
+    }
+}
+
+// shape() hashes Debug (`twice` is never in a stored catalog). Keep the exact representation of older BTREEs.
 impl std::fmt::Debug for IdxDef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut d = f.debug_struct("IdxDef");
@@ -415,11 +435,11 @@ impl TableDef {
                     let parts = parts(ix)?;
                     if fulltext {
                         let ok = matches!(&parts[..], [p] if p.prefix.is_none() && !p.desc
-                            && ct.columns.get(p.col).is_some_and(|c| c.ty.base == ast::Base::Text && c.generated.is_none()
+                            && ct.columns.get(p.col).is_some_and(|c| matches!(c.ty.base, ast::Base::Text | ast::Base::Varchar) && c.generated.is_none()
                                 && c.collate.clone().or_else(|| c.charset.as_deref().map(default_collation)).as_ref()
                                     .unwrap_or(&table_coll).eq_ignore_ascii_case("utf8mb4_0900_ai_ci")));
-                        if !ok || ix.using.is_some() || ix.invisible || ct.temporary || indexes.iter().any(|x: &IdxDef| x.fulltext) {
-                            return Err("This FULLTEXT definition is not supported yet. Use one TEXT column with utf8mb4_0900_ai_ci".into());
+                        if !ok || ix.using.is_some() || ix.invisible || ct.temporary {
+                            return Err("This FULLTEXT definition is not supported yet. Use one TEXT or VARCHAR column with utf8mb4_0900_ai_ci".into());
                         }
                     }
                     let id = indexes.len() as u16 + 1;
@@ -435,7 +455,7 @@ impl TableDef {
                         }
                         n
                     });
-                    indexes.push(IdxDef { id, name, fulltext, unique: ix.kind == IndexKind::Unique, parts, invisible: ix.invisible, comment: ix.comment.clone() });
+                    indexes.push(IdxDef { id, name, fulltext, unique: ix.kind == IndexKind::Unique, parts, invisible: ix.invisible, comment: ix.comment.clone(), twice: false });
                 }
                 IndexKind::Spatial => return Err("SPATIAL indexes are not supported".into()),
             }
@@ -450,7 +470,7 @@ impl TableDef {
             }
             if c.inline_unique {
                 let id = indexes.len() as u16 + 1;
-                indexes.push(IdxDef { id, name: c.name.clone(), fulltext: false, unique: true, parts: vec![Part { col: i, prefix: None, desc: false }], invisible: false, comment: None });
+                indexes.push(IdxDef { id, name: c.name.clone(), fulltext: false, unique: true, parts: vec![Part { col: i, prefix: None, desc: false }], invisible: false, comment: None, twice: false });
             }
         }
         // A table without a primary key: its rows are keyed by a hidden

@@ -1,10 +1,11 @@
 # Roadmap
 
-**The newest release is 0.1.5.** This page covers the 0.1.6 development
-tree on 1 January 2027. [Status](STATUS.md) gives measured results.
+**The newest release is 0.1.6.** This page covers the source of it, of
+1 January 2027. [Status](STATUS.md) gives measured results.
 [Known faults](known-faults.md) lists limitations and workarounds.
 
 A **Done** row names the release that first included that part.
+**In 0.1.6, more to do** means a part is released and the rest is open.
 **In work** includes changes under test for an unreleased version.
 **Open** means there is work left with no completed implementation in
 this tree. Update the affected row when changing the feature.
@@ -26,29 +27,28 @@ These priorities do not set a release date. Changing membership while a
 cluster runs and serving ordinary SQL reads locally on followers remain
 open. See R3 and R9 below.
 
-### 0.1.6 in development
+### New in 0.1.6
 
-| Id | State | Scope in this tree |
+| Id | State | What is in it |
 |---|---|---|
-| B8 | In work | The [console](console-security.md) shows versions and upgrade progress, runs SQL, supports authenticator codes and makes [backups](11-backup.md#console-backups) in a folder of the node. |
-| M3.5 | In work | [Database names and defaults](10-mysql-protocol.md#databases) survive without tables. Check database selection at login and on `USE`. |
-| M3.6 | In work | TREE and JSON plans, session plan format and [EXPLAIN](10-mysql-protocol.md#explain) on the MySQL port. |
-| M5.4 | In work | [Triggers](14-triggers.md) and [stored procedures](20-procedures.md), including dump restore. |
-| M5.5 | In work | [Boolean full-text search](19-fulltext.md) on one TEXT column. |
-| M5.5 | In work | [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) from the client in one transaction. |
-| M5.8 | In work | Engine, plugin and privilege information, redacted account definitions and `CHECKSUM TABLE`. |
-| M5.10 | In work | `COMPRESS`, `UNCOMPRESS` and `VALIDATE_PASSWORD_STRENGTH`. See [compatibility limits](10-mysql-protocol.md#compression-and-password-validation). |
-| M5.10 | In work | MySQL greeting and version queries report `9.7.4-nadb`. Follow version guards in SQL comments. |
-| A5 | In work | Require a fresh code for sensitive console changes. |
-| R4 | In work | [Prepare the catalog off the main loop](02-write-path.md#the-first-sql-statement-after-an-election) for an election. |
-| H3 | In work | [Hand over leadership](16-read-lease.md#handing-over-the-lead) on request. Try a quick transfer at an orderly stop. |
-| P2.1 | In work | [Skip stretches of deleted keys](07-storage-engine.md#stretches-without-a-live-row) during range reads. |
-| P3 | In work | Share a single log payload with peer writers and send an append and its adjacent flush to the disk thread together. |
-| P11 | In work | [Covering ranges](08-sql-and-restore.md#planner) for projections and aggregates on one table, including overlapping ranges and primary key columns. |
-| P11 | In work | Key ranges for an OR on one column after equality, `IS NULL` lookups and ordered writes that stop at a limit. |
-| P12 | In work | [Share merge memory](07-storage-engine.md#memory-for-a-merge), [pace catch-up](07-storage-engine.md#keeping-the-log-after-a-snapshot) and allow [return heartbeats](16-read-lease.md#heartbeats-during-a-large-transfer) during long transfers. |
-| P14 | In work | Eligible short reads run on the [leader's MySQL connection thread](10-mysql-protocol.md#who-runs-a-select). |
-| P15 | In work | Use jemalloc on GNU/Linux builds without allocation tracing. |
+| B8 | In 0.1.6, more to do | The [console](console-security.md) shows versions and upgrade progress, runs SQL, supports authenticator codes and makes [backups](11-backup.md#console-backups) in a folder of the node. |
+| M3.5 | In 0.1.6, more to do | [Database names and defaults](10-mysql-protocol.md#databases) survive without tables. Check database selection at login and on `USE`. |
+| M3.6 | In 0.1.6, more to do | TREE and JSON plans, session plan format and [EXPLAIN](10-mysql-protocol.md#explain) on the MySQL port. |
+| M5.4 | In 0.1.6, more to do | [Triggers](14-triggers.md) and [stored procedures](20-procedures.md), including dump restore. |
+| M5.5 | In 0.1.6, more to do | [Boolean full-text search](19-fulltext.md) on one TEXT or VARCHAR column for each index. |
+| M5.5 | In 0.1.6, more to do | [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) from the client in one transaction. |
+| M5.8 | In 0.1.6, more to do | Engine, plugin and privilege information, redacted account definitions and `CHECKSUM TABLE`. |
+| M5.10 | In 0.1.6, more to do | `COMPRESS`, `UNCOMPRESS` and `VALIDATE_PASSWORD_STRENGTH`. See [compatibility limits](10-mysql-protocol.md#compression-and-password-validation). |
+| M5.10 | In 0.1.6, more to do | MySQL greeting and version queries report `9.7.4-nadb`. Follow version guards in SQL comments. |
+| A5 | In 0.1.6, more to do | Require a fresh code for sensitive console changes. |
+| R4 | In 0.1.6, more to do | [Prepare the catalog off the main loop](02-write-path.md#the-first-sql-statement-after-an-election) for an election. |
+| H3 | In 0.1.6, more to do | [Hand over leadership](16-read-lease.md#handing-over-the-lead) on request. Try a quick transfer at an orderly stop. |
+| P2.1 | In 0.1.6, more to do | [Skip stretches of deleted keys](07-storage-engine.md#stretches-without-a-live-row) during range reads. |
+| P3 | In 0.1.6, more to do | Share a single log payload with peer writers and send an append and its adjacent flush to the disk thread together. |
+| P11 | In 0.1.6, more to do | Key ranges for an OR on one column after equality, `IS NULL` lookups and ordered writes that stop at a limit. |
+| P12 | In 0.1.6, more to do | [Share merge memory](07-storage-engine.md#memory-for-a-merge), [pace catch-up](07-storage-engine.md#keeping-the-log-after-a-snapshot) and allow [return heartbeats](16-read-lease.md#heartbeats-during-a-large-transfer) during long transfers. |
+| P14 | In 0.1.6, more to do | Eligible short reads run on the [leader's MySQL connection thread](10-mysql-protocol.md#who-runs-a-select). |
+| P15 | In 0.1.6, more to do | Use jemalloc on GNU/Linux builds without allocation tracing. |
 
 ## Built
 
@@ -209,7 +209,8 @@ See [access control](06-access-control.md) and [network roles](09-network-and-ro
 | P10 | Open | Allow writes throughout a table rewrite. Today a copying ALTER holds back writes to that table. |
 | P11 | Done in 0.1.2 | Read the arms of an OR using different keys. |
 | P11 | Done in 0.1.5 | Use keys for null-safe equality and compare keys serving the same ordering. |
-| P12 | Open | Reduce long main loop turns during table copies and large inserts. |
+| P11 | In work | [Covering ranges](08-sql-and-restore.md#planner) for projections and aggregates on one table, including overlapping ranges and primary key columns. |
+| P12 | In work | Reduce long main loop turns during table copies and large inserts. An `UPDATE` or `DELETE` of very many rows [no longer does its work there](02-write-path.md#a-statement-that-changes-very-many-rows). |
 | P13 | Open | Resolve more uncertain restore replies where the stored rows already match. |
 | P14 | Open | Extend the short read path to transactions and forwarded reads. |
 | P15 | Open | Verify allocator behaviour on ARM and under tight address-space limits. |

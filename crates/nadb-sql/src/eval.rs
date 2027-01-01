@@ -1410,6 +1410,9 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
         }
         Expr::Func(name, args) if name == "benchmark" => {
             let [n, e] = &args[..] else { return Err("BENCHMARK needs two arguments".into()) };
+            if ctx.more.shape {
+                return Ok(Value::Int(0));
+            }
             let Some(pause) = ctx.more.pause.clone() else { return Err(crate::funcs::NOT_HERE.replace("{}", "BENCHMARK()")) };
             let n = ev(n, ctx)?;
             if n.is_null() || crate::funcs::bits(&n).is_some_and(|b| !matches!(n, Value::UInt(_)) && (b as i64) < 0) {

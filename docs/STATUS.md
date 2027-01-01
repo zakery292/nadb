@@ -1,7 +1,7 @@
 # Where we are
 
-**0.1.5 was published on 1 January 2027.** Its tag is `v0.1.5`.
-**0.1.6 is in development.** See the [roadmap](ROADMAP.md#next) for
+**0.1.6 is the newest release.** Its tag is `v0.1.6`. 0.1.5 was
+published on 1 January 2027. See the [roadmap](ROADMAP.md#next) for
 work still open and the [testing charter](00-testing-charter.md) for
 what decides a pass. The SQL reference is MySQL 9.7.4.
 
@@ -31,9 +31,9 @@ first three runs used three times as much data as the cache held.
 These are reads from table files. The operating system may already have
 the bytes in memory.
 
-## 0.1.6 in development
+## 0.1.6
 
-This tree includes [triggers](14-triggers.md), [procedures](20-procedures.md),
+It adds [triggers](14-triggers.md), [procedures](20-procedures.md),
 [Boolean full-text search](19-fulltext.md), [empty databases](10-mysql-protocol.md#databases)
 and [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).
 The MySQL greeting and version queries report `9.7.4-nadb`. The console
