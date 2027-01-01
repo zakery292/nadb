@@ -13930,8 +13930,8 @@ mod tests {
             assert_eq!(r.columns.len(), n, "{}", q);
         }
         assert!(of("SELECT nope").unwrap_err().contains("nope"));
-        let Stmt::Select(sel) = crate::parse_script("SELECT a, b AS c, 1 + ? FROM t").unwrap().remove(0).stmt else { panic!() };
-        assert_eq!(titles(&sel).unwrap()[..2], ["a", "c"]);
+        let Stmt::Select(sel) = crate::parse_script("SELECT a, b AS c, 1 + 2 FROM t").unwrap().remove(0).stmt else { panic!() };
+        assert_eq!(titles(&sel).unwrap(), ["a", "c", "1 + 2"]);
         let Stmt::Select(sel) = crate::parse_script("SELECT a, t.* FROM t").unwrap().remove(0).stmt else { panic!() };
         assert_eq!(titles(&sel), None);
     }

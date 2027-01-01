@@ -84,7 +84,7 @@ Jepsen's tests are run by us; this is not a review by the Jepsen company. The re
 ## Open: SQL and restore
 
 - **Java: MySQL Connector/J 9.5 with `useServerPrepStmts=true` sees no rows,** without an error: every prepared SELECT looks empty. It expects the end of the
-  columns as servers with `CLIENT_DEPRECATE_EOF` send it, which nadb does not have yet. The versions 8.0.33 and 8.4.0 read the rows, and so does 9.5 with its
+  columns as servers with `CLIENT_DEPRECATE_EOF` send it, which nadb does not have yet. Connector/J 8 reads the rows, and so does 9.5 with its
   default (`useServerPrepStmts=false`). 0.1.5 and earlier have it too. Found 1 January 2027.
 - `/*!80000 a /*!80000 b */ */`, one executable comment within another, runs. MySQL refuses it (1064).
 - MySQL 9.7.4 rejects nested executable comments (1064) when mysqldump wraps a trigger containing `/*!90704 … */` in `/*!50003 … */`. For MySQL, dump with `--skip-triggers` and run the triggers’ SHOW CREATE statements separately after loading the rows.

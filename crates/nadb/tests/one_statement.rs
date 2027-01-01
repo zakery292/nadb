@@ -67,6 +67,8 @@ impl Client {
         let p = self.packet();
         assert_eq!((p[0], p[7]), (0, 1), "{sql}: {}", String::from_utf8_lossy(&p));
         while self.packet()[0] != 0xfe {}
+        // (And its columns, if it has any.)
+        while p[5] > 0 && self.packet()[0] != 0xfe {}
         self.send(0, &[&[0x17][..], &p[1..5], &[0, 1, 0, 0, 0, 0, 1, 8, 0], &1i64.to_le_bytes()].concat());
         self.answers()
     }
@@ -339,6 +341,38 @@ fn a_large_commit_and_delete_are_visible_together_on_another_connection() {
     assert_eq!(a.ask("DELETE FROM ft.d"), ["ok"]);
     assert_eq!(a.ask("COMMIT"), ["ok"]);
     assert_eq!(b.ask("SELECT id FROM ft.d WHERE c=1"), ["0 rows"]);
+}
+
+/// The answer to a prepare names the columns that an execute sends: a program
+/// of the C library told 0 fetches no row, and its next command was out of step.
+#[test]
+fn a_prepare_says_what_columns_come() {
+    let (_node, _, mut c) = start();
+    for q in ["CREATE DATABASE d", "USE d", "CREATE TABLE t (id INT PRIMARY KEY, c VARCHAR(9))", "INSERT INTO t VALUES (1, 'a')"] {
+        assert_eq!(c.ask(q), ["ok"], "{q}");
+    }
+    let mut columns = |q: &str| {
+        c.send(0, &[&[0x16], q.as_bytes()].concat());
+        let p = c.packet();
+        if p[0] == 0xff {
+            return Err(u16::from_le_bytes([p[1], p[2]]));
+        }
+        while p[7] > 0 && c.packet()[0] != 0xfe {}
+        let mut n = 0;
+        while p[5] > 0 && c.packet()[0] != 0xfe {
+            n += 1;
+        }
+        assert_eq!(n, p[5], "{q}: as many definitions as it says");
+        Ok(n)
+    };
+    for (q, n) in [("SELECT c FROM t WHERE id = ?", 1), ("SELECT * FROM t", 2), ("SELECT id, c, ? FROM t UNION SELECT 1, 2, 3", 3), ("WITH q AS (SELECT * FROM t) SELECT * FROM q", 2), ("VALUES ROW(1, 2)", 2), ("SHOW COLUMNS FROM t", 6), ("SELECT id INTO @a FROM t", 0), ("UPDATE t SET c = ?", 0), ("EXPLAIN SELECT 1", 0), ("SHOW CREATE TABLE t", 0)] {
+        assert_eq!(columns(q), Ok(n), "{q}");
+    }
+    assert_eq!(columns("SELECT nope FROM t"), Err(1054));
+    // (A table of which the connection knows only that it made it.)
+    assert_eq!(c.ask("CREATE TEMPORARY TABLE own AS SELECT id, c, 1 x FROM t"), ["ok"]);
+    c.send(0, b"\x16SELECT * FROM own");
+    assert_eq!(c.packet()[5], 3);
 }
 
 /// How often the node's threads of that name went to sleep so far.
