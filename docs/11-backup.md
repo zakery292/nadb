@@ -6,14 +6,14 @@ Status of the work: `ROADMAP.md`.
 ```bash
 nadb backup --to DIR|FILE [--node N]   # all data of one moment, from a running cluster
 nadb backup verify FILE                # whole? and what is in it; needs no cluster
-nadb backup restore FILE               # into an empty cluster
+nadb backup restore FILE               # into an empty cluster: new data directories, started with --new-cluster
 scripts/backup-drill.sh                # all of this proved, in about a minute
 ```
 
 ## 1. What a backup is
 
 One file with the cluster data at one log index, including rows,
-index entries, empty databases, database defaults, table definitions, views, AUTO_INCREMENT counters, accounts and
+index entries, empty databases, database defaults, table definitions, views, triggers, procedures, AUTO_INCREMENT counters, accounts and
 grants, and the notes of dropped tables whose rows are not cleared yet. Not in
 it: older versions of rows (time travel starts anew), the log, the
 cluster's own settings (members, start options), and which tables were found
@@ -85,7 +85,8 @@ ever written. Then:
 
 1. **Begin.** The Peacekeeper checks that the cluster is empty: no key at all
    (but the mark every Peacekeeper sets, doc 10), so a cluster that had a table
-   once is not empty either. Use new data directories. It writes a mark into the catalog: the id of this backup.
+   once is not empty either. Use new data directories, start every node once with `--new-cluster`
+   ([doc 13](13-setup.md#5-the-settings-file)), and make no account first: the accounts are in the backup. It writes a mark into the catalog: the id of this backup.
 2. **Rows** go through the log in pieces of 1 MiB, eight at a time, as writes do,
    so every data node gets them, and a change of Peacekeeper is just waited out.
    A piece whose answer was lost is sent again: writing it twice changes nothing.
@@ -138,13 +139,14 @@ machine for each node, one is not measured yet. No election in any run.
 ## 6. The way out: mysqldump
 
 ```bash
-mysqldump -h HOST -P PORT -u USER -p --single-transaction --databases a b > out.sql
+mysqldump -h HOST -P PORT -u USER -p --single-transaction --routines --databases a b > out.sql
 ```
 
 This is a dump of one moment, taken while others write, and MySQL and nadb
 both load it. `scripts/dump-drill.sh` proves it: same rows of every type, in
 MySQL too when it is given one.
 
+- **`--routines` is needed** for stored procedures: without it mysqldump leaves them out and says nothing. Triggers are in the dump without an option.
 - **`--single-transaction` is needed** while anybody writes. `LOCK TABLES`,
   mysqldump's other way, is accepted by nadb and locks nothing. The SELECTs of
   a transaction that writes nothing all read one moment, and it always commits
