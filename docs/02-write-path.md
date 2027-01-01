@@ -48,6 +48,30 @@ the log is already drained and flushed, otherwise it uses the ordinary
 release. The ordinary voting and confirmation rules still apply.
 See [the steps, fallback and measurements](16-read-lease.md#handing-over-the-lead).
 
+### A statement that changes very many rows
+
+An `UPDATE` or `DELETE` looks for its rows on a thread. In a transaction
+the main loop then had to take note of every key: the locks it wants, the
+writes of the transaction, and what COMMIT must check again. From 2,048
+keys on, threads do that too:
+
+1. The thread that found the rows also lists the locks they need.
+2. The loop compares them with those of the open transactions. Ranges of
+   other tables are passed in one step. If it may go on, the locks count
+   from then on, kept as one part of their own.
+3. A second thread adds the writes and the reads to the transaction. Its
+   connection waits for that, and others do not. What stays in the list of
+   open transactions meanwhile holds the locks and the memory budget.
+4. COMMIT compares what was read and encodes the log entry on a thread.
+   Counters that others raised meanwhile are put into the entry when it is
+   proposed.
+
+Memory of that size is given back on a thread as well. `scripts/bulk-loop-test.js`
+measures the main loop's share of the CPU, and checks locks, undoing,
+duplicates, foreign keys, triggers, counters and what a second session
+sees. What still runs on the loop is in the
+[known faults](known-faults.md#open-the-cluster).
+
 ### The first SQL statement after an election
 
 After an election the first call to `renew` could load the whole catalog

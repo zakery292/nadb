@@ -37,7 +37,7 @@ Decided on 31 December 2026 and 1 January 2027. 0.1.4 and 0.1.5 hold repairs onl
 | | The greeting and SQL report `9.7.4-nadb`, matching the [MySQL target](../compat/mysql-versions.json) | |
 | | Web console: versions, a “Check for updates” button, progress after an upgrade, every warning of `nadb status`, a checklist before an upgrade, SQL that only reads, a second factor at the login, and after that the upgrade from the page | B8 |
 | | [Full-text search](19-fulltext.md) · Boolean WHERE on one TEXT column, with joined searches and rolling upgrade checks. | M5.5 |
-| | What still holds others up: an `ALTER` that reads its table on the main loop, a `DELETE` of very many rows at once. The memory that very long texts put together take | P10, P12 |
+| | What still holds others up: an `ALTER` that adds a CHECK reads its table on the main loop (an `UPDATE` or `DELETE` of very many rows [no longer does its work there](02-write-path.md#a-statement-that-changes-very-many-rows)). The memory that very long texts put together take | P10, P12 |
 | | The main loop in parts that can be read alone | R13 |
 | | [Stored procedures](20-procedures.md) | M5.4 |
 | | Known faults: a column of one type into one of another, digits of `FLOAT`, what a prepared statement stores, listeners that begin again, a node without room for its copy ([list](known-faults.md#fixed-since-015-not-released-yet)) | R1, M5.5 |
