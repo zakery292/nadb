@@ -1719,13 +1719,17 @@ fn end_temporary(members: Vec<Member>, me: nadb_core::NodeId) {
 /// A statement of this many bytes takes a turn to be parsed.
 const LARGE_TEXT: usize = 2048;
 
-pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
-    end_temporary(members.clone(), me);
+/// Once, before the first connection is taken.
+pub fn before_listening(members: &[Member], me: nadb_core::NodeId) {
+    end_temporary(members.to_vec(), me);
+    crate::links::sweep(members.to_vec());
+}
+
+pub fn listen(l: &TcpListener, members: &[Member], me: nadb_core::NodeId) {
     let most = crate::limits::connections(MAX_CONNECTIONS);
     // (As many as there are places: a pool of honest clients that all come at
     // once must not push itself out.)
     let gate = Gate::new(crate::limits::unanswered(most));
-    crate::links::sweep(members.clone());
     LED.now();
     for s in l.incoming().flatten() {
         if LED.alone() {
@@ -1737,7 +1741,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
             refuse(&s, FULL);
             continue;
         }
-        let members = members.clone();
+        let members = members.to_vec();
         let s = Arc::new(s);
         let spare = s.clone();
         let pass = gate.enter(&s);

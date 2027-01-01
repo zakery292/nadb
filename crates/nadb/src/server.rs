@@ -307,7 +307,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         let l = TcpListener::bind((ip, me.client_port)).unwrap_or_else(|e| die(&format!("bind client port {}: {}", me.client_port, e)));
         let home = Home { ev: ev_tx, shared: shared_catalog.clone(), me: me.id, keep: keep.clone(), locks: lock_table.clone() };
         let _ = crate::direct::HOME.set((me.client_addr(), home.clone()));
-        thread::Builder::new().name("client-listen".into()).stack_size(SMALL_STACK).spawn(move || client_listener(l, home)).unwrap();
+        kept("client-listen", SMALL_STACK, move || client_listener(&l, &home));
     }
     if let Some(addr) = &opts.http {
         let ev_tx = ev_tx.clone();
@@ -315,13 +315,18 @@ pub fn serve(opts: ServeOpts) -> ! {
         eprintln!("nadb: HTTP API on http{}://{}/api/status{}", if crate::tls::server().is_some() { "s" } else { "" }, addr, opts.ui.as_ref().map(|d| format!(", console files from {}", d.display())).unwrap_or_default());
         let door = Arc::new(crate::login::Door::new(opts.cluster.clone(), me.id, opts.http_origin.clone(), addr.clone()));
         let ui = opts.ui.clone();
-        thread::Builder::new().name("http-listen".into()).stack_size(SMALL_STACK).spawn(move || crate::http::listen(l, ev_tx, ui, door)).unwrap();
+        {
+            let door = door.clone();
+            kept("http-accounts", SMALL_STACK * 2, move || door.keep_reading());
+        }
+        kept("http-listen", SMALL_STACK, move || crate::http::listen(&l, &ev_tx, ui.as_ref(), &door));
     }
     if let Some(addr) = &opts.mysql {
         let l = TcpListener::bind(addr).unwrap_or_else(|e| die(&format!("binding the MySQL port {}: {}", addr, e)));
         eprintln!("nadb: MySQL protocol on {}", addr);
         let (members, me_id) = (opts.cluster.clone(), me.id);
-        thread::Builder::new().name("mysql-listen".into()).stack_size(SMALL_STACK).spawn(move || crate::mysql::listen(l, members, me_id)).unwrap();
+        crate::mysql::before_listening(&members, me_id);
+        kept("mysql-listen", SMALL_STACK, move || crate::mysql::listen(&l, &members, me_id));
     }
 
     // Storage engine, with one background thread for its flushes and compactions.
@@ -2873,6 +2878,31 @@ fn needed(name: String, stack: usize, work: impl FnOnce() + Send + 'static) {
         .unwrap();
 }
 
+/// A thread that takes connections for as long as the node runs. If an error
+/// inside it ends it, it is told and begins again with the same open port: the
+/// data is not touched by it, so the node need not stop. (It went on without:
+/// nobody could connect, and nothing said so.)
+pub(crate) fn kept(name: &str, stack: usize, work: impl Fn() + Send + 'static) {
+    let of = name.to_string();
+    thread::Builder::new()
+        .name(name.into())
+        .stack_size(stack)
+        .spawn(move || loop {
+            let why = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&work)) {
+                Ok(()) => "it returned".into(),
+                Err(p) => panic_text(&*p),
+            };
+            eprintln!("nadb: the thread {of} ended by an error ({why}); it is started again");
+            // (Not as fast as it can, if it ends at once each time.)
+            thread::sleep(Duration::from_millis(100));
+        })
+        .unwrap();
+}
+
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown".into())
+}
+
 fn send_disk(tx: &SyncSender<DiskOp>, op: DiskOp) {
     if tx.send(op).is_err() {
         die("disk thread stopped");
@@ -3214,6 +3244,44 @@ fn text_answer_budget_boundary() {
     }
 }
 
+/// An error while an answer is written ends that answer and no thread; the
+/// listeners begin again.
+#[cfg(test)]
+#[test]
+fn what_ends_by_an_error_does_not_stay_away() {
+    use std::{io::Read, net::TcpStream};
+    for i in 0..9 {
+        let (tx, rx) = crate::answer::channel();
+        off_loop(crate::answer::LARGE, tx, move || if i < 8 { panic!("no \"answer\" {i}") } else { "written".into() });
+        let got = loop {
+            // (Another test may fill the pool at this moment.)
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(t) => break t.into_string(),
+                Err(e) => panic!("answer {i}: {e}"),
+            }
+        };
+        if crate::field(&got, "error") == Some("busy") {
+            continue;
+        }
+        assert!(if i < 8 { got.contains("could not be written") } else { got == "written" }, "{got}");
+    }
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = l.local_addr().unwrap();
+    kept("test-listen", SMALL_STACK, move || for mut s in l.incoming().flatten() {
+        let mut b = [0];
+        let _ = s.read_exact(&mut b);
+        assert!(b[0] != b'!', "a bad one");
+        let _ = s.write_all(b"yes");
+    });
+    for say in [b"!", b"?", b"!", b"!", b"?"] {
+        let mut s = TcpStream::connect(at).unwrap();
+        s.write_all(say).unwrap();
+        let mut got = String::new();
+        let _ = s.read_to_string(&mut got);
+        assert_eq!(got, if say == b"?" { "yes" } else { "" });
+    }
+}
+
 /// The pool's threads, started with the server so that they are there.
 fn answer_pool() -> &'static std::sync::Mutex<mpsc::Sender<AnswerWork>> {
     use std::sync::{Mutex, OnceLock};
@@ -3228,7 +3296,13 @@ fn answer_pool() -> &'static std::sync::Mutex<mpsc::Sender<AnswerWork>> {
                 loop {
                     let next = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
                     let Ok((n, reply, make)) = next else { return };
-                    let text = make();
+                    // (One answer that fails is its client's alone: with its
+                    // thread gone the next ones waited for ever.)
+                    let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|p| {
+                        let why = panic_text(&*p);
+                        eprintln!("nadb: an answer could not be written ({why})");
+                        format!(r#"{{"ok":false,"error":"internal","detail":"the answer could not be written ({})"}}"#, esc(&why))
+                    });
                     ANSWERS_WAITING.fetch_sub(n, Ordering::AcqRel);
                     let _ = reply.send(text);
                 }
@@ -3843,7 +3917,7 @@ impl Drop for Asker {
     }
 }
 
-fn client_listener(l: TcpListener, home: Home) {
+fn client_listener(l: &TcpListener, home: &Home) {
     let gate = crate::link::Gate::new(crate::limits::unproven());
     for stream in l.incoming().flatten() {
         let home = home.clone();

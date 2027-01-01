@@ -154,7 +154,6 @@ know of no program that sends one, other databases differ more, and to match MyS
   read; the estimate is rough and leaves out what the transaction itself has written. `EXPLAIN` shows which one it takes, `FORCE INDEX` names another.
 - **A read of a range also loads and copies the row after its end,** which may be the first of another table. If that is a value of many MB, a short
   read beside it is slow, and is not answered before its turn (see below). Found in the code and in a load of our own, not repaired.
-- **The listeners for clients, HTTP and MySQL and the answer threads are not watched:** if an error ends one of them, the node goes on without it.
 - **Damage to the last write, together with a power cut, is not seen.** A node that finds its log
   damaged (a flipped bit, a piece missing or in the wrong place) refuses to start, so that it cannot
   help to go on without confirmed writes. One case looks like a write that was simply cut short: the
@@ -242,6 +241,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **A column's default or a view that asks for `CONNECTION_ID()` or `USER()` gave 0 and `root@%`,** and `DATABASE()` in a default NULL. The node that
   writes is now told whose connection it is, as it is for a trigger. `ALTER TABLE ... ADD` of a column with such a default is refused when the table has
   rows, with MySQL's 1674: nobody can say whose connection those rows should name. Rows written before stay as they are.
+- **An error inside the thread that takes connections (clients, HTTP or MySQL) left the node without it:** it went on, and nobody could connect. The log says
+  so now and the thread begins again with the same port. An error while a large answer is written ends that answer, with an error for its client; before, the
+  fourth such error left nobody to write large answers.
 - **A node killed while it wrote a large change could take minutes to start.** It looked for good log records behind the torn one and
   checksummed up to the whole rest at every byte. 95 seconds were seen once. It looks at the length and number of a record first.
 - **ALTER ADD FULLTEXT could silently make a BTREE.** Rebuild those explicitly using `DROP INDEX f, ADD FULLTEXT f(body)` in one ALTER after upgrading all data nodes ([doc 19](19-fulltext.md)).

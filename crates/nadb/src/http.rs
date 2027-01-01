@@ -46,14 +46,10 @@ const MAX_LEFT: usize = 64 << 10;
 const MOST: usize = 256;
 static BUSY: AtomicUsize = AtomicUsize::new(0);
 
-pub fn listen(l: TcpListener, ev: SyncSender<Ev>, ui: Option<PathBuf>, door: Arc<Door>) {
-    {
-        let door = door.clone();
-        std::thread::Builder::new().name("http-accounts".into()).stack_size(crate::server::SMALL_STACK * 2).spawn(move || door.keep_reading()).expect("start a thread");
-    }
+pub fn listen(l: &TcpListener, ev: &SyncSender<Ev>, ui: Option<&PathBuf>, door: &Arc<Door>) {
     let gate = Gate::new(crate::limits::unproven());
     for stream in l.incoming().flatten() {
-        let (ev, ui, door) = (ev.clone(), ui.clone(), door.clone());
+        let (ev, ui, door) = (ev.clone(), ui.cloned(), door.clone());
         let stream = Arc::new(stream);
         let pass = gate.enter(&stream);
         let spare = stream.clone();
