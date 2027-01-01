@@ -555,6 +555,7 @@ fn request_wait(addr: &str, line: &str, wait: Duration) -> std::io::Result<Strin
 
 /// Tiny JSON field reader for our own flat replies (no dependency).
 pub fn field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    if json == stream::TAG { return None; }
     let pat = format!("\"{}\":", key);
     let start = json.find(&pat)? + pat.len();
     let rest = &json[start..];
@@ -950,7 +951,16 @@ fn wire_name(db: &str) -> String {
     if db.is_empty() {
         return "main".into();
     }
-    db.chars().map(|c| if c == '%' || c.is_whitespace() || c.is_control() { c.to_string().bytes().map(|b| format!("%{:02x}", b)).collect() } else { c.to_string() }).collect()
+    use std::fmt::Write;
+    let mut name = String::with_capacity(db.len());
+    for c in db.chars() {
+        if c == '%' || c.is_whitespace() || c.is_control() {
+            for b in c.encode_utf8(&mut [0; 4]).bytes() { write!(name, "%{:02x}", b).unwrap(); }
+        } else {
+            name.push(c);
+        }
+    }
+    name
 }
 
 /// The name `wire_name` wrote.
@@ -1097,15 +1107,6 @@ impl SqlConn {
     }
 
     fn once(&mut self, db: &str, text: &str) -> std::io::Result<String> {
-        let via = format!("{}{}", self.via.map(|n| format!(" via:{}", n)).unwrap_or_default(), self.key.as_ref().map(|k| format!(" k:{:x}", k.0)).unwrap_or_default());
-        let temp = self.temp.map(|t| format!(" temp:{}", t)).unwrap_or_default();
-        let due = self.due.map(|ms| format!(" due:{}", ms)).unwrap_or_default();
-        let tx = format!("{}{}{}{}{}{}{}{}", temp, via, self.tx.map(|t| format!(" tx:{}{}", t, self.begin.map(|l| format!(" begin:{}", l)).unwrap_or_default())).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, due, self.who, self.access);
-        let tx = match self.typed_at {
-            Some(n) => format!("{} at:{}", tx, n),
-            None if self.asks => format!("{} last", tx),
-            None => tx,
-        };
         // (`r` before the length: with an account's rights. A Peacekeeper of
         // an older version cannot read that and hangs up, rather than run
         // the statement without asking for them. `p`: and row policies count,
@@ -1115,7 +1116,27 @@ impl SqlConn {
             _ if self.access.contains(" token:") || server::ROW_SECURITY.load(std::sync::atomic::Ordering::Relaxed) => "p",
             _ => "r",
         };
-        let mut head = format!("SQL {}{} {}{}", kind, text.len(), wire_name(db), tx);
+        // Keep the same order and rights markers on both links.
+        use std::fmt::Write as _;
+        let mut head = String::with_capacity(128 + db.len() + self.opts.len() + self.who.len() + self.access.len());
+        write!(head, "SQL {}{} {}", kind, text.len(), wire_name(db)).unwrap();
+        if let Some(t) = self.temp { write!(head, " temp:{}", t).unwrap(); }
+        if let Some(n) = self.via { write!(head, " via:{}", n).unwrap(); }
+        if let Some(k) = &self.key { write!(head, " k:{:x}", k.0).unwrap(); }
+        if let Some(t) = self.tx {
+            write!(head, " tx:{}", t).unwrap();
+            if let Some(l) = self.begin { write!(head, " begin:{}", l).unwrap(); }
+        }
+        if self.nofk { head.push_str(" nofk"); }
+        head.push_str(&self.opts);
+        if let Some(ms) = self.due { write!(head, " due:{}", ms).unwrap(); }
+        head.push_str(&self.who);
+        head.push_str(&self.access);
+        match self.typed_at {
+            Some(n) => write!(head, " at:{}", n).unwrap(),
+            None if self.asks => head.push_str(" last"),
+            None => {}
+        }
         if self.stream { head.push_str(" stream:1"); }
         if let Some(d) = &mut self.here {
             return d.ask(&head, text, self.given.take(), self.client.as_ref());

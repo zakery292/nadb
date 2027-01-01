@@ -57,7 +57,10 @@ pub(super) fn walk(sink: &mut dyn Sink, sel: &Select, cat: &Catalog, rd: &dyn Re
     let (index, ranges, back) = match ordered {
         Some((p, back, _)) => (p.index, p.ranges, back),
         None => match plan_worth(&sources[0], 0, filter, sources, &vec![None], rd, ctx) {
-            Some(p) => (p.index, merge_ranges(&p.ranges), false),
+            Some(mut p) => {
+                p.ranges.retain(|(lo, hi)| lo < hi);
+                (p.index, merge_owned(p.ranges), false)
+            }
             None => {
                 any = anyof::plan(&sources[0], 0, filter, sources, &vec![None], rd, ctx).map(|a| a.find(t, rd, ctx)).transpose()?.flatten();
                 (None, vec![(prefix(t.id, 0), prefix(t.id, 1))], false)

@@ -690,7 +690,7 @@ fn locate_in(sources: &[Source], q: Option<&str>, n: &str) -> Option<(usize, usi
 /// Each column's collation, for comparisons (eval::Ctx::modes), resolved
 /// as `locate` resolves names.
 fn modes_for(sources: &[Source]) -> crate::eval::Modes {
-    let t: Vec<(String, Arc<TableDef>)> = sources.iter().map(|s| (s.binding.clone(), s.def.clone())).collect();
+    let t: Arc<[(String, Arc<TableDef>)]> = sources.iter().map(|s| (s.binding.clone(), s.def.clone())).collect();
     let mode = |d: &TableDef, n: &str| d.column(n).and_then(|c| match &d.columns[c].kind {
         Kind::Text { mode, .. } => Some(*mode),
         // (JSON's text is exact.)
@@ -854,6 +854,15 @@ fn lift_aggs(e: &Expr, aggs: &mut Vec<Expr>) -> Expr {
 fn full_group_by(sel: &Select, cat: &Catalog, s: &Session) -> Result<(), String> {
     let Some(from) = &sel.from else { return Ok(()) };
     if s.modes & crate::session::LOOSE_GROUP_BY != 0 {
+        return Ok(());
+    }
+    // Without DISTINCT or grouping there is nothing to check. A scalar
+    // subquery can still introduce an aggregate of the outer query.
+    let simple = |e: &Expr| !has_subquery(e) && !has_agg(e);
+    if !sel.distinct && sel.group_by.is_empty()
+        && sel.items.iter().all(|i| match i { SelItem::Expr(e, _) => simple(e), _ => true })
+        && sel.having.iter().chain(sel.order_by.iter().map(|(e, _)| e)).all(simple)
+    {
         return Ok(());
     }
     let Ok(sources) = resolve_sources(from, &sel.joins, cat, s) else { return Ok(()) };
@@ -1200,7 +1209,7 @@ fn map_select(sel: &Select, f: &mut dyn FnMut(&Expr) -> Expr) -> Select {
 /// ORDER BY that names columns of `ours` only (none of the subquery's own)
 /// marked OUTER_AGG: it is this query's, as MySQL's. None: there is none.
 fn outer_aggs(sel: &Select, ours: &Sources, cat: &Catalog, s: &Session) -> Option<Select> {
-    if ours.is_empty() {
+    if ours.is_empty() || !uses_subquery(sel) {
         return None;
     }
     let mut any = false;
@@ -1959,10 +1968,10 @@ fn is_bool(e: &Expr) -> bool {
 /// `e` with its JSON made plain: a column's text becomes JSON where an
 /// expression uses it as such, and what meets JSON (a comparison, a value
 /// put into a document) says whether it is a truth value or a date.
-fn as_json(e: &Expr, sources: &Sources) -> Expr {
+fn as_json(e: Expr, sources: &Sources) -> Expr {
     let mut any = false;
-    walk(e, &mut |x| any |= matches!(x, Expr::Json { .. } | Expr::Col(..) | Expr::Cast { .. } | Expr::Func(..)) && (is_json(x, sources) || matches!(x, Expr::Func(n, _) if n.starts_with("json_") || n == jsonfn::MEMBER_OF)));
-    if any { json_in(&as_conditions(e, false, sources), sources) } else { e.clone() }
+    walk(&e, &mut |x| any |= matches!(x, Expr::Json { .. } | Expr::Col(..) | Expr::Cast { .. } | Expr::Func(..)) && (is_json(x, sources) || matches!(x, Expr::Func(n, _) if n.starts_with("json_") || n == jsonfn::MEMBER_OF)));
+    if any { json_in(&as_conditions(&e, false, sources), sources) } else { e }
 }
 
 /// The members of the ENUM or SET column this is.
@@ -2026,15 +2035,20 @@ fn hex_number(e: &Expr, kind: &Kind) -> bool {
 
 /// `e` with its ENUMs and SETs as numbers wherever a number is wanted: next
 /// to one, in arithmetic, summed.
-fn as_members(e: &Expr, sources: &Sources) -> Expr {
+fn as_members(e: Expr, sources: &Sources) -> Expr {
     let mut any = false;
     let mut both = false;
-    walk(e, &mut |x| {
+    walk(&e, &mut |x| {
         any |= members_of(x, sources).is_some();
         both |= matches!(x, Expr::Func(n, _) if n == whole::BOTH);
     });
-    let e = years::as_years(e, sources);
-    if both { whole::settled(&members_in(&e, sources)) } else if any { members_in(&e, sources) } else { e.into_owned() }
+    let years = years::as_years(&e, sources);
+    if both { whole::settled(&members_in(&years, sources)) } else if any { members_in(&years, sources) } else {
+        match years {
+            std::borrow::Cow::Borrowed(_) => e,
+            std::borrow::Cow::Owned(changed) => changed,
+        }
+    }
 }
 
 fn members_in(e: &Expr, sources: &Sources) -> Expr {
@@ -2417,7 +2431,7 @@ pub(crate) fn for_table(e: &Expr, t: &Arc<TableDef>) -> Result<Expr, String> {
 /// 2020 for 2020-01-02, and d = '2020-1-2' was 0.)
 pub(crate) fn to_write(e: &Expr, sources: &Sources) -> Result<Expr, String> {
     let e = whole::one_type(e, sources);
-    as_dates(&as_numbers(&as_json(&as_members(&e, sources), sources), sources), sources)
+    as_dates(&as_numbers(as_json(as_members(e.into_owned(), sources), sources), sources), sources)
 }
 
 /// A generated column's expression with its dates made plain, if it has any.
@@ -2531,7 +2545,7 @@ fn typed_for(e: &Expr, sources: &Sources, condition: bool, usage: DateUse) -> Re
     let e = bits_of(e, sources)?;
     // (WHERE tm: a condition is a number that is not 0.)
     let e = if condition { moment_number(e, sources, crate::dates::TIME_NUM) } else { e };
-    let e = as_numbers(&as_json(&as_members(&e, sources), sources), sources);
+    let e = as_numbers(as_json(as_members(e, sources), sources), sources);
     let e = if condition && STRICT_WRITE.get() { strict::truth(e, sources) } else { e };
     Ok(texts_compared(&ready(&e, sources, usage)?, sources))
 }
@@ -5049,7 +5063,11 @@ fn pk_of_entry(t: &TableDef, ix: &IdxDef, k: &[u8], v: &[u8]) -> Option<Vec<u8>>
 /// planned the same range twice and every row came back twice, which also
 /// let UPDATE/DELETE ... ORDER BY ... LIMIT pick one row for two slots).
 fn merge_ranges(ranges: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut v: Vec<(Vec<u8>, Vec<u8>)> = ranges.iter().filter(|(s, e)| s < e).cloned().collect();
+    merge_owned(ranges.iter().filter(|(s, e)| s < e).cloned().collect())
+}
+
+fn merge_owned(mut v: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    if v.len() <= 1 { return v; }
     v.sort();
     let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(v.len());
     for (s, e) in v {
@@ -7216,8 +7234,10 @@ pub fn field_flags(c: &Column, cat: &Catalog) -> u16 {
         };
     };
     let col = &t.columns[i];
-    let name = crate::exec::ddl_type(&col.kind);
-    let blob = ["tinyblob", "blob", "mediumblob", "longblob", "tinytext", "text", "mediumtext", "longtext", "json"].iter().any(|b| name == *b || name.starts_with(&format!("{} ", b)));
+    // These are the BLOB and TEXT families in value::type_name. Avoid
+    // building a DDL definition (including collation or enum members).
+    let blob = matches!(col.kind, Kind::Json | Kind::Text { members: None, max_chars: None, .. }
+        | Kind::Bytes { max: None, .. } | Kind::Bytes { max: Some(256..), fixed: false });
     f |= match &col.kind {
         Kind::Int { unsigned: true, .. } | Kind::Dec { unsigned: true, .. } | Kind::Float { unsigned: true, .. } | Kind::Bit { .. } => UNSIGNED,
         Kind::Year => UNSIGNED | ZEROFILL,
@@ -8412,56 +8432,39 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         return window::select(sel, cat, rd, ctx, s);
     }
     let orig = sel;
-    let sel = &Select {
-        items: sel
-            .items
-            .iter()
-            .map(|i| match i {
-                SelItem::Expr(e, a) => SelItem::Expr(with_session(e, s), a.clone()),
-                w => w.clone(),
-            })
-            .collect(),
-        filter: sel.filter.as_ref().map(|e| with_session(e, s)),
-        having: sel.having.as_ref().map(|e| with_session(e, s)),
-        ..sel.clone()
+    // One working copy for all rewrites. Keep the original spelling for
+    // the column titles, and only rebuild expressions with function calls.
+    let mut plan = sel.clone();
+    let set = |e: &mut Expr| {
+        let mut calls = false;
+        walk(e, &mut |x| calls |= matches!(x, Expr::Func(..)));
+        if calls { *e = with_session(e, s); }
     };
-    let mut sources = sources_of(sel, cat, s)?;
-    if sel.from.is_some() {
+    for item in &mut plan.items {
+        if let SelItem::Expr(e, _) = item { set(e); }
+    }
+    plan.filter.iter_mut().chain(&mut plan.having).for_each(set);
+    let mut sources = sources_of(&plan, cat, s)?;
+    if plan.from.is_some() {
         ctx.modes = modes_for(&sources);
     }
     about::ons(&mut sources, cat, ctx, s)?;
-    let plain;
-    let sel = match about::select(sel, &sources, cat, ctx, s)? {
-        Some(x) => {
-            plain = x;
-            &plain
-        }
-        None => sel,
-    };
-    // An aggregate in a subquery of the select list, HAVING or ORDER BY
-    // that names only this query's columns is this query's (MySQL: SELECT
-    // (SELECT SUM(c.g) FROM d LIMIT 1) FROM c is one row, the sum of c.g).
-    let marked;
-    let sel = match outer_aggs(sel, &sources, cat, s) {
-        Some(m) => {
-            marked = m;
-            &marked
-        }
-        None => sel,
-    };
-    // DISTINCT over the columns a key starts with: groups of them.
-    let columns;
-    let sel = match distinct_as_groups(sel, &sources) {
-        Some(d) => {
-            columns = d;
-            &columns
-        }
-        None => sel,
-    };
+    if let Some(plain) = about::select(&plan, &sources, cat, ctx, s)? { plan = plain; }
+    // A subquery can contain an aggregate of this query.
+    if let Some(marked) = outer_aggs(&plan, &sources, cat, s) { plan = marked; }
+    if let Some(groups) = distinct_as_groups(&plan, &sources) { plan = groups; }
+    let sel = &plan;
     // Output columns.
     let mut cols: Vec<Column> = Vec::new();
     let mut exprs: Vec<Expr> = Vec::new();
-    for (item, written) in unjoined(&sel.items, &sources).iter().zip(&unjoined(&orig.items, &sources)) {
+    fn expanded<'a>(items: &'a [SelItem], sources: &[Source]) -> std::borrow::Cow<'a, [SelItem]> {
+        if items.iter().any(|i| matches!(i, SelItem::Joined(_))) {
+            std::borrow::Cow::Owned(unjoined(items, sources))
+        } else {
+            std::borrow::Cow::Borrowed(items)
+        }
+    }
+    for (item, written) in expanded(&sel.items, &sources).iter().zip(expanded(&orig.items, &sources).iter()) {
         match item {
             SelItem::Joined(_) => {}
             SelItem::Wild(q) => {
@@ -8551,19 +8554,23 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         (Some(a), Some(b)) => Some(Expr::Binary("and".into(), Box::new(a), Box::new(b))),
         (a, b) => a.or(b),
     };
-    let sel = &Select { filter: and(sel.filter.clone(), having.clone().filter(|_| !grouped)), having: having.filter(|_| grouped), ..sel.clone() };
-    // What is compared with a date is compared as one.
+    if grouped {
+        plan.having = having;
+    } else {
+        plan.filter = and(plan.filter.take(), having);
+        plan.having = None;
+    }
+    // Keep the original order expressions for the stability checks below.
     let dated = |e: &Expr| typed(&moments::value(e, &sources, cat, s), &sources, false);
     let test = |e: &Expr| typed(&moments::value(e, &sources, cat, s), &sources, true);
-    let original = (&exprs, &sel.order_by);
+    let order = std::mem::take(&mut plan.order_by);
+    let original = (&exprs, &order);
     let exprs: Vec<Expr> = exprs.iter().map(dated).collect::<Result<_, _>>()?;
-    let sel = &Select {
-        filter: sel.filter.as_ref().map(|e| typed(&moments::condition(e, &sources, cat, s), &sources, true)).transpose()?,
-        having: sel.having.as_ref().map(test).transpose()?,
-        group_by: sel.group_by.iter().map(dated).collect::<Result<_, _>>()?,
-        order_by: sel.order_by.iter().map(|(e, d)| Ok((dated(e)?, *d))).collect::<Result<_, String>>()?,
-        ..sel.clone()
-    };
+    plan.filter = plan.filter.as_ref().map(|e| typed(&moments::condition_ref(e, &sources, cat, s), &sources, true)).transpose()?;
+    plan.having = plan.having.as_ref().map(test).transpose()?;
+    plan.group_by = plan.group_by.iter().map(dated).collect::<Result<_, _>>()?;
+    plan.order_by = order.iter().map(|(e, d)| Ok((dated(e)?, *d))).collect::<Result<_, String>>()?;
+    let sel = &plan;
     typed_ons(&mut sources, cat, s)?;
     // Every name is checked before anything is read (an empty table or
     // LIMIT 0 hides none), and what the statement reads is noted.
@@ -8619,8 +8626,9 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             src.need = Some(n);
         }
     }
-    select_exprs(sel).into_iter().for_each(crate::tz::prepare);
-    let calm_write = !select_exprs(sel).into_iter().any(|e| join::may_fail(e, ctx));
+    let expressions = select_exprs(sel);
+    expressions.iter().copied().for_each(crate::tz::prepare);
+    let calm_write = !expressions.into_iter().any(|e| join::may_fail(e, ctx));
     if sel.lock.is_none() && calm_write {
         join::tighten(&mut sources, sel.filter.as_ref(), ctx);
     }
@@ -8663,7 +8671,8 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             (if y == *x { e.clone() } else { y }, *d)
         })
         .collect();
-    let sel = &Select { order_by: timed, ..sel.clone() };
+    plan.order_by = timed;
+    let sel = &plan;
     let group_exprs: Vec<Expr> = sel
         .group_by
         .iter()
@@ -8674,10 +8683,15 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             g => alias_of(g).map_or_else(|| g.clone(), |i| exprs[i].clone()),
         })
         .collect();
-    let mut filter = Vec::new();
-    if let Some(f) = &sel.filter {
-        conjuncts(f, &mut filter);
-    }
+    // A single condition already lives in the plan. Split only AND.
+    let filter = match &sel.filter {
+        Some(f @ Expr::Binary(op, ..)) if op == "and" => {
+            let mut parts = Vec::new();
+            conjuncts(f, &mut parts);
+            std::borrow::Cow::Owned(parts)
+        }
+        other => std::borrow::Cow::Borrowed(other.as_slice()),
+    };
     // Stop early when nothing needs every row.
     let want = sel.limit.map(|l| l.saturating_add(sel.offset));
     let early = !grouped && sel.order_by.is_empty() && !sel.distinct;
@@ -9743,7 +9757,7 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
         conjuncts(&filter, &mut conds);
     }
     order_by.iter().try_for_each(|(e, _)| check_names(e, &sources, "order clause"))?;
-    let order_by: &[(Expr, bool)] = &order_by.iter().map(|(e, d)| (as_json(&as_members(&by_number(e, &sources), &sources), &sources), *d)).collect::<Vec<_>>();
+    let order_by: &[(Expr, bool)] = &order_by.iter().map(|(e, d)| (as_json(as_members(by_number(e, &sources), &sources), &sources), *d)).collect::<Vec<_>>();
     let order_by = &order_by.iter().map(|(e, d)| (crate::zone::moment(e, cell_of(e, &sources).is_some_and(|(_, c)| sources[0].def.columns[c].stamp)), *d)).collect::<Vec<_>>();
     let def = crate::zone::without_seconds(&sources[0].def);
     if explain::on() {

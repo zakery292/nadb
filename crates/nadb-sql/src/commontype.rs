@@ -12,12 +12,13 @@ use crate::value::{Kind, Value};
 const DOUBLE: Kind = Kind::Float { single: false, unsigned: false };
 
 /// `e` with values of mixed number types made one type.
-pub(crate) fn as_numbers(e: &Expr, sources: &Sources) -> Expr {
+pub(crate) fn as_numbers(e: Expr, sources: &Sources) -> Expr {
     let mut any = false;
-    crate::query::walk(e, &mut |x| any |= matches!(x, Expr::Case { .. }) || matches!(x, Expr::Cast { e, .. } if is_double_cast(e)) || matches!(x, Expr::Func(n, _) if one_of(n) || matches!(n.as_str(), "round" | "truncate" | "pi" | "floor" | "ceil" | "ceiling")));
+    crate::query::walk(&e, &mut |x| any |= matches!(x, Expr::Case { .. }) || matches!(x, Expr::Cast { e, .. } if is_double_cast(e)) || matches!(x, Expr::Func(n, _) if one_of(n) || matches!(n.as_str(), "round" | "truncate" | "pi" | "floor" | "ceil" | "ceiling")));
     if !any {
-        return e.clone();
+        return e;
     }
+    let e = &e;
     // A quotient that IF or CASE gives has the digits of its own type (it is
     // worked out with more).
     let decimal = matches!(num_kind(e, sources), Some(Kind::Dec { .. }));
