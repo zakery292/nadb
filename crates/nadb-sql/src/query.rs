@@ -5394,9 +5394,27 @@ impl Test {
         }
         let mut whole = None; // the value, once a comparison needs it
         let mut cmp = |to: &Value| -> Result<Option<O>, String> {
+            // BETWEEN, short lists and mixed signedness use the same
+            // integer order as eval::compare, without materialising the cell.
+            match (cell, to) {
+                (Raw::Int(x), Value::Int(y)) => return Ok(Some(x.cmp(y))),
+                (Raw::UInt(x), Value::UInt(y)) => return Ok(Some(x.cmp(y))),
+                (Raw::Int(x), Value::UInt(y)) => return Ok(Some(i128::from(x).cmp(&i128::from(*y)))),
+                (Raw::UInt(x), Value::Int(y)) => return Ok(Some(i128::from(x).cmp(&i128::from(*y)))),
+                // A binary column compares the original bytes, including
+                // trailing spaces. Text columns keep their own collation.
+                (Raw::Bytes(x), Value::Bytes(y)) => return Ok(Some(x.cmp(y))),
+                (Raw::Bytes(x), Value::Text(y)) if self.mode == Some(TextMode::Exact { pad: false }) => {
+                    return Ok(Some(x.cmp(y.as_bytes())));
+                }
+                _ => {}
+            }
             if let (Raw::Text(a), Value::Text(b)) = (cell, to) {
-                // (A text or bytes: never a time with a mark, zone.rs.)
-                let clock = if self.mode.is_none() { crate::zone::clock_text(a) } else { None };
+                if let Some(mode) = self.mode {
+                    return Ok(Some(mode.compare(std::str::from_utf8(a).map_err(|_| "corrupt row")?, b)));
+                }
+                // A temporal value can carry a mark, zone.rs.
+                let clock = crate::zone::clock_text(a);
                 let a = clock.as_deref().unwrap_or(a);
                 if a.is_ascii() && b.is_ascii() {
                     return Ok(Some(compare_ascii(a, b.as_bytes(), self.mode)));
