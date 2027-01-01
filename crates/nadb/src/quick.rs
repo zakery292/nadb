@@ -12,7 +12,8 @@ use nadb_sql::query::{stream, ResultSet};
 use nadb_sql::exec::Session;
 use nadb_sql::value::Value;
 use nadb_store::cpu;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,9 +29,14 @@ const TIME: Duration = Duration::from_millis(200);
 /// nothing (CPU and waits for the disk): after one, there is none for so many
 /// times what it took.
 const WASTE: u32 = 100;
-/// The same for a connection's own thread, where a try that ends saves two
-/// thread switches.
-const WASTE_HERE: u32 = 20;
+/// The same for tries on the connections' own threads, all together: there a
+/// statement that did not fit is known again (`Longs`), so few come to nothing.
+const WASTE_HERE: u32 = 4;
+/// One that did not fit is not tried there again for so many times what the
+/// try took, whatever its numbers and texts are.
+const AGAIN: u32 = 500;
+const LONGEST: Duration = Duration::from_secs(10);
+const MOST_LONGS: usize = 256;
 /// What was not used of that is kept for so long.
 const SAVED: Duration = Duration::from_secs(2);
 /// ... and no pause is longer, whatever one try took: short reads that come
@@ -72,6 +78,67 @@ pub struct Line {
     waiting: Mutex<Waiting>,
     any: Condvar,
     fresh: Condvar,
+    longs: Longs,
+}
+
+/// A statement without its numbers and quoted texts, as a number. (What
+/// slow.rs writes to the log is made of tokens: too slow for every read.)
+fn shape(sql: &str) -> u64 {
+    use std::hash::Hasher;
+    let (mut h, b, mut i) = (std::collections::hash_map::DefaultHasher::new(), sql.as_bytes(), 0);
+    let mut word = false;
+    while i < b.len() {
+        let c = b[i];
+        i += 1;
+        if c == b'\'' || c == b'"' {
+            while i < b.len() && b[i] != c {
+                i += 1 + (b[i] == b'\\') as usize;
+            }
+            i += 1;
+        } else if !word && c.is_ascii_digit() {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'.') {
+                i += 1;
+            }
+        } else {
+            word = c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+            h.write_u8(c);
+            continue;
+        }
+        word = false;
+        h.write_u8(b'?');
+    }
+    h.finish()
+}
+
+/// Shapes of statements that did not fit a try, and until when they are not
+/// tried on their connections' threads.
+#[derive(Default)]
+struct Longs {
+    any: std::sync::atomic::AtomicBool,
+    until: Mutex<HashMap<u64, Instant>>,
+}
+
+impl Longs {
+    fn has(&self, sql: &str) -> bool {
+        if !self.any.load(Relaxed) {
+            return false;
+        }
+        let (shape, now) = (shape(sql), Instant::now());
+        self.until.lock().unwrap_or_else(|p| p.into_inner()).get(&shape).is_some_and(|t| *t > now)
+    }
+
+    fn add(&self, sql: &str, took: Duration) {
+        let (shape, now) = (shape(sql), Instant::now());
+        let mut all = self.until.lock().unwrap_or_else(|p| p.into_inner());
+        if all.len() >= MOST_LONGS {
+            all.retain(|_, t| *t > now);
+            if all.len() >= MOST_LONGS {
+                all.clear();
+            }
+        }
+        all.insert(shape, now + (took * AGAIN).min(LONGEST));
+        self.any.store(true, Relaxed);
+    }
 }
 
 /// One of those that run: over when this is dropped.
@@ -97,7 +164,10 @@ impl Line {
 
     /// May a read run now on a thread that is none of the line's? Not before
     /// one that waits, nor beside as many as may run.
-    pub fn enter(self: &Arc<Self>) -> Option<Inside> {
+    pub fn enter(self: &Arc<Self>, sql: &str) -> Option<Inside> {
+        if self.longs.has(sql) {
+            return None;
+        }
         let mut w = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
         if w.running >= self.most || !w.whole.is_empty() || !w.fresh.is_empty() || w.here.is_some_and(|t| t > Instant::now()) {
             return None;
@@ -106,8 +176,9 @@ impl Line {
         Some(Inside(self.clone()))
     }
 
-    /// A connection's own try came to nothing after `took`.
-    pub fn wasted_here(&self, took: Duration) {
+    /// A connection's own try of `sql` came to nothing after `took`.
+    pub fn wasted_here(&self, sql: &str, took: Duration) {
+        self.longs.add(sql, took);
         let mut w = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
         w.here = w.here.max(Some(Instant::now() + (took * WASTE_HERE).min(PAUSE)));
     }
@@ -301,13 +372,28 @@ mod tests {
         assert!(n >= 4 && n as u128 <= most, "{n} tries, at most {most}");
     }
 
+    #[test]
+    fn a_shape_has_no_numbers_and_no_texts() {
+        let same = ["SELECT a1 FROM t WHERE b = 1 AND c = 'x'", "SELECT a1 FROM t WHERE b = 2.5e3 AND c = 'it\\'s 7'", "SELECT a1 FROM t WHERE b = 0x1F AND c = \"y\""];
+        assert!(same.iter().all(|s| shape(s) == shape(same[0])));
+        for other in ["SELECT a2 FROM t WHERE b = 1 AND c = 'x'", "SELECT a1 FROM t WHERE b = 1 OR c = 'x'", "SELECT a1 FROM t WHERE b = 1 AND c = 'x' LIMIT 5"] {
+            assert!(shape(other) != shape(same[0]), "{other}");
+        }
+        // (Not closed: to its end, and no further.)
+        shape("SELECT 'a\\");
+        // However many there are.
+        let l = Longs::default();
+        (0..1000).for_each(|i| l.add(&format!("SELECT a{i}"), Duration::from_secs(1)));
+        assert!(l.has("SELECT a999") && l.until.lock().unwrap().len() <= MOST_LONGS);
+    }
+
     /// Reads on their connections' threads and on those of the line are
     /// together as many as may run, and nobody passes one that waits.
     #[test]
     fn reads_on_other_threads_count_with_those_of_the_line() {
         let line = Arc::new(Line::of(2));
-        let (a, b) = (line.enter().unwrap(), line.enter().unwrap());
-        assert!(line.enter().is_none(), "a third beside two");
+        let (a, b) = (line.enter("q").unwrap(), line.enter("q").unwrap());
+        assert!(line.enter("q").is_none(), "a third beside two");
         let (ran, runs) = std::sync::mpsc::channel();
         let (go, wait) = std::sync::mpsc::channel::<()>();
         for _ in 0..2 {
@@ -323,14 +409,18 @@ mod tests {
         assert!(runs.recv_timeout(Duration::from_millis(200)).is_err(), "it ran beside two others");
         drop(a);
         runs.recv_timeout(Duration::from_secs(10)).expect("a place that is free wakes who waits for it");
-        assert!(line.enter().is_none(), "b and the one of the line");
+        assert!(line.enter("q").is_none(), "b and the one of the line");
         drop(b);
-        let c = line.enter().expect("one place is free");
+        let c = line.enter("q").expect("one place is free");
         drop(c);
         go.send(()).unwrap();
         // A try that came to nothing: none for a while.
-        line.wasted_here(Duration::from_secs(1));
-        assert!(line.enter().is_none());
+        line.wasted_here("SELECT a FROM t WHERE b = 1", Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(line.enter("SELECT a FROM t WHERE b = 22").is_none(), "the same but for its number");
+        assert!(line.enter("SELECT a FROM t2 WHERE b = 1").is_some(), "another one goes on");
+        line.wasted_here("SELECT b", Duration::from_secs(1));
+        assert!(line.enter("SELECT a FROM t2 WHERE b = 1").is_none(), "what came to nothing took too much of the time");
     }
 
     #[test]

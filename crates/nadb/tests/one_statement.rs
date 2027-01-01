@@ -371,6 +371,19 @@ fn a_short_read_wakes_no_other_thread() {
         let n = sleeps(&node, "query") - before;
         assert!(n < 100, "{n} sleeps of query threads for 300 of {q}");
     }
+    // A long one now and then takes its own way and leaves the others theirs.
+    assert_eq!(c.ask("CREATE TABLE l (id INT PRIMARY KEY, n INT)"), ["ok"]);
+    let rows: Vec<_> = (0..5000).map(|i| format!("({i}, 1)")).collect();
+    assert_eq!(c.ask(&format!("INSERT INTO l VALUES {}", rows.join(","))), ["ok"]);
+    let before = sleeps(&node, "query");
+    for i in 0..300 {
+        if i % 10 == 0 {
+            assert_eq!(c.ask(&format!("SELECT SUM(n) FROM l WHERE n + 0 < {}", i + 2)), ["1 rows"]);
+        }
+        assert_eq!(c.ask("SELECT n FROM t WHERE id = 2"), ["1 rows"]);
+    }
+    let n = sleeps(&node, "query") - before;
+    assert!(n < 200, "{n} sleeps of query threads for 30 long reads and 300 short ones");
     let before = sleeps(&node, "query");
     for _ in 0..300 {
         assert_eq!(c.run_prepared("SELECT n FROM t WHERE id = ?"), ["1 rows"]);

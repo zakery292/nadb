@@ -101,6 +101,17 @@ the port then asks the new Peacekeeper.
    one round. No majority within max(10 × election timeout, 3 s): an error,
    never the old value.
 
+**A short SELECT on its connection's own thread** (`own.rs`) takes the same
+steps in the same order. The loop puts the view it has just read from on a
+shelf, with its catalog and term. A connection takes it (1), then looks at the
+published lease, its term and the highest term heard (2), and reads (3).
+Without a lease it goes to the loop. The loop empties the shelf before it
+applies an entry, before it confirms a write, at a rollback and when it stops
+leading. So a view on the shelf is always the last applied state, with every
+write in it that a client has been told of, and two reads one after the other
+never go back in time. A view lies there for one second at most, so an idle node
+keeps no old files.
+
 Every door goes through the same check on the Peacekeeper: reads sent on by a
 follower's MySQL port or client port, a follower's console, the direct point
 read, SHOW and information_schema, reads in a transaction, locking reads. A
@@ -289,7 +300,7 @@ that added the test.
 
 | Script | What it checks |
 |---|---|
-| `node scripts/stale-read-test.js BIN [PORT]` | reads on kept connections, text and prepared, after a freeze, a full cut, a cut in, a cut out (a proxy per direction) |
+| `node scripts/stale-read-test.js BIN [PORT]` | reads on kept connections, text, prepared and an aggregate, after a freeze, a full cut, a cut in, a cut out (a proxy per direction) |
 | `node scripts/stale-answer-test.js BIN [PORT] [CASE...]` | each row of 16.5: a statement queued on a frozen, cut-off Peacekeeper after the new one confirmed a change |
 | `node scripts/promise-lost-test.js BIN [PORT]` | a witness that lost its promise file must not vote early |
 | `node scripts/held-lock-test.js BIN [PORT [FREEZE_MS]]` | a transaction holding a row lock across a freeze |

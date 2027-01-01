@@ -256,6 +256,10 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
+- **A short SELECT woke three threads, and more if its rows were streamed.** It went from its connection to the main loop, to a query thread and back,
+  and a column with an ENUM or an `IN` list added about two waits. With other programs on the same CPUs each of them waited for its turn to run.
+  On a MySQL port of the Peacekeeper the connection runs it itself now, within the bounds of a try; in a transaction only the loop is asked first.
+  Longer reads, and reads through another node, go the old way ([doc 10](10-mysql-protocol.md#who-runs-a-select)).
 - **A newly elected Peacekeeper could spend seconds reading the catalog on its main loop.** One turn took 7.9 s on a cold disk during an upgrade, and
   writes stood still for 13 s. A follower now prepares the catalog on a thread of its own. If it is still missing or has changed, SQL waits while the
   loop goes on ([doc 02](02-write-path.md)).

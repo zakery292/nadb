@@ -1507,7 +1507,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                 }
                 let Some(i) = next else { break };
-                let (db, _text, stmt, _prep, reply, mut opts) = sql_queue.remove(i).unwrap();
+                let (db, text, stmt, _prep, reply, mut opts) = sql_queue.remove(i).unwrap();
                 if opts.last {
                     let _ = reply.send(format!("{{\"ok\":true,\"tables_at\":{}}}", tables_at));
                     continue;
@@ -1557,7 +1557,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                         nadb_core::ReadProof::Round => {
                             drop(view);
-                            sql_queue.insert(i, (db, _text, stmt, _prep, reply, opts));
+                            sql_queue.insert(i, (db, text, stmt, _prep, reply, opts));
                             break;
                         }
                     }
@@ -1611,7 +1611,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let quick = ahead >= queries.2 && !short && plain && matches!(stmt, Stmt::Select(_));
                 // A connection of this node waits for it: while not many run,
                 // its own thread tries it, and no other one is woken twice.
-                let here = if ahead < queries.2 && plain && !opts.tried && reply.local() && opts.console.is_none() && matches!(stmt, Stmt::Select(_)) { queries.0.enter() } else { None };
+                let here = if ahead < queries.2 && plain && !opts.tried && reply.local() && opts.console.is_none() && matches!(stmt, Stmt::Select(_)) { queries.0.enter(&text) } else { None };
                 let to = here.is_some().then(|| reply.clone());
                 let own_thread = here.is_some();
                 let slot = Slot::take(&querying);
@@ -1781,7 +1781,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let left = work(true);
                         drop(inside);
                         if let Some((whole, took)) = left {
-                            line.wasted_here(took);
+                            line.wasted_here(&text, took);
                             line.put(whole);
                         }
                     }));
@@ -3887,11 +3887,11 @@ impl Asker {
     /// the loop (own.rs). Else it comes back.
     pub(crate) fn own(&self, ev: Ev) -> Option<Ev> {
         let Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, mut tx } = ev else { return Some(ev) };
-        let done = self.own_read(&db, &stmt, &reply, &mut tx);
+        let done = self.own_read(&db, &text, &stmt, &reply, &mut tx);
         (!done).then(|| Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, tx })
     }
 
-    fn own_read(&self, db: &str, stmt: &Stmt, reply: &crate::answer::Reply, opts: &mut SqlOpts) -> bool {
+    fn own_read(&self, db: &str, text: &str, stmt: &Stmt, reply: &crate::answer::Reply, opts: &mut SqlOpts) -> bool {
         // (In a transaction the loop knows what it has read and written.)
         if !matches!(stmt, Stmt::Select(_)) || !reply.local() || opts.tx.is_some() || opts.begin.is_some() || opts.last
             || opts.temp().is_some() || opts.console.is_some() || opts.definer.is_some() || opts.old_port
@@ -3904,7 +3904,7 @@ impl Asker {
         if opts.moved(r.tables_at).is_some() || !self.home.keep.streams.leased(r.term) {
             return false;
         }
-        let Some(inside) = shelf.line.enter() else { return false };
+        let Some(inside) = shelf.line.enter(text) else { return false };
         let _slot = Slot::take(&shelf.querying);
         let due = opts.due.and_then(|d| opts.received.unwrap_or(asked).checked_add(d));
         let stream = opts.stream.then(|| crate::stream::Control::alone(self.home.keep.streams.clone(), r.term, r.limit, due, opts.stop.clone()));
@@ -3914,7 +3914,7 @@ impl Asker {
             Ok(()) => true,
             Err(took) => {
                 drop(inside);
-                shelf.line.wasted_here(took);
+                shelf.line.wasted_here(text, took);
                 opts.tried = true;
                 false
             }
