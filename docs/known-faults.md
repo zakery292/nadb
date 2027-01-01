@@ -102,6 +102,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ### Other differences
 
+- When a collation treats two spellings as equal, GROUP BY and MAX can return a different spelling from MySQL 9.7.4. The [range comparison](../compat/index-ranges.js) with seed 48172 shows this on 0.1.5 too.
+  In runs with three differences, MAX chose another spelling at 1781 and 2271. GROUP BY at 5094 returned `Ä22` for `a22` with the same minimum and maximum IDs.
+  In runs with nine differences these three were among them.
 - A transaction that took over a `UNIQUE` value which another one gave up after its first read sees two rows with it. Until it ends, `information_schema` takes that key for an ordinary one:
   `STATISTICS.NON_UNIQUE` is 1, `COLUMNS.COLUMN_KEY` is `MUL`, and the key is missing in `TABLE_CONSTRAINTS` and `KEY_COLUMN_USAGE`. The key itself stays unique.
 - [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) defaults to utf8mb4. Enclosure and escape characters must each fit one byte. Fixed widths use the column widths reported by nadb for supported types. Use separated fields for other types. The global switch uses the CREATE USER right. MySQL has a separate administration right.
@@ -243,6 +246,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   for one of 16 places when that many long reads run.
 - **Of several indexes nadb can still take the worse one.** It keeps no statistics. Since 0.1.4 it estimates from the index in memory how much each would
   read; the estimate is rough and leaves out what the transaction itself has written. `EXPLAIN` shows which one it takes, `FORCE INDEX` names another.
+  If the estimate is low, an [OR over a covering index](08-sql-and-restore.md#or-by-keys) that needs primary key order may exceed the 16 MiB budget. The reader then tries again with primary keys. EXPLAIN warns when it may do this.
 - **A read of a range also loads and copies the row after its end,** which may be the first of another table. If that is a value of many MB, a short
   read beside it is slow, and is not answered before its turn (see below). Found in the code and in a load of our own, not repaired.
 - **Damage to the last write, together with a power cut, is not seen.** A node that finds its log

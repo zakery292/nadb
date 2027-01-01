@@ -295,7 +295,10 @@ pub(super) fn block(sel: &Select, sources: &Sources, exprs: &[Expr], filter: &[E
     }
     subqueries(&all, sources, ctx)?;
     let Some((plan, back)) = ordered else { return Ok(false) };
-    let l = in_order(sources, filter, &filter.iter().collect::<Vec<_>>(), plan, back, ctx);
+    let mut l = in_order(sources, filter, &filter.iter().collect::<Vec<_>>(), plan, back, ctx);
+    if cover::serves(&sources[0], plan) {
+        l.extra.push(cover::explain(&sources[0]).into());
+    }
     trace(|t| push(t, l));
     Ok(true)
 }
@@ -359,7 +362,7 @@ pub(super) fn joins(sources: &Sources, filter: &[Expr], steps: &[Step], tried: O
         let rounds = if j == 0 { 1 } else { SAMPLES.len() };
         let rows: Vec<Row> = (0..rounds).map(|r| sample_row(sources, j, r)).collect();
         // (A sample that gives NULL says nothing of the others.)
-        let plans: Vec<(&Row, Option<super::Plan>)> = rows.iter().map(|r| (r, super::plan_for_cost(src, j, conds, sources, r, rd, ctx).filter(|p| j > 0 || targets.is_some() || src.hints[0].force || !super::too_wide(&src.def, p, rd)))).filter(|(_, p)| p.as_ref().is_none_or(|p| p.score.0 != usize::MAX)).collect();
+        let plans: Vec<(&Row, Option<super::Plan>)> = rows.iter().map(|r| (r, super::plan_for_cost(src, j, conds, sources, r, rd, ctx).filter(|p| j > 0 || targets.is_some() || super::worth_range(src, p, conds, sources, rd)))).filter(|(_, p)| p.as_ref().is_none_or(|p| p.score.0 != usize::MAX)).collect();
         let same = |a: &Option<super::Plan>, b: &Option<super::Plan>| a.as_ref().map(|p| (p.index, p.score, p.ranges.len())) == b.as_ref().map(|p| (p.index, p.score, p.ranges.len()));
         let mut unique = false;
         let mut l;
@@ -391,7 +394,7 @@ pub(super) fn joins(sources: &Sources, filter: &[Expr], steps: &[Step], tried: O
             let first = row;
             let (plan, row) = if join.is_some() { (trace(|t| t.held.take()).flatten(), &alone) } else { (plan, row) };
             l = match &plan {
-                None if any.is_some() => by_arms(sources, j, &any.unwrap().arms),
+                None if any.is_some() => by_arms(sources, j, &any.as_ref().unwrap().arms),
                 Some(p) => {
                     unique = p.score.2 && points(p) <= 1;
                     access(sources, j, conds, p, row, ctx)
@@ -403,6 +406,13 @@ pub(super) fn joins(sources: &Sources, filter: &[Expr], steps: &[Step], tried: O
                 possible(sources, j, conds, of, ctx).into_iter().for_each(|k| if !l.possible.contains(&k) { l.possible.push(k) });
             }
             where_and_more(&mut l, sources, j, &here, plan.as_ref());
+            if plan.as_ref().is_some_and(|p| cover::serves(src, p))
+                || any.as_ref().is_some_and(|a| steps[j].direct_ranges(src, a)) {
+                l.extra.push(cover::explain(src).into());
+            } else if any.as_ref().is_some_and(|a| a.buffered_index(src).is_some()) {
+                l.extra.push(cover::explain(src).into());
+                l.extra.push("Row lookups if index entries exceed memory budget".into());
+            }
             l.extra.extend(join.map(String::from));
         }
         // Conditions tested once a group of tables, or every table, is there.
@@ -709,9 +719,12 @@ fn subqueries(all: &[&Expr], sources: &Sources, ctx: &mut Ctx) -> Result<(), Str
 
 /// Shows no rows. A look at one key is let through: `ordered_plan` asks
 /// whether an index holds values that differ in trailing spaces only.
-struct NoRows<'a>(&'a dyn Reader);
+struct NoRows<'a>(&'a dyn Reader, bool);
 
 impl Reader for NoRows<'_> {
+    fn index_only(&self, table: u32) -> bool {
+        self.1 && self.0.index_only(table) && !self.0.takes() && !self.0.recorded()
+    }
     fn get(&self, _: &[u8]) -> Option<Vec<u8>> {
         None
     }
@@ -784,7 +797,9 @@ fn explain_here(st: &Stmt, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Se
     let _zone = crate::zone::enter(s, &ctx.now)?;
     trace(|t| *t = Trace::default());
     ON.set(true);
-    let rd = &NoRows(rd);
+    // EXPLAIN itself is an ordinary read. The statement it describes
+    // may instead have to watch or lock rows, including in subqueries.
+    let rd = &NoRows(rd, matches!(st, Stmt::Select(s) if s.lock.is_none()));
     let start = |kind: &str| trace(|t| (t.last, t.cur) = (1, (1, kind.to_string())));
     let names = |table: &TableRef, joins: &[Join]| trace(|t| t.names = all_tables(table, joins).map(|t| binding(t).to_string()).collect());
     match st {

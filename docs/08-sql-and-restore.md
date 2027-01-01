@@ -73,6 +73,18 @@ When it can estimate a range from the store's block index, it accounts for
 the cost of fetching rows through a secondary key. Without an estimate
 it can use the number of equality columns and the next range.
 
+In the 0.1.7 work, a single-table SELECT can read a
+[covering index](../crates/nadb-sql/src/query/cover.rs). The index must
+supply every column used by the query, including its filters. The primary
+key is available in the same entry. `EXPLAIN` shows `Using index`.
+A prefix or collation weight cannot give the original string. For
+floating-point zero the reader fetches the row to recover the sign.
+Locking reads, readers that track rows for a commit, row policies and
+transactions with pending changes keep the ordinary lookups.
+In a `SERIALIZABLE` transaction, `EXPLAIN` plans the `SELECT` with the
+same restrictions. Its planning lookups do not enter the set of reads
+checked at `COMMIT`.
+
 A key in `ORDER BY` order can stop at the limit, including on a backwards
 walk. Equality can fix columns before the ordered part. A narrower range
 and a sort can still cost less. Ordered updates and deletes can also stop
@@ -93,7 +105,20 @@ part can precede a choice between NULL and a range on the second part.
 keys. The reader combines the candidates, removes duplicates and checks
 the whole condition. It can fall back to a scan if an arm has no usable
 key or the work costs too much. Limits include 2,000 arms and a 16 MiB
-budget for collected keys. A strict write needs additional checks before
+budget for collected keys. When one index covers all arms, the reader
+can sort whole entries by primary key within that budget. If the
+estimated cost in memory exceeds it, the reader collects only primary
+keys and `EXPLAIN` omits `Using index`. The estimate is coarse. For a
+buffered plan `EXPLAIN` also warns that the reader may need row lookups
+if the entries do not fit. An ungrouped integer aggregate
+can skip the sort when a test of integer intervals is the entire filter.
+The intervals come from the expression. The reader still checks each
+candidate even if the planner chose a wider range.
+For an order-independent integer aggregate with integer filters, the
+planner can use a covering range over up to a quarter of the index
+even when the cost of fetching rows would have ruled it out.
+
+A strict write needs additional checks before
 it can skip a row that might raise an error.
 
 ### Joins and grouping

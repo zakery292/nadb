@@ -56,6 +56,8 @@ impl Reader for Cut<'_> {
 }
 
 impl Reader for Db {
+    // Exercise ordinary snapshot plans in the SQL tests too.
+    fn index_only(&self, _: u32) -> bool { true }
     fn narrow<'a>(&'a self, _: u32, need: &[bool]) -> Option<Box<dyn Reader + 'a>> {
         Cut::narrow(self, need)
     }

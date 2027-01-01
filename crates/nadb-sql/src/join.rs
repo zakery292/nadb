@@ -388,8 +388,16 @@ pub(super) struct Step {
     spare: OnceCell<Option<Arc<Buffer>>>,
 }
 
-#[cfg(test)]
 impl Step {
+    /// One entry per row, disjoint ranges. This reduction needs no sort.
+    pub(super) fn direct_ranges(&self, src: &Source, a: &anyof::AnyOf) -> bool {
+        src.cover == Some(cover::Order::Either)
+            && self.conds.len() == 1 && self.here.len() == 1
+            && matches!(&self.pick.tests[..], [Test { op: TestOp::Intervals(_), .. }])
+            && a.arms.len() == 1 && cover::serves(src, &a.arms[0])
+    }
+
+    #[cfg(test)]
     pub(super) fn fast_index(&self) -> Option<Option<usize>> {
         self.fast.as_ref().map(|f| f.index)
     }
@@ -1199,7 +1207,10 @@ impl<'b> Joins<'b> {
             None if j > 0 && !settled => anyof::inner(src, j, &step.conds, sources, row, self.rd, ctx),
             _ => None,
         };
-        let any = any.map(|a| a.find(&src.def, self.rd, ctx)).transpose()?.flatten();
+        let (plan, any) = match any {
+            Some(mut a) if step.direct_ranges(src, &a) => (a.arms.pop(), None),
+            a => (plan, a.map(|a| a.find_for(src, self.rd, ctx)).transpose()?.flatten()),
+        };
         if let (Some(f), Some(Key::Bytes(_)), None) = (&step.fast, &key, step.agreed.get()) {
             step.agreed.set(Some(plan.as_ref().is_some_and(|p| f.is(p))));
         }

@@ -36,6 +36,9 @@ pub(crate) mod window;
 #[path = "explain.rs"]
 pub mod explain;
 mod search;
+mod cover;
+#[cfg(test)]
+mod cover_tests;
 pub mod light;
 pub mod stream;
 pub mod console;
@@ -323,6 +326,8 @@ pub(crate) struct Source {
     /// The columns the statement reads, when known: the rest of a row is
     /// not decoded (and reads as NULL).
     need: Option<Vec<bool>>,
+    /// A single, non-locking SELECT with all required columns known.
+    cover: Option<cover::Order>,
     /// It is under row policies: what they ask of its columns.
     policy: Option<Vec<Expr>>,
 }
@@ -493,7 +498,7 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
         }
         let hints = hinted(t, &def)?;
         let real = def.clone();
-        out.push(Source { def, hints, binding, using: Vec::new(), db, short: t.name.clone(), left, on, groups: Vec::new(), outer: left, narrow: Vec::new(), need: None, policy: None });
+        out.push(Source { def, hints, binding, using: Vec::new(), db, short: t.name.clone(), left, on, groups: Vec::new(), outer: left, narrow: Vec::new(), need: None, cover: None, policy: None });
         let src = out.last_mut().unwrap();
         policy::narrow(src, policy::Use::Read, cat, s)?;
         // (One under policies has them from `narrow`.)
@@ -2561,7 +2566,7 @@ pub(crate) fn for_values<'a>(e: &'a Expr, kind: &Kind, s: &Session) -> Result<st
 
 fn one_source(t: &Arc<TableDef>) -> Sources {
     let (db, short) = t.name.split_once('.').unwrap_or(("", &t.name));
-    let src = Source { def: t.clone(), hints: unrestricted(t), binding: short.to_ascii_lowercase(), db: db.into(), short: short.into(), left: false, on: None, groups: Vec::new(), outer: false, narrow: Vec::new(), using: Vec::new(), need: None, policy: None };
+    let src = Source { def: t.clone(), hints: unrestricted(t), binding: short.to_ascii_lowercase(), db: db.into(), short: short.into(), left: false, on: None, groups: Vec::new(), outer: false, narrow: Vec::new(), using: Vec::new(), need: None, cover: None, policy: None };
     Sources { list: vec![src], found: Vec::new().into(), calm: false.into() }
 }
 
@@ -4954,7 +4959,11 @@ fn plan_for_cost(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bou
 /// reading the rows as they lie costs less: each entry leads to a row
 /// elsewhere, some four times the work of a row read in passing.
 fn plan_worth(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
-    plan_for_cost(src, si, conds, sources, bound, rd, ctx).filter(|p| src.hints[0].force || !too_wide(&src.def, p, rd))
+    plan_for_cost(src, si, conds, sources, bound, rd, ctx).filter(|p| worth_range(src, p, conds, sources, rd))
+}
+
+fn worth_range(src: &Source, p: &Plan, conds: &[Expr], sources: &Sources, rd: &dyn Reader) -> bool {
+    src.hints[0].force || !too_wide(&src.def, p, rd) || cover::worth(src, p, conds, sources, rd)
 }
 
 /// An index of fewer bytes is read either way in no time (some 20,000
@@ -5301,6 +5310,7 @@ enum TestOp {
     /// Which of less, equal, greater pass.
     Cmp([bool; 3], Value),
     Between(Value, Value, bool),
+    Intervals(Vec<(i128, i128)>),
     In(Vec<Value>, bool),
     Null(bool),
 }
@@ -5384,9 +5394,27 @@ impl Test {
         }
         let mut whole = None; // the value, once a comparison needs it
         let mut cmp = |to: &Value| -> Result<Option<O>, String> {
+            // BETWEEN, short lists and mixed signedness use the same
+            // integer order as eval::compare, without materialising the cell.
+            match (cell, to) {
+                (Raw::Int(x), Value::Int(y)) => return Ok(Some(x.cmp(y))),
+                (Raw::UInt(x), Value::UInt(y)) => return Ok(Some(x.cmp(y))),
+                (Raw::Int(x), Value::UInt(y)) => return Ok(Some(i128::from(x).cmp(&i128::from(*y)))),
+                (Raw::UInt(x), Value::Int(y)) => return Ok(Some(i128::from(x).cmp(&i128::from(*y)))),
+                // A binary column compares the original bytes, including
+                // trailing spaces. Text columns keep their own collation.
+                (Raw::Bytes(x), Value::Bytes(y)) => return Ok(Some(x.cmp(y))),
+                (Raw::Bytes(x), Value::Text(y)) if self.mode == Some(TextMode::Exact { pad: false }) => {
+                    return Ok(Some(x.cmp(y.as_bytes())));
+                }
+                _ => {}
+            }
             if let (Raw::Text(a), Value::Text(b)) = (cell, to) {
-                // (A text or bytes: never a time with a mark, zone.rs.)
-                let clock = if self.mode.is_none() { crate::zone::clock_text(a) } else { None };
+                if let Some(mode) = self.mode {
+                    return Ok(Some(mode.compare(std::str::from_utf8(a).map_err(|_| "corrupt row")?, b)));
+                }
+                // A temporal value can carry a mark, zone.rs.
+                let clock = crate::zone::clock_text(a);
                 let a = clock.as_deref().unwrap_or(a);
                 if a.is_ascii() && b.is_ascii() {
                     return Ok(Some(compare_ascii(a, b.as_bytes(), self.mode)));
@@ -5404,6 +5432,15 @@ impl Test {
                 _ => return Err("corrupt full-text column".into()),
             },
             TestOp::Null(want) => !want,
+            TestOp::Intervals(ranges) => {
+                let x = match cell {
+                    Raw::Int(i) => i128::from(i),
+                    Raw::UInt(i) => i128::from(i),
+                    _ => return Err("corrupt integer column".into()),
+                };
+                let at = ranges.partition_point(|&(_, hi)| hi < x);
+                ranges.get(at).is_some_and(|&(lo, _)| lo <= x)
+            }
             TestOp::Cmp(pass, v) => match cmp(v)? {
                 Some(o) => pass[(o as i8 + 1) as usize],
                 None => false,
@@ -5540,6 +5577,7 @@ fn compare_ascii(a: &[u8], b: &[u8], mode: Option<TextMode>) -> std::cmp::Orderi
 /// What a scan does with each stored row before giving it out.
 #[derive(Default)]
 struct Pick {
+    cover: bool,
     need: Option<Vec<bool>>,
     /// zone::unmark; empty but in a named zone.
     seconds: Vec<(usize, usize)>,
@@ -5569,10 +5607,21 @@ impl Pick {
     /// (they are ANDed in order, so none after an unsimple one: that one may
     /// be an error the row must still raise).
     fn new<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &Sources, ctx: &mut Ctx) -> (Pick, usize) {
-        let mut tests: Vec<Test> = conds.map_while(|c| Test::new(c, si, sources, ctx)).collect();
+        let mut tests = Vec::new();
+        for c in conds {
+            if let Some(test) = Test::new(c, si, sources, ctx) {
+                tests.push(test);
+            } else {
+                // Don't move any later condition ahead of the original OR.
+                if sources[si].cover.is_some() {
+                    tests.extend(cover::intervals(c, sources));
+                }
+                break;
+            }
+        }
         let n = tests.len();
         tests.sort_by_key(|t| t.col);
-        (Pick { need: sources[si].need.clone(), tests, most: None, spare: std::sync::Mutex::new(Vec::new()), seconds: crate::zone::seconds_in(&sources[si].def) }, n)
+        (Pick { cover: sources[si].cover.is_some(), need: sources[si].need.clone(), tests, most: None, spare: std::sync::Mutex::new(Vec::new()), seconds: crate::zone::seconds_in(&sources[si].def) }, n)
     }
 
     /// `work` with the row to read into. What it is shown to may take it, to
@@ -5588,6 +5637,7 @@ impl Pick {
     }
 
     /// Into the row that another was read into (or an empty one).
+    #[inline(always)]
     fn decode_into(&self, b: &[u8], ncols: usize, row: &mut Vec<Value>) -> Result<(), String> {
         crate::value::row_decode_into(b, ncols, self.need.as_deref(), row)?;
         crate::zone::unmark(&self.seconds, row);
@@ -5821,6 +5871,14 @@ fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], p
 }
 
 fn visit_into(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], pick: &Pick, rd: &dyn Reader, ahead: &mut usize, row: &mut Vec<Value>, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<bool, String> {
+    if let Some(i) = index.filter(|&i| cover::picked(t, i, pick)) {
+        for (k, v) in page {
+            if !cover::give(t, i, pick, rd, k, v, row, f)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
     let ncols = t.columns.len();
     let mut show = |key: &[u8], pk: &[u8], bytes: &[u8]| {
         if !pick.passes(bytes)? {
@@ -5884,6 +5942,9 @@ fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f:
     };
     if let Some(i) = index.filter(|&i| t.indexes[i].fulltext) {
         return search::read(t, i, &ranges, pick, rd, f);
+    }
+    if let Some(i) = index.filter(|&i| cover::picked(t, i, pick)) {
+        return cover::scan(t, i, pick, &ranges, rd, f);
     }
     let mut ahead = 0;
     let by = RowsBy::new(t, pick.need.as_deref(), rd);
@@ -8029,6 +8090,9 @@ fn derived_key(k: &[u8]) -> bool {
 }
 
 impl Reader for Derived<'_> {
+    fn index_only(&self, table: u32) -> bool {
+        !derived_key(&table.to_be_bytes()) && self.base.index_only(table)
+    }
     fn recorded(&self) -> bool {
         self.base.recorded()
     }
@@ -8896,6 +8960,12 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         // (A subquery may read any column of the outer row.)
         for (src, n) in sources.list.iter_mut().zip(need) {
             src.need = Some(n);
+        }
+        if let [src] = &sources[..] {
+            if sel.lock.is_none() && src.policy.is_none() && !src.def.indexes.is_empty()
+                && !rd.takes() && !rd.recorded() && rd.index_only(src.def.id) {
+                sources.list[0].cover = Some(cover::order(sel, &exprs, &sources));
+            }
         }
     }
     let expressions = select_exprs(sel);
