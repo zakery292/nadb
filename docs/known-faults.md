@@ -1,6 +1,6 @@
 # Known faults of nadb
 
-Everything we know to be wrong, with what to do about it. The newest release is 0.1.4. What it repairs is under [Fixed in 0.1.4](#fixed-in-014).
+Everything we know to be wrong, with what to do about it. The newest release is 0.1.5. What it repairs is under [Fixed in 0.1.5](#fixed-in-015).
 Each repair has a test. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
 
 - [Open: the cluster](#open-the-cluster)
@@ -17,6 +17,8 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 
 ## Open: the cluster
 
+- **A prepared `SELECT` of a table fails with 1205 on a connection to a witness,** also for one row. Nothing wrong is answered. Connect programs that
+  prepare their statements (most drivers can) to a data node; the same statement sent as text works through a witness.
 - With [concurrent 30 MiB inserts](16-read-lease.md#concurrent-30-mib-inserts) a small write waited up to 9.645 s on the current build. On 1 Gbit/s links the leader once stepped down and won again. Two 4 GiB leaders ran out of memory sending snapshots. [Merge memory and log retention](07-storage-engine.md#keeping-the-log-after-a-snapshot) are now bounded. A slow follower can still need more than one copy, and large concurrent statements still take memory.
 - An unrelated write waited **1,238 ms** behind one 49 MB FULLTEXT UPDATE in a three-node trial on two CPUs. The leader kept log order while it prepared and published the changes. Smaller transactions shorten that wait.
 - When a stopped transfer resumes on a new connection, the sender can send the same large entry several times. In the one-follower stall test the relay saw four complete copies after reconnect. The table checksums agreed.
@@ -316,8 +318,6 @@ know of no program that sends one, other databases differ more, and to match MyS
 - A snapshot and a compaction could each hold a large row and its decoded block for every table they read. [Merge inputs](07-storage-engine.md#memory-for-a-merge) now share a budget and take a value when its key wins.
 
 - **Empty databases were missing.** CREATE and ALTER DATABASE now keep names and defaults in the catalog. Login, USE and COM_INIT_DB check the name. DROP DATABASE counts tables and views and clears the current selection. See [databases](10-mysql-protocol.md#databases).
-- **The system database was not protected from accounts with wide rights on every database.** Clients can no longer change it (3552, 3554), and a cluster whose accounts are gone lets nobody in ([doc 06](06-access-control.md#63-before-the-first-account)). The Peacekeeper checks this, so it holds once the Peacekeeper is upgraded.
-- **In 0.1.4 and 0.1.5 a condition that names no column (`AND 1 = 0`, `AND NULL`, a parameter that is false) was left out of a subquery tied by a key (`WHERE a.g = o.g AND 1 = 0`) from the 16th row outside on, without an error, also in `UPDATE` and `DELETE`.**
 - **The peer queue reserved space for SQL jobs it never carried.** Smaller slots save about 48 MiB per node on a 64-bit build.
   Peer writers also share the log buffer for small single-entry messages ([doc 02](02-write-path.md)).
 - **MySQL clients could not send a file with [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).** Both client and server must enable it. Start the node with `--local-infile` or use SET GLOBAL until restart. The file goes through one transaction. A failed import now reports the loss of an open transaction and waits for the end of the upload before answering. KILL QUERY cancels the import. Unfinished rows now count towards the memory shared by open transactions.
@@ -411,8 +411,10 @@ know of no program that sends one, other databases differ more, and to match MyS
   ([docs/14](14-triggers.md)).
 ## Fixed in 0.1.5
 
-0.1.5 is not released yet. Version 0.1.4 and older have these faults, unless it says otherwise.
+Version 0.1.4 and older have these faults, unless it says otherwise.
 
+- **A condition that names no column (`AND 1 = 0`, `AND NULL`, a parameter that is false) was left out of a subquery tied by a key (`WHERE a.g = o.g AND 1 = 0`) from the 16th row outside on, without an error, also in `UPDATE` and `DELETE`.**
+- **The system database was not protected from accounts with wide rights on every database.** Clients can no longer change it (3552, 3554), and a cluster whose accounts are gone lets nobody in ([doc 06](06-access-control.md#63-before-the-first-account)). The Peacekeeper checks this, so it holds once the Peacekeeper is upgraded.
 - **A read that wanted a small column of a row with long texts read the texts too.** Table files that are mostly long values have a second, small
   file beside them without these; old files get theirs in the background after the start ([doc 07](07-storage-engine.md)).
 - **A node killed while it wrote a large change could take minutes to start.** It looked for good log records behind the torn one and

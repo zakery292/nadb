@@ -7,7 +7,7 @@
 [![Same answers as MySQL on random statements](https://raw.githubusercontent.com/zakery292/nadb/results/same-answers.svg)](docs/10-mysql-protocol.md#measured-compatibility)
 
 A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
-speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.4, experimental.
+speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.5, experimental.
 
 [![Public SQL suite: the result of the last nightly run](https://raw.githubusercontent.com/zakery292/nadb/results/public-suite.svg)](https://github.com/zakery292/nadb/actions/workflows/check.yml)
 
@@ -98,7 +98,7 @@ reads everything, passwords for the console included (docs/06, part 6).
 
 ## Known faults
 
-**Fixed in 0.1.5, not released yet:** reads of rows with long texts pushed what is used often out of the memory; `<=>` read the whole table; of several keys
+**Fixed in 0.1.5:** reads of rows with long texts pushed what is used often out of the memory; `<=>` read the whole table; of several keys
 one that finds many rows was taken; a node killed in a large write could take minutes to start ([list](docs/known-faults.md#fixed-in-015)).
 **Fixed in 0.1.4:** a second statement hidden in a query ran for every client, which helps an SQL injection; every `UPDATE` failed in MySQL
 Connector/J 9.5; after dropping or altering a large table a node could stand still for seconds; short reads waited behind long ones; `USE INDEX`,
