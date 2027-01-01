@@ -129,7 +129,10 @@ pub fn complete(dir: &Path, me: NodeId, kind: NodeKind, base: (Index, Term), spe
     wal::save_hard_state(dir, &HardState { term: spent, voted_for: Some(me) })?;
     if kind == NodeKind::Data {
         snapshot::swap(dir)?;
-        snapshot::settled(dir, false)?;
+        // (Waits: what was there is an empty store, and the start goes on in this
+        // process, which looks for store.old and removes it too. With both at it
+        // one finds it gone, and the node ends.)
+        snapshot::settled(dir, true)?;
     }
     disk::sync_dir(dir)?;
     fill(dir, me, kind)

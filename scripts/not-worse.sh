@@ -2,7 +2,7 @@
 # Before a release: is the new version worse than the public one anywhere, by
 # MySQL's measure?
 #   scripts/not-worse.sh OLD NEW MYSQL_PORT
-# OLD, NEW: nadb programs. MYSQL_PORT: a MySQL 8.0 on 127.0.0.1, root without a
+# OLD, NEW: nadb programs. MYSQL_PORT: a MySQL 9.7.4 on 127.0.0.1, root without a
 # password (a throwaway one). All three checks run even if one finds a regression:
 #   compat/value-order.js  a kept DELETE with values of 14 kinds in every order,
 #                          around a change of its table and of another

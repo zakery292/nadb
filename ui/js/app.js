@@ -5,6 +5,7 @@ import { SCHEME, baseUrl, bytes, el, getJson, num, visible } from './util.js';
 import { Cluster } from './cluster.js';
 import { mountOverview } from './overview.js';
 import { mountTables } from './tables.js';
+import { mountBackups } from './backups.js';
 import { mountImports } from './imports.js';
 import { mountSql } from './sql.js';
 import { mountAccess } from './access.js';
@@ -37,7 +38,7 @@ const nodesInput = document.getElementById('nodes');
 const nodesForm = document.getElementById('nodes-form');
 const health = document.getElementById('health');
 const healthText = document.getElementById('health-text');
-const screens = { cluster: document.getElementById('screen-cluster'), tables: document.getElementById('screen-tables'), imports: document.getElementById('screen-imports'), sql: document.getElementById('screen-sql'), access: document.getElementById('screen-access') };
+const screens = { cluster: document.getElementById('screen-cluster'), tables: document.getElementById('screen-tables'), imports: document.getElementById('screen-imports'), backups: document.getElementById('screen-backups'), sql: document.getElementById('screen-sql'), access: document.getElementById('screen-access') };
 const tabs = [...document.querySelectorAll('[data-screen-link]')];
 
 let text = initialNodes();
@@ -98,6 +99,7 @@ document.getElementById('log-out').addEventListener('click', () => logOut());
 function watch() {
   mountOverview(screens.cluster, cluster);
   const tables = mountTables(screens.tables, cluster);
+  const backups = mountBackups(screens.backups);
   const imports = mountImports(screens.imports, cluster);
   const sql = mountSql(screens.sql, cluster);
   const access = mountAccess(screens.access, cluster);
@@ -194,6 +196,7 @@ function watch() {
     for (const [k, node] of Object.entries(screens)) node.hidden = k !== name;
     for (const t of tabs) t.setAttribute('aria-current', t.dataset.screenLink === name ? 'page' : 'false');
     if (name === 'tables') tables.show(rest.join('/') || null);
+    if (name === 'backups') backups.show(); else backups.hide();
     if (name === 'imports') imports.show(); else imports.hide();
     if (name === 'access') access.show(rest[0]); else access.hide();
   }

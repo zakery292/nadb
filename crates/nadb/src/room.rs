@@ -5,10 +5,10 @@
 //! the cluster with a copy less, and nobody chose that. (Who wants to go on
 //! without it stops that node.)
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nadb_core::NodeId;
@@ -88,6 +88,90 @@ pub fn room(_: &Path) -> Option<(u64, u64)> {
     None
 }
 
+/// Where this node's data is.
+static DATA: OnceLock<PathBuf> = OnceLock::new();
+
+/// Names the file system of `dir` among those of all machines, for as long
+/// as this one runs.
+fn disk(dir: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        Some(format!("{:016x}", crate::codec::fnv64(format!("{} {}", boot.trim(), dir.metadata().ok()?.dev()).as_bytes())))
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+/// The file system of this node's data, for its STATUS.
+pub fn mine() -> Option<&'static str> {
+    static MINE: OnceLock<Option<String>> = OnceLock::new();
+    let data = DATA.get()?;
+    MINE.get_or_init(|| disk(data)).as_deref()
+}
+
+/// A disk and how full it is: its name, free and total bytes.
+type Seen = (Option<String>, u64, u64);
+
+/// Do two of these share their room? By name; or (volumes of a pool, a
+/// container's own files beside a volume) by figures that are the same. An
+/// older node gives no name, and its figures are some seconds old.
+fn shared(a: &Seen, b: &Seen) -> bool {
+    let near = if a.0.is_some() && b.0.is_some() { 4 << 20 } else { 64 << 20 };
+    (a.0.is_some() && a.0 == b.0) || (a.2 == b.2 && a.1.abs_diff(b.1) <= near)
+}
+
+/// Above the limit at which writes stop, for what is not data and may wait:
+/// that limit ends a tenth higher, and the data grows meanwhile.
+fn margin(least: u64) -> u64 {
+    (least / 10).min(128 << 20) + (64 << 20)
+}
+
+fn seen(dir: &Path) -> Option<Seen> {
+    room(dir).map(|(free, total)| (disk(dir), free, total))
+}
+
+/// The bytes a backup into `dir` has to leave free for the data of this node,
+/// if that is on the same disk.
+fn kept_here(dir: &Path) -> Option<u64> {
+    let (to, data) = (seen(dir)?, seen(DATA.get()?)?);
+    shared(&to, &data).then(|| LEAST.load(Relaxed)).map(|l| l + margin(l))
+}
+
+/// ... and for that of every node that answers: several can be on one
+/// machine, and the command is none of them.
+pub fn kept(dir: &Path, members: &[crate::cluster::Member]) -> u64 {
+    let Some(to) = seen(dir) else { return 0 };
+    let (tx, rx) = std::sync::mpsc::channel();
+    for m in members {
+        let (tx, addr) = (tx.clone(), m.client_addr());
+        let _ = nadb_store::threads::detached(std::thread::Builder::new().stack_size(crate::server::SMALL_STACK), move || {
+            let _ = tx.send(crate::request_wait(&addr, "STATUS", Duration::from_secs(2)).unwrap_or_default());
+        });
+    }
+    drop(tx);
+    rx.iter().filter_map(|s| kept_for(&to, &s)).chain(kept_here(dir)).max().unwrap_or(0)
+}
+
+fn kept_for(to: &Seen, status: &str) -> Option<u64> {
+    let n = |k| crate::field(status, k).and_then(|v| v.parse::<u64>().ok());
+    let total = n("fs_total_bytes")?;
+    let data = (crate::field(status, "disk").map(String::from), n("fs_free_bytes")?, total);
+    shared(to, &data).then(|| n("disk_least_bytes").unwrap_or_else(|| usual(total))).map(|l| l + margin(l))
+}
+
+/// Why `more` bytes may not go into `dir` with `keep` to stay free there.
+pub fn too_full(dir: &Path, keep: u64, more: u64) -> Option<String> {
+    let (free, _) = room(dir).filter(|_| keep > 0)?;
+    (free < keep.saturating_add(more)).then(|| format!("the data of a node is on the same disk, which has {} MiB free; {} MiB stay free there, so that the cluster goes on taking writes. Free some space, or use a folder on another disk", free >> 20, keep >> 20))
+}
+
+/// The same before one begins, for the data of this node alone.
+pub fn no_room(dir: &Path) -> Option<String> {
+    too_full(dir, kept_here(dir)?, 0)
+}
+
 /// What stays free without `--min-free-mb`: a twentieth of the disk, at most 1 GiB.
 fn usual(total: u64) -> u64 {
     (total / 20).min(1 << 30)
@@ -103,6 +187,7 @@ fn is_low(was: bool, free: u64, least: u64) -> bool {
 /// free (0: never low).
 pub fn watch(me: NodeId, dir: &Path, least: Option<u64>, others: Vec<(NodeId, String)>) {
     let dir = dir.to_path_buf();
+    let _ = DATA.set(dir.clone());
     let look = move || {
         let Some((_, total)) = room(&dir) else { return };
         let least = least.unwrap_or_else(|| usual(total));
@@ -179,6 +264,24 @@ mod tests {
         assert!(low(), "it was heard from since");
         expire(Instant::now() + HOLDS + Duration::from_secs(1));
         assert!(!low());
+    }
+
+    #[test]
+    fn a_backup_keeps_room_for_data_on_its_own_disk_only() {
+        const M: u64 = 1 << 20;
+        let to = |name: &str, free| (Some(name.to_string()), free * M, 1000 * M);
+        let says = |disk: &str, free: u64, least: &str| format!(r#"{{"ok":true,"sys":{{{disk}"fs_free_bytes":{},"fs_total_bytes":{},"disk_least_bytes":{least}}}}}"#, free * M, 1000 * M);
+        let at = r#""disk":"a","#;
+        assert_eq!(kept_for(&to("a", 500), &says(at, 300, "20971520")), Some(20 * M + 2 * M + 64 * M));
+        assert_eq!(kept_for(&to("b", 500), &says(at, 300, "20971520")), None, "another disk");
+        assert!(kept_for(&to("b", 302), &says(at, 300, "0")).is_some(), "another volume with the same room");
+        // (0.1.5 has no name for it, and may not have measured yet.)
+        assert_eq!(kept_for(&to("b", 330), &says("", 300, "null")), Some(50 * M + 5 * M + 64 * M));
+        assert_eq!(kept_for(&to("b", 500), &says("", 300, "null")), None);
+        assert_eq!(kept_for(&to("a", 500), ""), None);
+        assert!(too_full(Path::new("/"), u64::MAX, 1).unwrap().contains("stay free"));
+        assert_eq!(too_full(Path::new("/"), 0, u64::MAX), None);
+        assert_eq!(disk(Path::new("/")), disk(Path::new("/")));
     }
 
     #[test]

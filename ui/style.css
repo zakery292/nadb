@@ -468,3 +468,4 @@ dialog.factor { width: min(29rem, calc(100vw - 1.5rem)); }
   .login form button { grid-column: 1; }
   .factor ol { padding-left: 1.4rem; font-size: .85rem; }
 }
+.backups td, .backups [role="status"] { overflow-wrap: anywhere; }

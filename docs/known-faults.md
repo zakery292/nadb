@@ -103,6 +103,10 @@ know of no program that sends one, other databases differ more, and to match MyS
   servers read each other's output. Compare `UNCOMPRESS` results when moving
   data between them.
 
+- **A strict `UPDATE` or `DELETE` can be refused (1292) because of a row that it does not concern.** In a subquery tied to the outer row
+  (`WHERE x.g = t.g AND x.s > 1`, `s` a text), from the 16th outer row on nadb also tests the values of inner rows that belong to no outer row. If one
+  of them is no number, the statement is refused where MySQL runs it, and nothing is changed; a `SELECT` gives its right rows with too many warnings.
+  Also in 0.1.4 and 0.1.5. Way round: keep numbers in a number column, or leave such rows out earlier in the subquery (`AND x.g < 50 AND x.s > 1`).
 - **A strict `UPDATE` or `DELETE` can pass over a text that does not fit, where MySQL refuses it (1292).** MySQL looks at a constant such as `'x'` beside a number
   before it reads a row, nadb at the first row that comes to it. With `s = 2 AND s IS NULL` on a text column with a key nadb reads only the NULLs, and no text
   is found that is no number. An `OR` never narrows such a write ([doc 08](08-sql-and-restore.md)).
@@ -192,12 +196,12 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Limits
 
-- **Sequelize 6's MySQL integration suite has four remaining kinds of difference** ([paired results](sequelize-v6-integration.md)).
-  FULLTEXT supports one TEXT column and a [subset of Boolean searches](19-fulltext.md). A MyISAM
-  table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
+- **Sequelize 6's MySQL integration suite has three remaining kinds of difference** ([paired results](sequelize-v6-integration.md)).
+  A MyISAM table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
   come only when somebody asks for them, so their setup also blocks tests that follow. SERIALIZABLE
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
+- **Full-text search** is a first form: a `FULLTEXT` index has one `TEXT` or `VARCHAR` column, and a search takes [some of the Boolean mode only](19-fulltext.md).
 - [Database defaults](10-mysql-protocol.md#databases) support the character sets and collations nadb can order. An encrypted table is refused. Creating or moving a table into a missing database can create it implicitly. The global SHOW DATABASES grant is unsupported.
 - **A plain `CREATE USER ... IDENTIFIED WITH caching_sha2_password` gives no warning,** though the account is made with `mysql_native_password`. Clients log in all the same.
 - **`SHOW PRIVILEGES` leaves out `EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE`,** which can be granted.
@@ -332,9 +336,18 @@ know of no program that sends one, other databases differ more, and to match MyS
   command found them in the way. sysbench does this with its default settings. Nothing wrong was stored. Versions up to 0.1.5 have it, 0.1.4 and 0.1.5 were
   tried; 0.1.6 repairs it. Until then send statements as text (sysbench: `--db-ps-mode=disable`). mysql2 was not affected. The prepare
   now names the columns as MySQL 9.7.4 does, and refuses a query with an unknown column. It costs more: see [doc 10](10-mysql-protocol.md#parameters).
+- **A node that had lost its files could end by itself right after it had its copy** (`No such file or directory`), now and then, on a busy machine. Two threads removed
+  the same empty folder `store.old`. Nothing was lost: the next start, which systemd makes, worked.
+  A running node that took two snapshots soon after each other could end in the same way.
 - **Statements were refused while a large entry or a slow disk held up the Peacekeeper.** A read that had waited 3 s for the node itself got "no majority confirmed this node as Peacekeeper", although the lease held and no majority had been asked. This came with the large entries that a thread applies. With no account defined, a look at the accounts could fail in the same way and refuse the statement (1205, or 1105 at a login). The time a node holds statements back itself no longer counts. A Peacekeeper also needs no such look while what waits changes no account ([doc 07](07-storage-engine.md)). On a witness 0.1.5 has the fault too.
+- **`nadb backup` into a folder on the disk of the data could fill it until the cluster refused writes (1021),** and tried again from the next node. It now stops before that and says why ([doc 11](11-backup.md#console-backups)). With an older `nadb`, back up to another disk. A `nadb backup` that is stopped with Ctrl-C or `kill` still leaves its unfinished `.part` file: delete it. A node that is stopped does not protect its own disk from a backup written there.
+- **An upgrade of the package could put a service file that was changed by hand back to ours.** The changed one is kept now, as `/etc/systemd/system/nadb.service`.
 - A snapshot and a compaction could each hold a large row and its decoded block for every table they read. [Merge inputs](07-storage-engine.md#memory-for-a-merge) now share a budget and take a value when its key wins.
 
+- **`c IS NULL OR c > x` beside an equality did not use the key for `c`.** The answers were right, but with `KEY (a, c)` nadb read every row with that `a`,
+  and an `UPDATE` locked them. In a table of 500,000 rows one such query looked at some 18,200 blocks for 29 rows; now it looks at 34. This goes for every
+  OR about one column (`c < 3 OR c > 9`), for columns with NULLs and without. In older versions leave out `c IS NULL` if the column is `NOT NULL`, else
+  write two queries with `UNION ALL` ([doc 08](08-sql-and-restore.md)). [null-or.js](../compat/null-or.js) compares random ones with MySQL.
 - **Empty databases were missing.** CREATE and ALTER DATABASE now keep names and defaults in the catalog. Login, USE and COM_INIT_DB check the name. DROP DATABASE counts tables and views and clears the current selection. See [databases](10-mysql-protocol.md#databases).
 - **The peer queue reserved space for SQL jobs it never carried.** Smaller slots save about 48 MiB per node on a 64-bit build.
   Peer writers also share the log buffer for small single-entry messages ([doc 02](02-write-path.md)).
@@ -447,10 +460,6 @@ Version 0.1.4 and older have these faults, unless it says otherwise.
   `(a, b) <=> (1, 2)` and in a join; with a NULL, the entries that hold one ([doc 08](08-sql-and-restore.md)). In older versions write `=` where the
   value is known not to be NULL. Still read whole: `IS NULL` with no other key, and a
   joined table for the rows before it whose value is NULL.
-- **`c IS NULL OR c > x` beside an equality did not use the key for `c`.** The answers were right, but with `KEY (a, c)` nadb read every row with that `a`,
-  and an `UPDATE` locked them. In a table of 500,000 rows one such query looked at some 18,200 blocks for 29 rows; now it looks at 34. This goes for every
-  OR about one column (`c < 3 OR c > 9`), for columns with NULLs and without. In older versions leave out `c IS NULL` if the column is `NOT NULL`, else
-  write two queries with `UNION ALL` ([doc 08](08-sql-and-restore.md)). [null-or.js](../compat/null-or.js) compares random ones with MySQL.
 - **With two keys to choose from, `ORDER BY ... LIMIT` took the one defined first**, even if nearly every row has that value (`a = 77 AND f = 0 ORDER BY id LIMIT
   5` with `KEY(f)` before `KEY(a)`): it takes the one that finds fewer rows. And a joined table with such a condition of its own (`y.a = x.b AND y.f = 0`)
   was read whole even for a few rows before it.
