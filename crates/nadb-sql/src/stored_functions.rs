@@ -1,4 +1,4 @@
-//! Feature bit 54 protects definitions that a later Peacekeeper may have
+//! Feature bit 55 protects definitions that a later Peacekeeper may have
 //! to evaluate. A SELECT or the source rows of a write leave only values.
 use crate::ast::{self, AlterAction, CreateTable, Expr, Stmt};
 use crate::lexer::{tokenize, Tok};

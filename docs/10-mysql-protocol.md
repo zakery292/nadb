@@ -532,7 +532,7 @@ call, including in `SET`. A write that stores only the result needs no
 feature bit. This includes the SELECT part of `CREATE TABLE ... SELECT`.
 
 Before saving an expression with `COMPRESS` or `VALIDATE_PASSWORD_STRENGTH`,
-the Peacekeeper must see feature bit 54 from every data node. This covers
+the Peacekeeper must see feature bit 55 from every data node. This covers
 generated columns, defaults, CHECKs, keys on expressions, views and triggers.
 A future Peacekeeper must be able to evaluate the expression. Error 1235
 means a node is missing or still needs an upgrade. Upgrade before restoring
