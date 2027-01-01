@@ -175,19 +175,30 @@ impl Frame {
     }
 }
 
+enum Source {
+    Pipe { rx: Receiver<Frame>, producer: std::thread::Thread },
+    Complete(Box<[Frame]>),
+}
+
 pub struct Input {
-    rx: Receiver<Frame>,
-    /// The thread that fills the one slot.
-    producer: std::thread::Thread,
+    source: Source,
     pub control: Arc<Control>,
 }
 
 impl Input {
+    pub fn complete(&self) -> Option<&[Frame]> {
+        match &self.source {
+            Source::Complete(frames) => Some(frames),
+            Source::Pipe { .. } => None,
+        }
+    }
+
     /// The next frame. A producer that waits for the slot goes on at once:
     /// even a single row is three frames, and it slept 1 ms after the first.
     pub fn next(&self, wait: Duration) -> Result<Frame, mpsc::RecvTimeoutError> {
-        let f = self.rx.recv_timeout(wait);
-        if f.is_ok() { self.producer.unpark(); }
+        let Source::Pipe { rx, producer } = &self.source else { return Err(mpsc::RecvTimeoutError::Disconnected) };
+        let f = rx.recv_timeout(wait);
+        if f.is_ok() { producer.unpark(); }
         f
     }
 
@@ -197,7 +208,7 @@ impl Input {
     pub fn interrupted(&self) {
         if self.control.tx.is_some() {
             self.control.stop.store(true, Ordering::Release);
-            while self.rx.recv().is_ok() {}
+            if let Source::Pipe { rx, .. } = &self.source { while rx.recv().is_ok() {} }
         }
     }
 }
@@ -212,6 +223,9 @@ pub struct Output<'a> {
     loose: &'a std::collections::HashSet<(u32, u16)>,
     reply: Reply,
     control: Arc<Control>,
+    // Until the first page overflows, a local answer can travel with
+    // the reply itself. Never keep a second page waiting for the client.
+    header: Option<Frame>,
     send: Option<SyncSender<Frame>>,
     pending: Option<Frame>,
     kinds: Vec<Option<Kind>>,
@@ -221,7 +235,7 @@ pub struct Output<'a> {
 
 impl<'a> Output<'a> {
     pub fn new(reply: Reply, control: Arc<Control>, at: u64, loose: &'a std::collections::HashSet<(u32, u16)>) -> Self {
-        Self { reply, control, at, loose, pending: None, send: None, kinds: Vec::new(), count: 0 }
+        Self { reply, control, at, loose, pending: None, header: None, send: None, kinds: Vec::new(), count: 0 }
     }
 
     fn put(&self, mut f: Frame) -> Result<(), String> {
@@ -244,11 +258,36 @@ impl<'a> Output<'a> {
         if let Some(f) = self.pending.take() { self.put(f)?; }
         Ok(())
     }
+    fn begin(&mut self, rs: &ResultSet, local: bool) -> Result<(), String> {
+        self.control.check()?;
+        let estimate = rs.columns.iter().try_fold(512usize, |n, c|
+            n.checked_add(512 + (c.name.len() + c.table.len()).saturating_mul(12))).ok_or(LARGE)?;
+        let _metadata = Reservation::take(estimate)?;
+        self.kinds = rs.columns.iter().map(|c| c.kind.clone()).collect();
+        let header = Frame::text(b'F', crate::server::result_json(rs, self.at, 0, &Default::default()))?;
+        if local && estimate <= BATCH / 2 {
+            self.header = Some(header);
+            Ok(())
+        } else {
+            self.open(header)
+        }
+    }
+
+    fn open(&mut self, header: Frame) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let source = Source::Pipe { rx, producer: std::thread::current() };
+        self.reply.stream(Input { source, control: self.control.clone() })?;
+        self.send = Some(tx);
+        STARTED.fetch_add(1, Ordering::Relaxed);
+        self.put(header)
+    }
+
     pub fn abort(mut self, reason: String) {
+        if self.more().is_err() { return; }
         self.pending = None;
         if let Ok(f) = Frame::text(b'X', reason) { let _ = self.put(f); }
     }
-    pub fn started(&self) -> bool { self.send.is_some() }
+    pub fn started(&self) -> bool { self.header.is_some() || self.send.is_some() }
 
     /// The producer calls this only after it handed back the transaction's
     /// read set. A missing terminal event is a failed statement.
@@ -256,18 +295,34 @@ impl<'a> Output<'a> {
         self.reply.gives(self.count);
         let terminal = match result {
             Ok(mut rs) => {
-                if self.flush().is_err() { return; }
+                if self.send.is_some() && self.flush().is_err() { return; }
                 rs.columns.clear();
                 rs.flags.clear();
                 rs.found = Some(self.count);
                 Frame::text(b'E', crate::server::result_json(&rs, self.at, 0, extra))
             }
             Err(e) => {
+                if self.more().is_err() { return; }
                 self.pending = None;
                 Frame::text(b'X', format!(r#"{{"ok":false,"error":"statement","detail":"{}"{}}}"#, crate::server::esc(&e), crate::warnings::json(&extra.warned())))
             }
         };
-        if let Ok(f) = terminal { let _ = self.put(f); }
+        let Ok(end) = terminal else {
+            // A disconnected pipe without an end frame is a failed result.
+            let _ = self.more();
+            return;
+        };
+        if let Some(header) = self.header {
+            let frames = match self.pending {
+                Some(rows) => vec![header, rows, end],
+                None => vec![header, end],
+            };
+            let source = Source::Complete(frames.into_boxed_slice());
+            STARTED.fetch_add(1, Ordering::Relaxed);
+            let _ = self.reply.stream(Input { source, control: self.control });
+        } else {
+            let _ = self.put(end);
+        }
     }
 }
 
@@ -280,19 +335,19 @@ impl Sink for Output<'_> {
     }
 
     fn fields(&mut self, rs: &ResultSet) -> Result<(), String> {
-        self.control.check()?;
-        // Reserve space for the field descriptors and escaped metadata
-        // before formatting. A successful frame owns its own reservation.
-        let estimate = rs.columns.iter().try_fold(512usize, |n, c|
-            n.checked_add(512 + (c.name.len() + c.table.len()).saturating_mul(12))).ok_or(LARGE)?;
-        let _metadata = Reservation::take(estimate)?;
-        self.kinds = rs.columns.iter().map(|c| c.kind.clone()).collect();
-        let header = Frame::text(b'F', crate::server::result_json(rs, self.at, 0, &Default::default()))?;
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.reply.stream(Input { rx, producer: std::thread::current(), control: self.control.clone() })?;
-        self.send = Some(tx);
-        STARTED.fetch_add(1, Ordering::Relaxed);
-        self.put(header)
+        self.begin(rs, false)
+    }
+
+    fn page_fields(&mut self, rs: &ResultSet) -> Result<(), String> {
+        self.begin(rs, self.reply.local())
+    }
+
+    fn more(&mut self) -> Result<(), String> {
+        if let Some(header) = self.header.take() {
+            self.open(header)?;
+            self.flush()?;
+        }
+        Ok(())
     }
 
     fn row(&mut self, cells: Vec<Value>) -> Result<(), String> {
@@ -303,8 +358,24 @@ impl Sink for Output<'_> {
             _ => 128,
         })).ok_or(LARGE)?;
         let _scratch = Reservation::take(width)?;
-        if self.pending.as_ref().is_some_and(|f| f.bytes.len() + width > BATCH) { self.flush()?; }
-        if self.pending.is_none() { self.pending = Some(Frame::new(b'R', BATCH.max(width))?); }
+        let need = self.pending.as_ref().map_or(0, |f| f.bytes.len()).checked_add(width).ok_or(LARGE)?;
+        if need > BATCH / 2 { self.more()?; }
+        if self.header.is_some() {
+            if let Some(f) = &mut self.pending {
+                if need > f.bytes.capacity() {
+                    let capacity = need.max(f.bytes.capacity() * 2).min(BATCH / 2);
+                    // Keep both reservations during a possible move.
+                    let memory = Reservation::take(capacity)?;
+                    f.bytes.reserve_exact(capacity - f.bytes.len());
+                    f._memory = memory;
+                }
+            } else {
+                self.pending = Some(Frame::new(b'R', width)?);
+            }
+        } else {
+            if need > BATCH { self.flush()?; }
+            if self.pending.is_none() { self.pending = Some(Frame::new(b'R', BATCH.max(width))?); }
+        }
         let out = &mut self.pending.as_mut().unwrap().bytes;
         for (v, kind) in cells.into_iter().zip(&self.kinds) {
             let bytes = match v {
@@ -320,7 +391,7 @@ impl Sink for Output<'_> {
             if let Some(b) = bytes { out.extend_from_slice(&b); }
         }
         self.count += 1;
-        if self.count == 1 || out.len() >= BATCH { self.flush()?; }
+        if self.send.is_some() && (self.count == 1 || out.len() >= BATCH) { self.flush()?; }
         Ok(())
     }
 }

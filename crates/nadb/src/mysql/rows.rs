@@ -41,7 +41,7 @@ impl Delivery {
             c.io.queue(&p);
             self.types.push(t);
         }
-        c.eof(false);
+        c.io.queue(&c.eof_packet(false));
         Ok(())
     }
 
@@ -84,7 +84,7 @@ impl Delivery {
                 }
                 c.hear_json(&j);
                 if let Some(n) = j.get("said_id") { c.last_insert_id = n.u64(); }
-                c.eof(self.more);
+                c.io.queue(&c.eof_packet(self.more));
                 return Ok(Some(true));
             }
             b'X' => {
@@ -140,7 +140,32 @@ impl Delivery {
         result
     }
 
+    fn complete(&mut self, c: &mut Conn, input: &Input, frames: &[Frame]) -> Result<bool, &'static str> {
+        input.control.check()?;
+        let bytes: usize = frames.iter().map(|f| f.bytes.len()).sum();
+        let _memory = Reservation::take(bytes.saturating_mul(5) + (64 << 10)).map_err(|_| crate::stream::LARGE)?;
+        let (seq, warned, id) = (c.io.seq, c.warned.clone(), c.last_insert_id);
+        // Only queue here. Even the EOF must not flush outside send's
+        // lease check. Discard all packet and session state on refusal.
+        let result = (|| {
+            for f in frames {
+                if let Some(true) = self.packet(c, f)? {
+                    self.send(c, Some(input))?;
+                    (c.row_count, c.rows_found) = (-1, self.rows);
+                    return Ok(true);
+                }
+            }
+            Err(BAD)
+        })();
+        c.io.out = Vec::new();
+        if result.is_err() { (c.io.seq, c.warned, c.last_insert_id) = (seq, warned, id); }
+        result
+    }
+
     fn run(&mut self, c: &mut Conn, input: Option<&Input>) -> Result<bool, &'static str> {
+        if let Some(i) = input {
+            if let Some(frames) = i.complete() { return self.complete(c, i, frames); }
+        }
         loop {
             if !self.progress.allowed(self.delivery, false) { return Err(STALL); }
             let f = if let Some(input) = input {

@@ -78,3 +78,70 @@ fn a_taken_frame_wakes_the_producer() {
     let median = made.join().unwrap();
     assert!(median < Duration::from_micros(900), "{median:?}");
 }
+
+#[test]
+fn local_page_waits_for_completion_and_still_needs_a_live_proof() {
+    let dir = std::env::temp_dir().join(format!("nadb-stream-page-{}", std::process::id()));
+    let store = nadb_store::Store::open(&dir, crate::order::options()).unwrap();
+    let meta = ResultSet {
+        columns: vec![nadb_sql::query::Column::computed("v".into())],
+        flags: vec![0],
+        ..Default::default()
+    };
+    let loose = Default::default();
+    for rows in [0, 1, 50] {
+        let pins = store.view(0).ok().unwrap().pins();
+        let control = Arc::new(Control { gate: Default::default(), term: 1, timeout: 0, tx: None, due: None, pins, stop: Default::default(), disk: AtomicBool::new(false) });
+        control.gate.publish(1, u64::MAX);
+        let (reply, answers) = crate::answer::local_channel();
+        let mut out = Output::new(reply, control.clone(), 1, &loose);
+        out.page_fields(&meta).unwrap();
+        for _ in 0..rows {
+            out.row(vec![Value::Bytes(vec![42; 384])]).unwrap();
+        }
+        assert!(out.started() && out.send.is_none());
+        assert!(answers.try_recv().is_err());
+        out.finish(Ok(meta.clone()), &Default::default());
+        let input = answers.recv().unwrap().stream.take().unwrap();
+        let frames = input.complete().unwrap();
+        assert_eq!(frames.len(), if rows > 0 { 3 } else { 2 });
+        if rows > 0 {
+            assert_eq!(frames[1].bytes.len(), rows * 388);
+            assert!(frames[1].bytes.capacity() < BATCH);
+        }
+        assert_eq!(input.control.release(boot_us()), Ok(()));
+        control.gate.heard.store(2, Ordering::Release);
+        assert_eq!(input.control.release(boot_us()), Err(LOST));
+    }
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn local_page_overflow_keeps_every_row_in_order() {
+    let dir = std::env::temp_dir().join(format!("nadb-stream-overflow-{}", std::process::id()));
+    let store = nadb_store::Store::open(&dir, crate::order::options()).unwrap();
+    let pins = store.view(0).ok().unwrap().pins();
+    let control = Arc::new(Control { gate: Default::default(), term: 1, timeout: 0, tx: None, due: None, pins, stop: Default::default(), disk: AtomicBool::new(false) });
+    let (reply, answers) = crate::answer::local_channel();
+    let made = std::thread::spawn(move || {
+        let loose = Default::default();
+        let mut out = Output::new(reply, control, 1, &loose);
+        let meta = ResultSet { columns: vec![nadb_sql::query::Column::computed("v".into())], flags: vec![0], ..Default::default() };
+        out.page_fields(&meta).unwrap();
+        out.row(vec![Value::Bytes(vec![1])]).unwrap();
+        out.row(vec![Value::Bytes(vec![2; BATCH])]).unwrap();
+        out.finish(Ok(meta), &Default::default());
+    });
+    let input = answers.recv_timeout(Duration::from_secs(5)).unwrap().stream.take().unwrap();
+    assert!(input.complete().is_none());
+    let next = || input.next(Duration::from_secs(5)).unwrap();
+    assert_eq!(next().kind, b'F');
+    assert_eq!(next().bytes, [1, 0, 0, 0, 1]);
+    assert_eq!(&next().bytes[4..], &[2; BATCH]);
+    assert_eq!(next().kind, b'E');
+    made.join().unwrap();
+    drop(input);
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
