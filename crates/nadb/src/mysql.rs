@@ -1510,6 +1510,12 @@ fn still(acl: &nadb_sql::acl::Acl, open: bool, me: &nadb_sql::acl::Who, born: &s
     crate::hosts::still(acl, me, Some(born), ip).map_err(|e| (1045, e))
 }
 
+pub(crate) fn existing_database(name: &str) -> String {
+    let mut w = Warned::default();
+    w.add(Level::Note, 1007, format!("Can't create database '{}'; database exists", name));
+    format!(r#"{{"ok":true,"affected":1,"index":null{}}}"#, crate::warnings::json(&w))
+}
+
 /// What a connection may do, by `acl`.
 fn access(acl: &nadb_sql::acl::Acl, open: bool, me: &nadb_sql::acl::Who, roles: &str) -> Arc<nadb_sql::acl::Access> {
     if open {
@@ -2900,10 +2906,7 @@ impl Conn {
             }
             // A pre-0.1.6 leader checked the grant only. As for LOAD DATA,
             // bind the local catalog to a read barrier from the leader.
-            let at = self.tables_at().map_err(|(code, _, msg)| (code, msg))?;
-            let (_, home) = crate::direct::HOME.get().ok_or_else(|| (1205, typed::BEHIND.to_string()))?;
-            crate::server::DEFINED.fetch_max(at, Ordering::AcqRel);
-            let (_, cat) = home.catalog().filter(|(g, _)| home.applied() >= at && home.still(*g)).ok_or_else(|| (1205, typed::BEHIND.to_string()))?;
+            let cat = self.legacy_catalog()?;
             if !cat.database_exists(db) {
                 return Err((1049, format!("Unknown database '{}'", db)));
             }
@@ -2914,6 +2917,15 @@ impl Conn {
         let code = j.as_ref().and_then(|j| j.get("code")).map_or(1105, |c| c.u64() as u16);
         let msg = j.as_ref().and_then(|j| j.get("detail")).and_then(|d| d.str()).unwrap_or("Cannot check the database now, try again");
         Err((code, msg.to_string()))
+    }
+
+    fn legacy_catalog(&mut self) -> Result<Arc<nadb_sql::catalog::Catalog>, (u16, String)> {
+        let at = self.tables_at().map_err(|(code, _, msg)| (code, msg))?;
+        let (_, home) = crate::direct::HOME.get().ok_or_else(|| (1205, typed::BEHIND.to_string()))?;
+        crate::server::DEFINED.fetch_max(at, Ordering::AcqRel);
+        let (_, cat) = home.catalog().filter(|(g, c)| home.applied() >= at && home.still(*g) && c.unfinished.is_none())
+            .ok_or_else(|| (1205, typed::BEHIND.to_string()))?;
+        Ok(cat)
     }
 
     /// Accounts, roles and grants as they are (in the open transaction, if
@@ -4123,10 +4135,33 @@ impl Conn {
                 self.sql.due = Some(ms.saturating_sub(began.elapsed().as_millis() as u64));
             }
         }
-        let ans = self.run_checked(&db, sql, given);
+        let mut ans = self.run_checked(&db, sql, given);
         self.sql.stream = false;
         self.sql.typed_at = None;
         self.sql.who.clear();
+        // The old leader has received no DDL. Only a no-op is safe on
+        // the new port, after a read barrier and the usual CREATE check.
+        if let Ok(Some(st @ Stmt::CreateDatabase { name, if_not_exists: true, options })) = &parsed {
+            if crate::field(&ans, "old_database_ddl") == Some("true") && !self.call.acting() && self.token_now().is_none()
+                && nadb_sql::catalog::Database::default().changed(options).is_ok()
+            {
+                let cat = match self.legacy_catalog() {
+                    Ok(cat) => cat,
+                    Err((code, why)) => { self.err(code, state_of(code), &why); return false; }
+                };
+                if let Err((code, why)) = self.still(&cat.acl) {
+                    self.err(code, state_of(code), &why);
+                    return false;
+                }
+                if let Err(d) = nadb_sql::access::check(st, &cat, &cat.acl, &self.session(), &self.my_access(&cat.acl)) {
+                    self.err(d.code, state_of(d.code), &d.text);
+                    return false;
+                }
+                if cat.databases.contains_key(name) {
+                    ans = existing_database(name);
+                }
+            }
+        }
         if ans.starts_with("{\"ok\":false") && crate::field(&ans, "error") == Some(crate::server::MOVED) {
             // (Nothing ran, nothing is answered yet: `typed_again`.)
             self.moved = crate::field(&ans, "index").and_then(|i| i.parse().ok());

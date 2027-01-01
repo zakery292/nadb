@@ -595,3 +595,24 @@ fn database_case_and_dependent_objects() {
     assert!(cat.triggers.is_empty() && cat.views.is_empty() && cat.procedures.is_empty());
     assert!(!cat.database_exists("app") && cat.database_exists("App"));
 }
+
+#[test]
+fn legacy_database_grants_are_inferred_once_and_do_not_resurrect_a_drop() {
+    for change_grants_first in [false, true] {
+        let db = Db::new();
+        db.ok("CREATE TABLE nadb_system.grants (user TEXT, host TEXT, db TEXT, tbl TEXT, privs TEXT)");
+        db.ok("INSERT INTO nadb_system.grants VALUES ('app','%','bill','*','SELECT'),('app','%','sound','*','CREATE'),('app','%','*','*','SELECT')");
+        assert!(!db.cat().database_exists("bill"));
+        db.put(crate::acl::mark_key(), vec![1]); // the grant mark in the old store
+        assert!(db.cat().database_exists("bill"));
+        assert!(!db.cat().database_exists("*"));
+        if change_grants_first {
+            db.ok("INSERT INTO nadb_system.grants VALUES ('app','%','later','*','SELECT')");
+            assert!(!db.cat().database_exists("later"));
+        }
+        db.ok("DROP DATABASE bill");
+        assert!(!db.cat().database_exists("bill"));
+        assert!(db.cat().database_exists("sound"));
+        assert_eq!(db.q("SELECT COUNT(*) FROM nadb_system.grants WHERE db='bill'"), "1");
+    }
+}

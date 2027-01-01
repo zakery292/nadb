@@ -74,6 +74,13 @@ async function run() {
   await assert.rejects(ask(1 - l, 'DROP DATABASE legacy'), gated);
   await assert.rejects(ask(1 - l, 'USE missing'), e => e.errno === 1049);
   await ask(1 - l, 'USE legacy');
+  const existing = await ask(1 - l, 'CREATE DATABASE IF NOT EXISTS legacy');
+  assert.equal(existing.affectedRows, 1);
+  assert.equal(existing.warningStatus, 1);
+  assert.equal(JSON.parse(cli("sql", "CREATE DATABASE IF NOT EXISTS legacy")).affected, 1);
+  assert.equal(JSON.parse(cli("sql", "CREATE DATABASE IF NOT EXISTS missing")).code, 1235);
+  await assert.rejects(ask(1 - l, 'CREATE DATABASE IF NOT EXISTS missing'), gated);
+  console.log('a repeated CREATE works through the new port on the old leader');
   assert.deepEqual(await ask(l, 'SELECT * FROM legacy.t'), [[7]]);
   console.log('new follower refused schema changes on the old leader');
   await stopAll();
@@ -92,6 +99,15 @@ async function run() {
     assert.match((await ask(i, 'SHOW CREATE TABLE useddb.t'))[0][1], /COLLATE=utf8mb4_bin/);
   };
   await check(1 - l);
+  await ask(l, 'CREATE TABLE implicit.t (id INT PRIMARY KEY)');
+  await stop(1 - l);
+  await ask(l, 'CREATE DATABASE offline');
+  await ask(l, 'DROP DATABASE offline');
+  await ask(l, 'CREATE DATABASE offline_kept');
+  boot(1 - l, current);
+  await until(() => ask(1 - l, 'USE offline_kept'));
+  await assert.rejects(ask(1 - l, 'USE offline'), e => e.errno === 1049);
+  console.log('supported peer away, names replicated on return');
   console.log('legacy store and cross-node reads passed');
 
   // Change the leader in a stream of DDL. Check every acknowledged name
@@ -126,6 +142,8 @@ async function run() {
   boot(1 - l, old);
   await until(() => ask(1 - l, 'SELECT * FROM useddb.t'));
   await assert.rejects(ask(l, 'CREATE DATABASE blocked'), gated);
+  assert.equal((await ask(l, 'DROP DATABASE implicit')).affectedRows, 1);
+  await assert.rejects(ask(l, 'USE implicit'), e => e.errno === 1049);
   await assert.rejects(ask(l, 'ALTER DATABASE emptydb CHARACTER SET ascii'), gated);
   await assert.rejects(ask(l, 'DROP DATABASE emptydb'), gated);
   await check(l);
@@ -155,6 +173,36 @@ async function run() {
   await check(1);
   assert.deepEqual(await ask(0, "SHOW DATABASES LIKE 'legacy'"), [['legacy']]);
   console.log('mixed restore refused before mark, backup restored on both nodes');
+  await stopAll();
+  store = 'grants';
+  l = await startAll(old);
+  await ask(l, "CREATE USER root IDENTIFIED BY 'here'");
+  const login = (i, user, database) => mysql.createConnection({
+    host: '127.0.0.1', port: port + 6 + i, user, password:'here', database, rowsAsArray:true
+  });
+  let admin = await login(l, 'root');
+  try {
+    await admin.query("CREATE USER app IDENTIFIED BY 'here'");
+    await admin.query('GRANT SELECT ON previous.* TO app');
+    await admin.query('GRANT CREATE ON otherdb.* TO app');
+  } finally { await admin.end(); }
+  await stopAll();
+  ids.forEach(i => boot(i, current));
+  l = await leader();
+  admin = await until(() => login(l, 'root'));
+  try {
+    const app = await until(() => login(1 - l, 'app', 'previous'));
+    try {
+      await app.query('USE otherdb');
+      await admin.query('GRANT SELECT ON futuredb.* TO app');
+      await assert.rejects(app.query('USE futuredb'), e => e.errno === 1049);
+      await app.query('USE previous');
+      await until(() => admin.query('DROP DATABASE previous'));
+      await assert.rejects(app.query('USE previous'), e => e.errno === 1049);
+      await app.query('USE otherdb');
+    } finally { await app.end(); }
+  } finally { await admin.end(); }
+  console.log('legacy grants preserve empty names once, new and retained grants do not create them');
 }
 run().catch(e => {
   console.error(e, e.stderr || '');

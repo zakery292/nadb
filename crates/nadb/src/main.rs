@@ -1245,7 +1245,10 @@ impl SqlConn {
                 let (w, _) = c.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
                 w.write_all(b"STATUS\n")?;
                 if field(&c.recv()?, "database_ddl") != Some("true") {
-                    return Ok(r#"{"ok":false,"error":"denied","code":1235,"detail":"Cannot change databases until every data node supports database defaults. Upgrade the Peacekeeper first."}"#.into());
+                    if let Some(answer) = c.old_create_if_exists(text)? {
+                        return Ok(answer);
+                    }
+                    return Ok(r#"{"ok":false,"error":"denied","code":1235,"old_database_ddl":true,"detail":"Cannot change databases until every data node supports database defaults. Upgrade the Peacekeeper first."}"#.into());
                 }
             }
             c.once(db, text)
@@ -1258,6 +1261,31 @@ impl SqlConn {
             }
         }
         ans
+    }
+
+    /// The CLI has no local catalog. Ask the old leader for its table-derived
+    /// names using a fixed current database (it also lists the selection).
+    /// A MySQL port checks its account and catalog together instead.
+    fn old_create_if_exists(&mut self, text: &str) -> std::io::Result<Option<String>> {
+        if self.via.is_some() || !self.access.is_empty() || self.tx.is_some() {
+            return Ok(None);
+        }
+        let Ok(items) = nadb_sql::parse_script(text) else { return Ok(None) };
+        let [item] = items.as_slice() else { return Ok(None) };
+        let nadb_sql::ast::Stmt::CreateDatabase { name, if_not_exists: true, options } = &item.stmt else { return Ok(None) };
+        if name.eq_ignore_ascii_case("information_schema") || name.chars().count() > 64
+            || nadb_sql::catalog::Database::default().changed(options).is_err()
+        {
+            return Ok(None);
+        }
+        let answer = self.once("information_schema", "SHOW DATABASES")?;
+        if field(&answer, "ok") != Some("true") {
+            return Ok(Some(answer));
+        }
+        let parsed = mysql::parse_json(&answer);
+        let Some(mysql::J::Arr(rows)) = parsed.as_ref().and_then(|j| j.get("rows")) else { return Ok(None) };
+        let found = rows.iter().any(|r| matches!(r, mysql::J::Arr(xs) if xs.first().and_then(mysql::J::str) == Some(name.as_str())));
+        Ok(found.then(|| mysql::existing_database(name)))
     }
 
     /// The log entry that last changed a table or view, by the Peacekeeper,

@@ -884,6 +884,9 @@ impl Catalog {
             }
         }
         cat.acl = Arc::new(crate::acl::Acl::load(rd, &cat)?);
+        if let Some(names) = &cat.acl.legacy_names {
+            Arc::make_mut(&mut cat.databases).extend(names.iter().map(|n| (n.clone(), None)));
+        }
         Ok(cat)
     }
 

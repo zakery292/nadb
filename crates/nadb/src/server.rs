@@ -480,6 +480,10 @@ pub fn serve(opts: ServeOpts) -> ! {
     // The link each peer's messages come over now (PeerEvent::Link).
     let mut next_link_check = Instant::now();
     let mut links_now: BTreeMap<NodeId, u64> = BTreeMap::new();
+    // Database keys are opaque to older stores. Remember a successful
+    // advertisement while a peer is offline. A replacement connection
+    // must prove itself afresh, even under the same node number.
+    let mut offline_databases = std::collections::BTreeSet::new();
     // The term in which reads without proof were last logged.
     let mut unproven_said = 0;
     // Core inputs held back while a snapshot install has the core paused.
@@ -741,8 +745,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                 if (up && keep.routes[&from].current(link)) || (!up && links_now.get(&from) == Some(&link)) {
                     if up {
                         links_now.insert(from, link);
+                        offline_databases.remove(&from);
                     } else {
                         links_now.remove(&from);
+                        if node.is_leader() && !node.lacking(nadb_core::FEATURE_DATABASES).contains(&from) {
+                            offline_databases.insert(from);
+                        }
                     }
                     outs = node.step(now(), Input::LinkReset { peer: from });
                 }
@@ -2528,8 +2536,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     // Check at proposal, after the worker has prepared the
                     // actual row values. Replicas never evaluate ordinary DML.
-                    Ok(true) if nadb_sql::ddl::needs_databases(&r.stmt, &r.batch) && !node.lacking(nadb_core::FEATURE_DATABASES).is_empty() => {
-                        let text = "Cannot change or restore databases until every data node is up and supports database defaults";
+                    Ok(true) if nadb_sql::ddl::needs_databases(&r.stmt, &r.batch, cat)
+                        && node.lacking(nadb_core::FEATURE_DATABASES).iter().any(|id| !offline_databases.contains(id)) => {
+                        let text = "Cannot change or restore databases until every data node has shown support for database defaults";
                         answer(&r.reply, denied(&Denied { code: 1235, text: text.into() }), &mut deferred, &mut proving);
                     }
                     Ok(true) if r.opts.stores_functions && !node.lacking(nadb_core::FEATURE_SQL_FUNCTIONS).is_empty() => {

@@ -123,13 +123,23 @@ Until this connection selects a database again, an unqualified table
 name gives 1046. Another connection that was using it still reports its name.
 
 Existing stores need no conversion. nadb infers names from permanent objects
-until it has an explicit catalog record. Dropping or renaming the last object
-keeps the name. As in earlier versions, creating a table in a missing schema
+until it has an explicit catalog record. It also recovers exact names from
+grants in an older store. Those grants are the only record of some empty
+databases. A grant on a planned database can therefore make that name
+visible too. The first change to accounts or DROP DATABASE saves the inferred
+names. New grants and grants retained by DROP do not create databases.
+Dropping or renaming the last object keeps the name. As in earlier versions, creating a table in a missing schema
 can implicitly create that schema. Create databases explicitly for portability.
 
 Upgrade all data nodes before using database DDL. A new MySQL port checks
 the destination before forwarding a change. A new Peacekeeper checks
 feature bit 59 before changing an explicit database or restoring its record.
+A data node that has shown support to this Peacekeeper may go offline.
+On reconnection it must show support again. An unknown node still blocks
+these changes. Dropping a database inferred from tables on a new Peacekeeper
+needs no new feature. During an upgrade a repeated `CREATE DATABASE IF NOT
+EXISTS` can succeed on a new port with an older Peacekeeper when the database
+already exists and no change is needed.
 Versions 0.1.4 and 0.1.5 ignore the record, including any encryption default.
 They can read ordinary tables with their inherited character sets. Avoid
 schema changes while running an older version. Empty names and defaults

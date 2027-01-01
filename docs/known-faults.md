@@ -232,10 +232,13 @@ know of no program that sends one, other databases differ more, and to match MyS
 - In the upgrade test on the minimal Ubuntu image, `dpkg --verify nadb` reported a missing `/usr/share/doc/nadb/NOTICE` but exited successfully. The package includes the file.
 
 - Create a database before naming it at login or in `USE`. A missing name
-  now gives 1049. For a fresh cluster, connect without a database first and
-  run `CREATE DATABASE IF NOT EXISTS` with the intended name.
-  An upgraded store shows the schemas implied by its tables and views. An
-  empty name from before the upgrade left no record and must be created again.
+  now gives 1049, even with global CREATE. An upgraded store recovers
+  databases from tables, views and explicit grants. An empty database with
+  no such record cannot be distinguished from a typo. Connect without a
+  database and run `CREATE DATABASE IF NOT EXISTS` for those names.
+  An old grant may also name a database that was planned or already dropped.
+  Check the names once after upgrading, especially if grants were changed
+  during a downgrade.
 
 - Upgrade every data node before changing databases. A 0.1.4 or 0.1.5
   Peacekeeper ignores [empty names and database defaults](10-mysql-protocol.md#databases),

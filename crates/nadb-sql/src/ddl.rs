@@ -28,10 +28,12 @@ pub fn database_ddl(text: &str) -> bool {
 
 /// Check a restore before the unfinished mark, and check the actual
 /// records too (an older backup client knows only the original begin).
-pub fn needs_databases(stmt: &crate::ast::Stmt, batch: &Batch) -> bool {
+pub fn needs_databases(stmt: &crate::ast::Stmt, batch: &Batch, cat: &Catalog) -> bool {
     use crate::ast::Stmt;
     match stmt {
-        Stmt::CreateDatabase { .. } | Stmt::AlterDatabase { .. } | Stmt::DropDatabase { .. } => true,
+        Stmt::CreateDatabase { .. } | Stmt::AlterDatabase { .. } => true,
+        // Removing ordinary tables and views needs no database defaults.
+        Stmt::DropDatabase { name, .. } => cat.databases.get(name).is_some_and(Option::is_some),
         Stmt::Load(l) if matches!(l.step, crate::load::Step::BeginDatabases { .. }) => true,
         Stmt::Load(_) => {
             let start = database_key("");
@@ -50,7 +52,7 @@ fn encryption(value: &str) -> Result<bool, String> {
 }
 
 impl Database {
-    pub(crate) fn changed(mut self, opts: &crate::ast::DatabaseOptions) -> Result<Self, String> {
+    pub fn changed(mut self, opts: &crate::ast::DatabaseOptions) -> Result<Self, String> {
         if let Some(value) = &opts.encryption {
             self.encrypted = encryption(value)?;
         }
@@ -345,6 +347,7 @@ pub fn drop_database(name: &str, cat: &Catalog, s: &Session) -> Result<(Batch, O
     let pre = format!("{}.", name);
     let names: Vec<String> = cat.tables.keys().filter(|n| n.starts_with(&pre)).cloned().collect();
     let mut batch = Batch::default();
+    cat.acl.keep_legacy_names(&mut batch);
     batch.del(database_key(name));
     for n in &names {
         let t = &cat.tables[n];
