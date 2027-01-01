@@ -5637,6 +5637,7 @@ impl Pick {
     }
 
     /// Into the row that another was read into (or an empty one).
+    #[inline(always)]
     fn decode_into(&self, b: &[u8], ncols: usize, row: &mut Vec<Value>) -> Result<(), String> {
         crate::value::row_decode_into(b, ncols, self.need.as_deref(), row)?;
         crate::zone::unmark(&self.seconds, row);
