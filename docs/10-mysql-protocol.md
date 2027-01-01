@@ -1004,7 +1004,7 @@ The 16 that differ:
 - Every `ENGINE` is taken and is nadb's own: a MEMORY table is kept, and a BLACKHOLE table holds its rows (3 lines of the list).
 - `FLOAT(7,3)` does not round to three digits.
 - `EXPLAIN`, of a query and of a write, is a table and not a tree.
-- `SHOW INDEX` and `SHOW KEYS` have no `Cardinality`, `SHOW OPEN TABLES` is empty, `SHOW PROCEDURE STATUS` and `SHOW FUNCTION STATUS` lack the
+- `SHOW INDEX` and `SHOW KEYS` have no `Cardinality`, `SHOW OPEN TABLES` is empty, `SHOW PROCEDURE STATUS` (fixed since this run) and `SHOW FUNCTION STATUS` lack the
   column `Language`, and `information_schema.PARTITIONS` has other columns.
 - A named `CHECK` is shown as it was written, `OPTIMIZE TABLE` words its note differently, and the server then reported an older version in `VERSION()` (fixed since this run).
 

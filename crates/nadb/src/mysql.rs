@@ -3102,7 +3102,7 @@ impl Conn {
                                             let sql = bind(st.of.text(), &st.at, &st.places, &l, &st.typed.titles);
                                             let of = st.of.clone();
                                             self.refused = 0;
-                                            self.call.sends(of.text());
+                                            self.call.sends(of.text(), &st.at);
                                             self.as_prepared(of, |c| c.query(&sql, Some(())));
                                             let (again, undo) = self.ran_with();
                                             if let (Some(unknown), Some(st)) = (undo, self.stmts.get_mut(&id)) {

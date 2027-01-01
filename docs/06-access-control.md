@@ -68,7 +68,7 @@ this: an older one ignores the lock.
 
 Levels: global, database, table, column. Privileges: `SELECT`, `INSERT`,
 `UPDATE`, `DELETE`, `CREATE`, `ALTER`, `DROP`, `INDEX`, `REFERENCES`, `TRIGGER`,
-`CREATE TEMPORARY TABLES` (global or database), `CREATE USER`, `GRANT OPTION`. Not built: the nadb-only `SUBSCRIBE` (may open
+`CREATE TEMPORARY TABLES`, and for procedures `EXECUTE`, `CREATE ROUTINE`, `ALTER ROUTINE` ([doc 20](20-procedures.md)) (global or database), `CREATE USER`, `GRANT OPTION`. Not built: the nadb-only `SUBSCRIBE` (may open
 a change feed, doc 05) and `ACCESS_ADMIN`.
 
 A column grant counts wherever a column is named: in the select list, `*`,

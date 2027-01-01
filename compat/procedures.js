@@ -67,10 +67,12 @@ const list = [
   ['names, and another database', [...T, 'CREATE PROCEDURE `Mixed Case`() SELECT 1', `CREATE PROCEDURE ${DB}2.other() SELECT DATABASE() AS d, COUNT(*) AS n FROM u`, `CREATE TABLE ${DB}2.u (a INT)`], ['CALL `mixed case`()', `CALL ${DB}2.other()`, 'SELECT DATABASE()', `CREATE PROCEDURE ${DB}2.OTHER() SELECT 1`, 'CREATE PROCEDURE IF NOT EXISTS `MIXED CASE`() SELECT 2', 'DROP PROCEDURE `MIXED case`', 'CALL `mixed case`()', 'DROP PROCEDURE `Mixed Case`', 'DROP PROCEDURE IF EXISTS `Mixed Case`', `DROP DATABASE ${DB}2`, `CREATE DATABASE ${DB}2`, `CALL ${DB}2.other()`]],
   ['refused as in MySQL', T, ['BEGIN SET v = 1; END', 'BEGIN DECLARE a INT; DECLARE a INT; END', 'BEGIN DECLARE c CURSOR FOR SELECT 1; DECLARE v INT; END', 'BEGIN DECLARE CONTINUE HANDLER FOR NOT FOUND BEGIN END; DECLARE c CURSOR FOR SELECT 1; END', 'BEGIN LEAVE nowhere; END', 'a: BEGIN ITERATE a; END', 'a: LOOP LEAVE a; END LOOP b', 'a: LOOP a: LOOP LEAVE a; END LOOP; END LOOP', 'BEGIN FETCH c INTO a; END', 'BEGIN DECLARE c CURSOR FOR SELECT 1; OPEN c; FETCH c INTO nov; END', 'BEGIN SELECT 1 INTO nov; END',
     'RETURN 1', 'USE mysql', 'LOCK TABLES t READ', 'CREATE PROCEDURE q() SELECT 1', "BEGIN DECLARE EXIT HANDLER FOR SQLSTATE '00000' BEGIN END; END", 'BEGIN DECLARE EXIT HANDLER FOR nocond BEGIN END; END', 'BEGIN DECLARE c CONDITION FOR 1062; SIGNAL c; END', "BEGIN DECLARE EXIT HANDLER FOR 1062, 1062 BEGIN END; END", 'BEGIN DECLARE c CURSOR FOR SELECT 1; DECLARE c CURSOR FOR SELECT 2; END'].map(b => P(b)).concat(P('SELECT 1', 'a INT, A INT'))],
-  ...['ANSI', 'PIPES_AS_CONCAT'].map(mode => [`written in ${mode}`, [...T, `SET SESSION sql_mode = '${mode}'`, mode === 'ANSI' ? 'CREATE PROCEDURE "p"("a b" INT) BEGIN DECLARE "q q" INT DEFAULT 2; SELECT "q q", "a b" || "q q" || s AS v FROM t ORDER BY id; END' : 'CREATE PROCEDURE p(`a b` INT) SELECT `a b` || "x" || s AS v FROM t ORDER BY id', "SET SESSION sql_mode = ''"], ['CALL p(1)', 'SHOW CREATE PROCEDURE p']]),
+  ...['ANSI', 'PIPES_AS_CONCAT'].map(mode => [`written in ${mode}`, [...T, `SET SESSION sql_mode = '${mode}'`, mode === 'ANSI' ? 'CREATE PROCEDURE "p"("a b" INT) BEGIN DECLARE "q q" INT DEFAULT 2; SELECT "a b" || "q q" || s AS v FROM t ORDER BY id; END' : 'CREATE PROCEDURE p(`a b` INT) SELECT `a b` || "x" || s AS v FROM t ORDER BY id', "SET SESSION sql_mode = ''"], ['CALL p(1)', 'SHOW CREATE PROCEDURE p']]),
   ['as it is shown', [...T, "CREATE DEFINER=`root`@`%` PROCEDURE p(IN a INT, out `b c` varchar(10), INOUT d DECIMAL(10,2))\n  COMMENT 'it''s' READS SQL DATA SQL SECURITY INVOKER DETERMINISTIC\nBEGIN\n  -- a remark\n  SELECT a; /* and */ SET d = 1;\nEND", 'CREATE PROCEDURE q() SELECT 1'],
     ['SHOW CREATE PROCEDURE p', 'SHOW CREATE PROCEDURE q', `SELECT SPECIFIC_NAME, ROUTINE_CATALOG, ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, DTD_IDENTIFIER, ROUTINE_BODY, ROUTINE_DEFINITION, EXTERNAL_NAME, EXTERNAL_LANGUAGE, PARAMETER_STYLE, IS_DETERMINISTIC, SQL_DATA_ACCESS, SQL_PATH, SECURITY_TYPE, SQL_MODE, ROUTINE_COMMENT, CHARACTER_SET_CLIENT, COLLATION_CONNECTION, DATABASE_COLLATION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = '${DB}' ORDER BY ROUTINE_NAME`,
       `SELECT * FROM information_schema.PARAMETERS WHERE SPECIFIC_SCHEMA = '${DB}' ORDER BY SPECIFIC_NAME, ORDINAL_POSITION`, `SHOW PROCEDURE STATUS WHERE Db = '${DB}'`, "SHOW PROCEDURE STATUS LIKE 'q'", 'SHOW CREATE PROCEDURE nope', 'DROP PROCEDURE nope', 'DROP PROCEDURE p', `SHOW PROCEDURE STATUS WHERE Db = '${DB}'`]],
+  ['parameters that come back, sent as ?', [...T, "CREATE PROCEDURE o(IN a INT, OUT b INT, INOUT c VARCHAR(20), OUT d DECIMAL(10,2), OUT e DATETIME) BEGIN SELECT a AS a; SET b = a * 2, c = CONCAT(c, '!'), d = 1.5; END", 'CREATE PROCEDURE one_(OUT b BIGINT) SET b = 7'],
+    [['CALL o(?, ?, ?, ?, ?)', [3, 0, 'x', 0, 0]], ['CALL o(?, @b, ?, @d, ?)', [3, 'x', 0]], 'SELECT @b, @d', ['CALL one_(?)', [null]], ['CALL one_(? + 1)', [1]]]],
   ['sent with values', [...T, P('BEGIN SELECT a, b; SELECT id FROM t WHERE x = a; INSERT INTO t (x, s) VALUES (a + 200, b); END', 'a INT, b VARCHAR(20)')], [['CALL p(?, ?)', [2, 'two']], ['CALL p(?, ?)', [3, null]], ['CALL p(?, ?)', ['7', 'é']]]],
 ];
 // (An INT variable is a BIGINT in nadb's answers: a number is compared as its text.)
@@ -116,6 +118,14 @@ const text = v => JSON.stringify(v, (k, x) => ['bigint', 'number'].includes(type
       if (said.includes(1)) break;
     }
   }
+  // The row of the OUT parameters, for a client that asks for it. (Only nadb: mysql2 loses MySQL's connection there, since
+  // MySQL does not say in that row's last status that an OK follows. nadb says it, and the C client reads both.)
+  const c = await mysql.createConnection({ host: '127.0.0.1', port: nadb, user: 'root', flags: ['PS_MULTI_RESULTS'] });
+  await con[0].query(`CREATE PROCEDURE ${DB}.o(IN a INT, OUT b INT, INOUT c VARCHAR(9)) BEGIN SELECT a; SET b = a * 2, c = CONCAT(c, '!'); END`);
+  const [r] = await c.execute(`CALL ${DB}.o(?, ?, ?)`, [3, 0, 'x']);
+  asked++;
+  if (text(r.slice(0, 2)) !== text([[{ a: 3 }], [{ b: 6, c: 'x!' }]])) { bad++; console.log(`OUT parameters as a row: ${text(r)}`); }
+  await c.end();
   for (const c of con) { await c.query(`DROP DATABASE ${DB}`); await c.query(`DROP DATABASE IF EXISTS ${DB}2`); await c.end(); }
   console.log(`${asked} statements, ${bad} differences`);
   process.exit(bad ? 1 : 0);

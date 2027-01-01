@@ -113,8 +113,18 @@ that is dropped. So it is kept out in the same way.
 ## 6. Where nadb differs from MySQL on purpose
 
 - A cursor reads its rows at `OPEN`. MySQL may see later changes of the table, or not: it leaves that open.
-- `max_sp_recursion_depth` is always 0.
-- The three errors of section 3 pass every handler. (MySQL: 1317 too; the others have no like there.)
+- `max_sp_recursion_depth` is always 0: `SET` to another number is refused (1235).
+- The three errors of section 3 pass every handler. In MySQL a `CONTINUE HANDLER FOR SQLEXCEPTION` also takes 1317: after `KILL QUERY` the body goes on, and a loop
+  may never end. In nadb the CALL ends.
+- A variable of a type such as `INT` is answered as `BIGINT`, since it stands in the statement as a number. The value is the same.
+- `SELECT @a := ...` in a body is refused (1235): write `SELECT ... INTO @a` or `SET`.
+- `SELECT ... INTO` of a value that does not fit warns (1292) where MySQL in strict mode gives an error.
+- `GET DIAGNOSTICS` knows `NUMBER`, `ROW_COUNT`, `RETURNED_SQLSTATE`, `MYSQL_ERRNO` and `MESSAGE_TEXT`. `SHOW WARNINGS` in a body is refused.
+- A mistake in the syntax of a body is told as 1235 with the place, not as 1064.
+- `DECLARE v CHAR(5) COLLATE ...` without a `CHARACTER SET` is taken. MySQL refuses it.
+- The title of a column that is only a variable with an odd name is shown in backticks, also where `ANSI_QUOTES` had it written in `"`.
+- `EXECUTE ... USING` as a statement (not the drivers' way) gives no value back for a `?` of an `OUT` parameter: 1414. Use `@variables`.
+- In the row of the `OUT` parameters the last status says that an OK follows. MySQL does not say it there, and some drivers lose the connection by that.
 
 ## 7. Tests
 

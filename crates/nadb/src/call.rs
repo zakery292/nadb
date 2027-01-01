@@ -120,11 +120,22 @@ impl State {
     }
 
     /// A prepared statement of this text is executed.
-    pub(super) fn sends(&mut self, text: &str) {
-        self.sent = match text.trim_start().get(..4) {
-            Some(w) if w.eq_ignore_ascii_case("CALL") => procedure::call(text, "").map(|c| c.args.iter().map(|a| a == "?").collect()).unwrap_or_default(),
-            _ => Vec::new(),
-        };
+    /// Its `?` are at `at`.
+    pub(super) fn sends(&mut self, text: &str, at: &[usize]) {
+        self.sent.clear();
+        if !text.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("CALL")) {
+            return;
+        }
+        // (A name in the place of each: the reader knows no `?`.)
+        const MARK: &str = "@nadb.sent";
+        let (mut told, mut from) = (String::new(), 0);
+        for &i in at {
+            told += &text[from..i];
+            told += MARK;
+            from = i + 1;
+        }
+        told += &text[from..];
+        self.sent = procedure::call(&told, "x").map(|c| c.args.iter().map(|a| a == MARK).collect()).unwrap_or_default();
     }
 }
 
@@ -316,7 +327,7 @@ impl Conn {
 
     /// The bits of a status that a CALL gives.
     pub(super) fn call_status(&self) -> u16 {
-        if !self.call.runs() && !self.call.sent.is_empty() && self.call.sent[0] { ST_OUT_PARAMS } else { 0 }
+        if !self.call.runs() && !self.call.sent.is_empty() && self.call.sent[0] { ST_OUT_PARAMS | ST_MORE_RESULTS } else { 0 }
     }
 
     /// The procedure of that name, if it may be run: asked each time, read

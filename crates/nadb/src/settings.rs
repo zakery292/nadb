@@ -164,6 +164,7 @@ const UNCHANGING: &[(&str, &str)] = &[
     ("auto_increment_increment", "1"),
     ("auto_increment_offset", "1"),
     ("sql_auto_is_null", "0"),
+    ("max_sp_recursion_depth", "0"),
 ];
 
 /// Those of `Rare` that are a number: the most, and the usual.
