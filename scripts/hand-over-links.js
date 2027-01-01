@@ -1,6 +1,7 @@
 // node scripts/hand-over-links.js BIN PORT 2d1w|3d|4d1w RTT_MS ROUNDS stop|read|command|drain|freeze
 // Direct local client ports. Each peer direction has a delay relay.
 // The last stopped node rejoins immediately before the next stop.
+// With RESTART_ALL=1 restart every other eligible successor too.
 'use strict';
 const { spawn } = require('node:child_process');
 const assert = require('node:assert/strict');
@@ -137,6 +138,16 @@ async function run() {
   const gaps=[];
   for(let r=0;r<+rounds;r++) {
     const a=await settled();
+    if(process.env.RESTART_ALL==='1') {
+      assert(['stop','read'].includes(mode));
+      // Preserve a quorum throughout. Let the actual leader pick the target.
+      for(const i of data.filter(i=>i!==a && i!==last)) {
+        nodes[i].kill('SIGTERM');
+        assert.equal((await nodes[i].done)[0],0);
+        boot(i);
+        assert.equal(await settled(),a);
+      }
+    }
     let read;
     if(mode==='read') {
       const c=await conn(a);
