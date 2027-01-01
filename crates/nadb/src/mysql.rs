@@ -1375,6 +1375,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.contains("table") && d.contains("does not exist") => (1146, "42S02"),
         _ if d.contains("already exists") => (1050, "42S01"),
         _ if d.starts_with("cannot truncate a table referenced in a foreign key constraint") => (1701, "42000"),
+        _ if d.starts_with("access to system schema '") => (3552, "HY000"),
+        _ if d.starts_with("access to system table '") => (3554, "HY000"),
         _ if d.starts_with("access denied for user to database") => (1044, "42000"),
         _ if d.starts_with("invalid default value for '") => (1067, "42000"),
         _ if d.starts_with("illegal argument to a regular expression") => (3685, "HY000"),
@@ -1498,7 +1500,7 @@ struct Named {
 /// came without one, while there was none.)
 fn still(acl: &nadb_sql::acl::Acl, open: bool, me: &nadb_sql::acl::Who, born: &str, ip: std::net::IpAddr) -> Result<(), (u16, String)> {
     if open {
-        return if acl.closed { Err((1045, crate::auth::NOW_CLOSED.into())) } else { Ok(()) };
+        return if acl.closed { Err((1045, if acl.lost { crate::auth::LOST } else { crate::auth::NOW_CLOSED }.into())) } else { Ok(()) };
     }
     crate::hosts::still(acl, me, Some(born), ip).map_err(|e| (1045, e))
 }
@@ -2605,6 +2607,11 @@ impl Conn {
         // Accounts (auth.rs): none defined = open, as before.
         let accounts = match self.accounts(true) {
             Ok(a) => a,
+            Err((1045, e)) => {
+                self.err(1045, "28000", &e);
+                self.io.flush()?;
+                return Err(std::io::Error::other("accounts lost"));
+            }
             Err((_, e)) => {
                 // Not "access denied": the password was never checked, and a
                 // client would report wrong credentials for a leader change.
@@ -2696,7 +2703,10 @@ impl Conn {
         if j.get("ok") != Some(&J::Bool(true)) {
             let detail = j.get("detail").and_then(|d| d.str()).or_else(|| j.get("error").and_then(|d| d.str())).unwrap_or("").to_string();
             if detail.contains("does not exist") || detail.contains("no_table") {
-                return Ok(None);
+                let (tx, due) = (self.sql.tx.take(), self.sql.due.take());
+                let lost = crate::auth::lost(&mut self.sql);
+                (self.sql.tx, self.sql.due) = (tx, due);
+                return lost.map(|()| None);
             }
             let kind = j.get("error").and_then(|e| e.str()).unwrap_or("");
             return Err((error_code(kind, &detail.to_ascii_lowercase()).0, detail));
@@ -4015,6 +4025,10 @@ impl Conn {
             Ok(Some(Stmt::Other(w))) => {
                 let second = sql.split_whitespace().nth(1).unwrap_or("").to_ascii_uppercase();
                 let w = w.as_str();
+                if let Some(d) = nadb_sql::guard::database(sql) {
+                    self.err(d.code, "HY000", &d.text);
+                    return false;
+                }
                 // (ALTER TABLE t DISABLE | ENABLE KEYS: around the rows of
                 // every table in a mysqldump file.)
                 if matches!(w, "LOCK" | "UNLOCK" | "SAVEPOINT" | "RELEASE" | "FLUSH") || (w == "ALTER" && (crate::restore::harmless(w, sql) || as_it_is(sql))) || (w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA")) {

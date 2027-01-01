@@ -291,6 +291,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 - A snapshot and a compaction could each hold a large row and its decoded block for every table they read. [Merge inputs](07-storage-engine.md#memory-for-a-merge) now share a budget and take a value when its key wins.
 
+- **The system database was not protected from accounts with wide rights on every database.** Clients can no longer change it (3552, 3554), and a cluster whose accounts are gone lets nobody in ([doc 06](06-access-control.md#63-before-the-first-account)). The Peacekeeper checks this, so it holds once the Peacekeeper is upgraded.
 - **The peer queue reserved space for SQL jobs it never carried.** Smaller slots save about 48 MiB per node on a 64-bit build.
   Peer writers also share the log buffer for small single-entry messages ([doc 02](02-write-path.md)).
 - **MySQL clients could not send a file with [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).** Both client and server must enable it. Start the node with `--local-infile` or use SET GLOBAL until restart. The file goes through one transaction. A failed import now reports the loss of an open transaction and waits for the end of the upload before answering. KILL QUERY cancels the import. Unfinished rows now count towards the memory shared by open transactions.

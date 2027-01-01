@@ -665,7 +665,13 @@ fn read_accounts(sql: &mut SqlConn) -> Result<(Vec<Account>, Arc<Acl>), String> 
         Err(e) if crate::auth::no_id(&e) => ask("SELECT user, host, auth_string, created FROM users"),
         r => r,
     };
-    let users = users?.unwrap_or_default();
+    let users = match users? {
+        Some(u) => u,
+        None => {
+            crate::auth::lost(sql).map_err(|e| e.1)?;
+            Vec::new()
+        }
+    };
     // (Roles alone close nothing: as the MySQL port. They do not log in, but
     // may be the account that a name stands for.)
     if users.iter().all(|u| at(u, 2) == LOCKED) {
