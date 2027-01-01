@@ -50,6 +50,58 @@ Two other trials of `1a10b62e` with six and twelve writers ended when
 the kernel killed the leader for lack of memory. See [the subsequent
 snapshot and log replay tests](16-read-lease.md#replaying-the-log-after-a-large-copy).
 
+### 0.1.5, 0.1.6 and MySQL on general loads
+
+1 January 2027, published 0.1.5, 0.1.6 (`6616c532`) and MySQL 9.7.4. Three nodes of
+nadb shared four CPUs; MySQL, one server, had four alone. NVMe disk, the tables
+smaller than the cache, median of three rounds. sysbench 1.0.20 with ten tables, statements sent as text.
+
+Each second: statements for rows by their key and counts, new orders for TPC-C,
+transactions for the others.
+
+| Load | Connections | 0.1.5 | 0.1.6 | MySQL 9.7.4 | MySQL, log written once a second |
+|---|---:|---:|---:|---:|---:|
+| One row by its key | 16 | 56,444 | 82,135 | 156,645 | – |
+| One row by its key | 100 | 33,012 | 59,756 | 123,308 | – |
+| Reads only, 16 queries in each transaction | 16 | 1,103 | 1,563 | 6,734 | – |
+| Reads only, 16 queries in each transaction | 100 | 1,021 | 1,480 | 4,722 | – |
+| Reads and writes, 20 in each transaction | 16 | 682 | 1,078 | 394 | 3,458 |
+| Reads and writes, 20 in each transaction | 100 | 651 | 885 | 2,917 | 2,804 |
+| Writes only, 6 in each transaction | 16 | 2,784 | 3,480 | 696 | 10,284 |
+| Writes only, 6 in each transaction | 100 | 2,225 | 2,868 | 2,103 | 6,786 |
+| Count over ten short ranges | 16 | 14,124 | 19,007 | 66,670 | – |
+| Count over ten short ranges | 100 | 11,590 | 13,103 | 56,612 | – |
+| TPC-C, two warehouses | 16 | 207 | 257 | 162 | 1,473 |
+| TPC-C, two warehouses | 64 | 186 | 258 | 120 | 1,082 |
+
+The slowest 1 % of the same took longer than this, in ms:
+
+| Load | Connections | 0.1.5 | 0.1.6 | MySQL 9.7.4 | MySQL, log written once a second |
+|---|---:|---:|---:|---:|---:|
+| One row by its key | 16 | 0.8 | 0.4 | 0.2 | – |
+| One row by its key | 100 | 3.8 | 11.4 | 1.5 | – |
+| Reads only, 16 queries in each transaction | 16 | 22.3 | 16.1 | 3.6 | – |
+| Reads only, 16 queries in each transaction | 100 | 116.8 | 94.1 | 33.1 | – |
+| Reads and writes, 20 in each transaction | 16 | 35.6 | 23.9 | 176.7 | 30.8 |
+| Reads and writes, 20 in each transaction | 100 | 207.8 | 170.5 | 92.4 | 132.5 |
+| Writes only, 6 in each transaction | 16 | 11.9 | 6.9 | 114.7 | 16.1 |
+| Writes only, 6 in each transaction | 100 | 71.8 | 52.9 | 267.4 | 147.6 |
+| Count over ten short ranges | 16 | 3.9 | 2.4 | 0.5 | – |
+| Count over ten short ranges | 100 | 16.4 | 20.7 | 4.0 | – |
+| TPC-C, two warehouses | 16 | 113.2 | 88.1 | 121.6 | 26.2 |
+| TPC-C, two warehouses | 64 | 671.1 | 486.5 | 906.0 | 184.5 |
+
+The last column is `innodb_flush_log_at_trx_commit=2` and `sync_binlog=0`. It was
+measured only where the load writes. What each setting keeps after a crash is different,
+so neither column is the same promise as nadb's `default`.
+
+0.1.6 did more than 0.1.5 in all 46 cells that were compared, with one node and with
+three, by 5 to 81 %, and used less CPU for each statement. In six cells the slowest 1 %
+came later, in every round: one row by its key with three nodes (64 connections 2.1 to
+2.8 ms, 100 connections 3.8 to 11.4 ms), and the count over ranges with 64 and 100
+connections, with one node and with three (26 to 41 % later). One row by its key with one node and
+64 or 100 connections came 7 and 24 % later in the median, but not in every round.
+
 ### Short reads: more of them, and a later slowest 1 %
 
 Since 0.1.6 a short read can run on the
