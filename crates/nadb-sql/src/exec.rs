@@ -586,10 +586,11 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
     // mode and with IGNORE. Only a strict write reports 1292.
     .map_err(|e| if crate::query::STRICT_WRITE.get() { compared_in_write(e) } else { e })?;
     // A table an ALTER is copying takes no write and no other DDL until it
-    // ends (the server holds them back; this is the last word). Its own
+    // ends (the server holds them back; this is the last word, unless the
+    // server says that there is no such ALTER). Its own
     // steps are what writes there, and a restore of a backup taken
     // meanwhile (P221).
-    if !matches!(stmt, Stmt::AlterStep | Stmt::Load(_)) {
+    if !ctx.more.no_copies && !matches!(stmt, Stmt::AlterStep | Stmt::Load(_)) {
         crate::alter::refuse_while_copying(&batch, rd)?;
     }
     policy::follow(stmt, cat, rd, ctx, s, &mut batch)?;

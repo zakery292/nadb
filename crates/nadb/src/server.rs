@@ -2243,7 +2243,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 }
                                 t.writes_as(&opts, &stmt, cat, &db);
                             }
-                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), log: TxLog::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
+                            let mut ctx = Ctx::new(wall, random_seed());
+                            // (Asked again of what it writes, below: an ALTER
+                            // may begin while a thread works at this.)
+                            ctx.more.no_copies = !copying;
+                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), log: TxLog::default(), ctx, reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
                         }
                     }
                 }
