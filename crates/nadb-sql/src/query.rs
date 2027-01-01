@@ -4588,7 +4588,7 @@ fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sou
         match c {
             // (What a constant in it warns of is said where rows are read.)
             Expr::Unary("not", _) | Expr::Binary(..) if heed && (matches!(c, Expr::Unary(..)) || matches!(c, Expr::Binary(op, ..) if op == "or")) => {
-                let leaf = |e: &Expr, ctx: &mut Ctx| ahead_quietly(ctx, &mut Vec::new(), |ctx| conditions_with(si, std::iter::once(e), sources, bound, true, ctx, scalar));
+                let leaf = |e: &Expr, ctx: &mut Ctx| nullor::trial(ctx, |ctx| conditions_with(si, std::iter::once(e), sources, bound, true, ctx, scalar)).0;
                 for (col, said) in nullor::said(c, si, sources, ctx, &leaf) {
                     by_col.entry(col).or_default().extend(said);
                 }

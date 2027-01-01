@@ -158,3 +158,25 @@ fn a_strict_write_reads_the_rows_that_refuse_it() {
     assert_eq!(calm("a = 1 AND NOT (c IS NOT NULL AND c <= 12)"), Some((2, true)));
     assert_eq!(calm("a = 1 AND (c IS NULL OR c > 12) AND e > 'x'"), Some((1, false)));
 }
+
+/// Constants are tried before a row is read. What is found to be wrong with
+/// them then is no error if no row comes to them.
+#[test]
+fn what_a_trial_says_is_not_said() {
+    let db = db();
+    let rows = |t: &str| db.q(&format!("SELECT COUNT(*) FROM {t}"));
+    for w in [
+        "n IS NOT NULL OR e = 'x'", "n IS NOT NULL OR e > 'x1'", "n IS NOT NULL OR e IN (1, 'x')", "n IS NOT NULL OR e BETWEEN 'x' AND 5", "a >= 0 OR e = 'x'", "NOT (n IS NULL AND e = 'x')",
+        "n IS NOT NULL OR 1 / 0 > 1", "n IS NOT NULL OR e > 1 / 0", "n IS NOT NULL OR LN(0) > 1", "n IS NOT NULL OR 'x' + 1 > 0", "a = 1 AND (n IS NOT NULL OR e = 'x')",
+    ] {
+        for (t, own) in [("k", true), ("n", false)] {
+            let all: usize = db.q(&format!("SELECT COUNT(*) FROM {t} WHERE {}", if w.starts_with("a = 1") { "a = 1" } else { "1 = 1" })).parse().unwrap();
+            for q in [format!("UPDATE {t} SET b = x'0909' WHERE {w}"), format!("DELETE FROM {t} WHERE {w} LIMIT 1")] {
+                let o = db.run(&q).unwrap_or_else(|e| panic!("{q}: {e}"));
+                assert_eq!(o.affected as usize, if q.starts_with("UPDATE") { all } else { 1 }, "{q} {own}");
+            }
+            db.ok(&format!("UPDATE {t} SET b = NULL"));
+        }
+    }
+    assert_eq!(rows("k"), rows("n"));
+}
