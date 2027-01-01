@@ -977,6 +977,14 @@ fn subqueries_asked_by_many_rows() {
         assert_eq!(d.ask(&sql("MAX(id)", "t"), &s), d.q(&sql("MAX(id)", "mine")));
         assert_eq!([refused(&d, "c", &sql("MAX(id)", "t")), refused(&d, "c", &sql("MAX(v)", "t"))], [None, Some(1143)]);
     }
+    // A policy that names no column.
+    policy(&d, "mine", ("who", Cmd::All, false, "", "session('user_id') = 'ann'", ""));
+    protect(&d, "mine", false);
+    for k in ["k", "i"] {
+        let sql = format!("SELECT id, (SELECT COUNT(*) FROM mine x WHERE x.{k} = p.k) FROM p ORDER BY id");
+        assert_eq!(d.ask(&sql, &s), d.q(&sql));
+        assert!(d.ask(&sql, &bob).split(", ").all(|r| r.ends_with("|0")));
+    }
 }
 
 /// SHOW WARNINGS and CHECK TABLE say nothing of hidden rows.
