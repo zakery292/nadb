@@ -57,7 +57,7 @@ pub(super) fn choose(src: &Source, conds: &[Expr], sources: &Sources, rd: &dyn R
         (k, end)
     };
     let ranges = search.exact.iter().map(|w| range(w, true)).chain(search.prefix.iter().map(|w| range(w, false))).collect();
-    let terms = Plan { index: Some(i), ranges, score: (1, false, false), nulls: false };
+    let terms = Plan { index: Some(i), ranges, score: (1, false, false), nulls: false, any: false };
     // Compare bytes of postings and ordinary ranges. Both secondary keys
     // require a row fetch. An ordered primary scan avoids random reads.
     let read = cost(&terms, rd);

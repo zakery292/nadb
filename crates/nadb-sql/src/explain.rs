@@ -587,7 +587,7 @@ fn possible(sources: &Sources, j: usize, conds: &[Expr], row: &Row, ctx: &mut Ct
         if i.is_some() {
             only.pk.clear();
         }
-        if super::plan_from(&only, &by_col).is_some_and(|p| p.score.0 > 0 || p.score.1) {
+        if super::plan_from_allowed_with(&only, &by_col, |_| true, true, true, None).is_some_and(|p| p.score.0 > 0 || p.score.1) {
             out.push(name);
         }
     }

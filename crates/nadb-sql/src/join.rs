@@ -300,7 +300,7 @@ impl Fast {
     /// Show `f` the rows of a key.
     fn read(&self, t: &TableDef, k: Vec<u8>, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
         if !self.full || self.spaces {
-            return scan_rows(t, Some(&Plan { index: self.index, ranges: vec![self.range(k)], score: (0, false, false), nulls: false }), pick, rd, f);
+            return scan_rows(t, Some(&Plan { index: self.index, ranges: vec![self.range(k)], score: (0, false, false), nulls: false, any: false }), pick, rd, f);
         }
         let k = match self.index {
             None => k,

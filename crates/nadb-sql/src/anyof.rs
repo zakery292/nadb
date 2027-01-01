@@ -346,7 +346,7 @@ pub(super) fn along(src: &Source, conds: &[Expr], sources: &Sources, want: u64, 
     if src.hints[0].force { return None; }
     let id = src.def.id;
     plan(src, 0, conds, sources, &vec![None], rd, ctx)?.size.filter(|s| 0.5 * s.part * s.rows > 8.0 * want as f64)?;
-    Some(Plan { index: None, ranges: vec![(prefix(id, 0), prefix(id, 1))], score: (0, false, false), nulls: false })
+    Some(Plan { index: None, ranges: vec![(prefix(id, 0), prefix(id, 1))], score: (0, false, false), nulls: false, any: false })
 }
 
 impl AnyOf {
@@ -354,7 +354,7 @@ impl AnyOf {
     pub fn find(self, t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<Option<Found>, String> {
         let mut arms = self.arms;
         if arms.iter().all(|a| a.index.is_none()) && !turns(t, &t.pk) {
-            return Ok(Some(Found::Ranges(arms.pop().unwrap_or(Plan { index: None, ranges: Vec::new(), score: (usize::MAX, false, true), nulls: false }))));
+            return Ok(Some(Found::Ranges(arms.pop().unwrap_or(Plan { index: None, ranges: Vec::new(), score: (usize::MAX, false, true), nulls: false, any: false }))));
         }
         let charge = Charge::default();
         let (mut keys, mut held) = (Vec::new(), 0);
