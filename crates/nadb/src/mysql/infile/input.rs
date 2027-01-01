@@ -6,7 +6,9 @@ use std::io::{BufRead, Read};
 
 #[derive(Default)]
 pub(super) struct Input {
-    pub(super) stop: nadb_store::cpu::Stop,
+    space: crate::server::FileSpace,
+    staged: usize,
+    stop: nadb_store::cpu::Stop,
     bytes: VecDeque<u8>,
     left: usize,
     continued: bool,
@@ -14,6 +16,25 @@ pub(super) struct Input {
 }
 
 impl Input {
+    pub(super) fn new(stop: nadb_store::cpu::Stop) -> Self {
+        Self { stop, ..Self::default() }
+    }
+
+    // Before waiting for another packet, count any page and variables
+    // still in memory instead of the field buffers just dropped.
+    pub(super) fn keep(&mut self, bytes: usize) -> Result<()> {
+        if !self.space.reserve(bytes) {
+            return Err(Error::memory());
+        }
+        self.space.shrink_to(bytes);
+        self.staged = bytes;
+        Ok(())
+    }
+
+    pub(super) fn release(&mut self) {
+        self.space = Default::default();
+    }
+
     fn fill(&mut self, io: &mut Io, need: usize) -> Result<()> {
         while self.bytes.len() < need && !self.end {
             if self.left == 0 {
@@ -82,7 +103,9 @@ impl Input {
     pub(super) fn skip(&mut self, io: &mut Io, f: &Infile, widths: &[usize]) -> Result<()> {
         for _ in 0..f.skip {
             if f.line.is_empty() {
-                if self.row(io, f, widths)?.is_none() {
+                let end = self.row(io, f, widths)?.is_none();
+                self.keep(0)?;
+                if end {
                     break;
                 }
                 continue;
@@ -115,7 +138,7 @@ impl Input {
             return Ok(None);
         }
         let mut row = Vec::new();
-        let mut left = crate::answer::budget();
+        let mut allocated = self.staged;
         loop {
             let keep = row.len() < f.columns.len();
             let mut field = Vec::new();
@@ -152,10 +175,16 @@ impl Input {
                     }
                 }
                 if keep {
-                    if left == 0 {
-                        return Err(Error::memory());
+                    // Count capacity before allocation. In particular a
+                    // client can stop halfway through an unterminated field.
+                    if field.len() == field.capacity() {
+                        let grow = field.capacity().max(8);
+                        allocated += grow;
+                        if !self.space.reserve(allocated) {
+                            return Err(Error::memory());
+                        }
+                        field.try_reserve_exact(grow).map_err(|_| Error::memory())?;
                     }
-                    left -= 1;
                     field.push(b);
                 }
             };

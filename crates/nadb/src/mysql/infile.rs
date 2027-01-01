@@ -29,7 +29,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     fn memory() -> Self {
-        Self::Sql(1197, "HY000", format!("Multi-statement transaction required more than {} MiB of storage; reduce the size of one row", crate::answer::budget() >> 20))
+        Self::Sql(1197, "HY000", format!("Multi-statement transaction required more than {} MiB of storage (open transactions of this node together); use smaller rows or fewer concurrent uploads", crate::answer::budget() >> 20))
     }
 }
 
@@ -395,12 +395,21 @@ impl Conn {
                 }
             }
             sql.push(')');
+            let held = vars.values().map(String::capacity).sum::<usize>();
             // Work units only. No commit between pages.
             if sql.len() >= 256 * 1024 || counts.records % 512 == 0 {
                 input.check()?;
+                input.keep(held + sql.capacity())?;
                 self.file_page(plan, &sql, &mut counts)?;
-                sql.truncate(plan.insert.len());
+                // Avoid holding an unusually large page while waiting for
+                // the next packet, after the row has been charged as writes.
+                if sql.capacity() > 512 * 1024 {
+                    sql = plan.insert.clone();
+                } else {
+                    sql.truncate(plan.insert.len());
+                }
             }
+            input.keep(held + sql.capacity())?;
         }
         input.check()?;
         if sql.len() > plan.insert.len() {
@@ -439,9 +448,9 @@ impl Conn {
         if !own {
             self.file_control(&plan.db, &format!("SAVEPOINT {}", mark))?;
         }
-        let mut input = input::Input::default();
-        input.stop = self.process.stopper();
+        let mut input = input::Input::new(self.process.stopper());
         let mut result = self.read_file(&plan, &mut input);
+        input.release();
         crate::look::begin();
         // A KILL of the upload must not cancel its rollback. Keep any
         // transaction error here until the last packet sets the reply number.

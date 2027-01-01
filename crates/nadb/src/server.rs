@@ -74,6 +74,8 @@ pub(crate) enum Ev {
     /// What a read inside a transaction read, for its COMMIT check; sent by
     /// the query thread before it answers, so it lands before the next statement.
     TxReads { tx: u64, log: TxLog, accepted: Option<mpsc::Sender<bool>> },
+    /// Reserve space for a growing LOCAL INFILE row on this node.
+    FileSpace { bytes: usize, reply: mpsc::Sender<FileSpace> },
     /// A connection that had a transaction has ended.
     Closed { conn: u64 },
     /// A connection types its parameters (typed.rs) and the catalog is not
@@ -705,6 +707,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::Flushed { .. }) => "flush done",
             Some(Ev::Store(_)) => "store job done",
             Some(Ev::Sql { .. }) => "sql received",
+            Some(Ev::FileSpace { .. }) => "file upload memory",
             Some(Ev::TxReads { .. }) => "transaction reads",
             Some(Ev::Closed { .. }) => "ending a connection",
             Some(Ev::Stopped) => "ending statements that wait",
@@ -836,6 +839,15 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // (Another seq: the Peacekeeper changed meanwhile.)
                 if let Some(r) = searching.iter_mut().chain(sql_running.as_mut()).find(|r| r.away == Some(seq)) {
                     r.back = Some(done);
+                }
+            }
+            Some(Ev::FileSpace { bytes, reply }) => {
+                // Serialize increases with the other transaction checks.
+                // Dropping the sender refuses the request. A grant dropped
+                // on either side of the channel releases the space.
+                if tx_held(&txs) + bytes <= crate::answer::budget() {
+                    FILE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                    let _ = reply.send(FileSpace(bytes));
                 }
             }
             Some(Ev::TxReads { tx, log, accepted }) => {
@@ -5543,9 +5555,52 @@ fn tx_over_budget(txs: &HashMap<u64, Tx>, id: u64, add: &Batch, add_log: usize) 
     tx_held(txs) + add + add_log > crate::answer::budget()
 }
 
-/// Bytes the open transactions hold: writes, undo, savepoints, read logs.
+/// Bytes the open transactions hold, including file rows being read here
+/// even when another node leads and holds their writes.
 fn tx_held(txs: &HashMap<u64, Tx>) -> usize {
-    txs.values().map(|t| t.bytes + t.log.bytes + t.locks.bytes).sum()
+    txs.values().map(|t| t.bytes + t.log.bytes + t.locks.bytes).sum::<usize>() + FILE_BYTES.load(Ordering::Relaxed)
+}
+
+static FILE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Default)]
+pub(crate) struct FileSpace(usize);
+
+impl FileSpace {
+    // Keep one small grant across rows. Ask again only as buffers grow.
+    pub(crate) fn reserve(&mut self, need: usize) -> bool {
+        if need <= self.0 {
+            return true;
+        }
+        let Some((_, home)) = crate::direct::HOME.get() else { return false };
+        let bytes = need.next_multiple_of(64 * 1024).min(crate::answer::budget());
+        if bytes < need {
+            return false;
+        }
+        let (reply, rx) = mpsc::channel();
+        if home.ev.send(Ev::FileSpace { bytes: bytes - self.0, reply }).is_err() {
+            return false;
+        }
+        let Ok(mut grant) = rx.recv() else { return false };
+        self.0 += std::mem::take(&mut grant.0);
+        true
+    }
+
+    pub(crate) fn shrink_to(&mut self, need: usize) {
+        let keep = need.max(1).next_multiple_of(64 * 1024);
+        if keep < self.0 {
+            FILE_BYTES.fetch_sub(self.0 - keep, Ordering::Relaxed);
+            self.0 = keep;
+        }
+    }
+}
+
+impl Drop for FileSpace {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            FILE_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The answer for a transaction that was rolled back for its size.

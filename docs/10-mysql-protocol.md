@@ -790,9 +790,12 @@ There is no file size limit of its own. The server reads a row at a time and
 submits small groups of rows in the same transaction. **All encoded writes
 together, including indexes and earlier changes, must fit one log entry
 (currently 63 MiB)** and the node's open transactions share a memory budget.
-An oversized import fails with error 1197. The server discards its writes and
-reads the rest of the upload so the next command can run. Send smaller files
-in separate transactions if committing them separately is acceptable.
+The node receiving the file counts unfinished fields, pending rows and input
+variables against that budget, even if another node leads. Run fewer imports
+at once if they fill the budget. An oversized import fails with error 1197.
+The server discards its writes and reads the rest of the upload so the next
+command can run. Send smaller files in separate transactions if committing
+them separately is acceptable.
 
 During an upgrade, connect to an updated node. The leader receives ordinary
 INSERT IGNORE or REPLACE statements and replicas receive the usual key changes.
@@ -803,7 +806,8 @@ followed by a failed COMMIT. The shared memory budget still applies.
 
 [Known differences](known-faults.md#other-differences) and tests for
 [the client protocol](../scripts/load-data-test.js),
-[interrupted and large transfers](../scripts/load-data-test.py) and
+[interrupted and large transfers](../scripts/load-data-test.py),
+[loss of a majority and concurrent uploads](../scripts/load-data-cluster-test.py) and
 [grants and policies](../scripts/load-data-policy-test.js).
 
 ## IGNORE
