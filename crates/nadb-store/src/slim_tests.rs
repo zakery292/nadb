@@ -32,7 +32,13 @@ impl Rng {
     }
 }
 
+// (One at a time: `set_making` is for all. Held until the test's thread ends.)
+static ONE: Mutex<()> = Mutex::new(());
+thread_local!(static MINE: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> = const { std::cell::RefCell::new(None) });
+
 fn folder(name: &str) -> PathBuf {
+    MINE.with_borrow_mut(|m| { m.get_or_insert_with(|| ONE.lock().unwrap_or_else(|p| p.into_inner())); });
+    set_making(Making::Usual);
     NOT_AT_ONCE.set(true);
     shorten_with(short);
     let d = std::env::temp_dir().join(format!("nadb-slim-{name}-{}", std::process::id()));
@@ -434,5 +440,37 @@ fn no_room_while_it_is_made_is_no_verdict() {
     assert!(is_full(&now(&dir, &t).unwrap_err()));
     none(&t, "a note");
     crate::disk::watch(&dir, None);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Stopped: neither the thread nor a flush makes one, also in the middle of
+/// one; those there are serve; let go on, the rest is made.
+#[test]
+fn the_making_can_be_stopped_and_goes_on() {
+    let dir = folder("stopped");
+    NOT_AT_ONCE.set(false);
+    fs::create_dir_all(&dir).unwrap();
+    let mut r = Rng(8);
+    let mut table = |id| {
+        let recs: Vec<Rec> = (0..300).map(|i| Rec { key: key(T, 0, i), ver: 3, val: Some(r.row(20_000)) }).collect();
+        Arc::new(table::write_table(&dir, id, recs.into_iter()).unwrap().unwrap())
+    };
+    let t = [table(1), table(2)];
+    assert!(t[0].slim().is_some(), "with a flush");
+    set_making(Making::Stopped);
+    let u = table(3);
+    let run = |t: &Arc<Table>| start(&dir, vec![Arc::downgrade(t)], Pace { piece: 256 << 10, rest: 9, least: std::time::Duration::from_millis(50) }, || (), true, |_| (), |_| ()).unwrap();
+    let w = run(&u);
+    assert!(w.ended() && u.slim().is_none() && !u.slim_known() && t[0].slim().is_some());
+    set_making(Making::Usual);
+    let w = run(&u);
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    set_making(Making::Stopped);
+    let ends = |w: &Work| (0..400).any(|_| { std::thread::sleep(std::time::Duration::from_millis(5)); w.ended() });
+    assert!(ends(&w) && u.slim().is_none() && !u.slim_known() && files(&dir) == [name(1), name(2)]);
+    set_making(Making::Faster);
+    let w = run(&u);
+    assert!(ends(&w) && u.slim().is_some());
+    set_making(Making::Usual);
     fs::remove_dir_all(&dir).unwrap();
 }

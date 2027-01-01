@@ -334,6 +334,8 @@ none of the columns left out in a file reads the companion of that file
   took about 25 s on 2 CPUs under full load; reads lost nothing that could be
   measured, small writes 6 to 10 %, about as much as two runs differ. The log
   and `nadb_step_*` say how far it is.
+- `nadb short-rows stop` ends the making on running nodes, `faster` gives it half of the time, `go` the tenth again. Those there
+  are stay in use. It holds until the node's next start; `nadb status` and `nadb_step_share` show it.
 - **Never what fills the disk.** None is made unless two margins stay free
   above `--min-free-mb`; with less than one margin all are deleted, before a
   write is refused (looked at each second). A margin is a fiftieth of the
