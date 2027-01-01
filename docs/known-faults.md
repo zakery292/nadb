@@ -193,12 +193,12 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Limits
 
-- **Sequelize 6's MySQL integration suite has four remaining kinds of difference** ([paired results](sequelize-v6-integration.md)).
-  FULLTEXT supports one TEXT column and a [subset of Boolean searches](19-fulltext.md). A MyISAM
-  table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
+- **Sequelize 6's MySQL integration suite has three remaining kinds of difference** ([paired results](sequelize-v6-integration.md)).
+  A MyISAM table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
   come only when somebody asks for them, so their setup also blocks tests that follow. SERIALIZABLE
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
+- **Full-text search** is a first form: a `FULLTEXT` index has one `TEXT` or `VARCHAR` column, and a search takes [some of the Boolean mode only](19-fulltext.md).
 - [Database defaults](10-mysql-protocol.md#databases) support the character sets and collations nadb can order. An encrypted table is refused. Creating or moving a table into a missing database can create it implicitly. The global SHOW DATABASES grant is unsupported.
 - **A plain `CREATE USER ... IDENTIFIED WITH caching_sha2_password` gives no warning,** though the account is made with `mysql_native_password`. Clients log in all the same.
 - **`SHOW PRIVILEGES` leaves out `EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE`,** which can be granted.
@@ -328,6 +328,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
+- **A node that had lost its files could end by itself right after it had its copy** (`No such file or directory`), now and then, on a busy machine. Two threads removed
+  the same empty folder `store.old`. Nothing was lost: the next start, which systemd makes, worked.
+  A running node that took two snapshots soon after each other could end in the same way.
 - **Statements were refused while a large entry or a slow disk held up the Peacekeeper.** A read that had waited 3 s for the node itself got "no majority confirmed this node as Peacekeeper", although the lease held and no majority had been asked. This came with the large entries that a thread applies. With no account defined, a look at the accounts could fail in the same way and refuse the statement (1205, or 1105 at a login). The time a node holds statements back itself no longer counts. A Peacekeeper also needs no such look while what waits changes no account ([doc 07](07-storage-engine.md)). On a witness 0.1.5 has the fault too.
 - **`nadb backup` into a folder on the disk of the data could fill it until the cluster refused writes (1021),** and tried again from the next node. It now stops before that and says why ([doc 11](11-backup.md#console-backups)). With an older `nadb`, back up to another disk. A `nadb backup` that is stopped with Ctrl-C or `kill` still leaves its unfinished `.part` file: delete it. A node that is stopped does not protect its own disk from a backup written there.
 - **An upgrade of the package could put a service file that was changed by hand back to ours.** The changed one is kept now, as `/etc/systemd/system/nadb.service`.

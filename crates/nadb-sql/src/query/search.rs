@@ -45,8 +45,7 @@ pub(super) fn choose(src: &Source, conds: &[Expr], sources: &Sources, rd: &dyn R
     let Some([Expr::Col(q, n), _]) = arguments(conds) else { return usual };
     let Some((0, col)) = locate(sources, q.as_deref(), n) else { return usual };
     let t = &src.def;
-    let Some(i) = t.indexes.iter().position(|ix| ix.fulltext && ix.parts[0].col == col) else { return usual };
-    if !src.hints[0].allows(Some(i)) { return usual; }
+    let Some(i) = t.indexes.iter().enumerate().position(|(i, ix)| ix.fulltext && ix.parts[0].col == col && src.hints[0].allows(Some(i))) else { return usual };
     let search = ctx.more.search.as_ref()?;
     let range = |word: &str, exact: bool| {
         let mut k = prefix(t.id, t.indexes[i].id);

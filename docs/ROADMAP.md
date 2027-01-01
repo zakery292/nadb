@@ -34,7 +34,7 @@ open. See R3 and R9 below.
 | M3.5 | In work | [Database names and defaults](10-mysql-protocol.md#databases) survive without tables. Check database selection at login and on `USE`. |
 | M3.6 | In work | TREE and JSON plans, session plan format and [EXPLAIN](10-mysql-protocol.md#explain) on the MySQL port. |
 | M5.4 | In work | [Triggers](14-triggers.md) and [stored procedures](20-procedures.md), including dump restore. |
-| M5.5 | In work | [Boolean full-text search](19-fulltext.md) on one TEXT column. |
+| M5.5 | In work | [Boolean full-text search](19-fulltext.md) on one TEXT or VARCHAR column for each index. |
 | M5.5 | In work | [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) from the client in one transaction. |
 | M5.8 | In work | Engine, plugin and privilege information, redacted account definitions and `CHECKSUM TABLE`. |
 | M5.10 | In work | `COMPRESS`, `UNCOMPRESS` and `VALIDATE_PASSWORD_STRENGTH`. See [compatibility limits](10-mysql-protocol.md#compression-and-password-validation). |
