@@ -1150,6 +1150,12 @@ sends when it finds no row. An execute can send other types, as in MySQL: `SELEC
 is a text at the prepare and a number once one is sent. A computed column whose type
 nadb tells only from its values (`DATEDIFF`) is a text at the prepare. Widths differ from MySQL as in any answer.
 
+A prepare of a query costs more for it. One connection, one node, on a busy machine, before and
+after: a point read 200 and 250 us, `SELECT *` without parameters 104 and 205 us (it now asks the
+Peacekeeper whether a table changed), a join of two tables about 240 and 445 us, a query of
+information_schema 169 and 360 us; an INSERT is as before. MySQL took about 320 us for the
+point read there. A program that prepares once and runs often does not notice.
+
 - A query that reads a table asks the Peacekeeper for the last change first, now also without
   parameters, and is refused with 1205 if this node does not get that change.
 - If it cannot be worked out (a value that no example fits), but each item has a name, the
