@@ -10,6 +10,7 @@
 //! Every queue is bounded, so a slow or dead peer cannot grow memory.
 
 mod large;
+mod heartbeat;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -45,6 +46,7 @@ pub(crate) enum Ev {
     /// `at`: when the listener read it off the wire (to measure how long
     /// it waits for the loop).
     Peer { from: NodeId, msg: Message, at: Instant, link: u64 },
+    ReturnHeartbeat { from: NodeId, pair: heartbeat::Pair, msg: Message },
     /// A link from a peer began (`up`) or ended: what came over another
     /// one is dropped, and the core forgets what the link proved.
     Link { from: NodeId, link: u64, up: bool },
@@ -281,6 +283,8 @@ pub fn serve(opts: ServeOpts) -> ! {
 
     // Outbound peer threads.
     let keep = Arc::new(Keepalive {
+        origin: start,
+        routes: opts.cluster.iter().filter(|m| m.id != me.id).map(|m| (m.id, Arc::default())).collect(),
         heard: opts.cluster.iter().filter(|m| m.id != me.id).map(|m| (m.id, AtomicU64::new(0))).collect(),
         proven_new: opts.cluster.iter().filter(|m| m.id != me.id).map(|m| (m.id, std::sync::atomic::AtomicBool::new(false))).collect(),
         voters: opts.cluster.len(),
@@ -291,7 +295,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     for m in opts.cluster.iter().filter(|m| m.id != me.id) {
         let (tx, rx) = mpsc::sync_channel::<Outgoing>(8_192);
         let (addr, my_id, to, keep) = (m.peer_addr(), me.id, m.id, keep.clone());
-        needed(format!("out-{}", to), SMALL_STACK, move || outbound(addr, my_id, rx, keep));
+        let (deliver, wake) = (peer_tx.clone(), ev_tx.clone());
+        needed(format!("out-{}", to), SMALL_STACK, move || outbound(addr, my_id, to, rx, keep, deliver, wake));
         peers.insert(m.id, tx);
     }
 
@@ -450,6 +455,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     keep.lock_epoch.store(1, Ordering::Relaxed);
     let mut proving: Vec<Proving> = Vec::new();
     // The link each peer's messages come over now (Ev::Link).
+    let mut next_link_check = Instant::now();
     let mut links_now: BTreeMap<NodeId, u64> = BTreeMap::new();
     // The term in which reads without proof were last logged.
     let mut unproven_said = 0;
@@ -677,7 +683,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         };
         // While an install has the core paused, its inputs wait.
         let ev = match ev {
-            Some(ev @ (Ev::Peer { .. } | Ev::Link { .. } | Ev::Flushed { .. })) if paused => {
+            Some(ev @ (Ev::Peer { .. } | Ev::ReturnHeartbeat { .. } | Ev::Link { .. } | Ev::Flushed { .. })) if paused => {
                 held.push_back(ev);
                 None
             }
@@ -689,7 +695,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         what = match &ev {
             Some(Ev::Wake) => "idle",
-            Some(Ev::Peer { .. }) => "peer message",
+            Some(Ev::Peer { .. } | Ev::ReturnHeartbeat { .. }) => "peer message",
             Some(Ev::Link { .. }) => "peer link",
             Some(Ev::Flushed { .. }) => "flush done",
             Some(Ev::Store(_)) => "store job done",
@@ -707,7 +713,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         };
         match ev {
             Some(Ev::Link { from, link, up }) => {
-                if up || links_now.get(&from) == Some(&link) {
+                if (up && keep.routes[&from].current(link)) || (!up && links_now.get(&from) == Some(&link)) {
                     if up {
                         links_now.insert(from, link);
                     } else {
@@ -718,7 +724,16 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             // A late message of a link that is no longer the peer's: as lost.
             Some(Ev::Peer { from, link, .. }) if links_now.get(&from) != Some(&link) => {}
-            Some(Ev::Peer { from, mut msg, at, .. }) => {
+            Some(Ev::ReturnHeartbeat { from, pair, msg }) => {
+                if links_now.get(&from) == Some(&pair.incoming)
+                    && keep.routes[&from].accepts(pair, from, &node, &msg)
+                {
+                    heard.insert(from, Instant::now());
+                    outs = node.step(now(), Input::Receive { from, msg });
+                }
+            }
+            Some(Ev::Peer { from, mut msg, at, link }) => {
+                keep.routes[&from].observe(link, &msg);
                 heard.insert(from, Instant::now());
                 if matches!(msg, Message::RecoveryProbe { nonce, .. } if nadb_core::still_recovers(nonce)) {
                     crashed.insert(from, Instant::now());
@@ -2580,6 +2595,13 @@ pub fn serve(opts: ServeOpts) -> ! {
         tick_deferred = long_turn && now() >= next_tick;
         if !long_turn && now() >= next_tick && !matches!(install, Some(Install::Draining { .. } | Install::Committing)) {
             outs.extend(node.step(now(), Input::Tick));
+            let at = Instant::now();
+            if at >= next_link_check {
+                next_link_check = at + KEEPALIVE_EVERY;
+                for route in keep.routes.values() {
+                    route.expire(at);
+                }
+            }
             if node.role() != Role::Leader { keep.streams.publish(0, 0); }
             next_tick = now() + 1_000;
             let led = node.is_leader() || node.leader_hint().and_then(|l| heard.get(&l)).is_some_and(|t| t.elapsed() < Duration::from_secs(1));
@@ -2604,11 +2626,17 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             crate::accounts::set_in_step(node.kind() == NodeKind::Data && led && !large::behind(&node, &store));
         }
+        keep.leader_term.store(if node.is_leader() { node.term() } else { 0 }, Ordering::Release);
         confirming.release(store.applied(), node.is_leader(), &mut outs);
         for out in outs {
             match out {
                 ack @ Output::Ack { index, level, .. } if level != Durability::Fast && index > store.applied() => {
                     confirming.hold(index, ack);
+                }
+                Output::ReturnHeartbeat { to, msg } => {
+                    if node.is_leader() && msg.term() == node.term() {
+                        keep.routes[&to].send(msg);
+                    }
                 }
                 Output::Send { to, msg } => {
                     if let Some(tx) = peers.get(&to) {
@@ -2623,6 +2651,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                             false => crate::codec::for_old(msg),
                         };
                         if let Some(msg) = msg {
+                            if let Message::Append { term, entries, .. } = &msg {
+                                if entries.iter().any(|e| e.payload.as_ref().is_some_and(|p| p.len() >= nadb_core::LARGE_PAYLOAD)) {
+                                    keep.routes[&to].begin(*term, entries.last().unwrap().index);
+                                }
+                            }
                             let _ = tx.try_send((Instant::now(), Frame::new(msg), hb)); // full or down: drop, the protocol retries
                         }
                     }
@@ -2977,6 +3010,8 @@ type Outgoing = (Instant, Frame, u64);
 /// has not started a turn for a second, so a hung node is still replaced.
 #[derive(Default)]
 struct Keepalive {
+    origin: u64,
+    routes: BTreeMap<NodeId, Arc<heartbeat::Route>>,
     since: StartInstant,
     /// The loop waits for an event: a peer's message must wake it.
     asleep: std::sync::atomic::AtomicBool,
@@ -3046,7 +3081,7 @@ const KEEPALIVE_EVERY: Duration = Duration::from_millis(30);
 const KEEPALIVE_FOR: u64 = 1_000;
 const KEEPALIVE_QUORUM: u64 = 300;
 
-fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepalive>) {
+fn outbound(addr: String, my_id: NodeId, to: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepalive>, ev: SyncSender<Ev>, wake: SyncSender<Ev>) {
     let mut last_hb: Option<(u64, Vec<u8>)> = None;
     // How long a message sat in this queue before it went out (logged at
     // most once a second, over 100 ms): heartbeats behind log entries.
@@ -3073,6 +3108,7 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
         };
         let _ = stream.sock().set_write_timeout(Some(Duration::from_secs(2)));
         crate::locks::give_up_after(stream.sock(), PEER_GONE);
+        let _return_reader = heartbeat::outgoing(&stream, to, &keep, &ev, &wake);
         let mut w = BufWriter::with_capacity(256 * 1024, Counted(stream, &SENT_PEERS));
         if write_frame(&mut w, &crate::order::greeting(my_id)).is_err() {
             continue;
@@ -3296,6 +3332,7 @@ fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: 
 fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc<Keepalive>) {
     let started = nadb_store::threads::detached(thread::Builder::new().name("peer".into()).stack_size(SMALL_STACK), move || {
         let _ = stream.sock().set_nodelay(true);
+        let return_stream = stream.clone();
         crate::locks::give_up_after(stream.sock(), PEER_GONE);
         if crate::link::wants_handshake(&stream) {
             return;
@@ -3306,7 +3343,7 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSe
             crate::link::say("order", &format!("refusing a node: {}", crate::order::ANOTHER));
             return;
         };
-        if !ids.contains(&from) || proven.is_some_and(|p| p != from) {
+        if !keep.routes.contains_key(&from) || !ids.contains(&from) || proven.is_some_and(|p| p != from) {
             return;
         }
         // What this link proves of the peer's version ends with it, here
@@ -3322,6 +3359,7 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSe
                 let _ = self.1.send(Ev::Link { from: self.2, link: self.3, up: false });
             }
         }
+        let _return_writer = heartbeat::incoming(return_stream, from, link, &keep);
         let new = keep.proven_new.get(&from);
         if let Some(n) = new {
             n.store(false, Ordering::Release);

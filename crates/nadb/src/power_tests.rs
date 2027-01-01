@@ -484,6 +484,14 @@ impl Group {
             let dir = self.machines[i].dir.clone();
             let before = self.machines[i].rec.count();
             match out {
+                Output::ReturnHeartbeat { to, msg } => {
+                    // Independent of the normal connection's queue.
+                    let split = now < self.alone.1 && (self.alone.0 == i || self.alone.0 == to as usize);
+                    if self.rng.below(200) > 0 && !split {
+                        let at = now + 100 + self.rng.below(900);
+                        self.net.push((at, i as NodeId, to, self.machines[to as usize].life, msg));
+                    }
+                }
                 Output::Send { to, msg } => {
                     // A connection keeps its order; one that breaks loses some.
                     let split = now < self.alone.1 && (self.alone.0 == i || self.alone.0 == to as usize);

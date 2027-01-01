@@ -147,12 +147,18 @@ pub const FEATURE_TRIGGERS: u64 = 1 << 50;
 pub const FEATURE_FULLTEXT: u64 = 1 << 51;
 /// Verifies a second factor on the HTTP port, including on witnesses.
 pub const FEATURE_WEB_LOGIN: u64 = 1 << 52;
+/// Accepts an ordinary empty Append in the return direction of a peer link.
+pub const FEATURE_RETURN_HEARTBEAT: u64 = 1 << 54;
 /// COMPRESS and VALIDATE_PASSWORD_STRENGTH in stored SQL expressions.
 pub const FEATURE_SQL_FUNCTIONS: u64 = 1 << 55;
+/// Every bit this version sends. A new one gets a line here and a number of
+/// 48..62 that no version ever had: 0.1.4 sends 49 for triggers it does not
+/// run (docs/14).
+pub const FEATURES: [u64; 6] = [FEATURE_LEASE, FEATURE_TRIGGERS, FEATURE_FULLTEXT, FEATURE_WEB_LOGIN, FEATURE_RETURN_HEARTBEAT, FEATURE_SQL_FUNCTIONS];
 pub const PROMISE_BITS: u64 = (1 << 48) - 1;
 
 pub fn mark(promise: Micros) -> u64 {
-    MARK | FEATURE_LEASE | FEATURE_TRIGGERS | FEATURE_FULLTEXT | FEATURE_WEB_LOGIN | FEATURE_SQL_FUNCTIONS | promise.min(PROMISE_BITS)
+    FEATURES.iter().fold(MARK, |all, f| all | f) | promise.min(PROMISE_BITS)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,6 +276,9 @@ pub enum RejectReason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output {
     Send { to: NodeId, msg: Message },
+    /// A second, independent path for an empty Append. Losing it must
+    /// leave the regular replication path fully functional.
+    ReturnHeartbeat { to: NodeId, msg: Message },
     /// Must be durable before any later output is executed.
     SaveHardState(HardState),
     /// The longest promise this node may have made to a Peacekeeper (µs),
@@ -337,4 +346,12 @@ fn stored_sql_functions_have_their_own_bit() {
     let heartbeat_only = MARK | (1u64 << 54) | PROMISE_BITS;
     assert_eq!(heartbeat_only & FEATURE_SQL_FUNCTIONS, 0);
     assert_eq!(mark(0) & FEATURE_SQL_FUNCTIONS, 1u64 << 55);
+}
+
+#[test]
+fn no_feature_bit_is_used_twice() {
+    for (i, f) in FEATURES.iter().enumerate() {
+        assert!(f.is_power_of_two() && f & (MARK | PROMISE_BITS | 1 << 49) == 0, "{f:#x}");
+        assert!(!FEATURES[..i].contains(f), "{f:#x} twice");
+    }
 }

@@ -108,7 +108,9 @@ impl Batch {
 
     /// Log payload: tag, count, then (key, flag, value).
     pub fn encode(&self) -> Vec<u8> {
-        let mut o = vec![Self::TAG];
+        // Growing a large batch can copy it while holding the allocator lock.
+        let mut o = Vec::with_capacity(self.encoded_len());
+        o.push(Self::TAG);
         o.extend_from_slice(&(self.changes.len() as u32).to_le_bytes());
         for (k, v) in &self.changes {
             o.extend_from_slice(&(k.len() as u32).to_le_bytes());

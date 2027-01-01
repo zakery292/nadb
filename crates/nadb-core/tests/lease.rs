@@ -290,3 +290,83 @@ fn ordinary_append_sends_an_extra_round_only_for_large_payloads() {
         assert_eq!(frames, if len == LARGE_PAYLOAD { vec![0, 1] } else { vec![1] });
     }
 }
+
+#[test]
+fn overtaking_heartbeat_proves_only_its_matched_prefix_and_real_round() {
+    use nadb_core::{Durability, LARGE_PAYLOAD};
+    let (mut n, t) = leader();
+    let mut f = Node::new(1, members(), cfg(), 0, 19);
+    let prefix = n.last_index();
+    let term = n.term();
+    let first = Message::Append {
+        term, prev_index: 0, prev_term: 0, entries: (1..=prefix).map(|i| n.entry(i).unwrap().clone()).collect(),
+        commit: prefix, leader_last: prefix, durable: prefix, sent: Some(t),
+    };
+    let out = drive(&mut f, t, Input::Receive { from: 0, msg: first });
+    for o in out {
+        if let Output::Send { to: 0, msg } = o {
+            drive(&mut n, t + 1, Input::Receive { from: 1, msg });
+        }
+    }
+    let write = drive(&mut n, t + 2, Input::Write { req: 79, level: Durability::Instant, payload: vec![7; LARGE_PAYLOAD] });
+    let data = write.into_iter().find_map(|o| match o {
+        Output::Send { to: 1, msg: m @ Message::Append { .. } } if matches!(&m, Message::Append { entries, .. } if !entries.is_empty()) => Some(m),
+        _ => None,
+    }).unwrap();
+    let at = t + ET / 2 + 1;
+    let beat = n.round(at).into_iter().find_map(|o| match o {
+        Output::ReturnHeartbeat { to: 1, msg } => Some(msg),
+        _ => None,
+    }).unwrap();
+    assert_eq!(beat, Message::Append {
+        term, prev_index: prefix, prev_term: n.term_of(prefix).unwrap(), entries: vec![],
+        commit: prefix, durable: prefix, leader_last: prefix + 1, sent: Some(at),
+    });
+    assert_eq!(n.read_proof(at), ReadProof::Round);
+    assert!(!n.confirmed(at));
+    let out = drive(&mut f, at + 1, Input::Receive { from: 0, msg: beat.clone() });
+    assert_eq!((f.last_index(), f.commit_index()), (prefix, prefix));
+    assert!(!out.iter().any(|o| matches!(o, Output::TruncateLog { .. } | Output::AppendLog { .. })));
+    let reply = out.into_iter().find_map(|o| match o {
+        Output::Send { to: 0, msg } => Some(msg),
+        _ => None,
+    }).unwrap();
+    assert!(matches!(reply, Message::AppendResp { success: true, received, flushed, echo: Some(s), .. }
+        if received == prefix && flushed == prefix && s == at));
+    assert!(!n.confirmed(at));
+    let out = drive(&mut n, at + 2, Input::Receive { from: 1, msg: reply });
+    assert!(!out.iter().any(|o| matches!(o, Output::Ack { .. })));
+    assert_eq!((n.commit_index(), n.durable_index()), (prefix, prefix));
+    assert_eq!(n.read_proof(at + 2), ReadProof::Lease { until: at + ET / 2 });
+    assert!(n.confirmed(at) && !n.confirmed(at + 1));
+    let vote = Message::RequestVote { term: term + 1, last_index: prefix + 1, last_term: term, led: 0 };
+    let out = drive(&mut f, at + 3, Input::Receive { from: 2, msg: vote });
+    assert!(!out.iter().any(|o| matches!(o, Output::Send { msg: Message::Vote { granted: true, .. }, .. })));
+    // A delayed repeat of the short prefix cannot cut a later, real entry.
+    drive(&mut f, at + 4, Input::Receive { from: 0, msg: data });
+    let out = drive(&mut f, at + 5, Input::Receive { from: 0, msg: beat });
+    assert!(!out.iter().any(|o| matches!(o, Output::TruncateLog { .. })));
+    assert_eq!(f.last_index(), prefix + 1);
+}
+
+#[test]
+fn return_path_requires_a_current_feature_and_caps_commit_at_the_prefix() {
+    use nadb_core::{Durability, LARGE_PAYLOAD, FEATURE_RETURN_HEARTBEAT};
+    for advertised in [false, true] {
+        let (mut n, t) = leader();
+        let term = n.term();
+        let matched = n.last_index();
+        let rejected = if advertised { mark(ET) } else { mark(ET) & !FEATURE_RETURN_HEARTBEAT };
+        let msg = Message::AppendResp { term, success: true, received: matched, flushed: matched, rejected, echo: Some(t) };
+        drive(&mut n, t + 1, Input::Receive { from: 1, msg });
+        drive(&mut n, t + 2, Input::Write { req: 71, level: Durability::Instant, payload: vec![9; LARGE_PAYLOAD] });
+        answer(&mut n, t + 3, 2, true, Some(t + 2));
+        assert_eq!(n.durable_index(), matched + 1);
+        let path = |n: &mut Node, now| n.round(now).into_iter().any(|o| matches!(o,
+            Output::ReturnHeartbeat { to: 1, msg: Message::Append { prev_index, commit, durable, .. } }
+            if (prev_index, commit, durable) == (matched, matched, matched)));
+        assert_eq!(path(&mut n, t + 4), advertised);
+        drive(&mut n, t + 5, Input::LinkReset { peer: 1 });
+        assert!(!path(&mut n, t + 6));
+    }
+}

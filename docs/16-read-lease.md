@@ -189,6 +189,56 @@ rolling upgrade.
 - A new Peacekeeper with older voters refuses named locks. An older
   Peacekeeper gives them as before.
 
+### Heartbeats during a large transfer
+
+Between two nodes there is already a connection in each direction. Each
+one normally has a single writer. A large Append can occupy that writer
+and its reader for longer than an election timeout. For a peer that sets
+bit 54 of the successful answer, the Peacekeeper can also send an ordinary
+empty Append on the return direction of the other connection. The answer
+travels as usual. No part of an incomplete frame goes to the core.
+
+Both connection generations belong to each queued heartbeat. A replacement
+clears the pair's permission. The sender needs a marked answer echoing a
+time later than both opens, in the term it still leads. The writer checks
+the pair and term again before sending. The reader checks both generations
+across the read and the loop checks them at delivery. It accepts only a
+fresh timestamp from the leader already followed in that term, after an
+Append on the regular connection. Old peers use just the regular path.
+
+The core constructs the extra Append at the time of a real round. It uses
+the last index the follower reported matching and the leader's term at
+that index, even when the next regular heartbeat already points beyond
+the entry in flight. It skips a probing peer or a prefix already compacted
+away. The following properties hold even when the messages trade places.
+
+* An empty Append contains no entry that can conflict and cut the log.
+  The receiver checks the prefix as usual. Commit and durability in this
+  heartbeat are capped at that prefix. The receiver also limits them by
+  its verified log. Its answer reports only verified receipt and the part
+  of it actually flushed. A later reply can report more only if the
+  ordinary replication path has verified it.
+* Receiving the Append makes the ordinary voting promise. Saving that
+  promise still precedes sending a successful reply. Only the actual
+  echo can prove a round. The lease is still measured from the original
+  send time and the leader must have committed and applied its own entry.
+  An old echo cannot move the deadline forward from a newer one.
+* A heartbeat does not move the send cursor or cancel a transfer timeout.
+  If receipt through the large entry has not been confirmed in two
+  seconds, the sender closes the data socket. Normal replication probes
+  the prefix again and resends missing entries. A prefix reply alone
+  cannot make the follower count as caught up.
+
+The core lease tests cover overtaking both ways and loss of capability.
+The simulator delays the regular link, loses a round on both links and
+checks that a pending write waits for real data. The local test in
+`scripts/heartbeat-transfer.js` pauses both copies of a large UPDATE and
+kills the leader while the followers have only part of each frame. Run
+`node scripts/heartbeat-transfer.js BIN PORT retry` to hold just one copy
+and check that the sender reconnects, resends it and all three copies
+of the table agree. The relays use three data nodes on local sockets
+without a cluster key so they can check the actual frames.
+
 ## 16.9 Assumptions
 
 - **Clock rates.** The two clocks (Peacekeeper and voter) may run at

@@ -1101,6 +1101,21 @@ impl Node {
         } else {
             (peer.match_received.max(self.snap_index) + 1..start).filter_map(|i| self.entry(i)).map(Self::payload_len).sum()
         };
+        // A following, ordinary heartbeat may wait for the entire frame.
+        // A heartbeat overtaking it must use the prefix this peer actually
+        // reported. Do not move next, probe, or count the send as an answer.
+        if heartbeat && unacked >= LARGE_PAYLOAD && peer.features & FEATURE_RETURN_HEARTBEAT != 0
+            && peer.match_received >= self.snap_index && peer.match_received >= peer.floor
+        {
+            let matched = peer.match_received;
+            if let Some(prev_term) = self.term_at(matched) {
+                self.out.push(Output::ReturnHeartbeat { to, msg: Message::Append {
+                    term: self.term, prev_index: matched, prev_term, entries: Vec::new(),
+                    commit: self.commit.min(matched), durable: self.instant_commit.min(matched),
+                    leader_last: self.last_index(), sent: Some(self.now),
+                }});
+            }
+        }
         if unacked >= self.cfg.max_inflight_bytes {
             if !heartbeat {
                 return;
