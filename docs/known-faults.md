@@ -100,6 +100,10 @@ know of no program that sends one, other databases differ more, and to match MyS
   servers read each other's output. Compare `UNCOMPRESS` results when moving
   data between them.
 
+- **A strict `UPDATE` or `DELETE` can be refused (1292) because of a row that it does not concern.** In a subquery tied to the outer row
+  (`WHERE x.g = t.g AND x.s > 1`, `s` a text), from the 16th outer row on nadb also tests the values of inner rows that belong to no outer row. If one
+  of them is no number, the statement is refused where MySQL runs it, and nothing is changed; a `SELECT` gives its right rows with too many warnings.
+  Also in 0.1.4 and 0.1.5. Way round: keep numbers in a number column, or leave such rows out earlier in the subquery (`AND x.g < 50 AND x.s > 1`).
 - **A strict `UPDATE` or `DELETE` can pass over a text that does not fit, where MySQL refuses it (1292).** MySQL looks at a constant such as `'x'` beside a number
   before it reads a row, nadb at the first row that comes to it. With `s = 2 AND s IS NULL` on a text column with a key nadb reads only the NULLs, and no text
   is found that is no number. An `OR` never narrows such a write ([doc 08](08-sql-and-restore.md)).
