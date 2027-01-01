@@ -378,6 +378,9 @@ know of no program that sends one, other databases differ more, and to match MyS
   children alone as long as the values they refer to stay, and nadb does so now. If the values change, `ON DELETE` counts as before. Older versions of nadb: use
   `INSERT ... ON DUPLICATE KEY UPDATE`. Still different: MySQL stores a row whose parent was the row it takes the place of, without a parent; nadb refuses it (1452).
 
+- **Rows that are each other's parent could not be deleted with `ON DELETE CASCADE`.** The cascade went round until it was deeper than 15 (error 1105). Each row
+  goes once now, as in MySQL. Nothing was changed by the error.
+
 ## Fixed in 0.1.6
 
 - **Some joins and subqueries over large tables took minutes, or never ended.** The answers were right. Five kinds are repaired:

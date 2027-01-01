@@ -448,8 +448,9 @@ fn apply(links: Vec<Link>, cat: &Catalog, t: &TableDef, old: &[Value], new: Opti
         for (pk, row) in children {
             match (action, &after) {
                 (FkAction::Cascade, None) => {
-                    parent_changes(cat, &l.child, &row, None, rd, batch, ctx, depth + 1)?;
+                    // (The row first: one whose children lead back to it goes once.)
                     crate::exec::remove_row(&l.child, &row_key(&l.child, &pk), rd, batch)?;
+                    parent_changes(cat, &l.child, &row, None, rd, batch, ctx, depth + 1)?;
                 }
                 (FkAction::Cascade, Some(a)) => {
                     let mut n = row.clone();
@@ -557,6 +558,18 @@ mod tests {
                     assert_eq!(d.q("SELECT * FROM c"), if action.ends_with("NULL") { "1|NULL" } else { "" }, "{} {}", action, by_a);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rows_that_are_each_others_parent_go_by_a_cascade() {
+        for (sql, left) in [("DELETE FROM t WHERE id = 1", ""), ("DELETE FROM t", ""), ("REPLACE INTO t VALUES (1,7,7)", "1|7|7")] {
+            let d = Db::new();
+            d.ok("CREATE TABLE t (id INT PRIMARY KEY, a INT UNIQUE, b INT, FOREIGN KEY (b) REFERENCES t (a) ON DELETE CASCADE)");
+            d.ok("INSERT INTO t VALUES (1,1,NULL),(2,2,1)");
+            d.ok("UPDATE t SET b = 2 WHERE id = 1");
+            assert_eq!(d.ok(sql).affected, if sql.starts_with("REPLACE") { 2 } else { 1 }, "{}", sql);
+            assert_eq!(d.q("SELECT * FROM t"), left, "{}", sql);
         }
     }
 }
