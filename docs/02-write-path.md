@@ -9,6 +9,12 @@ Status: built, the read lease too (doc 16), except reads from followers, voter p
 - The Peacekeeper streams the buffer to every other node. Each node holds it in memory, writes it to its own disk in the background (that disk copy is the write-ahead log), and applies it to its storage engine.
 - Every node reports three positions: **received** (in memory), **flushed** (on disk) and **applied** (in the engine). The Peacekeeper always knows how far every node has got.
 
+The disk thread handles requests in order. An append and the flush immediately
+after it travel in one request. An intervening truncate or any other operation
+keeps its place. The thread reports the original flush number only after the
+append and sync both succeed. A disk error stops the node. The Peacekeeper
+still counts flushed positions separately from received positions.
+
 ## 2. Durability levels (chosen per write)
 
 | Level | The client is told "success" when | Survives | Rough cost on a LAN |

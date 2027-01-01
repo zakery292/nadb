@@ -60,11 +60,21 @@ impl Batch {
     pub fn is_empty(&self) -> bool {
         self.changes.is_empty()
     }
+    // Catalog keys precede all row and index keys. On ordinary writes
+    // the first key rules out every catalog range without building bounds.
+    fn past_catalog(&self) -> bool {
+        static END: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| prefix_end(&prefix(0, 0)));
+        self.changes.first_key_value().is_none_or(|(k, _)| k >= &*END)
+    }
+
     /// The batch changes a table definition. Auto-increment counters live
     /// under the catalog prefix too but are read afresh by every statement,
     /// so they do not count (nor do the ids of dropped tables): a load into such a table must not make every
     /// node reload its catalog after every statement.
     pub fn touches_catalog(&self) -> bool {
+        if self.past_catalog() {
+            return false;
+        }
         let cat = prefix(0, 0);
         // (Nor the state of an ALTER's copy: only its last entry, which
         // writes the new definition, changes the catalog.)
@@ -74,6 +84,9 @@ impl Batch {
     /// The tables and views that it makes, changes or drops (not one
     /// connection's temporary ones).
     pub fn moved_tables(&self) -> Vec<String> {
+        if self.past_catalog() {
+            return Vec::new();
+        }
         let of = |k: Vec<u8>| self.changes.range(k.clone()..prefix_end(&k)).map(|(x, _)| String::from_utf8_lossy(&x[k.len()..]).into_owned()).collect::<Vec<_>>();
         [of(catalog_table_key("")), of(crate::views::view_key("")).into_iter().map(crate::triggers::table_of).collect()].concat()
     }
@@ -93,6 +106,9 @@ impl Batch {
     /// Does it change accounts, roles, grants, policies or token mappings:
     /// their rows (acl::mark) or the tables they are in?
     pub fn touches_accounts(&self) -> bool {
+        if self.past_catalog() {
+            return false;
+        }
         let cat = prefix(0, 0);
         self.changes.range(cat.clone()..prefix_end(&cat)).any(|(k, _)| match k.get(cat.len()) {
             Some(b'C') => true,
@@ -2166,6 +2182,23 @@ mod tests {
         assert_eq!(db.q("SELECT id, b + 0 FROM b ORDER BY id"), "1|49, 2|12849, 3|21, 4|21, 5|5, 6|55, 8|65281");
         assert!(db.err("INSERT INTO b VALUES (9, 'abc')").contains("Data too long for column 'b'"));
         assert!(crate::parse_script("SELECT b'12'").is_err());
+    }
+
+    #[test]
+    fn small_batch_fits_its_encoded_size_and_keeps_catalog_keys_visible() {
+        let mut b = Batch::default();
+        b.put(prefix(7, 0), vec![1; 384]);
+        b.del(prefix(7, 1));
+        assert!(!b.touches_catalog() && !b.touches_accounts() && b.moved_tables().is_empty());
+        let bytes = b.encode();
+        assert_eq!(bytes.len(), b.encoded_len());
+        assert_eq!(bytes.capacity(), bytes.len());
+        assert_eq!(Batch::decode(&bytes).unwrap().changes, b.changes);
+
+        b.del(catalog_table_key("nadb_system.users"));
+        b.del(crate::views::view_key("app.v"));
+        assert!(b.touches_catalog() && b.touches_accounts());
+        assert_eq!(b.moved_tables(), ["nadb_system.users", "app.v"]);
     }
 
     #[test]

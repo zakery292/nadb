@@ -202,7 +202,7 @@ pub(super) fn incoming(stream: Stream, from: NodeId, id: u64, keep: &Arc<Keepali
     Guard { route, id, outbound: None }
 }
 
-pub(super) fn outgoing(stream: &Stream, from: NodeId, keep: &Arc<Keepalive>, ev: &SyncSender<Ev>, wake: &SyncSender<Ev>) -> Guard {
+pub(super) fn outgoing(stream: &Stream, from: NodeId, keep: &Arc<Keepalive>, ev: &SyncSender<PeerEvent>, wake: &SyncSender<Ev>) -> Guard {
     static IDS: AtomicU64 = AtomicU64::new(1);
     let id = IDS.fetch_add(1, Ordering::Relaxed);
     let route = keep.routes[&from].clone();
@@ -231,7 +231,7 @@ pub(super) fn outgoing(stream: &Stream, from: NodeId, keep: &Arc<Keepalive>, ev:
             if !pair.live() || path.0.lock().unwrap().pair != pair {
                 continue;
             }
-            if ev.try_send(Ev::ReturnHeartbeat { from, pair, msg }).is_ok() && keep.asleep.swap(false, Ordering::SeqCst) {
+            if ev.try_send(PeerEvent::ReturnHeartbeat { from, pair, msg }).is_ok() && keep.asleep.swap(false, Ordering::SeqCst) {
                 let _ = wake.try_send(Ev::Wake);
             }
         }
