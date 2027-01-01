@@ -2437,7 +2437,13 @@ mod tests {
         run(&db, "INSERT INTO src VALUES (1,10), (1,20), (2,30)").unwrap();
         let ig = run(&db, "CREATE TABLE ig (PRIMARY KEY(id)) IGNORE AS SELECT * FROM src ORDER BY v").unwrap();
         assert_eq!(ig.affected, 2);
-        assert_eq!(ig.warned.list[0].code, 1062);
+        // The MySQL port numbers this warning from its text (1062).
+        assert_eq!((ig.warned.n, ig.warned.errors), (1, 0));
+        assert_eq!(ig.warned.list, [crate::warn::Warning {
+            level: crate::warn::Level::Warning,
+            code: 0,
+            text: "Duplicate entry '1' for key 'ig.PRIMARY'".into(),
+        }]);
         assert_eq!(rows(&db, "SELECT v FROM ig ORDER BY id"), [["10"], ["30"]]);
         let rep = run(&db, "CREATE TABLE rep (PRIMARY KEY(id)) REPLACE SELECT * FROM src ORDER BY v").unwrap();
         assert_eq!(rep.affected, 4);

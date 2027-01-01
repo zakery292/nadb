@@ -124,9 +124,12 @@ command('CREATE TABLE applies IGNORE and REPLACE in SELECT order', async q => {
   assert.equal(ignored.affectedRows, 2);
   const warnings = await q('SHOW WARNINGS');
   assert.deepEqual(warnings.map(w => Number(w.Code)), [1062]);
+  assert.equal(warnings[0].Level, 'Warning');
+  assert.equal(warnings[0].Message, "Duplicate entry '1' for key 'ig.PRIMARY'");
   assert.deepEqual(await q('SELECT * FROM ig ORDER BY id'), [{ id: 1, v: 10 }, { id: 2, v: 30 }]);
   const replaced = await q('CREATE TABLE rep (PRIMARY KEY(id)) REPLACE SELECT * FROM source_rows ORDER BY v');
   assert.equal(replaced.affectedRows, 4);
+  assert.deepEqual(await q('SHOW WARNINGS'), []);
   assert.deepEqual(await q('SELECT * FROM rep ORDER BY id'), [{ id: 1, v: 20 }, { id: 2, v: 30 }]);
   await assert.rejects(q('CREATE TABLE ordinary (PRIMARY KEY(id)) AS SELECT * FROM source_rows'), { errno: 1062 });
   assert.deepEqual(await q("SHOW TABLES LIKE 'ordinary'"), []);
