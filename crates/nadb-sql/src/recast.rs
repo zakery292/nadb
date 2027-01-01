@@ -404,6 +404,10 @@ mod tests {
     fn a_float_and_a_zerofill_are_texts_as_they_are_shown() {
         let d = two();
         assert_eq!(d.q("SELECT CONCAT(f), CAST(f AS CHAR), CONCAT(f73), CONCAT(z, ''), LEFT(z, 2), LENGTH(z), z + 0, LPAD(z, 7, 'x'), GROUP_CONCAT(z) FROM s GROUP BY id"), "0.1|0.1|1.500|00007|00|5|7|xx00007|00007");
+        d.ok("CREATE TABLE g (id INT PRIMARY KEY, f FLOAT, z INT(5) ZEROFILL, t VARCHAR(30) AS (CONCAT(f)) STORED, u VARCHAR(30) AS (CAST(z AS CHAR)), KEY k ((CAST(CONCAT(f) AS CHAR(20)))), CHECK (CONCAT(f) <> '0.7'))");
+        d.ok("INSERT INTO g (id, f, z) VALUES (1, 0.1, 7)");
+        assert_eq!(d.q("SELECT t, u FROM g WHERE CAST(CONCAT(f) AS CHAR(20)) = '0.1'"), "0.1|00007");
+        d.err("INSERT INTO g (id, f) VALUES (2, 0.7)");
         d.ok("CREATE TABLE q (id INT PRIMARY KEY, a FLOAT(7,3), b DOUBLE(10,3) DEFAULT 1.23456, w FLOAT(7,3) DEFAULT 2.5)");
         d.ok("INSERT INTO q (id, a) VALUES (1, 9999.9994), (2, -0.0006), (3, 1.0005)");
         assert_eq!(d.q("SELECT CONCAT(a), CONCAT(b), CONCAT(w) FROM q ORDER BY id"), "9999.999|1.235|2.500, -0.001|1.235|2.500, 1.000|1.235|2.500");

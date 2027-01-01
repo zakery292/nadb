@@ -2440,12 +2440,16 @@ pub(crate) fn to_write(e: &Expr, sources: &Sources) -> Result<Expr, String> {
     as_dates(&as_numbers(&as_json(&as_members(&e, sources), sources), sources), sources)
 }
 
-/// A generated column's expression with its dates made plain, if it has any.
+/// A generated column's expression with its dates made plain, if it has any, and
+/// its FLOAT and ZEROFILL columns as texts where a function takes them so.
 pub(crate) fn generated_value<'a>(e: &'a Expr, t: &TableDef) -> Result<std::borrow::Cow<'a, Expr>, String> {
     let none = Sources::default();
+    let text_of_its_own = |x: &Expr| matches!(x, Expr::Col(_, n) if t.column(n).is_some_and(|c| t.columns[c].shown.zeros > 0 || matches!(t.columns[c].kind, Kind::Float { .. })));
     let mut any = false;
     walk(e, &mut |x| any |= match x {
         Expr::Col(_, n) => t.column(n).is_some_and(|c| matches!(t.columns[c].kind, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. })),
+        Expr::Func(_, a) if a.iter().any(text_of_its_own) => true,
+        Expr::Cast { e, .. } if text_of_its_own(e) => true,
         x => crate::binfn::is_hex(x) || date_kind(x, &none).is_some(),
     });
     Ok(if any { std::borrow::Cow::Owned(ready(e, &one_source(&Arc::new(t.clone())), DateUse::Generated)?) } else { std::borrow::Cow::Borrowed(e) })
