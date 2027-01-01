@@ -1,4 +1,4 @@
-// node scripts/hand-over-links.js BIN PORT 2d1w|3d|4d1w RTT_MS ROUNDS stop|read|command
+// node scripts/hand-over-links.js BIN PORT 2d1w|3d|4d1w RTT_MS ROUNDS stop|read|command|drain|freeze
 // Direct local client ports. Each peer direction has a delay relay.
 // The last stopped node rejoins immediately before the next stop.
 'use strict';
@@ -9,7 +9,7 @@ const fs = require('node:fs'), path = require('node:path'), os = require('node:o
 const mysql = require(require.resolve('mysql2/promise', { paths: [path.join(__dirname, '../compat')] }));
 const [bin, port, topology, latency, rounds, mode] = process.argv.slice(2);
 const n = { '2d1w': 3, '3d': 3, '4d1w': 5 }[topology], P = +port;
-assert(n && P > 0 && P + 40 < 65536 && +latency >= 0 && +rounds > 0 && ['stop', 'read', 'command'].includes(mode));
+assert(n && P > 0 && P + 40 < 65536 && +latency >= 0 && +rounds > 0 && ['stop', 'read', 'command', 'drain', 'freeze'].includes(mode));
 const host = '127.0.0.1', ids = Array.from({length:n}, (_, i) => i);
 const data = ids.filter(i => i < n - 1 || topology === '3d');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nadb-hand-links-'));
@@ -72,16 +72,64 @@ const settled = () => until(async () => {
       && h.peers.every(p=>p.flushed===h.last && p.flushed>0)) return h.node;
 });
 const conn = i => mysql.createConnection({host,port:P+10+i,user:'root'});
+async function reading(i) {
+  const c=await conn(i);
+  const q=c.query('SELECT SLEEP(2) FROM f.t').finally(()=>c.destroy());
+  q.catch(()=>{});
+  await wait(100);
+  return {q};
+}
+async function drain(a) {
+  // A command can wait for an active reader while writes still finish.
+  const {q}=await reading(a);
+  const command=ask(a,'HANDOVER');
+  await wait(100);
+  const write=ask(a,'PUT default during kept');
+  assert.equal(await Promise.race([q.then(()=> 'read'),write.then(()=> 'write')]), 'write');
+  assert((await write).ok);
+  await q;
+  const result=await command;
+  assert(result.ok,JSON.stringify(result));
+  const b=await settled();
+  assert.notEqual(a,b);
+  assert.equal((await ask(b,'GET during')).value, 'kept');
+  assert.equal((await ask(a,'HANDOVER')).error,'hand_over');
+  await until(async()=>nodes[a].log.match(/hand-over requested by client 127\.0\.0\.1:\d+ refused/) || undefined);
+  console.log('PASS read drain and refusal log');
+}
+async function freeze(b) {
+  // Leave a command pending across a change of leader.
+  assert.equal(topology,'2d1w');
+  const a=1-b;
+  const reader=await reading(b);
+  const frozen=ask(b,'HANDOVER');
+  frozen.catch(()=>{});
+  await wait(100);
+  nodes[b].kill('SIGSTOP');
+  try {
+    await until(async()=> (await status(a))?.role==='peacekeeper' || undefined);
+  } finally {
+    nodes[b].kill('SIGCONT');
+  }
+  const reply=await frozen;
+  assert.equal(reply.error,'hand_over');
+  assert.doesNotMatch(reply.detail,/still leading/);
+  await reader.q.catch(()=>{});
+  assert.match(nodes[b].log,/hand-over requested by client 127\.0\.0\.1:\d+ refused/);
+  console.log('PASS frozen leader:',reply.detail);
+}
 async function run() {
   for(const i of ids) for(const j of ids) if(i!==j) await relay(i,j);
   ids.forEach(boot);
   const first=await settled();
-  if(mode==='read') {
+  if(['read','drain','freeze'].includes(mode)) {
     const c=await conn(first);
     await c.query('CREATE TABLE f.t (id INT PRIMARY KEY)');
     await c.query('INSERT INTO f.t VALUES (1)');
     await c.end();
   }
+  if(mode==='freeze') return freeze(first);
+  if(mode==='drain') return drain(first);
   let last=data.find(i=>i!==first);
   nodes[last].kill('SIGTERM');
   assert.equal((await nodes[last].done)[0],0);
