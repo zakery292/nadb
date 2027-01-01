@@ -195,6 +195,12 @@ impl Cache {
         self.shard(key).lock().unwrap().map.contains_key(&key)
     }
 
+    /// Is it there, and was it used since it came? Not counted, and no use of it.
+    fn warmth(&self, table: u64, block: u32) -> (u32, u32) {
+        let key = (table, block);
+        self.shard(key).lock().unwrap().map.get(&key).map_or((0, 0), |e| (1, (e.main || e.used > 0) as u32))
+    }
+
     /// Is it there? Not counted, and no use of it.
     pub(crate) fn peek(&self, table: u64, block: u32) -> Option<Block> {
         let key = (table, block);
@@ -210,6 +216,11 @@ impl Cache {
     }
 
     pub fn insert(&self, table: u64, block: u32, b: Block) {
+        self.put(table, block, b, false)
+    }
+
+    /// `often`: it begins in the main part.
+    fn put(&self, table: u64, block: u32, b: Block, often: bool) {
         let bytes = block_bytes(&b);
         let mut s = self.shard((table, block)).lock().unwrap();
         // Read the size under the shard lock: a concurrent shrink takes every
@@ -223,7 +234,7 @@ impl Cache {
         }
         let out = s.make_room(cap - bytes, cap);
         self.evictions.fetch_add(out, Ordering::Relaxed);
-        let main = s.went.contains(&(table, block));
+        let main = often || s.went.contains(&(table, block));
         s.bytes += bytes;
         if main {
             s.main.push_back((table, block));
@@ -272,6 +283,67 @@ impl Cache {
 
     pub fn bytes(&self) -> u64 {
         self.shards.iter().map(|s| s.lock().unwrap().bytes).sum()
+    }
+}
+
+thread_local! {
+    /// Records a compaction on this thread has read since it wrote its last
+    /// block: all, those from blocks in the cache, those from used ones.
+    static MERGED: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// Where a compaction reads now.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Warmth(u32, u32);
+
+impl Warmth {
+    pub fn of(table: u64, block: u32) -> Warmth {
+        let (there, used) = global().warmth(table, block);
+        Warmth(there, used)
+    }
+    /// It has read a record.
+    pub fn record(self) {
+        let [all, there, used] = MERGED.get();
+        MERGED.set([all + 1, there + self.0, used + self.1]);
+    }
+}
+
+/// The blocks of a table that is being written which are in the cache
+/// already: they replace warm ones, which go with the old table. (Without
+/// it all that was read often was read from the file again after each
+/// compaction.) If nothing comes of the table they are forgotten.
+pub(crate) struct Early {
+    pub table: u64,
+    blocks: u32,
+}
+
+impl Early {
+    pub fn new() -> Early {
+        MERGED.set([0; 3]);
+        Early { table: next_table_uid(), blocks: 0 }
+    }
+    /// Block `i` is made of what was merged since the last one.
+    pub fn block(&mut self, i: usize, data: &[u8]) {
+        let [all, there, used] = MERGED.replace([0; 3]);
+        // (All 0: a flush.)
+        if there == 0 || there * 2 < all {
+            return;
+        }
+        if let Some(b) = Page::copied(data) {
+            global().put(self.table, i as u32, Arc::new(b), used * 2 >= all);
+            self.blocks = i as u32 + 1;
+        }
+    }
+    /// The table is there, and forgets them itself when it goes.
+    pub fn keep(mut self) -> u64 {
+        self.blocks = 0;
+        self.table
+    }
+}
+
+impl Drop for Early {
+    fn drop(&mut self) {
+        global().forget(self.table, self.blocks);
     }
 }
 

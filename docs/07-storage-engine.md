@@ -265,9 +265,26 @@ the same month asked for again and again stays in memory, and one long walk
 takes little from others. (Before 0.1.5 a range kept its first block only.)
 A compaction borrows too, and what it asks for is not counted.
 
-InnoDB counts more than this one: each page on the way from the root of the
-index counts as found there, and pages it read ahead do not count as missed.
-To compare the two, take blocks read per statement, not the shares found.
+A compaction writes the same rows into new files, and the blocks of the old
+ones go. So a block of which at least half came from blocks in the cache is
+put there while it is written, in the main part if those were used again. (Before, each
+compaction was followed by a dip: all that it had moved was read anew.) If the
+file does not come to be, its blocks are forgotten.
+
+InnoDB counts more than this cache: each page on the way from the root of the
+index, and pages it read ahead are not counted as read for the statement. Measured on
+9.7.4, 300,000 rows: 3.4 pages asked for by a read by key and 247 by a list of
+50 rows through an index, where nadb asks for about one block for each row. So
+90 % found here are about 97 % there. To compare the two, take blocks or bytes
+read per statement.
+
+What was tried on recorded accesses, data three times the cache (found in
+memory, a load of readings / a shop): CLOCK without ranges 96.2 / 55.5 %, LRU
+with a midpoint 97.0 / 69.3 with ranges, 2Q 96.6 / 68.3, S3-FIFO 97.0 / 70.1, W-TinyLFU
+97.1 / 70.9. Blocks kept over a compaction add 0.6 and 0.8 to S3-FIFO. Who goes
+matters little, then, and that ranges stay matters most. A part for packed blocks (60 %
+of the room) found 98.6 / 72.6 % but each block found there has to be unpacked,
+which by our estimate costs more CPU than it saves as long as the system has the file in memory.
 
 ## Reading long ranges cheaply
 

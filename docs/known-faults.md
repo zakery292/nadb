@@ -264,6 +264,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 - `CHECKSUM TABLE` now returns a checksum of the visible columns, or NULL for QUICK, a missing table, a view or a table subject to a row policy.
 
+- **After each compaction what was read often was read from disk again.** The blocks of the new files that replace blocks in the cache are put there
+  while they are written ([doc 07](07-storage-engine.md)).
 - **ALTER ADD FULLTEXT could silently make a BTREE.** Rebuild those explicitly using `DROP INDEX f, ADD FULLTEXT f(body)` in one ALTER after upgrading all data nodes ([doc 19](19-fulltext.md)).
 - **Clients saw an older MySQL version.** The greeting and SQL now report `9.7.4-nadb`. On input, executable comments for
   newer versions are skipped. Existing definitions retain their meaning, and are shown
