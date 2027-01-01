@@ -50,7 +50,8 @@ try() {
   else echo "caught in $c of $N seeds, first $(echo "$hit" | head -1): $name"; fi
   cp "$GOOD" "$F" || exit 1
 }
-try "default acks after leader memory only" "count(&received, i, false) >= maj" "count(&received, i, false) >= 1"
+try "default acks after leader memory only" "count(&received, i, false) >= copies" "count(&received, i, false) >= 1"
+CHECK=refused_votes:with_one_node_missing_a_default_write_waits_for_the_disks try "default acks from two memories of three (3d)" "maj.max(self.n_data().min(3))" "maj" --mode chaos --topology 3d
 try "witness gets unflushed entries" "            self.flushed
         } else {
             self.last_index()" "            self.last_index()
@@ -92,7 +93,8 @@ try "a node without files gets a state too early (five members)" "(self.instant_
 CHECK=vote_again:a_crash_ends_it SAYS="VOTE OF A" try "it led, kept over a crash" "            led: 0,
 " "            led: if hard.voted_for == Some(id) { hard.term } else { 0 },
 " --again --mode chaos --topology 3d
-SAYS="VOTE OF A" try "it led, in whatever term" "led != 0 && led + 1 == term)" "led != 0)" --again --mode chaos --topology 3d
+# (Since a write in memory has to be with all three, this one loses nothing the simulator sees: 61 of 1,500 seeds before, 0 now.)
+CHECK=vote_again:only_for_the_one_that_led_the_term_before SAYS="VOTE OF A" try "it led, in whatever term" "led != 0 && led + 1 == term)" "led != 0)" --again --mode chaos --topology 3d
 # (Given though its own vote file says no: pinned by crates/nadb-core/tests/vote_again.rs. Here the candidate has heard of the later term by the
 # probe that told it to ask.)
 # Delayed and missing messages in specific rounds. Exercise these directly

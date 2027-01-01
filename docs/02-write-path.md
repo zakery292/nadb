@@ -22,14 +22,27 @@ still counts flushed positions separately from received positions.
 | Level | When the leader can confirm a write |
 |---|---|
 | `fast` | It has appended the entry in memory. A single crash can lose it. This option is available for key-value commands. |
-| `default` | A majority has received the entry. At least two data nodes must have received it, or all data nodes if there is only one, or one data node must have flushed it. A witness counts only up to its flushed position. |
+| `default` | A majority has received the entry. At least two data nodes must have received it, or all data nodes if there is only one, or one data node must have flushed it. In a group of three data nodes: all three have received it, or a majority has flushed it. A witness counts only up to its flushed position. |
 | `instant` | A majority has flushed the entry, including at least one data node. |
 
 The leader advances commitment through an entry in its own term.
 A flush covers the entries before it in log order. Several clients can
 therefore share one sync. See `advance_commit` in the consensus core.
 
-**Two crashes can precede the confirmation.** In a group of three, one node can be down when a second receives the write in memory and sends its reply. If the second crashes before flushing it, the reply can still reach the Peacekeeper. The client can then hear success with only one copy left. If the two restart and elect a Peacekeeper without that copy, the write can be lost. This exceeds the one-failure guarantee of `default`. Use `instant` to wait for a majority on disk.
+**With a node missing, memory is not enough.** A copy in memory goes with its
+node. In a group of three data nodes two such copies used to do. With one node
+down, a crash of the second lost a confirmed write if the Peacekeeper was then
+cut off and the two went on without it. So all three must have it in memory, or a
+majority on disk. Nobody has to notice that a node is gone, which takes time,
+and it counts again once it has caught up. With all three up a write waits for
+no disk. With one down it waits for two, as at `instant`. In a group with a
+witness the rule is as before: with one of two data nodes down it always waited
+for the disks.
+
+What is left: two nodes crash within the moment between the confirmation and
+their flush, and the third cannot be reached when they are back. In a group of
+two data nodes and a witness one crash and a Peacekeeper that is cut off do. This
+exceeds the one failure that `default` is for; `instant` covers it.
 
 If a majority cannot be reached, nadb keeps the requested durability
 level. A client may get an error or lose the reply. A lost reply can

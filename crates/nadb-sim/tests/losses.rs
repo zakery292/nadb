@@ -1,23 +1,32 @@
 use nadb_sim::{checker::Mode, parse_topology, run_seed, SimConfig};
 
+/// Two of three data nodes crash close to each other, the third one is cut
+/// off. Each of these lost confirmed writes until a write in memory had to be
+/// with all three (1 January 2027).
+#[test]
+fn a_second_crash_loses_nothing_confirmed() {
+    for seed in [1243, 50157023, 50202764, 50203448] {
+        let r = run_seed(SimConfig::new(seed, Mode::Chaos, parse_topology("3d").unwrap()));
+        assert!(r.ok(), "seed {seed}: {:?}", r.violations);
+        assert_eq!((r.stats.default_losses.total(), r.stats.instant_losses.total()), (0, 0), "seed {seed}");
+    }
+}
+
+/// (With disks that say they have written and have not: nothing else is known
+/// to confirm a write when two of three are down already.)
 #[test]
 fn a_reply_in_flight_when_the_second_peer_crashes() {
-    let r = run_seed(SimConfig::new(1243, Mode::Chaos, parse_topology("3d").unwrap()));
+    let r = run_seed(SimConfig { plant_no_flush: true, ..SimConfig::new(216, Mode::Chaos, parse_topology("3d").unwrap()) });
     assert!(!r.ok());
-    assert_eq!(r.stats.gone_default, 0);
-    assert!(r.violations.iter().any(|v| v.contains("OVERLAP BEFORE THE CONFIRMATION") && v.contains("Default WRITE req 1932")), "{:?}", r.violations);
+    assert_eq!(r.stats.default_losses.overlap, 2);
+    assert!(r.violations.iter().any(|v| v.contains("OVERLAP BEFORE THE CONFIRMATION") && v.contains("Default WRITE req 2535")), "{:?}", r.violations);
 }
 
 #[test]
 fn the_batch_counts_a_default_loss_and_exits_with_failure() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_nadb-sim"))
-        .args(["--mode", "chaos", "--topology", "3d", "--start", "1243", "--seeds", "1", "--threads", "1"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let text = String::from_utf8(output.stdout).unwrap();
+    let text = batch(&["--start", "216", "--topology", "3d", "--plant-no-flush"]);
     assert!(text.contains("1 of them wrong or lost something"), "{text}");
-    assert!(text.contains("seed 1243: LOST, OVERLAP BEFORE THE CONFIRMATION"), "{text}");
+    assert!(text.contains("default lost 6 of 172") && text.contains("  seed 216: ") && text.contains("LOST Instant WRITE"), "{text}");
 }
 
 #[test]
@@ -54,9 +63,9 @@ fn lost_requests_are_counted_even_when_the_example_is_a_stall() {
 
 #[test]
 fn an_overlap_is_in_the_total_even_when_the_excess_counter_is_zero() {
-    let text = batch(&["--start", "1243", "--topology", "3d"]);
-    assert!(text.contains("default lost 1 of 2585 (0.387 per 1000)"), "{text}");
-    assert!(text.contains("overlap 1 (0.387 per 1000)"), "{text}");
+    let text = batch(&["--start", "216", "--topology", "3d", "--plant-no-flush"]);
+    assert!(text.contains("default lost 6 of 172 (34.884 per 1000)"), "{text}");
+    assert!(text.contains("overlap 2 (11.628 per 1000)"), "{text}");
     assert!(text.contains("unexplained 0 (0.000 per 1000)"), "{text}");
 }
 
