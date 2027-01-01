@@ -4911,14 +4911,20 @@ pub fn esc_into(o: &mut String, s: &str) {
 }
 
 pub(crate) fn random_seed() -> u64 {
-    let mut b = [0u8; 8];
-    // (Kept open: every statement asks for one.)
+    // (Kept open, and read 64 at a time: every statement asks for one.)
     static SOURCE: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
-    if let Some(mut f) = SOURCE.get_or_init(|| std::fs::File::open("/dev/urandom").ok()).as_ref() {
-        use std::io::Read;
-        if f.read_exact(&mut b).is_ok() {
-            return u64::from_le_bytes(b);
+    thread_local!(static READY: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) });
+    let next = READY.with_borrow_mut(|ready| {
+        if ready.is_empty() {
+            use std::io::Read;
+            let mut b = [0u8; 512];
+            SOURCE.get_or_init(|| std::fs::File::open("/dev/urandom").ok()).as_ref()?.read_exact(&mut b).ok()?;
+            ready.extend(b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())));
         }
+        ready.pop()
+    });
+    if let Some(n) = next {
+        return n;
     }
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1)
 }
