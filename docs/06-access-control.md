@@ -533,6 +533,13 @@ cluster is open. The first account gets every right and ends this at once,
 as any change of accounts (6.4). (A proxy on the node's machine makes everybody look local: create the
 account first.)
 
+Dropping the last account opens the cluster again. If the table of accounts
+is missing in a cluster that had accounts, that is damage: nobody is let in
+(1045) until a backup is restored. No client may change the database
+`nadb_system`, whatever its rights (3552 and 3554, as MySQL answers for its
+own). Use the statements for accounts, roles, grants and policies. The command
+`nadb sql` with the cluster key is the operator's and is not held back.
+
 ### 6.4 Logins on the HTTP API and the console
 
 `POST /api/login` with a MySQL account’s `user` and `password` and, if set up, `code` as JSON strings
@@ -577,8 +584,7 @@ A successful login shows the number of wrong authenticator codes and clears
 it. A new password also clears it. Wrong recovery codes are in the node's log. If you see attempts you did not make, change your password.
 
 The MySQL port still takes the password alone. Limit who can reach it.
-An SQL administrator can remove the factor by changing nadb_system.users
-or create a different account. The node logs factor removal.
+An SQL administrator can create a different account. The node logs factor removal.
 Run these commands as root on a node. Give NAME@HOST if several accounts
 share a name. Each command ends the account’s console sessions and reports
 the real user ID to the system log. Anyone holding the cluster key has the
