@@ -92,6 +92,9 @@ know of no program that sends one, other databases differ more, and to match MyS
   servers read each other's output. Compare `UNCOMPRESS` results when moving
   data between them.
 
+- **A strict `UPDATE` or `DELETE` can pass over a text that does not fit, where MySQL refuses it (1292).** MySQL looks at a constant such as `'x'` beside a number
+  before it reads a row, nadb at the first row that comes to it. With `s = 2 AND s IS NULL` on a text column with a key nadb reads only the NULLs, and no text
+  is found that is no number. An `OR` never narrows such a write ([doc 08](08-sql-and-restore.md)).
 - **`d IS NULL` does not find the date `0000-00-00`.** In MySQL it does if `d` is a `DATE` or `DATETIME` that is `NOT NULL` and the condition stands by itself
   or beside others with `AND` (not within an `OR`). Such dates exist only if `sql_mode` allows them. Write `d = '0000-00-00'`.
 - **What a prepared statement works out from a parameter can be another text than in MySQL.** Of 1,980 pairs of an expression and a value (ten column

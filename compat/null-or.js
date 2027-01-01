@@ -4,7 +4,7 @@
 // Writes (also INSERT ... SELECT) have conditions beside them that some rows, or a constant, make an error.
 //   node compat/null-or.js NADB_PORT MYSQL_PORT [STATEMENTS=6000] [SEED=1]      (WRITES=1: nothing but writes)
 // Counted apart is also a constant that no row comes to: MySQL refuses it at once, nadb (with a key or without) does not.
-// An error of nadb for a row that MySQL did not read is counted apart: whether MySQL reads it is a matter of its plan.
+// An error of nadb for a row that MySQL did not read is counted apart: whether MySQL reads it is a matter of its plan (none for `un < 0`).
 // Ends with 1 if any answer is wrong, or if nadb read a whole table for more than one in fifty that MySQL reads by keys (with `g = ..`).
 'use strict';
 const mysql = require('mysql2/promise');
@@ -38,7 +38,7 @@ function failing(values) {
   const c = pick(COLS)[0], k = KINDS[COLS.find(x => x[0] === c)[1]][1], bad = pick(FAILS)(), far = pick(['>', '<', '=', '>=']), v = () => { values.push(k()); return '?'; };
   return pick([
     () => `(${c} IS NULL OR (${bad} AND ${c} ${far} ${v()}))`, () => `(${c} IS NULL OR (${c} ${far} ${v()} AND ${bad}))`, () => `(${c} ${far} ${v()} OR ${c} IS NULL) AND ${bad}`, () => `${bad} AND (${c} IS NULL OR ${c} ${far} ${v()})`,
-    () => `NOT (${c} IS NOT NULL AND (${c} ${far} ${v()} OR ${bad}))`, () => `NOT (${c} IS NOT NULL AND ${c} ${far} ${v()}) AND ${bad}`, () => `(${c} IS NULL OR ${c} ${far} ${v()} OR ${bad})`, () => `${bad} AND ${c} IS NULL`,
+    () => `NOT (${c} IS NOT NULL AND (${c} ${far} ${v()} OR ${bad}))`, () => `NOT (${c} IS NOT NULL AND ${c} ${far} ${v()}) AND ${bad}`, () => `(${c} IS NULL OR ${c} ${far} ${v()} OR ${bad})`, () => `${bad} AND ${c.length > 1 ? c : c + 'n'} IS NULL`,
   ])();
 }
 const prefix = of => pick([`${of}g = ${below(6)} AND `, `${of}g = ${below(6)} AND `, `${of}g = ${below(6)} AND ${of}h = ${below(4)} AND `, `${of}g IN (${below(6)}, ${below(6)}) AND `, `${of}g = ${below(6)} AND ${of}h IS NULL AND `, '']);
@@ -94,7 +94,7 @@ function statement() {
       t.asked++;
       if (y.startsWith('error')) t.errors++;
       if (none) t.none++;
-      else if (x !== y && /^error (1292|1365)$/.test(x) && !y.startsWith('error') && /\bs = \d|\bsn > 3|\/ 0|\/ mark/.test(text)) { t.more++; if (process.env.MORE) console.log('MORE ' + text); } else if (x !== y) t.wrong.push(`${prepared ? 'prepared ' : ''}${text}\n   nadb  ${x.slice(0, 200)}\n   MySQL ${y.slice(0, 200)}`);
+      else if (x !== y && /^error (1292|1365)$/.test(x) && !y.startsWith('error') && (/\bs = \d|\bsn > 3|\/ 0|\/ mark/.test(text) || written && y.startsWith('0 '))) { t.more++; if (process.env.MORE) console.log('MORE ' + text); } else if (x !== y) t.wrong.push(`${prepared ? 'prepared ' : ''}${text}\n   nadb  ${x.slice(0, 200)}\n   MySQL ${y.slice(0, 200)}`);
       if (written || i % 4 || !/\bg (=|IN)/.test(text)) continue;
       const [[p], [o]] = await both('EXPLAIN FORMAT=TRADITIONAL ' + text), by = l => l.filter(r => r[6] != null).length;
       if (by(o) === o.length) { t.keyed++; if (by(p) < p.length && !p.some(r => /join buffer|Impossible|Range checked/.test(r[11]))) { t.whole++; if (process.env.WHOLE) console.log('WHOLE ' + text); } }

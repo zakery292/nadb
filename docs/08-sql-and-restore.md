@@ -202,6 +202,9 @@ since: doc 10.
   is still read). It says nothing of the NULLs that a LEFT JOIN, a ROLLUP or a
   derived table adds: those are found as before. Every row read is still asked
   the whole condition.
+  A strict write uses these two points only if no row can make a condition of the
+  statement an error (`m > 'x'` of a number, a division): a row that must refuse
+  the write is still read.
 - **Two keys with the same equalities and one range each**: the block index in
   memory says how much of each key lies in its range, and the smaller part wins.
   Nothing is read for that. Ranges that lie within one block look the same: then

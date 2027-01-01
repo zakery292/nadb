@@ -132,11 +132,12 @@ fn a_strict_write_reads_the_rows_that_refuse_it() {
     db.ok("CREATE TABLE o (id INT)");
     let all = db.q("SELECT * FROM k ORDER BY id");
     for w in [
-        "a = 1 AND (c IS NULL OR (e > 'x' AND c > 90))", "a = 1 AND (c IS NULL OR (c > 90 OR e > 'x'))", "a = 1 AND NOT (c IS NOT NULL AND (c <= 90 OR e <= 'x'))", "a = 1 AND (n IS NULL OR (e > 'x' AND n > 90))",
+        "a = 1 AND (c IS NULL OR (e > 'x' AND c > 90))", "a = 1 AND (c IS NULL OR (c > 90 OR e > 'x'))", "a = 1 AND NOT (c IS NOT NULL AND (e <= 'x' OR c <= 90))", "a = 1 AND (n IS NULL OR (e > 'x' AND n > 90))",
         "a = 1 AND e > 'x' AND (c < -9 OR c > 90)", "a = 1 AND e > 'x' AND n IS NULL", "a = 1 AND (c > 90 OR (s = 1 AND c < 90))", "a = 1 AND s = 1 AND (c IS NULL OR c > 90)", "a = 1 AND 1 / e > 1 AND (c IS NULL OR c > 90)",
     ] {
         for q in [format!("DELETE FROM k WHERE {w}"), format!("UPDATE k SET b = NULL WHERE {w}"), format!("INSERT INTO o SELECT id FROM k WHERE {w}"), format!("DELETE k FROM k JOIN n ON n.id = k.id WHERE {}", ["a", "c", "e", "n", "s"].iter().fold(format!(" {w}"), |w, c| w.replace(&format!(" {c} "), &format!(" k.{c} ")).replace(&format!("({c} "), &format!("(k.{c} "))))] {
             assert!(db.run(&q).is_err(), "{q}");
+            if !q.contains("JOIN") { assert!(db.run(&q.replace("FROM k", "FROM n").replace("UPDATE k", "UPDATE n")).is_err(), "without keys: {q}"); }
         }
     }
     assert_eq!(db.q("SELECT * FROM k ORDER BY id"), all);
@@ -150,10 +151,10 @@ fn a_strict_write_reads_the_rows_that_refuse_it() {
         conjuncts(&typed_for(d.filter.as_ref().unwrap(), &sources, true, DateUse::WriteFilter).unwrap(), &mut conds);
         let mut ctx = Ctx { modes: modes_for(&sources), ..Ctx::default() };
         heed(&sources, &conds, &mut ctx);
-        plan_for_cost(&sources[0], 0, &conds, &sources, &vec![None], &db, &mut ctx).map(|p| p.ranges.len())
+        plan_for_cost(&sources[0], 0, &conds, &sources, &vec![None], &db, &mut ctx).map(|p| (p.ranges.len(), p.score.1))
     };
-    assert_eq!(calm("a = 1 AND (c IS NULL OR c > 12) AND s = 'a'"), Some(2));
-    assert_eq!(calm("a = 1 AND (h IS NULL OR h > '2024-01-09') AND d <= '2024-02-05'"), Some(1));
-    assert_eq!(calm("a = 1 AND NOT (c IS NOT NULL AND c <= 12)"), Some(2));
-    assert_eq!(calm("a = 1 AND (c IS NULL OR c > 12) AND e > 'x'"), Some(1));
+    assert_eq!(calm("a = 1 AND (c IS NULL OR c > 12) AND e = 0 AND id <= 99"), Some((2, true)));
+    assert_eq!(calm("a = 1 AND (h IS NULL OR h > '2024-01-09') AND e >= 0"), Some((1, true)));
+    assert_eq!(calm("a = 1 AND NOT (c IS NOT NULL AND c <= 12)"), Some((2, true)));
+    assert_eq!(calm("a = 1 AND (c IS NULL OR c > 12) AND e > 'x'"), Some((1, false)));
 }
