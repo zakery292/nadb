@@ -147,10 +147,12 @@ pub const FEATURE_TRIGGERS: u64 = 1 << 50;
 pub const FEATURE_FULLTEXT: u64 = 1 << 51;
 /// Verifies a second factor on the HTTP port, including on witnesses.
 pub const FEATURE_WEB_LOGIN: u64 = 1 << 52;
+/// COMPRESS and VALIDATE_PASSWORD_STRENGTH in stored SQL expressions.
+pub const FEATURE_SQL_FUNCTIONS: u64 = 1 << 55;
 pub const PROMISE_BITS: u64 = (1 << 48) - 1;
 
 pub fn mark(promise: Micros) -> u64 {
-    MARK | FEATURE_LEASE | FEATURE_TRIGGERS | FEATURE_FULLTEXT | FEATURE_WEB_LOGIN | promise.min(PROMISE_BITS)
+    MARK | FEATURE_LEASE | FEATURE_TRIGGERS | FEATURE_FULLTEXT | FEATURE_WEB_LOGIN | FEATURE_SQL_FUNCTIONS | promise.min(PROMISE_BITS)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,4 +329,12 @@ impl Default for Config {
         // with 300 never; a real failover takes 1 s instead of 0.6.
         Config { election_timeout: 300_000, heartbeat: 60_000, max_batch: 64, max_batch_bytes: 4 << 20, max_inflight_bytes: 16 << 20, lease_percent: 50, ask_silent: 10_000_000 }
     }
+}
+
+#[test]
+fn stored_sql_functions_have_their_own_bit() {
+    // A peer with return-path heartbeats can still lack stored SQL functions.
+    let heartbeat_only = MARK | (1u64 << 54) | PROMISE_BITS;
+    assert_eq!(heartbeat_only & FEATURE_SQL_FUNCTIONS, 0);
+    assert_eq!(mark(0) & FEATURE_SQL_FUNCTIONS, 1u64 << 55);
 }

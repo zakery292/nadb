@@ -173,6 +173,12 @@ impl Trigger {
     }
 }
 
+/// Read a trigger body from a backup catalog entry.
+pub(crate) fn stored_body(key: &str, raw: &[u8]) -> Option<String> {
+    let (table, name) = of_key(key)?;
+    Trigger::decode(&table, name, raw).ok().map(|t| t.made.text)
+}
+
 /// Every trigger of the catalog.
 pub fn load(rd: &dyn Reader) -> Result<Triggers, String> {
     let start = view_key("");

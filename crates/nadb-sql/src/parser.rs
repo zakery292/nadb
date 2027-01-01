@@ -1424,6 +1424,17 @@ impl<'a> Parser<'a> {
             }
             return Ok(Show::Index(table));
         }
+        if self.eat_kw("ENGINE") {
+            if !(self.eat_kw("INNODB") || self.eat_kw("NADB")) || !self.eat_kw("STATUS") {
+                return self.err("only SHOW ENGINE INNODB STATUS and SHOW ENGINE NADB STATUS are supported");
+            }
+            return Ok(Show::Other("ENGINE STATUS".into()));
+        }
+        for command in ["PLUGINS", "PRIVILEGES", "ENGINES"] {
+            if self.eat_kw(command) {
+                return Ok(Show::Other(command.into()));
+            }
+        }
         if self.eat_kw("PROCESSLIST") {
             return Ok(Show::Processlist { full });
         }
@@ -1664,6 +1675,9 @@ impl<'a> Parser<'a> {
     }
 
     fn upkeep(&self) -> Option<Upkeep> {
+        if self.is_kw("CHECKSUM") && (self.is_kw_at(1, "TABLE") || self.is_kw_at(1, "TABLES")) {
+            return Some(Upkeep::Checksum { quick: false });
+        }
         let op = [Upkeep::Analyze, Upkeep::Optimize, Upkeep::Check, Upkeep::Repair].into_iter().find(|o| self.is_kw(o.name()))?;
         let i = 1 + (self.is_kw_at(1, "LOCAL") || self.is_kw_at(1, "NO_WRITE_TO_BINLOG")) as usize;
         (self.is_kw_at(i, "TABLE") || self.is_kw_at(i, "TABLES")).then_some(op)
@@ -1682,6 +1696,10 @@ impl<'a> Parser<'a> {
             if !self.eat_sym(",") {
                 break;
             }
+        }
+        if op.checksum() {
+            let quick = !self.eat_kw("EXTENDED") && self.eat_kw("QUICK");
+            return Ok(Show::Upkeep(Upkeep::Checksum { quick }, tables));
         }
         if op == Upkeep::Analyze && (self.is_kw("UPDATE") || self.is_kw("DROP")) {
             return self.err("ANALYZE TABLE ... HISTOGRAM is not supported yet");
@@ -1925,9 +1943,13 @@ impl<'a> Parser<'a> {
             t.options_src = self.src[self.toks[opt_start].start..self.toks[self.p - 1].end].to_string();
         }
         if query_next(self) {
-            if self.is_kw("IGNORE") || self.is_kw("REPLACE") {
-                return self.err("CREATE TABLE ... IGNORE | REPLACE SELECT is not supported yet");
-            }
+            t.duplicate = if self.eat_kw("IGNORE") {
+                Duplicate::Ignore
+            } else if self.eat_kw("REPLACE") {
+                Duplicate::Replace
+            } else {
+                Duplicate::Error
+            };
             self.eat_kw("AS");
             self.own = false;
             t.select = Some(Box::new(self.select()?));

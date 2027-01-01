@@ -171,6 +171,7 @@ pub enum UserStmt {
     Revoke { all: bool, privs: Vec<String>, cols: Vec<(String, Vec<String>)>, db: Option<String>, tbl: String, users: Vec<Who> },
     /// SHOW GRANTS [FOR account [USING roles]]; None = the connected user.
     ShowGrants(Option<Who>, Vec<Who>),
+    ShowCreateUser(Who),
     CreateRole { roles: Vec<Who>, if_not_exists: bool },
     DropRole { roles: Vec<Who>, if_exists: bool },
     GrantRoles { roles: Vec<Who>, users: Vec<Who>, admin: bool },
@@ -199,6 +200,7 @@ impl UserStmt {
             UserStmt::Create { user, host, .. } | UserStmt::Alter { user, host, .. } => if user == ME { (*user, *host) = me.clone() },
             UserStmt::Drop { users, .. } | UserStmt::Grant { users, .. } | UserStmt::Revoke { users, .. } => users.iter_mut().for_each(one),
             UserStmt::SetPassword { user, .. } => user.iter_mut().for_each(one),
+            UserStmt::ShowCreateUser(w) => one(w),
             UserStmt::ShowGrants(who, using) => who.iter_mut().chain(using).for_each(one),
             UserStmt::CreateRole { roles, .. } | UserStmt::DropRole { roles, .. } => roles.iter_mut().for_each(one),
             UserStmt::GrantRoles { roles, users, .. } | UserStmt::RevokeRoles { roles, users } => roles.iter_mut().chain(users).for_each(one),
@@ -647,6 +649,12 @@ pub(crate) fn accounts(p: &mut Scan) -> Option<Vec<(String, String)>> {
 pub fn parse_grant(sql: &str) -> Option<Result<UserStmt, String>> {
     let mut p = Scan { s: sql.as_bytes(), i: 0 };
     if p.kw("SHOW") {
+        if p.kw("CREATE") {
+            if !p.kw("USER") {
+                return None;
+            }
+            return Some(p.account().filter(|_| p.end()).map(UserStmt::ShowCreateUser).ok_or_else(|| "SHOW CREATE USER: expected an account".into()));
+        }
         if !p.kw("GRANTS") {
             return None;
         }

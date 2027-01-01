@@ -10909,13 +10909,13 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
         }
         Show::Variables { like, global } => {
             const NAMES: &[&str] = &[
-                "autocommit", "group_concat_max_len", "max_error_count", "max_execution_time", "sql_notes", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server", "innodb_lock_wait_timeout", "lock_wait_timeout",
+                "autocommit", "explain_format", "group_concat_max_len", "max_error_count", "max_execution_time", "sql_notes", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server", "innodb_lock_wait_timeout", "lock_wait_timeout",
                 "interactive_timeout", "license", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
             ];
             let mut names: Vec<&str> = NAMES.iter().chain(&crate::session::TLS_VARIABLES).copied().collect();
             names.sort_unstable();
             let on = |on: bool| if on { "ON".to_string() } else { "OFF".into() };
-            let rows = names.iter().filter(|n| like_match(like, n)).filter_map(|n| (if *global && !crate::session::TLS_VARIABLES.contains(n) { None } else { crate::session::variable(&format!("@@{}", n), s) }).or_else(|| system_variable(n)).map(|v| vec![text(*n), text(if *n == "autocommit" { on(*global || !s.manual_commit) } else if *n == "sql_notes" { on(*global || !s.no_notes) } else if *n == "require_secure_transport" { on(v == Value::Int(1)) } else { v.to_text().unwrap_or_default() })])).collect();
+            let rows = names.iter().filter(|n| like_match(like, n)).filter_map(|n| (if *global && *n == "explain_format" { Some(text("TREE")) } else if *global && !crate::session::TLS_VARIABLES.contains(n) { None } else { crate::session::variable(&format!("@@{}", n), s) }).or_else(|| system_variable(n)).map(|v| vec![text(*n), text(if *n == "autocommit" { on(*global || !s.manual_commit) } else if *n == "sql_notes" { on(*global || !s.no_notes) } else if *n == "require_secure_transport" { on(v == Value::Int(1)) } else { v.to_text().unwrap_or_default() })])).collect();
             simple(&["Variable_name", "Value"], rows)
         }
         Show::Only { show, keep } => {
@@ -10959,7 +10959,35 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
         Show::Explain { .. } => return Err("EXPLAIN runs by query::explain::explain".into()),
         Show::Other(w) => match w.as_str() {
             "WARNINGS" | "ERRORS" => simple(&["Level", "Code", "Message"], Vec::new()),
-            "ENGINES" | "STORAGE" => simple(&["Engine", "Support", "Comment", "Transactions", "XA", "Savepoints"], vec![vec![text("nadb"), text("DEFAULT"), text("replicated LSM store"), text("YES"), text("NO"), text("NO")]]),
+            "ENGINE STATUS" => {
+                let mut status = String::from("nadb replicated LSM store");
+                if let Some((node, term)) = s.served.proven {
+                    status.push_str(&format!("\nNode {}\nTerm {}", node, term));
+                }
+                if let Some(index) = s.served.applied {
+                    status.push_str(&format!("\nApplied index {}", index));
+                }
+                simple(&["Type", "Name", "Status"], vec![vec![text("nadb"), text(""), text(status)]])
+            }
+            "PLUGINS" => simple(&["Name", "Status", "Type", "Library", "License"], crate::infoschema::PLUGINS.iter().map(|&(name, kind, _)| {
+                vec![text(name), text("ACTIVE"), text(kind), Value::Null, Value::Null]
+            }).collect()),
+            "PRIVILEGES" => simple(&["Privilege", "Context", "Comment"], [
+                ["Alter", "Tables", "Change table definitions"],
+                ["Create", "Databases,Tables", "Create tables and views"],
+                ["Create temporary tables", "Databases", "Create temporary tables"],
+                ["Create user", "Server Admin", "Manage accounts and roles"],
+                ["Delete", "Tables", "Delete rows"],
+                ["Drop", "Databases,Tables", "Drop tables, views and databases"],
+                ["Grant option", "Databases,Tables", "Grant privileges held by this account"],
+                ["Index", "Tables", "Create and drop indexes"],
+                ["Insert", "Tables", "Insert rows"],
+                ["References", "Databases,Tables", "Reference columns in foreign keys"],
+                ["Select", "Tables", "Read rows"],
+                ["Trigger", "Tables", "Manage triggers"],
+                ["Update", "Tables", "Change rows"],
+            ].into_iter().map(|r| r.map(text).to_vec()).collect()),
+            "ENGINES" | "STORAGE" => simple(&["Engine", "Support", "Comment", "Transactions", "XA", "Savepoints"], vec![vec![text("nadb"), text("DEFAULT"), text("replicated LSM store"), text("YES"), text("NO"), text("YES")]]),
             "COLLATION" => counts(simple(&["Collation", "Charset", "Id", "Default", "Compiled", "Sortlen", "Pad_attribute"], crate::names::show_collation()), &["Id", "Sortlen"]),
             "CHARACTER" | "CHARSET" => counts(simple(&["Charset", "Description", "Default collation", "Maxlen"], crate::names::character_sets()), &["Maxlen"]),
             "STATUS" => simple(&["Variable_name", "Value"], crate::session::status(s).into_iter().map(|(n, v)| vec![text(n), text(v)]).collect()),

@@ -1004,6 +1004,9 @@ fn what_is_said_of_hidden_rows() {
     assert!(!through.contains("mine1x") && !through.contains("secret"), "{}", through);
     let w = said("SELECT id FROM few WHERE v + 0 = v", &who(&d, "boss", None, &[]));
     assert!(w.contains("'secret'"), "{}", w);
+    let Stmt::Show(Show::Upkeep(op, tables)) = Db::stmt("CHECKSUM TABLE t") else { panic!() };
+    let sums = crate::upkeep::run(op, &tables, &d.cat(), &d, &mut Ctx::new(NOW, 42), &s).unwrap();
+    assert!(sums.rows[0][1].is_null());
     // An index entry of a hidden row is gone, and one is there without a row.
     let t = d.cat().get("app.t").unwrap().clone();
     let (a, b) = (prefix(t.id, t.indexes[0].id), prefix(t.id, t.indexes[0].id + 1));

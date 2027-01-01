@@ -26,6 +26,7 @@ Each of these takes a nadb and a MySQL ([which one](#which-mysql)) and measures;
 | `node triggers.js NADB_PORT MYSQL_PORT` | A fixed list of triggers and writes, as text and prepared: rows, errors, counts and ids have to be MySQL's ([docs/14](../docs/14-triggers.md)). Not part of an automatic run yet. A few seconds |
 | `node access.js NADB MYSQL` | Accounts, roles and grants: who may do and see what. About ten seconds |
 | `node rows.js NADB` | Row policies and signed tokens: each way a token comes, attacks on it, pools, and every form of a query, rights that change under an open transaction, and a large table against one with only the allowed rows. `--http HOST:PORT[,HOST:PORT]`: the HTTP API of these nodes too. About a minute |
+| `NADB_PORT=PORT node --test small-commands.js` | Checks the MySQL commands on a disposable local nadb. Each test creates and drops its own database. |
 | `npm test` | Tests of the tools themselves; needs no server |
 
 Addresses are `HOST:PORT`. Passwords are taken from the environment only:

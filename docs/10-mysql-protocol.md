@@ -46,7 +46,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | UNION | `UNION [ALL | DISTINCT]`, parenthesized members, ORDER BY / LIMIT on the union (names and positions of its result columns), in subqueries and derived tables. Names come from the first member; a DISTINCT member removes duplicates from everything before it. DISTINCT compares values exactly (case and accents count, unlike a `_ci` column) |
 | String functions | `SUBSTRING`/`SUBSTR`/`MID` (also `FROM ... FOR ...`, negative positions), `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REPEAT`, `SPACE`, `LOCATE`, `INSTR`, `POSITION`, `REPLACE`, `INSERT`, `REVERSE`, `TRIM` (`BOTH`/`LEADING`/`TRAILING ... FROM`), `LTRIM`, `RTRIM`, `CONCAT_WS`, `ASCII`, `STRCMP`: 44 expressions answered as MySQL does (compared on a MySQL server). `GROUP_CONCAT(... ORDER BY ... SEPARATOR '...')` likewise (7 of 7) |
 | Bits | `&`, `\|`, `^`, `~`, `<<`, `>>` over numbers and over binary strings of one length (3513 otherwise), `BIT_COUNT`, `BIT_LENGTH`; `BIT_AND`, `BIT_OR`, `BIT_XOR`, also as window functions over numbers |
-| Codes and addresses | `ORD`, `CHAR(... USING cs)`, `HEX`, `QUOTE`, `SOUNDEX`, `SOUNDS LIKE`, `MAKE_SET`, `EXPORT_SET`, `INTERVAL()`, `INET_ATON` / `INET_NTOA` / `INET6_ATON` / `INET6_NTOA`, `IS_IPV4`, `IS_IPV6`, `IS_IPV4_COMPAT`, `IS_IPV4_MAPPED`, `UUID_TO_BIN` / `BIN_TO_UUID` / `IS_UUID` with the swap flag, `UUID_SHORT`, `RANDOM_BYTES`, `UNCOMPRESS`, `FORMAT_BYTES`, `FORMAT_PICO_TIME` |
+| Codes and addresses | `ORD`, `CHAR(... USING cs)`, `HEX`, `QUOTE`, `SOUNDEX`, `SOUNDS LIKE`, `MAKE_SET`, `EXPORT_SET`, `INTERVAL()`, `INET_ATON` / `INET_NTOA` / `INET6_ATON` / `INET6_NTOA`, `IS_IPV4`, `IS_IPV6`, `IS_IPV4_COMPAT`, `IS_IPV4_MAPPED`, `UUID_TO_BIN` / `BIN_TO_UUID` / `IS_UUID` with the swap flag, `UUID_SHORT`, `RANDOM_BYTES`, `COMPRESS`, `UNCOMPRESS`, `FORMAT_BYTES`, `FORMAT_PICO_TIME` |
 | `AES_ENCRYPT`, `AES_DECRYPT` | Modes ecb and cbc with keys of 128, 192 and 256 bits, by `block_encryption_mode`. The modes cfb and ofb, and a key derivation function, are refused |
 | `RAND(seed)` | MySQL's generator: the same numbers for the same seed, one sequence for each call written in the statement. A seed that is read from the row starts anew for each |
 | `SLEEP`, `BENCHMARK` | In what only reads: on the connection's own thread, or on a reader's. They end when the client is gone. In a write, or a `SELECT ... FOR UPDATE`, they are refused (1235): all writes share one thread |
@@ -512,11 +512,69 @@ Give a big table a primary key.
 `SHOW CREATE TABLE` is written in MySQL's words (`describe.rs`), or as it was made where those would not make the same table again. Unnamed keys are now named
 as MySQL names them (the first column, then `_2`, `_3`).
 
+## Compression and password validation
+
+`COMPRESS` returns a little-endian length followed by zlib data. If that
+ends in a space it adds a period, as MySQL does. Empty input stays empty.
+`UNCOMPRESS` warns on bad data or a wrong length. NULL stays NULL.
+The encoder is pure Rust (`miniz_oxide` 0.8.9 with `adler2` 2.0.1, both
+available under Apache 2.0). No system zlib is needed to build or run nadb.
+MySQL and nadb can read each other's streams. Their compressed bytes may
+differ, so compare the uncompressed values. For a write the Peacekeeper
+sends the resulting bytes in the batch. Replicas do not recompress them.
+
+`VALIDATE_PASSWORD_STRENGTH` gives 0 for any non-NULL argument, as on MySQL
+9.7.4 without its optional password validation component. It gives NULL for
+NULL. nadb has no such component. This function cannot assess password strength.
+
+During an upgrade a node that knows these functions can answer a direct
+call, including in `SET`. A write that stores only the result needs no
+feature bit. This includes the SELECT part of `CREATE TABLE ... SELECT`.
+
+Before saving an expression with `COMPRESS` or `VALIDATE_PASSWORD_STRENGTH`,
+the Peacekeeper must see feature bit 55 from every data node. This covers
+generated columns, defaults, CHECKs, keys on expressions, views and triggers.
+A future Peacekeeper must be able to evaluate the expression. Error 1235
+means a node is missing or still needs an upgrade. Upgrade before restoring
+a backup with these definitions. If a restore stops at one, finish the
+upgrade and resume with the same backup.
+
+## Engine and account information
+
+`SHOW ENGINE INNODB STATUS` and `SHOW ENGINE NADB STATUS` both report the nadb
+LSM store in the columns Type, Name and Status. The status includes the node,
+term and applied index when known. It has no InnoDB counters.
+`SHOW ENGINES` reports transactions and savepoints and no XA.
+`SHOW PLUGINS` lists the built-in authentication and storage plugins from
+`information_schema.PLUGINS`. `SHOW PRIVILEGES` lists the privileges nadb
+can grant.
+
+`SHOW CREATE USER CURRENT_USER()` shows your account. To name another
+account you need the same rights as for its `SHOW GRANTS`. The result shows
+the authentication plugin and whether the account is locked. It always
+replaces the password hash with `<secret>`, even for an administrator.
+Do not use that text to recreate a login.
+
 ## EXPLAIN
 
 `crates/nadb-sql/src/explain.rs`. `EXPLAIN` (or `DESCRIBE`, `DESC`) before a
-SELECT, INSERT, REPLACE, UPDATE or DELETE answers MySQL's 12 columns. The
-statement goes through the code that runs it, up to where rows would be read;
+SELECT, INSERT, REPLACE, UPDATE or DELETE on the MySQL port gives one column
+called `EXPLAIN`. As in MySQL 9.7.4 the default is TREE. Set the session's
+`explain_format` to TREE, JSON, TRADITIONAL or TRADITIONAL_STRICT. The last
+two give the 12 columns described below. `EXPLAIN FORMAT=JSON`, `FORMAT=TREE`
+or `FORMAT=TRADITIONAL` chooses the format for just that statement.
+`nadb check` recognises the session setting. It also distinguishes
+`SHOW ENGINE INNODB STATUS` from `SHOW STATUS`, which returns no counters.
+
+The port reads the same plan for all three formats. TREE shows the operations
+in order. JSON gives `query_type`, `query_plan`, the operation, access type
+and any known table, index and row estimate. When the planner reports several
+accesses, they appear together under the statement in order. nadb does not
+know MySQL's cost or the full nesting of iterator steps. It omits those and
+the rewritten SQL. Its JSON is a subset and has no schema version. The
+internal SQL interface still uses the traditional columns.
+
+The statement goes through the code that runs it, up to where rows would be read;
 there the chosen plan is noted. Nothing is read, written or locked, and a
 transaction does not depend on it at COMMIT.
 
@@ -552,8 +610,7 @@ What to know when reading it:
   Also not told: foreign keys that are checked or cascade.
 
 A unit test runs 4,000 random queries and compares the keys walked with those
-told. `FORMAT=JSON`, `FORMAT=TREE` and `EXPLAIN ANALYZE` are refused (1235),
-an unknown format is 1791.
+told. `EXPLAIN ANALYZE` is refused (1235). An unknown format is 1791.
 
 It takes the rights the statement takes. A view is told by the tables under
 it, so that takes SELECT on them for the one who asks, not for the view's
@@ -619,7 +676,8 @@ transaction wrote itself is in its answers and in no entry yet.
 
 `SHOW WARNINGS`, `SHOW ERRORS` (both with `LIMIT`), `SHOW COUNT(*) WARNINGS |
 ERRORS`, `@@warning_count`, `@@error_count` and the count in the OK and EOF
-packets tell of the last statement; every other statement begins a new list.
+packets tell of the last statement. `GET [CURRENT] DIAGNOSTICS` reads that
+same list without clearing it. Every other statement begins a new list.
 1024 are kept, the others counted; `sql_notes = 0` leaves notes out.
 There is a warning, with MySQL's code and words, for:
 
@@ -643,6 +701,27 @@ or leaves rows out may work a value out more or fewer times than MySQL, and
 warns as often. `max_error_count` over 1024 is refused. For accounts that do
 not manage accounts, a warning about a value read through a view does not show
 that value (doc 06 §3.5).
+
+`GET DIAGNOSTICS @n = NUMBER, @r = ROW_COUNT` sets user variables to the
+number of conditions kept and the last row count. Use `GET DIAGNOSTICS
+CONDITION @n @s = RETURNED_SQLSTATE, @e = MYSQL_ERRNO, @m = MESSAGE_TEXT`
+to read the last condition. The first is number 1. An invalid number adds
+error 1758 and leaves the variables alone. The origin fields say ISO 9075.
+The names of constraints, catalogs, schemas, tables, columns and cursors are
+empty. The state of a warning with no known mapping is HY000. This is for a
+session, outside stored programs. MySQL refuses PREPARE for it (1295).
+
+## CREATE TABLE from a query
+
+`CREATE TABLE ... [IGNORE | REPLACE] [AS] SELECT ...` creates and fills the
+table in one batch. IGNORE and REPLACE use the same rules as INSERT IGNORE
+and REPLACE. If several rows have the same primary key, IGNORE keeps the
+first with a warning for each duplicate. REPLACE keeps the last and counts
+both the deletion and the insertion. Use ORDER BY to specify the order.
+Without either option a duplicate fails the statement and leaves no table.
+
+`ALTER DATABASE ... CHARACTER SET` remains unsupported. nadb has no stored
+database defaults to inherit. Set the character set on each new table.
 
 ## IGNORE
 
@@ -670,9 +749,17 @@ They answer with MySQL's rows. `CHECK TABLE` reads every row, looks its
 entries up in each index and counts the entries, whatever words follow it
 (`QUICK`, `FAST`: 120,000 rows with an index in 0.3 s); it reads one node's
 copy, the Peacekeeper's. nadb keeps no statistics, so `ANALYZE` has nothing to
-do; nor has `OPTIMIZE`, which says so in a note. Histograms are refused (1235),
-and `CHECKSUM TABLE`. As in MySQL `CHECK` takes `SELECT` on the table, and the
+do; nor has `OPTIMIZE`, which says so in a note. Histograms are refused (1235).
+As in MySQL `CHECK` takes `SELECT` on the table, and the
 others `SELECT` and `INSERT`; a grant on one column is enough.
+
+`CHECKSUM TABLE a, b [QUICK | EXTENDED]` gives one row per table. Missing
+tables and views give NULL and an error in `SHOW WARNINGS`. QUICK gives NULL
+as on InnoDB. Otherwise nadb reads the rows in the transaction and adds their
+64-bit hashes as for restore (doc 08). Equal rows in any order give the same
+number across nodes. Compare numbers only between nadb tables with the same
+column types. MySQL uses its own row format. This takes SELECT on the whole
+table. Accounts subject to row security get NULL for that table.
 
 ## Settings of a connection
 
@@ -969,7 +1056,7 @@ How to repeat it: [doc 18](18-repeat-the-tests.md).
 | mysql2 | 37 / 38 |
 | Sequelize | 23 / 23 |
 
-The one that fails is a plain `EXPLAIN`: MySQL answers with a tree in one column, nadb with the table of older versions.
+In that run, plain `EXPLAIN` failed because nadb gave the table of older versions. The port now defaults to TREE.
 Sequelize's own tests, 1,812 of them, are on [their page](sequelize-v6-integration.md).
 
 **Features.** The same program goes through `compat/features.js`, a few statements for each feature:
@@ -1003,7 +1090,7 @@ The 16 that differ:
 - `LOCK TABLES` is taken and holds nothing back. Use `SELECT ... FOR UPDATE` or `GET_LOCK`.
 - Every `ENGINE` is taken and is nadb's own: a MEMORY table is kept, and a BLACKHOLE table holds its rows (3 lines of the list).
 - `FLOAT(7,3)` does not round to three digits.
-- `EXPLAIN`, of a query and of a write, is a table and not a tree.
+- In that run, `EXPLAIN` gave a table for queries and writes. See [EXPLAIN](#explain) for current formats.
 - `SHOW INDEX` and `SHOW KEYS` have no `Cardinality`, `SHOW OPEN TABLES` is empty, `SHOW PROCEDURE STATUS` and `SHOW FUNCTION STATUS` lack the
   column `Language`, and `information_schema.PARTITIONS` has other columns.
 - A named `CHECK` is shown as it was written, `OPTIMIZE TABLE` words its note differently, and the server then reported an older version in `VERSION()` (fixed since this run).
@@ -1198,9 +1285,9 @@ Other than MySQL:
   - Dates: fractions of a second of dates made from texts; a strict `UPDATE` or
     `DELETE` with `tm IN (s, '10:0')` where `s` holds no time is done, MySQL
     refuses it with 1292.
-- Functions that are not there say so (1235): `WEIGHT_STRING`, `COMPRESS`, `EXTRACTVALUE`, `UPDATEXML`,
+- Functions that are not there say so (1235): `WEIGHT_STRING`, `EXTRACTVALUE`, `UPDATEXML`,
   `JSON_SCHEMA_VALID` and its report, `LOAD_FILE`, `ICU_VERSION`,
-  `STATEMENT_DIGEST` and `_TEXT`, `VALIDATE_PASSWORD_STRENGTH`,
+  `STATEMENT_DIGEST` and `_TEXT`,
   `ROLES_GRAPHML`, `PS_THREAD_ID`, `PS_CURRENT_THREAD_ID`, everything about GTIDs and replication, everything
   spatial. So are `BIT_AND`, `BIT_OR` and `BIT_XOR` of a binary string that is
   worked out by a function such as `UNHEX` (a column of one is fine; `CONCAT` of one

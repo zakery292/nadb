@@ -98,6 +98,7 @@ mod snapshot;
 mod start;
 mod sysinfo;
 mod wal;
+mod diagnostics;
 mod warnings;
 #[cfg(test)]
 mod power_tests;
@@ -111,6 +112,7 @@ mod overlay;
 mod rowlocks;
 mod prio;
 mod rawtext;
+mod plan_format;
 mod processes;
 mod quick;
 mod metrics;

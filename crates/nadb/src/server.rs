@@ -1534,7 +1534,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                 };
                 let cat = now_cat.clone();
                 let (level, later) = tx.and_then(|id| txs.get(&id)).map(|t| (t.level, (t.level == Isolation::RepeatableRead && t.snap.is_some()).then(|| t.later.clone()))).unwrap_or_default();
-                let (view, cat) = match tx.and_then(|id| txs.get_mut(&id)).filter(|_| matches!(stmt, Stmt::Select(_))) {
+                // CHECKSUM reads rows in the same transaction as SELECT.
+                let checksum = matches!(&stmt, Stmt::Show(nadb_sql::ast::Show::Upkeep(op, _)) if op.checksum());
+                let reads_rows = checksum || matches!(stmt, Stmt::Select(_));
+                let (view, cat) = match tx.and_then(|id| txs.get_mut(&id)).filter(|_| reads_rows) {
                     Some(t) => t.reads_from(view, cat, &StoreReader { store: &store, at: store.applied() }),
                     None => (view, cat),
                 };
@@ -1681,13 +1684,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let logged = tx.is_some() && level == Isolation::Serializable;
                         let report = tx.filter(|_| logged && long_read).map(|id| (id, back.clone()));
                         let log = std::cell::RefCell::new(TxLog { report, ..TxLog::default() });
-                        let moved = later.filter(|_| matches!(stmt, Stmt::Select(_)) && !tb.is_empty()).map(|l| l.lock().unwrap_or_else(|p| p.into_inner()).seen_from(&vr, &tb, &cat)).unwrap_or_default();
+                        let moved = later.filter(|_| reads_rows && !tb.is_empty()).map(|l| l.lock().unwrap_or_else(|p| p.into_inner()).seen_from(&vr, &tb, &cat)).unwrap_or_default();
                         // (REPEATABLE READ after a write of its own: its rows may be
                         // newer than the moment it reads the others from.)
                         session.served = nadb_sql::session::Served { proven, applied: (level != Isolation::RepeatableRead || tb.is_empty()).then_some(at) };
                         let cat = moved.catalog(cat);
                         let then = TxReader { base: &vr, batch: &moved.entries, reserved: &none, log: None };
-                        let rd = TxReader { base: if moved.entries.is_empty() { &vr } else { &then }, batch: &tb, reserved: &none, log: (logged && !matches!(stmt, Stmt::Show(_))).then_some(&log) };
+                        let rd = TxReader { base: if moved.entries.is_empty() { &vr } else { &then }, batch: &tb, reserved: &none, log: (logged && (checksum || !matches!(stmt, Stmt::Show(_)))).then_some(&log) };
                         let mut out = stream.map(|c| crate::stream::Output::new(reply.clone(), c, at, &moved.loose));
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &stmt {
                             Stmt::Select(sel) if out.is_some() => nadb_sql::query::stream::select_to(sel, &cat, &rd, &mut ctx, &session, out.as_mut().unwrap()),
@@ -2442,6 +2445,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                     },
                     Ok(true) if r.batch.is_empty() => {
                         answer(&r.reply, r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), &mut deferred, &mut proving);
+                    }
+                    // Check at proposal, after the worker has prepared the
+                    // actual row values. Replicas never evaluate ordinary DML.
+                    Ok(true) if r.opts.stores_functions && !node.lacking(nadb_core::FEATURE_SQL_FUNCTIONS).is_empty() => {
+                        let text = "Cannot store expressions using COMPRESS or VALIDATE_PASSWORD_STRENGTH until every data node is up and supports them";
+                        answer(&r.reply, denied(&Denied { code: 1235, text: text.into() }), &mut deferred, &mut proving);
                     }
                     Ok(true) if nadb_sql::fulltext::makes(&r.stmt, &r.batch) && !node.lacking(nadb_core::FEATURE_FULLTEXT).is_empty() => {
                         let l: Vec<String> = node.lacking(nadb_core::FEATURE_FULLTEXT).iter().map(|n| n.to_string()).collect();
@@ -3817,6 +3826,8 @@ impl Asker {
                 })(),
             };
             if let Ok(Some(st)) = &stmt {
+                tx.stores_functions = nadb_sql::stored_functions::stores(st);
+                tx.needs_functions = tx.stores_functions || needs_sql_functions(&text);
                 tx.maker(st);
             }
             if let (Ok(Some(st)), true) = (&stmt, tx.acts.is_some() && tx.temp().is_none()) {
@@ -3984,8 +3995,9 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
                 Asked::Else => if let Some(rest) = l.strip_prefix("LOAD ") {
                     // A piece of a backup being restored (backup.rs).
                     let Ok(load) = crate::backup::read_load(rest, &mut r) else { return };
-                    let tx = SqlOpts { conn: asker.conn, ..SqlOpts::default() };
-                    (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::Load(load))), prep: None, reply: tx_reply, tx }), Wait::Limited(SQL_WAIT))
+                    let stmt = Stmt::Load(load);
+                    let tx = SqlOpts { conn: asker.conn, stores_functions: nadb_sql::stored_functions::stores(&stmt), ..SqlOpts::default() };
+                    (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(stmt)), prep: None, reply: tx_reply, tx }), Wait::Limited(SQL_WAIT))
                 } else {
                     // If the writer has stopped (the client went away), the
                     // answers it dropped will never be paid: close instead.
@@ -4687,6 +4699,9 @@ fn bulk_words(i: &nadb_sql::ast::Insert, cat: &Catalog, session: &Session) -> bo
 
 /// Does a write look for its rows on a thread (it may take long)?
 fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> bool {
+    if opts.needs_functions {
+        return true;
+    }
     let looks = match st {
         Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_) | Stmt::CreateView(_) => true,
         Stmt::Insert(i) if bulk_words(i, cat, session) => return true,
@@ -4914,10 +4929,34 @@ fn pass_over<T>(skip: &crate::skip::Skip, plain: &dyn Reader, noted: &dyn Reader
 
 const TX_LOST: &str = "{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\"the transaction is no longer open (the Peacekeeper changed, it was idle for 10 minutes, or it never began); it was rolled back\"}";
 
+/// Put direct compression calls on a worker. This affects scheduling
+/// only. The feature check is for expressions stored in the catalog.
+fn needs_sql_functions(sql: &str) -> bool {
+    if !sql.contains('(') || !sql.match_indices(['c', 'C', 'v', 'V']).any(|(i, _)| {
+        let s = &sql.as_bytes()[i..];
+        s.get(..8).is_some_and(|w| w.eq_ignore_ascii_case(b"compress")) ||
+            s.get(..26).is_some_and(|w| w.eq_ignore_ascii_case(b"validate_password_strength"))
+    }) {
+        return false;
+    }
+    nadb_sql::stored_functions::calls(sql)
+}
+
+#[cfg(test)]
+#[test]
+fn detects_sql_functions() {
+    assert!(needs_sql_functions("SELECT CoMpReSs /* bytes */ ('a')"));
+    assert!(needs_sql_functions("SELECT VALIDATE_PASSWORD_STRENGTH(NULL)"));
+    assert!(!needs_sql_functions("SELECT UNCOMPRESS('COMPRESS(x)')"));
+    assert!(!needs_sql_functions("SELECT 1 /* COMPRESS(x) */"));
+}
+
 /// Per-statement options from the frame: `tx:<id>` (the transaction it is
 /// in) and `nofk` (SET FOREIGN_KEY_CHECKS = 0 on that connection).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SqlOpts {
+    needs_functions: bool,
+    stores_functions: bool,
     // Only the HTTP handler can set this. Never read it from a SQL frame.
     console: Option<Arc<crate::console_sql::Job>>,
     stream: bool,

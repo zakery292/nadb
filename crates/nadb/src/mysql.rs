@@ -1442,7 +1442,7 @@ const MAX_STMT_TEXT: usize = 64 << 20;
 const MAX_LONG_DATA: usize = 64 << 20;
 
 /// Memory the user variables of one connection may take.
-const MAX_VARS: usize = 16 << 20;
+pub(crate) const MAX_VARS: usize = 16 << 20;
 
 const NO_ACCOUNT: &str = "Access denied; a token goes with an account, and none was logged in with (there are no accounts yet)";
 
@@ -1496,6 +1496,7 @@ struct Conn {
     /// What SHOW WARNINGS shows: of the last statement that was none of
     /// these questions; and how many there were (all, errors) before it.
     warned: Warned,
+    error_state: Option<(usize, String)>,
     warned_before: (u64, u64),
     /// The user variables that the next answer's last row sets: column,
     /// counted from the last one?, name; and whether that row is certain.
@@ -1783,6 +1784,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     autocommit: true,
                     set: Default::default(),
                     warned: Default::default(),
+                    error_state: None,
                     warned_before: (0, 0),
                     tx_read_only: false,
                     vars: HashMap::new(),
@@ -2442,6 +2444,7 @@ impl Conn {
         self.refused = code;
         let mine = (code == 1146).then(|| msg.strip_prefix("table ")?.strip_suffix(" does not exist")).flatten().map(|t| format!("Table '{}' doesn't exist", t));
         let msg = mine.as_deref().unwrap_or(msg);
+        self.error_state = Some((self.warned.list.len(), state.into()));
         self.warned.add(Level::Error, code, msg);
         crate::metrics::failed(code);
         let mut p = vec![0xff];
@@ -2828,7 +2831,7 @@ impl Conn {
                 return false;
             }
         };
-        let asks = matches!(st, UserStmt::ShowGrants(..) | UserStmt::SetRole(_)) || matches!(&st, UserStmt::Row(r) if r.asks());
+        let asks = matches!(st, UserStmt::ShowGrants(..) | UserStmt::ShowCreateUser(_) | UserStmt::SetRole(_)) || matches!(&st, UserStmt::Row(r) if r.asks());
         // MySQL commits an open transaction before an account statement
         // (review of 1104ecb: it was set aside, then lost when the session
         // was cut off by the first account it had created).
@@ -2880,6 +2883,15 @@ impl Conn {
             UserStmt::SetRole(which) => {
                 self.roles = plan.set_role(which).map_err(no)?;
                 Ok(None)
+            }
+            UserStmt::ShowCreateUser(w) => {
+                let definition = plan.show_create_user(w).map_err(no)?;
+                let rs = nadb_sql::query::ResultSet {
+                    columns: vec![nadb_sql::query::Column::computed(format!("CREATE USER for {}@{}", w.0, w.1))],
+                    rows: vec![vec![nadb_sql::value::Value::Text(definition)]],
+                    ..Default::default()
+                };
+                Ok(Some(crate::server::result_json(&rs, 0, 0, &Default::default())))
             }
             UserStmt::ShowGrants(who, using) => {
                 let (w, lines) = plan.show_grants(who, using).map_err(no)?;
@@ -2950,6 +2962,7 @@ impl Conn {
                     self.in_tx = false;
                     self.autocommit = true;
                     self.set = Default::default();
+                    self.error_state = None;
                     self.warned = Default::default();
                     self.sql.opts.clear();
                     self.vars.clear();
@@ -2993,6 +3006,7 @@ impl Conn {
                     match self.prepare(&sent, false) {
                     Err((code, state, msg)) => self.err(code, state, &msg),
                     Ok((of, at, places, typed)) => {
+                    self.error_state = None;
                     self.warned = said_by_words(of.text());
                     let n = at.len();
                     let id = self.next_stmt;
@@ -3049,6 +3063,7 @@ impl Conn {
                                                     Err((code, state, e)) => {
                                                         // (As one_here does for a statement that runs.)
                                                         self.warned_before = (self.warned.n, self.warned.errors);
+                                                        self.error_state = None;
                                                         self.warned = Warned::default();
                                                         self.err(code, state, &e);
                                                         break;
@@ -3434,6 +3449,39 @@ impl Conn {
     }
 
     fn one_here(&mut self, sql: &str, binary: bool, more: bool) -> bool {
+        if let Some(answer) = crate::diagnostics::asked(sql, &self.vars, &self.warned, self.set.errors_kept.unwrap_or(crate::warnings::SHOWN), self.row_count, self.error_state.as_ref()) {
+            use crate::diagnostics::Answer;
+            let mut rows = self.row_count;
+            match answer {
+                Answer::Set(changes) => {
+                    let before = self.vars.clone();
+                    self.vars.extend(changes);
+                    if let Err(e) = self.hold_vars() {
+                        self.vars = before;
+                        let _ = self.hold_vars();
+                        self.err(1038, "HY001", &e);
+                        return false;
+                    }
+                }
+                Answer::Invalid => {
+                    self.warned.add(Level::Error, 1758, "Invalid condition number");
+                    rows = -1;
+                }
+                Answer::Syntax | Answer::Stacked | Answer::TooBig => {
+                    self.warned = Warned::default();
+                    let (code, state, text) = match answer {
+                        Answer::Stacked => (3004, "0Z002", "GET STACKED DIAGNOSTICS when handler not active"),
+                        Answer::TooBig => (1038, "HY001", "Too much data for user variables"),
+                        _ => (1064, "42000", "You have an error in your GET DIAGNOSTICS syntax"),
+                    };
+                    self.err(code, state, text);
+                    return false;
+                }
+            }
+            self.ok(0, 0, more, "");
+            self.row_count = rows;
+            return true;
+        }
         if let Some(ask) = crate::warnings::asked(sql) {
             let ask = match ask {
                 _ if binary => {
@@ -3453,6 +3501,7 @@ impl Conn {
             self.warned = kept;
             return done;
         }
+        self.error_state = None;
         self.warned_before = (self.warned.n, self.warned.errors);
         self.warned = Warned::default();
         // (Of a prepared statement, PREPARE said it.)
@@ -3545,7 +3594,20 @@ impl Conn {
                 }
             }
         }
-        let with_vars = if acct.is_some() { None } else { put_named(sql, &self.vars, true) };
+        // Resolve the connection's EXPLAIN setting before sending a query
+        // to another node. SET expressions use the local Session directly.
+        let with_vars = if acct.is_some() {
+            None
+        } else if sql.contains("@@") && contains_ci(sql, "explain_format") {
+            let mut vars = self.vars.clone();
+            for scope in ["", "session.", "local.", "global."] {
+                let name = if scope == "global." { "TREE" } else { self.set.explain.name() };
+                vars.insert(format!("@@{}explain_format", scope), quote(name.as_bytes()));
+            }
+            put_named(sql, &vars, true)
+        } else {
+            put_named(sql, &self.vars, true)
+        };
         let sql = with_vars.as_deref().unwrap_or(sql);
         if self.sql.lost_locks() {
             self.err(1053, "08S01", crate::LOCKS_LOST);
@@ -3594,6 +3656,8 @@ impl Conn {
             }
             return self.account_stmt(st, more);
         }
+        let (format, traditional) = crate::plan_format::request(sql, self.set.explain);
+        let sql = traditional.as_deref().unwrap_or(sql);
         let mut parsed = nadb_store::cpu::in_turn(sql.len() >= LARGE_TEXT, || nadb_sql::Parser::new(sql).and_then(|p| p.in_db(&self.db).next_stmt()).map(|o| o.map(|p| p.stmt)));
         let parsed_text = sql;
         use nadb_sql::ast::Stmt;
@@ -3604,10 +3668,21 @@ impl Conn {
             }
         }
         if let Ok(Some(st)) = &parsed {
+            if let Stmt::Show(sh @ nadb_sql::ast::Show::Variables { .. }) = st {
+                let s = self.session();
+                if let Ok(mut rs) = nadb_sql::query::show_stmt(sh, &Default::default(), &Empty, &s) {
+                    rs.rows.truncate(s.select_limit.unwrap_or(u64::MAX) as usize);
+                    return self.answer(&crate::server::result_json(&rs, 0, 0, &Default::default()), binary, more, false);
+                }
+            }
             let may = !matches!(st, Stmt::Insert(i) if i.select.is_none());
             match if may && contains_ci(sql, "PROCESSLIST") { self.processlist(st) } else { None } {
                 None => {}
-                Some(Ok(rs)) => return self.answer(&crate::server::result_json(&rs, 0, 0, &Default::default()), binary, more, false),
+                Some(Ok(rs)) => {
+                    let ans = crate::server::result_json(&rs, 0, 0, &Default::default());
+                    let shown = crate::plan_format::present(st, format, &ans);
+                    return self.answer(shown.as_deref().unwrap_or(&ans), binary, more, false);
+                }
                 Some(Err(e)) => {
                     let (code, state) = error_code("statement", &e);
                     self.err(code, state, &e);
@@ -3774,6 +3849,7 @@ impl Conn {
                         Change::SelectLimit(n) => self.set.select_limit = (n < u64::MAX).then_some(n),
                         Change::SafeUpdates(on) => self.set.safe_updates = on,
                         Change::Stamp(n) => self.set.stamp = n,
+                        Change::Explain(format) => self.set.explain = format,
                         Change::Rare("names", n) => self.use_names(n as u16),
                         Change::Rare(name, n) => crate::settings::set_rare(&mut self.set.rare, name, n),
                         Change::ExecMax(n) => self.set.exec_max = n,
@@ -3876,7 +3952,7 @@ impl Conn {
         }
         // DDL commits what is open first (as MySQL).
         // (And CHECK TABLE and its like.)
-        if self.sql.tx.is_some() && matches!(&parsed, Ok(Some(st)) if st.is_ddl() || matches!(st, Stmt::Show(nadb_sql::ast::Show::Upkeep(..)))) && !self.end_tx("COMMIT", more) {
+        if self.sql.tx.is_some() && matches!(&parsed, Ok(Some(st)) if st.is_ddl() || matches!(st, Stmt::Show(nadb_sql::ast::Show::Upkeep(op, _)) if !op.checksum())) && !self.end_tx("COMMIT", more) {
             return false;
         }
         let ddl = matches!(&parsed, Ok(Some(st)) if st.is_ddl());
@@ -3943,7 +4019,8 @@ impl Conn {
             let input = self.sql.here.as_mut().and_then(|d| d.stream.take());
             self.deliver(input, binary, more)
         } else {
-            self.answer(&ans, binary, more, delete)
+            let shown = parsed.as_ref().ok().and_then(Option::as_ref).and_then(|st| crate::plan_format::present(st, format, &ans));
+            self.answer(shown.as_deref().unwrap_or(&ans), binary, more, delete)
         };
         if done && self.sql.tx.is_none() {
             (self.set.next, self.set.next_isolation) = (None, None); // it was a transaction of its own

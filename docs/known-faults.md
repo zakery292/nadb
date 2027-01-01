@@ -86,6 +86,10 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ### Other differences
 
+- `COMPRESS` can choose different DEFLATE blocks from MySQL 9.7.4. Both
+  servers read each other's output. Compare `UNCOMPRESS` results when moving
+  data between them.
+
 - **What a prepared statement works out from a parameter can be stored as another text than in MySQL.** Of 3,332
   prepared statements (`COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST`, `+` of a column of each kind and a parameter) 415
   answer or store something else; in 305 of them only zeros at the end differ. `UPDATE t SET o = n + ?`, a `DECIMAL` given
@@ -242,6 +246,22 @@ know of no program that sends one, other databases differ more, and to match MyS
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
 ## Fixed since 0.1.5, not released yet
+
+- `nadb check` no longer warns that `SET explain_format` has no effect or that `SHOW ENGINE INNODB STATUS` returns no rows.
+
+- `CREATE TABLE ... IGNORE` and `REPLACE` before a SELECT now use the duplicate handling of the corresponding insert.
+
+- Direct calls of `COMPRESS` and `VALIDATE_PASSWORD_STRENGTH` work during a rolling upgrade on new nodes. Saved expressions require support on every data node.
+
+- `COMPRESS` writes MySQL-compatible zlib data and `UNCOMPRESS` warns on bad input. The password strength function reports that no validation component is installed.
+
+- Monitoring clients can read engine status, plugins, privileges and a redacted user definition. `SHOW ENGINES` reports savepoint support.
+
+- The MySQL port defaults to TREE for `EXPLAIN` and accepts JSON and TRADITIONAL, per statement or per connection.
+
+- A connection can read statement and condition information into user variables with `GET [CURRENT] DIAGNOSTICS`.
+
+- `CHECKSUM TABLE` now returns a checksum of the visible columns, or NULL for QUICK, a missing table, a view or a table subject to a row policy.
 
 - **ALTER ADD FULLTEXT could silently make a BTREE.** Rebuild those explicitly using `DROP INDEX f, ADD FULLTEXT f(body)` in one ALTER after upgrading all data nodes ([doc 19](19-fulltext.md)).
 - **Clients saw an older MySQL version.** The greeting and SQL now report `9.7.4-nadb`. On input, executable comments for

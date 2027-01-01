@@ -118,7 +118,7 @@ fn read(sql: &str, password: Option<&str>) -> Result<UserStmt, Refused> {
         UserStmt::Row(r) if matches!(**r, RowStmt::Security { .. } | RowStmt::CreatePolicy { .. } | RowStmt::AlterPolicy { .. } | RowStmt::DropPolicy { .. } | RowStmt::Option { .. }) => None,
         // (Settings of all accounts, and token mappings, whose key may be a
         // secret: on the MySQL port.)
-        UserStmt::Row(_) | UserStmt::ShowGrants(..) | UserStmt::SetRole(_) | UserStmt::SetGlobal { .. } => return unfit("this statement does not run here: use a MySQL client"),
+        UserStmt::Row(_) | UserStmt::ShowGrants(..) | UserStmt::ShowCreateUser(_) | UserStmt::SetRole(_) | UserStmt::SetGlobal { .. } => return unfit("this statement does not run here: use a MySQL client"),
     };
     match (takes, password) {
         (Some(""), None) => unfit("an account needs a password: IDENTIFIED BY ?"),
