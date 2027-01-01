@@ -10,6 +10,7 @@
 //! Every queue is bounded, so a slow or dead peer cannot grow memory.
 
 mod catchup;
+mod decisions;
 mod catalog;
 mod large;
 mod heartbeat;
@@ -402,8 +403,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut web = crate::factor::Gate::default();
     let mut pending: BTreeMap<u64, crate::answer::Reply> = BTreeMap::new();
     let mut next_req: u64 = 1;
-    #[allow(clippy::type_complexity)]
-    let mut sql_queue: std::collections::VecDeque<(String, String, Stmt, Option<(u64, exec::Prepared)>, crate::answer::Reply, SqlOpts)> = std::collections::VecDeque::new();
+    let mut sql_queue = decisions::Queue::new();
     // Open transactions on this Peacekeeper (doc 10): their writes and the
     // shared state their writes read, checked again at COMMIT.
     let mut txs: HashMap<u64, Tx> = HashMap::new();
@@ -489,7 +489,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut catalog: Option<Catalog> = None;
     let mut install: Option<Install> = None;
     // A round to a majority for reads without a lease: when it began.
-    let mut read_round: Option<(u64, u64, u64)> = None;
+    let mut read_round = decisions::Round::default();
     // When statements last had to wait for this node itself (a large entry
     // to publish, a flush to catch up with): `proof_late`.
     let (mut shut, mut was_shut) = (0u64, false);
@@ -1374,21 +1374,11 @@ pub fn serve(opts: ServeOpts) -> ! {
             for r in searching.drain(..).chain(sql_running.take()) {
                 let _ = r.reply.send(not_leader_json(&node, &client_addr)); // never proposed: safe to retry
             }
-            while let Some((_, _, _, _, reply, _)) = sql_queue.pop_front() {
-                let _ = reply.send(not_leader_json(&node, &client_addr));
-            }
+            decisions::refuse_sql(&node, &client_addr, &mut sql_queue);
             for w in waiting.drain(..) {
                 let _ = w.reply.send(not_leader_json(&node, &client_addr));
             }
-            // Answers and console reads held for proof of leadership: there
-            // is none now. Nothing of theirs was proposed: safe to retry on
-            // the new Peacekeeper (the section below runs only on this one).
-            for p in proving.drain(..) {
-                let _ = p.reply.send(not_leader_json(&node, &client_addr));
-            }
-            for h in console_held.drain(..) {
-                let _ = h.reply.send(not_leader_json(&node, &client_addr));
-            }
+            decisions::lost(&node, &client_addr, &mut proving, &mut console_held);
             // Open transactions lived on this node's turn as Peacekeeper.
             txs.clear();
             ai_reserved.clear();
@@ -1486,7 +1476,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             // Leave reads queued and the write gate closed until the
             // catalog of the applied state is ready, including its rights.
-            let applied = store.applied() >= acked && !overlay.touches_catalog()
+            let applied = decisions::caught_up(store.applied(), acked, &overlay)
                 && loader.required(&mut catalog, &mut accounts_changed, &store, terms.last).unwrap_or_else(|e| die(&format!("catalog: {}", e)));
             if applied {
                 publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
@@ -1519,121 +1509,30 @@ pub fn serve(opts: ServeOpts) -> ! {
             // that waits too long is given up, never answered from here.
             // A change of role or term ends every round and confirmation.
             let leading = (node.role() == Role::Leader).then(|| node.term());
-            if read_round.is_some_and(|(_, term, _)| Some(term) != leading) {
-                read_round = None;
-            }
-            for q in sql_queue.iter_mut() {
-                if q.5.confirmed.is_some_and(|(term, _)| Some(term) != leading) {
-                    q.5.confirmed = None;
-                }
-            }
-            if let Some((began, term, _)) = read_round {
-                if node.confirmed(began) {
+            read_round.finish(leading, &mut sql_queue, &mut console_held, &mut proving, |began, term| {
+                node.confirmed(began).then(|| {
                     keep.streams.confirmed(term, start.saturating_add(began));
-                    // (Any commit known now is committed: reading at least it
-                    // is reading all that was confirmed before the round.)
-                    let c = node.commit_index();
-                    for q in sql_queue.iter_mut().filter(|q| is_read(&q.2) && q.5.turn.is_some_and(|t| t <= began)) {
-                        q.5.confirmed = Some((term, c));
-                    }
-                    for h in console_held.iter_mut().filter(|h| h.came <= began) {
-                        h.confirmed = Some((term, c));
-                    }
-                    for p in proving.iter_mut().filter(|p| p.came <= began) {
-                        p.confirmed = Some(term);
-                    }
-                    read_round = None;
-                }
-            }
+                    node.commit_index()
+                })
+            });
             let limit = read_round_limit(opts.election_ms);
-            // Answers held for proof: out once a round from after them is
-            // confirmed, or a lease holds now; refused when this node stops
-            // leading or no majority answers in time.
-            if !proving.is_empty() {
-                let lease = leading.is_some() && !matches!(node.read_proof(now()), nadb_core::ReadProof::Round);
-                let t = now();
-                proving.retain_mut(|p| {
-                    if p.confirmed.is_some_and(|term| Some(term) != leading) {
-                        p.confirmed = None;
-                    }
-                    if leading != Some(p.term) {
-                        let _ = p.reply.send(not_leader_json(&node, &client_addr));
-                    } else if lease || p.confirmed == Some(p.term) {
-                        let _ = p.reply.send(std::mem::take(&mut p.text));
-                    } else if proof_late(p.came, shut, t, limit) {
-                        READS_ROUND_FAILED.fetch_add(1, Ordering::Relaxed);
-                        let _ = p.reply.send(round_failed(&node, limit, "the statement was not answered"));
-                    } else {
-                        return true;
-                    }
-                    false
-                });
-            }
-            // Console reads: answered once confirmed and applied that far
-            // (any state from that commit on is the present of some moment
-            // of the read), refused when this node stops leading.
-            let mut i = 0;
-            while i < console_held.len() {
-                let h = &mut console_held[i];
-                if h.confirmed.is_some_and(|(term, _)| Some(term) != leading) {
-                    h.confirmed = None;
-                }
-                let ready = h.confirmed.is_some_and(|(_, c)| store.applied() >= c);
-                if leading.is_none() || ready || proof_late(h.came, shut, now(), limit) {
-                    let h = console_held.swap_remove(i);
-                    if leading.is_none() {
-                        let _ = h.reply.send(not_leader_json(&node, &client_addr));
-                    } else if ready {
-                        released.push_back(Ev::Client { line: h.line, reply: h.reply, who: h.who, current: false });
-                    } else {
-                        READS_ROUND_FAILED.fetch_add(1, Ordering::Relaxed);
-                        let _ = h.reply.send(round_failed(&node, limit, "the read was not answered"));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
+            decisions::Gate { node: &node, client_addr: &client_addr, shut, limit }
+                .release(&mut proving, &mut console_held, &mut released, store.applied(), now);
             if (keep.streams.requested() || console_held.iter().any(|h| h.confirmed.is_none()) || proving.iter().any(|p| p.confirmed.is_none())) && leading.is_some() {
                 let t = now();
-                if read_round.is_none_or(|(b, _, _)| t >= b + opts.election_ms * 1000 / 5) {
-                    read_round = Some((t, node.term(), 0));
-                    READS_ROUND.fetch_add(1, Ordering::Relaxed);
+                if read_round.ask(t, node.term(), opts.election_ms) {
                     outs.extend(node.round(t));
                 }
             }
-            let mut i = 0;
-            while i < sql_queue.len() {
-                let q = &sql_queue[i];
-                if q.5.console.is_some() && q.5.stop.load(Ordering::Relaxed) {
-                    let (_, _, _, _, reply, _) = sql_queue.remove(i).unwrap();
-                    let _ = reply.send(stopped_json());
-                } else if is_read(&q.2) && q.5.confirmed.is_none() && proof_late(q.5.came, shut, now(), limit) {
-                    let (_, _, _, _, reply, _) = sql_queue.remove(i).unwrap();
-                    READS_ROUND_FAILED.fetch_add(1, Ordering::Relaxed);
-                    let _ = reply.send(round_failed(&node, limit, "the read was not answered"));
-                } else {
-                    i += 1;
-                }
-            }
+            decisions::Gate { node: &node, client_addr: &client_addr, shut, limit }.expire(&mut sql_queue, now);
             while applied {
                 let proof = node.read_proof(now());
-                let unproven = |o: &SqlOpts| o.confirmed.is_none() && proof == nadb_core::ReadProof::Round;
-                let mut before: HashSet<u64> = sql_running.iter().chain(&searching).map(|r| r.opts.conn).chain(joining.iter().map(|j| j.conn)).collect();
+                let before = sql_running.iter().chain(&searching).map(|r| r.opts.conn)
+                    .chain(joining.iter().map(|j| j.conn)).collect();
                 let t = now();
-                let mut waits = false;
-                let next = sql_queue.iter_mut().position(|q| {
-                    let turn = is_read(&q.2) && !before.contains(&q.5.conn) && !overlay.of(q.5.conn);
-                    before.insert(q.5.conn);
-                    if turn && unproven(&q.5) {
-                        q.5.turn.get_or_insert(t);
-                        waits = true;
-                    }
-                    turn && !unproven(&q.5)
-                });
+                let (next, waits) = decisions::next_read(&mut sql_queue, &overlay, before, proof, t);
                 if waits && node.role() == Role::Leader {
-                    if read_round.is_none_or(|(b, _, _)| t >= b + opts.election_ms * 1000 / 5) {
-                        read_round = Some((t, node.term(), 0));
-                        READS_ROUND.fetch_add(1, Ordering::Relaxed);
+                    if read_round.ask(t, node.term(), opts.election_ms) {
                         outs.extend(node.round(t));
                     }
                 }
@@ -1674,10 +1573,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                 };
                 // The proof that counts, after the view: a loop that stood
                 // still between the two would have taken an old one.
-                let still = opts.confirmed.is_some_and(|(term, c)| node.role() == Role::Leader && node.term() == term && store.applied() >= c);
-                if !still {
-                    opts.confirmed = None;
-                    match node.read_proof(now()) {
+                if let Some(proof) = decisions::after_view(&mut opts, &node, store.applied(), now) {
+                    match proof {
                         nadb_core::ReadProof::Lease { .. } => {}
                         nadb_core::ReadProof::AsBefore => {
                             READS_UNPROVEN.fetch_add(1, Ordering::Relaxed);
@@ -2530,15 +2427,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // worked out from rows a Peacekeeper cut off may hold old:
                 // it leaves with proof of leadership after the statement ran,
                 // as a read (P477, P482; the table in docs/16-read-lease.md).
-                let proven = node.role() == Role::Leader && !matches!(node.read_proof(now()), nadb_core::ReadProof::Round);
-                let worked_in = node.term();
-                let answer = |reply: &crate::answer::Reply, text: String, deferred: &mut std::collections::VecDeque<(u64, crate::answer::Reply, String)>, proving: &mut Vec<Proving>| match depends_on {
-                    Some(req) => deferred.push_back((req, reply.clone(), text)),
-                    None if proven => {
-                        let _ = reply.send(text);
-                    }
-                    None => proving.push(Proving { reply: reply.clone(), text, came: now(), term: worked_in, confirmed: None }),
-                };
+                let answer = decisions::answer(&node, depends_on, now);
                 // Rows it wants that another transaction holds: it waits for
                 // that one to end, and is then run from the start.
                 let mut want = Locks::default();
@@ -2676,7 +2565,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 let full = t.lend(weighs.unwrap_or_else(|| batch_bytes(&r.batch)), r.log.bytes + tx_log.borrow().bytes);
                                 joining.push(Joining {
                                     seq: write_seq, id: r.tx.unwrap(), conn: r.opts.conn, reply: r.reply, insert: matches!(r.stmt, Stmt::Insert(_)),
-                                    result: r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), depends_on, term: worked_in, failed: false,
+                                    result: r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), depends_on, term: node.term(), failed: false,
                                 });
                                 released.extend(join(write_seq, full, r.batch, [r.log, tx_log.into_inner()], ev_tx.clone()));
                                 continue;
@@ -2781,9 +2670,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // Answers held for proof: a round now, not at the next tick.
                 if proving.iter().any(|p| p.confirmed.is_none()) && node.role() == Role::Leader {
                     let t = now();
-                    if read_round.is_none_or(|(b, _, _)| t >= b + opts.election_ms * 1000 / 5) {
-                        read_round = Some((t, node.term(), 0));
-                        READS_ROUND.fetch_add(1, Ordering::Relaxed);
+                    if read_round.ask(t, node.term(), opts.election_ms) {
                         outs.extend(node.round(t));
                     }
                 }
@@ -2900,8 +2787,12 @@ pub fn serve(opts: ServeOpts) -> ! {
         let mut outs = outs.into_iter().peekable();
         while let Some(out) = outs.next() {
             match out {
-                ack @ Output::Ack { index, level, .. } if level != Durability::Fast && index > store.applied() => {
-                    confirming.hold(index, ack);
+                out @ (Output::Ack { .. } | Output::Reject { .. }) => {
+                    decisions::Writes {
+                        sql_inflight: &mut sql_inflight, pending: &mut pending, acked: &mut acked,
+                        overlay: &mut overlay, shelf: &shelf, confirming: &mut confirming, joining: &mut joining,
+                        deferred: &mut deferred, proving: &mut proving, client_addr: &client_addr,
+                    }.respond(out, &node, store.applied(), now);
                 }
                 Output::ReturnHeartbeat { to, msg } => {
                     if node.is_leader() && msg.term() == node.term() {
@@ -2942,59 +2833,6 @@ pub fn serve(opts: ServeOpts) -> ! {
                 Output::AppendLog { entries } => send_disk(&disk_tx, append_op(entries, &mut outs)),
                 Output::TruncateLog { from } => send_disk(&disk_tx, DiskOp::Truncate(from)),
                 Output::Flush { seq } => send_disk(&disk_tx, DiskOp::Flush { entries: Vec::new(), seq }),
-                Output::Ack { req, index, level, degraded } if sql_inflight.iter().any(|f| f.0 == req) => {
-                    crate::metrics::confirmed(level, degraded);
-                    let i = sql_inflight.iter().position(|f| f.0 == req).unwrap();
-                    let (_, ok, reply) = sql_inflight.remove(i).unwrap();
-                    acked = if acked == u64::MAX { acked } else { acked.max(index) };
-                    if store.applied() < index { shelf.clear(); }
-                    if overlay.touches_accounts() {
-                        crate::accounts::changed();
-                    }
-                    let _ = reply.send(ok);
-                    // (Its own entry confirmed: answers that waited for it
-                    // still need proof from after they were worked out.)
-                    let proven = node.role() == Role::Leader && !matches!(node.read_proof(now()), nadb_core::ReadProof::Round);
-                    while deferred.front().is_some_and(|d| d.0 <= req) {
-                        let (_, reply, text) = deferred.pop_front().unwrap();
-                        if proven {
-                            let _ = reply.send(text);
-                        } else {
-                            proving.push(Proving { reply, text, came: now(), term: node.term(), confirmed: None });
-                        }
-                    }
-                }
-                Output::Reject { req, .. } if sql_inflight.iter().any(|f| f.0 == req) => {
-                    let i = sql_inflight.iter().position(|f| f.0 == req).unwrap();
-                    let (_, _, reply) = sql_inflight.remove(i).unwrap();
-                    overlay.clear();
-                    DEFINED.store(0, Ordering::Release);
-                    fail_deferred(&mut deferred);
-                    joining.iter_mut().for_each(|j| j.failed |= j.depends_on.is_some());
-                    let _ = reply.send("{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed before the statement was confirmed; it may or may not have committed\"}".into());
-                }
-                Output::Ack { req, index, level, degraded } => {
-                    crate::metrics::confirmed(level, degraded);
-                    acked = if acked == u64::MAX { acked } else { acked.max(index) };
-                    if store.applied() < index { shelf.clear(); }
-                    if let Some(r) = pending.remove(&req) {
-                        let _ = r.send(format!(
-                            "{{\"ok\":true,\"index\":{},\"level\":\"{:?}\",\"degraded\":{},\"node\":{}}}",
-                            index, level, degraded, node.id()));
-                    }
-                }
-                Output::Reject { req, reason } => {
-                    if let Some(r) = pending.remove(&req) {
-                        let _ = r.send(match reason {
-                            RejectReason::NotLeader { hint } => format!(
-                                "{{\"ok\":false,\"error\":\"not_leader\",\"leader\":{}}}",
-                                hint.and_then(|h| client_addr.get(&h)).map(|a| format!("\"{}\"", a)).unwrap_or("null".into())),
-                            RejectReason::Indeterminate => {
-                                "{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed before the write was confirmed; it may or may not have committed\"}".to_string()
-                            }
-                        });
-                    }
-                }
                 Output::Apply { entry } => {
                     if node.is_leader() && entry.index == store.applied() + 1 && !worker.busy() && !large::large(&entry) {
                         what = "applying log entries";
@@ -4662,7 +4500,6 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
         let _ = spare.write_all(NO_ROOM);
     }
 }
-/// A console read waiting for a round to a majority (docs/16-read-lease.md).
 /// An answer worked out from rows, with no entry of its own: out now while
 /// a lease holds (or the voters are of a version before it), else held in
 /// `proving` for a round from after now, in this term.
@@ -4686,6 +4523,7 @@ struct Proving {
     confirmed: Option<u64>,
 }
 
+/// A console read waiting for a round to a majority (docs/16-read-lease.md).
 struct Held {
     line: String,
     reply: crate::answer::Reply,

@@ -27,6 +27,12 @@ These priorities do not set a release date. Changing membership while a
 cluster runs and serving ordinary SQL reads locally on followers remain
 open. See R3 and R9 below.
 
+### 0.1.7 in development
+
+| Id | State | Scope in this tree |
+|---|---|---|
+| R11 | In work | Check [when client replies leave](mutants/answer-20261231.md) over all permitted histories of up to six events in the model. Check two writes in flight and reads behind their own inserts separately. |
+
 ### New in 0.1.6
 
 | Id | State | What is in it |
