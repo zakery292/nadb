@@ -77,14 +77,20 @@ The tests are in [`jepsen/`](jepsen/README.md) and run on [GitHub's machines](ht
 
 ## 5. How fast is it beside MySQL?
 
-**No numbers yet.** They will come from a run of 48 hours, which has not been completed yet. They will stand here with all of this:
+**Interim test results from the 48-hour test**, 15 hours in. Both databases get the same load at the same time: about 1,030 device messages a second and 400 people using a web application. Both kept up. **MySQL answered faster and needed about a third of the processor time.** nadb wrote to three machines, MySQL to one.
 
-| | |
-|---|---|
-| Machine | processor, memory, disk, operating system |
-| Versions | nadb and MySQL, with their settings |
-| Conditions | number of machines, how safely each write was stored, connections, size of the data, length |
-| Result | writes and reads per second, waiting times (middle, slowest 1 %), memory, side by side |
+| 1 January 2027, 05:09 to 11:50 UTC | MySQL 8.0.46 | nadb 0.1.5 |
+|---|---:|---:|
+| Statements per second | 405 | 400 |
+| Half answered within | 0.41 ms | 3.3 ms |
+| 95 % within | 5.0 ms | 24.8 ms |
+| 99 % within | 42 ms | 99 ms |
+| Processors used by the database (2 allowed) | about 0.4 | about 1.1 |
+| Read from disk, whole machine | 3.7 MB/s | 2.8 MB/s |
+
+Each has 2 processors (Intel Xeon E5-2690 v3), 4 GiB of memory with 2 GB of cache, and spinning disks. This is the load of one application, not the most either can do.
+
+[Machines, settings, load, chart, all readings, and what to know before you compare](benchmarks/2026-12-31/README.md).
 
 ---
 
