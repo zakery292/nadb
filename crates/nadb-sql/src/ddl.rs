@@ -339,7 +339,7 @@ pub fn keep_databases(all: bool) {
 
 /// The answer to CREATE DATABASE meanwhile.
 pub fn not_kept(name: &str) -> String {
-    format!("Database '{name}' is listed once it has a table or every data node has the new version: one is older, or has not been heard yet")
+    format!("Database '{name}' is kept once it has a table: a data node has an older version, or has not been heard yet. If it is still empty after the upgrade, create it again")
 }
 
 pub const NO_ALTER: &str = "ALTER DATABASE is not supported yet by nadb while a node of an older version is in the cluster, or one has not been heard yet. Write the character set and collation on each table.";

@@ -88,7 +88,6 @@ async function run() {
   await stopAll();
   l = await startAll(current);
   assert.deepEqual(await ask(l, "SHOW DATABASES LIKE 'legacy'"), [['legacy']]);
-  await until(async () => (await ask(l, "SHOW DATABASES LIKE 'missing'")).length || undefined);
   await ask(l, 'DROP TABLE legacy.t');
   assert.deepEqual(await ask(1 - l, "SHOW DATABASES LIKE 'legacy'"), [['legacy']]);
   await until(() => ask(l, 'CREATE DATABASE IF NOT EXISTS emptydb CHARACTER SET latin1'));

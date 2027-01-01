@@ -5,8 +5,6 @@
 //! as it made no new link since and the cluster has the same members; that
 //! is kept in a file of this node, so that it holds after a restart too. One
 //! that says something else, or is just joining, does not have it.
-//! Names accepted meanwhile are kept in a second file here, and are made as
-//! soon as all have it.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -18,12 +16,9 @@ use std::time::{Duration, Instant};
 use nadb_core::{NodeId, NodeKind};
 
 use crate::cluster::Member;
-use crate::server::{hex, unhex};
-use nadb_sql::{ast::DatabaseOptions, catalog::Database};
 use nadb_store::disk::{self, File};
 
 const FILE: &str = "databases-known";
-const PROMISED: &str = "databases-promised";
 
 struct Voters {
     others: Vec<Member>,
@@ -113,95 +108,14 @@ fn write(file: &Path, text: &str) -> io::Result<()> {
     disk::sync_dir(file.parent().unwrap_or(Path::new(".")))
 }
 
-/// The databases CREATE DATABASE was answered for without a record.
-struct Promised {
-    file: PathBuf,
-    names: Mutex<BTreeMap<String, Database>>,
-    /// Held while one is made: a DROP comes before that or after it.
-    making: Mutex<()>,
-}
-
-impl Promised {
-    fn new(dir: &Path) -> Promised {
-        let file = dir.join(PROMISED);
-        let text = std::fs::read_to_string(&file).unwrap_or_default();
-        let names = text.lines().filter_map(|l| {
-            let [name, collation, encrypted] = l.split(' ').collect::<Vec<_>>()[..] else { return None };
-            Some((String::from_utf8(unhex(name)?).ok()?, Database { collation: collation.into(), encrypted: encrypted == "Y" }))
-        });
-        Promised { names: Mutex::new(names.collect()), file, making: Mutex::new(()) }
-    }
-
-    fn change(&self, f: impl FnOnce(&mut BTreeMap<String, Database>)) {
-        let mut n = self.names.lock().unwrap_or_else(|p| p.into_inner());
-        let was = n.clone();
-        f(&mut n);
-        if *n != was {
-            let text: String = n.iter().map(|(n, d)| format!("{} {} {}\n", hex(n.as_bytes()), d.collation, if d.encrypted { 'Y' } else { 'N' })).collect();
-            write(&self.file, &text).unwrap_or_else(|e| crate::link::say(PROMISED, &format!("cannot write {}: {e}", self.file.display())));
-        }
-    }
-
-    fn forget(&self, name: &str) {
-        let _one = self.making.lock().unwrap_or_else(|p| p.into_inner());
-        self.change(|n| _ = n.remove(name));
-    }
-
-    /// `run`: the answer to a statement.
-    fn make(&self, mut run: impl FnMut(&str) -> String) {
-        let all = self.names.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        for name in all.keys() {
-            let _one = self.making.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(d) = self.names.lock().unwrap_or_else(|p| p.into_inner()).get(name).cloned() else { continue };
-            let ans = run(&format!("CREATE DATABASE IF NOT EXISTS `{}` COLLATE {} ENCRYPTION '{}'", name.replace('`', "``"), d.collation, if d.encrypted { 'Y' } else { 'N' }));
-            // (Or the Peacekeeper does not know yet that all have it.)
-            let made = crate::field(&ans, "ok") == Some("true") && crate::field(&ans, "ignored").is_none() && !ans.contains("1105");
-            if made || crate::field(&ans, "error") == Some("statement") {
-                self.change(|n| _ = n.remove(name));
-            }
-        }
-    }
-}
-
-static LATER: OnceLock<Promised> = OnceLock::new();
-
-/// CREATE DATABASE is answered without a record: it is made later.
-pub fn promise(name: &str, o: &DatabaseOptions) {
-    if let Some(p) = LATER.get() {
-        p.change(|n| _ = n.entry(name.into()).or_insert_with(|| Database::default().changed(o).unwrap_or_default()));
-    }
-}
-
-/// ALTER DATABASE meanwhile.
-pub fn altered(name: &str, o: &DatabaseOptions) {
-    if let Some(p) = LATER.get() {
-        p.change(|n| if let Some(d) = n.get_mut(name) { *d = d.clone().changed(o).unwrap_or_default() });
-    }
-}
-
-/// DROP DATABASE (not on the loop).
-pub fn forget(name: &str) {
-    LATER.get().inspect(|p| p.forget(name));
-}
-
-pub fn promised(name: &str) -> bool {
-    LATER.get().is_some_and(|p| p.names.lock().unwrap_or_else(|p| p.into_inner()).contains_key(name))
-}
-
 /// Asks who has not said it yet, as soon as there is a link and every second.
 pub fn watch(me: NodeId, members: &[Member], dir: &Path) {
     let v = HERE.get_or_init(|| Voters::new(me, members, dir));
     v.tell();
-    let later = LATER.get_or_init(|| Promised::new(dir));
-    let members = members.to_vec();
     if members.iter().any(|m| m.id == me && m.kind == NodeKind::Data) && !v.others.is_empty() {
-        crate::server::kept("voters", crate::STACK, move || loop {
+        crate::server::kept("voters", crate::server::SMALL_STACK, move || loop {
             let _ = v.asker.set(std::thread::current());
             v.others.iter().filter(|m| !v.known(m.id)).for_each(|m| _ = v.has(m));
-            if nadb_sql::ddl::databases_kept() && !later.names.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
-                let mut sql = crate::SqlConn::of_node(members.clone(), me);
-                later.make(|q| sql.run("main", q));
-            }
             std::thread::park_timeout(Duration::from_secs(1));
         });
     }
@@ -281,26 +195,6 @@ mod tests {
             assert!(!v.has(&members[1]) && !new().has(&members[1]), "gone again, and it was an old one");
             assert!(run(&v, at(), yes));
         }
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn a_name_accepted_meanwhile_is_made_later_unless_dropped() {
-        let d = std::env::temp_dir().join(format!("nadb-promised-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let p = Promised::new(&d);
-        let latin = Database { collation: "latin1_bin".into(), encrypted: true };
-        p.change(|n| n.extend([("a `b\n".to_string(), latin), ("gone".into(), Database::default()), ("no".into(), Database::default())]));
-        p.forget("gone");
-        let p = Promised::new(&d);
-        let mut seen = Vec::new();
-        for ans in [r#"{"ok":true,"warnings":[["Warning",1105,"x"]]}"#, r#"{"ok":true,"ignored":"CREATE"}"#, r#"{"ok":false,"error":"busy"}"#] {
-            p.make(|_| ans.into());
-            assert_eq!(p.names.lock().unwrap().len(), 2, "{ans}");
-        }
-        p.make(|q| { seen.push(q.to_string()); if q.contains("`no`") { r#"{"ok":false,"error":"statement"}"# } else { r#"{"ok":true}"# }.into() });
-        assert_eq!(seen[0], "CREATE DATABASE IF NOT EXISTS `a ``b\n` COLLATE latin1_bin ENCRYPTION 'Y'");
-        assert!(p.names.lock().unwrap().is_empty() && Promised::new(&d).names.lock().unwrap().is_empty());
         std::fs::remove_dir_all(d).unwrap();
     }
 }

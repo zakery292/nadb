@@ -133,17 +133,13 @@ can implicitly create that schema. Create databases explicitly for portability.
 
 While an upgrade is under way databases behave as in 0.1.5. This holds as
 long as a data node runs an older version or has not said yet what it has.
-`CREATE DATABASE` succeeds with a warning (1105) and writes no record: the
-name is listed once it has a table, and goes with its last one. The node that
-accepted it keeps the name and its defaults in the file `databases-promised`
-and makes the record within about a second after every data node has the new
-version. `ALTER DATABASE` takes only `utf8mb4` with `utf8mb4_0900_ai_ci`, which
-changes nothing, and gives 1235 for the rest. `DROP DATABASE` of an unknown
-name succeeds, and login and `USE` refuse no name. Names, defaults and checks
-begin when every data node has them.
-A name dropped while another node keeps it, after a change of Peacekeeper,
-comes back empty: drop it again. A name created on the MySQL port of an older
-node is not kept.
+`CREATE DATABASE` succeeds with a warning (1105). A database created while
+nodes of different versions run is kept once it has a table; if it is still
+empty after the upgrade, create it again. `ALTER DATABASE` takes only
+`utf8mb4` with `utf8mb4_0900_ai_ci`, which changes nothing, and gives 1235 for
+the rest. `DROP DATABASE` of an unknown name succeeds, and login and `USE`
+refuse no name. Names, defaults and checks begin when every data node has
+them.
 
 The Peacekeeper asks each data node at every such statement. One that is away
 or silent counts by what it said last, until it makes a new link or says

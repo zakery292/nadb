@@ -264,7 +264,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   Check the names once after upgrading, especially if grants were changed
   during a downgrade.
 
-- During an upgrade [databases behave as in 0.1.5](10-mysql-protocol.md#databases): a name without a table is listed only after it, a name created on the MySQL port of an older node is not kept, and one dropped after a change of Peacekeeper can come back empty. Changes made while downgraded can leave old defaults
+- During an upgrade [databases behave as in 0.1.5](10-mysql-protocol.md#databases): a database created while nodes of different versions run is kept once it has a table; if it is still empty after the upgrade, create it again. A data node that has never been heard counts as old. Changes made while downgraded can leave old defaults
   or names that reappear on upgrade.
 - A restore of a backup with triggers or FULLTEXT indexes stops if an older data node joins meanwhile. Upgrade that node and run the same command again.
 
