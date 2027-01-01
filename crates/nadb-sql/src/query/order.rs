@@ -7,8 +7,9 @@
 //! What each order reads is worked out from the sizes the store knows, the
 //! keys, and a few rows from both ends of each table, which tell how long a
 //! row is and how many meet the table's own conditions. Another order is
-//! taken only if it reads far less, and is given up once it has read more
-//! than the written one was thought to. Rows found in memory count as read.
+//! taken only if it reads far less, and is given up once it has read four times
+//! what was thought, or a quarter of what the written one was thought to if that
+//! is more, and never more than that one. Rows found in memory count as read.
 
 #[cfg(test)]
 use super::join::HELD_ROWS;
@@ -238,7 +239,9 @@ pub(super) fn join(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Re
             }
         }
     }
-    let most = usual.max(4.0 * sum).min(1e15) as usize;
+    // (What is tried in vain comes on top of the written order: a quarter of
+    // it is risked, more only if that much was expected.)
+    let most = (4.0 * sum).max(usual / 4.0).min(usual).min(1e15) as usize;
     let from = From0 { ordered: None, most, read: Cell::new(0), long: true };
     if !stable {
         if attempt(&order, &s, &f, &from, rd, ctx, &mut |r| emit(Some(r))) {

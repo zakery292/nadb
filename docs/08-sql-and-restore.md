@@ -132,9 +132,9 @@ in order and give up after a bounded number of rows. That is the
 If the written order would multiply tables, or read a long one again for
 each row, [another order](../crates/nadb-sql/src/query/order.rs) is worked
 out. It uses the sizes the store knows, the keys, and up to 200 rows of
-each table. It is taken if it should read less than half, and given up if
-it reads more than the written one was thought to, rows found in memory
-included. `EXPLAIN` then still shows the order it tries. Subqueries in `WHERE` are
+each table. It is taken if it should read less than half. It is given up
+after four times the rows expected of it, or a quarter of those expected of
+the written order if that is more; rows found in memory count too. Subqueries in `WHERE` are
 asked last. With a `LIMIT` the rows are put back in the written order. This
 is for a `SELECT` whose reads need not be recorded: not in a `SERIALIZABLE`
 transaction, nor in one that has written, and not in `INSERT ... SELECT`.
