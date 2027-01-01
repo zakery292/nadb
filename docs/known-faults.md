@@ -330,6 +330,13 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
+- **Some joins and subqueries over large tables took minutes, or never ended.** The answers were right. Five kinds are repaired:
+  an `OR` whose arms all hold the same join condition (it joined every row with every row); a join of several tables of which one is too large
+  for memory, and a join with a subquery in `WHERE` (both ran in the written order, however much that read); `EXISTS` and `NOT EXISTS`
+  without an index, and `SUM`, `AVG` and the like for each row outside (once their table did not fit in memory it was read again for each row);
+  and `<>` or `<` beside the `=` that ties an `EXISTS` to the row outside. TPC-H 2, 9, 17, 19, 20, 21 and 22 are of these kinds. How it is
+  decided is in [doc 08](08-sql-and-restore.md#joins-and-grouping). Still slow: a tie by anything but whole numbers or texts of one collation, a
+  subquery with several tables and no index, and such an `OR` if it holds a `LIKE` or a comparison that could raise a warning (a text with a number). In older versions write the join condition once, before the `OR`.
 - **`ORDER BY` could be wrong, and with `LIMIT` the wrong row came, in a transaction that had read before.** It took three things: the transaction (at
   REPEATABLE READ) had read; then another one gave up a value of a `UNIQUE` key; then this one wrote that value into another row. It sees both rows
   ([doc 10](10-mysql-protocol.md)), and `WHERE u = 7 ORDER BY id` could give them as 2, 1, or with `LIMIT 1` give row 2. nadb took the order of the key for

@@ -109,13 +109,25 @@ fn what_every_arm_of_an_or_says_joins_the_tables() {
     let mut db = shop();
     let arms = "(o.person = p.id AND p.town = 3 AND o.state IN (1, 2)) OR (o.sent < 4 AND p.id = o.person AND p.town = 5)";
     db.with_little(&format!("SELECT COUNT(*), SUM(o.id) FROM orders o, people p WHERE {arms}"), 32, 8000);
-    db.with_little(&format!("SELECT COUNT(*), SUM(o.id) FROM people p JOIN orders o ON {arms}"), 1024, 8000);
+    db.with_little(&format!("SELECT COUNT(*), SUM(o.id) FROM people p JOIN orders o ON {arms}"), 128, 8000);
     // A write reads no more.
     let want = db.read(&format!("SELECT COUNT(*) FROM orders o, people p WHERE {arms}")).0;
     set_result_limit(1 << 20);
     let (read, changed) = db.run(&format!("UPDATE orders o, people p SET o.state = 9 WHERE {arms}"));
     assert_eq!(vec![changed.to_string()], want);
     assert!(read < 12_000, "{read}");
+}
+
+#[test]
+fn a_subquery_beside_a_join_leaves_the_order_free() {
+    let db = shop();
+    // Written so that the long table is read for each of the short one.
+    let joined = "people p, orders o, towns t WHERE p.id = o.person AND o.sent > o.due AND p.town = t.id AND t.name = 'town7'";
+    for asks in ["EXISTS (SELECT * FROM parts x WHERE x.ord = o.id AND x.seller <> p.id)", "NOT EXISTS (SELECT * FROM parts x WHERE x.ord = o.id AND x.seller <> p.id AND x.late > 3)", "o.state >= (SELECT MIN(x.late) FROM parts x WHERE x.ord = o.id)"] {
+        db.with_little(&format!("SELECT COUNT(*), SUM(o.id) FROM {joined} AND {asks}"), 600, 15_000);
+        // With a LIMIT the rows are those of the written order.
+        db.with_little(&format!("SELECT p.id, o.id FROM {joined} AND {asks} ORDER BY p.town LIMIT 5"), 1024, 15_000);
+    }
 }
 
 #[test]

@@ -444,7 +444,7 @@ pub(super) fn written(sources: &Sources, conds: &[Expr], order_by: &[(Expr, bool
     });
     let all: Vec<&Expr> = order_by.iter().map(|(e, _)| e).collect();
     subqueries(&all, sources, ctx)?;
-    let from = ordered.map(|(p, back)| From0 { ordered: Some((p, back, 0)), most: 0, read: std::cell::Cell::new(0) });
+    let from = ordered.map(|(p, back)| From0 { ordered: Some((p, back, 0)), most: 0, read: std::cell::Cell::new(0), long: false });
     joins(sources, conds, &steps(sources, conds, ctx), from.as_ref().map(|f| (&[0][..], f)), rd, ctx)
 }
 

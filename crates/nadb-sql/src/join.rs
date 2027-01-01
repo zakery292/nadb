@@ -537,6 +537,8 @@ pub(super) struct From0 {
     /// Rows looked at, all tables together, before giving up.
     pub most: usize,
     pub read: Cell<usize>,
+    /// Goes to the end, if it can: a table may be held on the way.
+    pub long: bool,
 }
 
 const GAVE_UP: &str = "too many rows for this order";
@@ -1122,7 +1124,7 @@ impl<'b> Joins<'b> {
         if let Some(Some(b)) = step.held.get() {
             return self.run_held(b, j, stop, row, ctx, then);
         }
-        if step.found.get() >= step.ask.get() && self.from.is_none() {
+        if step.found.get() >= step.ask.get() && self.from.is_none_or(|f| f.long) {
             step.ask.set(step.ask.get().saturating_mul(4));
             // Each row found by an index is a read of its own: holding what
             // may be asked for again costs less than what was read so far.
@@ -1353,7 +1355,7 @@ impl<'b> Joins<'b> {
 
 /// How many of the leading tables may be joined in another order: all of
 /// them inner joins, outside brackets.
-fn movable(sources: &Sources) -> usize {
+pub(super) fn movable(sources: &Sources) -> usize {
     sources.iter().take_while(|s| !s.left && !s.outer && s.groups.is_empty() && s.using.is_empty() && s.narrow.is_empty()).count()
 }
 
@@ -1369,9 +1371,57 @@ fn clear<'e>(sources: &Sources, es: impl Iterator<Item = &'e Expr>) -> bool {
     clear
 }
 
+/// The same of conditions with subqueries: none of the names in those, if it
+/// is of a table outside, is of two.
+pub(super) fn clear_around(sources: &Sources, es: &[Expr]) -> bool {
+    let mut clear = true;
+    let mut one = |q: &Option<String>, n: &str| clear &= q.is_some() || n.starts_with('@') || sources.iter().filter(|s| s.def.column(n).is_some()).count() < 2;
+    for e in es {
+        walk(e, &mut |x| match x {
+            Expr::Col(q, n) => one(q, n),
+            Expr::Subquery(s) | Expr::Exists(s) => {
+                let mut names = Vec::new();
+                select_exprs(s).into_iter().for_each(|e| walk(e, &mut |x| if let Expr::Col(q, n) = x { names.push((q.clone(), n.clone())) }));
+                super::nested_cols(s, &mut names);
+                names.iter().for_each(|(q, n)| one(q, n));
+            }
+            _ => {}
+        });
+    }
+    clear
+}
+
+/// Columns of two of the first `m` tables that are equal and of one type: a
+/// key of either finds the other.
+pub(super) fn equal_cells(conds: &[Expr], sources: &Sources, m: usize) -> Vec<((usize, usize), (usize, usize))> {
+    let alike = |a: (usize, usize), b: (usize, usize)| match (&sources[a.0].def.columns[a.1].kind, &sources[b.0].def.columns[b.1].kind) {
+        (Kind::Text { mode: x, members: None, .. }, Kind::Text { mode: y, members: None, .. }) => x == y,
+        (Kind::Text { .. } | Kind::Json, _) | (_, Kind::Text { .. } | Kind::Json) => false,
+        (x, y) => std::mem::discriminant(x) == std::mem::discriminant(y),
+    };
+    conds.iter().filter_map(|c| match c {
+        Expr::Binary(op, a, b) if op == "=" => Some((cell_of(a, sources)?, cell_of(b, sources)?)).filter(|(a, b)| a.0 != b.0 && a.0.max(b.0) < m && alike(*a, *b)),
+        _ => None,
+    }).collect()
+}
+
+/// Do nested loops in the written order give the joined rows of the first `m`
+/// tables in the order of their primary keys, one table after the other?
+pub(super) fn loops_in_key_order(sources: &Sources, filter: &[Expr], m: usize, rd: &dyn Reader, ctx: &mut Ctx) -> bool {
+    if sources[..m].iter().any(|s| s.def.pk.is_empty() || s.db == super::DERIVED_DB) {
+        return false;
+    }
+    let mut steps = steps(sources, filter, ctx);
+    (0..m).all(|j| {
+        // (What ties it to later tables leads to none of its keys.)
+        steps[j].conds.retain(|c| refs(c, sources).is_some_and(|r| r.iter().all(|&x| x <= j)));
+        if j == 0 { read_by(sources, &steps[0].conds, 0, rd, ctx).is_none() } else { pk_order(sources, &steps[j], j, rd, ctx) }
+    })
+}
+
 /// The tables in the order given (of which only the leading `movable` ones
 /// moved), and the WHERE with the moved tables' ON conditions.
-fn moved(sources: &Sources, filter: &[Expr], order: &[usize]) -> Option<(Sources, Vec<Expr>)> {
+pub(super) fn moved(sources: &Sources, filter: &[Expr], order: &[usize]) -> Option<(Sources, Vec<Expr>)> {
     let m = movable(sources);
     let mut conds = Vec::new();
     sources[..m].iter().filter_map(|s| s.on.as_ref()).for_each(|on| conjuncts(on, &mut conds));
@@ -1393,7 +1443,7 @@ fn as_written<'b, T>(row: &mut Row<'b>, out: &mut Row<'b>, order: &[usize], emit
 }
 
 /// The conditions on table j alone.
-fn own(j: usize, conds: &[Expr], sources: &Sources) -> Vec<Expr> {
+pub(super) fn own(j: usize, conds: &[Expr], sources: &Sources) -> Vec<Expr> {
     conds.iter().filter(|c| pure(c) && refs(c, sources).is_some_and(|r| !r.is_empty() && r.iter().all(|&x| x == j))).cloned().collect()
 }
 
@@ -1499,7 +1549,7 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
             // (A range may have many rows: less is staked on it. More where
             // the written order multiplies.)
             let most = if loose(&order) < written { 100 * TRY } else { most };
-            let from = From0 { ordered: None, most, read: Cell::new(0) };
+            let from = From0 { ordered: None, most, read: Cell::new(0), long: false };
             if attempt(&order, &s, &f, &from, rd, ctx, &mut |r| emit(Some(r), false)) {
                 return true;
             }
@@ -1529,7 +1579,7 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
     let usual = chosen(&s[0], &by_col, rd);
     let Some((p, back)) = ordered_plan(&s[0].def, &by_col, &cols, 0, *want, usual.as_ref(), rd, &s[0].hints[1]) else { return false };
     let most = (*want).saturating_mul(50).min(10 * TRY as u64).max(TRY as u64) as usize;
-    let from = From0 { ordered: Some((p, back, *want)), most, read: Cell::new(0) };
+    let from = From0 { ordered: Some((p, back, *want)), most, read: Cell::new(0), long: false };
     if attempt(&order, &s, &f, &from, rd, ctx, &mut |r| emit(Some(r), true)) {
         return true;
     }
@@ -1537,7 +1587,7 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
     false
 }
 
-fn attempt(order: &[usize], sources: &Sources, filter: &[Expr], from: &From0, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(&Row) -> Result<bool, String>) -> bool {
+pub(super) fn attempt(order: &[usize], sources: &Sources, filter: &[Expr], from: &From0, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(&Row) -> Result<bool, String>) -> bool {
     let steps = steps(sources, filter, ctx);
     if explain::on() {
         #[cfg(test)]
