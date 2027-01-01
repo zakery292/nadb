@@ -394,3 +394,25 @@ fn a_rebuilt_node_leaves_nobody_at_its_files() {
     open(&d, 0, NodeKind::Data, 700, seen).unwrap();
     let _ = fs::remove_dir_all(&d);
 }
+
+/// Snapshots soon after each other on a running node: the store before the
+/// last may still be on its way out when the next needs its place. (Many: the
+/// moment in which that ended the node, or took the wrong store, is short.)
+#[test]
+fn the_next_snapshot_waits_for_the_store_that_still_goes() {
+    let d = test_dir("start-many-snapshots");
+    let _ = fs::remove_dir_all(&d);
+    let files = store(20);
+    put(&d.join("store"), &files);
+    for round in 0..1_000 {
+        put(&snapshot::incoming_dir(&d), &files);
+        snapshot::write_marker(&d, 20, 1).unwrap();
+        snapshot::swap(&d).unwrap_or_else(|e| panic!("round {round}: {e}"));
+        // The one before stays until the new one was opened.
+        for _ in 0..20 {
+            assert!(d.join("store.old/MANIFEST").exists(), "round {round}: gone too early");
+        }
+        snapshot::settled(&d, false).unwrap();
+    }
+    let _ = fs::remove_dir_all(&d);
+}

@@ -326,6 +326,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 - **A node that had lost its files could end by itself right after it had its copy** (`No such file or directory`), now and then, on a busy machine. Two threads removed
   the same empty folder `store.old`. Nothing was lost: the next start, which systemd makes, worked.
+  A running node that took two snapshots soon after each other could end in the same way.
 - **Statements were refused while a large entry or a slow disk held up the Peacekeeper.** A read that had waited 3 s for the node itself got "no majority confirmed this node as Peacekeeper", although the lease held and no majority had been asked. This came with the large entries that a thread applies. With no account defined, a look at the accounts could fail in the same way and refuse the statement (1205, or 1105 at a login). The time a node holds statements back itself no longer counts. A Peacekeeper also needs no such look while what waits changes no account ([doc 07](07-storage-engine.md)). On a witness 0.1.5 has the fault too.
 - A snapshot and a compaction could each hold a large row and its decoded block for every table they read. [Merge inputs](07-storage-engine.md#memory-for-a-merge) now share a budget and take a value when its key wins.
 
