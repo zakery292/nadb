@@ -660,7 +660,7 @@ Each wait for another thread is a wait for a CPU, and on a machine that other
 programs use as well it can be longer than the read. So on a MySQL port of the
 Peacekeeper:
 
-1. The connection's own thread runs it, and no other one is woken, if it is
+1. The connection's own thread can run it without waking a worker if it is
    outside a transaction, reads stored tables with plain expressions (the list
    in `query/light.rs`), and the last state is on the shelf
    ([doc 16](16-read-lease.md#164-a-read)). The bounds are 1,024 rows, 4 MiB
@@ -670,10 +670,36 @@ Peacekeeper:
 3. All others run on a query thread: what is not in those bounds, and what
    comes through another node or the client port.
 
-At most 16 reads run at once, on whatever threads, as before. A try that did
-not fit is run again from the start as in 3. A statement like it (the same but
-for its numbers and texts) is not tried for 500 times what that took, at most
-10 s: each wastes at most a 500th of a CPU, all of them together a fifth.
+### Many short reads at once
+
+With many busy connections the threads running SELECTs can delay the
+main loop and query workers. In particular a write takes the old view
+off the shelf. Reads that arrive then have to ask the loop and can wait
+a long time for a worker while other connections use the next view.
+
+The connection takes a turn **before** picking up a view. There are two
+turns per available CPU, at least four, so that the next thread can wake
+while another finishes its reply. At most 16 ordinary reads run at once
+as before. The separate workers that try short reads beside long ones
+still do so. The loop and the workers never wait for a connection's turn.
+
+When all turns are in use the next place goes to the oldest waiter.
+Leaving the queue on timeout and giving someone a place use the same
+lock. A connection that waits holds no query slot, read view or lease
+proof for this read. It still needs the view and then the lease check
+in [doc 16](16-read-lease.md#164-a-read). A wait is limited to 200 ms
+or the remaining statement time if less. On timeout the connection uses
+the ordinary path. No statement deadline is extended.
+
+The try itself still has the wall limit above. A failed try charges its
+thread CPU and table file read time to the shared budget. Other statements
+of the same shape usually skip the shortcut for 500 times that cost,
+at most 10 s. If the wall limit elapsed but the cost was under 100 ms,
+the connection leaves the shape eligible. A stall that costs more can
+still send later short reads to workers.
+
+[Measurements of short reads](short-read-measurements.md) show which
+statements waited and where taking turns still costs time.
 
 ## Who served a statement
 

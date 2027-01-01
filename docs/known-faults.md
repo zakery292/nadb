@@ -75,6 +75,11 @@ Jepsen's tests are run by us; this is not a review by the Jepsen company. The re
 
 ## Open: SQL and restore
 
+- **Many short reads together can still slow a single lookup.** [Taking turns](10-mysql-protocol.md#many-short-reads-at-once)
+  can reduce long waits but costs a wake when all places are busy. A slow first attempt can still divert short reads
+  of that shape to workers. With one competing process on the same CPU the wake-up test saw 300 sleeps for 300
+  grouped reads. A traced run reached the 200 ms deadline after 1.87 s, with 172 ms of CPU and file reads charged.
+
 - `/*!80000 a /*!80000 b */ */`, one executable comment within another, runs. MySQL refuses it (1064).
 - MySQL 9.7.4 rejects nested executable comments (1064) when mysqldump wraps a trigger containing `/*!90704 … */` in `/*!50003 … */`. For MySQL, dump with `--skip-triggers` and run the triggers’ SHOW CREATE statements separately after loading the rows.
 
