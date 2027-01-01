@@ -333,7 +333,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **`ORDER BY` could be wrong, and with `LIMIT` the wrong row came, in a transaction that had read before.** It took three things: the transaction (at
   REPEATABLE READ) had read; then another one gave up a value of a `UNIQUE` key; then this one wrote that value into another row. It sees both rows
   ([doc 10](10-mysql-protocol.md)), and `WHERE u = 7 ORDER BY id` could give them as 2, 1, or with `LIMIT 1` give row 2. nadb took the order of the key for
-  the order of the rows. It happened in tables with a row policy, and without one in a subquery or view, or with a `LIMIT`. No row was lost or stored wrongly by the read
+  the order of the rows. It happened in tables with a row policy, and without one in a subquery or view, or with a `LIMIT`. With a bound from a subquery
+  (`u >= 2 AND id <= (SELECT ...)`) a row could also come, and be counted, twice. Nothing stored was changed by the read
   itself; a program that wrote back what it had read that way could pick the wrong row. Locking reads, `UPDATE` and `DELETE` with `ORDER BY ... LIMIT` were right.
   Tried and wrong in 0.1.5; older versions were not tried. In those write `ORDER BY id + 0`. In the same moment `GROUP BY u` with other columns was
   refused (1055); it runs now. [moved-order-test.js](../scripts/moved-order-test.js) asks each statement with and without the key.
