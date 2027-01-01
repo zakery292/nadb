@@ -50,12 +50,13 @@ async function ready() {
 // CHECKSUM reads the published version. SNAPSHOT is also limited by the
 // durable commit this node has heard about, which can lag even a local
 // flush. Wait for the header index, never for a particular row count.
-async function snapshotAtLeast(i, index) {
+async function snapshotAt(i, index) {
   const until = Date.now() + 15000;
   for (;;) {
     const copy = await snapshot(i, true);
-    if (copy && copy.at >= index) return copy;
-    if (Date.now() >= until) throw Error(`node ${i} snapshot at ${copy?.at ?? 'none'}, expected at least ${index}`);
+    if (copy && copy.at === BigInt(index)) return copy;
+    if (copy && copy.at > index) throw Error(`node ${i} snapshot passed ${index}, now at ${copy.at}`);
+    if (Date.now() >= until) throw Error(`node ${i} snapshot at ${copy?.at ?? 'none'}, expected ${index}`);
     await wait(50);
   }
 }
@@ -117,15 +118,23 @@ async function run(level, victimRole) {
       reader = await mysql.createConnection({ host, user: 'root', port: port + 6 + leader });
       rival = await mysql.createConnection({ host, user: 'root', port: port + 6 + leader });
     }
-    const before = await snapshotAtLeast(victim, applied);
+    const before = await snapshotAt(victim, applied);
     let result;
     const write = writer.query(insert).then(([r]) => result = r.affectedRows, e => result = e.code);
     if (!mixed) {
+      // There is just one write after the DDL. Flush and publication
+      // race. Once this entry is public, waiting for a later one would
+      // exercise the wrong kill point.
+      const target = applied + 1;
       const until = Date.now() + 15000;
+      const seen = [];
       for (;;) {
         const n = await command(victim);
-        if (n.commit > n.applied && n.flushed >= n.commit) break;
-        assert(Date.now() < until, 'missed the flushed private entry');
+        const state = [n.commit, n.applied, n.flushed].join('/');
+        if (state !== seen.at(-1)) seen.push(state);
+        if (n.commit === target && n.applied === applied && n.flushed >= target) break;
+        assert(n.applied < target && Date.now() < until,
+          `missed the flushed private entry ${target} on node ${victim}, commit/applied/flushed ${seen.join(' -> ')}`);
         await wait(3);
       }
       const [mid, count] = await Promise.all([snapshot(victim), command(victim, 'COUNT ft.b')]);
@@ -154,12 +163,13 @@ async function run(level, victimRole) {
     await write;
     if (victimRole !== 'leader') assert.equal(result, 60);
     else assert.notEqual(result, 60);
-    await ready();
+    const { applied: at } = await ready();
     const checks = await Promise.all(ids.map(i => command(i, 'CHECKSUM ft.b id,c,b')));
     assert(checks.every(x => x.ok && x.rows === 60 && x.sum != null && x.sum === checks[0].sum));
-    const at = Math.max(...checks.map(x => x.at));
-    const copies = await Promise.all([snapshotAtLeast(victim, at), snapshotAtLeast((victim + 1) % 3, at)]);
+    for (const check of checks) assert.equal(check.at, at);
+    const copies = await Promise.all(ids.map(i => snapshotAt(i, at)));
     assert.deepEqual(copies[0], copies[1]);
+    assert.deepEqual(copies[0], copies[2]);
     assert(copies[0].rows >= (mixed ? 60 : 786000));
     console.log(level, victimRole, result, checks[0].sum, copies[0]);
   } catch (e) {
