@@ -8,13 +8,13 @@ use std::collections::HashSet;
 
 use nadb_sql::catalog::Reader;
 
-use crate::rowlocks::{Locks, Ranges};
+use crate::rowlocks::{Held, Locks};
 
 /// What a statement is to pass over.
 pub struct Skip {
     /// The tables whose rows it locks.
     pub tables: HashSet<u32>,
-    pub held: Vec<Ranges>,
+    pub held: Vec<Held>,
 }
 
 impl Skip {

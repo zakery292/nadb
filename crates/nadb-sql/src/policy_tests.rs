@@ -1153,3 +1153,59 @@ fn only_a_table_with_policies_is_not_tried() {
     }
     assert!(is("SELECT id FROM free", &u));
 }
+
+/// A transaction that reads an earlier moment sees a value of a unique key in
+/// two rows: one entry has no primary key, the older row's has (P245). Their
+/// order is that of the value only, for a table and for what stands for it
+/// under a policy.
+#[test]
+fn a_unique_value_of_two_rows_is_not_in_the_order_of_their_keys() {
+    let d = db();
+    d.ok("CREATE TABLE t (id INT PRIMARY KEY, owner VARCHAR(20), u INT NOT NULL, UNIQUE KEY u (u))");
+    // Row 1 had the value; another transaction took it away, and this one gave it to row 2.
+    d.ok("INSERT INTO t VALUES (1, 'ann', 7), (3, 'ann', 9), (4, 'bob', 10)");
+    let then = d.data();
+    d.ok("DELETE FROM t WHERE id = 1");
+    d.ok("INSERT INTO t VALUES (2, 'ann', 7)");
+    let now = d.data();
+    let (row, had) = then.iter().filter(|(k, _)| !now.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).next().expect("row 1");
+    let entry = then.iter().find(|(k, v)| now.get(*k).is_some_and(|n| n != *v) && v.as_slice() == &row[6..]).expect("the entry of 7").0;
+    d.put([&entry[..], &row[6..]].concat(), Vec::new());
+    d.put(row, had);
+    let ask = |sql: &str, s: &Session| {
+        let mut cat = d.cat_of(s);
+        for t in Arc::make_mut(&mut cat.tables).values_mut() {
+            if t.name == "app.t" {
+                Arc::make_mut(t).indexes[0].read_twice();
+            }
+        }
+        let Stmt::Select(sel) = Db::stmt(sql) else { panic!() };
+        let r = crate::query::select(&sel, &cat, &d, &mut Ctx::new(NOW, 42), s).unwrap();
+        r.rows.iter().map(|r| r.iter().map(|v| v.to_text().unwrap()).collect::<Vec<_>>().join("|")).collect::<Vec<_>>().join(", ")
+    };
+    let free = d.s.clone();
+    let held = who(&d, "u", None, &[]);
+    protect(&d, "t", false);
+    policy(&d, "t", ("own", Cmd::All, false, "", "owner = 'ann'", ""));
+    for s in [&free, &held] {
+        for (sql, want) in [
+            ("SELECT id FROM t WHERE u = 7 ORDER BY id", "1, 2"),
+            ("SELECT id FROM t WHERE u = 7 ORDER BY id LIMIT 1", "1"),
+            ("SELECT id FROM t WHERE u = 7 ORDER BY id DESC LIMIT 1", "2"),
+            ("SELECT x.id FROM t x WHERE x.u = 7 ORDER BY x.id LIMIT 1", "1"),
+            ("SELECT (SELECT id FROM t WHERE u = 7 ORDER BY id LIMIT 1)", "1"),
+            ("SELECT id FROM (SELECT id FROM t WHERE u = 7 ORDER BY id LIMIT 1) d", "1"),
+            ("SELECT u, id FROM t WHERE u < 10 ORDER BY u, id LIMIT 2", "7|1, 7|2"),
+            ("SELECT u, id FROM t WHERE u < 10 ORDER BY u DESC, id DESC LIMIT 2", "9|3, 7|2"),
+            ("SELECT a.id, b.id FROM t a JOIN t b ON b.u = a.u WHERE a.u < 10 ORDER BY a.id, b.id LIMIT 3", "1|1, 1|2, 2|1"),
+            ("SELECT u FROM t WHERE u < 10 ORDER BY u", "7, 7, 9"),
+            ("SELECT DISTINCT u FROM t WHERE u < 10 ORDER BY u LIMIT 2", "7, 9"),
+            ("SELECT u, MIN(id), MAX(id), COUNT(*) FROM t WHERE u < 10 GROUP BY u ORDER BY u", "7|1|2|2, 9|3|3|1"),
+            ("SELECT MIN(u), MIN(id) FROM t WHERE u < 10", "7|1"),
+            // (Still a unique key for ONLY_FULL_GROUP_BY: no 1055.)
+            ("SELECT u, owner FROM t WHERE u = 9 GROUP BY u", "9|ann"), ("SELECT u, owner FROM t WHERE u < 10 GROUP BY u ORDER BY u", "7|ann, 9|ann"),
+        ] {
+            assert_eq!(ask(sql, s), want, "{} (user {:?})", sql, s.user);
+        }
+    }
+}

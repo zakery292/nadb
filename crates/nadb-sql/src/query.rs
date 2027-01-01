@@ -1057,7 +1057,7 @@ fn full_group_by(sel: &Select, cat: &Catalog, s: &Session) -> Result<(), String>
                 DERIVED_FLAGS.with(|d| d.borrow().get(&src.short).is_some_and(|f| f.iter().any(|(n, fl)| fl & (2 | 4) != 0 && src.def.column(n).is_some_and(|c| fixed.contains(&(si, c))))))
             } else {
                 (!src.def.hidden_key() && !src.def.pk.is_empty() && all(src.def.pk.iter().map(|p| p.col).collect()))
-                    || src.def.indexes.iter().any(|ix| ix.unique && !ix.parts.is_empty() && ix.parts.iter().all(|p| p.prefix.is_none() && src.def.columns.get(p.col).is_some_and(|c| !c.nullable || sure.contains(&(si, p.col)))) && all(ix.parts.iter().map(|p| p.col).collect()))
+                    || src.def.indexes.iter().any(|ix| (ix.unique || ix.twice) && !ix.parts.is_empty() && ix.parts.iter().all(|p| p.prefix.is_none() && src.def.columns.get(p.col).is_some_and(|c| !c.nullable || sure.contains(&(si, p.col)))) && all(ix.parts.iter().map(|p| p.col).collect()))
             };
             if keyed {
                 for c in 0..src.def.columns.len() {
@@ -4750,7 +4750,7 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
             Some(i) => (prefix(t.id, t.indexes[i].id), t.indexes[i].parts.clone()),
         };
         // Other index entries end with the primary key.
-        if which.is_some_and(|i| !t.indexes[i].unique) {
+        if which.is_some_and(|i| t.indexes[i].then_by_pk()) {
             parts.extend(t.pk.iter().cloned());
         }
         let mut fixed: Vec<usize> = Vec::new();
@@ -5744,9 +5744,10 @@ fn scan_bound(t: &TableDef, plan: Option<&Plan>, found: Option<&anyof::Found>, o
                     hi = hi.min(b.clone());
                 } else if plan.is_some_and(|old| old.score.0 != 0) || !finds_few(t, &p, rd) {
                     // Keep a selective lookup and avoid probing wide ranges.
-                } else if let (Some(i), None) = (index, p.index) {
+                } else if let (Some(i), None) = (index.filter(|&i| !t.indexes[i].twice), p.index) {
                     // An earlier condition chose an index. A short run of
-                    // primary rows can be put in that same index order.
+                    // primary rows can be put in that same index order. (Not if
+                    // an entry is not what its row alone says: `twice`.)
                     let (rows, more) = rd.scan_page(a, b, PAGE, false);
                     if !more {
                         let mut page = Vec::new();
@@ -6139,7 +6140,7 @@ fn distinct_as_groups(sel: &Select, sources: &Sources) -> Option<Select> {
     one.sort_unstable();
     one.dedup();
     let starts = |parts: &[Part]| parts.len() > one.len() && one.iter().all(|c| parts[..one.len()].iter().any(|p| p.col == *c && heads_key(t, p)));
-    if !starts(&t.pk) && !t.seen().any(|(_, ix)| starts(&ix.parts) || !ix.unique && ix.parts.len() == one.len() && starts(&[&ix.parts[..], &t.pk[..1]].concat())) {
+    if !starts(&t.pk) && !t.seen().any(|(_, ix)| starts(&ix.parts) || ix.then_by_pk() && ix.parts.len() == one.len() && starts(&[&ix.parts[..], &t.pk[..1]].concat())) {
         return None;
     }
     let group_by = one.iter().map(|&c| Expr::Col(Some(src.binding.clone()), t.columns[c].name.clone())).collect();
@@ -9023,7 +9024,6 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             let prefix = usual.as_ref().and_then(|p| p.index)
                 .is_some_and(|i| src.def.indexes[i].parts.iter().any(|p| p.prefix.is_some()));
             ordered = ordered_plan(&src.def, &by_col, &order, filter.len().min(1) * given, w, usual.as_ref(), rd, &src.hints[1])
-                .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
                 .or_else(|| sink.as_ref().filter(|_| !prefix && !usual.as_ref().is_some_and(|p| finds_few(&src.def, p, rd))).and_then(|_| ordered_plan(&src.def, &by_col, &order, given.max(1), w, None, rd, &src.hints[1])))
                 .map(|(p, back)| (p, back, w));
             // (With what the arms of an OR bound together, if that is better.)
@@ -9032,7 +9032,6 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                 hull.into_iter().for_each(|(c, x)| by_col.entry(c).or_default().push(x));
                 let usual = chosen(src, &by_col, rd);
                 ordered = ordered_plan(&src.def, &by_col, &order, usize::MAX, w, usual.as_ref(), rd, &src.hints[1])
-                    .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
                     .filter(|(p, _)| p.score.1 && (p.score.0 > 0 || w <= PAGE as u64) && ordered.as_ref().is_none_or(|(o, ..)| p.score > o.score))
                     .map(|(p, back)| (p, back, w))
                     .or(ordered);

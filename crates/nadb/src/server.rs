@@ -90,6 +90,10 @@ pub(crate) enum Ev {
     /// What a read inside a transaction read, for its COMMIT check; sent by
     /// the query thread before it answers, so it lands before the next statement.
     TxReads { tx: u64, log: TxLog, accepted: Option<mpsc::Sender<bool>> },
+    /// A transaction with the many writes of a statement in it (None: lost).
+    Joined { seq: u64, tx: Option<Box<Tx>> },
+    /// Parts of the locks of transaction `tx`, and what they are in one.
+    LocksJoined { tx: u64, old: Vec<Arc<crate::rowlocks::Part>>, new: Option<Arc<crate::rowlocks::Part>> },
     /// Reserve space for a growing LOCAL INFILE row on this node.
     FileSpace { bytes: usize, reply: mpsc::Sender<FileSpace> },
     /// A connection that had a transaction has ended.
@@ -466,6 +470,12 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Writes that look for their rows on a thread while others go on, and
     // what was written meanwhile.
     let mut searching: Vec<Running> = Vec::new();
+    // Statements of transactions that are done but for their many writes:
+    // a thread puts those to the transaction's (`join`).
+    let mut joining: Vec<Joining> = Vec::new();
+    // Transactions with locks to join (rowlocks::Part), and how many
+    // threads are at it.
+    let (mut locks_to_join, mut lock_joins) = (std::collections::BTreeSet::<u64>::new(), 0usize);
     let mut recent = Recent::default();
     // Statements that wait for rows another transaction holds (rowlocks.rs),
     // and whether one may have ended since they were looked at.
@@ -771,6 +781,8 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::Stopped) => "ending statements that wait",
             Some(Ev::Catalog) => "loading the catalog",
             Some(Ev::Wrote { .. }) => "rows of a write found",
+            Some(Ev::Joined { .. }) => "a transaction's writes joined",
+            Some(Ev::LocksJoined { .. }) => "a transaction's locks joined",
             Some(Ev::Client { .. }) => "client command",
             Some(Ev::SnapshotReq { .. }) => "snapshot request",
             Some(Ev::SnapFetched { .. }) => "snapshot fetched",
@@ -906,6 +918,50 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // (Another seq: the Peacekeeper changed meanwhile.)
                 if let Some(r) = searching.iter_mut().chain(sql_running.as_mut()).find(|r| r.away == Some(seq)) {
                     r.back = Some(done);
+                }
+            }
+            Some(Ev::Joined { seq, tx }) => if let Some(i) = joining.iter().position(|j| j.seq == seq) {
+                let j = joining.swap_remove(i);
+                // (Gone meanwhile: its connection ended, or it was idle.)
+                let text = match (tx, txs.get_mut(&j.id)) {
+                    (Some(mut tx), Some(t)) => {
+                        tx.takes_over(t);
+                        let (stale, written) = (tx.log.stale, tx.encoded);
+                        *t = *tx;
+                        if stale {
+                            txs.remove(&j.id);
+                            relook = true;
+                            STALE.to_string()
+                        } else {
+                            tx_answer(j.result, j.insert, written)
+                        }
+                    }
+                    _ => {
+                        txs.remove(&j.id);
+                        relook = true;
+                        tx_lost(&mut tx_dropped, j.id)
+                    }
+                };
+                // (As if it had been answered when it ran: `depends_on`.)
+                let waits = j.depends_on.filter(|req| sql_inflight.iter().any(|f| f.0 <= *req));
+                if j.failed {
+                    fail_deferred(&mut [(0, j.reply, text)].into());
+                } else if let Some(req) = waits {
+                    deferred.push_back((req, j.reply, text));
+                } else if node.role() == Role::Leader && !matches!(node.read_proof(now()), nadb_core::ReadProof::Round) {
+                    let _ = j.reply.send(text);
+                } else {
+                    proving.push(Proving { reply: j.reply, text, came: now(), term: j.term, confirmed: None });
+                }
+            },
+            Some(Ev::LocksJoined { tx, old, new }) => {
+                lock_joins -= 1;
+                // (It may have ended: then they go.)
+                if let Some(t) = txs.get_mut(&tx) {
+                    if new.is_some() {
+                        locks_to_join.insert(tx);
+                    }
+                    t.locks.joined(&old, new);
                 }
             }
             Some(Ev::FileSpace { bytes, reply }) => {
@@ -1312,6 +1368,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let _ = r.reply.send(not_leader_json(&node, &client_addr));
                 let _ = nadb_store::threads::detached(thread::Builder::new().name("free".into()), move || drop(r));
             }
+            for j in joining.drain(..) {
+                let _ = j.reply.send(not_leader_json(&node, &client_addr)); // its transaction goes with the others
+            }
             for r in searching.drain(..).chain(sql_running.take()) {
                 let _ = r.reply.send(not_leader_json(&node, &client_addr)); // never proposed: safe to retry
             }
@@ -1559,7 +1618,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             while applied {
                 let proof = node.read_proof(now());
                 let unproven = |o: &SqlOpts| o.confirmed.is_none() && proof == nadb_core::ReadProof::Round;
-                let mut before: HashSet<u64> = sql_running.iter().chain(&searching).map(|r| r.opts.conn).collect();
+                let mut before: HashSet<u64> = sql_running.iter().chain(&searching).map(|r| r.opts.conn).chain(joining.iter().map(|j| j.conn)).collect();
                 let t = now();
                 let mut waits = false;
                 let next = sql_queue.iter_mut().position(|q| {
@@ -1802,7 +1861,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let cat = moved.catalog(cat);
                         let then = TxReader { base: &vr, batch: &moved.entries, reserved: &none, log: None };
                         let rd = TxReader { base: if moved.entries.is_empty() { &vr } else { &then }, batch: &tb, reserved: &none, log: (logged && (checksum || !matches!(stmt, Stmt::Show(_)))).then_some(&log) };
-                        let mut out = stream.map(|c| crate::stream::Output::new(reply.clone(), c, at, &moved.loose));
+                        let mut out = stream.map(|c| crate::stream::Output::new(reply.clone(), c, at));
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &stmt {
                             Stmt::Select(sel) if out.is_some() => nadb_sql::query::stream::select_to(sel, &cat, &rd, &mut ctx, &session, out.as_mut().unwrap()),
                             Stmt::Select(sel) => nadb_sql::query::select_limited(sel, &cat, &rd, &mut ctx, &session),
@@ -1894,25 +1953,29 @@ pub fn serve(opts: ServeOpts) -> ! {
                 if sql_running.is_none() {
                     // Keep the usual conflict check *after* waiting. While a
                     // large result waits here smaller ones can go past it.
-                    if let Some(i) = searching.iter().position(|r| r.back.as_ref().is_some_and(|(_, _, _, encoded)| {
+                    if let Some(i) = searching.iter().position(|r| r.back.as_ref().is_some_and(|(_, _, _, encoded, _)| {
                         !catchup.pacing() || !catchup.hold(now(), r.opts.came, encoded.as_ref().map_or(0, Vec::len))
                     })) {
                         let r = &searching[i];
                         if !sql_may_start(&node, &store, &overlay, sql_inflight.len(), &Stmt::Commit, false) {
                             break;
                         }
-                        let (res, _, seen, _) = r.back.as_ref().unwrap();
+                        let (res, _, seen, ..) = r.back.as_ref().unwrap();
                         let none = Batch::default();
-                        let own = res.as_ref().map_or(&none, |d| &d.0);
+                        // (A COMMIT holds the rows it writes, and its counters
+                        // are raised when it is proposed.)
+                        let own = res.as_ref().ok().filter(|_| r.commit.is_none()).map_or(&none, |d| &d.0);
                         let ids = r.commit.is_none() && own.changes.keys().take_while(|k| k.starts_with(&[0; 6])).any(|k| is_counter(k) && ai_reserved.get(k) != r.reserved.get(k));
                         // (COMMIT asks of the rights itself: conflict_but_reads.)
                         let rights = r.commit.is_none() && r.opts.unchecked(shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).0);
-                        let again = ids || rights || recent.changed(r.at, seen, own);
+                        // (A COMMIT that cannot be stays so: not looked at again.)
+                        let again = ids || rights || !(r.commit.is_some() && res.is_err()) && recent.changed(r.at, seen, own);
                         let mut r = searching.remove(i);
                         if again && r.commit.is_some() {
                             // (Without its record of reads it cannot commit.)
-                            if let (Some(t), Some((_, log, _, _))) = (r.commit.and_then(|id| txs.get_mut(&id)), r.back.take()) {
+                            if let (Some(t), Some((Ok((batch, ..)), log, ..))) = (r.commit.and_then(|id| txs.get_mut(&id)), r.back.take()) {
                                 t.log = log;
+                                t.batch = std::sync::Arc::new(batch);
                             }
                         }
                         if again {
@@ -1923,7 +1986,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                     }
                 }
-                let mut before: HashSet<u64> = searching.iter().map(|r| r.opts.conn).collect();
+                let mut before: HashSet<u64> = searching.iter().map(|r| r.opts.conn).chain(joining.iter().map(|j| j.conn)).collect();
                 // (A search sees what was confirmed, so that must be applied.)
                 let no_search = searching.len() >= SEARCHES || store.applied() < acked;
                 let computing = catchup.pacing() && searching.iter().any(|r| r.back.is_none());
@@ -2145,7 +2208,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"conflict\",\"detail\":\"{}\"}}", esc(&why)));
                                     }
                                     None => {
-                                        let b = t.into_batch(&rd);
+                                        let b = t.into_batch(&rd, &mut None);
                                         if b.is_empty() {
                                             let _ = reply.send(outcome_json(&exec::Outcome::default(), None));
                                         } else {
@@ -2187,18 +2250,19 @@ pub fn serve(opts: ServeOpts) -> ! {
                 what = "starting a COMMIT";
                 write_seq += 1;
                 r.away = Some(write_seq);
-                let failed = |why: &str| Some((Err(why.to_string()), TxLog::default(), Default::default(), None));
+                let failed = |why: &str| Some((Err(why.to_string()), TxLog::default(), Default::default(), None, None));
                 match (store.view(store.applied()), txs.get_mut(&id)) {
                     (Ok(view), Some(t)) => {
                         r.at = view.at;
                         let (seq, back, log) = (write_seq, ev_tx.clone(), std::mem::take(&mut t.log));
+                        let batch = std::mem::take(&mut t.batch);
+                        let now_cat = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
                         let started = crate::limits::thread("commit", crate::STACK, move || {
                             crate::prio::background();
                             let _cpu = nadb_store::cpu::Share::join();
                             let vr = ViewReader::new(view);
-                            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| log.changed(&vr))).unwrap_or(Some("the check of what this transaction read failed; it was rolled back, try it again"));
-                            let seen = ReadRanges { rows: log.ranges(), ..Default::default() };
-                            let _ = back.send(Ev::Wrote { seq, done: (found.map_or(Ok(Default::default()), |why| Err(why.to_string())), log, seen, None) });
+                            let done = check_commit(log, batch, &vr, |b| now_cat.and_then(|cat| encode_large(b, &cat)));
+                            let _ = back.send(Ev::Wrote { seq, done });
                         });
                         if let Err(e) = started {
                             no_thread("commit", &e);
@@ -2218,7 +2282,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let current = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).0;
                 let now_cat = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
                 let id = r.commit.take().unwrap();
-                match (txs.remove(&id), r.back.take().unwrap().0) {
+                let (found, _, _, mut encoded, _) = r.back.take().unwrap();
+                let mut gone = txs.remove(&id);
+                let found = found.map(|(batch, ..)| if let Some(t) = &mut gone { t.batch = std::sync::Arc::new(batch) });
+                match (gone, found) {
                     (None, _) => {
                         let _ = r.reply.send(tx_lost(&mut tx_dropped, id));
                     }
@@ -2227,7 +2294,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let _ = r.reply.send(format!("{{\"ok\":false,\"error\":\"conflict\",\"detail\":\"{}\"}}", esc(&why)));
                         }
                         None => {
-                            r.batch = t.into_batch(&rd);
+                            let batch = t.into_batch(&rd, &mut encoded);
+                            r.back = Some((Ok((batch, exec::Outcome::default(), None)), TxLog::default(), Default::default(), encoded, None));
                             // (Not in the transaction any more; proposed below.)
                             (r.away, r.opts) = (None, SqlOpts { conn: r.opts.conn, ..SqlOpts::default() });
                             sql_running = Some(r);
@@ -2267,6 +2335,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let (stmt, text, mut ctx, reserved) = (r.stmt.clone(), r.text.clone(), r.ctx.clone(), ai_reserved.clone());
                         let in_tx = r.tx.and_then(|id| txs.get(&id)).map(|t| t.batch.clone());
                         let note = r.tx.is_some();
+                        OPEN.store(txs.len(), Ordering::Relaxed);
                         let skip = r.skip.clone();
                         // (An ALTER goes on without its client.)
                         let stop = (!stmt.is_ddl() && !matches!(stmt, Stmt::AlterStep)).then(|| r.opts.stop.clone());
@@ -2308,11 +2377,16 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let (res, seen) = res.unwrap_or_else(|p| (Err(panic_detail(p)), Default::default()));
                             // (The loop adds to the transaction's writes: not a copy.)
                             drop(in_tx);
-                            let _ = back.send(Ev::Wrote { seq, done: (res, log.into_inner(), seen, encoded) });
+                            let log = log.into_inner();
+                            let none = Batch::default();
+                            let wants = (skip.is_none() && (note || OPEN.load(Ordering::Relaxed) > 0))
+                                // (If that panics the loop makes them, as for a few.)
+                                .then(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Wants::of_many(&stmt, res.as_ref().map_or(&none, |d| &d.0), &log, (!note).then_some(&seen)))).ok().flatten()).flatten();
+                            let _ = back.send(Ev::Wrote { seq, done: (res, log, seen, encoded, wants) });
                         });
                         if let Err(e) = started {
                             no_thread("write", &e);
-                            r.back = Some((Err("the server cannot start another thread now; try again".into()), TxLog::default(), Default::default(), None));
+                            r.back = Some((Err("the server cannot start another thread now; try again".into()), TxLog::default(), Default::default(), None, None));
                         }
                         if searches_beside(&r.stmt, &r.opts, catalog.as_ref(), &r.db) {
                             overlay.since(r.at).for_each(|(i, keys)| recent.note(i, keys));
@@ -2343,12 +2417,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // Nor may it wait for the disk here: with all others the
                 // heartbeats would wait too, and the messages of the peers.
                 let here = r.back.is_none() && !r.opts.on_disk && matches!(r.stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_));
-                let mut encoded = None;
+                let (mut encoded, mut wants, mut weighs) = (None, None::<Wants>, None);
                 let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_the_loop(here, r.batch.changes.len(), r.opts.tally.clone(), || nadb_store::cpu::within(most, usize::MAX, || {
                 let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &*t.batch).unwrap_or(&empty_batch);
                 let rd = TxReader { base: &rd, batch: tb, reserved: &ai_reserved, log: note.then_some(&tx_log) };
-                if let Some((res, log, s, bytes)) = r.back.take() {
-                    encoded = bytes;
+                if let Some((res, log, s, bytes, w)) = r.back.take() {
+                    (encoded, wants) = (bytes, w);
                     tx_log.replace(log);
                     seen = s;
                     (r.batch, r.out, r.rows) = res?;
@@ -2469,14 +2543,19 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // that one to end, and is then run from the start.
                 let mut want = Locks::default();
                 if !matches!(step, Ok(false)) && (r.tx.is_some() || !txs.is_empty()) && !matches!(r.stmt, Stmt::Commit) && !r.stmt.is_ddl() && !r.stmt.of_temporary() {
-                    want = wanted(&r, &tx_log.borrow());
-                    if r.skip.is_some() {
-                        want = Locks::default(); // the rows it was given
-                    }
-                    if r.tx.is_none() || r.skip.is_some() {
-                        want.read(&seen.rows, locks_exclusive(&r.stmt));
-                        want.read(&seen.zones, false);
-                    }
+                    want = match wants.take() {
+                        Some(w) => {
+                            weighs = Some(w.bytes);
+                            w.locks
+                        }
+                        None if r.skip.is_some() => { // the rows it was given
+                            let mut given = Locks::default();
+                            given.read(&seen.rows, locks_exclusive(&r.stmt));
+                            given.read(&seen.zones, false);
+                            given
+                        }
+                        None => wanted(&r.stmt, &r.batch, &tx_log.borrow(), r.tx.is_none().then_some(&seen)),
+                    };
                 }
                 // A table being copied takes no writes: a row written now would
                 // be missing in the copy. (Here for all of them, INSERT and
@@ -2506,7 +2585,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // once: ROLLBACK keeps it, as MySQL, and no two transactions
                 // take one id. Only its rows (AS SELECT) are the transaction's.
                 if let (Ok(true), true, Some(id)) = (&step, r.stmt.of_temporary(), r.tx) {
-                    if !tx_over_budget(&txs, id, &r.batch, tx_log.borrow().bytes) {
+                    if !tx_over_budget(&txs, id, batch_bytes(&r.batch), tx_log.borrow().bytes) {
                         let gone: Vec<u32> = r.batch.changes.iter().filter(|(k, v)| v.is_none() && k.starts_with(&nadb_sql::temporary::all_prefix())).filter_map(|(k, _)| rd.get(k)?.first_chunk::<4>().map(|b| u32::from_be_bytes(*b))).collect();
                         let (own, rows) = std::mem::take(&mut r.batch.changes).into_iter().partition(|(k, _)| k.starts_with(&[0; 4]));
                         r.batch.changes = own;
@@ -2575,7 +2654,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             sql_running = Some(r); // more slices next turn
                         }
                     }
-                    Ok(true) if r.tx.is_some() && tx_over_budget(&txs, r.tx.unwrap(), &r.batch, r.log.bytes + tx_log.borrow().bytes) => {
+                    Ok(true) if r.tx.is_some() && tx_over_budget(&txs, r.tx.unwrap(), *weighs.get_or_insert_with(|| batch_bytes(&r.batch)), r.log.bytes + tx_log.borrow().bytes) => {
                         // The statement is undone; the transaction stays open.
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"Multi-statement transaction required more than {} MiB of storage (open transactions of this node together); COMMIT sooner or write less in one transaction\"}}", crate::answer::budget() >> 20), &mut deferred, &mut proving);
                     }
@@ -2583,31 +2662,38 @@ pub fn serve(opts: ServeOpts) -> ! {
                         None => answer(&r.reply, tx_lost(&mut tx_dropped, r.tx.unwrap()), &mut deferred, &mut proving),
                         Some(t) => {
                             // Kept in the transaction until COMMIT; nothing is proposed.
-                            for (k, v) in &r.batch.changes {
-                                if let (true, Some(v)) = (is_counter(k), v) {
+                            for (k, v) in r.batch.changes.range(counters()) {
+                                if let Some(v) = v {
                                     let e = ai_reserved.entry(k.clone()).or_insert(0);
                                     *e = (*e).max(counter_value(v));
                                 }
+                            }
+                            if r.batch.changes.len() + r.log.gets.len() + tx_log.borrow().gets.len() >= MANY {
+                                // Off this loop: 100,000 rows took it half a second.
+                                write_seq += 1;
+                                t.locks.absorb(want);
+                                locks_to_join.insert(r.tx.unwrap());
+                                let full = t.lend(weighs.unwrap_or_else(|| batch_bytes(&r.batch)), r.log.bytes + tx_log.borrow().bytes);
+                                joining.push(Joining {
+                                    seq: write_seq, id: r.tx.unwrap(), conn: r.opts.conn, reply: r.reply, insert: matches!(r.stmt, Stmt::Insert(_)),
+                                    result: r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), depends_on, term: worked_in, failed: false,
+                                });
+                                released.extend(join(write_seq, full, r.batch, [r.log, tx_log.into_inner()], ev_tx.clone()));
+                                continue;
                             }
                             t.absorb(std::mem::take(&mut r.batch.changes));
                             t.log.absorb(std::mem::take(&mut r.log));
                             t.log.absorb(tx_log.take());
                             t.locks.absorb(want);
+                            locks_to_join.insert(r.tx.unwrap());
                             t.used = Instant::now();
                             if t.log.stale {
                                 // COMMIT would fail: told before more is done.
                                 txs.remove(&r.tx.unwrap());
                                 relook = true;
-                                answer(&r.reply, "{\"ok\":false,\"error\":\"conflict\",\"detail\":\"a row this transaction read before was changed by another transaction since; it was rolled back, try it again\"}".into(), &mut deferred, &mut proving);
+                                answer(&r.reply, STALE.into(), &mut deferred, &mut proving);
                             } else {
-                                let mut result = r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None));
-                                // A connection feeding one statement in pages can stop
-                                // early, even on a follower. An ordinary transaction
-                                // may still shrink its writes before COMMIT.
-                                if t.encoded > crate::codec::MAX_ENTRY && matches!(r.stmt, Stmt::Insert(_)) {
-                                    result.pop();
-                                    result.push_str(&format!(",\"transaction_bytes\":{}}}", t.encoded));
-                                }
+                                let result = tx_answer(r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), matches!(r.stmt, Stmt::Insert(_)), t.encoded);
                                 answer(&r.reply, result, &mut deferred, &mut proving);
                             }
                         }
@@ -2704,6 +2790,16 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             }
         }
+        while lock_joins < LOCK_JOINS {
+            let Some(id) = locks_to_join.pop_first() else { break };
+            let Some(old) = txs.get_mut(&id).and_then(|t| t.locks.to_join()) else { continue };
+            locks_to_join.insert(id);
+            lock_joins += 1;
+            released.extend(beside("locks", crate::STACK, ev_tx.clone(), move || {
+                let new = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Arc::new(crate::rowlocks::Part::join(&old)))).ok();
+                Ev::LocksJoined { tx: id, old, new }
+            }));
+        }
         if draft.is_none() && (!node.is_leader() || !behind) && !held_proposals.is_empty() {
             released.append(&mut held_proposals);
         }
@@ -2793,7 +2889,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         if hand.active() {
             // No reserved log slot or statement still capable of proposing.
             // The core additionally waits for the local and majority flush.
-            let drained = pending.is_empty() && draft.is_none() && searching.is_empty() && sql_running.is_none()
+            let drained = pending.is_empty() && draft.is_none() && searching.is_empty() && joining.is_empty() && sql_running.is_none()
                 && sql_queue.is_empty() && sql_inflight.is_empty() && deferred.is_empty() && proving.is_empty()
                 && altering.is_empty() && store.applied() == node.last_index() && install.is_none();
             let quiet = querying.load(Ordering::SeqCst) == 0 && crate::stream::drained();
@@ -2874,6 +2970,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     overlay.clear();
                     DEFINED.store(0, Ordering::Release);
                     fail_deferred(&mut deferred);
+                    joining.iter_mut().for_each(|j| j.failed |= j.depends_on.is_some());
                     let _ = reply.send("{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed before the statement was confirmed; it may or may not have committed\"}".into());
                 }
                 Output::Ack { req, index, level, degraded } => {
@@ -2916,6 +3013,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     overlay.clear();
                     DEFINED.store(0, Ordering::Release);
                     fail_deferred(&mut deferred);
+                    joining.iter_mut().for_each(|j| j.failed |= j.depends_on.is_some());
                     catalog = None;
                     forget_catalog(&shared_catalog);
                     crate::mysql::typed::moved_all(tables_at);
@@ -3472,7 +3570,7 @@ impl TryRead<'_> {
                 return None;
             }
             session.served = nadb_sql::session::Served { proven, applied: Some(at) };
-            let (vr, own, none, loose) = (ViewReader::new(view.clone()), Batch::default(), HashMap::new(), Default::default());
+            let (vr, own, none) = (ViewReader::new(view.clone()), Batch::default(), HashMap::new());
             let most = crate::quick::ROWS;
             // (On a connection's own thread the first rows say it: to plan
             // each short one twice took a fifth more CPU.)
@@ -3486,7 +3584,7 @@ impl TryRead<'_> {
             }
             // Typed rows for a local port, if they fit one page.
             let Some(c) = stream.filter(|_| reply.local()) else { return crate::quick::run(sel, cat, &rd, ctx, &session) };
-            let mut page = crate::stream::Output::page(reply.clone(), c.clone(), at, &loose);
+            let mut page = crate::stream::Output::page(reply.clone(), c.clone(), at);
             let rs = nadb_sql::query::stream::select_to(sel, cat, &rd, ctx, &session, &mut page).ok()?;
             if page.started() {
                 sent = true;
@@ -5172,7 +5270,7 @@ fn looked(or: bool, f: impl FnOnce() -> bool) -> bool {
 }
 
 fn encode_large(b: &mut Batch, cat: &Catalog) -> Option<Vec<u8>> {
-    if b.changes.len() < 2048 && b.encoded_len() < 512 * 1024 {
+    if b.changes.len() < MANY && b.encoded_len() < 512 * 1024 {
         return None;
     }
     nadb_sql::acl::mark(b, &cat.acl);
@@ -5220,7 +5318,7 @@ fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> b
 /// Is this the COMMIT of a transaction that wrote, and read so much that a
 /// second look at it takes more than a few milliseconds, or waits for the disk?
 fn long_commit(st: &Stmt, opts: &SqlOpts, txs: &HashMap<u64, Tx>) -> bool {
-    matches!(st, Stmt::Commit) && opts.tx.and_then(|id| txs.get(&id)).is_some_and(|t| t.wrote && (opts.on_disk || t.log.long()))
+    matches!(st, Stmt::Commit) && opts.tx.and_then(|id| txs.get(&id)).is_some_and(|t| t.wrote && (opts.on_disk || t.log.long() || t.batch.changes.len() >= MANY || t.encoded >= 512 << 10))
 }
 
 struct StoreReader<'a> {
@@ -5311,8 +5409,8 @@ fn tables_json(c: &Catalog) -> String {
 }
 
 /// Worker result, reads for revalidation, and optional pre-encoded DML.
-/// A conflict discards all four together and starts the statement afresh.
-type Written = (Result<(Batch, exec::Outcome, Option<String>), String>, TxLog, ReadRanges, Option<Vec<u8>>);
+/// A conflict discards all of them together and starts the statement afresh.
+type Written = (Result<(Batch, exec::Outcome, Option<String>), String>, TxLog, ReadRanges, Option<Vec<u8>>, Option<Wants>);
 
 /// A write statement being executed in slices on the Peacekeeper.
 struct Running {
@@ -5352,7 +5450,7 @@ impl Running {
     /// tables cannot be read now it fails: never on what they hide.
     fn own_catalog(&mut self, temps: &mut Temps, shared: &SharedCatalog, rd: &dyn Reader) -> Option<std::sync::Arc<Catalog>> {
         own_catalog(temps, shared, rd, &self.opts, &self.db).unwrap_or_else(|e| {
-            self.back.get_or_insert_with(|| (Err(e), TxLog::default(), Default::default(), None));
+            self.back.get_or_insert_with(|| (Err(e), TxLog::default(), Default::default(), None, None));
             None
         })
     }
@@ -5391,15 +5489,122 @@ fn blockers(txs: &HashMap<u64, Tx>, want: &Locks, me: Option<u64>) -> Vec<u64> {
     txs.iter().filter(|(id, t)| Some(**id) != me && t.locks.clash(want)).map(|(id, _)| *id).collect()
 }
 
+/// So many rows or keys of one statement are not gone through on the loop.
+const MANY: usize = 2048;
+
+/// Transactions open on this Peacekeeper: does a write's thread have to tell
+/// what it wants to hold?
+static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The rows a statement that ran must hold: those it changes, and those it
-/// looked at.
-fn wanted(r: &Running, log: &TxLog) -> Locks {
-    let mut want = Locks::default();
-    r.batch.changes.keys().for_each(|k| want.key(k, true));
-    let exclusive = locks_exclusive(&r.stmt);
-    log.gets.iter().for_each(|(k, (_, zone))| want.key(k, exclusive && !zone));
-    log.scans.iter().for_each(|((from, _, _), (_, to, _, zone))| want.add(from, to, exclusive && !zone));
+/// looked at (`seen`: outside a transaction, where no log is kept).
+fn wanted(stmt: &Stmt, batch: &Batch, log: &TxLog, seen: Option<&ReadRanges>) -> Locks {
+    let exclusive = locks_exclusive(stmt);
+    let end = |k: &[u8]| [k, &[0]].concat();
+    let mut want = Locks::of(batch.changes.keys().map(|k| (k.clone(), end(k), true))
+        .chain(log.gets.iter().map(|(k, (_, zone))| (k.clone(), end(k), exclusive && !zone)))
+        .chain(log.scans.iter().map(|((from, _, _), (_, to, _, zone))| (from.clone(), to.clone(), exclusive && !zone))));
+    if let Some(seen) = seen {
+        want.read(&seen.rows, exclusive);
+        want.read(&seen.zones, false);
+    }
     want
+}
+
+/// `wanted` of a statement with many rows, made on its own thread.
+pub(crate) struct Wants {
+    locks: Locks,
+    /// What its writes take (`change_bytes`).
+    bytes: usize,
+}
+
+impl Wants {
+    fn of_many(stmt: &Stmt, batch: &Batch, log: &TxLog, seen: Option<&ReadRanges>) -> Option<Wants> {
+        (batch.changes.len() + log.gets.len() + log.scans.len() >= MANY).then(|| Wants { locks: wanted(stmt, batch, log, seen), bytes: batch_bytes(batch) })
+    }
+}
+
+/// A statement of a transaction whose many writes a thread adds to the
+/// transaction's. Its locks are held already, and its connection waits.
+struct Joining {
+    seq: u64,
+    /// Of this transaction.
+    id: u64,
+    conn: u64,
+    reply: crate::answer::Reply,
+    result: String,
+    insert: bool,
+    /// What `answer` goes by where a statement runs.
+    depends_on: Option<u64>,
+    term: u64,
+    /// What it depended on was not confirmed.
+    failed: bool,
+}
+
+/// So many threads join locks at once.
+const LOCK_JOINS: usize = 4;
+
+/// `work` on a thread, which sends what comes of it. If no thread can start
+/// it is done here, and returned: never sent, the loop cannot wait for room
+/// in its own queue.
+fn beside(name: &'static str, stack: usize, back: SyncSender<Ev>, work: impl FnOnce() -> Ev + Send + 'static) -> Option<Ev> {
+    let work = Arc::new(std::sync::Mutex::new(Some(work)));
+    let theirs = work.clone();
+    let take = |w: &std::sync::Mutex<Option<_>>| w.lock().unwrap_or_else(|p| p.into_inner()).take();
+    let started = crate::limits::thread(name, stack, move || {
+        if let Some(work) = take(&theirs) {
+            let _ = back.send(work());
+        }
+    });
+    started.err().and_then(|e| {
+        no_thread(name, &e);
+        take(&work).map(|work| work())
+    })
+}
+
+/// Adds `batch` and what was read for it to `tx`, on a thread.
+fn join(seq: u64, mut tx: Box<Tx>, mut batch: Batch, logs: [TxLog; 2], back: SyncSender<Ev>) -> Option<Ev> {
+    beside("join", crate::STACK, back, move || {
+        let tx = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            tx.absorb(std::mem::take(&mut batch.changes));
+            logs.into_iter().for_each(|l| tx.log.absorb(l));
+            tx
+        })).ok();
+        Ev::Joined { seq, tx }
+    })
+}
+
+/// A long COMMIT's look at what it read, and its writes as they go into the
+/// log. Whatever panics, it has an answer: else its client would wait for
+/// ever, and others for its locks.
+fn check_commit(log: TxLog, batch: std::sync::Arc<Batch>, now: &dyn Reader, encode: impl FnOnce(&mut Batch) -> Option<Vec<u8>>) -> Written {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let found = log.changed(now);
+        let seen = ReadRanges { rows: log.ranges(), ..Default::default() };
+        let mut encoded = None;
+        let done = match found {
+            Some(why) => Err(why.to_string()),
+            None => {
+                let mut b = std::sync::Arc::try_unwrap(batch).unwrap_or_else(|a| (*a).clone());
+                encoded = encode(&mut b);
+                Ok((b, exec::Outcome::default(), None))
+            }
+        };
+        (done, log, seen, encoded, None)
+    })).unwrap_or_else(|_| (Err("the check of what this transaction read failed; it was rolled back, try it again".into()), TxLog::default(), Default::default(), None, None))
+}
+
+const STALE: &str = "{\"ok\":false,\"error\":\"conflict\",\"detail\":\"a row this transaction read before was changed by another transaction since; it was rolled back, try it again\"}";
+
+/// The answer of a statement of a transaction. A connection feeding one
+/// statement in pages can stop early, even on a follower. An ordinary
+/// transaction may still shrink its writes before COMMIT.
+fn tx_answer(mut result: String, insert: bool, written: usize) -> String {
+    if written > crate::codec::MAX_ENTRY && insert {
+        result.pop();
+        result.push_str(&format!(",\"transaction_bytes\":{}}}", written));
+    }
+    result
 }
 
 /// A write, or a locking read: its answer is made here too.
@@ -5756,7 +5961,7 @@ struct Rights {
 }
 
 /// An open transaction (doc 10).
-struct Tx {
+pub(crate) struct Tx {
     /// Shared with the statements reading it (no copy per read).
     batch: std::sync::Arc<Batch>,
     log: TxLog,
@@ -5893,7 +6098,7 @@ impl Seen {
         for t in std::sync::Arc::make_mut(&mut c.tables).values_mut() {
             if self.loose.iter().any(|(id, _)| *id == t.id) {
                 let id = t.id;
-                std::sync::Arc::make_mut(t).indexes.iter_mut().filter(|ix| self.loose.contains(&(id, ix.id))).for_each(|ix| ix.unique = false);
+                std::sync::Arc::make_mut(t).indexes.iter_mut().filter(|ix| self.loose.contains(&(id, ix.id))).for_each(|ix| ix.read_twice());
             }
         }
         std::sync::Arc::new(c)
@@ -5909,9 +6114,13 @@ fn savepoint_over_budget(held: &usize, _id: u64) -> bool {
     held + 128 > crate::answer::budget()
 }
 
-/// Would these writes take the node's open transactions past the budget?
-fn tx_over_budget(txs: &HashMap<u64, Tx>, id: u64, add: &Batch, add_log: usize) -> bool {
-    let add: usize = add.changes.iter().map(|(k, v)| change_bytes(k, v)).sum::<usize>() * if txs.get(&id).is_some_and(|t| !t.savepoints.is_empty()) { 2 } else { 1 };
+fn batch_bytes(b: &Batch) -> usize {
+    b.changes.iter().map(|(k, v)| change_bytes(k, v)).sum()
+}
+
+/// Would these writes (`batch_bytes`) take the node's open transactions past the budget?
+fn tx_over_budget(txs: &HashMap<u64, Tx>, id: u64, add: usize, add_log: usize) -> bool {
+    let add = add * if txs.get(&id).is_some_and(|t| !t.savepoints.is_empty()) { 2 } else { 1 };
     tx_held(txs) + add + add_log > crate::answer::budget()
 }
 
@@ -6008,7 +6217,33 @@ fn tx_lost(dropped: &mut HashMap<u64, String>, id: u64) -> String {
     dropped.remove(&id).unwrap_or_else(|| TX_LOST.to_string())
 }
 
+/// Very much of it is given back on a thread.
+impl Drop for Tx {
+    fn drop(&mut self) {
+        if self.batch.changes.len() + self.undo.len() > 10_000 || self.bytes > 4 << 20 {
+            crate::rowlocks::free((std::mem::take(&mut self.batch), std::mem::take(&mut self.undo), std::mem::take(&mut self.undo_seen)));
+        }
+    }
+}
+
 impl Tx {
+    /// All of it but its locks, for a thread to add `batch` to. What stays
+    /// holds the locks and its place in the budget.
+    fn lend(&mut self, writes: usize, log: usize) -> Box<Tx> {
+        let more = writes * if self.savepoints.is_empty() { 1 } else { 2 };
+        let mut stays = Tx::new(self.catalog_gen, None, self.conn, self.level);
+        (stays.bytes, stays.wrote, stays.snap) = (self.bytes + self.log.bytes + log + more, self.wrote, self.snap.clone());
+        std::mem::swap(&mut stays.locks, &mut self.locks);
+        Box::new(std::mem::replace(self, stays))
+    }
+
+    /// It is back, in place of what stayed.
+    fn takes_over(&mut self, stayed: &mut Tx) {
+        self.locks = std::mem::take(&mut stayed.locks);
+        self.log.absorb(std::mem::take(&mut stayed.log));
+        (self.used, stayed.bytes) = (Instant::now(), 0);
+    }
+
     /// What its next plain SELECT reads, `view` and `cat` being the present.
     /// Before it writes or locks, all its SELECTs read one moment, so a
     /// transaction that only reads sees a consistent state and always
@@ -6118,6 +6353,109 @@ impl Tx {
     }
 }
 
+/// The writes of a statement put to a transaction on a thread: as on the
+/// loop, with what came to the part that stayed meanwhile.
+#[test]
+fn a_transaction_joined_on_a_thread_is_the_same() {
+    for savepoint in [false, true] {
+        let key = |t: u8, i: u32| [&[0, 0, 0, t, 0, 1][..], &i.to_be_bytes()].concat();
+        let some = |from: u32, v: u8| {
+            let mut b = Batch::default();
+            (from..from + 3000).for_each(|i| b.put(key(9, i), vec![v; 5]));
+            b
+        };
+        let log = |from: u32| {
+            let mut l = TxLog::default();
+            (from..from + 3000).for_each(|i| l.note_get(key(9, i), Some(i as u64)));
+            l
+        };
+        let make = || {
+            let mut t = Tx::new(7, None, 3, Isolation::RepeatableRead);
+            t.absorb(some(0, 1).changes);
+            t.log.absorb(log(0));
+            if savepoint {
+                t.savepoints.push(("s".into(), 0));
+            }
+            t
+        };
+        let (mut plain, mut t) = (make(), make());
+        plain.absorb(some(1000, 2).changes);
+        plain.log.absorb(log(1000));
+        let want = || wanted(&Stmt::Commit, &some(1000, 2), &TxLog::default(), None);
+        plain.locks.absorb(want());
+        plain.log.note_get(key(8, 1), None);
+        t.locks.absorb(want());
+        let (tx, rx) = mpsc::sync_channel(1);
+        let full = t.lend(batch_bytes(&some(1000, 2)), log(1000).bytes);
+        assert!(t.locks.clash(&want()) && !full.locks.clash(&want()), "others see its locks meanwhile");
+        assert!(t.bytes >= plain.bytes, "its place in the budget");
+        t.log.note_get(key(8, 1), None);
+        assert!(join(5, full, some(1000, 2), [TxLog::default(), log(1000)], tx).is_none());
+        let Ok(Ev::Joined { seq: 5, tx: Some(mut full) }) = rx.recv() else { panic!() };
+        full.takes_over(&mut t);
+        assert_eq!(full.batch.changes, plain.batch.changes);
+        assert_eq!((full.bytes, full.encoded, full.undo.len(), full.undo_seen.len()), (plain.bytes, plain.encoded, plain.undo.len(), plain.undo_seen.len()));
+        assert_eq!((&full.log.gets, full.log.stale, full.log.bytes, full.conn, full.catalog_gen), (&plain.log.gets, false, plain.log.bytes, 3, 7));
+        assert!(full.locks.clash(&want()) && full.locks.bytes == plain.locks.bytes);
+        // Read anew with another value: as before, it cannot commit.
+        full.log.absorb({ let mut l = TxLog::default(); l.note_get(key(9, 5), Some(99)); l });
+        assert!(full.log.stale);
+    }
+}
+
+/// No thread can start and the loop's queue is full: done at once and given
+/// back, where the loop would have waited for itself.
+#[test]
+fn what_finds_no_thread_is_not_sent() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    tx.send(Ev::Stopped).unwrap();
+    let back = beside("join", 1 << 60, tx.clone(), || Ev::Joined { seq: 4, tx: None });
+    assert!(matches!(back, Some(Ev::Joined { seq: 4, .. })));
+    assert!(matches!(rx.recv(), Ok(Ev::Stopped)) && rx.try_recv().is_err());
+    assert!(beside("join", crate::STACK, tx, || Ev::Joined { seq: 5, tx: None }).is_none());
+    assert!(matches!(rx.recv(), Ok(Ev::Joined { seq: 5, .. })));
+}
+
+/// A COMMIT whose thread panics, wherever: it has an answer and is undone.
+#[test]
+fn a_commit_that_panics_on_its_thread_is_answered() {
+    struct At(bool);
+    impl Reader for At {
+        fn get(&self, _: &[u8]) -> Option<Vec<u8>> { if self.0 { panic!("a broken block") } None }
+        fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> { vec![] }
+    }
+    let run = |read: bool, encode: bool| {
+        let mut log = TxLog::default();
+        log.note_get(vec![9; 9], None);
+        check_commit(log, Default::default(), &At(read), |_| if encode { panic!("no memory") } else { Some(vec![1]) })
+    };
+    let fine = run(false, false);
+    assert!(fine.0.is_ok() && fine.3 == Some(vec![1]));
+    for (read, encode) in [(true, false), (false, true)] {
+        assert!(matches!(run(read, encode).0, Err(e) if e.contains("rolled back")));
+    }
+}
+
+/// A counter that others raised while the COMMIT was made ready is put into
+/// what was encoded.
+#[test]
+fn counters_in_what_was_encoded() {
+    struct At(u64);
+    impl Reader for At {
+        fn get(&self, _: &[u8]) -> Option<Vec<u8>> { Some(self.0.to_le_bytes().to_vec()) }
+        fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> { vec![] }
+    }
+    let counter = |n: u8| vec![0, 0, 0, 0, 0, 0, b'A', n];
+    for there in [3, 900] {
+        let mut t = Tx::new(0, None, 1, Isolation::RepeatableRead);
+        t.absorb([(vec![0, 0, 0, 0, 0, 0, b'0'], Some(vec![1; 30])), (counter(1), Some(500u64.to_le_bytes().into())), (counter(2), Some(2u64.to_le_bytes().into())), (vec![0, 0, 0, 5], None)].into());
+        let mut encoded = Some(t.batch.encode());
+        let b = t.into_batch(&At(there), &mut encoded);
+        assert_eq!(b.changes[&counter(1)], Some(there.max(500).to_le_bytes().to_vec()));
+        assert_eq!(encoded, Some(b.encode()));
+    }
+}
+
 #[test]
 fn infile_transaction_size_tracks_replacements_and_undo() {
     let mut t = Tx::new(0, None, 1, Isolation::RepeatableRead);
@@ -6182,13 +6520,22 @@ impl TxLog {
         }
     }
 
-    fn absorb(&mut self, o: TxLog) {
+    fn absorb(&mut self, mut o: TxLog) {
         self.stale |= o.stale;
         self.read += o.read;
-        for (k, (v, _)) in o.gets {
+        if self.gets.is_empty() && self.scans.is_empty() && !self.stale && self.report.is_none() && !nadb_sql::tz::looking_up() {
+            // (As if each was noted; only the locks asked for the zones.)
+            o.gets.values_mut().for_each(|g| g.1 = false);
+            o.scans.values_mut().for_each(|s| s.3 = false);
+            std::mem::swap(&mut self.gets, &mut o.gets);
+            std::mem::swap(&mut self.scans, &mut o.scans);
+            self.bytes += std::mem::take(&mut o.bytes);
+            return;
+        }
+        for (k, (v, _)) in std::mem::take(&mut o.gets) {
             self.note_get(k, v);
         }
-        for ((st, e, l), (h, to, bytes, _)) in o.scans {
+        for ((st, e, l), (h, to, bytes, _)) in std::mem::take(&mut o.scans) {
             self.note_scan(st, e, l, h, to, bytes);
         }
     }
@@ -6421,12 +6768,22 @@ impl Tx {
     }
 
     /// What it writes, with its counters no lower than they are now.
-    fn into_batch(self, now: &dyn Reader) -> Batch {
-        let mut b = std::sync::Arc::try_unwrap(self.batch).unwrap_or_else(|a| (*a).clone());
-        for (k, v) in b.changes.iter_mut().filter(|(k, _)| is_counter(k)) {
+    /// (`encoded`: what was made of it before, which then has them too.)
+    fn into_batch(mut self, now: &dyn Reader, encoded: &mut Option<Vec<u8>>) -> Batch {
+        let mut b = std::sync::Arc::try_unwrap(std::mem::take(&mut self.batch)).unwrap_or_else(|a| (*a).clone());
+        // (They are near the front: the keys of the catalog come first.)
+        let mut at = 5 + b.changes.range(..counters().start).map(|(k, v)| Batch::encoded_change(k.len(), v)).sum::<usize>();
+        for (k, v) in b.changes.range_mut(counters()) {
+            let value = at + 4 + k.len() + 5;
+            at += Batch::encoded_change(k.len(), v);
             let mine = v.as_ref().map(|x| counter_value(x)).unwrap_or(0);
             let there = now.get(k).map(|x| counter_value(&x)).unwrap_or(0);
-            *v = Some(mine.max(there).to_le_bytes().to_vec());
+            let new = mine.max(there).to_le_bytes();
+            match (encoded.as_mut().and_then(|e| e.get_mut(value..value + 8)), &v) {
+                (Some(there), Some(old)) if old.len() == 8 => there.copy_from_slice(&new),
+                _ => *encoded = None,
+            }
+            *v = Some(new.to_vec());
         }
         b
     }
@@ -6445,6 +6802,10 @@ fn page_hash(page: &[(Vec<u8>, Vec<u8>)]) -> u64 {
 /// Auto-increment counter keys (catalog prefix, then 'A').
 fn is_counter(k: &[u8]) -> bool {
     k.len() > 6 && k[..6] == [0, 0, 0, 0, 0, 0] && k[6] == b'A'
+}
+
+fn counters() -> std::ops::Range<Vec<u8>> {
+    vec![0, 0, 0, 0, 0, 0, b'A']..vec![0, 0, 0, 0, 0, 0, b'A' + 1]
 }
 
 fn counter_value(v: &[u8]) -> u64 {
