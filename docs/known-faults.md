@@ -212,6 +212,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
+- **In 0.1.4 and 0.1.5 a condition that names no column (`AND 1 = 0`, `AND NULL`, a parameter that is false) was left out of a subquery tied by a key (`WHERE a.g = o.g AND 1 = 0`) from the 16th row outside on, without an error, also in `UPDATE` and `DELETE`.**
 - **The system database was not protected from accounts with wide rights on every database.** Clients can no longer change it (3552, 3554). The Peacekeeper checks this, so it holds once the Peacekeeper is upgraded. A cluster whose accounts are gone lets nobody in.
 
 ## Fixed in 0.1.5

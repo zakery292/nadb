@@ -465,22 +465,31 @@ fn run_steps<'b>(sources: &'b Sources, filter: &[Expr], steps: &'b [Step], stabl
 /// another: a subquery that reads the row outside as `column = its column`.
 pub(super) struct Again {
     sources: Sources,
-    filter: Vec<Expr>,
     steps: Vec<Step>,
 }
 
 impl Again {
     /// None: no key finds the rows.
     pub fn new(sources: Sources, filter: Vec<Expr>, ctx: &mut Ctx) -> Option<Again> {
+        // (Each condition belongs to a step, or nothing would ask it.)
+        if at_levels(&sources, &filter).iter().any(Option::is_none) {
+            return None;
+        }
         let steps = steps(&sources, &filter, ctx);
         steps[1].fast.as_ref()?;
-        Some(Again { sources, filter, steps })
+        Some(Again { sources, steps })
     }
 
     /// Give `emit` each row that goes with `first`, until it says false.
     pub fn rows(&self, first: Vec<Value>, stable: bool, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(&[Value], &mut Ctx) -> Result<bool, String>) -> Result<(), String> {
-        debug_assert!(at_levels(&self.sources, &self.filter).iter().all(Option::is_some));
         let mut row: Row = vec![Some(first.into()), None];
+        // The row before the table is given, not read: what is asked of it
+        // alone, and what names no column (`AND 1 = 0`), is asked here.
+        for c in &self.steps[0].checks {
+            if !c.passes(&self.sources, &row, ctx)? {
+                return Ok(());
+            }
+        }
         let jn = Joins { sources: &self.sources, steps: &self.steps, stable, rd, from: None, nth: Cell::new(0) };
         jn.run(1, 0, 2, &mut row, ctx, &mut |row, ctx| emit(row[1].as_deref().expect("bound"), ctx)).map(|_| ())
     }
