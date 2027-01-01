@@ -269,8 +269,17 @@ impl Set {
         Some(false)
     }
 
-    /// The rows equal to `x`, in order; None: to be asked one by one.
-    fn equal(&self, rows: &[Vec<Value>], x: &[Value]) -> Option<Vec<usize>> {
+    /// Makes what `equal` looks up in; false: there is no room for it.
+    fn ready(&self, rows: &[Vec<Value>]) -> bool {
+        let all = (1u64 << self.from.len()) - 1;
+        let Some(r) = self.shape.iter().position(|s| *s == all) else { return true };
+        let x: Vec<Value> = (0..self.from.len()).map(|c| self.at(rows, r, c).clone()).collect();
+        self.meets(rows, &x, all, all, 0).is_some()
+    }
+
+    /// The rows equal to `x` that `too` lets through, in order (`one`: the
+    /// first of them); None: to be asked one by one.
+    fn equal(&self, rows: &[Vec<Value>], x: &[Value], too: &dyn Fn(&[Value]) -> bool, one: bool) -> Option<Vec<usize>> {
         let all = (1u64 << x.len()) - 1;
         if x.iter().any(Value::is_null) || !self.shapes.contains(&all) {
             return Some(Vec::new());
@@ -283,8 +292,11 @@ impl Set {
         let k = x.iter().enumerate().map(|(c, v)| join_key(v, self.modes[c]).map(|k| k.0)).collect::<Option<Vec<_>>>()?;
         let (mut out, mut r) = (Vec::new(), index.first.get(&k).map_or(END, |e| e.0));
         while r != END {
-            if x.iter().enumerate().all(|(c, v)| compare_in(v, self.at(rows, r as usize, c), self.modes[c]) == Some(Ordering::Equal)) {
+            if x.iter().enumerate().all(|(c, v)| compare_in(v, self.at(rows, r as usize, c), self.modes[c]) == Some(Ordering::Equal)) && too(&rows[r as usize]) {
                 out.push(r as usize);
+                if one {
+                    break;
+                }
             }
             r = index.next[r as usize];
         }
@@ -338,13 +350,17 @@ impl Set {
     }
 }
 
-/// A subquery that reads the row outside only as `column = outer column`,
-/// asked often: its table is read once, without that condition, and each
-/// row outside finds its rows by key.
+/// A subquery that reads the row outside only as `column = outer column`
+/// (and, beside one such, as `column <> outer column` or the like), asked
+/// often: its table is read once, without those conditions, and each row
+/// outside finds its rows by key.
 pub struct Linked {
     pub of: Select,
     since: std::time::Instant,
     calls: u32,
+    /// Once the calls took so long it is tried before their number says so:
+    /// each may read a whole table.
+    patience: std::time::Duration,
     way: Way,
 }
 
@@ -354,18 +370,51 @@ enum Way {
     /// To be tried at this many calls.
     At(u32),
     Never,
-    /// All rows, their keys last; how many columns are the subquery's; and
-    /// the columns outside. The last: what it gives where no row is found
-    /// (aggregates give a row then too).
-    Held(Answer, usize, Vec<(Option<String>, String, Kind)>, Option<Vec<Value>>),
+    Held(Box<Held>),
     /// An index leads to its rows: each row outside reads its own.
     Keyed(Box<Keyed>),
+}
+
+type Outer = Vec<(Option<String>, String, Kind)>;
+
+struct Held {
+    /// All rows: the subquery's columns (so many), its keys, and what is
+    /// compared in another way.
+    all: Answer,
+    cols: usize,
+    /// The columns outside that the keys equal, and the others: which
+    /// outcomes of the comparison pass (less, equal, greater).
+    outer: Outer,
+    beside: Vec<Beside>,
+    /// What it gives where no row is found (aggregates give a row then too).
+    none: Option<Vec<Value>>,
+    _charges: Vec<Arc<Charge>>,
+}
+
+/// `mine op theirs`, `op` another than `=`.
+struct Beside {
+    mine: Expr,
+    op: String,
+    theirs: (Option<String>, String, Kind),
+    mode: Option<TextMode>,
+}
+
+impl Beside {
+    fn passes(&self, mine: &Value, theirs: &Value) -> bool {
+        compare_in(mine, theirs, self.mode).is_some_and(|o| match self.op.as_str() {
+            "<>" => o != Ordering::Equal,
+            "<" => o == Ordering::Less,
+            "<=" => o != Ordering::Greater,
+            ">" => o == Ordering::Greater,
+            _ => o != Ordering::Less,
+        })
+    }
 }
 
 /// The subquery as a join of the row outside with its table.
 struct Keyed {
     again: join::Again,
-    outer: Vec<(Option<String>, String, Kind)>,
+    outer: Outer,
     modes: crate::eval::Modes,
     /// The columns it gives, or its aggregates: of which column (None:
     /// COUNT(*)), and with what state they start.
@@ -416,6 +465,7 @@ struct Links<'a> {
     rest: &'a [Expr],
     mine: &'a [Expr],
     outer: &'a [(Option<String>, String, Kind)],
+    beside: &'a [Beside],
 }
 
 fn keyed(l: &Links, mut inner: Sources, exists: bool, cat: &Catalog, s: &Session, ctx: &mut Ctx) -> Option<Keyed> {
@@ -445,7 +495,8 @@ fn keyed(l: &Links, mut inner: Sources, exists: bool, cat: &Catalog, s: &Session
     }
     // The row outside, as a table of its own.
     let like = &t.columns[0];
-    let columns = l.outer.iter().enumerate().map(|(i, (_, _, kind))| ColDef { name: format!("\0{i}"), kind: kind.clone(), stamp: false, shown: crate::recast::Shown::default(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false, ..like.clone() }).collect();
+    let outer: Outer = l.outer.iter().chain(l.beside.iter().map(|b| &b.theirs)).cloned().collect();
+    let columns = outer.iter().enumerate().map(|(i, (_, _, kind))| ColDef { name: format!("\0{i}"), kind: kind.clone(), stamp: false, shown: crate::recast::Shown::default(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false, ..like.clone() }).collect();
     let def = TableDef { id: u32::MAX, name: ROW.into(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), temporary: false, trusted: false, checks: Vec::new(), comment: None, auto_increment_start: None };
     let outside = Source { hints: unrestricted(&def), def: Arc::new(def), binding: ROW.into(), db: String::new(), short: ROW.into(), left: false, on: None, policy: None, groups: Vec::new(), outer: false, narrow: Vec::new(), using: Vec::new(), need: None };
     inner.list.insert(0, outside);
@@ -460,6 +511,9 @@ fn keyed(l: &Links, mut inner: Sources, exists: bool, cat: &Catalog, s: &Session
     for (i, e) in l.mine.iter().enumerate() {
         filter.push(Expr::Binary("=".into(), Box::new(e.clone()), Box::new(Expr::Col(Some(ROW.into()), format!("\0{i}")))));
     }
+    for (i, b) in l.beside.iter().enumerate() {
+        filter.push(Expr::Binary(b.op.clone(), Box::new(b.mine.clone()), Box::new(Expr::Col(Some(ROW.into()), format!("\0{}", l.outer.len() + i)))));
+    }
     // (An aggregate that is turned into something else is not for here.)
     if aggs.iter().any(|(e, _)| typed(&moments::value(e, &sources, cat, s), &sources, false).ok().as_ref() != Some(e)) {
         return None;
@@ -473,7 +527,7 @@ fn keyed(l: &Links, mut inner: Sources, exists: bool, cat: &Catalog, s: &Session
         walk(e, &mut |x| if let Expr::Col(q, n) = x { if let Some((1, c)) = locate(&sources, q.as_deref(), n) { need[c] = true } });
     }
     sources.list[1].need = Some(need);
-    Some(Keyed { again: join::Again::new(sources, filter, ctx)?, outer: l.outer.to_vec(), modes, items, aggs })
+    Some(Keyed { again: join::Again::new(sources, filter, ctx)?, outer, modes, items, aggs })
 }
 
 impl Linked {
@@ -481,7 +535,7 @@ impl Linked {
         let plain = of.joins.is_empty() && of.group_by.is_empty() && of.having.is_none() && of.order_by.is_empty() && of.limit.is_none() && of.offset == 0 && of.union.is_empty() && of.lock.is_none() && !of.calc && !of.distinct;
         let one = of.from.as_ref().is_some_and(|t| t.sub.is_none() && t.shared.is_none());
         let way = if plain && one && of.filter.is_some() && !uses_subquery(of) && !window::used(of).unwrap_or(true) { Way::At(16) } else { Way::Never };
-        Linked { of: of.clone(), since: std::time::Instant::now(), calls: 0, way }
+        Linked { of: of.clone(), since: std::time::Instant::now(), calls: 0, patience: std::time::Duration::from_millis(20), way }
     }
 
     /// The answer for the row outside that `near` reads (`mode_of`: how its
@@ -489,14 +543,15 @@ impl Linked {
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub fn answer(&mut self, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of: &dyn Fn(Option<&str>, &str) -> (Option<TextMode>, Option<Kind>), exists: bool, cat: &Catalog, rd: &dyn Reader, s: &Session, ctx: &mut Ctx) -> Option<Answer> {
         self.calls += 1;
-        if matches!(self.way, Way::At(n) if self.calls >= n) {
+        if matches!(self.way, Way::At(n) if self.calls >= n || self.calls > 1 && self.since.elapsed() >= self.patience) {
             // As many rows as could be read in the time it took so far.
             let most = self.since.elapsed().as_micros() as u64;
             let saved = ctx.modes.clone();
-            self.way = hold(&self.of, near, mode_of, exists, most, cat, rd, s, ctx).unwrap_or(Way::Never);
+            self.way = hold(&self.of, near, mode_of, exists, (most, self.calls < 16), cat, rd, s, ctx).unwrap_or(Way::Never);
             ctx.modes = saved;
             if matches!(self.way, Way::At(_)) {
                 self.way = Way::At(self.calls * 2);
+                self.patience = self.since.elapsed() * 2;
             }
         }
         if matches!(self.way, Way::Always) {
@@ -510,29 +565,29 @@ impl Linked {
             // (What fails is run as it is, and says so.)
             return a.ok();
         }
-        let Way::Held(all, cols, outer, none) = &self.way else { return None };
-        let x = outer.iter().map(|(q, n, k)| near(q.as_deref(), n).filter(|_| mode_of(q.as_deref(), n).1.as_ref() == Some(k))).collect::<Option<Vec<_>>>()?;
-        let sets = all.sets.borrow();
-        let mut at = sets[0].2.as_ref()?.equal(&all.rows, &x)?;
-        if exists {
-            at.truncate(1);
+        let Way::Held(h) = &self.way else { return None };
+        let value = |(q, n, k): &(Option<String>, String, Kind)| near(q.as_deref(), n).filter(|_| mode_of(q.as_deref(), n).1.as_ref() == Some(k));
+        let x = h.outer.iter().map(value).collect::<Option<Vec<_>>>()?;
+        let y = h.beside.iter().map(|b| value(&b.theirs)).collect::<Option<Vec<_>>>()?;
+        let sets = h.all.sets.borrow();
+        let mut at = sets[0].2.as_ref()?.equal(&h.all.rows, &x, &|row| h.beside.iter().zip(&y).zip(&row[h.cols + h.outer.len()..]).all(|((b, y), v)| b.passes(v, y)), exists)?;
+        if let (true, Some(none)) = (at.is_empty(), &h.none) {
+            return Some(Answer::new(h.cols, vec![none.clone()]));
         }
-        if let (true, Some(none)) = (at.is_empty(), none) {
-            return Some(Answer::new(*cols, vec![none.clone()]));
-        }
-        Some(Answer::new(*cols, at.into_iter().map(|r| all.rows[r][..*cols].to_vec()).collect()))
+        Some(Answer::new(h.cols, at.drain(..).map(|r| h.all.rows[r][..h.cols].to_vec()).collect()))
     }
 }
 
 /// Read all rows that `of` may give for any row outside. None: it cannot be
-/// done; At: more than `most` rows.
+/// done; At: more than `most` rows. (`early`: few rows outside asked so far.)
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of: &dyn Fn(Option<&str>, &str) -> (Option<TextMode>, Option<Kind>), exists: bool, most: u64, cat: &Catalog, rd: &dyn Reader, s: &Session, ctx: &mut Ctx) -> Option<Way> {
+fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of: &dyn Fn(Option<&str>, &str) -> (Option<TextMode>, Option<Kind>), exists: bool, (most, early): (u64, bool), cat: &Catalog, rd: &dyn Reader, s: &Session, ctx: &mut Ctx) -> Option<Way> {
     let from = of.from.as_ref()?;
     if crate::views::named(of, cat, s) || crate::infoschema::is_info_schema(from.db.as_deref().unwrap_or(&s.database)) {
         return None;
     }
     let inner = resolve_sources(from, &[], cat, s).ok()?;
+    let t = inner[0].def.clone();
     // Only its own columns, and nothing that may differ or fail.
     let own = |e: &Expr| {
         let mut ok = join::pure(e) && !has_agg(e) && !may_fail(e, ctx);
@@ -574,7 +629,7 @@ fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of
         return None;
     }
     let (mut all, mut rest, mut outer, mut modes, mut group_by) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut links, mut by_key) = (Vec::new(), false);
+    let (mut links, mut by_key, mut beside) = (Vec::new(), false, Vec::new());
     conjuncts(of.filter.as_ref()?, &mut all);
     for c in all {
         if own(&c) {
@@ -582,13 +637,34 @@ fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of
             continue;
         }
         let Expr::Binary(op, a, b) = &c else { return None };
-        let (Expr::Col(aq, an), Expr::Col(bq, bn), "=") = (&**a, &**b, op.as_str()) else { return None };
-        let (mine, (q, name)) = match (locate(&inner, aq.as_deref(), an), locate(&inner, bq.as_deref(), bn)) {
-            (Some(at), None) => ((a, at), (bq, bn)),
-            (None, Some(at)) => ((b, at), (aq, an)),
+        let (Expr::Col(aq, an), Expr::Col(bq, bn)) = (&**a, &**b) else { return None };
+        // (`theirs < mine` is `mine > theirs`.)
+        let turned = match op.as_str() {
+            "=" | "<>" => op.as_str(),
+            "<" => ">",
+            "<=" => ">=",
+            ">" => "<",
+            ">=" => "<=",
+            _ => return None,
+        };
+        let (mine, (q, name), op) = match (locate(&inner, aq.as_deref(), an), locate(&inner, bq.as_deref(), bn)) {
+            (Some(at), None) => ((a, at), (bq, bn), op.as_str()),
+            (None, Some(at)) => ((b, at), (aq, an), turned),
             _ => return None,
         };
         near(q.as_deref(), name)?;
+        if op != "=" {
+            // Of one type: nothing is made into anything, no row can warn.
+            let (kind, theirs) = (&inner[mine.1 .0].def.columns[mine.1 .1].kind, mode_of(q.as_deref(), name).1?);
+            let mode = match (kind, &theirs) {
+                (Kind::Int { .. }, Kind::Int { .. }) | (Kind::Dec { .. }, Kind::Dec { .. }) | (Kind::Date, Kind::Date) => None,
+                (Kind::DateTime { .. }, t) if kind == t => None,
+                (Kind::Text { mode: x, members: None, .. }, Kind::Text { mode: y, members: None, .. }) if x == y => Some(*x),
+                _ => return None,
+            };
+            beside.push(Beside { mine: (**mine.0).clone(), op: op.into(), theirs: (q.clone(), name.clone(), theirs), mode });
+            continue;
+        }
         // An index leads to it: a transaction's COMMIT need not look at more
         // than each row's own read. (Otherwise reading all once is worth it
         // when the reads so far took as long: 100,000 of them took nine
@@ -610,20 +686,47 @@ fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of
         links.push((**mine.0).clone());
         outer.push((q.clone(), name.clone(), theirs));
     }
-    if outer.is_empty() || outer.len() > 32 {
+    if outer.is_empty() || outer.len() > 32 || beside.iter().any(|b| matches!(b.theirs.2, Kind::DateTime { .. })) && crate::zone::named() {
         return None;
     }
+    // If all are read, rows that go with no row outside are asked too. One of
+    // them may warn, which is an error in a strict write: what was run for
+    // each row outside until now stays so then.
+    ctx.modes = modes_for(&inner);
+    let quiet = rest.iter().all(|c| {
+        // (As it is asked: what a comparison makes of a text is said there.)
+        let c = typed(&moments::condition(&with_session(c, s), &inner, cat, s), &inner, true);
+        c.is_ok_and(|c| nullor::quiet(&c, &inner, ctx))
+    });
     if by_key {
-        if let Some(k) = keyed(&Links { of, rest: &rest, mine: &links, outer: &outer }, inner, exists, cat, s, ctx) {
+        if let Some(k) = keyed(&Links { of, rest: &rest, mine: &links, outer: &outer, beside: &beside }, inner, exists, cat, s, ctx) {
             return Some(Way::Keyed(Box::new(k)));
         }
         if rd.recorded() {
             return None;
         }
     }
+    // (Sums of the rows of a key, whatever else they are compared with.)
+    if sums && !beside.is_empty() {
+        return None;
+    }
+    if !quiet && !beside.is_empty() {
+        return None;
+    }
+    if !quiet && early {
+        return Some(Way::At(0));
+    }
+    items.extend(beside.iter().enumerate().map(|(i, b)| SelItem::Expr(b.mine.clone(), Some(format!("\0b{i}")))));
     let filter = rest.into_iter().reduce(|a, b| Expr::Binary("and".into(), Box::new(a), Box::new(b)));
     let probe = Select { items: vec![SelItem::Expr(Expr::Lit(Lit::Num("1".into())), None)], from: of.from.clone(), filter: filter.clone(), limit: Some(most + 1), ..Select::nothing() };
-    if select(&probe, cat, rd, ctx, s).ok()?.rows.len() as u64 > most {
+    // All of the table in that time, or what its own conditions leave? (Those
+    // rows are gathered to be counted: if they do not fit, they are too many.)
+    let (start, mut n) = (prefix(t.id, 0), 0);
+    rd.visit(&start, &prefix_end(&start), &mut |_, _| {
+        n += 1;
+        n <= most
+    });
+    if n > most && (filter.is_none() || select(&probe, cat, rd, ctx, s).map_or(true, |r| r.rows.len() as u64 > most)) {
         return Some(Way::At(0));
     }
     let none = if sums {
@@ -632,17 +735,63 @@ fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of
     } else {
         None
     };
-    let rs = select(&Select { items, from: of.from.clone(), filter, group_by, ..Select::nothing() }, cat, rd, ctx, s).ok()?;
-    let cols = if exists { 0 } else { rs.columns.len() - outer.len() };
-    let all = answer_of(rs, true);
     let what: Vec<Expr> = (0..outer.len()).map(|i| Expr::Lit(Lit::Num(i.to_string()))).collect();
-    let mut at = cols;
-    all.set(&what.iter().collect::<Vec<_>>(), &modes, &mut |_| {
-        at += 1;
-        Ok(From::Column(at - 1))
-    })
-    .ok()??;
-    Some(Way::Held(all, cols, outer, none))
+    let tied = outer.len() + beside.len();
+    let mut make = |each: &[Select]| -> Option<(Answer, usize, Vec<Arc<Charge>>)> {
+        let (mut all, mut cols, mut charges) = (Answer::new(0, Vec::new()), 0, Vec::new());
+        for one in each {
+            let rs = select(one, cat, rd, ctx, s).ok()?;
+            cols = if exists { 0 } else { rs.columns.len() - tied };
+            let a = answer_of(rs, true);
+            if let Some(c) = a.charge {
+                // (What it took while it was made is free again.)
+                let rows = a.rows.iter().map(|r| row_bytes(r)).sum();
+                c.sub(c.0.load(std::sync::atomic::Ordering::Acquire).saturating_sub(rows));
+                charges.push(c);
+            }
+            all.rows.extend(a.rows);
+        }
+        (all.cols, all.kept) = (cols + tied, true);
+        let mut at = cols;
+        let set = all.set(&what.iter().collect::<Vec<_>>(), &modes, &mut |_| {
+            at += 1;
+            Ok(From::Column(at - 1))
+        });
+        set.ok()??.ready(&all.rows).then_some((all, cols, charges))
+    };
+    let each = Select { items, from: of.from.clone(), filter, group_by, ..Select::nothing() };
+    let mut made = make(std::slice::from_ref(&each));
+    // Too many rows to hold: EXISTS asks only which there are.
+    let each = if exists { Select { group_by: links.iter().cloned().chain(beside.iter().map(|b| b.mine.clone())).collect(), ..each } } else { each };
+    if made.is_none() && !quiet {
+        return None;
+    }
+    if exists && made.is_none() {
+        made = make(std::slice::from_ref(&each));
+    }
+    // Each group takes far more while it is made than its row does then: a part
+    // of them at a time, by what is left of a whole number in the key. That
+    // reads the table once for each part, instead of for each row outside.
+    let number = links.iter().zip(&modes).find(|(_, m)| m.is_none()).map(|(l, _)| l);
+    if let (None, false, Some(key)) = (&made, each.group_by.is_empty(), number) {
+        let lit = |n: u32| Expr::Lit(Lit::Num(n.to_string()));
+        for parts in [4, 16] {
+            let part = |n: u32| {
+                let left = Expr::Func("abs".into(), vec![Expr::Binary("%".into(), Box::new(key.clone()), Box::new(lit(parts)))]);
+                let mine = Expr::Binary("=".into(), Box::new(left), Box::new(lit(n)));
+                Select { filter: Some(match &each.filter {
+                    Some(f) => Expr::Binary("and".into(), Box::new(f.clone()), Box::new(mine)),
+                    None => mine,
+                }), ..each.clone() }
+            };
+            made = make(&(0..parts).map(part).collect::<Vec<_>>());
+            if made.is_some() {
+                break;
+            }
+        }
+    }
+    let (all, cols, _charges) = made?;
+    Some(Way::Held(Box::new(Held { all, cols, outer, beside, none, _charges })))
 }
 
 /// What a SELECT gave, as the answer of a subquery.
@@ -744,7 +893,7 @@ mod tests {
                         }
                     }
                 }
-                if let Some(at) = set.equal(&rows, x) {
+                if let Some(at) = set.equal(&rows, x, &|_| true, false) {
                     assert_eq!(at, (0..rows.len()).filter(|&r| test("=", &rows[r]) == Some(true)).collect::<Vec<_>>(), "{:?} {:?} {:?}", x, rows, by);
                 }
             }

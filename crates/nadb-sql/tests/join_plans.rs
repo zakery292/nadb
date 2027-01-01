@@ -118,6 +118,46 @@ fn what_every_arm_of_an_or_says_joins_the_tables() {
     assert!(read < 12_000, "{read}");
 }
 
+#[test]
+fn exists_without_an_index_holds_each_key_once() {
+    let db = shop();
+    // 3000 rows with their keys do not fit, 900 different ones do.
+    for how in ["EXISTS", "NOT EXISTS"] {
+        db.with_little(&format!("SELECT COUNT(*) FROM people p WHERE {how} (SELECT * FROM orders o WHERE o.person = p.id)"), 400, 80_000);
+    }
+}
+
+#[test]
+fn another_comparison_beside_the_equality_is_asked_of_the_rows_of_the_key() {
+    let mut db = shop();
+    for op in ["<>", "<", ">=", ">", "<="] {
+        for how in ["EXISTS", "NOT EXISTS"] {
+            let asks = format!("{how} (SELECT 1 FROM orders o WHERE p.town {op} o.sent AND o.person = p.id AND o.state > 0)");
+            let (_, read) = db.read(&format!("SELECT COUNT(*) FROM people p WHERE {asks}"));
+            assert!(read < 90_000, "{read}: {asks}");
+            let each: Vec<String> = db.read(&format!("SELECT p.id, {asks} FROM people p ORDER BY p.id")).0;
+            for id in [0, 7, 14, 350, 950] {
+                // (One row outside: the subquery is run as it is.)
+                assert_eq!(db.read(&format!("SELECT p.id, {asks} FROM people p WHERE p.id = {id}")).0[0], each[id], "{asks}");
+            }
+        }
+    }
+    let (read, changed) = db.run("DELETE FROM people WHERE NOT EXISTS (SELECT * FROM orders o WHERE o.person = people.id AND o.sent <> people.town)");
+    assert!(changed > 0 && read < 90_000, "{changed} {read}");
+}
+
+#[test]
+fn a_row_tied_to_nobody_fails_no_write() {
+    let mut db = shop();
+    db.run("CREATE TABLE notes (id INT PRIMARY KEY, person INT, town INT, note VARCHAR(20))");
+    db.fill("notes", 600, &|i| format!("{i}, {}, {}, '{}'", if i % 10 == 0 { 5000 + i } else { i }, i % 7, if i % 10 == 0 { "abc".into() } else { (i % 9).to_string() }));
+    let asks = "(SELECT * FROM notes o WHERE o.person = people.id AND o.town <> people.town AND o.note > 5)";
+    for how in ["EXISTS", "NOT EXISTS"] {
+        let want = db.read(&format!("SELECT COUNT(*) FROM people WHERE {how} {asks}")).0;
+        assert_eq!(vec![db.run(&format!("UPDATE people SET pad = '{how}' WHERE {how} {asks}")).1.to_string()], want);
+    }
+}
+
 /// Sums for each row outside, of a table with many columns that nobody asks for.
 fn sales() -> Db {
     let mut db = Db::new();
@@ -130,4 +170,10 @@ fn sales() -> Db {
 fn a_group_keeps_of_its_first_row_what_is_asked_of_it() {
     let db = sales();
     db.with_little("SELECT COUNT(*) FROM sales o WHERE o.amount < (SELECT 0.9 * AVG(x.amount) FROM sales x WHERE x.item = o.item)", 1000, 120_000);
+}
+
+#[test]
+fn groups_that_do_not_fit_are_made_in_parts() {
+    let db = sales();
+    db.with_little("SELECT COUNT(*) FROM sales o WHERE o.amount < (SELECT 0.9 * AVG(x.amount) FROM sales x WHERE x.item = o.item AND x.shop = o.shop)", 1000, 250_000);
 }
