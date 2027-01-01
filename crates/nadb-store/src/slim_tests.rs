@@ -387,13 +387,14 @@ fn never_what_fills_the_disk() {
 /// it: nothing of it is left, nothing is noted, and later it is made.
 #[test]
 fn no_room_while_it_is_made_is_no_verdict() {
-    struct Full;
+    /// For writes of more bytes than this. (A note of some bytes may still go.)
+    struct Full(usize);
     impl crate::disk::Watch for Full {
         fn change(&self, what: crate::disk::Change, act: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
             thread_local!(static SLIM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
             match what {
                 crate::disk::Change::Open { file, path, .. } if path.to_string_lossy().contains(".slim") => SLIM.set(file),
-                crate::disk::Change::Write { file, .. } if file == SLIM.get() => return Err(io::Error::from_raw_os_error(28)),
+                crate::disk::Change::Write { file, data, .. } if file == SLIM.get() && data.len() > self.0 => return Err(io::Error::from_raw_os_error(28)),
                 _ => {}
             }
             act()
@@ -407,10 +408,10 @@ fn no_room_while_it_is_made_is_no_verdict() {
     let small: Vec<Rec> = (0..800).map(|i| Rec { key: key(T, 0, i), ver: 3, val: Some(r.row(3)) }).collect();
     let none = |t: &Table, what: &str| assert!(!t.slim_known() && files(&dir).is_empty(), "{what}: {:?}", files(&dir));
     for at_once in [true, false] {
-        for (what, looks) in [("before", &[100][..]), ("on the way", &[9000, 100]), ("at the end", &[9000, 9000, 100]), ("a write", &[9000])] {
+        for (what, looks) in [("before", &[100][..]), ("on the way", &[9000, 100, 9000]), ("at the end", &[9000, 9000, 100, 9000]), ("a write", &[9000])] {
             free(&dir, looks);
             if what == "a write" {
-                crate::disk::watch(&dir, Some(Arc::new(Full)));
+                crate::disk::watch(&dir, Some(Arc::new(Full(1000))));
             }
             NOT_AT_ONCE.set(!at_once);
             let t = Arc::new(table::write_table(&dir, 1, recs.iter().cloned()).unwrap().unwrap());
@@ -429,7 +430,7 @@ fn no_room_while_it_is_made_is_no_verdict() {
     // The note of a table without long values is a file, too.
     NOT_AT_ONCE.set(true);
     let t = Arc::new(table::write_table(&dir, 1, small.into_iter()).unwrap().unwrap());
-    crate::disk::watch(&dir, Some(Arc::new(Full)));
+    crate::disk::watch(&dir, Some(Arc::new(Full(0))));
     assert!(is_full(&now(&dir, &t).unwrap_err()));
     none(&t, "a note");
     crate::disk::watch(&dir, None);
