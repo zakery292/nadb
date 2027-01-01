@@ -254,7 +254,7 @@ impl Job {
             }
             Job::Compact { gen, inputs, target, horizon, bottom, ids, table_size } => {
                 let input_ids = inputs.iter().map(|t| t.id).collect();
-                let srcs: Vec<Box<dyn Iterator<Item = Rec>>> = inputs.iter().map(|t| Box::new(t.iter()) as Box<dyn Iterator<Item = Rec>>).collect();
+                let srcs: Vec<Box<dyn Iterator<Item = Rec>>> = inputs.iter().map(|t| Box::new(t.merging()) as Box<dyn Iterator<Item = Rec>>).collect();
                 let tables = write_tables(dir, &ids, Gc::new(Merge::new(srcs), horizon, bottom), table_size);
                 Done::Compacted { gen, input_ids, target, horizon, tables }
             }
@@ -2201,7 +2201,7 @@ impl Store {
                 removed.push(t.id);
                 if t.min_ver <= to {
                     let id = next.fetch_add(1, AtOrd::SeqCst);
-                    if let Some(nt) = write_table(dir, id, t.iter().filter(|r| r.ver <= to))? {
+                    if let Some(nt) = write_table(dir, id, t.merging().filter(|r| r.ver <= to))? {
                         keep.push(Arc::new(nt));
                     }
                 }
