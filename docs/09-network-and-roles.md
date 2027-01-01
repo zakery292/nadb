@@ -102,6 +102,13 @@ healthy `prefer`/`normal` node exists; it is never a reason to be unavailable.
   for them. It ends by itself
   once a tenth more, at most 128 MiB, is free. The error and the console name the node. To
   go on without it, stop that node: what is down does not count (after 10 s).
+- A node that is far behind copies the data of another. If that copy does not fit
+  on its disk, the part that came is deleted, `nadb status` says so and the metric
+  `nadb_copy_no_room` counts the tries. It asks again after 5 s, 10 s ... up to 5
+  minutes, or as soon as there is clearly more room: make room, and do nothing else.
+  A copy ends when less than 64 MiB are free before its next part. A node that
+  starts without its files says this in its log only: until it has its copy it
+  answers no status.
 - `--cache-mb` sets how much memory a data node keeps table blocks in
   (InnoDB's buffer pool). Without it the node asks for a quarter of the
   machine's or container's memory, at most 4096 MiB. The node can lower

@@ -2694,7 +2694,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             install = Some(Install::Fetching);
                             let (ev_tx, dir) = (ev_tx.clone(), opts.dir.clone());
                             let started = nadb_store::threads::detached(thread::Builder::new().name("snapshot-fetch".into()), move || {
-                                    let result = crate::snapshot::fetch(&addr, &dir).map_err(|e| e.to_string());
+                                    let result = crate::copyroom::fetch(&addr, &dir).map_err(|e| e.to_string());
                                     let _ = ev_tx.send(Ev::SnapFetched { index, result });
                                 });
                             if let Err(e) = started {
@@ -4444,7 +4444,7 @@ pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128, more: &na
                 c.collation().filter(|x| c.table.is_empty() || x != "utf8mb4_0900_ai_ci").map_or(String::new(), |c| format!("\"collation\":\"{}\",", c)),
                 match (&c.kind, c.sort) {
                     // (PI() is shown with 6 digits.)
-                    (Some(Kind::Float { single: false, .. }), nadb_sql::commontype::Sort::Digits(d)) => format!("\"double({})\"", d),
+                    (Some(Kind::Float { single, unsigned }), nadb_sql::commontype::Sort::Digits(d)) => format!("\"{}({}){}\"", if *single { "float" } else { "double" }, d, if *unsigned { " unsigned" } else { "" }),
                     // (A computed whole number is BIGINT with no rows too:
                     // SELECT 1 EXCEPT SELECT 1 was VAR_STRING.)
                     (k, _) => k.clone().or_else(|| c.whole.map(|unsigned| Kind::Int { bits: 64, unsigned })).map(|k| format!("\"{}\"", esc(&nadb_sql::value::type_name(&k)))).unwrap_or("null".into()),

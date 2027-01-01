@@ -223,7 +223,7 @@ pub fn json() -> String {
     let error = k.unsaved.as_ref().map_or_else(String::new, |(_, e)| {
         format!("\"went_on_error\":\"not saved on this node: {}\",", crate::server::esc(e))
     });
-    format!("\"waits\":\"{}\",{error}\"went_on\":{},\"went_on_times\":{},\"went_on_seen\":{}", crate::server::esc(&now()), k.times.last().unwrap_or(&0), k.times.len(), k.seen)
+    format!("{},\"waits\":\"{}\",{error}\"went_on\":{},\"went_on_times\":{},\"went_on_seen\":{}", crate::copyroom::json(), crate::server::esc(&now()), k.times.last().unwrap_or(&0), k.times.len(), k.seen)
 }
 
 /// One sentence for all nodes that say so: (node, last time, how often).

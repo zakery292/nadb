@@ -166,6 +166,7 @@ pub fn page(status: &J, (open, busy): (usize, usize)) -> String {
         ("commit", "nadb_log_commit", "gauge", "Newest log entry known to be committed."),
         ("applied", "nadb_log_applied", "gauge", "Newest log entry in this node's tables."),
         ("one_copy", "nadb_one_copy", "gauge", "1 while new data has been on the disk of only one data node for 5 s or longer and should be on two: one is away, behind, or its disk hangs. 0: on two, or one data node by design. Only on the node that leads, and not there while that node does not know."),
+        ("copy_no_room", "nadb_copy_no_room", "gauge", "How often in a row a copy of the other nodes' data did not fit on this disk. 0: none waits for room. The node tries again by itself."),
         ("tables", "nadb_tables", "gauge", "Tables."),
         ("table_bytes", "nadb_table_bytes", "gauge", "Bytes of table files."),
         ("mem_bytes", "nadb_memtable_bytes", "gauge", "Bytes of rows not yet in a table file."),

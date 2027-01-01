@@ -63,6 +63,9 @@ impl Report {
                     out.notes.push(note.to_owned());
                 }
             }
+            if let Some(says) = text("copy_no_room_says") {
+                out.notes.push(format!("Node {id}: {says}"));
+            }
             if let Some(error) = text("went_on_error") {
                 out.notes.push(format!("node {id}: {error}"));
             }
@@ -140,11 +143,11 @@ mod tests {
     #[test]
     fn table_and_warnings_come_from_the_same_reading() {
         let leader = r#"{"ok":true,"role":"peacekeeper","last":40,"applied":40,"one_copy":1,"one_copy_says":"Only one copy of new data","went_on":30,"went_on_times":2,"waits":"waiting for a majority"}"#;
-        let other = r#"{"ok":true,"role":"follower","applied":31,"votes_in_ms":3200,"sys":{"up_seconds":4,"disk_low":true,"fs_free_bytes":1048576,"disk_least_bytes":4194304},"went_on":30,"went_on_error":"not saved","steps":[{"name":"index","still_ms":60001},{"name":"other","failed":"read failed","over":true}]}"#;
+        let other = r#"{"ok":true,"role":"follower","applied":31,"votes_in_ms":3200,"sys":{"up_seconds":4,"disk_low":true,"fs_free_bytes":1048576,"disk_least_bytes":4194304},"went_on":30,"went_on_error":"not saved","copy_no_room":2,"copy_no_room_says":"No room for a copy","steps":[{"name":"index","still_ms":60001},{"name":"other","failed":"read failed","over":true}]}"#;
         let r = Report::read(&rows(leader, other));
         let all = r.warnings().join("\n");
         assert_eq!(r.suffix(1), "  (behind by 9)  (votes in 3.2 s)");
-        for word in ["Only one copy", "waiting for a majority", "not saved", "2 times", "status --seen", "behind by 9", "may vote again in 3.2 s", "disk nearly full", "stands still", "read failed"] {
+        for word in ["Only one copy", "waiting for a majority", "not saved", "2 times", "status --seen", "behind by 9", "may vote again in 3.2 s", "disk nearly full", "stands still", "read failed", "Node 1: No room for a copy"] {
             assert!(all.contains(word), "{word} missing in {all}");
         }
         assert_eq!(all.matches("status --seen").count(), 1);
