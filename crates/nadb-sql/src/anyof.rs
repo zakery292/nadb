@@ -408,6 +408,8 @@ impl Found {
     /// `rows`, holding one at a time: for a client that may be slow to take
     /// them.
     pub fn one_by_one(&self, t: &TableDef, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], &mut Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
+        let by = RowsBy::new(t, pick.need.as_deref(), rd);
+        let rd = by.rd();
         let ranges = match self {
             Found::Ranges(p) => &p.ranges,
             Found::Keys(keys, _) => {
@@ -442,6 +444,8 @@ impl Found {
             Found::Ranges(p) => return scan_rows(t, Some(p), pick, rd, &mut rising(f)),
             Found::Keys(keys, _) => keys,
         };
+        let by = RowsBy::new(t, pick.need.as_deref(), rd);
+        let rd = by.rd();
         // (Few at first: `f` may stop early.)
         let (mut left, mut ahead) = (&keys[..], 16);
         while !left.is_empty() {

@@ -98,16 +98,18 @@ pub(super) fn walk(sink: &mut dyn Sink, sel: &Select, cat: &Catalog, rd: &dyn Re
         }
         return Ok(meta);
     }
+    let by = RowsBy::new(t, pick.need.as_deref(), rd);
+    let pages = if index.is_none() { by.rd() } else { rd };
     for (mut lo, mut hi) in ranges {
         while lo < hi && left > 0 {
             ctx.more.go_on()?;
             let size = left.saturating_add(sel.offset).min(PAGE as u64) as usize;
-            let (page, more) = rd.scan_page(&lo, &hi, size, back);
+            let (page, more) = pages.scan_page(&lo, &hi, size, back);
             // One secondary lookup at a time. Holding a page of large
             // primary values alongside the index can exceed the budget.
             for entry in &page {
                 ctx.more.go_on()?;
-                let go = visit_page(t, index, std::slice::from_ref(entry), &pick, rd, &mut 0, &mut |_, vals| give(ctx, vals, &mut left))?;
+                let go = visit_page(t, index, std::slice::from_ref(entry), &pick, by.rd(), &mut 0, &mut |_, vals| give(ctx, vals, &mut left))?;
                 if !go {
                     return Ok(meta);
                 }

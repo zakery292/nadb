@@ -972,6 +972,10 @@ impl Reader for Guarded<'_> {
     fn takes(&self) -> bool {
         self.rd.takes()
     }
+    /// (Under a policy: whole rows, it may ask for any column.)
+    fn narrow<'b>(&'b self, table: u32, need: &[bool]) -> Option<Box<dyn Reader + 'b>> {
+        if self.of(&table.to_be_bytes()).is_some() { None } else { self.rd.narrow(table, need) }
+    }
     fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
         let Some(g) = self.of(k) else { return self.rd.get(k) };
         let g = g?;
