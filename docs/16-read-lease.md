@@ -359,6 +359,66 @@ reported by each node about every 200 ms. Relay timestamps mark when
 it read the first and last bytes, before forwarding. A return heartbeat
 is an empty Append on the opposite socket. Only header fields are kept.
 
+### Replaying the log after a large copy
+
+Set `CATCHUP=1` and use `BINARY 6 relay 30` for a slow receiving link.
+The relay allows 25 MB/s into one data follower, shared by the replication
+connections in that direction. The snapshot itself still uses the direct
+client connection. The test requires that follower to replay the first
+snapshot's tail during the load. It then compares the row count, index
+and checksum of both tables across the three nodes.
+
+Six 30-second runs used the same release build settings and quotas as
+above. Each also ran a small writer. Time is from the start of the load
+until all three reported the same committed and applied index, including
+any pending writes. Peak RSS is the highest on any one node through the
+final comparison. The leader stayed up and kept its term in all six.
+
+| Build and run | Snapshots installed | Large rows | Small rows | Common index after | Peak MiB |
+|---|---:|---:|---:|---:|---:|
+| Before 1 | 6 | 116 | 22 | 70.5 s | 3,724 |
+| Before 2 | 4 | 48 | 8 | 53.7 s | 2,129 |
+| Before 3 | 4 | 97 | 18 | 51.2 s | 3,659 |
+| Paced 1 | 1 | 34 | 33,638 | 39.4 s | 2,339 |
+| Paced 2 | 1 | 34 | 34,711 | 38.1 s | 2,425 |
+| Paced 3 | 4 | 62 | 17,740 | 53.3 s | 2,726 |
+
+Three more runs of the same test after this was merged into newer code needed 3, 3 and 1 copies, and the code before the merge 5. In
+the two with 3 the leader gave up pacing after 23 to 25 s, because the follower took less than it needed (`cannot catch up at this
+rate`). Rows were equal and the leader stayed in all of them. 29 to 42 large and about 35,000 to 39,000 small rows were written,
+103 and 18 before the merge.
+
+Before the change each copy already needed another until writes ended.
+All three [paced runs](07-storage-engine.md#keeping-the-log-after-a-snapshot)
+made progress from the first copy. In run 3 the relay saw the 30 MiB
+entry after index 4,328 four times. The measured rate fell below what
+the three-second allowance could cover. The leader stopped pacing at
+18.65 s. The follower installed another copy during the load and two
+more while the writers drained. All six sets of checksums matched.
+Pacing trades some large-write throughput for replay and much shorter
+queues for small writes. It cannot guarantee catch-up under any load.
+
+With a nine-second freeze or a link limited to 2 MB/s, the leader gave
+up after five seconds without progress. The oldest large request seen
+waiting for pacing was 5.39 s or 6.74 s old respectively. Small writes
+had no pacing delay. Their longest gaps between confirmations were
+3.57 s and 3.42 s over the entire runs, including time outside the
+protected interval.
+
+With literal 30 MiB SQL packets, two data nodes and a witness, the
+Peacekeeper stepped down and won again before pacing began. The slow
+data node installed one copy. Both data nodes agreed on 30 large and
+22,543 small rows after 38.26 s. Peak RSS was 1,835 MiB. The witness
+holds no rows. In an earlier run the other data node won the election,
+so it was then the leader whose incoming link was limited.
+
+A separate small-row measurement used 240,000 keys of eight bytes with
+120-byte values. For compaction the eight input files held interleaved
+keys. For the snapshot a client read the complete stream over the local
+connection. Median throughput in 14 runs per build went from 225.7 to
+228.2 MB/s for compaction and from 242.1 to 245.3 MB/s for the snapshot.
+These are measurements on a shared machine.
+
 ## 16.9 Assumptions
 
 - **Clock rates.** The two clocks (Peacekeeper and voter) may run at

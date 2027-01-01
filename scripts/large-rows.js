@@ -1,6 +1,9 @@
 // node scripts/large-rows.js BINARY WRITERS direct|relay [SECONDS] [FIRST_PORT]
 // Three disposable data nodes. Linux with systemd user scopes and mysql2.
 // Use a fresh working directory for the logs and results of each run.
+// CATCHUP=1 with relay: slow the replication link into one follower to
+// 25 MB/s. Require it to cross the leader's commit index at the time it
+// installed its first snapshot, by log replay while writes continue.
 'use strict';
 const { strict: assert } = require('node:assert');
 const { spawn } = require('node:child_process');
@@ -20,13 +23,16 @@ const now = () => performance.now();
 // As in heartbeat-transfer, each node connects through a separate listener
 // for each peer. Charge all sockets in the same direction to the same link,
 // including return traffic. Allow up to 3 ms of credit for timer granularity.
+const catchup = process.env.CATCHUP === '1';
+if (catchup) assert.equal(mode, 'relay');
+let slow;
 const links = {};
 function pace(src, dst, key) {
   const link = links[key] ??= { due: 0, bytes: 0 };
   src.on('data', data => {
     const t = now();
     link.bytes += data.length;
-    link.due = Math.max(t - 3, link.due) + data.length / 125000;
+    link.due = Math.max(t - 3, link.due) + data.length / (+key[2] === slow ? 25000 : 125000);
     const delay = Math.ceil(link.due - t);
     if (delay > 0) {
       src.pause();
@@ -92,7 +98,7 @@ async function relay(from, to) {
 
 async function command(i, text = 'STATUS') {
   const s = net.createConnection(port + 3 + i, host);
-  s.setTimeout(2000, () => s.destroy(Error('node timeout')));
+  s.setTimeout(text.startsWith('CHECKSUM ') ? 180000 : 2000, () => s.destroy(Error('node timeout')));
   s.write(text + '\n');
   let reply = '';
   for await (const b of s) {
@@ -125,12 +131,18 @@ async function run() {
   const elapsed = () => Math.round(now() - start);
   const history = [], lastState = [], lastStatus = [], events = [];
   const peak = ids.map(() => 0);
+  const copies = [];
+  let replayed = false;
   function record(i, s) {
     const state = [s.term, s.role, s.leader].join('/');
     if (state !== lastState[i]) {
       lastState[i] = state;
       history.push([elapsed(), i, state]);
       console.log('state', ...history.at(-1));
+    }
+    if (i === slow && copies.length === 1 && elapsed() < span) {
+      const { index, through } = copies[0];
+      if (s.applied > index && s.applied >= through) replayed = true;
     }
     lastStatus[i] = s;
     if (s.leader != null) leader = Number(s.leader);
@@ -194,6 +206,10 @@ async function run() {
       { env: { ...process.env, NADB_CLUSTER: cluster }, stdio: ['ignore', 'pipe', 'pipe'] });
       for (const stream of [child.stdout, child.stderr]) {
         require('node:readline').createInterface({ input: stream }).on('line', line => {
+          const installed = i === slow && line.match(/installed a snapshot at index (\d+)/);
+          if (installed) {
+            copies.push({ ms: elapsed(), index: Number(installed[1]), through: lastStatus[leader].commit });
+          }
           fs.writeSync(logs[i], (start ? elapsed() : -1) + ' ' + line + '\n');
         });
       }
@@ -223,6 +239,7 @@ async function run() {
     console.log({ leader, groups, mode, writers, seconds });
     const delay = require('node:perf_hooks').monitorEventLoopDelay();
     delay.enable();
+    if (catchup) slow = (leader + 1) % ids.length;
     origin = start = now();
     const pauses = [];
     let previous = 0;
@@ -268,7 +285,32 @@ async function run() {
     if (error) throw error;
     assert(big.ok > 0 && small.ok > 0);
     await Promise.all(observers);
-    await Promise.race([Promise.all(workers), wait(5000)]);
+    if (catchup) {
+      clearInterval(timer);
+      let deadline;
+      try {
+        await Promise.race([Promise.all(workers), new Promise((_, reject) => {
+          deadline = setTimeout(() => reject(Error('writers did not drain')), 60000);
+        })]);
+      } finally {
+        clearTimeout(deadline);
+      }
+      await elected(ids, 150000);
+      console.log({ slow, copies, replayed, commonMs: elapsed() });
+      for (const query of ['CHECKSUM g.b id,b', 'CHECKSUM g.s id']) {
+        const checks = await Promise.all(ids.map(i => command(i, query)));
+        console.log(checks);
+        const first = checks[0];
+        assert(first.sum != null && first.rows > 0);
+        assert(checks.every(c => c.ok && c.rows === first.rows && c.at === first.at && c.sum === first.sum));
+      }
+      // A later stall can exhaust the bounded grace period. A later
+      // snapshot must never count as replay of the first one's tail.
+      assert(copies.length > 0, 'the test did not trigger a snapshot');
+      assert(replayed, 'the first snapshot had no usable log tail during the load');
+    } else {
+      await Promise.race([Promise.all(workers), wait(5000)]);
+    }
   } finally {
     running = false;
     clearInterval(timer);
