@@ -144,6 +144,19 @@ impl Longs {
 /// One of those that run: over when this is dropped.
 pub struct Inside(Arc<Line>);
 
+impl Inside {
+    /// The wall deadline still ends a try. If the thread spent most of
+    /// that interval off CPU, the failure says little about this shape.
+    /// Charge the actual CPU and disk cost to the shared budget either way.
+    pub fn failed(self, sql: &str, began: Instant, took: Duration) {
+        if began.elapsed() >= TIME && took < TIME / 2 {
+            self.0.pause_here(took);
+        } else {
+            self.0.wasted_here(sql, took);
+        }
+    }
+}
+
 impl Drop for Inside {
     fn drop(&mut self) {
         let waits = {
@@ -177,8 +190,12 @@ impl Line {
     }
 
     /// A connection's own try of `sql` came to nothing after `took`.
-    pub fn wasted_here(&self, sql: &str, took: Duration) {
+    fn wasted_here(&self, sql: &str, took: Duration) {
         self.longs.add(sql, took);
+        self.pause_here(took);
+    }
+
+    fn pause_here(&self, took: Duration) {
         let mut w = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
         w.here = w.here.max(Some(Instant::now() + (took * WASTE_HERE).min(PAUSE)));
     }
@@ -331,6 +348,25 @@ pub fn run(sel: &nadb_sql::ast::Select, cat: &Catalog, rd: &dyn Reader, ctx: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stalled_try_does_not_mark_the_statement_long() {
+        let line = Arc::new(Line::of(1));
+        let text = "SELECT a FROM t WHERE b = 1";
+        let inside = line.enter(text).unwrap();
+        let mut ctx = Ctx::new(0, 0);
+        let spent = Spent::from_now();
+        let began = Instant::now();
+        let result = tried(began, None, &cpu::Stop::default(), None, &mut ctx, |_| {
+            // Descheduled until after the wall deadline, with one row to read.
+            std::thread::sleep(TIME + Duration::from_millis(10));
+            cpu::rows(1);
+            Some(ResultSet::default())
+        });
+        assert!(result.is_none(), "the wall deadline still applies");
+        inside.failed(text, began, spent.so_far());
+        assert!(!line.longs.has(text), "waiting for a CPU is not a long query");
+    }
 
     /// One that computed long does not keep the others from being tried for long.
     #[test]

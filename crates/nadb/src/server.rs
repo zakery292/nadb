@@ -1802,10 +1802,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                 if let (Some(inside), Some(to)) = (here, to) {
                     let line = queries.0.clone();
                     to.here(Box::new(move || {
-                        let left = work(true);
-                        drop(inside);
-                        if let Some((whole, took)) = left {
-                            line.wasted_here(&text, took);
+                        let began = Instant::now();
+                        if let Some((whole, took)) = work(true) {
+                            inside.failed(&text, began, took);
                             line.put(whole);
                         }
                     }));
@@ -4004,8 +4003,7 @@ impl Asker {
         match first.run() {
             Ok(()) => true,
             Err(took) => {
-                drop(inside);
-                shelf.line.wasted_here(text, took);
+                inside.failed(text, asked, took);
                 opts.tried = true;
                 false
             }
