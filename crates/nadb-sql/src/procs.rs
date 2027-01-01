@@ -304,7 +304,12 @@ pub(crate) fn show_create(name: &str, cat: &Catalog, s: &Session) -> Result<Vec<
     Ok([text(cut(&p.name).1), text(&p.mode), sql].into_iter().chain(CHARSET.map(text)).collect())
 }
 
+/// Who may run it gets all of it: so only a port that runs it is answered,
+/// and no statement of a client, however that is written.
 pub(crate) fn show_code(name: &str, cat: &Catalog, s: &Session) -> Result<Vec<Value>, String> {
+    if !s.calls {
+        return Err("The 'SHOW PROCEDURE|FUNCTION CODE' feature is disabled; you need MySQL built with '--with-debug' to have it working".into());
+    }
     find(name, cat, s).map(|p| p.code()).ok_or_else(|| none(&qualify(s, name)))
 }
 
