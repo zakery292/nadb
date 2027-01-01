@@ -1372,6 +1372,11 @@ struct Copying {
     clean: Option<Vec<u8>>,
 }
 
+/// The definition of an in-progress ALTER in a backup catalog.
+pub(crate) fn copy_sql(raw: &[u8]) -> Option<String> {
+    Copying::decode(raw).map(|c| c.sql)
+}
+
 /// The table that a batch begins to copy, and its new CREATE TABLE.
 pub(crate) fn begins(batch: &Batch) -> Option<(String, String)> {
     let p = catalog_altering_prefix();

@@ -98,6 +98,14 @@ pub fn trial<T>(already: usize, run: impl FnOnce() -> T) -> T {
     run()
 }
 
+/// An expensive expression can be implicit in a write, for example in
+/// a generated column. Restart the trial on a worker before evaluating it.
+pub(crate) fn defer_to_worker() {
+    if TRIAL.get().is_some() {
+        std::panic::resume_unwind(Box::new(ManyWords));
+    }
+}
+
 fn charge(keys: usize, bytes: usize) {
     let Some(mut b) = TRIAL.get() else { return };
     b.keys += keys;

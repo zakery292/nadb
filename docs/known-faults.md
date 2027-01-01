@@ -248,6 +248,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 - `CREATE TABLE ... IGNORE` and `REPLACE` before a SELECT now use the duplicate handling of the corresponding insert.
 
+- Direct calls of `COMPRESS` and `VALIDATE_PASSWORD_STRENGTH` work during a rolling upgrade on new nodes. Saved expressions require support on every data node.
+
 - `COMPRESS` writes MySQL-compatible zlib data and `UNCOMPRESS` warns on bad input. The password strength function reports that no validation component is installed.
 
 - Monitoring clients can read engine status, plugins, privileges and a redacted user definition. `SHOW ENGINES` reports savepoint support.

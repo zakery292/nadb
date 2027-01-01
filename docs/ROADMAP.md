@@ -136,7 +136,7 @@ What is missing is here or under Known gaps in docs/10; the list itself grows wi
 | ✅ | `CHAR(n)` drops trailing spaces (writes, keys, comparisons, ALTER); rows stored before are logged once, `CHECK TABLE` warns of them, `ALTER TABLE t FORCE` mends them. `ENUM ''` is 1265; one- and two-digit years in `YEAR` |
 | ⬜ M5.8 | `EXPLAIN ANALYZE` remains open, JSON and TREE supported on the MySQL port. ✅ `ANALYZE`, `OPTIMIZE`, `CHECK` and `REPAIR TABLE` (no histograms); ✅ `SHOW COLLATION`, engine status, engines, plugins, privileges and redacted `SHOW CREATE USER`; ✅ `AUTO_INCREMENT=n` in `SHOW CREATE TABLE` |
 | ✅ M5.9 | `compat/features.js` has a line for every function, statement, type and clause we know of in MySQL, or a reason why not (`check.js --coverage`): 785 (M4.2); `nadb check` is right about every refused one and recognises engine status and the session setting `explain_format` |
-| ◐ M5.10 | Less common: `COMPRESS` (pure Rust, MySQL framing), `VALIDATE_PASSWORD_STRENGTH` without a component, `DEFAULT(c)`, `CHARSET`/`COLLATION`/`COERCIBILITY`, six settings, invisible indexes, `KEYWORDS`/`PLUGINS`/`*_PRIVILEGES`, `SELECT ... INTO @v`, the rows of an ALTER by copy. Open: `SET GLOBAL time_zone`; a bound `?` in `SEC_TO_TIME`, `ADDTIME`, `GREATEST` | 10 |
+| ◐ M5.10 | Less common: `COMPRESS` (pure Rust, MySQL framing, bit 54 for stored expressions), `VALIDATE_PASSWORD_STRENGTH` without a component, `DEFAULT(c)`, `CHARSET`/`COLLATION`/`COERCIBILITY`, six settings, invisible indexes, `KEYWORDS`/`PLUGINS`/`*_PRIVILEGES`, `SELECT ... INTO @v`, the rows of an ALTER by copy. Open: `SET GLOBAL time_zone`; a bound `?` in `SEC_TO_TIME`, `ADDTIME`, `GREATEST` | 10 |
 
 **M6. Can my database move?**
 

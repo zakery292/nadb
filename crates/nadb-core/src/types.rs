@@ -141,7 +141,7 @@ pub const FEATURE_TRIGGERS: u64 = 1 << 50;
 pub const FEATURE_FULLTEXT: u64 = 1 << 51;
 /// Verifies a second factor on the HTTP port, including on witnesses.
 pub const FEATURE_WEB_LOGIN: u64 = 1 << 52;
-/// COMPRESS and VALIDATE_PASSWORD_STRENGTH in SQL expressions.
+/// COMPRESS and VALIDATE_PASSWORD_STRENGTH in stored SQL expressions.
 pub const FEATURE_SQL_FUNCTIONS: u64 = 1 << 54;
 pub const PROMISE_BITS: u64 = (1 << 48) - 1;
 

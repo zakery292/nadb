@@ -496,6 +496,7 @@ fn compress(input: &[u8], ctx: &Ctx) -> Result<Value, String> {
     if input.len() > crate::packet::MAX {
         return Ok(crate::packet::overflow(ctx, "compress"));
     }
+    crate::fulltext::defer_to_worker();
     // Level 6 with a zlib header and Adler-32 trailer. The batch carries
     // the resulting bytes, never a request for a replica to recompress.
     let mut encoder = CompressorOxide::new(create_comp_flags_from_zip_params(6, 15, 0));

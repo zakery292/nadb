@@ -1852,9 +1852,6 @@ impl Conn {
     /// `ctx`: one per statement, so every NOW() of it is the same time (as
     /// MySQL; review of 4a7b71c: SET @a = NOW(6), @b = NOW(6) differed).
     fn value_of(&self, text: &str, ctx: &mut nadb_sql::eval::Ctx) -> Result<nadb_sql::value::Value, String> {
-        if !crate::server::LOCAL_FUNCTIONS.load(Ordering::Relaxed) && crate::server::needs_sql_functions(text) {
-            return Err(crate::server::NEED_FUNCTIONS.into());
-        }
         match nadb_sql::parse_script(&format!("SELECT ({})", text)).map(|mut s| s.remove(0).stmt) {
             // (What a token says is known to the Peacekeeper: value_read.)
             Ok(nadb_sql::ast::Stmt::Select(sel)) if self.reads_nothing(&sel) && !(self.token_now().is_some() && contains_ci(text, "SESSION")) => {
@@ -3630,7 +3627,7 @@ impl Conn {
             let text = format!("SELECT {}", rest);
             // (With a token it is the Peacekeeper that knows what it says.)
             let local = match nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)) {
-                Ok(Some(nadb_sql::ast::Stmt::Select(sel))) if sel.from.is_none() && self.token_now().is_none() && self.reads_nothing(&sel) && !crate::server::needs_sql_functions(&text) => Some(self.select_here(&sel)),
+                Ok(Some(nadb_sql::ast::Stmt::Select(sel))) if sel.from.is_none() && self.token_now().is_none() && self.reads_nothing(&sel) => Some(self.select_here(&sel)),
                 _ => None,
             };
             let ans = match local {
@@ -3906,7 +3903,7 @@ impl Conn {
                 return self.answer(&ans, false, more, false);
             }
             // (With a token it is the Peacekeeper that knows what it says.)
-            Ok(Some(Stmt::Select(sel))) if sel.from.is_none() && self.token_now().is_none() && self.reads_nothing(sel) && !crate::server::needs_sql_functions(sql) => {
+            Ok(Some(Stmt::Select(sel))) if sel.from.is_none() && self.token_now().is_none() && self.reads_nothing(sel) => {
                 // Session-only: answer here, with this connection's session.
                 match self.select_here(sel) {
                     Ok(json) => return self.answer(&json, binary, more, false),

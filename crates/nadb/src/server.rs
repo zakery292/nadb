@@ -598,7 +598,6 @@ pub fn serve(opts: ServeOpts) -> ! {
             crate::metrics::turn(us as u64, at);
         }
         keep.leader_term.store(if node.role() == Role::Leader { node.term() } else { 0 }, Ordering::Relaxed);
-        LOCAL_FUNCTIONS.store(node.is_leader() && node.lacking(nadb_core::FEATURE_SQL_FUNCTIONS).is_empty(), Ordering::Relaxed);
         // (A deadline: one of an earlier turn is earlier, never wrong.)
         let proof = (node.role() == Role::Leader).then(|| node.read_proof(now()));
         keep.lease_until.store(match proof {
@@ -1409,10 +1408,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             let mut i = 0;
             while i < sql_queue.len() {
                 let q = &sql_queue[i];
-                if q.5.needs_functions && !node.lacking(nadb_core::FEATURE_SQL_FUNCTIONS).is_empty() {
-                    let (_, _, _, _, reply, _) = sql_queue.remove(i).unwrap();
-                    let _ = reply.send(denied(&Denied { code: 1235, text: NEED_FUNCTIONS.into() }));
-                } else if q.5.console.is_some() && q.5.stop.load(Ordering::Relaxed) {
+                if q.5.console.is_some() && q.5.stop.load(Ordering::Relaxed) {
                     let (_, _, _, _, reply, _) = sql_queue.remove(i).unwrap();
                     let _ = reply.send(stopped_json());
                 } else if is_read(&q.2) && q.5.confirmed.is_none() && now().saturating_sub(q.5.came) > limit {
@@ -2422,6 +2418,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                     },
                     Ok(true) if r.batch.is_empty() => {
                         answer(&r.reply, r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), &mut deferred, &mut proving);
+                    }
+                    // Check at proposal, after the worker has prepared the
+                    // actual row values. Replicas never evaluate ordinary DML.
+                    Ok(true) if r.opts.stores_functions && !node.lacking(nadb_core::FEATURE_SQL_FUNCTIONS).is_empty() => {
+                        let text = "Cannot store expressions using COMPRESS or VALIDATE_PASSWORD_STRENGTH until every data node is up and supports them";
+                        answer(&r.reply, denied(&Denied { code: 1235, text: text.into() }), &mut deferred, &mut proving);
                     }
                     Ok(true) if nadb_sql::fulltext::makes(&r.stmt, &r.batch) && !node.lacking(nadb_core::FEATURE_FULLTEXT).is_empty() => {
                         let l: Vec<String> = node.lacking(nadb_core::FEATURE_FULLTEXT).iter().map(|n| n.to_string()).collect();
@@ -3801,7 +3803,8 @@ impl Asker {
                 })(),
             };
             if let Ok(Some(st)) = &stmt {
-                tx.needs_functions = needs_sql_functions(&text);
+                tx.stores_functions = nadb_sql::stored_functions::stores(st);
+                tx.needs_functions = tx.stores_functions || needs_sql_functions(&text);
                 tx.maker(st);
             }
             if let (Ok(Some(st)), true) = (&stmt, tx.acts.is_some() && tx.temp().is_none()) {
@@ -3962,8 +3965,9 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
                 Asked::Else => if let Some(rest) = l.strip_prefix("LOAD ") {
                     // A piece of a backup being restored (backup.rs).
                     let Ok(load) = crate::backup::read_load(rest, &mut r) else { return };
-                    let tx = SqlOpts { conn: asker.conn, ..SqlOpts::default() };
-                    (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::Load(load))), prep: None, reply: tx_reply, tx }), Wait::Limited(SQL_WAIT))
+                    let stmt = Stmt::Load(load);
+                    let tx = SqlOpts { conn: asker.conn, stores_functions: nadb_sql::stored_functions::stores(&stmt), ..SqlOpts::default() };
+                    (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(stmt)), prep: None, reply: tx_reply, tx }), Wait::Limited(SQL_WAIT))
                 } else {
                     // If the writer has stopped (the client went away), the
                     // answers it dropped will never be paid: close instead.
@@ -4894,10 +4898,9 @@ fn pass_over<T>(skip: &crate::skip::Skip, plain: &dyn Reader, noted: &dyn Reader
 
 const TX_LOST: &str = "{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\"the transaction is no longer open (the Peacekeeper changed, it was idle for 10 minutes, or it never began); it was rolled back\"}";
 
-/// The connection thread marks calls before queueing. Strings and comments
-/// which happen to contain the name do not require a newer cluster.
-pub(crate) fn needs_sql_functions(sql: &str) -> bool {
-    use nadb_sql::lexer::{tokenize, Tok};
+/// Put direct compression calls on a worker. This affects scheduling
+/// only. The feature check is for expressions stored in the catalog.
+fn needs_sql_functions(sql: &str) -> bool {
     if !sql.contains('(') || !sql.match_indices(['c', 'C', 'v', 'V']).any(|(i, _)| {
         let s = &sql.as_bytes()[i..];
         s.get(..8).is_some_and(|w| w.eq_ignore_ascii_case(b"compress")) ||
@@ -4905,14 +4908,8 @@ pub(crate) fn needs_sql_functions(sql: &str) -> bool {
     }) {
         return false;
     }
-    tokenize(sql).is_ok_and(|tokens| tokens.windows(2).any(|p| {
-        matches!(&p[0].tok, Tok::Word(w) | Tok::Quoted(w) if w.eq_ignore_ascii_case("compress") || w.eq_ignore_ascii_case("validate_password_strength")) && p[1].tok == Tok::Sym("(")
-    }))
+    nadb_sql::stored_functions::calls(sql)
 }
-
-pub(crate) const NEED_FUNCTIONS: &str = "COMPRESS and VALIDATE_PASSWORD_STRENGTH are not supported until every data node is up and supports these functions";
-/// Only for expressions evaluated by the local MySQL connection (SET).
-pub(crate) static LOCAL_FUNCTIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 #[test]
@@ -4928,6 +4925,7 @@ fn detects_sql_functions() {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SqlOpts {
     needs_functions: bool,
+    stores_functions: bool,
     // Only the HTTP handler can set this. Never read it from a SQL frame.
     console: Option<Arc<crate::console_sql::Job>>,
     stream: bool,

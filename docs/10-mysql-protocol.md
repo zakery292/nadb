@@ -527,10 +527,17 @@ sends the resulting bytes in the batch. Replicas do not recompress them.
 9.7.4 without its optional password validation component. It gives NULL for
 NULL. nadb has no such component. This function cannot assess password strength.
 
-Before the Peacekeeper accepts calls of these two new functions it must have
-seen feature bit 54 from every other data node on the current links. In a
-local SET expression use the Peacekeeper, which knows the other nodes' bits.
-The functions are `COMPRESS` and `VALIDATE_PASSWORD_STRENGTH`.
+During an upgrade a node that knows these functions can answer a direct
+call, including in `SET`. A write that stores only the result needs no
+feature bit. This includes the SELECT part of `CREATE TABLE ... SELECT`.
+
+Before saving an expression with `COMPRESS` or `VALIDATE_PASSWORD_STRENGTH`,
+the Peacekeeper must see feature bit 54 from every data node. This covers
+generated columns, defaults, CHECKs, keys on expressions, views and triggers.
+A future Peacekeeper must be able to evaluate the expression. Error 1235
+means a node is missing or still needs an upgrade. Upgrade before restoring
+a backup with these definitions. If a restore stops at one, finish the
+upgrade and resume with the same backup.
 
 ## Engine and account information
 
