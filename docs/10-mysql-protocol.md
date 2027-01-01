@@ -558,7 +558,8 @@ ALTER that adds the key or changes a type in it.
 A row may be its own parent (`up = id`). As in MySQL such a row cannot be
 deleted while the key is `RESTRICT` (1451: set `up` to NULL first), and no
 UPDATE cascades within one table: a referred value that changes is 1451 there,
-whatever the key says. Not as MySQL: a cascade that comes back
+whatever the key says. An UPDATE that gives a row new values does not make it
+its own parent by them at once (1452). Not as MySQL: a cascade that comes back
 to the row it began with, through another table, is refused (1452).
 
 A big table is copied in pieces (at most 5,000 rows, 1 MiB or 50 ms each), one

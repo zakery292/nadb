@@ -1256,8 +1256,9 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                     ctx.writes = was;
                     let written = written?;
                     if let Some(written) = written.as_ref().filter(|_| !s.no_fk_checks) {
-                        crate::fk::check_child(cat, &t, written, Some(&old), rd, batch)?;
+                        let parent = crate::fk::check_child(cat, &t, written, Some(&old), rd, batch);
                         crate::fk::parent_changes(cat, &t, &old, Some(written), rd, batch, ctx, 0)?;
+                        parent?;
                     }
                     Ok(written)
                 })?;

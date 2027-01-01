@@ -357,20 +357,6 @@ pub(crate) fn merged_scan(rd: &dyn Reader, batch: &Batch, start: &[u8], end: &[u
     m.into_iter().collect()
 }
 
-/// Of a key of a table to itself: does MySQL write the index it refers to
-/// before the key's own? It asks when it comes to the latter, so only then a
-/// row counts as its own parent, and a row that refers to itself holds back
-/// its own DELETE (in the order of SHOW KEYS).
-fn own_first(l: &Link) -> bool {
-    let t = &l.parent;
-    let leads = |parts: &[crate::catalog::Part], cols: &[usize]| parts.len() >= cols.len() && parts.iter().zip(cols).all(|(p, c)| p.col == *c && p.prefix.is_none());
-    let place = |cols: &[usize]| {
-        let rest = t.indexes.iter().enumerate().filter(|(_, x)| !x.fulltext && leads(&x.parts, cols)).map(|(i, x)| (if !x.unique { 3 } else { 1 + x.parts.iter().any(|p| t.columns[p.col].nullable) as usize }, i));
-        leads(&t.pk, cols).then_some((0, 0)).into_iter().chain(rest).min()
-    };
-    place(&l.ref_cols) < place(&l.cols)
-}
-
 /// A child row about to be written: each of its keys must find a parent.
 /// `old`: the row it replaces (UPDATE), so unchanged keys are not checked.
 pub(crate) fn check_child(cat: &Catalog, t: &Arc<TableDef>, row: &[Value], old: Option<&[Value]>, rd: &dyn Reader, batch: &Batch) -> Result<(), String> {
@@ -385,11 +371,12 @@ pub(crate) fn check_child(cat: &Catalog, t: &Arc<TableDef>, row: &[Value], old: 
                 continue;
             }
         }
-        // A row may be its own parent (`old` is replaced in `batch` already,
-        // what is new is not there yet).
+        // A row may be its own parent. An UPDATE looks for the parent among
+        // the rows from before it, as MySQL: its own new values do not count
+        // (`old` is replaced in `batch` already).
         let own = |r: &[Value]| l.parent.id == t.id && l.ref_cols.iter().zip(&vals).zip(&rule).all(|((c, v), k)| !r[*c].is_null() && equal_under(k, &r[*c], v));
         let itself = own(row);
-        if itself && (own_first(&l) || old.is_some_and(own)) {
+        if itself && old.is_none_or(own) {
             continue;
         }
         let mut found = rows_with(&l.parent, &l.ref_cols, &vals, &rule, rd, batch, 2)?;
@@ -430,7 +417,7 @@ pub(crate) fn parent_changes(cat: &Catalog, t: &TableDef, old: &[Value], new: Op
         // (An UPDATE does not cascade within its own table, as in MySQL.)
         let restrict = matches!(action, FkAction::Restrict | FkAction::NoAction | FkAction::SetDefault) || new.is_some() && l.child.id == t.id;
         let own = l.child.id == t.id && l.cols.iter().zip(&before).zip(&rule).all(|((c, v), k)| !old[*c].is_null() && equal_under(k, &old[*c], v));
-        if restrict && own && own_first(&l) {
+        if restrict && own {
             return Err(format!("Cannot delete or update a parent row: a foreign key constraint fails ({})", l.sql()));
         }
         let children = rows_with(&l.child, &l.cols, &before, &rule, rd, batch, if restrict { 2 } else { usize::MAX })?;
@@ -484,5 +471,46 @@ fn rewrite_child(cat: &Catalog, t: &Arc<TableDef>, pk: &[u8], old: &[Value], new
     match crate::query::rewrite_row(t, pk, old, new, set, &crate::policy::Gate::open(), rd, batch, ctx) {
         Err(e) if crate::policy::hides(cat, t) && e.starts_with("duplicate entry '") => Err(format!("duplicate entry '' for key '{}'", e.rsplit('\'').nth(1).filter(|_| !e.ends_with("primary key")).unwrap_or("PRIMARY"))),
         r => r.map(drop),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testkit::Db;
+
+    // (Answers of MySQL 9.7.4.)
+    #[test]
+    fn a_row_that_is_its_own_parent() {
+        // (In which order the keys are named makes no difference.)
+        for keys in ["UNIQUE KEY (a), KEY (b)", "UNIQUE KEY (b), UNIQUE KEY (a)"] {
+            let d = Db::new();
+            d.ok(&format!("CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, {}, FOREIGN KEY (b) REFERENCES t (a))", keys));
+            d.ok("INSERT INTO t VALUES (1,1,1)");
+            d.ok("INSERT INTO t SELECT 2, 2, 2");
+            assert!(d.err("INSERT INTO t VALUES (4,4,5),(5,5,5)").starts_with("Cannot add or update a child row"), "{}", keys);
+            for sql in ["DELETE FROM t WHERE id = 1", "UPDATE t SET a = 7 WHERE id = 1", "UPDATE t SET a = 7, b = 7 WHERE id = 1", "INSERT INTO t VALUES (1,1,1) ON DUPLICATE KEY UPDATE a = 7, b = 7"] {
+                assert!(d.err(sql).starts_with("Cannot delete or update a parent row"), "{}: {}", keys, sql);
+            }
+            // What an UPDATE makes of the row is no parent for it yet.
+            d.ok("UPDATE t SET b = NULL");
+            for sql in ["UPDATE t SET a = 7, b = 7 WHERE id = 1", "INSERT INTO t VALUES (1,1,1) ON DUPLICATE KEY UPDATE a = 7, b = 7"] {
+                assert!(d.err(sql).starts_with("Cannot add or update a child row"), "{}: {}", keys, sql);
+            }
+            d.ok("UPDATE t SET b = a");
+            assert_eq!(d.q("SELECT * FROM t ORDER BY id"), "1|1|1, 2|2|2");
+        }
+    }
+
+    #[test]
+    fn a_row_that_is_its_own_parent_by_two_columns() {
+        for keys in ["UNIQUE KEY (a, b), KEY (c, d)", "UNIQUE KEY (c, d), UNIQUE KEY (a, b)"] {
+            let d = Db::new();
+            d.ok(&format!("CREATE TABLE m (id INT PRIMARY KEY, a INT, b INT, c INT, d INT, {}, FOREIGN KEY (c, d) REFERENCES m (a, b) ON DELETE CASCADE)", keys));
+            d.ok("INSERT INTO m VALUES (1,1,1,1,1),(2,2,2,9,NULL)");
+            // (MySQL 9.7.4 stores this one, without a parent.)
+            assert!(d.err("INSERT INTO m VALUES (3,3,3,3,4)").starts_with("Cannot add or update a child row"));
+            d.ok("DELETE FROM m WHERE id = 1");
+            assert_eq!(d.q("SELECT id FROM m"), "2");
+        }
     }
 }

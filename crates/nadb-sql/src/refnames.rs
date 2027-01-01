@@ -272,13 +272,13 @@ mod tests {
         for sql in ["DELETE FROM own", "UPDATE own SET id = 5, up = 5", "UPDATE own SET id = 5, up = NULL"] {
             assert!(d.err(sql).starts_with("Cannot delete or update a parent row"), "{}", sql);
         }
-        // (Its key's index comes before the one it refers to: asked too early.)
+        // (The key's index before the one it refers to: MySQL 9 takes the row.)
         d.ok("CREATE TABLE early (id INT PRIMARY KEY, a INT, b INT, UNIQUE KEY (b), UNIQUE KEY (a), FOREIGN KEY (b) REFERENCES early (a))");
-        assert!(d.err("INSERT INTO early VALUES (1,1,1)").contains("foreign key constraint fails"));
-        d.ok("INSERT INTO early VALUES (1,1,NULL)");
+        d.ok("INSERT INTO early VALUES (1,1,1)");
+        assert!(d.err("DELETE FROM early").starts_with("Cannot delete or update a parent row"));
+        d.ok("UPDATE early SET b = NULL");
         d.ok("UPDATE early SET b = a");
-        assert!(d.err("UPDATE early SET a = 5, b = 5").starts_with("Cannot add or update a child row"));
-        d.ok("DELETE FROM early");
+        assert!(d.err("UPDATE early SET a = 5, b = 5").starts_with("Cannot delete or update a parent row"));
         d.run_as("INSERT INTO own VALUES (2,77,1)", &off).unwrap();
         d.ok("ALTER TABLE own MODIFY n VARCHAR(9), ADD COLUMN z INT FIRST");
         assert!(d.err("ALTER TABLE own ADD FOREIGN KEY (up) REFERENCES own (id)").contains("foreign key constraint fails"));

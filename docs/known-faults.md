@@ -9,6 +9,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
+- [Fixed since 0.1.6](#fixed-since-016)
 - [Fixed in 0.1.6](#fixed-in-016)
 - [Fixed in 0.1.5](#fixed-in-015)
 - [Fixed in 0.1.4](#fixed-in-014)
@@ -215,9 +216,10 @@ know of no program that sends one, other databases differ more, and to match MyS
   `UPDATE other.t SET v = DATABASE()` stores the old name. Also in 0.1.5. Way round: prepare it again after the `DROP DATABASE`.
 - **`REPLACE` is refused (1451) for a row that is its own parent** (`up` refers to `id` in the same table, and the row holds its own id). MySQL takes it. Nothing is
   changed. Also in 0.1.5. Way round: `INSERT ... ON DUPLICATE KEY UPDATE`.
-- **A new row that is its own parent is refused (1452) if the table names the unique key of the child column before that of the parent column:**
-  `UNIQUE KEY (b), UNIQUE KEY (a), FOREIGN KEY (b) REFERENCES t (a)`. MySQL takes it. In such a table nadb also deletes or renumbers a row that is its own
-  parent, where MySQL refuses (1451); no child is left without a parent. Also in 0.1.5. Way round: name the key of the parent column, `a`, first.
+- **Rows that are their own parent: where nadb differs from MySQL on purpose, or by more than an error number.** If a key of two or more columns refers to its own table,
+  MySQL 9.7.4 stores a row such as `(a, b) = (3, 3)` with `(c, d) = (3, 4)`, which has no parent; nadb refuses it (1452). A new row that names the
+  `AUTO_INCREMENT` id it is about to get as its parent is stored by nadb, refused by MySQL (1452). An `UPDATE` of a parent's text that changes only
+  upper and lower case (`'a'` to `'A'`) is taken by nadb, which leaves the children as they are; MySQL takes it for a change (1451 within one table).
 - **An `ALTER TABLE` that makes MySQL write the whole table again does not check the foreign keys of rows that are there already,** such as `MODIFY x BIGINT` on an
   `INT`, or `ALGORITHM=COPY`. If rows without a parent were loaded with `foreign_key_checks=0`, MySQL refuses the change (1452), nadb makes it. The rows stay as they were. Also in 0.1.5. To find them:
   `SELECT c.n FROM c LEFT JOIN p ON p.n = c.n WHERE c.n IS NOT NULL AND p.n IS NULL`.
@@ -365,6 +367,13 @@ know of no program that sends one, other databases differ more, and to match MyS
   defaults, generated columns, CHECKs and keys. A node that cannot read such a definition ends as soon as it should lead.
 - **Drop all triggers before you put a node back from 0.1.6 to an older version.** Those cannot run them, so with a trigger in the database such a
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
+
+## Fixed since 0.1.6
+
+- **A row that is its own parent was refused, or could go, in some tables.** With `UNIQUE KEY (b), UNIQUE KEY (a), FOREIGN KEY (b) REFERENCES t (a)` nadb
+  refused `(1, 1, 1)` (1452), and it deleted such a row where MySQL 9.7.4 refuses (1451). In which order a table names its keys makes no difference now.
+  An `UPDATE` that gives a row a new key and makes it its own parent by it at once (`SET id = 7, up = 7`) is refused now as in MySQL 9.7.4 (1452; 1451
+  if the row was its own parent before). Set `up` to NULL first. Where a row would lose both its children and its parent the error is 1451, as in MySQL.
 
 ## Fixed in 0.1.6
 

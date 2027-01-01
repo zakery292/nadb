@@ -10527,8 +10527,10 @@ impl Rewrites<'_> {
                 crate::fk::parent_changes(cat, t, &old, Some(&vals), rd, &mut Batch::default(), ctx, 0).err().unwrap_or(e)
             })?;
             if let Some(vals) = written.as_ref().filter(|_| checked) {
-                crate::fk::check_child(cat, t, vals, Some(&old), rd, batch)?;
+                // (Of the two errors MySQL tells that of the children first.)
+                let parent = crate::fk::check_child(cat, t, vals, Some(&old), rd, batch);
                 crate::fk::parent_changes(cat, t, &old, Some(vals), rd, batch, ctx, 0)?;
+                parent?;
             }
             Ok(written)
         })?;
