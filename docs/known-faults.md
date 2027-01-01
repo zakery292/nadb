@@ -1,6 +1,8 @@
 # Known faults of nadb
 
-Everything we know to be wrong, with what to do about it. The newest release is 0.1.5. What it repairs is under [Fixed in 0.1.5](#fixed-in-015).
+Everything we know to be wrong, with what to do about it. The newest release is 0.1.5; what it repairs is under [Fixed in 0.1.5](#fixed-in-015).
+This page describes the source beside it, on its way to 0.1.6. **If you run 0.1.5, everything under [Fixed since 0.1.5](#fixed-since-015-not-released-yet) is still wrong there.**
+Faults of triggers, procedures, full-text search and `LOAD DATA LOCAL` concern 0.1.6 only: 0.1.5 does not have them.
 Each repair has a test. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
 
 - [Open: the cluster](#open-the-cluster)
@@ -179,7 +181,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   52 are between the two, and 7 come from the test. What changes data is mostly a statement that MySQL refuses and nadb carries out: a joined `UPDATE` that reads
   its own target in a subquery (1093 in MySQL), and in strict mode a condition that mixes dates and numbers in one `COALESCE`, `IF` or `CASE` (1292). What a program
   can notice of the changes in MySQL: it has no `MD5()` any more (nadb has), `YEAR()` is typed YEAR and not INT, a foreign key wants a unique parent key (6125),
-  `INSTR` finds é for E by the collation, and some warnings have other numbers or words. None of it is repaired for 0.1.4.
+  `INSTR` finds é for E by the collation, and some warnings have other numbers or words. None of it is repaired.
 - **Digits of `FLOAT(7,3)` and the zeros of a `ZEROFILL` are lost on the way through a derived table,** `COALESCE` or `IF`, and `LIKE` does not see the
   zeros: there MySQL shows `1.500` and `00007`, nadb `1.5` and `7`. A `ZEROFILL` column by itself is shown without zeros too, and so is a `DECIMAL` one.
 - **`nadb restore` does not make a view with a dot in its name again.** The import says so (`already exists`, NOT at parity) and ends with an error; the
@@ -187,13 +189,16 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Limits
 
-- **Sequelize 6's MySQL integration suite has five remaining difference kinds** ([paired results](sequelize-v6-integration.md)).
+- **Sequelize 6's MySQL integration suite has four remaining kinds of difference** ([paired results](sequelize-v6-integration.md)).
   FULLTEXT supports one TEXT column and a [subset of Boolean searches](19-fulltext.md). A MyISAM
   table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
-  come only when somebody asks for them, so their setup also blocks tests that follow. Stored procedures were not supported then. SERIALIZABLE
+  come only when somebody asks for them, so their setup also blocks tests that follow. SERIALIZABLE
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
 - [Database defaults](10-mysql-protocol.md#databases) support the character sets and collations nadb can order. An encrypted table is refused. Creating or moving a table into a missing database can create it implicitly. The global SHOW DATABASES grant is unsupported.
+- **A plain `CREATE USER ... IDENTIFIED WITH caching_sha2_password` gives no warning,** though the account is made with `mysql_native_password`. Clients log in all the same.
+- **`SHOW PRIVILEGES` leaves out `EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE`,** which can be granted.
+- **`nadb check` says that `FLOAT(M,D)` is not rounded.** Since 0.1.6 it is, as in MySQL. That line of its report can be passed over.
 - A new column grant took effect on the open nadb connection. In the MySQL 9.7.4 test with a default role, the account needed to reconnect before it could use the database.
 - **Many clients on few CPUs with a slow disk.** 0.1.3 had three faults that made statements wait for each other, found with 400 users on 2 CPUs,
   where most requests failed in the end. They are [repaired in 0.1.4](#fixed-in-014). What is left: subqueries, `UNION`, views and some others still wait
@@ -262,10 +267,15 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Upgrading
 
-- **Going back to 0.1.4** blocks accounts marked for authenticator codes or denied web access on both HTTP and MySQL. See [going back](13-setup.md#4a-upgrading-nadb-upgrade).
+- **Going back to 0.1.5 or older** blocks accounts marked for authenticator codes or denied web access on both HTTP and MySQL. See [going back](13-setup.md#4a-upgrading-nadb-upgrade).
 
 - In the upgrade test on the minimal Ubuntu image, `dpkg --verify nadb` reported a missing `/usr/share/doc/nadb/NOTICE` but exited successfully. The package includes the file.
 
+- **Make no FULLTEXT index while nodes of 0.1.5 and 0.1.6 run together.** While a node of 0.1.5 leads, `ALTER TABLE ... ADD FULLTEXT INDEX` is taken, also through a node of 0.1.6, and makes
+  an ordinary index without a word; `MATCH` then says 1191. What to do with such an index: `ALTER TABLE t DROP INDEX f, ADD FULLTEXT f(body)` once all nodes are on 0.1.6 ([docs/19](19-fulltext.md)).
+  While a node of 0.1.6 leads it is refused, and the error names the node that is waited for.
+- **Before you put a node back from 0.1.6 to an older version, drop all FULLTEXT indexes.** A node that cannot read them ends as soon as it should lead.
+- `nadb hand-over` works once **all** nodes, the witness too, run 0.1.6. During the upgrade it is refused and the lead goes over by an election.
 - Create a database before naming it at login or in `USE`. A missing name
   now gives 1049, even with global CREATE. An upgraded store recovers
   databases from tables, views and explicit grants. An empty database with
@@ -409,6 +419,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   ([docs/20](20-procedures.md)). Stored functions and events are still refused.
 - **`CREATE TRIGGER` was refused.** Triggers run now, and `nadb restore` makes those of a dump
   ([docs/14](14-triggers.md)).
+
 ## Fixed in 0.1.5
 
 Version 0.1.4 and older have these faults, unless it says otherwise.
