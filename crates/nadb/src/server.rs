@@ -1802,7 +1802,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let cat = moved.catalog(cat);
                         let then = TxReader { base: &vr, batch: &moved.entries, reserved: &none, log: None };
                         let rd = TxReader { base: if moved.entries.is_empty() { &vr } else { &then }, batch: &tb, reserved: &none, log: (logged && (checksum || !matches!(stmt, Stmt::Show(_)))).then_some(&log) };
-                        let mut out = stream.map(|c| crate::stream::Output::new(reply.clone(), c, at, &moved.loose));
+                        let mut out = stream.map(|c| crate::stream::Output::new(reply.clone(), c, at));
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &stmt {
                             Stmt::Select(sel) if out.is_some() => nadb_sql::query::stream::select_to(sel, &cat, &rd, &mut ctx, &session, out.as_mut().unwrap()),
                             Stmt::Select(sel) => nadb_sql::query::select_limited(sel, &cat, &rd, &mut ctx, &session),
@@ -3472,7 +3472,7 @@ impl TryRead<'_> {
                 return None;
             }
             session.served = nadb_sql::session::Served { proven, applied: Some(at) };
-            let (vr, own, none, loose) = (ViewReader::new(view.clone()), Batch::default(), HashMap::new(), Default::default());
+            let (vr, own, none) = (ViewReader::new(view.clone()), Batch::default(), HashMap::new());
             let most = crate::quick::ROWS;
             // (On a connection's own thread the first rows say it: to plan
             // each short one twice took a fifth more CPU.)
@@ -3486,7 +3486,7 @@ impl TryRead<'_> {
             }
             // Typed rows for a local port, if they fit one page.
             let Some(c) = stream.filter(|_| reply.local()) else { return crate::quick::run(sel, cat, &rd, ctx, &session) };
-            let mut page = crate::stream::Output::page(reply.clone(), c.clone(), at, &loose);
+            let mut page = crate::stream::Output::page(reply.clone(), c.clone(), at);
             let rs = nadb_sql::query::stream::select_to(sel, cat, &rd, ctx, &session, &mut page).ok()?;
             if page.started() {
                 sent = true;
@@ -5887,7 +5887,7 @@ impl Seen {
         for t in std::sync::Arc::make_mut(&mut c.tables).values_mut() {
             if self.loose.iter().any(|(id, _)| *id == t.id) {
                 let id = t.id;
-                std::sync::Arc::make_mut(t).indexes.iter_mut().filter(|ix| self.loose.contains(&(id, ix.id))).for_each(|ix| ix.unique = false);
+                std::sync::Arc::make_mut(t).indexes.iter_mut().filter(|ix| self.loose.contains(&(id, ix.id))).for_each(|ix| ix.read_twice());
             }
         }
         std::sync::Arc::new(c)
