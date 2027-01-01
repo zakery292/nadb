@@ -19,7 +19,7 @@ const FOLDER: No = (503, "folder", "The backup folder must exist and be a privat
 const VERSIONS: No = (409, "versions", "Not every data node is known to run this version, so no backup starts here. Finish the upgrade, or run nadb backup --to on a cluster machine.");
 const FULL: No = (409, "disk", "The disk of a node is nearly full, so no backup starts now. Free some space first.");
 /// The service of a package or of nadb install may write only where its unit says.
-const WRITE: &str = "nadb may not write to the backup folder, so no backup can start. Run systemctl edit nadb on this machine, add the lines [Service] and StateDirectory=nadb-backup, set console-backup-dir = /var/lib/nadb-backup in the settings, and restart the node. For another folder see docs/11-backup.md.";
+const WRITE: &str = "The backup folder is not there or nadb may not write to it, so no backup can start. Run systemctl edit nadb on this machine, add the lines [Service], StateDirectory=nadb-backup and StateDirectoryMode=0700, set console-backup-dir = /var/lib/nadb-backup in the settings, and restart the node. For another folder see docs/11-backup.md.";
 const DENIED: No = (403, "denied", "A backup includes every row. This needs ALL on *.* and an authenticator.");
 
 /// Called by the same serial proposal gate as authenticator updates.
@@ -137,10 +137,10 @@ fn identity(m: &std::fs::Metadata) -> FileId {
 /// `ui`: what stands in there goes to anybody who asks for it (http.rs).
 fn directory(path: &Path, ui: Option<&Path>) -> Result<(), No> {
     if let Some(ui) = ui {
-        let (at, ui) = (path.canonicalize().map_err(|_| FOLDER)?, ui.canonicalize().map_err(|_| FOLDER)?);
+        let (at, ui) = (path.canonicalize().map_err(|_| (503, "folder", WRITE))?, ui.canonicalize().map_err(|_| FOLDER)?);
         if at.starts_with(ui) { return Err(FOLDER); }
     }
-    let m = path.symlink_metadata().map_err(|_| FOLDER)?;
+    let m = path.symlink_metadata().map_err(|_| (503, "folder", WRITE))?;
     if !path.is_absolute() || !m.is_dir() { return Err(FOLDER); }
     #[cfg(unix)]
     {

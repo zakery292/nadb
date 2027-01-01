@@ -312,6 +312,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
+- **`nadb backup` into a folder on the disk of the data could fill it until the cluster refused writes (1021),** and tried again from the next node. It now stops before that and says why ([doc 11](11-backup.md#console-backups)). With an older `nadb`, back up to another disk.
 - **Empty databases were missing.** CREATE and ALTER DATABASE now keep names and defaults in the catalog. Login, USE and COM_INIT_DB check the name. DROP DATABASE counts tables and views and clears the current selection. See [databases](10-mysql-protocol.md#databases).
 - **The system database was not protected from accounts with wide rights on every database.** Clients can no longer change it (3552, 3554), and a cluster whose accounts are gone lets nobody in ([doc 06](06-access-control.md#63-before-the-first-account)). The Peacekeeper checks this, so it holds once the Peacekeeper is upgraded.
 - A snapshot and a compaction could each hold a large row and its decoded block for every table they read. [Merge inputs](07-storage-engine.md#memory-for-a-merge) now share a budget and take a value when its key wins.

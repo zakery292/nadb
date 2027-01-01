@@ -100,7 +100,7 @@ async function test() {
   console.log('The page: the same, and said before a start if it is known then');
 
   r = await ready(2);
-  assert.match(r.hindrance, /may not write to the backup folder.*StateDirectory=nadb-backup/);
+  assert.match(r.hindrance, /nadb may not write to it.*StateDirectory=nadb-backup/);
   assert.equal((await run(2)).error, 'hindrance');
   console.log('A folder it may not write to: said before a start, with what to do');
 

@@ -12,9 +12,36 @@ scripts/backup-drill.sh                # all of this proved, in about a minute
 
 ## Console backups
 
-Set `console-backup-dir` to an absolute path to a private directory owned
-by the service user, mode 0700. Keep it outside the data directory. A folder
-inside that of `--ui` is refused: anybody can read the files there. Give it enough space for the full backup. Use **Backups** in
+On a machine set up with the package or `nadb install`, add this to
+`/etc/nadb/nadb.conf` and restart the node:
+
+    console-backup-dir = /var/lib/nadb-backup
+
+The service makes that folder itself, for its user alone. Beside its data
+folder it may write nowhere else. To keep the files on another disk, mount it
+there. A node installed with 0.1.5 or before has the service file of then, and
+an upgrade changes nothing in it: run `systemctl edit nadb` once, add
+
+    [Service]
+    StateDirectory=nadb-backup
+    StateDirectoryMode=0700
+
+and restart. For a folder elsewhere add `ReadWritePaths=` with it instead, and
+make it yourself: owned by the user of the service, mode 0700. The page says
+before a backup starts if nadb may not write to the folder. Keep it outside
+the data directory. A folder inside that of `--ui` is refused: anybody can read
+the files there. `nadb uninstall` leaves the backups.
+
+Give it enough space for the full backup, on a disk of its own if you can.
+**On the disk of the data a backup stops, and removes its unfinished file,
+before that disk is so full that writes stop** (`min-free-mb`). It leaves that
+much free, a tenth of it more (128 MiB at most) and another 64 MiB. To verify
+a file takes no room. This holds for `nadb backup` too, for every node that
+answers and has its data on that disk. Finished backups are never deleted:
+that is yours to do. The node's log says who started a backup from the page,
+and how it ended.
+
+Use **Backups** in
 the console of the machine that should keep it. See [access requirements](06-access-control.md#backups-from-the-console).
 
 The cluster reserves one console backup at a time. The node writes a private

@@ -175,7 +175,7 @@ Linux with systemd, as root.
 | the service, enabled and started | `/etc/systemd/system/nadb.service` |
 
 The service sees no home folders, has a `/tmp` of its own, can write to its data
-folder and nowhere else, and gets at most 80% of the machine's memory
+folder and to `/var/lib/nadb-backup` ([console backups](11-backup.md#console-backups)) and nowhere else, and gets at most 80% of the machine's memory
 (caches are sized by that). To change it: `systemctl edit nadb`.
 
 - It can be repeated: with new settings, or with a new program (to upgrade there is

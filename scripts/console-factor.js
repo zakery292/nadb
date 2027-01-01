@@ -9,7 +9,28 @@ const fs = require('node:fs'), os = require('node:os'), path = require('node:pat
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nadb-factor-'));
 const bin = process.env.NADB_BIN, old = process.env.NADB_OLD;
-const p = Number(process.env.DRILL_PORT || 26430), ids = [0, 1, 2], nodes = [];
+const ids = [0, 1, 2], nodes = [];
+// Two runs at a time, or nodes left by one that was killed, had the same
+// ports: these nodes ended at once, the other ones answered, and it looked
+// like a cluster that does not start. So: ports that nobody has now (below
+// those the system gives to connections), and a node that ends says why.
+const p = Number(process.env.DRILL_PORT) || freePorts();
+function freePorts() {
+  const look = `const net = require('node:net'); (async () => {
+    for (;;) {
+      const p = 20000 + 50 * Math.floor(Math.random() * 240), open = [];
+      const free = await Promise.all([0,1,2,10,11,12,20,21,22,30,31,32].map(n => new Promise(yes => {
+        const s = net.createServer().once('error', () => yes(false)).listen(p + n, '127.0.0.1', () => yes(true)); open.push(s); })));
+      open.forEach(s => s.close());
+      if (free.every(Boolean)) return console.log(p);
+    } })()`;
+  return Number(execFileSync(process.execPath, ['-e', look], { encoding: 'utf8' }));
+}
+for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(s, () => {
+  nodes.forEach(n => n.kill('SIGKILL'));
+  fs.rmSync(dir, { recursive: true, force: true });
+  process.exit(1);
+});
 const env = { ...process.env, NADB_TLS: '', NADB_KEY_FILE: dir + '/key',
   NADB_CLUSTER: ids.map(i => `${i}=D@127.0.0.1:${p+i}:${p+10+i}`).join(',') };
 const user = 'root', password = randomBytes(18).toString('hex');
@@ -37,6 +58,8 @@ async function until(f) {
   for (let n = 0; n < 80; n++) {
     const result = await f();
     if (result) return result;
+    const ended = ids.find(i => nodes[i]?.exitCode > 0);
+    if (ended !== undefined) throw Error(`node ${ended} ended: ${fs.readFileSync(`${dir}/${ended}.log`, 'utf8').trim().split('\n').pop()}`);
     await sleep(200);
   }
   throw Error('timed out waiting for local cluster');
