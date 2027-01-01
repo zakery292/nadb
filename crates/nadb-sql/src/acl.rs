@@ -105,6 +105,9 @@ pub struct Acl {
     pub limited: bool,
     /// There is an account that can log in: without one the port is open.
     pub closed: bool,
+    /// There were accounts, and the table they were in is gone. DROP USER of
+    /// the last one leaves the table: so this is damage, and closes the port.
+    pub lost: bool,
     /// Its tables are those of a version that knows no column grants yet.
     pub earlier: bool,
     /// Of all accounts.
@@ -334,6 +337,8 @@ impl Acl {
             }
         })?;
         acl.web = web;
+        acl.lost = cat.get(&format!("{}.{}", SYSTEM_DB, USERS)).is_none() && rd.get(&mark_key()).is_some();
+        acl.closed |= acl.lost;
         acl.ids = TABLES.iter().filter_map(|t| cat.get(&format!("{}.{}", SYSTEM_DB, t)).map(|d| d.id)).collect();
         Ok(acl)
     }

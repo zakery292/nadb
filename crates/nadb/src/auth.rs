@@ -34,6 +34,25 @@ pub const CREATE_OPTIONS: &str = "CREATE TABLE IF NOT EXISTS account_options (us
 
 /// In place of a password's hash: nobody can log in (a role).
 pub use nadb_sql::acl::LOCKED;
+/// The accounts are damaged, not "none yet": nobody is let in without one.
+pub const LOST: &str = "Access denied: this cluster had accounts, and their table is gone; restore a backup (docs/06-access-control.md)";
+/// There is no table of accounts: none yet, or gone? The Peacekeeper knows
+/// (acl.rs, `lost`), and then refuses what comes without an account. (One of
+/// an older version does not.)
+pub fn lost(sql: &mut crate::SqlConn) -> Result<(), (u16, String)> {
+    let was = std::mem::replace(&mut sql.access, crate::mysql::UNNAMED.into());
+    let ans = sql.read("main", "SELECT 1");
+    sql.access = was;
+    let j = crate::mysql::parse_json(&ans).ok_or((1105, "unreadable answer".to_string()))?;
+    if j.get("ok") == Some(&crate::mysql::J::Bool(true)) {
+        return Ok(());
+    }
+    if j.get("code").map(|c| c.u64()) == Some(1045) {
+        return Err((1045, LOST.into()));
+    }
+    Err((1105, j.get("detail").or_else(|| j.get("error")).and_then(|d| d.str()).unwrap_or("").into()))
+}
+
 pub const NOW_CLOSED: &str = "Access denied: accounts were created after this connection logged in without one; log in again";
 
 pub use nadb_sql::acl::{COLUMN_PRIVS, CREATE_TEMPORARY, PRIVS, ROUTINE, SYSTEM_DB};

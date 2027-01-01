@@ -2393,6 +2393,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Ok(true) if copying && !matches!(r.stmt, Stmt::AlterStep | Stmt::Load(_)) => nadb_sql::alter::refuse_while_copying(&r.batch, &rd).map(|_| true),
                     s => s,
                 };
+                // A client's write that got to the system database by a view,
+                // a trigger or a key (guard.rs; its name was asked before).
+                let step = match step {
+                    Ok(true) if r.opts.acts.is_some() || r.opts.open => nadb_sql::guard::rows(&r.stmt, &r.batch, cat).map(|_| true),
+                    s => s,
+                };
                 let held = matches!(&step, Err(e) if nadb_sql::alter::is_copying(e));
                 if held || matches!(r.stmt, Stmt::AlterStep) {
                     want = Locks::default();
@@ -5483,11 +5489,13 @@ impl SqlOpts {
             return Err(Denied { code: 1105, text: "views cannot be read through a node of an older version until it is upgraded".into() });
         }
         if self.open && acl.closed && !matches!(stmt, Stmt::Rollback) {
-            return Err(Denied { code: 1045, text: crate::auth::NOW_CLOSED.into() });
+            return Err(Denied { code: 1045, text: if acl.lost { crate::auth::LOST } else { crate::auth::NOW_CLOSED }.into() });
         }
         let Some(acts) = &self.acts else {
-            self.checked = gen.map(|g| (g, Ok(())));
-            return Ok(());
+            // (What nadb asks for itself says neither.)
+            let r = if self.open { nadb_sql::guard::statement(stmt, &self.session(db)).map_or(Ok(()), Err) } else { Ok(()) };
+            self.checked = gen.map(|g| (g, r.clone()));
+            return r;
         };
         // (What its connection's temporary tables hide may be another table
         // the next time.)
@@ -5559,7 +5567,8 @@ impl SqlOpts {
             (who.user, who.host, who.caller) = (d.0.0.clone(), d.0.1.clone(), Some(d.1.clone()));
         }
         (who.access, who.roles, who.claims) = (Some(a.clone()), Some(roles), claims);
-        let r = nadb_sql::access::check(stmt, cat, acl, &self.session(db), &a);
+        let s = self.session(db);
+        let r = nadb_sql::access::check(stmt, cat, acl, &s, &a).and_then(|()| nadb_sql::guard::statement(stmt, &s).map_or(Ok(()), Err));
         self.checked = gen.map(|g| (g, r.clone()));
         r
     }
