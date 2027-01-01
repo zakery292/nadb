@@ -493,7 +493,7 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
             let full = format!("{}.{}", db, t.name);
             (db, full)
         };
-        let def = cat.get(&full).cloned().ok_or_else(|| format!("table {} does not exist", full))?;
+        let def = cat.get(&full).cloned().ok_or_else(|| cat.missing(&full))?;
         let binding = binding(t).to_ascii_lowercase();
         if out.iter().any(|x| x.binding == binding && x.db.eq_ignore_ascii_case(&db)) {
             return Err(format!("Not unique table/alias: '{}'", shown(self::binding(t))));
@@ -10532,8 +10532,10 @@ impl Rewrites<'_> {
                 crate::fk::parent_changes(cat, t, &old, Some(&vals), rd, &mut Batch::default(), ctx, 0).err().unwrap_or(e)
             })?;
             if let Some(vals) = written.as_ref().filter(|_| checked) {
-                crate::fk::check_child(cat, t, vals, Some(&old), rd, batch)?;
+                // (Of the two errors MySQL tells that of the children first.)
+                let parent = crate::fk::check_child(cat, t, vals, Some(&old), rd, batch);
                 crate::fk::parent_changes(cat, t, &old, Some(vals), rd, batch, ctx, 0)?;
+                parent?;
             }
             Ok(written)
         })?;
@@ -11147,7 +11149,14 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
     let table_of = |t: &TableRef| -> Result<Arc<TableDef>, String> {
         let db = t.db.clone().unwrap_or_else(|| s.database.clone());
         let full = format!("{}.{}", db, t.name);
-        cat.get(&full).cloned().or_else(|| cat.views.get(&full).map(|v| v.def.clone())).ok_or_else(|| if crate::infoschema::is_info_schema(&db) { "SHOW and DESCRIBE of a table of information_schema are not supported yet".into() } else { format!("table {} does not exist", full) })
+        cat.get(&full).cloned().or_else(|| cat.views.get(&full).map(|v| v.def.clone())).ok_or_else(|| if crate::infoschema::is_info_schema(&db) {
+            "SHOW and DESCRIBE of a table of information_schema are not supported yet".into()
+        } else if s.access.as_ref().is_some_and(|a| !a.sees_db(&db)) {
+            // (Whether the database is there is not for this account.)
+            format!("table {} does not exist", full)
+        } else {
+            cat.missing(&full)
+        })
     };
     Ok(match sh {
         Show::CreateDatabase { name, if_not_exists } => {
@@ -14524,9 +14533,12 @@ mod tests {
         let o = run(&db, "DELETE FROM node WHERE id = 1").unwrap();
         assert_eq!(o.affected, 1);
         assert_eq!(q(&db, "SELECT id FROM node"), vec![vec!["5"]]);
-        // A REPLACE that deletes a parent applies its ON DELETE.
+        // A REPLACE that deletes a parent applies its ON DELETE, key by key:
+        // where the new row holds the same value nothing is lost (MySQL 9).
         run(&db, "INSERT INTO team VALUES (7, 5, 20)").unwrap();
         run(&db, "REPLACE INTO org VALUES (5, 21)").unwrap();
+        assert_eq!(q(&db, "SELECT org_id, org_code FROM team WHERE id = 7"), vec![vec!["5", "NULL"]]);
+        run(&db, "REPLACE INTO org VALUES (6, 21)").unwrap();
         assert_eq!(q(&db, "SELECT id FROM team ORDER BY id"), vec![vec!["3"]], "teams of the replaced org cascaded");
         // Checks off: anything goes, as MySQL with FOREIGN_KEY_CHECKS=0.
         // Review (4a5d546): a missing parent table refused at CREATE, and on

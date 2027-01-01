@@ -846,7 +846,7 @@ fn insert(i: &Insert, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session
     let (db, short) = full.split_once('.').unwrap_or(("", &full));
     let target = TableRef { db: Some(db.into()), name: short.into(), alias: None, sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() };
     crate::views::refuse_write([&target], "INSERT", cat, s)?;
-    let t = cat.get(&full).ok_or_else(|| format!("table {} does not exist", full))?;
+    let t = cat.get(&full).ok_or_else(|| cat.missing(&full))?;
     if let Some(c) = i.columns.iter().flatten().chain(i.on_duplicate.iter().map(|x| &x.0)).find(|c| t.column(c).is_none()) {
         return Err(format!("unknown column {} in {}", c, t.name));
     }

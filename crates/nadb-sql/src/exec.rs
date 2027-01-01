@@ -955,7 +955,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
     if cat.views.contains_key(&name) {
         return Err(format!("The target table {} of the INSERT is not insertable-into", name.rsplit('.').next().unwrap_or(&name)));
     }
-    let t = cat.get(&name).ok_or_else(|| format!("table {} does not exist", name))?.clone();
+    let t = cat.get(&name).ok_or_else(|| cat.missing(&name))?.clone();
     let targets: Vec<usize> = match &ins.columns {
         Some(cols) => {
             if let Some((_, c)) = cols.iter().enumerate().find(|(i, c)| cols[..*i].iter().any(|x| x.eq_ignore_ascii_case(c))) {
@@ -1256,8 +1256,9 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                     ctx.writes = was;
                     let written = written?;
                     if let Some(written) = written.as_ref().filter(|_| !s.no_fk_checks) {
-                        crate::fk::check_child(cat, &t, written, Some(&old), rd, batch)?;
+                        let parent = crate::fk::check_child(cat, &t, written, Some(&old), rd, batch);
                         crate::fk::parent_changes(cat, &t, &old, Some(written), rd, batch, ctx, 0)?;
+                        parent?;
                     }
                     Ok(written)
                 })?;
@@ -1341,6 +1342,10 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 }
             }
             let same = in_place && (Layered { base: rd, batch }).get(&rk).is_some_and(|b| b == row_encode(&vals));
+            // (All of them first: one that goes by another's cascade would go with
+            // the children of a key that the new row holds. With triggers a
+            // cascade into this table is refused.)
+            let mut olds = Vec::new();
             for g in gone {
                 let going = match &fires {
                     Some(_) => (Layered { base: rd, batch }).get(&g).map(|b| row_decode(&b, t.columns.len())).transpose()?,
@@ -1354,18 +1359,26 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                         met.old_row(&row_decode(&b, t.columns.len())?)?;
                     }
                 }
-                if !s.no_fk_checks {
-                    // A REPLACE deletes: the deleted row's children see a delete.
-                    if let Some(b) = (Layered { base: rd, batch }).get(&g) {
-                        let old = row_decode(&b, t.columns.len())?;
-                        crate::fk::parent_changes(cat, &t, &old, None, rd, batch, ctx, 0)?;
+                // A REPLACE deletes: the deleted row's children see a delete,
+                // unless the new row is their parent as well. (The row first: a
+                // cascade that leads back to it would take those children too.)
+                let old = if s.no_fk_checks { None } else { (Layered { base: rd, batch }).get(&g) };
+                out.affected += ((remove_row(&t, &g, rd, batch)? || going.is_some()) && !same) as u64;
+                if let Some(b) = old {
+                    let old = row_decode(&b, t.columns.len())?;
+                    match &fires {
+                        Some(_) => crate::fk::replaced(cat, &t, &old, &vals, rd, batch, ctx)?,
+                        None => olds.push(old),
                     }
                 }
-                // (Gone by a cascade that its own trigger set off counts too.)
-                out.affected += ((remove_row(&t, &g, rd, batch)? || going.is_some()) && !same) as u64;
                 if let (Some(f), Some(old)) = (&fires, &going) {
                     f.run(Event::Delete, false, &mut Rows { old: Some(old), new: None, set: Vec::new() }, at, rd, batch, ctx)?;
                 }
+            }
+            let taken = crate::fk::among_replaced(cat, &t, &olds, &vals)? as u64;
+            out.affected -= if same { 0 } else { taken };
+            for old in &olds {
+                crate::fk::replaced(cat, &t, old, &vals, rd, batch, ctx)?;
             }
         }
         if !s.no_fk_checks {
@@ -1419,7 +1432,7 @@ fn given_id(v: &Value, s: &Session) -> Option<i128> {
 /// not 2)? Where it updates in place: the primary key is the only unique
 /// key and no foreign key points here.
 fn replaces_in_place(cat: &Catalog, t: &TableDef) -> bool {
-    !t.indexes.iter().any(|ix| ix.unique) && crate::fk::referrers(cat, t).is_empty()
+    !t.indexes.iter().any(|ix| ix.unique) && crate::fk::children(cat, t).is_empty()
 }
 
 /// One INSERT row made ready off the Peacekeeper's loop: values converted,
@@ -1720,7 +1733,7 @@ impl Committing {
 /// when the statement is complete.
 pub fn commit_step(ins: &ast::Insert, c: &mut Committing, cat: &Catalog, rd: &dyn Reader, batch: &mut Batch, budget: std::time::Duration) -> Result<bool, String> {
     let started = std::time::Instant::now();
-    let t = cat.get(&c.p.table).ok_or_else(|| format!("table {} does not exist", c.p.table))?.clone();
+    let t = cat.get(&c.p.table).ok_or_else(|| cat.missing(&c.p.table))?.clone();
     let ai_key = catalog_autoinc_key(t.id);
     if c.counter.is_none() {
         let l = Layered { base: rd, batch };
@@ -1869,8 +1882,8 @@ fn create_like(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut 
     if cat.views.contains_key(&from) {
         return Err(format!("'{}' is not BASE TABLE", from));
     }
-    let def = cat.get(&from).ok_or_else(|| format!("table {} does not exist", from))?;
-    let sql = cat.create_sql.get(&from).ok_or_else(|| format!("table {} does not exist", from))?;
+    let def = cat.get(&from).ok_or_else(|| cat.missing(&from))?;
+    let sql = cat.create_sql.get(&from).ok_or_else(|| cat.missing(&from))?;
     let (db, short) = name.split_once('.').unwrap_or(("", &name));
     // LIKE takes the source table's character set, but must still
     // honour the destination database's encryption requirement.

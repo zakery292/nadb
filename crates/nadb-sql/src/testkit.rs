@@ -682,3 +682,34 @@ fn beside_an_older_node_databases_are_as_in_0_1_5() {
     db.ok("DROP TABLE f.t");
     assert!(db.cat().database_exists("f"), "from now on the name stays");
 }
+
+/// A table of a database that is not there: what MySQL 9.7.4 says of each.
+#[test]
+fn a_table_of_a_database_that_is_not_there() {
+    let db = Db::new();
+    db.ok("CREATE TABLE t (id INT PRIMARY KEY, a INT)");
+    db.ok("INSERT INTO t VALUES (1, 1)");
+    let err = |sql: &str| match Db::stmt(sql) {
+        Stmt::Select(_) | Stmt::Show(_) => db.q(sql).trim_start_matches("ERR ").to_string(),
+        _ => db.err(sql),
+    };
+    for sql in [
+        "SELECT * FROM gone.t", "SELECT * FROM t JOIN gone.t g ON 1", "SELECT (SELECT MAX(id) FROM gone.t) FROM t", "INSERT INTO gone.t VALUES (1)", "INSERT IGNORE INTO gone.t VALUES (1)",
+        "INSERT INTO gone.t SELECT 1", "INSERT INTO t SELECT * FROM gone.t", "INSERT INTO gone.t VALUES (1) ON DUPLICATE KEY UPDATE a = 2", "REPLACE INTO gone.t VALUES (1)", "UPDATE gone.t SET a = 1",
+        "UPDATE t JOIN gone.t g ON 1 SET t.a = 1", "UPDATE t SET a = (SELECT MAX(id) FROM gone.t)", "DELETE FROM gone.t", "DELETE t FROM t JOIN gone.t g ON 1", "ALTER TABLE gone.t ADD b INT", "ALTER TABLE gone.t RENAME TO gone.u",
+        "ALTER TABLE gone.t RENAME TO u", "RENAME TABLE gone.t TO u", "CREATE INDEX i ON gone.t (a)", "DROP INDEX i ON gone.t", "CREATE TABLE x LIKE gone.t", "CREATE TABLE x AS SELECT * FROM gone.t", "CREATE VIEW x AS SELECT * FROM gone.t",
+        "ALTER VIEW gone.v AS SELECT 1", "DESCRIBE gone.t", "SHOW INDEX FROM gone.t", "SHOW CREATE TABLE gone.t",
+    ] {
+        assert_eq!(err(sql), "Unknown database 'gone'", "{}", sql);
+    }
+    assert_eq!(db.show_check("gone.t"), "Error|Unknown database 'gone', error|Corrupt");
+    for (sql, want) in [("TRUNCATE TABLE gone.t", "table gone.t does not exist"), ("DROP TABLE gone.t", "Unknown table 'gone.t'"), ("DROP VIEW gone.t", "Unknown table 'gone.t'"), ("SELECT * FROM nothere JOIN gone.t g ON 1", "table app.nothere does not exist"), ("INSERT INTO nothere VALUES (1)", "table app.nothere does not exist"), ("SELECT * FROM mysql.nothere", "table mysql.nothere does not exist")] {
+        assert_eq!(err(sql), want, "{}", sql);
+    }
+    // An account without rights there is not told which of the two it is.
+    let none = Session { access: Some(Default::default()), ..db.s.clone() };
+    assert_eq!(db.ask("DESCRIBE gone.t", &none), "ERR table gone.t does not exist");
+    // One that had a table once is there still, with none in it.
+    db.ok("CREATE DATABASE kept");
+    assert_eq!(db.err("INSERT INTO kept.t VALUES (1)"), "table kept.t does not exist");
+}

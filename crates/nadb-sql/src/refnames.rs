@@ -44,12 +44,14 @@ pub(crate) fn same_keys(old: &TableDef, new: &TableDef, from: &[Option<usize>]) 
 }
 
 /// `new` with the foreign keys only that its rows must be asked: the new
-/// ones, and those with a column of another type. (As MySQL, which does not
-/// look again at rows written with foreign_key_checks off.)
-pub(crate) fn to_ask(old: &TableDef, new: &Arc<TableDef>, from: &[Option<usize>]) -> Option<Arc<TableDef>> {
+/// ones, and those with a column of another type. `by_copy`: the others too,
+/// as MySQL, which only looks again at rows written with foreign_key_checks
+/// off when it writes them all again. (Not one whose parent has no unique key
+/// for it, which MySQL does not take: each row could read all of the parent.)
+pub(crate) fn to_ask(cat: &Catalog, old: &TableDef, new: &Arc<TableDef>, from: &[Option<usize>], by_copy: bool) -> Option<Arc<TableDef>> {
     let fresh = new_keys(old, new, from);
-    let keys = (0..new.foreign_keys.len()).map(|i| ForeignKey { name: Some(crate::fk::fk_name(&new.name, &new.foreign_keys, i)), ..new.foreign_keys[i].clone() });
-    let keys: Vec<_> = keys.filter(|f| fresh.contains(f) || f.columns.iter().chain(refers(f, new, new).then_some(&f.ref_columns).into_iter().flatten()).any(|c| retyped(old, new, from, c))).collect();
+    let keys = (0..new.foreign_keys.len()).map(|i| (i, ForeignKey { name: Some(crate::fk::fk_name(&new.name, &new.foreign_keys, i)), ..new.foreign_keys[i].clone() }));
+    let keys: Vec<_> = keys.filter(|(i, f)| by_copy && crate::fk::to_unique(cat, new, *i) || fresh.contains(f) || f.columns.iter().chain(refers(f, new, new).then_some(&f.ref_columns).into_iter().flatten()).any(|c| retyped(old, new, from, c))).map(|k| k.1).collect();
     (!keys.is_empty()).then(|| Arc::new(TableDef { foreign_keys: keys, ..(**new).clone() }))
 }
 
@@ -165,13 +167,13 @@ pub(crate) fn alter_and_rename(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, c
     let rename = |to: &String, cat: &Catalog| crate::ddl::rename(&[(a.name.clone(), to.clone())], cat, s);
     let Some(to) = to else {
         return match cat.get(&name) {
-            None => Err(format!("table {} does not exist", name)),
+            None => Err(cat.missing(&name)),
             Some(_) if rest.actions.is_empty() => Ok(Default::default()),
             Some(_) => crate::alter::alter(&rest, cat, rd, ctx, s),
         };
     };
     if cat.get(&name).is_none() && !cat.views.contains_key(&name) {
-        return Err(format!("table {} does not exist", name));
+        return Err(cat.missing(&name));
     }
     let alone = rename(to, cat)?;
     if rest.actions.is_empty() {
@@ -265,22 +267,22 @@ mod tests {
         assert_eq!(d.err("ALTER TABLE q RENAME TO q, DROP COLUMN b"), "Cannot drop column 'b': needed in a foreign key constraint 'c2' of table 'c'");
         assert_eq!(d.err("ALTER TABLE q DROP COLUMN id"), "Cannot drop column 'id': needed in a foreign key constraint 'c1' of table 'c'");
         // A row may be its own parent, and one written without a parent is
-        // not asked for it by an ALTER of something else.
+        // not asked for it by an ALTER that leaves the rows as they are.
         let off = Session { no_fk_checks: true, ..d.s.clone() };
         d.ok("CREATE TABLE own (id INT PRIMARY KEY, up INT, n INT, CONSTRAINT own_ibfk_1 FOREIGN KEY (up) REFERENCES own (id))");
         d.ok("INSERT INTO own VALUES (1,1,1)");
         for sql in ["DELETE FROM own", "UPDATE own SET id = 5, up = 5", "UPDATE own SET id = 5, up = NULL"] {
             assert!(d.err(sql).starts_with("Cannot delete or update a parent row"), "{}", sql);
         }
-        // (Its key's index comes before the one it refers to: asked too early.)
+        // (The key's index before the one it refers to: MySQL 9 takes the row.)
         d.ok("CREATE TABLE early (id INT PRIMARY KEY, a INT, b INT, UNIQUE KEY (b), UNIQUE KEY (a), FOREIGN KEY (b) REFERENCES early (a))");
-        assert!(d.err("INSERT INTO early VALUES (1,1,1)").contains("foreign key constraint fails"));
-        d.ok("INSERT INTO early VALUES (1,1,NULL)");
+        d.ok("INSERT INTO early VALUES (1,1,1)");
+        assert!(d.err("DELETE FROM early").starts_with("Cannot delete or update a parent row"));
+        d.ok("UPDATE early SET b = NULL");
         d.ok("UPDATE early SET b = a");
-        assert!(d.err("UPDATE early SET a = 5, b = 5").starts_with("Cannot add or update a child row"));
-        d.ok("DELETE FROM early");
+        assert!(d.err("UPDATE early SET a = 5, b = 5").starts_with("Cannot delete or update a parent row"));
         d.run_as("INSERT INTO own VALUES (2,77,1)", &off).unwrap();
-        d.ok("ALTER TABLE own MODIFY n VARCHAR(9), ADD COLUMN z INT FIRST");
+        d.ok("ALTER TABLE own ADD COLUMN z INT FIRST");
         assert!(d.err("ALTER TABLE own ADD FOREIGN KEY (up) REFERENCES own (id)").contains("foreign key constraint fails"));
         d.ok("ALTER TABLE own RENAME TO mine");
         assert_eq!(d.cat().tables["app.mine"].foreign_keys[0].name.as_deref(), Some("mine_ibfk_1"));

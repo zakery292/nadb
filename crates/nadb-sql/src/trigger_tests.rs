@@ -134,6 +134,7 @@ fn it_has_to_fit_its_table() {
     std::sync::Arc::make_mut(&mut cat.tables).insert("d.t".into(), t.clone());
     std::sync::Arc::make_mut(&mut cat.tables).insert("e.t".into(), t.clone());
     cat.temporary.insert("d.tmp".into(), t);
+    std::sync::Arc::make_mut(&mut cat.databases).insert("d".into(), None);
     let s = Session { database: "d".into(), ..Session::default() };
     let fits = |head: &str, b: &str| read(&format!("CREATE TRIGGER {} FOR EACH ROW {}", head, b), "d").unwrap().fits(&cat, &s);
     assert_eq!(fits("g BEFORE UPDATE ON t", "SET NEW.a = OLD.G + NEW.Id"), Ok(()));

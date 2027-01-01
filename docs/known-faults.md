@@ -9,6 +9,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
+- [Fixed since 0.1.6](#fixed-since-016)
 - [Fixed in 0.1.6](#fixed-in-016)
 - [Fixed in 0.1.5](#fixed-in-015)
 - [Fixed in 0.1.4](#fixed-in-014)
@@ -89,8 +90,7 @@ Jepsen's tests are run by us; this is not a review by the Jepsen company. The re
   `SELECT @@div_precision_increment` is right. Put the value in the program. Found 1 January 2027.
 - **`ORDER BY -id` after a LEFT or RIGHT JOIN with `USING (id)` can give the wrong order** when the query also selects `-a.id` or `-b.id`: nadb sorts by that one,
   MySQL by the joined column. Write `ORDER BY -a.id` with the table you mean. Found 1 January 2027 by compare.js, in 0.1.5 too.
-- `UPDATE t SET v = DATABASE()`, prepared, still writes the name of a database that was dropped after the prepare; MySQL writes NULL. A table of a database that is
-  gone is 1146 in nadb, 1049 in MySQL. `CONCAT(@a, @b)` beside a text can be refused with 1267 where MySQL answers.
+- `UPDATE t SET v = DATABASE()`, prepared, still writes the name of a database that was dropped after the prepare; MySQL writes NULL. `CONCAT(@a, @b)` beside a text can be refused with 1267 where MySQL answers.
   A date with a time as the parameter of `ADDTIME` or `TIMEDIFF` beside a TIME, and a number as that of `COALESCE(date, ?)`, give NULL, in MySQL a value.
 - `/*!80000 a /*!80000 b */ */`, one executable comment within another, runs. MySQL refuses it (1064).
 - MySQL 9.7.4 rejects nested executable comments (1064) when mysqldump wraps a trigger containing `/*!90704 … */` in `/*!50003 … */`. For MySQL, dump with `--skip-triggers` and run the triggers’ SHOW CREATE statements separately after loading the rows.
@@ -213,20 +213,17 @@ know of no program that sends one, other databases differ more, and to match MyS
   round: `IF(? = '', d, LEAST(d, ?))`, or write the value into the statement.
 - **A prepared statement keeps the database it was prepared in as its `DATABASE()`, also when that database has been dropped since.** MySQL gives NULL then. So
   `UPDATE other.t SET v = DATABASE()` stores the old name. Also in 0.1.5. Way round: prepare it again after the `DROP DATABASE`.
-- **`REPLACE` is refused (1451) for a row that is its own parent** (`up` refers to `id` in the same table, and the row holds its own id). MySQL takes it. Nothing is
-  changed. Also in 0.1.5. Way round: `INSERT ... ON DUPLICATE KEY UPDATE`.
-- **A new row that is its own parent is refused (1452) if the table names the unique key of the child column before that of the parent column:**
-  `UNIQUE KEY (b), UNIQUE KEY (a), FOREIGN KEY (b) REFERENCES t (a)`. MySQL takes it. In such a table nadb also deletes or renumbers a row that is its own
-  parent, where MySQL refuses (1451); no child is left without a parent. Also in 0.1.5. Way round: name the key of the parent column, `a`, first.
-- **An `ALTER TABLE` that makes MySQL write the whole table again does not check the foreign keys of rows that are there already,** such as `MODIFY x BIGINT` on an
-  `INT`, or `ALGORITHM=COPY`. If rows without a parent were loaded with `foreign_key_checks=0`, MySQL refuses the change (1452), nadb makes it. The rows stay as they were. Also in 0.1.5. To find them:
-  `SELECT c.n FROM c LEFT JOIN p ON p.n = c.n WHERE c.n IS NOT NULL AND p.n IS NULL`.
+- **Rows that are their own parent: where nadb differs from MySQL on purpose, or by more than an error number.** If a key of two or more columns refers to its own table,
+  MySQL 9.7.4 stores a row such as `(a, b) = (3, 3)` with `(c, d) = (3, 4)`, which has no parent; nadb refuses it (1452). A new row that names the
+  `AUTO_INCREMENT` id it is about to get as its parent is stored by nadb, refused by MySQL (1452). An `UPDATE` of a parent's text that changes only
+  upper and lower case (`'a'` to `'A'`) is taken by nadb, which leaves the children as they are; MySQL takes it for a change (1451 within one table).
 - **A subquery that compares a date with `IFNULL(date, number)` can be refused (1525), also without strict mode:**
   `(SELECT COUNT(*) FROM b WHERE b.m = IFNULL(a.d, 0.50))`. MySQL answers, and a `DELETE` with it runs there. Nothing is changed. Also in 0.1.5. Way round: give
   `IFNULL` a date as its second value.
-- **Some refused statements have another error number than in MySQL.** A table in a database that does not exist: 1146, MySQL 1049. `GREATEST` of a JSON value and a
+- **Some refused statements have another error number than in MySQL.** `CREATE TRIGGER` and `DROP TRIGGER` in a database that does not exist: 1435 and
+  1360, MySQL 1049. `GREATEST` of a JSON value and a
   date in the `WHERE` of a write: 1292, MySQL 3156. `ALTER TABLE ... MODIFY c DOUBLE` over a text that is no number: 1265, MySQL 1366. Nothing is changed
-  in either. Also in 0.1.5. A program that looks for 1049 should look for 1146 too.
+  in either. Also in 0.1.5.
 
 ## Limits
 
@@ -365,6 +362,28 @@ know of no program that sends one, other databases differ more, and to match MyS
   defaults, generated columns, CHECKs and keys. A node that cannot read such a definition ends as soon as it should lead.
 - **Drop all triggers before you put a node back from 0.1.6 to an older version.** Those cannot run them, so with a trigger in the database such a
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
+
+## Fixed since 0.1.6
+
+- **A row that is its own parent was refused, or could go, in some tables.** With `UNIQUE KEY (b), UNIQUE KEY (a), FOREIGN KEY (b) REFERENCES t (a)` nadb
+  refused `(1, 1, 1)` (1452), and it deleted such a row where MySQL 9.7.4 refuses (1451). In which order a table names its keys makes no difference now.
+  An `UPDATE` that gives a row a new key and makes it its own parent by it at once (`SET id = 7, up = 7`) is refused now as in MySQL 9.7.4 (1452; 1451
+  if the row was its own parent before). Set `up` to NULL first. Where a row would lose both its children and its parent the error is 1451, as in MySQL.
+- **`REPLACE` of a parent row deleted its children, or was refused.** nadb took it for a `DELETE` also where the new row has the same key values: with
+  `ON DELETE CASCADE` the children went, with `SET NULL` they lost their parent, else 1451, also for a row that is its own parent. MySQL 9.7.4 leaves the
+  children alone as long as the values they refer to stay, and nadb does so now. If the values change, `ON DELETE` counts as before. Older versions of nadb: use
+  `INSERT ... ON DUPLICATE KEY UPDATE`. Still different: MySQL stores a row whose parent was the row it takes the place of, without a parent; nadb refuses it (1452).
+- **Rows that are each other's parent could not be deleted with `ON DELETE CASCADE`.** The cascade went round until it was deeper than 15 (error 1105). Each row
+  goes once now, as in MySQL. Nothing was changed by the error.
+- **An `ALTER TABLE` that copies the table did not ask its rows for their parents.** If rows without one were loaded with `foreign_key_checks=0`, MySQL refuses such a
+  change (1452), for instance `MODIFY x BIGINT` on an `INT`, `ADD CHECK` or `ALGORITHM=COPY`. nadb does too now, with the checks on, for every foreign key that refers to a
+  primary or unique key. A large table is asked in pieces. To find such rows: `SELECT c.n FROM c LEFT JOIN p ON p.n = c.n WHERE c.n IS NOT NULL AND p.n IS NULL`.
+  What it costs: `ADD CHECK`, or `ALGORITHM=COPY` beside a default or a comment, now copies a table that has a foreign key, where nadb used to read it or only changed
+  its definition. Writes to the table wait meanwhile. With `foreign_key_checks=0` nothing changes.
+- **`AUTO_INCREMENT = n` was passed over beside a change that writes the rows again,** such as `MODIFY x BIGINT, AUTO_INCREMENT = 50`.
+- **A table in a database that does not exist gave 1146, MySQL 1049.** SELECT, INSERT, REPLACE, UPDATE, DELETE, ALTER TABLE, RENAME TABLE, SHOW, DESCRIBE, EXPLAIN and CHECK
+  TABLE say 1049, `Unknown database 'x'`, now. `TRUNCATE` stays at 1146 and `DROP TABLE` at 1051, as in MySQL. As long as a data node of 0.1.5 or older is in the cluster it
+  stays 1146 everywhere. Still different: a `CREATE TABLE`, or a rename into such a database, makes it, and `LOCK TABLES` takes the name.
 
 ## Fixed in 0.1.6
 

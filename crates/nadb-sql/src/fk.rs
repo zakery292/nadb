@@ -254,6 +254,14 @@ fn incoming(cat: &Catalog, t: &TableDef) -> Vec<Link> {
     out
 }
 
+/// Does foreign key `i` of `child` refer to a whole unique key? Then one
+/// look finds the parent.
+pub(crate) fn to_unique(cat: &Catalog, child: &Arc<TableDef>, i: usize) -> bool {
+    let Ok(l) = resolve(cat, child, i) else { return false };
+    let whole = |parts: &[Part]| parts.len() == l.ref_cols.len() && parts.iter().zip(&l.ref_cols).all(|(p, c)| p.col == *c && p.prefix.is_none());
+    whole(&l.parent.pk) || l.parent.indexes.iter().any(|x| x.unique && whole(&x.parts))
+}
+
 /// Which name the referenced key has (information_schema).
 pub fn referenced_key(t: &TableDef, cols: &[String]) -> String {
     let idx: Vec<Option<usize>> = cols.iter().map(|c| t.column(c)).collect();
@@ -357,20 +365,6 @@ pub(crate) fn merged_scan(rd: &dyn Reader, batch: &Batch, start: &[u8], end: &[u
     m.into_iter().collect()
 }
 
-/// Of a key of a table to itself: does MySQL write the index it refers to
-/// before the key's own? It asks when it comes to the latter, so only then a
-/// row counts as its own parent, and a row that refers to itself holds back
-/// its own DELETE (in the order of SHOW KEYS).
-fn own_first(l: &Link) -> bool {
-    let t = &l.parent;
-    let leads = |parts: &[crate::catalog::Part], cols: &[usize]| parts.len() >= cols.len() && parts.iter().zip(cols).all(|(p, c)| p.col == *c && p.prefix.is_none());
-    let place = |cols: &[usize]| {
-        let rest = t.indexes.iter().enumerate().filter(|(_, x)| !x.fulltext && leads(&x.parts, cols)).map(|(i, x)| (if !x.unique { 3 } else { 1 + x.parts.iter().any(|p| t.columns[p.col].nullable) as usize }, i));
-        leads(&t.pk, cols).then_some((0, 0)).into_iter().chain(rest).min()
-    };
-    place(&l.ref_cols) < place(&l.cols)
-}
-
 /// A child row about to be written: each of its keys must find a parent.
 /// `old`: the row it replaces (UPDATE), so unchanged keys are not checked.
 pub(crate) fn check_child(cat: &Catalog, t: &Arc<TableDef>, row: &[Value], old: Option<&[Value]>, rd: &dyn Reader, batch: &Batch) -> Result<(), String> {
@@ -385,11 +379,12 @@ pub(crate) fn check_child(cat: &Catalog, t: &Arc<TableDef>, row: &[Value], old: 
                 continue;
             }
         }
-        // A row may be its own parent (`old` is replaced in `batch` already,
-        // what is new is not there yet).
+        // A row may be its own parent. An UPDATE looks for the parent among
+        // the rows from before it, as MySQL: its own new values do not count
+        // (`old` is replaced in `batch` already).
         let own = |r: &[Value]| l.parent.id == t.id && l.ref_cols.iter().zip(&vals).zip(&rule).all(|((c, v), k)| !r[*c].is_null() && equal_under(k, &r[*c], v));
         let itself = own(row);
-        if itself && (own_first(&l) || old.is_some_and(own)) {
+        if itself && old.is_none_or(own) {
             continue;
         }
         let mut found = rows_with(&l.parent, &l.ref_cols, &vals, &rule, rd, batch, 2)?;
@@ -407,7 +402,43 @@ pub(crate) fn check_child(cat: &Catalog, t: &Arc<TableDef>, row: &[Value], old: 
 /// referencing key's action to its children, writing into `batch`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parent_changes(cat: &Catalog, t: &TableDef, old: &[Value], new: Option<&[Value]>, rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx, depth: usize) -> Result<(), String> {
-    let links = incoming(cat, t);
+    apply(incoming(cat, t), cat, t, old, new, rd, batch, ctx, depth)
+}
+
+/// REPLACE takes `old` away for `new`: as a delete, but for the keys whose
+/// values `new` holds too, to the byte. Their children keep their parent, as
+/// in MySQL 9, whatever ON DELETE says.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replaced(cat: &Catalog, t: &TableDef, old: &[Value], new: &[Value], rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx) -> Result<(), String> {
+    let links = incoming(cat, t).into_iter().filter(|l| l.ref_cols.iter().any(|&c| old[c] != new[c])).collect();
+    apply(links, cat, t, old, None, rd, batch, ctx, 0)
+}
+
+/// Rows of one table that go for `new` all at once, where they are each
+/// other's parents: refused if one may not lose its parent, else how many go
+/// by another's cascade (MySQL does not count those).
+pub(crate) fn among_replaced(cat: &Catalog, t: &TableDef, olds: &[Vec<Value>], new: &[Value]) -> Result<usize, String> {
+    let links: Vec<Link> = if olds.len() < 2 { Vec::new() } else { incoming(cat, t).into_iter().filter(|l| l.child.id == t.id).collect() };
+    let mut taken = vec![false; olds.len()];
+    for (i, old) in olds.iter().enumerate() {
+        for l in links.iter().filter(|l| l.ref_cols.iter().any(|&c| old[c] != new[c])) {
+            for (j, child) in olds.iter().enumerate().skip(i + 1) {
+                if l.cols.iter().zip(&l.ref_cols).all(|(&c, &r)| !old[r].is_null() && !child[c].is_null() && equal_under(&t.columns[r].kind, &child[c], &old[r])) {
+                    match l.on_delete {
+                        FkAction::Cascade => taken[j] = true,
+                        FkAction::SetNull => {}
+                        _ if taken[j] => {}
+                        _ => return Err(format!("Cannot delete or update a parent row: a foreign key constraint fails ({})", l.sql())),
+                    }
+                }
+            }
+        }
+    }
+    Ok(taken.iter().filter(|t| **t).count())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply(links: Vec<Link>, cat: &Catalog, t: &TableDef, old: &[Value], new: Option<&[Value]>, rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx, depth: usize) -> Result<(), String> {
     if links.is_empty() {
         return Ok(());
     }
@@ -430,7 +461,7 @@ pub(crate) fn parent_changes(cat: &Catalog, t: &TableDef, old: &[Value], new: Op
         // (An UPDATE does not cascade within its own table, as in MySQL.)
         let restrict = matches!(action, FkAction::Restrict | FkAction::NoAction | FkAction::SetDefault) || new.is_some() && l.child.id == t.id;
         let own = l.child.id == t.id && l.cols.iter().zip(&before).zip(&rule).all(|((c, v), k)| !old[*c].is_null() && equal_under(k, &old[*c], v));
-        if restrict && own && own_first(&l) {
+        if restrict && own {
             return Err(format!("Cannot delete or update a parent row: a foreign key constraint fails ({})", l.sql()));
         }
         let children = rows_with(&l.child, &l.cols, &before, &rule, rd, batch, if restrict { 2 } else { usize::MAX })?;
@@ -448,8 +479,9 @@ pub(crate) fn parent_changes(cat: &Catalog, t: &TableDef, old: &[Value], new: Op
         for (pk, row) in children {
             match (action, &after) {
                 (FkAction::Cascade, None) => {
-                    parent_changes(cat, &l.child, &row, None, rd, batch, ctx, depth + 1)?;
+                    // (The row first: one whose children lead back to it goes once.)
                     crate::exec::remove_row(&l.child, &row_key(&l.child, &pk), rd, batch)?;
+                    parent_changes(cat, &l.child, &row, None, rd, batch, ctx, depth + 1)?;
                 }
                 (FkAction::Cascade, Some(a)) => {
                     let mut n = row.clone();
@@ -484,5 +516,140 @@ fn rewrite_child(cat: &Catalog, t: &Arc<TableDef>, pk: &[u8], old: &[Value], new
     match crate::query::rewrite_row(t, pk, old, new, set, &crate::policy::Gate::open(), rd, batch, ctx) {
         Err(e) if crate::policy::hides(cat, t) && e.starts_with("duplicate entry '") => Err(format!("duplicate entry '' for key '{}'", e.rsplit('\'').nth(1).filter(|_| !e.ends_with("primary key")).unwrap_or("PRIMARY"))),
         r => r.map(drop),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testkit::Db;
+
+    // (Answers of MySQL 9.7.4.)
+    #[test]
+    fn a_row_that_is_its_own_parent() {
+        // (In which order the keys are named makes no difference.)
+        for keys in ["UNIQUE KEY (a), KEY (b)", "UNIQUE KEY (b), UNIQUE KEY (a)"] {
+            let d = Db::new();
+            d.ok(&format!("CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, {}, FOREIGN KEY (b) REFERENCES t (a))", keys));
+            d.ok("INSERT INTO t VALUES (1,1,1)");
+            d.ok("INSERT INTO t SELECT 2, 2, 2");
+            assert!(d.err("INSERT INTO t VALUES (4,4,5),(5,5,5)").starts_with("Cannot add or update a child row"), "{}", keys);
+            for sql in ["DELETE FROM t WHERE id = 1", "UPDATE t SET a = 7 WHERE id = 1", "UPDATE t SET a = 7, b = 7 WHERE id = 1", "INSERT INTO t VALUES (1,1,1) ON DUPLICATE KEY UPDATE a = 7, b = 7"] {
+                assert!(d.err(sql).starts_with("Cannot delete or update a parent row"), "{}: {}", keys, sql);
+            }
+            // What an UPDATE makes of the row is no parent for it yet.
+            d.ok("UPDATE t SET b = NULL");
+            for sql in ["UPDATE t SET a = 7, b = 7 WHERE id = 1", "INSERT INTO t VALUES (1,1,1) ON DUPLICATE KEY UPDATE a = 7, b = 7"] {
+                assert!(d.err(sql).starts_with("Cannot add or update a child row"), "{}: {}", keys, sql);
+            }
+            d.ok("UPDATE t SET b = a");
+            assert_eq!(d.q("SELECT * FROM t ORDER BY id"), "1|1|1, 2|2|2");
+        }
+    }
+
+    #[test]
+    fn a_row_that_is_its_own_parent_by_two_columns() {
+        for keys in ["UNIQUE KEY (a, b), KEY (c, d)", "UNIQUE KEY (c, d), UNIQUE KEY (a, b)"] {
+            let d = Db::new();
+            d.ok(&format!("CREATE TABLE m (id INT PRIMARY KEY, a INT, b INT, c INT, d INT, {}, FOREIGN KEY (c, d) REFERENCES m (a, b) ON DELETE CASCADE)", keys));
+            d.ok("INSERT INTO m VALUES (1,1,1,1,1),(2,2,2,9,NULL)");
+            // (MySQL 9.7.4 stores this one, without a parent.)
+            assert!(d.err("INSERT INTO m VALUES (3,3,3,3,4)").starts_with("Cannot add or update a child row"));
+            d.ok("DELETE FROM m WHERE id = 1");
+            assert_eq!(d.q("SELECT id FROM m"), "2");
+        }
+    }
+
+    /// The cascade of a key that changes leads back to the row replaced.
+    #[test]
+    fn a_replace_keeps_its_children_when_a_cascade_comes_back_to_it() {
+        for rule in ["ON DELETE CASCADE", "ON DELETE SET NULL", ""] {
+            let d = Db::new();
+            d.ok("CREATE TABLE cust (id INT PRIMARY KEY, code INT, addr INT, UNIQUE KEY (code))");
+            d.ok("CREATE TABLE addr (id INT PRIMARY KEY, code INT, FOREIGN KEY (code) REFERENCES cust (code) ON DELETE CASCADE)");
+            d.ok(&format!("CREATE TABLE ord (id INT PRIMARY KEY, cust INT, FOREIGN KEY (cust) REFERENCES cust (id) {rule})"));
+            d.ok("INSERT INTO cust VALUES (1,100,NULL)");
+            d.ok("INSERT INTO addr VALUES (7,100)");
+            d.ok("ALTER TABLE cust ADD FOREIGN KEY (addr) REFERENCES addr (id) ON DELETE CASCADE");
+            d.ok("UPDATE cust SET addr = 7");
+            d.ok("INSERT INTO ord VALUES (1,1),(2,1)");
+            assert_eq!(d.ok("REPLACE INTO cust VALUES (1,200,NULL)").affected, 2);
+            assert_eq!(d.q("SELECT * FROM ord"), "1|1, 2|1", "{rule}");
+            assert_eq!(d.q("SELECT * FROM cust"), "1|200|NULL");
+            assert_eq!(d.q("SELECT * FROM addr"), "");
+        }
+        let d = Db::new();
+        d.ok("CREATE TABLE one (id INT PRIMARY KEY, code INT, up INT, top INT, UNIQUE KEY (code), FOREIGN KEY (up) REFERENCES one (code) ON DELETE CASCADE, FOREIGN KEY (top) REFERENCES one (id) ON DELETE CASCADE)");
+        d.ok("INSERT INTO one VALUES (1,100,NULL,NULL),(2,20,100,NULL),(3,30,NULL,1)");
+        d.ok("UPDATE one SET up = 20 WHERE id = 1");
+        d.ok("REPLACE INTO one VALUES (1,200,NULL,NULL)");
+        assert_eq!(d.q("SELECT * FROM one ORDER BY id"), "1|200|NULL|NULL, 3|30|NULL|1");
+    }
+
+    /// Two rows go for the new one, the second also by the cascade of the first.
+    #[test]
+    fn a_replace_of_two_rows_keeps_the_children_of_both() {
+        for rule in ["ON DELETE CASCADE", "ON DELETE SET NULL", ""] {
+            for own in ["ON DELETE CASCADE", "ON DELETE SET NULL", ""] {
+                let d = Db::new();
+                d.ok(&format!("CREATE TABLE t (id INT PRIMARY KEY, a INT, c INT, UNIQUE KEY (a), FOREIGN KEY (c) REFERENCES t (a) {own})"));
+                d.ok(&format!("CREATE TABLE k (id INT PRIMARY KEY, a INT, FOREIGN KEY (a) REFERENCES t (a) {rule})"));
+                d.ok("INSERT INTO t VALUES (1,1,NULL),(5,5,1)");
+                d.ok("INSERT INTO k VALUES (1,5),(2,5)");
+                if own.is_empty() {
+                    assert!(d.err("REPLACE INTO t VALUES (1,5,NULL)").starts_with("Cannot delete or update a parent row"), "{rule}");
+                    assert_eq!(d.q("SELECT * FROM t"), "1|1|NULL, 5|5|1", "{rule}");
+                } else {
+                    let n = d.ok("REPLACE INTO t VALUES (1,5,NULL)").affected;
+                    assert_eq!(n, if own.ends_with("NULL") { 3 } else { 2 }, "{rule} {own}");
+                    assert_eq!(d.q("SELECT * FROM t"), "1|5|NULL", "{rule} {own}");
+                }
+                assert_eq!(d.q("SELECT * FROM k"), "1|5, 2|5", "{rule} {own}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_replace_keeps_the_children_of_a_parent_that_stays() {
+        let d = Db::new();
+        d.ok("CREATE TABLE own (id INT PRIMARY KEY, up INT, x INT, FOREIGN KEY (up) REFERENCES own (id))");
+        d.ok("INSERT INTO own VALUES (1,1,1),(2,1,2)");
+        assert_eq!(d.ok("REPLACE INTO own VALUES (1,1,5)").affected, 2);
+        assert_eq!(d.ok("REPLACE INTO own VALUES (1,1,5)").affected, 2);
+        assert!(d.err("REPLACE INTO own VALUES (1,9,5)").starts_with("Cannot add or update a child row"));
+        assert_eq!(d.q("SELECT * FROM own ORDER BY id"), "1|1|5, 2|1|2");
+        for (action, by_a) in [("", false), ("ON DELETE CASCADE", false), ("ON DELETE SET NULL", false), ("", true), ("ON DELETE CASCADE", true), ("ON DELETE SET NULL", true)] {
+            let d = Db::new();
+            d.ok("CREATE TABLE p (id INT PRIMARY KEY, a VARCHAR(5), x INT, UNIQUE KEY (a))");
+            d.ok(&match by_a {
+                false => format!("CREATE TABLE c (id INT PRIMARY KEY, r INT, FOREIGN KEY (r) REFERENCES p (id) {})", action),
+                true => format!("CREATE TABLE c (id INT PRIMARY KEY, r VARCHAR(5), FOREIGN KEY (r) REFERENCES p (a) {})", action),
+            });
+            d.ok("INSERT INTO p VALUES (1,'1',1),(2,'2',2)");
+            d.ok("INSERT INTO c VALUES (1,1)");
+            d.ok("REPLACE INTO p VALUES (3,'3',3),(1,'1',7)");
+            d.ok(if by_a { "REPLACE INTO p VALUES (9,'1',8)" } else { "REPLACE INTO p VALUES (1,NULL,8)" });
+            assert_eq!(d.q("SELECT * FROM c"), "1|1", "{} {}", action, by_a);
+            // Another key value: what ON DELETE says.
+            let sql = if by_a { "REPLACE INTO p VALUES (9,'5',8)" } else { "REPLACE INTO p VALUES (8,'1',8),(1,'8',8),(4,'8',8)" };
+            match action {
+                "" => assert!(d.err(sql).starts_with("Cannot delete or update a parent row"), "{}", by_a),
+                _ => {
+                    d.ok(sql);
+                    assert_eq!(d.q("SELECT * FROM c"), if action.ends_with("NULL") { "1|NULL" } else { "" }, "{} {}", action, by_a);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rows_that_are_each_others_parent_go_by_a_cascade() {
+        for (sql, left) in [("DELETE FROM t WHERE id = 1", ""), ("DELETE FROM t", ""), ("REPLACE INTO t VALUES (1,7,7)", "1|7|7")] {
+            let d = Db::new();
+            d.ok("CREATE TABLE t (id INT PRIMARY KEY, a INT UNIQUE, b INT, FOREIGN KEY (b) REFERENCES t (a) ON DELETE CASCADE)");
+            d.ok("INSERT INTO t VALUES (1,1,NULL),(2,2,1)");
+            d.ok("UPDATE t SET b = 2 WHERE id = 1");
+            assert_eq!(d.ok(sql).affected, if sql.starts_with("REPLACE") { 2 } else { 1 }, "{}", sql);
+            assert_eq!(d.q("SELECT * FROM t"), left, "{}", sql);
+        }
     }
 }

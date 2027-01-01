@@ -552,13 +552,20 @@ in MySQL a column a key refers to cannot go (1829), nor its index (1553), nor
 get a type that does not fit (3780), and `ALGORITHM=COPY` cannot rename it
 (1846). `RENAME TO` may stand beside other changes; for a table with a policy,
 or one large enough to be copied in pieces, it is refused (1235). Rows
-written with `foreign_key_checks = 0` are asked for their parent only by an
-ALTER that adds the key or changes a type in it.
+written with `foreign_key_checks = 0` are asked for their parent by an ALTER
+that adds the key, changes a type in it, or is one that MySQL runs by copying
+the table (`ALGORITHM=COPY`, another type for any column, `ADD CHECK`): 1452.
+Such an ALTER copies a table with foreign keys in nadb too.
+
+A `REPLACE` deletes the row it takes the place of, so `ON DELETE` counts for its
+children, but only for the keys whose values the new row does not have: those
+who still find their parent stay as they are, as in MySQL 9.
 
 A row may be its own parent (`up = id`). As in MySQL such a row cannot be
 deleted while the key is `RESTRICT` (1451: set `up` to NULL first), and no
 UPDATE cascades within one table: a referred value that changes is 1451 there,
-whatever the key says. Not as MySQL: a cascade that comes back
+whatever the key says. An UPDATE that gives a row new values does not make it
+its own parent by them at once (1452). Not as MySQL: a cascade that comes back
 to the row it began with, through another table, is refused (1452).
 
 A big table is copied in pieces (at most 5,000 rows, 1 MiB or 50 ms each), one
