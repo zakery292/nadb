@@ -1202,7 +1202,13 @@ impl Sim {
         let lost = recovered.lost;
         if wipe || self.cfg.wipes && !clean && self.rng.chance(400_000) {
             if self.members[id as usize].1 == NodeKind::Data {
-                let entries = recovered.state.iter().map(|x| x.1).chain(recovered.log.iter().map(|e| e.checksum));
+                // (In a take-over its files are empty already: what it holds
+                // is the copy, on that disk too.)
+                let state = match &n.copy {
+                    Some((_, _, state)) if n.installing => state,
+                    _ => &recovered.state,
+                };
+                let entries = state.iter().map(|x| x.1).chain(recovered.log.iter().map(|e| e.checksum));
                 for (i, checksum) in entries.enumerate() {
                     self.erased.entry((i as Index + 1, checksum)).or_default().insert(id, self.now);
                 }
