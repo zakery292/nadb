@@ -68,7 +68,9 @@ fn what_cannot_run_is_refused_when_it_is_made() {
         refused(b);
     }
     // However deep: an error, no crash.
-    refused(&format!("{}{}", "BEGIN ".repeat(20_000), "END; ".repeat(20_000)));
+    // (On a stack as every thread of nadb has it.)
+    let deep = || assert!(refused(&format!("{}{}", "BEGIN ".repeat(20_000), "END; ".repeat(20_000))).contains("nested too deeply"));
+    std::thread::Builder::new().stack_size(32 << 20).spawn(deep).unwrap().join().unwrap();
 }
 
 /// A word is not enough to say where a body ends.

@@ -824,6 +824,10 @@ impl Parser<'_> {
                 });
             } else {
                 // (SESSION x = ..., NAMES, TRANSACTION: as written.)
+                let at = self.peek_at(usize::from(scope)).clone();
+                if !matches!(self.peek_at(2), Tok::Sym("=" | ":=")) && !matches!(&at, Tok::Word(w) if ["NAMES", "CHARACTER", "CHARSET", "TRANSACTION"].iter().any(|k| w.eq_ignore_ascii_case(k))) {
+                    return self.err("expected = after the variable");
+                }
                 self.past(&[","], &[]);
                 if self.p == from {
                     return self.err("expected a variable");
