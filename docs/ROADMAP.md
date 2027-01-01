@@ -61,7 +61,7 @@ Decided on 31 December 2026 and 1 January 2027. 0.1.4 and 0.1.5 hold repairs onl
 | ✅ B5 | MySQL protocol, prepared statements, transactions (MySQL's REPEATABLE READ unless one asks for another level; SERIALIZABLE checks all that was read), `ALTER TABLE` (main forms) | 10 |
 | ✅ B6 | Accounts, password login and table grants on the MySQL port | 06, 10 |
 | ✅ B7 | Scans, filters and grouping on several threads within a CPU budget; memory budgets; a node outlives a shortage of threads | 08 |
-| ✅ B8 | Web console with the warnings of `nadb status`, versions per node, a “Check for updates” button, read-only upgrade checklist, progress after an upgrade and read-only SQL, `nadb top`, driver check (`compat/check.js`) | 10 |
+| ✅ B8 | Web console with the warnings of `nadb status`, versions per node, a “Check for updates” button, read-only upgrade checklist, progress after an upgrade, read-only SQL and approved [backups](11-backup.md#console-backups) to a folder of the node, `nadb top`, driver check (`compat/check.js`) | 10 |
 | ✅ B9 | Rows without their long values beside a table file, so a SELECT that does not want a long column does not read it. Not for transactions, `UPDATE`, `DELETE`, row policies and SELECTs with a subquery | 07 |
 
 ## M — Finish MySQL

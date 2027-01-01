@@ -10,6 +10,67 @@ nadb backup restore FILE               # into an empty cluster: new data directo
 scripts/backup-drill.sh                # all of this proved, in about a minute
 ```
 
+## Console backups
+
+On a machine set up with the package or `nadb install`, add this to
+`/etc/nadb/nadb.conf` and restart the node:
+
+    console-backup-dir = /var/lib/nadb-backup
+
+The service makes that folder itself, for its user alone. Beside its data
+folder it may write nowhere else. To keep the files on another disk, mount it
+there. A node installed with 0.1.5 or before has the service file of then, and
+an upgrade changes nothing in it: run `systemctl edit nadb` once, add
+
+    [Service]
+    StateDirectory=nadb-backup
+    StateDirectoryMode=0700
+
+and restart. For a folder elsewhere add `ReadWritePaths=` with it instead, and
+make it yourself: owned by the user of the service, mode 0700. The page says
+before a backup starts if nadb may not write to the folder. Keep it outside
+the data directory. A folder inside that of `--ui` is refused: anybody can read
+the files there. `nadb uninstall` leaves the backups.
+
+Give it enough space for the full backup, on a disk of its own if you can.
+**On the disk of the data a backup stops, and removes its unfinished file,
+before that disk is so full that writes stop** (`min-free-mb`). It leaves that
+much free, a tenth of it more (128 MiB at most) and another 64 MiB. To verify
+a file takes no room. This holds for `nadb backup` too, for every node that
+answers and has its data on that disk. Finished backups are never deleted:
+that is yours to do. The node's log says who started a backup from the page,
+and how it ended.
+
+Use **Backups** in
+the console of the machine that should keep it. See [access requirements](06-access-control.md#backups-from-the-console).
+
+The cluster reserves one console backup at a time. The node writes a private
+temporary file and publishes it after the copy finishes. It then reads the whole
+file back with the same checks as `nadb backup verify`. The page shows **Yes**
+only for an unchanged file checked by this process. After restart or if in
+doubt, verify the file on the machine. Files ending in `.part` are incomplete
+and stay out of the list. If a node stops during a copy, it removes that
+file when it starts again with the same setting.
+
+The file is like that of `nadb backup`: empty databases and their defaults
+are in it, the authenticators and the reservation are not. After a restore
+root resets the console login of each account that had one.
+
+Until every data node runs 0.1.6, a console backup is refused before it
+starts: an older node that came to lead could not end the job. `nadb backup`
+works during an upgrade.
+
+A change of Peacekeeper, also by `nadb hand-over`, keeps the reservation. An unreachable node may
+still be writing, so there is no timeout that hands its work to another
+node. The page shows the owner, start time and job ID. Restart the owner
+to clear an interrupted job, even if its backup setting has been removed.
+At startup the cluster also clears a job whose owner is no longer a member.
+
+If the machine cannot return, **first ensure it has stopped and cannot
+continue writing**. Root on a node can then run `nadb backup clear-job ID`
+with the exact ID shown. This is logged. It releases only that reservation.
+It does not stop a worker, delete a file or verify a copy.
+
 ## 1. What a backup is
 
 One file with the cluster data at one log index, including rows,

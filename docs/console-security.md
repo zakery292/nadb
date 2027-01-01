@@ -1,7 +1,7 @@
 # Console security and sensitive jobs
 
 **Built, and new in 0.1.6 (0.1.5 has only the password):** a code from an authenticator app at the login, and a fresh code for each change on the Access page. To set it up: **Access → You → Set up authenticator**, over HTTPS, once all
-nodes run 0.1.6 ([steps](06-access-control.md#adding-an-authenticator)). **Not built, proposals only:** FIDO2 keys and passkeys, making a second factor compulsory, and the jobs in section 2 (upgrade, backup and load from the console).
+nodes run 0.1.6 ([steps](06-access-control.md#adding-an-authenticator)). Also built: [backups from the console](11-backup.md#console-backups). **Not built, proposals only:** FIDO2 keys and passkeys, making a second factor compulsory, and the jobs in section 2 that are not built yet (upgrade and load from the console).
 
 This page says how the secrets are kept and what that protects, and what is proposed. See also [current logins](06-access-control.md#64-logins-on-the-http-api-and-the-console), [backups](11-backup.md) and [upgrades](13-setup.md#4a-upgrading-nadb-upgrade).
 
@@ -51,10 +51,10 @@ Access changes and authenticator replacement require an unused six-digit code. E
 
 ### Smallest safe first versions (proposal)
 
-None of these is built. Each needs its own permission and the one-action approval above.
+Of these only the backup is built ([how it works](11-backup.md#console-backups)). Each needs its own permission and the one-action approval above.
 
 - **Upgrade** one node to one signed release after local operator approval. A local helper, off by default, verifies the signature with a pinned key and checks the platform, version and file digest. Fix the service locally. Reject arbitrary commands, paths, URLs and downgrades. Lock upgrades cluster-wide and repeat order, health, space and rollback checks.
-- **Back up** to one fixed destination. Encrypt, verify and retain independent immutable copies. Use separate restore credentials, test restores and allow no browser download.
+- **Back up** to one fixed destination. The node verifies the file. Operators should encrypt it separately and retain independent immutable copies. Use separate restore credentials, test restores and allow no browser download.
 - **Load** one size-limited dump into an isolated empty database. Bind approval to file digest and target. Restrict grants, enforce quotas and refuse administrative statements. Verify counts and checksums. Leave publication to a separate manual decision.
 
 | Job | Stolen password | Stolen open browser | One compromised node |

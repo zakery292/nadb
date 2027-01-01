@@ -54,7 +54,7 @@ gives a score for each version of MySQL.
 | Foreign keys, `CHECK`, generated columns, views, temporary tables | [Full-text search](docs/19-fulltext.md), a first form: one `TEXT` column, `IN BOOLEAN MODE`, words without operators | The other modes of full-text search, its scores |
 | `ALTER TABLE`, prepared statements, `EXPLAIN` | [Databases without tables](docs/10-mysql-protocol.md#databases), and their default character set | Spatial types, `JSON_TABLE` |
 | Accounts and rights, TLS, backup and restore | The server says it is `9.7.4-nadb` (0.1.5 names an older MySQL) | `XA` |
-| [Web console](ui/README.md) | In the console: versions of the nodes, a button that looks for updates, SQL that only reads, [codes at the login](docs/console-security.md) | Feeding a MySQL replica (binary log) |
+| [Web console](ui/README.md) | In the console: versions of the nodes, a button that looks for updates, SQL that only reads, [backups](docs/11-backup.md#console-backups), [codes at the login](docs/console-security.md) | Feeding a MySQL replica (binary log) |
 | Another machine takes over when one dies | [`nadb hand-over`](docs/16-read-lease.md#handing-over-the-lead): the lead goes to another machine before a planned stop | One table spread over many machines; adding a machine while the cluster runs |
 
 What is missing is refused with an error, mostly one that says what to do instead. Some things are taken and do less than in MySQL: `LOCK TABLES` locks nothing,
