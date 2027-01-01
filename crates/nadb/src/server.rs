@@ -2798,6 +2798,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                 && altering.is_empty() && store.applied() == node.last_index() && install.is_none();
             let quiet = querying.load(Ordering::SeqCst) == 0 && crate::stream::drained();
             hand.advance(&mut node, now(), !altering.is_empty(), quiet, drained, &mut outs, &mut released);
+            if hand.holding() {
+                // Reads wait here with the writes, for the next Peacekeeper.
+                shelf.clear();
+            }
         }
         keep.leader_term.store(if node.is_leader() { node.term() } else { 0 }, Ordering::Release);
         confirming.release(store.applied(), node.is_leader(), &mut outs);
@@ -2923,7 +2927,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         // The new state for the reads that come (own.rs), by the rules of a
         // read that this loop takes up: all that anyone was told of is in it,
         // the catalog is the one of it, and after the view a lease holds.
-        if shelf.wants() && node.role() == Role::Leader && install.is_none() && !accounts_changed
+        if shelf.wants() && !hand.holding() && node.role() == Role::Leader && install.is_none() && !accounts_changed
             && catalog.as_ref().is_some_and(|c| c.judged.is_some()) && decisions::caught_up(store.applied(), acked, &overlay)
         {
             if let Ok(view) = store.view(store.applied()) {
@@ -4080,13 +4084,15 @@ impl Asker {
             return false;
         }
         let (shelf, asked) = (&self.home.shelf, Instant::now());
+        // (Counted before it looks: a hand-over empties the shelf, then waits
+        // for the reads that are counted.)
+        let _slot = Slot::take(&shelf.querying);
         // The state first, then the proof that this node still leads.
         let Some(r) = shelf.ask() else { return false };
         if opts.moved(r.tables_at).is_some() || !self.home.keep.streams.leased(r.term) {
             return false;
         }
         let Some(inside) = shelf.line.enter(text) else { return false };
-        let _slot = Slot::take(&shelf.querying);
         let due = opts.due.and_then(|d| opts.received.unwrap_or(asked).checked_add(d));
         let stream = opts.stream.then(|| crate::stream::Control::alone(self.home.keep.streams.clone(), r.term, r.limit, due, opts.stop.clone()));
         let proven = Some((self.home.me as u64, r.term));

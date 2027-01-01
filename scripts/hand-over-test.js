@@ -1,7 +1,8 @@
-// node scripts/hand-over-test.js BIN [PORT] [check|command|command-all|stop|plain|mixed|mixed-data|three] [ROUNDS|OLD_BIN]
+// node scripts/hand-over-test.js BIN [PORT] [check|command|command-all|command-busy|stop|plain|mixed|mixed-data|three] [ROUNDS|OLD_BIN]
 // Two data nodes and a witness. 50 MySQL connections stay on the witness,
 // which forwards them. Each does one insert and one read every 125 ms.
-// With 'command-all' they are on all three nodes.
+// With 'command-all' they are on all three nodes. With 'command-busy' 15 more
+// connections, 5 on each node, read one row after the other without a pause.
 // 'plain' measures SIGTERM on a binary from before hand-over.
 const { spawn, execFile } = require('child_process');
 const assert = require('node:assert/strict');
@@ -156,7 +157,7 @@ async function check(head) {
 }
 
 async function measure() {
-  const users = await Promise.all(Array.from({length: 50}, (_, k) => connect(mode === 'command-all' ? k % 3 : 2)));
+  const users = await Promise.all(Array.from({length: 50}, (_, k) => connect(mode === 'command-all' || mode === 'command-busy' ? k % 3 : 2)));
   const written = new Set(), errors = new Map();
   let end = false, reads = 0, id = 0, changes = 0;
   const t = now();
@@ -186,7 +187,20 @@ async function measure() {
       }
     }
   }
-  const load = Promise.all(users.map(work));
+  const busy = mode === 'command-busy' ? await Promise.all(Array.from({length: 15}, (_, k) => connect(k % 3))) : [];
+  async function readOn(c) {
+    while (!end) {
+      try {
+        await c.query('SELECT v FROM f.t WHERE id=1');
+        reads++;
+      } catch (e) {
+        const reason = 'busy read ' + (e.errno || e.code || e.message);
+        if (!errors.has(reason)) console.log('first error', reason, e.message);
+        errors.set(reason, (errors.get(reason) || 0) + 1);
+      }
+    }
+  }
+  const load = Promise.all([...users.map(work), ...busy.map(readOn)]);
   try {
     for (let j = 0; j < rounds; j++) {
       await wait(1000);
@@ -227,7 +241,7 @@ async function measure() {
 
 (async () => {
   try {
-    assert(['check', 'mixed', 'mixed-data', 'three', 'command', 'command-all', 'plain', 'stop'].includes(mode));
+    assert(['check', 'mixed', 'mixed-data', 'three', 'command', 'command-all', 'command-busy', 'plain', 'stop'].includes(mode));
     if (mode.startsWith('mixed')) assert(old, 'supply an older binary');
     ids.forEach(start);
     let head = await settled();
