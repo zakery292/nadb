@@ -38,7 +38,7 @@ async function ready() {
     try {
       last = await Promise.all(ids.map(i => command(i)));
       const { leader, applied } = last[0];
-      if (leader != null && applied > 0 && last.every(n => n.leader === leader && n.applied === applied && n.commit === applied)) return +leader;
+      if (leader != null && applied > 0 && last.every(n => n.leader === leader && n.applied === applied && n.commit === applied)) return { leader: +leader, applied };
     } catch (e) {
       if (e.code !== 'ECONNREFUSED' && e.code !== 'ECONNRESET') throw e;
     }
@@ -47,7 +47,20 @@ async function ready() {
   throw Error('no common published index ' + JSON.stringify(last));
 }
 
-async function snapshot(i) {
+// CHECKSUM reads the published version. SNAPSHOT is also limited by the
+// durable commit this node has heard about, which can lag even a local
+// flush. Wait for the header index, never for a particular row count.
+async function snapshotAtLeast(i, index) {
+  const until = Date.now() + 15000;
+  for (;;) {
+    const copy = await snapshot(i, true);
+    if (copy && copy.at >= index) return copy;
+    if (Date.now() >= until) throw Error(`node ${i} snapshot at ${copy?.at ?? 'none'}, expected at least ${index}`);
+    await wait(50);
+  }
+}
+
+async function snapshot(i, waiting = false) {
   const s = request(i, 'SNAPSHOT');
   let b = Buffer.alloc(0), rows = 0, at;
   for await (const piece of s) {
@@ -60,6 +73,8 @@ async function snapshot(i) {
       else if (page[0] === 2) {
         assert.equal(BigInt(rows), page.readBigUInt64LE(1));
         return { at, rows, sum: page.readBigUInt64LE(9) };
+      } else if (waiting && page[0] === 3 && page.toString('utf8', 1) === 'nothing durable to send yet') {
+        return null;
       } else throw Error('snapshot refused');
     }
   }
@@ -91,18 +106,18 @@ async function run(level, victimRole) {
   let writer, reader, rival;
   try {
     for (const i of ids) start(i);
-    const leader = await ready();
+    const { leader } = await ready();
     writer = await mysql.createConnection({ host, user: 'root', port: port + 6 + leader });
     writer.on('error', () => {}); // The leader kill closes its socket.
     await writer.query('CREATE DATABASE ft');
     await writer.query('CREATE TABLE ft.b (id INT PRIMARY KEY, c INT, b TEXT' + (mixed ? '' : ', FULLTEXT f(b)') + ')');
-    await ready();
+    const { applied } = await ready();
     const victim = ['leader', 'race'].includes(victimRole) ? leader : (leader + 1) % 3;
     if (victimRole === 'race') {
       reader = await mysql.createConnection({ host, user: 'root', port: port + 6 + leader });
       rival = await mysql.createConnection({ host, user: 'root', port: port + 6 + leader });
     }
-    const before = await snapshot(victim);
+    const before = await snapshotAtLeast(victim, applied);
     let result;
     const write = writer.query(insert).then(([r]) => result = r.affectedRows, e => result = e.code);
     if (!mixed) {
@@ -142,7 +157,8 @@ async function run(level, victimRole) {
     await ready();
     const checks = await Promise.all(ids.map(i => command(i, 'CHECKSUM ft.b id,c,b')));
     assert(checks.every(x => x.ok && x.rows === 60 && x.sum != null && x.sum === checks[0].sum));
-    const copies = await Promise.all([snapshot(victim), snapshot((victim + 1) % 3)]);
+    const at = Math.max(...checks.map(x => x.at));
+    const copies = await Promise.all([snapshotAtLeast(victim, at), snapshotAtLeast((victim + 1) % 3, at)]);
     assert.deepEqual(copies[0], copies[1]);
     assert(copies[0].rows >= (mixed ? 60 : 786000));
     console.log(level, victimRole, result, checks[0].sum, copies[0]);
