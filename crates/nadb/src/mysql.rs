@@ -3876,7 +3876,7 @@ impl Conn {
         }
         // DDL commits what is open first (as MySQL).
         // (And CHECK TABLE and its like.)
-        if self.sql.tx.is_some() && matches!(&parsed, Ok(Some(st)) if st.is_ddl() || matches!(st, Stmt::Show(nadb_sql::ast::Show::Upkeep(..)))) && !self.end_tx("COMMIT", more) {
+        if self.sql.tx.is_some() && matches!(&parsed, Ok(Some(st)) if st.is_ddl() || matches!(st, Stmt::Show(nadb_sql::ast::Show::Upkeep(op, _)) if !op.checksum())) && !self.end_tx("COMMIT", more) {
             return false;
         }
         let ddl = matches!(&parsed, Ok(Some(st)) if st.is_ddl());

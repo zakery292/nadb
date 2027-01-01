@@ -723,11 +723,22 @@ pub enum Upkeep {
     Optimize,
     Check,
     Repair,
+    Checksum { quick: bool },
 }
 
 impl Upkeep {
     pub fn name(self) -> &'static str {
-        ["analyze", "optimize", "check", "repair"][self as usize]
+        match self {
+            Self::Analyze => "analyze",
+            Self::Optimize => "optimize",
+            Self::Check => "check",
+            Self::Repair => "repair",
+            Self::Checksum { .. } => "checksum",
+        }
+    }
+
+    pub fn checksum(self) -> bool {
+        matches!(self, Self::Checksum { .. })
     }
 }
 

@@ -1664,6 +1664,9 @@ impl<'a> Parser<'a> {
     }
 
     fn upkeep(&self) -> Option<Upkeep> {
+        if self.is_kw("CHECKSUM") && (self.is_kw_at(1, "TABLE") || self.is_kw_at(1, "TABLES")) {
+            return Some(Upkeep::Checksum { quick: false });
+        }
         let op = [Upkeep::Analyze, Upkeep::Optimize, Upkeep::Check, Upkeep::Repair].into_iter().find(|o| self.is_kw(o.name()))?;
         let i = 1 + (self.is_kw_at(1, "LOCAL") || self.is_kw_at(1, "NO_WRITE_TO_BINLOG")) as usize;
         (self.is_kw_at(i, "TABLE") || self.is_kw_at(i, "TABLES")).then_some(op)
@@ -1682,6 +1685,10 @@ impl<'a> Parser<'a> {
             if !self.eat_sym(",") {
                 break;
             }
+        }
+        if op.checksum() {
+            let quick = !self.eat_kw("EXTENDED") && self.eat_kw("QUICK");
+            return Ok(Show::Upkeep(Upkeep::Checksum { quick }, tables));
         }
         if op == Upkeep::Analyze && (self.is_kw("UPDATE") || self.is_kw("DROP")) {
             return self.err("ANALYZE TABLE ... HISTOGRAM is not supported yet");

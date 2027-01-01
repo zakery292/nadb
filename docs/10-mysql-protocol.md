@@ -670,9 +670,17 @@ They answer with MySQL's rows. `CHECK TABLE` reads every row, looks its
 entries up in each index and counts the entries, whatever words follow it
 (`QUICK`, `FAST`: 120,000 rows with an index in 0.3 s); it reads one node's
 copy, the Peacekeeper's. nadb keeps no statistics, so `ANALYZE` has nothing to
-do; nor has `OPTIMIZE`, which says so in a note. Histograms are refused (1235),
-and `CHECKSUM TABLE`. As in MySQL `CHECK` takes `SELECT` on the table, and the
+do; nor has `OPTIMIZE`, which says so in a note. Histograms are refused (1235).
+As in MySQL `CHECK` takes `SELECT` on the table, and the
 others `SELECT` and `INSERT`; a grant on one column is enough.
+
+`CHECKSUM TABLE a, b [QUICK | EXTENDED]` gives one row per table. Missing
+tables and views give NULL and an error in `SHOW WARNINGS`. QUICK gives NULL
+as on InnoDB. Otherwise nadb reads the rows in the transaction and adds their
+64-bit hashes as for restore (doc 08). Equal rows in any order give the same
+number across nodes. Compare numbers only between nadb tables with the same
+column types. MySQL uses its own row format. This takes SELECT on the whole
+table. Accounts subject to row security get NULL for that table.
 
 ## Settings of a connection
 

@@ -115,7 +115,7 @@ by counting what the reference application's code uses.
 
 | When | What |
 |---|---|
-| Now | ✅ warnings, `SKIP LOCKED`, `KILL`, named time zones, `ANALYZE`/`OPTIMIZE`/`CHECK TABLE`, decimals of 39 to 65 digits |
+| Now | ✅ warnings, `SKIP LOCKED`, `KILL`, named time zones, `ANALYZE`/`OPTIMIZE`/`CHECK TABLE`, `CHECKSUM TABLE` (nadb row hashes), decimals of 39 to 65 digits |
 | When a real database needs it, in the order the checker finds | Following a running MySQL (S3); `EXPLAIN FORMAT=JSON` and `ANALYZE` |
 | [Next](#next) | Triggers, procedures, functions, events, full-text search, `LOAD DATA`, `JSON_TABLE`, partitions, spatial types |
 | Never | XA (transactions over several databases), standing in as a MySQL replication source |

@@ -49,7 +49,6 @@ const LIST: &[(&str, &str, &str)] = &[
     ("=SHOW: SHOW CREATE DATABASE|=SHOW: SHOW CREATE SCHEMA", "a database without tables", "nadb knows a database by its tables: make one first."),
     ("SHOW ENGINE|SHOW PROFILE|SHOW EXTENDED|SHOW PARSE_TREE|SHOW CODE", "this SHOW statement", "nadb has its own page of numbers: open its console, or ask GET /status."),
     ("SHOW CREATE PROCEDURE|SHOW CREATE FUNCTION|SHOW CREATE EVENT|SHOW PROCEDURE CODE|SHOW FUNCTION CODE", "a stored routine or event", "There are none of these on nadb: leave it out."),
-    ("=CHECKSUM", "CHECKSUM TABLE", "Compare two tables by COUNT(*) and the sum of a CRC32() of their columns."),
     ("ANALYZE TABLE .. HISTOGRAM", "a histogram", "Leave it out: it changes no answer."),
     ("=HELP", "HELP", "Read the manual of MySQL 8.0: nadb takes the same SQL."),
     ("=EXPLAIN|=DESCRIBE|=DESC", "this form of EXPLAIN", "Use plain EXPLAIN SELECT ..."),

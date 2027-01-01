@@ -811,6 +811,11 @@ impl<'c> Check<'c> {
                     if is_info_schema(db) || self.own(db, tbl) {
                         continue;
                     }
+                    if op.checksum() {
+                        // A checksum includes every column, even without a projection.
+                        self.need("SELECT", (db, tbl))?;
+                        continue;
+                    }
                     for what in ["SELECT", "INSERT"].into_iter().take(if *op == Upkeep::Check { 1 } else { 2 }) {
                         if !self.some_column(what, db, tbl) {
                             self.need(what, (db, tbl))?;

@@ -1507,7 +1507,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                 };
                 let cat = now_cat.clone();
                 let (level, later) = tx.and_then(|id| txs.get(&id)).map(|t| (t.level, (t.level == Isolation::RepeatableRead && t.snap.is_some()).then(|| t.later.clone()))).unwrap_or_default();
-                let (view, cat) = match tx.and_then(|id| txs.get_mut(&id)).filter(|_| matches!(stmt, Stmt::Select(_))) {
+                // CHECKSUM reads rows in the same transaction as SELECT.
+                let checksum = matches!(&stmt, Stmt::Show(nadb_sql::ast::Show::Upkeep(op, _)) if op.checksum());
+                let reads_rows = checksum || matches!(stmt, Stmt::Select(_));
+                let (view, cat) = match tx.and_then(|id| txs.get_mut(&id)).filter(|_| reads_rows) {
                     Some(t) => t.reads_from(view, cat, &StoreReader { store: &store, at: store.applied() }),
                     None => (view, cat),
                 };
@@ -1654,13 +1657,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let logged = tx.is_some() && level == Isolation::Serializable;
                         let report = tx.filter(|_| logged && long_read).map(|id| (id, back.clone()));
                         let log = std::cell::RefCell::new(TxLog { report, ..TxLog::default() });
-                        let moved = later.filter(|_| matches!(stmt, Stmt::Select(_)) && !tb.is_empty()).map(|l| l.lock().unwrap_or_else(|p| p.into_inner()).seen_from(&vr, &tb, &cat)).unwrap_or_default();
+                        let moved = later.filter(|_| reads_rows && !tb.is_empty()).map(|l| l.lock().unwrap_or_else(|p| p.into_inner()).seen_from(&vr, &tb, &cat)).unwrap_or_default();
                         // (REPEATABLE READ after a write of its own: its rows may be
                         // newer than the moment it reads the others from.)
                         session.served = nadb_sql::session::Served { proven, applied: (level != Isolation::RepeatableRead || tb.is_empty()).then_some(at) };
                         let cat = moved.catalog(cat);
                         let then = TxReader { base: &vr, batch: &moved.entries, reserved: &none, log: None };
-                        let rd = TxReader { base: if moved.entries.is_empty() { &vr } else { &then }, batch: &tb, reserved: &none, log: (logged && !matches!(stmt, Stmt::Show(_))).then_some(&log) };
+                        let rd = TxReader { base: if moved.entries.is_empty() { &vr } else { &then }, batch: &tb, reserved: &none, log: (logged && (checksum || !matches!(stmt, Stmt::Show(_)))).then_some(&log) };
                         let mut out = stream.map(|c| crate::stream::Output::new(reply.clone(), c, at, &moved.loose));
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &stmt {
                             Stmt::Select(sel) if out.is_some() => nadb_sql::query::stream::select_to(sel, &cat, &rd, &mut ctx, &session, out.as_mut().unwrap()),
