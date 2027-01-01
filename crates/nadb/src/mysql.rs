@@ -1437,7 +1437,7 @@ struct Named {
 /// came without one, while there was none.)
 fn still(acl: &nadb_sql::acl::Acl, open: bool, me: &nadb_sql::acl::Who, born: &str, ip: std::net::IpAddr) -> Result<(), (u16, String)> {
     if open {
-        return if acl.closed { Err((1045, crate::auth::NOW_CLOSED.into())) } else { Ok(()) };
+        return if acl.closed { Err((1045, if acl.lost { crate::auth::LOST } else { crate::auth::NOW_CLOSED }.into())) } else { Ok(()) };
     }
     crate::hosts::still(acl, me, Some(born), ip).map_err(|e| (1045, e))
 }
@@ -2511,6 +2511,11 @@ impl Conn {
         // Accounts (auth.rs): none defined = open, as before.
         let accounts = match self.accounts(true) {
             Ok(a) => a,
+            Err((1045, e)) => {
+                self.err(1045, "28000", &e);
+                self.io.flush()?;
+                return Err(std::io::Error::other("accounts lost"));
+            }
             Err((_, e)) => {
                 // Not "access denied": the password was never checked, and a
                 // client would report wrong credentials for a leader change.
@@ -2602,7 +2607,10 @@ impl Conn {
         if j.get("ok") != Some(&J::Bool(true)) {
             let detail = j.get("detail").and_then(|d| d.str()).or_else(|| j.get("error").and_then(|d| d.str())).unwrap_or("").to_string();
             if detail.contains("does not exist") || detail.contains("no_table") {
-                return Ok(None);
+                let (tx, due) = (self.sql.tx.take(), self.sql.due.take());
+                let lost = crate::auth::lost(&mut self.sql);
+                (self.sql.tx, self.sql.due) = (tx, due);
+                return lost.map(|()| None);
             }
             let kind = j.get("error").and_then(|e| e.str()).unwrap_or("");
             return Err((error_code(kind, &detail.to_ascii_lowercase()).0, detail));

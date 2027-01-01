@@ -212,7 +212,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
-- **The system database was not protected from accounts with wide rights on every database.** Clients can no longer change it (3552, 3554). The Peacekeeper checks this, so it holds once the Peacekeeper is upgraded.
+- **The system database was not protected from accounts with wide rights on every database.** Clients can no longer change it (3552, 3554). The Peacekeeper checks this, so it holds once the Peacekeeper is upgraded. A cluster whose accounts are gone lets nobody in.
 
 ## Fixed in 0.1.5
 

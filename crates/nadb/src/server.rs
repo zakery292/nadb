@@ -4893,7 +4893,7 @@ impl SqlOpts {
             return Err(Denied { code: 1105, text: "views cannot be read through a node of an older version until it is upgraded".into() });
         }
         if self.open && acl.closed && !matches!(stmt, Stmt::Rollback) {
-            return Err(Denied { code: 1045, text: crate::auth::NOW_CLOSED.into() });
+            return Err(Denied { code: 1045, text: if acl.lost { crate::auth::LOST } else { crate::auth::NOW_CLOSED }.into() });
         }
         let Some(acts) = &self.acts else {
             // (What nadb asks for itself says neither.)

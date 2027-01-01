@@ -1,4 +1,5 @@
-// No client changes the system database.
+// No client changes the system database, and a cluster whose accounts are
+// gone lets nobody in without one.
 //   node scripts/system-database-test.js NEW [PORT] [OLD]
 // Its own two data nodes and a witness on this machine. With OLD (0.1.4, say)
 // also mixed clusters: the Peacekeeper refuses, so an old one does not.
@@ -43,6 +44,9 @@ const connect = (i, user = 'root', password = pw, more = {}) => mysql.createConn
 async function ask(i, sql, ...who) { const c = await connect(i, ...who); try { return (await c.query(sql))[0]; } finally { await c.end(); } }
 async function startAll(bin) { ids.forEach((i) => boot(i, bin)); const l = await leader(); for (const i of [0, 1]) await until(() => ask(i, 'SELECT 1').catch((e) => { if (e.errno === 1045) return 1; throw e; })); return l; }
 const code = (p) => p.then(() => 0, (e) => e.errno);
+
+// (Their own certificates, made for this test.)
+const web = (i, at) => new Promise((yes, no) => require('node:https').get({ host: '127.0.0.1', port: port + 9 + i, path: at, rejectUnauthorized: false }, (r) => { r.resume(); yes(r.statusCode); }).on('error', no));
 
 const DATABASE = ['DROP DATABASE nadb_system', 'DROP SCHEMA IF EXISTS nadb_system', 'CREATE DATABASE nadb_system', 'CREATE DATABASE IF NOT EXISTS NADB_SYSTEM', 'ALTER DATABASE nadb_system CHARACTER SET latin1'];
 const TABLE = ['DROP TABLE nadb_system.users', 'DROP TABLE IF EXISTS `nadb_system`.`grants`', 'TRUNCATE nadb_system.users', 'RENAME TABLE nadb_system.users TO app.u', 'RENAME TABLE app.t TO nadb_system.t', 'ALTER TABLE app.t RENAME nadb_system.t', 'ALTER TABLE nadb_system.users DROP COLUMN id', 'CREATE INDEX i ON nadb_system.users (host)',
@@ -122,6 +126,18 @@ async function run() {
   pw = 'root-pw';
   console.log('ok    DROP USER of the last account opens the port, as documented');
 
+  // Damage: the operator's own tool (the cluster key, no account) may do it.
+  const open = await connect(l);
+  cli('sql', 'DROP DATABASE nadb_system');
+  const shut = async () => { for (const i of [0, 1]) for (const [u, p] of [['root', ''], ['nobody', ''], ['root', 'root-pw']]) { assert.equal(await code(ask(i, 'SELECT 1', u, p)), 1045); assert.equal(await code(ask(i, "CREATE USER eve IDENTIFIED BY 'x'", u, p)), 1045); } };
+  await shut();
+  assert([1045, 1105].includes(await code(open.query("CREATE USER eve IDENTIFIED BY 'x'"))));
+  open.destroy();
+  for (const i of [0, 1]) { const status = await web(i, '/api/rows?table=app.t'); assert([401, 403, 503].includes(status), 'web page: ' + status); }
+  await stopAll();
+  await startAll(current);
+  await shut();
+  console.log('ok    with the accounts gone nobody is let in, also after a start, by MySQL and by the web page');
   await stopAll();
 
   if (!old) return;
@@ -144,6 +160,12 @@ async function run() {
   for (const sql of ['DROP DATABASE nadb_system', 'DELETE FROM nadb_system.users', 'DROP TABLE nadb_system.users']) for (const i of [0, 1]) { const got = await code(ask(i, sql)); assert([3552, 3554].includes(got), `${i} ${sql}: ${got}`); }
   await ask(l, "CREATE USER b IDENTIFIED BY 'x'"); await ask(l, 'GRANT SELECT ON app.* TO b'); await ask(1 - l, 'DROP USER b');
   console.log('ok    a new Peacekeeper refuses, also through an old node, whose account statements work');
+  // And what an old one let happen is found after the upgrade.
+  await stopAll(); l = await startAll(old);
+  await ask(l, 'DROP DATABASE nadb_system');
+  await stopAll(); await startAll(current);
+  await shut();
+  console.log('ok    accounts lost under the old version: closed after the upgrade');
 }
 run().catch((e) => {
   console.error(e, String(e.stderr || ''));

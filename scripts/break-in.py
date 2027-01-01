@@ -462,10 +462,12 @@ for node in (0, 1):
     ok(f"for a request right after the answer, on node {node}{' (the Peacekeeper)' if state(A)[0] == node else ''}", not bad, bad[:3])
 ok("on the other node as soon as it has it", max(late) < 1, f"at most {max(late) * 1000:.0f} ms later, half of them within {sorted(late)[len(late) // 2] * 1000:.0f} ms")
 hand = {"INSERT": "INSERT INTO nadb_system.users (user, host, auth_string, created, id) SELECT user, '127.0.0.1', auth_string, created, 'by-hand' FROM nadb_system.users WHERE user = 'eve' AND host = '%'",
-        "DELETE": "START TRANSACTION; DELETE FROM nadb_system.users WHERE user = 'eve' AND host = '127.0.0.1'; COMMIT"}
+        "DELETE": "DELETE FROM nadb_system.users WHERE user = 'eve' AND host = '127.0.0.1'"}
+# (By the tool with the cluster key: no client may, whatever its rights.)
+ok("no client writes to the tables of accounts", [t for t in hand.values() if "3554" not in sql(t, password="root-pw")[1]] == [])
 for node in (0, 1):
     t, got = login("eve", "eve-pw", node=node), []
-    for text in hand.values(): sql(text, password="root-pw", node=node); got.append(web("/api/rows?table=shop.wages", t, node=node)[0])
+    for text in hand.values(): tool("sql", text, key=A); time.sleep(0.5); got.append(web("/api/rows?table=shop.wages", t, node=node)[0])
     ok(f"also what is written to the tables by hand, on node {node}", got == [401, 200], got)
 sql("DROP USER eve@'%'", password="root-pw")
 
@@ -598,7 +600,7 @@ for _ in range(20):  # (until all of it falls into one second)
 ok("also when all of that is within the same second", a == b and web("/api/status", old)[1]["error"] == "ended" and isinstance(login("twin", "twin-pw"), str), a)
 t = login("twin", "twin-pw"); sql("ALTER USER twin IDENTIFIED BY 'other'; ALTER USER twin IDENTIFIED BY 'twin-pw'", password="root-pw")
 ok("a password changed and changed back ends it as well", web("/api/status", t)[1]["error"] == "ended" and isinstance(login("twin", "twin-pw"), str))
-sql("ALTER TABLE nadb_system.users DROP COLUMN id", password="root-pw")
+tool("sql", "ALTER TABLE nadb_system.users DROP COLUMN id", key=A); time.sleep(0.5)
 old = login("reader", "reader-pw", node=1); good = isinstance(old, str) and web("/api/status", old)[0] == 200
 ok("accounts from before they had ids log in", good and sql("SELECT 1", "reader", "reader-pw")[0])
 sql("ALTER USER reader IDENTIFIED BY 'reader-pw'; DROP USER twin; CREATE USER twin IDENTIFIED BY 'twin-pw'", password="root-pw")
