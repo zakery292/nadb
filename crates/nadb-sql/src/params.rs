@@ -2097,7 +2097,7 @@ pub(super) mod tests {
         assert_eq!(run(&db, sql, &mut held, &[(Sent::Text, "'2026-03-04'"), (Sent::Double, "1.5")]), "2026-03-04");
     }
 
-    fn told(cat: &Catalog, sql: &str, temps: &Temps) -> Option<Vec<Param>> {
+    pub(in crate::query) fn told(cat: &Catalog, sql: &str, temps: &Temps) -> Option<Vec<Param>> {
         let (text, at) = marked_text(sql);
         let st = crate::parser::parse_marked(&text, "", &at).unwrap().0.pop().unwrap().stmt;
         infer(&st, at.len(), cat, &Db::new().s, temps).map(|p| p.0)

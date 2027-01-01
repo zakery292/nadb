@@ -159,6 +159,16 @@ fn a_strict_write_reads_the_rows_that_refuse_it() {
     assert_eq!(calm("a = 1 AND (c IS NULL OR c > 12) AND e > 'x'"), Some((1, false)));
 }
 
+/// With 'x' for its parameter, as a prepared statement has it.
+fn prepared(db: &Db, q: &str) -> String {
+    use crate::query::params::{tests::told, write, Sent, Temps};
+    if !q.contains('?') {
+        return q.into();
+    }
+    let params = told(&db.cat(), q, &Temps::new()).unwrap();
+    q.replace('?', &write(&params, &mut None, &[Sent::Text], &["'x'".into()], false)[0])
+}
+
 /// Constants are tried before a row is read. What is found to be wrong with
 /// them then is no error if no row comes to them.
 #[test]
@@ -167,12 +177,16 @@ fn what_a_trial_says_is_not_said() {
     let rows = |t: &str| db.q(&format!("SELECT COUNT(*) FROM {t}"));
     for w in [
         "n IS NOT NULL OR e = 'x'", "n IS NOT NULL OR e > 'x1'", "n IS NOT NULL OR e IN (1, 'x')", "n IS NOT NULL OR e BETWEEN 'x' AND 5", "a >= 0 OR e = 'x'", "NOT (n IS NULL AND e = 'x')",
+        "n IS NOT NULL OR e = ?", "n IS NOT NULL OR e > ?", "n IS NOT NULL OR e IN (1, ?)", "a = 1 AND (n IS NOT NULL OR e = ?)",
         "n IS NOT NULL OR 1 / 0 > 1", "n IS NOT NULL OR e > 1 / 0", "n IS NOT NULL OR LN(0) > 1", "n IS NOT NULL OR 'x' + 1 > 0", "a = 1 AND (n IS NOT NULL OR e = 'x')",
     ] {
         for (t, own) in [("k", true), ("n", false)] {
             let all: usize = db.q(&format!("SELECT COUNT(*) FROM {t} WHERE {}", if w.starts_with("a = 1") { "a = 1" } else { "1 = 1" })).parse().unwrap();
             for q in [format!("UPDATE {t} SET b = x'0909' WHERE {w}"), format!("DELETE FROM {t} WHERE {w} LIMIT 1")] {
+                let q = prepared(&db, &q);
                 let o = db.run(&q).unwrap_or_else(|e| panic!("{q}: {e}"));
+                // (The server makes an error of a warning in a strict write.)
+                assert!(o.warned.list.is_empty(), "{q}: {:?}", o.warned.list);
                 assert_eq!(o.affected as usize, if q.starts_with("UPDATE") { all } else { 1 }, "{q} {own}");
             }
             db.ok(&format!("UPDATE {t} SET b = NULL"));
