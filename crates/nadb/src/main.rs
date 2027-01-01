@@ -139,6 +139,9 @@ mod alloctrace;
 #[cfg(feature = "alloc-trace")]
 #[global_allocator]
 static TRACE: alloctrace::Trace = alloctrace::Trace;
+#[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "alloc-trace")))]
+#[global_allocator]
+static JEMALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};

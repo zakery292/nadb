@@ -124,35 +124,17 @@ pub fn files() -> u64 {
 
 /// First thing in a server, before it starts threads.
 pub fn keep() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    extern "C" {
-        fn mallopt(what: i32, value: i32) -> i32;
-    }
-    // The allocator keeps freed memory per arena, up to 8 arenas per CPU, and
-    // what it keeps grows with the largest value it has seen: 689 of 768 MiB
-    // after two reads of 4 MiB values (P187). So an arena per 384 MiB, and
-    // 16 MiB of free memory kept in each. (To hand every large block back at
-    // once took four times as long.)
+    // What the C library itself asks for does not go to jemalloc (memory.rs)
+    // but to its own: one arena, as each reserves 64 MiB of address space.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        const M_TRIM_THRESHOLD: i32 = -1;
-        const M_MMAP_THRESHOLD: i32 = -3;
-        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-        // Safety: settings of the allocator, made before other threads run.
-        unsafe {
-            mallopt(M_MMAP_THRESHOLD, 32 << 20);
-            mallopt(M_TRIM_THRESHOLD, 16 << 20);
-            mallopt(-8, share(memory().map(|m| m as u64), 384 << 20, 2, (8 * cpus).max(2)) as i32); // M_ARENA_MAX
-        }
+        extern "C" { fn mallopt(what: i32, value: i32) -> i32; }
+        const M_ARENA_MAX: i32 = -8;
+        // Safety: a setting of the allocator, made before other threads run.
+        unsafe { mallopt(M_ARENA_MAX, 1) };
     }
     let Some(s) = space() else { return };
     nadb_store::cpu::at_most(share(Some(s), 3 * GIB / 2, 1, usize::MAX));
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        const M_ARENA_MAX: i32 = -8;
-        // Safety: a setting of the allocator, made before other threads run.
-        unsafe { mallopt(M_ARENA_MAX, share(Some(s), GIB, 1, 64) as i32) };
-    }
     eprintln!("nadb: address space limited to {} MiB: {} query threads, {} MySQL connections", s >> 20, query_threads(16), connections(1000));
 }
 
