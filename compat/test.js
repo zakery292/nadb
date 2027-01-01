@@ -252,7 +252,7 @@ test('the greeting and SQL server version follow the MySQL target', () => {
 test('README and docs name no other MySQL than the target', () => {
   const root = path.join(__dirname, '..'), target = require('./mysql-versions.json')[0].version;
   const older = {
-    'README.md': ['MySQL 5.6.51, the oldest one tried', 'MySQL 5.7.44, 8.0.46, 8.4.13 | Yes'], // dumps that load
+    'README.md': ['MySQL 5.6.51, the oldest one tried', 'MySQL 5.7.44, 8.0.46, 8.4.13 | Yes', 'to 11:50 UTC | MySQL 8.0.46 |'], // dumps that load, and the measurement beside it
     'compat/README.md': ['8.4.13 and 8.0.46 are a', 'made beside MySQL 8.0 and is', 'beside 8.0.46, 158,531'], // the scoreboard, and a measurement
     'docs/06-access-control.md': ['on MySQL 8.0.45, `crates/nadb/src/hosts.rs`'], // measured
     'docs/08-sql-and-restore.md': ['dumps of mysqldump 8.0.46', 'each from MySQL 5.6, 5.7 and 8.4'], // dumps tried
