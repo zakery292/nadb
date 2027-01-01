@@ -192,7 +192,9 @@ fn synced_after(buf: &[u8], mut pos: usize, lost: Index, cuts: u64) -> Index {
     while let Some(head) = buf.get(pos..pos + 20) {
         let n = u32::from_le_bytes(head[..4].try_into().unwrap());
         let index = Index::from_le_bytes(head[12..].try_into().unwrap());
-        match record(buf, pos).filter(|_| n >= 25 && (lost..far).contains(&index)) {
+        // (The cheap look first: a record's sum goes over all its bytes, and
+        // this is asked at every byte of what a large write left.)
+        match Some(pos).filter(|_| n >= 25 && (lost..far).contains(&index)).and_then(|at| record(buf, at)) {
             Some((_, mark, _, end)) => {
                 most = most.max(mark.map_or(lost, |(i, c)| if c < cuts { 0 } else { i }));
                 pos = end;
@@ -1056,6 +1058,24 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::os::unix::fs::FileExt;
+
+    /// What a large write leaves when it is cut short reads as the start of a
+    /// record at every byte: with a sum over each of them this takes minutes.
+    #[test]
+    fn a_large_torn_tail_is_passed_over_quickly() {
+        let mut buf = [0u8, 0, 4, 0].repeat(1 << 20);
+        let body = {
+            let mut enc = Enc::new();
+            enc.entry(&Entry::new(2, 9, vec![7; 100])).u64(8).u64(1).u64(2);
+            enc.0
+        };
+        buf.extend((body.len() as u32).to_le_bytes());
+        buf.extend(&body);
+        buf.extend(fnv64(&body).to_le_bytes());
+        let from = std::time::Instant::now();
+        assert_eq!(synced_after(&buf, 0, 7, 1), 8, "the good record behind it is found");
+        assert!(from.elapsed().as_secs() < 10, "{:?}", from.elapsed());
+    }
 
     #[test]
     fn the_promise_file() {
