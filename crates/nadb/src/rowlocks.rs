@@ -228,10 +228,63 @@ impl Held {
     }
 }
 
+/// The first 32 bytes of a range's ends, as numbers. Two ranges that meet
+/// meet here too; that two meet here says nothing when the keys are longer.
+#[derive(Clone, Copy, Debug)]
+struct Line {
+    from: [u128; 2],
+    to: [u128; 2],
+    exclusive: bool,
+}
+
+impl Line {
+    fn of(start: &[u8], end: &[u8], exclusive: bool) -> Line {
+        let head = |k: &[u8]| {
+            let mut b = [0; 32];
+            let n = k.len().min(32);
+            b[..n].copy_from_slice(&k[..n]);
+            [0, 16].map(|i| u128::from_be_bytes(b[i..i + 16].try_into().unwrap()))
+        };
+        Line { from: head(start), to: head(end), exclusive }
+    }
+}
+
+/// The ranges of `Locks` in one short list, for a first look: every statement
+/// is put to every open transaction, and nearly all of them want other rows.
+#[derive(Default, Debug)]
+struct Outline {
+    lines: Vec<Line>,
+    /// More than `LINES` were added: it is not kept.
+    past: bool,
+}
+
+const LINES: usize = 128;
+
+impl Outline {
+    fn add(&mut self, start: &[u8], end: &[u8], exclusive: bool) {
+        if self.past {
+            return;
+        }
+        if self.lines.len() == LINES {
+            *self = Outline { lines: Vec::new(), past: true };
+            return;
+        }
+        self.lines.push(Line::of(start, end, exclusive));
+    }
+
+    /// Surely no clash?
+    fn apart(&self, o: &Outline) -> bool {
+        !self.past && !o.past && self.lines.len() * o.lines.len() <= 1024
+            && !self.lines.iter().any(|a| o.lines.iter().any(|b| (a.exclusive || b.exclusive) && a.from <= b.to && b.from <= a.to))
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Locks {
     exclusive: Ranges,
     shared: Ranges,
+    /// Of these two, whatever was added (not of the parts).
+    outline: Outline,
     pub bytes: usize,
     /// Those of statements that changed or read very many rows: put to the
     /// others one by one they held up the loop for half a second. A thread
@@ -250,7 +303,11 @@ impl Locks {
             return Locks { bytes: p.bytes, parts: vec![(Arc::new(p), false)], ..Default::default() };
         }
         let few = |s: &mut Sorted| Ranges(std::mem::take(&mut s.0).into_iter().collect());
-        Locks { bytes: p.bytes, exclusive: few(&mut p.exclusive), shared: few(&mut p.shared), parts: Vec::new() }
+        let mut outline = Outline::default();
+        for (ranges, exclusive) in [(&p.exclusive, true), (&p.shared, false)] {
+            ranges.0.iter().for_each(|(s, e)| outline.add(s, e, exclusive));
+        }
+        Locks { bytes: p.bytes, outline, exclusive: few(&mut p.exclusive), shared: few(&mut p.shared), parts: Vec::new() }
     }
 
     /// Three parts or more of about one size, for a thread to join: each lock
@@ -283,7 +340,11 @@ impl Locks {
     /// (The catalog and the counters, table 0, are not rows.)
     pub fn add(&mut self, start: &[u8], end: &[u8], exclusive: bool) {
         if !start.starts_with(&[0, 0, 0, 0]) {
-            self.bytes += if exclusive { &mut self.exclusive } else { &mut self.shared }.add(start.to_vec(), end.to_vec());
+            let more = if exclusive { &mut self.exclusive } else { &mut self.shared }.add(start.to_vec(), end.to_vec());
+            if more > 0 {
+                self.bytes += more;
+                self.outline.add(start, end, exclusive);
+            }
         }
     }
 
@@ -309,6 +370,9 @@ impl Locks {
     }
 
     pub fn clash(&self, o: &Locks) -> bool {
+        if self.parts.is_empty() && o.parts.is_empty() && self.outline.apart(&o.outline) {
+            return false;
+        }
         self.exclusive.meets(&o.exclusive) || self.exclusive.meets(&o.shared) || self.shared.meets(&o.exclusive)
             || self.parts.iter().any(|(p, _)| p.clash_few(o) || o.parts.iter().any(|(q, _)| p.clash(q)))
             || o.parts.iter().any(|(q, _)| q.clash_few(self))
@@ -384,6 +448,46 @@ mod tests {
             }
             (0..40u8).for_each(|i| assert_eq!(r.has(&[i]), plain[i as usize], "{} in {:?}", i, r));
         }
+    }
+
+    /// The first look never misses a clash: keys that differ in their first
+    /// bytes, after 32, and by their length; few and too many of them.
+    #[test]
+    fn a_first_look_misses_no_clash() {
+        let mut x = 5u64;
+        let mut next = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        let (mut met, mut spared) = (0, 0);
+        for round in 0..20_000 {
+            let long = [0, 14, 30, 31, 40][next(5) as usize];
+            let mut key = || {
+                let mut k = vec![1, next(3) as u8];
+                k.extend(std::iter::repeat_n(next(2) as u8 * 255, long));
+                k.extend((0..next(3)).map(|_| next(3) as u8 * 127));
+                k
+            };
+            let keys: Vec<Vec<u8>> = (0..24).map(|_| key()).collect();
+            let mut make = |most: u64| {
+                let mut l = Locks::default();
+                for _ in 0..next(most) {
+                    let (a, b) = (&keys[next(24) as usize], &keys[next(24) as usize]);
+                    if next(3) == 0 { l.add(a.min(b), a.max(b), next(2) == 0) } else { l.key(a, next(2) == 0) }
+                }
+                l
+            };
+            let (a, b) = (make(if round % 50 == 0 { 300 } else { 6 }), make(4));
+            let slow = |a: &Ranges, b: &Ranges| a.0.iter().any(|(s, e)| b.0.iter().any(|(t, f)| s < f && t < e));
+            let clash = slow(&a.exclusive, &b.exclusive) || slow(&a.exclusive, &b.shared) || slow(&a.shared, &b.exclusive);
+            assert_eq!((a.clash(&b), b.clash(&a)), (clash, clash), "round {round}: {a:?} {b:?}");
+            assert!(!(clash && a.outline.apart(&b.outline)));
+            let mut all = Locks::default();
+            all.absorb(a);
+            assert_eq!(all.clash(&b), clash, "round {round}");
+            (met, spared) = (met + usize::from(clash), spared + usize::from(!clash && all.outline.apart(&b.outline)));
+        }
+        assert!(met > 1_000 && spared > 1_000, "{met} {spared}");
     }
 
     /// Made at once, kept in parts and compared in turns: the same as one by
