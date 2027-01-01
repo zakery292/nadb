@@ -77,7 +77,73 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `GREATEST`, `LEAST` | Numbers, texts and dates; texts by the collation of the columns among them, bytes next to bytes |
 | COUNT(*) | `SELECT COUNT(*) FROM t` with no WHERE / JOIN / GROUP BY walks the narrowest index's keys and reads no rows (2.55 M rows: 0.95 s, against 4.2 s reading rows) |
 | Foreign keys | enforced (doc 04): 1452 for a child without its parent, 1451 for a parent with children under RESTRICT / NO ACTION; CASCADE and SET NULL on delete and update, 15 levels deep. `SET FOREIGN_KEY_CHECKS = 0` turns checks off for the connection, as in MySQL; restore loads that way, as dumps do |
+| [Databases](#databases) | CREATE, ALTER and DROP DATABASE or SCHEMA, USE, SHOW DATABASES, SHOW CREATE DATABASE and information_schema.SCHEMATA, including empty databases |
 | information_schema | `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS` made from the catalog per query (`crates/nadb-sql/src/infoschema.rs`); `KEYWORDS` (MySQL's 751 words), `PLUGINS` (nadb's own two rows), `USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`, `TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES` (what the account may see); `VIEWS`; `TRIGGERS`, `ROUTINES` empty |
+
+## Databases
+
+Connect without a database to create the first one. For example, the following
+also works when there are no tables.
+
+```sql
+CREATE DATABASE IF NOT EXISTS archive CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+USE archive;
+SHOW DATABASES LIKE 'archive';
+SHOW CREATE DATABASE archive;
+```
+
+Names are case sensitive and may contain at most 64 characters (1059).
+MySQL reserves the system schema `mysql` (3552). An account sees the names it has rights in, including
+rights on a single column or through an active role. It also sees
+`information_schema` and `performance_schema`. Being listed does not by itself
+grant access. A login, `USE` or COM_INIT_DB checks rights before existence.
+A missing database gives 1049, or 1044 if the account lacks access. An
+unsuccessful change leaves the current selection alone.
+
+`CREATE DATABASE` needs CREATE, `ALTER DATABASE` needs ALTER and
+`DROP DATABASE` needs DROP on the database. SCHEMA is a synonym.
+Creating an existing name gives 1007 and dropping a missing one gives 1008.
+`IF NOT EXISTS` and `IF EXISTS` turn these errors into notes.
+`ALTER DATABASE` without a name applies to the current selection.
+`CHARACTER SET` and `COLLATE` set defaults for new tables. Existing tables
+keep their definitions. The server defaults are utf8mb4 and utf8mb4_0900_ai_ci.
+`information_schema.SCHEMATA` and `SHOW CREATE DATABASE` include empty names
+and their defaults.
+
+**ENCRYPTION='Y' is a requirement for new tables.** It does not encrypt
+existing data. This version has no keyring. An attempt to create an encrypted
+table fails with 3185. A table created explicitly with `ENCRYPTION='N'` can
+hold plaintext.
+
+Dropping a database removes its permanent tables, views, triggers and stored
+procedures in one change. The affected count includes tables and views.
+Grants remain, including when the name is used again. Dropping the current
+database clears this connection's selection, so `DATABASE()` becomes NULL.
+Until this connection selects a database again, an unqualified table
+name gives 1046. Another connection that was using it still reports its name.
+
+Existing stores need no conversion. nadb infers names from permanent objects
+until it has an explicit catalog record. It also recovers exact names from
+grants in an older store. Those grants are the only record of some empty
+databases. A grant on a planned database can therefore make that name
+visible too. The first change to accounts or DROP DATABASE saves the inferred
+names. New grants and grants retained by DROP do not create databases.
+Dropping or renaming the last object keeps the name. As in earlier versions, creating a table in a missing schema
+can implicitly create that schema. Create databases explicitly for portability.
+
+Upgrade all data nodes before using database DDL. A new MySQL port checks
+the destination before forwarding a change. A new Peacekeeper checks
+feature bit 59 before changing an explicit database or restoring its record.
+A data node that has shown support to this Peacekeeper may go offline.
+On reconnection it must show support again. An unknown node still blocks
+these changes. Dropping a database inferred from tables on a new Peacekeeper
+needs no new feature. During an upgrade a repeated `CREATE DATABASE IF NOT
+EXISTS` can succeed on a new port with an older Peacekeeper when the database
+already exists and no change is needed.
+Versions 0.1.4 and 0.1.5 ignore the record, including any encryption default.
+They can read ordinary tables with their inherited character sets. Avoid
+schema changes while running an older version. Empty names and defaults
+reappear after upgrading again if the records are intact.
 
 ## Transactions
 
@@ -716,8 +782,7 @@ There is **none** where MySQL has one for: a text compared with a number, or
 taken for true or false (`WHERE t = 5`, `AND '5a'`); a second index on the same
 columns (1831); `HOUR`, `UNIX_TIMESTAMP` and `TIMESTAMPDIFF` of a text that is
 no date; a `DECIMAL` that is cut to its type's largest; the statement as MySQL
-rewrote it, after `EXPLAIN` (1003); `CREATE DATABASE IF NOT EXISTS` and `DROP
-DATABASE IF EXISTS` (nadb knows databases by their tables). A query that sorts
+rewrote it, after `EXPLAIN` (1003). A query that sorts
 or leaves rows out may work a value out more or fewer times than MySQL, and
 warns as often. `max_error_count` over 1024 is refused. For accounts that do
 not manage accounts, a warning about a value read through a view does not show
@@ -935,8 +1000,9 @@ it is the default: nadb would forget it.
   that is not there (1146). If this node does not have the table, the Peacekeeper is
   asked first. An account without a right to the table hears of that at the execute,
   whether it is there or not. An unknown column (1054) and a wrong value in a `SET` are
-  still found at the execute only. (Without a prepare, a name without a database is
-  one of the database `main` when none is chosen; MySQL says 1046.)
+  still found at the execute only. On a fresh connection without a database,
+  unprepared statements can use `main` implicitly. MySQL says 1046. After the
+  current database has been dropped, both give 1046.
 - **time_zone**: an offset from -13:59 to +14:00, `SYSTEM` or `UTC` (nadb's own
   time is UTC), or the name of a loaded zone (see "Named time zones"); another
   is 1298, as in a MySQL without zone tables. `NOW()`

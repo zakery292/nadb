@@ -1375,6 +1375,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.contains("table") && d.contains("does not exist") => (1146, "42S02"),
         _ if d.contains("already exists") => (1050, "42S01"),
         _ if d.starts_with("cannot truncate a table referenced in a foreign key constraint") => (1701, "42000"),
+        _ if d == "access to system schema 'mysql' is rejected." || d == "access denied for user to database 'mysql'" => (3552, "HY000"),
         _ if d.starts_with("access denied for user to database") => (1044, "42000"),
         _ if d.starts_with("invalid default value for '") => (1067, "42000"),
         _ if d.starts_with("illegal argument to a regular expression") => (3685, "HY000"),
@@ -1388,6 +1389,12 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("column '") && d.ends_with("' specified twice") => (1110, "42000"),
         _ if d.starts_with("key column '") => (1072, "42000"),
         _ if d.starts_with("you are using safe update mode") => (1175, "HY000"),
+        _ if d.starts_with("can't create database '") => (1007, "HY000"),
+        _ if d.starts_with("can't drop database '") => (1008, "HY000"),
+        _ if d.starts_with("incorrect database name '") => (1102, "42000"),
+        _ if d.starts_with("database '") && d.ends_with("' doesn't exist") => (3503, "42Y07"),
+        _ if d.starts_with("incorrect argument (should be y or n)") => (1525, "HY000"),
+        _ if d.starts_with("cannot create an encrypted table") => (3185, "HY000"),
         _ if d.starts_with("unknown database '") => (1049, "42000"),
         _ if d.contains("unknown column") => (1054, "42S22"),
         _ if d.starts_with("column '") && d.ends_with("is ambiguous") => (1052, "23000"),
@@ -1430,7 +1437,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
 /// The SQLSTATE of an error of accounts and rights.
 fn state_of(code: u16) -> &'static str {
     match code {
-        1044 | 1064 | 1305 | 1318 | 1370 | 1141 | 1142 | 1143 | 1144 | 1147 | 1227 | 1231 | 1235 | 1410 => "42000",
+        1044 | 1049 | 1059 | 1064 | 1305 | 1318 | 1370 | 1141 | 1142 | 1143 | 1144 | 1147 | 1227 | 1231 | 1235 | 1410 => "42000",
         1045 => "28000",
         1046 => "3D000",
         1054 => "42S22",
@@ -1503,6 +1510,12 @@ fn still(acl: &nadb_sql::acl::Acl, open: bool, me: &nadb_sql::acl::Who, born: &s
     crate::hosts::still(acl, me, Some(born), ip).map_err(|e| (1045, e))
 }
 
+pub(crate) fn existing_database(name: &str) -> String {
+    let mut w = Warned::default();
+    w.add(Level::Note, 1007, format!("Can't create database '{}'; database exists", name));
+    format!(r#"{{"ok":true,"affected":1,"index":null{}}}"#, crate::warnings::json(&w))
+}
+
 /// What a connection may do, by `acl`.
 fn access(acl: &nadb_sql::acl::Acl, open: bool, me: &nadb_sql::acl::Who, roles: &str) -> Arc<nadb_sql::acl::Access> {
     if open {
@@ -1516,6 +1529,10 @@ struct Conn {
     temps: typed::Own,
     sql: SqlConn,
     db: String,
+    // MySQL remembers this on USE, even if a different session drops the name.
+    database_collation: Option<String>,
+    /// After DROP, an unqualified name must not silently move to main.
+    dropped_database: bool,
     user: String,
     /// The account's host part, once logged in ('%' until accounts exist).
     host: String,
@@ -1812,6 +1829,8 @@ pub fn listen(l: &TcpListener, members: &[Member], me: nadb_core::NodeId) {
                         sql
                     },
                     db: String::new(),
+                    database_collation: None,
+                    dropped_database: false,
                     user: String::new(),
                     host: "%".into(),
                     from: String::new(),
@@ -2398,6 +2417,7 @@ impl Conn {
         let mut s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), host: self.host.clone(), from: self.from.clone(), roles: Some(self.roles.clone()), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit, ..Default::default() };
         self.set.fill(&mut s);
         s.warnings = self.warned_before;
+        s.database_collation = self.database_collation.clone();
         self.call.fill(&mut s);
         s.tls = self.tls().map(Arc::new);
         if s.offset == nadb_sql::tz::NAMED {
@@ -2644,18 +2664,18 @@ impl Conn {
                 return Err(std::io::Error::other("access denied"));
             }
             (self.host, self.born) = found.map(|a| (a.host, a.born)).unwrap_or_else(|| ("%".into(), String::new()));
-            let db = self.db.clone();
-            if let Err((code, msg)) = self.start_roles().and_then(|_| if db.is_empty() { Ok(()) } else { self.may_use(&db) }) {
-                self.err(code, state_of(code), &msg);
-                self.io.flush()?;
-                return Err(std::io::Error::other("no right on the database"));
-            }
         } else if !crate::link::open_lan() && !crate::link::ip_of(self.io.w.sock()).is_loopback() {
             self.err(1045, "28000", "Access denied: there are no accounts yet, and until then only this node's own machine may connect. Create the first account there (or start the nodes with --insecure-lan)");
             self.io.flush()?;
             return Err(std::io::Error::other("no accounts yet"));
         } else {
             self.open_login = true;
+        }
+        let db = self.db.clone();
+        if let Err((code, msg)) = self.start_roles().and_then(|_| if db.is_empty() { Ok(()) } else { self.select_db(db) }) {
+            self.err(code, state_of(code), &msg);
+            self.io.flush()?;
+            return Err(std::io::Error::other("database unavailable"));
         }
         self.io.w.sock().set_read_timeout(None)?;
         self.process.login(&self.user, &self.host);
@@ -2865,17 +2885,47 @@ impl Conn {
         Ok(())
     }
 
-    /// May it make this database its own? Any right in it will do.
-    fn may_use(&mut self, db: &str) -> Result<(), (u16, String)> {
-        if self.open_login {
-            return Ok(());
+    fn select_db(&mut self, db: String) -> Result<(), (u16, String)> {
+        let collation = self.may_use(&db)?;
+        self.use_db(db);
+        self.database_collation = Some(collation);
+        Ok(())
+    }
+
+    /// Check without changing the session (also for SHOW TABLE STATUS).
+    fn may_use(&mut self, db: &str) -> Result<String, (u16, String)> {
+        if db.chars().count() > 64 {
+            return Err((1059, format!("Identifier name '{}' is too long", db)));
         }
-        let ans = self.run_checked("main", &format!("USE `{}`", db.replace('`', "``")), None);
-        // (Another failure passes: every statement is checked for itself.)
-        match parse_json(&ans) {
-            Some(j) if j.get("code").map(|c| c.u64()) == Some(1044) => Err((1044, j.get("detail").and_then(|d| d.str()).unwrap_or("").to_string())),
-            _ => Ok(()),
+        // The Peacekeeper checks rights and existence together. This node
+        // can be behind a CREATE or DROP just acknowledged on another one.
+        let ans = self.run_checked("main", &format!("USE `{}`", db.replace('`', "``")), Some(nadb_sql::ast::Stmt::Use(db.into())));
+        if ans.starts_with("{\"ok\":true") {
+            if let Some(co) = parse_json(&ans).and_then(|j| j.get("database_collation")?.str().map(String::from)) {
+                return Ok(co);
+            }
+            // A pre-0.1.6 leader checked the grant only. As for LOAD DATA,
+            // bind the local catalog to a read barrier from the leader.
+            let cat = self.legacy_catalog()?;
+            if !cat.database_exists(db) {
+                return Err((1049, format!("Unknown database '{}'", db)));
+            }
+            return Ok(cat.database(db).collation);
         }
+        // A timeout or a leader change is not evidence that the name exists.
+        let j = parse_json(&ans);
+        let code = j.as_ref().and_then(|j| j.get("code")).map_or(1105, |c| c.u64() as u16);
+        let msg = j.as_ref().and_then(|j| j.get("detail")).and_then(|d| d.str()).unwrap_or("Cannot check the database now, try again");
+        Err((code, msg.to_string()))
+    }
+
+    fn legacy_catalog(&mut self) -> Result<Arc<nadb_sql::catalog::Catalog>, (u16, String)> {
+        let at = self.tables_at().map_err(|(code, _, msg)| (code, msg))?;
+        let (_, home) = crate::direct::HOME.get().ok_or_else(|| (1205, typed::BEHIND.to_string()))?;
+        crate::server::DEFINED.fetch_max(at, Ordering::AcqRel);
+        let (_, cat) = home.catalog().filter(|(g, c)| home.applied() >= at && home.still(*g) && c.unfinished.is_none())
+            .ok_or_else(|| (1205, typed::BEHIND.to_string()))?;
+        Ok(cat)
     }
 
     /// Accounts, roles and grants as they are (in the open transaction, if
@@ -3043,11 +3093,8 @@ impl Conn {
                 }
                 0x02 => {
                     let db = String::from_utf8_lossy(body).into_owned();
-                    match self.may_use(&db) {
-                        Ok(()) => {
-                            self.db = db;
-                            self.ok(0, 0, false, "");
-                        }
+                    match self.select_db(db) {
+                        Ok(()) => self.ok(0, 0, false, ""),
                         Err((code, msg)) => self.err(code, state_of(code), &msg),
                     }
                 }
@@ -3360,6 +3407,7 @@ impl Conn {
 
     /// The session's database from now on.
     fn use_db(&mut self, db: String) {
+        self.dropped_database = db.is_empty();
         match &mut self.aside {
             Some(own) => own.db = db,
             None => self.db = db,
@@ -3387,7 +3435,7 @@ impl Conn {
         let Some(ask) = nadb_sql::showstatus::TableStatus::of(sql) else { return Ok(()) };
         match ask.db.unwrap_or_else(|| self.db.clone()) {
             db if db.is_empty() => Err((1046, "No database selected".into())),
-            db => self.may_use(&db),
+            db => self.may_use(&db).map(|_| ()),
         }
     }
 
@@ -3783,18 +3831,27 @@ impl Conn {
                 }
             }
         }
+        let schema = match &parsed {
+            Ok(Some(Stmt::CreateDatabase { name, .. } | Stmt::AlterDatabase { name: Some(name), .. } | Stmt::DropDatabase { name, .. } | Stmt::Show(nadb_sql::ast::Show::CreateDatabase { name, .. }))) => Some(name),
+            _ => None,
+        };
+        if let Some(name) = schema.filter(|n| n.chars().count() > 64) {
+            self.err(1059, "42000", &format!("Identifier name '{}' is too long", name));
+            return false;
+        }
         // (Prepared while no database was chosen: it never takes a later one.)
-        if self.db.is_empty() && self.aside.is_some() && matches!(&parsed, Ok(Some(st)) if nadb_sql::placed::needs_database(st)) {
+        // An unnamed ALTER DATABASE must never target the internal
+        // fallback database that a connection without a selection uses.
+        if self.db.is_empty() && matches!(&parsed, Ok(Some(st)) if (self.dropped_database || self.aside.is_some() || matches!(st, Stmt::AlterDatabase { .. })) && nadb_sql::placed::needs_database(st)) {
             self.err(1046, "3D000", "No database selected");
             return false;
         }
         match &parsed {
             Ok(Some(Stmt::Use(db))) => {
-                if let Err((code, msg)) = self.may_use(db) {
+                if let Err((code, msg)) = self.select_db(db.clone()) {
                     self.err(code, state_of(code), &msg);
                     return false;
                 }
-                self.use_db(db.clone());
                 self.ok(0, 0, more, "");
                 return true;
             }
@@ -4013,18 +4070,11 @@ impl Conn {
                 }
             }
             Ok(Some(Stmt::Other(w))) => {
-                let second = sql.split_whitespace().nth(1).unwrap_or("").to_ascii_uppercase();
                 let w = w.as_str();
                 // (ALTER TABLE t DISABLE | ENABLE KEYS: around the rows of
                 // every table in a mysqldump file.)
-                if matches!(w, "LOCK" | "UNLOCK" | "SAVEPOINT" | "RELEASE" | "FLUSH") || (w == "ALTER" && (crate::restore::harmless(w, sql) || as_it_is(sql))) || (w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA")) {
-                    if w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA") && nadb_sql::lexer::tokenize(sql).ok().is_some_and(|t| t.iter().any(|t| matches!(&t.tok, nadb_sql::lexer::Tok::Quoted(n) if n.contains('.')))) {
-                        self.err(1105, "HY000", "database names containing a dot are not supported");
-                        return false;
-                    }
-                    // Databases exist as soon as a table names them; locks
-                    // and savepoints have nothing to hold without transactions.
-                    self.ok((w == "CREATE").into(), 0, more, "");
+                if matches!(w, "LOCK" | "UNLOCK" | "SAVEPOINT" | "RELEASE" | "FLUSH") || (w == "ALTER" && (crate::restore::harmless(w, sql) || as_it_is(sql))) {
+                    self.ok(0, 0, more, "");
                     return true;
                 }
                 let verb = crate::check::shape(&crate::check::words(sql.as_bytes())).verb;
@@ -4086,10 +4136,33 @@ impl Conn {
                 self.sql.due = Some(ms.saturating_sub(began.elapsed().as_millis() as u64));
             }
         }
-        let ans = self.run_checked(&db, sql, given);
+        let mut ans = self.run_checked(&db, sql, given);
         self.sql.stream = false;
         self.sql.typed_at = None;
         self.sql.who.clear();
+        // The old leader has received no DDL. Only a no-op is safe on
+        // the new port, after a read barrier and the usual CREATE check.
+        if let Ok(Some(st @ Stmt::CreateDatabase { name, if_not_exists: true, options })) = &parsed {
+            if crate::field(&ans, "old_database_ddl") == Some("true") && !self.call.acting() && self.token_now().is_none()
+                && nadb_sql::catalog::Database::default().changed(options).is_ok()
+            {
+                let cat = match self.legacy_catalog() {
+                    Ok(cat) => cat,
+                    Err((code, why)) => { self.err(code, state_of(code), &why); return false; }
+                };
+                if let Err((code, why)) = self.still(&cat.acl) {
+                    self.err(code, state_of(code), &why);
+                    return false;
+                }
+                if let Err(d) = nadb_sql::access::check(st, &cat, &cat.acl, &self.session(), &self.my_access(&cat.acl)) {
+                    self.err(d.code, state_of(d.code), &d.text);
+                    return false;
+                }
+                if cat.databases.contains_key(name) {
+                    ans = existing_database(name);
+                }
+            }
+        }
         if ans.starts_with("{\"ok\":false") && crate::field(&ans, "error") == Some(crate::server::MOVED) {
             // (Nothing ran, nothing is answered yet: `typed_again`.)
             self.moved = crate::field(&ans, "index").and_then(|i| i.parse().ok());
@@ -4120,6 +4193,13 @@ impl Conn {
             let shown = parsed.as_ref().ok().and_then(Option::as_ref).and_then(|st| crate::plan_format::present(st, format, &ans));
             self.answer(shown.as_deref().unwrap_or(&ans), binary, more, delete)
         };
+        if done && matches!(&parsed, Ok(Some(Stmt::DropDatabase { name, .. })) if name == self.aside.as_ref().map_or(&self.db, |a| &a.db)) {
+            self.use_db(String::new());
+            self.database_collation = None;
+        }
+        if done && matches!(&parsed, Ok(Some(Stmt::AlterDatabase { name, .. })) if name.as_ref().unwrap_or(&self.db) == self.aside.as_ref().map_or(&self.db, |a| &a.db)) {
+            self.database_collation = parse_json(&ans).and_then(|j| j.get("database_collation")?.str().map(String::from));
+        }
         if done && self.sql.tx.is_none() {
             (self.set.next, self.set.next_isolation) = (None, None); // it was a transaction of its own
         }

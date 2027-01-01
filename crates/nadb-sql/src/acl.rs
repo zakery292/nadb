@@ -114,6 +114,9 @@ pub struct Acl {
     pub mappings: Vec<Arc<Mapping>>,
     /// The ids of the tables this was read from.
     ids: Vec<u32>,
+    // Stores from before explicit databases kept the names of some
+    // otherwise empty databases only in their grants.
+    pub(crate) legacy_names: Option<BTreeSet<String>>,
     made: Mutex<HashMap<(Who, Option<String>), Arc<Access>>>,
 }
 
@@ -334,8 +337,28 @@ impl Acl {
             }
         })?;
         acl.web = web;
+        if rd.get(&mark_key()).as_deref() == Some(&[1]) {
+            let names = acl.accounts.values().flat_map(|a| {
+                a.grants.iter().map(|g| &g.0).chain(a.columns.iter().map(|c| &c.db))
+            }).filter(|n| !n.is_empty() && *n != "*" && !n.contains('.') && !crate::ddl::system_db(n)
+                && !cat.databases.contains_key(*n)).cloned().collect();
+            acl.legacy_names = Some(names);
+        }
         acl.ids = TABLES.iter().filter_map(|t| cat.get(&format!("{}.{}", SYSTEM_DB, t)).map(|d| d.id)).collect();
         Ok(acl)
+    }
+
+    /// The first change to accounts or DROP after upgrade fixes those
+    /// names in the same batch. From mark 2 onward grants can neither
+    /// create a database nor bring one back after DROP.
+    pub(crate) fn keep_legacy_names(&self, batch: &mut crate::exec::Batch) {
+        if let Some(names) = &self.legacy_names {
+            for db in names {
+                batch.changes.entry(crate::catalog::database_key(db))
+                    .or_insert_with(|| Some(crate::catalog::Database::default().encode()));
+            }
+            batch.put(mark_key(), vec![2]);
+        }
     }
 
     /// The ids of the tables it was read from.
@@ -569,6 +592,7 @@ impl Access {
     pub fn catalog(&self, cat: &Catalog) -> Catalog {
         let sees = |full: &String| full.split_once('.').is_some_and(|(d, t)| self.sees(d, t));
         Catalog {
+            databases: Arc::new(cat.databases.iter().filter(|(d, _)| self.sees_db(d)).map(|(d, n)| (d.clone(), n.clone())).collect()),
             temporary: cat.temporary.clone(),
             tables: Arc::new(cat.tables.iter().filter(|(n, _)| sees(n)).map(|(n, t)| (n.clone(), t.clone())).collect()),
             create_sql: Arc::new(cat.create_sql.iter().filter(|(n, _)| sees(n)).map(|(n, t)| (n.clone(), t.clone())).collect()),
@@ -637,7 +661,8 @@ pub fn mark(batch: &mut crate::exec::Batch, acl: &Acl) {
         batch.changes.range(start..end).next().is_some()
     });
     if touched {
-        batch.put(mark_key(), vec![1]);
+        acl.keep_legacy_names(batch);
+        batch.put(mark_key(), vec![2]);
     }
 }
 

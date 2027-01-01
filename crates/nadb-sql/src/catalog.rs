@@ -26,6 +26,13 @@ pub fn catalog_table_key(name: &str) -> Vec<u8> {
     k.extend_from_slice(name.as_bytes());
     k
 }
+/// A database's defaults. Older nodes ignore this prefix.
+pub fn database_key(name: &str) -> Vec<u8> {
+    let mut k = prefix(0, 0);
+    k.push(b'D');
+    k.extend_from_slice(name.as_bytes());
+    k
+}
 pub fn catalog_next_id_key() -> Vec<u8> {
     let mut k = prefix(0, 0);
     k.push(b'N');
@@ -743,8 +750,52 @@ pub fn count_range(t: &TableDef, allows: impl Fn(Option<usize>) -> bool, force: 
     (from, end)
 }
 
+/// The character set is determined by the collation. The flag is a
+/// default for new tables, never a claim about existing data.
+#[derive(Clone, Debug)]
+pub struct Database {
+    pub collation: String,
+    pub encrypted: bool,
+}
+
+impl Default for Database {
+    fn default() -> Self {
+        Self { collation: default_collation("utf8mb4"), encrypted: false }
+    }
+}
+
+impl Database {
+    pub fn charset(&self) -> &str {
+        self.collation.split('_').next().unwrap()
+    }
+
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        if !self.encrypted && self.collation == "utf8mb4_0900_ai_ci" {
+            return vec![1];
+        }
+        let mut bytes = vec![1, u8::from(self.encrypted)];
+        bytes.extend_from_slice(self.collation.as_bytes());
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        // The original empty-name marker carries the server defaults.
+        if bytes == [1] {
+            return Some(Self::default());
+        }
+        let [1, flag @ 0..=1, text @ ..] = bytes else { return None };
+        let collation = std::str::from_utf8(text).ok()?;
+        if !crate::value::known_collation(collation) {
+            return None;
+        }
+        Some(Self { collation: collation.to_string(), encrypted: *flag == 1 })
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Catalog {
+    /// None means inferred from an object in a store without a database record.
+    pub databases: Arc<BTreeMap<String, Option<Database>>>,
     pub tables: Arc<BTreeMap<String, Arc<TableDef>>>,
     /// The CREATE TABLE each table was made with (SHOW CREATE TABLE).
     pub create_sql: Arc<BTreeMap<String, String>>,
@@ -812,8 +863,82 @@ impl Catalog {
         cat.views = Arc::new(crate::views::load(rd)?);
         cat.triggers = Arc::new(crate::triggers::load(rd)?);
         cat.procedures = Arc::new(crate::procs::load(rd)?);
+        let dbs = Arc::make_mut(&mut cat.databases);
+        let start = database_key("");
+        let mut corrupt = None;
+        rd.visit(&start, &prefix_end(&start), &mut |key, value| {
+            let name = String::from_utf8_lossy(&key[start.len()..]).into_owned();
+            let Some(db) = Database::decode(value) else {
+                corrupt = Some(format!("invalid database defaults for {}", name));
+                return false;
+            };
+            dbs.insert(name, Some(db));
+            true
+        });
+        if let Some(e) = corrupt {
+            return Err(e);
+        }
+        for name in cat.tables.keys().chain(cat.views.keys()).chain(cat.procedures.values().map(|p| &p.name)) {
+            if let Some((db, _)) = name.split_once('.') {
+                dbs.entry(db.to_string()).or_default();
+            }
+        }
         cat.acl = Arc::new(crate::acl::Acl::load(rd, &cat)?);
+        if let Some(names) = &cat.acl.legacy_names {
+            Arc::make_mut(&mut cat.databases).extend(names.iter().map(|n| (n.clone(), None)));
+        }
         Ok(cat)
+    }
+
+    pub fn database_exists(&self, name: &str) -> bool {
+        if crate::ddl::system_db(name) || self.databases.contains_key(name) {
+            return true;
+        }
+        // A legacy dotted name can still address the same flat keys.
+        if !name.contains('.') {
+            return false;
+        }
+        let p = format!("{}.", name);
+        self.tables.range(p.clone()..).next().is_some_and(|(n, _)| n.starts_with(&p)) || self.views.range(p.clone()..).next().is_some_and(|(n, _)| n.starts_with(&p))
+    }
+
+    pub(crate) fn visible_databases(&self, access: Option<&crate::acl::Access>) -> Vec<String> {
+        let mut names: Vec<_> = self.databases.keys().map(String::as_str).chain(crate::ddl::SYSTEM_DBS.iter().copied())
+            .filter(|d| *d != crate::acl::SYSTEM_DB && (*d == "performance_schema" || access.is_none_or(|a| a.sees_db(d)))).map(String::from).collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    pub fn database(&self, name: &str) -> Database {
+        if crate::infoschema::is_info_schema(name) {
+            return Database { collation: default_collation("utf8mb3"), encrypted: false };
+        }
+        self.databases.get(name).cloned().flatten().unwrap_or_default()
+    }
+
+    /// Materialize an inferred database in the same batch that removes
+    /// (or renames) a possibly last object. Never overwrite explicit defaults.
+    pub(crate) fn track_databases(&self, batch: &mut crate::exec::Batch, stmt: &Stmt) {
+        if matches!(stmt, Stmt::DropDatabase { .. } | Stmt::Load(_)) {
+            return;
+        }
+        for prefix in [catalog_table_key(""), crate::views::view_key("")] {
+            let mut names = Vec::new();
+            for (k, change) in batch.changes.range(prefix.clone()..prefix_end(&prefix)) {
+                if change.is_none() {
+                    let name = String::from_utf8_lossy(&k[prefix.len()..]);
+                    if let Some((db, _)) = name.split_once('.') {
+                        if !crate::ddl::system_db(db) && matches!(self.databases.get(db), Some(None)) {
+                            names.push(database_key(db));
+                        }
+                    }
+                }
+            }
+            for key in names {
+                batch.put(key, Database::default().encode());
+            }
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<TableDef>> {

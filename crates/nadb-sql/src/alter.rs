@@ -1954,6 +1954,11 @@ pub(crate) fn like_sql(sql: &str, def: &TableDef, short: &str) -> Result<String,
     }
     opts.push_str(&w.options[from..]);
     w.options = opts.trim().to_string();
+    // A source without an explicit character set was created with the
+    // server default. A different database default must not replace it.
+    if ["CHARSET", "DEFAULT CHARSET", "COLLATE", "DEFAULT COLLATE"].iter().all(|k| ct.option(k).is_none()) {
+        w.options.push_str(" DEFAULT CHARSET=utf8mb4");
+    }
     Ok(w.sql())
 }
 

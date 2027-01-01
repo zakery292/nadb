@@ -182,8 +182,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   come only when somebody asks for them, so their setup also blocks tests that follow. Stored procedures were not supported then. SERIALIZABLE
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
-- **A database exists by its tables.** `CREATE DATABASE` is taken and makes nothing, so `SHOW DATABASES` does not list a database without tables, and
-  `USE` or `DROP DATABASE` of one that is not there is no error. For 0.1.6 ([roadmap](ROADMAP.md#next)).
+- [Database defaults](10-mysql-protocol.md#databases) support the character sets and collations nadb can order. An encrypted table is refused. Creating or moving a table into a missing database can create it implicitly. The global SHOW DATABASES grant is unsupported.
+- A new column grant took effect on the open nadb connection. In the MySQL 9.7.4 test with a default role, the account needed to reconnect before it could use the database.
 - **Many clients on few CPUs with a slow disk.** 0.1.3 had three faults that made statements wait for each other, found with 400 users on 2 CPUs,
   where most requests failed in the end. They are [repaired in 0.1.4](#fixed-in-014). What is left: subqueries, `UNION`, views and some others still wait
   for one of 16 places when that many long reads run.
@@ -244,6 +244,22 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Going back to 0.1.4** blocks accounts marked for authenticator codes or denied web access on both HTTP and MySQL. See [going back](13-setup.md#4a-upgrading-nadb-upgrade).
 
 - In the upgrade test on the minimal Ubuntu image, `dpkg --verify nadb` reported a missing `/usr/share/doc/nadb/NOTICE` but exited successfully. The package includes the file.
+
+- Create a database before naming it at login or in `USE`. A missing name
+  now gives 1049, even with global CREATE. An upgraded store recovers
+  databases from tables, views and explicit grants. An empty database with
+  no such record cannot be distinguished from a typo. Connect without a
+  database and run `CREATE DATABASE IF NOT EXISTS` for those names.
+  An old grant may also name a database that was planned or already dropped.
+  Check the names once after upgrading, especially if grants were changed
+  during a downgrade.
+
+- Upgrade every data node before changing databases. A 0.1.4 or 0.1.5
+  Peacekeeper ignores [empty names and database defaults](10-mysql-protocol.md#databases),
+  including ENCRYPTION. Old MySQL ports can accept CREATE DATABASE locally
+  without storing it. Changes made while downgraded can leave old defaults
+  or names that reappear on upgrade.
+
 - **Since 0.1.4 new database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.
   Existing databases work as in 0.1.3 and share table names with the database before the dot, so `` `m.n`.`t` `` and `` `m`.`n.t` `` name the same table.
   During the upgrade, quote both parts separately when writing to these tables, since a new node reads `` `n.t` `` as one table name in the current database.
@@ -279,6 +295,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.5, not released yet
 
+- **Empty databases were missing.** CREATE and ALTER DATABASE now keep names and defaults in the catalog. Login, USE and COM_INIT_DB check the name. DROP DATABASE counts tables and views and clears the current selection. See [databases](10-mysql-protocol.md#databases).
 - **The peer queue reserved space for SQL jobs it never carried.** Smaller slots save about 48 MiB per node on a 64-bit build.
   Peer writers also share the log buffer for small single-entry messages ([doc 02](02-write-path.md)).
 - **MySQL clients could not send a file with [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).** Both client and server must enable it. Start the node with `--local-infile` or use SET GLOBAL until restart. The file goes through one transaction. A failed import now reports the loss of an open transaction and waits for the end of the upload before answering. KILL QUERY cancels the import. Unfinished rows now count towards the memory shared by open transactions.

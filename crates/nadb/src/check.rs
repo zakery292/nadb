@@ -712,12 +712,6 @@ fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'sta
                 _ => Some(("The ENGINE is not kept: this is an ordinary table of nadb.", "")),
             }
         }
-        // (A dump names them on each table too.)
-        "CREATE DATABASE" | "CREATE SCHEMA" if !dump => {
-            let i = at("COLLATE").or(at("SET")).or(at("CHARSET"))?;
-            let v = toks[i + 1..].iter().take(2).map(|t| word(Some(t))).find(|w| !w.is_empty())?;
-            (!matches!(v.as_str(), "UTF8MB4" | "UTF8MB4_0900_AI_CI" | "DEFAULT")).then_some(("The character set and collation of a database are not kept: a table that names none gets utf8mb4_0900_ai_ci.", "Write them on each table (mysqldump does)."))
-        }
         "SHOW" if at("CREATE").is_some() && at("TABLE").is_some() => Some(("SHOW CREATE TABLE gives the text of a CHECK, of a DEFAULT and of a generated column as it was written: MySQL writes it its own way.", "Compare what they mean, not the text.")),
         "SHOW" if at("INDEX").or(at("INDEXES")).or(at("KEYS")).is_some() => Some(("SHOW INDEX gives no Cardinality (NULL): nadb keeps no such numbers.", "COUNT(DISTINCT column) says it.")),
         "SHOW" if at("OPEN").is_some() && at("TABLES").is_some() => Some(("SHOW OPEN TABLES gives no row: nadb has no table cache.", "")),
@@ -920,7 +914,13 @@ impl Check {
     fn open(&self, db: &str) -> Result<Client, String> {
         let mut c = Client::connect(self.node.port, Some(&self.node.password)).map_err(|e| format!("the nadb to check with is gone: {}", e))?;
         c.db = db.to_lowercase();
-        c.ask(3, format!("USE `{}`", db.replace('`', "``")).as_bytes(), WAIT).map_err(|e| e.to_string())?;
+        let name = db.replace('`', "``");
+        for sql in [format!("CREATE DATABASE IF NOT EXISTS `{}`", name), format!("USE `{}`", name)] {
+            match c.ask(3, sql.as_bytes(), WAIT).map_err(|e| e.to_string())? {
+                Answer::Fine => {}
+                Answer::Error(_, why) | Answer::Lost(why) => return Err(why),
+            }
+        }
         if let Some(b) = &self.beside {
             let mut twin = b.at.open()?;
             if let Some(e) = &b.lost {
@@ -930,7 +930,6 @@ impl Check {
                 return Err(not_ours(db));
             }
             b.made.borrow_mut().insert(db.to_string());
-            let name = db.replace('`', "``");
             for sql in [format!("CREATE DATABASE IF NOT EXISTS `{}`", name), format!("USE `{}`", name), "SET time_zone = '+00:00'".into(), "SET innodb_lock_wait_timeout = 10".into(), "SET lock_wait_timeout = 10".into()] {
                 twin.run(3, sql.as_bytes(), WAIT).map_err(|e| format!("the MySQL beside it: {}", e))?;
                 if let Some((code, e)) = twin.reply.error.as_ref().filter(|_| !sql.contains("_timeout")) {

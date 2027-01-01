@@ -93,6 +93,8 @@ pub fn read_load(rest: &str, r: &mut impl Read) -> io::Result<Load> {
     let step = match step {
         "begin" => Step::Begin,
         "begin-fulltext" => Step::BeginFulltext,
+        "begin-databases" => Step::BeginDatabases { fulltext: false },
+        "begin-databases-fulltext" => Step::BeginDatabases { fulltext: true },
         "end" => Step::End,
         "rows" => {
             let mut rows = Vec::new();
@@ -728,7 +730,15 @@ pub fn restore(members: &[Member], path: &str) {
     let mut l = Loader { members, id: info.id.clone(), conn: None, owed: VecDeque::new(), index: 0, progress: Instant::now(), again: false };
     // Refuse before setting the unfinished-restore mark on an old cluster.
     let words = info.content.catalog.iter().any(|(k, v)| nadb_sql::fulltext::needs_feature(k, v));
-    l.send(if words { "begin-fulltext" } else { "begin" }, &[]).and_then(|_| l.finish()).unwrap_or_else(|e| die(&e));
+    let db = nadb_sql::catalog::database_key("");
+    let databases = info.content.catalog.keys().any(|k| k.starts_with(&db));
+    let begin = match (databases, words) {
+        (true, true) => "begin-databases-fulltext",
+        (true, false) => "begin-databases",
+        (false, true) => "begin-fulltext",
+        (false, false) => "begin",
+    };
+    l.send(begin, &[]).and_then(|_| l.finish()).unwrap_or_else(|e| die(&e));
 
     let stopped = |e: String| -> ! {
         if e.contains("no restore of backup") {

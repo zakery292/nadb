@@ -14,6 +14,7 @@ pub fn needs_database(st: &Stmt) -> bool {
     let own = match st {
         Stmt::CreateTable(c) => bare(&c.name) || c.like.as_ref().is_some_and(bare),
         Stmt::AlterTable(a) => bare(&a.name),
+        Stmt::AlterDatabase { name, .. } => name.is_none(),
         Stmt::Insert(i) => bare(&i.table),
         Stmt::DropTable { names, .. } | Stmt::DropView { names, .. } => names.iter().any(bare),
         Stmt::Truncate(n) => bare(n),

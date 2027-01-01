@@ -232,6 +232,8 @@ pub struct Outcome {
     /// What LAST_INSERT_ID(n) said: the session's from now on.
     pub said_id: Option<u64>,
     pub note: Option<String>,
+    /// USE or ALTER DATABASE, read from the same catalog as the operation.
+    pub database_collation: Option<String>,
     /// Rows IGNORE left out for a CHECK: no records in MySQL's count.
     pub refused: u64,
     /// The connection's temporary tables changed (temporary.rs).
@@ -243,6 +245,8 @@ pub struct Outcome {
 pub struct Session {
     /// Database that unqualified table names belong to.
     pub database: String,
+    /// For a table-free SELECT or SHOW answered on the connection itself.
+    pub database_collation: Option<String>,
     /// The client chose none (`database` is one of the server's then).
     pub no_database: bool,
     /// Only the port formats EXPLAIN. Other nodes get explicit values.
@@ -532,7 +536,11 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
         batch.changes.extend(b.changes);
         return Ok((batch, out));
     }
-    execute_made(stmt, sql, cat, rd, ctx, s)
+    let (mut batch, out) = execute_made(stmt, sql, cat, rd, ctx, s)?;
+    if stmt.is_ddl() {
+        cat.track_databases(&mut batch, stmt);
+    }
+    Ok((batch, out))
 }
 
 /// The DROP a CREATE stands for too (`Session::anew`), if there is something
@@ -627,7 +635,57 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::Rules(r) => return Ok((crate::rules::run(r, cat, rd), Outcome::default())),
         Stmt::Load(l) => return crate::load::run(l, rd),
         Stmt::RenameTable(pairs) => return crate::ddl::rename(pairs, cat, s),
-        Stmt::DropDatabase { name, .. } => return crate::ddl::drop_database(name, cat, s),
+        Stmt::CreateDatabase { name, if_not_exists, options } => {
+            if name.is_empty() || name.ends_with(' ') {
+                return Err(format!("Incorrect database name '{}'", name));
+            }
+            if name.chars().count() > 64 {
+                return Err(format!("Identifier name '{}' is too long", name));
+            }
+            if name.eq_ignore_ascii_case("information_schema") || name.eq_ignore_ascii_case("performance_schema") {
+                return Err(format!("Access denied for user to database '{}'", name));
+            }
+            if !if_not_exists && name == "mysql" {
+                return Err("Access to system schema 'mysql' is rejected.".into());
+            }
+            let defaults = Database::default().changed(options)?;
+            if name.contains('.') {
+                return Err("database names containing a dot are not supported".into());
+            }
+            if cat.database_exists(name) {
+                let msg = format!("Can't create database '{}'; database exists", name);
+                if !if_not_exists {
+                    return Err(msg);
+                }
+                ctx.more.note(1007, msg);
+            } else {
+                batch.put(database_key(name), defaults.encode());
+            }
+            Outcome { affected: 1, ..Default::default() }
+        }
+        Stmt::AlterDatabase { name, options } => {
+            let name = name.as_deref().unwrap_or(&s.database);
+            if crate::ddl::system_db(name) || name.contains('.') {
+                return Err(format!("Access denied for user to database '{}'", name));
+            }
+            if !cat.database_exists(name) {
+                return Err(format!("Database '{}' doesn't exist", name));
+            }
+            let defaults = cat.database(name).changed(options)?;
+            batch.put(database_key(name), defaults.encode());
+            Outcome { affected: 1, database_collation: Some(defaults.collation), ..Default::default() }
+        }
+        Stmt::DropDatabase { name, if_exists } => {
+            if cat.database_exists(name) {
+                return crate::ddl::drop_database(name, cat, s);
+            }
+            let msg = format!("Can't drop database '{}'; database doesn't exist", name);
+            if !if_exists {
+                return Err(msg);
+            }
+            ctx.more.note(1008, msg);
+            Outcome::default()
+        }
         Stmt::CreateView(v) => return crate::views::create(v, cat, rd, ctx, s),
         Stmt::DropView { names, if_exists } => return crate::views::drop(names, *if_exists, cat, ctx, s),
         Stmt::CreateTrigger(t) => return crate::triggers::create(t, cat, ctx, s),
@@ -648,14 +706,24 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
             }
             let id = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
             let mut stored = crate::alter::unmarked(sql.trim()).into_owned();
-            let normalized_ct = if ct.foreign_keys.is_empty() {
+            // Freeze the inherited default in the ordinary CREATE text.
+            // Old readers and later ALTER DATABASEs see exactly this definition.
+            let db = name.split_once('.').map_or("", |(db, _)| db);
+            let inherited = cat.database(db).table_defaults(ct)?;
+            if let Some(extra) = &inherited {
+                let tokens = crate::lexer::tokenize(&stored).map_err(|e| format!("{:?}", e))?;
+                let end = tokens.iter().rev().find(|t| !matches!(t.tok, crate::lexer::Tok::End | crate::lexer::Tok::Sym(";"))).ok_or("missing table definition")?.end;
+                stored.insert_str(end, extra);
+            }
+            let normalized_ct = if ct.foreign_keys.is_empty() && inherited.is_none() {
                 None
             } else {
-                let db = name.split_once('.').map_or("", |(db, _)| db);
-                stored = crate::ddl::qualify_refs(&stored, db, false)?;
+                if !ct.foreign_keys.is_empty() {
+                    stored = crate::ddl::qualify_refs(&stored, db, false)?;
+                }
                 match crate::parse_script(&stored).map_err(|e| e.to_string())?.remove(0).stmt {
                     Stmt::CreateTable(ct) => Some(ct),
-                    _ => return Err("CREATE TABLE with qualified foreign keys did not read back".into()),
+                    _ => return Err("normalized CREATE TABLE did not read back".into()),
                 }
             };
             let ct = normalized_ct.as_ref().unwrap_or(ct);
@@ -1730,6 +1798,9 @@ fn create_like(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut 
     let def = cat.get(&from).ok_or_else(|| format!("table {} does not exist", from))?;
     let sql = cat.create_sql.get(&from).ok_or_else(|| format!("table {} does not exist", from))?;
     let (db, short) = name.split_once('.').unwrap_or(("", &name));
+    // LIKE takes the source table's character set, but must still
+    // honour the destination database's encryption requirement.
+    cat.database(db).table_defaults(ct)?;
     let text = crate::alter::like_sql(sql, def, short)?;
     let q = |n: &str| format!("`{}`", n.replace('`', "``"));
     let text = text.replacen(&format!("CREATE TABLE {}", q(short)), &format!("CREATE TABLE {}{}.{}", if ct.if_not_exists { "IF NOT EXISTS " } else { "" }, q(db), q(short)), 1);
@@ -1785,7 +1856,8 @@ fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         return Err("A table must have at least 1 column".into());
     }
     let (db, short) = name.split_once('.').unwrap_or(("", &name));
-    let text = format!("CREATE TABLE {}.{} ({}) {}", q(db), q(short), parts.join(", "), ct.options_src).trim().to_string();
+    let inherited = cat.database(db).table_defaults(ct)?.unwrap_or_default();
+    let text = format!("CREATE TABLE {}.{} ({}) {}{}", q(db), q(short), parts.join(", "), ct.options_src, inherited).trim().to_string();
     let plain = match crate::parse_script(&text).map_err(|e| format!("CREATE TABLE ... SELECT: {}", e.msg))?.remove(0).stmt {
         Stmt::CreateTable(c) => ast::CreateTable { temporary: ct.temporary, ..c },
         _ => return Err("CREATE TABLE ... SELECT: not a table".into()),

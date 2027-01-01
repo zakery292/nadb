@@ -480,6 +480,10 @@ pub fn serve(opts: ServeOpts) -> ! {
     // The link each peer's messages come over now (PeerEvent::Link).
     let mut next_link_check = Instant::now();
     let mut links_now: BTreeMap<NodeId, u64> = BTreeMap::new();
+    // Database keys are opaque to older stores. Remember a successful
+    // advertisement while a peer is offline. A replacement connection
+    // must prove itself afresh, even under the same node number.
+    let mut offline_databases = std::collections::BTreeSet::new();
     // The term in which reads without proof were last logged.
     let mut unproven_said = 0;
     // Core inputs held back while a snapshot install has the core paused.
@@ -741,8 +745,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                 if (up && keep.routes[&from].current(link)) || (!up && links_now.get(&from) == Some(&link)) {
                     if up {
                         links_now.insert(from, link);
+                        offline_databases.remove(&from);
                     } else {
                         links_now.remove(&from);
+                        if node.is_leader() && !node.lacking(nadb_core::FEATURE_DATABASES).contains(&from) {
+                            offline_databases.insert(from);
+                        }
                     }
                     outs = node.step(now(), Input::LinkReset { peer: from });
                 }
@@ -1712,6 +1720,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let gen = Some(gen).filter(|_| then.is_none());
                         let may = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             opts.check(&stmt, &cat, &now_cat.acl, gen, &db)?;
+                            if let Stmt::Use(name) = &stmt {
+                                if !now_cat.database_exists(name) {
+                                    return Err(Denied { code: 1049, text: format!("Unknown database '{}'", name) });
+                                }
+                            }
                             let s = opts.session(&db);
                             if opts.console.is_some() {
                                 nadb_sql::query::console::check_views(&stmt, &cat, &s).map_err(|text| Denied { code: 1235, text })?;
@@ -1724,7 +1737,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                         match may.unwrap_or_else(|p| Err(Denied { code: 1105, text: panic_detail(p) })) {
                             Ok(()) if !matches!(stmt, Stmt::Use(_)) => {}
                             may => {
-                                let _ = reply.send(may.map_or_else(|d| denied(&d), |_| outcome_json(&exec::Outcome::default(), None)));
+                                let _ = reply.send(may.map_or_else(|d| denied(&d), |_| {
+                                    let Stmt::Use(name) = &stmt else { unreachable!() };
+                                    let database_collation = Some(now_cat.database(name).collation);
+                                    outcome_json(&exec::Outcome { database_collation, ..Default::default() }, None)
+                                }));
                                 return;
                             }
                         }
@@ -2519,6 +2536,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     // Check at proposal, after the worker has prepared the
                     // actual row values. Replicas never evaluate ordinary DML.
+                    Ok(true) if nadb_sql::ddl::needs_databases(&r.stmt, &r.batch, cat)
+                        && node.lacking(nadb_core::FEATURE_DATABASES).iter().any(|id| !offline_databases.contains(id)) => {
+                        let text = "Cannot change or restore databases until every data node has shown support for database defaults";
+                        answer(&r.reply, denied(&Denied { code: 1235, text: text.into() }), &mut deferred, &mut proving);
+                    }
                     Ok(true) if r.opts.stores_functions && !node.lacking(nadb_core::FEATURE_SQL_FUNCTIONS).is_empty() => {
                         let text = "Cannot store expressions using COMPRESS or VALIDATE_PASSWORD_STRENGTH until every data node is up and supports them";
                         answer(&r.reply, denied(&Denied { code: 1235, text: text.into() }), &mut deferred, &mut proving);
@@ -4607,7 +4629,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"version\":\"{}\",\"kind\":\"{}\",\"role\":\"{}\",\"start\":{},\"term\":{},\"retained_files\":{retained_files},\"retained_bytes\":{retained_bytes},\"answer_bytes\":{answer_bytes},\"select_streams\":{select_streams},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"memory\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{},\"short_rows\":\"{}\",\"steps\":{}}}",
+        "{{\"ok\":true,\"node\":{},\"version\":\"{}\",\"kind\":\"{}\",\"role\":\"{}\",\"start\":{},\"term\":{},\"database_ddl\":true,\"retained_files\":{retained_files},\"retained_bytes\":{retained_bytes},\"answer_bytes\":{answer_bytes},\"select_streams\":{select_streams},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"memory\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{},\"short_rows\":\"{}\",\"steps\":{}}}",
         n.id(),
         // (For the order of an upgrade; 0.1.2 and before do not say it.)
         env!("CARGO_PKG_VERSION"),
@@ -5131,7 +5153,7 @@ pub(crate) fn entry_too_large(bytes: usize) -> String {
 
 fn outcome_json(o: &exec::Outcome, index: Option<u64>) -> String {
     format!(
-        "{{\"ok\":true,\"affected\":{},\"matched\":{},\"last_insert_id\":{},\"insert_id\":{},\"index\":{}{}{}{}}}",
+        "{{\"ok\":true,\"affected\":{},\"matched\":{},\"last_insert_id\":{},\"insert_id\":{},\"index\":{}{}{}{}{}}}",
         o.affected,
         o.matched.max(o.affected),
         o.last_insert_id,
@@ -5139,6 +5161,7 @@ fn outcome_json(o: &exec::Outcome, index: Option<u64>) -> String {
         index.map(|i| i.to_string()).unwrap_or("null".into()),
         o.said_id.map(|n| format!(",\"said_id\":{}", n)).unwrap_or_default(),
         o.note.as_ref().map(|n| format!(",\"note\":\"{}\"", esc(n))).unwrap_or_default(),
+        o.database_collation.as_ref().map(|co| format!(",\"database_collation\":\"{}\"", esc(co))).unwrap_or_default(),
         crate::warnings::json(&o.warned)
     )
 }

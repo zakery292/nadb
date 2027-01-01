@@ -211,11 +211,9 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
     let n = |x: u64| Value::UInt(x);
     let null = Value::Null;
     let mut data: BTreeMap<&str, Vec<Vec<Value>>> = BTreeMap::new();
-    let mut dbs: Vec<String> = cat.tables.keys().filter(|k| sees(k)).filter_map(|k| k.split_once('.').map(|(d, _)| d.to_string())).collect();
-    dbs.sort();
-    dbs.dedup();
-    for d in std::iter::once("information_schema".to_string()).chain(dbs) {
-        data.entry("schemata").or_default().push(vec![s("def"), s(&d), s("utf8mb4"), s("utf8mb4_0900_ai_ci"), null.clone(), s("NO")]);
+    for d in cat.visible_databases(access) {
+        let db = cat.database(&d);
+        data.entry("schemata").or_default().push(vec![s("def"), s(&d), s(db.charset()), s(&db.collation), null.clone(), s(if db.encrypted { "YES" } else { "NO" })]);
     }
     data.entry("engines").or_default().push(vec![s("nadb"), s("DEFAULT"), s("replicated LSM store"), s("YES"), s("NO"), s("NO")]);
     for (full, t) in cat.tables.iter().chain(cat.views.iter().map(|(n, v)| (n, &v.def))) {
@@ -359,7 +357,15 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
         let def = TableDef {
             id,
             name: format!("information_schema.{}", tname),
-            columns: cols.iter().map(|(c, num)| ColDef { name: c.to_string(), kind: if *num { int() } else { text() }, stamp: false, shown: crate::recast::Shown::default(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect(),
+            columns: cols.iter().map(|(c, num)| {
+                let mut kind = if *num { int() } else { text() };
+                if (*tname, *c) == ("schemata", "SCHEMA_NAME") {
+                    if let Kind::Text { mode, .. } = &mut kind {
+                        *mode = TextMode::Exact { pad: true };
+                    }
+                }
+                ColDef { name: c.to_string(), kind, stamp: false, shown: crate::recast::Shown::default(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }
+            }).collect(),
             pk: Vec::new(),
             indexes: Vec::new(),
             foreign_keys: Vec::new(),
