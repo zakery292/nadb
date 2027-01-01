@@ -11,7 +11,8 @@
 //! what was thought, or a quarter of what the written one was thought to if that
 //! is more, and never more than that one. Rows found in memory count as read.
 //! A join in a subquery runs again and again: after each look in vain it goes
-//! twice as many runs without one.
+//! twice as many runs without one. And most joins are short: they are done in
+//! the written order before anything is worked out.
 
 #[cfg(test)]
 use super::join::HELD_ROWS;
@@ -27,6 +28,9 @@ const BY_KEY: f64 = 16.0;
 const HOLD: f64 = 2.0;
 /// Less than this is read as soon as it is thought about.
 const SHORT: f64 = if cfg!(test) { 200.0 } else { 2000.0 };
+
+/// So many rows are read in the written order before another is thought about.
+const AT_ONCE: usize = if cfg!(test) { 50 } else { 200 };
 
 /// What is known of a table.
 struct About {
@@ -192,6 +196,22 @@ pub(super) fn join(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Re
     found
 }
 
+/// The join in the written order, if it reads few rows.
+fn at_once(sources: &Sources, filter: &[Expr], rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(Option<&Row>) -> Result<bool, String>) -> bool {
+    if explain::on() {
+        return false;
+    }
+    let before = ctx.more.warned_yet();
+    let as_it_is: Vec<usize> = (0..sources.len()).collect();
+    let from = From0 { ordered: None, most: AT_ONCE, read: Cell::new(0), long: false };
+    if attempt(&as_it_is, sources, filter, &from, rd, ctx, &mut |r| emit(Some(r))) {
+        return true;
+    }
+    ctx.more.go_back(before);
+    let _ = emit(None);
+    false
+}
+
 fn reordered(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(Option<&Row>) -> Result<bool, String>) -> bool {
     let m = movable(sources);
     if m < 2 || rd.recorded() || rd.takes() || ctx.more.search.is_some() {
@@ -230,6 +250,9 @@ fn reordered(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Reader, 
     let Some(bytes) = sources[..m].iter().map(all).sum::<Option<u64>>() else { return false };
     if (1..m).all(tied) && bytes < (m as u64 * 20 * 2 * LOOK as u64 * 100).min(RESULT_LIMIT.load(Ordering::Acquire) as u64 / 16) {
         return false;
+    }
+    if at_once(sources, filter, rd, ctx, emit) {
+        return true;
     }
     let mut tables = Vec::new();
     for j in 0..m {
