@@ -71,6 +71,9 @@ struct Kept {
     /// The first 1292 or 1411 (a value that is no number or date) since it was
     /// last asked: a strict write fails with it (session::no_zero_divisor).
     truncated: Option<String>,
+    /// Joins for which another order was looked for in vain (query/order.rs):
+    /// how often on end, and how many more runs go without looking.
+    in_vain: HashMap<u64, (u32, u64)>,
 }
 
 impl Kept {
@@ -204,6 +207,27 @@ impl Extra {
     /// What `warned` took, back.
     pub fn put_warned(&self, w: crate::warn::Warned) {
         self.kept().warned = w;
+    }
+    /// Is another order to be looked for, for this join? A subquery runs for
+    /// each row outside: after every look in vain twice as many runs go by.
+    pub(crate) fn look(&self, join: u64) -> bool {
+        match self.kept().in_vain.get_mut(&join) {
+            Some((_, wait)) if *wait > 0 => {
+                *wait -= 1;
+                false
+            }
+            _ => true,
+        }
+    }
+    pub(crate) fn looked(&self, join: u64, found: bool) {
+        let mut k = self.kept();
+        if found {
+            k.in_vain.remove(&join);
+        } else {
+            let (times, wait) = k.in_vain.entry(join).or_default();
+            *wait = (1 << (*times).min(40)) - 1;
+            *times += 1;
+        }
     }
     /// For a statement that begins: nothing remembered yet.
     pub fn begin(&mut self, s: &crate::exec::Session) {

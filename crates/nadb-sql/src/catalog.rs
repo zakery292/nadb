@@ -933,6 +933,18 @@ impl Catalog {
         self.tables.range(p.clone()..).next().is_some_and(|(n, _)| n.starts_with(&p)) || self.views.range(p.clone()..).next().is_some_and(|(n, _)| n.starts_with(&p))
     }
 
+    /// What is said of a table that is not there: where its database is not
+    /// either, that (1049), else 1146. Not while a node keeps no names of
+    /// databases (ddl::databases_kept), nor of the accounts' own, which comes
+    /// with the first account.
+    pub fn missing(&self, full: &str) -> String {
+        let full = full.strip_prefix(crate::temporary::HIDDEN).unwrap_or(full);
+        match full.split_once('.') {
+            Some((db, _)) if !db.is_empty() && db != crate::acl::SYSTEM_DB && crate::ddl::databases_kept() && !self.database_exists(db) => format!("Unknown database '{}'", db),
+            _ => format!("table {} does not exist", full),
+        }
+    }
+
     pub(crate) fn visible_databases(&self, access: Option<&crate::acl::Access>) -> Vec<String> {
         let mut names: Vec<_> = self.databases.keys().map(String::as_str).chain(crate::ddl::SYSTEM_DBS.iter().copied())
             .filter(|d| *d != crate::acl::SYSTEM_DB && (*d == "performance_schema" || access.is_none_or(|a| a.sees_db(d)))).map(String::from).collect();

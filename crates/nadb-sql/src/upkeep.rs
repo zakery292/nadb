@@ -28,7 +28,7 @@ pub fn run(op: Upkeep, tables: &[TableRef], cat: &Catalog, rd: &dyn Reader, ctx:
                     let (code, text) = if cat.views.contains_key(&name) || crate::infoschema::is_info_schema(&db) {
                         (1347, format!("'{}' is not BASE TABLE", name))
                     } else {
-                        (1146, format!("Table '{}' doesn't exist", name))
+                        gone(cat, &name)
                     };
                     ctx.more.warn_at(crate::warn::Level::Error, code, text);
                     Value::Null
@@ -68,8 +68,12 @@ pub fn run(op: Upkeep, tables: &[TableRef], cat: &Catalog, rd: &dyn Reader, ctx:
                 }
                 continue;
             }
-            say("Error", format!("Table '{}' doesn't exist", name));
-            say("status", "Operation failed".into());
+            let (code, text) = gone(cat, &name);
+            say("Error", text);
+            match code {
+                1049 => say("error", "Corrupt".into()),
+                _ => say("status", "Operation failed".into()),
+            }
             continue;
         };
         match op {
@@ -107,6 +111,14 @@ pub fn run(op: Upkeep, tables: &[TableRef], cat: &Catalog, rd: &dyn Reader, ctx:
         return Ok(result);
     }
     Ok(crate::query::simple(&["Table", "Op", "Msg_type", "Msg_text"], rows))
+}
+
+/// The error of a table that is not there, or its database.
+fn gone(cat: &Catalog, name: &str) -> (u16, String) {
+    match cat.missing(name) {
+        e if e.starts_with("Unknown database '") => (1049, e),
+        _ => (1146, format!("Table '{}' doesn't exist", name)),
+    }
 }
 
 /// The restore checksum ignores row order, hidden keys and index entries.

@@ -98,8 +98,16 @@ sees. What still runs on the loop is in the
 Every write goes through one thread, so what is done there without need
 holds up all connections.
 
-- **Which thread?** Whether a statement finds its rows by a few unique keys
-  is asked once, where it starts.
+- **Which thread?** Whether an `UPDATE`, a `DELETE` or a locking read finds
+  its rows by a few unique keys is found out by its connection's thread,
+  before the statement goes to the loop. The answer goes with it, together with
+  the number of the catalog and the session (database, rights, settings) that
+  it was found with. The loop believes it only if both are still the same when
+  the statement starts, also after it waited for a row. Otherwise, and with
+  temporary tables, the loop asks for itself. So it does while it sleeps when
+  the statement comes: with one connection that is the faster way. The answer
+  decides only where a statement runs, never what it does, and it does not
+  leave the node: one that is sent on to another node is asked about there.
 - **Is a table being copied?** The store is read for the state of a copying
   `ALTER` only while there may be one. What a statement or a COMMIT writes is
   held against it again before it is proposed.

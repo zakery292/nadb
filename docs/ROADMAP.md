@@ -22,6 +22,7 @@ cost and waiting time. Check short and long statements together and alone.
 | 3 | Open | Choose how many reads run at once from the CPUs available. Leave time for the main loop and for writes. |
 | 4 | Open | Choose a join plan for `ORDER BY … LIMIT` by the bytes it will read as well as the number of rows. |
 | 5 | Open | Let one atomic change exceed today's 63 MiB entry limit. Preserve confirmation and recovery guarantees. |
+| 6 | In work | [Join orders and subqueries](08-sql-and-restore.md#joins-and-grouping) over tables that do not fit in memory. Open: hold them with less memory, and share such a join across threads. |
 
 These priorities do not set a release date. Changing membership while a
 cluster runs and serving ordinary SQL reads locally on followers remain

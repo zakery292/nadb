@@ -626,7 +626,7 @@ impl CreateTrigger {
         if cat.views.contains_key(&table) {
             return Err(format!("'{}' is not BASE TABLE", table));
         }
-        let t = cat.get(&table).ok_or_else(|| format!("table {} does not exist", table))?;
+        let t = cat.get(&table).ok_or_else(|| cat.missing(&table))?;
         for (new, c) in &self.names {
             if !t.shown().iter().any(|x| x.name.eq_ignore_ascii_case(c)) {
                 return Err(format!("Unknown column '{}' in '{}'", c, if *new { "NEW" } else { "OLD" }));

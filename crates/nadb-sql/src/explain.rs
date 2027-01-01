@@ -425,8 +425,8 @@ pub(super) fn joins(sources: &Sources, filter: &[Expr], steps: &[Step], tried: O
             l.kind = "SIMPLE".into();
         }
         // (0: an UPDATE or DELETE along a key, for good.)
-        if let (0, Some((_, from))) = (j, tried.filter(|(_, f)| f.most > 0)) {
-            l.extra.push(format!("Tried first, up to {} rows", from.most));
+        if let (0, Some((_, from))) = (j, tried.filter(|(_, f)| f.most.get() > 0)) {
+            l.extra.push(format!("Tried first, up to {} rows", from.most.get()));
         }
         one &= unique;
         lines.push(l);
@@ -454,7 +454,7 @@ pub(super) fn written(sources: &Sources, conds: &[Expr], order_by: &[(Expr, bool
     });
     let all: Vec<&Expr> = order_by.iter().map(|(e, _)| e).collect();
     subqueries(&all, sources, ctx)?;
-    let from = ordered.map(|(p, back)| From0 { ordered: Some((p, back, 0)), most: 0, read: std::cell::Cell::new(0) });
+    let from = ordered.map(|(p, back)| From0 { ordered: Some((p, back, 0)), most: std::cell::Cell::new(0), read: std::cell::Cell::new(0), think: None, long: false });
     joins(sources, conds, &steps(sources, conds, ctx), from.as_ref().map(|f| (&[0][..], f)), rd, ctx)
 }
 
@@ -846,7 +846,7 @@ fn insert(i: &Insert, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session
     let (db, short) = full.split_once('.').unwrap_or(("", &full));
     let target = TableRef { db: Some(db.into()), name: short.into(), alias: None, sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() };
     crate::views::refuse_write([&target], "INSERT", cat, s)?;
-    let t = cat.get(&full).ok_or_else(|| format!("table {} does not exist", full))?;
+    let t = cat.get(&full).ok_or_else(|| cat.missing(&full))?;
     if let Some(c) = i.columns.iter().flatten().chain(i.on_duplicate.iter().map(|x| &x.0)).find(|c| t.column(c).is_none()) {
         return Err(format!("unknown column {} in {}", c, t.name));
     }

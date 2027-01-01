@@ -129,6 +129,30 @@ table can go first. With `ORDER BY` and a limit, the executor can try a key
 in order and give up after a bounded number of rows. That is the
 `Tried first` count in `EXPLAIN`.
 
+If the written order would multiply tables, or read a long one again for
+each row, [another order](../crates/nadb-sql/src/query/order.rs) is worked
+out. It uses the sizes the store knows, the keys, and up to 200 rows of
+each table. It is taken if it should read less than half. It is given up
+after four times the rows expected of it, or a quarter of those expected of
+the written order if that is more; rows found in memory count too. Subqueries in `WHERE` are
+asked last. With a `LIMIT` the rows are put back in the written order. This
+is for a `SELECT` whose reads need not be recorded: not in a `SERIALIZABLE`
+transaction, nor in one that has written, and not in `INSERT ... SELECT`.
+Every join starts in the written order, and none of this is worked out before
+it has read 10,000 rows. A join in a subquery runs for each row outside. After each look for another
+order that was in vain, it goes twice as many runs without one.
+
+`(a.x = b.x AND a.y = 1) OR (a.x = b.x AND b.z = 2)` is joined by
+`a.x = b.x`, and each table is narrowed by
+[its own part of the arms](../crates/nadb-sql/src/query/arms.rs). If a row
+could raise a warning there, or there is a `LIKE` in it, the `OR` stays as it is.
+
+A subquery tied to the row outside by `=` is answered
+[from its table read once](../crates/nadb-sql/src/members.rs), or by an index.
+Beside the `=` it may compare columns of the same type with `<>`, `<`, `<=`,
+`>` or `>=`. If the rows do not fit in memory, `EXISTS` holds each key once,
+and groups are made in 4 or 16 parts, each with a read of the table.
+
 Some scans, joins and groups can share work across threads. A grouped
 minimum or maximum can skip to group boundaries on a suitable key.
 Floating-point sums use [an exact accumulator](../crates/nadb-sql/src/fsum.rs)

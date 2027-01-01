@@ -2252,7 +2252,9 @@ impl Conn {
                 return Ok(());
             }
         }
-        Err((1146, "42S02", format!("Table '{}' doesn't exist", gone)))
+        let text = cat.missing(gone);
+        let (code, state) = error_code("statement", &text);
+        Err((code, state, if code == 1146 { format!("Table '{}' doesn't exist", gone) } else { text }))
     }
 
     /// The log entry that last changed a table, by the Peacekeeper.
@@ -3561,7 +3563,7 @@ impl Conn {
     /// After an execution: is it sent again, and do its values leave nothing
     /// behind (`Typed::undo`)?
     fn ran_with(&mut self) -> (bool, Option<bool>) {
-        let (again, unknown) = (self.typed_again(), matches!(self.refused, 1054 | 1146 | 1222 | 1271 | 1356));
+        let (again, unknown) = (self.typed_again(), matches!(self.refused, 1049 | 1054 | 1146 | 1222 | 1271 | 1356));
         (again, (again || unknown || self.refused == 1525).then_some(unknown))
     }
 

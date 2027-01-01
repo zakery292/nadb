@@ -57,7 +57,7 @@ pub(super) fn trial<T>(ctx: &mut Ctx, f: impl FnOnce(&mut Ctx) -> T) -> (T, bool
 
 /// Can no row make it an error? (Nor its constants: what they warn of is an
 /// error of the first row that comes to them.)
-fn quiet(c: &Expr, sources: &Sources, ctx: &mut Ctx) -> bool {
+pub(super) fn quiet(c: &Expr, sources: &Sources, ctx: &mut Ctx) -> bool {
     if settled::whole_numbers(c, sources) {
         if crate::template::checking() {
             assert!(quiet_fully(c, sources, ctx), "settled: {c:?} is not quiet");

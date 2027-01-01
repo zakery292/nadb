@@ -35,6 +35,8 @@ use crate::value::*;
 pub(crate) mod window;
 #[path = "explain.rs"]
 pub mod explain;
+mod arms;
+mod order;
 mod search;
 mod cover;
 #[cfg(test)]
@@ -493,7 +495,7 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
             let full = format!("{}.{}", db, t.name);
             (db, full)
         };
-        let def = cat.get(&full).cloned().ok_or_else(|| format!("table {} does not exist", full))?;
+        let def = cat.get(&full).cloned().ok_or_else(|| cat.missing(&full))?;
         let binding = binding(t).to_ascii_lowercase();
         if out.iter().any(|x| x.binding == binding && x.db.eq_ignore_ascii_case(&db)) {
             return Err(format!("Not unique table/alias: '{}'", shown(self::binding(t))));
@@ -6064,6 +6066,9 @@ struct Grouping<'a> {
     /// The same with any number of tables: table and column.
     by_at: Vec<Option<(usize, usize)>>,
     agg_at: Vec<Option<(usize, usize)>>,
+    /// How many leading columns of each table a group's first row keeps
+    /// (None: all), as far as they are asked for once the groups are made.
+    shows: Option<Vec<usize>>,
 }
 
 impl<'a> Grouping<'a> {
@@ -6094,7 +6099,41 @@ impl<'a> Grouping<'a> {
             _ => false,
         };
         let temporary = !by.is_empty() && !indexed;
-        Grouping { by, modes, aggs, temporary, agg_modes: aggs.iter().map(mode).collect(), agg_scales: aggs.iter().map(scale).collect(), agg_col: alone(&agg_at), by_at, agg_at }
+        Grouping { by, modes, aggs, temporary, agg_modes: aggs.iter().map(mode).collect(), agg_scales: aggs.iter().map(scale).collect(), agg_col: alone(&agg_at), by_at, agg_at, shows: None }
+    }
+
+    /// Of a group's first row only what `read` reads is kept: with many groups
+    /// of wide rows that is most of what they take.
+    fn showing<'e>(mut self, read: impl Iterator<Item = &'e Expr>, sources: &Sources) -> Self {
+        let (mut shows, mut plain) = (vec![0; sources.len()], !crate::zone::named());
+        for e in read {
+            walk(e, &mut |x| match x {
+                Expr::Col(q, n) => if let Some((si, c)) = locate(sources, q.as_deref(), n) {
+                    shows[si] = shows[si].max(c + 1);
+                },
+                Expr::Subquery(_) | Expr::Exists(_) => plain = false,
+                _ => {}
+            });
+        }
+        self.shows = plain.then_some(shows);
+        self
+    }
+
+    fn kept(&self, row: &Row) -> Row<'static> {
+        match &self.shows {
+            None => join::kept(row),
+            Some(w) => row.iter().zip(w).map(|(r, &w)| r.as_ref().filter(|_| w > 0).map(|r| r[..w.min(r.len())].to_vec().into())).collect(),
+        }
+    }
+
+    /// What a new group takes.
+    fn takes(&self, kept: &Row, key: &str, whole: &Row) -> usize {
+        let of = |row: &Row| row.iter().map(|r| r.as_deref().map_or(8, row_bytes)).sum::<usize>() + key.len() + 64;
+        match self.shows {
+            None => of(whole),
+            // (No more than was ever counted for the whole row.)
+            Some(_) => of(whole).min(of(kept) + key.len() + std::mem::size_of::<Group>() + self.aggs.len() * std::mem::size_of::<AggState>()),
+        }
     }
 
     fn states(&self) -> Result<Vec<AggState>, String> {
@@ -6156,13 +6195,14 @@ impl Groups {
                 Some(&i) => {
                     // (Rows of a join may come in another order than their places.)
                     if at < self.list[i].at.0 {
-                        (self.list[i].at, self.list[i].row) = ((at, self.fed), join::kept(row));
+                        (self.list[i].at, self.list[i].row) = ((at, self.fed), how.kept(row));
                     }
                     i
                 }
                 None => {
-                    charge.add(row.iter().map(|r| r.as_deref().map_or(8, row_bytes)).sum::<usize>() + self.key.len() + 64)?;
-                    self.list.push(Group { at: (at, self.fed), row: join::kept(row), states: how.states()? });
+                    let kept = how.kept(row);
+                    charge.add(how.takes(&kept, &self.key, row))?;
+                    self.list.push(Group { at: (at, self.fed), row: kept, states: how.states()? });
                     self.index.insert(self.key.clone(), self.list.len() - 1);
                     if self.list.len() > MAX_RESULT_ROWS {
                         return Err(format!("more than {} groups", MAX_RESULT_ROWS));
@@ -9008,8 +9048,13 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
     expressions.iter().copied().for_each(crate::tz::prepare);
     let calm_write = !expressions.into_iter().any(|e| join::may_fail(e, ctx));
     if sel.lock.is_none() && calm_write {
-        join::tighten(&mut sources, sel.filter.as_ref(), ctx);
+        if let Some(f) = sel.filter.as_ref().and_then(|f| arms::widened(f, &sources, ctx)) {
+            plan.filter = Some(f);
+        }
+        arms::widened_ons(&mut sources, ctx);
+        join::tighten(&mut sources, plan.filter.as_ref(), ctx);
     }
+    let sel = &plan;
     let sources = sources;
     // ORDER BY n / alias / expression, and GROUP BY the same.
     let alias_of = |e: &Expr| -> Option<usize> {
@@ -9167,7 +9212,8 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         sources: &sources,
         filter: &filter,
     };
-    let reorder = !subquery && sel.lock.is_none() && calm_write;
+    let calm_read = sel.lock.is_none() && calm_write;
+    let reorder = !subquery && calm_read;
     if explain::block(sel, &sources, &exprs, &filter, ordered.as_ref().map(|(p, back, _)| (p, *back)), grouped, ctx)? {
         return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge), found: None, flags: Vec::new() });
     }
@@ -9273,6 +9319,10 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                             charge.take(part_charge);
                             out_rows = rows;
                         }
+                        None if calm_read && calm && !(early && want.is_some()) => {
+                            drop(part_charge);
+                            order::join(&sources, &filter, sel.limit.is_some(), true, rd, ctx, &mut |row| emit(row, early, &mut c2))?;
+                        }
                         None => {
                             drop(part_charge);
                             join_rows(&sources, &filter, sel.limit.is_some(), rd, ctx, &mut |row| emit(Some(row), early, &mut c2))?;
@@ -9290,7 +9340,8 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         let having = sel.having.as_ref().map(|h| lift_aggs(h, &mut aggs));
         let order: Vec<(Result<usize, Expr>, bool)> = sel.order_by.iter().map(|(e, d)| (alias_of(e).ok_or_else(|| lift_aggs(e, &mut aggs)), *d)).collect();
         let group_modes: Vec<_> = group_exprs.iter().map(|g| crate::eval::expr_mode(g, ctx)).collect();
-        let how = Grouping::new(&group_exprs, &group_modes, &aggs, &sources, ctx);
+        let read = lifted.iter().chain(&having).chain(order.iter().filter_map(|(o, _)| o.as_ref().err())).chain(&group_exprs);
+        let how = Grouping::new(&group_exprs, &group_modes, &aggs, &sources, ctx).showing(read, &sources);
         let mut groups = Groups::default();
         // Charge speculative plans separately so a fallback can release their memory.
         let part_charge = Charge::default();
@@ -9335,7 +9386,24 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                 None => {
                     part_charge.sub(part_charge.0.load(Ordering::Acquire));
                     let mut c2 = ctx.clone();
-                    join_rows(&sources, &filter, sel.limit.is_some(), rd, ctx, &mut |row| groups.feed(&how, &sources, row, 0, &mut c2, &charge).map(|()| true))?;
+                    // (What depends on which row comes first needs the order.)
+                    let steady = how.splits() && lifted.iter().chain(&having).chain(order.iter().filter_map(|(o, _)| o.as_ref().err())).all(|e| {
+                        let mut ok = true;
+                        walk(e, &mut |x| ok &= !matches!(x, Expr::Col(q, _) if q.as_deref() != Some("\u{1}agg")) || group_exprs.contains(x));
+                        ok || group_exprs.contains(e)
+                    });
+                    if calm_read && group_exprs.iter().chain(&aggs).all(join::pure) {
+                        order::join(&sources, &filter, sel.limit.is_some(), steady, rd, ctx, &mut |row| match row {
+                        Some(row) => groups.feed(&how, &sources, row, 0, &mut c2, &part_charge).map(|()| true),
+                        None => {
+                            groups = Groups::default();
+                            part_charge.sub(part_charge.0.load(Ordering::Acquire));
+                            Ok(true)
+                        }
+                        })?;
+                    } else {
+                        join_rows(&sources, &filter, sel.limit.is_some(), rd, ctx, &mut |row| groups.feed(&how, &sources, row, 0, &mut c2, &charge).map(|()| true))?;
+                    }
                 }
             }
         }
@@ -9566,7 +9634,7 @@ pub(crate) fn number_key(v: &Value) -> String {
 /// One aggregate being computed over a group.
 #[derive(Clone)]
 enum AggState {
-    Count { n: u64, distinct: Option<std::collections::HashSet<String>> },
+    Count { n: u64, distinct: Option<Box<Taken>> },
     /// Whole and decimal numbers in `acc`, floating-point ones in `float`
     /// (exactly: the sum does not depend on the order of the rows).
     /// `kept`: with DISTINCT, each value taken and its key, so another
@@ -9575,20 +9643,35 @@ enum AggState {
     /// divides with 4 more of them, as MySQL, whatever the values have).
     /// `held`: the running sum is rounded to these digits after each row,
     /// as MySQL's in the field of its temporary table (Grouping::new).
-    Sum { acc: Option<Value>, float: Option<crate::fsum::FSum>, n: u64, avg: bool, distinct: Option<std::collections::HashSet<String>>, kept: Vec<(String, Value)>, scale: Option<u8>, held: Option<u8> },
+    Sum { acc: Option<Value>, float: Option<crate::fsum::FSum>, n: u64, avg: bool, distinct: Option<Box<Taken>>, kept: Vec<(String, Value)>, scale: Option<u8>, held: Option<u8> },
     /// `at`: the place of the row it is from (of equals, the first is kept).
     MinMax { best: Option<Value>, at: u64, max: bool, mode: Option<TextMode> },
     /// Parts with their ORDER BY keys; the keys' directions; the separator.
     /// JSON_ARRAYAGG and JSON_OBJECTAGG: (name, value's text).
     Json { parts: Vec<(Option<String>, String)> },
     /// `keys`: with DISTINCT, each part's key (for merging).
-    Concat { overflow: bool, parts: Vec<(Vec<Value>, Value)>, distinct: Option<std::collections::HashSet<String>>, keys: Vec<String>, desc: Vec<bool>, sep: String, modes: Vec<Option<TextMode>> },
+    Concat(Box<Concat>),
     /// STD/STDDEV/VARIANCE and their _POP/_SAMP forms (Welford: count,
     /// mean, sum of squared differences; parts merge with Chan's formula).
     Var { n: u64, mean: f64, m2: f64, sample: bool, root: bool },
     /// BIT_AND, BIT_OR and BIT_XOR; `bytes`: of binary strings, how long
     /// the answer is without a value, and what they make so far.
     Bits { op: &'static str, n: u64, bytes: Option<(usize, Option<Vec<u8>>)> },
+}
+
+/// The keys of the values that a DISTINCT has met.
+type Taken = std::collections::HashSet<String>;
+
+/// Of a GROUP_CONCAT (on the heap: a group of many holds no room for it).
+#[derive(Clone)]
+struct Concat {
+    overflow: bool,
+    parts: Vec<(Vec<Value>, Value)>,
+    distinct: Option<Box<Taken>>,
+    keys: Vec<String>,
+    desc: Vec<bool>,
+    sep: String,
+    modes: Vec<Option<TextMode>>,
 }
 
 /// GROUP_CONCAT's arguments: the values, the ORDER BY keys (with DESC),
@@ -9663,7 +9746,7 @@ impl AggState {
     fn new(e: &Expr, mode: Option<TextMode>) -> Result<AggState, String> {
         let Expr::Func(name, args) = e else { return Err("not an aggregate".into()) };
         let distinct = matches!(args.first(), Some(Expr::Keyword(k, _)) if k == "DISTINCT");
-        let set = || distinct.then(std::collections::HashSet::new);
+        let set = || distinct.then(Box::<Taken>::default);
         Ok(match name.as_str() {
             "count" => AggState::Count { n: 0, distinct: set() },
             "sum" => AggState::Sum { acc: None, float: None, n: 0, avg: false, distinct: set(), kept: Vec::new(), scale: None, held: None },
@@ -9681,7 +9764,7 @@ impl AggState {
                     return Err(e);
                 }
                 let (_, order, sep) = concat_args(args);
-                AggState::Concat { overflow: false, parts: Vec::new(), modes: Vec::new(), distinct: set(), keys: Vec::new(), desc: order.iter().map(|(_, d)| *d).collect(), sep: sep.unwrap_or_else(|| ",".into()) }
+                AggState::Concat(Box::new(Concat { overflow: false, parts: Vec::new(), modes: Vec::new(), distinct: set(), keys: Vec::new(), desc: order.iter().map(|(_, d)| *d).collect(), sep: sep.unwrap_or_else(|| ",".into()) }))
             }
             "std" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp" => {
                 if distinct {
@@ -9738,7 +9821,7 @@ impl AggState {
         // A DISTINCT key that is kept is charged (review of 2ec0891:
         // COUNT(DISTINCT CONCAT(a.v, b.v)) kept 16 MiB keys uncharged).
         // None: met before; Some(key): first met (no key without DISTINCT).
-        let first_seen = |set: &mut Option<std::collections::HashSet<String>>| -> Result<Option<Option<String>>, String> {
+        let first_seen = |set: &mut Option<Box<Taken>>| -> Result<Option<Option<String>>, String> {
             let Some(s) = set.as_mut() else { return Ok(Some(None)) };
             let k = match (sums, vals.first()) {
                 // (SUM(DISTINCT s) of '2' and '2.0': the same number. 0 and -0 are
@@ -9791,7 +9874,8 @@ impl AggState {
                     self.take(v, at, charge)?;
                 }
             }
-            AggState::Concat { overflow, parts, distinct, keys: part_keys, modes, .. } => {
+            AggState::Concat(c) => {
+                let Concat { overflow, parts, distinct, keys: part_keys, modes, .. } = &mut **c;
                 if *overflow { return Ok(()); }
                 if modes.is_empty() {
                     *modes = order.iter().map(|(k, _)| crate::eval::expr_mode(k, ctx)).collect();
@@ -9857,7 +9941,7 @@ impl AggState {
                     _ => *n ^ v,
                 };
             }
-            AggState::Concat { .. } | AggState::Json { .. } => {}
+            AggState::Concat(_) | AggState::Json { .. } => {}
         }
         Ok(())
     }
@@ -9866,7 +9950,7 @@ impl AggState {
     fn merge(&mut self, other: AggState, charge: &Charge) -> Result<(), String> {
         match (self, other) {
             (AggState::Count { n, distinct: Some(mine) }, AggState::Count { distinct: Some(theirs), .. }) => {
-                mine.extend(theirs);
+                mine.extend(*theirs);
                 *n = mine.len() as u64;
             }
             (AggState::Count { n, .. }, AggState::Count { n: m, .. }) => *n += m,
@@ -9908,7 +9992,9 @@ impl AggState {
                     }
                 }
             }
-            (AggState::Concat { overflow, parts, distinct, keys, modes, .. }, AggState::Concat { overflow: other, parts: more, keys: more_keys, modes: by, .. }) => {
+            (AggState::Concat(c), AggState::Concat(o)) => {
+                let Concat { overflow, parts, distinct, keys, modes, .. } = &mut **c;
+                let Concat { overflow: other, parts: more, keys: more_keys, modes: by, .. } = *o;
                 *overflow |= other;
                 if *overflow { return Ok(()); }
                 if modes.is_empty() {
@@ -9997,8 +10083,9 @@ impl AggState {
             AggState::Json { parts } => jsonfn::gathered(parts, ctx),
             AggState::Bits { op, bytes: Some((w, b)), .. } => Value::Bytes(b.unwrap_or_else(|| vec![if op == "&" { 255 } else { 0 }; w])),
             AggState::Bits { n, .. } => Value::UInt(n),
-            AggState::Concat { overflow: true, .. } => crate::packet::overflow(ctx, "group_concat"),
-            AggState::Concat { mut parts, desc, sep, modes, .. } => {
+            AggState::Concat(c) if c.overflow => crate::packet::overflow(ctx, "group_concat"),
+            AggState::Concat(c) => {
+                let Concat { mut parts, desc, sep, modes, .. } = *c;
                 if parts.is_empty() {
                     Value::Null
                 } else {
@@ -10481,8 +10568,10 @@ impl Rewrites<'_> {
                 crate::fk::parent_changes(cat, t, &old, Some(&vals), rd, &mut Batch::default(), ctx, 0).err().unwrap_or(e)
             })?;
             if let Some(vals) = written.as_ref().filter(|_| checked) {
-                crate::fk::check_child(cat, t, vals, Some(&old), rd, batch)?;
+                // (Of the two errors MySQL tells that of the children first.)
+                let parent = crate::fk::check_child(cat, t, vals, Some(&old), rd, batch);
                 crate::fk::parent_changes(cat, t, &old, Some(vals), rd, batch, ctx, 0)?;
+                parent?;
             }
             Ok(written)
         })?;
@@ -10616,6 +10705,7 @@ fn open_join(table: &TableRef, joins: &[Join], filter: &Option<Expr>, cat: &Cata
     for x in sources.iter().flat_map(|x| x.on.iter().chain(x.groups.iter().filter_map(|g| g.on.as_ref()))) {
         check_names(x, &sources, "on clause")?;
     }
+    arms::widened_ons(&mut sources, ctx);
     let mut conds = Vec::new();
     if let Some(f) = filter {
         let f = about::answered(&with_session(f, s), &sources, cat, ctx, s)?;
@@ -10623,7 +10713,7 @@ fn open_join(table: &TableRef, joins: &[Join], filter: &Option<Expr>, cat: &Cata
         let f = strict::temporal_texts(moments::condition(&f, &sources, cat, s), &sources, ctx);
         let f = typed_for(&f, &sources, true, DateUse::WriteFilter)?;
         check_names(&f, &sources, "where clause")?;
-        conjuncts(&f, &mut conds);
+        conjuncts(arms::widened(&f, &sources, ctx).as_ref().unwrap_or(&f), &mut conds);
     }
     nullor::heed(&sources, &conds, ctx);
     Ok((sources, conds))
@@ -11095,7 +11185,14 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
     let table_of = |t: &TableRef| -> Result<Arc<TableDef>, String> {
         let db = t.db.clone().unwrap_or_else(|| s.database.clone());
         let full = format!("{}.{}", db, t.name);
-        cat.get(&full).cloned().or_else(|| cat.views.get(&full).map(|v| v.def.clone())).ok_or_else(|| if crate::infoschema::is_info_schema(&db) { "SHOW and DESCRIBE of a table of information_schema are not supported yet".into() } else { format!("table {} does not exist", full) })
+        cat.get(&full).cloned().or_else(|| cat.views.get(&full).map(|v| v.def.clone())).ok_or_else(|| if crate::infoschema::is_info_schema(&db) {
+            "SHOW and DESCRIBE of a table of information_schema are not supported yet".into()
+        } else if s.access.as_ref().is_some_and(|a| !a.sees_db(&db)) {
+            // (Whether the database is there is not for this account.)
+            format!("table {} does not exist", full)
+        } else {
+            cat.missing(&full)
+        })
     };
     Ok(match sh {
         Show::CreateDatabase { name, if_not_exists } => {
@@ -14472,9 +14569,12 @@ mod tests {
         let o = run(&db, "DELETE FROM node WHERE id = 1").unwrap();
         assert_eq!(o.affected, 1);
         assert_eq!(q(&db, "SELECT id FROM node"), vec![vec!["5"]]);
-        // A REPLACE that deletes a parent applies its ON DELETE.
+        // A REPLACE that deletes a parent applies its ON DELETE, key by key:
+        // where the new row holds the same value nothing is lost (MySQL 9).
         run(&db, "INSERT INTO team VALUES (7, 5, 20)").unwrap();
         run(&db, "REPLACE INTO org VALUES (5, 21)").unwrap();
+        assert_eq!(q(&db, "SELECT org_id, org_code FROM team WHERE id = 7"), vec![vec!["5", "NULL"]]);
+        run(&db, "REPLACE INTO org VALUES (6, 21)").unwrap();
         assert_eq!(q(&db, "SELECT id FROM team ORDER BY id"), vec![vec!["3"]], "teams of the replaced org cascaded");
         // Checks off: anything goes, as MySQL with FOREIGN_KEY_CHECKS=0.
         // Review (4a5d546): a missing parent table refused at CREATE, and on

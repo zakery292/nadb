@@ -619,7 +619,7 @@ pub fn change(sql: &mut crate::SqlConn, conn: u32, db: &str, st: &UserStmt, who:
                     Some(J::Arr(rows)) => Some(rows.iter().filter_map(|r| if let J::Arr(c) = r { c.first()?.str().map(String::from) } else { None }).collect()),
                     _ => Some(Vec::new()),
                 },
-                Err((_, d)) if d.contains("does not exist") => None,
+                Err((_, d)) if not_there(&d) => None,
                 Err((_, d)) => return Err((1105, d)),
             }
         }
@@ -708,6 +708,11 @@ fn administered(acl: &Acl) -> u8 {
     }).max().unwrap_or(0)
 }
 
+/// Does this error say that a table is not there, or its database?
+fn not_there(d: &str) -> bool {
+    d.contains("does not exist") || d.starts_with("Unknown database '")
+}
+
 /// A table as it is now; None: there is none of that name.
 fn table_def(sql: &mut crate::SqlConn, db: &str, name: &str) -> Result<Option<Arc<nadb_sql::catalog::TableDef>>, (u16, String)> {
     let q = |s: &str| format!("`{}`", s.replace('`', "``"));
@@ -715,7 +720,7 @@ fn table_def(sql: &mut crate::SqlConn, db: &str, name: &str) -> Result<Option<Ar
     let j = parse_json(&ans).ok_or((1105, "unreadable answer".to_string()))?;
     if j.get("ok") != Some(&J::Bool(true)) {
         let d = j.get("detail").and_then(|d| d.str()).unwrap_or("failed").to_string();
-        return if d.contains("does not exist") { Ok(None) } else { Err((1105, d)) };
+        return if not_there(&d) { Ok(None) } else { Err((1105, d)) };
     }
     let text = match j.get("rows") {
         Some(J::Arr(r)) => match r.first() {

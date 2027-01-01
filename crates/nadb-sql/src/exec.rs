@@ -327,6 +327,66 @@ pub struct Session {
     pub served: crate::session::Served,
 }
 
+impl Session {
+    /// Is all of it the same, so that what was found with the one holds with
+    /// the other? (Every field by name: a new one does not compile until it
+    /// is here too. Rights, claims and TLS are the same only if they are the
+    /// same object.)
+    pub fn same(&self, o: &Session) -> bool {
+        fn one<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+            match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+        }
+        let Session { databases_kept, database, database_collation, no_database, explain_format, last_insert_id, row_count, found_rows, connection_id,
+            user, host, from, caller, untold, calls, no_fk_checks, anew, manual_commit, modes, sql_mode, time_zone, offset, read_only, isolation,
+            temp, access, roles, claims, stamp, concat_max, rare, select_limit, safe_updates, lax, exec_max, warnings, no_notes, errors_kept, tls,
+            served } = self;
+        *databases_kept == o.databases_kept
+            && *database == o.database
+            && *database_collation == o.database_collation
+            && *no_database == o.no_database
+            && *explain_format == o.explain_format
+            && *last_insert_id == o.last_insert_id
+            && *row_count == o.row_count
+            && *found_rows == o.found_rows
+            && *connection_id == o.connection_id
+            && *user == o.user
+            && *host == o.host
+            && *from == o.from
+            && *caller == o.caller
+            && *untold == o.untold
+            && *calls == o.calls
+            && *no_fk_checks == o.no_fk_checks
+            && *anew == o.anew
+            && *manual_commit == o.manual_commit
+            && *modes == o.modes
+            && *sql_mode == o.sql_mode
+            && *time_zone == o.time_zone
+            && *offset == o.offset
+            && *read_only == o.read_only
+            && *isolation == o.isolation
+            && *temp == o.temp
+            && one(access, &o.access)
+            && *roles == o.roles
+            && one(claims, &o.claims)
+            && *stamp == o.stamp
+            && *concat_max == o.concat_max
+            && *rare == o.rare
+            && *select_limit == o.select_limit
+            && *safe_updates == o.safe_updates
+            && *lax == o.lax
+            && *exec_max == o.exec_max
+            && *warnings == o.warnings
+            && *no_notes == o.no_notes
+            && *errors_kept == o.errors_kept
+            && one(tls, &o.tls)
+            && *served == o.served
+    }
+}
+
 pub fn qualify(s: &Session, name: &str) -> String {
     if let Some(name) = name.strip_prefix('\u{2}') {
         return format!("{}.{}", s.database, name);
@@ -895,7 +955,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
     if cat.views.contains_key(&name) {
         return Err(format!("The target table {} of the INSERT is not insertable-into", name.rsplit('.').next().unwrap_or(&name)));
     }
-    let t = cat.get(&name).ok_or_else(|| format!("table {} does not exist", name))?.clone();
+    let t = cat.get(&name).ok_or_else(|| cat.missing(&name))?.clone();
     let targets: Vec<usize> = match &ins.columns {
         Some(cols) => {
             if let Some((_, c)) = cols.iter().enumerate().find(|(i, c)| cols[..*i].iter().any(|x| x.eq_ignore_ascii_case(c))) {
@@ -1196,8 +1256,9 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                     ctx.writes = was;
                     let written = written?;
                     if let Some(written) = written.as_ref().filter(|_| !s.no_fk_checks) {
-                        crate::fk::check_child(cat, &t, written, Some(&old), rd, batch)?;
+                        let parent = crate::fk::check_child(cat, &t, written, Some(&old), rd, batch);
                         crate::fk::parent_changes(cat, &t, &old, Some(written), rd, batch, ctx, 0)?;
+                        parent?;
                     }
                     Ok(written)
                 })?;
@@ -1281,6 +1342,10 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 }
             }
             let same = in_place && (Layered { base: rd, batch }).get(&rk).is_some_and(|b| b == row_encode(&vals));
+            // (All of them first: one that goes by another's cascade would go with
+            // the children of a key that the new row holds. With triggers a
+            // cascade into this table is refused.)
+            let mut olds = Vec::new();
             for g in gone {
                 let going = match &fires {
                     Some(_) => (Layered { base: rd, batch }).get(&g).map(|b| row_decode(&b, t.columns.len())).transpose()?,
@@ -1294,18 +1359,26 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                         met.old_row(&row_decode(&b, t.columns.len())?)?;
                     }
                 }
-                if !s.no_fk_checks {
-                    // A REPLACE deletes: the deleted row's children see a delete.
-                    if let Some(b) = (Layered { base: rd, batch }).get(&g) {
-                        let old = row_decode(&b, t.columns.len())?;
-                        crate::fk::parent_changes(cat, &t, &old, None, rd, batch, ctx, 0)?;
+                // A REPLACE deletes: the deleted row's children see a delete,
+                // unless the new row is their parent as well. (The row first: a
+                // cascade that leads back to it would take those children too.)
+                let old = if s.no_fk_checks { None } else { (Layered { base: rd, batch }).get(&g) };
+                out.affected += ((remove_row(&t, &g, rd, batch)? || going.is_some()) && !same) as u64;
+                if let Some(b) = old {
+                    let old = row_decode(&b, t.columns.len())?;
+                    match &fires {
+                        Some(_) => crate::fk::replaced(cat, &t, &old, &vals, rd, batch, ctx)?,
+                        None => olds.push(old),
                     }
                 }
-                // (Gone by a cascade that its own trigger set off counts too.)
-                out.affected += ((remove_row(&t, &g, rd, batch)? || going.is_some()) && !same) as u64;
                 if let (Some(f), Some(old)) = (&fires, &going) {
                     f.run(Event::Delete, false, &mut Rows { old: Some(old), new: None, set: Vec::new() }, at, rd, batch, ctx)?;
                 }
+            }
+            let taken = crate::fk::among_replaced(cat, &t, &olds, &vals)? as u64;
+            out.affected -= if same { 0 } else { taken };
+            for old in &olds {
+                crate::fk::replaced(cat, &t, old, &vals, rd, batch, ctx)?;
             }
         }
         if !s.no_fk_checks {
@@ -1359,7 +1432,7 @@ fn given_id(v: &Value, s: &Session) -> Option<i128> {
 /// not 2)? Where it updates in place: the primary key is the only unique
 /// key and no foreign key points here.
 fn replaces_in_place(cat: &Catalog, t: &TableDef) -> bool {
-    !t.indexes.iter().any(|ix| ix.unique) && crate::fk::referrers(cat, t).is_empty()
+    !t.indexes.iter().any(|ix| ix.unique) && crate::fk::children(cat, t).is_empty()
 }
 
 /// One INSERT row made ready off the Peacekeeper's loop: values converted,
@@ -1660,7 +1733,7 @@ impl Committing {
 /// when the statement is complete.
 pub fn commit_step(ins: &ast::Insert, c: &mut Committing, cat: &Catalog, rd: &dyn Reader, batch: &mut Batch, budget: std::time::Duration) -> Result<bool, String> {
     let started = std::time::Instant::now();
-    let t = cat.get(&c.p.table).ok_or_else(|| format!("table {} does not exist", c.p.table))?.clone();
+    let t = cat.get(&c.p.table).ok_or_else(|| cat.missing(&c.p.table))?.clone();
     let ai_key = catalog_autoinc_key(t.id);
     if c.counter.is_none() {
         let l = Layered { base: rd, batch };
@@ -1809,8 +1882,8 @@ fn create_like(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut 
     if cat.views.contains_key(&from) {
         return Err(format!("'{}' is not BASE TABLE", from));
     }
-    let def = cat.get(&from).ok_or_else(|| format!("table {} does not exist", from))?;
-    let sql = cat.create_sql.get(&from).ok_or_else(|| format!("table {} does not exist", from))?;
+    let def = cat.get(&from).ok_or_else(|| cat.missing(&from))?;
+    let sql = cat.create_sql.get(&from).ok_or_else(|| cat.missing(&from))?;
     let (db, short) = name.split_once('.').unwrap_or(("", &name));
     // LIKE takes the source table's character set, but must still
     // honour the destination database's encryption requirement.
@@ -4545,5 +4618,62 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(d.q("SELECT id, s+0 FROM f ORDER BY id"), "1|1, 2|0, 3|0, 4|0, 5|2, 6|0");
         d.ok("ALTER TABLE f MODIFY s ENUM('a','b','c') NOT NULL");
         assert_eq!(d.q("SELECT COUNT(*) FROM f WHERE s = ''"), "4");
+    }
+
+    /// A session is the same only if all of it is.
+    #[test]
+    fn a_session_is_the_same_only_with_every_field() {
+        let changes: [fn(&mut Session); 40] = [
+            |s| s.databases_kept = Some(true),
+            |s| s.database = "x".into(),
+            |s| s.database_collation = Some("x".into()),
+            |s| s.no_database = true,
+            |s| s.explain_format = Some("TREE"),
+            |s| s.last_insert_id = 7,
+            |s| s.row_count = 7,
+            |s| s.found_rows = 7,
+            |s| s.connection_id = 7,
+            |s| s.user = "x".into(),
+            |s| s.host = "x".into(),
+            |s| s.from = "x".into(),
+            |s| s.caller = Some("x".into()),
+            |s| s.untold = true,
+            |s| s.calls = true,
+            |s| s.no_fk_checks = true,
+            |s| s.anew = (false, true),
+            |s| s.manual_commit = true,
+            |s| s.modes = 7,
+            |s| s.sql_mode = Some("x".into()),
+            |s| s.time_zone = "x".into(),
+            |s| s.offset = 7,
+            |s| s.read_only = true,
+            |s| s.isolation = crate::session::Isolation::ReadCommitted,
+            |s| s.temp = Some(7),
+            |s| s.access = Some(Default::default()),
+            |s| s.roles = Some("x".into()),
+            |s| {
+                let mapping = policy::Mapping { name: "m".into(), issuer: String::new(), audience: String::new(), algorithm: "HS256".into(), key: String::new(), values: Vec::new(), role: None, role_claim: None, leeway: 0 };
+                s.claims = Some(Arc::new(policy::Claims { values: Default::default(), until: 7, mapping: Arc::new(mapping) }));
+            },
+            |s| s.stamp = 7,
+            |s| s.concat_max = 7,
+            |s| s.rare = crate::rare::Rare { week: 7, ..Default::default() },
+            |s| s.select_limit = Some(7),
+            |s| s.safe_updates = true,
+            |s| s.lax = true,
+            |s| s.exec_max = 7,
+            |s| s.warnings = (0, 7),
+            |s| s.no_notes = true,
+            |s| s.errors_kept = Some(7),
+            |s| s.tls = Some(Default::default()),
+            |s| s.served.applied = Some(7),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let (was, mut now) = (Session::default(), Session::default());
+            change(&mut now);
+            assert!(!was.same(&now) && !now.same(&was), "change {i}");
+            assert!(now.same(&now.clone()), "change {i}");
+        }
+        assert!(Session::default().same(&Session::default()));
     }
 }

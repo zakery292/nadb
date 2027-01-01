@@ -89,11 +89,15 @@
     (vec (for [n (others test pk)] (read-through test (constantly n))))))
 
 (defn each-leads
-  "Kills who leads until every data node has led (the first one has been read)."
+  "Kills who leads until every data node has led (the first one has been read).
+  Which of two others comes to lead is chance: with 8 kills the third of three
+  was missed about once in 60 runs of all tests."
   [test]
   (loop [led #{(:peacekeeper (settle test))}, reads [], tries 0]
-    (if (or (every? led (db/data-nodes test)) (= 8 tries))
-      (if (every? led (db/data-nodes test)) reads (throw (ex-info "not every data node came to lead" {:led led})))
+    (if (or (every? led (db/data-nodes test)) (= 20 tries))
+      (if (every? led (db/data-nodes test))
+        reads
+        (throw (ex-info (str "after " tries " kills these never led: " (str/join ", " (remove led (db/data-nodes test)))) {:led led})))
       (let [pk (:peacekeeper (settle test))
             _  (on test [pk] jdb/kill!)
             r  (try (read-through test identity)

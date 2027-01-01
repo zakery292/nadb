@@ -147,7 +147,8 @@ pub fn sweep(rd: &dyn Reader) -> (Batch, Outcome) {
 /// table's foreign key points at (MySQL's 1701), unless the checks are off.
 pub fn truncate(name: &str, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Result<(Batch, Outcome), String> {
     let full = qualify(s, name);
-    // (A view is no table here: MySQL's 1146 too.)
+    // (A view is no table here: MySQL's 1146 too. So is a table of a
+    // database that is not there, unlike in other statements.)
     let t = cat.get(&full).ok_or_else(|| format!("table {} does not exist", full))?;
     if !s.no_fk_checks {
         if let Some(c) = crate::fk::referrers(cat, t).first() {
@@ -283,7 +284,7 @@ pub fn rename(pairs: &[(String, String)], cat: &Catalog, s: &Session) -> Result<
             return Err(format!("Table '{}' already exists", short_of(&t)));
         }
         let Some((id, sql)) = state.remove(&f) else {
-            return Err(format!("table {} does not exist", f));
+            return Err(cat.missing(&f));
         };
         if system_db(db_of(&t)) {
             return Err(format!("Access denied: tables cannot be moved into database '{}'", db_of(&t)));

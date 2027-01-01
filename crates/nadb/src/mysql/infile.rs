@@ -427,7 +427,10 @@ impl Conn {
             nadb_sql::access::check(&parsed[0].stmt, &cat, &acl, &self.session(), &self.my_access(&acl))
                 .map_err(|e| Error::Sql(e.code, "42000", e.text))?;
         }
-        let t = def.ok_or_else(|| Error::Sql(1146, "42S02", format!("Table '{}' doesn't exist", full)))?;
+        let t = def.ok_or_else(|| match cat.missing(&full) {
+            e if e.starts_with("Unknown database '") => Error::Sql(1049, "42000", e),
+            _ => Error::Sql(1146, "42S02", format!("Table '{}' doesn't exist", full)),
+        })?;
         // A view's columns are those of a table: its defaults count, and its
         // names are in the warnings.
         let base = if self.temps.has(&full) { None } else { cat.views.get(&full).and_then(|_| nadb_sql::views::insert_target(&full, &cat, &self.session())) };
