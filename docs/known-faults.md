@@ -1,13 +1,13 @@
 # Known faults of nadb
 
-Everything we know to be wrong, with what to do about it. The newest release is 0.1.4. What it repairs is under [Fixed in 0.1.4](#fixed-in-014).
+Everything we know to be wrong, with what to do about it. The newest release is 0.1.5. What it repairs is under [Fixed in 0.1.4](#fixed-in-014).
 Each repair has a test. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
 
 - [Open: the cluster](#open-the-cluster)
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
-- [Fixed since 0.1.4, not released yet](#fixed-since-014-not-released-yet)
+- [Fixed in 0.1.5](#fixed-in-015)
 - [Fixed in 0.1.4](#fixed-in-014)
 - [Fixed in 0.1.3](#fixed-in-013)
 - [Fixed in 0.1.2](#fixed-in-012)
@@ -123,9 +123,9 @@ know of no program that sends one, other databases differ more, and to match MyS
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
 - **A database exists by its tables.** `CREATE DATABASE` is taken and makes nothing, so `SHOW DATABASES` does not list a database without tables, and
-  `USE` or `DROP DATABASE` of one that is not there is no error. For 0.1.5 ([roadmap](ROADMAP.md#next)).
+  `USE` or `DROP DATABASE` of one that is not there is no error. For 0.1.6 ([roadmap](ROADMAP.md#next)).
 - **The server names itself `8.0.36-nadb`,** though its answers are measured by MySQL 9.7.4. A program that goes by the version may use another way of
-  asking than it would there. For 0.1.5.
+  asking than it would there. For 0.1.6.
 - **Many clients on few CPUs with a slow disk.** 0.1.3 had three faults that made statements wait for each other, found with 400 users on 2 CPUs,
   where most requests failed in the end. They are [repaired in 0.1.4](#fixed-in-014). What is left: subqueries, `UNION`, views and some others still wait
   for one of 16 places when that many long reads run.
@@ -210,7 +210,9 @@ know of no program that sends one, other databases differ more, and to match MyS
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
 
-## Fixed since 0.1.4, not released yet
+## Fixed in 0.1.5
+
+Version 0.1.4 and older have these faults, unless it says otherwise.
 
 - **A read that wanted a small column of a row with long texts read the texts too.** Table files that are mostly long values have a second, small
   file beside them without these; old files get theirs in the background after the start ([doc 07](07-storage-engine.md)).

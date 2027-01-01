@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "nadb"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "lz4_flex",
  "nadb-core",
@@ -418,11 +418,11 @@ dependencies = [
 
 [[package]]
 name = "nadb-core"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "nadb-power"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nadb-core",
  "nadb-store",
@@ -430,14 +430,14 @@ dependencies = [
 
 [[package]]
 name = "nadb-sim"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nadb-core",
 ]
 
 [[package]]
 name = "nadb-sql"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "itoa",
  "regex",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "nadb-store"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "lz4_flex",
  "nadb-core",
