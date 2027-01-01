@@ -92,7 +92,17 @@ const text = n => Array.from({ length: 13107 }, (_, j) =>
 const insert = 'INSERT INTO ft.b VALUES ' + Array.from({ length: 60 }, (_, i) =>
   `(${i + 1},1,'${text(i + 1)}')`).join(',');
 
+const stateNeverSeen = Symbol('state never seen');
+
 async function run(level, victimRole) {
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    // Only an explicit miss can repeat. Every exception ends the test.
+    if (await runOnce(level, victimRole, attempt) !== stateNeverSeen) return;
+  }
+  assert.fail(`${level} ${victimRole} state never seen in 5 attempts`);
+}
+
+async function runOnce(level, victimRole, attempt) {
   const mixed = victimRole === 'mixed';
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nadb-publication-'));
   const nodes = [];
@@ -119,7 +129,7 @@ async function run(level, victimRole) {
       rival = await mysql.createConnection({ host, user: 'root', port: port + 6 + leader });
     }
     const before = await snapshotAt(victim, applied);
-    let result;
+    let result, missed;
     const write = writer.query(insert).then(([r]) => result = r.affectedRows, e => result = e.code);
     if (!mixed) {
       // There is just one write after the DDL. Flush and publication
@@ -133,10 +143,16 @@ async function run(level, victimRole) {
         const state = [n.commit, n.applied, n.flushed].join('/');
         if (state !== seen.at(-1)) seen.push(state);
         if (n.commit === target && n.applied === applied && n.flushed >= target) break;
+        if (n.leader === leader && n.commit === target && n.applied === target && Date.now() < until) {
+          missed = `entry ${target} on node ${victim}, commit/applied/flushed ${seen.join(' -> ')}`;
+          break;
+        }
         assert(n.applied < target && Date.now() < until,
           `missed the flushed private entry ${target} on node ${victim}, commit/applied/flushed ${seen.join(' -> ')}`);
         await wait(3);
       }
+    }
+    if (!mixed && !missed) {
       const [mid, count] = await Promise.all([snapshot(victim), command(victim, 'COUNT ft.b')]);
       assert.deepEqual(mid, before);
       assert.equal(count.rows, 0);
@@ -161,7 +177,9 @@ async function run(level, victimRole) {
       }
     }
     await write;
-    if (victimRole !== 'leader') assert.equal(result, 60);
+    // A missed attempt did not kill anyone. Require a successful write
+    // and check every copy before discarding the cluster and starting over.
+    if (missed || victimRole !== 'leader') assert.equal(result, 60);
     else assert.notEqual(result, 60);
     const { applied: at } = await ready();
     const checks = await Promise.all(ids.map(i => command(i, 'CHECKSUM ft.b id,c,b')));
@@ -171,6 +189,10 @@ async function run(level, victimRole) {
     assert.deepEqual(copies[0], copies[1]);
     assert.deepEqual(copies[0], copies[2]);
     assert(copies[0].rows >= (mixed ? 60 : 786000));
+    if (missed) {
+      console.warn(`${level} ${victimRole} attempt ${attempt} state never seen, ${missed}`);
+      return stateNeverSeen;
+    }
     console.log(level, victimRole, result, checks[0].sum, copies[0]);
   } catch (e) {
     for (const i of ids) console.error(fs.readFileSync(path.join(dir, i + '.log'), 'utf8').slice(-1200));
