@@ -241,11 +241,17 @@ impl<'a> Parser<'a> {
     /// Operands of AND, OR or XOR.
     fn chain(&mut self, op: &str, words: (&str, &'static str), next: fn(&mut Self) -> R<Expr>) -> R<Expr> {
         let (first, mut h) = self.measured(next)?;
+        let another = |p: &mut Self| p.eat_kw(words.0) || (!words.1.is_empty() && p.eat_sym(words.1));
+        if !another(self) {
+            self.tall(h)?;
+            return Ok(first);
+        }
         let mut parts = vec![first];
-        while self.eat_kw(words.0) || (!words.1.is_empty() && self.eat_sym(words.1)) {
+        loop {
             let (e, eh) = self.measured(next)?;
             parts.push(e);
             h = h.max(eh);
+            if !another(self) { break; }
         }
         self.tall(h + parts.len().next_power_of_two().ilog2() as usize)?;
         Ok(balanced(op, parts))
@@ -314,7 +320,7 @@ impl<'a> Parser<'a> {
     }
     fn eat_kw(&mut self, kw: &str) -> bool {
         if self.is_kw(kw) {
-            self.bump();
+            self.p += 1;
             true
         } else {
             false
@@ -2934,7 +2940,7 @@ impl<'a> Parser<'a> {
             // Each turn wraps `l` once more.
             links += 1;
             self.tall(self.height + usize::from(links > 1))?;
-            if let Tok::Sym(s) = self.peek().clone() {
+            if let Tok::Sym(s) = *self.peek() {
                 if matches!(s, "=" | "<=>" | ">=" | ">" | "<=" | "<" | "<>" | "!=") {
                     self.bump();
                     let op = if s == "!=" { "<>" } else { s };
@@ -3026,8 +3032,8 @@ impl<'a> Parser<'a> {
     fn binary_level(&mut self, ops: &[&'static str], words: &[&str], next: fn(&mut Self) -> R<Expr>) -> R<Expr> {
         let (mut l, mut h) = self.measured(next)?;
         loop {
-            let op = match self.peek().clone() {
-                Tok::Sym(s) if ops.contains(&s) => s.to_string(),
+            let op = match self.peek() {
+                Tok::Sym(s) if ops.contains(s) => s.to_string(),
                 Tok::Word(w) if words.iter().any(|x| w.eq_ignore_ascii_case(x)) => w.to_ascii_lowercase(),
                 _ => {
                     self.tall(h)?;
@@ -3089,15 +3095,16 @@ impl<'a> Parser<'a> {
     /// `||` as CONCAT() (sql_mode PIPES_AS_CONCAT: the port writes it so).
     fn expr_joined(&mut self) -> R<Expr> {
         let (first, mut h) = self.measured(Self::expr_unary)?;
+        if !self.eat_sym("|\u{1}") {
+            self.tall(h)?;
+            return Ok(first);
+        }
         let mut parts = vec![first];
-        while self.eat_sym("|\u{1}") {
+        loop {
             let (e, eh) = self.measured(Self::expr_unary)?;
             parts.push(e);
             h = h.max(eh);
-        }
-        if parts.len() == 1 {
-            self.tall(h)?;
-            return Ok(parts.remove(0));
+            if !self.eat_sym("|\u{1}") { break; }
         }
         self.tall(h + 1)?;
         Ok(Expr::Func("concat".into(), parts))

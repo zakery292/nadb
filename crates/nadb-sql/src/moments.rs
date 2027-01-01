@@ -20,7 +20,18 @@ fn stamp(e: &Expr, sources: &Sources) -> bool {
 
 /// A condition of WHERE or ON.
 pub(super) fn condition(e: &Expr, sources: &Sources, cat: &Catalog, s: &Session) -> Expr {
-    subkinds::marked(&if named() { top(e, sources, cat, s) } else { e.clone() }, sources, cat, s)
+    condition_ref(e, sources, cat, s).into_owned()
+}
+
+pub(super) fn condition_ref<'a>(e: &'a Expr, sources: &Sources, cat: &Catalog, s: &Session) -> std::borrow::Cow<'a, Expr> {
+    use std::borrow::Cow;
+    if named() {
+        Cow::Owned(subkinds::marked(&top(e, sources, cat, s), sources, cat, s))
+    } else if has_subquery(e) {
+        Cow::Owned(subkinds::marked(e, sources, cat, s))
+    } else {
+        Cow::Borrowed(e)
+    }
 }
 
 fn top(e: &Expr, sources: &Sources, cat: &Catalog, s: &Session) -> Expr {
@@ -36,6 +47,7 @@ fn top(e: &Expr, sources: &Sources, cat: &Catalog, s: &Session) -> Expr {
 
 /// Any expression: only what it looks for in a subquery.
 pub(super) fn value(e: &Expr, sources: &Sources, cat: &Catalog, s: &Session) -> Expr {
+    if !named() || !has_subquery(e) { return subkinds::marked(e, sources, cat, s); }
     subkinds::marked(&zoned(e, sources, cat, s), sources, cat, s)
 }
 

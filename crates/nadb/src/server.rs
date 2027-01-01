@@ -4293,6 +4293,18 @@ impl Reader for ViewReader {
     }
 }
 
+/// The same type name goes to a local MySQL writer and to the wire.
+pub(crate) fn result_type(c: &nadb_sql::query::Column) -> Option<String> {
+    use nadb_sql::value::{Kind, type_name};
+    match (&c.kind, c.sort) {
+        // (PI() is shown with 6 digits.)
+        (Some(Kind::Float { single: false, .. }), nadb_sql::commontype::Sort::Digits(d)) => Some(format!("double({})", d)),
+        (Some(k), _) => Some(type_name(k)),
+        // A computed whole number is BIGINT even with no rows.
+        (None, _) => c.whole.map(|unsigned| type_name(&Kind::Int { bits: 64, unsigned })),
+    }
+}
+
 /// A query result: columns (name, table, type) and rows of JSON values.
 /// `said`: what LAST_INSERT_ID(n) said in it (Extra::last_id).
 pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128, more: &nadb_sql::funcs::Extra) -> String {
@@ -4311,13 +4323,7 @@ pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128, more: &na
                 rs.flags.get(i).map_or(String::new(), |f| format!("\"flags\":{},", f)),
                 // (Of a table's texts, for a variable that is given one.)
                 c.collation().filter(|x| c.table.is_empty() || x != "utf8mb4_0900_ai_ci").map_or(String::new(), |c| format!("\"collation\":\"{}\",", c)),
-                match (&c.kind, c.sort) {
-                    // (PI() is shown with 6 digits.)
-                    (Some(Kind::Float { single: false, .. }), nadb_sql::commontype::Sort::Digits(d)) => format!("\"double({})\"", d),
-                    // (A computed whole number is BIGINT with no rows too:
-                    // SELECT 1 EXCEPT SELECT 1 was VAR_STRING.)
-                    (k, _) => k.clone().or_else(|| c.whole.map(|unsigned| Kind::Int { bits: 64, unsigned })).map(|k| format!("\"{}\"", esc(&nadb_sql::value::type_name(&k)))).unwrap_or("null".into()),
-                }
+                result_type(c).map(|t| format!("\"{}\"", esc(&t))).unwrap_or("null".into()),
             )
         })
         .collect();

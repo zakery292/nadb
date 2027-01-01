@@ -482,19 +482,22 @@ fn column_def(out: &mut Vec<u8>, db: &str, table: &str, name: &str, t: &ColType)
 
 /// A DOUBLE with as many digits after the point as its type says; a BIT as
 /// its bytes, not its number (mysqldump read "21" as two of them).
-fn fixed(b: Vec<u8>, t: &ColType) -> Vec<u8> {
+fn fixed<'a>(b: &'a [u8], t: &ColType) -> std::borrow::Cow<'a, [u8]> {
+    use std::borrow::Cow;
     if t.code == 16 {
-        let n: u64 = std::str::from_utf8(&b).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        return n.to_be_bytes()[8 - (t.len as usize).div_ceil(8).clamp(1, 8)..].to_vec();
+        let n: u64 = std::str::from_utf8(b).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        return Cow::Owned(n.to_be_bytes()[8 - (t.len as usize).div_ceil(8).clamp(1, 8)..].to_vec());
     }
     // (A YEAR is four digits: 0 is 0000.)
     if t.code == 13 && b.len() < 4 {
-        return format!("{:0>4}", String::from_utf8_lossy(&b)).into_bytes();
+        return Cow::Owned(format!("{:0>4}", String::from_utf8_lossy(b)).into_bytes());
     }
-    match std::str::from_utf8(&b).ok().filter(|_| t.code == 5 && t.decimals < 31).and_then(|s| s.parse::<f64>().ok()) {
-        Some(f) => format!("{:.*}", t.decimals as usize, f).into_bytes(),
-        None => b,
+    if t.code == 5 && t.decimals < 31 {
+        if let Some(f) = std::str::from_utf8(b).ok().and_then(|s| s.parse::<f64>().ok()) {
+            return Cow::Owned(format!("{:.*}", t.decimals as usize, f).into_bytes());
+        }
     }
+    Cow::Borrowed(b)
 }
 
 /// A value's bytes in the text protocol (None = NULL).
@@ -536,11 +539,11 @@ fn date_parts(s: &str) -> Option<(u16, u8, u8, u8, u8, u8, u32)> {
 
 /// A value in the binary protocol for a column of type `t`.
 fn binary_value(out: &mut Vec<u8>, v: &J, t: &ColType) {
-    binary_bytes(out, text_bytes(v).unwrap_or_default(), t)
+    binary_bytes(out, &text_bytes(v).unwrap_or_default(), t)
 }
 
-fn binary_bytes(out: &mut Vec<u8>, s: Vec<u8>, t: &ColType) {
-    let st = String::from_utf8_lossy(&s);
+fn binary_bytes(out: &mut Vec<u8>, s: &[u8], t: &ColType) {
+    let st = String::from_utf8_lossy(s);
     let int = || -> i128 { st.parse::<i128>().or_else(|_| st.parse::<f64>().map(|f| f as i128)).unwrap_or(0) };
     match t.code {
         1 => out.push(int() as u8),
@@ -4222,9 +4225,9 @@ impl Conn {
                 }
             } else {
                 for (v, t) in r.iter().zip(&types) {
-                    match text_bytes(v).map(|b| fixed(b, t)) {
+                    match text_bytes(v) {
                         None => p.push(0xfb),
-                        Some(b) => lenstr(&mut p, &b),
+                        Some(b) => lenstr(&mut p, &fixed(&b, t)),
                     }
                 }
             }
@@ -4248,6 +4251,17 @@ impl nadb_sql::catalog::Reader for Empty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_cells_borrow_the_frame_and_special_formats_keep_their_bytes() {
+        use std::borrow::Cow;
+        let format = |kind| col_type(Some(kind), &[]);
+        let blob = [0, 255, 42];
+        assert!(matches!(fixed(&blob, &format("blob")), Cow::Borrowed(b) if std::ptr::eq(b, &blob[..])));
+        assert_eq!(&*fixed(b"0", &format("year")), b"0000");
+        assert_eq!(&*fixed(b"21", &format("bit(8)")), &[21]);
+        assert_eq!(&*fixed(b"1.5", &format("double(3)")), b"1.500");
+    }
 
     #[test]
     fn what_only_ends_a_transaction() {

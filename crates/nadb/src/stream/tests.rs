@@ -103,11 +103,13 @@ fn local_page_waits_for_completion_and_still_needs_a_live_proof() {
         assert!(answers.try_recv().is_err());
         out.finish(Ok(meta.clone()), &Default::default());
         let input = answers.recv().unwrap().stream.take().unwrap();
-        let frames = input.complete().unwrap();
-        assert_eq!(frames.len(), if rows > 0 { 3 } else { 2 });
-        if rows > 0 {
-            assert_eq!(frames[1].bytes.len(), rows * 388);
-            assert!(frames[1].bytes.capacity() < BATCH);
+        let result = input.complete().unwrap();
+        assert_eq!(result.fields, meta);
+        assert_eq!(result.count, rows as u64);
+        assert_eq!(result.rows.is_some(), rows > 0);
+        if let Some(f) = &result.rows {
+            assert_eq!(f.bytes.len(), rows * 388);
+            assert!(f.bytes.capacity() < BATCH);
         }
         assert_eq!(input.control.release(boot_us()), Ok(()));
         control.gate.heard.store(2, Ordering::Release);
