@@ -93,6 +93,27 @@ duplicates, foreign keys, triggers, counters and what a second session
 sees. What still runs on the loop is in the
 [known faults](known-faults.md#open-the-cluster).
 
+### What the main loop leaves out of a small statement
+
+Every write goes through one thread, so what is done there without need
+holds up all connections.
+
+- **Which thread?** Whether a statement finds its rows by a few unique keys
+  is asked once, where it starts.
+- **Is a table being copied?** The store is read for the state of a copying
+  `ALTER` only while there may be one. What a statement or a COMMIT writes is
+  held against it again before it is proposed.
+- **Who holds these rows?** The locks of a transaction also keep the first 32
+  bytes of their ends in a short list. Where those do not meet there is no
+  clash. Where they do, the ranges themselves are compared.
+- **COMMIT looks at its reads again**, but reads only what may have changed.
+  The record of reads has the version at which the first was made. All that
+  was written later is in the memtable or waits in the overlay, which one
+  search for each key or range tells. After a flush since that first read, or
+  for a long COMMIT on a thread, everything is read again.
+- **A read of a few rows** is made where they lie, without a view: a view
+  takes hold of every table file and lets go of it again.
+
 ### The first SQL statement after an election
 
 After an election the first call to `renew` could load the whole catalog
