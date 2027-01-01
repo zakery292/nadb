@@ -1,6 +1,7 @@
-// node scripts/hand-over-test.js BIN [PORT] [check|command|stop|plain|mixed|mixed-data|three] [ROUNDS|OLD_BIN]
+// node scripts/hand-over-test.js BIN [PORT] [check|command|command-all|stop|plain|mixed|mixed-data|three] [ROUNDS|OLD_BIN]
 // Two data nodes and a witness. 50 MySQL connections stay on the witness,
 // which forwards them. Each does one insert and one read every 125 ms.
+// With 'command-all' they are on all three nodes.
 // 'plain' measures SIGTERM on a binary from before hand-over.
 const { spawn, execFile } = require('child_process');
 const assert = require('node:assert/strict');
@@ -155,7 +156,7 @@ async function check(head) {
 }
 
 async function measure() {
-  const users = await Promise.all(Array.from({length: 50}, () => connect(2)));
+  const users = await Promise.all(Array.from({length: 50}, (_, k) => connect(mode === 'command-all' ? k % 3 : 2)));
   const written = new Set(), errors = new Map();
   let end = false, reads = 0, id = 0, changes = 0;
   const t = now();
@@ -191,7 +192,7 @@ async function measure() {
       await wait(1000);
       const head = await settled(), a = head.node;
       const at = now();
-      if (mode === 'command') {
+      if (mode.startsWith('command')) {
         await command();
       } else {
         nodes[a].kill('SIGTERM');
@@ -226,7 +227,7 @@ async function measure() {
 
 (async () => {
   try {
-    assert(['check', 'mixed', 'mixed-data', 'three', 'command', 'plain', 'stop'].includes(mode));
+    assert(['check', 'mixed', 'mixed-data', 'three', 'command', 'command-all', 'plain', 'stop'].includes(mode));
     if (mode.startsWith('mixed')) assert(old, 'supply an older binary');
     ids.forEach(start);
     let head = await settled();

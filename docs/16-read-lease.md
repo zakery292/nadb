@@ -123,6 +123,10 @@ state. After an attempt that held writes and then failed, the command is
 refused for five seconds. A long statement that changes rows can still use up
 the 500 ms.
 
+A node that forwards a SELECT passes on every row that has come, also once
+it has heard of the next leader: the old one proved each frame as it sent it.
+It gives the read up when nothing more comes.
+
 Before release a timeout lets the node resume work if it still leads.
 It claims to be leading only under a current lease. **After release it
 cannot resume its old term.** If the command could not confirm who won,
