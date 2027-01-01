@@ -68,6 +68,9 @@ pub struct SimConfig {
     /// new base. True: the next start drops the copy, as it did until 29
     /// December 2026; false: it finishes the take-over.
     pub cut: Option<bool>,
+    /// Such a cut may come while another node is down, with lost files too
+    /// (`wipes`): more than Mode::SingleFault allows.
+    pub cut_second: bool,
     /// A planted fault: the disk says that it has flushed, and has not.
     pub plant_no_flush: bool,
     /// How long nodes that crashed ask one that says nothing before they go
@@ -103,6 +106,7 @@ impl SimConfig {
             late: false,
             doubles: false,
             cut: None,
+            cut_second: false,
             plant_no_flush: false,
             ask_silent: None,
             again: false,
@@ -1207,6 +1211,9 @@ impl Sim {
             // A wiped node has no applied state for the end-of-run checks.
             n.applied.clear();
             n.wiped = Some((0, BTreeMap::new()));
+            // (The copy it was taking over was on that disk as well. Kept, it
+            // replaced the newer state the node was rebuilt from.)
+            (n.installing, n.copy) = (false, None);
             self.log(|| format!("WIPE node {}", id));
         }
         self.checker.stats.crashes += 1;
@@ -1369,7 +1376,13 @@ impl Sim {
         n.installing = true;
         n.stalled_until = n.stalled_until.max(self.now + lat + 1);
         let inc = n.inc;
-        if self.cfg.cut.is_some() && self.now < self.heal_at && self.rng.chance(500_000) {
+        let others = self.impaired_count() - 1; // (this one stands still by now)
+        // With lost files a second failure at once can leave nobody who may
+        // vote (docs/02 §5, "When a person gives a node up"): 25 of 300 such
+        // runs ended so, by this cut while another node was down.
+        let one_too_many = !self.cfg.cut_second && self.cfg.wipes && self.cfg.mode == Mode::SingleFault && others > 0;
+        if self.cfg.cut.is_some() && self.now < self.heal_at && self.rng.chance(500_000) && !one_too_many {
+            self.checker.stats.cuts += 1;
             self.log(|| format!("node {node} is cut off in the take-over of a copy"));
             self.crash_with(node, false, false);
         } else {
@@ -1913,6 +1926,7 @@ impl Sim {
     fn check_progress(&mut self) {
         let now = self.now;
         self.checker.stats.stalls += self.could_go_on() as u64;
+        self.checker.stats.sure = self.nodes.iter().filter_map(|n| n.node.as_ref()).filter(|n| !n.is_recovering()).count() as u64;
         // Liveness: once healed, the group must confirm writes again within 3 s
         // (or 60% of a shorter heal phase).
         let window = 3_000_000.min(self.cfg.heal_time * 6 / 10);
