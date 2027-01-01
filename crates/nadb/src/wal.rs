@@ -588,7 +588,9 @@ impl Wal {
             if self.segs.last().unwrap().end >= self.seg_limit {
                 self.roll()?;
             }
-            let mut enc = Enc::new();
+            // The whole size at once: growing a buffer of many MB copies it under a
+            // lock of the allocator, for which the main loop then waits (60 ms seen).
+            let mut enc = Enc(Vec::with_capacity(e.payload.as_ref().map_or(0, |p| p.len()) + 128));
             enc.entry(e).u64(self.flushed).u64(self.cuts).u64(self.terms.last().unwrap().1);
             let body = enc.0;
             if self.terms.last().unwrap().1 != e.term {
