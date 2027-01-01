@@ -28,18 +28,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GROUPS = [
     ("consensus", 14, [("crates/nadb-core/src/node.rs", (r"^    fn majority\b", r"\Z"))]),
     # (The first set fell into the apply loop only; these are where a client is told yes or no.)
-    ("answer", 14, [("crates/nadb/src/server.rs", (r"^ +// Answers held for proof:", r"^            while applied \{")),
-                    ("crates/nadb/src/server.rs", (r"^ +Output::Ack \{ req, index, \.\. \} if", r"^ +Output::Apply \{ entry \} =>")),
+    ("answer", 14, [("crates/nadb/src/server/decisions.rs", (r"^impl Gate\b", r"^pub\(super\) fn next_read\b")),
+                    ("crates/nadb/src/server/decisions.rs", (r"^impl Writes\b", r"^pub\(super\) fn caught_up\b")),
                     ("crates/nadb/src/server.rs", (r"^fn leave\b", r"^struct Proving\b"))]),
     ("wal", 12, [("crates/nadb/src/wal.rs", None)]),
 ]
 # Client answers and read gates for the answer-rule regression exam. Keep the
 # original list command's historical scope unchanged.
 ANSWER_EXAM = [("answer", 12, [
-    ("crates/nadb/src/server.rs", (r"^            Some\(Ev::Client \{", r"^            Some\(Ev::Stopped\b")),
+    ("crates/nadb/src/server.rs", (r"^            Some\(Ev::Client \{ line,", r"^            None => \{\}")),
     ("crates/nadb/src/server.rs", (r"^            // Reads \(SELECT, SHOW\)", r"^            while applied \{")),
     ("crates/nadb/src/server.rs", (r"^                let depends_on =", r"^                // Rows it wants")),
-    ("crates/nadb/src/server.rs", (r"^ +Output::Ack \{ req, index, \.\. \} if", r"^ +Output::Apply \{ entry \} =>")),
+    ("crates/nadb/src/server/decisions.rs", None),
     ("crates/nadb/src/server.rs", (r"^fn leave\b", r"^struct Proving\b")),
 ])]
 KINDS = ["edge", "turn", "logic", "if-true", "if-false", "drop", "by-one", "constant"]
