@@ -245,6 +245,109 @@ and check that the sender reconnects, resends it and all three copies
 of the table agree. The relays use three data nodes on local sockets
 without a cluster key so they can check the actual frames.
 
+### Concurrent 30 MiB inserts
+
+In a two-minute test a small write could wait several seconds with the
+same Peacekeeper throughout. The table counts changes of term and changes
+of the observed leader's node separately. A node can stand down and win
+again, and a term can end without a winner. The gap is the longest time
+without a successful reply to the small writer, including either end of
+the test. The last column is the longest logged turn on any node and
+the **last step** in it. Several steps can share one turn.
+
+| Release build | Writers | Peer links | New terms | Leader changes | Large / small OK | Errors | Gap (s) | Longest turn (ms) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| v0.1.4 | 6 | direct | 0 | 0 | 178 / 28 | 0 | 12.328 | 327 SQL |
+| `1a10b62e` | 6 | direct | 0 | 0 | 205 / 35 | 6 | 9.645 | 115 SQL |
+| v0.1.4 | 12 | direct | 0 | 0 | 269 / 23 | 0 | 7.118 | 282 SQL |
+| `1a10b62e` | 12 | direct | 0 | 0 | 276 / 24 | 0 | 6.894 | 117 SQL |
+| v0.1.4 | 6 | 1 Gbit/s | 37 | 26 | 146 / 33 | 93 | 9.488 | 686 SQL |
+| `1a10b62e` | 6 | 1 Gbit/s | 0 | 0 | 297 / 52 | 0 | 3.936 | 124 SQL |
+| v0.1.4 | 12 | 1 Gbit/s | 23 | 5 | 211 / 16 | 76 | ≥34.135 | 983 SQL |
+| `1a10b62e` | 12 | 1 Gbit/s | 0 | 0 | 251 / 22 | 0 | 7.390 | 194 client command |
+
+The 34.135 s gap ran to the end of the test. Errors include timeouts
+and statements whose outcome the server could no longer confirm. Clients
+used a new key after each attempt. We did not check the rows afterwards.
+These are individual runs on a shared host with variable disk contention.
+
+On direct links the longest INSERT within the slowest turn took 96 and
+131 ms on v0.1.4, 87 and 113 ms on the newer build (six then twelve
+writers). With relays the old build spent 544 of 686 ms reading table
+files in one trial and 923 of 983 ms on CPU in the other. On the newer
+build the 124 ms turn included a 78 ms INSERT. The log attributed none
+of the 194 ms client command to CPU or table reads.
+
+**Two additional trials ended early.** At 1 Gbit/s on `1a10b62e` the
+kernel killed the leader for lack of memory after 67.4 s (6 writers)
+and 94.7 s (12). The systemd journal confirmed both. Neither changed
+term before the kill. The longest turns ended in SQL at 202 and 178 ms.
+The two completed relay runs of this build are repeats with unchanged limits.
+
+In each failure, a follower fell behind the retained log and the leader
+was sending a snapshot. With six writers the follower installed snapshots
+at 42, 73 and 128, each already behind the new log base. The leader was
+sending 220 when it died. In a separate 60 s diagnostic run we slowed
+traffic to one follower to 25 MB/s to provoke catch-up. A snapshot merge
+began with 33 inputs and 660 MiB of values in its heap. Its table iterators
+had read 930 MiB of decoded blocks. A compaction still running had started
+with 21 inputs, 450 MiB of values and 630 MiB of blocks. We measured each
+merge at its start. Blocks may be shared. The leader reached 4,077 MiB
+RSS with the block cache target reduced to zero. `View::recs` opens one
+iterator per level-zero table. `Merge::new` takes a record from each, and
+`TableIter` keeps its block while the record owns a copy of its value.
+This also happens during compaction. Limiting only the snapshot output
+queue would leave those copies in place.
+
+**Heartbeat timing.** With six writers in v0.1.4 the median 30 MiB
+frame took 271 ms through the relay. A successful receipt for the same
+index followed the last bytes by a median 56 ms. The ordinary heartbeats
+queued behind the data. With `1a10b62e` the corresponding medians were
+259 ms and 1 ms. The peer reader checksums the row as it arrives.
+There were 3,284 return heartbeats with six writers and 2,749 with twelve.
+
+In another 120 s run of `1a10b62e` with twelve writers, using one
+30 MiB `REPEAT`, the relay saw no Append reply from either follower
+from 23.882 to 24.374 s. Five return heartbeats per link arrived together
+at 24.262 s. The leader stepped down and won the next term itself.
+Two writes got an uncertain answer. The frames in progress took 783 and
+823 ms. Both transfers were within the two-second deadline. The slowest
+loop turn (326 ms ending in SQL) came four seconds later. We cannot
+separate relay scheduling from socket and node delays in that pause.
+
+**Small writes.** The scheduler counts a one-row INSERT as small
+regardless of size. In the completed twelve-writer relay run on `1a10b62e`, the
+longest gap spanned twelve large entries. Between entries 36 and 37,
+both peers had reported receipt and the next transfer started about
+two seconds later. It happened again between 43 and 44. Heartbeats
+continued while flushes caught up. Default writes need majority receipt,
+but a backlog of unpublished entries or store flushes can hold up new
+SQL. The leader spent 12.9 s of the whole run in checksum turns and
+8.8 s in turns ending in SQL. The longest of those turns took 52 and
+113 ms respectively. The lease can still lapse within one term. The two
+completed relay runs on the newer build counted 22 and 14 such lapses.
+A lapse ends the [named lock generation](#167-named-locks).
+
+To repeat, use Linux with user systemd scopes, cgroup v2, and the
+`mysql2` dependency in `compat`. Build each revision with
+`cargo build --release --locked -p nadb` in a separate target directory.
+From an empty directory per run, invoke
+`node PATH_TO_SCRIPT BINARY WRITERS MODE` with
+[`scripts/large-rows.js`](../scripts/large-rows.js), 6 or 12 writers and
+`direct` or `relay`. Each data node gets two CPUs of quota, 4 GiB of
+memory and no swap. Allow space for three logs and snapshots. The
+cluster uses default durability and a 300 ms election timeout. The
+relay limits each direction of each peer link to 1 Gbit/s. SQL and
+snapshot traffic use the direct client ports. The writer makes the
+value on the server from two 15 MiB strings because a single 30 MiB
+`REPEAT` gives NULL in v0.1.4. The script checks the byte count first.
+
+The script saves node logs, `result.json` and, with relays,
+`frames.json`. Compare term transitions in the logs with the leader
+reported by each node about every 200 ms. Relay timestamps mark when
+it read the first and last bytes, before forwarding. A return heartbeat
+is an empty Append on the opposite socket. Only header fields are kept.
+
 ## 16.9 Assumptions
 
 - **Clock rates.** The two clocks (Peacekeeper and voter) may run at
