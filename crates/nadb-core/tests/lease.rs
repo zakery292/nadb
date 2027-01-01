@@ -207,7 +207,7 @@ fn a_feature_counts_only_when_every_data_node_shows_it() {
     says(&mut n, 2, true, mark(ET));
     assert_eq!(lacks(&n), [1], "the witness's word is not the data node's");
     says(&mut n, 1, true, mark(ET));
-    assert!(lacks(&n).is_empty() && n.lacking(1 << 53) == [1]);
+    assert!(lacks(&n).is_empty() && n.lacking(1 << 56) == [1]);
     let words = nadb_core::FEATURE_FULLTEXT;
     assert!(n.lacking(words).is_empty());
     says(&mut n, 1, true, mark(ET) & !words);

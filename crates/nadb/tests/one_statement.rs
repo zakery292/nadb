@@ -143,7 +143,9 @@ fn a_second_statement_runs_only_for_a_client_that_asked_for_several() {
     for sql in ["SELECT 1;", "SELECT 1; ;", "SELECT 1; -- x", "SELECT 1; # x", "SELECT 1; /* x; y */", "SELECT ';'", "/* a; b */ SELECT 1"] {
         assert_eq!(one.ask(sql), ["1 rows"], "{sql}");
     }
-    assert_eq!(one.ask("CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END"), ["1235"]);
+    assert_eq!(one.ask("CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END"), ["ok"]);
+    // (It reads one answer at a time.)
+    assert_eq!(one.ask("CALL p()"), ["1312"]);
     // The text of an answer has its length before it (Connector/J reads it so).
     assert_eq!(one.ask("INSERT INTO t VALUES (1)"), ["ok"]);
     one.send(0, b"\x03UPDATE t SET a = 2");
@@ -151,6 +153,7 @@ fn a_second_statement_runs_only_for_a_client_that_asked_for_several() {
     // Asked for at login, and later (COM_SET_OPTION), and given back.
     let mut several = Client::login(port, SEVERAL).unwrap();
     assert_eq!(several.ask("SELECT 1; SELECT 2"), ["1 rows", "1 rows"]);
+    assert_eq!(several.ask("CALL d.p(); SELECT 1"), ["1 rows", "1 rows", "ok", "1 rows"]);
     assert_eq!(several.ask("SELECT 1; -- x"), ["1 rows", "ok"]);
     one.send(0, &[0x1b, 0, 0]);
     assert_eq!(one.packet()[0], 0xfe);

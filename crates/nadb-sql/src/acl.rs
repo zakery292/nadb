@@ -39,7 +39,12 @@ pub const BYPASS: &str = "bypass_row_security";
 pub const NEEDS_TOKEN: &str = "require_token";
 
 /// The privileges nadb checks. ALL [PRIVILEGES] = every one but GRANT OPTION.
-pub const PRIVS: &[&str] = &["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "REFERENCES", CREATE_TEMPORARY, "CREATE USER", TRIGGER, "GRANT OPTION"];
+pub const PRIVS: &[&str] = &["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "REFERENCES", CREATE_TEMPORARY, "CREATE USER", TRIGGER, "EXECUTE", "CREATE ROUTINE", "ALTER ROUTINE", "GRANT OPTION"];
+/// Of procedures (docs/20-procedures.md): of a database or of all, never of a
+/// table. They came with 0.1.6, as TRIGGER with 0.1.4; beside all the others
+/// each that is not given is written with NO before it.
+pub const ROUTINE: [&str; 3] = ["EXECUTE", "CREATE ROUTINE", "ALTER ROUTINE"];
+const NO_ROUTINE: [&str; 3] = ["NO EXECUTE", "NO CREATE ROUTINE", "NO ALTER ROUTINE"];
 /// To make, drop and see triggers. It came with 0.1.4: `with_trigger`.
 pub const TRIGGER: &str = "TRIGGER";
 /// Written beside all the others where TRIGGER is not given.
@@ -190,9 +195,10 @@ pub fn read_list(text: &str) -> Option<Vec<Who>> {
 }
 
 /// Does `on` give it (a row's privileges)?
-/// Are these all that can be given on d.t (`*`: any), TRIGGER aside?
+/// Are these all that can be given on d.t (`*`: any), TRIGGER and those of
+/// procedures aside?
 fn all_but_trigger(d: &str, t: &str, p: &[String]) -> bool {
-    PRIVS.iter().filter(|x| !["GRANT OPTION", TRIGGER].contains(x) && (**x != "CREATE USER" || d == "*") && (**x != CREATE_TEMPORARY || t == "*")).all(|x| has(p, x))
+    PRIVS.iter().filter(|x| !["GRANT OPTION", TRIGGER].contains(x) && !ROUTINE.contains(x) && (**x != "CREATE USER" || d == "*") && (**x != CREATE_TEMPORARY || t == "*")).all(|x| has(p, x))
 }
 
 /// Who had ALL at a level before there was TRIGGER has it too, and nobody
@@ -204,12 +210,22 @@ fn with_trigger(d: &str, t: &str, p: &mut Vec<String>) {
     if !not && !has(p, TRIGGER) && all_but_trigger(d, t, p) {
         p.push(TRIGGER.into());
     }
+    let all = t == "*" && all_but_trigger(d, t, p);
+    for (x, no) in ROUTINE.into_iter().zip(NO_ROUTINE) {
+        let not = has(p, no);
+        p.retain(|x| x != no);
+        if all && !not && !has(p, x) {
+            p.push(x.into());
+        }
+    }
 }
 
 /// The privileges of a row of `grants`, as they are written.
 pub fn kept(d: &str, t: &str, privs: &[String]) -> String {
-    let not = !has(privs, TRIGGER) && all_but_trigger(d, t, privs);
-    PRIVS.iter().copied().filter(|p| has(privs, p)).chain(not.then_some(NO_TRIGGER)).collect::<Vec<_>>().join(",")
+    let all = all_but_trigger(d, t, privs);
+    let not = all && !has(privs, TRIGGER);
+    let routine = ROUTINE.into_iter().zip(NO_ROUTINE).filter(|(x, _)| all && t == "*" && !has(privs, x)).map(|(_, no)| no);
+    PRIVS.iter().copied().filter(|p| has(privs, p)).chain(not.then_some(NO_TRIGGER)).chain(routine).collect::<Vec<_>>().join(",")
 }
 
 fn has(on: &[String], privilege: &str) -> bool {
@@ -506,7 +522,7 @@ impl Access {
 
     /// Any right on the whole table.
     pub fn on_table(&self, db: &str, tbl: &str) -> bool {
-        self.all || !self.kept_from(db, Some(tbl)) && self.grants.iter().any(|(d, t, p)| (d == "*" || d == db) && (t == "*" || t == tbl) && p.iter().any(|p| of_data(p) && p != CREATE_TEMPORARY))
+        self.all || !self.kept_from(db, Some(tbl)) && self.grants.iter().any(|(d, t, p)| (d == "*" || d == db) && (t == "*" || t == tbl) && p.iter().any(|p| of_data(p) && p != CREATE_TEMPORARY && !ROUTINE.contains(&p.as_str())))
     }
 
     /// May it know of the table? Any right on it or a column of it.
@@ -559,6 +575,7 @@ impl Access {
             views: Arc::new(cat.views.iter().filter(|(n, _)| sees(n)).map(|(n, t)| (n.clone(), t.clone())).collect()),
             // (What is shown of them is asked there: triggers::seen.)
             triggers: cat.triggers.clone(),
+            procedures: cat.procedures.clone(),
             unfinished: cat.unfinished.clone(),
             acl: cat.acl.clone(),
             rows: cat.rows.clone(),
@@ -583,7 +600,7 @@ impl Access {
         at.sort_by_key(level);
         for (d, t) in at {
             let p = self.grants.iter().find(|g| g.0 == d && g.1 == t).map_or(&none, |g| &g.2);
-            let all = has(p, TRIGGER) && all_but_trigger(d, t, p);
+            let all = has(p, TRIGGER) && all_but_trigger(d, t, p) && (t != "*" || ROUTINE.iter().all(|x| has(p, x)));
             let list: Vec<String> = PRIVS
                 .iter()
                 .filter(|x| **x != "GRANT OPTION")
@@ -697,10 +714,17 @@ mod tests {
         let all = "GRANT ALL PRIVILEGES".to_string();
         let every = format!("{},CREATE USER", ALL);
         for (db, t, p) in [("app", "*", ALL), ("*", "*", &every), ("app", "t", ALL.strip_suffix(",CREATE TEMPORARY TABLES").unwrap())] {
-            assert_eq!(of(db, t, p), (true, all.clone(), format!("{},TRIGGER", p)));
+            // (Those of procedures came after it: they go the same way, but not to a table.)
+            let routine = if t == "*" { ",EXECUTE,CREATE ROUTINE,ALTER ROUTINE" } else { "" };
+            assert_eq!(of(db, t, p), (true, all.clone(), format!("{},TRIGGER{}", p, routine)));
+            if t == "*" {
+                let row = format!("{},TRIGGER,CREATE ROUTINE,NO EXECUTE,NO ALTER ROUTINE", p);
+                let some = of(db, t, &row);
+                assert!(some.1.ends_with("TRIGGER, CREATE ROUTINE") && some.2 == row, "{:?}", some);
+            }
             // Taken away, it stays away: also when that row is read again.
             let less = of(db, t, &format!("{},NO TRIGGER", p));
-            assert!(!less.0 && less.1 != all && !less.1.contains("TRIGGER") && less.2 == format!("{},NO TRIGGER", p), "{:?}", less);
+            assert!(!less.0 && less.1 != all && !less.1.contains("TRIGGER") && less.2 == format!("{}{},NO TRIGGER", p, routine), "{:?}", less);
         }
         // Not all of its level.
         assert_eq!(of("*", "*", ALL), (false, format!("GRANT {}", ALL.replace(',', ", ")), ALL.into()));

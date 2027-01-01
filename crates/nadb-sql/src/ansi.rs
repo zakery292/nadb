@@ -20,6 +20,27 @@ pub(crate) fn sent(after: &str) -> Option<(String, usize)> {
     Some((String::from_utf8(word).ok()?, SENT.len() + hex.len() + 2))
 }
 
+/// A text that `read` has changed, or part of it, as it was sent.
+pub(crate) fn undone(text: &str) -> Cow<'_, str> {
+    if !text.contains(SENT) && !text.contains("|\u{1}") {
+        return Cow::Borrowed(text);
+    }
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(i) = rest.find(SENT) {
+        let Some((word, n)) = sent(&rest[i..]) else { break };
+        out += &rest[..i];
+        // (The name or word before it is what was put there.)
+        let end = match out.strip_suffix('`') {
+            Some(o) => o.rfind('`').unwrap_or(o.len()),
+            None => out.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').len(),
+        };
+        out.truncate(end);
+        out += &word;
+        rest = &rest[i + n..];
+    }
+    Cow::Owned((out + rest).replace("|\u{1}", "||"))
+}
+
 /// What `read` says of a `/*!80000 ...` without its end: a mistake (1064), not
 /// something that is missing here.
 pub const UNCLOSED: &str = "You have an error in your SQL syntax: a comment /*! has no end";

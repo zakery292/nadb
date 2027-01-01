@@ -68,7 +68,7 @@ pub enum Step {
 /// statement, which may run twice.
 const NOT_HERE: [&str; 9] = ["ROW_COUNT", "FOUND_ROWS", "GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS", "IS_FREE_LOCK", "IS_USED_LOCK", "SLEEP", "BENCHMARK"];
 
-fn told<T>(msg: impl Into<String>) -> R<T> {
+pub(super) fn told<T>(msg: impl Into<String>) -> R<T> {
     Err(ParseError { pos: NOWHERE, msg: msg.into() })
 }
 
@@ -80,7 +80,7 @@ fn not_yet<T>(what: &str) -> R<T> {
 /// Nothing may stand behind it but `;`.
 pub fn read(sql: &str, db: &str) -> Result<CreateTrigger, ParseError> {
     let mut p = Parser::new(sql)?.in_db(db);
-    if !p.trigger_next() {
+    if p.trigger_next() != Some(Head::Trigger) {
         return p.err("expected CREATE TRIGGER");
     }
     let t = p.create_trigger()?;
@@ -91,17 +91,25 @@ pub fn read(sql: &str, db: &str) -> Result<CreateTrigger, ParseError> {
     Ok(t)
 }
 
-/// Do these tokens begin a CREATE [DEFINER = account] TRIGGER? By the words
-/// at their places: a view of the same definer may be called or read a
-/// `trigger`. The parser and the splitter (`begins`) both ask this.
-fn head(toks: &[Token]) -> bool {
+/// What is made with a body that holds `;`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Head {
+    Trigger,
+    Procedure,
+}
+
+/// Do these tokens begin a CREATE [DEFINER = account] TRIGGER, or PROCEDURE?
+/// By the words at their places: a view of the same definer may be called or
+/// read a `trigger`. The parser and the splitter (`begins`) both ask this.
+fn head(toks: &[Token]) -> Option<Head> {
     let word = |i: usize, w: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Word(x)) if x.eq_ignore_ascii_case(w));
     let sym = |i: usize, s: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Sym(x)) if *x == s);
+    let what = |i: usize| [("TRIGGER", Head::Trigger), ("PROCEDURE", Head::Procedure)].into_iter().find(|(w, _)| word(i, w)).map(|(_, h)| h);
     if !word(0, "CREATE") {
-        return false;
+        return None;
     }
     if !word(1, "DEFINER") {
-        return word(1, "TRIGGER");
+        return what(1);
     }
     // The account, as `Parser::definer` reads it.
     let mut i = 4;
@@ -116,13 +124,13 @@ fn head(toks: &[Token]) -> bool {
             None => 0,
         };
     }
-    sym(2, "=") && word(i, "TRIGGER")
+    what(i).filter(|_| sym(2, "="))
 }
 /// So many tokens tell.
 const HEAD: usize = 7;
 
-/// Is this statement a CREATE TRIGGER? Reads its first words only.
-pub(crate) fn begins(sql: &str) -> bool {
+/// Is this statement a CREATE TRIGGER or PROCEDURE? Reads its first words only.
+pub fn begins(sql: &str) -> bool {
     // (Most of a long text are none, and end here.)
     if !matches!(sql.trim_ascii_start().as_bytes(), [b'c' | b'C' | b'/' | b'#' | b'-', ..]) {
         return false;
@@ -135,10 +143,10 @@ pub(crate) fn begins(sql: &str) -> bool {
     }
     toks.clear();
     let _ = lex(sql, HEAD, &mut toks);
-    head(&toks)
+    head(&toks).is_some()
 }
 
-/// How far the CREATE TRIGGER goes that begins this text (`begins`), `;`
+/// How far the CREATE TRIGGER or PROCEDURE goes that begins this text (`begins`), `;`
 /// within its body and all. One that cannot be read takes the whole text
 /// along: what follows could be the inside of its body, and must not run as
 /// statements.
@@ -154,7 +162,11 @@ pub(crate) fn length(sql: &str) -> usize {
         }
         let mut p = Parser::of(sql, toks);
         // (The `*/` of a dump's /*!50003 ... */ belongs to it.)
-        if p.create_trigger().is_ok() && matches!(p.peek(), Tok::Sym(";")) {
+        let read = match head(&p.toks) {
+            Some(Head::Procedure) => p.create_procedure().is_ok(),
+            _ => p.create_trigger().is_ok(),
+        };
+        if read && matches!(p.peek(), Tok::Sym(";")) {
             return p.pos();
         }
         if all {
@@ -193,7 +205,7 @@ struct Sets {
 }
 
 impl Parser<'_> {
-    pub(super) fn trigger_next(&self) -> bool {
+    pub(super) fn trigger_next(&self) -> Option<Head> {
         head(&self.toks[self.p..self.toks.len().min(self.p + HEAD)])
     }
 
@@ -259,7 +271,7 @@ impl Parser<'_> {
 
     /// The body from token `first` up to here as the client wrote it, whose
     /// sql_mode may have had it read in another way (ansi.rs).
-    fn as_sent(&self, first: usize) -> String {
+    pub(super) fn as_sent(&self, first: usize) -> String {
         let (mut at, mut end) = (self.toks[first].start, self.toks[self.p - 1].end);
         // A guard can enclose the first or last token, or contain no
         // tokens at all. Keep it whole, excluding a dump's outer wrapper.
@@ -481,8 +493,15 @@ impl Parser<'_> {
                 return told(format!("Duplicate variable: {}", n));
             }
         }
+        let (ty, charset, collate) = self.type_of_variable()?;
+        let default = if self.eat_kw("DEFAULT") { Some(self.value()?) } else { None };
+        Ok(Step::Declare { names, ty, charset, collate, default })
+    }
+
+    /// The type of a variable or parameter, with its character set.
+    pub(super) fn type_of_variable(&mut self) -> R<(Type, Option<String>, Option<String>)> {
         let ty = self.data_type()?;
-        let (mut charset, mut collate, mut default) = (None, None, None);
+        let (mut charset, mut collate) = (None, None);
         loop {
             if self.eat_kw("CHARSET") || (self.is_kw("CHARACTER") && self.is_kw_at(1, "SET")) {
                 if self.eat_kw("CHARACTER") {
@@ -491,14 +510,10 @@ impl Parser<'_> {
                 charset = Some(self.ident()?.to_ascii_lowercase());
             } else if self.eat_kw("COLLATE") {
                 collate = Some(self.ident()?.to_ascii_lowercase());
-            } else if self.eat_kw("DEFAULT") {
-                default = Some(self.value()?);
-                break;
             } else {
-                break;
+                return Ok((ty, charset, collate));
             }
         }
-        Ok(Step::Declare { names, ty, charset, collate, default })
     }
 
     /// SET a = 1, NEW.b = 2: one step for each, in a block if several.
@@ -545,7 +560,7 @@ impl Parser<'_> {
         }
         self.eat_kw("VALUE");
         let state = self.string()?;
-        if state.len() != 5 || !state.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()) || state.starts_with("00") {
+        if !is_state(&state) {
             return told(format!("Bad SQLSTATE: '{}'", state));
         }
         let (mut message, mut errno) = (None, None);
@@ -569,6 +584,11 @@ impl Parser<'_> {
         }
         Ok(Step::Signal { state, message, errno })
     }
+}
+
+/// (00 is success.)
+pub(super) fn is_state(state: &str) -> bool {
+    state.len() == 5 && state.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()) && !state.starts_with("00")
 }
 
 fn is_known(known: &[Names], name: &str) -> bool {

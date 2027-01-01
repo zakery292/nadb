@@ -14,7 +14,8 @@ pub struct Missing {
     pub instead: &'static str,
 }
 
-const ROUTINES: &str = "nadb runs no stored routines. Send the statements from the application, in one transaction.";
+const ROUTINES: &str = "nadb runs procedures, but no stored functions yet, and a procedure stays as it was made: drop it and make it again. Send the statements from the application, in one transaction.";
+const PROCEDURES: &str = "nadb runs procedures, but not all that MySQL's may hold (docs/20-procedures.md). Write the body without it, or do it in the application.";
 const PARTITIONS: &str = "Leave out PARTITION BY: the table is then one, and answers the same. DROP PARTITION becomes a DELETE by the same column, which wants an index.";
 const SEARCH: &str = "Use one FULLTEXT index on one TEXT column and a Boolean MATCH predicate in WHERE (doc 19).";
 const REPLICAS: &str = "nadb copies every write to its other nodes itself: leave it out. To read all changes elsewhere, ask the application's own events.";
@@ -25,8 +26,9 @@ const ACCOUNTS: &str = "Give each account its rights by GRANT, by hand.";
 const LIST: &[(&str, &str, &str)] = &[
     ("=CREATE TRIGGER", "CREATE TRIGGER", "nadb runs triggers, but not all that MySQL's may hold (docs/14-triggers.md). Write the body without it, or do it in the application, in the same transaction as the write; for a value worked out from the row use a generated column or a DEFAULT, to refuse a row a CHECK."),
     ("=DROP TRIGGER", "DROP TRIGGER", "There is none of this name: leave it out, or write DROP TRIGGER IF EXISTS."),
-    ("=CREATE PROCEDURE|=CREATE FUNCTION|=ALTER PROCEDURE|=ALTER FUNCTION|=CALL|=SIGNAL|=RESIGNAL", "a stored routine", ROUTINES),
-    ("=DROP PROCEDURE|=DROP FUNCTION|=DROP EVENT", "a stored routine or event", "There are none: leave it out, or write IF EXISTS."),
+    ("=CREATE PROCEDURE", "CREATE PROCEDURE", PROCEDURES),
+    ("=CREATE FUNCTION|=ALTER PROCEDURE|=ALTER FUNCTION|=SIGNAL|=RESIGNAL", "a stored routine", ROUTINES),
+    ("=DROP FUNCTION|=DROP EVENT", "a stored function or event", "There are none: leave it out, or write IF EXISTS."),
     ("=CREATE EVENT|=ALTER EVENT", "an event", "nadb has no event scheduler. Run it from cron or the application's own scheduler, from one place at a time."),
     ("=LOAD: LOAD INDEX", "LOAD INDEX INTO CACHE", "Leave it out: it only warms MyISAM's cache."),
     ("=LOAD", "LOAD DATA and LOAD XML", "Send the rows as INSERT ... VALUES (...), (...) of about a thousand each."),
@@ -46,7 +48,7 @@ const LIST: &[(&str, &str, &str)] = &[
     ("=RESET", "RESET PERSIST", "Leave it out: nadb keeps no settings of SET PERSIST."),
     ("=SHOW: SHOW CREATE DATABASE|=SHOW: SHOW CREATE SCHEMA", "a database without tables", "nadb knows a database by its tables: make one first."),
     ("SHOW PROFILE|SHOW EXTENDED|SHOW PARSE_TREE|SHOW CODE", "this SHOW statement", "nadb has its own page of numbers: open its console, or ask GET /status."),
-    ("SHOW CREATE PROCEDURE|SHOW CREATE FUNCTION|SHOW CREATE EVENT|SHOW PROCEDURE CODE|SHOW FUNCTION CODE", "a stored routine or event", "There are none of these on nadb: leave it out."),
+    ("SHOW CREATE FUNCTION|SHOW CREATE EVENT|SHOW FUNCTION CODE", "a stored function or event", "There are none of these on nadb: leave it out."),
     ("ANALYZE TABLE .. HISTOGRAM", "a histogram", "Leave it out: it changes no answer."),
     ("=HELP", "HELP", "Read the manual of MySQL 8.0: nadb takes the same SQL."),
     ("=EXPLAIN|=DESCRIBE|=DESC", "this form of EXPLAIN", "Use EXPLAIN SELECT ... with FORMAT=TREE, JSON or TRADITIONAL."),
@@ -143,7 +145,9 @@ pub fn unread(sql: &str, error: &str) -> Option<String> {
     // (Of a trigger all but the syntax is told by what is wrong with it, with
     // MySQL's number where it is MySQL's error.)
     let syntax = error.starts_with("at byte ");
-    told(sql).filter(|t| (syntax || !t.starts_with("CREATE TRIGGER is")) && !t.starts_with("EXPLAIN is") && !t.starts_with("DESC") && !t.starts_with("SHOW is"))
+    told(sql).filter(|t| (syntax || !["CREATE TRIGGER is", "CREATE PROCEDURE is"].iter().any(|s| t.starts_with(s))) && !t.starts_with("EXPLAIN is") && !t.starts_with("DESC") && !t.starts_with("SHOW is"))
+        // (A body is long: where it stopped.)
+        .map(|t| if t.starts_with("CREATE PROCEDURE is") { format!("{} ({})", t, error) } else { t })
 }
 
 /// What the port says of a statement of MySQL's that nadb does not run.

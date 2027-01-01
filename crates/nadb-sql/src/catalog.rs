@@ -745,6 +745,7 @@ pub struct Catalog {
     pub create_sql: Arc<BTreeMap<String, String>>,
     pub views: Arc<BTreeMap<String, Arc<crate::views::View>>>,
     pub triggers: Arc<crate::triggers::Triggers>,
+    pub procedures: Arc<crate::procs::Procedures>,
     /// The connection's temporary tables (temporary::catalog): they hide
     /// those of their names; SHOW TABLES and information_schema read
     /// `tables` only, as MySQL.
@@ -805,6 +806,7 @@ impl Catalog {
         }
         cat.views = Arc::new(crate::views::load(rd)?);
         cat.triggers = Arc::new(crate::triggers::load(rd)?);
+        cat.procedures = Arc::new(crate::procs::load(rd)?);
         cat.acl = Arc::new(crate::acl::Acl::load(rd, &cat)?);
         Ok(cat)
     }

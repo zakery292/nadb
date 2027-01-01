@@ -90,6 +90,16 @@ const TABLES: &[(&str, &[(&str, bool)])] = &[
     (PROCESSLIST, &[("ID", true), ("USER", false), ("HOST", false), ("DB", false), ("COMMAND", false), ("TIME", true), ("STATE", false), ("INFO", false)]),
 ];
 
+/// The digits behind the point of a number, and of the seconds of a time.
+fn digits(k: &Kind) -> (Option<u64>, Option<u64>) {
+    match k {
+        Kind::Int { .. } => (Some(0), None),
+        Kind::Dec { scale, .. } => (Some(*scale as u64), None),
+        Kind::DateTime { fsp } | Kind::Time { fsp } => (None, Some(*fsp as u64)),
+        _ => (None, None),
+    }
+}
+
 pub const PROCESSLIST: &str = "processlist";
 
 thread_local! {
@@ -251,12 +261,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
             if may.is_empty() {
                 continue;
             }
-            let (scale, dtp) = match &c.kind {
-                Kind::Int { .. } => (Some(0), None),
-                Kind::Dec { scale, .. } => (Some(*scale as u64), None),
-                Kind::DateTime { fsp } | Kind::Time { fsp } => (None, Some(*fsp as u64)),
-                _ => (None, None),
-            };
+            let (scale, dtp) = digits(&c.kind);
             let opt = |x: Option<u64>| x.map(Value::UInt).unwrap_or(Value::Null);
             let word = |x: &Option<String>| x.as_deref().map(s).unwrap_or(Value::Null);
             data.entry("columns").or_default().push(vec![
@@ -317,6 +322,17 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
         }
     }
     data.insert("triggers", crate::triggers::rows(cat, access));
+    data.insert("routines", crate::procs::rows(cat, access));
+    data.insert("parameters", crate::procs::parameters(cat, access, &|ct, t| {
+        let shown = crate::describe::declared_columns(ct, t);
+        let opt = |x: Option<u64>| x.map(Value::UInt).unwrap_or(Value::Null);
+        let word = |x: &Option<String>| x.as_deref().map(s).unwrap_or(Value::Null);
+        let of = |(sh, c): (&crate::describe::Shown, &crate::catalog::ColDef)| {
+            let (scale, dtp) = digits(&c.kind);
+            vec![s(&sh.short), opt(sh.chars.map(|c| c.0)), opt(sh.chars.map(|c| c.1)), opt(sh.precision), opt(scale), opt(dtp), word(&sh.charset), word(&sh.collation), s(&sh.full)]
+        };
+        shown.iter().zip(&t.columns).map(of).collect()
+    }));
     for (table, row) in cat.acl.tables_of_rights(access) {
         data.entry(table).or_default().push(row.iter().map(|x| s(x)).collect());
     }

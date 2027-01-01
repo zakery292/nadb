@@ -398,6 +398,8 @@ pub enum Stmt {
     DropView { names: Vec<String>, if_exists: bool },
     CreateTrigger(Box<crate::parser::trigger::CreateTrigger>),
     DropTrigger { name: String, if_exists: bool },
+    CreateProcedure(Box<crate::parser::procedure::CreateProcedure>),
+    DropProcedure { name: String, if_exists: bool },
 }
 
 impl Stmt {
@@ -425,7 +427,7 @@ impl Stmt {
         if matches!(self, Stmt::CreateTable(c) if c.temporary) || matches!(self, Stmt::DropTable { temporary: true, .. }) {
             return false;
         }
-        matches!(self, Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_) | Stmt::CreateView(_) | Stmt::DropView { .. } | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. }) || matches!(self, Stmt::Load(l) if l.alone())
+        matches!(self, Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_) | Stmt::CreateView(_) | Stmt::DropView { .. } | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::CreateProcedure(_) | Stmt::DropProcedure { .. } | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. }) || matches!(self, Stmt::Load(l) if l.alone())
     }
 }
 
@@ -711,6 +713,12 @@ pub enum Show {
     Triggers { db: Option<String>, like: Option<String> },
     /// SHOW CREATE TRIGGER.
     CreateTrigger(String),
+    /// SHOW PROCEDURE STATUS, SHOW CREATE PROCEDURE.
+    Procedures { like: Option<String> },
+    CreateProcedure(String),
+    /// What the MySQL port asks for to run a CALL (docs/20-procedures.md):
+    /// SHOW PROCEDURE CODE, which a client is not answered.
+    ProcedureCode(String),
     Index(TableRef),
     Variables { like: Option<String>, global: bool },
     /// SHOW [FULL] PROCESSLIST: the MySQL port answers it.

@@ -280,5 +280,6 @@ pub fn drop_database(name: &str, cat: &Catalog, s: &Session) -> Result<(Batch, O
     for v in cat.views.keys().filter(|n| n.starts_with(&pre)) {
         batch.del(crate::views::view_key(v));
     }
+    crate::procs::drop_of(name, cat, &mut batch);
     Ok((batch, Outcome { affected: names.len() as u64, ..Default::default() }))
 }

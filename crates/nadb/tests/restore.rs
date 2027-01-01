@@ -33,6 +33,12 @@ BEGIN
   INSERT INTO log VALUES (99,'only when called');
   DROP TABLE IF EXISTS keep;
 END ;;
+CREATE DEFINER=`root`@`%` FUNCTION `fc`() RETURNS int
+BEGIN
+  INSERT INTO log VALUES (99,'only when asked');
+  DROP TABLE IF EXISTS keep;
+  RETURN 1;
+END ;;
 DELIMITER ;
 ";
 
@@ -79,7 +85,7 @@ fn a_dump_with_a_routine_a_trigger_and_partitions() {
         std::fs::write(&file, bytes).unwrap();
         let (ok, said) = run(&["restore", file.to_str().unwrap(), "--db", "a"]);
         assert!(!ok, "{}", said);
-        for want in ["1 procedure of the dump not loaded, nadb has none: pc", "trigger noted (AFTER UPDATE on log) of the dump not made: Explicit or implicit commit is not allowed", "1 triggers ", "NOT CREATED: partitions are not supported", "1 of 3 tables restored"] {
+        for want in ["1 procedures ", "function of the dump not loaded, nadb has none: fc", "trigger noted (AFTER UPDATE on log) of the dump not made: Explicit or implicit commit is not allowed", "1 triggers ", "NOT CREATED: partitions are not supported", "1 of 3 tables restored"] {
             assert!(said.contains(want), "{}: {}", want, said);
         }
         assert!(said.lines().any(|l| l.starts_with("odd ") && l.contains(" NO ") && l.contains("1 failed statement")), "{}", said);
@@ -197,12 +203,14 @@ fn the_triggers_of_a_dump_and_what_is_told_of_them() {
 #[test]
 fn a_file_is_run_only_as_far_as_it_is_understood() {
     let body = "CREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\n  INSERT INTO m VALUES (9,90);\n  DROP TABLE keep;\nEND";
+    let function = body.replace("PROCEDURE p()", "FUNCTION p() RETURNS INT");
     let made = "CREATE TABLE m (a INT PRIMARY KEY, v VARCHAR(9));\nINSERT INTO m VALUES (1,'x');\n";
     // (The file, does it end well, what is said, the rows of m.)
     let cases: &[(&str, String, bool, &[&str], &str)] = &[
-        ("mark", format!("\u{feff}DELIMITER $$\n{}$$\nDELIMITER ;\n{}", body, made), false, &["1 procedure of the dump not loaded, nadb has none: p", "1 of 1 tables"], "1:x"),
-        ("comment", format!("DELIMITER $$ -- comment\n{}$$\nDELIMITER ;\n{}", body, made), false, &["nadb has none: p", "1 of 1 tables"], "1:x"),
-        ("label", format!("DELIMITER $$\nCREATE PROCEDURE lab() BEGIN l: LOOP LEAVE l; END LOOP l; END$$\nDELIMITER ;\n{}", made), false, &["nadb has none: lab", "1 of 1 tables"], "1:x"),
+        ("mark", format!("\u{feff}DELIMITER $$\n{}$$\nDELIMITER ;\n{}", body, made), true, &["1 procedures ", "1 of 1 tables"], "1:x"),
+        ("function", format!("\u{feff}DELIMITER $$\n{}$$\nDELIMITER ;\n{}", function, made), false, &["1 function of the dump not loaded, nadb has none: p", "1 of 1 tables"], "1:x"),
+        ("comment", format!("DELIMITER $$ -- comment\n{}$$\nDELIMITER ;\n{}", body, made), true, &["1 procedures ", "1 of 1 tables"], "1:x"),
+        ("label", format!("DELIMITER $$\nCREATE PROCEDURE lab() BEGIN l: LOOP LEAVE l; END LOOP l; END$$\nDELIMITER ;\n{}", made), true, &["1 procedures ", "1 of 1 tables"], "1:x"),
         ("semicolon", format!("{}{};\n\n", made, body), false, &["STOPPED at line 3", "Lines 3 to 9 of the file were not read", "NOT at parity (lines 3 to 9 not read"], "1:x"),
         ("late mark", format!("{}\u{feff}DELIMITER $$\n{}$$\n", made, body), false, &["STOPPED at line 3"], "1:x"),
         ("never ends", format!("{}DELIMITER $$\n{}\nDELIMITER ;\n", made, body), false, &["STOPPED at line 4", "not read"], "1:x"),
@@ -219,6 +227,7 @@ fn a_file_is_run_only_as_far_as_it_is_understood() {
         // (All of them, not the first only: each stands for a fault.)
         let mut bad = Vec::new();
         for (name, sql, good, said, want) in cases {
+            run(&["sql", "DROP PROCEDURE IF EXISTS p", "--db", "a"]);
             run(&["sql", "DROP TABLE IF EXISTS m", "--db", "a"]);
             run(&["sql", "CREATE TABLE IF NOT EXISTS keep (a INT PRIMARY KEY, b INT)", "--db", "a"]);
             run(&["sql", "DELETE FROM keep", "--db", "a"]);

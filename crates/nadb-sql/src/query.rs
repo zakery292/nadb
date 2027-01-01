@@ -10832,6 +10832,7 @@ fn answers(show: &Show) -> Option<&'static str> {
         Show::Databases => "SCHEMATA",
         Show::Tables { .. } => "TABLES",
         Show::Triggers { .. } => "TRIGGERS",
+        Show::Procedures { .. } => "PROCEDURE STATUS",
         Show::Columns { .. } => "COLUMNS",
         Show::Index(_) => "SHOW_STATISTICS",
         Show::Variables { global: true, .. } => "global_variables",
@@ -10934,6 +10935,9 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
             simple(&["Table", "Create Table"], vec![vec![text(tr.name.clone()), text(sql)]])
         }
         Show::Triggers { db, like } => simple(crate::triggers::COLUMNS, crate::triggers::show(db.as_deref().unwrap_or(&s.database), like, cat, s)),
+        Show::Procedures { like } => simple(crate::procs::COLUMNS, crate::procs::show(like, cat, s)),
+        Show::CreateProcedure(n) => simple(crate::procs::CREATE_COLUMNS, vec![crate::procs::show_create(n, cat, s)?]),
+        Show::ProcedureCode(n) => simple(crate::procs::CODE_COLUMNS, vec![crate::procs::show_code(n, cat, s)?]),
         Show::CreateTrigger(n) => simple(crate::triggers::CREATE_COLUMNS, vec![crate::triggers::show_create(n, cat, s)?]),
         Show::Index(tr) => {
             let t = table_of(tr)?;
@@ -14559,7 +14563,9 @@ mod tests {
             assert!(q(&db, "SHOW CREATE VIEW v")[0][1].contains("DEFINER=`root`@`%`"), "{}", sql);
         }
         // (No view: a routine whose text has the word.)
-        assert!(run(&mut db, "CREATE DEFINER=CURRENT_USER() PROCEDURE p() SELECT 1 AS view").is_err());
+        assert!(run(&mut db, "CREATE DEFINER=CURRENT_USER() FUNCTION f() RETURNS INT RETURN (SELECT 1 AS view)").is_err());
+        run(&mut db, "CREATE DEFINER=CURRENT_USER() PROCEDURE p() SELECT 1 AS view").unwrap();
+        assert!(q(&db, "SHOW CREATE PROCEDURE p")[0][2].starts_with("CREATE DEFINER=`root`@`%` PROCEDURE"));
     }
 
     /// ALTER VIEW keeps the definer, the SQL SECURITY and the ALGORITHM it

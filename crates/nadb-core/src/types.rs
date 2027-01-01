@@ -147,6 +147,9 @@ pub const FEATURE_TRIGGERS: u64 = 1 << 50;
 pub const FEATURE_FULLTEXT: u64 = 1 << 51;
 /// Verifies a second factor on the HTTP port, including on witnesses.
 pub const FEATURE_WEB_LOGIN: u64 = 1 << 52;
+/// It keeps the procedures of the catalog, and runs what a CALL of another
+/// node sends with the rights of their definers (docs/20-procedures.md).
+pub const FEATURE_PROCEDURES: u64 = 1 << 53;
 /// Accepts an ordinary empty Append in the return direction of a peer link.
 pub const FEATURE_RETURN_HEARTBEAT: u64 = 1 << 54;
 /// COMPRESS and VALIDATE_PASSWORD_STRENGTH in stored SQL expressions.
@@ -154,7 +157,7 @@ pub const FEATURE_SQL_FUNCTIONS: u64 = 1 << 55;
 /// Every bit this version sends. A new one gets a line here and a number of
 /// 48..62 that no version ever had: 0.1.4 sends 49 for triggers it does not
 /// run (docs/14).
-pub const FEATURES: [u64; 6] = [FEATURE_LEASE, FEATURE_TRIGGERS, FEATURE_FULLTEXT, FEATURE_WEB_LOGIN, FEATURE_RETURN_HEARTBEAT, FEATURE_SQL_FUNCTIONS];
+pub const FEATURES: [u64; 7] = [FEATURE_LEASE, FEATURE_TRIGGERS, FEATURE_FULLTEXT, FEATURE_WEB_LOGIN, FEATURE_PROCEDURES, FEATURE_RETURN_HEARTBEAT, FEATURE_SQL_FUNCTIONS];
 pub const PROMISE_BITS: u64 = (1 << 48) - 1;
 
 pub fn mark(promise: Micros) -> u64 {

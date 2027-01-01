@@ -1719,7 +1719,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(sh) => nadb_sql::query::show_with_context(sh, &cat, &rd, &session, &mut ctx).map(|mut r| {
                                 // (A list that MySQL SELECTs: sql_select_limit cuts it too.)
-                                if !matches!(sh, nadb_sql::ast::Show::CreateTable(_) | nadb_sql::ast::Show::CreateView(_) | nadb_sql::ast::Show::CreateTrigger(_) | nadb_sql::ast::Show::CreateDatabase { .. }) {
+                                if !matches!(sh, nadb_sql::ast::Show::CreateTable(_) | nadb_sql::ast::Show::CreateView(_) | nadb_sql::ast::Show::CreateTrigger(_) | nadb_sql::ast::Show::CreateProcedure(_) | nadb_sql::ast::Show::ProcedureCode(_) | nadb_sql::ast::Show::CreateDatabase { .. }) {
                                     r.rows.truncate(session.select_limit.map_or(usize::MAX, |n| n as usize));
                                 }
                                 r
@@ -2481,6 +2481,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Ok(true) if matches!(r.stmt, Stmt::CreateTrigger(_) | Stmt::Load(_)) && nadb_sql::triggers::makes(&r.batch) && !node.lacking(nadb_core::FEATURE_TRIGGERS).is_empty() => {
                         let l: Vec<String> = node.lacking(nadb_core::FEATURE_TRIGGERS).iter().map(|n| n.to_string()).collect();
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"no trigger can be made now: every data node must be up and run a version with triggers, and node {} has not shown that\"}}", l.join(", ")), &mut deferred, &mut proving);
+                    }
+                    // (Nor a procedure: docs/20-procedures.md section 5.)
+                    Ok(true) if matches!(r.stmt, Stmt::CreateProcedure(_) | Stmt::Load(_)) && nadb_sql::procs::makes(&r.batch) && !node.lacking(nadb_core::FEATURE_PROCEDURES).is_empty() => {
+                        let l: Vec<String> = node.lacking(nadb_core::FEATURE_PROCEDURES).iter().map(|n| n.to_string()).collect();
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"no procedure can be made now: every data node must be up and run a version with procedures, and node {} has not shown that\"}}", l.join(", ")), &mut deferred, &mut proving);
                     }
                     Ok(true) => {
                         // (Encoded on its thread: it touches no accounts, `encode_large`.)
@@ -3852,6 +3857,12 @@ impl Asker {
                     // (Unreadable: an account that may do nothing.)
                     let name = |v: &str| unhex(v).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
                     tx.acts = Some(Box::new(((name(u), name(h)), String::new())));
+                } else if let Some((u, h)) = t.strip_prefix("definer:").and_then(|t| t.split_once('@')) {
+                    // (Unreadable: an account that is not there.)
+                    let name = |v: &str| unhex(v).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                    tx.definer = Some(Box::new(((name(u), name(h)), String::new())));
+                } else if let (Some(v), Some(d)) = (t.strip_prefix("caller:"), tx.definer.as_mut()) {
+                    d.1 = String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned();
                 } else if let Some(b) = t.strip_prefix("born:") {
                     tx.born = Some(String::from_utf8_lossy(&unhex(b).unwrap_or_default()).into_owned());
                 } else if let Some(ip) = t.strip_prefix("ip:") {
@@ -5101,6 +5112,9 @@ pub(crate) struct SqlOpts {
     /// The account it is run for, and its active roles as CURRENT_ROLE()
     /// says them. None: the cluster's own, which may do everything.
     acts: Option<Box<(nadb_sql::acl::Who, String)>>,
+    /// In a procedure with SQL SECURITY DEFINER: whose rights count for it
+    /// (`acts` has to be good as well), and what USER() says.
+    definer: Option<Box<(nadb_sql::acl::Who, String)>>,
     /// From a client that logged in while no account could: it may do
     /// everything until one can.
     open: bool,
@@ -5283,7 +5297,30 @@ impl SqlOpts {
                 Ok(_) => {}
             }
         }
+        if let Some(d) = &self.definer {
+            let no = |code, text: String| Err(Denied { code, text });
+            let r = match acl.account(&d.0) {
+                None => no(1449, format!("The user specified as a definer ('{}'@'{}') does not exist", d.0.0, d.0.1)),
+                // (Whose claims would count there is not settled.)
+                Some(_) if self.token.is_some() => no(1235, "nadb does not run a procedure with SQL SECURITY DEFINER in a session with nadb.token yet".into()),
+                Some(_) => {
+                    a = acl.access(&d.0, None);
+                    roles = nadb_sql::acl::role_list(&a.active);
+                    match nadb_sql::procs::under_policy(stmt, cat, &self.session(db), &a) {
+                        Some(t) => no(1235, format!("nadb does not run a procedure yet whose definer a row policy holds: table {}", t)),
+                        None => Ok(()),
+                    }
+                }
+            };
+            if r.is_err() {
+                self.checked = gen.map(|g| (g, r.clone()));
+                return r;
+            }
+        }
         let who = self.who.get_or_insert_default();
+        if let Some(d) = &self.definer {
+            (who.user, who.host, who.caller) = (d.0.0.clone(), d.0.1.clone(), Some(d.1.clone()));
+        }
         (who.access, who.roles, who.claims) = (Some(a.clone()), Some(roles), claims);
         let r = nadb_sql::access::check(stmt, cat, acl, &self.session(db), &a);
         self.checked = gen.map(|g| (g, r.clone()));
@@ -5302,12 +5339,17 @@ impl SqlOpts {
         self.at.filter(|at| *at < tables_at).map(|_| format!("{{\"ok\":false,\"error\":\"{}\",\"index\":{}}}", MOVED, tables_at))
     }
 
-    /// A trigger or view is of the account it is made as, whatever way it
+    /// Whose rights count.
+    fn actor(&self) -> Option<&nadb_sql::acl::Who> {
+        self.definer.as_ref().or(self.acts.as_ref()).map(|a| &a.0)
+    }
+
+    /// A trigger, view or procedure is of the account it is made as, whatever way it
     /// came. (It was root's: its body ran with all rights.)
     fn maker(&mut self, st: &Stmt) {
-        if let (Stmt::CreateTrigger(_) | Stmt::CreateView(_), Some(((u, h), _))) = (st, self.acts.as_deref()) {
+        if let (Stmt::CreateTrigger(_) | Stmt::CreateView(_) | Stmt::CreateProcedure(_), Some((u, h))) = (st, self.actor().cloned()) {
             let who = self.who.get_or_insert_default();
-            (who.user, who.host) = (u.clone(), h.clone());
+            (who.user, who.host) = (u, h);
         }
     }
 
@@ -5864,11 +5906,11 @@ impl Tx {
     }
 
     fn writes_as(&mut self, opts: &SqlOpts, stmt: &Stmt, cat: Option<&Catalog>, db: &str) {
-        let (Some(acts), Some(w)) = (&opts.acts, &opts.who) else { return };
+        let (Some(me), Some(w)) = (opts.actor(), &opts.who) else { return };
         let (Some(access), Some(roles)) = (&w.access, &w.roles) else { return };
         let mapping = w.claims.as_ref().map(|c| c.mapping.clone());
-        if !self.rights.iter().any(|r| r.mapping == mapping && (std::sync::Arc::ptr_eq(&r.access, access) || (r.who == acts.0 && r.roles == *roles && r.access == *access))) {
-            self.rights.push(Rights { who: acts.0.clone(), roles: roles.clone(), access: access.clone(), mapping });
+        if !self.rights.iter().any(|r| r.mapping == mapping && (std::sync::Arc::ptr_eq(&r.access, access) || (r.who == *me && r.roles == *roles && r.access == *access))) {
+            self.rights.push(Rights { who: me.clone(), roles: roles.clone(), access: access.clone(), mapping });
         }
         // Through a view: with the right on it, and with its definer's.
         let Some(cat) = cat.filter(|c| !c.views.is_empty()) else { return };

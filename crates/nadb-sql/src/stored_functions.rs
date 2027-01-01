@@ -20,7 +20,7 @@ fn definition(ct: &CreateTable) -> bool {
         || ct.indexes.iter().flat_map(|i| &i.parts).any(|p| p.expr.as_ref().is_some_and(expression))
 }
 
-/// Views, trigger bodies and ALTER COLUMN SET DEFAULT keep the SQL text.
+/// Views, bodies of triggers and procedures, and ALTER COLUMN SET DEFAULT keep the SQL text.
 pub fn calls(sql: &str) -> bool {
     tokenize(sql).is_ok_and(|tokens| tokens.windows(2).any(|p| {
         matches!(&p[0].tok, Tok::Word(w) | Tok::Quoted(w) if new_function(w)) && p[1].tok == Tok::Sym("(")
@@ -38,6 +38,7 @@ pub fn stores(st: &Stmt) -> bool {
         }),
         Stmt::CreateView(v) => calls(&v.text),
         Stmt::CreateTrigger(t) => calls(&t.text),
+        Stmt::CreateProcedure(p) => calls(&p.text),
         Stmt::Load(l) => matches!(&l.step, crate::load::Step::Rows(rows)
             if rows.iter().any(|(key, value)| restored(key, value))),
         _ => false,
@@ -56,7 +57,9 @@ fn restored(key: &[u8], value: &[u8]) -> bool {
         b'L' => crate::alter::copy_sql(value).is_some_and(|s| table(&s)),
         b'V' => {
             let name = String::from_utf8_lossy(name);
-            if crate::triggers::is_one(&name) {
+            if let Ok(p) = crate::procs::Procedure::decode("", value) {
+                calls(&p.made.text)
+            } else if crate::triggers::is_one(&name) {
                 crate::triggers::stored_body(&name, value).is_some_and(|s| calls(&s))
             } else {
                 crate::views::View::decode(&name, value).is_ok_and(|v| calls(&v.text))
@@ -85,18 +88,21 @@ mod tests {
         assert!(needs("CREATE VIEW v AS SELECT COMPRESS(z) AS x FROM t"));
         assert!(!needs("CREATE VIEW v AS SELECT UNCOMPRESS('COMPRESS(z)') AS x"));
         assert!(needs("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.z=COMPRESS(NEW.v)"));
+        assert!(needs("CREATE PROCEDURE p() SELECT COMPRESS('abc')"));
+        assert!(!needs("CREATE PROCEDURE p() SELECT 'COMPRESS(x)'"));
     }
 
     #[test]
-    fn restore_reads_view_and_trigger_definitions() {
+    fn restore_reads_view_trigger_and_procedure_definitions() {
         use crate::catalog::Reader;
         let d = crate::testkit::Db::new();
         d.ok("CREATE TABLE t (id INT PRIMARY KEY, v TEXT, z VARBINARY(100))");
         d.ok("CREATE VIEW v AS SELECT COMPRESS(v) AS z FROM t");
         d.ok("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.z=COMPRESS(NEW.v)");
+        d.ok("CREATE PROCEDURE p() SELECT COMPRESS('abc')");
         let start = crate::views::view_key("");
         let rows = d.scan(&start, &crate::catalog::prefix_end(&start), 10);
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         for (k, v) in rows {
             assert!(restored(&k, &v), "{k:?}");
         }

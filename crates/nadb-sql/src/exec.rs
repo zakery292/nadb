@@ -607,6 +607,8 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::CreateView(v) => return crate::views::create(v, cat, rd, ctx, s),
         Stmt::DropView { names, if_exists } => return crate::views::drop(names, *if_exists, cat, ctx, s),
         Stmt::CreateTrigger(t) => return crate::triggers::create(t, cat, ctx, s),
+        Stmt::CreateProcedure(c) => return crate::procs::create(c, cat, ctx, s),
+        Stmt::DropProcedure { name, if_exists } => return crate::procs::drop(name, *if_exists, cat, ctx, s),
         Stmt::DropTrigger { name, if_exists } => return crate::triggers::drop(name, *if_exists, cat, ctx, s),
         Stmt::CreateTable(ct) if ct.select.is_some() => return create_as(ct, cat, rd, ctx, s),
         Stmt::CreateTable(ct) if ct.like.is_some() => return create_like(ct, cat, rd, ctx, s),

@@ -122,6 +122,7 @@ mod backup;
 mod check;
 mod cut;
 mod dumpset;
+mod dumpproc;
 mod dumptrig;
 mod check_beside;
 mod check_page;

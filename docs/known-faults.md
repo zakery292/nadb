@@ -129,6 +129,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   SQL any more. `SHOW CREATE TRIGGER`, which mysqldump reads, is the same on both.
 - **A `SIGNAL` text of more than 128 characters is cut, outside STRICT, without MySQL's warning 1647** in `SHOW WARNINGS`. The error itself is the same.
 - **An upsert that a trigger brings back to the row as it was counts 1 row, in MySQL 2.** The row is the same.
+- **A CALL is refused (1235) if the procedure runs as a definer who is under a row policy, or the session logged in with a token.** It is not settled whose
+  policies count. Make the procedure with `SQL SECURITY INVOKER`, or with a definer that no policy limits. More that differs: [docs/20](20-procedures.md), section 6.
 - **While a cluster is being upgraded, a client of a node of 0.1.5 or older gets error 1105** ("a trigger asks who writes, and that was not said")
   where a column's default or a view asks for `CONNECTION_ID()` or `USER()`, if a newer node leads. Nothing is written. Before it was 0 and `root@%`.
 - **`CURRENT_USER()` in a view is the account that reads it.** In MySQL it is the view's definer, unless the view says `SQL SECURITY INVOKER`.
@@ -148,7 +150,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Sequelize 6's MySQL integration suite has five remaining difference kinds** ([paired results](sequelize-v6-integration.md)).
   FULLTEXT supports one TEXT column and a [subset of Boolean searches](19-fulltext.md). A MyISAM
   table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
-  come only when somebody asks for them, so their setup also blocks tests that follow. Stored procedures are not supported yet. SERIALIZABLE
+  come only when somebody asks for them, so their setup also blocks tests that follow. Stored procedures were not supported then. SERIALIZABLE
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
 - **A database exists by its tables.** `CREATE DATABASE` is taken and makes nothing, so `SHOW DATABASES` does not list a database without tables, and
@@ -239,6 +241,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
 
+- **Drop all procedures before you put all nodes back from 0.1.6 to an older version.** A node that cannot read them ends as soon as it should lead
+  ([docs/20](20-procedures.md), section 5).
 - **Drop all triggers before you put a node back from 0.1.6 to an older version.** Those cannot run them, so with a trigger in the database such a
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
@@ -293,6 +297,8 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **A view with `||` in `sql_mode` `PIPES_AS_CONCAT` or `ANSI` was kept with a byte of nadb's own** if its `CREATE` stood in a comment with a version, as
   mysqldump writes it (`/*!50001 CREATE*/ ... VIEW`): it answered right, but no dump with it could be loaded. It is refused now, as without the comment: write
   `CONCAT()`. One made before stays as it is: make it again.
+- **`CREATE PROCEDURE` and `CALL` were refused.** Procedures run now, and `nadb restore` makes those of a dump taken with `--routines`
+  ([docs/20](20-procedures.md)). Stored functions and events are still refused.
 - **`CREATE TRIGGER` was refused.** Triggers run now, and `nadb restore` makes those of a dump
   ([docs/14](14-triggers.md)).
 ## Fixed in 0.1.5

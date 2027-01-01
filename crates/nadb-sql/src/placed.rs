@@ -20,10 +20,11 @@ pub fn needs_database(st: &Stmt) -> bool {
         Stmt::RenameTable(l) => l.iter().any(|(a, b)| bare(a) || bare(b)),
         Stmt::CreateView(v) => bare(&v.name),
         Stmt::CreateTrigger(t) => bare(&t.name),
-        Stmt::DropTrigger { name, .. } => bare(name),
+        Stmt::CreateProcedure(c) => bare(&c.name),
+        Stmt::DropTrigger { name, .. } | Stmt::DropProcedure { name, .. } => bare(name),
         Stmt::Show(s) => match s {
             Show::Tables { db, .. } | Show::Triggers { db, .. } => db.is_none(),
-            Show::CreateTrigger(n) => bare(n),
+            Show::CreateTrigger(n) | Show::CreateProcedure(n) => bare(n),
             Show::Columns { table, .. } | Show::CreateTable(table) | Show::CreateView(table) | Show::Index(table) => of(table),
             Show::Upkeep(_, l) => l.iter().any(of),
             Show::Explain { stmt, .. } => needs_database(stmt),
