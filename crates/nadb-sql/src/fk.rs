@@ -254,6 +254,14 @@ fn incoming(cat: &Catalog, t: &TableDef) -> Vec<Link> {
     out
 }
 
+/// Does foreign key `i` of `child` refer to a whole unique key? Then one
+/// look finds the parent.
+pub(crate) fn to_unique(cat: &Catalog, child: &Arc<TableDef>, i: usize) -> bool {
+    let Ok(l) = resolve(cat, child, i) else { return false };
+    let whole = |parts: &[Part]| parts.len() == l.ref_cols.len() && parts.iter().zip(&l.ref_cols).all(|(p, c)| p.col == *c && p.prefix.is_none());
+    whole(&l.parent.pk) || l.parent.indexes.iter().any(|x| x.unique && whole(&x.parts))
+}
+
 /// Which name the referenced key has (information_schema).
 pub fn referenced_key(t: &TableDef, cols: &[String]) -> String {
     let idx: Vec<Option<usize>> = cols.iter().map(|c| t.column(c)).collect();

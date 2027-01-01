@@ -218,9 +218,6 @@ know of no program that sends one, other databases differ more, and to match MyS
   MySQL 9.7.4 stores a row such as `(a, b) = (3, 3)` with `(c, d) = (3, 4)`, which has no parent; nadb refuses it (1452). A new row that names the
   `AUTO_INCREMENT` id it is about to get as its parent is stored by nadb, refused by MySQL (1452). An `UPDATE` of a parent's text that changes only
   upper and lower case (`'a'` to `'A'`) is taken by nadb, which leaves the children as they are; MySQL takes it for a change (1451 within one table).
-- **An `ALTER TABLE` that makes MySQL write the whole table again does not check the foreign keys of rows that are there already,** such as `MODIFY x BIGINT` on an
-  `INT`, or `ALGORITHM=COPY`. If rows without a parent were loaded with `foreign_key_checks=0`, MySQL refuses the change (1452), nadb makes it. The rows stay as they were. Also in 0.1.5. To find them:
-  `SELECT c.n FROM c LEFT JOIN p ON p.n = c.n WHERE c.n IS NOT NULL AND p.n IS NULL`.
 - **A subquery that compares a date with `IFNULL(date, number)` can be refused (1525), also without strict mode:**
   `(SELECT COUNT(*) FROM b WHERE b.m = IFNULL(a.d, 0.50))`. MySQL answers, and a `DELETE` with it runs there. Nothing is changed. Also in 0.1.5. Way round: give
   `IFNULL` a date as its second value.
@@ -380,6 +377,13 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 - **Rows that are each other's parent could not be deleted with `ON DELETE CASCADE`.** The cascade went round until it was deeper than 15 (error 1105). Each row
   goes once now, as in MySQL. Nothing was changed by the error.
+
+- **An `ALTER TABLE` that copies the table did not ask its rows for their parents.** If rows without one were loaded with `foreign_key_checks=0`, MySQL refuses such a
+  change (1452), for instance `MODIFY x BIGINT` on an `INT`, `ADD CHECK` or `ALGORITHM=COPY`. nadb does too now, with the checks on, for every foreign key that refers to a
+  primary or unique key. A large table is asked in pieces. To find such rows: `SELECT c.n FROM c LEFT JOIN p ON p.n = c.n WHERE c.n IS NOT NULL AND p.n IS NULL`.
+  What it costs: `ADD CHECK`, or `ALGORITHM=COPY` beside a default or a comment, now copies a table that has a foreign key, where nadb used to read it or only changed
+  its definition. Writes to the table wait meanwhile. With `foreign_key_checks=0` nothing changes.
+- **`AUTO_INCREMENT = n` was passed over beside a change that writes the rows again,** such as `MODIFY x BIGINT, AUTO_INCREMENT = 50`.
 
 ## Fixed in 0.1.6
 

@@ -1030,29 +1030,40 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         crate::exec::check_default(c)?;
     }
 
+    // AUTO_INCREMENT=n: the next id is n, or past the ids used (MySQL).
+    let mut counter = None;
+    for act in &a.actions {
+        let AlterAction::TableOption(k, val) = act else { continue };
+        if k == "AUTO_INCREMENT" {
+            let n: u64 = opt_text(val).parse().map_err(|_| format!("Incorrect value for AUTO_INCREMENT: '{}'", opt_text(val)))?;
+            let used = rd.get(&catalog_autoinc_key(old.id)).and_then(|b| b.get(..8).map(|x| u64::from_le_bytes(x.try_into().unwrap()))).unwrap_or(0);
+            counter = Some(n.saturating_sub(1).max(used));
+        }
+    }
+    let count_on = |batch: &mut Batch| {
+        if let Some(n) = counter {
+            batch.put(catalog_autoinc_key(old.id), n.to_le_bytes().to_vec());
+        }
+    };
+
+    // Where MySQL writes every row again it asks each for its parent. That
+    // goes the long way round below, so that a big table takes it in steps.
+    let asks = by_copy && !s.no_fk_checks && crate::refnames::to_ask(&cat2, &old, &new, &from, true).is_some();
+
     // Only defaults change: the rows stay as they are (as MySQL, which
     // changes no row either), so a table of any size takes it at once.
-    if a.actions.iter().all(|x| matches!(x, AlterAction::Default { .. } | AlterAction::Hint(_) | AlterAction::ByCopy | AlterAction::TableOption(..))) {
+    if !asks && a.actions.iter().all(|x| matches!(x, AlterAction::Default { .. } | AlterAction::Hint(_) | AlterAction::ByCopy | AlterAction::TableOption(..))) {
         let mut batch = Batch::default();
         let mut v = old.id.to_be_bytes().to_vec();
         v.extend_from_slice(sql.as_bytes());
         batch.put(catalog_table_key(&name), v);
         crate::refnames::put(&mut batch, &followed);
-        // AUTO_INCREMENT=n: the next id is n, or past the ids used (MySQL).
-        for act in &a.actions {
-            let AlterAction::TableOption(k, val) = act else { continue };
-            if k != "AUTO_INCREMENT" {
-                continue;
-            }
-            let n: u64 = opt_text(val).parse().map_err(|_| format!("Incorrect value for AUTO_INCREMENT: '{}'", opt_text(val)))?;
-            let used = rd.get(&catalog_autoinc_key(old.id)).and_then(|b| b.get(..8).map(|x| u64::from_le_bytes(x.try_into().unwrap()))).unwrap_or(0);
-            batch.put(catalog_autoinc_key(old.id), n.saturating_sub(1).max(used).to_le_bytes().to_vec());
-        }
+        count_on(&mut batch);
         return Ok((batch, counted()));
     }
     // Only checks change: the rows are asked those now enforced and stay as
     // they are, whatever the size of the table.
-    if checks_only {
+    if checks_only && !asks {
         let fresh: Vec<&crate::checks::CheckDef> = new.checks.iter().filter(|c| c.active() && !c.asked_in(&old)).collect();
         if !fresh.is_empty() {
             let mut bad = None;
@@ -1116,6 +1127,8 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
             batch.put(crate::fulltext::copy_key(old.id), vec![0, crate::fulltext::VERSION]);
         }
         batch.put(catalog_altering_key(old.id), c.encode());
+        // (If the copy fails the ids go on from there: a gap, no more.)
+        count_on(&mut batch);
         return Ok((batch, Outcome { note: Some(COPYING.into()), ..Outcome::default() }));
     }
     let mut batch = Batch::default();
@@ -1136,7 +1149,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     }
     // Rows must satisfy the foreign keys of the new definition (checked once
     // all are written, so a self-reference finds rows later in the scan).
-    if let Some(new) = crate::refnames::to_ask(&old, &new, &from).filter(|_| !s.no_fk_checks) {
+    if let Some(new) = crate::refnames::to_ask(&cat2, &old, &new, &from, by_copy).filter(|_| !s.no_fk_checks) {
         for vals in &written {
             crate::fk::check_child(&cat2, &new, vals, None, rd, &batch)?;
         }
@@ -1155,6 +1168,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let mut v = old.id.to_be_bytes().to_vec();
     v.extend_from_slice(sql.as_bytes());
     batch.put(catalog_table_key(&name), v);
+    count_on(&mut batch);
     crate::rules::begin(&new, rd, &mut batch);
     crate::refnames::put(&mut batch, &followed);
     Ok((batch, altered(if by_copy { written.len() as u64 } else { 0 })))
@@ -1644,18 +1658,23 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
                 c.rng = ctx.rng;
             }
             Phase::OwnKeys => {
-                let Some(new) = crate::refnames::to_ask(&old, &new, &c.from).filter(|_| c.fk_checks) else {
+                let Some(new) = crate::refnames::to_ask(&cat2, &old, &new, &c.from, c.by_copy).filter(|_| c.fk_checks) else {
                     c.phase = Phase::Referrers;
                     c.at = Vec::new();
                     return Ok(());
                 };
                 let (page, more) = rd.scan_page(&c.at, &prefix(c.new_id, 1), chunk_rows(), false);
-                for (_, v) in &page {
+                let mut stopped = None;
+                for (i, (k, v)) in page.iter().enumerate() {
                     let vals = row_decode(v, new.columns.len())?;
                     crate::fk::check_child(&cat2, &new, &vals, None, rd, &batch)?;
+                    if i + 1 < page.len() && TEST_CHUNK_ROWS.with(|n| n.get() == 0) && began.elapsed() >= std::time::Duration::from_millis(50) {
+                        stopped = Some(k);
+                        break;
+                    }
                 }
-                match page.last() {
-                    Some((k, _)) if more => c.at = [k.as_slice(), &[0]].concat(),
+                match stopped.or(page.last().filter(|_| more).map(|r| &r.0)) {
+                    Some(k) => c.at = [k.as_slice(), &[0]].concat(),
                     _ => {
                         c.phase = Phase::Referrers;
                         c.at = Vec::new();
@@ -2073,6 +2092,41 @@ mod column_tests {
             if let Some((_, Some(e))) = o.note.as_deref().and_then(super::ended) {
                 return Err(e.to_string());
             }
+        }
+    }
+
+    /// Where MySQL writes the whole table again, every row is asked for its
+    /// parent, also one written without (MySQL 9.7.4).
+    #[test]
+    fn a_change_by_copy_asks_for_the_parents() {
+        for pieces in [false, true] {
+            for (parent, orphan) in [("p (n)", "(3,9,1,'c')"), ("c (id)", "(3,9,1,'c')"), ("p (n)", "(3,2,1,'c')")] {
+                let d = Db::new();
+                let off = crate::exec::Session { no_fk_checks: true, ..d.s.clone() };
+                d.ok("CREATE TABLE p (n INT PRIMARY KEY, x INT)");
+                d.ok(&format!("CREATE TABLE c (id INT PRIMARY KEY AUTO_INCREMENT, n INT, x INT, v VARCHAR(9), CONSTRAINT f FOREIGN KEY (n) REFERENCES {})", parent));
+                d.ok("INSERT INTO p VALUES (1,1),(2,2)");
+                d.run_as(&format!("INSERT INTO c VALUES (1,1,1,'a'),(2,NULL,2,'b'),{}", orphan), &off).unwrap();
+                let refused = orphan.starts_with("(3,9");
+                for change in ["MODIFY x BIGINT", "MODIFY n INT, ALGORITHM=COPY", "COMMENT = 'x', ALGORITHM=COPY", "ADD CHECK (x < 100)", "AUTO_INCREMENT = 50, ALGORITHM=COPY", "ALTER x SET DEFAULT 4, ALGORITHM=COPY"] {
+                    let r = alter(&d, &format!("ALTER TABLE c {}", change), pieces);
+                    assert_eq!(r.is_err_and(|e| e.starts_with("Cannot add or update a child row")), refused, "{} {} {}", change, parent, pieces);
+                }
+                // What leaves the rows alone does not ask, nor does an ALTER of the parent.
+                for sql in ["ALTER TABLE c ADD COLUMN z INT", "ALTER TABLE c ALTER v SET DEFAULT 'q'", "ALTER TABLE p MODIFY x BIGINT", "ALTER TABLE c DROP FOREIGN KEY f, MODIFY x INT"] {
+                    alter(&d, sql, pieces).unwrap_or_else(|e| panic!("{} {}: {}", sql, pieces, e));
+                }
+                assert_eq!(d.q("SELECT COUNT(*) FROM c"), "3");
+                d.ok("INSERT INTO c (x) VALUES (7)");
+                assert!(refused || d.q("SELECT MAX(id) FROM c") == "50", "{}", pieces);
+            }
+        }
+        // With checks off nothing is asked.
+        let d = Db::new();
+        let off = crate::exec::Session { no_fk_checks: true, ..d.s.clone() };
+        d.ok("CREATE TABLE c (id INT PRIMARY KEY, n INT, FOREIGN KEY (n) REFERENCES c (id))");
+        for sql in ["INSERT INTO c VALUES (1,9)", "ALTER TABLE c MODIFY n INT, ALGORITHM=COPY"] {
+            d.run_as(sql, &off).unwrap();
         }
     }
 

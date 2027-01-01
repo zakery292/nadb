@@ -552,8 +552,10 @@ in MySQL a column a key refers to cannot go (1829), nor its index (1553), nor
 get a type that does not fit (3780), and `ALGORITHM=COPY` cannot rename it
 (1846). `RENAME TO` may stand beside other changes; for a table with a policy,
 or one large enough to be copied in pieces, it is refused (1235). Rows
-written with `foreign_key_checks = 0` are asked for their parent only by an
-ALTER that adds the key or changes a type in it.
+written with `foreign_key_checks = 0` are asked for their parent by an ALTER
+that adds the key, changes a type in it, or is one that MySQL runs by copying
+the table (`ALGORITHM=COPY`, another type for any column, `ADD CHECK`): 1452.
+Such an ALTER copies a table with foreign keys in nadb too.
 
 A `REPLACE` deletes the row it takes the place of, so `ON DELETE` counts for its
 children, but only for the keys whose values the new row does not have: those
