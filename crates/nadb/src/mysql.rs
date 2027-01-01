@@ -4361,7 +4361,7 @@ impl Conn {
         self.io.put(&p);
         for (c, t) in cols.iter().zip(&types) {
             let mut d = Vec::new();
-            let name = nadb_sql::parser::procedure::as_written(c.get("name").and_then(|v| v.str()).unwrap_or(""));
+            let name = nadb_sql::parser::procedure::titled(c.get("name").and_then(|v| v.str()).unwrap_or(""));
             let table = c.get("table").and_then(|v| v.str()).unwrap_or("");
             let db = if table.is_empty() { "" } else { &self.db };
             column_def(&mut d, db, table, &name, t);

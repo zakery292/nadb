@@ -20,6 +20,12 @@ pub(crate) fn sent(after: &str) -> Option<(String, usize)> {
     Some((String::from_utf8(word).ok()?, SENT.len() + hex.len() + 2))
 }
 
+/// Is this a word that `read` writes otherwise? (A comment of the client's that
+/// begins like SENT says another.)
+pub(crate) fn changed(word: &str) -> bool {
+    word.starts_with('"') || word.eq_ignore_ascii_case("REAL")
+}
+
 /// A text that `read` has changed, or part of it, as it was sent.
 pub(crate) fn undone(text: &str) -> Cow<'_, str> {
     if !text.contains(SENT) && !text.contains("|\u{1}") {

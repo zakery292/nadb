@@ -97,6 +97,10 @@ know of no program that sends one, other databases differ more, and to match MyS
   `IF(g = 1, ?, i)` a decimal sent as text can give the right values with a DOUBLE column type instead of DECIMAL(30).
   In a kept `TIMEDIFF(c, ?)`, with a TIME column, sending a datetime and then a time can give a
   difference where MySQL gives NULL. A text parameter in a nested CASE can also take the wrong WHEN arm.
+- **A prepared comparison of a date with something that is none gives NULL where MySQL gives 0:** `SELECT d = ?` or `d < ?` with `6` or `''`, and
+  `UPDATE ... SET o = (d = ?)` stores it. The same in 0.1.4.
+- **When a date or time column was made a text column, a kept `h IN (?, ?)` or `NOT IN` compares texts at once,** as one prepared after the change does in
+  both; in MySQL the kept one still compares times. So a kept `UPDATE` or `DELETE` can take other rows than in MySQL. The same in 0.1.4.
 - **Turning one type into another can still be refused, and without strict mode store another value.** Of 45864 `UPDATE`s, `INSERT ... SELECT`s and
   `ALTER`s in strict mode, every type into every type, 12 stored something else than MySQL (719 before 1 January 2027; five of them are right since that count, the smallest `DOUBLE`s into a
   `DOUBLE(10,3)` are most of the others) and 695 were refused that MySQL takes (3,681). Without strict mode 238 (2,106) and 6,255 (9,765): most of the refused are

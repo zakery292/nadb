@@ -27,7 +27,7 @@ impl Delivery {
         let mut t = computed_long(col_type(Some(kind), &[]), table);
         t.flags = flags | t.flags & UNSIGNED_FLAG;
         p.clear();
-        column_def(p, if table.is_empty() { "" } else { &c.db }, table, &nadb_sql::parser::procedure::as_written(name), &t);
+        column_def(p, if table.is_empty() { "" } else { &c.db }, table, &nadb_sql::parser::procedure::titled(name), &t);
         c.io.queue(p);
         self.types.push(t);
     }
