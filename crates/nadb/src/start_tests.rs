@@ -373,3 +373,24 @@ fn a_rebuilt_node_waits_out_the_longest_promise() {
     }
     let _ = fs::remove_dir_all(&d);
 }
+
+/// The start goes on in the same process once the copy is in place: nothing may
+/// still be at work on the directory then. (A thread that removed `store.old`
+/// met the removal in `open`, and the node ended with "No such file".)
+#[test]
+fn a_rebuilt_node_leaves_nobody_at_its_files() {
+    let d = test_dir("start-rebuilt-alone");
+    rebuild::begin(&d).unwrap();
+    order::claim(&d).unwrap();
+    // So many that a thread would still be busy with them.
+    for i in 0..3_000 {
+        fs::write(d.join(format!("store/{i}.tmp")), b"").unwrap();
+    }
+    make(&snapshot::incoming_dir(&d), Some((20, None)), &[(20, store(20))].into_iter().collect());
+    snapshot::write_marker(&d, 20, 1).unwrap();
+    rebuild::complete(&d, 0, NodeKind::Data, (20, 1), 4).unwrap();
+    assert!(!d.join("store.old").exists(), "somebody still removes it");
+    let seen = look(&Still::from(&*d), 0, NodeKind::Data).unwrap().unwrap();
+    open(&d, 0, NodeKind::Data, 700, seen).unwrap();
+    let _ = fs::remove_dir_all(&d);
+}
