@@ -350,10 +350,11 @@ among them the only one that would have lost a confirmed write. The other four h
 fault of nadb: a node did not notice that its storage thread had ended. That is repaired.
 
 A second set of 40 followed on 30 December. Of the 30 that matter, 20 were caught: 19 of 20 in the code that agrees and stores, but
-**only 1 of 10 in the code that decides when a client gets its answer** ([all of them](docs/mutants/core-20261230.md)). Tests of three real
-machines were written for that, and they now see 7 of 9 of these. In a third set, new places in that same code, they saw 1 of 12
-([list](docs/mutants/answer-20261231.md)). Most of those only make an answer later; by reading the code, three could give an old
-one, for a moment after a change of leader. None of these faults is in nadb, but a test that would see all of them is still missing. It is being written.
+**only 1 of 10 in the code that decides when a client gets its answer** ([all of them](docs/mutants/core-20261230.md)). Tests on three local
+nodes caught 7 of those 9 misses and 1 of 12 faults in a third set.
+In the 0.1.6 development tree, tests of the server's decisions caught all 9 and 11 of the 12.
+The one they missed changes a branch the server cannot reach today.
+See the [results and limits](docs/mutants/answer-20261231.md) of the repeat on those same faults.
 
 ## How far can it grow?
 

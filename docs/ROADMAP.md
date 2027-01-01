@@ -41,6 +41,7 @@ open. See R3 and R9 below.
 | M5.10 | In work | MySQL greeting and version queries report `9.7.4-nadb`. Follow version guards in SQL comments. |
 | A5 | In work | Require a fresh code for sensitive console changes. |
 | R4 | In work | [Prepare the catalog off the main loop](02-write-path.md#the-first-sql-statement-after-an-election) for an election. |
+| R11 | In work | Check [when client replies leave](mutants/answer-20261231.md) over all valid histories of up to six events in the test model. |
 | H3 | In work | [Hand over leadership](16-read-lease.md#handing-over-the-lead) on request. Try a quick transfer at an orderly stop. |
 | P2.1 | In work | [Skip stretches of deleted keys](07-storage-engine.md#stretches-without-a-live-row) during range reads. |
 | P3 | In work | Share a single log payload with peer writers and send an append and its adjacent flush to the disk thread together. |
