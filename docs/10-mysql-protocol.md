@@ -677,13 +677,28 @@ main loop and query workers. In particular a write takes the old view
 off the shelf. Reads that arrive then have to ask the loop and can wait
 a long time for a worker while other connections use the next view.
 
-The connection takes a turn **before** picking up a view. There are two
-turns per available CPU, at least four, so that the next thread can wake
-while another finishes its reply. At most 16 ordinary reads run at once
-as before. The separate workers that try short reads beside long ones
-still do so. The loop and the workers never wait for a connection's turn.
+The connection takes a turn **before** picking up a view. How many turns
+there are follows from how long the loop was ready to run and had no CPU:
 
-When all turns are in use the next place goes to the oldest waiter.
+- none of its time: 16 turns, or two per available CPU if that is more.
+  Where other programs run as well, fewer threads get less CPU;
+- half of its time or more: two per available CPU, at least four, so that
+  the next thread can wake while another finishes its reply;
+- in between: as many in proportion. The figure is a mean over the last
+  looks of the loop at its own time, at most one in 5 ms.
+
+At most 16 ordinary reads run at once as before. The loop and the workers
+never wait for a turn.
+
+When all turns are in use the next place goes to who came first. So nobody
+is passed, and a connection with its next statement ready goes to the back.
+Other orders were [measured and did not help](short-read-measurements.md#order-and-number-of-turns).
+
+A read that had to ask the loop comes back to its connection, and runs there
+without a turn: it has its view and has waited once. Since 0.1.6 this is so
+for a lookup by key too when 16 reads are running. Before, it stood in a line
+of its own for two threads, which seldom got a CPU among a hundred.
+
 Leaving the queue on timeout and giving someone a place use the same
 lock. A connection that waits holds no query slot, read view or lease
 proof for this read. It still needs the view and then the lease check

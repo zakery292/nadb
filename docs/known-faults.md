@@ -76,7 +76,8 @@ Jepsen's tests are run by us; this is not a review by the Jepsen company. The re
 ## Open: SQL and restore
 
 - **Many short reads together can still slow a single lookup.** [Taking turns](10-mysql-protocol.md#many-short-reads-at-once)
-  can reduce long waits but costs a wake when all places are busy. A slow first attempt can still divert short reads
+  can reduce long waits but costs a wake when all places are busy: with 100 connections a lookup took 12 ms at the median
+  where it took 7 without turns ([figures](short-read-measurements.md#order-and-number-of-turns)). A slow first attempt can still divert short reads
   of that shape to workers. With one competing process on the same CPU the wake-up test saw 300 sleeps for 300
   grouped reads. A traced run reached the 200 ms deadline after 1.87 s, with 172 ms of CPU and file reads charged.
 

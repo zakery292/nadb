@@ -5,6 +5,10 @@ reduced some of the longest waits. It did **not** keep all the gains
 for point reads or bring every p95 and p99 back to where it was before
 connections started doing their own reads.
 
+The [number of turns now follows the loop's waiting](#order-and-number-of-turns),
+which got more of both. The sections between here and there are about the
+fixed number that came before.
+
 ## Where the time went
 
 Both reads and writes waited. In the mixed workload with 150% of a CPU,
@@ -151,3 +155,76 @@ In the stale-read test, three rounds each of freezing the leader,
 cutting its links and cutting each direction separately gave 732 reads
 on connections to the former leader after a confirmed write. None
 returned stale data. There were 44 errors or missing replies.
+
+## Order and number of turns
+
+A second series, on another machine than the one above. It was fully loaded
+by other programs all the time, so only figures of one table can be compared
+with each other. Before, Main and Turns are as above; **Now** has up to 16
+turns, fewer the longer the loop waits for a CPU, and runs lookups by key that
+come back from the loop on their connection's thread. All builds ran at once
+and took the load by turns, 2 to 2.5 s each, in another order every round;
+the medians of three or four rounds are shown. Two servers of the same build
+(Before) differed by up to 8% in p50, 17% in p95 and 24% in p99 of a whole
+load, and by up to a third for one kind of statement in it.
+
+Two loads are new. **Writes**: half updates and inserts, the rest lookups and
+joins. **Sums**: one statement in five groups 600 rows, the others are lookups.
+150% of a CPU, 100 connections, p50/p95/p99 in milliseconds and CPU in
+microseconds per statement:
+
+| Test | Before | Main | Turns | Now | CPU µs |
+|---|---:|---:|---:|---:|---:|
+| Point | 14.0/23.3/30.9 | 7.3/26.8/48.6 | 13.0/19.2/22.8 | 12.0/21.0/27.9 | 203/143/169/167 |
+| Range | 27.8/55.1/76.3 | 11.9/40.9/74.0 | 20.8/27.9/32.8 | 18.7/28.9/36.9 | 449/232/260/262 |
+| Join | 16.4/37.3/56.7 | 10.3/39.9/73.3 | 18.0/24.7/28.0 | 16.4/27.2/35.5 | 270/213/241/242 |
+| Mix | 18.9/37.8/49.4 | 9.4/46.9/69.4 | 17.3/31.5/42.9 | 17.5/31.7/44.4 | 278/213/233/237 |
+| – its lookups | 24.2/40.1/51.9 | 9.9/54.8/75.3 | 18.1/33.2/46.4 | 17.9/31.0/43.2 | |
+| – its updates | 15.5/39.1/48.7 | 16.2/45.8/61.2 | 4.7/31.0/42.0 | 7.0/31.1/44.1 | |
+| Writes | 14.8/29.1/36.8 | 11.7/27.0/36.1 | 12.3/29.1/41.3 | 12.1/27.9/38.2 | 214/177/182/180 |
+| – its joins | 10.0/21.8/28.9 | 6.8/19.2/30.1 | 7.1/21.9/35.2 | 7.4/24.1/36.5 | |
+| Sums, lookups | 6.2/20.6/30.1 | 1.0/5.4/8.1 | 27.9/36.0/40.3 | 27.4/41.1/51.4 | |
+| Sums, groups | 123/206/216 | 149/166/176 | 30.1/39.1/43.9 | 32.5/50.9/61.0 | |
+
+Fewer connections, lookups only. (Measured one commit earlier: reads that came
+back from the loop waited for a turn too.)
+
+| Connections | Before | Main | Turns | Now | CPU µs |
+|---|---:|---:|---:|---:|---:|
+| 1 | 0.3/1.6/3.9 | 0.2/1.1/2.9 | 0.2/1.0/2.9 | 0.2/1.1/3.0 | 226/145/144/138 |
+| 8 | 1.2/3.9/6.4 | 0.6/3.3/5.9 | 0.6/3.0/5.1 | 0.6/2.9/5.0 | 196/129/129/132 |
+| 32 | 5.3/12.9/21.6 | 2.7/7.8/12.5 | 3.9/8.7/13.8 | 2.7/8.7/14.3 | 194/136/143/135 |
+
+Less CPU, 100 connections:
+
+| CPU | Test | Before | Turns | Now |
+|---|---|---:|---:|---:|
+| 40% | Point | 45.2/91.2/120.7 | 54.1/64.3/69.7 | 49.9/63.9/74.7 |
+| 40% | Mix | 64.9/141.1/194.8 | 70.5/119.7/151.2 | 70.6/115.8/150.3 |
+| 40% | Writes | 50.6/104.9/134.8 | 49.1/109.8/148.3 | 49.0/105.0/149.7 |
+| One, 90% | Point | 21.6/25.3/26.9 | 16.1/18.5/19.9 | 16.4/18.7/20.7 |
+| One, 90% | Mix | 34.2/58.2/66.6 | 23.4/38.6/105.5 | 24.1/33.7/43.9 |
+| One, 90% | Writes | 5.7/62.3/72.1 | 4.6/76.0/83.8 | 17.4/33.7/39.7 |
+| One, 90% | – its updates | 2.9/11.4/46.5 | 4.4/14.8/52.2 | 26.8/34.8/40.0 |
+
+What it says:
+
+- **The tail of the mix was mostly not about turns.** While 16 reads were
+  running, a lookup by key that had to ask the loop stood in a line for two
+  threads. Those two got a CPU as seldom as each of the hundred connections.
+  In an early trial on Main, letting the connection run it took p95 of these
+  lookups from 65 to 36 ms, with any number of turns.
+- **Few turns leave CPU unused on a busy machine.** With four of them the
+  server used 125% of its 150% for lookups, Main 147%. That, and a wake for
+  each wait, is what a lookup lost.
+- **The order gives no more.** Each connection waits for its answer, so the
+  mean is the number of connections through the throughput, whatever the
+  order. Newest first with an age limit of 2.2 times the mean wait gave a p50
+  of 5 to 7 ms for lookups in two trials of two rounds, and a p95 of 43 to 52 ms where Before had 32 to
+  37. Cheapest first, by the CPU its shape took lately and with an age limit,
+  made no difference in the mix; among the sums it made the tails of both
+  kinds longer than first come, first served.
+
+What is not reached: with 100 connections a lookup has neither the p50 nor the
+CPU of Main. And lookups beside dear statements wait as long as those do;
+Before they waited less, and the dear ones four times as long.
