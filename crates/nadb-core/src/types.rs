@@ -65,21 +65,61 @@ impl Entry {
 /// FNV-1a 64. Placeholder until the storage format picks a real CRC; it only
 /// has to detect corruption, not resist an attacker.
 pub fn entry_checksum(term: Term, index: Index, payload: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut eat = |b: u8| {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    for b in term.to_le_bytes() {
-        eat(b);
+    let mut h = EntryDigest::new(term, index);
+    h.add(payload);
+    h.0
+}
+
+struct EntryDigest(u64);
+
+impl EntryDigest {
+    fn new(term: Term, index: Index) -> Self {
+        let mut h = Self(0xcbf2_9ce4_8422_2325);
+        h.add(&term.to_le_bytes());
+        h.add(&index.to_le_bytes());
+        h
     }
-    for b in index.to_le_bytes() {
-        eat(b);
+
+    fn add(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= b as u64;
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
     }
-    for &b in payload {
-        eat(b);
+}
+
+/// From this size the leader sends an extra round and the sender
+/// shares a single entry with the log.
+pub const LARGE_PAYLOAD: usize = 1 << 20;
+const SLICE: usize = 2 << 20;
+
+/// Not visible in the log. The driver serializes other proposals until
+/// this is submitted or the leader steps down.
+pub struct Draft {
+    term: Term,
+    index: Index,
+    payload: Vec<u8>,
+    digest: EntryDigest,
+    done: usize,
+}
+
+impl Draft {
+    pub fn new(term: Term, index: Index, payload: Vec<u8>) -> Self {
+        Self { term, index, payload, digest: EntryDigest::new(term, index), done: 0 }
     }
-    h
+
+    /// Hash at most 2 MiB this turn. The caller can service peers between slices.
+    pub fn advance(&mut self) -> bool {
+        let end = self.done.saturating_add(SLICE).min(self.payload.len());
+        self.digest.add(&self.payload[self.done..end]);
+        self.done = end;
+        self.done == self.payload.len()
+    }
+
+    pub(crate) fn finish(self, term: Term, index: Index) -> Entry {
+        assert_eq!((self.term, self.index, self.done), (term, index, self.payload.len()));
+        Entry { term, index, checksum: self.digest.0, payload: Some(std::sync::Arc::new(self.payload)) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

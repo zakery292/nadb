@@ -24,7 +24,7 @@ use nadb_core::{Config, Durability, Entry, HardState, Index, Input, Message, Nod
 use crate::tls::Stream;
 use crate::cluster::Member;
 use crate::sysinfo::{Counted, Routed, SENT_PEERS};
-use crate::codec::{decode_message, encode_message, read_frame, write_frame};
+use crate::codec::{decode_frame, Frame, read_frame, write_frame};
 use crate::kv;
 use crate::quick::Line;
 use std::collections::{HashMap, HashSet};
@@ -469,6 +469,11 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut tables_at = store.applied();
     APPLIED.store(tables_at, Ordering::Release);
     let mut terms = crate::rules::Terms::from(node.term_of(store.applied()));
+    // Between validation and proposal, keep the next log slot for this
+    // SQL statement. At most one client command can arrive per slice, so
+    // even a maximum-sized entry holds at most 32 other proposals.
+    let mut draft: Option<(nadb_core::Draft, Box<Running>, u64)> = None;
+    let mut after_draft = std::collections::VecDeque::new();
     macro_rules! apply_one {
         ($entry:expr) => {{
             let entry: Entry = $entry;
@@ -510,9 +515,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             crate::mysql::typed::moved(moved, entry.index);
                             tables_at = entry.index;
                         }
-                        for (k, v) in b.changes {
-                            store.write(k, entry.index, v);
-                        }
+                        store.write_batch(entry.index, b.changes);
                         if accounts {
                             crate::accounts::changed();
                         }
@@ -551,7 +554,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             for out in node.resign(now()) {
                 if let Output::Send { to, msg: msg @ Message::Release { .. } } = out {
                     if let (Some(tx), true) = (peers.get(&to), keep.proven_new.get(&to).is_some_and(|n| n.load(Ordering::Acquire))) {
-                        let _ = tx.try_send((Instant::now(), encode_message(&msg), 0));
+                        let _ = tx.try_send((Instant::now(), Frame::new(msg), 0));
                     }
                 }
             }
@@ -623,7 +626,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         crate::links::leads(node.leader_hint());
         // Entries left to apply: look for events, but do not sleep.
-        let wait = if apply_q.is_empty() { next_tick.saturating_sub(now()) } else { 0 };
+        let wait = if draft.is_none() && apply_q.is_empty() { next_tick.saturating_sub(now()) } else { 0 };
         let paused = matches!(install, Some(Install::Draining { .. } | Install::Committing));
         let ev = if let Some(ev) = (!paused).then(|| released.pop_front()).flatten() {
             Some(ev)
@@ -877,6 +880,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                     // No lease: it waits for a round (below), as a SELECT does.
                     _ if present && proof == nadb_core::ReadProof::Round => {
                         console_held.push(Held { line, reply, who, came: now(), confirmed: None });
+                    }
+                    Cmd::Write { .. } | Cmd::Web(_) | Cmd::Barrier | Cmd::Rebuild { .. } if draft.is_some() => {
+                        after_draft.push_back(Ev::Client { line, reply, who, current });
                     }
                     Cmd::Write { op, level } => {
                         let payload = kv::encode(&op);
@@ -1169,6 +1175,10 @@ pub fn serve(opts: ServeOpts) -> ! {
         if node.role() != Role::Leader {
             keep.streams.publish(0, 0);
             recent.clear();
+            if let Some((_, r, _)) = draft.take() {
+                // Nothing was appended. The next leader may reuse the slot.
+                let _ = r.reply.send(not_leader_json(&node, &client_addr));
+            }
             for r in searching.drain(..).chain(sql_running.take()) {
                 let _ = r.reply.send(not_leader_json(&node, &client_addr)); // never proposed: safe to retry
             }
@@ -1198,6 +1208,19 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let _ = reply.send("{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed while the table was altered; the ALTER goes on, look at the table before you run it again\"}".into());
             }
             (stepping, copying) = (None, true);
+        } else if let Some((mut bytes, r, req)) = draft.take() {
+            what = "checksumming a log entry";
+            if bytes.advance() {
+                outs.extend(node.write_draft(now(), req, bytes, opts.durability));
+                let ok = outcome_json(&r.out, Some(node.last_index()));
+                sql_inflight.push_back((req, ok, r.reply));
+                overlay.push(node.last_index(), node.term(), r.opts.conn, r.batch);
+                if !searching.is_empty() {
+                    overlay.since(node.last_index() - 1).for_each(|(i, keys)| recent.note(i, keys));
+                }
+            } else {
+                draft = Some((bytes, r, req));
+            }
         } else if !store.backlogged() && !node.is_recovering() {
             if acked == u64::MAX {
                 acked = node.last_index();
@@ -2413,6 +2436,14 @@ pub fn serve(opts: ServeOpts) -> ! {
                         } else {
                             let req = next_req;
                             next_req += 1;
+                            // ALTER, restore and account changes retain their
+                            // immediate publication bookkeeping below.
+                            if payload.len() >= nadb_core::LARGE_PAYLOAD && !protected
+                                && matches!(r.stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Commit)
+                            {
+                                draft = Some((nadb_core::Draft::new(node.term(), node.last_index() + 1, payload), Box::new(r), req));
+                                break;
+                            }
                             let level = if protected { Durability::Instant } else { opts.durability };
                             outs.extend(node.step(now(), Input::Write { req, payload, level }));
                             if protected {
@@ -2459,6 +2490,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }
             }
             }
+        }
+        if draft.is_none() && !after_draft.is_empty() {
+            released.append(&mut after_draft);
         }
         if let Some(Install::Draining { index, term }) = install {
             if !store.busy() && old_files.ended() {
@@ -2543,7 +2577,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             false => crate::codec::for_old(msg),
                         };
                         if let Some(msg) = msg {
-                            let _ = tx.try_send((Instant::now(), encode_message(&msg), hb)); // full or down: drop, the protocol retries
+                            let _ = tx.try_send((Instant::now(), Frame::new(msg), hb)); // full or down: drop, the protocol retries
                         }
                     }
                 }
@@ -2878,7 +2912,7 @@ fn disk_loop(mut wal: Wal, rx: Receiver<DiskOp>, ev: SyncSender<Ev>) {
 
 /// A frame for a peer: when it was queued, its bytes, and the term if it is
 /// a heartbeat (an empty Append), else 0.
-type Outgoing = (Instant, Vec<u8>, u64);
+type Outgoing = (Instant, Frame, u64);
 
 /// What the send threads know of the event loop, to repeat heartbeats while
 /// it is busy for a moment.
@@ -3022,26 +3056,26 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
                 }
             };
             if hb != 0 {
-                last_hb = Some((hb, first.clone()));
+                last_hb = Some((hb, first.heartbeat().to_vec()));
             }
             note(q, 0, first.len());
-            if oversize(&first) {
+            if oversize(first.len()) {
                 continue;
             }
-            if write_frame(&mut w, &first).is_err() {
+            if first.write(&mut w).is_err() {
                 break 'conn;
             }
             loop {
                 match rx.try_recv() {
                     Ok((q, m, hb)) => {
                         if hb != 0 {
-                            last_hb = Some((hb, m.clone()));
+                            last_hb = Some((hb, m.heartbeat().to_vec()));
                         }
                         note(q, 0, m.len());
-                        if oversize(&m) {
+                        if oversize(m.len()) {
                             continue;
                         }
-                        if write_frame(&mut w, &m).is_err() {
+                        if m.write(&mut w).is_err() {
                             break 'conn;
                         }
                     }
@@ -3260,7 +3294,7 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSe
                 }
                 Err(_) => return,
             };
-            match decode_message(&frame) {
+            match decode_frame(frame) {
                 Ok(msg) => {
                     // A higher term ends this node's heartbeat repeats at
                     // once, before the loop has read the message.
@@ -3307,15 +3341,15 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSe
 /// refused before they grow this large (codec::MAX_ENTRY); one can only be
 /// an entry logged before that check, and the follower stays behind on it
 /// (recovering one is not built: ROADMAP R).
-fn oversize(frame: &[u8]) -> bool {
+fn oversize(len: usize) -> bool {
     static SAID: AtomicU64 = AtomicU64::new(0);
-    if frame.len() <= crate::codec::MAX_PEER_FRAME {
+    if len <= crate::codec::MAX_PEER_FRAME {
         return false;
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     if now >= SAID.load(Ordering::Relaxed) + 10 {
         SAID.store(now, Ordering::Relaxed);
-        eprintln!("nadb: not sending a {} MiB message to a peer (over {} MiB): an entry this large predates the size check, and that peer stays behind on it", frame.len() >> 20, crate::codec::MAX_PEER_FRAME >> 20);
+        eprintln!("nadb: not sending a {} MiB message to a peer (over {} MiB): an entry this large predates the size check, and that peer stays behind on it", len >> 20, crate::codec::MAX_PEER_FRAME >> 20);
     }
     true
 }

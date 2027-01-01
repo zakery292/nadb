@@ -305,3 +305,27 @@ one look at a flag. The first read after a large delete still walks it once
 
 A key written many times is not walked through either: after 8 versions of no
 use a read jumps to the one it wants, by the index of blocks in a table.
+
+## Large log entries
+
+An ordinary INSERT, UPDATE, DELETE or COMMIT with at least 1 MiB of encoded
+changes can spend several turns preparing its log checksum. Each turn
+consumes at most 2 MiB. After validation the leader holds the next log
+slot for that statement, including its term and index in the checksum.
+Other proposals wait, including rebuild barriers. Peer traffic and ticks
+continue. Losing leadership discards the draft without appending anything.
+Account protection, restore and ALTER keep their original proposal path.
+
+Before proposing an entry of at least 1 MiB the leader sends a round to its
+peers. A caught-up peer gets a heartbeat before it reads the frame. A peer
+catching up follows the ordinary replication limits. For one large entry
+the sender writes the frame header, the log's shared bytes and any trailing
+timestamp. The receiver checks the checksum and keeps the receive buffer.
+Both ends use the existing wire format.
+
+For a sorted batch of more than 10,000 distinct keys, the store can merge
+the batch with the active memtable in one pass. The new version goes
+before any old version of the same key. The new chunks share old records,
+and old views retain their own gap notes. For a repeated version or a
+small change beside a large memtable, the store inserts key by key.
+Application still finishes on the event loop before the index advances.
