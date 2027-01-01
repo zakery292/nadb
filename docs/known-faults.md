@@ -212,6 +212,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.4
 
+- **The main loop waited for the lock of the memory allocator,** most of all near the memory limit, where free memory was handed
+  back to the system under that lock: messages of other nodes waited 150 to 230 ms, and an election can start after 300. nadb now
+  has jemalloc as its allocator on Linux ([doc 09](09-network-and-roles.md)). Found 1 January 2027.
 - **A block cache that had once made room for other memory stayed small for as long as the node was busy.** It is cut when the node uses more
   than seven eighths of its memory limit, and the cut aims for three quarters; it grew again only below three quarters. It now grows
   up to thirteen sixteenths, by the same small steps and after the same two quiet minutes. 0.1.1 to 0.1.4 have it. Found 1 January 2027.

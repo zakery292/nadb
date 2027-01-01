@@ -122,8 +122,13 @@ healthy `prefer`/`normal` node exists; it is never a reason to be unavailable.
   See `nadb_cache_capacity_bytes` for the current limit and `nadb_cache_bytes`
   for space charged. The gauges for statements, answers, transactions and
   pending log payloads describe parts of the process. Do not add them to
-  the allocator totals. On systems with mallinfo2, `nadb_allocator_free_bytes`
-  includes free space in arenas even if some pages are no longer resident.
+  the allocator totals. `nadb_allocator_free_bytes` is what the allocator
+  holds in memory beside what is in use.
+- On Linux nadb uses jemalloc (linked in, version fixed), not the allocator of glibc. That one frees, copies
+  and hands back under the lock of an arena, and the main loop stood in line for it. One node, 800 MiB, 1.3 CPUs, the same load of
+  key reads, sorts and small writes, two runs each: with glibc the loop slept on such a lock in 14 and 20 % of looks at it, and 319 and 222
+  turns took 20 ms or more; with jemalloc 132 and 37. Four arenas; free pages go back to the system after about a second, at once when
+  memory is short. Page faults were three to six times as many, CPU time about the same.
 - The others elect a new Peacekeeper after hearing nothing for
   `--election-ms` (default 300; the real wait is between one and two times
   that). Give every node the same value. Measured on one machine, killing the
