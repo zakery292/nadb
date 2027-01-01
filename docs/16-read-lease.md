@@ -13,18 +13,17 @@ on an older version). Reads then needed only `role == Leader`.
 
 ## 16.1 What is promised
 
-Every answer that leaves a Peacekeeper:
+For ordinary SQL against shared state, a write has its log entry and a
+read needs proof of leadership. The proof can be a lease or a fresh
+majority round. A parse error or a busy reply reveals no row and needs
+neither. The proof protects the view used for a read. A transaction can
+deliberately keep an earlier view under its isolation level.
 
-- has a committed log entry of its own (a write), or
-- leaves with proof that this node still led after the answer was worked out
-  (a lease that holds when it leaves, or a round to a majority begun after),
-  or
-- describes no data (an error such as a parse error, busy or a lock wait
-  timeout).
-
-Without such proof, a client gets an error, never the old value: after the
-limit the statement has (16.6), or `not_leader` when the node steps down, and
-the port then asks the new Peacekeeper.
+If proof is missing, the server waits or returns an error. A request
+returned as `not_leader` before it ran can go to the new Peacekeeper.
+An uncertain write cannot safely be retried on that basis. See §16.5
+for the different paths. The early `fast` acknowledgement of a key-value
+write is outside this SQL guarantee.
 
 ## 16.2 The promise (each voter)
 
@@ -75,7 +74,7 @@ the port then asks the new Peacekeeper.
 
 ### Handing over the lead
 
-Run `nadb hand-over --config FILE` to move the lead without stopping
+In the 0.1.6 development tree, run `nadb hand-over --config FILE` to move the lead without stopping
 the node. With `NADB_CLUSTER` or `--cluster SPEC` the same command works
 without a settings file. The command uses the cluster client port with
 its usual access rules. A node logs the request and its outcome,
@@ -157,31 +156,11 @@ disk before asking others, and the first entry committed and applied in
 its own term before it can use a read lease. Normal elections take over
 on failure.
 
-#### The original local trial at `11f52cca`, before the stop changed
+#### Checking a hand-over
 
-We kept 50 MySQL connections on the witness, forwarding to one of two
-data nodes. Each connection aimed for one insert followed by a read of
-that key every 125 ms, about 400 writes and 400 reads a second in all.
-We used release builds, the default timeouts and durability, and a shared
-limit of 1.5 CPUs and 3 GiB for the three nodes and the driver together.
-After SIGTERM the stopped node restarted immediately. Gaps are the longest
-intervals between successful replies throughout a run, including startup
-of the workload. Every confirmed insert was present with its expected
-value in the final scan.
-
-| Action repeated 20 times | Changes of leader | Confirmed writes | Write gap (ms) | Read gap (ms) | Failed writes / reads |
-|---|---:|---:|---:|---:|---:|
-| SIGTERM on `6fea7fb2`, first run | 17 | 13,284 | 999.5 | 1,012.2 | 673 / 8 |
-| SIGTERM on `6fea7fb2`, repeat | 18 | 15,212 | 1,362.5 | 1,366.4 | 700 / 5 |
-| `nadb hand-over` | 20 | 8,599 | 18.9 | 20.6 | 0 / 0 |
-| SIGTERM with hand-over | 20 | 13,075 | 51.0 | 52.2 | 0 / 0 |
-
-The old build sometimes elected the same node again after restart.
-Both baseline runs failed the check for 20 changes. The first shared
-the host with a build. Some writes with an uncertain outcome did reach
-the table, 14 in the first run and 8 in the repeat. The client never
-resent one of them. These numbers depend on the machine and load.
-A client connected to the process being stopped loses its connection.
+The original experiment at `11f52cca` waited for readers on a stop.
+The current SIGTERM path skips that wait. Use the measurements below
+for the revised path. They distinguish a command from an orderly stop.
 
 To repeat, use `node scripts/hand-over-test.js BIN PORT MODE` with
 `plain` on the old build and `command` and `stop` on the new build.
@@ -193,18 +172,7 @@ Both 0.1.4 and 0.1.5 as either a witness or a data node caused a refusal
 on request and the ordinary stop on SIGTERM.
 
 The simulator's `--hand-overs` flag requests changes during faults.
-In single-fault mode we ran seeds 1 through 500 with
-`--topology 2d1w --clock-skew 20 --short-restarts --lose-promise`
-and 501 through 1,000 with `--topology 3d --copies --cut finish --wipes`.
-The chosen node won the next term in 2,566 of 2,647 releases. No default
-or instant confirmation was lost. All 96,682 fast confirmations from
-voluntarily released terms survived. Faults in other terms lost 1,370
-fast writes, as their durability level permits.
-
-Another 100 seeds from 1,001 with
-`--topology 4d1w --mixed-timeouts --clock-skew 20 --doubles` passed.
-The chosen successor won the next term in 70 of 80 releases. All 1,960
-fast confirmations in released terms survived.
+See the overlapping crash case below.
 
 #### Stops after the repair
 
@@ -275,8 +243,14 @@ They do not establish that a stop always costs less than before.
 
 #### Continuous writes after the repair
 
-We repeated the 50-connection trial above on release builds with the
-same limits. The driver restarts the stopped node immediately. It can
+The driver opens 50 MySQL connections on a witness that forwards to
+one of two data nodes. Each connection aims for one insert and a read
+of its key every 125 ms. The combined targets are 400 inserts and 400
+reads per second. Release builds and the driver shared a limit of 1.5
+CPUs and 3 GiB. Timeouts and durability used their defaults. The gaps
+include the start of the workload.
+
+The driver restarts the stopped node immediately. It can
 win again, unlike in the relay trial where the driver waits for a write
 on another node first. Each run verified every confirmed row.
 
@@ -302,7 +276,7 @@ With `--hand-overs` in single-fault mode, seeds 1–500 on each of 2D1W,
 3D and 4D1W passed. Of 1,996 releases, the target won the next term
 1,967 times. No `default` or `instant` confirmation was lost.
 
-The simulator reports a failure for `--seed 20563 --mode chaos
+A historical simulator run recorded permitted losses for `--seed 20563 --mode chaos
 --topology 2d1w --clock-skew 20 --short-restarts --hand-overs`.
 Five of 2,355 `default` writes were lost and all 760 `instant` writes
 survived. The same happened before this repair. For request 6463 the
@@ -358,7 +332,7 @@ write in it that a client has been told of, and two reads one after the other
 never go back in time. A view lies there for one second at most, so an idle node
 keeps no old files.
 
-Every door goes through the same check on the Peacekeeper: reads sent on by a
+The same proof is needed for shared data read on the Peacekeeper, including reads sent on by a
 follower's MySQL port or client port, a follower's console, the direct point
 read, SHOW and information_schema, reads in a transaction, locking reads. A
 MySQL port answers itself only SELECTs that read no table and no named time
@@ -382,7 +356,7 @@ checked.
 | writes in a transaction, a read-only COMMIT | the answer gate at each answer; a COMMIT with writes: its entry | stale-answer-test.js |
 | a refusal at a write's admission from the catalog or the accounts (no such table, denied) | the answer gate | stale-answer-test.js |
 | a prepare's parameter types | the read path; or 1205 within the statement's limit | stale-answer-test.js, no-majority-test.js |
-| a write | its committed entry | all of them |
+| an SQL write that changes stored rows | its committed entry | all of them |
 | login (the account read) | the read path | not separately |
 | `nadb backup` | the Peacekeeper's commit index only with proof (`STATUS` says proven); else it waits, then refuses | stale-answer-test.js |
 | GET_LOCK and its kin | only in a lock generation, under a lease (16.7) | lock-holder-test.js, stale-answer-test.js |
@@ -423,29 +397,36 @@ connection, or carry its own fencing value.
 
 ## 16.8 Old and new versions together
 
-A node of a version before the lease neither sends nor reads the new fields:
-it would drop the link at an unknown one. So:
+All published tags from 0.1.0 through 0.1.5 support the lease. A mixed
+0.1.5 and 0.1.6 cluster still uses the lease or a majority round.
+Each successful Append reply advertises capabilities. The low 48 bits
+carry the promise in microseconds and bit 63 marks the reply.
+[The core definitions](../crates/nadb-core/src/types.rs) assign these
+bits in the 0.1.6 tree.
 
-1. A new voter marks each successful answer (a field old versions do not read
-   on success).
-2. A new Peacekeeper adds `sent` to Appends, and sends Release, only on a link
-   where such a marked answer arrived after the link was made.
-3. A new voter echoes only to an Append that carried `sent`.
+| Bit | Capability |
+|---:|---|
+| 48 | Read lease |
+| 50 | Current trigger format. Versions 0.1.4 and 0.1.5 advertise the earlier bit 49 instead. |
+| 51 | FULLTEXT postings |
+| 52 | Second factor for console login |
+| 53 | Stored procedures |
+| 54 | Heartbeats on the return connection |
+| 55 | New SQL functions in stored expressions |
+| 58 | Hand-over |
+| 59 | Explicit database catalog |
 
-A voter is proven old once it has answered an Append of this term on its
-present link without the mark. It is proven new once marked. Otherwise it is
-unknown: fail closed. With fewer than majority − 1 voters that are not proven
-old, reads go on as before the lease. They are as safe as before, no more:
-one log line per term says so. Only during a
-rolling upgrade.
+The sender checks support for each operation separately. In particular
+a return heartbeat proves nothing about hand-over support.
+Follow [the upgrade order](13-setup.md#4a-upgrading-nadb-upgrade).
 
-- A new Peacekeeper whose only reachable voters run an older version can
-  prove no read: reads fail, and the error names the older node. So an upgrade
-  goes witness first, then the data node that does not lead, the Peacekeeper
-  last, never while a node is down (docs/13). `nadb install` refuses a restart
-  out of that order.
-- A new Peacekeeper with older voters refuses named locks. An older
-  Peacekeeper gives them as before.
+**Before the lease protocol.** An unmarked successful reply in the
+current term on the current link identifies an old voter. Silence does
+not. If too many voters are proven old for any lease majority to exist,
+`read_proof` can return `AsBefore`. The server logs the loss of protection.
+If a majority could still support leases, missing echoes can instead
+cause a read to time out. This legacy fallback is about the lease bit,
+not the other features in the table.
 
 ### Heartbeats during a large transfer
 
@@ -684,16 +665,15 @@ These are measurements on a shared machine.
   not covered, nor is a promise file put back together with the vote file of
   the same time: nothing in the folder shows it. Start such a node with an
   empty folder.
-- **Membership is static,** from the cluster string. A change is a restart of
-  every node, which (b) covers. The witness counts as a voter.
+- **Membership is static,** from the cluster string. This proof does not cover a
+  change of membership. The witness counts as a voter.
 
 ## 16.10 Not covered
 
 - A paused or live-moved VM whose clock stands still (16.9).
 - A whole data folder put back from a copy, or the promise and the vote file
   together (16.9).
-- Reads while the versions are mixed: as safe as before the lease, no more
-  (16.8).
+- Reads on the legacy path with voters from before the lease protocol (§16.8).
 - The COUNT and STATUS lines of the client port.
 - A client working outside the database after its connection holding a lock
   is gone (16.7).
@@ -702,8 +682,7 @@ These are measurements on a shared machine.
 
 ## 16.11 How to repeat the tests
 
-Each script starts its own three nodes (0 and 1 data, 2 the witness) on this
-machine and removes them. Some need `compat/node_modules` (mysql2). PORT is
+The scripts start temporary local clusters. Check the topology in each script. Some need `compat/node_modules` (mysql2). PORT is
 the first of the ports it uses. Each must fail on a version before the fix
 before it is trusted on the fix. Where that was so, it is said in the commit
 that added the test.

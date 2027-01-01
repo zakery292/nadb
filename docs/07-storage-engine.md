@@ -1,25 +1,16 @@
 # 07 — Storage engine: versioned, log-structured
 
-Status: built, in `crates/nadb-store`; §7 lists what is left. Status of the work: `ROADMAP.md`.
+## 1. From log to table
 
-## 1. Choice: LSM, not B-tree
+The [replication log](02-write-path.md) also serves as the write-ahead log.
+The engine applies committed entries to an in-memory sorted table.
+A default write can be committed before a majority has flushed it.
+The checkpoint therefore has a separate durability rule (§5).
 
-The replicated log (doc 02) is already the write-ahead log: every change is
-written, flushed and agreed there first. The engine's job is to turn the
-committed log into something fast to read. A log-structured merge tree
-(memtable → sorted, immutable files → background merging) fits that:
-
-| | LSM (chosen) | B-tree (InnoDB, Postgres heap) |
-|---|---|---|
-| Writes | Sequential: memtable, then whole files | Random page writes, plus its own WAL |
-| Second WAL | Not needed: the replicated log is the WAL | Needed for torn pages, double-write buffer |
-| Versions (MVCC) | Natural: each version is just another key | Undo logs or old tuples plus vacuum |
-| Snapshots for a lagging node | Ship the immutable files | Copy pages while they change |
-| Reads | May check several files (bloom filters cut this) | One tree walk |
-| Cost | Background compaction | Page splits, fragmentation, vacuum |
-
-RocksDB, CockroachDB (Pebble), TiKV and ScyllaDB made the same choice for
-the same reasons. Embedded time-series stores are append-only for the same reasons.
+A flush creates an immutable sorted file. Background compaction merges
+files to limit the number a read has to search. See
+[the store](../crates/nadb-store/src/lib.rs) and
+[the table format](../crates/nadb-store/src/table.rs).
 
 ## 2. Versions are log indexes
 
@@ -29,8 +20,9 @@ already a single, global, gap-free order that every node agrees on, so:
 - A **snapshot read at index i** sees, for each key, the newest version ≤ i.
   Every replica gives the same answer for the same i: reads are
   deterministic and comparable across nodes (a checker can diff them).
-- **Time travel** for free, back to the garbage-collection horizon:
-  `GET key --at 41000`.
+- The key-value command `nadb get KEY --at INDEX` can read a retained
+  version. The garbage-collection horizon bounds this history.
+
 - **Re-applying** an entry is harmless: the same key at the same index
   with the same value. After a crash the engine replays the log from its
   own checkpoint and ignores anything it already has.
@@ -54,52 +46,49 @@ data/store/
   and changed pages (up to 128 record references each). The records are
   immutable. Reads still filter by snapshot version, including when
   versions of one key span several pages. A long read keeps the memtables
-  it started with in memory after they are flushed: up to 16 long reads at once,
-  each about the flush limit or more under heavy writes. `mem_bytes` does
-  not include them.
+  it started with in memory after they are flushed. The `mem_bytes`
+  figure covers the active and frozen memtables. Older roots pinned
+  only by readers can still use memory. The default flush threshold
+  is 8 MiB. A busy flusher or a large batch can take it past that.
+
 - **Flush**: when the memtable passes a size limit, it is written as a new
   table (temp file, fsync, rename, fsync directory). Then the manifest is
   rewritten with the new table and **checkpoint = the highest applied index
   in it**. Everything ≤ checkpoint is now durable in the engine.
-- **Table file** (format 2): 16 KB blocks of sorted records (key, version
+- **Table file** (format 2): blocks targeting 16 KiB of sorted records (key, version
   descending, value), each LZ4-compressed when that saves space and
   checksummed; then a block index (first key of each block, offset); a bloom
   filter over keys; the table's last key; a footer with offsets, counts,
   min/max version and a checksum. A table is never modified after it is
   written. Format 1 (uncompressed, no key range) is refused with a message:
-  that node is wiped and catches up again.
+  keep the original directory and check the [recovery rules](02-write-path.md#5-recovery) before rebuilding.
 - **Compaction**: see §3b. While merging, versions older than the
   **horizon** are dropped, except the newest one at or below it (so reads at
   the horizon still work). A tombstone at or below the horizon is dropped
   only when no deeper level holds any key of the merge (nothing older can be
   under it).
 
-## 3b. Levels (built 2026-12-27)
+## 3b. Levels
 
-The first two compaction schemes failed on a 5 GB dev restore: merging
-everything rewrote the store on every flush; size-tiered merging (each run of
-similar sizes into one file) grew a 10 GB file that every later merge had to
-rewrite, needed twice the space while it ran, and left 300 overlapping files
-that every read had to consult. A row count took a minute on a disk doing
-20 MB/s. The store is now leveled, as LevelDB and RocksDB are:
+The store chooses the level furthest over its target. The defaults are
+in `Options`. Each store can run one compaction at a time.
 
 - **Level 0** holds flushed memtables, newest first; their key ranges overlap.
-- **Levels 1 to 6** each hold tables of about 32 MB with **disjoint key
-  ranges**, sorted by key. Level 1 holds about 128 MB, each deeper level ten
+- **Levels 1 to 6** each hold tables of about 32 MiB with **disjoint key
+  ranges**, sorted by key. Level 1 holds about 128 MiB, each deeper level ten
   times the one above.
-- **Compaction**: when level 0 has more than 4 tables, all of them merge
+- **Compaction**: level 0 becomes eligible above four tables or flushes. When selected, all its tables merge
   with the level-1 tables they overlap. When a deeper level is over its
   size, one of its tables (round the key space in turn) merges with the
   tables it overlaps one level down. A table with nothing to overlap below
-  moves down without being rewritten. Outputs are split into ~32 MB files,
+  moves down without being rewritten. Outputs are split into about 32 MiB files,
   only between two keys, so every version of a key stays in one file.
 - **Invariant**: for one key, upper levels hold newer versions than lower
   ones (level 0 newest table first). A read stops at the first hit; a range
   read merges the memtables, each level-0 table and one stream per level
   (one open table per level, not one per file).
-- Cost: each byte is rewritten about ten times per level it passes, but a
-  merge touches tens of MB, never the store; space overhead is about 10%
-  rather than 2×.
+Compaction needs space for both its inputs and its unfinished outputs.
+The peak depends on overlap and how long readers keep old files open.
 
 ### Memory for a merge
 
@@ -135,7 +124,7 @@ tables that cannot hold the key.
 
 `scan(start, end, at, limit)`: a merge over the memtable and every table,
 yielding the newest version ≤ at per key, skipping tombstones. Ordered by
-key, so prefix and range queries (and later, indexes) come from the same code.
+key. Prefix scans, ranges and secondary indexes use this order.
 
 The server reads at its applied index. A read at the Peacekeeper's applied
 index sees every committed write it has applied; that it still leads is proven
@@ -159,22 +148,24 @@ for each read (doc 16).
 - On open, the directory is synced before a stray file is moved. After a
   killed process the new MANIFEST may be in the kernel's memory only.
 
-## 6. Log compaction and snapshots (stage 2, built)
+## 6. Log compaction and snapshots
 
-**What may be dropped.** A node drops log entries up to a point `c` only if
-all of these hold:
-- `c` is in its engine's durable state, the checkpoint named by a *durable*
-  MANIFEST (`durable_checkpoint`, which can trail `checkpoint` while a
-  MANIFEST write is in flight);
-- `c` is on its own disk;
-- `c` is durably committed: flushed on a majority including a data node, so
-  no future Peacekeeper can ask for it to be rolled back. The Peacekeeper
-  sends this point (its instant-commit index) in every Append.
+A data node starts with the checkpoint named by a durable MANIFEST.
+`durable_checkpoint` can trail `checkpoint` during a MANIFEST write.
+A witness has no table checkpoint to wait for. It starts with the commit
+index. Both cap the starting index at the end of their own log.
 
 The core keeps the base `(index, term)` so that elections and the Append
-consistency check still work at the cut. A Peacekeeper keeps the newest
-~64 MB (at most 50k entries) behind its checkpoint, so a peer that is a
-little behind catches up from the log.
+consistency check still work at the cut. The normal cut walks back from that index
+until it reaches 64 MiB of payload, 50,000 entries or the previous base.
+It keeps whole entries, so the last entry can carry the retained payload
+past 64 MiB. Witness entries have no payload. The counters bound the
+retained history behind that index, not the whole log or process memory.
+See `compact_point` in [server.rs](../crates/nadb/src/server.rs).
+Snapshot catch-up can lower the proposed cut further. Finally
+[the core](../crates/nadb-core/src/node.rs) caps it at the applied index
+(commit index for a witness), the local flush and the known durable
+commit. A durable commit needs a majority of disks including a data node.
 
 ### Keeping the log after a snapshot
 
@@ -192,8 +183,9 @@ frame counts as activity only. Loss of the term ends protection. The
 usual checkpoint, flush and durable commit checks still apply to every
 cut. No vote, write acknowledgement or file format changes.
 
-While the tail builds up, the Peacekeeper slows admission of large SQL
-writes. It uses the bytes of the statement, transaction or encoded result
+In 0.1.6 the Peacekeeper can slow admission of large SQL writes while
+the tail builds up. Both the tail and the incoming work must reach 64 KiB
+for the delay to apply ([catchup.rs](../crates/nadb/src/server/catchup.rs)). It uses the bytes of the statement, transaction or encoded result
 available at scheduling time. A short INSERT that computes a large row
 can run on a worker and wait before the usual conflict check. Small
 writes can go past it within the normal rules for locks and connection
@@ -212,7 +204,7 @@ applies and that peer gets no new protection for three minutes. A very
 slow peer may still need several snapshots. This bounds what a stalled
 peer can cost the other writers.
 
-**On disk.** The log is a directory of 64 MB segments plus a small `logbase`
+**On disk.** The log is a directory of segments with a 64 MiB target plus a small `logbase`
 file (two checksummed slots, one fdatasync). The base is written before any
 segment is removed; segments wholly at or below it are deleted, entries at or
 below it in the first kept segment are skipped on open. A log from before
@@ -257,17 +249,9 @@ issues on the way:
   until its log again reaches the group's commit point and its voting bar
   (doc 02), since compaction made catching up slower.
 
-A tempting fix for a rare stall, refreshing the voting bar while counting
-the node's own log as healthy, lost committed writes in the sweep and was
-dropped. A second failure while a restarted node still waits for its bar
-therefore stalls the group rather than risk it (needs an operator; noted).
-
-**Cluster check (three machines, dev restore data).** The upgrade adopted the
-old single-file logs. A follower wiped to an empty disk copied 25.6M store
-records (2.1 GB) in 3 minutes and caught up. The transfer caused no
-elections, and the sender had one slow loop turn. The first version served
-pages from the event loop and caused 62 elections; that is why the sender
-now runs on its own thread over a view.
+A recovering node must not count its own uncertain log as a healthy
+copy. A second failure can therefore leave the group waiting. See
+[when a majority has crashed](02-write-path.md#when-a-majority-has-crashed).
 
 ## 6b. Tests (charter doc 00)
 
@@ -278,7 +262,7 @@ now runs on its own thread over a view.
   random versions above the horizon.
 - **Crash test**: stop at every point of a flush and a compaction (files
   half-written, manifest not yet renamed); reopen; the reference must still match.
-- **Power cuts and disk errors** (`tests/power.rs`): doc 00, T4.
+- **Power cuts and disk errors** (`crates/nadb-store/tests/power.rs`): doc 00, T4.
 - **Corruption**: flip bytes in tables; open must refuse or report, never
   return wrong data.
 - **Levels**: three shuffled passes of overwrites and deletes over 3,000
@@ -293,18 +277,12 @@ now runs on its own thread over a view.
 - Cluster: after a failover test, every data node returns identical `scan`
   results at the same index.
 
-## 7. Later stages
+## 7. Limits
 
-2. ~~Snapshot transfer, log compaction~~ (built, §6). Still to do: send
-   table files instead of rows, resume an interrupted transfer, and throttle
-   the sender.
-3. ~~Levelled compaction, compression, a block cache~~ (built). Still to do:
-   compact row encoding (varints), bulk ingest of sorted files for
-   restores, more than one compaction at a time, and the encodings embedded
-   time-series stores use for time-series tables.
-4. ~~Rows, columns and secondary indexes on top~~ (built, doc 08).
-5. ~~A simulated filesystem, so that crashes in the engine are covered~~ (done
-   otherwise: real files, recorded and cut, doc 00 T4).
+Snapshot transfer sends live records. An interrupted transfer may have
+to start again. Files on the sender can stay open until the last reader
+of the frozen view releases them. See [the roadmap](ROADMAP.md#next)
+for planned work on memtable size and large changes.
 
 ## The block cache
 
@@ -332,20 +310,9 @@ put there while it is written, in the main part if those were used again. (Befor
 compaction was followed by a dip: all that it had moved was read anew.) If the
 file does not come to be, its blocks are forgotten.
 
-InnoDB counts more than this cache: each page on the way from the root of the
-index, and pages it read ahead are not counted as read for the statement. Measured on
-9.7.4, 300,000 rows: 3.4 pages asked for by a read by key and 247 by a list of
-50 rows through an index, where nadb asks for about one block for each row. So
-90 % found here are about 97 % there. To compare the two, take blocks or bytes
-read per statement.
-
-What was tried on recorded accesses, data three times the cache (found in
-memory, a load of readings / a shop): CLOCK without ranges 96.2 / 55.5 %, LRU
-with a midpoint 97.0 / 69.3 with ranges, 2Q 96.6 / 68.3, S3-FIFO 97.0 / 70.1, W-TinyLFU
-97.1 / 70.9. Blocks kept over a compaction add 0.6 and 0.8 to S3-FIFO. Who goes
-matters little, then, and that ranges stay matters most. A part for packed blocks (60 %
-of the room) found 98.6 / 72.6 % but each block found there has to be unpacked,
-which by our estimate costs more CPU than it saves as long as the system has the file in memory.
+For comparisons, measure the number of blocks and bytes read per
+statement. Different engines count index pages and read-ahead differently.
+A cache hit percentage alone does not tell how much work a read required.
 
 ## Reading long ranges cheaply
 
@@ -356,13 +323,9 @@ evicts the page.
 On a miss, the visitor reads up to 256 KiB of neighbouring blocks per
 system call, stopping before the next cached block. It starts with one
 block, then requests twice the number just read, reuses one buffer for
-blocks that do not stay, and checks each block with a checksum of 64-bit words. The first format's
-byte-at-a-time FNV took as long as LZ4: over 1.9 GB of blocks (13.8 GB
-unpacked), read 1.1 s, checksum 2.6 s, unpack 4.2 s; the new sum takes
-0.16 s and one reused buffer brings unpacking to 3.3 s. A filter over
-2.55 M rows of 39 columns went from 1.6 to 1.1-1.2 CPU seconds. Blocks
-written before keep their codec byte and sum and are read as they are; a
-merge rewrites them. An older binary cannot read the new blocks.
+blocks that do not stay, and checks each block with a checksum of 64-bit words. The codec byte selects raw or LZ4 storage and the checksum.
+The reader still accepts codec bytes 0 and 1 with the older FNV sum.
+The writer uses 2 and 3. These codecs already exist in the 0.1.0 tag.
 
 ## One block for a row, not two
 
@@ -398,12 +361,12 @@ The log, `nadb status` and `nadb_step_*` in the metrics say how far it is.
 
 ## Rows without their long values, beside the table
 
-A row lies in one piece, so who wanted a number of it read the 64 KB beside
-that number too. A table file that is mostly long values now has a companion,
-`000123.slim.apart` (`slim.rs`): the same keys and versions, each value of
-1 KB or more left out (its place says how long it was, and nothing may be decided on that). A SELECT that wants
-none of the columns left out in a file reads the companion of that file
-(`View::narrow`, `Reader::narrow`); all else reads the table.
+Since 0.1.5 a table with long values can have a companion file such
+as `000123.slim.apart` ([slim.rs](../crates/nadb-store/src/slim.rs)).
+It holds the same keys and versions. In rows it can shorten, the writer
+records the length in place of each value of at least 1 KiB.
+A SELECT can use that file when it needs none of the omitted columns
+(`View::narrow`, `Reader::narrow`). Otherwise it reads the full table.
 
 - **Written with the table** by a flush or a compaction, if it is at most a
   quarter of it. For files from before, one thread makes them after a start,
@@ -430,21 +393,12 @@ none of the columns left out in a file reads the companion of that file
   and a short row cannot be written (`Batch::put`).
 - **Whole rows are read** in a transaction that notes what it reads for its
   COMMIT, for UPDATE and DELETE, under a row policy, by a SELECT with a
-  subquery, and where a wanted column is long in some row of the file. Not
-  built; transactions would need another way to tell that a row is unchanged.
-- **What is left.** 20,000 rows of 65 KB, a cache of 200 MB, 32 connections, 2
-  CPUs, one run: the newest row by an index 3.2 -> 628 per second (MySQL 9.7.4:
-  258), a list of 50 rows 7.5 -> 1956 (2783), a filter over all rows 2.1 -> 116
-  (242). In the middle the list takes 3.1 times as long as in MySQL, and 3.9
-  times on the same table without the long column: that is what nadb needs for
-  a row, not the long values. The same goes for the filter.
+  subquery, and where a wanted column was omitted from the companion.
 
 ## Stretches without a live row
 
 A delete leaves a marker until a compaction, and so does an index entry of a
-row that changed. A job queue (`WHERE done = 0 ORDER BY id LIMIT 1`) walked
-over the markers of every job done so far: 12 times slower at the end of
-50,000 jobs. A read that meets 64 markers in a row notes the stretch in
+row that changed. A read that meets 64 tombstones in a row records the stretch in
 memory (`gaps.rs`), and later reads step over it, up and down, in memtables
 and tables alike. A put into a stretch cuts it before the row can be seen; a
 read that began before a put notes nothing about that key; a rollback forgets
@@ -453,8 +407,8 @@ snapshot does not use it. Until a read meets such a stretch a write pays for
 one look at a flag. The first read after a large delete still walks it once
 (about 0.1 s for 900,000 rows), and the first after a restart.
 
-If jobs finish out of order, one open job can separate two long stretches.
-Once it closes, a read crosses its marker and reaches the next known
+A single live row can separate two long stretches.
+Once it is deleted, a read crosses its marker and reaches the next known
 stretch. The read records the part it just crossed even if it saw fewer
 than 64 markers. Later reads can then cross both stretches in one jump.
 Each part keeps its own version until the usual merging of old notes.

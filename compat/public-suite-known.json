@@ -1,6 +1,6 @@
 [
  {
-  "reason": "CREATE TRIGGER without BEFORE or AFTER and FOR EACH ROW is SQLite's own; MySQL refuses it (nadb has no triggers).",
+  "reason": "CREATE TRIGGER without BEFORE or AFTER and FOR EACH ROW is SQLite's own; MySQL refuses it.",
   "records": [
    "evidence/slt_lang_createtrigger.test#9",
    "evidence/slt_lang_createtrigger.test#13",
