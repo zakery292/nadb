@@ -1,6 +1,6 @@
 # Known faults of nadb
 
-Everything we know to be wrong, with what to do about it. The newest release is 0.1.5. What it repairs is under [Fixed in 0.1.4](#fixed-in-014).
+Everything we know to be wrong, with what to do about it. The newest release is 0.1.5. What it repairs is under [Fixed in 0.1.5](#fixed-in-015).
 Each repair has a test. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
 
 - [Open: the cluster](#open-the-cluster)
@@ -16,6 +16,8 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 
 ## Open: the cluster
 
+- **A prepared `SELECT` of a table fails with 1205 on a connection to a witness,** also for one row. Nothing wrong is answered. Connect programs that
+  prepare their statements (most drivers can) to a data node; the same statement sent as text works through a witness.
 - A bulk `DELETE` in a transaction can hold the main loop long enough for an election. Deleting 100,000 indexed rows took a loop turn of up to one second on two CPUs before the next statement ran. Applying the changes at COMMIT took a turn of 162 ms.
 - **When two of three nodes fail at once and one of them has lost its files, the cluster waits and gives no answer,**
   also after all three run again. A write may have been confirmed by just those two, and no node can know. Nothing is
@@ -210,15 +212,12 @@ know of no program that sends one, other databases differ more, and to match MyS
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
 
-## Fixed since 0.1.5, not released yet
-
-- **In 0.1.4 and 0.1.5 a condition that names no column (`AND 1 = 0`, `AND NULL`, a parameter that is false) was left out of a subquery tied by a key (`WHERE a.g = o.g AND 1 = 0`) from the 16th row outside on, without an error, also in `UPDATE` and `DELETE`.**
-- **The system database was not protected from accounts with wide rights on every database.** Clients can no longer change it (3552, 3554). The Peacekeeper checks this, so it holds once the Peacekeeper is upgraded. A cluster whose accounts are gone lets nobody in.
-
 ## Fixed in 0.1.5
 
 Version 0.1.4 and older have these faults, unless it says otherwise.
 
+- **A condition that names no column (`AND 1 = 0`, `AND NULL`, a parameter that is false) was left out of a subquery tied by a key (`WHERE a.g = o.g AND 1 = 0`) from the 16th row outside on, without an error, also in `UPDATE` and `DELETE`.**
+- **The system database was not protected from accounts with wide rights on every database.** Clients can no longer change it (3552, 3554). The Peacekeeper checks this, so it holds once the Peacekeeper is upgraded. A cluster whose accounts are gone lets nobody in.
 - **A read that wanted a small column of a row with long texts read the texts too.** Table files that are mostly long values have a second, small
   file beside them without these; old files get theirs in the background after the start ([doc 07](07-storage-engine.md)).
 - **A node killed while it wrote a large change could take minutes to start.** It looked for good log records behind the torn one and
