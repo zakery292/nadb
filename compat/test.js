@@ -252,14 +252,12 @@ test('the greeting and SQL server version follow the MySQL target', () => {
 test('README and docs name no other MySQL than the target', () => {
   const root = path.join(__dirname, '..'), target = require('./mysql-versions.json')[0].version;
   const older = {
-    'README.md': ['MySQL 5.6.51, the oldest one tried', 'MySQL 5.7.44, 8.0.46, 8.4.13 | Yes'], // dumps that load
-    'compat/README.md': ['8.4.13 and 8.0.46 are a', 'made beside MySQL 8.0 and is', 'beside 8.0.46, 158,531'], // the scoreboard, and a measurement
+    'README.md': ['MySQL 5.6.51, the oldest one tried', 'MySQL 5.7.44, 8.0.46, 8.4.13 | Yes', 'to 11:50 UTC | MySQL 8.0.46 |'], // dumps that load, and the measurement beside it
+    'compat/README.md': ['MySQL 8.4.13 and 8.0.46 on ports'], // the comparison with older versions
     'docs/06-access-control.md': ['on MySQL 8.0.45, `crates/nadb/src/hosts.rs`'], // measured
-    'docs/08-sql-and-restore.md': ['dumps of mysqldump 8.0.46', 'each from MySQL 5.6, 5.7 and 8.4'], // dumps tried
     'docs/10-mysql-protocol.md': ['MySQL 8.4 beside it'], // measured
     'docs/11-backup.md': ['mysqldump 8.0.46 dumps nothing'], // a fault of that version
     'docs/known-faults.md': ['nadb answers as MySQL 8.0.46 did'], // measured
-    'docs/ROADMAP.md': ['on nadb and on MySQL 8.0, and', 'binds tighter, as MySQL 8.0.31', 'as on MySQL 8.0; a second run'], // measured, and since when MySQL has it
   };
   const named = /(?:MySQL|mysqldump)(?:'s)?\s+(\d+\.\d+(?:\.\d+)?)(?! s\b)|(?<!TiDB )\b([89]\.\d+\.\d+)\b/g;
   const pages = ['README.md', 'compat/README.md', ...fs.readdirSync(path.join(root, 'docs')).filter(f => f.endsWith('.md')).map(f => 'docs/' + f)];

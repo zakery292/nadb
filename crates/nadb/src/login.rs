@@ -152,6 +152,7 @@ pub struct Node {
 }
 
 pub struct Door {
+    pub backups: Arc<crate::web_backup::Backups>,
     me: NodeId,
     members: Vec<Member>,
     origins: Vec<String>,
@@ -172,9 +173,9 @@ pub struct Door {
 }
 
 impl Door {
-    pub fn new(members: Vec<Member>, me: NodeId, origins: Vec<String>, http: String) -> Door {
+    pub fn new(members: Vec<Member>, me: NodeId, origins: Vec<String>, http: String, backups: Arc<crate::web_backup::Backups>) -> Door {
         let secret = crate::link::random::<32>().unwrap_or_else(|e| crate::die(&e.to_string()));
-        Door { me, members, origins, look: Mutex::default(), turn: Condvar::new(), tries: Mutex::default(), refused_codes: Mutex::default(), http, said: Mutex::default(), asking: Mutex::default(), basics: Mutex::default(), blind: hmac::Key::new(hmac::HMAC_SHA256, &secret) }
+        Door { backups, me, members, origins, look: Mutex::default(), turn: Condvar::new(), tries: Mutex::default(), refused_codes: Mutex::default(), http, said: Mutex::default(), asking: Mutex::default(), basics: Mutex::default(), blind: hmac::Key::new(hmac::HMAC_SHA256, &secret) }
     }
 
     fn look(&self) -> MutexGuard<'_, Look> {
@@ -494,6 +495,15 @@ impl Door {
         Ok(Action::Approved(action.to_string()))
     }
 
+    pub fn backup_access(&self, ip: IpAddr, bearer: &str) -> Result<Arc<Access>, No> {
+        let a = self.current(ip, bearer)?;
+        self.backups.allowed(&a.access)?;
+        if !a.hash.starts_with('~') {
+            return Err((403, "factor_required", "Set up an authenticator under Access before making backups."));
+        }
+        Ok(a.access)
+    }
+
     fn current(&self, ip: IpAddr, bearer: &str) -> Result<Account, No> {
         let (Some(known), true) = self.accounts(Some(Instant::now()), Duration::from_secs(3)) else { return Err(UNKNOWN) };
         let Who::Account(access) = judge(crate::link::keys(), Some(&known), false, Some(bearer), ip, unix_now())? else { return Err(OPEN) };
@@ -772,10 +782,14 @@ fn operator(status: &str) -> Option<u32> {
     (uid.next()? == "0").then_some(real)
 }
 
+/// Who runs this command as root: the account it was started from.
+pub fn local_root() -> Option<u32> {
+    operator(&std::fs::read_to_string("/proc/self/status").unwrap_or_default())
+}
+
 /// Local operator only. No HTTP path accepts an account name to reset.
 pub fn manage(members: Vec<Member>, action: &str, name: &str) -> Result<(), &'static str> {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let uid = operator(&status).ok_or("run nadb login as root on a node")?;
+    let uid = local_root().ok_or("run nadb login as root on a node")?;
     if crate::link::keys().is_empty() {
         return Err("a cluster key is required");
     }
@@ -1054,7 +1068,7 @@ mod tests {
     #[test]
     fn pages_that_may_read_answers() {
         let members = crate::cluster::parse("0=D@192.0.2.1:1:2,1=D@db2.example:1:2").unwrap();
-        let d = Door::new(members, 0, vec!["https://ops.example".into()], "0.0.0.0:7300".into());
+        let d = Door::new(members, 0, vec!["https://ops.example".into()], "0.0.0.0:7300".into(), crate::web_backup::Backups::new(0, None, None, vec![]));
         // What node 1 said; and just now, so it is not asked again.
         d.said.lock().unwrap().insert(1, (Instant::now(), Said { up: true, port: Some(7301), ..Said::default() }));
         assert_eq!(d.consoles(), [("192.0.2.1".to_string(), 7300), ("db2.example".to_string(), 7301)]);

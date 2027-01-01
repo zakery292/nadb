@@ -1,7 +1,8 @@
 # nadb console
 
-The web console of a nadb cluster. It reads, and on the Access page changes who may do
-what. It is plain HTML, CSS and JavaScript
+The web console of a nadb cluster, as in 0.1.6. It reads, and on the Access page it changes who may do
+what. It cannot change rows or tables, upgrade a node or make a backup. (0.1.5 has no SQL page, no list of versions, no *Check for updates*
+and no codes at the login.) It is plain HTML, CSS and JavaScript
 modules: there is no build step, and it loads nothing from the internet, so it works
 on an offline LAN.
 
@@ -60,7 +61,7 @@ Nothing is installed. Reloading the page forgets the result.
   only when no node serves the page, or when several nodes run on one machine (the members'
   addresses do not tell their console ports). Without a node behind the page, the Nodes field
   in the header edits the list and Watch saves it in this browser (`nadb.console.nodes`).
-- `#/cluster` (the default), `#/tables/<database.table>` `#/imports` and `#/sql` link straight to a screen.
+- `#/cluster` (the default), `#/tables/<database.table>`, `#/imports`, `#/sql` and `#/access` link straight to a screen.
 
 ## What it does
 
@@ -113,12 +114,16 @@ Nothing is installed. Reloading the page forgets the result.
   `compat/check.js` run saved to the console folder (`node check.js HOST:PORT --json
   ../ui/compat.json`): passed of total per driver, the failing checks with their reasons and
   every check. Without that file it says not measured. `ui/compat.json` is not committed.
-- **Tables**: the catalogue from `/api/tables`, grouped by database. It is read from a
+- **Databases**: the catalogue from `/api/tables`, grouped by database. It is read from a
   data node, because witnesses hold no tables. You can count a table's rows when you
   want to: counts are queued and run one at a time. The row browser pages through
   `/api/rows` with the `next` cursor. By default it reads from a follower, so the
   Peacekeeper is spared.
 
+- **Backups** lists files on the node serving the page. The node needs a private
+  `console-backup-dir`. An account with all global privileges and an authenticator
+  can approve a new backup. Closing the page leaves the worker running.
+  See [console backups](../docs/11-backup.md#console-backups).
 - **Access**: from `/api/access` (docs/06-access-control.md, section 6.4). *You*: who is logged in
   and what that account may do. *Accounts*, *Roles*, *Row policies* (and the keys tokens are signed
   with, by name) and *Nodes* (cluster key and TLS); a warning stands on every one of these pages
@@ -137,14 +142,16 @@ no digits are lost. Binary values (`{"hex": ...}`) are shown as hex.
 
 - `index.html`, `style.css`
 - `js/app.js`: start-up, node list, header and routing
+- `js/backups.js` lists files and requests one approved backup
 - `js/login.js`: the login screen, the token and which nodes get it
 - `js/cluster.js`: polling, Peacekeeper and term tracking, write rate, events
 - `js/overview.js`: the Cluster screen
 - `js/health.js`: the node health cards on the Cluster screen
 - `js/imports.js`: the Imports screen
 - `js/access.js`: the Access screen
+- `js/sql.js`: the SQL screen
 - `js/statement.js`: rights in plain words, quoting, and the dialog that shows and runs a statement
-- `js/tables.js`: the Tables screen, the count queue and the row browser
+- `js/tables.js`: the Databases screen, the count queue and the row browser
 - `check.html`, `check.css`, `js/check.js`, `js/check-report.js`: the page of `nadb check --page` and
   its report (doc 12). They are built into the program and no part of the console
 - `js/util.js`: DOM helpers, formatting, fetch with timeout, the JSON re-indenter

@@ -31,9 +31,28 @@ mkdir -m755 "$d/DEBIAN"
   echo "Installed-Size: $(du -sk "$d/usr" | cut -f1)"
   [ -z "$depends" ] || echo "$depends"
   echo "Description: Not Another Database, a replicated SQL database (experimental)"
-  echo " Three machines, no single one that must not fail, and the protocol of MySQL."
+  echo " Three machines hold one database: when one fails, the others go on. MySQL programs can connect."
   echo " Make this machine a node with: nadb install --new-cluster --id N --config FILE (without --new-cluster if other nodes have data)"
 } > "$d/DEBIAN/control"
+# (So that the next version can tell whether its unit was changed.)
+# All files: with a list of its own, dpkg-deb makes none, and `dpkg --verify` looks at no more than it names.
+(cd "$d" && find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum > DEBIAN/md5sums)
+cat > "$d/DEBIAN/preinst" <<'END'
+#!/bin/sh
+set -e
+# A unit of the package that was changed in place goes on, from the folder
+# where no package writes. (Changes there and in nadb.service.d stay anyway.)
+unit=/usr/lib/systemd/system/nadb.service own=/etc/systemd/system/nadb.service
+if [ "$1" = upgrade ] && [ -f $unit ] && [ ! -e $own ] && [ ! -L $own ]; then
+  was=$(sed -n 's| .*usr/lib/systemd/system/nadb.service$||p' /var/lib/dpkg/info/nadb.md5sums 2>/dev/null || true)
+  # (0.1.5 and before did not say.)
+  [ "$(md5sum < $unit | cut -d' ' -f1)" = "${was:-deab45bb30dcfcd943a973efd3f29984}" ] || {
+    mkdir -p /etc/systemd/system
+    cp -p $unit $own
+    echo "nadb: $unit was changed here: it is kept as $own"
+  }
+fi
+END
 cat > "$d/DEBIAN/postinst" <<'END'
 #!/bin/sh
 set -e
@@ -53,5 +72,5 @@ fi
 # (What nadb upgrade kept.)
 [ "$1" != remove ] || rm -f /usr/bin/nadb.old
 END
-chmod 755 "$d/DEBIAN/postinst" "$d/DEBIAN/prerm"
+chmod 755 "$d/DEBIAN/preinst" "$d/DEBIAN/postinst" "$d/DEBIAN/prerm"
 dpkg-deb --build --root-owner-group "$d" "$4/nadb_$2_$arch.deb"

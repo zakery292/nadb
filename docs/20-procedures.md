@@ -1,6 +1,30 @@
 # 20. Stored procedures
 
-Status: step 1, for 0.1.6. Procedures only: no stored functions, no events. What is said of MySQL here was tried on 9.7.4 on 1 January 2027, unless it says "not tried".
+Status: built, comes with 0.1.6; **0.1.5 has no procedures** and refuses them. Procedures only: no stored functions, no events. What is said of MySQL here was tried on 9.7.4 on 1 January 2027, unless it says "not tried".
+
+**To use them** nothing has to be switched on, but every node with data has to run 0.1.6 and be up when a procedure is made (section 5). An example, for the `mysql` client:
+
+```sql
+CREATE TABLE orders (id INT PRIMARY KEY, qty INT);
+
+DELIMITER //
+CREATE PROCEDURE add_order(IN p_id INT, IN p_qty INT, OUT p_total INT)
+BEGIN
+  DECLARE EXIT HANDLER FOR SQLEXCEPTION
+  BEGIN
+    ROLLBACK;
+    RESIGNAL;
+  END;
+  START TRANSACTION;
+  INSERT INTO orders (id, qty) VALUES (p_id, p_qty);
+  SELECT SUM(qty) INTO p_total FROM orders;
+  COMMIT;
+END//
+DELIMITER ;
+
+CALL add_order(1, 5, @total);
+SELECT @total;
+```
 
 ## 1. What is in
 
@@ -34,8 +58,8 @@ The body is one statement or a `BEGIN ... END` with any number of these:
 Variables stand wherever a value can, in subqueries and in `LIMIT` too. A variable goes before a column of the same name, as in MySQL.
 
 **Refused at `CREATE PROCEDURE`, with the statement named:** statements about accounts and rights, `CREATE` of another trigger or procedure (1303), `USE`, `LOCK TABLES`
-and `LOAD DATA` (1314), `RETURN` (1313), `SELECT ... INTO OUTFILE`, and all that nadb does not run outside (1235, with what to do instead). `ALTER PROCEDURE`, `GRANT ... ON PROCEDURE`, stored
-functions and events: 1235. Nothing is kept that would fail for a reason nadb knows at `CREATE`. A table that is not there is an error when the statement runs (1146), as in MySQL.
+and `LOAD DATA` (1314), `RETURN` (1313), `SELECT ... INTO OUTFILE`, and all that nadb does not run outside (1235, with what to do instead). `ALTER PROCEDURE`, stored
+functions and events: 1235. `GRANT ... ON PROCEDURE`: 1064; rights are given on a database or on all. Nothing is kept that would fail for a reason nadb knows at `CREATE`. A table that is not there is an error when the statement runs (1146), as in MySQL.
 
 `DELIMITER` is a word of the `mysql` client, not of the server.
 
@@ -104,16 +128,16 @@ catalog is loaded. Names are the same in any case (`P` and `p`), as in MySQL. `D
 
 | Situation | What happens |
 |---|---|
-| Some data node runs 0.1.5 or older, or is down | `CREATE PROCEDURE` is refused and names the node (`FEATURE_PROCEDURES`, asked as for triggers in [doc 14](14-triggers.md)). All else as before. |
+| Some data node runs 0.1.5 or older, or is down | `CREATE PROCEDURE` is refused (1235) and names the node (`FEATURE_PROCEDURES`, asked as for triggers in [doc 14](14-triggers.md), section 5). While a node of 0.1.5 leads, the error names no node. All else as before. |
 | All on 0.1.6, a procedure made, one node put back to 0.1.5 | It follows. It cannot read the catalog, so it ends when it is elected, and runs no statement. |
 | All are to go back | Drop all procedures first. |
 
 An older node could do no harm by leading, as it would with triggers: no write needs a procedure. But it would drop rows of rights it does not know, and lose the procedures of a database
 that is dropped. So it is kept out in the same way.
 
-`EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE` are new. Accounts that hold `ALL` at a level get them there, nobody else. What is missing beside all others is kept as a mark, as for `TRIGGER`.
+`EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE` are new in 0.1.6; `SHOW PRIVILEGES` does not list them yet. Accounts that hold `ALL` at a level get them there, nobody else. What is missing beside all others is kept as a mark, as for `TRIGGER`.
 
-**Dumps.** `mysqldump --routines` writes the procedures of nadb, and a dump of MySQL's loads with the `mysql` client and with `nadb restore`. One that nadb refuses is named in the report and the exit code is 1.
+**Dumps.** `mysqldump` leaves procedures out unless it is given `--routines`. With it, it writes the procedures of nadb, and a dump of MySQL's loads with the `mysql` client and with `nadb restore`. One that nadb refuses is named in the report and the exit code is 1.
 
 ## 6. Where nadb differs from MySQL on purpose
 
@@ -122,6 +146,7 @@ that is dropped. So it is kept out in the same way.
 - The three errors of section 3 pass every handler. In MySQL a `CONTINUE HANDLER FOR SQLEXCEPTION` also takes 1317: after `KILL QUERY` the body goes on, and a loop
   may never end. In nadb the CALL ends.
 - A variable of a type such as `INT` is answered as `BIGINT`, since it stands in the statement as a number. The value is the same.
+- `SIGNAL` and `RESIGNAL` run in a body only. Sent by itself, `SIGNAL` is refused (1235).
 - `SELECT @a := ...` in a body is refused (1235): write `SELECT ... INTO @a` or `SET`.
 - `SELECT ... INTO` of a value that does not fit warns (1292) where MySQL in strict mode gives an error.
 - `GET DIAGNOSTICS` knows `NUMBER`, `ROW_COUNT`, `RETURNED_SQLSTATE`, `MYSQL_ERRNO` and `MESSAGE_TEXT`. `SHOW WARNINGS` in a body is refused.

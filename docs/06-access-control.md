@@ -4,8 +4,8 @@ Status: layer 1 is built (accounts, passwords, roles, grants on tables and
 columns: doc 10) on the MySQL port, the console and the HTTP API, and so is
 layer 2 (row policies and tokens, §3). The nodes' own ports take the cluster
 key, and TLS is under all of them (§6). Not built: the offline feed (§4).
-Status of the work: `ROADMAP.md`. The owner chose the layered approach: MySQL-style
-users and grants first, then Postgres/Supabase-style row policies on top.
+This page describes the source beside it. **New in 0.1.6, not in 0.1.5:** codes at the console's login, approving changes with
+a code, `nadb login`, SQL and *Check for updates* in the console, and the rights `EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE`.
 
 ## 0. What nadb does and does not do
 
@@ -37,7 +37,7 @@ For the reference application the identity service issues tokens; nadb only chec
 
 | Method | Used by | Notes |
 |---|---|---|
-| `mysql_native_password` | MySQL clients and drivers (the reference application services today) | A client that begins with `caching_sha2_password`, MySQL's default, is asked to switch, so existing drivers work unchanged. Stored as MySQL's hash for it (SHA-1 twice, no salt), never the password. `caching_sha2_password` itself is not built |
+| `mysql_native_password` | MySQL clients and drivers | A client that begins with `caching_sha2_password`, MySQL's default, is asked to switch, so existing drivers work unchanged. Stored as MySQL's hash for it (SHA-1 twice, no salt), never the password. `caching_sha2_password` itself is not built: `CREATE USER ... IDENTIFIED WITH caching_sha2_password` is taken without a warning and makes a `mysql_native_password` account |
 | `token` (JWT) | Services that act for a user, over the MySQL port | Beside an account, not instead of one: the service logs in with its password and sends the user's token with its statements (§3.3). A login with a token alone is not built |
 | `cluster key` (built); mTLS | Node to node, nadb's own commands | The peer and client ports refuse anything else (§6) |
 
@@ -652,7 +652,7 @@ out makes the browser forget its own.
 `GET /api/cluster` needs a logged-in account. The server asks only its configured members
 for STATUS and returns the warnings of `nadb status`. It does not acknowledge a warning.
 The same report includes the upgrade order and what each node must wait for. With
-`?to=0.1.5` the order is for that release. Without a target, it assumes a release
+`?to=0.1.6` the order is for that release. Without a target, it assumes a release
 newer than every node. Neither request downloads anything or starts an upgrade.
 
 A logged-in user can choose *Check for updates* (`POST /api/updates` with an empty
@@ -712,7 +712,7 @@ MySQL clients still follow the MySQL login and grant rules.
    returned `ticket` and a fresh six-digit `code`. The ticket expires in 60 seconds.
    It is bound to this login and every byte of the action, including the target.
    A recovery code can log you in but cannot approve a change. If the old
-   phone is lost, have root run nadb login reset NAME on a node before you
+   phone is lost, have root run `nadb login reset NAME` on a node before you
    set up another authenticator.
 
 Check names in both dialogs. The console shows hidden characters as escapes
@@ -757,6 +757,27 @@ The following rules apply to account statements.
 | 409 `approval` | review the change again and get a new ticket |
 | 409 `last_administrator` | see above |
 | 503 `busy` | no Peacekeeper, or the outcome is not known: look before trying again |
+
+#### Backups from the console
+
+Backups start switched off. On each machine that should save files,
+set `console-backup-dir` to an existing private folder and restart the node.
+Open that node over HTTPS. **Backups** shows only files on this machine.
+A backup contains all databases, including rows the account normally cannot
+see. Both listing and making backups require an authenticator and
+`ALL PRIVILEGES ON *.*`. Grant option is unnecessary.
+
+`GET /api/backup` lists names, sizes, times and whether this node has verified
+the file since startup. It also shows the active job across the cluster.
+`POST /api/backup` takes the [one-change approval](#approving-one-change)
+with the string `backup` as its action. A fresh code starts one job. The
+destination is fixed on the node. 409 `versions`: a data node still runs an
+older version, or its version is not known. The browser cannot provide a filename,
+download the file, delete it or restore it.
+
+A job can continue after a browser closes or a new Peacekeeper takes over.
+If the machine stops, see [interrupted backups](11-backup.md#console-backups).
+The command line still works independently of this setting.
 
 ### 6.5 TLS
 

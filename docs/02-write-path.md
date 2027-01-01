@@ -1,13 +1,15 @@
 # 02 — The write path: buffer, Peacekeeper, durability levels
 
-Status: built, the read lease too (doc 16), except reads from followers, voter priority and membership changes. Status of the work: `ROADMAP.md`. Agreed with the owner: the buffer design plus corrections 1–6 (conversation 2026-12-26).
+The [consensus core](../crates/nadb-core/src/node.rs) decides when a
+write can be confirmed. The [server](../crates/nadb/src/server.rs)
+orders the disk requests and applies the committed entries.
 
 ## 1. Shape
 
 - A cluster (we call it a **group**) has one **Peacekeeper** (the leader), which puts every write in order.
-- Every write becomes an entry in the **buffer**: an ordered, append-only list. Each entry has a position, the term of the Peacekeeper that wrote it, a checksum, and the **row changes** the write produced (never the SQL text: `NOW()`, `UUID()` and AUTO_INCREMENT are evaluated once, by the Peacekeeper).
-- The Peacekeeper streams the buffer to every other node. Each node holds it in memory, writes it to its own disk in the background (that disk copy is the write-ahead log), and applies it to its storage engine.
-- Every node reports three positions: **received** (in memory), **flushed** (on disk) and **applied** (in the engine). The Peacekeeper always knows how far every node has got.
+- A log entry carries an index, the leader's term, a checksum and a payload. The server can batch changes. Data nodes apply the resulting changes. They do not repeat the original client statement to decide which rows to write.
+- A witness receives metadata for entries the leader has flushed. It never applies user rows.
+- The leader tracks each peer's reported progress. A received position can be ahead of a flushed position. A data node must also apply committed entries to its store.
 
 The disk thread handles requests in order. An append and the flush immediately
 after it travel in one request. An intervening truncate or any other operation
@@ -15,28 +17,44 @@ keeps its place. The thread reports the original flush number only after the
 append and sync both succeed. A disk error stops the node. The Peacekeeper
 still counts flushed positions separately from received positions.
 
-## 2. Durability levels (chosen per write)
+## 2. Durability levels
 
-| Level | The client is told "success" when | Survives | Rough cost on a LAN |
-|---|---|---|---|
-| `fast` | The Peacekeeper has it in memory | Nothing. If the Peacekeeper dies, the write may be gone | ~0.05 ms |
-| **default** | A majority of voters have **received** it (in memory) | Any one node dying | ~0.3 ms (one round trip) |
-| `--instant` | A majority of voters have **flushed** it to disk | A power cut across the whole site | ~1–5 ms (round trip + one shared fsync) |
+| Level | When the leader can confirm a write |
+|---|---|
+| `fast` | It has appended the entry in memory. A single crash can lose it. This option is available for key-value commands. |
+| `default` | A majority has received the entry. At least two data nodes must have received it, or all data nodes if there is only one, or one data node must have flushed it. A witness counts only up to its flushed position. |
+| `instant` | A majority has flushed the entry, including at least one data node. |
 
-Rules:
+The leader advances commitment through an entry in its own term.
+A flush covers the entries before it in log order. Several clients can
+therefore share one sync. See `advance_commit` in the consensus core.
 
-- **The order never changes.** `--instant` skips the *wait*, not the queue: it waits until everything up to and including its position is flushed on a majority. One fsync covers every entry queued behind it (group commit), so this stays cheap under load.
-- **Two crashes can precede the confirmation.** In a group of three, one node can be down when a second receives the write in memory and sends its reply. If the second crashes before flushing it, the reply can still reach the Peacekeeper. The client can then hear success with only one copy left. If the two restart and elect a Peacekeeper without that copy, the write can be lost. This exceeds the one-failure guarantee of `default`. Use `instant` to wait for a majority on disk.
-- **No silent downgrade.** If a majority cannot be reached, default and `--instant` writes stall and then fail with a clear error. They never quietly become `fast` (flaw L1 in doc 01).
-- **Degraded mode.** In a group with two data nodes and a witness, one data node can be down or behind while the other and the witness form a majority. The witness stores no rows. Both `default` and `instant` can confirm a write with just **one data copy**. The data node flushes it to disk before confirming it. A power cut leaves that copy on disk. Erasing that disk before the other data node catches up loses the write, even at `instant`. Nothing is blocked and the SQL client is not told, but the operator is: once the second copy has been missing for 5 s, the Peacekeeper's log and `nadb status` say since when there is only one copy, which node is away (or that the leading node's own disk hangs) and what to do, and the metric `nadb_one_copy` is 1. That ends when the other data node has everything on disk and has kept up for 5 s, not when it is merely back. After a change of Peacekeeper the new one finds this out for itself; if it cannot know when it began, it says "or earlier". `nadb_writes_confirmed_one_copy_total` counts the writes. (`crates/nadb/src/copies.rs`)
-- For SQL the level is the server's: `nadb serve --durability instant`, the same on every node. (Not built: `SET nadb_durability` for one connection or statement.)
+**Two crashes can precede the confirmation.** In a group of three, one node can be down when a second receives the write in memory and sends its reply. If the second crashes before flushing it, the reply can still reach the Peacekeeper. The client can then hear success with only one copy left. If the two restart and elect a Peacekeeper without that copy, the write can be lost. This exceeds the one-failure guarantee of `default`. Use `instant` to wait for a majority on disk.
 
-## 3. Peacekeeper election (correction 4)
+If a majority cannot be reached, nadb keeps the requested durability
+level. A client may get an error or lose the reply. A lost reply can
+leave the outcome unknown. For SQL set `nadb serve --durability default`
+or `--durability instant` consistently on each node.
+
+### One remaining copy
+
+With two data nodes and a witness, one data node and the witness can
+confirm a write at either SQL level after both flush. The witness has
+only metadata. If the only disk with those rows is lost before the other
+data node catches up, even an `instant` write can be lost.
+
+[The monitor](../crates/nadb/src/copies.rs) uses the longer of five
+seconds and four election timeouts to detect a missing second copy.
+It also waits for sustained progress before clearing the warning.
+Check the Peacekeeper's log, `nadb status`, `nadb_one_copy` and
+`nadb_writes_confirmed_one_copy_total`. The warning goes to the operator.
+It does not change the SQL reply.
+
+## 3. Peacekeeper election
 
 - Only a majority of voters can elect a Peacekeeper. Each election increases the **term**.
-- Every entry and every message carries the term, so a node refuses anything from an older term. An old Peacekeeper cut off by a network split can still *accept* writes into its buffer, but it can never get them acknowledged by a majority, so no client is ever told "success" for them, and they are thrown away when it rejoins.
-- **Lease** (built, doc 16). The Peacekeeper holds a time-limited lease, renewed by the answers of a majority. Once it could have expired, a read waits for a round to a majority. Leases use a clock that goes on in a suspend, plus a margin for clock drift (tested in T1 and T3).
-- (Not built.) Voters can have a **priority**, so the Peacekeeper role prefers nodes close to the writers. This is placement, not regions: the operator sets it.
+- A candidate needs votes in its term. A leader cut off from a majority cannot confirm a new SQL write on its own. A new leader can replace an uncommitted suffix of the log.
+- The [lease](16-read-lease.md) lets the leader prove it can answer a read. Without that proof it needs a fresh majority.
 
 ### Handing over the lead
 
@@ -58,7 +76,10 @@ keys on, threads do that too:
 1. The thread that found the rows also lists the locks they need.
 2. The loop compares them with those of the open transactions. Ranges of
    other tables are passed in one step. If it may go on, the locks count
-   from then on, kept as one part of their own.
+   from then on. More than 1,000 of one statement are kept as a part of their
+   own, and a thread joins every three parts of about one size. So a look at
+   them costs about the same however many statements the transaction ran. A
+   part never changes: the old ones count until the joined one takes their place.
 3. A second thread adds the writes and the reads to the transaction. Its
    connection waits for that, and others do not. What stays in the list of
    open transactions meanwhile holds the locks and the memory budget.
@@ -116,28 +137,34 @@ among writes. It goes through the normal log. A read still takes its
 own view and needs the proof in [doc 16](16-read-lease.md). A write
 still needs the confirmations in section 2.
 
-## 4. Reads (correction 6)
+## 4. Reads
 
-- A read on the Peacekeeper sees everything confirmed: the engine plus any confirmed buffer entries not yet applied.
-- (Not built: today every read goes to the Peacekeeper.) A read on another node can ask for **fresh** (forwarded to the Peacekeeper, or a read-index check), **at-least-position** (wait until this node has applied the position the session last wrote; read-your-writes), or **bounded-stale** (local, at most N ms behind).
-- A node that executes statements itself must have applied every CREATE, ALTER, DROP and RENAME that was confirmed anywhere, not only those made through its own port. (Statements run on the Peacekeeper today; where a node uses its own copy of the tables, to type the parameters of a prepared statement, it asks for the index first: `10-mysql-protocol.md`, "Parameters".)
-- **What was read can be taken back as little, or as much, as what was written.** At `default` a read sees what a majority has in memory. If the power of all nodes goes at once, the last of it can be gone, and it may have been read, confirmed or not. At `instant` that must not happen, but today a plain `SELECT` can see a row a moment before a majority has it on disk, and before its writer is told; writes and `SELECT ... FOR UPDATE` wait. (MySQL does the same without its binary log.) `docs/ROADMAP.md`, R10.
-- (Not built, as reads on other nodes.) Each commit returns its position to the session, so read-your-writes works across nodes with no extra setup.
+A new read of shared state goes to the Peacekeeper. It needs a current
+proof of leadership and an applied view. An existing transaction may
+still read its earlier [snapshot](04-concurrency.md). A node using its own
+catalog for parameter types must check the catalog revision.
+
+Visibility can precede the reply to the writer. At `default`, a power
+cut across the cluster can undo a recent change that was already visible.
+Even at `instant`, a plain SELECT can see a row before the majority
+flushes it. If the cluster loses power then, a reader can have seen an
+unconfirmed row that disappears. The [known limitation](known-faults.md#limits)
+concerns what readers can see before confirmation.
 
 ## 5. Recovery
 
 - A node that starts makes durable what it finds before it speaks for it: after a killed process the end of the log may be in the kernel's memory only.
 - A cut of the log is synced before anything is written in its place. Sectors reach the disk in any order, and an old entry behind a new one of the same length would read as part of the log.
 - A node that restarts replays its flushed log, then asks the Peacekeeper for everything after its last flushed position.
-- If the Peacekeeper has compacted that part of the log, it sends a snapshot. Snapshots are made of immutable segment files, so only the segments the node lacks are sent (L5: no full copy).
+- If the Peacekeeper has compacted that part of the log, it sends a snapshot. A data node gets a full copy of the live records at a fixed index. It then replays the tail. See [the snapshot sender](../crates/nadb/src/snapshot.rs).
 - A data node that crashed may have confirmed writes it held only in memory. It does not vote until it has caught up with a Peacekeeper that answered it since the restart (an older message does not know what was confirmed later), or f+1 healthy nodes have told it how far they are, or a majority crashed at the same time (then those go on with the logs on their disks; see "When a majority has crashed" below). With one data node gone for good, a crash of the other one therefore waits for the first: only that one may know the last writes. When a majority had crashed, the nodes that go on so say it in the log and in `nadb status`, with the time: writes confirmed at `default` or `fast` in the last moment before may be missing. Every node keeps it in the file `went-on` in its directory, over restarts too, also one that came later and has it from the others, until somebody says that it was seen: `nadb status --seen`. A node that is down then hears of that when it is back.
 - One vote it gives earlier: to the node that led the term just before and has run since. See "The vote of a node that recovers" below.
-- A witness votes at once. It counts for a write only when the write is on its disk, so a restart takes nothing back.
-- A node that is stopped (SIGTERM, Ctrl-C) makes its log durable, leaves a mark and, at its next start, votes at once. The mark counts once, for exactly that log. Never put an older copy of a data directory back in the place of a running node's: it would vote without knowing what it had confirmed since. Copy the old directory first. Then start it empty, or restore a backup.
+- A witness needs no data recovery wait. It counts for a write only after its metadata reaches disk. The [voting promise](16-read-lease.md#162-the-promise-each-voter) still applies after restart.
+- A node that is stopped (SIGTERM, Ctrl-C) makes its log durable, leaves a mark and, at its next start, skips the crash recovery wait. It still honours outstanding promises. The mark counts once, for exactly that log. Never put an older copy of a data directory back in the place of a running node's: it would vote without knowing what it had confirmed since. Copy the old directory first. Then start it empty, or restore a backup.
 - **With two data nodes and a witness a damaged disk can cost confirmed rows.** A write may be confirmed by the Peacekeeper's flushed copy and the witness, and the witness keeps no row data. If the disk with that one copy is damaged before the other data node has the write, no node can give it back. Three data nodes do not have this gap.
 - **A node whose log is damaged does not start**, and changes nothing. A write that was cut short by a crash is no damage; it can only be above what the log was last synced to. Every record therefore says how far the log was synced when it was written, and the file `flushed` says it for the last ones. That file is written after each sync of the log, before anybody is told of it, and is itself synced only once no writes have come for 100 ms: writes wait for no second sync. Before synced entries are cut off the log (another Peacekeeper's take their place) it is lowered and synced first.
 - **What this covers, and what not.** After a clean stop or a killed process: any damage to what was synced. After a power cut: all but the last batch, for which the file may be one step behind. Not seen is a power cut AND a disk that loses or damages what it had confirmed as synced, in that last batch, also when the log then simply ends one record earlier. Such a node may vote after a restart of the whole site without knowing what it had confirmed. Closing that would mean that after every site-wide power cut all nodes have to be back before the cluster goes on, not a majority; we do not pay that. `scripts/damage-test.py` plays all of this, the last as `known-miss`.
-- **A directory is whole, or empty, or its node does not start.** With some of its files gone a node could start as if it had never confirmed what was in them. So at the first start it makes all of them, also those that say nothing yet: `node` (which node it is), `hardstate` (its vote), `logbase`, `flushed`, `wal/` with a file from the first entry it needs on, and `store/` with its MANIFEST. If any of these is missing later, or a table the MANIFEST names, the node says which, changes nothing and does not start, with `--new-cluster` too. A directory with none of them is empty. The certificate and its key are no data: the node makes new ones. A directory from a version before this rule has no `node`, `flushed` or `logbase`; its vote file tells it from one that lost them, and its first start adds them. What cannot be seen there: that the last file of such an older log is gone. `scripts/parts-test.py` takes every part away, from one node, two and all.
+- **A directory is whole, or empty, or its node does not start.** With some of its files gone a node could start as if it had never confirmed what was in them. So at the first start it makes all of them, also those that say nothing yet: `node` (which node it is), `hardstate` (its vote), `logbase`, `flushed`, `wal/` with a file from the first entry it needs on, and `store/` with its MANIFEST. If any of these is missing later, or a table the MANIFEST names, the node says which, changes nothing and does not start, with `--new-cluster` too. A directory counts as empty only if those parts and the other traces checked by [parts.rs](../crates/nadb/src/parts.rs) are absent. These include `promise`, `stopped-clean`, `store.incoming` and `store.old`. The certificate and its key are no data: the node makes new ones. A directory from a version before this rule has no `node`, `flushed` or `logbase`; its vote file tells it from one that lost them, and its first start adds them. What cannot be seen there: that the last file of such an older log is gone. `scripts/parts-test.py` takes every part away, from one node, two and all.
 - **A start looks first and writes after.** All of the above is decided with a view of the directory that can only read (`Still`, in nadb-store), so a refused start leaves every byte as it was. Only then is anything cut, renamed or removed. A store goes only after the one that replaces it was read in full and goes with the log. A node that was stopped in the middle of taking over a copy finishes that if the copy is whole, goes back to the store before it if the log still continues that one, and is refused otherwise, with both kept. Tables that the MANIFEST does not name are what a crash leaves between the two writes; they are put in `store/unnamed` until the next checkpoint is on the disk.
 - **One file from an older copy of the directory** is seen as such: `flushed` counts how often `hardstate` was written, `logbase` holds the store's file number, every log record the term of the one before it and how often the log was cut. An older one either makes no difference (`flushed` may lag) or the node does not start. What is not seen:
   - A vote file put back that lacks only the last votes, if the power went within 100 ms of them. The vote itself is synced before the answer is sent, always; no power cut takes it back. `flushed` only notes how often the vote file was written, and is synced with the next write of the log or after 100 ms of quiet. In between nothing could tell that somebody (or a disk that says "synced" and lies) put an older `hardstate` in its place. That node could then vote twice in one term.
@@ -148,8 +175,12 @@ still needs the confirmations in section 2.
 - **A damaged vote file, log base or half-swapped store copy** is refused as a damaged log is: nothing is changed, the node does not start. The first two have two slots, both valid from the start; a power cut leaves the old slot or the new one, so one that cannot be read is damage.
 - **What to do with a refused node.** When all other nodes are up, copy the old directory first. Then move it aside and start the node with an empty one (without `--new-cluster`). It gets a copy. While another data node is down, bring that one back first.
 - **`nadb log`** helps to decide. `nadb log --dir DIR` says what is in a stopped node's log and whether it is whole. `nadb log compare` asks every member how far its log goes and which have rows; a witness only knows that entries exist, and a node that does not answer is "unknown". When it is certain that nobody has some entries any more, a person can give them up: `nadb log cut --dir DIR --drop FROM..TO`, on the stopped node that waits for them (often the witness). The range has to be typed in and has to be exactly what goes; the old files stay beside the new ones. Nothing in nadb does that by itself.
-- **One killed node and one that was stopped cleanly wait for the third.** The killed one may have forgotten what it had confirmed from memory, and the other one was not there. If the third is gone for good, a person decides: killing the one that was stopped cleanly and starting it again lets the two go on with what is on their disks.
-- `scripts/restart-test.py` plays these cases with real processes, the simulator with every order and loss of messages.
+- With three members, a crashed node and one stopped cleanly can wait
+  for the third. The stopped node may have missed a write that the
+  crashed one lost from memory. If the third node cannot return, inspect
+  the logs and read [the recovery options](#when-a-person-gives-a-node-up-nadb-go-on).
+- `scripts/restart-test.py` exercises restarts with real processes. The
+  simulator varies message order and loss.
 - A node whose log has entries from a dead term that never committed truncates them back to the point where its log agrees with the Peacekeeper's.
 
 ### The vote of a node that recovers
@@ -187,11 +218,11 @@ But a third node may be up, have such a write, and only not be heard: its answer
 - **What a node that did not crash said is kept**, not only for the round of questions it answered. It is the bar for their votes: a node whose log ends before it does not stand, and votes for no log shorter than it. If that node crashes later and says so, the bar goes.
 - **A node that has said nothing yet is asked for 10 s** (`ask_silent`), once every election timeout. Only rounds count in which the majority heard each other, so a network that is down for all does not use the time up. If all have answered, nobody waits.
 
-Why 10 s: a node that is up answers at the first question, and its link is made again within a second of the network's return, so this covers lost messages, a frozen process and a short cut. It does not cover a longer one: then the two go on without what only the third one has. No bound can cover that, and without one a site with one broken node would not come back from a power cut before a person says so.
+Why 10 s: a node that is up answers at the first question, and its link is made again within a second of the network's return, so this can cover lost messages, a brief freeze or a short cut. It does not cover a longer one: then the two go on without what only the third one has. No bound can cover that, and without one a site with one broken node would not come back from a power cut before a person says so.
 
 What it costs: after a power cut with one node gone for good (or a crash of both others while it is down) the first write comes 10 s later than before. If all nodes come back, nothing. And if a healthy node with a longer log answered and was lost for good after that, the others wait for a person; before, they went on without its last writes.
 
-Together with the vote above: that one adds no new way to lose a write, since its Peacekeeper has all that was confirmed up to its own election and after it. Going on after the 10 s can lose `default` writes that were on the silent node, or in the memory of those that crashed; `instant` ones not, as long as at most f disks are lost (one of three): one of the majority has it on disk, and the longest log leads.
+Together with the vote above: that one adds no new way to lose a write, since its Peacekeeper has all that was confirmed up to its own election and after it. Going on after the 10 s can lose `default` writes that were on the silent node, or in the memory of those that crashed; `instant` ones not, provided a voting majority can recover and a data copy of the confirmed entries survives. A witness cannot recover lost rows.
 
 ### When a person gives a node up: `nadb go-on`
 
@@ -206,8 +237,8 @@ Some states wait for a node that never comes back with its files. Example with t
 - **Before starting with an empty directory**, copy the old directory first if it still exists. With five nodes and two empty directories, the three survivors can go on, but neither empty node can rebuild until it hears from all the others.
 - **Every node says so in `nadb status`** until somebody has seen it (`nadb status --seen`), as after a crash of a majority.
 
-## 6. Still to design
+## 6. Open work
 
-- Membership changes (adding and removing nodes with joint consensus or one-at-a-time)
-- More batching and pipelining (back-pressure is built)
-- The TLA+ spec of all of the above (T7)
+Membership changes while the cluster is running, voter priority and
+local reads of replicated rows on followers remain open. See the
+[roadmap](ROADMAP.md).

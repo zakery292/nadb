@@ -27,15 +27,21 @@ The smallest form is [wordpress-3065.sql](wordpress-3065.sql).
 | `wordpress.json`, `opencart.json` | the recorded SQL with its tables and rows: demo data and made-up customers |
 | `bench.cjs`, `probes.cjs`, `score.py`, `start.sh`, `stop.sh` | the replay; `wordpress.php`, `opencart.php` recorded the SQL |
 
-All of it is as it came, but for `-v` in `stop.sh`, which removes the container's volume too. We ran 0.1.3 once more ourselves and got the benchmark's result for each statement.
+The original report describes 0.1.3. The `after/` directory records a
+separate replay. The stop script uses `-v` to remove the test volume.
 
 ## Repeat it
 
-You need Docker, Node.js and Python 3 on a machine for tests. It takes about two minutes. The databases have no password and
-listen on this machine only. Work in a copy, because the scripts write over the result files.
+Use a disposable host with Docker, Node.js and Python 3. The databases
+have no password. The launcher publishes loopback ports 29306 and 29404.
+Check that the `bapp-mysql` and `bapp-nadb` container names and the
+`bapp-isolated` network are free. Run the stop script only for the test
+containers you started. Start from the repository root and use a fresh
+copy because the replay replaces the saved reports.
 
 ```sh
-cp -r compat/receipts/application-comparison /tmp/bench-b && cd /tmp/bench-b
+work=$(mktemp -d) || exit 1
+cp -R compat/receipts/application-comparison/. "$work/" && cd "$work" || exit 1
 npm ci --ignore-scripts
 ./start.sh /path/to/nadb        # the full path of the nadb program you want to test
 sleep 30                        # until both databases answer
@@ -46,7 +52,11 @@ python3 score.py && python3 score.py --innodb
 ./stop.sh
 ```
 
-`"outcomes": {"match": 295}` for WordPress, and `{"match": 109, "order only": 4}` for OpenCart, is the result to expect.
+The saved replay with the repair matched all 295 WordPress statements.
+The OpenCart run matched 109 exactly. Four more returned the same rows
+in a different allowed order. The separate InnoDB control matched all
+113 exactly. Compare `summary.json` and `innodb-summary.json` with
+[the saved summaries](after/).
 
 ## What it does not show
 

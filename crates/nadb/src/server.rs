@@ -92,6 +92,8 @@ pub(crate) enum Ev {
     TxReads { tx: u64, log: TxLog, accepted: Option<mpsc::Sender<bool>> },
     /// A transaction with the many writes of a statement in it (None: lost).
     Joined { seq: u64, tx: Option<Box<Tx>> },
+    /// Parts of the locks of transaction `tx`, and what they are in one.
+    LocksJoined { tx: u64, old: Vec<Arc<crate::rowlocks::Part>>, new: Option<Arc<crate::rowlocks::Part>> },
     /// Reserve space for a growing LOCAL INFILE row on this node.
     FileSpace { bytes: usize, reply: mpsc::Sender<FileSpace> },
     /// A connection that had a transaction has ended.
@@ -149,6 +151,7 @@ fn compact_point(node: &Node, upto: Index) -> Index {
 }
 
 pub struct ServeOpts {
+    pub backup_dir: Option<PathBuf>,
     pub id: NodeId,
     pub dir: PathBuf,
     pub cluster: Vec<Member>,
@@ -340,11 +343,13 @@ pub fn serve(opts: ServeOpts) -> ! {
         let _ = crate::direct::HOME.set((me.client_addr(), home.clone()));
         kept("client-listen", SMALL_STACK, move || client_listener(&l, &home));
     }
+    // Recovery also runs if the owner came back without HTTP or its backup folder.
+    let backups = crate::web_backup::Backups::new(me.id, opts.backup_dir.clone(), opts.ui.clone(), opts.cluster.clone());
     if let Some(addr) = &opts.http {
         let ev_tx = ev_tx.clone();
         let l = TcpListener::bind(addr.as_str()).unwrap_or_else(|e| die(&format!("bind http {}: {}", addr, e)));
         eprintln!("nadb: HTTP API on http{}://{}/api/status{}", if crate::tls::server().is_some() { "s" } else { "" }, addr, opts.ui.as_ref().map(|d| format!(", console files from {}", d.display())).unwrap_or_default());
-        let door = Arc::new(crate::login::Door::new(opts.cluster.clone(), me.id, opts.http_origin.clone(), addr.clone()));
+        let door = Arc::new(crate::login::Door::new(opts.cluster.clone(), me.id, opts.http_origin.clone(), addr.clone(), backups));
         let ui = opts.ui.clone();
         {
             let door = door.clone();
@@ -468,6 +473,9 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Statements of transactions that are done but for their many writes:
     // a thread puts those to the transaction's (`join`).
     let mut joining: Vec<Joining> = Vec::new();
+    // Transactions with locks to join (rowlocks::Part), and how many
+    // threads are at it.
+    let (mut locks_to_join, mut lock_joins) = (std::collections::BTreeSet::<u64>::new(), 0usize);
     let mut recent = Recent::default();
     // Statements that wait for rows another transaction holds (rowlocks.rs),
     // and whether one may have ended since they were looked at.
@@ -774,6 +782,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::Catalog) => "loading the catalog",
             Some(Ev::Wrote { .. }) => "rows of a write found",
             Some(Ev::Joined { .. }) => "a transaction's writes joined",
+            Some(Ev::LocksJoined { .. }) => "a transaction's locks joined",
             Some(Ev::Client { .. }) => "client command",
             Some(Ev::SnapshotReq { .. }) => "snapshot request",
             Some(Ev::SnapFetched { .. }) => "snapshot fetched",
@@ -945,6 +954,16 @@ pub fn serve(opts: ServeOpts) -> ! {
                     proving.push(Proving { reply: j.reply, text, came: now(), term: j.term, confirmed: None });
                 }
             },
+            Some(Ev::LocksJoined { tx, old, new }) => {
+                lock_joins -= 1;
+                // (It may have ended: then they go.)
+                if let Some(t) = txs.get_mut(&tx) {
+                    if new.is_some() {
+                        locks_to_join.insert(tx);
+                    }
+                    t.locks.joined(&old, new);
+                }
+            }
             Some(Ev::FileSpace { bytes, reply }) => {
                 // Serialize increases with the other transaction checks.
                 // Dropping the sender refuses the request. A grant dropped
@@ -2242,18 +2261,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                             crate::prio::background();
                             let _cpu = nadb_store::cpu::Share::join();
                             let vr = ViewReader::new(view);
-                            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| log.changed(&vr))).unwrap_or(Some("the check of what this transaction read failed; it was rolled back, try it again"));
-                            let seen = ReadRanges { rows: log.ranges(), ..Default::default() };
-                            let mut encoded = None;
-                            let done = match found {
-                                Some(why) => Err(why.to_string()),
-                                None => {
-                                    let mut b = std::sync::Arc::try_unwrap(batch).unwrap_or_else(|a| (*a).clone());
-                                    encoded = now_cat.and_then(|cat| encode_large(&mut b, &cat));
-                                    Ok((b, exec::Outcome::default(), None))
-                                }
-                            };
-                            let _ = back.send(Ev::Wrote { seq, done: (done, log, seen, encoded, None) });
+                            let done = check_commit(log, batch, &vr, |b| now_cat.and_then(|cat| encode_large(b, &cat)));
+                            let _ = back.send(Ev::Wrote { seq, done });
                         });
                         if let Err(e) = started {
                             no_thread("commit", &e);
@@ -2371,7 +2380,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let log = log.into_inner();
                             let none = Batch::default();
                             let wants = (skip.is_none() && (note || OPEN.load(Ordering::Relaxed) > 0))
-                                .then(|| Wants::of_many(&stmt, res.as_ref().map_or(&none, |d| &d.0), &log, (!note).then_some(&seen))).flatten();
+                                // (If that panics the loop makes them, as for a few.)
+                                .then(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Wants::of_many(&stmt, res.as_ref().map_or(&none, |d| &d.0), &log, (!note).then_some(&seen)))).ok().flatten()).flatten();
                             let _ = back.send(Ev::Wrote { seq, done: (res, log, seen, encoded, wants) });
                         });
                         if let Err(e) = started {
@@ -2662,18 +2672,20 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 // Off this loop: 100,000 rows took it half a second.
                                 write_seq += 1;
                                 t.locks.absorb(want);
+                                locks_to_join.insert(r.tx.unwrap());
                                 let full = t.lend(weighs.unwrap_or_else(|| batch_bytes(&r.batch)), r.log.bytes + tx_log.borrow().bytes);
                                 joining.push(Joining {
                                     seq: write_seq, id: r.tx.unwrap(), conn: r.opts.conn, reply: r.reply, insert: matches!(r.stmt, Stmt::Insert(_)),
                                     result: r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), depends_on, term: worked_in, failed: false,
                                 });
-                                join(write_seq, full, r.batch, [r.log, tx_log.into_inner()], ev_tx.clone());
+                                released.extend(join(write_seq, full, r.batch, [r.log, tx_log.into_inner()], ev_tx.clone()));
                                 continue;
                             }
                             t.absorb(std::mem::take(&mut r.batch.changes));
                             t.log.absorb(std::mem::take(&mut r.log));
                             t.log.absorb(tx_log.take());
                             t.locks.absorb(want);
+                            locks_to_join.insert(r.tx.unwrap());
                             t.used = Instant::now();
                             if t.log.stale {
                                 // COMMIT would fail: told before more is done.
@@ -2777,6 +2789,16 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }
             }
             }
+        }
+        while lock_joins < LOCK_JOINS {
+            let Some(id) = locks_to_join.pop_first() else { break };
+            let Some(old) = txs.get_mut(&id).and_then(|t| t.locks.to_join()) else { continue };
+            locks_to_join.insert(id);
+            lock_joins += 1;
+            released.extend(beside("locks", crate::STACK, ev_tx.clone(), move || {
+                let new = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Arc::new(crate::rowlocks::Part::join(&old)))).ok();
+                Ev::LocksJoined { tx: id, old, new }
+            }));
         }
         if draft.is_none() && (!node.is_leader() || !behind) && !held_proposals.is_empty() {
             released.append(&mut held_proposals);
@@ -5513,24 +5535,57 @@ struct Joining {
     failed: bool,
 }
 
+/// So many threads join locks at once.
+const LOCK_JOINS: usize = 4;
+
+/// `work` on a thread, which sends what comes of it. If no thread can start
+/// it is done here, and returned: never sent, the loop cannot wait for room
+/// in its own queue.
+fn beside(name: &'static str, stack: usize, back: SyncSender<Ev>, work: impl FnOnce() -> Ev + Send + 'static) -> Option<Ev> {
+    let work = Arc::new(std::sync::Mutex::new(Some(work)));
+    let theirs = work.clone();
+    let take = |w: &std::sync::Mutex<Option<_>>| w.lock().unwrap_or_else(|p| p.into_inner()).take();
+    let started = crate::limits::thread(name, stack, move || {
+        if let Some(work) = take(&theirs) {
+            let _ = back.send(work());
+        }
+    });
+    started.err().and_then(|e| {
+        no_thread(name, &e);
+        take(&work).map(|work| work())
+    })
+}
+
 /// Adds `batch` and what was read for it to `tx`, on a thread.
-fn join(seq: u64, mut tx: Box<Tx>, mut batch: Batch, logs: [TxLog; 2], back: SyncSender<Ev>) {
-    let work = move || {
+fn join(seq: u64, mut tx: Box<Tx>, mut batch: Batch, logs: [TxLog; 2], back: SyncSender<Ev>) -> Option<Ev> {
+    beside("join", crate::STACK, back, move || {
         let tx = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             tx.absorb(std::mem::take(&mut batch.changes));
             logs.into_iter().for_each(|l| tx.log.absorb(l));
             tx
         })).ok();
-        let _ = back.send(Ev::Joined { seq, tx });
-    };
-    // (Without a thread: here, as it always was.)
-    let work = Arc::new(std::sync::Mutex::new(Some(work)));
-    let theirs = work.clone();
-    let take = |w: &std::sync::Mutex<Option<_>>| w.lock().unwrap_or_else(|p| p.into_inner()).take();
-    if let Err(e) = crate::limits::thread("join", crate::STACK, move || if let Some(work) = take(&theirs) { work() }) {
-        no_thread("join", &e);
-        if let Some(work) = take(&work) { work() }
-    }
+        Ev::Joined { seq, tx }
+    })
+}
+
+/// A long COMMIT's look at what it read, and its writes as they go into the
+/// log. Whatever panics, it has an answer: else its client would wait for
+/// ever, and others for its locks.
+fn check_commit(log: TxLog, batch: std::sync::Arc<Batch>, now: &dyn Reader, encode: impl FnOnce(&mut Batch) -> Option<Vec<u8>>) -> Written {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let found = log.changed(now);
+        let seen = ReadRanges { rows: log.ranges(), ..Default::default() };
+        let mut encoded = None;
+        let done = match found {
+            Some(why) => Err(why.to_string()),
+            None => {
+                let mut b = std::sync::Arc::try_unwrap(batch).unwrap_or_else(|a| (*a).clone());
+                encoded = encode(&mut b);
+                Ok((b, exec::Outcome::default(), None))
+            }
+        };
+        (done, log, seen, encoded, None)
+    })).unwrap_or_else(|_| (Err("the check of what this transaction read failed; it was rolled back, try it again".into()), TxLog::default(), Default::default(), None, None))
 }
 
 const STALE: &str = "{\"ok\":false,\"error\":\"conflict\",\"detail\":\"a row this transaction read before was changed by another transaction since; it was rolled back, try it again\"}";
@@ -6308,7 +6363,7 @@ fn a_transaction_joined_on_a_thread_is_the_same() {
             (from..from + 3000).for_each(|i| l.note_get(key(9, i), Some(i as u64)));
             l
         };
-        let mut make = || {
+        let make = || {
             let mut t = Tx::new(7, None, 3, Isolation::RepeatableRead);
             t.absorb(some(0, 1).changes);
             t.log.absorb(log(0));
@@ -6329,7 +6384,7 @@ fn a_transaction_joined_on_a_thread_is_the_same() {
         assert!(t.locks.clash(&want()) && !full.locks.clash(&want()), "others see its locks meanwhile");
         assert!(t.bytes >= plain.bytes, "its place in the budget");
         t.log.note_get(key(8, 1), None);
-        join(5, full, some(1000, 2), [TxLog::default(), log(1000)], tx);
+        assert!(join(5, full, some(1000, 2), [TxLog::default(), log(1000)], tx).is_none());
         let Ok(Ev::Joined { seq: 5, tx: Some(mut full) }) = rx.recv() else { panic!() };
         full.takes_over(&mut t);
         assert_eq!(full.batch.changes, plain.batch.changes);
@@ -6339,6 +6394,39 @@ fn a_transaction_joined_on_a_thread_is_the_same() {
         // Read anew with another value: as before, it cannot commit.
         full.log.absorb({ let mut l = TxLog::default(); l.note_get(key(9, 5), Some(99)); l });
         assert!(full.log.stale);
+    }
+}
+
+/// No thread can start and the loop's queue is full: done at once and given
+/// back, where the loop would have waited for itself.
+#[test]
+fn what_finds_no_thread_is_not_sent() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    tx.send(Ev::Stopped).unwrap();
+    let back = beside("join", 1 << 60, tx.clone(), || Ev::Joined { seq: 4, tx: None });
+    assert!(matches!(back, Some(Ev::Joined { seq: 4, .. })));
+    assert!(matches!(rx.recv(), Ok(Ev::Stopped)) && rx.try_recv().is_err());
+    assert!(beside("join", crate::STACK, tx, || Ev::Joined { seq: 5, tx: None }).is_none());
+    assert!(matches!(rx.recv(), Ok(Ev::Joined { seq: 5, .. })));
+}
+
+/// A COMMIT whose thread panics, wherever: it has an answer and is undone.
+#[test]
+fn a_commit_that_panics_on_its_thread_is_answered() {
+    struct At(bool);
+    impl Reader for At {
+        fn get(&self, _: &[u8]) -> Option<Vec<u8>> { if self.0 { panic!("a broken block") } None }
+        fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> { vec![] }
+    }
+    let run = |read: bool, encode: bool| {
+        let mut log = TxLog::default();
+        log.note_get(vec![9; 9], None);
+        check_commit(log, Default::default(), &At(read), |_| if encode { panic!("no memory") } else { Some(vec![1]) })
+    };
+    let fine = run(false, false);
+    assert!(fine.0.is_ok() && fine.3 == Some(vec![1]));
+    for (read, encode) in [(true, false), (false, true)] {
+        assert!(matches!(run(read, encode).0, Err(e) if e.contains("rolled back")));
     }
 }
 

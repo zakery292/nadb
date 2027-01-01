@@ -10,6 +10,7 @@
 //! COMMIT still checks everything the transaction read.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Ranges of keys, `[start, end)`, none touching another.
 #[derive(Clone, Default, Debug)]
@@ -32,25 +33,6 @@ impl Drop for Ranges {
 }
 
 impl Ranges {
-    /// The same as `add` of each: sorted and joined first, which for very
-    /// many is ten times as quick.
-    fn of(mut all: Vec<(Vec<u8>, Vec<u8>)>) -> Ranges {
-        all.retain(|(s, e)| s < e);
-        all.sort_unstable();
-        let mut joined: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(all.len());
-        for (s, e) in all {
-            match joined.last_mut() {
-                Some(last) if last.1 >= s => if e > last.1 { last.1 = e },
-                _ => joined.push((s, e)),
-            }
-        }
-        Ranges(joined.into_iter().collect())
-    }
-
-    fn bytes(&self) -> usize {
-        self.0.iter().map(|(s, e)| s.len() + e.len() + 64).sum()
-    }
-
     /// Returns the bytes it now holds more (at most).
     fn add(&mut self, mut start: Vec<u8>, mut end: Vec<u8>) -> usize {
         if start >= end {
@@ -92,18 +74,156 @@ impl Ranges {
     }
 
     fn meets(&self, o: &Ranges) -> bool {
-        // In turns: each from where the other is, so that what lies apart
-        // (other tables) is passed in one step, however much it is.
-        let (mut a, mut b) = (self, o);
-        let Some((mut s, mut e)) = a.0.first_key_value() else { return false };
-        loop {
-            if b.hits(s, e) {
-                return true;
+        let (few, many) = if self.0.len() <= o.0.len() { (self, o) } else { (o, self) };
+        few.0.iter().any(|(s, e)| many.hits(s, e))
+    }
+}
+
+/// Ranges that stay as they are, in order, none touching another.
+#[derive(Default, Debug, PartialEq)]
+struct Sorted(Vec<(Vec<u8>, Vec<u8>)>);
+
+impl Sorted {
+    /// As `Ranges::add` of each of them.
+    fn of(mut all: Vec<(Vec<u8>, Vec<u8>)>) -> Sorted {
+        all.retain(|(s, e)| s < e);
+        all.sort_unstable();
+        let mut joined: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(all.len());
+        for (s, e) in all {
+            match joined.last_mut() {
+                Some(last) if last.1 >= s => if e > last.1 { last.1 = e },
+                _ => joined.push((s, e)),
             }
-            // (None of b meets [s, e): its next one begins at e or after.)
-            let Some(next) = b.0.range::<[u8], _>((std::ops::Bound::Included(e.as_slice()), std::ops::Bound::Unbounded)).next() else { return false };
-            (a, b) = (b, a);
-            (s, e) = next;
+        }
+        Sorted(joined)
+    }
+
+    /// All of these in one. (Each is in order: a stable sort takes them as
+    /// the runs they are.)
+    fn joined<'a>(all: impl Iterator<Item = &'a Sorted>) -> Sorted {
+        let mut refs: Vec<(&[u8], &[u8])> = all.flat_map(|x| x.0.iter().map(|(s, e)| (s.as_slice(), e.as_slice()))).collect();
+        refs.sort();
+        let mut n = 0;
+        for i in 0..refs.len() {
+            if n > 0 && refs[n - 1].1 >= refs[i].0 {
+                refs[n - 1].1 = refs[n - 1].1.max(refs[i].1);
+            } else {
+                refs[n] = refs[i];
+                n += 1;
+            }
+        }
+        Sorted(refs[..n].iter().map(|(s, e)| (s.to_vec(), e.to_vec())).collect())
+    }
+
+    fn bytes(&self) -> usize {
+        self.0.iter().map(|(s, e)| s.len() + e.len() + 64).sum()
+    }
+
+    /// From `at` on, the first that ends after `k`: looked for in steps that
+    /// double, so that what is near costs little and what is far not much.
+    fn past(&self, at: usize, k: &[u8]) -> usize {
+        let (mut lo, mut step) = (at, 1);
+        while lo + step <= self.0.len() && self.0[lo + step - 1].1.as_slice() <= k {
+            lo += step;
+            step *= 2;
+        }
+        let hi = (lo + step).min(self.0.len());
+        lo + self.0[lo..hi].partition_point(|(_, e)| e.as_slice() <= k)
+    }
+
+    fn has(&self, k: &[u8]) -> bool {
+        self.0.get(self.past(0, k)).is_some_and(|(s, _)| s.as_slice() <= k)
+    }
+
+    /// In turns, each from where the other is: what lies apart (another
+    /// table) is passed in one step, however much it is.
+    fn meets(&self, o: &Sorted) -> bool {
+        let (mut a, mut b, mut i, mut j) = (self, o, 0, 0);
+        while let Some((s, e)) = a.0.get(i) {
+            j = b.past(j, s);
+            match b.0.get(j) {
+                None => return false,
+                Some((t, _)) if t < e => return true,
+                // (It begins where this one ends or after: on with that.)
+                Some(_) => (a, b, i, j) = (b, a, j, i),
+            }
+        }
+        false
+    }
+
+    fn meets_few(&self, o: &Ranges) -> bool {
+        if self.0.len() < o.0.len() {
+            return self.0.iter().any(|(s, e)| o.hits(s, e));
+        }
+        let mut at = 0;
+        o.0.iter().any(|(s, e)| {
+            at = self.past(at, s);
+            self.0.get(at).is_some_and(|(t, _)| t < e)
+        })
+    }
+}
+
+/// More locks than this of one statement are kept as a part.
+const PART: usize = 1_000;
+
+/// The locks of statements with very many, in order. It never changes, so a
+/// thread can join several to one while the loop looks at them.
+#[derive(Default, Debug)]
+pub struct Part {
+    exclusive: Sorted,
+    shared: Sorted,
+    bytes: usize,
+}
+
+impl Part {
+    /// (A row it holds alone it need not hold with others as well: every
+    /// INSERT looks at the rows it makes, and all was compared three times.)
+    fn of(exclusive: Sorted, mut shared: Sorted) -> Part {
+        let mut at = 0;
+        shared.0.retain(|(s, e)| {
+            at = exclusive.past(at, s);
+            exclusive.0.get(at).is_none_or(|(t, f)| t > s || f < e)
+        });
+        Part { bytes: exclusive.bytes() + shared.bytes(), exclusive, shared }
+    }
+
+    pub fn join(parts: &[Arc<Part>]) -> Part {
+        Part::of(Sorted::joined(parts.iter().map(|p| &p.exclusive)), Sorted::joined(parts.iter().map(|p| &p.shared)))
+    }
+
+    fn len(&self) -> usize {
+        self.exclusive.0.len() + self.shared.0.len()
+    }
+
+    fn clash(&self, o: &Part) -> bool {
+        self.exclusive.meets(&o.exclusive) || self.exclusive.meets(&o.shared) || self.shared.meets(&o.exclusive)
+    }
+
+    fn clash_few(&self, o: &Locks) -> bool {
+        self.exclusive.meets_few(&o.exclusive) || self.exclusive.meets_few(&o.shared) || self.shared.meets_few(&o.exclusive)
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        if self.len() > MANY {
+            free((std::mem::take(&mut self.exclusive), std::mem::take(&mut self.shared)));
+        }
+    }
+}
+
+/// What others hold, as SKIP LOCKED passes over it.
+pub enum Held {
+    Few(Ranges),
+    /// (The shared ones too?)
+    Part(Arc<Part>, bool),
+}
+
+impl Held {
+    pub fn has(&self, k: &[u8]) -> bool {
+        match self {
+            Held::Few(r) => r.has(k),
+            Held::Part(p, shared) => p.exclusive.has(k) || *shared && p.shared.has(k),
         }
     }
 }
@@ -113,22 +233,51 @@ pub struct Locks {
     exclusive: Ranges,
     shared: Ranges,
     pub bytes: usize,
-    /// Those of statements that changed or read very many rows, as they
-    /// came: one joined to the others held up the loop for half a second.
-    large: Vec<Locks>,
+    /// Those of statements that changed or read very many rows: put to the
+    /// others one by one they held up the loop for half a second. A thread
+    /// joins them (`to_join`), so there are few however many statements ran;
+    /// the bool: one is at it.
+    parts: Vec<(Arc<Part>, bool)>,
 }
 
 impl Locks {
     /// As `add` of each of them. (key range, exclusive?)
     pub fn of(all: impl Iterator<Item = (Vec<u8>, Vec<u8>, bool)>) -> Locks {
         let (exclusive, shared): (Vec<_>, Vec<_>) = all.filter(|(s, ..)| !s.starts_with(&[0, 0, 0, 0])).partition(|x| x.2);
-        let of = |v: Vec<(Vec<u8>, Vec<u8>, bool)>| Ranges::of(v.into_iter().map(|(s, e, _)| (s, e)).collect());
-        let (exclusive, shared) = (of(exclusive), of(shared));
-        Locks { bytes: exclusive.bytes() + shared.bytes(), exclusive, shared, large: Vec::new() }
+        let of = |v: Vec<(Vec<u8>, Vec<u8>, bool)>| Sorted::of(v.into_iter().map(|(s, e, _)| (s, e)).collect());
+        let mut p = Part::of(of(exclusive), of(shared));
+        if p.len() > PART {
+            return Locks { bytes: p.bytes, parts: vec![(Arc::new(p), false)], ..Default::default() };
+        }
+        let few = |s: &mut Sorted| Ranges(std::mem::take(&mut s.0).into_iter().collect());
+        Locks { bytes: p.bytes, exclusive: few(&mut p.exclusive), shared: few(&mut p.shared), parts: Vec::new() }
     }
 
-    fn all(&self) -> impl Iterator<Item = &Locks> {
-        std::iter::once(self).chain(&self.large)
+    /// Three parts or more of about one size, for a thread to join: each lock
+    /// is moved once for every time the whole has become three times as much.
+    pub fn to_join(&mut self) -> Option<Vec<Arc<Part>>> {
+        let size = |p: &Part| p.len().max(1).ilog2();
+        let free = |x: &&mut (Arc<Part>, bool)| !x.1;
+        let of = self.parts.iter().filter(|x| !x.1).map(|x| size(&x.0)).find(|&n| self.parts.iter().filter(|x| !x.1 && size(&x.0) == n).count() >= 3)?;
+        Some(self.parts.iter_mut().filter(free).filter(|x| size(&x.0) == of).map(|x| {
+            x.1 = true;
+            x.0.clone()
+        }).collect())
+    }
+
+    /// The thread is done with them (`new` None: it failed, they stay).
+    pub fn joined(&mut self, old: &[Arc<Part>], new: Option<Arc<Part>>) {
+        let of = |p: &Arc<Part>| old.iter().any(|o| Arc::ptr_eq(o, p));
+        match new {
+            None => self.parts.iter_mut().filter(|x| of(&x.0)).for_each(|x| x.1 = false),
+            // (All or none: a transaction keeps its parts until it ends.)
+            Some(new) if old.iter().all(|o| self.parts.iter().any(|x| Arc::ptr_eq(o, &x.0))) => {
+                self.parts.retain(|x| !of(&x.0));
+                self.bytes = (self.bytes + new.bytes).saturating_sub(old.iter().map(|p| p.bytes).sum());
+                self.parts.push((new, false));
+            }
+            Some(_) => {}
+        }
     }
 
     /// (The catalog and the counters, table 0, are not rows.)
@@ -150,25 +299,25 @@ impl Locks {
     }
 
     /// What another who wants a row (exclusively?) cannot have.
-    pub fn in_the_way(&self, exclusive: bool) -> impl Iterator<Item = Ranges> + '_ {
-        self.all().flat_map(move |l| [Some(&l.exclusive), exclusive.then_some(&l.shared)]).flatten().filter(|r| !r.0.is_empty()).cloned()
+    pub fn in_the_way(&self, exclusive: bool) -> impl Iterator<Item = Held> + '_ {
+        [Some(&self.exclusive), exclusive.then_some(&self.shared)].into_iter().flatten().filter(|r| !r.0.is_empty()).map(|r| Held::Few(r.clone()))
+            .chain(self.parts.iter().map(move |(p, _)| Held::Part(p.clone(), exclusive)))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.all().all(|l| l.exclusive.0.is_empty() && l.shared.0.is_empty())
+        self.exclusive.0.is_empty() && self.shared.0.is_empty() && self.parts.is_empty()
     }
 
     pub fn clash(&self, o: &Locks) -> bool {
-        self.all().any(|a| o.all().any(|b| a.exclusive.meets(&b.exclusive) || a.exclusive.meets(&b.shared) || a.shared.meets(&b.exclusive)))
+        self.exclusive.meets(&o.exclusive) || self.exclusive.meets(&o.shared) || self.shared.meets(&o.exclusive)
+            || self.parts.iter().any(|(p, _)| p.clash_few(o) || o.parts.iter().any(|(q, _)| p.clash(q)))
+            || o.parts.iter().any(|(q, _)| q.clash_few(self))
     }
 
     pub fn absorb(&mut self, mut o: Locks) {
-        for l in std::mem::take(&mut o.large) {
-            self.absorb(l);
-        }
-        if o.exclusive.0.len() + o.shared.0.len() > 1_000 {
-            self.bytes += o.bytes;
-            return self.large.push(o);
+        for (p, _) in std::mem::take(&mut o.parts) {
+            self.bytes += p.bytes;
+            self.parts.push((p, false));
         }
         for (mut from, exclusive) in [(o.exclusive, true), (o.shared, false)] {
             for (s, e) in std::mem::take(&mut from.0) {
@@ -256,26 +405,83 @@ mod tests {
                 let mut one = Locks::default();
                 all.iter().for_each(|(s, e, x)| one.add(s, e, *x));
                 let at_once = Locks::of(all.into_iter());
-                assert_eq!((&one.exclusive.0, &one.shared.0), (&at_once.exclusive.0, &at_once.shared.0), "round {round}");
+                let alone = |(s, e): &(&Vec<u8>, &Vec<u8>)| !one.exclusive.0.iter().any(|(t, f)| t <= *s && e <= &f);
+                assert_eq!((&one.exclusive.0, one.shared.0.iter().filter(alone).collect()), (&at_once.exclusive.0, at_once.shared.0.iter().collect::<Vec<_>>()), "round {round}");
                 assert!(at_once.bytes <= one.bytes);
                 (one, at_once)
             };
-            let ((a, mut a1), (b, b1), (c, c1)) = (make(6, 4), make(12, 4), make(3, 4));
+            let sets = [make(6, 4), make(12, 4), make(3, 4)];
+            let part = |l: &Locks| {
+                let of = |r: &Ranges| Sorted(r.0.iter().map(|(s, e)| (s.clone(), e.clone())).collect());
+                Arc::new(Part::of(of(&l.exclusive), of(&l.shared)))
+            };
             let slow = |a: &Ranges, b: &Ranges| a.0.iter().any(|(s, e)| b.0.iter().any(|(t, f)| s < f && t < e));
             let clash = |a: &Locks, b: &Locks| slow(&a.exclusive, &b.exclusive) || slow(&a.exclusive, &b.shared) || slow(&a.shared, &b.exclusive);
-            assert_eq!((a1.clash(&b1), b1.clash(&a1)), (clash(&a, &b), clash(&a, &b)), "round {round}: {a:?} {b:?}");
-            a1.large.push(c1);
-            assert_eq!((a1.clash(&b1), b1.clash(&a1)), (clash(&a, &b) || clash(&c, &b), clash(&a, &b) || clash(&c, &b)), "round {round}");
-            assert_eq!(a1.is_empty(), a.is_empty() && c.is_empty());
-            met += usize::from(clash(&a, &b));
+            let [(a, _), (b, b1), (c, _)] = &sets;
+            let want = clash(a, b);
+            // Each as few, as a part, or as both.
+            let of_part = |l: &Locks| Locks { parts: vec![(part(l), false)], ..Default::default() };
+            for (x, y) in [(a, b1), (a, &of_part(b)), (&of_part(a), b), (&of_part(a), &of_part(b))] {
+                assert_eq!((x.clash(y), y.clash(x)), (want, want), "round {round}: {a:?} {b:?}");
+            }
+            // Joined by a thread or not yet: the same, and as one by one.
+            let mut all = Locks { parts: [a, b, c].map(|l| (part(l), false)).into(), ..Default::default() };
+            let old: Vec<_> = all.parts.iter().map(|x| x.0.clone()).collect();
+            let mut one = Locks::default();
+            for l in [a, b, c] {
+                l.exclusive.0.iter().for_each(|(s, e)| one.add(s, e, true));
+                l.shared.0.iter().for_each(|(s, e)| one.add(s, e, false));
+            }
+            let (d, _) = make(4, 4);
+            assert_eq!(all.clash(&d), clash(&one, &d), "round {round}");
+            all.joined(&old, Some(Arc::new(Part::join(&old))));
+            assert_eq!(all.parts.len(), 1);
+            let p = &all.parts[0].0;
+            // (Of a shared one, what is held alone as well may be left out: every
+            // key is asked for below.)
+            assert_eq!(&p.exclusive, &part(&one).exclusive, "round {round}");
+            assert_eq!(all.clash(&d), clash(&one, &d), "round {round}");
+            for k in 0..64u8 {
+                let has = |l: &Locks, x| l.in_the_way(x).any(|h| h.has(&[1, k]));
+                assert_eq!((has(&all, true), has(&all, false)), (one.exclusive.has(&[1, k]) || one.shared.has(&[1, k]), one.exclusive.has(&[1, k])), "round {round} {k}");
+            }
+            met += usize::from(want);
         }
         assert!(met > 300 && met < 2_700, "{met}");
-        // Many are kept as they came; few are joined.
-        let mut l = Locks::default();
-        l.absorb(Locks::of((0..5_000u32).map(|i| ([&[1][..], &i.to_be_bytes()].concat(), [&[1][..], &i.to_be_bytes(), &[0]].concat(), true))));
-        l.absorb(Locks::of([(vec![9], vec![9, 0], true)].into_iter()));
-        assert_eq!((l.large.len(), l.exclusive.0.len()), (1, 1));
-        assert!(l.bytes > 5_000 * 64);
+    }
+
+    /// However many statements ran, few parts: each lock moved a few times,
+    /// and all still held while threads are at it or fail.
+    #[test]
+    fn the_parts_stay_few() {
+        let (mut l, mut moved, mut most, mut away) = (Locks::default(), 0, 0, Vec::new());
+        let of = |i: u32| Locks::of((0..2_000u32).map(move |k| {
+            let s = [&[1][..], &(k.wrapping_mul(2_654_435_761).wrapping_add(i.wrapping_mul(40_503)) >> 4).to_be_bytes(), &i.to_be_bytes()].concat();
+            (s.clone(), [&s[..], &[0]].concat(), k % 2 == 0)
+        }));
+        for i in 0..400 {
+            l.absorb(of(i));
+            while let Some(old) = l.to_join() {
+                away.push((i, old));
+            }
+            // (Each comes back after two more statements; the first fails once.)
+            while away.first().is_some_and(|a| a.0 + 2 <= i) {
+                let (at, old) = away.remove(0);
+                let new = (at != 2).then(|| Arc::new(Part::join(&old)));
+                moved += new.as_ref().map_or(0, |p| p.len());
+                l.joined(&old, new);
+            }
+            most = most.max(l.parts.len());
+            assert!(l.clash(&of(i)) && l.clash(&of(i / 2)) && !l.clash(&of(i + 1)), "{i}");
+        }
+        assert!(most <= 20, "{most} parts");
+        assert!(moved <= 400 * 2_000 * 6, "{moved} moved");
+        assert_eq!(l.parts.iter().map(|p| p.0.len()).sum::<usize>(), 800_000);
+        assert_eq!(l.bytes, l.parts.iter().map(|p| p.0.bytes).sum());
+        // One that ended meanwhile: what comes back is for nobody.
+        let old = vec![Arc::new(Part::default())];
+        l.joined(&old, Some(Arc::new(Part::default())));
+        assert_eq!(l.parts.iter().map(|p| p.0.len()).sum::<usize>(), 800_000);
     }
 
     #[test]

@@ -23,6 +23,9 @@ UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/nadb
+# For console-backup-dir, if that is set: made with the service, 700.
+StateDirectory=nadb-backup
+StateDirectoryMode=0700
 ProtectHome=yes
 PrivateTmp=yes
 

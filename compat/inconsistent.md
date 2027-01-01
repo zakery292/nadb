@@ -1,11 +1,11 @@
 # Where MySQL's answer depends on how it is asked
 
-The release and nightly checks print these differences separately. They remain differences in the scoreboard.
-Run `node inconsistent.js NADB_PORT MYSQL_PORT` on the test servers to check the recorded answers.
+The [check workflow](../.github/workflows/check.yml) reports these differences separately. They remain differences in the scoreboard.
+Run `node inconsistent.js NADB_PORT MYSQL_PORT` from `compat/` against disposable local servers. The test drops its database.
 The DATE predicate runs in 15 ways and two SQL modes. The timestamp sorts run on MySQL 9.7.4 in strict mode.
 
-- A change to a recorded MySQL answer requires review. A different nadb sort order, rank or refusal fails the check.
-- The DATE predicate also checks the rows after each write. A refusal (1235) counts as a nadb fault and must leave every row unchanged.
+- A change to a recorded MySQL answer requires review. A different nadb order, rank or refusal in a sort fails the check.
+- The DATE check reports refusal 1235 separately. That refusal alone does not fail the run. A refused write must leave every row unchanged.
 - `oneof-check.js` identifies each query by seed, round and exact SQL. For the DATE predicate it requires the recorded refusal.
   For the sorts it requires the exact version, both engines' rows, column names and types.
 
@@ -57,8 +57,7 @@ nadb: 0.1.0 took rows 1, 3, 5 (2 missing), also in a write. Then it refused; sin
 
 ### The least that shows it
 
-Three rows, for MySQL's bug tracker: 8.4.13 still has it, 9.7.4 no longer (1, 1, 1, and the `DELETE` leaves no row). Not reported
-yet; a search there and in the release notes of 9.x on 2026-12-30 found neither a report nor the repair.
+Three rows, for MySQL's bug tracker: 8.4.13 still has it, 9.7.4 no longer (1, 1, 1, and the `DELETE` leaves no row). These observations describe the recorded versions.
 
 ```sql
 CREATE TABLE t (id INT PRIMARY KEY, g INT, b BIT(8));

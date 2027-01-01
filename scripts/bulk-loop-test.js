@@ -104,6 +104,31 @@ const is = (what, got, want) => { const ok = JSON.stringify(got) === JSON.string
   for (let i = 0; i < 20 && free; i++) free = await no(b.query('UPDATE t SET v = 1 WHERE id = 1'));
   is('a connection that ends within it leaves no locks', free, 0);
   is('nor anything deleted', (await one(b, 'SELECT COUNT(*) FROM t'))[0], N + 3002);
+  // Many statements of 1,000 rows in one that stays open: what others pay
+  // for a look at its locks does not grow with their number. (The main loop's
+  // CPU for the same INSERTs beside it, after 50 statements and after 400.)
+  await a.query('CREATE TABLE m (id BIGINT PRIMARY KEY, a INT, KEY (a))');
+  let x = 1n;
+  const some = () => 'INSERT INTO m VALUES ' + Array.from({ length: 1000 }, () => { x = (x * 6364136223846793005n + 1442695040888963407n) % (1n << 62n); return `(${x},${x % 1000000007n})`; }).join();
+  const beside = async () => { await wait(400); const t = cpu()[0]; for (let i = 0; i < 20; i++) await b.query(some()); return cpu()[0] - t; };
+  await beside();
+  await a.query('BEGIN');
+  const held = some(), key = /\((\d+)/.exec(held)[1];
+  await a.query(held);
+  for (let i = 1; i < 50; i++) await a.query(some());
+  const few = await beside();
+  for (let i = 50; i < 400; i++) await a.query(some());
+  const many = await beside();
+  is(`20 INSERTs beside 50 and 400 statements: ${few} and ${many} ticks of the main loop, less than three times`, many < 3 * Math.max(few, 10), true);
+  is('a row of its first statement is still held', await no(b.query(`UPDATE m SET a = 1 WHERE id = ${key}`)), 1205);
+  is('and SKIP LOCKED does not give it', (await b.query(`SELECT id FROM m WHERE id = ${key} FOR UPDATE SKIP LOCKED`))[0].length, 0);
+  await a.query('SAVEPOINT s');
+  for (let i = 0; i < 5; i++) await a.query(some());
+  await a.query('ROLLBACK TO s');
+  is('after ROLLBACK TO as well', await no(b.query(`INSERT INTO m VALUES (${key}, 1)`)), 1205);
+  for (let i = 0; i < 3; i++) await a.query(some());
+  await a.query('ROLLBACK'); // (Threads may still be joining its locks.)
+  is('all are free after ROLLBACK', await no(b.query(held)), 0);
   assert.deepEqual(bad, []);
 })().catch((e) => { console.error(e); process.exitCode = 1; }).finally(async () => {
   node.kill('SIGKILL'); await gone;

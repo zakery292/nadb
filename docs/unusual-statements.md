@@ -11,7 +11,7 @@ Is a date outside the range from the number 20240101101112 to the letter x? An A
 
 ## How nadb and others answer them
 
-The same statements on the same seven rows, with MySQL 9.7.4 as the measure:
+The same statements on the same seven rows, with MySQL 9.7.4 as the measure. Counted on 31 December 2026 with nadb 0.1.3; later versions were not counted again:
 
 | | Not as MySQL | of these, deletes a row that MySQL keeps |
 |---|---:|---:|
@@ -44,15 +44,14 @@ of them compare dates with dates and numbers with numbers. What you are likely t
 
 If you must send one of these, run it as a `SELECT` first, or on a copy. More counts are in [STATUS](STATUS.md).
 
-- **0.1.1 and older: a prepared `DELETE` or `UPDATE` with a value that is no date or time, bound beside a date or time column, can
-  change rows where MySQL refuses.** Since 0.1.2 it is refused (1292) by the node that receives it, counts in [STATUS](STATUS.md). Still
-  open: values beside a `YEAR` column, in lists and ranges with a second column, and computed ones.
+- **A prepared `DELETE` or `UPDATE` with a value that is no date or time, bound beside a date or time column,** is refused (1292) since 0.1.2; before, it could
+  change rows. Still open: values beside a `YEAR` column, in lists and ranges with a second column, and computed ones.
 - **On purpose stricter than MySQL, since 0.1.2:** such a bound value is refused also where MySQL takes it: `2024-02-31`, `2024-05-06x`,
   a number that is no date, `2024-05-06T09:30:00` with a small `t`, `2024-05-06Z` without a time, and also if no row would be reached.
   A date and time in UTC (`2024-05-06T09:30:00.000Z`, `2024-05-06 09:30:00Z`, `2024-05-06 09:30:00 UTC`) is taken beside one value,
   in `WHERE` and in the `ON` of an inner join. In a list of several, in `BETWEEN` and in the `ON` of an outer join it is refused, as
   MySQL mostly does. The `Z` is not read, as in MySQL: the time is taken in the session's time zone. Send a date, not a text.
-- **Not checked, as in 0.1.1: values and texts in a subquery's own `WHERE`.** `DELETE FROM a WHERE id NOT IN (SELECT id FROM b WHERE
+- **Not checked: values and texts in a subquery's own `WHERE`.** `DELETE FROM a WHERE id NOT IN (SELECT id FROM b WHERE
   d < ?)` with `2024-05-06x` or a text ending in `Z`, and `id IN (SELECT id FROM a WHERE m <> '')` on a `DECIMAL`, can remove rows where
   MySQL refuses.
 - **A strict write still runs where MySQL refuses (1292)** when the bad value is worked out (`d <> TRUE + 0`, a `CONCAT` in a range),

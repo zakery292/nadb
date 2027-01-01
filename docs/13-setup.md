@@ -1,8 +1,12 @@
 # 13. Setup: from the download to a cluster
 
+This page describes the source beside it, on its way to 0.1.6; the version to download is 0.1.5. New in 0.1.6: `nadb hand-over`, `nadb login`, the setting `local-infile` and
+*Check for updates* in the console.
+
 Status: built: `nadb try`, `nadb setup` in the terminal and in a browser, the settings file,
 `nadb install` and `nadb uninstall`, `nadb upgrade`, and the release files. Not built:
-adding or replacing a node of a running cluster.
+adding a node to a running cluster, or taking one away. (A machine or disk that failed can be replaced: install the same `--id` again with an
+empty data folder and **without** `--new-cluster`, section 3.)
 
 nadb is one file: server, commands and web console. It needs nothing else.
 
@@ -175,7 +179,7 @@ Linux with systemd, as root.
 | the service, enabled and started | `/etc/systemd/system/nadb.service` |
 
 The service sees no home folders, has a `/tmp` of its own, can write to its data
-folder and nowhere else, and gets at most 80% of the machine's memory
+folder and to `/var/lib/nadb-backup` ([console backups](11-backup.md#console-backups)) and nowhere else, and gets at most 80% of the machine's memory
 (caches are sized by that). To change it: `systemctl edit nadb`.
 
 - It can be repeated: with new settings, or with a new program (to upgrade there is
@@ -197,7 +201,7 @@ folder and nowhere else, and gets at most 80% of the machine's memory
   lost in those 30 s, writes stop for up to 30 s and an election. From then on
   every node keeps its promise on disk, and a later restart waits only its own
   election timeout.
-  Until the last 0.1.4 node is upgraded, its console still allows account
+  Until the last node is on 0.1.6, the console of an older one still allows account
   changes without a fresh code for accounts without an authenticator.
   While the versions are mixed, run no migrations and rely on no `GET_LOCK`:
   a new Peacekeeper with older voters refuses named locks (without a lease
@@ -211,7 +215,7 @@ folder and nowhere else, and gets at most 80% of the machine's memory
   port is in use.
 - The key is never printed, logged or put on a command line. `--key-stdin` reads
   it from stdin, so that no copy is left.
-- `--check` looks at the machine and changes nothing. `--json` answers in one line.
+- `--check` looks at the machine and changes nothing. Read its lights: it ends with 0 also when one is red. `--json` answers in one line.
 - `--run NAME` writes down what is made, in `/etc/nadb/run-NAME`, each thing before it
   is made; `nadb uninstall --undo NAME` removes that. `nadb setup` works that way.
   The folder for the data gets a mark of the run (`.nadb-run`) while it is still empty:
@@ -268,7 +272,7 @@ The change to the 64 MiB limit on function results also means that the cluster c
 
 **How long writes wait.** Connections to a node that stops must reconnect.
 A client using another node can keep its connection. When all voters
-support [hand-over](16-read-lease.md#handing-over-the-lead), a Peacekeeper
+support [hand-over](16-read-lease.md#handing-over-the-lead) (all nodes and the witness on 0.1.6), a Peacekeeper
 receiving SIGTERM can invite a data node that has already flushed the
 whole log. It stops without waiting for a successor. An older voter or
 a pending write can mean an ordinary election.
@@ -278,6 +282,7 @@ existing reads finish for up to five seconds while still taking writes.
 A direct stop can leave the result of a write unknown even through
 another node.
 Open transactions and named locks do not move.
+While you upgrade **to** 0.1.6, `nadb hand-over` is refused until the last node is done.
 
 | Option | |
 |---|---|
@@ -313,7 +318,7 @@ for damage. Then there are two ways:
 
 Going back by hand later, when the new version has run for a while, is safe only if both say the same
 format, and only while no table was made or changed with something that the older version does not know.
-Before going back to 0.1.4, plan for accounts with an authenticator or web block.
+Before going back to 0.1.5 or older, plan for accounts with an authenticator or web block.
 Older nodes refuse those accounts on **both** ports. Keep an independent operator
 account or use the newer program to remove the restrictions locally first.
 Removing a restriction permits password-only web access.
@@ -362,6 +367,7 @@ a value may stand in `"..."`. The names are those of the options of `nadb serve`
 | `durability`, `cache-mb`, `min-free-mb`, `election-ms` | doc 02 §2, doc 09 §4a |
 | `slow-ms` | a statement that takes longer is written to the log, without its values: default 1000, 0: none (monitoring/README.md) |
 | `local-infile` | `true` enables [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) on this node at startup. Default `false`. Set it on every node the proxy can choose for imports. |
+| `console-backup-dir` | Private folder for [console backups](11-backup.md#console-backups). Off if omitted. |
 | `insecure-lan` | `true` or `false`, doc 06 §6.2 |
 
 `ssh.N` lines are for `nadb setup`; a node ignores them.
@@ -375,7 +381,7 @@ data.
 node: one that has its data is not new, and its first start adds the files that
 the older version did not have.
 
-A name that it does not know is an error that says the line. The command line
+A name that it does not know is an error that says the line: so add `local-infile` only where 0.1.6 runs already. The command line
 wins over the file, and the file over `$NADB_CLUSTER`, `$NADB_KEY_FILE` and
 `$NADB_TLS`. Commands that talk to a cluster take `--config` too and use what
 they need of it: the nodes, the key and `tls`.

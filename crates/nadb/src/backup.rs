@@ -425,7 +425,7 @@ fn without_temporary<'a>(page: &'a [u8], ids: &mut HashSet<[u8; 4]>) -> io::Resu
         if entry {
             ids.extend(v.first_chunk::<4>());
         }
-        if entry || k.starts_with(crate::factor::PREFIX) || nadb_sql::rules::is_mark(k) || k.first_chunk::<4>().is_some_and(|id| ids.contains(id)) {
+        if entry || k == crate::web_backup::KEY || k.starts_with(crate::factor::PREFIX) || nadb_sql::rules::is_mark(k) || k.first_chunk::<4>().is_some_and(|id| ids.contains(id)) {
             left_out = true;
         } else {
             n += 1;
@@ -447,6 +447,10 @@ fn stamp(secs: u64) -> String {
     format!("{}-{}", &d[..8], &d[8..])
 }
 
+fn folder(to: &Path, is_dir: bool) -> &Path {
+    if is_dir { to } else { to.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")) }
+}
+
 /// Removes the unfinished file, unless it was finished.
 struct Unfinished(Option<PathBuf>);
 impl Drop for Unfinished {
@@ -461,14 +465,38 @@ fn mb(bytes: u64) -> f64 {
     bytes as f64 / 1e6
 }
 
+/// The unfinished file. It ends before the disk of a node's data has less
+/// than `keep` bytes free: then the cluster would take no more writes.
+struct Kept {
+    file: File,
+    dir: PathBuf,
+    keep: u64,
+}
+
+impl Kept {
+    fn room(&self, more: usize) -> io::Result<()> {
+        crate::room::too_full(&self.dir, self.keep, more as u64).map_or(Ok(()), |e| Err(io::Error::new(io::ErrorKind::StorageFull, e)))
+    }
+}
+
+impl Write for Kept {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let b = &b[..b.len().min(1 << 20)];
+        self.room(b.len())?;
+        self.file.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 /// One try, from one node. The file gets its name only when it is whole and
 /// on disk.
-fn take_from(m: &Member, want: u64, to: &Path) -> io::Result<PathBuf> {
+fn take_from(m: &Member, want: u64, to: &Path, is_dir: bool, part: &str, keep: u64) -> io::Result<PathBuf> {
     let began = Instant::now();
     let taken = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let is_dir = to.is_dir();
-    let dir = if is_dir { to } else { to.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")) };
-    let part = dir.join(format!("{}.{}.part", if is_dir { "nadb".into() } else { to.file_name().unwrap_or_default().to_string_lossy() }, std::process::id()));
+    let dir = folder(to, is_dir);
+    let part = dir.join(part_name(&if is_dir { "nadb".into() } else { to.file_name().unwrap_or_default().to_string_lossy() }, part));
     // It holds the accounts and their password hashes: for its owner only.
     let mut how = OpenOptions::new();
     how.write(true).create_new(true);
@@ -477,8 +505,8 @@ fn take_from(m: &Member, want: u64, to: &Path) -> io::Result<PathBuf> {
     let file = how.open(&part).map_err(|e| io::Error::other(format!("{}: {}", part.display(), e)))?;
     let mut unfinished = Unfinished(Some(part.clone()));
 
-    let mut file = Some(BufWriter::with_capacity(1 << 20, file));
-    let out: std::cell::RefCell<Option<Out<BufWriter<File>>>> = Default::default();
+    let mut file = Some(BufWriter::with_capacity(1 << 20, Kept { file, dir: dir.into(), keep }));
+    let out: std::cell::RefCell<Option<Out<BufWriter<Kept>>>> = Default::default();
     let mut content = Content::default();
     let mut index = 0;
     stream(
@@ -499,7 +527,10 @@ fn take_from(m: &Member, want: u64, to: &Path) -> io::Result<PathBuf> {
         },
     )?;
     let (w, size) = out.into_inner().unwrap().end(&content.all)?;
-    w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    let w = w.into_inner().map_err(|e| e.into_error())?;
+    w.file.sync_all()?;
+    // (Others write too. To verify it takes no room.)
+    w.room(0)?;
     let path = if is_dir { dir.join(format!("nadb-{}-{}.backup", stamp(taken), index)) } else { to.to_path_buf() };
     if path.exists() {
         return Err(io::Error::other(format!("{} exists already", path.display())));
@@ -515,12 +546,27 @@ fn take_from(m: &Member, want: u64, to: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// The unfinished file of one job.
+pub fn part_name(name: &str, job: &str) -> String {
+    format!("{name}.{job}.part")
+}
+
 pub fn take(members: &[Member], to: &str, node: Option<&str>) {
-    let to = Path::new(to);
+    write(members, Path::new(to), node, Path::new(to).is_dir(), &std::process::id().to_string()).unwrap_or_else(|e| die(&e));
+}
+
+/// The command and the console share the snapshot selection, writer and
+/// retry rules. Return failures to the caller instead of exiting a server.
+/// `part` tells its unfinished file from those of other jobs.
+pub fn write(members: &[Member], to: &Path, node: Option<&str>, is_dir: bool, part: &str) -> Result<PathBuf, String> {
     if to.exists() && !to.is_dir() {
-        die(&format!("{} exists already: nothing was done", to.display()));
+        return Err(format!("{} exists already: nothing was done", to.display()));
     }
     let data: Vec<&Member> = members.iter().filter(|m| m.kind == NodeKind::Data).collect();
+    let keep = crate::room::kept(folder(to, is_dir), members);
+    if let Some(e) = crate::room::too_full(folder(to, is_dir), keep, 0) {
+        return Err(format!("no backup was started: {e}"));
+    }
     let mut last = String::new();
     for round in 0..3 {
         if round > 0 {
@@ -550,7 +596,7 @@ pub fn take(members: &[Member], to: &str, node: Option<&str>) {
             }
         };
         if from.is_empty() {
-            die("--node must name a data node of the cluster");
+            return Err("--node must name a data node of the cluster".into());
         }
         let want = match commit {
             Some(c) => c,
@@ -564,8 +610,10 @@ pub fn take(members: &[Member], to: &str, node: Option<&str>) {
             }
         };
         for m in from {
-            match take_from(m, want, to) {
-                Ok(_) => return,
+            match take_from(m, want, to, is_dir, part, keep) {
+                Ok(path) => return Ok(path),
+                // (From another node it would be as large.)
+                Err(e) if e.kind() == io::ErrorKind::StorageFull => return Err(format!("no backup was made, its unfinished file was removed: {e}")),
                 Err(e) => {
                     last = format!("node {}: {}", m.id, e);
                     eprintln!("nadb: no backup from {}", last);
@@ -573,7 +621,7 @@ pub fn take(members: &[Member], to: &str, node: Option<&str>) {
             }
         }
     }
-    die(&format!("no backup was made ({})", last));
+    Err(format!("no backup was made ({})", last))
 }
 
 // ---------- checking one ----------
@@ -589,6 +637,13 @@ fn describe(path: &str, i: &Info) {
         "{}: whole\n  backup {}, index {}, term {}, from node {} (nadb {}), taken {} UTC\n  {} keys, {:.1} MB, {:.1} MB in the file",
         path, i.id, h("index"), h("term"), h("node"), h("nadb"), stamp(h("taken").parse().unwrap_or(0)), i.content.all.rows, mb(i.content.bytes), mb(i.size)
     );
+}
+
+pub fn check_file(file: File) -> io::Result<()> {
+    let size = file.metadata()?.len();
+    let info = read_file(&mut BufReader::with_capacity(1 << 20, file), size, |_| Ok(()))?;
+    info.content.report().map_err(bad)?;
+    Ok(())
 }
 
 pub fn verify(path: &str) {
@@ -795,9 +850,15 @@ mod tests {
     }
 
     #[test]
+    fn the_backup_job_does_not_survive_restoring_a_backup() {
+        let p = page(&[(b"\0\0\0\0\xffconsole-backup", b"running"), (b"public", b"kept")]);
+        assert_eq!(&*without_temporary(&p, &mut HashSet::new()).unwrap(), page(&[(b"public", b"kept")]));
+    }
+
+    #[test]
     fn backup_leaves_out_console_factors() {
         let private = b"\0\0\0\0\xfftotp0123456789abcdef";
-        let p = page(&[(private, b"sealed"), (b"public", b"kept")]);
+        let p = page(&[(private, b"sealed"), (crate::web_backup::KEY, b"1-2-3"), (b"public", b"kept")]);
         assert_eq!(&*without_temporary(&p, &mut HashSet::new()).unwrap(), page(&[(b"public", b"kept")]));
     }
 

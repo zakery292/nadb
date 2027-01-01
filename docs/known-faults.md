@@ -1,6 +1,8 @@
 # Known faults of nadb
 
-Everything we know to be wrong, with what to do about it. The newest release is 0.1.4. What it repairs is under [Fixed in 0.1.4](#fixed-in-014).
+Everything we know to be wrong, with what to do about it. The newest release is 0.1.5; what it repairs is under [Fixed in 0.1.5](#fixed-in-015).
+This page describes the source beside it, on its way to 0.1.6. **If you run 0.1.5, everything under [Fixed since 0.1.5](#fixed-since-015-not-released-yet) is still wrong there.**
+Faults of triggers, procedures, full-text search and `LOAD DATA LOCAL` concern 0.1.6 only: 0.1.5 does not have them.
 Each repair has a test. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
 
 - [Open: the cluster](#open-the-cluster)
@@ -17,6 +19,8 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 
 ## Open: the cluster
 
+- **A prepared `SELECT` of a table fails with 1205 on a connection to a witness,** also for one row. Nothing wrong is answered. Connect programs that
+  prepare their statements (most drivers can) to a data node; the same statement sent as text works through a witness.
 - With [concurrent 30 MiB inserts](16-read-lease.md#concurrent-30-mib-inserts) a small write waited up to 9.645 s on the current build. On 1 Gbit/s links the leader once stepped down and won again. Two 4 GiB leaders ran out of memory sending snapshots. [Merge memory and log retention](07-storage-engine.md#keeping-the-log-after-a-snapshot) are now bounded. A slow follower can still need more than one copy, and large concurrent statements still take memory.
 - An unrelated write waited **1,238 ms** behind one 49 MB FULLTEXT UPDATE in a three-node trial on two CPUs. The leader kept log order while it prepared and published the changes. Smaller transactions shorten that wait.
 - When a stopped transfer resumes on a new connection, the sender can send the same large entry several times. In the one-follower stall test the relay saw four complete copies after reconnect. The table checksums agreed.
@@ -96,6 +100,10 @@ know of no program that sends one, other databases differ more, and to match MyS
   servers read each other's output. Compare `UNCOMPRESS` results when moving
   data between them.
 
+- **A strict `UPDATE` or `DELETE` can be refused (1292) because of a row that it does not concern.** In a subquery tied to the outer row
+  (`WHERE x.g = t.g AND x.s > 1`, `s` a text), from the 16th outer row on nadb also tests the values of inner rows that belong to no outer row. If one
+  of them is no number, the statement is refused where MySQL runs it, and nothing is changed; a `SELECT` gives its right rows with too many warnings.
+  Also in 0.1.4 and 0.1.5. Way round: keep numbers in a number column, or leave such rows out earlier in the subquery (`AND x.g < 50 AND x.s > 1`).
 - **A strict `UPDATE` or `DELETE` can pass over a text that does not fit, where MySQL refuses it (1292).** MySQL looks at a constant such as `'x'` beside a number
   before it reads a row, nadb at the first row that comes to it. With `s = 2 AND s IS NULL` on a text column with a key nadb reads only the NULLs, and no text
   is found that is no number. An `OR` never narrows such a write ([doc 08](08-sql-and-restore.md)).
@@ -177,7 +185,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   52 are between the two, and 7 come from the test. What changes data is mostly a statement that MySQL refuses and nadb carries out: a joined `UPDATE` that reads
   its own target in a subquery (1093 in MySQL), and in strict mode a condition that mixes dates and numbers in one `COALESCE`, `IF` or `CASE` (1292). What a program
   can notice of the changes in MySQL: it has no `MD5()` any more (nadb has), `YEAR()` is typed YEAR and not INT, a foreign key wants a unique parent key (6125),
-  `INSTR` finds é for E by the collation, and some warnings have other numbers or words. None of it is repaired for 0.1.4.
+  `INSTR` finds é for E by the collation, and some warnings have other numbers or words. None of it is repaired.
 - **Digits of `FLOAT(7,3)` and the zeros of a `ZEROFILL` are lost on the way through a derived table,** `COALESCE` or `IF`, and `LIKE` does not see the
   zeros: there MySQL shows `1.500` and `00007`, nadb `1.5` and `7`. A `ZEROFILL` column by itself is shown without zeros too, and so is a `DECIMAL` one.
 - **`nadb restore` does not make a view with a dot in its name again.** The import says so (`already exists`, NOT at parity) and ends with an error; the
@@ -185,13 +193,16 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Limits
 
-- **Sequelize 6's MySQL integration suite has five remaining difference kinds** ([paired results](sequelize-v6-integration.md)).
+- **Sequelize 6's MySQL integration suite has four remaining kinds of difference** ([paired results](sequelize-v6-integration.md)).
   FULLTEXT supports one TEXT column and a [subset of Boolean searches](19-fulltext.md). A MyISAM
   table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
-  come only when somebody asks for them, so their setup also blocks tests that follow. Stored procedures were not supported then. SERIALIZABLE
+  come only when somebody asks for them, so their setup also blocks tests that follow. SERIALIZABLE
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
 - [Database defaults](10-mysql-protocol.md#databases) support the character sets and collations nadb can order. An encrypted table is refused. Creating or moving a table into a missing database can create it implicitly. The global SHOW DATABASES grant is unsupported.
+- **A plain `CREATE USER ... IDENTIFIED WITH caching_sha2_password` gives no warning,** though the account is made with `mysql_native_password`. Clients log in all the same.
+- **`SHOW PRIVILEGES` leaves out `EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE`,** which can be granted.
+- **`nadb check` says that `FLOAT(M,D)` is not rounded.** Since 0.1.6 it is, as in MySQL. That line of its report can be passed over.
 - A new column grant took effect on the open nadb connection. In the MySQL 9.7.4 test with a default role, the account needed to reconnect before it could use the database.
 - **Many clients on few CPUs with a slow disk.** 0.1.3 had three faults that made statements wait for each other, found with 400 users on 2 CPUs,
   where most requests failed in the end. They are [repaired in 0.1.4](#fixed-in-014). What is left: subqueries, `UNION`, views and some others still wait
@@ -260,10 +271,15 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Upgrading
 
-- **Going back to 0.1.4** blocks accounts marked for authenticator codes or denied web access on both HTTP and MySQL. See [going back](13-setup.md#4a-upgrading-nadb-upgrade).
+- **Going back to 0.1.5 or older** blocks accounts marked for authenticator codes or denied web access on both HTTP and MySQL. See [going back](13-setup.md#4a-upgrading-nadb-upgrade).
 
 - In the upgrade test on the minimal Ubuntu image, `dpkg --verify nadb` reported a missing `/usr/share/doc/nadb/NOTICE` but exited successfully. The package includes the file.
 
+- **Make no FULLTEXT index while nodes of 0.1.5 and 0.1.6 run together.** While a node of 0.1.5 leads, `ALTER TABLE ... ADD FULLTEXT INDEX` is taken, also through a node of 0.1.6, and makes
+  an ordinary index without a word; `MATCH` then says 1191. What to do with such an index: `ALTER TABLE t DROP INDEX f, ADD FULLTEXT f(body)` once all nodes are on 0.1.6 ([docs/19](19-fulltext.md)).
+  While a node of 0.1.6 leads it is refused, and the error names the node that is waited for.
+- **Before you put a node back from 0.1.6 to an older version, drop all FULLTEXT indexes.** A node that cannot read them ends as soon as it should lead.
+- `nadb hand-over` works once **all** nodes, the witness too, run 0.1.6. During the upgrade it is refused and the lead goes over by an election.
 - Create a database before naming it at login or in `USE`. A missing name
   now gives 1049, even with global CREATE. An upgraded store recovers
   databases from tables, views and explicit grants. An empty database with
@@ -314,12 +330,15 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 - **An `UPDATE` or `DELETE` of very many rows in a transaction held the main loop, and could cost the Peacekeeper its lead.** 100,000 rows with four indexes took one turn of 1.3 to 1.6 s on two CPUs shared by three nodes. All others waited that long, and one UPDATE of three failed because the lead was lost. Its row locks and its writes are now [put together on threads](02-write-path.md#a-statement-that-changes-very-many-rows), and so is the COMMIT. No turn reached 50 ms after that, with short rows, with four indexes and with rows of 8 KB.
 - **Statements were refused while a large entry or a slow disk held up the Peacekeeper.** A read that had waited 3 s for the node itself got "no majority confirmed this node as Peacekeeper", although the lease held and no majority had been asked. This came with the large entries that a thread applies. With no account defined, a look at the accounts could fail in the same way and refuse the statement (1205, or 1105 at a login). The time a node holds statements back itself no longer counts. A Peacekeeper also needs no such look while what waits changes no account ([doc 07](07-storage-engine.md)). On a witness 0.1.5 has the fault too.
+- **`nadb backup` into a folder on the disk of the data could fill it until the cluster refused writes (1021),** and tried again from the next node. It now stops before that and says why ([doc 11](11-backup.md#console-backups)). With an older `nadb`, back up to another disk. A `nadb backup` that is stopped with Ctrl-C or `kill` still leaves its unfinished `.part` file: delete it. A node that is stopped does not protect its own disk from a backup written there.
+- **An upgrade of the package could put a service file that was changed by hand back to ours.** The changed one is kept now, as `/etc/systemd/system/nadb.service`.
 - A snapshot and a compaction could each hold a large row and its decoded block for every table they read. [Merge inputs](07-storage-engine.md#memory-for-a-merge) now share a budget and take a value when its key wins.
 
+- **`c IS NULL OR c > x` beside an equality did not use the key for `c`.** The answers were right, but with `KEY (a, c)` nadb read every row with that `a`,
+  and an `UPDATE` locked them. In a table of 500,000 rows one such query looked at some 18,200 blocks for 29 rows; now it looks at 34. This goes for every
+  OR about one column (`c < 3 OR c > 9`), for columns with NULLs and without. In older versions leave out `c IS NULL` if the column is `NOT NULL`, else
+  write two queries with `UNION ALL` ([doc 08](08-sql-and-restore.md)). [null-or.js](../compat/null-or.js) compares random ones with MySQL.
 - **Empty databases were missing.** CREATE and ALTER DATABASE now keep names and defaults in the catalog. Login, USE and COM_INIT_DB check the name. DROP DATABASE counts tables and views and clears the current selection. See [databases](10-mysql-protocol.md#databases).
-- **The system database was not protected from accounts with wide rights on every database.** Clients can no longer change it (3552, 3554), and a cluster whose accounts are gone lets nobody in ([doc 06](06-access-control.md#63-before-the-first-account)). The Peacekeeper checks this, so it holds once the Peacekeeper is upgraded.
-- A snapshot and a compaction could each hold a large row and its decoded block for every table they read. [Merge inputs](07-storage-engine.md#memory-for-a-merge) now share a budget and take a value when its key wins.
-- **In 0.1.4 and 0.1.5 a condition that names no column (`AND 1 = 0`, `AND NULL`, a parameter that is false) was left out of a subquery tied by a key (`WHERE a.g = o.g AND 1 = 0`) from the 16th row outside on, without an error, also in `UPDATE` and `DELETE`.**
 - **The peer queue reserved space for SQL jobs it never carried.** Smaller slots save about 48 MiB per node on a 64-bit build.
   Peer writers also share the log buffer for small single-entry messages ([doc 02](02-write-path.md)).
 - **MySQL clients could not send a file with [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile).** Both client and server must enable it. Start the node with `--local-infile` or use SET GLOBAL until restart. The file goes through one transaction. A failed import now reports the loss of an open transaction and waits for the end of the upload before answering. KILL QUERY cancels the import. Unfinished rows now count towards the memory shared by open transactions.
@@ -411,10 +430,13 @@ know of no program that sends one, other databases differ more, and to match MyS
   ([docs/20](20-procedures.md)). Stored functions and events are still refused.
 - **`CREATE TRIGGER` was refused.** Triggers run now, and `nadb restore` makes those of a dump
   ([docs/14](14-triggers.md)).
+
 ## Fixed in 0.1.5
 
-0.1.5 is not released yet. Version 0.1.4 and older have these faults, unless it says otherwise.
+Version 0.1.4 and older have these faults, unless it says otherwise.
 
+- **A condition that names no column (`AND 1 = 0`, `AND NULL`, a parameter that is false) was left out of a subquery tied by a key (`WHERE a.g = o.g AND 1 = 0`) from the 16th row outside on, without an error, also in `UPDATE` and `DELETE`.**
+- **The system database was not protected from accounts with wide rights on every database.** Clients can no longer change it (3552, 3554), and a cluster whose accounts are gone lets nobody in ([doc 06](06-access-control.md#63-before-the-first-account)). The Peacekeeper checks this, so it holds once the Peacekeeper is upgraded.
 - **A read that wanted a small column of a row with long texts read the texts too.** Table files that are mostly long values have a second, small
   file beside them without these; old files get theirs in the background after the start ([doc 07](07-storage-engine.md)).
 - **A node killed while it wrote a large change could take minutes to start.** It looked for good log records behind the torn one and
@@ -428,10 +450,6 @@ know of no program that sends one, other databases differ more, and to match MyS
   `(a, b) <=> (1, 2)` and in a join; with a NULL, the entries that hold one ([doc 08](08-sql-and-restore.md)). In older versions write `=` where the
   value is known not to be NULL. Still read whole: `IS NULL` with no other key, and a
   joined table for the rows before it whose value is NULL.
-- **`c IS NULL OR c > x` beside an equality did not use the key for `c`.** The answers were right, but with `KEY (a, c)` nadb read every row with that `a`,
-  and an `UPDATE` locked them. In a table of 500,000 rows one such query looked at some 18,200 blocks for 29 rows; now it looks at 34. This goes for every
-  OR about one column (`c < 3 OR c > 9`), for columns with NULLs and without. In older versions leave out `c IS NULL` if the column is `NOT NULL`, else
-  write two queries with `UNION ALL` ([doc 08](08-sql-and-restore.md)). [null-or.js](../compat/null-or.js) compares random ones with MySQL.
 - **With two keys to choose from, `ORDER BY ... LIMIT` took the one defined first**, even if nearly every row has that value (`a = 77 AND f = 0 ORDER BY id LIMIT
   5` with `KEY(f)` before `KEY(a)`): it takes the one that finds fewer rows. And a joined table with such a condition of its own (`y.a = x.b AND y.f = 0`)
   was read whole even for a few rows before it.
