@@ -11,7 +11,19 @@ use crate::lexer::{tokenize, Tok};
 pub(crate) const SYSTEM_DBS: &[&str] = &["information_schema", "mysql", "performance_schema", "sys"];
 
 pub(crate) fn system_db(name: &str) -> bool {
-    SYSTEM_DBS.iter().any(|d| d.eq_ignore_ascii_case(name))
+    SYSTEM_DBS.contains(&name) || crate::infoschema::is_info_schema(name)
+}
+
+/// Does this command require a server that knows explicit schemas?
+/// The SQL client also runs raw text, including dumps with leading comments.
+pub fn database_ddl(text: &str) -> bool {
+    if !matches!(text.trim_start().as_bytes().first().map(u8::to_ascii_uppercase), Some(b'C' | b'D' | b'A' | b'/' | b'-' | b'#')) {
+        return false;
+    }
+    let mut tokens = Vec::new();
+    let _ = crate::lexer::lex(text, 2, &mut tokens);
+    matches!(tokens.as_slice(), [crate::lexer::Token { tok: Tok::Word(a), .. }, crate::lexer::Token { tok: Tok::Word(b), .. }]
+        if ["CREATE", "DROP", "ALTER"].iter().any(|v| a.eq_ignore_ascii_case(v)) && (b.eq_ignore_ascii_case("DATABASE") || b.eq_ignore_ascii_case("SCHEMA")))
 }
 
 /// Check a restore before the unfinished mark, and check the actual
@@ -291,7 +303,7 @@ pub fn rename(pairs: &[(String, String)], cat: &Catalog, s: &Session) -> Result<
         let Some((id, sql)) = state.remove(&f) else {
             return Err(format!("table {} does not exist", f));
         };
-        if SYSTEM_DBS.iter().any(|d| d.eq_ignore_ascii_case(db_of(&t))) {
+        if system_db(db_of(&t)) {
             return Err(format!("Access denied: tables cannot be moved into database '{}'", db_of(&t)));
         }
         let map = |x: &str| if x == f { t.clone() } else { x.to_string() };

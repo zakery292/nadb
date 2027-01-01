@@ -579,6 +579,10 @@ fn database_case_and_dependent_objects() {
     let db = Db::new();
     db.ok("CREATE DATABASE app");
     db.ok("CREATE DATABASE App");
+    db.ok("CREATE DATABASE MySQL");
+    assert!(db.q("SHOW CREATE DATABASE MySQL").contains("`MySQL`"));
+    db.ok("DROP DATABASE MySQL");
+    assert!(db.cat().database_exists("mysql"));
     assert_eq!(db.q("SHOW DATABASES LIKE 'App'"), "App");
     assert_eq!(db.q("SHOW DATABASES WHERE `Database`='app'"), "app");
     assert_eq!(db.q("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='app'"), "app");

@@ -25,10 +25,17 @@ async function main() {
   let c = await connect();
   const query = async sql => (await c.query(sql))[0];
   try {
+    const long = 'x'.repeat(65);
+    await denied(connect(long), 1059);
+    await denied(initDb(c, long), 1059);
+    for (const verb of ['USE', 'CREATE DATABASE', 'SHOW CREATE DATABASE', 'DROP DATABASE']) {
+      await denied(query(verb + ' ' + long), 1059);
+    }
+    await assert.rejects(query('CREATE DATABASE mysql'), e => e.errno === 3552 && e.sqlState === 'HY000');
     await query('CREATE DATABASE main CHARACTER SET latin1');
     await assert.rejects(query('ALTER DATABASE DEFAULT CHARACTER SET ascii'), e => e.errno === 1046);
     assert.match((await query('SHOW CREATE DATABASE main'))[0][1], /CHARACTER SET latin1/);
-    await query('DROP DATABASE main');
+    await query('CREATE TABLE main.fallback (id INT PRIMARY KEY)');
     await denied(connect('kk'), 1049);
     await denied(query('USE kk'), 1049);
     await query('CREATE DATABASE kk');
@@ -45,6 +52,11 @@ async function main() {
     assert.deepEqual(await query('SELECT DATABASE()'), [['kk']]);
     await query('DROP DATABASE kk');
     assert.deepEqual(await query('SELECT DATABASE()'), [[null]]);
+    for (const sql of ['SELECT * FROM fallback', 'INSERT INTO fallback VALUES (1)', 'CREATE TABLE accidental (id INT)', 'SHOW TABLES']) {
+      await assert.rejects(query(sql), e => e.errno === 1046 && e.sqlState === '3D000');
+    }
+    assert.deepEqual(await query('SELECT * FROM main.fallback'), []);
+    await query('DROP DATABASE main');
     await assert.rejects(query('DROP DATABASE kk'), e => e.errno === 1008);
     assert.equal((await query('DROP DATABASE IF EXISTS kk')).warningStatus, 1);
     assert.equal((await query('SHOW WARNINGS'))[0][1], 1008);

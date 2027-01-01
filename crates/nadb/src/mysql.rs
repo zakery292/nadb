@@ -1375,6 +1375,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.contains("table") && d.contains("does not exist") => (1146, "42S02"),
         _ if d.contains("already exists") => (1050, "42S01"),
         _ if d.starts_with("cannot truncate a table referenced in a foreign key constraint") => (1701, "42000"),
+        _ if d == "access to system schema 'mysql' is rejected." || d == "access denied for user to database 'mysql'" => (3552, "HY000"),
         _ if d.starts_with("access denied for user to database") => (1044, "42000"),
         _ if d.starts_with("invalid default value for '") => (1067, "42000"),
         _ if d.starts_with("illegal argument to a regular expression") => (3685, "HY000"),
@@ -1436,7 +1437,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
 /// The SQLSTATE of an error of accounts and rights.
 fn state_of(code: u16) -> &'static str {
     match code {
-        1044 | 1049 | 1064 | 1305 | 1318 | 1370 | 1141 | 1142 | 1143 | 1144 | 1147 | 1227 | 1231 | 1235 | 1410 => "42000",
+        1044 | 1049 | 1059 | 1064 | 1305 | 1318 | 1370 | 1141 | 1142 | 1143 | 1144 | 1147 | 1227 | 1231 | 1235 | 1410 => "42000",
         1045 => "28000",
         1046 => "3D000",
         1054 => "42S22",
@@ -1524,6 +1525,8 @@ struct Conn {
     db: String,
     // MySQL remembers this on USE, even if a different session drops the name.
     database_collation: Option<String>,
+    /// After DROP, an unqualified name must not silently move to main.
+    dropped_database: bool,
     user: String,
     /// The account's host part, once logged in ('%' until accounts exist).
     host: String,
@@ -1821,6 +1824,7 @@ pub fn listen(l: &TcpListener, members: &[Member], me: nadb_core::NodeId) {
                     },
                     db: String::new(),
                     database_collation: None,
+                    dropped_database: false,
                     user: String::new(),
                     host: "%".into(),
                     from: String::new(),
@@ -2878,17 +2882,32 @@ impl Conn {
     fn select_db(&mut self, db: String) -> Result<(), (u16, String)> {
         let collation = self.may_use(&db)?;
         self.use_db(db);
-        self.database_collation = collation;
+        self.database_collation = Some(collation);
         Ok(())
     }
 
     /// Check without changing the session (also for SHOW TABLE STATUS).
-    fn may_use(&mut self, db: &str) -> Result<Option<String>, (u16, String)> {
+    fn may_use(&mut self, db: &str) -> Result<String, (u16, String)> {
+        if db.chars().count() > 64 {
+            return Err((1059, format!("Identifier name '{}' is too long", db)));
+        }
         // The Peacekeeper checks rights and existence together. This node
         // can be behind a CREATE or DROP just acknowledged on another one.
         let ans = self.run_checked("main", &format!("USE `{}`", db.replace('`', "``")), Some(nadb_sql::ast::Stmt::Use(db.into())));
         if ans.starts_with("{\"ok\":true") {
-            return Ok(parse_json(&ans).and_then(|j| j.get("database_collation")?.str().map(String::from)));
+            if let Some(co) = parse_json(&ans).and_then(|j| j.get("database_collation")?.str().map(String::from)) {
+                return Ok(co);
+            }
+            // A pre-0.1.6 leader checked the grant only. As for LOAD DATA,
+            // bind the local catalog to a read barrier from the leader.
+            let at = self.tables_at().map_err(|(code, _, msg)| (code, msg))?;
+            let (_, home) = crate::direct::HOME.get().ok_or_else(|| (1205, typed::BEHIND.to_string()))?;
+            crate::server::DEFINED.fetch_max(at, Ordering::AcqRel);
+            let (_, cat) = home.catalog().filter(|(g, _)| home.applied() >= at && home.still(*g)).ok_or_else(|| (1205, typed::BEHIND.to_string()))?;
+            if !cat.database_exists(db) {
+                return Err((1049, format!("Unknown database '{}'", db)));
+            }
+            return Ok(cat.database(db).collation);
         }
         // A timeout or a leader change is not evidence that the name exists.
         let j = parse_json(&ans);
@@ -3375,6 +3394,7 @@ impl Conn {
 
     /// The session's database from now on.
     fn use_db(&mut self, db: String) {
+        self.dropped_database = db.is_empty();
         match &mut self.aside {
             Some(own) => own.db = db,
             None => self.db = db,
@@ -3798,10 +3818,18 @@ impl Conn {
                 }
             }
         }
+        let schema = match &parsed {
+            Ok(Some(Stmt::CreateDatabase { name, .. } | Stmt::AlterDatabase { name: Some(name), .. } | Stmt::DropDatabase { name, .. } | Stmt::Show(nadb_sql::ast::Show::CreateDatabase { name, .. }))) => Some(name),
+            _ => None,
+        };
+        if let Some(name) = schema.filter(|n| n.chars().count() > 64) {
+            self.err(1059, "42000", &format!("Identifier name '{}' is too long", name));
+            return false;
+        }
         // (Prepared while no database was chosen: it never takes a later one.)
         // An unnamed ALTER DATABASE must never target the internal
         // fallback database that a connection without a selection uses.
-        if self.db.is_empty() && matches!(&parsed, Ok(Some(st)) if (self.aside.is_some() || matches!(st, Stmt::AlterDatabase { .. })) && nadb_sql::placed::needs_database(st)) {
+        if self.db.is_empty() && matches!(&parsed, Ok(Some(st)) if (self.dropped_database || self.aside.is_some() || matches!(st, Stmt::AlterDatabase { .. })) && nadb_sql::placed::needs_database(st)) {
             self.err(1046, "3D000", "No database selected");
             return false;
         }

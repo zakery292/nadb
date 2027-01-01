@@ -642,6 +642,12 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
             if name.chars().count() > 64 {
                 return Err(format!("Identifier name '{}' is too long", name));
             }
+            if name.eq_ignore_ascii_case("information_schema") || name.eq_ignore_ascii_case("performance_schema") {
+                return Err(format!("Access denied for user to database '{}'", name));
+            }
+            if !if_not_exists && name == "mysql" {
+                return Err("Access to system schema 'mysql' is rejected.".into());
+            }
             let defaults = Database::default().changed(options)?;
             if name.contains('.') {
                 return Err("database names containing a dot are not supported".into());

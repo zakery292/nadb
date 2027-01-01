@@ -234,10 +234,13 @@ know of no program that sends one, other databases differ more, and to match MyS
 - Create a database before naming it at login or in `USE`. A missing name
   now gives 1049. For a fresh cluster, connect without a database first and
   run `CREATE DATABASE IF NOT EXISTS` with the intended name.
+  An upgraded store shows the schemas implied by its tables and views. An
+  empty name from before the upgrade left no record and must be created again.
 
 - Upgrade every data node before changing databases. A 0.1.4 or 0.1.5
   Peacekeeper ignores [empty names and database defaults](10-mysql-protocol.md#databases),
-  including ENCRYPTION. Changes made while downgraded can leave old defaults
+  including ENCRYPTION. Old MySQL ports can accept CREATE DATABASE locally
+  without storing it. Changes made while downgraded can leave old defaults
   or names that reappear on upgrade.
 
 - **Since 0.1.4 new database names** cannot contain a dot in `CREATE DATABASE` and `CREATE SCHEMA`.

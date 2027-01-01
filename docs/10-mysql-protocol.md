@@ -92,7 +92,8 @@ SHOW DATABASES LIKE 'archive';
 SHOW CREATE DATABASE archive;
 ```
 
-Names are case sensitive. An account sees the names it has rights in, including
+Names are case sensitive and may contain at most 64 characters (1059).
+MySQL reserves the system schema `mysql` (3552). An account sees the names it has rights in, including
 rights on a single column or through an active role. It also sees
 `information_schema` and `performance_schema`. Being listed does not by itself
 grant access. A login, `USE` or COM_INIT_DB checks rights before existence.
@@ -118,14 +119,16 @@ Dropping a database removes its permanent tables, views, triggers and stored
 procedures in one change. The affected count includes tables and views.
 Grants remain, including when the name is used again. Dropping the current
 database clears this connection's selection, so `DATABASE()` becomes NULL.
-Another connection that was using it still reports its name.
+Until this connection selects a database again, an unqualified table
+name gives 1046. Another connection that was using it still reports its name.
 
 Existing stores need no conversion. nadb infers names from permanent objects
 until it has an explicit catalog record. Dropping or renaming the last object
 keeps the name. As in earlier versions, creating a table in a missing schema
 can implicitly create that schema. Create databases explicitly for portability.
 
-Upgrade all data nodes before using database DDL. A new Peacekeeper checks
+Upgrade all data nodes before using database DDL. A new MySQL port checks
+the destination before forwarding a change. A new Peacekeeper checks
 feature bit 59 before changing an explicit database or restoring its record.
 Versions 0.1.4 and 0.1.5 ignore the record, including any encryption default.
 They can read ordinary tables with their inherited character sets. Avoid
@@ -986,8 +989,9 @@ it is the default: nadb would forget it.
   that is not there (1146). If this node does not have the table, the Peacekeeper is
   asked first. An account without a right to the table hears of that at the execute,
   whether it is there or not. An unknown column (1054) and a wrong value in a `SET` are
-  still found at the execute only. (Without a prepare, a name without a database is
-  one of the database `main` when none is chosen; MySQL says 1046.)
+  still found at the execute only. On a fresh connection without a database,
+  unprepared statements can use `main` implicitly. MySQL says 1046. After the
+  current database has been dropped, both give 1046.
 - **time_zone**: an offset from -13:59 to +14:00, `SYSTEM` or `UTC` (nadb's own
   time is UTC), or the name of a loaded zone (see "Named time zones"); another
   is 1298, as in a MySQL without zone tables. `NOW()`

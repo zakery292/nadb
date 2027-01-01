@@ -65,6 +65,17 @@ async function run() {
   let l = await startAll(old);
   await ask(l, 'CREATE TABLE legacy.t (id INT PRIMARY KEY)');
   await ask(l, 'INSERT INTO legacy.t VALUES (7)');
+  // An old SQL server will silently acknowledge CREATE. Even after
+  // forwarding, our client must refuse it on the actual link it uses.
+  await stop(1 - l);
+  boot(1 - l, current);
+  await until(() => ask(1 - l, 'SELECT 1'));
+  await assert.rejects(ask(1 - l, '/* upgrade */ CREATE SCHEMA missing'), gated);
+  await assert.rejects(ask(1 - l, 'DROP DATABASE legacy'), gated);
+  await assert.rejects(ask(1 - l, 'USE missing'), e => e.errno === 1049);
+  await ask(1 - l, 'USE legacy');
+  assert.deepEqual(await ask(l, 'SELECT * FROM legacy.t'), [[7]]);
+  console.log('new follower refused schema changes on the old leader');
   await stopAll();
   l = await startAll(current);
   assert.deepEqual(await ask(l, "SHOW DATABASES LIKE 'legacy'"), [['legacy']]);

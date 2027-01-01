@@ -1231,8 +1231,25 @@ impl SqlConn {
     /// with this text only.)
     fn run_given(&mut self, db: &str, text: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
         self.again = self.tx.is_none() && given.as_ref().is_some_and(server::is_read);
+        let database_ddl = match &given {
+            Some(st) => matches!(st, nadb_sql::ast::Stmt::CreateDatabase { .. } | nadb_sql::ast::Stmt::AlterDatabase { .. } | nadb_sql::ast::Stmt::DropDatabase { .. }),
+            None => nadb_sql::ddl::database_ddl(text),
+        };
         self.given = given;
-        let ans = self.ask(|c| c.once(db, text));
+        let ans = self.ask(|c| {
+            // An old Peacekeeper can acknowledge CREATE without storing
+            // anything. Probe the exact connection that will carry the DDL,
+            // again after every redirect. A new leader also checks bit 59
+            // at proposal, after any leadership or membership change.
+            if database_ddl && c.here.is_none() {
+                let (w, _) = c.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
+                w.write_all(b"STATUS\n")?;
+                if field(&c.recv()?, "database_ddl") != Some("true") {
+                    return Ok(r#"{"ok":false,"error":"denied","code":1235,"detail":"Cannot change databases until every data node supports database defaults. Upgrade the Peacekeeper first."}"#.into());
+                }
+            }
+            c.once(db, text)
+        });
         (self.given, self.again) = (None, false);
         if self.tx.is_some() && self.begin.is_some() {
             self.begun = true;

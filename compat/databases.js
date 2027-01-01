@@ -34,6 +34,15 @@ async function run() {
   }
   try {
     assert.match((await roots[0].query('SELECT VERSION()'))[0][0][0], /^9\.7\.4\b/);
+    const long = 'd'.repeat(65);
+    await compare('USE ' + long);
+    await compare('CREATE DATABASE ' + long);
+    await compare('ALTER DATABASE ' + long + ' CHARACTER SET ascii');
+    await compare('DROP DATABASE ' + long);
+    await compare('SHOW CREATE DATABASE ' + long);
+    await compare('CREATE DATABASE mysql');
+    await compare('CREATE DATABASE IF NOT EXISTS mysql');
+    await compare('CREATE DATABASE information_schema');
     for (let i = 0; i < rounds; ++i) {
       const name = 'dbtest' + (seed >>> 0) + 'x' + i + 'A', lower = name.toLowerCase();
       const kind = pick(['DATABASE', 'SCHEMA']);
@@ -75,6 +84,8 @@ async function run() {
         await compare('CREATE TABLE no_key_like LIKE t');
         assert.equal((await compare('DROP DATABASE ' + name)).affected, 3);
         made.shift();
+        await compare('SHOW TABLES');
+        await compare('SELECT * FROM t');
         await compare('SELECT DATABASE()');
         await compare('SELECT DATABASE(), @@character_set_database, @@collation_database', others);
         await compare('USE ' + name, others);
