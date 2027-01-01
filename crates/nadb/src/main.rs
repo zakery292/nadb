@@ -10,6 +10,7 @@
 //!   nadb status [--cluster SPEC]
 //!   nadb go-on                               nobody leads, and a node will not come back with its files: what is lost
 //!                                            without it, and how to go on (--give-up-node N --code CODE)
+//!   nadb short-rows stop|go|faster [--node N]   companions of older table files: make none, a tenth, half of the time (docs/07)
 //!   nadb status --seen                       somebody has seen that the cluster went on after a majority had crashed: say it no more
 //!   nadb top [--once] [--cluster SPEC]      live dashboard (q quits)
 //!   nadb put KEY VALUE [--fast | --instant] [--cluster SPEC]
@@ -190,6 +191,7 @@ fn real_main() {
             Some("reach") => &["--config", "--cluster", "--key-file", "--tls", "--id", "--run", "--listen", "--json"],
             Some("log") => &["--config", "--cluster", "--key-file", "--tls", "--dir", "--drop"],
             Some("go-on") => &["--config", "--cluster", "--key-file", "--tls", "--give-up-node", "--code"],
+            Some("short-rows") => &["--config", "--cluster", "--key-file", "--tls", "--node"],
             Some("wait") => &["--config", "--cluster", "--key-file", "--tls", "--secs", "--write", "--json"],
             Some("account") => &["--config", "--user", "--password-stdin", "--json"],
             Some("uninstall") => &["--data", "--undo", "--yes", "--dry-run", "--json"],
@@ -373,6 +375,25 @@ fn real_main() {
             }
             if told == 0 {
                 std::process::exit(1);
+            }
+        }
+        Some("short-rows") => {
+            let (c, node) = (cluster(), get("--node"));
+            let to: Vec<&Member> = c.iter().filter(|m| m.kind == nadb_core::NodeKind::Data && node.as_ref().is_none_or(|n| *n == m.id.to_string())).collect();
+            let [how @ ("stop" | "go" | "faster")] = positional.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] else {
+                die("usage: nadb short-rows stop|go|faster [--node N]: the companions of older table files (docs/07-storage-engine.md)");
+            };
+            let mut bad = to.is_empty();
+            for m in to {
+                let said = match request(&m.client_addr(), &format!("SHORTROWS {how}")) {
+                    Ok(r) if field(&r, "ok") == Some("true") => format!("{how}, until its next start"),
+                    Ok(r) => { bad = true; format!("not done: {}", field(&r, "error").unwrap_or("?")) }
+                    Err(e) => { bad = true; format!("not done: {e}") }
+                };
+                println!("node {}: {said}", m.id);
+            }
+            if bad {
+                die("not every node was told");
             }
         }
         Some("status") => status(&cluster()),
@@ -725,6 +746,9 @@ fn status(c: &[Member]) {
             let n = |k| field(r, k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
             if let Some(error) = field(r, "went_on_error").filter(|e| !e.is_empty()) {
                 notes.push(format!("node {}: {error}", m.id));
+            }
+            if let Some(how) = field(r, "short_rows").filter(|h| *h != "go") {
+                println!("node {}: nadb short-rows {how} holds until its next start", m.id);
             }
             for s in steps::read(r).iter().flatten().filter_map(steps::Shown::line) {
                 works.push(format!("node {}: {s}", m.id));
