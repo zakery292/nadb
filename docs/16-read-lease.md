@@ -228,6 +228,12 @@ away. The following properties hold even when the messages trade places.
   seconds, the sender closes the data socket. Normal replication probes
   the prefix again and resends missing entries. A prefix reply alone
   cannot make the follower count as caught up.
+  The two seconds run even while bytes still arrive, and the second try
+  has neither this deadline nor the extra heartbeats. So the help ends
+  where a link needs longer than that for one entry: with a 49 MB UPDATE
+  and both followers at 12 MB/s the leader still changed (1053 for the
+  client), at 40 MB/s it stayed in three of three runs. One slow follower
+  alone does no harm.
 
 The core lease tests cover overtaking both ways and loss of capability.
 The simulator delays the regular link, loses a round on both links and

@@ -243,11 +243,18 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 - **Drop all procedures before you put all nodes back from 0.1.6 to an older version.** A node that cannot read them ends as soon as it should lead
   ([docs/20](20-procedures.md), section 5).
+- **Before you put nodes back from 0.1.6 to an older version, drop what has `COMPRESS`, `UNCOMPRESS` or `VALIDATE_PASSWORD_STRENGTH` saved in it:** views,
+  defaults, generated columns, CHECKs and keys. A node that cannot read such a definition ends as soon as it should lead.
 - **Drop all triggers before you put a node back from 0.1.6 to an older version.** Those cannot run them, so with a trigger in the database such a
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
 ## Fixed since 0.1.5, not released yet
 
+- **Reading the first open jobs grew slower when jobs closed out of order.** Each short run of deletes
+  between two long runs could cost a fresh search of every table in the scan. Reads now
+  [join those runs](07-storage-engine.md#stretches-without-a-live-row) when they cross them.
+  If a newer write prevents a join, an old scan stops trying to record more runs, saving repeated
+  searches through recent writes under the lock.
 - **`column IS NULL` was never looked up in an index.** With no other condition that has a key it read the whole table. It reads the entries with a NULL
   now, also as an arm of an OR, unless they are more than about a twelfth of the index ([doc 08](08-sql-and-restore.md)).
 - **`UPDATE` and `DELETE ... ORDER BY key LIMIT n` read, sorted and locked every row that fits the WHERE**: a job queue (`ORDER BY id LIMIT 1`) or old rows
