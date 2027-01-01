@@ -32,12 +32,15 @@ function condition(of, values, other) {
   ])();
 }
 /// What is an error in a strict write: the constant, whatever is read, or the rows that reach it.
-const FAILS = [() => `mark > 'x'`, () => `v <= 'x1'`, () => `un = 'x'`, () => `vn > 'x'`, () => `s = ${below(9)}`, () => `sn > 3`, () => `v / 0 > 1`, () => `un / mark > 1`];
+const FAILS = [() => `mark = 'x'`, () => `mark > 'x'`, () => `v <= 'x1'`, () => `un = 'x'`, () => `vn > 'x'`, () => `s = ${below(9)}`, () => `sn > 3`, () => `v / 0 > 1`, () => `un / mark > 1`];
 /// The same condition with one of them in it or beside it.
 function failing(values) {
   const c = pick(COLS)[0], k = KINDS[COLS.find(x => x[0] === c)[1]][1], bad = pick(FAILS)(), far = pick(['>', '<', '=', '>=']), v = () => { values.push(k()); return '?'; };
+  const sure = c.length > 1 ? c : c + 'n', odd = () => pick([() => { values.push('x'); return `mark ${pick(['=', '>', '<='])} ?`; }, () => "mark = 'x'", () => 'mark > 1 / 0', () => bad])();
   return pick([
     () => `(${c} IS NULL OR (${bad} AND ${c} ${far} ${v()}))`, () => `(${c} IS NULL OR (${c} ${far} ${v()} AND ${bad}))`, () => `(${c} ${far} ${v()} OR ${c} IS NULL) AND ${bad}`, () => `${bad} AND (${c} IS NULL OR ${c} ${far} ${v()})`,
+    // (No row comes to what follows `IS NOT NULL` of a column that has none.)
+    () => `(${sure} IS NOT NULL OR ${odd()})`, () => `(${sure} IS NOT NULL OR ${odd()})`, () => `NOT (${sure} IS NULL AND ${odd()})`,
     () => `NOT (${c} IS NOT NULL AND (${c} ${far} ${v()} OR ${bad}))`, () => `NOT (${c} IS NOT NULL AND ${c} ${far} ${v()}) AND ${bad}`, () => `(${c} IS NULL OR ${c} ${far} ${v()} OR ${bad})`, () => `${bad} AND ${c.length > 1 ? c : c + 'n'} IS NULL`,
   ])();
 }
@@ -94,7 +97,7 @@ function statement() {
       t.asked++;
       if (y.startsWith('error')) t.errors++;
       if (none) t.none++;
-      else if (x !== y && /^error (1292|1365)$/.test(x) && !y.startsWith('error') && (/\bs = \d|\bsn > 3|\/ 0|\/ mark/.test(text) || written && y.startsWith('0 '))) { t.more++; if (process.env.MORE) console.log('MORE ' + text); } else if (x !== y) t.wrong.push(`${prepared ? 'prepared ' : ''}${text}\n   nadb  ${x.slice(0, 200)}\n   MySQL ${y.slice(0, 200)}`);
+      else if (x !== y && /^error (1292|1365)$/.test(x) && !y.startsWith('error') && (/\bs = \d|\bsn > 3|\bv \/ 0|\/ mark/.test(text) || written && y.startsWith('0 '))) { t.more++; if (process.env.MORE) console.log('MORE ' + text); } else if (x !== y) t.wrong.push(`${prepared ? 'prepared ' : ''}${text}\n   nadb  ${x.slice(0, 200)}\n   MySQL ${y.slice(0, 200)}`);
       if (written || i % 4 || !/\bg (=|IN)/.test(text)) continue;
       const [[p], [o]] = await both('EXPLAIN FORMAT=TRADITIONAL ' + text), by = l => l.filter(r => r[6] != null).length;
       if (by(o) === o.length) { t.keyed++; if (by(p) < p.length && !p.some(r => /join buffer|Impossible|Range checked/.test(r[11]))) { t.whole++; if (process.env.WHOLE) console.log('WHOLE ' + text); } }

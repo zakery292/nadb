@@ -41,14 +41,30 @@ pub(super) fn heed(sources: &Sources, conds: &[Expr], ctx: &mut Ctx) {
     sources.calm.set(calm);
 }
 
+/// `f` worked out on trial, before a row asks for it: what it warns of, and a
+/// division by 0 that a strict write would refuse at its end, are taken back.
+/// Also whether there was nothing of either.
+pub(super) fn trial<T>(ctx: &mut Ctx, f: impl FnOnce(&mut Ctx) -> T) -> (T, bool) {
+    let mut said = Vec::new();
+    let divided = ctx.div0.as_ref().map(|d| d.swap(0, Ordering::Relaxed));
+    let v = ahead_quietly(ctx, &mut said, f);
+    let failed = match (&ctx.div0, divided) {
+        (Some(d), Some(was)) => d.swap(was, Ordering::Relaxed) != 0,
+        _ => false,
+    };
+    (v, said.is_empty() && !failed)
+}
+
+/// Can no row make it an error? (Nor its constants: what they warn of is an
+/// error of the first row that comes to them.)
 fn quiet(c: &Expr, sources: &Sources, ctx: &mut Ctx) -> bool {
     match c {
         Expr::Unary("not", a) => quiet(a, sources, ctx),
         Expr::Binary(op, a, b) if op == "and" || op == "or" => quiet(a, sources, ctx) && quiet(b, sources, ctx),
         Expr::Is { e, what: Lit::Null, .. } if matches!(**e, Expr::Col(..)) => true,
         c if is_steady(c) => {
-            let mut said = Vec::new();
-            ahead_quietly(ctx, &mut said, |ctx| eval(c, &|_, _| None, ctx)).is_ok() && said.is_empty() && !join::may_fail(c, ctx)
+            let (v, clean) = trial(ctx, |ctx| eval(c, &|_, _| None, ctx));
+            v.is_ok() && clean && !join::may_fail(c, ctx)
         }
         c => {
             // (Two columns of one kind: nothing is made into anything.)
@@ -58,7 +74,10 @@ fn quiet(c: &Expr, sources: &Sources, ctx: &mut Ctx) -> bool {
                     return matches!(op.as_str(), "=" | "<=>" | "<>" | "<" | "<=" | ">" | ">=") && !matches!(a, Kind::Json) && std::mem::discriminant(a) == std::mem::discriminant(b);
                 }
             }
-            (0..sources.len()).any(|si| anyof::calm(c, si, sources, ctx))
+            (0..sources.len()).any(|si| {
+                let (calm, clean) = trial(ctx, |ctx| anyof::calm(c, si, sources, ctx));
+                calm && clean
+            })
         }
     }
 }
@@ -105,7 +124,7 @@ fn tree<'e>(e: &'e Expr, neg: bool, null: &dyn Fn(&Expr) -> bool, ctx: &mut Ctx)
         },
         // (`? IS NULL OR c > ?`: of no row. What it warns of or refuses is
         // said where rows are read.)
-        e if is_steady(e) => match ahead_quietly(ctx, &mut Vec::new(), |ctx| eval(e, &|_, _| None, ctx)) {
+        e if is_steady(e) => match trial(ctx, |ctx| eval(e, &|_, _| None, ctx)).0 {
             Ok(v) if v.is_null() || truthy(&v) == neg => Tree::Never,
             _ => Tree::Any,
         },
