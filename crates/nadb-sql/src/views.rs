@@ -198,6 +198,15 @@ impl View {
         if lost(&self.select, &mut Vec::new(), true, cat, s) {
             return Err(self.broken());
         }
+        // (CONNECTION_ID(), and the statement that names the view does not say
+        // of which connection it is.)
+        if s.untold {
+            let mut asks = false;
+            each_expr(&self.select, &mut |e| asks |= crate::exec::asks_connection(e));
+            if asks {
+                return Err(crate::triggers::UNTOLD.into());
+            }
+        }
         if cat.temporary.is_empty() {
             return Ok(self.select.clone());
         }

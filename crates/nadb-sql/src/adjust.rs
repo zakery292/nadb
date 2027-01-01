@@ -77,6 +77,31 @@ pub(crate) fn written(v: Value, c: &ColDef, at: At, ctx: &mut Ctx, s: &Session) 
     adjusted(v, c, at, ctx, s)
 }
 
+/// A DOUBLE for a CHAR or BINARY too short for all its digits: those that fit. A
+/// fraction for an ENUM or SET: the whole number in it, 1.9 is the first member.
+fn narrowed(v: &Value, kind: &Kind) -> Option<Value> {
+    if let (Value::Float(_) | Value::Dec(..) | Value::Big(_), Kind::Text { members: Some(_), .. }) = (v, kind) {
+        return v.as_f64().filter(|f| f.fract() != 0.0).map(|f| Value::Int(f.trunc() as i64));
+    }
+    let (Value::Float(f), Kind::Text { max_chars: Some(n), members: None, .. }) = (v, kind) else {
+        let (Value::Float(f), Kind::Bytes { max: Some(n), .. }) = (v, kind) else { return None };
+        return crate::recast::narrow_text(*f, *n as usize).map(Value::Text);
+    };
+    crate::recast::narrow_text(*f, *n as usize).map(Value::Text)
+}
+
+/// A value of a FLOAT(7,3) with three digits behind the point; an error if it has
+/// more than four before it.
+pub(crate) fn fitted(v: Value, c: &ColDef) -> Result<Value, String> {
+    match (&v, &c.kind) {
+        (Value::Float(f), Kind::Float { single, .. }) if c.shown.digits.is_some() => match c.shown.fit(*f, *single) {
+            (_, true) => Err(format!("{:e} is out of range for {}", f, c.kind.describe())),
+            (f, false) => Ok(Value::Float(f)),
+        },
+        _ => Ok(v),
+    }
+}
+
 /// `v` as column `c` holds it, in a statement without IGNORE.
 pub(crate) fn strict(v: Value, c: &ColDef, row: usize, ctx: &mut Ctx, s: &Session) -> Result<Value, String> {
     let cut = matches!(&v, Value::Text(t) if matches!(c.kind, Kind::Text { fixed: false, .. }) && crate::value::spaces_from(t, &c.kind).is_some());
@@ -90,7 +115,8 @@ pub(crate) fn strict(v: Value, c: &ColDef, row: usize, ctx: &mut Ctx, s: &Sessio
         _ => None,
     }
     .filter(|_| matches!(nearest(v.clone(), c, s), Ok((_, Some(Told::Lost(Lost::Part))))));
-    let v = v.into_column(&c.kind).map_err(|e| crate::value::column_error(&c.name, e, row))?;
+    let v = narrowed(&v, &c.kind).unwrap_or(v);
+    let v = v.into_column(&c.kind).and_then(|v| fitted(v, c)).map_err(|e| crate::value::column_error(&c.name, e, row))?;
     if let Some((code, w)) = part {
         ctx.more.note(code, format!("{} for column '{}' at row {}", w, c.name, row));
     }
@@ -204,6 +230,7 @@ fn below_zero(v: &Value) -> bool {
 
 fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), String> {
     use Lost::{Part, Range, Text};
+    let v = narrowed(&v, &c.kind).unwrap_or(v);
     let lost = |l: Lost| Some(Told::Lost(l));
     let kind = &c.kind;
     match kind {
@@ -253,6 +280,10 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
                 });
             }
             if let Ok(r) = v.clone().coerce(kind) {
+                if let (Value::Float(f), Kind::Float { single, .. }) = (&r, kind) {
+                    let (f, past) = c.shown.fit(*f, *single);
+                    return Ok((Value::Float(f), if past { lost(Range) } else { told }));
+                }
                 // A DECIMAL tells also of digits that it rounds away.
                 if let (Kind::Dec { scale, .. }, None) = (kind, &told) {
                     let exact = if let Value::Float(f) = v { number(&f.to_string()) } else { v };
@@ -279,7 +310,7 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
                 Kind::Float { unsigned: true, .. } if low => Value::Float(0.0),
                 Kind::Float { single, .. } => {
                     let most = if *single { f64::from(f32::MAX) } else { f64::MAX };
-                    Value::Float(if low { -most } else { most })
+                    Value::Float(c.shown.fit(if low { -most } else { most }, *single).0)
                 }
                 _ => unreachable!(),
             };

@@ -56,7 +56,7 @@ fn numbers_in(e: &Expr, sources: &Sources) -> Expr {
     // One of several of which another is a DOUBLE.
     let double = |whole: bool, x: &Expr| if whole && !matches!(x, Expr::Lit(Lit::Null)) && num_kind(x, sources) != Some(DOUBLE) { Expr::Cast { e: bx(x), ty: "double".into() } } else { on(x) };
     let number = |x: &Expr| date_kind(x, sources).is_none() && num_kind(x, sources).is_some();
-    let shown = |x: &Expr| shown_digits(x, sources).map_or_else(|| on(x), |d| Expr::Func("round".into(), vec![on(x), Expr::Lit(Lit::Num(d.to_string()))]));
+    let shown = |x: &Expr| shown_digits(x, sources).filter(|_| !matches!(x, Expr::Col(..))).map_or_else(|| on(x), |d| Expr::Func("round".into(), vec![on(x), Expr::Lit(Lit::Num(d.to_string()))]));
     match e {
         Expr::Cast { e, ty } if ty.starts_with("char") => Expr::Cast { e: Box::new(shown(e)), ty: ty.clone() },
         // A COALESCE, IFNULL, GREATEST or LEAST worked with (an operand,
@@ -222,12 +222,12 @@ pub enum Sort {
     Digits(u8),
 }
 
-/// The digits after the point a DOUBLE made of PI() is shown with; None:
-/// all it has.
+/// The digits after the point a DOUBLE made of PI() or of a FLOAT(7,3) is shown
+/// with; None: all it has.
 pub(crate) fn shown_digits(e: &Expr, sources: &Sources) -> Option<u8> {
-    let mut pi = false;
-    crate::query::walk(e, &mut |x| pi |= matches!(x, Expr::Func(n, _) if n == "pi"));
-    if pi { digits_of(e, sources).filter(|d| *d < 31) } else { None }
+    let mut has = false;
+    crate::query::walk(e, &mut |x| has |= matches!(x, Expr::Func(n, _) if n == "pi") || crate::query::column_digits(x, sources).is_some());
+    if has { digits_of(e, sources).filter(|d| *d < 31) } else { None }
 }
 
 /// (None: a DOUBLE of any other sort.)
@@ -235,6 +235,7 @@ fn digits_of(e: &Expr, sources: &Sources) -> Option<u8> {
     let of = |x: &Expr| digits_of(x, sources);
     let most = |a: &[Expr]| a.iter().map(of).collect::<Option<Vec<_>>>()?.into_iter().max();
     match e {
+        Expr::Col(..) if crate::query::column_digits(e, sources).is_some() => crate::query::column_digits(e, sources),
         Expr::Lit(Lit::Num(_)) | Expr::Col(..) => match num_kind(e, sources)? {
             Kind::Int { .. } => Some(0),
             Kind::Dec { scale, .. } => Some(scale),
@@ -252,6 +253,7 @@ fn digits_of(e: &Expr, sources: &Sources) -> Option<u8> {
         Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
             ("pi", []) => Some(6),
             ("abs" | "max" | "min" | "sum", [x]) => of(x),
+            ("avg", [x]) => of(x).map(|d| d.saturating_add(4)),
             ("if", [_, rest @ ..]) => most(rest),
             ("coalesce" | "ifnull" | "greatest" | "least", a) => most(a),
             _ => None,

@@ -57,6 +57,7 @@ mod cluster;
 mod cluster_status;
 mod conf;
 mod copies;
+mod copyroom;
 mod codec;
 mod fetch;
 mod json;

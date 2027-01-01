@@ -241,6 +241,7 @@ pub fn fetch(addr: &str, dir: &Path) -> io::Result<(Index, Term)> {
     let (mut rows, mut sum) = (0u64, 0u64);
     loop {
         let f = read_frame_max(&mut r, MAX_FRAME)?;
+        crate::copyroom::look(dir)?;
         let mut b: &[u8] = &f;
         match take(&mut b, 1)?[0] {
             1 => {

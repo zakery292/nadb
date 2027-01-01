@@ -432,7 +432,7 @@ pub fn col_type(name: Option<&str>, sample: &[&J]) -> ColType {
             let s = arg(1).unwrap_or(0);
             ColType { decimals: s as u8, ..num(246, p + 2, unsigned) }
         }
-        "float" => ColType { decimals: 31, ..num(4, 12, false) },
+        "float" => ColType { decimals: arg(0).map_or(31, |d| d as u8), ..num(4, 12, false) },
         "double" => ColType { decimals: arg(0).map_or(31, |d| d as u8), ..num(5, 22, false) },
         "varchar" => text(253, arg(0).unwrap_or(255) * 4),
         "char" => text(254, arg(0).unwrap_or(1) * 4),
@@ -492,9 +492,11 @@ fn fixed<'a>(b: &'a [u8], t: &ColType) -> std::borrow::Cow<'a, [u8]> {
     if t.code == 13 && b.len() < 4 {
         return Cow::Owned(format!("{:0>4}", String::from_utf8_lossy(b)).into_bytes());
     }
-    if t.code == 5 && t.decimals < 31 {
+    if t.code == 4 || t.code == 5 && t.decimals < 31 {
         if let Some(f) = std::str::from_utf8(b).ok().and_then(|s| s.parse::<f64>().ok()) {
-            return Cow::Owned(format!("{:.*}", t.decimals as usize, f).into_bytes());
+            // (Six digits of a FLOAT, as MySQL. The binary protocol sends all of it.)
+            let text = if t.decimals >= 31 { nadb_sql::recast::single_text(f) } else { format!("{:.*}", t.decimals as usize, f) };
+            return Cow::Owned(text.into_bytes());
         }
     }
     Cow::Borrowed(b)
@@ -1353,6 +1355,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("incorrect arguments to regexp") => (1210, "HY000"),
         _ if d.starts_with("field of view '") && d.ends_with("underlying table doesn't have a default value") => (1423, "HY000"),
         _ if d.contains("doesn't have a default value") => (1364, "HY000"),
+        _ if d.starts_with("statement is unsafe because") => (1674, "HY000"),
         _ if d.starts_with("key '") && d.contains("doesn't exist in table '") => (1176, "42000"),
         _ if d.starts_with("column '") && d.ends_with("' specified twice") => (1110, "42000"),
         _ if d.starts_with("key column '") => (1072, "42000"),
@@ -1538,8 +1541,9 @@ struct Conn {
     /// Where the parameters of the next statement were typed, and what the
     /// Peacekeeper said when a table has changed since (`typed_again`).
     typed_at: Option<u64>,
-    /// Its writes set off a trigger that asks who writes (triggers::UNTOLD).
-    tells: bool,
+    /// Its writes, its reads: some met a trigger, a default or a view that
+    /// asks who it is (triggers::UNTOLD), so it says that with each.
+    tells: (bool, bool),
     moved: Option<u64>,
     moves: u8,
     process: crate::processes::Entry,
@@ -1721,13 +1725,17 @@ fn end_temporary(members: Vec<Member>, me: nadb_core::NodeId) {
 /// A statement of this many bytes takes a turn to be parsed.
 const LARGE_TEXT: usize = 2048;
 
-pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
-    end_temporary(members.clone(), me);
+/// Once, before the first connection is taken.
+pub fn before_listening(members: &[Member], me: nadb_core::NodeId) {
+    end_temporary(members.to_vec(), me);
+    crate::links::sweep(members.to_vec());
+}
+
+pub fn listen(l: &TcpListener, members: &[Member], me: nadb_core::NodeId) {
     let most = crate::limits::connections(MAX_CONNECTIONS);
     // (As many as there are places: a pool of honest clients that all come at
     // once must not push itself out.)
     let gate = Gate::new(crate::limits::unanswered(most));
-    crate::links::sweep(members.clone());
     LED.now();
     for s in l.incoming().flatten() {
         if LED.alone() {
@@ -1739,7 +1747,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
             refuse(&s, FULL);
             continue;
         }
-        let members = members.clone();
+        let members = members.to_vec();
         let s = Arc::new(s);
         let spare = s.clone();
         let pass = gate.enter(&s);
@@ -1797,7 +1805,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     named: HashMap::new(),
                     aside: None,
                     typed_at: None,
-                    tells: false,
+                    tells: (false, false),
                     moved: None,
                     moves: 0,
                     refused: 0,
@@ -2739,13 +2747,15 @@ impl Conn {
     /// that where it runs, as of one parsed there.)
     fn run_checked(&mut self, db: &str, sql: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
         let silent = self.sql.who.is_empty();
-        if silent && self.tells && !sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) {
+        let reads = sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select"));
+        let known = if reads { self.tells.1 } else { self.tells.0 };
+        if silent && known {
             self.sql.who = self.of_me(false);
         }
         let mut ans = self.run_as_asked(db, sql, given);
         // (Nothing was written. From now on this connection says it at once.)
-        if silent && !self.tells && ans.starts_with("{\"ok\":false") && ans.contains(nadb_sql::triggers::UNTOLD) {
-            self.tells = true;
+        if silent && !known && ans.starts_with("{\"ok\":false") && ans.contains(nadb_sql::triggers::UNTOLD) {
+            *(if reads { &mut self.tells.1 } else { &mut self.tells.0 }) = true;
             self.sql.who = self.of_me(false);
             ans = self.run_as_asked(db, sql, None);
         }

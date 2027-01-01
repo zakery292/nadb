@@ -1165,7 +1165,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
 fn rows_stay(old: &TableDef, new: &TableDef, from: &[Option<usize>]) -> bool {
     let had = old.columns.len();
     let same = |(i, c): (usize, &ColDef)| match old.columns.get(i) {
-        Some(c0) => from[i] == Some(i) && c.kind == c0.kind && c.stamp == c0.stamp && (c.nullable || !c0.nullable) && c.generated == c0.generated && c.auto_increment == c0.auto_increment,
+        Some(c0) => from[i] == Some(i) && c.kind == c0.kind && c.shown.digits == c0.shown.digits && c.stamp == c0.stamp && (c.nullable || !c0.nullable) && c.generated == c0.generated && c.auto_increment == c0.auto_increment,
         None => from[i].is_none() && c.nullable && matches!(c.default, None | Some(Default::Value(Lit::Null))) && c.generated.is_none() && !c.auto_increment && c.name != HIDDEN_ROW,
     };
     let parts = |a: &[Part], b: &[Part]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.col == b.col && a.prefix == b.prefix && a.desc == b.desc);
@@ -1200,13 +1200,14 @@ fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8],
                         vals.push(Value::Text(String::new()));
                         continue;
                     }
-                    _ => ov[i].clone(),
+                    (v, _, _) if c.kind == old.columns[i].kind && c.shown == old.columns[i].shown => v.clone(),
+                    (v, _, _) => crate::recast::given(v.clone(), &crate::recast::Origin::of(&old.columns[i]), &c.kind, crate::recast::Way::Altered, &ctx.now).map_err(|e| crate::value::column_error(&c.name, e, row + 1))?,
                 };
                 // (Spaces too many are an error here, where a write cuts them.)
                 if matches!((&v, &c.kind), (Value::Text(t), Kind::Text { fixed: false, .. }) if crate::value::spaces_from(t, &c.kind).is_some()) {
                     return Err(format!("Data truncated for column '{}' at row {}", c.name, row + 1));
                 }
-                v.coerce(&c.kind).map_err(|e| {
+                v.coerce(&c.kind).and_then(|v| crate::adjust::fitted(v, c)).map_err(|e| {
                     if matches!(c.kind, Kind::Bytes { .. }) && matches!(old.columns[i].kind, Kind::Text { .. }) && e.contains("is longer than") {
                         // (Text into fewer bytes, as CHAR(3) utf16 into BINARY(3).)
                         format!("Data too long for column '{}' at row {}", c.name, row + 1)
@@ -1220,7 +1221,12 @@ fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8],
             // (One that has lost its primary key: each row a new id.)
             None if c.name == HIDDEN_ROW => Value::Bytes(ctx.hidden_row_id(row)),
             None => {
-                let d = default_value(c, ctx)?;
+                // (MySQL refuses it too: whose connection the rows that are there
+                // should name, nobody can say.)
+                if matches!(&c.default, Some(Default::Expr(e)) if crate::exec::asks_connection(e)) {
+                    return Err("Statement is unsafe because it uses a system function that may return a different value on the replica.".into());
+                }
+                let d = default_value(c, ctx, &Session::default())?;
                 if d.is_null() && !c.nullable {
                     implicit_default(&c.kind).map(|v| v.coerce(&c.kind)).transpose()?.ok_or_else(|| format!("Invalid use of NULL value: column '{}' has no default for the existing rows", c.name))?
                 } else {

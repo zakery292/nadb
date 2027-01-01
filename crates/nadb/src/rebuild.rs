@@ -209,7 +209,7 @@ pub fn prepare(dir: &Path, me: &Member, cluster: &[Member], new_cluster: bool) -
         }
         if let Some((m, (barrier, durable))) = from {
             let spent = |t: Term| terms.values().copied().max().unwrap_or(0).max(t);
-            let got = if me.kind == NodeKind::Data { snapshot::fetch(&m.client_addr(), dir) } else { Ok(durable) };
+            let got = if me.kind == NodeKind::Data { crate::copyroom::fetch(&m.client_addr(), dir) } else { Ok(durable) };
             match got {
                 Ok(base) if base.0 >= barrier => {
                     complete(dir, me.id, me.kind, base, spent(base.1)).map_err(err)?;

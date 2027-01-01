@@ -711,6 +711,15 @@ fn round_us(us: i64, fsp: u8) -> i64 {
     (us.abs() + unit / 2) / unit * unit * us.signum()
 }
 
+/// The time `t` of the day `today`, as a DATE or DATETIME(fsp) column has it: -01:00:00
+/// is 23:00 of the day before, 838:59:59 in a month from then.
+pub(crate) fn time_on(today: &str, t: &str, fsp: Option<u8>) -> Option<String> {
+    let day = Dt::parse_all(today.get(..10)?)?.0.days()?;
+    let (us, ..) = time_all(&Value::Text(t.into()))?;
+    let at = round_us(day * DAY + us + EPOCH * DAY, fsp.unwrap_or(0)) - EPOCH * DAY;
+    Dt::at(at, fsp.is_some(), fsp.unwrap_or(0).into()).map(|d| d.text())
+}
+
 /// A text as a DATE (`fsp` None) or DATETIME(fsp) column stores it: fixed
 /// width, so that text order is time order. All of it must be a date; what
 /// the column cannot hold of a second rounds, as in MySQL, also into the

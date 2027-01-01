@@ -23,6 +23,7 @@ use crate::ast::*;
 use crate::commontype::{as_conditions, as_numbers, as_united, shown_digits, unite, Sort};
 use crate::catalog::*;
 use crate::adjust::At;
+use crate::recast::{Origin, Way};
 use crate::eval::{arith, compare, eval, lit_value, Ctx};
 use crate::fullname::{called, shown};
 use crate::fire::Rows;
@@ -2453,12 +2454,16 @@ pub(crate) fn to_write(e: &Expr, sources: &Sources) -> Result<Expr, String> {
     as_dates(&as_numbers(as_json(as_members(e.into_owned(), sources), sources), sources), sources)
 }
 
-/// A generated column's expression with its dates made plain, if it has any.
+/// A generated column's expression with its dates made plain, if it has any, and
+/// its FLOAT and ZEROFILL columns as texts where a function takes them so.
 pub(crate) fn generated_value<'a>(e: &'a Expr, t: &TableDef) -> Result<std::borrow::Cow<'a, Expr>, String> {
     let none = Sources::default();
+    let text_of_its_own = |x: &Expr| matches!(x, Expr::Col(_, n) if t.column(n).is_some_and(|c| t.columns[c].shown.zeros > 0 || matches!(t.columns[c].kind, Kind::Float { .. })));
     let mut any = false;
     walk(e, &mut |x| any |= match x {
         Expr::Col(_, n) => t.column(n).is_some_and(|c| matches!(t.columns[c].kind, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. })),
+        Expr::Func(_, a) if a.iter().any(text_of_its_own) => true,
+        Expr::Cast { e, .. } if text_of_its_own(e) => true,
         x => crate::binfn::is_hex(x) || date_kind(x, &none).is_some(),
     });
     Ok(if any { std::borrow::Cow::Owned(ready(e, &one_source(&Arc::new(t.clone())), DateUse::Generated)?) } else { std::borrow::Cow::Borrowed(e) })
@@ -3994,6 +3999,12 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
             }
             // The first, last or largest time is not that of the texts.
             let back = |f: Expr, fsp: u8| Expr::Func(crate::dates::TIME_BACK.into(), vec![f, Expr::Lit(Lit::Num(fsp.to_string()))]);
+            let texts = match n.as_str() {
+                "concat" | "concat_ws" | "group_concat" => args.len(),
+                "length" | "char_length" | "character_length" | "octet_length" | "lower" | "upper" | "lcase" | "ucase" | "left" | "right" | "substr" | "substring" | "mid" | "trim" | "ltrim" | "rtrim" | "replace" | "lpad" | "rpad" | "reverse" => 1,
+                _ => 0,
+            };
+            args.iter_mut().take(texts).for_each(|x| as_shown(x, sources));
             match n.as_str() {
                 "min" | "max" => {
                     if let Some(Kind::Time { fsp }) = args.last().and_then(|x| date_kind(x, sources)) {
@@ -4112,6 +4123,11 @@ fn dates_in(e: &Expr, sources: &Sources, usage: DateUse) -> Result<Expr, String>
             }
         }
         Expr::Cast { e, ty } if ty == params::BOUND_TEXT => Expr::Cast { e: bx(e)?, ty: "char".into() },
+        Expr::Cast { e: x, ty } if (ty.starts_with("char") || ty.starts_with("binary")) && matches!(&**x, Expr::Col(..)) => {
+            let mut x = go(x)?;
+            as_shown(&mut x, sources);
+            Expr::Cast { e: Box::new(x), ty: ty.clone() }
+        }
         Expr::Cast { e, ty } if ty == params::BOUND_TIMESTAMP => Expr::Func(crate::eval::AS_COLUMN.into(), vec![go(e)?]),
         Expr::Cast { e, ty } => {
             let k = crate::eval::cast_kind(ty);
@@ -6984,7 +7000,7 @@ fn bind_recursive(q: &Select, own: &str, names: Option<&[String]>, cat: &Catalog
             .ok_or_else(|| "a recursive WITH query reading the outer row needs its columns named (not *) yet".to_string())?,
     };
     let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new() };
-    let defs = cols.iter().map(|n| ColDef { stamp: false, name: n.clone(), kind: Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::default(), members: None, cs: crate::value::Charset::Full, fixed: false }, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
+    let defs = cols.iter().map(|n| ColDef { stamp: false, shown: crate::recast::Shown::default(), name: n.clone(), kind: Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::default(), members: None, cs: crate::value::Charset::Full, fixed: false }, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
     ov.hold(own, defs, std::iter::empty::<Vec<Value>>());
     for (op, m) in &members[k..] {
         let (mb, c) = bind_outer(m, &ov.cat, s, outer, modes)?;
@@ -7248,7 +7264,7 @@ fn held_tables(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx, outer: &Sour
             });
             let one = Select { items: vec![SelItem::Expr(e.clone(), None)], union: Vec::new(), ..inner.clone() };
             let col = sub_column(&one, &c, s, ctx, outer)?;
-            columns.push(ColDef { stamp: false, name, kind: col.shown_kind(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
+            columns.push(ColDef { stamp: false, shown: crate::recast::Shown::default(), name, kind: col.shown_kind(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
         }
         let name = format!("{}.{}", DERIVED_DB, t.name);
         Arc::make_mut(&mut c.tables).insert(name.clone(), Arc::new(TableDef { id: DERIVED_BASE, name, columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None, temporary: false, trusted: false }));
@@ -8079,7 +8095,7 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         let mut columns = held_columns(&rs.columns, &rs.rows);
         if let Some(keys) = keys {
             let kind = guess_kind(keys.iter(), Some(TextMode::Exact { pad: false }));
-            columns.push(ColDef { stamp: false, name: lateral::KEY.into(), kind, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
+            columns.push(ColDef { stamp: false, shown: crate::recast::Shown::default(), name: lateral::KEY.into(), kind, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
             rs.rows.iter_mut().zip(keys).for_each(|(r, k)| r.push(k));
         }
         if let Some(id) = t.shared {
@@ -8112,6 +8128,7 @@ fn held_columns(cols: &[Column], rows: &[Vec<Value>]) -> Vec<ColDef> {
         .enumerate()
         .map(|(ci, c)| ColDef {
             stamp: false,
+            shown: crate::recast::Shown::default(),
             name: c.name.clone(),
             kind: match (c.kind.clone(), c.mode) {
                 // A computed text's collation is its column's (REGEXP_REPLACE
@@ -8630,7 +8647,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                     }
                     any = true;
                     for c in src.def.columns.iter().filter(|c| !hidden(&c.name)) {
-                        cols.push(Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: Sort::Unknown });
+                        cols.push(Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: digits_shown(c) });
                         exprs.push(Expr::Col(Some(src.binding.clone()), c.name.clone()));
                     }
                 }
@@ -8648,7 +8665,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                         })?;
                         let src = &sources[si];
                         let c = &src.def.columns[ci];
-                        Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: Sort::Unknown }
+                        Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: digits_shown(c) }
                     }
                     // Titled as written, before session values were put in.
                     _ => {
@@ -10029,7 +10046,7 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     let (t, rows) = matching(&u.table, policy::Use::Update, &u.filter, &u.order_by, u.limit, cat, rd, ctx, s)?;
     let t = crate::zone::without_seconds(&policy::whole(cat, &t));
     let named = |q: &str| q.eq_ignore_ascii_case(binding(&u.table));
-    let mut targets: Vec<(usize, Expr)> = Vec::new();
+    let mut targets: Vec<(usize, Expr, Option<Origin>)> = Vec::new();
     for (q, c, e) in &u.sets {
         let i = t.column(c).filter(|_| q.as_deref().is_none_or(named)).ok_or_else(|| unknown_column(q.as_deref(), c, "field list"))?;
         if !matches!(e, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) {
@@ -10037,22 +10054,26 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
             own.list[0].binding = binding(&u.table).to_ascii_lowercase();
             check_names(e, &own, "field list")?;
         }
+        if let Some(from) = plain_column(e, &one_source(&t)).filter(|o| o.kind != t.columns[i].kind || o.shown != t.columns[i].shown) {
+            targets.push((i, e.clone(), Some(from)));
+            continue;
+        }
         let e = &about::answered(&with_session(e, s), &one_source(&t), cat, ctx, s)?;
         let e = subkinds::marked(e, &one_source(&t), cat, s);
-        targets.push((i, for_table(&into_kind(&e, &t.columns[i].kind, &one_source(&t)), &t)?));
+        targets.push((i, for_table(&into_kind(&e, &t.columns[i].kind, &one_source(&t)), &t)?, None));
     }
     // (After the names: an unknown one is told first.)
-    for ((_, _, e), (i, _)) in u.sets.iter().zip(&targets) {
+    for ((_, _, e), (i, ..)) in u.sets.iter().zip(&targets) {
         settable(&t, *i, e)?;
     }
-    let set: Vec<usize> = targets.iter().map(|(c, _)| *c).collect();
+    let set: Vec<usize> = targets.iter().map(|(c, ..)| *c).collect();
     // (A row a CHECK refuses under IGNORE is not counted, as MySQL.)
     let mut unseen = 0;
     w.batch.collect_words(&t, cat, u.ignore);
     for (n, (old_pk, old)) in rows.into_iter().enumerate() {
         let n = n - unseen;
         let mut vals = old.clone();
-        for (ci, e) in targets.iter().filter(|x| t.columns[x.0].generated.is_none()) {
+        for (ci, e, from) in targets.iter().filter(|x| t.columns[x.0].generated.is_none()) {
             // Later assignments see earlier ones (MySQL's single-table rule).
             let look = |q: Option<&str>, n: &str| -> Option<Value> {
                 if n.starts_with("@@") {
@@ -10063,7 +10084,7 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
                 }
                 t.column(n).map(|i| vals[i].clone())
             };
-            let v = assigned(&t, *ci, e, &look, ctx, s, At { row: n + 1, ignore: u.ignore, insert: false, single: false, mend: crate::fire::mends(&t, cat) })?;
+            let v = assigned(&t, *ci, (e, from.as_ref()), &look, ctx, s, At { row: n + 1, ignore: u.ignore, insert: false, single: false, mend: crate::fire::mends(&t, cat) })?;
             vals[*ci] = v;
         }
         ctx.writes.row = n + 1;
@@ -10098,20 +10119,70 @@ pub(crate) fn not_allowed(t: &TableDef, ci: usize) -> String {
     format!("The value specified for generated column '{}' in table '{}' is not allowed.", t.columns[ci].name, t.name.rsplit('.').next().unwrap_or(&t.name))
 }
 
+/// The digits a FLOAT(7,3) or DOUBLE(7,3) shows behind the point.
+fn digits_shown(c: &ColDef) -> Sort {
+    match c.shown.digits {
+        Some((_, d)) if d < 31 && matches!(c.kind, Kind::Float { .. }) => Sort::Digits(d),
+        _ => Sort::Unknown,
+    }
+}
+
+/// The same of an expression that is a column.
+pub(crate) fn column_digits(e: &Expr, sources: &Sources) -> Option<u8> {
+    let Expr::Col(q, n) = e else { return None };
+    let (s, c) = locate(sources, q.as_deref(), n).filter(|_| !n.starts_with('@'))?;
+    match digits_shown(&sources[s].def.columns[c]) {
+        Sort::Digits(d) => Some(d),
+        _ => None,
+    }
+}
+
+/// A FLOAT column, one with digits of its own (DOUBLE(7,3)) or a ZEROFILL, where a text is
+/// wanted: as it is shown, not all that the number has.
+fn as_shown(x: &mut Expr, sources: &Sources) {
+    let Expr::Col(q, n) = &*x else { return };
+    if n.starts_with('@') {
+        return;
+    }
+    let Some(c) = locate(sources, q.as_deref(), n).map(|(s, c)| &sources[s].def.columns[c]) else { return };
+    let digits = match digits_shown(c) {
+        _ if c.shown.zeros > 0 => 31,
+        Sort::Digits(d) => d,
+        _ if matches!(c.kind, Kind::Float { single: true, .. }) => 31,
+        _ => return,
+    };
+    let zeros = c.shown.zeros;
+    *x = Expr::Func(crate::eval::SHOWN_TEXT.into(), vec![std::mem::replace(x, Expr::Star), Expr::Lit(Lit::Num(digits.to_string())), Expr::Lit(Lit::Num(zeros.to_string()))]);
+}
+
+/// The column that `e` is, and nothing else.
+pub(crate) fn plain_column(e: &Expr, sources: &Sources) -> Option<Origin> {
+    let Expr::Col(q, n) = e else { return None };
+    if n.starts_with('@') || q.is_none() && n.eq_ignore_ascii_case("DEFAULT") {
+        return None;
+    }
+    let (s, c) = locate(sources, q.as_deref(), n)?;
+    Some(Origin::of(&sources[s].def.columns[c]))
+}
+
 /// The value `SET column = e` gives.
-fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx, s: &Session, at: At) -> Result<Value, String> {
+fn assigned(t: &TableDef, ci: usize, (e, from): (&Expr, Option<&Origin>), look: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx, s: &Session, at: At) -> Result<Value, String> {
     let v = match e {
         Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT") => {
             if !at.ignore && !s.lax {
                 crate::exec::omitted_required(&t.columns[ci])?;
             }
-            default_value(&t.columns[ci], ctx)?
+            default_value(&t.columns[ci], ctx, s)?
         }
         // (A TIMESTAMP set to itself stays the moment it is.)
         Expr::Col(q, n) if t.columns[ci].stamp && crate::zone::named() && t.column(n) == Some(ci) && crate::zone::is_second(q.as_deref(), n, look) => {
             return Ok(look(q.as_deref(), n).filter(crate::zone::is_later).or_else(|| look(q.as_deref(), &crate::zone::second_of(n))).unwrap_or(Value::Null));
         }
         _ => eval(e, &look, ctx)?,
+    };
+    let v = match from {
+        Some(from) => crate::recast::given(v, from, &t.columns[ci].kind, Way::of(s), &ctx.now).map_err(|e| crate::value::column_error(&t.columns[ci].name, e, at.row))?,
+        None => v,
     };
     crate::adjust::written(v, &t.columns[ci], at, ctx, s)
 }
@@ -10354,7 +10425,7 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
     let charge = Charge::default();
     let (sources, found) = with_derived(&u.table, &u.joins, cat, rd, ctx, s, &mut |table, joins, cat, rd, ctx| {
         let (mut sources, conds) = open_join(table, joins, &u.filter, cat, ctx, s)?;
-        let mut sets: Vec<(usize, usize, Expr)> = Vec::new();
+        let mut sets: Vec<(usize, usize, Expr, Option<Origin>)> = Vec::new();
         for (q, c, e) in &u.sets {
             let q = q.as_deref();
             let si = match set_table(u, q).map_err(|_| unknown_column(q, c, "field list"))? {
@@ -10366,19 +10437,24 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             let t = &sources[si].def;
             let ci = t.column(c).ok_or_else(|| unknown_column(q, c, "field list"))?;
             settable(t, ci, e)?;
+            if let Some(from) = plain_column(e, &sources).filter(|o| o.kind != t.columns[ci].kind || o.shown != t.columns[ci].shown) {
+                check_names(e, &sources, "field list")?;
+                sets.push((si, ci, e.clone(), Some(from)));
+                continue;
+            }
             let e = into_kind(&about::answered(&with_session(e, s), &sources, w.cat, ctx, s)?, &t.columns[ci].kind, &sources);
             if !matches!(&e, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) {
                 check_names(&e, &sources, "field list")?;
             }
             let e = to_write(&subkinds::marked(&e, &sources, w.cat, s), &sources)?;
-            sets.push((si, ci, e));
+            sets.push((si, ci, e, None));
         }
         sets.sort_by_key(|x| x.0);
         for (si, ..) in &sets {
             policy::narrow(&mut sources.list[*si], policy::Use::Update, cat, s)?;
         }
         let mut found: Vec<Found> = Vec::new();
-        for (si, ci, _) in &sets {
+        for (si, ci, ..) in &sets {
             match found.last_mut().filter(|f| f.si == *si) {
                 Some(f) => f.set.push(*ci),
                 None => found.push(Found { si: *si, set: vec![*ci], at: HashMap::new(), rows: Vec::new() }),
@@ -10419,9 +10495,9 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
                 return Ok(true);
             }
             let mut work = work.unwrap_or_else(|| row.clone());
-            for (si, ci, e) in sets.iter().filter(|x| sources[x.0].def.columns[x.1].generated.is_none()) {
+            for (si, ci, e, from) in sets.iter().filter(|x| sources[x.0].def.columns[x.1].generated.is_none()) {
                 if found.iter().zip(&fresh).any(|(f, new)| f.si == *si && new.is_some()) {
-                    let v = assigned(&sources[*si].def, *ci, e, &|q, n| lookup(&sources, &work, q, n), &mut c2, s, At { row: n, ignore: u.ignore, insert: false, single: false, mend: crate::fire::mends(&sources[*si].def, cat) })?;
+                    let v = assigned(&sources[*si].def, *ci, (e, from.as_ref()), &|q, n| lookup(&sources, &work, q, n), &mut c2, s, At { row: n, ignore: u.ignore, insert: false, single: false, mend: crate::fire::mends(&sources[*si].def, cat) })?;
                     let r = work[*si].as_mut().unwrap().own();
                     r[*ci] = v;
                     if let Some((_, h)) = crate::zone::seconds_in(&sources[*si].def).iter().find(|(c, _)| c == ci) {

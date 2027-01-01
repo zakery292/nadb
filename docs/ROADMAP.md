@@ -39,6 +39,7 @@ Decided on 31 December 2026 and 1 January 2027. 0.1.4 and 0.1.5 hold repairs onl
 | | [Full-text search](19-fulltext.md) · Boolean WHERE on one TEXT column, with joined searches and rolling upgrade checks. | M5.5 |
 | | What still holds others up: an `ALTER` that reads its table on the main loop, a `DELETE` of very many rows at once. The memory that very long texts put together take | P10, P12 |
 | | The main loop in parts that can be read alone | R13 |
+| | Known faults: a column of one type into one of another, digits of `FLOAT`, what a prepared statement stores, listeners that begin again, a node without room for its copy ([list](known-faults.md#fixed-since-015-not-released-yet)) | R1, M5.5 |
 | After it | Stored procedures, stored functions, events | M5.4 |
 | When a real program needs it | `LOAD DATA`, `JSON_TABLE` | M5.5 |
 | When somebody asks for it | Partitions, spatial types | M5.3, M5.5 |

@@ -112,6 +112,8 @@ pub struct Param {
     /// Beside a column that was of this type, a date or a time, when the
     /// statement was prepared, and is no longer: what can be read as one stays one.
     pub dated: Option<Ty>,
+    /// What comes of it is written, not answered.
+    pub stored: bool,
 }
 
 impl Param {
@@ -214,7 +216,7 @@ pub fn stands_on(st: &Stmt, cat: &Catalog, s: &Session, temps: &Temps, last: imp
 /// None: they cannot be told (a table that is not there).
 pub fn infer(st: &Stmt, n: usize, cat: &Catalog, s: &Session, temps: &Temps) -> Option<(Vec<Param>, Vec<super::bound::Bound>)> {
     let none = Temps::new();
-    let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None }; n], told: vec![false; n], unsigned: false, year: false, asked: Asked::Number, beside: false, bound: Vec::new() };
+    let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None, stored: false }; n], told: vec![false; n], unsigned: false, year: false, asked: Asked::Number, beside: false, bound: Vec::new() };
     // (A view is a table of its columns here. It reads no temporary table.)
     if !cat.views.is_empty() {
         i.temps = &none;
@@ -229,6 +231,9 @@ pub fn infer(st: &Stmt, n: usize, cat: &Catalog, s: &Session, temps: &Temps) -> 
         }
     }
     i.stmt(st)?;
+    if matches!(st, Stmt::Update(_)) || matches!(st, Stmt::Insert(ins) if ins.select.is_none()) {
+        i.out.iter_mut().for_each(|p| p.stored = true);
+    }
     Some((i.out, i.bound))
 }
 
@@ -492,7 +497,7 @@ impl Infer<'_> {
     fn select(&mut self, sel: &Select, around: &[&Sources], want: &[Option<Ty>], names: Option<&[String]>) -> Option<(Select, Vec<ColDef>)> {
         let (of, mut out) = self.sources(sel, around)?;
         let mut columns = Vec::new();
-        let made = |name: String, kind: Kind| ColDef { stamp: false, name, kind, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false };
+        let made = |name: String, kind: Kind| ColDef { stamp: false, shown: crate::recast::Shown::default(), name, kind, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false };
         for (k, it) in out.items.iter_mut().enumerate() {
             match it {
                 SelItem::Expr(e, alias) => {
@@ -703,7 +708,7 @@ impl Infer<'_> {
             // (Written once, read twice: `(?, 1) IN ((a, b), (c, d))` is two
             // comparisons here. The first says it.)
             if let Some(p) = self.out.get_mut(i).filter(|_| !std::mem::replace(&mut self.told[i], true)) {
-                *p = Param { ty, at, unsigned: self.unsigned && ty == Ty::Int, year: self.year && ty == Ty::Int, asked, beside: self.beside, dated: None };
+                *p = Param { ty, at, unsigned: self.unsigned && ty == Ty::Int, year: self.year && ty == Ty::Int, asked, beside: self.beside, dated: None, stored: false };
             }
             return null_of(ty);
         }
@@ -1198,6 +1203,11 @@ pub fn write_in_mode(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent]
             // (After a change of its table a NULL lets go of the type it had.)
             if sent[i] == Sent::Null && (again || matches!(params[i].at, At::Among | At::Branch)) {
                 *ty = params[i].ty;
+            }
+            // (A type of a day is of the table before: '1.50' and 1.5 are none.)
+            let moment = |t: Ty| matches!(t, Ty::Date | Ty::DateTime | Ty::Time);
+            if again && matches!(params[i].at, At::Among | At::Branch) && moment(*ty) && !moment(params[i].ty) && no_moment(*ty, sent[i], &vals[i]) {
+                *ty = becomes(params[i].ty, sent[i], &vals[i]);
             }
             if again && (params[i].dated.is_some() || params[i].at == At::Range && params[i].ty == Ty::Text) && no_moment(*ty, sent[i], &vals[i]) {
                 *ty = params[i].ty;
@@ -1738,7 +1748,12 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
             n => n,
         },
         Ty::Double if at == At::Elapsed => cast(&number(), 30),
-        Ty::Dec => cast(&number(), 30),
+        // (A DECIMAL answered has 30 digits after the point, as MySQL's. One that is
+        // stored has those of the value: 7.50 + '1.50' goes into a text as 9.00.)
+        Ty::Dec => match number() {
+            n if p.stored && n.split_once('.').is_none_or(|(_, f)| f.trim_end_matches(')').len() <= 30) => n,
+            n => cast(&n, 30),
+        },
         Ty::Double => double(),
         _ if matches!(at, At::Sum | At::Ratio) => double(),
         // A Buffer of text is a text. (Compared with bytes it is bytes.)
@@ -2152,6 +2167,25 @@ pub(super) mod tests {
         let mut lits = write(&params, held, &sent, &lits, false).into_iter();
         let text: String = sql.split('?').enumerate().map(|(i, p)| if i == 0 { p.to_string() } else { lits.next().unwrap() + p }).collect();
         db.q(&text)
+    }
+
+    /// MySQL 9.7.4: what is stored has the digits of the value, what is answered 30;
+    /// and after a change to the table a number is no day because the last value was one.
+    #[test]
+    fn digits_stored_and_types_of_the_table_before() {
+        let db = db();
+        for (sql, want) in [("UPDATE pt SET i = i + ?", "(1.50)"), ("SELECT i + ? FROM pt", "CAST(1.50 AS DECIMAL(65,30))")] {
+            let mut p = told(&db.cat(), sql, &Temps::new()).unwrap();
+            p[0].ty = Ty::Dec;
+            let got = write(&p, &mut None, &[Sent::Text], &["'1.50'".into()], false).remove(0);
+            assert_eq!(got.trim_matches(['(', ')']).trim_end_matches(')'), want.trim_matches(['(', ')']).trim_end_matches(')'), "{sql}");
+        }
+        let p = told(&db.cat(), "SELECT IF(0, i, ?) FROM pt", &Temps::new()).unwrap();
+        for (again, want) in [(true, "1.5"), (false, "NULL")] {
+            let mut held = Some(vec![Ty::DateTime]);
+            let got = write(&p, &mut held, &[Sent::Double], &["1.5".into()], again).remove(0);
+            assert_eq!(db.q(&format!("SELECT {got}")) == want, again || db.q(&format!("SELECT {got}")) == "NULL", "{got}");
+        }
     }
 
     #[test]
@@ -2991,7 +3025,7 @@ pub(super) mod tests {
 
     #[test]
     fn what_a_kept_type_becomes_when_its_table_changed() {
-        let p = |ty| Param { ty, at: At::Compare, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None };
+        let p = |ty| Param { ty, at: At::Compare, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None, stored: false };
         // (Prepared beside an INT; the column is a VARCHAR now.)
         let after = |vals: &[(Sent, &str)]| {
             let mut held = Some(vec![Ty::Int]);
@@ -3025,7 +3059,7 @@ pub(super) mod tests {
     fn a_kept_date_beside_a_column_of_another_type() {
         // (Prepared beside a date or a time; the column is a `now`.)
         let after = |was: Ty, now: Ty, v: &str| {
-            let p = Param { ty: now, at: At::Compare, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: Some(was) };
+            let p = Param { ty: now, at: At::Compare, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: Some(was), stored: false };
             write(&[p], &mut Some(vec![was]), &[if v.starts_with('\'') { Sent::Text } else { Sent::Int }], &[v.to_string()], true).remove(0)
         };
         for v in ["'2024-5-6'", "'20240506'", "20240506"] {
