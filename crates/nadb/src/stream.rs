@@ -51,6 +51,12 @@ impl Gate {
         p.term = term;
         p.until = until;
     }
+    /// Does this node lead in `term` under a lease at this moment?
+    pub fn leased(&self, term: u64) -> bool {
+        let p = self.proof.lock().unwrap();
+        // (`ready` at the end of time: no round counts.)
+        p.permits(term, self.heard.load(Ordering::Acquire), boot_us(), u64::MAX) == Some(true)
+    }
     pub fn requested(&self) -> bool {
         self.request.load(Ordering::Acquire) > 0
     }
@@ -108,6 +114,12 @@ pub fn relieve(free: u64, reserve: u64) -> Option<u64> {
 }
 
 impl Control {
+    /// For an answer of one page: it is not one of those admitted, and holds
+    /// no file while it is written.
+    pub fn alone(gate: Arc<Gate>, term: u64, timeout: u64, due: Option<Instant>, stop: Stop) -> Arc<Self> {
+        Arc::new(Self { gate, term, timeout, tx: None, due, pins: nadb_store::Pins::none(), stop, disk: AtomicBool::new(false) })
+    }
+
     pub fn admit(gate: Arc<Gate>, term: u64, timeout: u64, tx: Option<u64>, due: Option<Instant>,
                  pins: nadb_store::Pins, stop: Stop, slots: usize) -> Option<Arc<Self>> {
         let mut current = ACTIVE.lock().unwrap();
@@ -158,6 +170,7 @@ use nadb_sql::{query::{ResultSet, stream::Sink}, value::{Kind, Value}};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 
 pub static STARTED: AtomicU64 = AtomicU64::new(0);
+const MORE: &str = "more than one page";
 pub const TAG: &str = "NADB-ROWS-1";
 pub const BATCH: usize = 64 << 10;
 pub const POLL: Duration = Duration::from_millis(100);
@@ -250,11 +263,18 @@ pub struct Output<'a> {
     kinds: Vec<Option<Kind>>,
     count: u64,
     at: u64,
+    /// A try on the thread that waits for the answer: one page or nothing,
+    /// as nobody would take a second one from it.
+    page: bool,
 }
 
 impl<'a> Output<'a> {
     pub fn new(reply: Reply, control: Arc<Control>, at: u64, loose: &'a std::collections::HashSet<(u32, u16)>) -> Self {
-        Self { reply, control, at, loose, pending: None, header: None, send: None, kinds: Vec::new(), count: 0 }
+        Self { reply, control, at, loose, pending: None, header: None, send: None, kinds: Vec::new(), count: 0, page: false }
+    }
+
+    pub fn page(reply: Reply, control: Arc<Control>, at: u64, loose: &'a std::collections::HashSet<(u32, u16)>) -> Self {
+        Self { page: true, ..Self::new(reply, control, at, loose) }
     }
 
     fn put(&self, mut f: Frame) -> Result<(), String> {
@@ -282,14 +302,21 @@ impl<'a> Output<'a> {
         let estimate = rs.columns.iter().try_fold(512usize, |n, c|
             n.checked_add(512 + (c.name.len() + c.table.len()).saturating_mul(12)
                 + c.db.len() + c.org_name.len() + c.org_table.len())).ok_or(LARGE)?;
+        // (A try has no other way for these: their names count.)
+        let names = rs.columns.iter().map(|c| match &c.kind {
+            Some(Kind::Text { members: Some(m), .. }) => m.names.iter().map(|n| n.len() + 64).sum(),
+            _ => 0usize,
+        }).sum::<usize>();
+        let estimate = if self.page { estimate.checked_add(names).ok_or(LARGE)? } else { estimate };
         let metadata = Reservation::take(estimate)?;
         self.kinds = rs.columns.iter().map(|c| c.kind.clone()).collect();
         // Enum and set definitions can contain large lists of names.
-        let bounded = local && estimate <= BATCH / 2 && rs.columns.iter().all(|c|
-            !matches!(c.kind, Some(Kind::Text { members: Some(_), .. })));
+        let bounded = local && estimate <= BATCH / 2 && (self.page || names == 0);
         if bounded {
             self.header = Some((rs.clone(), metadata, estimate));
             Ok(())
+        } else if self.page {
+            Err(MORE.into())
         } else {
             let header = Frame::text(b'F', crate::server::result_json(rs, self.at, 0, &Default::default()))?;
             self.open()?;
@@ -361,7 +388,7 @@ impl Sink for Output<'_> {
     }
 
     fn fields(&mut self, rs: &ResultSet) -> Result<(), String> {
-        self.begin(rs, false)
+        self.begin(rs, self.page)
     }
 
     fn page_fields(&mut self, rs: &ResultSet) -> Result<(), String> {
@@ -369,6 +396,8 @@ impl Sink for Output<'_> {
     }
 
     fn more(&mut self) -> Result<(), String> {
+        // (Called between ranges too: all of them may fit.)
+        if self.page { return Ok(()); }
         if let Some((fields, _memory, _)) = self.header.take() {
             self.open()?;
             self.put(Frame::text(b'F', crate::server::result_json(&fields, self.at, 0, &Default::default()))?)?;
@@ -386,7 +415,10 @@ impl Sink for Output<'_> {
         })).ok_or(LARGE)?;
         let _scratch = Reservation::take(width)?;
         let need = self.pending.as_ref().map_or(0, |f| f.bytes.len()).checked_add(width).ok_or(LARGE)?;
-        if need > BATCH / 2 { self.more()?; }
+        if need > BATCH / 2 {
+            if self.page { return Err(MORE.into()); }
+            self.more()?;
+        }
         if self.header.is_some() {
             if let Some(f) = &mut self.pending {
                 if need > f.bytes.capacity() {

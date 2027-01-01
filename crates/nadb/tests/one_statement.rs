@@ -340,3 +340,88 @@ fn a_large_commit_and_delete_are_visible_together_on_another_connection() {
     assert_eq!(a.ask("COMMIT"), ["ok"]);
     assert_eq!(b.ask("SELECT id FROM ft.d WHERE c=1"), ["0 rows"]);
 }
+
+/// How often the node's threads of that name went to sleep so far.
+#[cfg(target_os = "linux")]
+fn sleeps(node: &Node, name: &str) -> u64 {
+    let tasks = std::fs::read_dir(format!("/proc/{}/task", node.0.id())).unwrap();
+    tasks
+        .filter_map(|t| {
+            let at = t.ok()?.path();
+            (std::fs::read_to_string(at.join("comm")).ok()?.trim() == name).then_some(())?;
+            std::fs::read_to_string(at.join("status")).ok()?.lines().find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))?.trim().parse::<u64>().ok()
+        })
+        .sum()
+}
+
+/// A short SELECT went from its connection to the loop, to a query thread and
+/// back: each of them waits for a CPU when other programs use them.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_short_read_wakes_no_other_thread() {
+    let (node, _, mut c) = start();
+    for q in ["CREATE DATABASE d", "USE d", "CREATE TABLE t (id INT PRIMARY KEY, n INT, e ENUM('a','b'))", "INSERT INTO t VALUES (1,1,'a'),(2,2,'b'),(3,3,'a')", "CREATE TABLE u (id INT PRIMARY KEY, t INT)", "INSERT INTO u VALUES (1,1),(2,1)"] {
+        assert_eq!(c.ask(q), ["ok"], "{q}");
+    }
+    for (q, rows) in [("SELECT e FROM t WHERE id = 1", "1 rows"), ("SELECT * FROM t WHERE id IN (1, 3)", "2 rows"), ("SELECT id FROM t WHERE id BETWEEN 1 AND 3", "3 rows"), ("SELECT u.id FROM t JOIN u ON u.t = t.id WHERE t.n = 1 ORDER BY u.id DESC", "2 rows"), ("SELECT COUNT(*), MAX(n) FROM t GROUP BY e", "2 rows")] {
+        let before = sleeps(&node, "query");
+        for _ in 0..300 {
+            assert_eq!(c.ask(q), [rows], "{q}");
+        }
+        let n = sleeps(&node, "query") - before;
+        assert!(n < 100, "{n} sleeps of query threads for 300 of {q}");
+    }
+    // A long one now and then takes its own way and leaves the others theirs.
+    assert_eq!(c.ask("CREATE TABLE l (id INT PRIMARY KEY, n INT)"), ["ok"]);
+    let rows: Vec<_> = (0..5000).map(|i| format!("({i}, 1)")).collect();
+    assert_eq!(c.ask(&format!("INSERT INTO l VALUES {}", rows.join(","))), ["ok"]);
+    let before = sleeps(&node, "query");
+    for i in 0..300 {
+        if i % 10 == 0 {
+            assert_eq!(c.ask(&format!("SELECT SUM(n) FROM l WHERE n + 0 < {}", i + 2)), ["1 rows"]);
+        }
+        assert_eq!(c.ask("SELECT n FROM t WHERE id = 2"), ["1 rows"]);
+    }
+    let n = sleeps(&node, "query") - before;
+    assert!(n < 200, "{n} sleeps of query threads for 30 long reads and 300 short ones");
+    let before = sleeps(&node, "query");
+    for _ in 0..300 {
+        assert_eq!(c.run_prepared("SELECT n FROM t WHERE id = ?"), ["1 rows"]);
+    }
+    assert!(sleeps(&node, "query") - before < 100);
+}
+
+/// What an answer told of is there for the next read of any connection.
+#[test]
+fn a_read_on_its_own_thread_sees_what_was_confirmed() {
+    let (_node, port, mut a) = start();
+    for q in ["CREATE DATABASE d", "USE d", "CREATE TABLE t (id INT PRIMARY KEY, n INT)", "INSERT INTO t VALUES (1,0)"] {
+        assert_eq!(a.ask(q), ["ok"], "{q}");
+    }
+    let mut b = Client::login(port, 0).unwrap();
+    assert_eq!(b.ask("USE d"), ["ok"]);
+    for i in 1..=400 {
+        // (Something on the shelf first, which the write makes old.)
+        assert_eq!(b.ask(&format!("SELECT id FROM t WHERE n = {}", i - 1)), ["1 rows"]);
+        assert_eq!(a.ask(&format!("UPDATE t SET n = {i} WHERE id = 1")), ["ok"]);
+        assert_eq!(b.ask(&format!("SELECT id FROM t WHERE n = {i}")), ["1 rows"], "after write {i}");
+        assert_eq!(a.ask(&format!("SELECT id FROM t WHERE n = {i}")), ["1 rows"]);
+    }
+    // The tables, as they are now.
+    for i in 0..20 {
+        assert_eq!(b.ask("SELECT id FROM t"), ["1 rows"]);
+        assert_eq!(a.ask(&format!("ALTER TABLE t ADD COLUMN c{i} INT")), ["ok"]);
+        assert_eq!(b.ask(&format!("SELECT c{i} FROM t")), ["1 rows"]);
+    }
+    assert_eq!(a.ask("DROP TABLE t"), ["ok"]);
+    assert_eq!(b.ask("SELECT id FROM t"), ["1146"]);
+    // What does not fit in a try has the usual answer.
+    assert_eq!(a.ask("CREATE TABLE big (id INT PRIMARY KEY, v TEXT)"), ["ok"]);
+    let rows: Vec<_> = (0..3000).map(|i| format!("({i}, REPEAT('x', {}))", if i < 9 { 20_000 } else { 9 })).collect();
+    assert_eq!(a.ask(&format!("INSERT INTO big VALUES {}", rows.join(","))), ["ok"]);
+    for (q, n) in [("SELECT * FROM big", "3000 rows"), ("SELECT v FROM big WHERE id < 9", "9 rows"), ("SELECT v FROM big WHERE id = 1", "1 rows"), ("SELECT id FROM big WHERE v = 'y'", "0 rows"), ("SELECT nothing FROM big", "1054")] {
+        for _ in 0..3 {
+            assert_eq!(a.ask(q), [n], "{q}");
+        }
+    }
+}

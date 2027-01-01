@@ -41,6 +41,8 @@ pub struct Answer {
     text: String,
     counted: usize,
     pub stream: Option<crate::stream::Input>,
+    /// Not the answer yet: what its receiver is to do to get it.
+    pub run: Option<crate::quick::Whole>,
 }
 
 impl Answer {
@@ -49,7 +51,7 @@ impl Answer {
         if counted > 0 {
             ALIVE.fetch_add(counted, Ordering::AcqRel);
         }
-        Answer { text, counted, stream: None }
+        Answer { text, counted, stream: None, run: None }
     }
     pub fn as_str(&self) -> &str {
         &self.text
@@ -109,6 +111,14 @@ impl Reply {
         let mut a = Answer::new(crate::stream::TAG.into());
         a.stream = Some(input);
         self.0.send(a).map_err(|_| "client disconnected".to_string())
+    }
+
+    /// Work for the thread that waits for the answer (a local one). Nobody
+    /// waits any more: it is dropped.
+    pub fn here(&self, work: crate::quick::Whole) {
+        let mut a = Answer::new(String::new());
+        a.run = Some(work);
+        let _ = self.0.send(a);
     }
 
     pub fn send(&self, text: String) -> Result<(), mpsc::SendError<String>> {

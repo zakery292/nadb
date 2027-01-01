@@ -654,6 +654,27 @@ an id that is not there is 1094, so an account can find out which are.)
 - A client that goes away has the same effect: a write of its that still
   waits for a row does not happen later.
 
+## Who runs a SELECT
+
+Each wait for another thread is a wait for a CPU, and on a machine that other
+programs use as well it can be longer than the read. So on a MySQL port of the
+Peacekeeper:
+
+1. The connection's own thread runs it, and no other one is woken, if it is
+   outside a transaction, reads stored tables with plain expressions (the list
+   in `query/light.rs`), and the last state is on the shelf
+   ([doc 16](16-read-lease.md#164-a-read)). The bounds are 1,024 rows, 4 MiB
+   and 200 ms read, and 32 KiB of rows.
+2. In a transaction, or when a write has just changed the state, the loop is
+   asked and gives the read back to the connection, with the same bounds.
+3. All others run on a query thread: what is not in those bounds, and what
+   comes through another node or the client port.
+
+At most 16 reads run at once, on whatever threads, as before. A try that did
+not fit is run again from the start as in 3. A statement like it (the same but
+for its numbers and texts) is not tried for 500 times what that took, at most
+10 s: each wastes at most a 500th of a CPU, all of them together a fifth.
+
 ## Who served a statement
 
 `SELECT v, @@nadb_node, @@nadb_term, @@nadb_applied FROM t` says of this very

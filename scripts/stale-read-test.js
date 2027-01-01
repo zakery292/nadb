@@ -87,12 +87,14 @@ const within = (p, ms) => Promise.race([p, wait(ms).then(() => { throw Object.as
     for (let i = 0; i < 100 && (lead == null || lead === 2); i++) { lead = leader(); if (lead == null) await wait(200); }
     const other = 1 - lead;
     // Kept connections to the Peacekeeper, used once before the fault.
-    const kt = await connect(lead), kp = await connect(lead);
+    const kt = await connect(lead), kp = await connect(lead), kg = await connect(lead);
     const readT = () => kt.query('SELECT v FROM f.t WHERE id = 1').then(([r]) => r[0].v);
     const readP = () => kp.execute('SELECT v FROM f.t WHERE id = ?', [1]).then(([r]) => r[0].v);
+    // (Whole in one answer, not as rows, which are checked again as they leave.)
+    const readG = () => kg.query('SELECT MAX(v) AS v FROM f.t WHERE id = 1').then(([r]) => r[0].v);
     // (A refusal is no stale answer: it gives the expected value back.)
     const readH = () => rows(lead).then((j) => (j.ok ? +j.rows[0][1] : j.error === 'not_leader' || j.error === 'timeout' ? value : Promise.reject(new Error(j.error))));
-    if (await readT() !== value || await readP() !== value || await readH() !== value) throw new Error('reads before the fault are wrong');
+    if (await readT() !== value || await readP() !== value || await readH() !== value || await readG() !== value) throw new Error('reads before the fault are wrong');
     const t0 = Date.now();
     if (mode === 'freeze') nodes[lead].kill('SIGSTOP');
     for (const n of [other, 2]) {
@@ -128,18 +130,18 @@ const within = (p, ms) => Promise.race([p, wait(ms).then(() => { throw Object.as
         } catch (e) { errors++; note.push(`${how} error ${e.errno || e.code}`); }
       };
       if (mode === 'freeze') {
-        const first = [one(readT, 'text'), one(readP, 'prepared'), one(readH, 'console')];
+        const first = [one(readT, 'text'), one(readP, 'prepared'), one(readH, 'console'), one(readG, 'aggregate')];
         await wait(50);
         nodes[lead].kill('SIGCONT');
         await Promise.all(first);
       }
       // And again over the next 1.5 s, still cut off.
-      for (let i = 0; i < 15; i++) { await Promise.all([one(readT, 'text'), one(readP, 'prepared'), one(readH, 'console')]); await wait(100); }
+      for (let i = 0; i < 15; i++) { await Promise.all([one(readT, 'text'), one(readP, 'prepared'), one(readH, 'console'), one(readG, 'aggregate')]); await wait(100); }
       console.log(`      ${mode} ${round}: node ${lead} -> ${other}, write confirmed after ${confirmed} ms; ${note.length ? note.join(', ') : 'all reads new'}`);
     }
     if (mode === 'freeze') nodes[lead].kill('SIGCONT');
     heal();
-    kt.end().catch(() => {}); kp.end().catch(() => {});
+    kt.end().catch(() => {}); kp.end().catch(() => {}); kg.end().catch(() => {});
     await wait(2500);
   }
   say(stale === 0, `${reads} reads on kept connections of the old Peacekeeper after a confirmed write: ${stale} stale, ${errors} errors or no answer`);
