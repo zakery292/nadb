@@ -316,3 +316,122 @@ fn its_end_is_whole_or_it_is_none_and_blocks_are_made_again_the_same() {
     }
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// What is free where, for these tests: each look takes the next of the
+/// figures, the last one stays. (A disk of 10 GiB: a margin of 1 GiB.)
+static FREE: Mutex<Vec<(PathBuf, Vec<u64>)>> = Mutex::new(Vec::new());
+fn free(dir: &Path, mib: &[u64]) {
+    room_by(|dir| {
+        let mut all = FREE.lock().unwrap();
+        let (_, f) = all.iter_mut().find(|(d, _)| d == dir)?;
+        Some((if f.len() > 1 { f.remove(0) } else { f[0] } << 20, 10 << 30))
+    });
+    let mut all = FREE.lock().unwrap();
+    all.retain(|(d, _)| d != dir);
+    all.push((dir.to_path_buf(), mib.to_vec()));
+}
+
+fn files(dir: &Path) -> Vec<String> {
+    let mut f: Vec<String> = fs::read_dir(dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).filter(|f| f.contains(".slim") || f.ends_with(".tmp")).collect();
+    f.sort();
+    f
+}
+
+fn made_by_thread(dir: &Path, s: &Store) {
+    let w = start(dir, s.without_slim(), Pace { piece: 256 << 10, rest: 0, least: std::time::Duration::ZERO }, || (), false, |_| (), |_| ()).unwrap();
+    assert!((0..2000).any(|_| { std::thread::sleep(std::time::Duration::from_millis(5)); w.ended() }));
+}
+
+/// None is made without two margins of room, by a flush, a compaction or the
+/// thread; with less than one all go, and reads in the middle of it go on;
+/// between the two nothing changes; with room again they are back.
+#[test]
+fn never_what_fills_the_disk() {
+    let (dir, mut r) = (folder("room"), Rng(11));
+    NOT_AT_ONCE.set(false);
+    free(&dir, &[2047]);
+    let s = filled(&dir, &mut r, 30);
+    made_by_thread(&dir, &s);
+    assert!(files(&dir).is_empty() && s.without_slim().len() == s.all_tables().count(), "{:?}", files(&dir));
+    free(&dir, &[2048]);
+    made_by_thread(&dir, &s);
+    let all = files(&dir);
+    assert!(s.without_slim().is_empty() && all.len() == s.all_tables().count());
+    // Between: all stay, and a store that goes on gets no new ones.
+    free(&dir, &[1024]);
+    assert_eq!(make_room(&dir), (0, 0));
+    assert_eq!(files(&dir), all);
+    let v = s.view(30).unwrap();
+    let n = v.narrow(T, &[true, false]).unwrap();
+    let mut rows = n.clone().rows();
+    let mut half: Vec<_> = rows.by_ref().take(40).collect();
+    free(&dir, &[1023]);
+    let (went, bytes) = make_room(&dir);
+    assert!(went > 0 && bytes > 0 && s.all_tables().all(|t| t.slim().is_none()));
+    assert!(files(&dir).iter().all(|f| fs::metadata(dir.join(f)).unwrap().len() < 200), "only notes are left");
+    half.extend(rows);
+    let list = |x: Vec<Kv>| x.into_iter().map(same).collect::<Vec<_>>();
+    assert!(list(half) == list(n.rows().collect()));
+    assert!(v.narrow(T, &[true, false]).is_none());
+    assert_eq!(make_room(&dir), (0, 0));
+    made_by_thread(&dir, &s);
+    assert!(s.all_tables().all(|t| t.slim().is_none()));
+    free(&dir, &[4000]);
+    made_by_thread(&dir, &s);
+    assert!(s.without_slim().is_empty() && files(&dir) == all);
+    compare(&s.view(30).unwrap(), &mut r, "after there was room again");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Room that ends while one is made, as the disk tells or as a write finds
+/// it: nothing of it is left, nothing is noted, and later it is made.
+#[test]
+fn no_room_while_it_is_made_is_no_verdict() {
+    struct Full;
+    impl crate::disk::Watch for Full {
+        fn change(&self, what: crate::disk::Change, act: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+            thread_local!(static SLIM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+            match what {
+                crate::disk::Change::Open { file, path, .. } if path.to_string_lossy().contains(".slim") => SLIM.set(file),
+                crate::disk::Change::Write { file, .. } if file == SLIM.get() => return Err(io::Error::from_raw_os_error(28)),
+                _ => {}
+            }
+            act()
+        }
+    }
+    let dir = folder("full");
+    fs::create_dir_all(&dir).unwrap();
+    let mut r = Rng(5);
+    // (16 MB: on the way the disk is looked at again.)
+    let recs: Vec<Rec> = (0..800).map(|i| Rec { key: key(T, 0, i), ver: 3, val: Some(r.row(20_000)) }).collect();
+    let small: Vec<Rec> = (0..800).map(|i| Rec { key: key(T, 0, i), ver: 3, val: Some(r.row(3)) }).collect();
+    let none = |t: &Table, what: &str| assert!(!t.slim_known() && files(&dir).is_empty(), "{what}: {:?}", files(&dir));
+    for at_once in [true, false] {
+        for (what, looks) in [("before", &[100][..]), ("on the way", &[9000, 100]), ("at the end", &[9000, 9000, 100]), ("a write", &[9000])] {
+            free(&dir, looks);
+            if what == "a write" {
+                crate::disk::watch(&dir, Some(Arc::new(Full)));
+            }
+            NOT_AT_ONCE.set(!at_once);
+            let t = Arc::new(table::write_table(&dir, 1, recs.iter().cloned()).unwrap().unwrap());
+            if !at_once {
+                none(&t, "before");
+                let e = now(&dir, &t).unwrap_err();
+                assert!(is_full(&e), "{what}: {e}");
+            }
+            none(&t, what);
+            crate::disk::watch(&dir, None);
+            free(&dir, &[9000]);
+            assert!(now(&dir, &t).unwrap() && t.slim().is_some(), "{what}: later");
+            fs::remove_file(dir.join(name(1))).unwrap();
+        }
+    }
+    // The note of a table without long values is a file, too.
+    NOT_AT_ONCE.set(true);
+    let t = Arc::new(table::write_table(&dir, 1, small.into_iter()).unwrap().unwrap());
+    crate::disk::watch(&dir, Some(Arc::new(Full)));
+    assert!(is_full(&now(&dir, &t).unwrap_err()));
+    none(&t, "a note");
+    crate::disk::watch(&dir, None);
+    fs::remove_dir_all(&dir).unwrap();
+}

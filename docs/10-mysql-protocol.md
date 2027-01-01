@@ -12,8 +12,13 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 
 | Area | State |
 |---|---|
-| Handshake | protocol 10, `mysql_native_password` advertised, checked against the accounts below; while there are none, anyone may connect |
+| Handshake | protocol 10, `9.7.4-nadb`, `mysql_native_password` advertised, checked against the accounts below; while there are none, anyone may connect |
 | TLS | 1.2 and 1.3, for clients that ask for it; `--tls require` refuses the others (3159), `--tls off` does not offer it (doc 06 §6.5) |
+| Server version | `VERSION()`, `@@version` and `SHOW VARIABLES LIKE 'version'` give the greeting’s version. `@@version_comment` stays `nadb`. The `VERSION` of `information_schema.TABLES` is the table format (10). |
+| Executable comments | `/*!80000 ... */`, `/*!90000 ... */` and `/*!90704 ... */` run. Later versions are skipped, up to the `*/` where MySQL 9.7.4 ends them: one may hold comments, each ending at its own first `*/` and holding none itself; quotes, `#` and `--` in it mean nothing. One without its end is refused (1064). The same holds on the MySQL port, the native port, the console and in `nadb restore` and `nadb check`. Older stored definitions keep the meaning they had when created. The private `/*!99999 NO DEFAULT */` marker still round-trips through dumps. |
+| SHOW CREATE | Trigger bodies keep both executable and skipped guards. Views and CHECKs keep active guards and turn future guards into ordinary comments (`/* 90705 … */`). In a view, CHECK, DEFAULT, generated column or row policy made by 0.1.4 or before, a guard for a later version ran and still does: SHOW CREATE, `information_schema` and dumps give what it holds without the guard, so it means the same after a reload. MySQL 9.7.4 shows the resulting SQL without the guards. |
+| Connector/J 9.5 | With the 9.7.4 greeting, `DatabaseMetaData.getTypeInfo()` reports `AUTO_INCREMENT=false` for FLOAT and DOUBLE. |
+| Connector/Python | At server version 9.2 and above, `cmd_refresh(RefreshOption.GRANT)` raises a deprecation warning before sending `FLUSH PRIVILEGES`. |
 | COM_QUERY | text result sets; several statements per query for a client that asked for them (CLIENT_MULTI_STATEMENTS at login, or COM_SET_OPTION); else 1064, as MySQL, and what is behind the `;` never runs. (0.1.3 runs them for every client.) |
 | Prepared statements | COM_STMT_PREPARE / EXECUTE / CLOSE / RESET / SEND_LONG_DATA; parameters have types as in MySQL ("Parameters" below) and are bound into the text as literals of them, rows answer in the binary format |
 | COM_PING, COM_INIT_DB, COM_QUIT, COM_RESET_CONNECTION | yes |
@@ -31,6 +36,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `database.table.column` | In every clause of a SELECT, INSERT, REPLACE, UPDATE, DELETE and CREATE VIEW, and `database.table.*`; the names of a database and a table match exactly (1054 otherwise). Two tables of one name in two databases can stand in one FROM: `t.c` is then the one that has the column, 1052 if both have it, and after USING or NATURAL the last one, as in MySQL. In CHECK, generated columns and defaults what stands before a column is not looked at (as MySQL). Not in `SHOW ... WHERE` (1235) |
 | `USING`, `NATURAL` | `NATURAL [LEFT \| RIGHT] JOIN`; `SELECT *` gives each shared column once, first |
 | `LATERAL` | A derived table that names columns of the tables before it. Run once for each different set of values they have, and held with them as the key: many different values mean many runs. In a `LEFT JOIN` too. `EXPLAIN` of one that names such columns is refused (1235), and one inside brackets that names a table outside them |
+| Full-text search | One FULLTEXT index on one TEXT column under `utf8mb4_0900_ai_ci`. Use `WHERE MATCH(body) AGAINST(? IN BOOLEAN MODE)` with optional words and at most one trailing prefix star. Direct WHERE conjunct only. Other modes, operators and scores return 1235. Reads see this transaction’s changes. During upgrade wait for all data nodes before creating or rebuilding indexes. Rebuild a pre-0.1.5 BTREE explicitly with `ALTER TABLE messages DROP INDEX f, ADD FULLTEXT f(body)` ([doc 19](19-fulltext.md)). |
 | Index hints | `USE`, `FORCE`, `IGNORE INDEX \| KEY [FOR JOIN \| ORDER BY \| GROUP BY]` are checked (1176, 1221) and, since 0.1.4, constrain key choice for reads, joins, UPDATE and DELETE (0.1.3 only checks them); `PRIMARY` can be named. `EXPLAIN` shows the chosen key. Known differences: `FORCE INDEX FOR ORDER BY` without LIMIT, or with WHERE on another column; `FOR GROUP BY` with `COUNT(*)`; `USE INDEX ()` beside `USE INDEX (k)` (MySQL lets the empty list win); `FOR JOIN` / `FOR GROUP BY` with MIN per group. |
 | `TABLE`, `VALUES` | `TABLE t`, `VALUES ROW(...), ...` wherever a query may stand, with `ORDER BY` and `LIMIT`. As in MySQL, a `VALUES` statement by itself ignores its `ORDER BY` |
 | `INSERT ... SET` | Also `REPLACE`, `ON DUPLICATE KEY UPDATE`, and values that name columns set before |
@@ -1000,7 +1006,7 @@ The 16 that differ:
 - `EXPLAIN`, of a query and of a write, is a table and not a tree.
 - `SHOW INDEX` and `SHOW KEYS` have no `Cardinality`, `SHOW OPEN TABLES` is empty, `SHOW PROCEDURE STATUS` and `SHOW FUNCTION STATUS` lack the
   column `Language`, and `information_schema.PARTITIONS` has other columns.
-- A named `CHECK` is shown as it was written, `OPTIMIZE TABLE` words its note differently, and `VERSION()` begins with 8.0.
+- A named `CHECK` is shown as it was written, `OPTIMIZE TABLE` words its note differently, and the server then reported an older version in `VERSION()` (fixed since this run).
 
 The list has a line for every function, statement, type and clause of MySQL that we know of, or a reason why not (`check.js --coverage` goes through the
 topics of MySQL's own help and names those without a line). Each line weighs the same, common or rare, so 642 of 785 is no measure of how many applications run:

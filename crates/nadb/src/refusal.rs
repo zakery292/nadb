@@ -16,7 +16,7 @@ pub struct Missing {
 
 const ROUTINES: &str = "nadb runs no stored routines. Send the statements from the application, in one transaction.";
 const PARTITIONS: &str = "Leave out PARTITION BY: the table is then one, and answers the same. DROP PARTITION becomes a DELETE by the same column, which wants an index.";
-const SEARCH: &str = "nadb has no full-text search: LIKE for small tables, else a search engine beside it.";
+const SEARCH: &str = "Use one FULLTEXT index on one TEXT column and a Boolean MATCH predicate in WHERE (doc 19).";
 const REPLICAS: &str = "nadb copies every write to its other nodes itself: leave it out. To read all changes elsewhere, ask the application's own events.";
 const FILES: &str = "Leave it out: nadb lays out its own files.";
 const SERVERS: &str = "Leave it out: it is about how a MySQL server is run, and nadb is run in its own way (docs).";

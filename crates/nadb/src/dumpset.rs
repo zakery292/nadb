@@ -301,7 +301,7 @@ fn double_backslashes(b: &[u8], ansi: bool) -> Vec<u8> {
         let n = match rest {
             [b'#', ..] => find(b"\n"),
             [b'-', b'-', c, ..] if c.is_ascii_whitespace() => find(b"\n"),
-            [b'/', b'*', c, ..] if *c != b'!' => find(b"*/"),
+            [b'/', b'*', ..] if nadb_sql::lexer::executable(rest).is_none() => nadb_sql::lexer::skipped(rest).unwrap_or(rest.len()),
             [q @ (b'\'' | b'"' | b'`'), text @ ..] => {
                 // ('' in it: two texts beside each other, to this.)
                 let n = text.iter().position(|c| c == q).map_or(rest.len(), |n| n + 2);
@@ -330,6 +330,11 @@ mod tests {
         let mut r = Reading::default();
         sets.iter().for_each(|s| r.set(s).unwrap_or_else(|e| panic!("{}: {}", s, e)));
         r
+    }
+
+    #[test]
+    fn a_quote_in_a_skipped_comment_opens_no_text() {
+        assert_eq!(double_backslashes(br"SELECT /*!90705 /* */ ' */ '\' /*!80000 , '\' */", false), br"SELECT /*!90705 /* */ ' */ '\\' /*!80000 , '\\' */");
     }
 
     #[test]

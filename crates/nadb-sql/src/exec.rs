@@ -18,10 +18,36 @@ use crate::value::{key_encode, row_decode, row_encode, Kind, Value};
 #[derive(Default, Debug, Clone)]
 pub struct Batch {
     pub changes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    // Only during plain DML. Row and constraint lookups never need
+    // nonunique word keys. Flush them before returning the batch.
+    pub(crate) words: Option<Vec<(Vec<u8>, Option<Vec<u8>>)>>,
 }
 
 impl Batch {
     pub const TAG: u8 = 3;
+
+    pub(crate) fn collect_words(&mut self, t: &TableDef, cat: &Catalog, ignore: bool) {
+        // Triggers can run another statement and IGNORE has per-row
+        // rollback. Keep their intermediate writes in the normal map.
+        if !ignore && cat.triggers.is_empty() && t.indexes.iter().any(|ix| ix.fulltext) {
+            self.words = Some(Vec::new());
+        }
+    }
+
+    pub(crate) fn word(&mut self, k: Vec<u8>, v: Option<Vec<u8>>) {
+        match &mut self.words {
+            Some(words) => words.push((k, v)),
+            None => { self.changes.insert(k, v); }
+        }
+    }
+
+    pub(crate) fn finish_words(&mut self) {
+        if let Some(words) = self.words.take().filter(|w| !w.is_empty()) {
+            // FromIterator sorts stably and builds the tree in order.
+            // A REPLACE can delete, then recreate the same word key.
+            self.changes = std::mem::take(&mut self.changes).into_iter().chain(words).collect();
+        }
+    }
 
     pub fn put(&mut self, k: Vec<u8>, v: Vec<u8>) {
         // (A row that lacks its long values must never become the row.)
@@ -75,6 +101,11 @@ impl Batch {
         })
     }
 
+    /// Size of encode() without a second copy of a large batch.
+    pub fn encoded_len(&self) -> usize {
+        5 + self.changes.iter().map(|(k, v)| 5 + k.len() + v.as_ref().map_or(0, |v| 4 + v.len())).sum::<usize>()
+    }
+
     /// Log payload: tag, count, then (key, flag, value).
     pub fn encode(&self) -> Vec<u8> {
         let mut o = vec![Self::TAG];
@@ -110,6 +141,12 @@ impl Batch {
             Ok(s)
         };
         let mut batch = Batch::default();
+        // Encoded batches are already sorted. Bulk-build the map rather
+        // than searching it for every key. Never trust a corrupt count.
+        if n > (b.len() - 5) / 5 {
+            return Err(bad());
+        }
+        let mut sorted = (n >= 32).then(|| Vec::with_capacity(n.min(65536)));
         for _ in 0..n {
             let kl = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
             let k = take(kl)?.to_vec();
@@ -121,7 +158,13 @@ impl Batch {
                 }
                 _ => return Err(bad()),
             };
-            batch.changes.insert(k, v);
+            match &mut sorted {
+                Some(keys) => keys.push((k, v)),
+                None => { batch.changes.insert(k, v); }
+            }
+        }
+        if let Some(keys) = sorted {
+            batch.changes = keys.into_iter().collect();
         }
         Ok(batch)
     }
@@ -282,6 +325,16 @@ pub(crate) fn index_entry(t: &TableDef, ix: &IdxDef, vals: &[Value], pk: &[u8]) 
     }
 }
 
+/// Each ordinary index has one entry per row. A full-text index can
+/// have none, even for a non-NULL column.
+pub(crate) fn index_entries<'a>(t: &TableDef, ix: &IdxDef, vals: &[Value], pk: &'a [u8])
+    -> impl Iterator<Item = (Vec<u8>, Vec<u8>, bool)> + 'a
+{
+    let one = (!ix.fulltext).then(|| index_entry(t, ix, vals, pk));
+    let words = ix.fulltext.then(|| crate::fulltext::postings(t, ix, vals, pk));
+    one.into_iter().chain(words.into_iter().flatten().map(|k| (k, Vec::new(), false)))
+}
+
 /// The entries of a row's indexes that come and go when the row `old` (as
 /// stored) under `key` is seen as `new`.
 pub fn entries_moved(cat: &Catalog, key: &[u8], old: Option<&[u8]>, new: Option<&[u8]>) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
@@ -289,7 +342,7 @@ pub fn entries_moved(cat: &Catalog, key: &[u8], old: Option<&[u8]>, new: Option<
     let Some(t) = cat.all().find(|t| t.id == id).filter(|t| !t.indexes.is_empty() && old != new) else { return Vec::new() };
     let of = |row: Option<&[u8]>| -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
         let vals = row.and_then(|r| row_decode(r, t.columns.len()).ok());
-        vals.iter().flat_map(|v| t.indexes.iter().map(move |ix| index_entry(t, ix, v, &key[6..]))).map(|(k, v, _)| (k, v)).collect()
+        vals.iter().flat_map(|v| t.indexes.iter().flat_map(move |ix| index_entries(t, ix, v, &key[6..]))).map(|(k, v, _)| (k, v)).collect()
     };
     let (was, is) = (of(old), of(new));
     let gone = was.keys().filter(|k| !is.contains_key(*k)).map(|k| (k.clone(), None));
@@ -569,7 +622,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
                 crate::fk::check_create(cat, &def)?;
             }
             let mut v = id.to_be_bytes().to_vec();
-            v.extend_from_slice(fk_sql.as_deref().unwrap_or(&stored).as_bytes());
+            v.extend_from_slice(crate::fulltext::versioned(&def, fk_sql.unwrap_or(stored)).as_bytes());
             batch.put(catalog_table_key(&name), v);
             batch.put(catalog_next_id_key(), (id + 1).to_le_bytes().to_vec());
             if !ct.temporary {
@@ -766,6 +819,9 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
     let met = Gate::new(&t, if ins.replace { Use::Delete } else { Use::Update }, cat, s)?;
     let changed = Gate::new(&t, Use::Updated, cat, s)?;
     let fires = if cat.triggers.is_empty() { None } else { crate::fire::Fires::of_insert(&t, ins, cat, s)? };
+    if !ins.subqueries {
+        batch.collect_words(&t, cat, ins.ignore);
+    }
     let has = |e: Event, before: bool| fires.as_ref().is_some_and(|f| f.has(e, before));
     let (fire_first, fire_last) = (has(Event::Insert, true), has(Event::Insert, false));
     let (in_place, referred) = match has(Event::Delete, true) || has(Event::Delete, false) {
@@ -1026,6 +1082,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
         let entries: Vec<(Vec<u8>, Vec<u8>, bool, &IdxDef)> = t
             .indexes
             .iter()
+            .filter(|ix| !ix.fulltext)
             .map(|ix| {
                 let (k, v, u) = index_entry(&t, ix, &vals, &pk);
                 (k, v, u, ix)
@@ -1119,6 +1176,11 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
         for (k, v, _, _) in entries {
             batch.put(k, v);
         }
+        for ix in t.indexes.iter().filter(|ix| ix.fulltext) {
+            for k in crate::fulltext::postings(&t, ix, &vals, &pk) {
+                batch.word(k, Some(Vec::new()));
+            }
+        }
         out.affected += 1;
         counter = counter.max(own_id.unwrap_or(made));
         if out.last_insert_id == 0 {
@@ -1132,6 +1194,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
     if ai_col.is_some() {
         batch.put(ai_key, counter.to_le_bytes().to_vec());
     }
+    batch.finish_words();
     ctx.more.keep_ids(ids);
     if ins.select.is_some() && !ins.on_duplicate.is_empty() {
         // (As MySQL: it has forgotten the last row's by then.)
@@ -1412,10 +1475,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
         .indexes
         .iter()
         .enumerate()
-        .map(|(i, ix)| {
-            let (k, v, u) = index_entry(t, ix, &vals, &pk);
-            (k, v, u, i)
-        })
+        .flat_map(|(i, ix)| index_entries(t, ix, &vals, &pk).map(move |(k, v, u)| (k, v, u, i)))
         .collect();
     let row = row_encode(&vals);
     Ok(Some(PreparedRow { vals, rk, row, entries, ai }))
@@ -1559,12 +1619,28 @@ pub fn commit_prepared(ins: &ast::Insert, p: Prepared, cat: &Catalog, rd: &dyn R
 
 /// False: there was no such row.
 pub(crate) fn remove_row(t: &TableDef, rk: &[u8], rd: &dyn Reader, batch: &mut Batch) -> Result<bool, String> {
+    remove(t, rk, rd, batch, None)
+}
+
+/// Updates must see earlier changes to this row in the same statement.
+pub(crate) fn remove_before_update(t: &TableDef, rk: &[u8], rd: &dyn Reader, batch: &mut Batch, vals: &[Value], pk: &[u8]) -> Result<bool, String> {
+    remove(t, rk, rd, batch, Some((vals, pk)))
+}
+
+fn remove(t: &TableDef, rk: &[u8], rd: &dyn Reader, batch: &mut Batch, replacing: Option<(&[Value], &[u8])>) -> Result<bool, String> {
     let Some(bytes) = (Layered { base: rd, batch }).get(rk) else { return Ok(false) };
     let vals = row_decode(&bytes, t.columns.len())?;
-    let pk = rk[6..].to_vec();
     batch.del(rk.to_vec());
     for ix in &t.indexes {
-        batch.del(index_entry(t, ix, &vals, &pk).0);
+        if !ix.fulltext {
+            batch.del(index_entry(t, ix, &vals, &rk[6..]).0);
+        } else if let Some((new, pk)) = replacing {
+            crate::fulltext::update(t, ix, &vals, &rk[6..], new, pk, batch);
+        } else {
+            for k in crate::fulltext::postings(t, ix, &vals, &rk[6..]) {
+                batch.word(k, None);
+            }
+        }
     }
     Ok(true)
 }
@@ -1762,6 +1838,25 @@ fn fitted_type<'a>(vals: impl Iterator<Item = &'a Value>) -> String {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn bulk_changes_replay_identically() {
+        let mut b = Batch::default();
+        let mut reference = Batch::default();
+        b.words = Some(Vec::new());
+        for i in (0u32..5000).rev().chain(0..5000) {
+            let k = (i % 4096).to_be_bytes().to_vec();
+            let v = (i % 3 != 0).then(|| i.to_be_bytes().to_vec());
+            reference.changes.insert(k.clone(), v.clone());
+            b.word(k, v);
+        }
+        b.finish_words();
+        let bytes = reference.encode();
+        assert_eq!(b.encode(), bytes);
+        assert_eq!(Batch::decode(&bytes).unwrap().encode(), bytes);
+        assert!(Batch::decode(&bytes[..bytes.len() - 1]).is_err());
+        assert!(Batch::decode(&[Batch::TAG, 255, 255, 255, 255]).is_err());
+    }
 
     #[derive(Default)]
     struct Mem(RefCell<BTreeMap<Vec<u8>, Vec<u8>>>);

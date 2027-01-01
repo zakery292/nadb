@@ -18,7 +18,7 @@ use std::sync::Arc;
 use crate::ast::*;
 use crate::catalog::*;
 use crate::eval::Ctx;
-use crate::exec::{default_value, index_entry, pk_bytes, qualify, row_key, Batch, Outcome, Session};
+use crate::exec::{default_value, index_entries, pk_bytes, qualify, row_key, Batch, Outcome, Session};
 use crate::value::*;
 
 pub const ALTER_MAX_ROWS: usize = 1_000_000;
@@ -85,7 +85,7 @@ pub(crate) fn unmarked(sql: &str) -> std::borrow::Cow<'_, str> {
 /// Can this index serve the foreign key: its first columns are the key's,
 /// in order and whole?
 fn serves(ix: &Index, fk: &ForeignKey) -> bool {
-    ix.parts.len() >= fk.columns.len() && ix.parts.iter().zip(&fk.columns).all(|(p, c)| p.prefix.is_none() && p.column.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(c)))
+    ix.kind != IndexKind::Fulltext && ix.parts.len() >= fk.columns.len() && ix.parts.iter().zip(&fk.columns).all(|(p, c)| p.prefix.is_none() && p.column.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(c)))
 }
 
 fn find(v: &[(String, impl Sized)], n: &str) -> Option<usize> {
@@ -241,6 +241,8 @@ fn index_sql(name: Option<&str>, ix: &Index) -> String {
     let mut s = match (ix.kind, name) {
         (IndexKind::Primary, _) => "PRIMARY KEY".to_string(),
         (IndexKind::Unique, Some(n)) => format!("UNIQUE KEY {}", qi(n)),
+        (IndexKind::Fulltext, Some(n)) => format!("FULLTEXT KEY {}", qi(n)),
+        (IndexKind::Fulltext, None) => "FULLTEXT KEY".to_string(),
         (_, Some(n)) => format!("KEY {}", qi(n)),
         (_, None) => "KEY".to_string(),
     };
@@ -984,6 +986,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     charsets(&new_ct)?;
     crate::catalog::check_column_exprs(&new_ct)?;
     let new = Arc::new(TableDef::new(&new_ct, old.id, &name)?);
+    let sql = crate::fulltext::versioned(&new, sql);
     crate::checks::validate(&new, cat)?;
     let mut cat2 = cat.clone();
     Arc::make_mut(&mut cat2.tables).insert(name.clone(), new.clone());
@@ -1085,8 +1088,9 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     }
     // More rows than one entry should carry: copied a chunk at a time into a
     // new id, by `step`, and swapped in at the end (M3.7).
-    let (page, more) = rd.scan_page(&prefix(old.id, 0), &prefix(old.id, 1), chunk_rows() + 1, false);
-    let big = more || page.len() > chunk_rows() || page.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > CHUNK_BYTES;
+    let limit = copy_rows(&new);
+    let (page, more) = rd.scan_page(&prefix(old.id, 0), &prefix(old.id, 1), limit + 1, false);
+    let big = more || page.len() > limit || page.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > CHUNK_BYTES;
     drop(page);
     if big && chunked() {
         let id = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
@@ -1108,6 +1112,9 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         };
         let mut batch = Batch::default();
         batch.put(catalog_next_id_key(), (id + 1).to_le_bytes().to_vec());
+        if new.indexes.iter().any(|i| i.fulltext) {
+            batch.put(crate::fulltext::copy_key(old.id), vec![0, crate::fulltext::VERSION]);
+        }
         batch.put(catalog_altering_key(old.id), c.encode());
         return Ok((batch, Outcome { note: Some(COPYING.into()), ..Outcome::default() }));
     }
@@ -1162,7 +1169,7 @@ fn rows_stay(old: &TableDef, new: &TableDef, from: &[Option<usize>]) -> bool {
         None => from[i].is_none() && c.nullable && matches!(c.default, None | Some(Default::Value(Lit::Null))) && c.generated.is_none() && !c.auto_increment && c.name != HIDDEN_ROW,
     };
     let parts = |a: &[Part], b: &[Part]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.col == b.col && a.prefix == b.prefix && a.desc == b.desc);
-    let keys = old.indexes.len() == new.indexes.len() && old.indexes.iter().zip(&new.indexes).all(|(a, b)| a.id == b.id && a.unique == b.unique && parts(&a.parts, &b.parts));
+    let keys = old.indexes.len() == new.indexes.len() && old.indexes.iter().zip(&new.indexes).all(|(a, b)| a.id == b.id && a.unique == b.unique && a.fulltext == b.fulltext && parts(&a.parts, &b.parts));
     new.columns.len() >= had
         && new.columns.iter().enumerate().all(same)
         && parts(&old.pk, &new.pk)
@@ -1252,11 +1259,12 @@ fn put_row(new: &TableDef, vals: &[Value], batch: &mut Batch, seen: &mut HashSet
     }
     batch.put(rk, row_encode(vals));
     for ix in &new.indexes {
-        let (k, v, unique) = index_entry(new, ix, vals, &pk);
-        if unique && taken(&k, seen) {
-            return Err(crate::exec::duplicate(new, Some(ix), vals));
+        for (k, v, unique) in index_entries(new, ix, vals, &pk) {
+            if unique && taken(&k, seen) {
+                return Err(crate::exec::duplicate(new, Some(ix), vals));
+            }
+            batch.put(k, v);
         }
-        batch.put(k, v);
     }
     Ok(())
 }
@@ -1282,6 +1290,8 @@ fn put_row(new: &TableDef, vals: &[Value], batch: &mut Batch, seen: &mut HashSet
 /// Rows and bytes one step copies at most.
 pub const CHUNK_ROWS: usize = 5_000;
 pub const CHUNK_BYTES: usize = 1 << 20;
+/// The server checks this against codec::MAX_ENTRY at compile time.
+pub const MAX_COPY_ENTRY: usize = 63 << 20;
 
 /// Outcome.note of an ALTER whose copy goes on in steps: its client is
 /// answered by the step that ends it.
@@ -1294,6 +1304,10 @@ pub static CHUNKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 thread_local! {
     /// Tests: chunks of this many rows on this thread (0: as the server).
     pub(crate) static TEST_CHUNK_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn copy_rows(t: &TableDef) -> usize {
+    if t.indexes.iter().any(|i| i.fulltext) { chunk_rows().min(128) } else { chunk_rows() }
 }
 
 fn chunk_rows() -> usize {
@@ -1517,9 +1531,16 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
     }
     let p = catalog_altering_prefix();
     let (key, v) = rd.scan(&p, &prefix_end(&p), 1).pop()?;
+    let marker = key.last_chunk::<4>().map(|id| crate::fulltext::copy_key(u32::from_be_bytes(*id)));
+    let clear = |b: &mut Batch| {
+        if let Some(k) = marker.as_ref().filter(|k| rd.get(k).is_some()) {
+            b.del(k.clone());
+        }
+    };
     let fail = |table: String, new_id: u32, error: String| {
         let mut batch = Batch::default();
         batch.del(key.clone());
+        clear(&mut batch);
         crate::ddl::leave_rows(new_id, &mut batch);
         Step::Failed { batch, table, error }
     };
@@ -1527,13 +1548,18 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
         // A state this build cannot read: drop it (the old table is whole).
         let mut batch = Batch::default();
         batch.del(key.clone());
+        clear(&mut batch);
         return Some(Step::Failed { batch, table: String::new(), error: "ALTER TABLE stopped: its copy's state is unreadable".into() });
     };
     let Some(old) = cat.get(&c.name).filter(|t| t.id == c.old_id).cloned() else {
         return Some(fail(c.name.clone(), c.new_id, format!("ALTER TABLE stopped: table {} changed while it was copied", c.name)));
     };
     let new = match crate::parse_script(&c.sql).map_err(|e| e.to_string()).and_then(|mut v| match v.drain(..).next().map(|p| p.stmt) {
-        Some(Stmt::CreateTable(ct)) => TableDef::new(&ct, c.new_id, &c.name).map(Arc::new),
+        Some(Stmt::CreateTable(ct)) => {
+            let def = TableDef::new(&ct, c.new_id, &c.name)?;
+            crate::fulltext::unversioned(&def, &c.sql)?;
+            Ok(Arc::new(def))
+        }
         _ => Err("not a CREATE TABLE".into()),
     }) {
         Ok(t) => t,
@@ -1554,16 +1580,43 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
         match c.phase {
             Phase::Copy => {
                 let end = prefix(c.old_id, 1);
-                let (page, more) = rd.scan_page(&c.at, &end, chunk_rows(), false);
+                // A short text can generate many more entries than a row
+                // with ordinary keys. Bound both the work and the batch
+                // that the event loop will apply before its next turn.
+                let words = new.indexes.iter().any(|i| i.fulltext);
+                let fixed_rows = TEST_CHUNK_ROWS.with(|n| n.get() != 0);
+                let budget = std::time::Duration::from_millis(if words { 4 } else { 50 });
+                let (page, more) = rd.scan_page(&c.at, &end, copy_rows(&new), false);
                 let mut seen = HashSet::new();
                 let mut bytes = 0;
                 let mut stopped = None;
-                for (k, v) in &page {
+                // Size of the copy marker without its variable resume key.
+                let mut encoded = if words { 9 + key.len() + c.encode().len() - c.at.len() } else { 0 };
+                for (i, (k, v)) in page.iter().enumerate() {
+                    let rng = ctx.rng;
                     let vals = convert(&old, &new, &c.from, v, (c.rows as usize, c.by_copy), &mut ctx)?;
-                    put_row(&new, &vals, &mut batch, &mut seen, Some(rd))?;
+                    if words {
+                        // A wide PK repeats for every word. Keep the next row
+                        // separate until we know that it fits with the others.
+                        let mut row = Batch::default();
+                        put_row(&new, &vals, &mut row, &mut seen, Some(rd))?;
+                        encoded += row.encoded_len() - 5;
+                        if i > 0 && encoded + 5 + k.len() + 1 > MAX_COPY_ENTRY {
+                            ctx.rng = rng;
+                            stopped = Some([page[i - 1].0.as_slice(), &[0]].concat());
+                            break;
+                        }
+                        if batch.is_empty() {
+                            batch = row;
+                        } else {
+                            batch.changes.extend(row.changes);
+                        }
+                    } else {
+                        put_row(&new, &vals, &mut batch, &mut seen, Some(rd))?;
+                    }
                     c.rows += 1;
                     bytes += v.len();
-                    if bytes >= CHUNK_BYTES || began.elapsed() >= std::time::Duration::from_millis(50) {
+                    if !fixed_rows && ((words && batch.changes.len() >= 2048) || bytes >= CHUNK_BYTES || began.elapsed() >= budget) {
                         stopped = Some([k.as_slice(), &[0]].concat());
                         break;
                     }
@@ -1644,7 +1697,16 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
         }
         return Some(Step::Done { batch, table: c.name, rows: if c.by_copy { c.rows } else { 0 } });
     }
-    batch.put(key, c.encode());
+    batch.put(key.clone(), c.encode());
+    // One TEXT can repeat a wide primary key thousands of times. If the
+    // server refuses the internal step, it retries the same copy forever.
+    // End the ALTER through the normal failure path while the old table
+    // is still intact, so its caller gets 1197 and writers can resume.
+    if new.indexes.iter().any(|i| i.fulltext) && batch.encoded_len() > MAX_COPY_ENTRY {
+        return Some(fail(c.name, c.new_id, format!(
+            "Multi-statement transaction required more than {} MiB of storage for a FULLTEXT copy step", MAX_COPY_ENTRY >> 20
+        )));
+    }
     Some(Step::Chunk { batch, table: c.name.clone(), rows: c.rows })
 }
 
@@ -1661,6 +1723,9 @@ fn swap(c: &Copying, old: &TableDef, batch: &mut Batch, rd: &dyn Reader) -> Resu
         crate::rules::put(c.new_id, m.clone(), batch);
     }
     crate::ddl::leave_rows(old.id, batch);
+    if c.sql.starts_with("/*nadb-fulltext-") {
+        batch.del(crate::fulltext::copy_key(old.id));
+    }
     batch.del(catalog_altering_key(old.id));
     Ok(())
 }

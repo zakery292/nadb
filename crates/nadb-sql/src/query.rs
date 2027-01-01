@@ -34,6 +34,7 @@ use crate::value::*;
 pub(crate) mod window;
 #[path = "explain.rs"]
 pub mod explain;
+mod search;
 pub mod light;
 pub mod stream;
 pub mod console;
@@ -346,7 +347,7 @@ fn scope_slot(scope: IndexHintScope) -> usize {
 }
 
 fn all_indexes(def: &TableDef) -> HashSet<Option<usize>> {
-    std::iter::once(None).chain(def.seen().map(|(i, _)| Some(i))).collect()
+    std::iter::once(None).chain(def.indexes.iter().enumerate().filter(|(_, ix)| !ix.invisible).map(|(i, _)| Some(i))).collect()
 }
 
 fn unrestricted(_def: &TableDef) -> [HintRule; 3] {
@@ -616,7 +617,7 @@ fn shared_columns(list: &mut [Source]) -> Result<(), String> {
 /// Does an index of the table go by this name, or by one that begins so?
 fn hinted(t: &TableRef, def: &TableDef) -> Result<[HintRule; 3], String> {
     if t.hints.is_empty() { return Ok(unrestricted(def)); }
-    let names: Vec<(Option<usize>, &str)> = def.seen().map(|(i, ix)| (Some(i), ix.name.as_str()))
+    let names: Vec<(Option<usize>, &str)> = def.indexes.iter().enumerate().filter(|(_, ix)| !ix.invisible).map(|(i, ix)| (Some(i), ix.name.as_str()))
         .chain((!def.pk.is_empty() && !def.hidden_key()).then_some((None, "PRIMARY"))).collect();
     let resolved: Vec<Vec<Option<usize>>> = t.hints.iter().map(|hint| hint.names.iter().map(|h| {
         let found = names.iter().find(|(_, n)| n.eq_ignore_ascii_case(h)).copied().or_else(|| {
@@ -1387,7 +1388,7 @@ pub fn literal_text(v: &Value) -> String {
     }
 }
 
-pub const SERVER_VERSION: &str = "8.0.36-nadb";
+pub const SERVER_VERSION: &str = "9.7.4-nadb";
 
 /// Server variables drivers read (`SELECT @@x`, SHOW VARIABLES).
 pub fn system_variable(name: &str) -> Option<Value> {
@@ -4531,6 +4532,13 @@ fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sou
     };
     for c in conds {
         match c {
+            // Only an ordering constraint. A deleted_at IS NULL slot
+            // between org and created_at is constant for every hit.
+            Expr::Is { e, what: Lit::Null, not: false } if si == 0 && ctx.more.search.is_some() => {
+                if let Some(col) = colof(e).filter(|&c| sources[si].def.columns[c].nullable) {
+                    by_col.entry(col).or_default().push(Cond::Eq(vec![Value::Null]));
+                }
+            }
             Expr::Binary(op, a, b) if matches!(op.as_str(), "=" | "<" | "<=" | ">" | ">=") => {
                 let (col, other, flip) = match (colof(a), colof(b)) {
                     (Some(c), _) if known(b) => (c, b, false),
@@ -4654,6 +4662,11 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
             if p.prefix.is_some() {
                 break;
             }
+            if v.is_null() {
+                key_encode(&mut pre, v, kind, None, p.desc);
+                fixed.push(p.col);
+                continue;
+            }
             match text_key(kind) {
                 TextKey::Never => break,
                 TextKey::No | TextKey::Exact => {
@@ -4745,10 +4758,15 @@ fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &
 
 fn plan_for_cost(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
     let by_col = conditions(si, conds, sources, bound, ctx);
-    if src.hints[0].hinted {
+    let usual = if src.hints[0].hinted {
         plan_from_allowed(&src.def, &by_col, |i| src.hints[0].allows(i))
     } else {
         plan_from_allowed_cost(&src.def, &by_col, rd)
+    };
+    if si == 0 && ctx.more.search.is_some() {
+        search::choose(src, conds, sources, rd, ctx, usual)
+    } else {
+        usual
     }
 }
 
@@ -4783,6 +4801,7 @@ fn finds_few(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
 /// Does the plan read so much of an index that the table is read sooner?
 fn too_wide(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
     let Some(ix) = p.index.map(|i| &t.indexes[i]) else { return false };
+    if ix.fulltext { return false; } // costed against ordinary plans in search::choose
     let all = |id| {
         let start = prefix(t.id, id);
         rd.about(&start, &prefix_end(&start))
@@ -5094,6 +5113,7 @@ struct Test {
 }
 
 enum TestOp {
+    Match(Arc<crate::fulltext::Search>),
     /// Which of less, equal, greater pass.
     Cmp([bool; 3], Value),
     Between(Value, Value, bool),
@@ -5119,6 +5139,7 @@ impl Test {
             e => fixed(e, &sources[si].def.columns[c].kind, sources, ctx),
         };
         let (col, op) = match c {
+            Expr::Func(n, a) if n == crate::fulltext::MATCH => (col(a.first()?)?, TestOp::Match(ctx.more.search.clone()?)),
             Expr::Binary(op, a, b) => {
                 let mut pass = match op.as_str() {
                     "=" => [false, true, false],
@@ -5194,6 +5215,10 @@ impl Test {
             Ok(crate::eval::compare_in(whole.as_ref().unwrap(), to, self.mode))
         };
         Ok(match &self.op {
+            TestOp::Match(q) => match cell {
+                Raw::Text(t) => q.matches(std::str::from_utf8(t).map_err(|_| "corrupt row")?),
+                _ => return Err("corrupt full-text column".into()),
+            },
             TestOp::Null(want) => !want,
             TestOp::Cmp(pass, v) => match cmp(v)? {
                 Some(o) => pass[(o as i8 + 1) as usize],
@@ -5492,6 +5517,9 @@ fn scan_bound(t: &TableDef, plan: Option<&Plan>, found: Option<&anyof::Found>, o
         (Some(p), Some((back, want))) => scan_ordered(t, p, back, want, pick, rd, f),
         _ => anyof::read(t, plan, found, pick, rd, f),
     };
+    if plan.and_then(|p| p.index).is_some_and(|i| t.indexes[i].fulltext) {
+        return read(plan, f);
+    }
     let Some(late) = late.filter(|_| found.is_none() && plan.is_none_or(|p| p.ranges.len() == 1 && !p.score.2)) else { return read(plan, f) };
     let index = plan.and_then(|p| p.index);
     let (mut lo, mut hi) = plan.map_or_else(|| (prefix(t.id, 0), prefix(t.id, 1)), |p| p.ranges[0].clone());
@@ -5669,6 +5697,9 @@ fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f:
         Some(p) => (p.index, merge_ranges(&p.ranges)),
         None => (None, vec![(prefix(t.id, 0), prefix(t.id, 1))]),
     };
+    if let Some(i) = index.filter(|&i| t.indexes[i].fulltext) {
+        return search::read(t, i, &ranges, pick, rd, f);
+    }
     let mut ahead = 0;
     let by = RowsBy::new(t, pick.need.as_deref(), rd);
     let pages = if index.is_none() { by.rd() } else { rd };
@@ -8711,12 +8742,13 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
     if let Some(f) = &sel.filter {
         conjuncts(f, &mut filter);
     }
+    let matching = search::bind(&sources, &filter, ctx)?;
     // Stop early when nothing needs every row.
     let want = sel.limit.map(|l| l.saturating_add(sel.offset));
     let early = !grouped && sel.order_by.is_empty() && !sel.distinct;
 
     let charge = std::sync::Arc::new(Charge::default());
-    let sink = sink.filter(|_| !grouped && !subquery && sources.len() == 1
+    let sink = sink.filter(|_| !matching && !grouped && !subquery && sources.len() == 1
         && cols.iter().all(|c| c.kind.is_some() || c.whole.is_some()));
     if sel.limit == Some(0) && plain && sink.is_none() {
         // Nothing to read, and nothing for a transaction to depend on.
@@ -8790,6 +8822,9 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
     }
     if let (false, false, [src], Some(w), true) = (grouped, sel.distinct, &sources[..], want, sel.order_by.is_empty()) {
         ordered = anyof::along(src, &filter, &sources, w, rd, ctx).filter(|_| plan_worth(src, 0, &filter, &sources, &vec![None], rd, ctx).is_none()).map(|p| (p, false, w));
+    }
+    if matching && ordered.is_some() && search::prefer_sort(&sources, &filter, rd, ctx, want.unwrap_or(u64::MAX)) {
+        ordered = None;
     }
     if let Some(sink) = sink.filter(|_| sel.order_by.is_empty() || ordered.is_some()) {
         return stream::walk(sink, sel, cat, rd, ctx, &sources, cols, &exprs, &filter, ordered);
@@ -9903,6 +9938,7 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     let set: Vec<usize> = targets.iter().map(|(c, _)| *c).collect();
     // (A row a CHECK refuses under IGNORE is not counted, as MySQL.)
     let mut unseen = 0;
+    w.batch.collect_words(&t, cat, u.ignore);
     for (n, (old_pk, old)) in rows.into_iter().enumerate() {
         let n = n - unseen;
         let mut vals = old.clone();
@@ -10050,6 +10086,7 @@ impl Rewrites<'_> {
     }
 
     fn finish(mut self) -> (Batch, Outcome) {
+        self.batch.finish_words();
         for (id, max) in self.ai {
             let key = catalog_autoinc_key(id);
             let cur = (Layered { base: self.rd, batch: &self.batch }).get(&key).map(|v| u64::from_le_bytes(v[..8].try_into().unwrap())).unwrap_or(0);
@@ -10492,7 +10529,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
     let new_rk = row_key(t, &new_pk);
     let old_rk = row_key(t, old_pk);
     // Old entries out, then check the new keys, then write.
-    remove_row(t, &old_rk, rd, batch)?;
+    crate::exec::remove_before_update(t, &old_rk, rd, batch, &vals, &new_pk)?;
     let l = Layered { base: rd, batch };
     if new_pk != old_pk && l.get(&new_rk).is_some() {
         return Err(crate::exec::duplicate(t, None, &vals));
@@ -10501,6 +10538,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
         .indexes
         .iter()
         .enumerate()
+        .filter(|(_, ix)| !ix.fulltext)
         .map(|(i, ix)| {
             let (k, v, u) = index_entry(t, ix, &vals, &new_pk);
             (k, v, u, i)
@@ -10572,9 +10610,11 @@ fn delete_inner(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     let mut batch = Batch::default();
     let mut out = Outcome::default();
     let fires = if cat.triggers.is_empty() { None } else { crate::fire::Fires::of(&t, &[Event::Delete], cat, s)? };
+    batch.collect_words(&t, cat, d.ignore);
     for (pk, vals) in rows {
         out.affected += delete_row(cat, &t, fires.as_ref(), &pk, &vals, rd, &mut batch, ctx, s, d.ignore)?;
     }
+    batch.finish_words();
     Ok((batch, out))
 }
 
@@ -10713,7 +10753,7 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
             let t = table_of(tr)?;
             let mut rows = Vec::new();
             let short = tr.name.clone();
-            let mut push = |name: &str, unique: bool, parts: &[Part], comment: Option<&str>, seen: bool| {
+            let mut push = |name: &str, unique: bool, parts: &[Part], comment: Option<&str>, seen: bool, fulltext: bool| {
                 for (i, p) in parts.iter().enumerate() {
                     let c = &t.columns[p.col];
                     let fx = t.key_expr(p.col);
@@ -10723,12 +10763,12 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
                         text(name),
                         Value::Int(i as i64 + 1),
                         if fx.is_some() { Value::Null } else { text(c.name.clone()) },
-                        text(if p.desc { "D" } else { "A" }),
+                        if fulltext { Value::Null } else { text(if p.desc { "D" } else { "A" }) },
                         Value::Null, // (Not counted: 0 would say that it is empty.)
                         p.prefix.map(|x| Value::Int(x as i64)).unwrap_or(Value::Null),
                         Value::Null,
                         text(if c.nullable { "YES" } else { "" }),
-                        text("BTREE"),
+                        text(if fulltext { "FULLTEXT" } else { "BTREE" }),
                         text(""),
                         text(comment.unwrap_or("")),
                         text(if seen { "YES" } else { "NO" }),
@@ -10738,10 +10778,10 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
             };
             // (A hidden row id is no key to show.)
             if !t.hidden_key() {
-                push("PRIMARY", true, &t.pk, None, true);
+                push("PRIMARY", true, &t.pk, None, true, false);
             }
             for ix in &t.indexes {
-                push(&ix.name, ix.unique, &ix.parts, ix.comment.as_deref(), !ix.invisible);
+                push(&ix.name, ix.unique, &ix.parts, ix.comment.as_deref(), !ix.invisible, ix.fulltext);
             }
             // As MySQL: the primary key, the unique ones (those that hold no
             // NULL first), the others.
@@ -13087,6 +13127,13 @@ mod tests {
         run(&db, "INSERT INTO users (email, name, age) VALUES ('a@x', 'Ann', 30), ('b@x', 'Bob', 25), ('c@x', 'Cy', NULL), ('d@x', 'Di', 30)").unwrap();
         run(&db, "INSERT INTO posts (user_id, title, score) VALUES (1, 'p1', 1.50), (1, 'p2', 2.25), (2, 'p3', 4.00), (9, 'orphan', 0.10)").unwrap();
         db
+    }
+
+    #[test]
+    fn sql_reports_the_greeting_version() {
+        let db = setup();
+        assert_eq!(q(&db, "SELECT VERSION(), @@version, @@global.version"), vec![vec![SERVER_VERSION; 3]]);
+        assert_eq!(q(&db, "SELECT VERSION FROM information_schema.tables WHERE table_schema='app' AND table_name='users'"), vec![vec!["10"]]);
     }
 
     #[test]

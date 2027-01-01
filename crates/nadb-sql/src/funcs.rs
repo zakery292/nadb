@@ -36,6 +36,7 @@ pub struct Extra {
     /// Which statement this is (`next_serial`), for what `eval` remembers;
     /// 0: none, nothing is remembered.
     pub serial: u64,
+    pub(crate) search: Option<Arc<crate::fulltext::Search>>,
     kept: Arc<Mutex<Kept>>,
 }
 

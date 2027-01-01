@@ -17,6 +17,11 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 ## Open: the cluster
 
 - A bulk `DELETE` in a transaction can hold the main loop long enough for an election. Deleting 100,000 indexed rows took a loop turn of up to one second on two CPUs before the next statement ran. Applying the changes at COMMIT took a turn of 162 ms.
+- **A write that makes several 100,000 FULLTEXT entries at once can hold the main loop up to about a second and set off an election** (three of the five
+  below, two CPUs shared by three nodes, election 300 ms). Nothing is lost. Tables without a FULLTEXT index are not affected. The entries of one
+  write are applied in one go; they are to be applied in pieces. Until then write long texts a few at a time. The longest that other writes waited,
+  before the encoding went to a thread and now: 20 long texts inserted 459, 148 ms; 60 inserted 3,002, 517 ms; 60 changed 2,870, 1,283 ms; 20,000
+  short messages inserted 803, 292 ms; 25,000 deleted 401, 467 ms (that DELETE itself takes 1.9 s instead of 1.15).
 - **When two of three nodes fail at once and one of them has lost its files, the cluster waits and gives no answer,**
   also after all three run again. A write may have been confirmed by just those two, and no node can know. Nothing is
   thrown away: keep the directory of every node, and start each one with its own files if they are still there. Since 0.1.1 `nadb status` says
@@ -67,6 +72,9 @@ Jepsen's tests are run by us; this is not a review by the Jepsen company. The re
 [run](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml).
 
 ## Open: SQL and restore
+
+- `/*!80000 a /*!80000 b */ */`, one executable comment within another, runs. MySQL refuses it (1064).
+- MySQL 9.7.4 rejects nested executable comments (1064) when mysqldump wraps a trigger containing `/*!90704 … */` in `/*!50003 … */`. For MySQL, dump with `--skip-triggers` and run the triggers’ SHOW CREATE statements separately after loading the rows.
 
 ### Not a fault but a limitation: statements that nobody writes
 
@@ -133,15 +141,13 @@ know of no program that sends one, other databases differ more, and to match MyS
 ## Limits
 
 - **Sequelize 6's MySQL integration suite has five remaining difference kinds** ([paired results](sequelize-v6-integration.md)).
-  FULLTEXT indexes do not have MySQL's FULLTEXT behavior or metadata yet; that feature comes as a whole ([roadmap](ROADMAP.md#next)). A MyISAM
+  FULLTEXT supports one TEXT column and a [subset of Boolean searches](19-fulltext.md). A MyISAM
   table accepts a descending index that MySQL 9.7.4 refuses; this is an accepted engine difference. Spatial column types
   come only when somebody asks for them, so their setup also blocks tests that follow. Stored procedures are not supported yet. SERIALIZABLE
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
 - **A database exists by its tables.** `CREATE DATABASE` is taken and makes nothing, so `SHOW DATABASES` does not list a database without tables, and
   `USE` or `DROP DATABASE` of one that is not there is no error. For 0.1.5 ([roadmap](ROADMAP.md#next)).
-- **The server names itself `8.0.36-nadb`,** though its answers are measured by MySQL 9.7.4. A program that goes by the version may use another way of
-  asking than it would there. For 0.1.5.
 - **Many clients on few CPUs with a slow disk.** 0.1.3 had three faults that made statements wait for each other, found with 400 users on 2 CPUs,
   where most requests failed in the end. They are [repaired in 0.1.4](#fixed-in-014). What is left: subqueries, `UNION`, views and some others still wait
   for one of 16 places when that many long reads run.
@@ -233,6 +239,11 @@ know of no program that sends one, other databases differ more, and to match MyS
   node ends as soon as it should lead, and writes stop until a node of 0.1.5 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
 ## Fixed since 0.1.4, not released yet
+
+- **ALTER ADD FULLTEXT could silently make a BTREE.** Rebuild those explicitly using `DROP INDEX f, ADD FULLTEXT f(body)` in one ALTER after upgrading all data nodes ([doc 19](19-fulltext.md)).
+- **Clients saw an older MySQL version.** The greeting and SQL now report `9.7.4-nadb`. On input, executable comments for
+  newer versions are skipped. Existing definitions retain their meaning, and are shown
+  and dumped without such a guard ([doc 10](10-mysql-protocol.md)).
 
 - A string function such as `REPLACE` could run a node out of memory by expanding a small input. Results over `max_allowed_packet` (64 MiB) now give NULL and warning 1301.
 

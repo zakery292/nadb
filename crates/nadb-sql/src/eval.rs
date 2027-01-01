@@ -1828,6 +1828,10 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
 }
 
 fn function(name: &str, mut a: Vec<Value>, ctx: &mut Ctx, binary: bool) -> Result<Value, String> {
+    if name == crate::fulltext::MATCH {
+        let q = ctx.more.search.as_ref().ok_or(crate::fulltext::UNSUPPORTED)?;
+        return Ok(Value::Int(matches!(a.first(), Some(Value::Text(t)) if q.matches(t)) as i64));
+    }
     // (LEFT(s, '2x'): 2, as MySQL reads an integer from a text.)
     for (_, v) in a.iter_mut().enumerate().filter(|(i, v)| matches!(v, Value::Text(_)) && crate::funcs::is_count(name, *i)) {
         if let Some(t) = crate::warn::not_a_number(v, true) {

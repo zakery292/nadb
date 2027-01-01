@@ -27,6 +27,7 @@ pub mod describe;
 pub mod ddl;
 pub mod fsum;
 pub mod fullname;
+pub mod fulltext;
 pub mod funcs;
 pub mod hashfn;
 mod inflate;

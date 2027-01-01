@@ -20,15 +20,19 @@ pub(crate) fn sent(after: &str) -> Option<(String, usize)> {
     Some((String::from_utf8(word).ok()?, SENT.len() + hex.len() + 2))
 }
 
+/// What `read` says of a `/*!80000 ...` without its end: a mistake (1064), not
+/// something that is missing here.
+pub const UNCLOSED: &str = "You have an error in your SQL syntax: a comment /*! has no end";
+
 /// `sql` under `mode`; or what of it is not supported.
 pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String> {
     let has = |n: &str| mode.is_some_and(|m| m.split(',').any(|w| w == n));
     let (quotes, pipes, real) = (has("ANSI_QUOTES"), has("PIPES_AS_CONCAT"), has("REAL_AS_FLOAT"));
-    if !(quotes || pipes || real) {
+    if !(quotes || pipes || real || sql.contains("/*!")) {
         return Ok(sql.into());
     }
     // (What is written for || cannot be the user's.)
-    if sql.contains("|\u{1}") && crate::lexer::tokenize(sql).is_ok_and(|t| t.iter().any(|t| sql[t.start..t.end] == *"|\u{1}")) {
+    if (quotes || pipes || real) && sql.contains("|\u{1}") && crate::lexer::tokenize(sql).is_ok_and(|t| t.iter().any(|t| sql[t.start..t.end] == *"|\u{1}")) {
         return Err("a character 1 after | is no operator".into());
     }
     let b = sql.as_bytes();
@@ -43,6 +47,7 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
     let (mut out, mut i, mut joined) = (Vec::with_capacity(b.len()), 0, false);
     let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'@' | b'.') || c >= 0x80;
     let mut words: Vec<String> = Vec::new(); // the first two
+    let mut open = false; // an executable comment
     while i < b.len() {
         let from = i;
         match b[i] {
@@ -84,18 +89,44 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
                 i += b[i..].iter().position(|c| *c == b'\n').unwrap_or(b.len() - i);
                 out.extend(&b[from..i]);
             }
-            b'/' if b.get(i + 1) == Some(&b'*') && b.get(i + 2) != Some(&b'!') => {
-                i += 2 + b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len() - i - 2, |n| n + 2);
-                out.extend(&b[from..i]);
-            }
-            // (Its number is no word of the statement.)
-            b'/' if b[i..].starts_with(b"/*!") => {
-                i += 3 + b[i + 3..].iter().take_while(|c| c.is_ascii_digit()).count();
-                out.extend(&b[from..i]);
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                // Decide once on input, before parsing or storing a definition.
+                // Older catalogs ran every versioned comment. Reinterpreting
+                // one on reload could change the columns of an existing table.
+                if let Some(n) = crate::lexer::executable(&b[i..]) {
+                    open = true;
+                    i += n;
+                    out.extend(&b[from..i]);
+                    // Keep a number belonging to the SQL apart from the guard.
+                    if b.get(i).is_some_and(u8::is_ascii_digit) {
+                        out.push(b' ');
+                    }
+                } else {
+                    let n = crate::lexer::skipped(&b[i..]);
+                    i += n.unwrap_or(b.len() - i);
+                    let at = out.len();
+                    out.extend(&b[from..i]);
+                    // The trigger lexer checks the guard itself. Keep the
+                    // original bytes for SHOW CREATE and the next catalog load.
+                    if !trigger && b.get(from + 2) == Some(&b'!') {
+                        out[at + 2] = b' ';
+                        // (An ordinary comment would end at the first of those in it.)
+                        let end = out.len() - if n.is_some() { 2 } else { 0 };
+                        for k in at + 3..end {
+                            if out[k..end].starts_with(b"*/") {
+                                out[k + 1] = b' ';
+                            }
+                        }
+                    }
+                }
             }
             b'|' if pipes && b.get(i + 1) == Some(&b'|') => {
                 out.extend(JOINS);
                 (i, joined) = (i + 2, true);
+            }
+            b'*' if open && b.get(i + 1) == Some(&b'/') => {
+                out.extend(b"*/");
+                (i, open) = (i + 2, false);
             }
             c if word(c) => {
                 while i < b.len() && word(b[i]) {
@@ -118,6 +149,10 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
             }
         }
     }
+    // (The `*/` of a dump's trigger can stand behind its last `;`: split.rs.)
+    if open && !trigger {
+        return Err(UNCLOSED.into());
+    }
     let first = words.first().map_or("", |w| w.as_str());
     if joined && !trigger && matches!(first, "CREATE" | "ALTER") {
         return Err(format!("|| for CONCAT() in {} is not supported yet: write CONCAT()", first));
@@ -133,6 +168,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mysql_version_comments() {
+        let sql = "SELECT 1 /*!80000 +2 */ /*!90000 +4 */ /*!90704 +8 */ /*!90705 +16 */ /*!100000 +32 */ /*!090704 +64 */";
+        let t = read(sql, None).unwrap();
+        let nums = crate::lexer::tokenize(&t).unwrap().into_iter().filter_map(|t| match t.tok {
+            crate::lexer::Tok::Num(n) => Some(n),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(nums, ["1", "2", "4", "8", "64"]);
+        let keep = "SELECT '/*!90705 foo */', `/*!99999 bar */` /* normal */";
+        assert_eq!(read(keep, None).unwrap(), keep);
+        let stored = "CREATE TABLE t(a INT /*!99999 NO DEFAULT */)";
+        assert_eq!(read(stored, None).unwrap(), stored);
+        assert_eq!(read("SELECT /*!1234 + */ 1", None).unwrap(), "SELECT /*! 1234 + */ 1");
+        for sql in ["/*!90705 SET x=1 */", "/*!90705 CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1 */"] {
+            assert!(crate::parse_script(&read(sql, None).unwrap()).unwrap().is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
     fn statements_are_read_as_their_mode_says() {
         let ansi = Some("REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ANSI");
         let r = |sql: &str| read(sql, ansi).map(|s| s.replace('\x01', "+"));
@@ -145,6 +199,8 @@ mod tests {
             assert_eq!(r(sql).as_deref(), Ok(want), "{}", sql);
         }
         // (Only of a trigger is it kept as it was written, however its CREATE stands there.)
+        assert!(r("/*!90705 CREATE */ SELECT 'a' || 'b'").is_ok());
+        assert!(r("/*!90705 SHOW CREATE */ SELECT 1").is_ok());
         assert!(r("/*!50003 CREATE*/ /*!50003 TRIGGER p BEFORE INSERT ON m FOR EACH ROW SET NEW.v = NEW.v || 'q' */").is_ok());
         for sql in ["CREATE VIEW v AS SELECT 'a' || 'b'", "/*!50001 CREATE ALGORITHM=UNDEFINED */ /*!50001 VIEW v AS SELECT 'a' || 'b' */", "/*!50003 SHOW CREATE TABLE t */", "SHOW CREATE TABLE t", "SELECT \"a"] {
             assert!(r(sql).is_err(), "{}", sql);

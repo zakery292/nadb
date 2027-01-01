@@ -21,9 +21,10 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::Instant;
 
 use crate::apart::{Pace, Share, Work};
 use crate::still::Still;
@@ -47,12 +48,130 @@ pub(crate) fn name(id: u64) -> String {
 pub type Shorten = fn(&[u8], &[u8], &mut dyn FnMut(usize)) -> Option<Vec<u8>>;
 static SHORTEN: OnceLock<Shorten> = OnceLock::new();
 
-/// The disk is nearly full: none are made.
-pub static HOLD: AtomicBool = AtomicBool::new(false);
-
 /// To be said once, before a store is opened. Without it there are no companions.
 pub fn shorten_with(f: Shorten) {
     let _ = SHORTEN.set(f);
+}
+
+// ---------- room on the disk ----------
+//
+// A companion is never needed, so it must never be what fills the disk: none
+// is made unless two margins stay free above what `keep` says (there writes
+// are refused), and with less than one margin all are deleted, before a
+// write is refused. Between the two nothing changes: making them again stops
+// a margin before they would be deleted, so it does not swing.
+
+/// Free and total bytes where a directory is; None: not known.
+type Room = fn(&Path) -> Option<(u64, u64)>;
+static ROOM: OnceLock<Room> = OnceLock::new();
+/// So many bytes are to stay free in any case.
+static KEEP: AtomicU64 = AtomicU64::new(0);
+const MARGIN: u64 = 1 << 30;
+
+/// To be said once. Without it there is always room.
+pub fn room_by(f: Room) {
+    let _ = ROOM.set(f);
+}
+
+pub fn keep(bytes: u64) {
+    KEEP.store(bytes, Ordering::Relaxed);
+}
+
+/// A fiftieth of the disk, at least 1 GiB, at most 16.
+fn margin(total: u64) -> u64 {
+    (total / 50).clamp(MARGIN, 16 << 30)
+}
+
+fn room(dir: &Path) -> io::Result<()> {
+    let Some((free, total)) = ROOM.get().and_then(|f| f(dir)) else { return Ok(()) };
+    let least = KEEP.load(Ordering::Relaxed).saturating_add(2 * margin(total));
+    if free < least {
+        return Err(io::Error::new(io::ErrorKind::StorageFull, format!("{} MiB are free, and they are made only while {} stay free", free >> 20, least >> 20)));
+    }
+    Ok(())
+}
+
+/// The companions in use, for `make_room`.
+static ALL: Mutex<Vec<(PathBuf, Weak<Slot>)>> = Mutex::new(Vec::new());
+
+fn all() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Weak<Slot>)>> {
+    ALL.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// To be called each second or so, before anything is refused for want of
+/// room: with little room where `dir` is, every companion below it goes. Who
+/// reads one goes on, and its bytes are free when that read ends. How many
+/// went, and their bytes.
+pub fn make_room(dir: &Path) -> (usize, u64) {
+    let Some((free, total)) = ROOM.get().and_then(|f| f(dir)) else { return (0, 0) };
+    if free >= KEEP.load(Ordering::Relaxed).saturating_add(margin(total)) {
+        return (0, 0);
+    }
+    let mut gone = (0, 0);
+    let mine: Vec<_> = all().iter().filter(|(p, _)| p.starts_with(dir)).cloned().collect();
+    for (path, slot) in mine {
+        let Some(slot) = slot.upgrade() else { continue };
+        let Some(s) = slot.take() else { continue };
+        // (Before the last handle is closed, or a new one could have its name.)
+        let _ = disk::remove_file(&path);
+        gone = (gone.0 + 1, gone.1 + s.rows.size);
+    }
+    gone
+}
+
+/// For want of room one could not be made: not again before this, in seconds
+/// of `START`; 0: no such thing.
+static LATER: AtomicU64 = AtomicU64::new(0);
+const WAIT: u64 = if cfg!(test) { 0 } else { 10 };
+/// It was said in the log, and holds until one is made.
+static SAID: AtomicBool = AtomicBool::new(false);
+
+fn seconds() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+fn is_full(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)
+}
+
+/// What the log is told, the first time.
+fn later(e: &io::Error) -> Option<String> {
+    LATER.store(seconds() + WAIT, Ordering::Relaxed);
+    (!SAID.swap(true, Ordering::Relaxed)).then(|| format!("{STEP}: no room for them on the disk, reads go on as before and it is tried again: {e}"))
+}
+
+// ---------- what a table knows of its companion ----------
+
+/// None: not looked at yet. Some(None): not worth it.
+#[derive(Default)]
+pub(crate) struct Slot(RwLock<Option<Option<Arc<Slim>>>>);
+
+impl Slot {
+    pub fn get(&self) -> Option<Arc<Slim>> {
+        self.0.read().unwrap_or_else(|p| p.into_inner()).clone().flatten()
+    }
+    /// Is there nothing to do about it?
+    pub fn known(&self) -> bool {
+        self.0.read().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|s| s.as_ref().is_none_or(|s| !s.spoiled.load(Ordering::Relaxed)))
+    }
+    /// `path`: where it lies.
+    pub fn set(self: &Arc<Slot>, s: Option<Arc<Slim>>, path: PathBuf) {
+        let some = s.is_some();
+        *self.0.write().unwrap_or_else(|p| p.into_inner()) = Some(s);
+        if some {
+            let mut all = all();
+            if all.len() == all.capacity() {
+                all.retain(|(_, s)| s.strong_count() > 0);
+            }
+            all.push((path, Arc::downgrade(self)));
+        }
+    }
+    /// It is as if nobody had looked yet.
+    fn take(&self) -> Option<Arc<Slim>> {
+        let mut s = self.0.write().unwrap_or_else(|p| p.into_inner());
+        if matches!(*s, Some(Some(_))) { s.take().flatten() } else { None }
+    }
 }
 
 /// By table (the first four bytes of the key): how often each column was left out.
@@ -63,8 +182,6 @@ pub(crate) struct Slim {
     cuts: Cuts,
     /// A block of it could not be read.
     pub spoiled: AtomicBool,
-    /// Then its file was made again since.
-    pub renewed: AtomicBool,
 }
 
 impl Slim {
@@ -133,7 +250,7 @@ pub(crate) fn beside(dir: &Still, id: u64, foot: &[u8; FOOTER as usize]) -> Opti
         return Some(None);
     }
     let rows = table::open_named(dir, &name(id), id, Some(from)).ok()?;
-    Some(Some(Arc::new(Slim { rows: Arc::new(rows), cuts, spoiled: AtomicBool::new(false), renewed: AtomicBool::new(false) })))
+    Some(Some(Arc::new(Slim { rows: Arc::new(rows), cuts, spoiled: AtomicBool::new(false) })))
 }
 
 /// Block `i` of the companion `t` as it was written, from the file itself.
@@ -181,31 +298,35 @@ pub(crate) struct Beside {
     short: Shorten,
     out: Option<TableWriter>,
     cuts: Cuts,
+    /// Why there is none, if it was not for its size.
+    failed: Option<io::Error>,
+    /// From so many bytes of it, and of the table, on the disk is looked at again.
+    look: (u64, u64),
 }
 
 /// After so much of a table it is told whether its companion stays small.
 const ENOUGH: u64 = 256 << 10;
 
 impl Beside {
-    fn new(dir: &Path, id: u64) -> Option<Beside> {
-        let short = *SHORTEN.get()?;
-        Some(Beside { short, out: TableWriter::named(dir, id, name(id)).ok(), cuts: Cuts::new() })
+    fn new(dir: &Path, id: u64, short: Shorten) -> Beside {
+        let (out, failed) = match room(dir).and_then(|()| TableWriter::named(dir, id, name(id))) {
+            Ok(w) => (Some(w), None),
+            Err(e) => (None, Some(e)),
+        };
+        Beside { short, out, cuts: Cuts::new(), failed, look: (1 << 20, 8 << 20) }
     }
 
     /// For a table that is being written.
     pub fn of_new(dir: &Path, id: u64) -> Option<Beside> {
-        if HOLD.load(Ordering::Relaxed) {
-            return None;
-        }
         #[cfg(test)]
         if tests::NOT_AT_ONCE.get() {
             return None;
         }
-        Beside::new(dir, id)
+        Some(Beside::new(dir, id, *SHORTEN.get()?))
     }
 
     /// `far`: how long the table is up to here.
-    pub fn add(&mut self, r: &Rec, far: u64) {
+    pub fn add(&mut self, dir: &Path, r: &Rec, far: u64) {
         let Some(out) = &mut self.out else { return };
         let mut cut = |c: usize| {
             let cols = self.cuts.entry(r.key.first_chunk::<4>().map_or(0, |k| u32::from_be_bytes(*k))).or_default();
@@ -215,12 +336,18 @@ impl Beside {
             cols[c] += 1;
         };
         let short = r.val.as_deref().and_then(|v| (self.short)(&r.key, v, &mut cut));
-        let done = match short {
+        let mut done = match short {
             Some(s) => out.add(&Rec { key: r.key.clone(), ver: r.ver, val: Some(s) }),
             None => out.add(r),
         };
-        if done.is_err() || far > ENOUGH && out.bytes() > far / PART {
+        let bytes = out.bytes();
+        if bytes >= self.look.0 || far >= self.look.1 {
+            self.look = (bytes + (1 << 20), far + (8 << 20));
+            done = done.and_then(|()| room(dir));
+        }
+        if done.is_err() || far > ENOUGH && bytes > far / PART {
             self.give_up();
+            self.failed = done.err();
         }
     }
 
@@ -232,19 +359,44 @@ impl Beside {
 
     /// The table `t` is whole. None: there is none that is worth it.
     fn seal(mut self, dir: &Path, t: &Table) -> io::Result<Option<Arc<Slim>>> {
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
         if self.cuts.is_empty() || self.out.as_ref().is_some_and(|o| o.bytes() > t.size / PART) {
             self.give_up();
         }
         let Some(out) = self.out.take() else { return Ok(None) };
-        out.seal(&tail(&self.cuts, t.id, t.foot()))?;
-        beside(&dir.into(), t.id, t.foot().try_into().unwrap()).flatten().map(Some).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "it does not read as it was written"))
+        let made = room(dir).and_then(|()| out.seal(&tail(&self.cuts, t.id, t.foot()))).and_then(|_| {
+            beside(&dir.into(), t.id, t.foot().try_into().unwrap()).flatten().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "it does not read as it was written"))
+        });
+        // (What there is of it takes room.)
+        made.map(Some).inspect_err(|_| clear(dir, t.id))
     }
 
     /// (Without one the thread looks at the whole table again: a part of it
-    /// may be worth it.)
+    /// may be worth it, or there is room then.)
     pub fn finish(self, dir: &Path, t: &Table) {
-        if let Ok(Some(s)) = self.seal(dir, t) {
-            t.set_slim(Some(s));
+        match self.seal(dir, t) {
+            Ok(Some(s)) => made(dir, t, Some(s)),
+            Err(e) if is_full(&e) => later(&e).into_iter().for_each(|said| eprintln!("nadb-store: {said}")),
+            _ => {}
+        }
+    }
+}
+
+fn made(dir: &Path, t: &Table, s: Option<Arc<Slim>>) {
+    if s.is_some() {
+        SAID.store(false, Ordering::Relaxed);
+    }
+    t.set_slim(s, dir);
+}
+
+/// Nothing of it is left, whole or not.
+fn clear(dir: &Path, id: u64) {
+    for f in [format!("{}.tmp", name(id)), name(id)] {
+        let f = dir.join(f);
+        if f.exists() {
+            let _ = disk::remove_file(&f);
         }
     }
 }
@@ -252,9 +404,9 @@ impl Beside {
 /// Make the companion of one table, or note that it is not worth it. False:
 /// the table is not in use any more, or `stop`.
 fn one(dir: &Path, t: &Arc<Table>, short: Shorten, pace: Pace, stop: &AtomicBool, done: &mut dyn FnMut(u64)) -> io::Result<bool> {
-    let mut made = None;
+    let mut slim = None;
     if !plain(t, short)? {
-        let mut out = Beside { short, out: Some(TableWriter::named(dir, t.id, name(t.id))?), cuts: Cuts::new() };
+        let mut out = Beside::new(dir, t.id, short);
         let (mut buf, mut data, mut i) = (Vec::new(), Vec::new(), 0);
         while i < t.blocks() && out.out.is_some() {
             if t.is_gone() || stop.load(Ordering::Acquire) {
@@ -267,23 +419,24 @@ fn one(dir: &Path, t: &Arc<Table>, short: Shorten, pace: Pace, stop: &AtomicBool
             for b in i..i + got {
                 table::unpack(&buf[at..at + t.on_disk(b)], &mut data)?;
                 at += t.on_disk(b);
-                table::each_record(&data, &mut |r| out.add(&r, t.size))?;
+                table::each_record(&data, &mut |r| out.add(dir, &r, t.size))?;
             }
             i += got;
             done(at as u64);
             share.rest(pace, stop);
         }
-        made = out.seal(dir, t)?;
+        slim = out.seal(dir, t)?;
     }
-    if made.is_none() {
-        table::write_whole(dir, &name(t.id), &tail(&Cuts::new(), t.id, t.foot()))?;
+    if slim.is_none() {
+        let note = tail(&Cuts::new(), t.id, t.foot());
+        room(dir).and_then(|()| table::write_whole(dir, &name(t.id), &note)).inspect_err(|_| clear(dir, t.id))?;
     }
     // The table may have been removed meanwhile, before this had its name.
     if !table_path(dir, t.id).exists() {
         let _ = disk::remove_file(&dir.join(name(t.id)));
         return Ok(false);
     }
-    t.set_slim(made);
+    made(dir, t, slim);
     Ok(true)
 }
 
@@ -292,16 +445,27 @@ const STEP: &str = "rows without long values";
 /// Make those of `tables`, one after the other. `first` is done on the new
 /// thread before all else. `told`: `steps` and `say` hear how far it is
 /// (for the files from before; those of one that just runs are few), else
-/// only `failed` of what went wrong. That is left until the next start.
+/// only `failed` of what went wrong. That is left until the next start; but
+/// for want of room all ends, with a word to `failed`, and the next call
+/// some seconds later goes on (and tells how far it is, too).
 pub fn start(dir: &Path, tables: Vec<Weak<Table>>, pace: Pace, first: fn(), told: bool, say: impl FnMut(&crate::steps::Step) + Send + 'static, failed: fn(String)) -> io::Result<Work> {
-    let Some(short) = SHORTEN.get().copied().filter(|_| !tables.is_empty()) else { return Ok(Work::default()) };
+    static AGAIN: AtomicBool = AtomicBool::new(false);
+    AGAIN.fetch_or(told, Ordering::Relaxed);
+    let Some(short) = SHORTEN.get().copied().filter(|_| !tables.is_empty() && seconds() >= LATER.load(Ordering::Relaxed)) else { return Ok(Work::default()) };
+    let told = AGAIN.swap(false, Ordering::Relaxed);
     let dir = dir.to_path_buf();
     Work::on_a_thread("slim-files", move |stop| {
         first();
         let mut work = |t: &Arc<Table>, done: &mut dyn FnMut(u64)| {
-            one(&dir, t, short, pace, stop, done).map_err(|e| {
-                t.set_slim(None);
-                (false, format!("{}: no short rows beside it, reads of it go on as before: {e}", table::table_name(t.id)))
+            one(&dir, t, short, pace, stop, done).or_else(|e| {
+                if is_full(&e) {
+                    later(&e).into_iter().for_each(failed);
+                    AGAIN.fetch_or(told, Ordering::Relaxed);
+                    stop.store(true, Ordering::Release); // (the rest as well)
+                    return Ok(false);
+                }
+                t.set_slim(None, &dir);
+                Err((false, format!("{}: no short rows beside it, reads of it go on as before: {e}", table::table_name(t.id))))
             })
         };
         if told {

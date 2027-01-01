@@ -42,6 +42,7 @@ pub struct Parser<'a> {
     toks: Vec<Token>,
     p: usize,
     /// A window function was read (its windows are named at the end).
+    fulltext: usize,
     windows: bool,
     /// Brackets, subqueries and prefix operators open around this point.
     depth: usize,
@@ -200,7 +201,7 @@ impl<'a> Parser<'a> {
 
     /// Of a text whose tokens are at hand (the last is `Tok::End`).
     fn of(src: &'a str, toks: Vec<Token>) -> Self {
-        Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, db: None, three: false, told_db: false, own: false, ctes: Vec::new(), asked: 0, begin: 0, calc: false, said_id: false, params: &[], variables: &[], titles: Vec::new(), into: None }
+        Parser { src, toks, p: 0, fulltext: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, db: None, three: false, told_db: false, own: false, ctes: Vec::new(), asked: 0, begin: 0, calc: false, said_id: false, params: &[], variables: &[], titles: Vec::new(), into: None }
     }
 
     /// Its statements are read for a session whose database is `db` ("": none).
@@ -1611,6 +1612,15 @@ impl<'a> Parser<'a> {
         if !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
             return self.err("expected ';' after the statement");
         }
+        // A score must never escape as a Boolean, even inside another
+        // expression. EXPLAIN has already parsed its inner statement.
+        if self.fulltext != 0 {
+            if self.fulltext != 1 || !matches!(&stmt, Stmt::Select(s) if s.union.is_empty()
+                && s.lock.is_none() && s.filter.as_ref().is_some_and(crate::fulltext::predicate)) {
+                return self.err(crate::fulltext::UNSUPPORTED);
+            }
+            self.fulltext = 0;
+        }
         self.settle(&mut stmt)?;
         Ok(Some(Parsed { stmt, start, end }))
     }
@@ -1788,7 +1798,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("AS")?;
         let from = self.toks[self.p].start;
         let select = Box::new(self.select_paren()?);
-        let text = self.src[from..self.toks[self.p - 1].end].to_string();
+        let text = crate::lexer::whole(&self.src[from..self.toks[self.p - 1].end]);
         let mut check = CheckOption::None;
         if self.eat_kw("WITH") {
             check = if self.eat_kw("LOCAL") {
@@ -2271,7 +2281,7 @@ impl<'a> Parser<'a> {
                 if self.eat_sym("(") {
                     let from = self.toks[self.p].start;
                     part.expr = Some(self.expr()?);
-                    part.src = Some(self.src[from..self.toks[self.p - 1].end].to_string());
+                    part.src = Some(crate::lexer::whole(&self.src[from..self.toks[self.p - 1].end]));
                     self.expect_sym(")")?;
                 } else {
                     part.column = Some(self.ident()?);
@@ -2350,7 +2360,7 @@ impl<'a> Parser<'a> {
         self.expect_sym("(")?;
         let from = self.pos();
         let expr = self.expr()?;
-        let src = self.src[from..self.toks[self.p - 1].end].to_string();
+        let src = crate::lexer::whole(&self.src[from..self.toks[self.p - 1].end]);
         self.expect_sym(")")?;
         let enforced = if self.is_kw("NOT") && self.is_kw_at(1, "ENFORCED") {
             self.bump();
@@ -3294,6 +3304,23 @@ impl<'a> Parser<'a> {
                     self.bump();
                     let name = w.to_ascii_lowercase();
                     let mut args = Vec::new();
+                    if name == "match" {
+                        // Take only a primary expression. IN belongs to the mode.
+                        let col = self.nested(Self::primary)?;
+                        if !matches!(col, Expr::Col(..)) || !self.eat_sym(")") || !self.eat_kw("AGAINST") {
+                            return self.err(crate::fulltext::UNSUPPORTED);
+                        }
+                        self.expect_sym("(")?;
+                        let query = self.nested(Self::primary)?;
+                        // The port reads PREPARE with a number in every slot.
+                        // Execution accepts only text and NULL (search::bind).
+                        if !matches!(query, Expr::Lit(_))
+                            || !self.eat_kw("IN") || !self.eat_kw("BOOLEAN") || !self.eat_kw("MODE") || !self.eat_sym(")") {
+                            return self.err(crate::fulltext::UNSUPPORTED);
+                        }
+                        self.fulltext += 1;
+                        return Ok(Expr::Func(crate::fulltext::MATCH.into(), vec![col, query]));
+                    }
                     // TRIM([BOTH | LEADING | TRAILING] [remove] FROM s) -> trim(side, remove, s).
                     if name == "trim" {
                         let side = ["BOTH", "LEADING", "TRAILING"].into_iter().find(|k| self.eat_kw(k));

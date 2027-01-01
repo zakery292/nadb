@@ -244,6 +244,7 @@ pub const MAX_PEER_FRAME: usize = 64 << 20;
 /// alone and a data follower stayed one entry behind for good (review of
 /// b00aae3: INSERT ... SELECT of 8 x 8 MiB). It is refused instead.
 pub const MAX_ENTRY: usize = MAX_PEER_FRAME - (1 << 20);
+const _: () = assert!(nadb_sql::alter::MAX_COPY_ENTRY == MAX_ENTRY);
 
 pub fn read_frame(r: &mut impl Read) -> io::Result<Vec<u8>> {
     read_frame_max(r, MAX_PEER_FRAME)

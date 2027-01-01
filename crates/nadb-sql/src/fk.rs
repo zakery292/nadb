@@ -165,12 +165,12 @@ pub(crate) fn still_referred(before: &Catalog, after: &Catalog, (old, new): (&Ta
     let had = incoming(before, old);
     for l in incoming(after, new) {
         let Some(was) = had.iter().find(|w| w.child.id == l.child.id && w.name.eq_ignore_ascii_case(&l.name)) else { continue };
-        if leads(&new.pk, &l.ref_cols) || new.indexes.iter().any(|x| leads(&x.parts, &l.ref_cols)) {
+        if leads(&new.pk, &l.ref_cols) || new.indexes.iter().any(|x| !x.fulltext && leads(&x.parts, &l.ref_cols)) {
             continue;
         }
         // (Dropped, or left to a new column of the old one's name.)
         let gone = |n: &str| !new.indexes.iter().any(|x| x.name.eq_ignore_ascii_case(n));
-        let led: Vec<&str> = old.indexes.iter().filter(|x| leads(&x.parts, &was.ref_cols)).map(|x| x.name.as_str()).collect();
+        let led: Vec<&str> = old.indexes.iter().filter(|x| !x.fulltext && leads(&x.parts, &was.ref_cols)).map(|x| x.name.as_str()).collect();
         let of = if leads(&old.pk, &was.ref_cols) { Some("PRIMARY") } else { led.iter().find(|n| gone(n)).or(led.first()).copied() };
         if let Some(n) = of {
             return Err(format!("Cannot drop index '{}': needed in a foreign key constraint", n));
@@ -261,7 +261,7 @@ pub fn referenced_key(t: &TableDef, cols: &[String]) -> String {
     if same(&t.pk) {
         return "PRIMARY".into();
     }
-    t.indexes.iter().find(|ix| ix.unique && same(&ix.parts)).or_else(|| t.indexes.iter().find(|ix| ix.parts.len() >= idx.len() && ix.parts.iter().zip(&idx).all(|(p, c)| Some(p.col) == *c))).map(|ix| ix.name.clone()).unwrap_or_else(|| "PRIMARY".into())
+    t.indexes.iter().find(|ix| ix.unique && same(&ix.parts)).or_else(|| t.indexes.iter().find(|ix| !ix.fulltext && ix.parts.len() >= idx.len() && ix.parts.iter().zip(&idx).all(|(p, c)| Some(p.col) == *c))).map(|ix| ix.name.clone()).unwrap_or_else(|| "PRIMARY".into())
 }
 
 /// Rows of `t` whose columns `cols` equal `vals` (via an index whose
@@ -293,7 +293,7 @@ pub(crate) fn rows_with(t: &TableDef, cols: &[usize], vals: &[Value], rule: &[&K
         return Ok(out);
     }
     let matches = |row: &[Value]| cols.iter().zip(vals).zip(rule).all(|((c, v), k)| !row[*c].is_null() && equal_under(k, &row[*c], v));
-    let ix = if narrow { t.indexes.iter().find(|ix| ix.parts.len() >= cols.len() && ix.parts.iter().zip(cols).all(|(p, c)| p.col == *c && p.prefix.is_none())) } else { None };
+    let ix = if narrow { t.indexes.iter().find(|ix| !ix.fulltext && ix.parts.len() >= cols.len() && ix.parts.iter().zip(cols).all(|(p, c)| p.col == *c && p.prefix.is_none())) } else { None };
     let (start, end, by_index) = match ix {
         Some(ix) => {
             let mut k = prefix(t.id, ix.id);
@@ -365,7 +365,7 @@ fn own_first(l: &Link) -> bool {
     let t = &l.parent;
     let leads = |parts: &[crate::catalog::Part], cols: &[usize]| parts.len() >= cols.len() && parts.iter().zip(cols).all(|(p, c)| p.col == *c && p.prefix.is_none());
     let place = |cols: &[usize]| {
-        let rest = t.indexes.iter().enumerate().filter(|(_, x)| leads(&x.parts, cols)).map(|(i, x)| (if !x.unique { 3 } else { 1 + x.parts.iter().any(|p| t.columns[p.col].nullable) as usize }, i));
+        let rest = t.indexes.iter().enumerate().filter(|(_, x)| !x.fulltext && leads(&x.parts, cols)).map(|(i, x)| (if !x.unique { 3 } else { 1 + x.parts.iter().any(|p| t.columns[p.col].nullable) as usize }, i));
         leads(&t.pk, cols).then_some((0, 0)).into_iter().chain(rest).min()
     };
     place(&l.ref_cols) < place(&l.cols)

@@ -116,8 +116,8 @@ pub struct Table {
     pub size: u64,
     pub first_key: Vec<u8>,
     pub last_key: Vec<u8>,
-    /// See `slim.rs`; empty: not looked at yet; None: not worth it.
-    slim: std::sync::OnceLock<Option<Arc<crate::slim::Slim>>>,
+    /// See `slim.rs`.
+    slim: Arc<crate::slim::Slot>,
     /// Of a companion: the table it belongs to.
     pub(crate) whole: std::sync::OnceLock<std::sync::Weak<Table>>,
 }
@@ -382,7 +382,7 @@ impl Both {
     fn add(&mut self, r: &Rec) -> io::Result<()> {
         self.t.add(r)?;
         if let Some(b) = &mut self.beside {
-            b.add(r, self.t.bytes());
+            b.add(&self.t.dir, r, self.t.bytes());
         }
         Ok(())
     }
@@ -427,7 +427,7 @@ pub fn write_tables(dir: &Path, ids: &AtomicU64, recs: impl Iterator<Item = Rec>
 pub fn open_table(dir: &Still, id: u64) -> io::Result<Table> {
     let t = open_named(dir, &table_name(id), id, None)?;
     if let Some(s) = crate::slim::beside(dir, id, &t.foot) {
-        t.set_slim(s);
+        t.set_slim(s, dir.path());
     }
     Ok(t)
 }
@@ -1062,28 +1062,25 @@ impl Table {
     #[cold]
     fn mended(&self, i: usize, e: &io::Error) -> Vec<u8> {
         let Some(b) = crate::slim::again(self, i) else { broken(self.id, i, e) };
-        if let Some(s) = self.whole.get().and_then(|w| w.upgrade()).and_then(|w| w.slim().cloned()) {
-            if !s.spoiled.swap(true, AtOrd::Relaxed) {
-                eprintln!("nadb-store: {} block {i}: {e}; read from {} instead, and not used any more until the next start", crate::slim::name(self.id), table_name(self.id));
+        if let Some(s) = self.whole.get().and_then(|w| w.upgrade()).and_then(|w| w.slim()) {
+            if std::ptr::eq(&*s.rows, self) && !s.spoiled.swap(true, AtOrd::Relaxed) {
+                eprintln!("nadb-store: {} block {i}: {e}; read from {} instead, and not used any more until it is made again", crate::slim::name(self.id), table_name(self.id));
             }
         }
         b
     }
 
-    pub(crate) fn slim(&self) -> Option<&Arc<crate::slim::Slim>> {
-        self.slim.get()?.as_ref()
+    pub(crate) fn slim(&self) -> Option<Arc<crate::slim::Slim>> {
+        self.slim.get()
     }
 
     /// Is there nothing to do about its companion?
     pub(crate) fn slim_known(&self) -> bool {
-        self.slim.get().is_some_and(|s| s.as_ref().is_none_or(|s| !s.spoiled.load(AtOrd::Relaxed) || s.renewed.load(AtOrd::Relaxed)))
+        self.slim.known()
     }
 
-    /// (One that turned out to be damaged stays, with a new file for the next start.)
-    pub(crate) fn set_slim(&self, s: Option<Arc<crate::slim::Slim>>) {
-        if self.slim.set(s).is_err() {
-            self.slim().inspect(|s| s.renewed.store(true, AtOrd::Relaxed));
-        }
+    pub(crate) fn set_slim(&self, s: Option<Arc<crate::slim::Slim>>, dir: &Path) {
+        self.slim.set(s, dir.join(crate::slim::name(self.id)));
     }
 
     /// The first record of block `i`.

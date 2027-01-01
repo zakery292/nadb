@@ -157,7 +157,7 @@ impl View {
             let n: usize = n.parse().map_err(|_| bad("cut short"))?;
             stars.push((0..n).map(|_| Ok((next()?, next()?))).collect::<Result<Vec<_>, String>>()?);
         }
-        View::new(name, &definer, *invoker == 1, *named == 1, &text, &shape, stars, check, algorithm).map_err(|e| bad(&e))
+        View::new(name, &definer, *invoker == 1, *named == 1, &crate::lexer::unguarded(&text), &shape, stars, check, algorithm).map_err(|e| bad(&e))
     }
 
     fn short(&self) -> &str {
@@ -911,7 +911,7 @@ pub fn load(rd: &dyn Reader) -> Result<BTreeMap<String, Arc<View>>, String> {
         let page = rd.scan(&from, &end, 1000);
         for (k, v) in &page {
             let name = String::from_utf8_lossy(&k[start.len()..]).into_owned();
-            if !crate::triggers::is_one(&name) {
+            if !crate::triggers::is_one(&name) && !crate::fulltext::copy_marker(&name, v) {
                 out.insert(name.clone(), Arc::new(View::decode(&name, v)?));
             }
         }

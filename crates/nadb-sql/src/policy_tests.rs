@@ -1014,7 +1014,7 @@ fn what_is_said_of_hidden_rows() {
     };
     assert_eq!((check(&s), check(&d.s)), ("OK".into(), "OK".into()));
     let entry = Reader::scan(&d, &a, &b, 9).into_iter().last().unwrap().0;
-    d.apply(&crate::exec::Batch { changes: [(entry, None)].into() });
+    d.apply(&crate::exec::Batch { changes: [(entry, None)].into(), ..crate::exec::Batch::default() });
     assert_eq!((&check(&s)[..], &check(&d.s)[..]), ("Corrupt", "index 'kv' lacks the entries of 1 rows; Corrupt"));
 }
 

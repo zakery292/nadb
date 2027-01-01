@@ -57,7 +57,8 @@ pub struct Rule {
 
 impl Rule {
     pub fn new(text: &str) -> Rule {
-        Rule { text: text.into(), expr: read(text).ok() }
+        let text = crate::lexer::unguarded(text);
+        Rule { expr: read(&text).ok(), text: text.into_owned() }
     }
 }
 
@@ -664,7 +665,7 @@ fn whole_ranges(t: &TableDef, pred: &Pred) -> Vec<(Vec<u8>, Vec<u8>)> {
         },
         _ => return Vec::new(),
     };
-    let parts = std::iter::once((0, t.pk.first())).chain(t.indexes.iter().map(|ix| (ix.id, ix.parts.first())));
+    let parts = std::iter::once((0, t.pk.first())).chain(t.indexes.iter().filter(|ix| !ix.fulltext).map(|ix| (ix.id, ix.parts.first())));
     parts
         .filter_map(|(ix, p)| p.filter(|p| p.col == col && p.prefix.is_none()).map(|p| (ix, p.desc)))
         .map(|(ix, desc)| {

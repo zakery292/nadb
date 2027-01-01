@@ -1723,17 +1723,17 @@ pub fn serve(opts: ServeOpts) -> ! {
                         if !sql_may_start(&node, &store, &overlay, sql_inflight.len(), &Stmt::Commit, false) {
                             break;
                         }
-                        let (res, _, seen) = r.back.as_ref().unwrap();
+                        let (res, _, seen, _) = r.back.as_ref().unwrap();
                         let none = Batch::default();
                         let own = res.as_ref().map_or(&none, |d| &d.0);
-                        let ids = r.commit.is_none() && own.changes.keys().any(|k| is_counter(k) && ai_reserved.get(k) != r.reserved.get(k));
+                        let ids = r.commit.is_none() && own.changes.keys().take_while(|k| k.starts_with(&[0; 6])).any(|k| is_counter(k) && ai_reserved.get(k) != r.reserved.get(k));
                         // (COMMIT asks of the rights itself: conflict_but_reads.)
                         let rights = r.commit.is_none() && r.opts.unchecked(shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).0);
                         let again = ids || rights || recent.changed(r.at, seen, own);
                         let mut r = searching.remove(i);
                         if again && r.commit.is_some() {
                             // (Without its record of reads it cannot commit.)
-                            if let (Some(t), Some((_, log, _))) = (r.commit.and_then(|id| txs.get_mut(&id)), r.back.take()) {
+                            if let (Some(t), Some((_, log, _, _))) = (r.commit.and_then(|id| txs.get_mut(&id)), r.back.take()) {
                                 t.log = log;
                             }
                         }
@@ -1979,7 +1979,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 what = "starting a COMMIT";
                 write_seq += 1;
                 r.away = Some(write_seq);
-                let failed = |why: &str| Some((Err(why.to_string()), TxLog::default(), Default::default()));
+                let failed = |why: &str| Some((Err(why.to_string()), TxLog::default(), Default::default(), None));
                 match (store.view(store.applied()), txs.get_mut(&id)) {
                     (Ok(view), Some(t)) => {
                         r.at = view.at;
@@ -1990,7 +1990,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let vr = ViewReader::new(view);
                             let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| log.changed(&vr))).unwrap_or(Some("the check of what this transaction read failed; it was rolled back, try it again"));
                             let seen = ReadRanges { rows: log.ranges(), ..Default::default() };
-                            let _ = back.send(Ev::Wrote { seq, done: (found.map_or(Ok(Default::default()), |why| Err(why.to_string())), log, seen) });
+                            let _ = back.send(Ev::Wrote { seq, done: (found.map_or(Ok(Default::default()), |why| Err(why.to_string())), log, seen, None) });
                         });
                         if let Err(e) = started {
                             no_thread("commit", &e);
@@ -2071,6 +2071,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let _stop = nadb_store::cpu::stop_by(stop);
                             let _tally = nadb_store::cpu::tally_by(tally);
                             let log = std::cell::RefCell::new(TxLog::default());
+                            let mut encoded = None;
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let none = Batch::default();
                                 let at = view.at;
@@ -2082,7 +2083,14 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 }
                                 let vr = Watched { base: &vr, seen: Default::default() };
                                 let rd = TxReader { base: &vr, batch: own, reserved: &reserved, log: note.then_some(&log) };
-                                let res = carry_out(&stmt, &text, &cat, &rd, &mut ctx, &session, at);
+                                let mut res = carry_out(&stmt, &text, &cat, &rd, &mut ctx, &session, at);
+                                // Autocommit DML has its final changes here. A
+                                // transaction still has to combine them at COMMIT.
+                                if !note && matches!(stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)) {
+                                    if let Ok((b, _, _)) = &mut res {
+                                        encoded = encode_large(b, &cat);
+                                    }
+                                }
                                 if res.is_err() {
                                     ctx.more.pass_on(&told);
                                 }
@@ -2092,11 +2100,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let (res, seen) = res.unwrap_or_else(|p| (Err(panic_detail(p)), Default::default()));
                             // (The loop adds to the transaction's writes: not a copy.)
                             drop(in_tx);
-                            let _ = back.send(Ev::Wrote { seq, done: (res, log.into_inner(), seen) });
+                            let _ = back.send(Ev::Wrote { seq, done: (res, log.into_inner(), seen, encoded) });
                         });
                         if let Err(e) = started {
                             no_thread("write", &e);
-                            r.back = Some((Err("the server cannot start another thread now; try again".into()), TxLog::default(), Default::default()));
+                            r.back = Some((Err("the server cannot start another thread now; try again".into()), TxLog::default(), Default::default(), None));
                         }
                         if searches_beside(&r.stmt, &r.opts, catalog.as_ref(), &r.db) {
                             overlay.since(r.at).for_each(|(i, keys)| recent.note(i, keys));
@@ -2127,10 +2135,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // Nor may it wait for the disk here: with all others the
                 // heartbeats would wait too, and the messages of the peers.
                 let here = r.back.is_none() && !r.opts.on_disk && matches!(r.stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_));
-                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_the_loop(here, r.opts.tally.clone(), || nadb_store::cpu::within(most, usize::MAX, || {
+                let mut encoded = None;
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_the_loop(here, r.batch.changes.len(), r.opts.tally.clone(), || nadb_store::cpu::within(most, usize::MAX, || {
                 let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &*t.batch).unwrap_or(&empty_batch);
                 let rd = TxReader { base: &rd, batch: tb, reserved: &ai_reserved, log: note.then_some(&tx_log) };
-                if let Some((res, log, s)) = r.back.take() {
+                if let Some((res, log, s, bytes)) = r.back.take() {
+                    encoded = bytes;
                     tx_log.replace(log);
                     seen = s;
                     (r.batch, r.out, r.rows) = res?;
@@ -2217,7 +2227,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }
                 let step: Result<bool, String> = match done {
                     Ok(x) => x,
-                    Err(p) if p.downcast_ref::<&str>() == Some(&nadb_store::cpu::TOO_LONG) => {
+                    Err(p) if p.is::<nadb_sql::fulltext::ManyWords>() || p.downcast_ref::<&str>() == Some(&nadb_store::cpu::TOO_LONG) => {
                         sql_queue.push_front((r.db, r.text, r.stmt, None, r.reply, SqlOpts { long: true, ..r.opts }));
                         continue;
                     }
@@ -2383,6 +2393,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Ok(true) if r.batch.is_empty() => {
                         answer(&r.reply, r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), &mut deferred, &mut proving);
                     }
+                    Ok(true) if nadb_sql::fulltext::makes(&r.stmt, &r.batch) && !node.lacking(nadb_core::FEATURE_FULLTEXT).is_empty() => {
+                        let l: Vec<String> = node.lacking(nadb_core::FEATURE_FULLTEXT).iter().map(|n| n.to_string()).collect();
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"FULLTEXT creation or restore is not supported until every data node is up and supports it. Waiting for node {}\"}}", l.join(", ")), &mut deferred, &mut proving);
+                    }
                     // No trigger is made (or put back by a restore) before every
                     // node that may lead runs them (docs/14-triggers.md section 5).
                     Ok(true) if matches!(r.stmt, Stmt::CreateTrigger(_) | Stmt::Load(_)) && nadb_sql::triggers::makes(&r.batch) && !node.lacking(nadb_core::FEATURE_TRIGGERS).is_empty() => {
@@ -2390,9 +2404,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"no trigger can be made now: every data node must be up and run a version with triggers, and node {} has not shown that\"}}", l.join(", ")), &mut deferred, &mut proving);
                     }
                     Ok(true) => {
-                        nadb_sql::acl::mark(&mut r.batch, &cat.acl);
-                        let protected = crate::factor::protect(&mut r.batch, cat);
-                        let payload = r.batch.encode();
+                        // (Encoded on its thread: it touches no accounts, `encode_large`.)
+                        let mut protected = false;
+                        let payload = encoded.unwrap_or_else(|| {
+                            nadb_sql::acl::mark(&mut r.batch, &cat.acl);
+                            protected = crate::factor::protect(&mut r.batch, cat);
+                            r.batch.encode()
+                        });
                         if payload.len() > crate::codec::MAX_ENTRY {
                             answer(&r.reply, entry_too_large(payload.len()), &mut deferred, &mut proving);
                         } else {
@@ -2453,14 +2471,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         if last_tx_sweep.elapsed() >= Duration::from_secs(1) {
             last_tx_sweep = Instant::now();
-            let low = crate::room::here().is_some_and(|(_, _, low)| low);
-            nadb_store::slim::HOLD.store(low, Ordering::Relaxed);
-            if low {
-                if !slim_files.ended() {
-                    slim_files.stop();
-                    slim_first = true;
-                }
-            } else if install.is_none() && old_files.ended() && slim_files.ended() {
+            if install.is_none() && old_files.ended() && slim_files.ended() {
                 slim_files = crate::steps::slim_files(&store, opts.dir.join("store"), std::mem::take(&mut slim_first));
             }
             // A transaction idle for 10 minutes is rolled back (its client is gone).
@@ -2760,6 +2771,9 @@ fn prepare_on_threads(ins: &nadb_sql::ast::Insert, shared: &SharedCatalog, s: &S
         let g = shared.lock().unwrap_or_else(|p| p.into_inner());
         (g.0, g.1.clone()?)
     };
+    if bulk_words(ins, &cat, s) {
+        return None;
+    }
     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
     let now = Ctx::new(wall, 1).now;
     // Errors are left to the loop's serial path, which words them the same.
@@ -3729,7 +3743,7 @@ impl Asker {
             if self.known.as_ref().map(|n| n.0) != key {
                 self.known = key.map(|k| Known::new(k, &self.stops));
             }
-            let Some(text) = body(n) else { return Asked::Broken };
+            let Some(mut text) = body(n) else { return Asked::Broken };
             // (Its locks ended with the term they were given in, also if
             // this node leads again.)
             if self.lost() {
@@ -3737,7 +3751,13 @@ impl Asker {
             }
             let stmt = match given {
                 Some(st) => Ok(Some(st)),
-                None => nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string()),
+                // Native SQL may come directly to this port, without the MySQL session.
+                None => (|| {
+                    if let std::borrow::Cow::Owned(sql) = nadb_sql::ansi::read(&text, None)? {
+                        text = sql;
+                    }
+                    nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string())
+                })(),
             };
             if let Ok(Some(st)) = &stmt {
                 tx.maker(st);
@@ -4438,9 +4458,9 @@ fn searches_beside(st: &Stmt, opts: &SqlOpts, cat: Option<&Catalog>, db: &str) -
 }
 
 /// `work` of a statement on the loop: with `here` it does not wait for the disk.
-fn on_the_loop<T>(here: bool, tally: Option<std::sync::Arc<nadb_store::cpu::Tally>>, work: impl FnOnce() -> T) -> T {
+fn on_the_loop<T>(here: bool, keys: usize, tally: Option<std::sync::Arc<nadb_store::cpu::Tally>>, work: impl FnOnce() -> T) -> T {
     let _tally = nadb_store::cpu::tally_by(tally);
-    if here { nadb_store::cpu::no_wait(work) } else { work() }
+    if here { nadb_store::cpu::no_wait(|| nadb_sql::fulltext::trial(keys, work)) } else { work() }
 }
 
 /// Where in the queue a statement goes that must wait for the disk: behind
@@ -4575,10 +4595,30 @@ fn looked(or: bool, f: impl FnOnce() -> bool) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(or)
 }
 
+fn encode_large(b: &mut Batch, cat: &Catalog) -> Option<Vec<u8>> {
+    if b.changes.len() < 2048 && b.encoded_len() < 512 * 1024 {
+        return None;
+    }
+    nadb_sql::acl::mark(b, &cat.acl);
+    // The loop still adds to a change of accounts (`factor::protect`), by
+    // the accounts as they are then.
+    if b.touches_accounts() {
+        return None;
+    }
+    Some(b.encode())
+}
+
+// Prepared rows would still put every posting into the batch on the
+// loop. Let one write worker do the whole INSERT, including the checks.
+fn bulk_words(i: &nadb_sql::ast::Insert, cat: &Catalog, session: &Session) -> bool {
+    i.rows.len() >= 256 && cat.get(&exec::qualify(session, &i.table)).is_some_and(|t| t.indexes.iter().any(|ix| ix.fulltext))
+}
+
 /// Does a write look for its rows on a thread (it may take long)?
 fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> bool {
     let looks = match st {
         Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_) | Stmt::CreateView(_) => true,
+        Stmt::Insert(i) if bulk_words(i, cat, session) => return true,
         Stmt::Insert(i) => i.select.is_some() || i.subqueries,
         Stmt::CreateTable(c) => c.select.is_some(),
         // (Before the first row that is left it passes all that were deleted
@@ -4586,7 +4626,7 @@ fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> b
         Stmt::AlterStep | Stmt::Sweep => true,
         _ => false,
     };
-    if opts.on_disk && matches!(st, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) {
+    if (opts.on_disk || opts.long) && matches!(st, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) {
         return true;
     }
     if nadb_sql::triggers::sets_off(st, cat, session) && (opts.long || matches!(st, Stmt::Insert(i) if i.rows.len() > FIRED_ROWS)) {
@@ -4687,10 +4727,11 @@ fn tables_json(c: &Catalog) -> String {
     format!("{{\"ok\":true,\"tables\":[{}]}}", rows.join(","))
 }
 
-/// A write statement being executed in slices on the Peacekeeper.
-/// What an UPDATE or DELETE does, and what it read.
-type Written = (Result<(Batch, exec::Outcome, Option<String>), String>, TxLog, ReadRanges);
+/// Worker result, reads for revalidation, and optional pre-encoded DML.
+/// A conflict discards all four together and starts the statement afresh.
+type Written = (Result<(Batch, exec::Outcome, Option<String>), String>, TxLog, ReadRanges, Option<Vec<u8>>);
 
+/// A write statement being executed in slices on the Peacekeeper.
 struct Running {
     db: String,
     text: String,
@@ -4728,7 +4769,7 @@ impl Running {
     /// tables cannot be read now it fails: never on what they hide.
     fn own_catalog(&mut self, temps: &mut Temps, shared: &SharedCatalog, rd: &dyn Reader) -> Option<std::sync::Arc<Catalog>> {
         own_catalog(temps, shared, rd, &self.opts, &self.db).unwrap_or_else(|e| {
-            self.back.get_or_insert_with(|| (Err(e), TxLog::default(), Default::default()));
+            self.back.get_or_insert_with(|| (Err(e), TxLog::default(), Default::default(), None));
             None
         })
     }
@@ -6279,6 +6320,43 @@ mod count_tests {
         assert!(o.session("d").untold && !SqlOpts::default().session("d").untold);
         o.who.get_or_insert_default().connection_id = 7;
         assert!(!o.session("d").untold);
+    }
+
+    #[test]
+    fn one_text_can_outgrow_a_turn() {
+        struct Empty;
+        impl Reader for Empty {
+            fn get(&self, _: &[u8]) -> Option<Vec<u8>> { None }
+            fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> { Vec::new() }
+        }
+        let parse = |sql: &str| nadb_sql::parse_script(sql).unwrap().remove(0).stmt;
+        let Stmt::CreateTable(ct) = parse("CREATE TABLE m(id INT PRIMARY KEY, b TEXT, FULLTEXT f(b))") else { unreachable!() };
+        let mut cat = Catalog::default();
+        let t = nadb_sql::catalog::TableDef::new(&ct, 1, "app.m").unwrap();
+        Arc::make_mut(&mut cat.tables).insert("app.m".into(), Arc::new(t));
+        let opts = SqlOpts::default();
+        let session = opts.session("app");
+        let text = (0..5000).map(|n| format!("w{n:04} ")).collect::<String>();
+        let sql = format!("INSERT INTO m VALUES(1,'{text}')");
+        let st = parse(&sql);
+        let run = |here| on_the_loop(here, 0, None, || exec::execute(&st, &sql, &cat, &Empty, &mut Ctx::new(1, 1), &session));
+        let mut batch = run(false).unwrap().0;
+        assert_eq!(batch.changes.len(), 5001);
+        assert_eq!(encode_large(&mut batch, &cat).unwrap(), batch.encode());
+        let mut wide = Batch::default();
+        wide.put(vec![1], vec![2; 512 * 1024]);
+        assert_eq!(encode_large(&mut wide, &cat).unwrap(), wide.encode());
+        // Not a change of accounts: the loop still adds to it (`factor::protect`).
+        let mut users = Batch::default();
+        users.put(nadb_sql::acl::mark_key(), vec![1]);
+        users.put(vec![1], vec![2; 512 * 1024]);
+        assert!(encode_large(&mut users, &cat).is_none());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(true))).is_err());
+        // A retry must leave the loop even for a primary key lookup.
+        let retry = SqlOpts { long: true, ..opts };
+        for stmt in [st, parse("REPLACE INTO m VALUES(1,'old')"), parse("INSERT INTO m VALUES(1,'old') ON DUPLICATE KEY UPDATE b='new'"), parse("UPDATE m SET b='new' WHERE id=1")] {
+            assert!(searches_beside(&stmt, &retry, Some(&cat), "app"));
+        }
     }
 
     /// However a statement reads on the loop, it is given up at so many rows
