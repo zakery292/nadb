@@ -132,8 +132,8 @@ impl Gaps {
         }
     }
 
-    /// The end of what is known to be empty round `key` for a read at `at`.
-    fn past(&self, key: &[u8], at: Version, back: bool) -> Option<Vec<u8>> {
+    /// The empty interval containing `key` at `at`, extended in the read direction.
+    fn past(&self, key: &[u8], at: Version, back: bool) -> Option<(Vec<u8>, Vec<u8>)> {
         if !self.armed.load(Relaxed) {
             return None;
         }
@@ -153,7 +153,7 @@ impl Gaps {
         {
             k.hops += 1;
         }
-        Some(if back { lo } else { hi })
+        Some((lo, hi))
     }
 
     #[cfg(test)]
@@ -216,8 +216,22 @@ impl Walk {
         if self.dead % LOOK != 0 {
             return None;
         }
-        let to = self.gaps.past(key, self.at, self.back)?;
-        self.note(key);
+        let (lo, hi) = self.gaps.past(key, self.at, self.back)?;
+        // A few deletes can join two long gaps. If we forget them at
+        // each jump because we saw fewer than RUN, every later read
+        // has to seek all its sources again for each separate gap.
+        let from = self.from.as_deref()?;
+        let to = if self.back {
+            if hi.as_slice() < from {
+                self.gaps.note(&hi, from, self.at);
+            }
+            lo
+        } else {
+            if from < lo.as_slice() {
+                self.gaps.note(from, &lo, self.at);
+            }
+            hi
+        };
         (self.from, self.dead) = (Some(to.clone()), 0);
         Some(to)
     }

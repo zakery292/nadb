@@ -2535,6 +2535,49 @@ mod gap_tests {
         assert!(t.elapsed().as_millis() < 400, "{:?} for 200 reads", t.elapsed());
     }
 
+    /// Closing the last row between two known empty stretches should let
+    /// the next reads cross both with one seek, even for a one-row delete.
+    #[test]
+    fn short_deletes_join_empty_stretches() {
+        for back in [false, true] {
+            let dir = std::env::temp_dir().join(format!("nadb-join-gaps-{}-{back}", std::process::id()));
+            let mut st = Store::open(&dir, Options { mem_limit: 1, ..Default::default() }).unwrap();
+            let read = |v: &View| {
+                if back { v.scan_rev(&[0], &[161], 200) } else { v.scan(&[0], &[161], 200) }
+            };
+            for i in 1..=160 {
+                st.write(vec![i], 1, (i % 10 == 0).then_some(vec![i]));
+            }
+            st.set_applied(1);
+            st.run_jobs_now().unwrap();
+            // One pass asks for notes, the next records the gaps.
+            assert_eq!(read(&st.view(1).unwrap()).len(), 16);
+            let old = st.view(1).unwrap();
+            let before = read(&old);
+            for i in (10..=160).step_by(10) {
+                st.write(vec![i], 2, None);
+            }
+            st.set_applied(2);
+            let empty = st.view(2).unwrap();
+            assert!(read(&empty).is_empty());
+            let tally = Arc::new(cpu::Tally::default());
+            let counted = cpu::tally_by(Some(tally.clone()));
+            assert!(read(&empty).is_empty());
+            drop(counted);
+            let visits = tally.visited.load(AtOrd::Relaxed);
+            assert!(visits <= 4, "back={back}, {visits} block visits for one empty stretch");
+
+            // A put splits the stretch. Even a late read of the empty
+            // version must leave the newly written row visible.
+            st.write(vec![80], 3, Some(vec![42]));
+            st.set_applied(3);
+            assert!(read(&empty).is_empty());
+            assert_eq!(read(&st.view(3).unwrap()), vec![(vec![80], vec![42])]);
+            assert_eq!(read(&old), before);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// Reads of old and new versions, both ways, while rows come and go in
     /// long empty stretches: the same rows as a model, notes or not.
     #[test]

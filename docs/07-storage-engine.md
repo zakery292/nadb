@@ -344,6 +344,13 @@ snapshot does not use it. Until a read meets such a stretch a write pays for
 one look at a flag. The first read after a large delete still walks it once
 (about 0.1 s for 900,000 rows), and the first after a restart.
 
+If jobs finish out of order, one open job can separate two long stretches.
+Once it closes, a read crosses its marker and reaches the next known
+stretch. The read records the part it just crossed even if it saw fewer
+than 64 markers. Later reads can then cross both stretches in one jump.
+Each part keeps its own version until the usual merging of old notes.
+The same check for intervening puts applies in either direction.
+
 A key written many times is not walked through either: after 8 versions of no
 use a read jumps to the one it wants, by the index of blocks in a table.
 
