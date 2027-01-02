@@ -310,8 +310,10 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 - **From 0.1.7 on a node without `--durability` uses `instant`: a write is confirmed once a majority has it on disk.** Before, it was `default`.
   0.1.7 with both settings, three nodes on one machine with a fast disk, writes a second over one connection: 2,490 at `default` and 2,400 at
-  `instant` with three data nodes, 2,700 and 2,370 with two and a witness. With 16 connections we saw no difference beyond the spread of the runs.
-  A slow disk costs more. To keep what you had, start **every** node with `--durability default`. During the upgrade the node that leads decides.
+  `instant` with three data nodes, 2,700 and 2,370 with two and a witness; with 16 connections no difference beyond the spread of the runs.
+  **A disk that is slow to flush costs far more.** On an ordinary NVMe disk that three nodes shared, 16 connections that only write did 551 transactions a second with 0.1.7
+  and 4,441 with 0.1.6, which confirmed them from memory; MySQL 9.7.4, which also waits for its disk, did 668 ([all figures](STATUS.md#017-beside-016-and-mysql-974)).
+  Give each node a disk of its own, best one with protection against power loss, which confirms a flush at once. To keep what you had, start **every** node with `--durability default`. During the upgrade the node that leads decides.
 
 - **Going back to 0.1.5 or older** blocks accounts marked for authenticator codes or denied web access on both HTTP and MySQL. See [going back](13-setup.md#4a-upgrading-nadb-upgrade).
 

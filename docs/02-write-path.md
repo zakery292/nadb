@@ -52,8 +52,9 @@ SQL writes are confirmed at `instant` unless `nadb serve --durability default`
 says otherwise (up to 0.1.6 it was `default`). Set it the same on each
 node. Three nodes on one machine, whose disk takes 0.1 ms to flush: one writer
 waits some 60 microseconds longer for each write at `instant`, and with 16 or 64
-writers, who share a flush, no difference could be measured. A slower disk costs
-a single writer as much more as it is slower. (`nadb put` and the key-value
+writers, who share a flush, no difference could be measured. On a disk that is
+slow to flush the writers wait for it, as they do in MySQL: there 16 of them did
+an eighth of what 0.1.6 did from memory ([figures](STATUS.md#017-beside-016-and-mysql-974)). (`nadb put` and the key-value
 commands keep `default` as theirs.)
 
 ### One remaining copy

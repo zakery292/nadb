@@ -8,6 +8,54 @@ what decides a pass. The SQL reference is MySQL 9.7.4.
 The measurements below compare particular changes. Each row applies to
 the setup in that test. They do not give an overall speed for a release.
 
+## 0.1.7 beside 0.1.6 and MySQL 9.7.4
+
+2 January 2027, published 0.1.6, 0.1.7 (commit `9af2f642`) and MySQL 9.7.4. Three nodes of nadb shared four CPUs and one NVMe disk;
+MySQL, one server, had four CPUs of the same kind alone. sysbench 1.0.20, ten tables of 100,000 rows, all in the cache (2 GiB), median of three
+rounds of 20 seconds. The load program had CPUs of its own and was never short of them.
+
+**Reads**, each second: statements for rows and counts, transactions of 16 queries for the others.
+
+| Load | Connections | 0.1.6 | 0.1.7 | MySQL 9.7.4 | 0.1.7 beside MySQL |
+|---|---:|---:|---:|---:|---:|
+| One row by its key | 1 | 27,780 | 40,379 | 40,592 | 99 % |
+| One row by its key | 16 | 103,439 | 161,893 | 160,748 | 101 % |
+| One row by its key | 100 | 76,776 | 125,334 | 116,939 | 107 % |
+| One row by its key, prepared | 1 | 26,840 | 38,261 | 46,738 | 82 % |
+| One row by its key, prepared | 16 | 95,071 | 145,437 | 174,146 | 84 % |
+| One row by its key, prepared | 100 | 71,642 | 115,101 | 122,944 | 94 % |
+| Reads only, 16 queries in each transaction | 1 | 790 | 1,032 | 1,654 | 62 % |
+| Reads only, 16 queries in each transaction | 16 | 2,923 | 3,965 | 6,427 | 62 % |
+| Reads only, 16 queries in each transaction | 100 | 2,406 | 2,793 | 4,849 | 58 % |
+| The same, prepared | 1 | 722 | 1,093 | 1,866 | 59 % |
+| The same, prepared | 16 | 2,789 | 3,736 | 6,828 | 55 % |
+| The same, prepared | 100 | 2,282 | 2,663 | 5,126 | 52 % |
+| Count over ten short ranges | 1 | 110 | 1,514 | 1,619 | 94 % |
+| Count over ten short ranges | 16 | 21,728 | 23,925 | 69,782 | 34 % |
+| Count over ten short ranges | 100 | 15,564 | 20,844 | 64,391 | 32 % |
+| The same, prepared | 1 | 110 | 1,459 | 1,522 | 96 % |
+| The same, prepared | 16 | 21,248 | 23,412 | 81,602 | 29 % |
+| The same, prepared | 100 | 15,090 | 20,395 | 74,273 | 27 % |
+
+0.1.7 did more than 0.1.6 in all 18, and its slowest 1 % came sooner in all 18. MySQL's slowest 1 % still comes sooner with many connections: one row by
+its key with 100 connections 1.4 ms, nadb 2.2 ms.
+
+**Writes.** 0.1.7 waits for the disks of a majority, MySQL for its disk, 0.1.6 waited for memory on two machines. So 0.1.6 is no fair comparison here, and
+the last column (`innodb_flush_log_at_trx_commit=2`, `sync_binlog=0`) promises less than 0.1.7 too. The three nodes shared the disk they wait for. Transactions each
+second, for TPC-C new orders:
+
+| Load | Connections | 0.1.6, from memory | 0.1.7 | MySQL 9.7.4 | MySQL, log written once a second |
+|---|---:|---:|---:|---:|---:|
+| Reads and writes, 20 in each transaction | 16 | 1,305 | 333 | 394 | 2,077 |
+| Reads and writes, 20 in each transaction | 100 | 920 | 1,048 | 2,078 | 2,492 |
+| Writes only, 6 in each transaction | 16 | 4,441 | 551 | 668 | 4,708 |
+| Writes only, 6 in each transaction | 100 | 3,225 | 2,179 | 2,095 | 7,507 |
+| TPC-C, two warehouses | 16 | 322 | 129 | 138 | 1,108 |
+| TPC-C, two warehouses | 64 | 281 | 131 | 144 | 1,086 |
+
+At the same promise nadb did 82 to 104 % of MySQL in five of the six, and half in the other (reads and writes, 100 connections). TPC-C was not checked for its answers.
+On disks that confirm a flush at once the wait is small ([upgrading](known-faults.md#upgrading)).
+
 ## 0.1.5
 
 The [repairs](known-faults.md#fixed-in-015) include a missed condition

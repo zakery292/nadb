@@ -97,7 +97,23 @@ The tests are in [`jepsen/`](jepsen/README.md) and run on [GitHub's machines](ht
 
 ## 5. How fast is it beside MySQL?
 
-**Interim test results from the 48-hour test**, 15 hours in. Both databases get the same load at the same time: about 1,030 device messages a second and 400 people using a web application. Both kept up. **MySQL answered faster and needed about a third of the processor time.** nadb wrote to three machines, MySQL to one.
+**Reading single rows, as fast as MySQL.** nadb 0.1.7 with three machines' worth of copies, and one MySQL server, each on four CPUs, sysbench, 2 January 2027. Each second:
+
+| Load | Connections | nadb 0.1.6 | nadb 0.1.7 | MySQL 9.7.4 |
+|---|---:|---:|---:|---:|
+| One row by its key | 1 | 27,780 | 40,379 | 40,592 |
+| One row by its key | 16 | 103,439 | **161,893** | 160,748 |
+| One row by its key | 100 | 76,776 | **125,334** | 116,939 |
+| One row by its key, prepared | 16 | 95,071 | 145,437 | 174,146 |
+| Reads only, 16 queries in each transaction | 16 | 2,923 | 3,965 | 6,427 |
+| Count over ten short ranges | 16 | 21,728 | 23,925 | 69,782 |
+| Writes only, 6 in each transaction | 100 | (3,225) | **2,179** | 2,095 |
+| Writes only, 6 in each transaction | 16 | (4,441) | 551 | 668 |
+
+Longer reads are where MySQL is still clearly ahead. In brackets: 0.1.6 confirmed writes from memory. 0.1.7 waits until they are on disk, as MySQL does, so how fast it
+writes depends on how fast the disks confirm. [All 24 loads, settings and limits](docs/STATUS.md#017-beside-016-and-mysql-974).
+
+**A real application, for 48 hours: interim results with 0.1.5**, 15 hours in. Both databases get the same load at the same time: about 1,030 device messages a second and 400 people using a web application. Both kept up. **MySQL answered faster and needed about a third of the processor time.** nadb wrote to three machines, MySQL to one.
 
 | 1 January 2027, 05:09 to 11:50 UTC | MySQL 8.0.46 | nadb 0.1.5 |
 |---|---:|---:|
