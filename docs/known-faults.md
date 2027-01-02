@@ -379,7 +379,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
 
-- **Drop all stored functions before you put all nodes back from 0.1.9 to an older version.** A node that cannot read them ends as soon as it should lead
+- **Drop all stored functions before you put all nodes back from 0.1.8 to an older version.** A node that cannot read them ends as soon as it should lead
   ([docs/21](21-functions.md), section 5).
 - **Drop all procedures before you put all nodes back from 0.1.6 to an older version.** A node that cannot read them ends as soon as it should lead
   ([docs/20](20-procedures.md), section 5).
@@ -555,7 +555,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   mysqldump writes it (`/*!50001 CREATE*/ ... VIEW`): it answered right, but no dump with it could be loaded. It is refused now, as without the comment: write
   `CONCAT()`. One made before stays as it is: make it again.
 - **`CREATE PROCEDURE` and `CALL` were refused.** Procedures run now, and `nadb restore` makes those of a dump taken with `--routines`
-  ([docs/20](20-procedures.md)). Stored functions and events follow in 0.1.9 ([docs/21](21-functions.md), [docs/22](22-events.md)).
+  ([docs/20](20-procedures.md)). Stored functions and events came with 0.1.8 ([docs/21](21-functions.md), [docs/22](22-events.md)).
 - **`CREATE TRIGGER` was refused.** Triggers run now, and `nadb restore` makes those of a dump
   ([docs/14](14-triggers.md)).
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 # An index dropped by this version, and an older one that gets the files.
 #   scripts/dropped-index-old.sh NEW_BINARY OLD_BINARY [FIRST_PORT]
-# On clusters of its own on this machine (OLD: 0.1.7 or 0.1.8, as published):
+# On clusters of its own on this machine (OLD: 0.1.7, as published):
 #   - OLD refuses the files and a backup, and names the table, also where the
 #     last index went and its entries are not cleared yet;
 #   - NEW goes on with them; after ALTER TABLE ... FORCE OLD reads them;

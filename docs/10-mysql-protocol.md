@@ -38,12 +38,12 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `database.table.column` | In every clause of a SELECT, INSERT, REPLACE, UPDATE, DELETE and CREATE VIEW, and `database.table.*`; the names of a database and a table match exactly (1054 otherwise). Two tables of one name in two databases can stand in one FROM: `t.c` is then the one that has the column, 1052 if both have it, and after USING or NATURAL the last one, as in MySQL. In CHECK, generated columns and defaults what stands before a column is not looked at (as MySQL). Not in `SHOW ... WHERE` (1235) |
 | `USING`, `NATURAL` | `NATURAL [LEFT \| RIGHT] JOIN`; `SELECT *` gives each shared column once, first |
 | `LATERAL` | A derived table that names columns of the tables before it. Run once for each different set of values they have, and held with them as the key: many different values mean many runs. In a `LEFT JOIN` too. `EXPLAIN` of one that names such columns is refused (1235), and one inside brackets that names a table outside them |
-| `JSON_TABLE` | Since 0.1.9: a JSON document as the rows of a table, in every FROM: [JSON_TABLE](#json_table) |
+| `JSON_TABLE` | Since 0.1.8: a JSON document as the rows of a table, in every FROM: [JSON_TABLE](#json_table) |
 | Full-text search | FULLTEXT indexes, each on one or several TEXT or VARCHAR columns (0.1.6 and 0.1.7: one) under `utf8mb4_0900_ai_ci`. `MATCH(body) AGAINST(?)` anywhere in a SELECT, in natural language mode with its score, or `IN BOOLEAN MODE` with its operators (0.1.6 and 0.1.7: Boolean mode in WHERE, words and a last `*` only). `WITH QUERY EXPANSION`, and MATCH in writes and views, return 1235. Reads see this transaction’s changes. During upgrade wait for all data nodes before creating or rebuilding indexes. An index that 0.1.5 or older made from `ADD FULLTEXT` is an ordinary one and stays so until you run `ALTER TABLE messages DROP INDEX f, ADD FULLTEXT f(body)` ([doc 19](19-fulltext.md)). |
 | Triggers | `BEFORE` and `AFTER` `INSERT`, `UPDATE` and `DELETE`, for each row ([doc 14](14-triggers.md)) |
 | Stored procedures | `CREATE PROCEDURE`, `CALL` with `IN`, `OUT` and `INOUT`, several result sets ([doc 20](20-procedures.md)). |
-| Stored functions | New in 0.1.9: `CREATE FUNCTION ... RETURNS`, called wherever a value may stand ([doc 21](21-functions.md)). One that writes to a table is refused (1235) |
-| Scheduled events | New in 0.1.9: `CREATE EVENT`, one-time and repeated; each moment runs at most once, on the node that leads ([doc 22](22-events.md)) |
+| Stored functions | New in 0.1.8: `CREATE FUNCTION ... RETURNS`, called wherever a value may stand ([doc 21](21-functions.md)). One that writes to a table is refused (1235) |
+| Scheduled events | New in 0.1.8: `CREATE EVENT`, one-time and repeated; each moment runs at most once, on the node that leads ([doc 22](22-events.md)) |
 | Index hints | `USE`, `FORCE`, `IGNORE INDEX \| KEY [FOR JOIN \| ORDER BY \| GROUP BY]` are checked (1176, 1221) and, since 0.1.4, constrain key choice for reads, joins, UPDATE and DELETE (0.1.3 only checks them); `PRIMARY` can be named. `EXPLAIN` shows the chosen key. Known differences: `FORCE INDEX FOR ORDER BY` without LIMIT, or with WHERE on another column; `FOR GROUP BY` with `COUNT(*)`; `USE INDEX ()` beside `USE INDEX (k)` (MySQL lets the empty list win); `FOR JOIN` / `FOR GROUP BY` with MIN per group. |
 | `TABLE`, `VALUES` | `TABLE t`, `VALUES ROW(...), ...` wherever a query may stand, with `ORDER BY` and `LIMIT`. As in MySQL, a `VALUES` statement by itself ignores its `ORDER BY` |
 | `INSERT ... SET` | Also `REPLACE`, `ON DUPLICATE KEY UPDATE`, and values that name columns set before |
@@ -355,7 +355,7 @@ a login is for, and when a connection ends with it: docs/06, 2.1.
 `REVOKE ALL PRIVILEGES, GRANT OPTION FROM acct`, `SHOW GRANTS [FOR acct [USING
 role, ...]]`. Privileges checked: SELECT, INSERT, UPDATE, DELETE, CREATE, DROP,
 ALTER, INDEX, REFERENCES, TRIGGER (since 0.1.4, doc 14), EXECUTE, CREATE ROUTINE and ALTER ROUTINE (on `*.*` or `db.*`, since
-0.1.6, doc 20; `SHOW PRIVILEGES` does not list these three yet), FILE (only on `*.*`, since 0.1.9), CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
+0.1.6, doc 20; `SHOW PRIVILEGES` does not list these three yet), FILE (only on `*.*`, since 0.1.8), CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
 `ALL [PRIVILEGES]` is all but GRANT OPTION. SELECT, INSERT, UPDATE and REFERENCES can be given on
 columns. Rows of `nadb_system.grants` (db and tbl `*` = every) and
 `column_grants`.
@@ -550,7 +550,7 @@ longer VARCHAR, an index dropped and another one added in one ALTER.
 `ALGORITHM=INSTANT` is read and does not refuse a copy.
 
 **An index dropped, and going back to an older version.** From a quick drop until
-the table is next written again, versions without this (0.1.8 and before) cannot
+the table is next written again, versions without this (0.1.7 and before) cannot
 read its definition. While such a data node is in the cluster, is away, or has
 not been heard yet, a drop writes the table again as before, so a rolling upgrade
 needs no care. After it, one such table stops the whole older node: when it
@@ -770,7 +770,7 @@ Peacekeeper:
    in `query/light.rs`), and the last state is on the shelf
    ([doc 16](16-read-lease.md#164-a-read)). The bounds are 1,024 rows, 4 MiB
    and 200 ms read, and 32 KiB of rows.
-   A statement that is known to need more rows gets 8,192 (since 0.1.9).
+   A statement that is known to need more rows gets 8,192 (since 0.1.8).
 2. In a transaction, or when a write has just changed the state, the loop is
    asked and gives the read back to the connection, with the same bounds.
 3. All others run on a query thread: what is not in those bounds, and what
@@ -787,7 +787,7 @@ for one only behind another such try. Nor is it made
 if the plan shows that more rows are in the range. Beside a long read the
 statement is tried with 1,024 rows, as others are: it may be a small one.
 
-Measured for 0.1.9 on a shared machine, without and with the larger try: one
+Measured for 0.1.8 on a shared machine, without and with the larger try: one
 node of each, on copies of one data folder, pinned to 2 CPUs from their start,
 both at the same time, CPUs swapped after each round. Three programs on each
 CPU computed and slept in turn (about 30 % of it each). 40 connections with
@@ -919,7 +919,7 @@ A new table without a character set of its own takes the default of its
 
 ## JSON_TABLE
 
-Since 0.1.9. `JSON_TABLE(document, path COLUMNS (...)) [AS] name` makes a row
+Since 0.1.8. `JSON_TABLE(document, path COLUMNS (...)) [AS] name` makes a row
 of each value that the path finds:
 
 ```sql
@@ -949,9 +949,9 @@ JOIN JSON_TABLE(o.items, '$[*]' COLUMNS (
   before the first row is answered, also with a `LIMIT`: over a very large table
   narrow it down by other columns, or the statement is refused for its size
   where MySQL would go on.
-- While a data node runs 0.1.8 or older, `JSON_TABLE` in a view, a trigger or a
+- While a data node runs 0.1.7 or older, `JSON_TABLE` in a view, a trigger or a
   procedure is refused (1235): that node could not read its catalog. Before you
-  **go back to 0.1.8 or older**, drop what has one: such a node does not start with it. Take back the
+  **go back to 0.1.7 or older**, drop what has one: such a node does not start with it. Take back the
   [FILE right](#load-data-infile) first too (`REVOKE FILE ON *.* FROM ...`).
 
 Refused with 1235: inside brackets, one that names a table outside them;
@@ -1077,7 +1077,7 @@ followed by a failed COMMIT. The shared memory budget still applies.
 
 ## LOAD DATA INFILE
 
-Since 0.1.9 a node can read a file of its own machine, without `LOCAL`. **It is
+Since 0.1.8 a node can read a file of its own machine, without `LOCAL`. **It is
 off unless the operator names one folder when the node starts:** `nadb serve
 --secure-file-priv /srv/import`, or `secure-file-priv = /srv/import` in the
 settings file. `SELECT @@secure_file_priv` shows it (NULL: off). It cannot be
@@ -1102,7 +1102,7 @@ LOAD DATA INFILE '/srv/import/customers.csv' INTO TABLE customers
   `/home`, `/root`, `/tmp` and `/var/tmp`.
 - **The account needs the FILE right,** which is given only `ON *.*`, and INSERT
   on the table (DELETE too for `REPLACE`); else 1045. Accounts with all rights
-  `ON *.*` have it, also those from before 0.1.9. While a data node runs 0.1.8 or older FILE can be given
+  `ON *.*` have it, also those from before 0.1.8. While a data node runs 0.1.7 or older FILE can be given
   only as part of `ALL` (1235 otherwise).
 - Separators, columns, `SET` and sizes are those of [LOAD DATA LOCAL
   INFILE](#load-data-local-infile). Without `IGNORE` or `REPLACE` the first row
@@ -1529,7 +1529,7 @@ Sequelize's own tests, 1,812 of them, are on [their page](sequelize-v6-integrati
 
 The other 21: 3 the list marks `never` (spatial types, which come only when somebody asks for them; XA; being a replication source), 14 are not asked (most of them accounts), and 4 this MySQL refuses itself.
 
-Of the 5 refused "programs in the server" two were real: stored functions (they run since 0.1.9), and `SIGNAL` outside a procedure. The other three (loops, cursors, handlers) are a
+Of the 5 refused "programs in the server" two were real: stored functions (they run since 0.1.8), and `SIGNAL` outside a procedure. The other three (loops, cursors, handlers) are a
 fault of the list: it makes the same procedure twice. They run; [compat/procedures.js](../compat/procedures.js) compares them.
 
 The 12 that differ:
