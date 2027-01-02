@@ -2564,6 +2564,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                             sql_running = Some(r); // more slices next turn
                         }
                     }
+                    // (Before it goes into a transaction too: a GRANT is one.)
+                    Ok(true) if r.opts.keeps_new.is_some() && !r.batch.is_empty() && !node.lacking(nadb_core::FEATURE_JSON_TABLE).is_empty() => {
+                        let l: Vec<String> = node.lacking(nadb_core::FEATURE_JSON_TABLE).iter().map(|n| n.to_string()).collect();
+                        let text = format!("{} cannot be kept now: every data node must be up and run 0.1.8 or newer, and node {} has not shown that", r.opts.keeps_new.unwrap_or_default(), l.join(", "));
+                        answer(&r.reply, denied(&Denied { code: 1235, text }), &mut deferred, &mut proving);
+                    }
                     Ok(true) if r.tx.is_some() && tx_over_budget(&txs, r.tx.unwrap(), *weighs.get_or_insert_with(|| batch_bytes(&r.batch)), r.log.bytes + tx_log.borrow().bytes) => {
                         // The statement is undone; the transaction stays open.
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"Multi-statement transaction required more than {} MiB of storage (open transactions of this node together); COMMIT sooner or write less in one transaction\"}}", crate::answer::budget() >> 20), &mut deferred, &mut proving);
@@ -4278,6 +4284,7 @@ impl Asker {
             };
             if let Ok(Some(st)) = &stmt {
                 tx.stores_functions = nadb_sql::stored_functions::stores(st);
+                tx.keeps_new = keeps_new(st);
                 tx.needs_functions = tx.stores_functions || needs_sql_functions(&text);
                 tx.maker(st);
             }
@@ -4453,7 +4460,7 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
                     // A piece of a backup being restored (backup.rs).
                     let Ok(load) = crate::backup::read_load(rest, &mut r) else { return };
                     let stmt = Stmt::Load(load);
-                    let tx = SqlOpts { conn: asker.conn, stores_functions: nadb_sql::stored_functions::stores(&stmt), ..SqlOpts::default() };
+                    let tx = SqlOpts { conn: asker.conn, stores_functions: nadb_sql::stored_functions::stores(&stmt), keeps_new: keeps_new(&stmt), ..SqlOpts::default() };
                     (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(stmt)), prep: None, reply: tx_reply, tx }), Wait::Limited(SQL_WAIT))
                 } else {
                     // If the writer has stopped (the client went away), the
@@ -5580,6 +5587,15 @@ fn detects_sql_functions() {
     assert!(!needs_sql_functions("SELECT 1 /* COMPRESS(x) */"));
 }
 
+/// See `SqlOpts::keeps_new`.
+fn keeps_new(st: &Stmt) -> Option<&'static str> {
+    if nadb_sql::stored_functions::stores_json_table(st) {
+        Some("A view, a trigger or a procedure with JSON_TABLE")
+    } else {
+        nadb_sql::acl::gives_file(st).then_some("The FILE privilege")
+    }
+}
+
 /// Per-statement options from the frame: `tx:<id>` (the transaction it is
 /// in) and `nofk` (SET FOREIGN_KEY_CHECKS = 0 on that connection).
 #[derive(Clone, Debug, Default)]
@@ -5588,6 +5604,8 @@ pub(crate) struct SqlOpts {
     voters: Option<(Instant, bool)>,
     needs_functions: bool,
     stores_functions: bool,
+    /// What it is to keep that a node before 0.1.8 cannot read.
+    keeps_new: Option<&'static str>,
     // Only the HTTP handler can set this. Never read it from a SQL frame.
     console: Option<Arc<crate::console_sql::Job>>,
     stream: bool,

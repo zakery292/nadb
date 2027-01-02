@@ -131,7 +131,9 @@ how individual features were checked.
 | M5.3 | Done in 0.1.0 | Temporary tables, hidden row IDs, expression indexes and `CREATE TABLE … LIKE`. |
 | M5.3 | Open | Multi-valued keys and table partitioning. |
 | M5.4 | Open | Stored functions and scheduled events. |
-| M5.5 | Open | Server-side file loading, `JSON_TABLE` and spatial types. |
+| M5.5 | In 0.1.8 | [`JSON_TABLE`](10-mysql-protocol.md#json_table). |
+| M5.5 | In 0.1.8 | [`LOAD DATA INFILE`](10-mysql-protocol.md#load-data-infile) of the server's own files, from one folder. |
+| M5.5 | Open | `LOAD XML` and spatial types. |
 | M5.6 | Done in 0.1.0 | Named time zones and decimals up to 65 digits. |
 | M5.7 | Done in 0.1.0 | Reuse subquery results where possible, query cancellation and warnings. |
 | M5.7 | Done in 0.1.5 | Preserve constant conditions when reusing a keyed correlated subquery. |

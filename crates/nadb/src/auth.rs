@@ -753,8 +753,11 @@ pub fn parse_grant(sql: &str) -> Option<Result<UserStmt, String>> {
     if !p.end() {
         return Some(Err("unexpected text after the accounts (IDENTIFIED BY in GRANT is not supported: use CREATE USER)".into()));
     }
-    if !(db.as_deref() == Some("*") && tbl == "*") && !named.contains(&"CREATE USER") {
-        privs.retain(|x| x != "CREATE USER");
+    if !(db.as_deref() == Some("*") && tbl == "*") {
+        if named.contains(&nadb_sql::acl::FILE) {
+            return Some(Err("Illegal GRANT/REVOKE command: FILE is a global privilege (ON *.*)".into()));
+        }
+        privs.retain(|x| x != nadb_sql::acl::FILE && (x != "CREATE USER" || named.contains(&"CREATE USER")));
     }
     if tbl != "*" {
         if named.contains(&CREATE_TEMPORARY) || ROUTINE.iter().any(|x| named.contains(x)) {
@@ -873,20 +876,20 @@ mod tests {
             assert!(matches!(parse_grant(sql), Some(Ok(UserStmt::Grant { ref privs, .. })) if privs == want), "{}", sql);
         }
         assert!(matches!(parse_grant("GRANT CREATE TEMPORARY TABLES ON app.t TO a"), Some(Err(e)) if e.starts_with("Illegal GRANT/REVOKE")));
-        assert!(matches!(parse_grant("GRANT ALL ON app.t TO a"), Some(Ok(UserStmt::Grant { ref privs, .. })) if privs.len() == PRIVS.len() - 6 && !privs.iter().any(|p| nadb_sql::acl::ROUTINE.contains(&p.as_str()))));
+        assert!(matches!(parse_grant("GRANT ALL ON app.t TO a"), Some(Ok(UserStmt::Grant { ref privs, .. })) if privs.len() == PRIVS.len() - 7 && !privs.iter().any(|p| nadb_sql::acl::ROUTINE.contains(&p.as_str()))));
         for sql in ["GRANT ALL PRIVILEGES ON d.* TO x", "REVOKE ALL ON d.* FROM x"] {
             let Some(Ok(UserStmt::Grant { privs, .. } | UserStmt::Revoke { privs, .. })) = parse_grant(sql) else { panic!("{}", sql) };
-            assert!(!privs.iter().any(|x| x == "CREATE USER") && privs.len() == PRIVS.len() - 2, "{}", sql);
+            assert!(!privs.iter().any(|x| x == "CREATE USER") && privs.len() == PRIVS.len() - 3, "{}", sql);
         }
         assert!(matches!(parse_grant("GRANT SELECT (c), INSERT, SELECT (`d e`, f) ON t TO a"), Some(Ok(UserStmt::Grant { privs, cols, .. })) if privs == ["INSERT"] && cols == [("SELECT".to_string(), vec!["c".to_string(), "d e".into(), "f".into()])]));
         for sql in ["GRANT DELETE (c) ON t TO a", "GRANT ALL (c) ON t TO a", "GRANT SELECT () ON t TO a", "GRANT SELECT (c ON t TO a", "GRANT SELECT (c) ON d.* TO a", "GRANT SELECT (c) ON *.* TO a"] {
             assert!(matches!(parse_grant(sql), Some(Err(_))), "{}", sql);
         }
         // (EVENT is not there yet; those of procedures are never of a table.)
-        for sql in ["GRANT EVENT ON *.* TO a", "GRANT EXECUTE ON d.t TO a", "GRANT CREATE ROUTINE ON d.t TO a", "GRANT EXECUTE ON PROCEDURE d.p TO a"] {
+        for sql in ["GRANT EVENT ON *.* TO a", "GRANT EXECUTE ON d.t TO a", "GRANT CREATE ROUTINE ON d.t TO a", "GRANT EXECUTE ON PROCEDURE d.p TO a", "GRANT FILE ON d.* TO a", "GRANT FILE ON d.t TO a"] {
             assert!(matches!(parse_grant(sql), Some(Err(_))), "{}", sql);
         }
-        for (sql, what) in [("GRANT EXECUTE ON *.* TO a", "EXECUTE"), ("GRANT CREATE ROUTINE ON d.* TO a", "CREATE ROUTINE"), ("REVOKE ALTER ROUTINE ON d.* FROM a", "ALTER ROUTINE")] {
+        for (sql, what) in [("GRANT EXECUTE ON *.* TO a", "EXECUTE"), ("GRANT FILE ON *.* TO a", "FILE"), ("REVOKE FILE ON *.* FROM a", "FILE"), ("GRANT CREATE ROUTINE ON d.* TO a", "CREATE ROUTINE"), ("REVOKE ALTER ROUTINE ON d.* FROM a", "ALTER ROUTINE")] {
             assert!(matches!(parse_grant(sql), Some(Ok(UserStmt::Grant { privs, .. } | UserStmt::Revoke { privs, .. })) if privs == [what]), "{}", sql);
         }
         assert!(matches!(parse_grant("REVOKE ALL PRIVILEGES, GRANT OPTION FROM a"), Some(Ok(UserStmt::Revoke { .. }))));

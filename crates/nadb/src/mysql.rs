@@ -31,6 +31,7 @@ use crate::tls::{self, Stream};
 #[path = "typed.rs"]
 pub(crate) mod typed;
 mod infile;
+pub use infile::good_folder;
 mod rows;
 mod columns;
 mod cursor;
@@ -1196,6 +1197,15 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     for (text, code, state) in [
         ("invalid json text in argument", 3141, "22032"),
         ("invalid json path expression", 3143, "42000"),
+        ("missing value for json_table column '", 3665, "22035"),
+        ("can't store an array or an object in the scalar json_table column '", 3666, "2203F"),
+        ("every table function must have an alias", 3667, "42000"),
+        ("value is out of range for json_table's column '", 3669, "22003"),
+        ("incorrect arguments to json_table", 1210, "HY000"),
+        ("invalid use of group function", 1111, "HY000"),
+        ("too-big precision ", 1426, "42000"),
+        ("too big scale ", 1425, "42000"),
+        ("cannot create a json value from a string with character set 'binary'", 3144, "22032"),
         ("you can't specify target table '", 1093, "HY000"),
         ("referenced trigger '", 3011, "HY000"),
         ("data too long for condition item '", 1648, "HY000"),
@@ -1466,7 +1476,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.contains("unknown column") => (1054, "42S22"),
         _ if d.starts_with("column '") && d.ends_with("is ambiguous") => (1052, "23000"),
         _ if d.starts_with("not unique table/alias") => (1066, "42000"),
-        _ if d.starts_with("unknown table '") && d.ends_with("in multi delete") => (1109, "42S02"),
+        _ if d.starts_with("unknown table '") && (d.ends_with("in multi delete") || d.ends_with("in a table function argument")) => (1109, "42S02"),
         _ if d.starts_with("unknown table '") => (1051, "42S02"),
         _ if d.contains("too many strings for column") => (1097, "HY000"),
         _ if d.starts_with("primary key/partition key update is not allowed") => (1706, "HY000"),
@@ -3739,7 +3749,7 @@ impl Conn {
     fn with_variables(&self, sql: &str) -> Result<Option<String>, (u16, &'static str, String)> {
         // Resolve this connection's EXPLAIN setting and this node's file
         // switch before sending a query to another node.
-        if !(sql.contains("@@") && (contains_ci(sql, "explain_format") || contains_ci(sql, "local_infile"))) {
+        if !(sql.contains("@@") && (contains_ci(sql, "explain_format") || contains_ci(sql, "local_infile") || contains_ci(sql, "secure_file_priv"))) {
             return Ok(put_named(sql, &self.vars, true));
         }
         if nadb_sql::lexer::tokenize(sql).is_ok_and(|ts| ts.iter().any(|t| matches!(&t.tok, nadb_sql::lexer::Tok::Word(w) if w.eq_ignore_ascii_case("@@session.local_infile") || w.eq_ignore_ascii_case("@@local.local_infile")))) {
@@ -3749,6 +3759,9 @@ impl Conn {
         let enabled = nadb_sql::query::LOCAL_INFILE.load(Ordering::Relaxed) as u8;
         for name in ["@@local_infile", "@@global.local_infile"] {
             vars.insert(name.into(), enabled.to_string());
+        }
+        for name in ["@@secure_file_priv", "@@global.secure_file_priv"] {
+            vars.insert(name.into(), nadb_sql::query::SECURE_FILE_PRIV.get().map_or("NULL".into(), |d| quote(format!("{}/", d).as_bytes())));
         }
         for scope in ["", "session.", "local.", "global."] {
             let name = if scope == "global." { "TREE" } else { self.set.explain.name() };

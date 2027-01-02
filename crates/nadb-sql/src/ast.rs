@@ -642,12 +642,76 @@ pub struct Select {
     pub lock_of: Vec<String>,
     /// SQL_CALC_FOUND_ROWS (of a statement's own SELECT only).
     pub calc: bool,
+    /// JSON_TABLE(...), which stands in a FROM as a LATERAL query without
+    /// tables (lateral.rs): each item is a column of it ([`JSON_COLUMN`]),
+    /// and the first one holds the document too.
+    pub table: Option<std::sync::Arc<JsonTable>>,
+}
+
+/// An item of a `Select` that is a JSON_TABLE: a function of this name (that
+/// nobody can write) of the column's number, and in the first of the document.
+pub const JSON_COLUMN: &str = "\0json column";
+
+/// A path and the columns of what it finds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonTable {
+    pub path: String,
+    pub columns: Vec<JsonColumn>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonColumn {
+    /// `plain`: a text without a character set or collation of its own, which
+    /// has that of the connection.
+    Own { def: Box<crate::catalog::ColDef>, plain: bool, part: JsonPart },
+    /// NESTED PATH '...' COLUMNS (...).
+    Nested(JsonTable),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonPart {
+    /// FOR ORDINALITY.
+    Ordinality,
+    /// [EXISTS] PATH '...' [... ON EMPTY] [... ON ERROR].
+    Value { path: String, exists: bool, empty: JsonMissing, error: JsonMissing },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonMissing {
+    Null,
+    Error,
+    /// The JSON text after DEFAULT.
+    Default(String),
+}
+
+impl JsonTable {
+    /// Its columns as they are written, those of the nested ones in their place.
+    pub fn defs(&self) -> Vec<&crate::catalog::ColDef> {
+        self.columns.iter().flat_map(|c| match c {
+            JsonColumn::Own { def, .. } => vec![&**def],
+            JsonColumn::Nested(t) => t.defs(),
+        }).collect()
+    }
+
+    /// Their types for the statement that runs on this thread.
+    pub(crate) fn kinds(&self) -> Vec<crate::value::Kind> {
+        self.columns.iter().flat_map(|c| match c {
+            JsonColumn::Own { def, plain, .. } => {
+                let mut kind = def.kind.clone();
+                if let (true, crate::value::Kind::Text { mode, .. }) = (*plain, &mut kind) {
+                    *mode = crate::rare::texts();
+                }
+                vec![kind]
+            }
+            JsonColumn::Nested(t) => t.kinds(),
+        }).collect()
+    }
 }
 
 impl Select {
     /// One that says nothing yet.
     pub fn nothing() -> Select {
-        Select { distinct: false, items: Vec::new(), from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false }
+        Select { distinct: false, items: Vec::new(), from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false, table: None }
     }
 }
 

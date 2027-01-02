@@ -71,6 +71,10 @@ pub fn catalog_altering_prefix() -> Vec<u8> {
 /// The name of the hidden row id of a table without a primary key: no
 /// statement can name it.
 pub const HIDDEN_ROW: &str = "\u{0}row";
+/// The number of a row of a table held for a statement (query.rs).
+pub const NUMBER: &str = "\u{0}number";
+/// The name by which the query itself asks for either of the two.
+pub const WHICH: &str = "\u{0}which";
 
 /// The start of the name of a hidden column a key on an expression reads
 /// (then the expression, see expr_col).
@@ -178,7 +182,7 @@ pub fn prefix_end(p: &[u8]) -> Vec<u8> {
     vec![0xff; p.len() + 1]
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct ColDef {
     pub name: String,
     pub kind: Kind,
@@ -549,6 +553,9 @@ impl TableDef {
         // (LATERAL's key is of a table made for the query, and is looked up.)
         if name == HIDDEN_ROW || name.starts_with(HIDDEN_EXPR) {
             return None;
+        }
+        if name == WHICH {
+            return self.columns.iter().position(|c| c.name == HIDDEN_ROW || c.name == NUMBER);
         }
         self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))
     }

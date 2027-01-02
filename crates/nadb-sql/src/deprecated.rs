@@ -36,6 +36,9 @@ pub fn notes(toks: &[Token]) -> Warned {
                 "VALUES" if upsert && sym(i + 1, "(") => (1287, format!("'VALUES function' {} Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead", SOON)),
                 "SQL_CALC_FOUND_ROWS" => (1287, format!("SQL_CALC_FOUND_ROWS {} Consider using two separate queries instead.", SOON)),
                 "FOUND_ROWS" if sym(i + 1, "(") => (1287, format!("FOUND_ROWS() {} Consider using COUNT(*) instead.", SOON)),
+                // (The type of a column of JSON_TABLE.)
+                "BINARY" if word(i + 1) == "PATH" || sym(i + 1, "(") && num(i + 2) && sym(i + 3, ")") && word(i + 4) == "PATH" => continue,
+                "EMPTY" if before == "ON" && reads && (4..6).any(|n| i >= n && word(i - n) == "ON" && word(i - n + 1) == "ERROR") => (1287, "Specifying an ON EMPTY clause after the ON ERROR clause in a JSON_TABLE column definition is deprecated syntax and will be removed in a future release. Specify ON EMPTY before ON ERROR instead.".into()),
                 "BINARY" if reads && !matches!(before.as_str(), "AS" | "USING" | "SET" | "CHARSET") && !matches!(toks.get(i + 1).map(|t| &t.tok), None | Some(Tok::Sym(")" | "," | ";" | "." | "=") | Tok::End)) => (1287, format!("'BINARY expr' {} Please use CAST instead", SOON)),
                 "TINYINT" if table && sym(i + 1, "(") && matches!(toks.get(i + 2).map(|t| &t.tok), Some(Tok::Num(n)) if n == "1") => continue,
                 "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" if table && sym(i + 1, "(") && num(i + 2) => {

@@ -222,6 +222,10 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **A subquery that compares a date with `IFNULL(date, number)` can be refused (1525), also without strict mode:**
   `(SELECT COUNT(*) FROM b WHERE b.m = IFNULL(a.d, 0.50))`. MySQL answers, and a `DELETE` with it runs there. Nothing is changed. Also in 0.1.5. Way round: give
   `IFNULL` a date as its second value.
+- **`CAST('1 2' AS TIME)` gives 26:00:00, MySQL 00:00:01** with a warning: one digit behind the day is not read as hours there. `'1 02'` is the same in both. And `'1e20'` is 00:00:01, MySQL NULL; `'10000000000.0'` is 838:59:59, MySQL 00:00:00. Found 2 January 2027.
+- **On a connection with `utf8mb4_unicode_ci` a text of a JSON_TABLE or a derived table `'b '` is not equal to `'b'`;** in MySQL it is. Found 2 January 2027.
+- **In a cluster of two versions `REVOKE INSERT ON *.*` from an account with ALL is refused** (1235): what is left has the FILE right, which the older nodes do not know. `REVOKE FILE, INSERT ON *.*` works, or upgrade all nodes first. Found 2 January 2027.
+- **Texts such as `'0.125'` and `'1.1.1'` as a date are read otherwise than by MySQL:** `CAST('0.125' AS DATE)` is NULL (an INSERT refuses it), MySQL 2000-12-05; `'1.1.1'` is the year 1, MySQL 2001. Found 2 January 2027.
 - **Some refused statements have another error number than in MySQL.** `CREATE TRIGGER` and `DROP TRIGGER` in a database that does not exist: 1435 and
   1360, MySQL 1049. `GREATEST` of a JSON value and a
   date in the `WHERE` of a write: 1292, MySQL 3156. `ALTER TABLE ... MODIFY c DOUBLE` over a text that is no number: 1265, MySQL 1366. Nothing is changed
@@ -381,7 +385,10 @@ know of no program that sends one, other databases differ more, and to match MyS
   of one they use: a NATURAL JOIN, and a name without its table in a subquery. Until you upgrade: do not rely on a view to keep columns from an account.
 - **The block cache held less than half of what fits into its room.** All blocks were kept unpacked. Most are kept packed now ([doc 07](07-storage-engine.md)).
   A statement that finds a packed block unpacks it, which takes more CPU time than before and far less than a read from a disk that seeks.
-- **A node with hundreds of table files could take many seconds to start on a disk that seeks.** It opened them one after the other. Now eight at a time.
+- **A node with hundreds of table files could take many seconds to start on a disk that seeks.** It opened them one after the other. Now eight at a time.- **A recursive `WITH` query gave only its first rows, without an error, when its recursive part joined a derived table**
+  (`... UNION ALL SELECT n + 1 FROM x JOIN (SELECT 1 a) d WHERE n < 3`).
+- **`LATERAL` on texts or documents over 32 MiB gave each row the answer of the first,** and its time grew with the square of a
+  long value.
 
 ## Fixed in 0.1.7
 

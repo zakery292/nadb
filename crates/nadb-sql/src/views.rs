@@ -489,7 +489,7 @@ fn star(q: &Select, of: Option<&str>, cat: &Catalog, s: &Session) -> Result<Vec<
 }
 
 fn empty() -> Select {
-    Select { distinct: false, items: Vec::new(), from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false }
+    Select { distinct: false, items: Vec::new(), from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false, table: None }
 }
 
 pub(crate) fn full_name(t: &TableRef, s: &Session) -> String {
@@ -692,7 +692,7 @@ fn merged(sel: &Select, v: &View) -> Option<Select> {
         order_by: order_by.into_iter().chain(sel.order_by.iter().map(|(e, d)| (put(e, &selected), *d))).collect(),
         limit: sel.limit,
         offset: sel.offset,
-        union: Vec::new(), lock: None, calc: false,
+        union: Vec::new(), lock: None, calc: false, table: None,
         items,
     };
     // (What names nothing is told by the derived table's names.)

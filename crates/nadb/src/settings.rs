@@ -293,7 +293,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
         }
         let unchanging = UNCHANGING.iter().find(|(n, _)| *n == name);
         let rare = RARE.iter().find(|(n, ..)| *n == name && (name != "wait_timeout" || scope != Scope::Global));
-        if unchanging.is_none() && rare.is_none() && !matches!(name.as_str(), "local_infile" | "collation_connection" | "character_set_connection" | "lc_time_names" | "explain_format" | "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
+        if unchanging.is_none() && rare.is_none() && !matches!(name.as_str(), "local_infile" | "secure_file_priv" | "collation_connection" | "character_set_connection" | "lc_time_names" | "explain_format" | "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
             continue;
         }
         if p.len() < 3 || !matches!(toks[p[1]].tok, Tok::Sym("=" | ":=")) {
@@ -304,6 +304,9 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             "next_isolation" => "transaction_isolation".to_string(),
             n => n.to_string(),
         };
+        if name == "secure_file_priv" {
+            return Err((1238, "HY000", "Variable 'secure_file_priv' is a read only variable".into()));
+        }
         let bad = |v: &str| (1231, "42000", format!("Variable '{}' can't be set to the value of '{}'", shown, v));
         // The value: a word, or an expression.
         let mut text = &sql[toks[p[2]].start..toks[p[p.len() - 1]].end];
