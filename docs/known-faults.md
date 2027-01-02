@@ -374,6 +374,11 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ## Fixed since 0.1.7, not released
 
+- **A write through a view could use columns that the view does not show.** An account with UPDATE or DELETE on a view
+  alone could copy such a column into one it sees, ask for it in WHERE, and overwrite it. With SELECT on the view and a table
+  of its own that is called as the one under the view, it could overwrite it too. Found in 0.1.7; older versions with views were not tried.
+  Now refused, mostly with MySQL's 1054. Some writes that MySQL runs are refused as well (1235), if the hidden column has the name
+  of one they use: a NATURAL JOIN, a name without its table in a subquery, and `b.c` where the view goes by `b` as well as another table. Until you upgrade: do not rely on a view to keep columns from an account.
 - **The block cache held less than half of what fits into its room.** All blocks were kept unpacked. Most are kept packed now ([doc 07](07-storage-engine.md)).
   A statement that finds a packed block unpacks it, which takes more CPU time than before and far less than a read from a disk that seeks.
 - **A node with hundreds of table files could take many seconds to start on a disk that seeks.** It opened them one after the other. Now eight at a time.

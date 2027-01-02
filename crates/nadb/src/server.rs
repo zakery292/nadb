@@ -5275,19 +5275,27 @@ pub(crate) fn entry_too_large(bytes: usize) -> String {
     )
 }
 
-fn outcome_json(o: &exec::Outcome, index: Option<u64>) -> String {
-    format!(
-        "{{\"ok\":true,\"affected\":{},\"matched\":{},\"last_insert_id\":{},\"insert_id\":{},\"index\":{}{}{}{}{}}}",
-        o.affected,
-        o.matched.max(o.affected),
-        o.last_insert_id,
-        if o.affected > 0 { o.insert_id } else { 0 },
-        index.map(|i| i.to_string()).unwrap_or("null".into()),
-        o.said_id.map(|n| format!(",\"said_id\":{}", n)).unwrap_or_default(),
-        o.note.as_ref().map(|n| format!(",\"note\":\"{}\"", esc(n))).unwrap_or_default(),
-        o.database_collation.as_ref().map(|co| format!(",\"database_collation\":\"{}\"", esc(co))).unwrap_or_default(),
-        crate::warnings::json(&o.warned)
-    )
+pub(crate) fn outcome_json(o: &exec::Outcome, index: Option<u64>) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(128);
+    let (matched, own) = (o.matched.max(o.affected), if o.affected > 0 { o.insert_id } else { 0 });
+    let _ = write!(s, "{{\"ok\":true,\"affected\":{},\"matched\":{},\"last_insert_id\":{},\"insert_id\":{},\"index\":", o.affected, matched, o.last_insert_id, own);
+    let _ = match index {
+        Some(i) => write!(s, "{i}"),
+        None => write!(s, "null"),
+    };
+    if let Some(n) = o.said_id {
+        let _ = write!(s, ",\"said_id\":{n}");
+    }
+    if let Some(n) = &o.note {
+        let _ = write!(s, ",\"note\":\"{}\"", esc(n));
+    }
+    if let Some(co) = &o.database_collation {
+        let _ = write!(s, ",\"database_collation\":\"{}\"", esc(co));
+    }
+    s += &crate::warnings::json(&o.warned);
+    s.push('}');
+    s
 }
 
 /// What each table holds, in nadb's terms (for the parity report).
