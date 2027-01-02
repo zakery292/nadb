@@ -3436,7 +3436,7 @@ impl TryRead<'_> {
         let Stmt::Select(sel) = stmt else { return Err(Duration::ZERO) };
         let (t0, at, stop, tally) = (Instant::now(), view.at, opts.stop.clone(), opts.tally.clone());
         let mut ctx = Ctx::new(wall, seed);
-        let (mut spent, mut sent) = (crate::quick::Spent::from_now(), false);
+        let (mut spent, mut sent) = (plan.then(crate::quick::Spent::from_now), false);
         let found = crate::quick::tried(asked, due, &stop, tally.as_deref(), &mut ctx, |ctx| {
             opts.check(stmt, cat, acl, Some(gen), db).ok()?;
             let mut session = opts.session(db);
@@ -3454,12 +3454,13 @@ impl TryRead<'_> {
             let rd = TxReader { base: &vr, batch: &own, reserved: &none, log: None };
             if !plan {
                 // (To look whether it is a short one wastes little.)
-                spent = crate::quick::Spent::from_now();
+                spent = Some(crate::quick::Spent::from_now());
             }
             // Typed rows for a local port, if they fit one page.
             let Some(c) = stream.filter(|_| reply.local()) else { return crate::quick::run(sel, cat, &rd, ctx, &session) };
             let mut page = crate::stream::Output::page(reply.clone(), c.clone(), at);
-            let rs = nadb_sql::query::stream::select_to(sel, cat, &rd, ctx, &session, &mut page).ok()?;
+            let mut rs = nadb_sql::query::stream::select_to(sel, cat, &rd, ctx, &session, &mut page).ok()?;
+            page.whole(&mut rs).ok()?;
             if page.started() {
                 sent = true;
                 page.finish(Ok(rs), &ctx.more);
@@ -3472,7 +3473,7 @@ impl TryRead<'_> {
             let _ = reply.send(result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more));
             sent = true;
         }
-        if sent { Ok(()) } else { Err(spent.so_far()) }
+        if sent { Ok(()) } else { Err(spent.map_or(Duration::ZERO, |s| s.so_far())) }
     }
 }
 
@@ -4268,7 +4269,7 @@ impl Asker {
                     if let std::borrow::Cow::Owned(sql) = nadb_sql::ansi::read(&text, None)? {
                         text = sql;
                     }
-                    nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string())
+                    nadb_sql::template::parse(&text, &db).map_err(|e| e.to_string())
                 })(),
             };
             if let Ok(Some(st)) = &stmt {

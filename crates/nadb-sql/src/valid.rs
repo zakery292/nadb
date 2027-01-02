@@ -143,6 +143,17 @@ pub(super) fn decimals(e: &Expr, sources: &Sources) -> Result<(), String> {
 
 pub(super) fn condition(e: Expr, sources: &Sources) -> Result<Expr, String> {
     if !STRICT_WRITE.get() { return Ok(e); }
+    if settled::whole_numbers(&e, sources) {
+        if crate::template::checking() {
+            let full = condition_fully(e.clone(), sources);
+            assert!(full.as_ref() == Ok(&e), "settled: {e:?}\n  strict: {full:?}");
+        }
+        return Ok(e);
+    }
+    condition_fully(e, sources)
+}
+
+fn condition_fully(e: Expr, sources: &Sources) -> Result<Expr, String> {
     decimals(&e, sources)?;
     let e = truths_as_numbers(&e, sources);
     let refused: RefCell<Option<String>> = RefCell::new(None);

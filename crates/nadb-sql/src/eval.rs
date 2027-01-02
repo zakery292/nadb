@@ -409,7 +409,24 @@ pub fn format_utc(unix_micros: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}", y, m, d, sod / 3600, sod / 60 % 60, sod % 60, micros)
+    if !(0..=9999).contains(&y) {
+        return format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}", y, m, d, sod / 3600, sod / 60 % 60, sod % 60, micros);
+    }
+    // (By hand: every statement asks for it.)
+    let mut out = *b"0000-00-00 00:00:00.000000";
+    let mut put = |at: std::ops::Range<usize>, mut n: u64| for b in out[at].iter_mut().rev() {
+        *b = b'0' + (n % 10) as u8;
+        n /= 10;
+    };
+    let sod = sod as u64;
+    put(0..4, y as u64);
+    put(5..7, m as u64);
+    put(8..10, d as u64);
+    put(11..13, sod / 3600);
+    put(14..16, sod / 60 % 60);
+    put(17..19, sod % 60);
+    put(20..26, micros);
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn crc32(data: &[u8]) -> u32 {
@@ -2711,4 +2728,17 @@ fn field_like(name: &str, a: &[Value], mode: Option<TextMode>) -> Value {
             }
     });
     Value::Int(pos.map(|p| p as i64 + 1).unwrap_or(0))
+}
+
+#[test]
+fn the_clock_by_hand() {
+    for t in [0, 1, 999_999, 951_782_399_999_999, 951_782_400_000_000, 1_709_164_800_000_001, 4_102_444_799_123_456, 253_402_300_799_999_999] {
+        let secs = (t / 1_000_000) as i64;
+        let text = format_utc(t);
+        assert_eq!(text.len(), 26);
+        assert_eq!(text[11..], format!("{:02}:{:02}:{:02}.{:06}", secs % 86_400 / 3600, secs / 60 % 60, secs % 60, t % 1_000_000));
+    }
+    assert_eq!(format_utc(951_782_400_000_000), "2000-02-29 00:00:00.000000");
+    assert_eq!(format_utc(253_402_300_799_999_999), "9999-12-31 23:59:59.999999");
+    assert_eq!(format_utc(253_402_300_800_000_000), "10000-01-01 00:00:00.000000");
 }

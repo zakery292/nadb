@@ -761,6 +761,36 @@ not fit is run again from the start as in 3. A statement like it (the same but
 for its numbers and texts) is not tried for 500 times what that took, at most
 10 s: each wastes at most a 500th of a CPU, all of them together a fifth.
 
+### What is not prepared again
+
+Most of what a small statement costs is not its rows but making it ready. Five
+short ways save a part of that. None of them keeps a plan: the key is chosen
+each time, by the tables as they are then.
+
+- The parsed form of a statement is kept by its text without its numbers and
+  texts (`template.rs`), and the new values are put in. It is made the second
+  time such a text comes. What is read otherwise, a comment, a variable or
+  `LIKE ... ESCAPE`, say, goes to the parser. Only a value the parser takes as
+  it is, whatever it says, is put in: a side of a comparison, or one of an
+  INSERT. One in a function or in what is selected belongs to the text. At most
+  4,096 texts are kept, 4 MiB in all with their parsed forms (by estimate). To
+  make them may take only the time that they save, and 1% of a core. When the
+  room is full, what was of use in the last second stays: with more texts than
+  fit, some are kept and the others go to the parser.
+- A condition that compares an INT or a text column with its like takes none
+  of the passes for dates, JSON, years and so on (`settled.rs`).
+- `id = 5` on the whole primary key, and a join that primary keys narrow to one
+  row, are not compared with other ways.
+- A SELECT of columns of one table, with plain comparisons or no WHERE, and no
+  ORDER BY, goes straight from its parsed form to the rows (`plain.rs`). Not
+  where two collations or character sets meet, for a view, a table with row policies, a JSON column or FOR UPDATE, say.
+- The answer of a join or a sum that fits one page goes to the client as typed
+  rows, as that of a SELECT from one table does, not by way of JSON.
+
+`NADB_TEMPLATES=check` takes the long way as well each time for the parsed form,
+the passes, the key of `id = 5` and the SELECT of one table, and stops the statement if they differ;
+`off` turns the first of them off. Both are for tests.
+
 ## Who served a statement
 
 `SELECT v, @@nadb_node, @@nadb_term, @@nadb_applied FROM t` says of this very

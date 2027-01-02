@@ -66,6 +66,10 @@ pub(crate) mod whole;
 mod years;
 #[path = "behind.rs"]
 mod behind;
+#[path = "settled.rs"]
+mod settled;
+#[path = "plain.rs"]
+mod plain;
 #[path = "about.rs"]
 pub(crate) mod about;
 pub use about::{named, VARIABLE};
@@ -2481,6 +2485,17 @@ pub(crate) fn for_table(e: &Expr, t: &Arc<TableDef>) -> Result<Expr, String> {
 /// As `typed`, of a value that is written. (Without its dates d + 0 stored
 /// 2020 for 2020-01-02, and d = '2020-1-2' was 0.)
 pub(crate) fn to_write(e: &Expr, sources: &Sources) -> Result<Expr, String> {
+    if settled::sum(e, sources) {
+        if crate::template::checking() {
+            let full = to_write_fully(e, sources);
+            assert!(full.as_ref() == Ok(e), "settled: {e:?}\n  written: {full:?}");
+        }
+        return Ok(e.clone());
+    }
+    to_write_fully(e, sources)
+}
+
+fn to_write_fully(e: &Expr, sources: &Sources) -> Result<Expr, String> {
     let e = whole::one_type(e, sources);
     as_dates(&as_numbers(as_json(as_members(e.into_owned(), sources), sources), sources), sources)
 }
@@ -2578,6 +2593,17 @@ fn typed(e: &Expr, sources: &Sources, condition: bool) -> Result<Expr, String> {
 }
 
 fn typed_for(e: &Expr, sources: &Sources, condition: bool, usage: DateUse) -> Result<Expr, String> {
+    if settled::settled(e, sources, condition) {
+        if crate::template::checking() {
+            let full = typed_fully(e, sources, condition, usage);
+            assert!(full.as_ref() == Ok(e), "settled: {e:?}\n  passes: {full:?}");
+        }
+        return Ok(e.clone());
+    }
+    typed_fully(e, sources, condition, usage)
+}
+
+fn typed_fully(e: &Expr, sources: &Sources, condition: bool, usage: DateUse) -> Result<Expr, String> {
     // Keep the guard for unresolved clock and timestamp combinations.
     let mut unstable = false;
     walk(e, &mut |x| {
@@ -4944,10 +4970,22 @@ fn chosen(src: &Source, by_col: &HashMap<usize, Vec<Cond>>, rd: &dyn Reader) -> 
 }
 
 fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &mut Ctx) -> Option<Plan> {
+    if let Some(p) = settled::by_id(src, si, conds, sources) {
+        if crate::template::checking() {
+            settled::same_plan(&p, plan_from_allowed(&src.def, &conditions(si, conds, sources, bound, ctx), |i| src.hints[0].allows(i)), conds);
+        }
+        return Some(p);
+    }
     plan_from_allowed(&src.def, &conditions(si, conds, sources, bound, ctx), |i| src.hints[0].allows(i))
 }
 
 fn plan_for_cost(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
+    if let Some(p) = settled::by_id(src, si, conds, sources).filter(|_| ctx.more.search.is_none()) {
+        if crate::template::checking() {
+            settled::same_plan(&p, chosen(src, &conditions(si, conds, sources, bound, ctx), rd), conds);
+        }
+        return Some(p);
+    }
     let by_col = conditions(si, conds, sources, bound, ctx);
     let usual = chosen(src, &by_col, rd);
     if si == 0 && ctx.more.search.is_some() {
@@ -7742,7 +7780,12 @@ fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             return select_union(sel, cat, rd, ctx, s);
         }
         if !has_derived(sel) {
-            return select_top_to(sel, cat, rd, ctx, s, sink);
+            let Some(sink) = sink else { return select_top_to(sel, cat, rd, ctx, s, None) };
+            let Some(r) = plain::ready(sel, cat, rd, ctx, s) else { return select_top_to(sel, cat, rd, ctx, s, Some(sink)) };
+            if crate::template::checking() {
+                return plain::compared(r, || select_top_to(sel, cat, rd, ctx, s, Some(sink)));
+            }
+            return stream::walk(sink, sel, cat, rd, ctx, &r.sources, r.cols, &r.exprs, &r.filter, r.ordered);
         }
         let (sel, ov) = derive(sel, cat, rd, ctx, s)?;
         select_top(&sel, &ov.cat, &ov, ctx, s)
@@ -8748,6 +8791,11 @@ fn tables_of_select<'a>(sel: &'a Select, out: &mut Vec<&'a TableRef>) {
     }
 }
 
+/// The column `c` of `src` in an answer.
+fn column_of(src: &Source, c: &ColDef) -> Column {
+    Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: digits_shown(c) }
+}
+
 fn select_top(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     select_top_to(sel, cat, rd, ctx, s, None)
 }
@@ -8760,9 +8808,9 @@ fn select_top_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     // Session settings read the connection's values (review of dee7926:
     // @@autocommit was always 1).
     let owned;
-    let sel = if format!("{:?}", sel.items).to_ascii_lowercase().contains("@@") {
+    let sel = if settled::asks_settings(&sel.items) {
         let mut b = sel.clone();
-        for it in b.items.iter_mut() {
+        for it in b.items.iter_mut().filter(|i| settled::asks_setting(i)) {
             if let SelItem::Expr(e, name) = it {
                 // (Headed by what is written, not by its value.)
                 name.get_or_insert_with(|| expr_text(e));
@@ -8856,7 +8904,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                     }
                     any = true;
                     for c in src.def.columns.iter().filter(|c| !hidden(&c.name)) {
-                        cols.push(Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: digits_shown(c) });
+                        cols.push(column_of(src, c));
                         exprs.push(Expr::Col(Some(src.binding.clone()), c.name.clone()));
                     }
                 }
@@ -8874,7 +8922,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
                         })?;
                         let src = &sources[si];
                         let c = &src.def.columns[ci];
-                        Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: digits_shown(c) }
+                        column_of(src, c)
                     }
                     // Titled as written, before session values were put in.
                     _ => {
@@ -9164,6 +9212,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         ordered = None;
     }
     if let Some(sink) = sink.filter(|_| sel.order_by.is_empty() || ordered.is_some()) {
+        plain::compare(&sources, &cols, &exprs, &filter, &ordered);
         return stream::walk(sink, sel, cat, rd, ctx, &sources, cols, &exprs, &filter, ordered);
     }
     if sel.limit == Some(0) && plain {
@@ -10957,6 +11006,12 @@ pub fn is_point_write(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
     let Ok(sources) = resolve_sources(table, &[], cat, s) else { return true };
     if sub || !crate::fk::children(cat, &policy::whole(cat, &sources[0].def)).is_empty() {
         return false;
+    }
+    if settled::by_id(&sources[0], 0, std::slice::from_ref(f), &sources).is_some() {
+        if crate::template::checking() {
+            assert!(typed(&with_session(f, s), &sources, true).is_ok_and(|f| few_keys(&f, &sources)), "settled: {f:?} is not a few keys");
+        }
+        return true;
     }
     // (An error in it is found, and told, when it runs.)
     let Ok(f) = typed(&with_session(f, s), &sources, true) else { return true };
