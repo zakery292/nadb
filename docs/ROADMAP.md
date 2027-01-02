@@ -39,6 +39,7 @@ open. See R3 and R9 below.
 | P14 | In work | In a transaction, a [locking read, UPDATE or DELETE by key, or a small INSERT](02-write-path.md#a-statement-tried-by-its-connection) is worked out by its connection's thread. |
 | P14 | In work | A SELECT of [up to 8,192 rows](10-mysql-protocol.md#who-runs-a-select) runs on its connection's thread, once one like it did not fit 1,024. |
 | P14 | In work | A short range of an index [searches its first block](07-storage-engine.md#where-a-range-begins) and no longer walks it. A COUNT over ten such ranges took 17 to 22 % less CPU on one node with one connection. |
+| M6.1 | In work | What `nadb check` calls "runs, but not as in MySQL", such as `LOCK TABLES`, can be [refused or warned of](12-check.md#refuse-it-when-it-is-sent) on the MySQL port. Without the setting nothing changes. |
 
 ### New in 0.1.8
 
@@ -141,13 +142,10 @@ how individual features were checked.
 | M5.2 | Done in 0.1.4 | Apply index hints when choosing keys. |
 | M5.3 | Done in 0.1.0 | Temporary tables, hidden row IDs, expression indexes and `CREATE TABLE … LIKE`. |
 | M5.3 | Open | Multi-valued keys and table partitioning. |
-| M5.4 | Open | Stored functions and scheduled events. |
 | M5.5 | In 0.1.9 | [`JSON_TABLE`](10-mysql-protocol.md#json_table). |
 | M5.5 | In 0.1.9 | [`LOAD DATA INFILE`](10-mysql-protocol.md#load-data-infile) of the server's own files, from one folder. |
 | M5.5 | Open | `LOAD XML` and spatial types. |
 | M5.4 | Open | Stored functions that write. |
-| M5.5 | Open | Server-side file loading, `JSON_TABLE` and spatial types. |
->>>>>>> functions
 | M5.6 | Done in 0.1.0 | Named time zones and decimals up to 65 digits. |
 | M5.7 | Done in 0.1.0 | Reuse subquery results where possible, query cancellation and warnings. |
 | M5.7 | Done in 0.1.5 | Preserve constant conditions when reusing a keyed correlated subquery. |

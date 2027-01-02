@@ -287,6 +287,10 @@ pub fn page(status: &J, (open, busy): (usize, usize)) -> String {
         }
         let _ = writeln!(p.0, "nadb_statement_seconds_sum{{kind=\"{kind}\"}} {}\nnadb_statement_seconds_count{{kind=\"{kind}\"}} {n}", t.micros.load(Relaxed) as f64 / 1e6);
     }
+    p.head("nadb_differences_total", "counter", "Statements that do not act as in MySQL, by kind, which the setting `differences` refused or answered with a warning. Accepted ones are not counted.");
+    for (kind, did, n) in crate::differences::counts() {
+        let _ = writeln!(p.0, "nadb_differences_total{{kind=\"{kind}\",did=\"{did}\"}} {n}");
+    }
     p.head("nadb_errors_total", "counter", "Errors sent to clients of the MySQL port, by MySQL's number.");
     for (code, n) in ERRORS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
         let _ = writeln!(p.0, "nadb_errors_total{{code=\"{code}\"}} {n}");
@@ -366,7 +370,7 @@ mod tests {
         failed(1062);
         let j = crate::mysql::parse_json(r#"{"node":1,"kind":"data","role":"peacekeeper","leader":1,"term":7,"short_rows":"stop","peers":[{"id":0,"received":5,"flushed":4}],"loop":{"flush done":{"ms":1500,"turns":2}},"sys":{"cpu_seconds":2.5,"load1":null},"steps":[{"name":"old: files","files":3,"of_files":9,"bytes":5,"of_bytes":8,"over":false,"failed":null},{"name":"b","over":true,"failed":"x"}]}"#).unwrap();
         let p = page(&j, (3, 1));
-        for line in ["nadb_info{node=\"1\",kind=\"data\",role=\"peacekeeper\"} 1", "nadb_peacekeeper 1", "nadb_term 7", "nadb_peer_flushed{peer=\"0\"} 4", "nadb_loop_seconds_total{step=\"flush done\"} 1.5", "nadb_cpu_seconds_total 2.5", "nadb_connections 3", "nadb_step_files_done{step=\"old: files\"} 3", "nadb_step_bytes{step=\"old: files\"} 8", "nadb_step_over{step=\"old: files\"} 0", "nadb_step_failed{step=\"old: files\"} 0", "nadb_step_over{step=\"b\"} 1", "nadb_step_share{step=\"rows without long values\"} 0", "nadb_step_failed{step=\"b\"} 1", "nadb_connections_running 1"] {
+        for line in ["nadb_info{node=\"1\",kind=\"data\",role=\"peacekeeper\"} 1", "nadb_peacekeeper 1", "nadb_term 7", "nadb_peer_flushed{peer=\"0\"} 4", "nadb_loop_seconds_total{step=\"flush done\"} 1.5", "nadb_cpu_seconds_total 2.5", "nadb_connections 3", "nadb_step_files_done{step=\"old: files\"} 3", "nadb_step_bytes{step=\"old: files\"} 8", "nadb_step_over{step=\"old: files\"} 0", "nadb_step_failed{step=\"old: files\"} 0", "nadb_step_over{step=\"b\"} 1", "nadb_step_share{step=\"rows without long values\"} 0", "nadb_step_failed{step=\"b\"} 1", "nadb_connections_running 1", "# TYPE nadb_differences_total counter"] {
             assert!(p.lines().any(|l| l == line), "{line}\n{p}");
         }
         assert!(!p.contains("load1") && p.contains("nadb_errors_total{code=\"1062\"}"));
