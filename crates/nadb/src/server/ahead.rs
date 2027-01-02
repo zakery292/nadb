@@ -132,7 +132,7 @@ impl Trying {
             return None;
         }
         // (With a loop that sleeps it is done as fast there: `FewKeys`.)
-        let small = matches!(stmt, Stmt::Select(_)) && opts.few.as_ref().is_some_and(|f| f.few);
+        let small = matches!(stmt, Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_)) && opts.few.as_ref().is_some_and(|f| f.few);
         if !small {
             return None;
         }

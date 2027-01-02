@@ -173,8 +173,8 @@ after it dearer.
 
 What is tried:
 
-- `SELECT ... FOR UPDATE` and `FOR SHARE` whose rows are found by whole unique
-  keys.
+- `SELECT ... FOR UPDATE` and `FOR SHARE`, `UPDATE` and `DELETE` whose rows are
+  found by whole unique keys.
 
 Not tried, and run on the loop as before:
 
