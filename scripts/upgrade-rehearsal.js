@@ -199,8 +199,12 @@ async function same() {
       }
     }
     if (n !== N) wrong(`node ${alone}: ${n} of ${N} rows`);
-    const [rows] = await query('SELECT w, n, COUNT(*) c FROM r.events GROUP BY w, n'), got = events.map(() => new Map());
-    rows.forEach((r) => got[r.w].set(r.n, r.c));
+    // (In parts: after an hour all of them are more than a small node holds for one answer.)
+    const got = events.map(() => new Map()), PART = 20000, [[most]] = await query('SELECT MAX(n) n FROM r.events');
+    for (let from = 0; from <= (most.n || 0); from += PART) {
+      const [rows] = await query('SELECT w, n, COUNT(*) c FROM r.events WHERE n >= ? AND n < ? GROUP BY w, n', [from, from + PART]);
+      rows.forEach((r) => got[r.w].set(r.n, r.c));
+    }
     let yes = 0, maybe = 0, maybeIn = 0;
     events.forEach((e, w) => {
       for (const k of e.yes) { yes++; if (got[w].get(k) !== 1) wrong(`node ${alone}: confirmed ${w}/${k} is there ${got[w].get(k) || 0} times`); }

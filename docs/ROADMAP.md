@@ -29,6 +29,12 @@ These priorities do not set a release date. Changing membership while a
 cluster runs and serving ordinary SQL reads locally on followers remain
 open. See R3 and R9 below.
 
+### New in 0.1.8, not released
+
+| Id | State | What is in it |
+|---|---|---|
+| P14 | In work | Preparing a statement with many `?` looks through its text once, not once for each of them. (Still for each in a select list without `FROM`.) |
+
 ### New in 0.1.7
 
 | Id | State | What is in it |
