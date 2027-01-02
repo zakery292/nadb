@@ -91,7 +91,12 @@ impl World {
     }
 
     fn tried(&self, sql: &str, own: &Arc<Batch>) -> Option<Made> {
-        carry(&parse(sql), sql, &self.ready(), own.clone(), session(), &Default::default(), None)
+        self.carried(sql, own, false)
+    }
+
+    /// (`single`: outside a transaction.)
+    fn carried(&self, sql: &str, own: &Arc<Batch>, single: bool) -> Option<Made> {
+        carry(&parse(sql), sql, &self.ready(), (own.clone(), single), session(), &Default::default(), None)
     }
 
     fn stands(&self, made: Made, own: &Arc<Batch>) -> Option<Written> {
@@ -126,12 +131,12 @@ fn what_it_read_was_changed_before_the_loop_looked() {
         ("INSERT INTO t VALUES (9, 19, 0, 1) ON DUPLICATE KEY UPDATE v = v + 1", "INSERT INTO t VALUES (9, 18, 4, 1)", "INSERT INTO t VALUES (8, 18, 4, 1)"),
         ("REPLACE INTO t VALUES (1, 12, 0, 1)", "UPDATE t SET v = 5 WHERE id = 2", "UPDATE t SET v = 5 WHERE id = 3"),
     ];
-    for applied in [false, true] {
+    for (applied, single) in [(false, false), (false, true), (true, false), (true, true)] {
         for (sql, other, apart) in cases {
             let own = Arc::new(Batch::default());
             for (change, stands) in [(Some(other), false), (Some(apart), true), (None, true)] {
                 let mut w = World::new("read");
-                let made = w.tried(sql, &own).unwrap_or_else(|| panic!("not tried: {sql}: {:?}", w.run(sql, &own)));
+                let made = w.carried(sql, &own, single).unwrap_or_else(|| panic!("not tried: {sql}: {:?}", w.run(sql, &own)));
                 if let Some(c) = change {
                     w.write(c).unwrap();
                 }
@@ -140,9 +145,14 @@ fn what_it_read_was_changed_before_the_loop_looked() {
                 }
                 let back = w.stands(made, &own);
                 assert_eq!(back.is_some(), stands, "{sql} after {change:?}, applied: {applied}");
-                if let Some((done, log, _, _, wants)) = back {
-                    assert_eq!(told(&done.unwrap()), told(&w.run(sql, &own).unwrap()), "{sql}");
-                    assert!(log.since == w.last && !wants.unwrap().locks.is_empty(), "{sql}");
+                if let Some((done, log, _, entry, wants)) = back {
+                    let done = done.unwrap();
+                    assert_eq!(told(&done), told(&w.run(sql, &own).unwrap()), "{sql}");
+                    assert!(log.since == w.last && wants.is_none() == single, "{sql}");
+                    // What the loop asks for it while a transaction is open.
+                    let locks = wants.map_or_else(|| wanted(&parse(sql), &done.0, &log, Some(&ReadRanges::default())), |w| w.locks);
+                    assert!(!locks.is_empty(), "{sql}");
+                    assert_eq!(entry, (single && !done.0.is_empty()).then(|| done.0.encode()), "{sql}");
                 }
             }
         }
@@ -270,6 +280,12 @@ fn what_the_loop_alone_can_say_is_left_to_it() {
     // (If it came to one all the same: a counter gives it away.)
     assert!(w.tried("INSERT INTO a (v) VALUES (1)", &none).is_none());
     assert!(w.tried("INSERT INTO a VALUES (9, 1)", &none).is_none());
+    // (Every node is to read the accounts again: the loop says so in the entry.)
+    w.write("CREATE TABLE nadb_system.users (user VARCHAR(80) NOT NULL, host VARCHAR(255) NOT NULL, auth_string TEXT, PRIMARY KEY (user, host))").unwrap();
+    w.write("INSERT INTO nadb_system.users VALUES ('a', '%', 'x')").unwrap();
+    w.apply();
+    let sql = "UPDATE nadb_system.users SET auth_string = 'y' WHERE user = 'a' AND host = '%'";
+    assert!(w.carried(sql, &none, false).is_some() && w.carried(sql, &none, true).is_none());
     // An error is told by the loop.
     assert!(w.tried("INSERT INTO t VALUES (1, 7, 7, 1)", &none).is_none());
 }

@@ -36,7 +36,7 @@ open. See R3 and R9 below.
 | M5.5 | In 0.1.9, more to do | [Full-text search](19-fulltext.md) in natural language mode with its score, the operators of the Boolean mode, and one index over several columns. Open: query expansion, other collations. |
 | M5.4 | In 0.1.9, more to do | [Stored functions](21-functions.md) that read, in any statement, and from a dump. Open: functions that write, and a faster loop in a body. |
 | M5.4 | In 0.1.9 | [Scheduled events](22-events.md): each moment runs at most once, whichever node leads. |
-| P14 | In work | In a transaction, a [locking read, UPDATE or DELETE by key, or a small INSERT](02-write-path.md#a-statement-tried-by-its-connection) is worked out by its connection's thread. |
+| P14 | In work | In a transaction, a [locking read, UPDATE or DELETE by key, or a small INSERT](02-write-path.md#a-statement-tried-by-its-connection) is worked out by its connection's thread. So is a single UPDATE or DELETE by key. |
 | P14 | In work | A SELECT of [up to 8,192 rows](10-mysql-protocol.md#who-runs-a-select) runs on its connection's thread, once one like it did not fit 1,024. |
 | P14 | In work | A short range of an index [searches its first block](07-storage-engine.md#where-a-range-begins) and no longer walks it. A COUNT over ten such ranges took 17 to 22 % less CPU on one node with one connection. |
 | M6.1 | In work | What `nadb check` calls "runs, but not as in MySQL", such as `LOCK TABLES`, can be [refused or warned of](12-check.md#refuse-it-when-it-is-sent) on the MySQL port. Without the setting nothing changes. |

@@ -171,9 +171,9 @@ holds up all connections.
 
 ### A statement tried by its connection
 
-The small statements of a transaction were most of what the main loop did.
-Their connection's thread now carries them out first (`server/ahead.rs`), and
-the loop only looks whether that still holds:
+The small statements of a transaction, and single writes, were most of what the
+main loop did. Their connection's thread now carries them out first
+(`server/ahead.rs`), and the loop only looks whether that still holds:
 
 1. The thread takes the last state from the shelf ([read lease](16-read-lease.md),
    "A short SELECT on its connection's own thread") and lays the writes of
@@ -189,6 +189,10 @@ the loop only looks whether that still holds:
 4. From here it is any other statement: the loop asks who holds the rows,
    gives the locks or lets it wait, adds the writes to the transaction, and
    answers with the same [proof of leadership](16-read-lease.md).
+
+A single write (autocommit, outside a transaction) has no writes of its own to
+lay over the state. Its thread also makes its entry for the log, and the loop
+proposes that. It is answered when the entry is confirmed, as before.
 
 If anything in step 3 is different, the loop runs the statement itself, as if
 nobody had tried. It also does so after a wait for a lock, and for every error:
@@ -209,7 +213,9 @@ Not tried, and run on the loop as before:
 
 - with triggers, row policies, temporary tables, `SKIP LOCKED`, or while a
   table is being copied;
-- a statement outside a transaction;
+- outside a transaction, all but `UPDATE` and `DELETE`. A single `INSERT` of one
+  row cost about 30 % more CPU when it was tried ahead, for 6 to 17 % more of
+  them a second with 64 connections;
 - a statement that another node sends on for its client;
 - unless the loop is busy. To run a statement elsewhere and look through what it
   read costs more CPU in all, and spares only the loop. So nothing is tried

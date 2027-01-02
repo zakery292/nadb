@@ -103,8 +103,11 @@ pub(crate) struct Made {
     /// The transaction's writes that it saw.
     own: Arc<Batch>,
     done: (Batch, exec::Outcome, Option<String>),
+    /// Its entry in the log, if it is one by itself.
+    encoded: Option<Vec<u8>>,
     log: TxLog,
-    wants: Wants,
+    /// (Of a transaction. Of a single write the loop asks only while any is open.)
+    wants: Option<Wants>,
 }
 
 /// The state the loop puts it to.
@@ -121,7 +124,7 @@ pub(super) struct Present<'a> {
 impl Made {
     /// As if it had run now; None: it has to.
     pub(super) fn stands(self, now: Present) -> Option<Written> {
-        let Made { term, gen, session, own, done, mut log, wants } = self;
+        let Made { term, gen, session, own, done, encoded, mut log, wants } = self;
         let same = Arc::ptr_eq(&own, now.own) || own.is_empty() && now.own.is_empty();
         drop(own);
         if !same || term != now.term || gen != now.gen || log.stale || !session.same(now.session) {
@@ -133,7 +136,7 @@ impl Made {
             return None;
         }
         log.since = now.at;
-        Some((Ok(done), log, ReadRanges::default(), None, Some(wants)))
+        Some((Ok(done), log, ReadRanges::default(), encoded, wants))
     }
 }
 
@@ -158,7 +161,12 @@ pub(super) struct Trying {
 impl Trying {
     /// For every statement that goes to the loop.
     pub(super) fn run(&self, home: &Home, db: &str, text: &str, stmt: &Stmt, opts: &mut SqlOpts) -> Option<Box<Made>> {
-        let id = opts.tx?;
+        let single = opts.tx.is_none();
+        // (A single INSERT leaves the loop with almost as much to do: 30 % more
+        // CPU for a tenth more of them.)
+        if single && (!matches!(stmt, Stmt::Update(_) | Stmt::Delete(_)) || opts.begin.is_some() || opts.last || opts.console.is_some()) {
+            return None;
+        }
         let shelf = &home.shelf;
         if let Some(shape) = self.last.take() {
             shelf.clashes.note(shape, self.desk.again.swap(false, Ordering::Relaxed), Instant::now());
@@ -166,7 +174,7 @@ impl Trying {
         if is_read(stmt) {
             return None; // (It changes nothing of them.)
         }
-        let own = self.desk.take(id, opts.begin.is_some());
+        let own = opts.tx.map_or_else(|| Some(Arc::default()), |id| self.desk.take(id, opts.begin.is_some()));
         if !shelf.loaded.load(Ordering::Relaxed) {
             return None; // (Nor are the later ones of this transaction.)
         }
@@ -199,7 +207,7 @@ impl Trying {
         }
         // No turn is free: to the loop, at once.
         let inside = shelf.line.enter(text)?;
-        let made = carry(stmt, text, &r, own, session, &opts.stop, opts.tally.as_deref());
+        let made = carry(stmt, text, &r, (own, single), session, &opts.stop, opts.tally.as_deref());
         drop(inside);
         crate::metrics::TRIED_AHEAD.fetch_add(1, Ordering::Relaxed);
         match made {
@@ -219,7 +227,7 @@ impl Trying {
 /// Run it over `r` and the writes of its transaction. None: it was long, it
 /// failed, or it asked what only the loop knows. It runs there, or on a
 /// thread, as if it came now.
-fn carry(stmt: &Stmt, text: &str, r: &crate::own::Ready, own: Arc<Batch>, session: Session, stop: &nadb_store::cpu::Stop, tally: Option<&nadb_store::cpu::Tally>) -> Option<Made> {
+fn carry(stmt: &Stmt, text: &str, r: &crate::own::Ready, (own, single): (Arc<Batch>, bool), session: Session, stop: &nadb_store::cpu::Stop, tally: Option<&nadb_store::cpu::Tally>) -> Option<Made> {
     let log = RefCell::new(TxLog { since: r.view.at, ..TxLog::default() });
     let mut ctx = Ctx::new(wall_us(), random_seed());
     // (The loop asks that of what it writes.)
@@ -228,13 +236,21 @@ fn carry(stmt: &Stmt, text: &str, r: &crate::own::Ready, own: Arc<Batch>, sessio
         let (vr, none) = (ViewReader::new(r.view.clone()), HashMap::new());
         let rd = TxReader { base: &vr, batch: &own, reserved: &none, log: Some(&log) };
         let done = carry_out(stmt, text, &r.cat, &rd, ctx, &session, r.view.at).ok()?;
-        let wants = Wants { locks: wanted(stmt, &done.0, &log.borrow(), None), bytes: batch_bytes(&done.0) };
+        let wants = (!single).then(|| Wants { locks: wanted(stmt, &done.0, &log.borrow(), None), bytes: batch_bytes(&done.0) });
         Some((done, wants))
     })?;
-    let log = log.into_inner();
+    let (log, mut done) = (log.into_inner(), done);
+    // (A single write of accounts is marked in its entry, and the loop has more
+    // to do for it: `factor::protect`. Of a transaction COMMIT does that.)
+    if single {
+        nadb_sql::acl::mark(&mut done.0, &r.cat.acl);
+    }
     // (Ids are given out on the loop, and the catalog is its own.)
     let shared = done.0.changes.first_key_value().is_some_and(|(k, _)| k.starts_with(&[0; 4]));
-    (!shared && !log.counters && !log.long()).then(|| Made { term: r.term, gen: r.gen, session, own, done, log, wants })
+    (!shared && !log.counters && !log.long()).then(|| {
+        let encoded = (single && !done.0.is_empty()).then(|| done.0.encode());
+        Made { term: r.term, gen: r.gen, session, own, done, encoded, log, wants }
+    })
 }
 
 /// Nothing that another statement or the loop has a part in.
