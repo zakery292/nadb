@@ -213,6 +213,12 @@ fn a_feature_counts_only_when_every_data_node_shows_it() {
     says(&mut n, 1, true, mark(ET) & !words);
     assert_eq!(n.lacking(words), [1]);
     says(&mut n, 1, true, mark(ET));
+    // (0.1.7 shows that it runs procedures, and not that it runs functions.)
+    let functions = nadb_core::FEATURE_FUNCTIONS_EVENTS;
+    assert!(n.lacking(functions).is_empty());
+    says(&mut n, 1, true, mark(ET) & !functions);
+    assert_eq!((n.lacking(functions), n.lacking(nadb_core::FEATURE_PROCEDURES)), (vec![1], vec![]));
+    says(&mut n, 1, true, mark(ET));
     // Another program may come up under its name.
     drive(&mut n, now, Input::LinkReset { peer: 1 });
     assert_eq!(n.lacking(words), [1]);

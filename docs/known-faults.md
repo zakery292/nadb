@@ -193,6 +193,11 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **An upsert that a trigger brings back to the row as it was counts 1 row, in MySQL 2.** The row is the same.
 - **A CALL is refused (1235) if the procedure runs as a definer who is under a row policy, or the session logged in with a token.** It is not settled whose
   policies count. Make the procedure with `SQL SECURITY INVOKER`, or with a definer that no policy limits. More that differs: [docs/20](20-procedures.md), section 6.
+- **An `UNSIGNED` variable, parameter or `NEW.column` in the body of a trigger or procedure counts as a signed number.** `1 - 2` of two of them is -1, in
+  MySQL error 1690. In a [stored function](21-functions.md) it is right. A column of a table in a statement of the body is right everywhere.
+- **`CAST('25:00:01' AS TIME) + INTERVAL 1 SECOND` is NULL with a warning;** MySQL says `25:00:02`. Found on 2 January 2027. `ADDTIME` is right.
+- **A subquery that gives one whole number, divided, has too many decimals:** `(SELECT 3) / 2` is `1.500000000`, in MySQL `1.5000`. The value is the same.
+- **An account under a row policy cannot call a stored function (1235).** More that is refused or differs: [docs/21](21-functions.md), sections 1 and 4.
 - **While a cluster is being upgraded, a client of a node of 0.1.5 or older gets error 1105** ("a trigger asks who writes, and that was not said")
   where a column's default or a view asks for `CONNECTION_ID()` or `USER()`, if a newer node leads. Nothing is written. Before it was 0 and `root@%`.
 - **`CURRENT_USER()` in a view is the account that reads it.** In MySQL it is the view's definer, unless the view says `SQL SECURITY INVOKER`.
@@ -365,6 +370,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
 
+- **Drop all stored functions before you put all nodes back from 0.1.8 to an older version.** A node that cannot read them ends as soon as it should lead
+  ([docs/21](21-functions.md), section 5).
 - **Drop all procedures before you put all nodes back from 0.1.6 to an older version.** A node that cannot read them ends as soon as it should lead
   ([docs/20](20-procedures.md), section 5).
 - **Before you put nodes back from 0.1.6 to an older version, drop what has `COMPRESS`, `UNCOMPRESS` or `VALIDATE_PASSWORD_STRENGTH` saved in it:** views,

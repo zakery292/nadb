@@ -1,6 +1,6 @@
 # 20. Stored procedures
 
-Status: built, new in 0.1.6; **0.1.5 has no procedures** and refuses them. Procedures only: no stored functions, no events. What is said of MySQL here was tried on 9.7.4 on 1 January 2027, unless it says "not tried".
+Status: built, new in 0.1.6; **0.1.5 has no procedures** and refuses them. Procedures only: [stored functions](21-functions.md) have a page of their own, events are not in. What is said of MySQL here was tried on 9.7.4 on 1 January 2027, unless it says "not tried".
 
 **To use them** nothing has to be switched on, but every node with data has to run 0.1.6 and be up when a procedure is made (section 5). An example, for the `mysql` client:
 
@@ -58,8 +58,8 @@ The body is one statement or a `BEGIN ... END` with any number of these:
 Variables stand wherever a value can, in subqueries and in `LIMIT` too. A variable goes before a column of the same name, as in MySQL.
 
 **Refused at `CREATE PROCEDURE`, with the statement named:** statements about accounts and rights, `CREATE` of another trigger or procedure (1303), `USE`, `LOCK TABLES`
-and `LOAD DATA` (1314), `RETURN` (1313), `SELECT ... INTO OUTFILE`, and all that nadb does not run outside (1235, with what to do instead). `ALTER PROCEDURE`, stored
-functions and events: 1235. `GRANT ... ON PROCEDURE`: 1064; rights are given on a database or on all. Nothing is kept that would fail for a reason nadb knows at `CREATE`. A table that is not there is an error when the statement runs (1146), as in MySQL.
+and `LOAD DATA` (1314), `RETURN` (1313), `SELECT ... INTO OUTFILE`, and all that nadb does not run outside (1235, with what to do instead). `ALTER PROCEDURE` and
+events: 1235. `GRANT ... ON PROCEDURE`: 1064; rights are given on a database or on all. Nothing is kept that would fail for a reason nadb knows at `CREATE`. A table that is not there is an error when the statement runs (1146), as in MySQL.
 
 `DELIMITER` is a word of the `mysql` client, not of the server.
 

@@ -256,3 +256,31 @@ fn kept_shown_and_dropped() {
     assert_eq!(d.q("SELECT pfi()"), "1");
 }
 
+
+/// Whole numbers of a body are worked out without a SELECT: the values have
+/// to be those of one, at the edges too.
+#[test]
+fn whole_numbers_of_a_body() {
+    let d = db(&[
+        "CREATE FUNCTION up_to(k INT) RETURNS BIGINT DETERMINISTIC BEGIN DECLARE i INT DEFAULT 0; DECLARE r BIGINT DEFAULT 0; WHILE i < k AND NOT (i = 1000 OR r < 0) DO SET i = i + 1, r = r + i * 2; END WHILE; RETURN r; END",
+        "CREATE FUNCTION big(a BIGINT, b BIGINT) RETURNS BIGINT DETERMINISTIC RETURN a + b",
+        "CREATE FUNCTION small(a BIGINT) RETURNS INT DETERMINISTIC RETURN a * 2",
+        "CREATE FUNCTION rest(a INT, b INT) RETURNS INT DETERMINISTIC RETURN a % b",
+        "CREATE FUNCTION less(a INT, b INT) RETURNS VARCHAR(9) DETERMINISTIC BEGIN IF a < b THEN RETURN 'yes'; ELSEIF a >= b THEN RETURN 'no'; END IF; RETURN 'who knows'; END",
+        "CREATE FUNCTION minus(a INT UNSIGNED, b INT UNSIGNED) RETURNS INT DETERMINISTIC RETURN a - b",
+        "CREATE FUNCTION half(a INT) RETURNS INT DETERMINISTIC RETURN a / 2",
+        "CREATE FUNCTION text_(a INT) RETURNS VARCHAR(9) DETERMINISTIC RETURN a + 1",
+    ]);
+    for (sql, want) in [
+        ("SELECT up_to(0), up_to(3), up_to(2000)", "0|12|1001000"),
+        ("SELECT big(9223372036854775806, 1)", "9223372036854775807"),
+        ("SELECT rest(7, 3), rest(-7, 3), rest(7, -3), rest(NULL, 1)", "1|-1|1|NULL"),
+        ("SELECT less(1, 2), less(2, 2), less(NULL, 2)", "yes|no|who knows"),
+        ("SELECT half(5), text_(4), small(-5)", "3|5|-10"),
+    ] {
+        assert_eq!(d.q(sql), want, "{sql}");
+    }
+    assert_eq!(fails(&d, "SELECT big(9223372036854775807, 1)"), "BIGINT value is out of range in '(9223372036854775807 + 1)'");
+    assert_eq!(fails(&d, "SELECT small(1073741824)"), "Out of range value for column 'small' at row 1");
+    assert!(fails(&d, "SELECT minus(1, 2)").starts_with("BIGINT UNSIGNED value is out of range"));
+}

@@ -160,13 +160,15 @@ pub const FEATURE_SQL_FUNCTIONS: u64 = 1 << 55;
 pub const FEATURE_HAND_OVER: u64 = 1 << 58;
 /// Explicit databases, including their defaults and empty names.
 pub const FEATURE_DATABASES: u64 = 1 << 59;
-/// It keeps the stored functions of the catalog and runs them in the
-/// statements that call them (docs/21-functions.md).
-pub const FEATURE_STORED_FUNCTIONS: u64 = 1 << 60;
+/// One bit for two things that come out in the same version, 0.1.8: it keeps
+/// the stored functions of the catalog and runs them in the statements that
+/// call them, and it keeps the scheduled events (docs/21-functions.md). A
+/// version that sends it has to know both.
+pub const FEATURE_FUNCTIONS_EVENTS: u64 = 1 << 62;
 /// Every bit this version sends. A new one gets a line here and a number of
 /// 48..62 that no version ever had: 0.1.4 sends 49 for triggers it does not
 /// run (docs/14).
-pub const FEATURES: [u64; 10] = [FEATURE_LEASE, FEATURE_TRIGGERS, FEATURE_FULLTEXT, FEATURE_WEB_LOGIN, FEATURE_PROCEDURES, FEATURE_RETURN_HEARTBEAT, FEATURE_SQL_FUNCTIONS, FEATURE_HAND_OVER, FEATURE_DATABASES, FEATURE_STORED_FUNCTIONS];
+pub const FEATURES: [u64; 10] = [FEATURE_LEASE, FEATURE_TRIGGERS, FEATURE_FULLTEXT, FEATURE_WEB_LOGIN, FEATURE_PROCEDURES, FEATURE_RETURN_HEARTBEAT, FEATURE_SQL_FUNCTIONS, FEATURE_HAND_OVER, FEATURE_DATABASES, FEATURE_FUNCTIONS_EVENTS];
 pub const PROMISE_BITS: u64 = (1 << 48) - 1;
 
 pub fn mark(promise: Micros) -> u64 {
@@ -370,7 +372,7 @@ fn stored_sql_functions_have_their_own_bit() {
     assert_eq!(heartbeat_only & FEATURE_SQL_FUNCTIONS, 0);
     assert_eq!(mark(0) & FEATURE_SQL_FUNCTIONS, 1u64 << 55);
     assert_eq!(mark(0) & FEATURE_DATABASES, 1u64 << 59);
-    assert_eq!(mark(0) & FEATURE_STORED_FUNCTIONS, 1u64 << 60);
+    assert_eq!(mark(0) & FEATURE_FUNCTIONS_EVENTS, 1u64 << 62);
 }
 
 #[test]

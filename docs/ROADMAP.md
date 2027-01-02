@@ -29,6 +29,12 @@ These priorities do not set a release date. Changing membership while a
 cluster runs and serving ordinary SQL reads locally on followers remain
 open. See R3 and R9 below.
 
+### New in 0.1.8
+
+| Id | State | What is in it |
+|---|---|---|
+| M5.4 | In 0.1.8, more to do | [Stored functions](21-functions.md) that read, in any statement, and from a dump. Open: functions that write, and a faster loop in a body. |
+
 ### New in 0.1.7
 
 | Id | State | What is in it |
@@ -121,7 +127,7 @@ how individual features were checked.
 | M5.2 | Done in 0.1.4 | Apply index hints when choosing keys. |
 | M5.3 | Done in 0.1.0 | Temporary tables, hidden row IDs, expression indexes and `CREATE TABLE … LIKE`. |
 | M5.3 | Open | Multi-valued keys and table partitioning. |
-| M5.4 | Open | Stored functions and scheduled events. |
+| M5.4 | Open | Scheduled events, and stored functions that write. |
 | M5.5 | Open | Server-side file loading, `JSON_TABLE` and spatial types. |
 | M5.6 | Done in 0.1.0 | Named time zones and decimals up to 65 digits. |
 | M5.7 | Done in 0.1.0 | Reuse subquery results where possible, query cancellation and warnings. |

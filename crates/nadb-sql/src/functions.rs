@@ -840,7 +840,10 @@ impl Puts for Frame<'_> {
             return Ok(None);
         }
         let (c, v) = self.vars.get(n.to_ascii_lowercase().as_str()).ok_or_else(|| format!("Undeclared variable: {}", crate::parser::procedure::titled(n)))?;
-        Ok(Some(crate::fire::standing(v, c, several, greatest)))
+        let e = crate::fire::standing(v, c, several, greatest);
+        // (1 - 2 of two UNSIGNED is an error and not -1.)
+        let unsigned = matches!(c.kind, Kind::Int { unsigned: true, .. } | Kind::Bit { .. }) && !v.is_null();
+        Ok(Some(if unsigned { Expr::Cast { e: Box::new(e), ty: "unsigned".into() } } else { e }))
     }
 }
 
@@ -958,13 +961,59 @@ impl<'a> Frame<'a> {
         Ok(())
     }
 
+    /// What a loop counts and asks with: signed whole numbers, none of them
+    /// NULL, and nothing that does not fit. All else (None) goes the way of
+    /// a SELECT, which knows MySQL's types.
+    fn number(&self, e: &Expr) -> Option<i64> {
+        match e {
+            Expr::Lit(Lit::Num(n)) if n.len() < 19 && n.bytes().all(|b| b.is_ascii_digit()) => n.parse().ok(),
+            Expr::Col(None, n) if n.starts_with(VAR) => match self.vars.get(n.as_str())? {
+                (ColDef { kind: Kind::Int { unsigned: false, .. }, .. }, Value::Int(v)) => Some(*v),
+                _ => None,
+            },
+            Expr::Binary(op, a, b) => {
+                let (a, b) = (self.number(a)?, self.number(b)?);
+                match op.as_str() {
+                    "+" => a.checked_add(b),
+                    "-" => a.checked_sub(b),
+                    "*" => a.checked_mul(b),
+                    "%" | "mod" => a.checked_rem(b),
+                    "=" => Some(i64::from(a == b)),
+                    "<>" | "!=" => Some(i64::from(a != b)),
+                    "<" => Some(i64::from(a < b)),
+                    "<=" => Some(i64::from(a <= b)),
+                    ">" => Some(i64::from(a > b)),
+                    ">=" => Some(i64::from(a >= b)),
+                    "and" => Some(i64::from(a != 0 && b != 0)),
+                    "or" => Some(i64::from(a != 0 || b != 0)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn worth(&mut self, a: &Ask, kind: Option<&Kind>, ctx: &mut Ctx) -> Result<Value, String> {
+        if let (Ask::Value(e), None | Some(Kind::Int { .. })) = (a, kind) {
+            if let Some(n) = self.number(e) {
+                self.goes_on(ctx)?;
+                self.warned.clear();
+                return Ok(Value::Int(n));
+            }
+        }
         let mut r = self.rows(a, kind, ctx)?;
         Ok(crate::zone::clock(r.rows.pop().and_then(|mut r| r.pop()).unwrap_or(Value::Null)))
     }
 
     /// The value of an expression as `col` takes it.
     fn given(&mut self, a: &Ask, col: &ColDef, ctx: &mut Ctx) -> Result<Value, String> {
+        if let (Ask::Value(e), Kind::Int { bits: 32 | 64, unsigned: false }) = (a, &col.kind) {
+            if let Some(n) = self.number(e).filter(|n| matches!(col.kind, Kind::Int { bits: 64, .. }) || i32::try_from(*n).is_ok()) {
+                self.goes_on(ctx)?;
+                self.warned.clear();
+                return Ok(Value::Int(n));
+            }
+        }
         let s = self.s.clone();
         let _strict = crate::exec::StrictWrite::set(crate::session::is_strict(&s));
         let v = crate::session::no_zero_divisor(ctx, false, &s, |ctx| self.worth(a, Some(&col.kind), ctx));

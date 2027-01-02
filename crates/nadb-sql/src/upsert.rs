@@ -534,7 +534,7 @@ mod tests {
         d.ok("INSERT INTO g (id) VALUES (1)");
         assert!(d.err("INSERT INTO g (id, s) VALUES (2, 'X')").contains("is violated"));
         assert_eq!(d.q("SELECT * FROM g"), "1|ab|1-ab|abz");
-        assert!(d.err("CREATE TABLE h (a INT, b INT AS (introduced(a, a)))").contains("FUNCTION introduced does not exist"));
+        assert!(d.err("CREATE TABLE h (a INT, b INT AS (introduced(a, a)))").contains("contains a disallowed function: `introduced`"));
     }
 
     /// A row that MySQL tries again uses up another of the ids set aside:
