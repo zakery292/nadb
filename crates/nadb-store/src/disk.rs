@@ -108,6 +108,11 @@ impl File {
         }
     }
 
+    /// Does a test look at what is done to it?
+    pub fn watched(&self) -> bool {
+        self.watch.is_some()
+    }
+
     pub fn len(&self) -> io::Result<u64> {
         Ok(self.f.metadata()?.len())
     }
