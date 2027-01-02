@@ -31,7 +31,7 @@ systems other than Linux on x86-64 and ARM64. In `crates/nadb/src/wal.rs` see
 Measured on one NVMe disk, writes a second beside the same build with flushes:
 three nodes on the disk 59 to 82 % more. One node beside a program that flushes
 all the time: 35 to 65 % more with 4 to 64 writers, 2 to 26 % with one. One node with
-the disk to itself: no difference with up to 4 writers, 5 to 6 % more with 64.
+the disk to itself: no difference with up to 4 writers, 5 to 10 % more with 64.
 
 ## 2. Durability levels
 
