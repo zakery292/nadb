@@ -128,6 +128,10 @@ impl Client {
 }
 
 fn start() -> (Node, u16, Client) {
+    start_with(&[])
+}
+
+fn start_with(more: &[&str]) -> (Node, u16, Client) {
     let p = common::ports(3);
     let dir = std::env::temp_dir().join(format!("nadb-one-statement-{}-{}", std::process::id(), p[2]));
     std::fs::create_dir(&dir).unwrap();
@@ -135,7 +139,9 @@ fn start() -> (Node, u16, Client) {
         .args(["serve", "--new-cluster", "--id", "0", "--dir"])
         .arg(&dir)
         .args(["--mysql", &format!("127.0.0.1:{}", p[2])])
+        .args(more)
         .env("NADB_CLUSTER", format!("0=D@127.0.0.1:{}:{}", p[0], p[1]))
+        .env_remove("NADB_DIFFERENCES")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -143,6 +149,51 @@ fn start() -> (Node, u16, Client) {
     let node = Node(node, dir);
     let one = (0..100).find_map(|_| Client::login(p[2], 0).or_else(|| { std::thread::sleep(Duration::from_millis(200)); None })).expect("no login");
     (node, p[2], one)
+}
+
+/// `--differences` is what a session starts with, and has again after
+/// COM_RESET_CONNECTION (compat/differences.js has the rest).
+#[test]
+fn a_session_begins_with_the_differences_of_its_node() {
+    let (_node, port, mut one) = start_with(&["--differences", "locks=refuse, shows=warn"]);
+    assert_eq!(one.ask("SHOW OPEN TABLES"), ["0 rows"]);
+    assert_eq!(one.ask("SHOW WARNINGS"), ["1 rows"]);
+    assert_eq!(one.ask("/*!40000 LOCK TABLES t WRITE */"), ["1235"]);
+    assert_eq!(one.ask("SET nadb_differences = 'accept'"), ["ok"]);
+    assert_eq!(one.ask("LOCK TABLES t WRITE"), ["ok"]);
+    assert_eq!(Client::login(port, 0).unwrap().ask("LOCK TABLES t WRITE"), ["1235"]);
+    one.send(0, &[0x1f]);
+    assert_eq!(one.answers(), ["ok"]);
+    assert_eq!(one.ask("LOCK TABLES t WRITE"), ["1235"]);
+    assert_eq!(one.ask("UNLOCK TABLES"), ["ok"]);
+}
+
+/// A letter of several bytes where DO could stand: an error, and the
+/// connection goes on.
+#[test]
+fn a_statement_may_begin_with_any_letter() {
+    let (_node, _, mut c) = start();
+    for sql in ["\u{feff}LOCK TABLES t WRITE", "\u{feff}", "\u{4e00} 1", "d\u{e9} 1"] {
+        assert_eq!(c.ask(sql), ["1064"], "{sql:?}");
+    }
+    assert_eq!(c.ask("DO 1"), ["ok"]);
+}
+
+/// From the command line, the environment and the file.
+#[test]
+fn a_node_does_not_start_with_differences_that_cannot_be_read() {
+    let dir = std::env::temp_dir().join(format!("nadb-differences-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let conf = dir.join("nadb.conf");
+    std::fs::write(&conf, "differences = lock=refuse\n").unwrap();
+    for (args, env, says) in [(vec!["--differences", "refused"], "", "'refused' is not known"), (vec![], "locks", "'locks' is not known"), (vec!["--config", conf.to_str().unwrap()], "", "'lock' is not a kind")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_nadb")).args(["serve", "--id", "0", "--dir"]).arg(dir.join("data")).args(args)
+            .env("NADB_CLUSTER", "0=D@127.0.0.1:1:2").env("NADB_DIFFERENCES", env).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.code() == Some(1) && said.contains(says), "{said}");
+        assert!(!dir.join("data").exists());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// What an injection puts behind a `;` must not run.

@@ -366,6 +366,7 @@ a value may stand in `"..."`. The names are those of the options of `nadb serve`
 | `tls`, `tls-cert`, `tls-key` | doc 06 §6.5 |
 | `durability`, `cache-mb`, `min-free-mb`, `election-ms` | doc 02 §2, doc 09 §4a |
 | `slow-ms` | a statement that takes longer is written to the log, without its values: default 1000, 0: none (monitoring/README.md) |
+| `differences` | What the MySQL port does with statements that run, but not as in MySQL: `accept` (default), `warn` or `refuse`, or by kind: `locks=refuse, engines=warn` ([doc 12](12-check.md#refuse-it-when-it-is-sent)). New after 0.1.8. Set it on every node with a MySQL port. |
 | `local-infile` | `true` enables [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) on this node at startup. Default `false`. Set it on every node the proxy can choose for imports. |
 | `secure-file-priv` | A folder whose files accounts with the FILE right may read with [LOAD DATA INFILE](10-mysql-protocol.md#load-data-infile). Off if omitted. Only for 0.1.9 and newer. |
 | `console-backup-dir` | Private folder for [console backups](11-backup.md#console-backups). Off if omitted. |
@@ -382,9 +383,10 @@ data.
 node: one that has its data is not new, and its first start adds the files that
 the older version did not have.
 
-A name that it does not know is an error that says the line: so add `local-infile` only where 0.1.6 runs already. The command line
-wins over the file, and the file over `$NADB_CLUSTER`, `$NADB_KEY_FILE` and
-`$NADB_TLS`. Commands that talk to a cluster take `--config` too and use what
+A name that it does not know is an error that says the line: so add `local-infile` only where 0.1.6 runs already, and `differences`
+only on a node newer than 0.1.8. The command line
+wins over the file, and the file over `$NADB_CLUSTER`, `$NADB_KEY_FILE`,
+`$NADB_TLS` and `$NADB_DIFFERENCES`. Commands that talk to a cluster take `--config` too and use what
 they need of it: the nodes, the key and `tls`.
 
 ## 6. Making a release
