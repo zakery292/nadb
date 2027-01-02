@@ -158,6 +158,12 @@ holds up all connections.
 - **Is a table being copied?** The store is read for the state of a copying
   `ALTER` only while there may be one. What a statement or a COMMIT writes is
   held against it again before it is proposed.
+- **Which keys refer to this table?** An `UPDATE` or `DELETE` asks that up to
+  three times, and it was worked out from every foreign key of every table.
+  Beside 300 tables with two foreign keys each, none to the table that was
+  written, an `UPDATE` by key took 765 us of CPU, and 150 without them. Now a
+  key that names another table is passed over by its name: 165 us. (One node,
+  one connection.)
 - **Who holds these rows?** The locks of a transaction also keep the first 32
   bytes of their ends in a short list. Where those do not meet there is no
   clash. Where they do, the ranges themselves are compared.

@@ -235,7 +235,7 @@ See [access control](06-access-control.md) and [network roles](09-network-and-ro
 | P4 | Done in 0.1.0 | Parallel joins and choosing the starting table. |
 | P5 | Done in 0.1.0 | Seek to group boundaries for eligible minima and maxima. |
 | P6 | Open | Parallel reads within transactions. |
-| P7 | In work | Lower the CPU cost of a small statement. [Less is prepared again](10-mysql-protocol.md#what-is-not-prepared-again) for each one. In a transaction an `UPDATE` by key [runs on its connection's thread](02-write-path.md#a-statement-tried-by-its-connection). Next: index choice, the same outside a transaction, and rows listed by a secondary index. |
+| P7 | In work | Lower the CPU cost of a small statement. [Less is prepared again](10-mysql-protocol.md#what-is-not-prepared-again) for each one. In a transaction an `UPDATE` by key [runs on its connection's thread](02-write-path.md#a-statement-tried-by-its-connection), outside one too while the main loop is busy. Foreign keys of other tables [no longer cost a write much](02-write-path.md#what-the-main-loop-leaves-out-of-a-small-statement). Next: index choice, and rows listed by a secondary index. |
 | P8 | Open | Reduce the longest waits for heavily contested rows. |
 | P9 | Open | Attribute stalls to checkpoints, compaction and log cleaning in metrics. |
 | P10 | Open | Allow writes throughout a table rewrite. Today a copying ALTER holds back writes to that table. |

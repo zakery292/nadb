@@ -240,10 +240,26 @@ pub(crate) fn children(cat: &Catalog, t: &TableDef) -> Vec<u32> {
     incoming(cat, t).iter().map(|l| l.child.id).collect()
 }
 
+/// (Every UPDATE and DELETE asks this, of each key of every table: a name that
+/// is another one is passed over before anything is made of it.)
 fn incoming(cat: &Catalog, t: &TableDef) -> Vec<Link> {
+    // (If `t` is not in the catalog by its name, its name says nothing.)
+    let named = cat.tables.get(&t.name).is_some_and(|x| x.id == t.id);
+    let out = incoming_of(cat, t, |c, fk| !named || names(c, &fk.ref_table, &t.name));
+    if crate::template::checking() {
+        let of = |l: &[Link]| l.iter().map(|l| (l.child.id, l.name.clone(), l.cols.clone(), l.ref_cols.clone())).collect::<Vec<_>>();
+        assert_eq!(of(&out), of(&incoming_of(cat, t, |_, _| true)), "keys that refer to {}", t.name);
+    }
+    out
+}
+
+fn incoming_of(cat: &Catalog, t: &TableDef, may: impl Fn(&TableDef, &crate::ast::ForeignKey) -> bool) -> Vec<Link> {
     let mut out = Vec::new();
     for c in cat.tables.values() {
-        for i in 0..c.foreign_keys.len() {
+        for (i, fk) in c.foreign_keys.iter().enumerate() {
+            if !may(c, fk) {
+                continue;
+            }
             if let Ok(l) = resolve(cat, c, i) {
                 if l.parent.id == t.id {
                     out.push(l);
@@ -252,6 +268,21 @@ fn incoming(cat: &Catalog, t: &TableDef) -> Vec<Link> {
         }
     }
     out
+}
+
+/// Is `to`, as a key of `child` has it, the table `full` (with its database)?
+/// As `resolve` reads it.
+fn names(child: &TableDef, to: &str, full: &str) -> bool {
+    let (to, full) = (to.as_bytes(), full.as_bytes());
+    let Some(at) = full.len().checked_sub(to.len()) else { return false };
+    if !full[at..].eq_ignore_ascii_case(to) {
+        return false;
+    }
+    if to.contains(&b'.') {
+        return at == 0;
+    }
+    let db = table_db(child).as_bytes();
+    at == db.len() + 1 && full[at - 1] == b'.' && full[..at - 1].eq_ignore_ascii_case(db)
 }
 
 /// Does foreign key `i` of `child` refer to a whole unique key? Then one
@@ -521,7 +552,38 @@ fn rewrite_child(cat: &Catalog, t: &Arc<TableDef>, pk: &[u8], old: &[Value], new
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::testkit::Db;
+
+    /// A key's table is found by its name alone, however that is written, in
+    /// its own database or another, and not one whose name only ends so.
+    #[test]
+    fn the_keys_that_refer_to_a_table() {
+        let db = Db::new();
+        for sql in ["CREATE TABLE p (id INT PRIMARY KEY)", "CREATE TABLE pp (id INT PRIMARY KEY)", "CREATE TABLE a (id INT PRIMARY KEY, x INT, FOREIGN KEY (x) REFERENCES p (id))", "CREATE TABLE b (id INT PRIMARY KEY, x INT, y INT, FOREIGN KEY (x) REFERENCES pp (id), FOREIGN KEY (y) REFERENCES P (id))",
+            "CREATE TABLE own (id INT PRIMARY KEY, x INT, FOREIGN KEY (x) REFERENCES own (id))"] {
+            db.ok(sql);
+        }
+        let mut cat = db.cat();
+        let full = |n: &str| format!("{}.{n}", db.s.database);
+        let of = |cat: &Catalog, t: &TableDef| incoming(cat, t).iter().map(|l| l.child.name.rsplit('.').next().unwrap().to_string()).collect::<Vec<_>>();
+        // (From another database, by its whole name; and one of the same short name there.)
+        let other = |n: &str, to: &str, id: u32| {
+            let a = cat.tables[&full("a")].clone();
+            let keys = a.foreign_keys.iter().map(|f| crate::ast::ForeignKey { ref_table: to.into(), ..f.clone() }).collect();
+            Arc::new(TableDef { id, name: format!("other.{n}"), foreign_keys: keys, ..(*a).clone() })
+        };
+        let more = [other("far", &full("P"), 9001), other("near", "p", 9002), other("p", "nowhere", 9003)];
+        more.into_iter().for_each(|t| drop(Arc::make_mut(&mut cat.tables).insert(t.name.clone(), t)));
+        let p = cat.tables[&full("p")].clone();
+        assert_eq!(of(&cat, &p), ["a", "b", "far"]);
+        assert_eq!(of(&cat, &cat.tables[&full("pp")]), ["b"]);
+        assert_eq!(of(&cat, &cat.tables["other.p"]), ["near"]);
+        assert_eq!(of(&cat, &cat.tables[&full("own")]), ["own"]);
+        assert!(of(&cat, &cat.tables[&full("a")]).is_empty());
+        // By another name than the catalog has it: still by what it is.
+        assert_eq!(of(&cat, &TableDef { name: full("renamed"), ..(*p).clone() }), ["a", "b", "far"]);
+    }
 
     // (Answers of MySQL 9.7.4.)
     #[test]
