@@ -352,7 +352,7 @@ fn unknown(name: &str) -> String {
 }
 
 /// CREATE EVENT, ALTER EVENT: at the moment `utc`, in the session's zone.
-pub fn make(e: &EventStmt, utc: &str, cat: &Catalog, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+pub fn make(e: &EventStmt, utc: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let full = qualify(s, &e.name);
     let (db, name) = cut(&full);
     if db == crate::acl::SYSTEM_DB || crate::infoschema::is_info_schema(db) {
@@ -404,13 +404,16 @@ pub fn make(e: &EventStmt, utc: &str, cat: &Catalog, ctx: &mut Ctx, s: &Session)
     if e.body.as_ref().is_some_and(|b: &Box<CreateProcedure>| !b.same(&runs.made)) {
         return Err("the event did not read back as it was written".into());
     }
+    let status = e.status.or(old.map(|o| o.status)).unwrap_or(Status::Enabled);
+    // (A moment that is due and not claimed yet is not lost by a new comment.)
+    let since = old.filter(|o| e.when.is_none() && o.status == Status::Enabled && status == Status::Enabled).map_or(now, |o| o.since);
     let mut made = Event {
         name: to.clone(),
         plan,
         preserve: e.preserve.or(old.map(|o| o.preserve)).unwrap_or(false),
-        status: e.status.or(old.map(|o| o.status)).unwrap_or(Status::Enabled),
+        status,
         comment: e.comment.clone().or_else(|| old.map(|o| o.comment.clone())).unwrap_or_default(),
-        since: now,
+        since,
         created,
         // (Two changes of one microsecond would be taken for one.)
         altered: if old.is_some_and(|o| o.altered == utc) { format!("{}+", utc) } else { utc.to_string() },
@@ -436,10 +439,15 @@ pub fn make(e: &EventStmt, utc: &str, cat: &Catalog, ctx: &mut Ctx, s: &Session)
     let raw = made.encode();
     Event::decode(to_db, &raw)?;
     let mut batch = Batch::default();
+    // (What ran stays known, whatever is changed: or a moment of this second
+    // would run again. A new event of this name knows nothing of it.)
     if old.is_some() && low(&full) != low(&to) {
-        batch.del(key(&full));
+        let ran = rd.get(&ran_key(&full));
+        gone(&full, &mut batch);
+        if let Some(t) = ran {
+            batch.put(ran_key(&to), t);
+        }
     }
-    batch.del(ran_key(&full));
     batch.put(key(&to), raw);
     Ok((batch, Outcome::default()))
 }

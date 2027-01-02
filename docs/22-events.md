@@ -47,8 +47,9 @@ The units are those of MySQL from `SECOND` to `YEAR`, and the compound ones such
 - **No moment runs twice**, also when the Peacekeeper dies, is stopped for a while or hands over.
 - **A run can be lost.** A node that ends between the claim and the end of the body does not finish it, and nobody else does it again: what the body had committed stands, the rest is missing. nadb cannot know how far it came. Write a body so that its next run makes good what is missing, as the first example does.
 - **Moments missed while no Peacekeeper could be elected:** of a repeated event only the last one is made up for, and only if it is no more than five minutes old. A one-time event runs however late.
-- **An event does not overlap itself.** If it still runs at its next moment, that one starts when it is done, and moments in between are left out. MySQL starts a second one beside it. After a change of the Peacekeeper the old node can still be at a body it had begun while the new one starts the next moment.
-- At most 16 bodies run at once; more wait.
+- **An event does not overlap itself.** If it still runs at its next moment, that one starts when it is done, and moments in between are left out. MySQL starts a second one beside it. After a change of the Peacekeeper the old node can still be at a body it had begun while the new one starts the next moment, and a `RENAME` while it runs lets the next moment start beside it.
+- At most 16 bodies run at once, whosever they are; more wait. So 16 events that never end, also of one account, hold up all others until they are ended with `KILL`.
+- `ALTER EVENT` of any kind keeps what ran: a moment at or before the last one that ran does not run again. An event that is dropped and made anew is a new one: made in the same second as a moment of its schedule, it runs that moment again, as in MySQL.
 - Months and years are counted from the start by the calendar: from 31 January each month is the last day of the shorter ones.
 - `LAST_EXECUTED` is the moment that was due, not when the body began.
 - A one-time event, and a repeated one after its `ENDS`, is dropped once it was claimed; with `ON COMPLETION PRESERVE` it stays as `DISABLED`.
@@ -61,7 +62,7 @@ The units are those of MySQL from `SECOND` to `YEAR`, and the compound ones such
 
 ## 3. Rights
 
-nadb has no right `EVENT`. To make, change or drop events, or see them, an account needs both `CREATE ROUTINE` and `ALTER ROUTINE` on the database (else 1044). To name another account as definer it needs `CREATE USER` (else 1227). If the definer is dropped, its events fail with 1449 in the log.
+nadb has no right `EVENT`. To make, change or drop events, or see them, an account needs both `CREATE ROUTINE` and `ALTER ROUTINE` on the database (else 1044). To name another account as definer it needs `CREATE USER` (else 1227). If the definer is dropped, its events fail with 1449 in the log, if its account is locked with 3118.
 
 ## 4. Dumps
 

@@ -773,7 +773,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::Event(e) => {
             // (Within the session's zone NOW() is its own time.)
             let utc = ctx.wall.clone().unwrap_or_else(|| ctx.now.clone());
-            return crate::zone::read(cat, rd, ctx, s, |_, ctx| crate::events::make(e, &utc, cat, ctx, s));
+            return crate::zone::read(cat, rd, ctx, s, |_, ctx| crate::events::make(e, &utc, cat, rd, ctx, s));
         }
         Stmt::DropEvent { name, if_exists } => return crate::events::drop(name, *if_exists, cat, ctx, s),
         Stmt::EventDue(c) => return crate::events::claim(c, cat, rd),

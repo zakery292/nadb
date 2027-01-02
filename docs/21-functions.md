@@ -69,7 +69,7 @@ A function and a built-in one of the same name: the built-in one is called, unle
 
 **In a transaction** that reads an older moment, the functions are those of now, as its accounts and rights are. What they read is of that moment.
 
-**Rights.** `EXECUTE` to call it, asked before the statement runs and for every call in it, `CREATE ROUTINE` to make one, `ALTER ROUTINE` to drop one: on a database or on all. With `SQL SECURITY DEFINER` (also if nothing is said) a body reads with the definer's rights, with `INVOKER` with those of whoever runs the statement. A view asks `EXECUTE` of whom it runs for, and says 1356 if that fails. A definer that does not exist: 1449. **An account under a row policy cannot call a function yet** (1235), and a body may not read a table whose row policies hold the account it runs as.
+**Rights.** `EXECUTE` to call it, asked before the statement runs and for every call in it, `CREATE ROUTINE` to make one, `ALTER ROUTINE` to drop one: on a database or on all. With `SQL SECURITY DEFINER` (also if nothing is said) a body reads with the definer's rights, with `INVOKER` with those of whoever runs the statement. A view asks `EXECUTE` of whom it runs for, and says 1356 if that fails. A definer that does not exist: 1449. **Row policies:** a body may not read a table whose row policies hold the account it runs as, directly, through a view or through another function (1235, and no rows). That account is the definer, or with `INVOKER` the caller. A definer who is above the policies reads all rows, whoever calls. Other tables and other functions are not touched by it.
 
 ## 3. Time and limits
 

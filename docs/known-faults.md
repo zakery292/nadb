@@ -197,7 +197,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   MySQL error 1690. In a [stored function](21-functions.md) it is right. A column of a table in a statement of the body is right everywhere.
 - **`CAST('25:00:01' AS TIME) + INTERVAL 1 SECOND` is NULL with a warning;** MySQL says `25:00:02`. Found on 2 January 2027. `ADDTIME` is right.
 - **A subquery that gives one whole number, divided, has too many decimals:** `(SELECT 3) / 2` is `1.500000000`, in MySQL `1.5000`. The value is the same.
-- **An account under a row policy cannot call a stored function (1235).** More that is refused or differs: [docs/21](21-functions.md), sections 1 and 4.
+- **A stored function is refused (1235) if it reads a table whose row policies hold the account it runs as.** More that is refused or differs: [docs/21](21-functions.md), sections 1 and 4.
 - **While a cluster is being upgraded, a client of a node of 0.1.5 or older gets error 1105** ("a trigger asks who writes, and that was not said")
   where a column's default or a view asks for `CONNECTION_ID()` or `USER()`, if a newer node leads. Nothing is written. Before it was 0 and `root@%`.
 - **`CURRENT_USER()` in a view is the account that reads it.** In MySQL it is the view's definer, unless the view says `SQL SECURITY INVOKER`.

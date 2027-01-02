@@ -783,9 +783,10 @@ pub(crate) fn run(name: &str, args: Vec<Value>, cat: &Catalog, rd: &dyn Reader, 
     if ctx.more.shape {
         return Ok(Value::Null);
     }
-    if cat.rows.is_some() {
-        return not_yet("anything for an account under a row policy");
-    }
+    // (The policies of the statement around it are not those of who it runs
+    // as. Without them a table that is held is refused: `may`, and `narrow`.)
+    let bare = cat.rows.is_some().then(|| Catalog { rows: None, ..cat.clone() });
+    let cat = bare.as_ref().unwrap_or(cat);
     let _running = Running::new(&f.name, ctx.body.depth)?;
     // Nothing of the statement around it is seen from inside.
     let _aside = crate::query::Aside::new();
@@ -946,8 +947,8 @@ impl<'a> Frame<'a> {
             crate::access::check(&st, self.cat, &self.cat.acl, &self.s, a).map_err(|d| d.told())?;
         }
         let tables = crate::fire::under(crate::query::params::names_of(&st, &self.s.database), self.cat);
-        if let (Some(a), false) = (&self.s.access, self.cat.acl.security.is_empty()) {
-            if let Some(n) = tables.iter().find(|n| !a.bypass && a.held(n).is_some()) {
+        if self.s.access.as_ref().is_some_and(|a| !a.bypass && !(a.security.is_empty() && self.cat.acl.security.is_empty())) {
+            if let Some(n) = tables.iter().find(|n| self.cat.get(n).is_some_and(|t| crate::query::policy::held(t, self.cat, &self.s))) {
                 return not_yet(&format!("a SELECT of table '{}', whose row policies hold the account it runs as,", n.rsplit('.').next().unwrap_or(n)));
             }
         }

@@ -1209,3 +1209,80 @@ fn a_unique_value_of_two_rows_is_not_in_the_order_of_their_keys() {
         }
     }
 }
+
+/// Asked for each table a stored function reads, of the account it runs as:
+/// one that is held refuses the function, and nothing else does.
+#[test]
+fn stored_functions_and_held_tables() {
+    let d = db();
+    sys(&d, "REPLACE INTO grants VALUES ('u', '%', 'app', '*', 'SELECT,INSERT,UPDATE,DELETE,EXECUTE')");
+    sys(&d, "REPLACE INTO grants VALUES ('v', '%', 'app', '*', 'SELECT,EXECUTE')");
+    // (Whose the views are.)
+    sys(&d, "INSERT INTO users VALUES ('root', '%')");
+    sys(&d, "INSERT INTO grants VALUES ('root', '%', '*', '*', 'SELECT,INSERT,UPDATE,DELETE,EXECUTE,CREATE USER')");
+    for sql in [
+        "CREATE TABLE secret (id INT PRIMARY KEY, n INT)",
+        "CREATE TABLE free (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO secret VALUES (1, 10), (2, 20)",
+        "INSERT INTO free VALUES (1, 100), (2, 200)",
+        "CREATE VIEW w AS SELECT * FROM secret",
+        "CREATE FUNCTION add1(x INT) RETURNS INT NO SQL RETURN x + 1",
+    ] {
+        d.ok(sql);
+    }
+    for (account, security) in [("u", "DEFINER"), ("boss", "DEFINER"), ("root", "INVOKER")] {
+        let name = if security == "INVOKER" { "inv" } else { account };
+        let make = |f: &str, body: &str| d.ok(&format!("CREATE DEFINER={account}@`%` FUNCTION {name}_{f}() RETURNS INT READS SQL DATA SQL SECURITY {security} {body}"));
+        make("free", "RETURN (SELECT SUM(n) FROM free)");
+        make("direct", "RETURN (SELECT SUM(n) FROM secret)");
+        make("into", "BEGIN DECLARE x INT; SELECT SUM(n) INTO x FROM free WHERE id IN (SELECT id FROM secret); RETURN x; END");
+        make("view", "RETURN (SELECT SUM(n) FROM w)");
+        make("limit", "BEGIN DECLARE x INT DEFAULT 1; SELECT n INTO x FROM secret ORDER BY id LIMIT x; RETURN x; END");
+        make("caught", "BEGIN DECLARE x INT DEFAULT -1; DECLARE c CURSOR FOR SELECT n FROM secret; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET x = -2; OPEN c; RETURN x; END");
+        make("nested", &format!("RETURN {name}_direct() + 1"));
+    }
+    d.ok("CREATE VIEW calls AS SELECT inv_direct() AS x");
+    let held = ["direct", "into", "view", "limit", "nested"];
+    let refused = |sql: &str, s: &Session| {
+        let e = if sql.starts_with("SELECT") { d.ask(sql, s) } else { d.run_as(sql, s).map_or_else(|e| format!("ERR {e}"), |_| "ran".into()) };
+        assert!(e.starts_with("ERR ") && e.contains("row polic"), "{sql}: {e}");
+    };
+    sys(&d, "REPLACE INTO grants VALUES ('boss', '%', '*', '*', 'SELECT,INSERT,UPDATE,DELETE,EXECUTE,CREATE USER')");
+
+    // A table nobody here reads stops nothing.
+    d.ok("CREATE TABLE zz (id INT PRIMARY KEY)");
+    protect(&d, "zz", false);
+    for user in ["u", "v", "boss"] {
+        let s = who(&d, user, None, &[]);
+        assert_eq!(d.ask("SELECT add1(1), u_free(), inv_free(), inv_direct(), u_nested(), inv_view()", &s), "2|300|300|30|31|30", "{user}");
+    }
+
+    protect(&d, "secret", false);
+    policy(&d, "secret", ("one", Cmd::All, false, "", "id = 1", ""));
+    let u = who(&d, "u", None, &[]);
+    assert_eq!(d.ask("SELECT id, add1(n), inv_free() FROM secret", &u), "1|11|300", "beside the rows it may see");
+    assert_eq!(d.ask("SELECT add1(n) FROM w WHERE add1(id) < 9", &u), "11");
+    for f in held {
+        refused(&format!("SELECT inv_{f}()"), &u);
+        refused(&format!("SELECT id FROM free WHERE inv_{f}() > 0"), &u);
+        refused(&format!("SELECT id FROM secret WHERE inv_{f}() > 0"), &u);
+        // By DEFINER it is the definer that counts, whoever calls.
+        for s in [&u, &who(&d, "boss", None, &[])] {
+            refused(&format!("SELECT u_{f}()"), s);
+        }
+        let all = d.ask(&format!("SELECT inv_{f}()"), &who(&d, "boss", None, &[]));
+        assert_eq!(d.ask(&format!("SELECT boss_{f}()"), &u), all, "{f}");
+    }
+    assert_eq!(d.ask("SELECT inv_caught(), u_caught(), boss_caught()", &u), "-2|-2|-1", "a handler sees the refusal, and no rows");
+    refused("SELECT x FROM calls", &u);
+    refused("UPDATE free SET n = inv_direct() WHERE id = 1", &u);
+    assert_eq!(d.run_as("UPDATE secret SET n = add1(n)", &u).unwrap().affected, 1);
+    assert_eq!(d.q("SELECT n FROM secret ORDER BY id"), "11, 20");
+
+    // FORCED holds administrators too.
+    protect(&d, "secret", true);
+    let boss = who(&d, "boss", None, &[]);
+    refused("SELECT boss_direct()", &u);
+    refused("SELECT inv_view()", &boss);
+    assert_eq!(d.ask("SELECT add1(1), boss_free()", &boss), "2|300");
+}
