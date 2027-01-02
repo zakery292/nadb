@@ -166,7 +166,8 @@ To repeat, use `node scripts/hand-over-test.js BIN PORT MODE` with
 `plain` on the old build and `command` and `stop` on the new build.
 Mode `check` freezes the only possible successor, checks fallback, and
 requests a transfer during a streamed SELECT. It checks a write of each
-durability level. Mode `three` freezes one of three data nodes. For
+durability level. Mode `command-write` has 15 more clients raise counters
+without a pause and compares each at the end. Mode `three` freezes one of three data nodes. For
 `mixed` and `mixed-data` add the older binary as the last argument.
 Both 0.1.4 and 0.1.5 as either a witness or a data node caused a refusal
 on request and the ordinary stop on SIGTERM.

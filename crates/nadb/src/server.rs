@@ -2178,8 +2178,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                             // Its connection has run it: is all that it read
                             // still so? Else it runs here, as if it had not.
                             let back = made.and_then(|m| {
-                                let back = tx.and_then(|id| txs.get(&id)).filter(|_| !copying).and_then(|t| {
-                                    m.stands(ahead::Present { own: &t.batch, term: node.term(), gen: current, session: &opts.session(&db), rd: &rd, at: overlay.last().unwrap_or(base.at) })
+                                let none = Arc::default();
+                                let own = tx.map_or(Some(&none), |id| txs.get(&id).map(|t| &t.batch));
+                                let back = own.filter(|_| !copying).and_then(|own| {
+                                    m.stands(ahead::Present { own, term: node.term(), gen: current, session: &opts.session(&db), rd: &rd, at: overlay.last().unwrap_or(base.at) })
                                 });
                                 if back.is_none() {
                                     ahead::in_vain(&opts);
