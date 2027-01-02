@@ -183,7 +183,7 @@ fn carry(stmt: &Stmt, text: &str, r: &crate::own::Ready, own: Arc<Batch>, sessio
     let mut ctx = Ctx::new(wall_us(), random_seed());
     // (The loop asks that of what it writes.)
     ctx.more.no_copies = true;
-    let (done, wants) = crate::quick::tried(Instant::now(), None, stop, tally, &mut ctx, |ctx| {
+    let (done, wants) = crate::quick::tried(crate::quick::ROWS, Instant::now(), None, stop, tally, &mut ctx, |ctx| {
         let (vr, none) = (ViewReader::new(r.view.clone()), HashMap::new());
         let rd = TxReader { base: &vr, batch: &own, reserved: &none, log: Some(&log) };
         let done = carry_out(stmt, text, &r.cat, &rd, ctx, &session, r.view.at).ok()?;

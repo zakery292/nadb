@@ -754,15 +754,48 @@ Peacekeeper:
    in `query/light.rs`), and the last state is on the shelf
    ([doc 16](16-read-lease.md#164-a-read)). The bounds are 1,024 rows, 4 MiB
    and 200 ms read, and 32 KiB of rows.
+   A statement that is known to need more rows gets 8,192 (since 0.1.9).
 2. In a transaction, or when a write has just changed the state, the loop is
    asked and gives the read back to the connection, with the same bounds.
 3. All others run on a query thread: what is not in those bounds, and what
    comes through another node or the client port.
 
 At most 16 reads run at once, on whatever threads, as before. A try that did
-not fit is run again from the start as in 3. A statement like it (the same but
-for its numbers and texts) is not tried for 500 times what that took, at most
-10 s: each wastes at most a 500th of a CPU, all of them together a fifth.
+not fit is run again from the start as in 3. The next statement like it (the
+same but for its numbers and texts) is tried with 8,192 rows. If one does not
+fit those, none like it is tried for 500 times what that took, at most 10 s:
+each wastes at most a 500th of a CPU, all of them together a fifth.
+
+A try with 8,192 rows needs a place on the CPU that long reads share. It waits
+for one only behind another such try. Nor is it made
+if the plan shows that more rows are in the range. Beside a long read the
+statement is tried with 1,024 rows, as others are: it may be a small one.
+
+Measured for 0.1.9 on a shared machine, without and with the larger try: one
+node of each, on copies of one data folder, pinned to 2 CPUs from their start,
+both at the same time, CPUs swapped after each round. Three programs on each
+CPU computed and slept in turn (about 30 % of it each). 40 connections with
+pauses, 490 SELECTs a second, half by key and half a sum over 3,000 rows;
+eight rounds of 8 s. Per SELECT:
+
+| | without | with |
+|---|---|---|
+| wake-ups of connection and query threads | 2.19 | 1.50 |
+| CPU used by these threads | 0.73 ms | 0.73 ms |
+| time they waited for a CPU | 0.96 ms | 0.74 ms |
+| the sum, median | 2.5 ms | 2.0 ms |
+| the read by key, median | 0.27 ms | 0.26 ms |
+
+The sum's median was lower in each of the eight rounds; the 95th percentiles
+did not differ clearly. **Without other programs on the CPUs there is no gain
+in time:** one connection that only sums had 2.98 wake-ups for each without
+and 1.00 with, and the same median (1.2 ms). Four connections that sum without
+a pause had neither: with 2 CPUs the long reads have one place, and most of
+the tries found it taken. Level within the differences between rounds: 1 and 16
+connections that read by key without a pause, 16 that write, and sums beside a
+join that keeps that place for half a second. Not measured: a cluster of
+several nodes, reads that come through another node, tables that do not fit in
+the cache.
 
 A `SELECT ... FOR UPDATE`, `UPDATE` or `DELETE` by unique keys in a
 transaction, and there an `INSERT` of a few rows without `AUTO_INCREMENT`, is
