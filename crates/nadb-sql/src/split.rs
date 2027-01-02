@@ -106,6 +106,18 @@ fn after<'a>(line: &'a [u8], word: &str) -> Option<&'a [u8]> {
 /// INSERT was copied four times by the streaming splitter). Each slice is
 /// trimmed and excludes its ';'; empty statements are left out.
 pub fn split_str(text: &str) -> Vec<&str> {
+    // (Most have no `;` at all: nothing ends before the text does.)
+    if !text.contains(';') {
+        let all = text.trim();
+        return if all.is_empty() { Vec::new() } else { vec![all] };
+    }
+    // (And many have one, at their end. In a comment it would end nothing, and
+    // in a CREATE what ends it is asked below.)
+    if let Some(all) = text.trim_ascii_end().strip_suffix(';').filter(|s| !s.contains(';') && matches!(s.as_bytes().first(), Some(b's' | b'S' | b'i' | b'I' | b'u' | b'U' | b'd' | b'D'))) {
+        if !all.contains('#') && !all.contains("--") && !all.contains("/*") && !open(all) {
+            return vec![all.trim()];
+        }
+    }
     let b = text.as_bytes();
     let mut out = Vec::new();
     let mut st = St::Code;
@@ -174,8 +186,45 @@ pub fn split_str(text: &str) -> Vec<&str> {
     out
 }
 
+/// Does a text without a comment end within quotes?
+fn open(text: &str) -> bool {
+    let (mut within, mut skip) = (None, false);
+    for c in text.bytes() {
+        match within {
+            _ if skip => skip = false,
+            None if matches!(c, b'\'' | b'"' | b'`') => within = Some(c),
+            Some(q) if c == b'\\' && q != b'`' => skip = true,
+            Some(q) if c == q => within = None,
+            _ => {}
+        }
+    }
+    within.is_some()
+}
+
 #[cfg(test)]
 mod split_str_tests {
+    /// The short way for one statement gives what the walk gives.
+    #[test]
+    fn one_statement_is_split_as_any() {
+        let mut x = 7u64;
+        let mut short = 0;
+        for _ in 0..300_000 {
+            let mut next = |n: u64| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((x >> 33) % n) as usize
+            };
+            let parts = ["a", " ", "'", "\"", "`", "\\", ";", "-", "#", "/*", "*/", "\n", "é", "1", "\u{a0}"];
+            let mut t = ["SELECT", "insert", " UPDATE", "x", "CREATE TRIGGER", ""][next(6)].to_string();
+            (0..next(9)).for_each(|_| t += parts[next(15)]);
+            t += ["", ";", "; ", ";\n"][next(4)];
+            // (The same behind another one: it cannot take the short way.)
+            let (one, both) = (super::split_str(&t), super::split_str(&format!("SELECT 7;{t}")).split_off(1).join("|"));
+            assert_eq!(one.join("|"), both, "{t:?}");
+            short += usize::from(one.len() == 1 && t.trim_end().ends_with(';'));
+        }
+        assert!(short > 20_000, "{short}");
+    }
+
     /// A driver sends a trigger as one query, `;` within it and all.
     #[test]
     fn a_trigger_is_one_statement() {

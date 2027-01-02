@@ -422,6 +422,7 @@ version = "0.1.8"
 dependencies = [
  "data-encoding",
  "lz4_flex",
+ "memchr",
  "nadb-core",
  "nadb-power",
  "nadb-sim",

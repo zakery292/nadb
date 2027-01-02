@@ -23,8 +23,8 @@ impl Delivery {
         Self { delivery: Duration::ZERO, progress: Progress::default(), rows: 0, types: Vec::new(), binary, more }
     }
 
-    fn column(&mut self, c: &mut Conn, p: &mut Vec<u8>, name: &str, table: &str, kind: &str, flags: u16) {
-        let mut t = computed_long(col_type(Some(kind), &[]), table);
+    fn column(&mut self, c: &mut Conn, p: &mut Vec<u8>, name: &str, table: &str, t: ColType, flags: u16) {
+        let mut t = computed_long(t, table);
         t.flags = flags | t.flags & UNSIGNED_FLAG;
         p.clear();
         column_def(p, if table.is_empty() { "" } else { &c.db }, table, &nadb_sql::parser::procedure::titled(name), &t);
@@ -43,7 +43,25 @@ impl Delivery {
             let name = col.get("name").and_then(J::str).ok_or(BAD)?;
             let table = col.get("table").and_then(J::str).ok_or(BAD)?;
             let kind = col.get("type").and_then(J::str).ok_or(BAD)?;
-            self.column(c, &mut p, name, table, kind, col.get("flags").ok_or(BAD)?.u64() as u16);
+            self.column(c, &mut p, name, table, col_type(Some(kind), &[]), col.get("flags").ok_or(BAD)?.u64() as u16);
+        }
+        if !c.no_eof { c.io.queue(&c.end_packet(false)); }
+        Ok(())
+    }
+
+    /// ... of an answer that was made in this process.
+    fn typed(&mut self, c: &mut Conn, rs: &nadb_sql::query::ResultSet, p: &mut Vec<u8>) -> Result<(), &'static str> {
+        if rs.columns.is_empty() || rs.columns.len() != rs.flags.len() || !self.types.is_empty() { return Err(BAD); }
+        self.types.reserve(rs.columns.len());
+        p.clear();
+        lenenc(p, rs.columns.len() as u64);
+        c.io.queue(p);
+        for (col, &flags) in rs.columns.iter().zip(&rs.flags) {
+            let t = match common_type(col) {
+                Some(t) => t,
+                None => col_type(Some(&crate::server::result_type(col).ok_or(BAD)?), &[]),
+            };
+            self.column(c, p, &col.name, nadb_sql::fullname::shown(&col.table), t, flags);
         }
         if !c.no_eof { c.io.queue(&c.end_packet(false)); }
         Ok(())
@@ -78,7 +96,10 @@ impl Delivery {
 
     fn packet(&mut self, c: &mut Conn, f: &Frame) -> Result<Option<bool>, &'static str> {
         match f.kind {
-            b'F' => self.fields(c, &f.bytes)?,
+            b'F' => match &f.columns {
+                Some(rs) => self.typed(c, rs, &mut Vec::with_capacity(64))?,
+                None => self.fields(c, &f.bytes)?,
+            },
             b'R' => self.data(&mut c.io, &f.bytes, Vec::new())?,
             b'E' if !self.types.is_empty() => {
                 let j = parse_json(std::str::from_utf8(&f.bytes).map_err(|_| BAD)?).ok_or(BAD)?;
@@ -166,20 +187,12 @@ impl Delivery {
         // lease check. Discard all packet and session state on refusal.
         let answer = (|| {
             let fields = &result.fields;
-            if fields.columns.is_empty() || fields.columns.len() != fields.flags.len() { return Err(BAD); }
-            self.types.reserve(fields.columns.len());
             // Reserve the likely packet size once, then reuse the column
             // scratch for rows. Both buffers die with this reservation.
             let row_bytes = result.rows.as_ref().map_or(0, |f| f.bytes.len());
             c.io.out.reserve(32 + fields.columns.len() * 64 + row_bytes + 4 * result.count as usize);
             let mut p = Vec::with_capacity(64);
-            lenenc(&mut p, fields.columns.len() as u64);
-            c.io.queue(&p);
-            for (col, &flags) in fields.columns.iter().zip(&fields.flags) {
-                let kind = crate::server::result_type(col).ok_or(BAD)?;
-                self.column(c, &mut p, &col.name, nadb_sql::fullname::shown(&col.table), &kind, flags);
-            }
-            if !c.no_eof { c.io.queue(&c.end_packet(false)); }
+            self.typed(c, fields, &mut p)?;
             if let Some(rows) = &result.rows { self.data(&mut c.io, &rows.bytes, p)?; }
             if result.count != self.rows { return Err(BAD); }
             c.hear(result.warned.clone());

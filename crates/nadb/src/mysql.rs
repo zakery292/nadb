@@ -202,6 +202,10 @@ fn string(b: &[u8], i: &mut usize) -> Option<String> {
     *i += 1;
     let mut out: Vec<u8> = Vec::new();
     while *i < b.len() {
+        // (All up to the next of these two at once: most have none within.)
+        let n = memchr::memchr2(b'"', b'\\', &b[*i..])?;
+        out.extend_from_slice(&b[*i..*i + n]);
+        *i += n;
         let c = b[*i];
         *i += 1;
         match c {
@@ -446,6 +450,30 @@ fn computed_long(t: ColType, table: &str) -> ColType {
     } else {
         t
     }
+}
+
+/// `col_type` of what `result_type` names, for the kinds that most columns
+/// have: that name was written and read again for each column of each answer.
+fn common_type(c: &nadb_sql::query::Column) -> Option<ColType> {
+    use nadb_sql::value::Kind;
+    let num = |code, len, unsigned: bool| ColType { code, flags: BINARY_FLAG | NUM_FLAG | if unsigned { UNSIGNED_FLAG } else { 0 }, decimals: 0, charset: 63, len };
+    Some(match c.kind.as_ref()? {
+        Kind::Int { bits, unsigned } => {
+            let (code, len) = match bits {
+                8 => (1, 4),
+                16 => (2, 6),
+                24 => (9, 9),
+                32 => (3, 11),
+                _ => (8, 20),
+            };
+            num(code, len, *unsigned)
+        }
+        Kind::Dec { precision, scale, unsigned } => ColType { decimals: *scale as u8, ..num(246, *precision as u32 + 2, *unsigned) },
+        Kind::Text { members: None, max_chars: Some(n), fixed, .. } => ColType { code: if *fixed { 254 } else { 253 }, flags: 0, decimals: 0, charset: 255, len: u32::try_from(*n).ok()?.checked_mul(4)? },
+        Kind::DateTime { fsp } => ColType { code: 12, flags: BINARY_FLAG, decimals: *fsp as u8, charset: 63, len: 19 + if *fsp > 0 { *fsp as u32 + 1 } else { 0 } },
+        Kind::Json => ColType { code: 245, flags: BINARY_FLAG, decimals: 0, charset: 63, len: u32::MAX },
+        _ => return None,
+    })
 }
 
 pub fn col_type(name: Option<&str>, sample: &[&J]) -> ColType {
@@ -2616,11 +2644,16 @@ impl Conn {
         // (A view, a trigger and a procedure are their creator's.)
         const OF: [&str; 11] = ["variables", "view", "trigger", "procedure", "last_insert_id", "row_count", "found_rows", "connection_id", "user", "@@", "schema"];
         let low = sql.as_bytes();
-        let has = |w: &str| low.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes()));
+        let has = |w: &str| crate::words::has(low, w.as_bytes());
         // (All of them in one pass: a bulk INSERT is long.)
-        let named = || low.iter().enumerate().any(|(i, b)| matches!(b.to_ascii_lowercase(), b'v' | b't' | b'p' | b'l' | b'r' | b'f' | b'c' | b'u' | b'@' | b's') && OF.iter().any(|w| low.get(i..i + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w.as_bytes()))));
+        static OF_ME: std::sync::LazyLock<crate::words::Words> = std::sync::LazyLock::new(|| crate::words::Words::new(&OF));
+        // (USER() and CURRENT_USER, and the table: not `user_id`, which half
+        // of all statements have. In a database of the server's own many
+        // tables begin so.)
+        let own = ["information_schema", "performance_schema", "mysql", "sys"].iter().any(|d| self.db.eq_ignore_ascii_case(d));
+        let named = || OF_ME.any_but(low, |w, next| !own && w == "user" && next.is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | 0x80..)));
         let show = sql.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("show"));
-        // (Not by its letter above: every text is full of them.)
+        // (Not one of those above: every text is full of its letters.)
         let event = || matches!(low.trim_ascii_start(), [b'c' | b'C' | b'a' | b'A' | b'/', ..]) && has("event");
         if !(show || named() || event()) {
             return String::new();
@@ -4046,7 +4079,7 @@ impl Conn {
         let mut parsed = nadb_store::cpu::in_turn(sql.len() >= LARGE_TEXT, || nadb_sql::template::parse(sql, &self.db));
         let parsed_text = sql;
         use nadb_sql::ast::Stmt;
-        if matches!(&parsed, Ok(Some(Stmt::Select(_)))) && contains_ci(sql, "STATUS") {
+        if matches!(&parsed, Ok(Some(Stmt::Select(_)))) && contains_ci(sql, "STATUS") && contains_ci(sql, "SHOW") {
             if let Err((code, msg)) = self.table_status(sql) {
                 self.err(code, state_of(code), &msg);
                 return false;
@@ -4950,6 +4983,29 @@ mod tests {
     }
 
     #[test]
+    fn the_type_of_a_common_column_is_that_of_its_name() {
+        use nadb_sql::value::{Charset, Kind, TextMode};
+        let text = |max_chars, fixed| Kind::Text { max_chars, max_bytes: None, mode: TextMode::Exact { pad: false }, members: None, cs: Charset::Full, fixed };
+        let mut kinds = vec![Kind::Json, text(None, false), Kind::Date, Kind::Year];
+        for unsigned in [false, true] {
+            kinds.extend([8, 16, 24, 32, 64].map(|bits| Kind::Int { bits, unsigned }));
+            kinds.extend([(1, 0), (10, 2), (65, 30)].map(|(precision, scale)| Kind::Dec { precision, scale, unsigned }));
+        }
+        kinds.extend((0..7).map(|fsp| Kind::DateTime { fsp }));
+        kinds.extend([0, 1, 190, 16383, 65535].into_iter().flat_map(|n| [text(Some(n), true), text(Some(n), false)]));
+        let mut common = 0;
+        for k in kinds {
+            let c = nadb_sql::query::Column { kind: Some(k.clone()), ..nadb_sql::query::Column::computed("a".into()) };
+            let named = col_type(crate::server::result_type(&c).as_deref(), &[]);
+            if let Some(t) = common_type(&c) {
+                common += 1;
+                assert_eq!((t.code, t.flags, t.decimals, t.charset, t.len), (named.code, named.flags, named.decimals, named.charset, named.len), "{k:?}");
+            }
+        }
+        assert_eq!(common, 34);
+    }
+
+    #[test]
     fn execute_params_decode() {
         // 3 params: LONGLONG 7, VAR_STRING "hi", NULL; then a DATETIME.
         let mut b = vec![0b0000_0100, 1];
@@ -5084,8 +5140,7 @@ mod tests {
 
 /// `hay` contains `needle` (ASCII case ignored), without a lowercased copy.
 fn contains_ci(hay: &str, needle: &str) -> bool {
-    let n = needle.as_bytes();
-    !n.is_empty() && hay.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    crate::words::has(hay.as_bytes(), needle.as_bytes())
 }
 
 /// Do the calls of `names` run exactly once each, whatever the data? Asked

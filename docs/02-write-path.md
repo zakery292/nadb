@@ -211,8 +211,11 @@ Not tried, and run on the loop as before:
   table is being copied;
 - a statement outside a transaction;
 - a statement that another node sends on for its client;
-- while the loop sleeps when the statement comes: with few connections it is
-  done there as fast;
+- unless the loop is busy. To run a statement elsewhere and look through what it
+  read costs more CPU in all, and spares only the loop. So nothing is tried
+  until the loop has work for 70 % of its time (looked at every 20 ms), and
+  then until that is below 30 %;
+- an `INSERT` for which the loop sleeps when it comes: it is done there as fast;
 - when no turn is free, or when it comes to more than a short read may take;
 - a statement whose kind (its text without the values) came to nothing more
   than once in five times, as one on a row that everybody changes. It rests

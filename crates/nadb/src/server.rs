@@ -602,6 +602,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         }};
     }
     let mut turn = Instant::now();
+    let mut load = ahead::Load::default();
     let mut what = "idle";
     // What a slow turn waited for, and the statement that took longest in it.
     let mut sched = crate::sysinfo::Sched::new();
@@ -675,6 +676,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             eprintln!("nadb: slow loop turn: {} ms, last step: {}{}; {}{} ms reading table files (an election can start after {} ms)", ms, what, longest, sched.since(), read, opts.election_ms);
         }
         let busy = what != "idle";
+        let spent_us = if busy { us as u64 } else { 0 };
         turn = Instant::now();
         sched.mark();
         nadb_store::cpu::read_us();
@@ -682,6 +684,9 @@ pub fn serve(opts: ServeOpts) -> ! {
         what = "idle";
         let at = keep.since.elapsed().as_millis() as u64;
         keep.loop_ms.store(at, Ordering::Relaxed);
+        if let Some(share) = load.turn(spent_us, at) {
+            ahead::Load::tell(&shelf.loaded, share);
+        }
         if busy {
             crate::metrics::turn(us as u64, at);
         }

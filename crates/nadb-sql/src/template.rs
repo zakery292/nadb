@@ -34,7 +34,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// A longer text, or one of more values, is parsed.
-const TEXT: usize = 4096;
+/// (A program that names all columns of its joined tables is soon at 10 KB, and
+/// its texts are the dearest to parse.)
+const TEXT: usize = 16 << 10;
 const VALUES: usize = 64;
 /// What is kept: shapes in each of the `SHARDS`, and of one shape the trees
 /// for other values that belong to it.
@@ -42,7 +44,7 @@ const SHARDS: usize = 16;
 const SHAPES: usize = 256;
 const VARIANTS: usize = 8;
 /// ... and the bytes of each shard, keys and trees.
-const BYTES: usize = 256 << 10;
+const BYTES: usize = 1 << 20;
 /// What a shard has to spend at first and at most, in nanoseconds, and what it
 /// is given for each millisecond that passes: all shards together 1% of a core.
 const PURSE: i64 = 5_000_000;
