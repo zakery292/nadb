@@ -866,11 +866,12 @@ impl Wal {
             }
             self.file.f.sync_data()
         })?;
-        self.file.clean = true;
         if self.dir_dirty {
             disk::sync_dir(&self.wdir())?;
             self.dir_dirty = false;
         }
+        // (Not before the file's name is there too.)
+        self.file.clean = true;
         // Not before all of it is there, and before anybody is told.
         self.flushed = self.last_index();
         self.write_mark()
@@ -1796,6 +1797,30 @@ mod tests {
         write(&raw[..raw.len() - 9]);
         mark_clean(&d, (9, 1)).unwrap();
         assert!(went_on(&d, "").is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The name of a new segment could not be synced: the next sync does it,
+    /// or says that it cannot, and does not go past it.
+    #[test]
+    fn a_sync_after_a_failed_one_leaves_nothing_behind() {
+        use nadb_power::{Fault, Op, Recorder, EIO};
+        let d = tmpdir("dirfail");
+        let r = Recorder::start(&d);
+        let (mut w, _, _) = Wal::open_with(&d, 1_000).unwrap();
+        w.append(&es(1, 40, 1)).unwrap();
+        w.sync().unwrap();
+        while !w.dir_dirty {
+            let next = w.last_index() + 1;
+            w.append(&es(next, next, 1)).unwrap();
+        }
+        r.inject(Some(Fault { nth: 0, on: |op| matches!(op, Op::SyncDir { .. }), errno: EIO, stays: false }), None);
+        assert!(w.sync().is_err());
+        let next = w.last_index() + 1;
+        w.append(&es(next, next, 1)).unwrap();
+        w.sync().unwrap();
+        assert!(!w.dir_dirty, "done, and the new segment's name is not on the disk");
+        r.stop();
         let _ = fs::remove_dir_all(&d);
     }
 

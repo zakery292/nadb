@@ -22,9 +22,12 @@ of the disk, so it waits for what other programs, or other nodes, have written
 there. The log file is filled with zeros ahead of its records. A batch of up to
 128 KiB that fits in them is written in blocks of 4 KiB with `O_DIRECT` and
 `O_DSYNC`: on the disk when the write returns, and nothing else with it. A disk
-that has no such write (FUA) gets a flush from the kernel, as before. A larger
-batch, a new segment, a cut, and the first batch after a start are written and
-flushed. So is everything where the file system refuses `O_DIRECT`, and on
+that says it has no such write (FUA) gets a flush from the kernel, as before.
+**The disk must keep its word:** one that says it has FUA and ignores it, but
+obeys flushes, was safe with the flushes and is not with this. A larger batch, a
+new segment and a cut are written and flushed. After a start so is every batch
+until the records pass the next multiple of 4 KiB in the file (what the block
+holds before them is not known until then). So is everything where the file system refuses `O_DIRECT`, and on
 systems other than Linux on x86-64 and ARM64. In `crates/nadb/src/wal.rs` see
 `Out::through`.
 

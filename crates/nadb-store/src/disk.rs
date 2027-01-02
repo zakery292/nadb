@@ -158,8 +158,9 @@ impl File {
     }
 
     /// `data` is on the disk after this, and nothing else that was written:
-    /// it goes past the kernel's memory and through the disk's own, so it
-    /// neither takes other files' data along nor waits for their flushes.
+    /// it goes past the kernel's memory and through the disk's own. With a
+    /// disk that can do that (FUA) it neither takes other files' data along
+    /// nor waits for their flushes; for any other the kernel adds a flush.
     /// `path` is this file's. False: not possible here, and nothing is
     /// certain; write and sync it.
     pub fn write_through(&mut self, path: &Path, data: &[u8], at: u64) -> io::Result<bool> {
