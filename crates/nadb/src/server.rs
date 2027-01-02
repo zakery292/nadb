@@ -1647,7 +1647,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // its own thread tries it, and no other one is woken twice.
                 let here = if ahead < queries.2 && plain && !opts.tried && reply.local() && opts.console.is_none() && matches!(stmt, Stmt::Select(_)) { queries.0.enter(&text) } else { None };
                 let to = here.is_some().then(|| reply.clone());
-                let (own_thread, rows) = (here.is_some(), here.as_ref().map_or(crate::quick::ROWS, |h| h.rows));
+                let (own_thread, rows, known) = (here.is_some(), here.as_ref().map_or(crate::quick::ROWS, |h| h.rows), here.as_ref().is_some_and(|h| h.known));
                 let slot = Slot::take(&querying);
                 let wall = wall_us();
                 let seed = random_seed();
@@ -1831,7 +1831,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let left = work(true);
                         drop(inside);
                         if let Some((whole, took)) = left {
-                            line.wasted_here(&text, took, rows);
+                            line.wasted_here(&text, took, known);
                             line.put(whole);
                         }
                     }));
@@ -4139,7 +4139,7 @@ impl Asker {
         match first.run() {
             Ok(()) => true,
             Err(took) => {
-                shelf.line.wasted_here(text, took, inside.rows);
+                shelf.line.wasted_here(text, took, inside.known);
                 drop(inside);
                 opts.tried = true;
                 false

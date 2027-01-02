@@ -764,9 +764,9 @@ fit those, none like it is tried for 500 times what that took, at most 10 s:
 each wastes at most a 500th of a CPU, all of them together a fifth.
 
 A try with 8,192 rows needs a place on the CPU that long reads share. It waits
-for one only behind another such try. Beside a long read it is not made, and
-the statement goes to a query thread as in 3. Nor is it made if the plan shows
-that more rows are in the range.
+for one only behind another such try. Nor is it made
+if the plan shows that more rows are in the range. Beside a long read the
+statement is tried with 1,024 rows, as others are: it may be a small one.
 
 Measured for 0.1.9 on a shared machine, without and with the larger try: one
 node of each, on copies of one data folder, pinned to 2 CPUs from their start,
