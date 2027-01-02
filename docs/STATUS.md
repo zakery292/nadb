@@ -1,7 +1,7 @@
 # Where we are
 
-**0.1.7 is the newest release.** Its tag is `v0.1.7`. 0.1.6 was
-published on 1 January 2027. See the [roadmap](ROADMAP.md#next) for
+**0.1.8 is the newest release.** Its tag is `v0.1.8`. 0.1.7 was
+published on 2 January 2027. See the [roadmap](ROADMAP.md#next) for
 work still open and the [testing charter](00-testing-charter.md) for
 what decides a pass. The SQL reference is MySQL 9.7.4.
 

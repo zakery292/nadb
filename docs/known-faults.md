@@ -9,6 +9,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
+- [Fixed in 0.1.8](#fixed-in-018)
 - [Fixed in 0.1.7](#fixed-in-017)
 - [Fixed in 0.1.6](#fixed-in-016)
 - [Fixed in 0.1.5](#fixed-in-015)
@@ -372,7 +373,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Drop all triggers before you put a node back from 0.1.6 to an older version.** Those cannot run them, so with a trigger in the database such a
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
-## Fixed since 0.1.7, not released
+## Fixed in 0.1.8
 
 - **A write through a view could use columns that the view does not show.** An account with UPDATE or DELETE on a view
   alone could copy such a column into one it sees, ask for it in WHERE, and overwrite it. With SELECT on the view and a table
