@@ -60,6 +60,10 @@ impl Client {
         let s = TcpStream::connect(("127.0.0.1", port)).ok()?;
         s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let mut c = Client(s);
+        // (A node that starts looks whether the port is free, and closes it
+        // again: who comes in that moment is cut off, and comes again.)
+        let mut one = [0];
+        c.0.peek(&mut one).ok().filter(|n| *n > 0)?;
         c.packet();
         let mut r = 0x0008_8200u32.to_le_bytes().to_vec();
         r.extend_from_slice(&[0, 0, 0, 1, 45]);

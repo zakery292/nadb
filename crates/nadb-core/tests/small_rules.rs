@@ -64,3 +64,21 @@ fn how_many_a_node_without_files_must_hear() {
     let hears: Vec<usize> = (2..=7).map(Node::rebuild_hears).collect();
     assert_eq!(hears, [1, 1, 3, 4, 5, 6]);
 }
+
+/// An Append of an older term is refused, whatever it holds. Its sender may
+/// just have won this term: a yes would count for entries that are not here,
+/// and a confirmed write could be lost (planted fault 9 of the second set).
+#[test]
+fn an_append_of_an_older_term_is_refused() {
+    let members = vec![(0, NodeKind::Data), (1, NodeKind::Data), (2, NodeKind::Data)];
+    let mut n = Node::new(0, members, Config::default(), 0, 3);
+    let append = |term| Message::Append { term, prev_index: 0, prev_term: 0, entries: vec![], commit: 0, leader_last: 0, durable: 0, sent: None };
+    n.step(1_000, Input::Receive { from: 2, msg: append(5) });
+    assert_eq!(n.term(), 5);
+    let out = n.step(2_000, Input::Receive { from: 1, msg: append(4) });
+    let said: Vec<_> = out.iter().filter_map(|o| match o {
+        Output::Send { to: 1, msg: Message::AppendResp { term, success, flushed, .. } } => Some((*term, *success, *flushed)),
+        _ => None,
+    }).collect();
+    assert_eq!(said, [(5, false, 0)]);
+}
