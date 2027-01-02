@@ -160,19 +160,19 @@ pub const FEATURE_SQL_FUNCTIONS: u64 = 1 << 55;
 pub const FEATURE_HAND_OVER: u64 = 1 << 58;
 /// Explicit databases, including their defaults and empty names.
 pub const FEATURE_DATABASES: u64 = 1 << 59;
-/// It reads what 0.1.8 brought into the catalog. One bit for all of it, as it
+/// It reads what 0.1.9 brought into the catalog. One bit for all of it, as it
 /// came in one release (few bits are left): JSON_TABLE in views, triggers and
 /// procedures and the FILE privilege; FULLTEXT indexes of several columns, and
 /// MATCH with its score, modes and operators in procedures and triggers (doc 19);
 /// stored functions (doc 21) and scheduled events (doc 22), which it also runs.
-pub const FEATURE_0_1_8: u64 = 1 << 60;
-pub const FEATURE_JSON_TABLE: u64 = FEATURE_0_1_8;
-pub const FEATURE_FULLTEXT_SCORES: u64 = FEATURE_0_1_8;
-pub const FEATURE_FUNCTIONS_EVENTS: u64 = FEATURE_0_1_8;
+pub const FEATURE_0_1_9: u64 = 1 << 60;
+pub const FEATURE_JSON_TABLE: u64 = FEATURE_0_1_9;
+pub const FEATURE_FULLTEXT_SCORES: u64 = FEATURE_0_1_9;
+pub const FEATURE_FUNCTIONS_EVENTS: u64 = FEATURE_0_1_9;
 /// Every bit this version sends. A new one gets a line here and a number of
 /// 48..62 that no version ever had: 0.1.4 sends 49 for triggers it does not
 /// run (docs/14).
-pub const FEATURES: [u64; 10] = [FEATURE_LEASE, FEATURE_TRIGGERS, FEATURE_FULLTEXT, FEATURE_WEB_LOGIN, FEATURE_PROCEDURES, FEATURE_RETURN_HEARTBEAT, FEATURE_SQL_FUNCTIONS, FEATURE_HAND_OVER, FEATURE_DATABASES, FEATURE_0_1_8];
+pub const FEATURES: [u64; 10] = [FEATURE_LEASE, FEATURE_TRIGGERS, FEATURE_FULLTEXT, FEATURE_WEB_LOGIN, FEATURE_PROCEDURES, FEATURE_RETURN_HEARTBEAT, FEATURE_SQL_FUNCTIONS, FEATURE_HAND_OVER, FEATURE_DATABASES, FEATURE_0_1_9];
 pub const PROMISE_BITS: u64 = (1 << 48) - 1;
 
 pub fn mark(promise: Micros) -> u64 {
