@@ -32,17 +32,20 @@
 //!
 //! The segment is filled with zeros ahead of the records (`make_room`), so a
 //! sync writes data only and not the file's new length too: about a third of
-//! the time. Zeros after the last record are no record and no damage.
+//! the time. Zeros after the last record are no record and no damage. And
+//! over such zeros a small batch goes to the disk in whole blocks past the
+//! kernel's memory (`Out::through`), with no flush: that would wait for what
+//! everybody else has written to the same disk.
 //!
 //! Hard state (term, vote) and the log base are small and written
 //! synchronously, each to two alternating slots (see below).
 
 use std::fs;
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use nadb_core::{Entry, HardState, Index, Term};
-use nadb_store::disk::{self, File};
+use nadb_store::disk::{self, File, BLOCK};
 use nadb_store::still::Still;
 
 use crate::codec::{fnv64, Dec, Enc};
@@ -75,11 +78,118 @@ impl Segment {
     }
 }
 
+/// More than this at once is written and synced as a file.
+const THROUGH: usize = 128 << 10;
+/// As much is kept in memory until the next sync. (Little of it in tests: a
+/// part of a batch is then written before the rest goes `through`.)
+const HELD: usize = if cfg!(test) { 6 << 10 } else { 1 << 20 };
+
+/// The last segment's file, and what is not written to it yet.
+struct Out {
+    f: File,
+    path: PathBuf,
+    /// Where `held` goes.
+    at: u64,
+    held: Vec<u8>,
+    /// What the block that `at` is in holds before it. None: not known.
+    tail: Option<Vec<u8>>,
+    /// All that was ever written to it was synced (not known of a file just
+    /// opened): else `through` would leave something behind.
+    clean: bool,
+    /// Room for whole blocks.
+    blocks: Vec<u8>,
+}
+
+impl Out {
+    fn new(f: File, path: PathBuf, at: u64) -> Out {
+        let tail = (at % BLOCK as u64 == 0).then(Vec::new);
+        Out { f, path, at, held: Vec::new(), tail, clean: false, blocks: Vec::new() }
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.held.len() + data.len() > HELD {
+            self.flush()?;
+            if data.len() >= HELD {
+                // (Not a large entry twice in memory.)
+                self.f.write_all_at(data, self.at)?;
+                self.at += data.len() as u64;
+                self.tail = None;
+                return Ok(());
+            }
+        }
+        self.held.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// Write what is held; it is not synced.
+    fn flush(&mut self) -> io::Result<()> {
+        self.clean = false;
+        if !self.held.is_empty() {
+            self.f.write_all_at(&self.held, self.at)?;
+            self.written();
+        }
+        Ok(())
+    }
+
+    /// What was held is in the file.
+    fn written(&mut self) {
+        let end = self.at + self.held.len() as u64;
+        let block = end - end % BLOCK as u64;
+        if block >= self.at {
+            let t = self.tail.get_or_insert_default();
+            t.clear();
+            t.extend_from_slice(&self.held[(block - self.at) as usize..]);
+        } else if let Some(t) = &mut self.tail {
+            t.extend_from_slice(&self.held);
+        }
+        self.at = end;
+        self.held.clear();
+    }
+
+    /// Can what is held go `through`?
+    fn can(&self) -> bool {
+        self.clean && self.tail.is_some() && (1..=THROUGH).contains(&self.held.len()) && self.f.may_through()
+    }
+
+    /// Put what is held on the disk in whole blocks, without a flush. The
+    /// first of them may have records already: it is written again with the
+    /// same ones, so a sector that arrives or does not has them either way.
+    /// False: not this way; then it is still held.
+    fn through(&mut self) -> io::Result<bool> {
+        let Some(tail) = self.tail.as_ref().filter(|_| self.can()) else { return Ok(false) };
+        let from = self.at - tail.len() as u64;
+        let len = (tail.len() + self.held.len()).next_multiple_of(BLOCK);
+        if self.blocks.is_empty() {
+            self.blocks = vec![0; THROUGH + 3 * BLOCK];
+        }
+        let skip = self.blocks.as_ptr().align_offset(BLOCK);
+        let b = &mut self.blocks[skip..skip + len];
+        let (old, new) = b.split_at_mut(tail.len());
+        old.copy_from_slice(tail);
+        new[..self.held.len()].copy_from_slice(&self.held);
+        new[self.held.len()..].fill(0);
+        self.clean = false; // (should it fail)
+        if !self.f.write_through(&self.path, b, from)? {
+            return Ok(false);
+        }
+        self.clean = true;
+        self.written();
+        Ok(true)
+    }
+}
+
+/// What a node that stops has not synced is written all the same.
+impl Drop for Wal {
+    fn drop(&mut self) {
+        let _ = self.file.flush();
+    }
+}
+
 pub struct Wal {
     dir: PathBuf,
     segs: Vec<Segment>,
     /// The last segment, open for appends.
-    file: BufWriter<File>,
+    file: Out,
     /// Scratch space for ordinary records, owned by the disk thread.
     record: Enc,
     base: (Index, Term),
@@ -497,9 +607,8 @@ impl Wal {
         disk::sync_dir(&wdir)?;
         disk::sync_dir(dir)?;
         let active = segs.last().unwrap();
-        let mut f = File::open(&active.path)?;
-        f.seek(SeekFrom::Start(active.end))?;
-        let (room, synced) = (f.len()?, active.end);
+        let file = Out::new(File::open(&active.path)?, active.path.clone(), active.end);
+        let (room, synced) = (file.f.len()?, active.end);
         let mut terms = vec![base];
         for e in &entries {
             if terms.last().unwrap().1 != e.term {
@@ -512,10 +621,10 @@ impl Wal {
         if !p.exists() {
             save_mark(dir, &marked)?;
         }
-        let file = File::open(&p)?;
-        file.write_sector_at(&marked.bytes(), 0)?;
-        file.sync_data()?;
-        let w = Wal { dir: dir.to_path_buf(), segs, file: BufWriter::with_capacity(1 << 20, f), record: Enc(Vec::new()), base, unsynced: Vec::new(), dir_dirty: false, seg_limit, room, synced, terms, flushed: last, cuts, votes, number, mark: file, marked, mark_synced: true };
+        let mark = File::open(&p)?;
+        mark.write_sector_at(&marked.bytes(), 0)?;
+        mark.sync_data()?;
+        let w = Wal { dir: dir.to_path_buf(), segs, file, record: Enc(Vec::new()), base, unsynced: Vec::new(), dir_dirty: false, seg_limit, room, synced, terms, flushed: last, cuts, votes, number, mark, marked, mark_synced: true };
         debug_assert_eq!(w.last_index(), last);
         Ok((w, base, entries))
     }
@@ -568,8 +677,7 @@ impl Wal {
         let first = self.last_index() + 1;
         let path = seg_path(&self.wdir(), first);
         let f = File::create(&path)?;
-        let old = std::mem::replace(&mut self.file, BufWriter::with_capacity(1 << 20, f));
-        let old = old.into_inner().map_err(|e| e.into_error())?;
+        let old = std::mem::replace(&mut self.file, Out::new(f, path.clone(), 0)).f;
         old.set_len(self.segs.last().unwrap().end)?;
         self.unsynced.push(old);
         (self.room, self.synced) = (0, 0);
@@ -647,9 +755,7 @@ impl Wal {
         let f = File::open(&seg.path)?;
         f.set_len(cut)?;
         (self.room, self.synced) = (cut, cut);
-        let mut f = f;
-        f.seek(SeekFrom::Start(cut))?;
-        self.file = BufWriter::with_capacity(1 << 20, f);
+        self.file = Out::new(f, seg.path.clone(), cut);
         // On the disk before anything is written in its place: sectors arrive
         // in any order, and an old record behind a new one of the same length
         // would be read as part of the log.
@@ -690,7 +796,7 @@ impl Wal {
             for s in self.segs.drain(..) {
                 disk::remove_file(&s.path)?;
             }
-            self.file = BufWriter::with_capacity(1 << 20, f);
+            self.file = Out::new(f, path.clone(), 0);
             self.segs.push(Segment { first: base.0 + 1, path, offsets: Vec::new(), end: 0 });
             self.unsynced.clear();
             (self.room, self.synced) = (0, 0);
@@ -732,7 +838,7 @@ impl Wal {
         if small && end + ROOM_LEFT > self.room {
             let from = self.room.max(end);
             // (A full disk: it goes on without.)
-            if self.file.get_ref().write_all_at(&vec![0; ROOM as usize], from).is_ok() {
+            if self.file.f.write_all_at(&vec![0; ROOM as usize], from).is_ok() {
                 self.room = from + ROOM;
             }
         }
@@ -742,18 +848,30 @@ impl Wal {
     /// Make everything written so far durable.
     pub fn sync(&mut self) -> io::Result<()> {
         slow_disk();
+        let end = self.segs.last().unwrap().end;
+        // (With the zeros that it goes over the file's length is on the disk
+        // too. A file that is not new has no other to be synced with it.)
+        let inside = end.next_multiple_of(BLOCK as u64).max(end + ROOM_LEFT) <= self.room;
+        if inside && self.file.can() && nadb_store::waits::LOG_SYNCS.time(|| self.file.through())? {
+            debug_assert!(self.unsynced.is_empty() && !self.dir_dirty);
+            self.synced = end;
+            self.flushed = self.last_index();
+            return self.write_mark();
+        }
         self.file.flush()?;
         self.make_room();
         nadb_store::waits::LOG_SYNCS.time(|| {
             for f in self.unsynced.drain(..) {
                 f.sync_data()?;
             }
-            self.file.get_ref().sync_data()
+            self.file.f.sync_data()
         })?;
         if self.dir_dirty {
             disk::sync_dir(&self.wdir())?;
             self.dir_dirty = false;
         }
+        // (Not before the file's name is there too.)
+        self.file.clean = true;
         // Not before all of it is there, and before anybody is told.
         self.flushed = self.last_index();
         self.write_mark()
@@ -1680,6 +1798,72 @@ mod tests {
         mark_clean(&d, (9, 1)).unwrap();
         assert!(went_on(&d, "").is_none());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The name of a new segment could not be synced: the next sync does it,
+    /// or says that it cannot, and does not go past it.
+    #[test]
+    fn a_sync_after_a_failed_one_leaves_nothing_behind() {
+        use nadb_power::{Fault, Op, Recorder, EIO};
+        let d = tmpdir("dirfail");
+        let r = Recorder::start(&d);
+        let (mut w, _, _) = Wal::open_with(&d, 1_000).unwrap();
+        w.append(&es(1, 40, 1)).unwrap();
+        w.sync().unwrap();
+        while !w.dir_dirty {
+            let next = w.last_index() + 1;
+            w.append(&es(next, next, 1)).unwrap();
+        }
+        r.inject(Some(Fault { nth: 0, on: |op| matches!(op, Op::SyncDir { .. }), errno: EIO, stays: false }), None);
+        assert!(w.sync().is_err());
+        let next = w.last_index() + 1;
+        w.append(&es(next, next, 1)).unwrap();
+        w.sync().unwrap();
+        assert!(!w.dir_dirty, "done, and the new segment's name is not on the disk");
+        r.stop();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Batches of all sizes, some past the kernel's memory and some not: the
+    /// file is the one that flushes alone would have made, at every sync.
+    #[test]
+    fn written_through_or_flushed_it_is_the_same_log() {
+        let (d, e) = (tmpdir("through"), tmpdir("flushed"));
+        let (mut a, _, _) = Wal::open_with(&d, 200_000).unwrap();
+        let (mut b, _, _) = Wal::open_with(&e, 200_000).unwrap();
+        let (mut rng, mut next, mut through) = (nadb_core::SmallRng::new(7), 1, 0);
+        for turn in 0..600 {
+            let size = [0, 30, 300, 4_000, 4_096, 9_000, 150_000][rng.below(if turn % 50 == 0 { 7 } else { 6 }) as usize];
+            let new: Vec<Entry> = (0..1 + rng.below(3)).map(|i| Entry::new(1, next + i, vec![next as u8 | 1; size])).collect();
+            next += new.len() as Index;
+            if rng.below(40) == 0 && next > 20 {
+                let from = next - new.len() as Index - 3;
+                a.truncate(from).unwrap();
+                b.truncate(from).unwrap();
+                next = from;
+                continue;
+            }
+            a.append(&new).unwrap();
+            b.append(&new).unwrap();
+            if rng.below(5) == 0 {
+                continue; // (synced with the next)
+            }
+            b.file.clean = false;
+            let end = a.segs.last().unwrap().end;
+            through += (a.file.can() && end.next_multiple_of(BLOCK as u64).max(end + ROOM_LEFT) <= a.room) as u32;
+            a.sync().unwrap();
+            b.sync().unwrap();
+            assert_eq!((a.flushed, a.marked.index), (b.flushed, b.marked.index));
+            for (x, y) in a.segs.iter().zip(&b.segs) {
+                let (x, y, end) = (fs::read(&x.path).unwrap(), fs::read(&y.path).unwrap(), x.end as usize);
+                assert!(x[..end] == y[..end], "turn {turn}");
+                assert!(x[end..].iter().all(|b| *b == 0), "turn {turn}: something after the last record");
+            }
+        }
+        assert!(through > 100, "only {through} went through");
+        drop((a, b));
+        assert_eq!(Wal::open_with(&d, 200_000).unwrap().2, Wal::open_with(&e, 200_000).unwrap().2);
+        let _ = (fs::remove_dir_all(&d), fs::remove_dir_all(&e));
     }
 
     /// Of writes that were not synced, any may be on the disk: that is a torn

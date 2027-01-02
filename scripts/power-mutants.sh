@@ -50,7 +50,7 @@ spare "reading the vote file, just before in start.rs, syncs the same directory"
 try "mark: nor by the reading of the vote file" nadb power_cut_upgrade $W "        // middle of its first save and then a power cut there was neither.)
         disk::sync_dir(dir)?;" "" "        sync_if_there(&hard_state_path(dir))?;
         disk::sync_dir(dir)?;" "        sync_if_there(&hard_state_path(dir))?;"
-try "log: a sync does not sync the segment" nadb power_cut_log $W "            self.file.get_ref().sync_data()
+try "log: a sync does not sync the segment" nadb power_cut_log $W "            self.file.f.sync_data()
 " "            io::Result::Ok(())
 "
 try "log: a sync forgets the segments before" nadb power_cut_log $W "            for f in self.unsynced.drain(..) {
@@ -90,9 +90,21 @@ try "two slots: the first file is renamed before its sync" nadb power_cut_log $W
     disk::rename(&tmp, path)?;"
 try "vote: a start does not sync what it read" nadb power_cut_log $W "        sync_if_there(&hard_state_path(dir))?;
 " ""
-try "log: an error of a sync is ignored" nadb disk_errors_log $W "            self.file.get_ref().sync_data()
-" "            self.file.get_ref().sync_data().or(io::Result::Ok(()))
+try "log: an error of a sync is ignored" nadb disk_errors_log $W "            self.file.f.sync_data()
+" "            self.file.f.sync_data().or(io::Result::Ok(()))
 "
+D=crates/nadb-store/src/disk.rs
+try "through: it is not on the disk when it says so" nadb power_cut_log $D "            self.change(Change::SyncPart { file: self.id, at, len: data.len() as u64 }, || self.f.sync_data())?;
+" ""
+try "through: what was written before it is forgotten" nadb power_cut_log $W "        self.clean && self.tail.is_some()" "        self.tail.is_some()"
+spare "its first sync lays the zeros, and without those nothing goes through" "through: a file just made is taken for synced" nadb power_cut_log $W "tail, clean: false, blocks" "tail, clean: true, blocks"
+try "through: the records before in its block are lost" nadb power_cut_log $W "        old.copy_from_slice(tail);" "        old.fill(0);"
+try "through: the mark is raised before it" nadb power_cut_log $W "        if inside && self.file.can()" "        if inside && self.file.can() {
+            self.flushed = self.last_index();
+            self.write_mark()?;
+        }
+        if inside && self.file.can()"
+try "through: an error is ignored" nadb disk_errors_log $W "if !self.f.write_through(&self.path, b, from)? {" "if !self.f.write_through(&self.path, b, from).unwrap_or(true) {"
 # The store.
 try "store: a table is renamed before its sync" nadb-store power_cut_store $B "        crate::waits::TABLE_SYNCS.time(|| self.w.get_ref().sync_all())?;
 " ""

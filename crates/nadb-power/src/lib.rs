@@ -34,6 +34,7 @@ pub enum Op {
     Write { file: u64, at: u64, data: Arc<Vec<u8>> },
     SetLen { file: u64, len: u64 },
     Sync { file: u64 },
+    SyncPart { file: u64, at: u64, len: u64 },
     /// It gave an error. What it was to write may be lost without another:
     /// the kernel reports it once and then takes the pages for written.
     SyncFailed { file: u64 },
@@ -52,6 +53,7 @@ impl Op {
             Change::Write { file, at, data } => Op::Write { file, at, data: Arc::new(data.to_vec()) },
             Change::SetLen { file, len } => Op::SetLen { file, len },
             Change::Sync { file } => Op::Sync { file },
+            Change::SyncPart { file, at, len } => Op::SyncPart { file, at, len },
             Change::MakeDir { path } => Op::MakeDir { path: p(path) },
             Change::SyncDir { path } => Op::SyncDir { path: p(path) },
             Change::Rename { from, to } => Op::Rename { from: p(from), to: p(to) },
@@ -185,6 +187,29 @@ impl Disk {
                 }
                 f.failed = 0;
                 f.synced = data;
+            }
+            Op::SyncPart { file, at, len } => {
+                // What else was written stays on its way, also what the same
+                // write call before had beside these bytes.
+                let (from, to) = (*at as usize, (at + len) as usize);
+                let f = self.file(*file);
+                let (mut rest, mut failed) = (Vec::new(), 0);
+                for (i, c) in std::mem::take(&mut f.pending).into_iter().enumerate() {
+                    let Data::Write(at, d) = c else { panic!("a part synced and the file's length is not") };
+                    let (a, z) = (from.clamp(at, at + d.len()), to.clamp(at, at + d.len()));
+                    if a < z && i >= f.failed {
+                        Data::Write(a, Arc::new(d[a - at..z - at].to_vec())).apply(Arc::make_mut(&mut f.synced));
+                    }
+                    for (a, z) in if a < z { [(at, a), (z, at + d.len())] } else { [(at, at + d.len()), (0, 0)] } {
+                        if a < z {
+                            rest.push(Data::Write(a, Arc::new(d[a - at..z - at].to_vec())));
+                        }
+                    }
+                    if i < f.failed {
+                        failed = rest.len();
+                    }
+                }
+                (f.pending, f.failed) = (rest, failed);
             }
             Op::SyncFailed { file } => {
                 let f = self.file(*file);
@@ -446,7 +471,7 @@ pub fn any_fault(rng: &mut SmallRng, changes: u64) -> Fault {
 }
 
 pub fn is_sync(op: &Op) -> bool {
-    matches!(op, Op::Sync { .. } | Op::SyncDir { .. })
+    matches!(op, Op::Sync { .. } | Op::SyncPart { .. } | Op::SyncDir { .. })
 }
 
 #[derive(Default)]
@@ -495,7 +520,7 @@ impl Recorder {
     /// The file it was given to (None: another kind of change, or no error).
     pub fn failed_file(&self) -> Option<PathBuf> {
         let s = self.seen();
-        let (Op::Write { file: id, .. } | Op::SetLen { file: id, .. } | Op::Sync { file: id } | Op::SyncFailed { file: id }) = s.failed.as_ref()? else { return None };
+        let (Op::Write { file: id, .. } | Op::SetLen { file: id, .. } | Op::Sync { file: id } | Op::SyncPart { file: id, .. } | Op::SyncFailed { file: id }) = s.failed.as_ref()? else { return None };
         s.ops.iter().rev().find_map(|op| match op {
             Op::Open { file, path, .. } if file == id => Some(path.clone()),
             _ => None,
@@ -520,7 +545,7 @@ impl Watch for Recorder {
                     if !f.stays {
                         s.fault = None;
                     }
-                    if let Op::Sync { file } = op {
+                    if let Op::Sync { file } | Op::SyncPart { file, .. } = op {
                         s.ops.push(Op::SyncFailed { file });
                     }
                     s.failed = Some(op);
@@ -530,7 +555,7 @@ impl Watch for Recorder {
             }
         }
         match &op {
-            Op::Sync { .. } | Op::SyncDir { .. } => {} // the disk is ours: no need to wait for the real one
+            op if is_sync(op) => {} // the disk is ours: no need to wait for the real one
             _ => act()?,
         }
         s.ops.push(op);
@@ -601,6 +626,35 @@ mod tests {
         }
         // The name, the other name, both old sectors; the end old, zeros or new.
         assert_eq!(states.len(), 2 * 2 * 2 * 2 * 3);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A part that is synced takes nothing else along, and is whole.
+    #[test]
+    fn a_synced_part_is_all_that_is_certain() {
+        let d = test_dir("part");
+        let r = Recorder::start(&d);
+        let p = d.join("f");
+        let mut f = disk::File::create(&p).unwrap();
+        f.write_all(&[1; 3 * PAGE]).unwrap();
+        f.sync_data().unwrap();
+        disk::sync_dir(&d).unwrap();
+        f.write_all_at(&[2; 2 * PAGE], 0).unwrap();
+        #[repr(align(4096))]
+        struct Page([u8; PAGE]);
+        assert!(f.write_through(&p, &Box::new(Page([3; PAGE])).0, PAGE as u64).unwrap());
+        let ops = r.stop();
+        let mut disk = Disk::new(&Image::new());
+        ops[..ops.len() - 1].iter().for_each(|op| disk.apply(op));
+        let mut rng = SmallRng::new(1);
+        let mut seen = |disk: &Disk, at: usize| (0..2_000).map(|_| disk.cut(&mut rng)[Path::new("f")].as_ref().unwrap()[at]).collect::<BTreeSet<u8>>();
+        assert_eq!(seen(&disk, PAGE), BTreeSet::from([1, 2, 3]), "on its way: any of them");
+        disk.apply(ops.last().unwrap());
+        assert!(disk.now() == read_image(&d));
+        assert_eq!(seen(&disk, PAGE), BTreeSet::from([3]));
+        assert_eq!(seen(&disk, 2 * PAGE - 1), BTreeSet::from([3]));
+        assert_eq!(seen(&disk, 0), BTreeSet::from([1, 2]), "nobody synced this");
+        assert_eq!(seen(&disk, 2 * PAGE), BTreeSet::from([1]));
         let _ = fs::remove_dir_all(&d);
     }
 

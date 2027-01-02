@@ -76,6 +76,8 @@ works out what the disk may hold after a cut at any change:
 - each unsynced sector (512 bytes), or each 4 KiB page, is old or new
   (whichever state it passed through), on its own
 - a file's length is one it had since its last sync; what was not written is zeros
+- a write past the kernel's memory (`write_through`) is on its way like any other until it
+  returns; then those bytes are on the disk, and nothing else that was written
 - a name made, renamed or removed without a sync of its directory may be
   lost; changes to one name keep their order, others have none
 - after a failed sync, what it was to write is lost even if a later one succeeds.
