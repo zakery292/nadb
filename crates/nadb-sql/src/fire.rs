@@ -239,11 +239,9 @@ impl Fires {
             let mut c = ctx.clone();
             c.body.depth += 1;
             let mut f = Frame { ready, on: self, rows: &mut *rows, scopes: Vec::new(), s: ready.s.clone(), rd, batch: &mut *batch, row };
-            let asking = Asking(ASKED.replace(false));
-            let r = f.steps(&ready.trigger.made.body, &mut c);
+            let _reads = crate::functions::Writing::body(&self.cat);
             // (Whatever came of it: it may have gone by a USER() that was none.)
-            let r = if ASKED.get() { Err(crate::triggers::UNTOLD.into()) } else { r };
-            drop(asking);
+            let r = telling(|| f.steps(&ready.trigger.made.body, &mut c));
             // What goes on through the whole statement: random numbers, and
             // which hidden ids are taken.
             (ctx.rng, ctx.row_salt, ctx.body.begun) = (c.rng, c.row_salt, c.body.begun);
@@ -315,8 +313,8 @@ fn session_of(tr: &Trigger, t: &TableDef, cat: &Catalog, s: &Session) -> Result<
     if cat.acl.limited && cat.acl.account(&who).is_none() {
         return Err(format!("The user specified as a definer ('{}'@'{}') does not exist", user, host));
     }
-    let access = cat.acl.access(&who, None);
-    if !access.all {
+    let out = session_as(&tr.definer, &tr.mode, db, cat, s)?;
+    if let Some(access) = out.access.as_ref().filter(|a| !a.all) {
         let at = format!("'{}'@'{}'", user, host);
         let denied = |what: &str| format!("{} command denied to user {} for table '{}'", what, at, short);
         let column = |what: &str, col: &str| format!("{} command denied to user {} for column '{}' in table '{}'", what, at, col, short);
@@ -331,13 +329,44 @@ fn session_of(tr: &Trigger, t: &TableDef, cat: &Catalog, s: &Session) -> Result<
             return Err(column("UPDATE", c));
         }
     }
+    Ok(out)
+}
+
+/// The session of a body that runs in the name of `definer`.
+pub(crate) fn session_as(definer: &str, mode: &str, db: &str, cat: &Catalog, s: &Session) -> Result<Session, String> {
+    let (user, host) = definer.rsplit_once('@').unwrap_or((definer, "%"));
+    let who = (user.to_string(), host.to_string());
+    if cat.acl.limited && cat.acl.account(&who).is_none() {
+        return Err(format!("The user specified as a definer ('{}'@'{}') does not exist", user, host));
+    }
+    let access = cat.acl.access(&who, None);
     let caller = s.caller.clone().unwrap_or_else(|| {
         let at = [&s.from, &s.host].into_iter().find(|x| !x.is_empty()).map_or("%", |x| x);
         format!("{}@{}", if s.user.is_empty() { "root" } else { &s.user }, at)
     });
-    let modes = crate::session::mode_bits(&tr.mode);
-    let lax = !tr.mode.split(',').any(|w| matches!(w, "STRICT_TRANS_TABLES" | "STRICT_ALL_TABLES"));
-    Ok(Session { database: db.into(), no_database: false, user: who.0, host: who.1, caller: Some(caller), access: Some(access), roles: None, modes, lax, sql_mode: Some(tr.mode.clone()), select_limit: None, ..s.clone() })
+    Ok(Session { user: who.0, host: who.1, caller: Some(caller), access: Some(access), roles: None, ..session_in(mode, db, s) })
+}
+
+/// The session of a body, in the name of the one who runs the statement.
+pub(crate) fn session_in(mode: &str, db: &str, s: &Session) -> Session {
+    let modes = crate::session::mode_bits(mode);
+    let lax = !mode.split(',').any(|w| matches!(w, "STRICT_TRANS_TABLES" | "STRICT_ALL_TABLES"));
+    Session { database: db.into(), no_database: false, modes, lax, sql_mode: Some(mode.into()), select_limit: None, ..s.clone() }
+}
+
+/// Run a body. What it says does not count if it asked who the client is and
+/// that was not told: then the statement is to be sent again with it.
+pub(crate) fn telling<T>(body: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let asking = Asking(ASKED.replace(false));
+    let r = body();
+    let r = if ASKED.get() { Err(crate::triggers::UNTOLD.into()) } else { r };
+    drop(asking);
+    r
+}
+
+/// The tables a statement writes to, those under a view too.
+pub(crate) fn written_to(st: &Stmt, cat: &Catalog, s: &Session) -> Vec<String> {
+    under(written(st, s), cat)
 }
 
 impl Frame<'_, '_> {
@@ -480,10 +509,8 @@ impl Frame<'_, '_> {
     fn value(&mut self, e: &Expr, kind: Option<&Kind>, ctx: &mut Ctx) -> Result<Value, String> {
         let mut e = e.clone();
         self.put(&mut e)?;
-        let mut sel = Vec::new();
-        crate::query::walk(&e, &mut |x| if let Expr::Subquery(q) | Expr::Exists(q) = x { sel.push((**q).clone()) });
-        for q in sel {
-            self.may(&Stmt::Select(q))?;
+        if crate::query::has_subquery(&e) {
+            self.may(&Stmt::Select(Select { items: vec![SelItem::Expr(e.clone(), None)], ..Select::nothing() }))?;
         }
         let v = crate::query::value_of(&e, kind, &self.on.cat, &Over { rd: self.rd, batch: self.batch }, ctx, &self.s);
         v
@@ -546,9 +573,11 @@ impl Frame<'_, '_> {
         }
         Ok(())
     }
+}
 
-    // ---------- NEW, OLD and variables ----------
+// ---------- NEW, OLD and variables ----------
 
+impl Puts for Frame<'_, '_> {
     /// What a name of the body stands for. A variable goes before a column of
     /// its name, as in MySQL.
     fn stands_for(&self, q: Option<&str>, n: &str, several: bool, greatest: bool) -> Result<Option<Expr>, String> {
@@ -563,13 +592,14 @@ impl Frame<'_, '_> {
                 (&row[i], &self.on.t.columns[i])
             }
         };
-        let mode = match &c.kind {
-            Kind::Text { mode, .. } => Some(*mode),
-            _ => None,
-        };
-        let v = crate::zone::clock(v.clone());
-        Ok(Some(crate::query::of_outer(&v, mode, Some(c.kind.clone()), several, greatest, &|_| None)))
+        Ok(Some(standing(v, c, several, greatest)))
     }
+}
+
+/// How a body's own names are put into its statements as values.
+pub(crate) trait Puts {
+    /// What a name stands for. None: it is not one of the body's.
+    fn stands_for(&self, q: Option<&str>, n: &str, several: bool, greatest: bool) -> Result<Option<Expr>, String>;
 
     /// Put them into one whole expression.
     fn put(&self, e: &mut Expr) -> Result<(), String> {
@@ -657,6 +687,17 @@ impl Frame<'_, '_> {
             _ => Err("expected a statement of the trigger".into()),
         }
     }
+}
+
+/// The value of a variable or a column, to stand in a statement: it goes on as
+/// what it is of.
+pub(crate) fn standing(v: &Value, c: &ColDef, several: bool, greatest: bool) -> Expr {
+    let mode = match &c.kind {
+        Kind::Text { mode, .. } => Some(*mode),
+        _ => None,
+    };
+    let v = crate::zone::clock(v.clone());
+    crate::query::of_outer(&v, mode, Some(c.kind.clone()), several, greatest, &|_| None)
 }
 
 /// The columns that variables of this type are.

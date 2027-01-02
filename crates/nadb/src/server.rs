@@ -1772,7 +1772,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(sh) => nadb_sql::query::show_with_context(sh, &cat, &rd, &session, &mut ctx).map(|mut r| {
                                 // (A list that MySQL SELECTs: sql_select_limit cuts it too.)
-                                if !matches!(sh, nadb_sql::ast::Show::CreateTable(_) | nadb_sql::ast::Show::CreateView(_) | nadb_sql::ast::Show::CreateTrigger(_) | nadb_sql::ast::Show::CreateProcedure(_) | nadb_sql::ast::Show::ProcedureCode(_) | nadb_sql::ast::Show::CreateDatabase { .. }) {
+                                if !matches!(sh, nadb_sql::ast::Show::CreateTable(_) | nadb_sql::ast::Show::CreateView(_) | nadb_sql::ast::Show::CreateTrigger(_) | nadb_sql::ast::Show::CreateProcedure(_) | nadb_sql::ast::Show::CreateFunction(_) | nadb_sql::ast::Show::ProcedureCode(_) | nadb_sql::ast::Show::CreateDatabase { .. }) {
                                     r.rows.truncate(session.select_limit.map_or(usize::MAX, |n| n as usize));
                                 }
                                 r
@@ -2627,6 +2627,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Ok(true) if matches!(r.stmt, Stmt::CreateProcedure(_) | Stmt::Load(_)) && nadb_sql::procs::makes(&r.batch) && !node.lacking(nadb_core::FEATURE_PROCEDURES).is_empty() => {
                         let l: Vec<String> = node.lacking(nadb_core::FEATURE_PROCEDURES).iter().map(|n| n.to_string()).collect();
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"no procedure can be made now: every data node must be up and run a version with procedures, and node {} has not shown that\"}}", l.join(", ")), &mut deferred, &mut proving);
+                    }
+                    // (Nor a stored function: docs/21-functions.md section 5.)
+                    Ok(true) if matches!(r.stmt, Stmt::CreateProcedure(_) | Stmt::Load(_)) && nadb_sql::procs::makes_function(&r.batch) && !node.lacking(nadb_core::FEATURE_STORED_FUNCTIONS).is_empty() => {
+                        let l: Vec<String> = node.lacking(nadb_core::FEATURE_STORED_FUNCTIONS).iter().map(|n| n.to_string()).collect();
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"no function can be made now: every data node must be up and run a version with stored functions, and node {} has not shown that\"}}", l.join(", ")), &mut deferred, &mut proving);
                     }
                     Ok(true) => {
                         // (Encoded on its thread: it touches no accounts, `encode_large`.)

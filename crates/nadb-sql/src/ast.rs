@@ -408,7 +408,8 @@ pub enum Stmt {
     CreateTrigger(Box<crate::parser::trigger::CreateTrigger>),
     DropTrigger { name: String, if_exists: bool },
     CreateProcedure(Box<crate::parser::procedure::CreateProcedure>),
-    DropProcedure { name: String, if_exists: bool },
+    /// (Of a procedure, or of a stored function.)
+    DropProcedure { name: String, if_exists: bool, function: bool },
 }
 
 impl Stmt {
@@ -725,6 +726,9 @@ pub enum Show {
     /// SHOW PROCEDURE STATUS, SHOW CREATE PROCEDURE.
     Procedures { like: Option<String> },
     CreateProcedure(String),
+    /// SHOW FUNCTION STATUS, SHOW CREATE FUNCTION.
+    Functions { like: Option<String> },
+    CreateFunction(String),
     /// What the MySQL port asks for to run a CALL (docs/20-procedures.md):
     /// SHOW PROCEDURE CODE, which a client is not answered.
     ProcedureCode(String),

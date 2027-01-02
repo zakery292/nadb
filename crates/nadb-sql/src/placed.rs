@@ -25,7 +25,7 @@ pub fn needs_database(st: &Stmt) -> bool {
         Stmt::DropTrigger { name, .. } | Stmt::DropProcedure { name, .. } => bare(name),
         Stmt::Show(s) => match s {
             Show::Tables { db, .. } | Show::Triggers { db, .. } => db.is_none(),
-            Show::CreateTrigger(n) | Show::CreateProcedure(n) => bare(n),
+            Show::CreateTrigger(n) | Show::CreateProcedure(n) | Show::CreateFunction(n) => bare(n),
             Show::Columns { table, .. } | Show::CreateTable(table) | Show::CreateView(table) | Show::Index(table) => of(table),
             Show::Upkeep(_, l) => l.iter().any(of),
             Show::Explain { stmt, .. } => needs_database(stmt),

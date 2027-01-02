@@ -1123,10 +1123,10 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     if d.contains("identifier name '") && d.contains("is too long") {
         return (1059, "42000");
     }
-    if d.starts_with("procedure ") && d.ends_with(" does not exist") {
+    if (d.starts_with("procedure ") || d.starts_with("function ")) && d.ends_with(" does not exist") {
         return (1305, "42000");
     }
-    if d.starts_with("procedure ") && d.ends_with(" already exists") {
+    if (d.starts_with("procedure ") || d.starts_with("function ")) && d.ends_with(" already exists") {
         return (1304, "42000");
     }
     // Row policies (their texts hold names, which could look like others).
@@ -1212,6 +1212,16 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("incorrect condition value: '", 3020, "HY000"),
         ("signal/resignal can only use a condition defined with sqlstate", 1646, "HY000"),
         ("in a procedure yet", 1235, "42000"),
+        ("in a function yet", 1235, "42000"),
+        ("no function can be made now", 1235, "42000"),
+        ("nadb does not run a write of several rows yet whose function", 1235, "42000"),
+        ("nadb runs functions that call each other at most", 1456, "HY000"),
+        ("a function called by a write may run", 3024, "HY000"),
+        ("incorrect number of arguments for function ", 1318, "42000"),
+        ("no return found in function ", 1320, "42000"),
+        ("recursive stored functions and triggers are not allowed", 1424, "HY000"),
+        ("not allowed to return a result set from a function", 1415, "0A000"),
+        ("dynamic sql is not allowed in stored function", 1336, "0A000"),
         ("no procedure can be made now", 1235, "42000"),
         ("' is not view", 1347, "HY000"),
         ("select contains a variable or parameter", 1351, "HY000"),
@@ -4139,7 +4149,7 @@ impl Conn {
                     return true;
                 }
                 let verb = crate::check::shape(&crate::check::words(sql.as_bytes())).verb;
-                if w == "DROP" && matches!(verb.as_str(), "DROP TRIGGER" | "DROP FUNCTION" | "DROP EVENT") && contains_ci(sql, "IF EXISTS") {
+                if w == "DROP" && matches!(verb.as_str(), "DROP TRIGGER" | "DROP EVENT") && contains_ci(sql, "IF EXISTS") {
                     // There are none (mysqldump writes it before each CREATE).
                     self.ok(0, 0, more, "");
                     return true;

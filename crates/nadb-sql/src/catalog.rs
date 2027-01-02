@@ -312,7 +312,9 @@ pub fn check_column_exprs(ct: &CreateTable) -> Result<(), String> {
     let mut why = None;
     own.chain(ct.checks.iter().map(|c| &c.expr)).for_each(|e| {
         crate::query::walk(e, &mut |x| {
-            if let Expr::Func(n, _) = x {
+            if let Some(n) = crate::functions::first(x) {
+                why = why.take().or(Some(format!("FUNCTION {} does not exist", n)));
+            } else if let Expr::Func(n, _) = x {
                 why = why.take().or_else(|| crate::funcs::unknown(n));
             }
         })
@@ -833,6 +835,8 @@ pub struct Catalog {
     pub views: Arc<BTreeMap<String, Arc<crate::views::View>>>,
     pub triggers: Arc<crate::triggers::Triggers>,
     pub procedures: Arc<crate::procs::Procedures>,
+    /// The stored functions.
+    pub functions: Arc<crate::procs::Procedures>,
     /// The connection's temporary tables (temporary::catalog): they hide
     /// those of their names; SHOW TABLES and information_schema read
     /// `tables` only, as MySQL.
@@ -893,7 +897,8 @@ impl Catalog {
         }
         cat.views = Arc::new(crate::views::load(rd)?);
         cat.triggers = Arc::new(crate::triggers::load(rd)?);
-        cat.procedures = Arc::new(crate::procs::load(rd)?);
+        let (procedures, functions) = crate::procs::load(rd)?;
+        (cat.procedures, cat.functions) = (Arc::new(procedures), Arc::new(functions));
         let dbs = Arc::make_mut(&mut cat.databases);
         let start = database_key("");
         let mut corrupt = None;
@@ -909,7 +914,7 @@ impl Catalog {
         if let Some(e) = corrupt {
             return Err(e);
         }
-        for name in cat.tables.keys().chain(cat.views.keys()).chain(cat.procedures.values().map(|p| &p.name)) {
+        for name in cat.tables.keys().chain(cat.views.keys()).chain(cat.procedures.values().chain(cat.functions.values()).map(|p| &p.name)) {
             if let Some((db, _)) = name.split_once('.') {
                 dbs.entry(db.to_string()).or_default();
             }

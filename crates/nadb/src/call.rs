@@ -514,6 +514,8 @@ impl Conn {
             return Flow::Fail;
         }
         match s {
+            // (Of a function: no procedure has one.)
+            Step::Return(_) => Flow::Next,
             Step::Block { label, body, cursors, handlers } => {
                 let me = f.blocks.len();
                 f.blocks.push(Block { handlers, cursors: cursors.iter().map(|(n, q)| (n.as_str(), (q.as_str(), None))).collect() });

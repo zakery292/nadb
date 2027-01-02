@@ -608,6 +608,7 @@ impl Access {
             // (What is shown of them is asked there: triggers::seen.)
             triggers: cat.triggers.clone(),
             procedures: cat.procedures.clone(),
+            functions: cat.functions.clone(),
             unfinished: cat.unfinished.clone(),
             acl: cat.acl.clone(),
             rows: cat.rows.clone(),

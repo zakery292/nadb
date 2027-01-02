@@ -631,6 +631,10 @@ pub(crate) fn execute_made(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reade
 fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let _digits = crate::rare::Digits::of(s);
     let _using = crate::fire::Using::of(stmt, cat, s);
+    let writing = crate::functions::Writing::of(stmt, cat, s);
+    crate::functions::in_definition(stmt, cat, s)?;
+    let called = crate::functions::write(stmt, cat, s)?;
+    let stmt = called.as_ref().unwrap_or(stmt);
     let ignore = matches!(stmt, Stmt::CreateTable(ast::CreateTable { duplicate: ast::Duplicate::Ignore, .. }) | Stmt::Insert(ast::Insert { ignore: true, .. }) | Stmt::Update(ast::Update { ignore: true, .. }) | Stmt::Delete(ast::Delete { ignore: true, .. }));
     let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
     crate::query::COMPARED.with(|c| c.borrow_mut().take());
@@ -654,6 +658,7 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
         crate::alter::refuse_while_copying(&batch, rd)?;
     }
     policy::follow(stmt, cat, rd, ctx, s, &mut batch)?;
+    writing.done(out.matched, out.affected)?;
     out.said_id = ctx.more.last_id();
     out.warned.append(ctx.more.warned());
     Ok((batch, out))
@@ -764,7 +769,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::DropView { names, if_exists } => return crate::views::drop(names, *if_exists, cat, ctx, s),
         Stmt::CreateTrigger(t) => return crate::triggers::create(t, cat, ctx, s),
         Stmt::CreateProcedure(c) => return crate::procs::create(c, cat, ctx, s),
-        Stmt::DropProcedure { name, if_exists } => return crate::procs::drop(name, *if_exists, cat, ctx, s),
+        Stmt::DropProcedure { name, if_exists, function } => return crate::procs::drop(name, *if_exists, *function, cat, ctx, s),
         Stmt::DropTrigger { name, if_exists } => return crate::triggers::drop(name, *if_exists, cat, ctx, s),
         Stmt::CreateTable(ct) if ct.select.is_some() => return create_as(ct, cat, rd, ctx, s),
         Stmt::CreateTable(ct) if ct.like.is_some() => return create_like(ct, cat, rd, ctx, s),

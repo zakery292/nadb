@@ -61,6 +61,16 @@ pub struct CreateProcedure {
     /// The body as written, and read.
     pub text: String,
     pub body: Step,
+    /// Of a FUNCTION: what it gives.
+    pub returns: Option<Var>,
+    /// ... and its body as it runs inside a statement (functions.rs).
+    pub code: Option<std::sync::Arc<crate::functions::Code>>,
+}
+
+impl CreateProcedure {
+    pub fn kind(&self) -> &'static str {
+        if self.returns.is_some() { "FUNCTION" } else { "PROCEDURE" }
+    }
 }
 
 /// What an error, a warning or the end of the rows is caught by.
@@ -114,6 +124,8 @@ pub enum Step {
     Loop { label: Option<String>, round: Round, body: Vec<Step> },
     Leave(String),
     Iterate(String),
+    /// Of a function.
+    Return(String),
     Signal(Signal),
     Open(String),
     Fetch(String, Vec<String>),
@@ -247,6 +259,9 @@ struct Known {
     /// Labels around it, and whether ITERATE may go there.
     labels: Vec<(String, bool)>,
     n: usize,
+    /// In a FUNCTION; and whether a RETURN was read.
+    function: bool,
+    returned: bool,
 }
 
 impl Known {
@@ -282,13 +297,24 @@ impl Parser<'_> {
     #[cold]
     #[inline(never)]
     pub(super) fn create_procedure(&mut self) -> R<CreateProcedure> {
+        let function = self.trigger_next() == Some(Head::Function);
+        self.create_routine().map_err(|e| match function {
+            true => ParseError { msg: e.msg.replace("in a procedure yet", "in a function yet"), ..e },
+            false => e,
+        })
+    }
+
+    fn create_routine(&mut self) -> R<CreateProcedure> {
         self.expect_kw("CREATE")?;
         let mut definer = None;
         if self.eat_kw("DEFINER") {
             self.expect_sym("=")?;
             definer = Some(self.definer()?);
         }
-        self.expect_kw("PROCEDURE")?;
+        let function = self.eat_kw("FUNCTION");
+        if !function {
+            self.expect_kw("PROCEDURE")?;
+        }
         let if_not_exists = self.eat_kw("IF");
         if if_not_exists {
             self.expect_kw("NOT")?;
@@ -303,14 +329,14 @@ impl Parser<'_> {
         let own = name.split_once('.').filter(|_| !name.starts_with('\u{2}')).map(|(d, _)| d.to_string());
         let outer = own.map(|d| self.db.replace(d));
         self.expect_sym("(")?;
-        let (first, mut known, mut params) = (self.p, Known::default(), Vec::new());
+        let (first, mut known, mut params) = (self.p, Known { function, ..Known::default() }, Vec::new());
         known.scope();
         while !self.is_sym(")") {
             if !params.is_empty() {
                 self.expect_sym(",")?;
             }
             let mode = match self.peek() {
-                Tok::Word(w) if !matches!(self.peek_at(2), Tok::Sym("," | ")" | "(")) || matches!(self.peek_at(1), Tok::Quoted(_)) => match w.to_ascii_uppercase().as_str() {
+                Tok::Word(w) if !function && !matches!(self.peek_at(2), Tok::Sym("," | ")" | "(")) || matches!(self.peek_at(1), Tok::Quoted(_)) => match w.to_ascii_uppercase().as_str() {
                     "IN" => Some(Mode::In),
                     "OUT" => Some(Mode::Out),
                     "INOUT" => Some(Mode::InOut),
@@ -329,6 +355,7 @@ impl Parser<'_> {
         }
         let params_text = if self.p == first { String::new() } else { self.as_sent(first) };
         self.expect_sym(")")?;
+        let returns = if function { Some(self.returned(short)?) } else { None };
         let (mut comment, mut deterministic, mut access, mut invoker) = (String::new(), false, "CONTAINS SQL", false);
         loop {
             if self.eat_kw("COMMENT") {
@@ -361,11 +388,29 @@ impl Parser<'_> {
         }
         let first = self.p;
         let body = self.routine_step(&mut known)?;
+        if function && !known.returned {
+            return told(format!("No RETURN found in FUNCTION {}", name.trim_start_matches('\u{2}')));
+        }
+        let code = match &returns {
+            None => None,
+            Some(r) => Some(std::sync::Arc::new(crate::functions::made_ready(&body, r, self.db.as_deref().unwrap_or("")).or_else(told)?)),
+        };
         if let Some(outer) = outer {
             self.db = outer;
         }
         let text = self.as_sent(first);
-        Ok(CreateProcedure { name, if_not_exists, definer, params, params_text, comment, deterministic, access, invoker, text, body })
+        Ok(CreateProcedure { name, if_not_exists, definer, params, params_text, comment, deterministic, access, invoker, text, body, returns, code })
+    }
+
+    /// RETURNS type [CHARACTER SET ...] [COLLATE ...], of a function.
+    fn returned(&mut self, name: &str) -> R<Var> {
+        self.expect_kw("RETURNS")?;
+        let from = self.p;
+        let (ty, charset, collate) = self.type_of_variable()?;
+        let text = self.src[self.toks[from].start..self.toks[self.p - 1].end].to_string();
+        let name = name.trim_start_matches('\u{2}').to_string();
+        let col = crate::fire::columns_of(std::slice::from_ref(&name), &ty, &charset, &collate, "routine").or_else(told)?.remove(0);
+        Ok(Var { name, key: String::new(), col, ty: text })
     }
 
     fn is_sym(&self, s: &str) -> bool {
@@ -647,6 +692,11 @@ impl Parser<'_> {
                         return Ok(Step::Fetch(c, into));
                     }
                 }
+            }
+            "RETURN" if known.function => {
+                self.bump();
+                known.returned = true;
+                Ok(Step::Return(self.value_to(&[], &[], known)?))
             }
             "RETURN" => told("RETURN is only allowed in a FUNCTION"),
             "LOCK" | "UNLOCK" | "USE" | "CHECK" | "LOAD" => told(format!("{} is not allowed in stored procedures", if w == "LOAD" { "LOAD DATA" } else { &w })),
@@ -999,7 +1049,7 @@ impl Parser<'_> {
         if matches!(w(0), "CREATE" | "DROP" | "ALTER") {
             const ROUTINES: [&str; 4] = ["PROCEDURE", "FUNCTION", "TRIGGER", "EVENT"];
             // (DEFINER = a CREATE names stands before what it makes.)
-            let kind = ROUTINES.into_iter().find(|k| w(1) == *k).or_else(|| (self.trigger_next() == Some(Head::Trigger)).then_some("TRIGGER")).or_else(|| (self.trigger_next() == Some(Head::Procedure)).then_some("PROCEDURE"));
+            let kind = ROUTINES.into_iter().find(|k| w(1) == *k).or_else(|| (self.trigger_next() == Some(Head::Trigger)).then_some("TRIGGER")).or_else(|| (self.trigger_next() == Some(Head::Procedure)).then_some("PROCEDURE")).or_else(|| (self.trigger_next() == Some(Head::Function)).then_some("FUNCTION"));
             match kind {
                 Some(k) if w(0) == "CREATE" => return told(format!("Can't create a {} from within another stored routine", k)),
                 Some(k @ ("PROCEDURE" | "FUNCTION")) => return told(format!("Can't drop or alter a {} from within another stored routine", k)),

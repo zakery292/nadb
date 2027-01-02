@@ -159,6 +159,7 @@ use cluster::Member;
 use link::{connect, Role, Stream};
 
 fn main() {
+    nadb_sql::functions::hooks(|e| mysql::error_code("statement", e), || nadb_store::cpu::rows(1));
     // Statements are parsed, run and dropped by recursion, up to the depth
     // the parser allows (nadb-sql parser.rs MAX_DEPTH, MAX_HEIGHT). The
     // default 2 MiB is not enough for that and overflowing a stack ends the

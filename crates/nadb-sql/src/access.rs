@@ -446,6 +446,18 @@ impl<'c> Check<'c> {
                 Expr::Col(q, n) => self.read(q.as_deref(), n, scopes),
                 Expr::Exists(q) => Check { exists: Some(q), ..*self }.names(q, scopes),
                 Expr::Subquery(q) => self.names(q, scopes),
+                Expr::Func(..) => match crate::functions::called(x) {
+                    // (One that is not there is told when it runs.)
+                    Some((n, _)) => {
+                        let (db, n) = self.split(n);
+                        let full = format!("{}.{}", db, n);
+                        match crate::procs::there(&full, self.cat) {
+                            true => self.routine("EXECUTE", db, &full, true, true),
+                            false => Ok(()),
+                        }
+                    }
+                    None => Ok(()),
+                },
                 _ => Ok(()),
             };
         });
@@ -619,15 +631,15 @@ impl<'c> Check<'c> {
             }
             Stmt::CreateProcedure(c) => {
                 let (db, name) = c.place(&Session { database: self.db.into(), ..Session::default() });
-                self.routine("CREATE ROUTINE", &db, &format!("{}.{}", db, name), false)?;
+                self.routine("CREATE ROUTINE", &db, &format!("{}.{}", db, name), c.returns.is_some(), false)?;
                 if c.definer.as_ref().and_then(|d| d.as_ref()).is_some_and(|d| *d != format!("{}@{}", self.a.who.0, self.a.who.1)) && !self.a.allows("CREATE USER", "*", None) {
                     return Err(global("CREATE USER"));
                 }
                 Ok(())
             }
-            Stmt::DropProcedure { name, .. } => {
+            Stmt::DropProcedure { name, function, .. } => {
                 let (db, n) = self.split(name);
-                self.routine("ALTER ROUTINE", db, &format!("{}.{}", db, n), true)
+                self.routine("ALTER ROUTINE", db, &format!("{}.{}", db, n), *function, true)
             }
             // (One that is not there is told when it runs, as MySQL.)
             Stmt::DropTrigger { name, .. } => match self.trigger(name) {
@@ -673,9 +685,9 @@ impl<'c> Check<'c> {
         }
     }
 
-    /// May it make (`there` false), run or drop this procedure?
-    fn routine(&self, what: &str, db: &str, full: &str, there: bool) -> R {
-        if self.a.allows(what, db, None) || there && crate::procs::may(self.a, what, full, self.cat) {
+    /// May it make (`there` false), run or drop this procedure, or function?
+    fn routine(&self, what: &str, db: &str, full: &str, function: bool, there: bool) -> R {
+        if self.a.allows(what, db, None) || there && crate::procs::may(self.a, what, full, function, self.cat) {
             return Ok(());
         }
         if !there {
@@ -857,7 +869,7 @@ impl<'c> Check<'c> {
             }
             Show::ProcedureCode(n) => {
                 let (db, name) = self.split(n);
-                self.routine("EXECUTE", db, &format!("{}.{}", db, name), true)
+                self.routine("EXECUTE", db, &format!("{}.{}", db, name), false, true)
             }
             Show::CreateTrigger(n) => match self.trigger(n) {
                 Some((db, t)) if !self.a.allows("TRIGGER", db, Some(t)) => Err(global("TRIGGER")),

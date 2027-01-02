@@ -248,7 +248,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
             }
             if let Some((kind, name)) = left(&shape) {
                 stats.statements += 1;
-                if kind == "trigger" || kind == "procedure" {
+                if matches!(kind, "trigger" | "procedure" | "function") {
                     let read = match bad {
                         Some(e) => Err(e),
                         None => one(&text),
@@ -261,7 +261,11 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
                     if kind == "trigger" {
                         triggers.keep(line, name, text, read, &reading);
                     } else {
-                        procedures.keep(line, text, name, read, &reading);
+                        procedures.keep(kind, line, text, name, read, &reading);
+                        if kind == "function" && !verify_only {
+                            drain(&mut conn, db, &mut tally, &mut other_errors, sent, &mut window);
+                            procedures.functions_now(&mut conn, db);
+                        }
                     }
                     continue;
                 }
@@ -361,8 +365,8 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
             Stmt::CreateTable(c) if c.select.is_some() || c.like.is_some() || c.temporary => Stmt::Other("CREATE TABLE ... SELECT, LIKE or TEMPORARY".into()),
             Stmt::DropTable { temporary: true, .. } => Stmt::Other("DROP TEMPORARY TABLE".into()),
             Stmt::CreateTrigger(_) | Stmt::CreateProcedure(_) => Stmt::Other("CREATE".into()), // (kept above)
-            Stmt::DropProcedure { name, .. } => {
-                procedures.drop(&name, line);
+            Stmt::DropProcedure { name, function, .. } => {
+                procedures.drop(function, &name, line);
                 Stmt::Other("DROP".into())
             }
             Stmt::DropTrigger { name, .. } => {
@@ -536,7 +540,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
     stats.triggers = right;
     let (procedures_wrong, to_know, right) = procedures.finish(&mut conn, db, verify_only);
     stats.remarks.extend(to_know);
-    stats.procedures = right;
+    [stats.procedures, stats.functions] = right;
     stats.sent = sent;
     stats.load_s = secs;
     let views_wrong: Vec<String> = stats.views.values().filter_map(|v| view_differs(&mut conn, db, v)).collect();
@@ -1343,6 +1347,9 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
     if stats.procedures > 0 {
         println!("  {:>5} procedures         → as in the dump", stats.procedures);
     }
+    if stats.functions > 0 {
+        println!("  {:>5} stored functions   → as in the dump", stats.functions);
+    }
     if stats.triggers > 0 {
         println!("  {:>5} triggers           → as in the dump, and run on every write from now on", stats.triggers);
     }
@@ -1441,6 +1448,7 @@ struct RunStats {
     views: BTreeMap<String, nadb_sql::ast::CreateView>,
     triggers: usize,
     procedures: usize,
+    functions: usize,
     t0: Option<Instant>,
     /// Every statement read from the dump (applied, skipped or not).
     statements: u64,

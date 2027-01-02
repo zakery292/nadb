@@ -66,7 +66,7 @@ pub enum Step {
 
 /// What a body may not call: it is of the connection, or lasts beyond the
 /// statement, which may run twice.
-const NOT_HERE: [&str; 9] = ["ROW_COUNT", "FOUND_ROWS", "GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS", "IS_FREE_LOCK", "IS_USED_LOCK", "SLEEP", "BENCHMARK"];
+pub(crate) const NOT_HERE: [&str; 9] = ["ROW_COUNT", "FOUND_ROWS", "GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS", "IS_FREE_LOCK", "IS_USED_LOCK", "SLEEP", "BENCHMARK"];
 
 pub(super) fn told<T>(msg: impl Into<String>) -> R<T> {
     Err(ParseError { pos: NOWHERE, msg: msg.into() })
@@ -96,15 +96,16 @@ pub fn read(sql: &str, db: &str) -> Result<CreateTrigger, ParseError> {
 pub(super) enum Head {
     Trigger,
     Procedure,
+    Function,
 }
 
-/// Do these tokens begin a CREATE [DEFINER = account] TRIGGER, or PROCEDURE?
+/// Do these tokens begin a CREATE [DEFINER = account] TRIGGER, PROCEDURE or FUNCTION?
 /// By the words at their places: a view of the same definer may be called or
 /// read a `trigger`. The parser and the splitter (`begins`) both ask this.
 fn head(toks: &[Token]) -> Option<Head> {
     let word = |i: usize, w: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Word(x)) if x.eq_ignore_ascii_case(w));
     let sym = |i: usize, s: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Sym(x)) if *x == s);
-    let what = |i: usize| [("TRIGGER", Head::Trigger), ("PROCEDURE", Head::Procedure)].into_iter().find(|(w, _)| word(i, w)).map(|(_, h)| h);
+    let what = |i: usize| [("TRIGGER", Head::Trigger), ("PROCEDURE", Head::Procedure), ("FUNCTION", Head::Function)].into_iter().find(|(w, _)| word(i, w)).map(|(_, h)| h);
     if !word(0, "CREATE") {
         return None;
     }
@@ -163,7 +164,7 @@ pub(crate) fn length(sql: &str) -> usize {
         let mut p = Parser::of(sql, toks);
         // (The `*/` of a dump's /*!50003 ... */ belongs to it.)
         let read = match head(&p.toks) {
-            Some(Head::Procedure) => p.create_procedure().is_ok(),
+            Some(Head::Procedure | Head::Function) => p.create_procedure().is_ok(),
             _ => p.create_trigger().is_ok(),
         };
         if read && matches!(p.peek(), Tok::Sym(";")) {

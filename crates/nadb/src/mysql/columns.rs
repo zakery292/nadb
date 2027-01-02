@@ -16,7 +16,7 @@ pub(super) fn told(st: &Stmt) -> bool {
         Stmt::Select(_) => true,
         Stmt::Show(Show::Only { show, .. }) => told(&Stmt::Show((**show).clone())),
         Stmt::Show(Show::Other(w)) => matches!(w.as_str(), "STATUS" | "COLLATION" | "CHARACTER" | "CHARSET" | "EVENTS" | "OPEN" | "FUNCTION"),
-        Stmt::Show(s) => matches!(s, Show::Databases | Show::Tables { .. } | Show::Columns { .. } | Show::Index(_) | Show::Variables { .. } | Show::Triggers { .. } | Show::Procedures { .. }),
+        Stmt::Show(s) => matches!(s, Show::Databases | Show::Tables { .. } | Show::Columns { .. } | Show::Index(_) | Show::Variables { .. } | Show::Triggers { .. } | Show::Procedures { .. } | Show::Functions { .. }),
         _ => false,
     }
 }

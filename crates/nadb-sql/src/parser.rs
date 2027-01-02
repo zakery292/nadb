@@ -1425,10 +1425,16 @@ impl<'a> Parser<'a> {
             self.bump();
             return Ok(Show::CreateProcedure(self.table_name()?));
         }
-        if self.is_kw("PROCEDURE") && self.is_kw_at(1, "STATUS") {
+        if self.is_kw("CREATE") && self.is_kw_at(1, "FUNCTION") {
             self.bump();
             self.bump();
-            return Ok(Show::Procedures { like: like(self)? });
+            return Ok(Show::CreateFunction(self.table_name()?));
+        }
+        if (self.is_kw("PROCEDURE") || self.is_kw("FUNCTION")) && self.is_kw_at(1, "STATUS") {
+            let function = self.eat_kw("FUNCTION") || !self.eat_kw("PROCEDURE");
+            self.bump();
+            let like = like(self)?;
+            return Ok(if function { Show::Functions { like } } else { Show::Procedures { like } });
         }
         if self.is_kw("PROCEDURE") && self.is_kw_at(1, "CODE") {
             self.bump();
@@ -1514,7 +1520,7 @@ impl<'a> Parser<'a> {
             }
             let _ = self.eat_kw("RESTRICT") || self.eat_kw("CASCADE");
             Stmt::DropTable { names, if_exists, temporary }
-        } else if self.trigger_next() == Some(trigger::Head::Procedure) {
+        } else if matches!(self.trigger_next(), Some(trigger::Head::Procedure | trigger::Head::Function)) {
             let c = self.create_procedure()?;
             (self.rows, self.three, self.told_db) = (0, false, false);
             if !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
@@ -1538,14 +1544,14 @@ impl<'a> Parser<'a> {
                 self.expect_kw("EXISTS")?;
             }
             Stmt::DropTrigger { name: self.table_name()?, if_exists }
-        } else if self.is_kw("DROP") && self.is_kw_at(1, "PROCEDURE") {
+        } else if self.is_kw("DROP") && (self.is_kw_at(1, "PROCEDURE") || self.is_kw_at(1, "FUNCTION")) {
             self.bump();
-            self.bump();
+            let function = self.eat_kw("FUNCTION") || !self.eat_kw("PROCEDURE");
             let if_exists = self.eat_kw("IF");
             if if_exists {
                 self.expect_kw("EXISTS")?;
             }
-            Stmt::DropProcedure { name: self.table_name()?, if_exists }
+            Stmt::DropProcedure { name: self.table_name()?, if_exists, function }
         } else if self.is_kw("DROP") && self.is_kw_at(1, "VIEW") {
             self.bump();
             self.bump();
@@ -3551,6 +3557,9 @@ impl<'a> Parser<'a> {
                             args.extend(iv);
                         }
                     }
+                    if !matches!(args.first(), Some(Expr::Keyword(..) | Expr::Star)) && crate::funcs::unknown(&name).is_some_and(|e| e.starts_with("FUNCTION ")) {
+                        return Ok(self.stored_call(None, &w, args));
+                    }
                     self.native(&name, &mut args)?;
                     // (After LAST_INSERT_ID(n) it gives that n.)
                     if name == "last_insert_id" {
@@ -3714,8 +3723,35 @@ impl<'a> Parser<'a> {
         }
         self.err("not a type of CAST")
     }
+    /// The call of a stored function (functions.rs).
+    fn stored_call(&self, db: Option<&str>, name: &str, args: Vec<Expr>) -> Expr {
+        match db.or(self.db.as_deref()).filter(|d| !d.is_empty()) {
+            Some(d) => crate::functions::call(&format!("{}.{}", d, name), args),
+            None => crate::functions::call(name, args),
+        }
+    }
+
+    /// What stands in the brackets after its name.
+    fn call_arguments(&mut self) -> R<Vec<Expr>> {
+        self.expect_sym("(")?;
+        let mut args = Vec::new();
+        while !matches!(self.peek(), Tok::Sym(")")) {
+            if !args.is_empty() {
+                self.expect_sym(",")?;
+            }
+            args.push(self.expr()?);
+        }
+        self.expect_sym(")")?;
+        Ok(args)
+    }
+
     fn column_ref(&mut self) -> R<Expr> {
+        let quoted = matches!(self.peek(), Tok::Quoted(_));
         let a = self.ident()?;
+        if quoted && matches!(self.peek(), Tok::Sym("(")) && crate::funcs::unknown(&a.to_ascii_lowercase()).is_some_and(|e| e.starts_with("FUNCTION ")) {
+            let args = self.call_arguments()?;
+            return Ok(self.stored_call(None, &a, args));
+        }
         if self.eat_sym(".") {
             if self.eat_sym("*") {
                 return Ok(Expr::Col(Some(a), "*".into()));
@@ -3728,6 +3764,10 @@ impl<'a> Parser<'a> {
                 }
                 self.three = true;
                 return Ok(Expr::Col(Some(fullname::full(&a, &b)), c));
+            }
+            if matches!(self.peek(), Tok::Sym("(")) {
+                let args = self.call_arguments()?;
+                return Ok(self.stored_call(Some(&a), &b, args));
             }
             return Ok(Expr::Col(Some(a), b));
         }

@@ -287,7 +287,7 @@ pub const ERROR: &str = "\u{1}error";
 /// Do two calls with the same arguments differ? Then it is called once for
 /// each row, in order, by one thread.
 pub fn varies(name: &str) -> bool {
-    matches!(name, "rand" | "uuid" | "uuid_short" | "random_bytes" | "sleep" | "last_insert_id" | SAME_ID)
+    matches!(name, "rand" | "uuid" | "uuid_short" | "random_bytes" | "sleep" | "last_insert_id" | SAME_ID) || crate::functions::varies(name)
 }
 
 const ANY: u8 = u8::MAX;
