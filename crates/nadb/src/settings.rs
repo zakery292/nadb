@@ -36,6 +36,8 @@ pub struct Settings {
     pub exec_max: u64,
     pub explain: crate::plan_format::Format,
     pub rare: Rare,
+    /// nadb_differences; None: as the node is set.
+    pub differences: Option<crate::differences::Ways>,
 }
 
 impl Settings {
@@ -154,6 +156,7 @@ pub enum Change {
     Rare(&'static str, u64),
     Stamp(u64),
     Notes(bool),
+    Differences(Option<crate::differences::Ways>),
     ErrorsKept(u64),
     /// A value was taken for the nearest that can be.
     Adjusted(&'static str, String),
@@ -293,7 +296,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
         }
         let unchanging = UNCHANGING.iter().find(|(n, _)| *n == name);
         let rare = RARE.iter().find(|(n, ..)| *n == name && (name != "wait_timeout" || scope != Scope::Global));
-        if unchanging.is_none() && rare.is_none() && !matches!(name.as_str(), "local_infile" | "event_scheduler" | "secure_file_priv" | "collation_connection" | "character_set_connection" | "lc_time_names" | "explain_format" | "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
+        if unchanging.is_none() && rare.is_none() && !matches!(name.as_str(), "local_infile" | "nadb_differences" | "event_scheduler" | "secure_file_priv" | "collation_connection" | "character_set_connection" | "lc_time_names" | "explain_format" | "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
             continue;
         }
         if p.len() < 3 || !matches!(toks[p[1]].tok, Tok::Sym("=" | ":=")) {
@@ -409,6 +412,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 }
                 Change::Stamp((secs * 1e6).round() as u64)
             }
+            "nadb_differences" => Change::Differences(if default { None } else { Some(crate::differences::read(&shown_value).map_err(|e| (1231, "42000", format!("Variable 'nadb_differences' can't be set: {}", e)))?) }),
             "explain_format" => Change::Explain(if default { Default::default() } else { crate::plan_format::Format::setting(&v).ok_or_else(|| bad(&shown_value))? }),
             "lc_time_names" => Change::Rare("lc_time_names", if default { 0 } else { nadb_sql::rare::locale(&v).map_err(|e| (1649, "HY000", e))?.into() }),
             "collation_connection" => Change::Rare("names", if default { 0 } else { connection("default", Some(&shown_value.to_ascii_lowercase()))?.into() }),
@@ -456,6 +460,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 Change::ConcatMax(n) => *n == rules::CONCAT_MAX,
                 Change::ExecMax(n) => *n == 0,
                 Change::Notes(on) => *on,
+                Change::Differences(_) => false,
                 Change::Rare("insert_id", _) => return Err((1228, "HY000", "Variable 'insert_id' is a SESSION variable and can't be used with SET GLOBAL".into())),
                 Change::Rare(n, v) => *v == RARE.iter().find(|(x, ..)| x == n).map_or(0, |x| x.2),
                 Change::SelectLimit(n) => *n == u64::MAX,
