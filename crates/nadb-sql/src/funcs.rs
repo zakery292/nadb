@@ -43,7 +43,8 @@ pub struct Extra {
     /// before it takes what this statement writes: `exec::execute` need not
     /// read the store for it.
     pub no_copies: bool,
-    pub(crate) search: Option<Arc<crate::fulltext::Search>>,
+    /// Each MATCH that was made ready (query/search.rs).
+    pub(crate) searches: Option<Arc<Vec<crate::fulltext::Bound>>>,
     kept: Arc<Mutex<Kept>>,
 }
 

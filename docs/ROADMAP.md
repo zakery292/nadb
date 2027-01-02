@@ -29,6 +29,12 @@ These priorities do not set a release date. Changing membership while a
 cluster runs and serving ordinary SQL reads locally on followers remain
 open. See R3 and R9 below.
 
+### In 0.1.8
+
+| Id | State | What is in it |
+|---|---|---|
+| M5.5 | In 0.1.8, more to do | [Full-text search](19-fulltext.md) in natural language mode with its score, and the operators of the Boolean mode. Open: query expansion, other collations. |
+
 ### New in 0.1.7
 
 | Id | State | What is in it |

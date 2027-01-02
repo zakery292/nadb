@@ -160,10 +160,13 @@ pub const FEATURE_SQL_FUNCTIONS: u64 = 1 << 55;
 pub const FEATURE_HAND_OVER: u64 = 1 << 58;
 /// Explicit databases, including their defaults and empty names.
 pub const FEATURE_DATABASES: u64 = 1 << 59;
+/// FULLTEXT indexes of several columns, and MATCH with its score, its modes
+/// and its operators in the text of procedures and triggers (doc 19).
+pub const FEATURE_FULLTEXT_SCORES: u64 = 1 << 61;
 /// Every bit this version sends. A new one gets a line here and a number of
 /// 48..62 that no version ever had: 0.1.4 sends 49 for triggers it does not
 /// run (docs/14).
-pub const FEATURES: [u64; 9] = [FEATURE_LEASE, FEATURE_TRIGGERS, FEATURE_FULLTEXT, FEATURE_WEB_LOGIN, FEATURE_PROCEDURES, FEATURE_RETURN_HEARTBEAT, FEATURE_SQL_FUNCTIONS, FEATURE_HAND_OVER, FEATURE_DATABASES];
+pub const FEATURES: [u64; 10] = [FEATURE_LEASE, FEATURE_TRIGGERS, FEATURE_FULLTEXT, FEATURE_WEB_LOGIN, FEATURE_PROCEDURES, FEATURE_RETURN_HEARTBEAT, FEATURE_SQL_FUNCTIONS, FEATURE_HAND_OVER, FEATURE_DATABASES, FEATURE_FULLTEXT_SCORES];
 pub const PROMISE_BITS: u64 = (1 << 48) - 1;
 
 pub fn mark(promise: Micros) -> u64 {

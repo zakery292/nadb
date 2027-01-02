@@ -667,6 +667,9 @@ impl Reader for Local<'_> {
             Some(_) => self.rd.rd().inside(&self.of.bound(start), &self.of.bound(end)),
         }
     }
+    fn tally(&self, start: &[u8], end: &[u8]) -> usize {
+        self.rd.rd().tally(&self.of.bound(start), &self.of.bound(end))
+    }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.rd.rd().count(&self.of.bound(start), &self.of.bound(end))
     }

@@ -92,7 +92,9 @@ pub fn read_load(rest: &str, r: &mut impl Read) -> io::Result<Load> {
     r.read_exact(&mut body)?;
     let step = match step {
         "begin" => Step::Begin,
-        "begin-fulltext" => Step::BeginFulltext,
+        "begin-fulltext" => Step::BeginFulltext(1),
+        // (A 0.1.7 that leads does not know this step, and refuses it.)
+        "begin-fulltext-2" => Step::BeginFulltext(2),
         "end" => Step::End,
         "rows" => {
             let mut rows = Vec::new();
@@ -781,8 +783,11 @@ pub fn restore(members: &[Member], path: &str) {
     describe(path, &info);
     let began = Instant::now();
     let mut l = Loader { members, id: info.id.clone(), conn: None, owed: VecDeque::new(), index: 0, progress: Instant::now(), again: false };
-    let words = info.content.catalog.iter().any(|(k, v)| nadb_sql::fulltext::needs_feature(k, v));
-    let begin = if words { "begin-fulltext" } else { "begin" };
+    let begin = match info.content.catalog.iter().map(|(k, v)| nadb_sql::fulltext::needs(k, v)).max() {
+        None | Some(0) => "begin",
+        Some(1) => "begin-fulltext",
+        Some(_) => "begin-fulltext-2",
+    };
     l.send(begin, &[]).and_then(|_| l.finish()).unwrap_or_else(|e| die(&e));
 
     let stopped = |e: String| -> ! {

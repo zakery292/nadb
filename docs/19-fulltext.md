@@ -1,7 +1,7 @@
 # 19. Full-text search
 
-Status: a first form, new in 0.1.6. **0.1.5 has no full-text search**: it refuses `FULLTEXT` in `CREATE TABLE` and `MATCH`, and its `ALTER TABLE ... ADD FULLTEXT INDEX` makes an
-ordinary index without saying so.
+Status: Boolean search without operators since 0.1.6. **In 0.1.8**: natural language mode, scores, and the operators of the Boolean mode. **0.1.5 has no full-text search**: it refuses `FULLTEXT` in
+`CREATE TABLE` and `MATCH`, and its `ALTER TABLE ... ADD FULLTEXT INDEX` makes an ordinary index without saying so.
 
 ## 0. Using it
 
@@ -9,19 +9,38 @@ ordinary index without saying so.
 CREATE TABLE messages (id INT PRIMARY KEY, body TEXT, FULLTEXT KEY f (body));
 INSERT INTO messages VALUES (1, 'the red fox'), (2, 'a blue foxglove'), (3, 'green');
 SELECT id FROM messages WHERE MATCH(body) AGAINST('red fox*' IN BOOLEAN MODE) ORDER BY id;   -- 1 and 2
+SELECT id, MATCH(body) AGAINST('red fox') AS score FROM messages
+ WHERE MATCH(body) AGAINST('red fox') ORDER BY score DESC LIMIT 10;                           -- the best first
 ```
 
-A row is found if it has **any** of the words. `*` after the last word finds all words that begin so. Words of fewer than 3 or more than 84 characters, and the 36 stop words of InnoDB (`the`, `of`, ...; the
-list is in section 1), are not in the index and find nothing.
+Without a mode, or with `IN NATURAL LANGUAGE MODE`, a row is found if it has **any** of the words, and its score says how well it fits. Words of fewer than 3 or more than 84 characters, and the 36 stop words of
+InnoDB (`the`, `of`, ...; the list is in section 1), are not in the index and find nothing.
+
+`IN BOOLEAN MODE` takes operators:
+
+| | |
+|---|---|
+| `red fox` | Any of the words |
+| `+red -fox` | With `red`, without `fox` |
+| `fox*` | Every word that begins so |
+| `"red fox"` · `"red fox"@5` | These words in this order, side by side · all of them within 5 words, in any order |
+| `+red +(fox bird)` | `red`, and one of the two |
+| `+red >fox <bird ~old` | Found by `red`. `fox` adds 1 to the score, `bird` and `old` take 1 from it |
 
 | | Works | Refused (1235) |
 |---|---|---|
 | The index | On one column of type `TEXT` or `VARCHAR`, as many on a table as you like, with or without `NOT NULL`, in `utf8mb4_0900_ai_ci`. In `CREATE TABLE`, `ALTER TABLE ... ADD FULLTEXT` or `CREATE FULLTEXT INDEX` | `CHAR`, `TINYTEXT`, `MEDIUMTEXT`, `LONGTEXT`, one index over several columns, other collations, `WITH PARSER` |
-| The search | `MATCH(column) AGAINST(text or ? IN BOOLEAN MODE)` in the `WHERE` of a `SELECT`, by itself or joined to other conditions with `AND`; also with joins, `COUNT(*)`, `ORDER BY`, `LIMIT` | Natural language mode (what MySQL does when no mode is written), `WITH QUERY EXPANSION`, `MATCH` in the select list or `ORDER BY` (the score), under `OR` or `NOT`, in a derived table or `WITH`, in `UPDATE` and `DELETE` |
-| The text | Words, and one `*` at the very end | The operators `+ - ~ < > ( ) @` and quoted phrases |
+| The search | `MATCH(column) AGAINST(text or ?)` anywhere in a `SELECT`: in the select list, `WHERE` (also `MATCH ... > 0.5`, under `OR` and `NOT`), `ORDER BY`, `HAVING`, `GROUP BY` and `ON`, in joins, subqueries, derived tables and `WITH` | `WITH QUERY EXPANSION`. `MATCH` in `UPDATE`, `DELETE`, `INSERT ... SELECT`, `CREATE TABLE ... SELECT`, `SELECT ... FOR UPDATE` and views, on the columns of a derived table, and on a table with a row policy |
 
-One search has one `MATCH`, on one column. `MATCH` on a column without such an index is 1191. To change or delete what a search finds, select the keys first and then use them. A search sees what its own transaction has changed; MySQL's does not
-before `COMMIT`. nadb never has the stop words in an index. MySQL 9.7.4 keeps them in a second index that is added to a table with rows, so there `the` finds rows that nadb does not find.
+`MATCH` on a column without such an index is 1191. To change or delete what a search finds, select the keys first and then use them. nadb never has the stop words in an index. MySQL 9.7.4 keeps them in a second
+index that is added to a table with rows, so there `the` finds rows that nadb does not find.
+
+**A search sees what its own transaction has changed**, and the score counts it; MySQL's does not before `COMMIT`.
+
+**The order without `ORDER BY`** is that of MySQL: the best score first. A Boolean search with a `LIMIT`, where nothing else asks for the score, gives the first rows of the table instead, in both. Rows of one
+score come in the order of the primary key here, and in the order they were inserted in MySQL. After `DISTINCT` or `UNION` nadb does not sort by the score. Say `ORDER BY` where it matters.
+
+How near the scores are to MySQL's, and what a search costs: section 4.
 
 **Upgrading from 0.1.5.**
 
@@ -31,9 +50,12 @@ before `COMMIT`. nadb never has the stop words in an index. MySQL 9.7.4 keeps th
   is taken, also through a node of 0.1.6, and makes an ordinary index without a word.
 - Before you put a node back to 0.1.5, drop the full-text indexes: a node that cannot read them ends as soon as it should lead, and nothing is written until a node of 0.1.6 leads.
 
+**Upgrading from 0.1.6 or 0.1.7.** The indexes stay as they are. While versions are mixed a node of 0.1.7 that leads refuses the new forms of `MATCH` (1235). `CREATE PROCEDURE` and `CREATE TRIGGER` with a `MATCH` inside, and a
+restore of one, are refused until every data node has 0.1.8: 0.1.7 would end over their text. Drop them before you put a node back to 0.1.7.
+
 What is known to be slow or wrong: [known faults](known-faults.md#open-the-cluster) (writes that make several 100,000 entries at once).
 
-**The rest of this page is the design**: what was measured on MySQL, how it is built, and what may come later. Where it describes other modes, scores and operators, those are targets and not there.
+**The rest of this page is the design**: what was measured on MySQL, how it is built (section 3 as it was for 0.1.6), the scores (section 4), and what may come later.
 
 ## 1. What was measured on MySQL
 
@@ -153,4 +175,44 @@ At 1/32 clients for 65 s, the 20-key ASCII prototype (one byte less per key) rea
 
 **Tests.** Compare plans, results, errors and rebinding on public and seeded inputs. Kill leaders during writes and ALTER. Check replay, snapshot transfer, restore, checksums, absent peers, mixed versions and downgrade.
 
-**Later.** Step 2 adds fields, operators, phrases, natural mode and ranking. Retokenize for phrases and TF. Count DF from postings and N from rows before filters at one snapshot. Step 3 adds expansion, collations and frozen stoplists. Plugin parsers and MATCH in writes stay at 1235.
+**Later.** Query expansion, other collations and frozen stoplists. Plugin parsers and MATCH in writes stay at 1235.
+
+## 4. Scores and operators (0.1.8)
+
+**Nothing new is stored.** The index still has one entry for each word and row. How often a word stands in a text is counted in the text when the row is read. Writes cost what they did.
+
+**The counts.** A score is the sum of `TF × log10(N/DF)²` over the words (section 2). N is the number of rows of the table, DF that of the rows with the word. Both are counted for each search, by the same reader that then
+reads the rows: they belong to one state, with the transaction's own changes in it. As InnoDB, a word that is named twice has twice its DF, a prefix has the entries of all its words, and each addition is rounded to
+`FLOAT`.
+
+**The operators** are run for one text at a time, in InnoDB's order: first what has no operator, then `+`, then `-`. `>` adds 1, `<` and `~` take 1, and the result stays between −1 and 1. The grammar was measured
+([generator](../compat/fulltext-scores.py)), with its surprises: a lone `-word` finds nothing, `foo@3` and `+-foo` are errors (1064), and natural language mode reads quotes and a `*` after a word too. At most 32 brackets
+inside each other (an error in MySQL too) and 128 words in a phrase, 1235 otherwise.
+
+**How far off.** 9,000 random queries on random tables of 5 to 30 rows, in both modes, against MySQL 9.7.4 (148,750 scores):
+
+- Natural language mode: every score equal to 2 parts in 10 million, which is the last digit of a `FLOAT`. Most are the same bit for bit.
+- Boolean mode: 17 queries differ, all of them nested groups with several operators, where what InnoDB counts depends on what it has already found.
+- **N is exact here, and an estimate in MySQL**: it takes the row count of its table statistics, which `ANALYZE TABLE` sets right. Until then its own scores are off. In the comparison each table was analysed. A rare difference in
+  order can come from this: with one word all scores change together, with several they can change places.
+
+**What a search costs.** One data node beside MySQL 9.7.4 on one shared, busy machine (an indication, not a benchmark). 100,000 rows of 10 to 50 words, one word in 27,627 of them, another in 100. Median of 11, in ms:
+
+| | nadb | MySQL 9.7.4 |
+|---|---|---|
+| The common word, score, best 10 | 130 | 28 |
+| The common word and two more, best 10 | 136 | 115 |
+| `COUNT(*)` of the common word | 90 to 100 | 17 |
+| The rare word, score, best 10 | 9 | 0.7 |
+| `+common +rareword`, best 10 | 14 | 24 |
+| Phrase with both words | 0.9 | 16 |
+| First 20 by key, Boolean, common word | 0.7 | 99 |
+| Every row of the common word, Boolean, no `LIMIT` | 190 (0.1.7: 105, unsorted) | 100 |
+| The score of every row, best 10, no `WHERE` | 316 | 24 |
+
+nadb reads every row it finds, to count the words in it. MySQL has the counts in its index. And each scored search counts the rows of the table: 7 to 8 ms for 100,000, more with more rows. Where only the presence of a word matters,
+Boolean mode with an `ORDER BY` of your own and a `LIMIT` asks for no score and counts nothing.
+
+An `INSERT` of one such row took 0.46 ms with the index and 0.40 without, as in 0.1.7 (MySQL: 0.38 and 0.33).
+
+

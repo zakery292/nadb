@@ -1508,6 +1508,8 @@ pub fn expr_text(e: &Expr) -> String {
             format!("{}({}, INTERVAL {} {})", n.to_uppercase(), expr_text(&args[0]), expr_text(&args[1]), expr_text(&args[2]).to_uppercase())
         }
         Expr::Func(n, args) if n == crate::eval::INTRODUCED => args.first().map_or(String::new(), expr_text),
+        Expr::Func(n, args) if crate::fulltext::mode(n).is_some() => format!("MATCH({}) AGAINST({}{})", args[1..].iter().map(expr_text).collect::<Vec<_>>().join(","),
+            match &args[0] { Expr::Lit(Lit::Str(s)) => format!("'{s}'"), e => expr_text(e) }, if crate::fulltext::mode(n) == Some(crate::fulltext::Mode::Boolean) { " IN BOOLEAN MODE" } else { "" }),
         // (Its second argument is the parser's.)
         Expr::Func(n, args) => format!("{}({})", n.to_uppercase(), args.iter().take(if n == "rand" { 1 } else { usize::MAX }).map(expr_text).collect::<Vec<_>>().join(",")),
         Expr::Json { e, path, unquote } => format!("{}{}'{}'", expr_text(e), if *unquote { "->>" } else { "->" }, path),
@@ -1795,6 +1797,8 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
     let moment = |e: &Expr| moment(e, sources);
     let part = |e: &Expr| match e {
         Expr::Lit(Lit::Str(_)) => Some(FLOAT),
+        // The score of a full-text search.
+        e if crate::fulltext::is_match(e) => Some(FLOAT),
         e if crate::binfn::is_hex(e) => Some(INT),
         e if is_json(e, sources) => Some(FLOAT),
         Expr::Col(q, n) if !n.starts_with('@') => match locate(sources, q.as_deref(), n).map(|(s, c)| &sources[s].def.columns[c].kind) {
@@ -4645,7 +4649,7 @@ fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sou
             }
             // Only an ordering constraint. A deleted_at IS NULL slot
             // between org and created_at is constant for every hit.
-            Expr::Is { e, what: Lit::Null, not: false } if si == 0 && ctx.more.search.is_some() => {
+            Expr::Is { e, what: Lit::Null, not: false } if si == 0 && ctx.more.searches.is_some() => {
                 if let Some(col) = colof(e).filter(|&c| sources[si].def.columns[c].nullable) {
                     by_col.entry(col).or_default().push(Cond::Eq(vec![Value::Null]));
                 }
@@ -4980,7 +4984,7 @@ fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &
 }
 
 fn plan_for_cost(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
-    if let Some(p) = settled::by_id(src, si, conds, sources).filter(|_| ctx.more.search.is_none()) {
+    if let Some(p) = settled::by_id(src, si, conds, sources).filter(|_| ctx.more.searches.is_none()) {
         if crate::template::checking() {
             settled::same_plan(&p, chosen(src, &conditions(si, conds, sources, bound, ctx), rd), conds);
         }
@@ -4988,8 +4992,8 @@ fn plan_for_cost(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bou
     }
     let by_col = conditions(si, conds, sources, bound, ctx);
     let usual = chosen(src, &by_col, rd);
-    if si == 0 && ctx.more.search.is_some() {
-        search::choose(src, conds, sources, rd, ctx, usual)
+    if ctx.more.searches.is_some() {
+        search::choose(src, si, conds, sources, rd, ctx, usual)
     } else {
         usual
     }
@@ -5373,7 +5377,7 @@ impl Test {
             e => fixed(e, &sources[si].def.columns[c].kind, sources, ctx),
         };
         let (col, op) = match c {
-            Expr::Func(n, a) if n == crate::fulltext::MATCH => (col(a.first()?)?, TestOp::Match(ctx.more.search.clone()?)),
+            Expr::Func(n, a) if crate::fulltext::mode(n).is_some() && a.len() == 2 => (col(&a[1])?, TestOp::Match(crate::fulltext::ready(n, ctx)?.clone())),
             Expr::Binary(op, a, b) => {
                 let mut pass = match op.as_str() {
                     "=" => [false, true, false],
@@ -5468,7 +5472,7 @@ impl Test {
         };
         Ok(match &self.op {
             TestOp::Match(q) => match cell {
-                Raw::Text(t) => q.matches(std::str::from_utf8(t).map_err(|_| "corrupt row")?),
+                Raw::Text(t) => q.matches(&[Some(std::str::from_utf8(t).map_err(|_| "corrupt row")?)]),
                 _ => return Err("corrupt full-text column".into()),
             },
             TestOp::Null(want) => !want,
@@ -8235,6 +8239,9 @@ impl Reader for Derived<'_> {
     fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
         if derived_key(s) { None } else { self.base.about(s, e) }
     }
+    fn tally(&self, s: &[u8], e: &[u8]) -> usize {
+        if derived_key(s) { self.count(s, e) } else { self.base.tally(s, e) }
+    }
     fn rough(&self, s: &[u8], e: &[u8]) -> Option<u64> {
         if derived_key(s) { None } else { self.base.rough(s, e) }
     }
@@ -8868,6 +8875,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         if let SelItem::Expr(e, _) = item { set(e); }
     }
     plan.filter.iter_mut().chain(&mut plan.having).for_each(set);
+    if let Some(score) = search::by_score(&plan) { plan.order_by.push((score, true)); }
     let mut sources = sources_of(&plan, cat, s)?;
     if plan.from.is_some() {
         ctx.modes = modes_for(&sources);
@@ -8989,7 +8997,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
     let test = |e: &Expr| typed(&moments::value(e, &sources, cat, s), &sources, true);
     let order = std::mem::take(&mut plan.order_by);
     let original = (&exprs, &order);
-    let exprs: Vec<Expr> = exprs.iter().map(dated).collect::<Result<_, _>>()?;
+    let mut exprs: Vec<Expr> = exprs.iter().map(dated).collect::<Result<_, _>>()?;
     plan.filter = plan.filter.as_ref().map(|e| typed(&moments::condition_ref(e, &sources, cat, s), &sources, true)).transpose()?;
     plan.having = plan.having.as_ref().map(test).transpose()?;
     plan.group_by = plan.group_by.iter().map(dated).collect::<Result<_, _>>()?;
@@ -9056,6 +9064,8 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             }
         }
     }
+    let matching = !plain && search::bind(&mut plan, &mut exprs, &mut sources, rd, ctx)?;
+    let sel = &plan;
     let expressions = select_exprs(sel);
     expressions.iter().copied().for_each(crate::tz::prepare);
     let calm_write = !expressions.into_iter().any(|e| join::may_fail(e, ctx));
@@ -9128,7 +9138,6 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         other => std::borrow::Cow::Borrowed(other.as_slice()),
     };
     nullor::heed(&sources, &filter, ctx);
-    let matching = search::bind(&sources, &filter, ctx)?;
     // Stop early when nothing needs every row.
     let want = sel.limit.map(|l| l.saturating_add(sel.offset));
     let early = !grouped && sel.order_by.is_empty() && !sel.distinct;

@@ -2613,9 +2613,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let text = "Cannot store expressions using COMPRESS or VALIDATE_PASSWORD_STRENGTH until every data node is up and supports them";
                         answer(&r.reply, denied(&Denied { code: 1235, text: text.into() }), &mut deferred, &mut proving);
                     }
-                    Ok(true) if nadb_sql::fulltext::makes(&r.stmt, &r.batch) && !node.lacking(nadb_core::FEATURE_FULLTEXT).is_empty() => {
-                        let l: Vec<String> = node.lacking(nadb_core::FEATURE_FULLTEXT).iter().map(|n| n.to_string()).collect();
-                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"FULLTEXT creation or restore is not supported until every data node is up and supports it. Waiting for node {}\"}}", l.join(", ")), &mut deferred, &mut proving);
+                    Ok(true) if lacking_words(&node, &r.stmt, &r.batch).is_some() => {
+                        let text = lacking_words(&node, &r.stmt, &r.batch).unwrap_or_default();
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", text), &mut deferred, &mut proving);
                     }
                     // No trigger is made (or put back by a restore) before every
                     // node that may lead runs them (docs/14-triggers.md section 5).
@@ -5254,6 +5254,17 @@ impl Reader for StoreReader<'_> {
     }
 }
 
+/// Why a write to the catalog waits for full-text search on other nodes.
+fn lacking_words(node: &Node, stmt: &Stmt, batch: &Batch) -> Option<String> {
+    let (feature, what) = match nadb_sql::fulltext::makes(stmt, batch) {
+        0 => return None,
+        1 => (nadb_core::FEATURE_FULLTEXT, "FULLTEXT creation or restore"),
+        _ => (nadb_core::FEATURE_FULLTEXT_SCORES, "A FULLTEXT index on several columns, or MATCH in a procedure or trigger,"),
+    };
+    let l: Vec<String> = node.lacking(feature).iter().map(|n| n.to_string()).collect();
+    (!l.is_empty()).then(|| format!("{} is not supported until every data node is up and supports it. Waiting for node {}", what, l.join(", ")))
+}
+
 fn not_leader_json(node: &Node, client_addr: &BTreeMap<NodeId, String>) -> String {
     format!(
         "{{\"ok\":false,\"error\":\"not_leader\",\"leader\":{}}}",
@@ -6826,6 +6837,9 @@ impl Reader for OwnBase<'_> {
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.tx().count(start, end)
     }
+    fn tally(&self, start: &[u8], end: &[u8]) -> usize {
+        self.tx().tally(start, end)
+    }
     fn rough(&self, start: &[u8], end: &[u8]) -> Option<u64> {
         self.tx().rough(start, end)
     }
@@ -6919,6 +6933,10 @@ impl Reader for TxReader<'_> {
             true
         });
         n
+    }
+
+    fn tally(&self, start: &[u8], end: &[u8]) -> usize {
+        TxReader { log: None, ..*self }.count(start, end)
     }
 
     fn parallel(&self, start: &[u8], end: &[u8], work: &nadb_sql::catalog::ParWork) -> bool {

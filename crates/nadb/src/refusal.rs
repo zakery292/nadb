@@ -17,7 +17,7 @@ pub struct Missing {
 const ROUTINES: &str = "nadb runs procedures, but no stored functions yet, and a procedure stays as it was made: drop it and make it again. Send the statements from the application, in one transaction.";
 const PROCEDURES: &str = "nadb runs procedures, but not all that MySQL's may hold (docs/20-procedures.md). Write the body without it, or do it in the application.";
 const PARTITIONS: &str = "Leave out PARTITION BY: the table is then one, and answers the same. DROP PARTITION becomes a DELETE by the same column, which wants an index.";
-const SEARCH: &str = "Use a FULLTEXT index on one TEXT or VARCHAR column and a Boolean MATCH predicate in WHERE (doc 19).";
+const SEARCH: &str = "Put MATCH (columns) AGAINST (text) in a SELECT on a table with a FULLTEXT index on those columns. Leave out WITH QUERY EXPANSION. For UPDATE and DELETE select the keys first (doc 19).";
 const REPLICAS: &str = "nadb copies every write to its other nodes itself: leave it out. To read all changes elsewhere, ask the application's own events.";
 const FILES: &str = "Leave it out: nadb lays out its own files.";
 const SERVERS: &str = "Leave it out: it is about how a MySQL server is run, and nadb is run in its own way (docs).";

@@ -247,7 +247,7 @@ impl std::fmt::Debug for IdxDef {
         d.field("id", &self.id).field("name", &self.name).field("unique", &self.unique)
             .field("parts", &self.parts).field("invisible", &self.invisible).field("comment", &self.comment);
         if self.fulltext {
-            d.field("fulltext", &crate::fulltext::VERSION);
+            d.field("fulltext", &crate::fulltext::version(self));
         }
         d.finish()
     }
@@ -698,6 +698,11 @@ pub trait Reader {
     /// and record what they read).
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         count_by_scan(self, start, end)
+    }
+    /// `count` for a figure about the rows, as a score needs: it sees the same
+    /// rows, but a transaction does not note them as read.
+    fn tally(&self, start: &[u8], end: &[u8]) -> usize {
+        self.count(start, end)
     }
 }
 

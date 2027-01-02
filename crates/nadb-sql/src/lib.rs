@@ -28,6 +28,7 @@ pub mod ddl;
 pub mod fsum;
 pub mod fullname;
 pub mod fulltext;
+pub(crate) mod search_terms;
 pub mod funcs;
 pub mod guard;
 pub mod stored_functions;

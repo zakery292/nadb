@@ -1708,17 +1708,48 @@ impl<'a> Parser<'a> {
         if !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
             return self.err("expected ';' after the statement");
         }
-        // A score must never escape as a Boolean, even inside another
-        // expression. EXPLAIN has already parsed its inner statement.
+        // Only a SELECT makes a search ready (query/search.rs). EXPLAIN has
+        // already parsed its inner statement.
         if self.fulltext != 0 {
-            if self.fulltext != 1 || !matches!(&stmt, Stmt::Select(s) if s.union.is_empty()
-                && s.lock.is_none() && s.filter.as_ref().is_some_and(crate::fulltext::predicate)) {
+            if !matches!(&stmt, Stmt::Select(s) if s.lock.is_none()) {
                 return self.err(crate::fulltext::UNSUPPORTED);
             }
             self.fulltext = 0;
         }
         self.settle(&mut stmt)?;
         Ok(Some(Parsed { stmt, start, end }))
+    }
+
+    /// MATCH (column, ...) AGAINST (text mode), after its first bracket.
+    fn against(&mut self, bracket: bool) -> R<Expr> {
+        let mut cols = Vec::new();
+        loop {
+            let col = self.nested(Self::primary)?;
+            if !matches!(col, Expr::Col(..)) { return self.err(crate::fulltext::UNSUPPORTED); }
+            cols.push(col);
+            if !self.eat_sym(",") { break; }
+        }
+        if bracket { self.expect_sym(")")?; }
+        if !self.eat_kw("AGAINST") { return self.err("expected AGAINST"); }
+        self.expect_sym("(")?;
+        // Take only a primary expression. IN belongs to the mode. The port
+        // reads PREPARE with a number in every slot.
+        let text = self.nested(Self::primary)?;
+        if !matches!(text, Expr::Lit(Lit::Str(_) | Lit::Num(_) | Lit::Null)) { return self.err(crate::fulltext::UNSUPPORTED); }
+        let mut mode = crate::fulltext::Mode::Natural;
+        if self.eat_kw("IN") {
+            if self.eat_kw("BOOLEAN") { mode = crate::fulltext::Mode::Boolean; } else { self.expect_kw("NATURAL")?; self.expect_kw("LANGUAGE")?; }
+            self.expect_kw("MODE")?;
+        }
+        if mode == crate::fulltext::Mode::Natural && self.eat_kw("WITH") {
+            self.expect_kw("QUERY")?;
+            self.expect_kw("EXPANSION")?;
+            return self.err(format!("{}: WITH QUERY EXPANSION", crate::fulltext::UNSUPPORTED));
+        }
+        self.expect_sym(")")?;
+        self.fulltext += 1;
+        cols.insert(0, text);
+        Ok(Expr::Func(crate::fulltext::call(mode, None), cols))
     }
 
     /// A statement was read to its end: no row is left over, and its names of
@@ -3407,27 +3438,18 @@ impl<'a> Parser<'a> {
                     }
                     _ => {}
                 }
+                // (MySQL takes the columns without brackets too.)
+                if w.eq_ignore_ascii_case("MATCH") && matches!(self.peek_at(1), Tok::Word(_) | Tok::Quoted(_)) {
+                    self.bump();
+                    return self.against(false);
+                }
                 if matches!(self.peek_at(1), Tok::Sym("(")) {
                     self.bump();
                     self.bump();
                     let name = w.to_ascii_lowercase();
                     let mut args = Vec::new();
                     if name == "match" {
-                        // Take only a primary expression. IN belongs to the mode.
-                        let col = self.nested(Self::primary)?;
-                        if !matches!(col, Expr::Col(..)) || !self.eat_sym(")") || !self.eat_kw("AGAINST") {
-                            return self.err(crate::fulltext::UNSUPPORTED);
-                        }
-                        self.expect_sym("(")?;
-                        let query = self.nested(Self::primary)?;
-                        // The port reads PREPARE with a number in every slot.
-                        // Execution accepts only text and NULL (search::bind).
-                        if !matches!(query, Expr::Lit(_))
-                            || !self.eat_kw("IN") || !self.eat_kw("BOOLEAN") || !self.eat_kw("MODE") || !self.eat_sym(")") {
-                            return self.err(crate::fulltext::UNSUPPORTED);
-                        }
-                        self.fulltext += 1;
-                        return Ok(Expr::Func(crate::fulltext::MATCH.into(), vec![col, query]));
+                        return self.against(true);
                     }
                     // TRIM([BOTH | LEADING | TRAILING] [remove] FROM s) -> trim(side, remove, s).
                     if name == "trim" {
