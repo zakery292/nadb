@@ -576,8 +576,7 @@ pub fn take_hint(sql: &str) -> Result<(std::borrow::Cow<'_, str>, Option<Token>)
 }
 
 fn count(s: &str) -> usize {
-    let n = NAME.as_bytes();
-    s.as_bytes().windows(n.len()).filter(|w| w[0].eq_ignore_ascii_case(&n[0]) && w.eq_ignore_ascii_case(n)).count()
+    crate::words::at(s.as_bytes(), NAME.as_bytes()).count()
 }
 
 #[derive(Debug, PartialEq)]
