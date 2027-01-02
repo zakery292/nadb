@@ -97,7 +97,7 @@ D=crates/nadb-store/src/disk.rs
 try "through: it is not on the disk when it says so" nadb power_cut_log $D "            self.change(Change::SyncPart { file: self.id, at, len: data.len() as u64 }, || self.f.sync_data())?;
 " ""
 try "through: what was written before it is forgotten" nadb power_cut_log $W "        self.clean && self.tail.is_some()" "        self.tail.is_some()"
-try "through: a file just made is taken for synced" nadb power_cut_log $W "tail, clean: false, blocks" "tail, clean: true, blocks"
+spare "its first sync lays the zeros, and without those nothing goes through" "through: a file just made is taken for synced" nadb power_cut_log $W "tail, clean: false, blocks" "tail, clean: true, blocks"
 try "through: the records before in its block are lost" nadb power_cut_log $W "        old.copy_from_slice(tail);" "        old.fill(0);"
 try "through: the mark is raised before it" nadb power_cut_log $W "        if inside && self.file.can()" "        if inside && self.file.can() {
             self.flushed = self.last_index();

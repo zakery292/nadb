@@ -80,8 +80,9 @@ impl Segment {
 
 /// More than this at once is written and synced as a file.
 const THROUGH: usize = 128 << 10;
-/// As much is kept in memory until the next sync.
-const HELD: usize = 1 << 20;
+/// As much is kept in memory until the next sync. (Little of it in tests: a
+/// part of a batch is then written before the rest goes `through`.)
+const HELD: usize = if cfg!(test) { 6 << 10 } else { 1 << 20 };
 
 /// The last segment's file, and what is not written to it yet.
 struct Out {
