@@ -28,10 +28,17 @@ flushed. So is everything where the file system refuses `O_DIRECT`, and on
 systems other than Linux on x86-64 and ARM64. In `crates/nadb/src/wal.rs` see
 `Out::through`.
 
-Measured on one NVMe disk, writes a second beside the same build with flushes:
-three nodes on the disk 59 to 82 % more. One node beside a program that flushes
-all the time: 35 to 65 % more with 4 to 64 writers, 2 to 26 % with one. One node with
-the disk to itself: no difference with up to 4 writers, 5 to 10 % more with 64.
+Measured on one NVMe disk (ext4, `instant`), writes a second beside the same
+program with flushes:
+
+| On the disk | 1 writer | 4 to 64 writers |
+|---|---|---|
+| three nodes | 75 to 89 % more | 58 to 62 % more |
+| one node and a program that flushes all the time | 2 to 25 % more | 35 to 65 % more |
+| one node alone | 2 % fewer to 19 % more | 2 % fewer to 7 % more |
+
+Beside the flushing program the figures vary most, and with 1 and 4 writers the
+slowest one in a hundred took longer (4 writers: 7.0 ms, before 5.6 ms).
 
 ## 2. Durability levels
 
