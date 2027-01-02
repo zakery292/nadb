@@ -376,7 +376,7 @@ fn stored_sql_functions_have_their_own_bit() {
     assert_eq!(heartbeat_only & FEATURE_SQL_FUNCTIONS, 0);
     assert_eq!(mark(0) & FEATURE_SQL_FUNCTIONS, 1u64 << 55);
     assert_eq!(mark(0) & FEATURE_DATABASES, 1u64 << 59);
-    assert_eq!(mark(0) & FEATURE_FUNCTIONS_EVENTS, 1u64 << 62);
+    assert_eq!(mark(0) & FEATURE_0_1_9, 1u64 << 60);
 }
 
 #[test]
