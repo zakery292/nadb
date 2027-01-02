@@ -3,7 +3,7 @@
   "sequelize_version": "6.37.8",
   "sequelize_commit": "cb7f99ad05de56137672ab95586359ff6ceba004",
   "mysql_version": "9.7.4",
-  "nadb_commit": "bb6d113",
+  "nadb_commit": "dd9e898",
   "total_registered": 1815,
   "passed_both": 1793,
   "failed_only_nadb": 4,
@@ -20,6 +20,6 @@
   "status": "complete",
   "mysql_suite_exit": 0,
   "nadb_suite_exit": 9,
-  "elapsed_seconds": 400.4,
+  "elapsed_seconds": 459.6,
   "exit_code": 0
 }
