@@ -45,11 +45,14 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
   successor without waiting for readers or probes. If a write is still pending it can fall back to an ordinary
   election. Even through a surviving node the client may lose the answer to a write that did reach the table.
   For planned stops use [`nadb hand-over`](16-read-lease.md#handing-over-the-lead) first and check `nadb status`.
-- **Two failures within a few milliseconds can still lose the last confirmed `default` writes.** With three data
+- **Two failures between a write and its flush can still lose the last confirmed `default` writes.** With three data
   nodes: two crash after the confirmation and before their flush, and the third cannot be reached when they are
   back (simulator: 33 writes of 11.3 million in 5,000 runs of crashes and cuts, 193 of 12.6 million before January 2027). With two data nodes
-  and a witness: one crashes in that moment and the Peacekeeper is cut off. If a node was down beforehand nothing
-  is lost: the write then waits for the disks. All `instant` writes survived. See [the write path](02-write-path.md).
+  and a witness: one crashes in that moment and the Peacekeeper is cut off. While a node is down a
+  write waits for the disks, and no such loss was seen. A node that is only behind can come late: a second one
+  has the write in memory, says so and crashes, the late one takes it seconds afterwards, and the write counts as
+  held by all three. If the late one then crashes too and the Peacekeeper is cut off, it can be lost (worked out,
+  not seen). All `instant` writes survived. See [the write path](02-write-path.md).
 - **Several failures at once can leave the database standing still, although one node has all the data.** With three data nodes:
   one has lost its files, one has crashed and is back, one is healthy. The healthy one needs the vote of the second, the second
   waits for two healthy nodes, and the first waits for a Peacekeeper to copy from. Nothing is lost and no wrong answer is given,
@@ -269,7 +272,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   empty directory instead; it gets a copy from the others. One file put back is noticed, except an older
   `hardstate` that lacks only votes from the last 100 ms before a power cut (docs/02, part 5).
 - **A `SELECT` can show a write that a power cut then takes back,** also at `--durability instant`, the usual one. It sees a write as soon
-  as two data nodes have it in memory, some milliseconds before it is on their disks and its writer is told. If all
+  as `default` would confirm it, which can be some milliseconds before it is on two disks and its writer is told. If all
   nodes lose power in that moment, the row can be gone although somebody has read it. Writes that were confirmed are
   not lost by this. MySQL does the same without its binary log, and not with it, which is its default. Found on 29 December 2026.
 - **A named lock (`GET_LOCK`) ends when its Peacekeeper is cut off,** and the connection that held it is closed. Before
@@ -306,6 +309,10 @@ know of no program that sends one, other databases differ more, and to match MyS
   of 1 to 8 MiB over about 1 GiB of live rows left 16 GiB of files: 11 GiB of versions and 5 GiB of a merge that was not finished.
 
 ## Upgrading
+
+- **From 0.1.7 on a node without `--durability` uses `instant`: a write is confirmed once a majority has it on disk.** Before, it was `default`.
+  A single writer had 22 % fewer writes a second in our test on one machine (3,660 and 2,870), 16 writers as many as before. A slow disk
+  costs more. To keep what you had, start **every** node with `--durability default`. During the upgrade the node that leads decides.
 
 - **Going back to 0.1.5 or older** blocks accounts marked for authenticator codes or denied web access on both HTTP and MySQL. See [going back](13-setup.md#4a-upgrading-nadb-upgrade).
 

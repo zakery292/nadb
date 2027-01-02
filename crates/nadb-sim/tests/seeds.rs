@@ -194,7 +194,7 @@ fn two_crash_at_once_with_the_servers_wait() {
     assert!(run_seed(cfg(None)).violations.iter().any(|v| v.contains("LOST")), "seed 22004 no longer has this case: find another");
 }
 
-/// The words for a write that no store has. 199: the `instant` ones are on the
+/// The words for a write that no store has. 257: the `instant` ones are on the
 /// disk of a node that waits. With a disk that only
 /// says that it has flushed they are LOST, and nothing else is said of them.
 #[test]
