@@ -1,11 +1,11 @@
 # Roadmap
 
-**The newest release is 0.1.7.** This page covers the source of it, of
+**The newest release is 0.1.8.** This page covers the source of it, of
 2 January 2027. [Status](STATUS.md) gives measured results.
 [Known faults](known-faults.md) lists limitations and workarounds.
 
 A **Done** row names the release that first included that part.
-**In 0.1.6** or **in 0.1.7, more to do** means a part is released and the rest is open.
+**In 0.1.6** or **in 0.1.8, more to do** means a part is released and the rest is open.
 **In work** includes changes under test for an unreleased version.
 **Open** means there is work left with no completed implementation in
 this tree. Update the affected row when changing the feature.
