@@ -1191,9 +1191,12 @@ fn renamed(t: &Through, to: &str) -> Result<Through, String> {
     })
 }
 
-/// Is a name in the statement taken by another table than this view?
+/// Is a name in the statement taken by another table than this view? (As it
+/// was written: two tables of one name go by others, fullname.rs, and `b.c`
+/// for either of them was taken for the view's table b.)
 fn clash(bb: &str, ua: &str, all: &[String]) -> bool {
-    !bb.eq_ignore_ascii_case(ua) && all.iter().any(|b| b.eq_ignore_ascii_case(bb))
+    let shown = crate::fullname::shown;
+    !bb.eq_ignore_ascii_case(ua) && all.iter().any(|b| shown(b).eq_ignore_ascii_case(shown(bb)))
 }
 
 /// UPDATE through views: the same UPDATE of their tables, and the checks

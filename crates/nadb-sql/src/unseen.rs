@@ -97,6 +97,12 @@ impl<'a> Unseen<'a> {
         self.targets.iter().find(|(ua, _)| ua.eq_ignore_ascii_case(q)).map(|(_, t)| t)
     }
 
+    /// Does a table under a view go by `q` in what is run?
+    fn under(&self, q: &str) -> bool {
+        let q = q.rsplit(crate::query::upsert::OF_DB).next().unwrap_or(q);
+        self.targets.iter().any(|(_, t)| std::iter::once(&t.from).chain(t.joins.iter().map(|j| &j.table)).any(|b| called(&binding(b), q)))
+    }
+
     /// Whose column `q.n` of the statement itself is: another table's (its
     /// name), or the view's (None). Asked for names that `has` has.
     pub fn home(&self, q: Option<&str>, n: &str, clause: &str) -> Result<Option<String>, String> {
@@ -104,6 +110,9 @@ impl<'a> Unseen<'a> {
         if let Some(q) = q {
             return match self.view(q) {
                 Some(t) => t.col(n).map(|_| None).ok_or_else(unknown),
+                // (Who reads the statement takes the table that goes by just
+                // this name first: it must not be the view's.)
+                None if self.under(q) => Err(unknown()),
                 None => match self.others.iter().find(|(b, _)| called(b, q)) {
                     Some((b, all)) if all.as_ref().is_none_or(|all| is(n, all)) => Ok(Some(b.clone())),
                     _ => Err(unknown()),

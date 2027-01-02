@@ -3870,12 +3870,34 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
             "INSERT INTO v (id, kk) VALUES (9, DEFAULT(secret))",
             "INSERT INTO v (id, kk) VALUES (9, (SELECT secret))",
             "UPDATE turned SET secret = (SELECT secret)",
+            // (Two others of the name of the view's table.)
+            "UPDATE v AS b JOIN two.b SET b.secret = 5",
+            "UPDATE v AS b SET kk = b.secret",
         ] {
             let e = run(&db, sql).err().unwrap_or_else(|| panic!("{} was done", sql));
             assert!(e.starts_with("Unknown column '") || e.ends_with("is not supported yet") || e.contains("is not supported yet: the view's table has another one"), "{}: {}", sql, e);
         }
         assert_eq!(r("SELECT * FROM b"), ["1,10,777,7", "2,20,888,8"]);
         assert_eq!(r("SELECT * FROM o"), ["1,5", "2,6"]);
+        // Two other tables of the name of the view's table: b.secret is
+        // two.b's, and was written in the one under the view.
+        for sql in ["CREATE TABLE two.b (secret INT)", "INSERT INTO two.b VALUES (3)", "CREATE TABLE three.b (z INT)", "INSERT INTO three.b VALUES (1)"] {
+            run(&db, sql).unwrap();
+        }
+        for sql in [
+            "UPDATE v JOIN two.b JOIN (SELECT 4 AS z) b SET b.secret = v.id + 5",
+            "UPDATE v JOIN two.b JOIN (SELECT 4 AS z) b SET v.kk = b.secret",
+            "UPDATE v JOIN two.b JOIN (SELECT 4 AS z) b SET v.kk = (SELECT b.secret)",
+            "UPDATE v JOIN two.b JOIN three.b ON b.secret = 777 SET v.kk = 1",
+            "UPDATE vv JOIN two.b JOIN three.b SET vv.kkk = b.secret",
+            "DELETE v FROM v JOIN two.b JOIN three.b WHERE b.secret = 777",
+            "UPDATE v AS b JOIN two.b SET b.kk = two.b.secret",
+        ] {
+            let _ = run(&db, sql);
+            assert_eq!(r("SELECT id, secret FROM b"), ["1,777", "2,888"], "{}", sql);
+            assert!(r("SELECT k FROM b").iter().all(|k| !["777", "888", "1"].contains(&k.as_str())), "{}", sql);
+        }
+        run(&db, "UPDATE b SET k = id * 10").unwrap();
         // What the view shows works as before.
         for sql in [
             "UPDATE v SET kk = kk + id WHERE v.id = 1 ORDER BY kk LIMIT 1",
