@@ -1,6 +1,6 @@
 # 13. Setup: from the download to a cluster
 
-This page describes 0.1.6. New in 0.1.6: `nadb hand-over`, `nadb login`, the setting `local-infile` and
+This page describes 0.1.7. New in 0.1.6: `nadb hand-over`, `nadb login`, the setting `local-infile` and
 *Check for updates* in the console.
 
 Status: built: `nadb try`, `nadb setup` in the terminal and in a browser, the settings file,
@@ -201,7 +201,7 @@ folder and to `/var/lib/nadb-backup` ([console backups](11-backup.md#console-bac
   lost in those 30 s, writes stop for up to 30 s and an election. From then on
   every node keeps its promise on disk, and a later restart waits only its own
   election timeout.
-  Until the last node is on 0.1.6, the console of an older one still allows account
+  Until the last node is on 0.1.6 or newer, the console of an older one still allows account
   changes without a fresh code for accounts without an authenticator.
   While the versions are mixed, run no migrations and rely on no `GET_LOCK`:
   a new Peacekeeper with older voters refuses named locks (without a lease
@@ -272,7 +272,7 @@ The change to the 64 MiB limit on function results also means that the cluster c
 
 **How long writes wait.** Connections to a node that stops must reconnect.
 A client using another node can keep its connection. When all voters
-support [hand-over](16-read-lease.md#handing-over-the-lead) (all nodes and the witness on 0.1.6), a Peacekeeper
+support [hand-over](16-read-lease.md#handing-over-the-lead) (all nodes and the witness on 0.1.6 or newer), a Peacekeeper
 receiving SIGTERM can invite a data node that has already flushed the
 whole log. It stops without waiting for a successor. An older voter or
 a pending write can mean an ordinary election.
@@ -282,7 +282,7 @@ existing reads finish for up to five seconds while still taking writes.
 A direct stop can leave the result of a write unknown even through
 another node.
 Open transactions and named locks do not move.
-While you upgrade **to** 0.1.6, `nadb hand-over` is refused until the last node is done.
+While you upgrade from 0.1.5 or older, `nadb hand-over` is refused until the last node is done. From 0.1.6 it works all the time.
 
 | Option | |
 |---|---|

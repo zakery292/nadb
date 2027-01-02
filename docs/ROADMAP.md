@@ -1,22 +1,23 @@
 # Roadmap
 
-**The newest release is 0.1.6.** This page covers the source of it, of
-1 January 2027. [Status](STATUS.md) gives measured results.
+**The newest release is 0.1.7.** This page covers the source of it, of
+2 January 2027. [Status](STATUS.md) gives measured results.
 [Known faults](known-faults.md) lists limitations and workarounds.
 
 A **Done** row names the release that first included that part.
-**In 0.1.6, more to do** means a part is released and the rest is open.
+**In 0.1.6** or **in 0.1.7, more to do** means a part is released and the rest is open.
 **In work** includes changes under test for an unreleased version.
 **Open** means there is work left with no completed implementation in
 this tree. Update the affected row when changing the feature.
 
 ## Next
 
-The first priorities for 0.1.7 apply across the engine. Measure both CPU
+The first priorities for 0.1.8 apply across the engine. Measure both CPU
 cost and waiting time. Check short and long statements together and alone.
 
 | Priority | State | Work |
 |---|---|---|
+| 1 | Open | Find which reads miss the [block cache](07-storage-engine.md) under a heavy mixed load, and keep what is used in it. |
 | 1 | In work | Reduce the work every statement pays for, including dispatch and preparing its answer. The main loop [no longer does some of it](02-write-path.md#what-the-main-loop-leaves-out-of-a-small-statement). |
 | 2 | Open | Size the [memtable](07-storage-engine.md) according to the node's memory budget. |
 | 3 | Open | Choose how many reads run at once from the CPUs available. Leave time for the main loop and for writes. |
@@ -28,11 +29,14 @@ These priorities do not set a release date. Changing membership while a
 cluster runs and serving ordinary SQL reads locally on followers remain
 open. See R3 and R9 below.
 
-### 0.1.7 in development
+### New in 0.1.7
 
-| Id | State | Scope in this tree |
+| Id | State | What is in it |
 |---|---|---|
-| R11 | In work | Check [when client replies leave](mutants/answer-20261231.md) over all permitted histories of up to six events in the model. Check two writes in flight and reads behind their own inserts separately. |
+| B1 | In 0.1.7 | SQL writes are confirmed at [`instant`](02-write-path.md#2-durability-levels) unless the node is told otherwise. With one of three data nodes down `default` waits for the disks too. |
+| P14 | In 0.1.7, more to do | A small statement is [made ready once](10-mysql-protocol.md) and kept by its shape. Short reads find the newest state without the main loop. |
+| P4 | In 0.1.7, more to do | [Join orders and subqueries](08-sql-and-restore.md#joins-and-grouping) that read far less than the written order. |
+| R11 | In 0.1.7, more to do | Check [when client replies leave](mutants/answer-20261231.md) over all permitted histories of up to six events in the model. Check two writes in flight and reads behind their own inserts separately. |
 
 ### New in 0.1.6
 

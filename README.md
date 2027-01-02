@@ -7,10 +7,15 @@
 [![Same answers as MySQL on random statements](https://raw.githubusercontent.com/zakery292/nadb/results/same-answers.svg)](docs/10-mysql-protocol.md#measured-compatibility)
 
 A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
-speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.6, experimental.
+speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.7, experimental.
 
-**0.1.6 is the version you can download** ([releases](https://github.com/zakery292/nadb/releases)). This page and the documents beside it describe it. What came with it
-is marked "0.1.6". The documents of 0.1.5 are at the [tag v0.1.5](https://github.com/zakery292/nadb/tree/v0.1.5).
+**0.1.7 is the version you can download** ([releases](https://github.com/zakery292/nadb/releases)). This page and the documents beside it describe it. What came
+with 0.1.6 or 0.1.7 is marked. The documents of 0.1.6 are at the [tag v0.1.6](https://github.com/zakery292/nadb/tree/v0.1.6).
+
+**What a confirmed write is worth:** when nadb says yes to an SQL write, it is on the disks of a majority of the machines. It survives the crash of any of them, of all
+of them, and a power cut of the whole site, as long as the disks survive. That is how it comes since 0.1.7, with nothing to set. In Jepsen's tests of 0.1.7 none of
+605,019 confirmed writes was lost ([the tests](#4-jepsens-tests)), and in our simulator none of 5.3 million in which machines crashed, lost power and were cut off
+([the counts](#confirmed-writes-lost-in-simulation)).
 
 [![Public SQL suite: the result of the last nightly run](https://raw.githubusercontent.com/zakery292/nadb/results/public-suite.svg)](https://github.com/zakery292/nadb/actions/workflows/check.yml)
 
@@ -24,7 +29,7 @@ Sequelize's [paired MySQL integration comparison](docs/sequelize-v6-integration.
 
 ## 1. Can I drop it in and replace MySQL?
 
-**For some applications, to try it. Not yet for data that you cannot lose.** Your program keeps its MySQL driver (`mysql2` and Sequelize are
+**For some applications, to try it.** It is young: keep a backup, as with every database, and try your program first. Your program keeps its MySQL driver (`mysql2` and Sequelize are
 tested) and `mysqldump` files load. It will not work without changes if the program needs something that your version does not have ("What can it do?" below). `nadb check` reads your dump,
 migrations or query log and names what would have to change ([doc 12](docs/12-check.md)). What an application can meet that differs:
 [compat/receipts](compat/receipts/README.md).
@@ -45,7 +50,7 @@ gives a score for each version of MySQL.
 
 ## 3. What can it do?
 
-| In 0.1.5 and 0.1.6 | New in 0.1.6 | Not there |
+| Since 0.1.5 | New in 0.1.6 | Not there |
 |---|---|---|
 | Transactions, savepoints, row locks, `GET_LOCK` | [Triggers](docs/14-triggers.md) | Stored functions, events |
 | Joins, subqueries, `WITH RECURSIVE`, window functions | [Stored procedures](docs/20-procedures.md), with `CALL` | Partitions |
@@ -56,11 +61,14 @@ gives a score for each version of MySQL.
 | [Web console](ui/README.md) | In the console: versions of the nodes, a button that looks for updates, SQL that only reads, [backups](docs/11-backup.md#console-backups), [codes at the login](docs/console-security.md) | Feeding a MySQL replica (binary log) |
 | Another machine takes over when one dies | [`nadb hand-over`](docs/16-read-lease.md#handing-over-the-lead): the lead goes to another machine before a planned stop | One table spread over many machines; adding a machine while the cluster runs |
 
+**New in 0.1.7:** every SQL write waits for the disks of a majority. Reads and writes cost less, [joins and subqueries](docs/08-sql-and-restore.md#joins-and-grouping)
+over large tables find a better order by themselves, and foreign keys and `REPLACE` do as MySQL in [more cases](docs/known-faults.md#fixed-in-017).
+
 What is missing is refused with an error, mostly one that says what to do instead. Some things are taken and do less than in MySQL: `LOCK TABLES` locks nothing,
 an `ENGINE` is ignored, and in 0.1.5 `ALTER TABLE ... ADD FULLTEXT INDEX` made an ordinary index (a search with `MATCH` is refused there). Details:
 [doc 10](docs/10-mysql-protocol.md).
 
-Triggers, procedures, full-text indexes and database defaults can be made once **every** machine with data runs 0.1.6. Before you put a machine back to 0.1.5, drop
+Triggers, procedures, full-text indexes and database defaults can be made once **every** machine with data runs 0.1.6 or newer. Before you put a machine back to 0.1.5, drop
 the triggers, procedures and full-text indexes ([upgrading](docs/known-faults.md#upgrading)).
 
 ## 4. Jepsen's tests
@@ -76,10 +84,12 @@ this is not a review by the Jepsen company.**
 | 0.1.4 | [31 December 2026](https://github.com/zakery292/nadb/actions/runs/53022697809) | 56 | 620,895 | **0** | **0** |
 | 0.1.5 | [1 January 2027](https://github.com/zakery292/nadb/actions/runs/53136131270) | 56 | 603,758 | **0** | **0** |
 | 0.1.6 | [1 January 2027](https://github.com/zakery292/nadb/actions/runs/53159685968) | 56 | 590,997 | **0** | **0** |
+| 0.1.7 | [2 January 2027](https://github.com/zakery292/nadb/actions/runs/53225431899) | 56 | 605,019 | **0** | **0** |
 
 - At the isolation level `REPEATABLE READ` six runs of each version failed Jepsen's check. At that level two overlapping transactions can each act on what the other
   is changing. A program that needs protection from this uses `SERIALIZABLE` or `SELECT ... FOR UPDATE`.
-- One run kills all machines at once. In that of 0.1.4 28 confirmed `default` writes were gone (0.1.3: 34), which this level allows. They are not in the table.
+- Some runs kill all machines at once. At `instant`, which the whole test of 0.1.7 used, none of their writes was lost. In older tests one of them was at `default`,
+  which allows a loss then: 28 writes in that of 0.1.4, 34 in that of 0.1.3. They are not in the table.
 - In one run of 0.1.0 two nodes refused to start right after they were killed. The test now waits for the old process to end; the table has the repeat, which passed.
 - Not tested: power cuts, wrong clocks, slow networks, nodes on separate machines.
 
@@ -107,7 +117,7 @@ Each has 2 processors (Intel Xeon E5-2690 v3), 4 GiB of memory with 2 GB of cach
 **What is done and what is next: [`docs/ROADMAP.md`](docs/ROADMAP.md). All numbers: [`docs/STATUS.md`](docs/STATUS.md).** Design: `docs/00` to `20`; start with
 `00-testing-charter.md` and `02-write-path.md`.
 
-Do not keep data in it that you cannot lose, and do not expose it to an
+Do not expose it to an
 untrusted network. With a cluster key the nodes speak TLS to each other, and MySQL clients and
 browsers may; `--tls require` makes them. Without a key, or with `--tls off`, whoever can listen
 reads everything, passwords for the console included (docs/06, part 6).
@@ -128,8 +138,9 @@ What each version repaired, and what is still wrong, is in [`docs/known-faults.m
 
 **Still open, the ones to know before you try it:**
 
-- At `default`, two crashes within moments can cost the last confirmed writes. With two data nodes and a witness, erasing the sole
-  data copy while the other node is behind can lose even an `instant` write. See [the simulator counts](#confirmed-writes-lost-in-simulation).
+- A confirmed write is as safe as the disks it is on. With two data nodes and a witness, while one data node is away, new data is on one disk only: if that
+  disk is destroyed before the other is back, it is gone. `nadb status` says so while it lasts. Three data nodes do not have this.
+- Who sets `--durability default` himself trades this for speed: two crashes within moments can then cost the last writes.
 - After several failures at once the cluster can stand still although nothing is lost. Since 0.1.1
   `nadb status`, the log and client errors identify the crashed and missing nodes. Keep every node’s files for recovery.
 - If `nadb restore` ends early, the rows of the old table can be gone: they go when the new table is made, before its rows are loaded. Restore into an empty database.
@@ -156,7 +167,7 @@ Please do. A fault that you can show helps more than praise.
 - **What counts most:** a confirmed write that is gone; an old answer after a new one; rows too many or too few, above all in an
   `UPDATE` or `DELETE`; somebody who reads or writes what they have no right to; a node that takes damaged files for good ones.
   Then: standing still when it should go on, a crash, another answer than MySQL.
-- **What it promises:** `instant`, which SQL writes have unless `--durability default` is given, survives a power cut of all nodes, `default` one failure, `fast` nothing (docs/02). With several
+- **What it promises:** `instant`, which every SQL write has unless you set `--durability default`, survives a power cut of all nodes, `default` one failure, `fast` nothing (docs/02). With several
   failures at once say which level you wrote with.
 - **What is known** is in "Known faults" above and, with proof on both servers, in [compat/receipts](compat/receipts/README.md).
   Something worse than what we say there is new: tell us.
@@ -182,7 +193,7 @@ Please do. A fault that you can show helps more than praise.
 
 ## Install
 
-One file, no dependencies: server, commands and web console. Download `nadb-0.1.6-linux-x86_64` (or `-aarch64`) and `SHA256SUMS`
+One file, no dependencies: server, commands and web console. Download `nadb-0.1.7-linux-x86_64` (or `-aarch64`) and `SHA256SUMS`
 from the [releases page](https://github.com/zakery292/nadb/releases), then in that folder:
 
 ```bash
@@ -246,32 +257,35 @@ In `single` the simulator impairs at most one node at a time. In `chaos` it can 
 A site-wide power cut leaves flushed data on disk. With `--wipes` a disk can instead lose all its files.
 An `instant` write needs a majority to flush, but a witness has no rows. In a group with two data nodes
 and a witness, when one data node is away the other can confirm both `default` and `instant` writes on one
-data copy. If that disk is erased before the second data node catches up, the write is lost.
+data copy. If that disk is erased before the second data node catches up, the write is lost. Three data nodes do not have this gap.
 
 Topologies include `2d1w` (two data nodes and a witness), `3d` and `4d1w`.
 
 ### Confirmed writes lost in simulation
 
-We ran each scenario on the same 2,000 seeds with the simulator of 0.1.3 (31 December 2026; the same seeds always give the same counts).
-Each cell gives **lost / confirmed** at that level, with losses per 1,000 in parentheses.
+The same 2,000 seeds for each row, with the simulator of 0.1.7 (2 January 2027; the same seeds always give the same counts).
+Each cell gives **lost / confirmed**. SQL writes are at `instant` unless you choose otherwise.
 
-| Scenario | Default | Instant | Fast |
+| What happens, again and again for ten seconds | `instant` (as it comes) | `default` | `fast` |
 |---|---:|---:|---:|
-| `2d1w` chaos | 76 / 3,994,408 (0.019) | 0 / 1,328,058 (0) | 901 / 1,337,219 (0.674) |
-| `2d1w` chaos with `--again` | 0 / 3,607,707 (0) | 0 / 1,200,581 (0) | 1,225 / 1,206,479 (1.015) |
-| `2d1w` chaos with `--again --wipes` | 710,238 / 913,088 (777.842) | 236,047 / 303,373 (778.075) | 240,047 / 308,174 (778.933) |
-| `3d` chaos with `--again` | 3,656 / 4,401,200 (0.831) | 0 / 1,462,330 (0) | 2,685 / 1,469,655 (1.827) |
+| Three data nodes (`3d`): crashes of any number together, power cuts, cut networks | **0** / 1,498,777 | 4 / 4,492,377 | 1,256 / 1,503,036 |
+| The same, and one data node loses all its files each time (`--again`) | **0** / 1,298,466 | 0 / 3,900,738 | 1,553 / 1,304,536 |
+| Two data nodes and a witness (`2d1w`): crashes, power cuts, cut networks | **0** / 1,328,058 | 76 / 3,994,408 | 901 / 1,337,219 |
+| The same, and the witness loses all its files each time (`--again`) | **0** / 1,200,581 | 0 / 3,607,707 | 1,225 / 1,206,479 |
+| `2d1w`, and the disks of the data nodes are erased as well (`--again --wipes`) | 236,047 / 303,373 | 710,238 / 913,088 | 240,047 / 308,174 |
+
+In the last row the disks that held the data were destroyed, mostly both of them. No database keeps data without a disk; the row is there to show what is counted.
+In 0.1.3 the second row lost 3,656 `default` writes.
 
 Run `$LIM ./target/release/nadb-sim --mode chaos --topology 2d1w --start 100000 --seeds 2000 --threads 3`
-with the flags in each row. Use `--topology 3d` for the last row.
+with the topology and flags of each row.
 The simulator injects faults for ten seconds and then lets the cluster recover. With `--again` it repeatedly
 crashes one data node and erases another node’s files. In `2d1w` it erases the witness. In `3d` it erases
-a data node. Adding `--wipes` lets other crashes erase disks too. The third row includes runs that erase
-**both** data disks. These figures describe the injected faults and workload. They cannot predict
+a data node. Adding `--wipes` lets other crashes erase disks too. These figures describe the injected faults and workload. They cannot predict
 how often a running installation loses a write.
 
-With `--again` about one seed in twenty is reported as failed (1,987 of the 2,000 with `--wipes`). In `2d1w` the cluster only stands still at the end, a
-[known fault](docs/known-faults.md#open-the-cluster); in `3d` 67 of the 106 have lost `default` writes, the ones in the table.
+With `--again` about one seed in twenty is reported as failed (105 in `2d1w`, 92 in `3d`; 1,987 of the 2,000 with `--wipes`): the cluster stands still at the end, a
+[known fault](docs/known-faults.md#open-the-cluster). Nothing is lost in those, and a person can set it going again.
 
 Read the loss counts even when a run passes. A destroyed sole copy is counted even when the cluster correctly
 waits for an operator. A write still on disk but unreadable is reported separately. The simulator fails unexplained
@@ -336,7 +350,7 @@ The store has a model test: random writes, deletes, flushes, compactions, crashe
 ## Keeping copies on several machines: what works
 
 - **One machine leads and orders all writes.** If it dies, another takes over by itself. Leading and answering need a majority of the machines.
-- **Three levels of safety for each write:** `fast`, `default` and `instant` ([doc 02](docs/02-write-path.md)).
+- **A confirmed write is on the disks of a majority** (`instant`). Two weaker and faster levels can be chosen: `default` and, for key-value commands, `fast` ([doc 02](docs/02-write-path.md)).
 - **A small extra machine without data (a witness)** can give the deciding vote, so two machines with data are enough.
 - **No old answers:** a machine that was cut off or frozen must prove that it still leads before it answers ([doc 16](docs/16-read-lease.md), with its limits).
 - **A machine that lost its files** gets a whole copy from the leader and catches up.
@@ -344,17 +358,13 @@ The store has a model test: random writes, deletes, flushes, compactions, crashe
 - **While only one copy of new data is written,** because the other machine with data is away, `nadb status`, the log and the metrics say so (since 0.1.4).
 - **Not yet:** adding or removing a machine while the cluster runs.
 
-**How well do our own tests see faults?** On 29 December 2026 we put 40 faults into copies of the code on purpose, to test the tests. They were never in
-nadb itself. 13 changed nothing that matters. Of the other 27 our tests caught 20 and missed 7. Tests for three of those seven are in since 0.1.2,
-among them the only one that would have lost a confirmed write. The other four have one since 0.1.3, and one of them was a real
-fault of nadb: a node did not notice that its storage thread had ended. That is repaired.
+**How well do our own tests see faults?** We put faults into copies of the code on purpose, at places chosen by chance, to test the tests. They were never in nadb
+itself. Of two sets of 40, 57 matter. **The tests of 0.1.7 catch 56 of the 57**; when the sets were made, on 29 and 30 December 2026, they caught 40. Each miss got a
+test, and one of them led us to a real fault, repaired in 0.1.3. The last one changes nothing in today's code: what it hides is now noticed elsewhere, with a test of its own.
+[All 57, and what caught each](docs/mutants/again-20270102.md).
 
-A second set of 40 followed on 30 December. Of the 30 that matter, 20 were caught: 19 of 20 in the code that agrees and stores, but
-**only 1 of 10 in the code that decides when a client gets its answer** ([all of them](docs/mutants/core-20261230.md)). Tests on three local
-nodes caught 7 of those 9 misses and 1 of 12 faults in a third set.
-In the 0.1.7 development tree, tests of the server's decisions caught all 9 and 11 of the 12.
-The one they missed changes a branch the server cannot reach today.
-See the [results and limits](docs/mutants/answer-20261231.md) of the repeat on those same faults.
+Faults that the tests were written for are the easier exam. Of 20 new ones that they had never seen, in the code that decides when a client gets its answer, they
+caught 16 ([which, and the four missed](docs/mutants/answer-20261231.md#a-separate-exam)).
 
 ## How far can it grow?
 

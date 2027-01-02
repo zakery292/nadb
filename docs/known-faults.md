@@ -1,15 +1,15 @@
 # Known faults of nadb
 
-Everything we know to be wrong, with what to do about it. The newest release is 0.1.6; what it repairs is under [Fixed in 0.1.6](#fixed-in-016).
-**If you run 0.1.5, everything under it is still wrong there.**
-Faults of triggers, procedures, full-text search and `LOAD DATA LOCAL` concern 0.1.6 only: 0.1.5 does not have them.
+Everything we know to be wrong, with what to do about it. The newest release is 0.1.7; what it repairs is under [Fixed in 0.1.7](#fixed-in-017).
+**If you run 0.1.6, everything under it is still wrong there.**
+Faults of triggers, procedures, full-text search and `LOAD DATA LOCAL` concern 0.1.6 and newer: 0.1.5 does not have them.
 Each repair has a test. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
 
 - [Open: the cluster](#open-the-cluster)
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
-- [Fixed since 0.1.6](#fixed-since-016)
+- [Fixed in 0.1.7](#fixed-in-017)
 - [Fixed in 0.1.6](#fixed-in-016)
 - [Fixed in 0.1.5](#fixed-in-015)
 - [Fixed in 0.1.4](#fixed-in-014)
@@ -45,14 +45,12 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
   successor without waiting for readers or probes. If a write is still pending it can fall back to an ordinary
   election. Even through a surviving node the client may lose the answer to a write that did reach the table.
   For planned stops use [`nadb hand-over`](16-read-lease.md#handing-over-the-lead) first and check `nadb status`.
-- **Two failures between a write and its flush can still lose the last confirmed `default` writes.** With three data
-  nodes: two crash after the confirmation and before their flush, and the third cannot be reached when they are
-  back (simulator: 33 writes of 11.3 million in 5,000 runs of crashes and cuts, 193 of 12.6 million before January 2027). With two data nodes
-  and a witness: one crashes in that moment and the Peacekeeper is cut off. While a node is down a
-  write waits for the disks, and no such loss was seen. A node that is only behind can come late: a second one
-  has the write in memory, says so and crashes, the late one takes it seconds afterwards, and the write counts as
-  held by all three. If the late one then crashes too and the Peacekeeper is cut off, it can be lost (worked out,
-  not seen). All `instant` writes survived. See [the write path](02-write-path.md).
+- **Only if you set `--durability default`: two failures within moments can lose the last confirmed writes.** As nadb comes since 0.1.7 (`instant`) no such
+  loss was seen in any simulation: every confirmed write is on the disks of a majority. At `default` with three data nodes: two crash after the confirmation
+  and before their flush, and the third cannot be reached when they are back (33 writes of 11.3 million in 5,000 simulated runs of crashes and
+  cuts; 193 of 12.6 million before 0.1.7). With two data nodes and a witness: one crashes in that moment and the Peacekeeper is cut off. While a node
+  is down a write waits for the disks, and no such loss was seen. One more way was worked out and not seen: a node that is only behind takes the
+  write seconds later and crashes too. See [the write path](02-write-path.md).
 - **Several failures at once can leave the database standing still, although one node has all the data.** With three data nodes:
   one has lost its files, one has crashed and is back, one is healthy. The healthy one needs the vote of the second, the second
   waits for two healthy nodes, and the first waits for a Peacekeeper to copy from. Nothing is lost and no wrong answer is given,
@@ -89,7 +87,7 @@ Jepsen's tests are run by us; this is not a review by the Jepsen company. The re
   written. Measured in a debug-build example: about twice the time of the written order alone. In a subquery it is tried ever more seldom.
 - **`MIN` and `MAX` of texts that are equal but for their case** (`Ab0`, `aB0`) may show either one after such a join. MySQL showed the first it met.
 - **A query of WITH names, or views, that multiply each other can end a node for lack of memory,** also from a user who may only SELECT, and also when it is only
-  prepared. Give the right to SELECT only to those you trust with the node. Found 1 January 2027; 0.1.7 is to limit it.
+  prepared. Give the right to SELECT only to those you trust with the node. Found 1 January 2027, not limited yet.
 - **A session variable in WHERE can be read as its default.** After `SET div_precision_increment = 7`, `SELECT 1 FROM DUAL WHERE @@div_precision_increment = 7` finds no row;
   `SELECT @@div_precision_increment` is right. Put the value in the program. Found 1 January 2027.
 - **`ORDER BY -id` after a LEFT or RIGHT JOIN with `USING (id)` can give the wrong order** when the query also selects `-a.id` or `-b.id`: nadb sorts by that one,
@@ -372,8 +370,11 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Drop all triggers before you put a node back from 0.1.6 to an older version.** Those cannot run them, so with a trigger in the database such a
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
-## Fixed since 0.1.6
+## Fixed in 0.1.7
 
+- **With one of three data nodes down, the crash of a second could lose confirmed `default` writes,** if the one that led was then cut off. Such a write was held in
+  the memory of two nodes only. It now waits for all three, or for the disks of a majority. SQL writes use `instant` unless you choose otherwise, so they wait for
+  the disks of a majority in any case ([upgrading](#upgrading)).
 - **A row that is its own parent was refused, or could go, in some tables.** With `UNIQUE KEY (b), UNIQUE KEY (a), FOREIGN KEY (b) REFERENCES t (a)` nadb
   refused `(1, 1, 1)` (1452), and it deleted such a row where MySQL 9.7.4 refuses (1451). In which order a table names its keys makes no difference now.
   An `UPDATE` that gives a row a new key and makes it its own parent by it at once (`SET id = 7, up = 7`) is refused now as in MySQL 9.7.4 (1452; 1451

@@ -399,7 +399,7 @@ connection, or carry its own fencing value.
 
 ## 16.8 Old and new versions together
 
-All published tags from 0.1.0 through 0.1.6 support the lease. A mixed
+All published tags from 0.1.0 through 0.1.7 support the lease. A mixed
 0.1.5 and 0.1.6 cluster still uses the lease or a majority round.
 Each successful Append reply advertises capabilities. The low 48 bits
 carry the promise in microseconds and bit 63 marks the reply.

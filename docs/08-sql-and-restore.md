@@ -2,7 +2,7 @@
 
 ## 1. Which interface to use
 
-This describes 0.1.6. For a MySQL client, use the
+This describes 0.1.7. For a MySQL client, use the
 [MySQL port](10-mysql-protocol.md). It greets clients as `9.7.4-nadb`.
 Check the [known differences](known-faults.md) before moving an application.
 
@@ -73,7 +73,7 @@ When it can estimate a range from the store's block index, it accounts for
 the cost of fetching rows through a secondary key. Without an estimate
 it can use the number of equality columns and the next range.
 
-In the 0.1.7 work, a single-table SELECT can read a
+Since 0.1.7 a single-table SELECT can read a
 [covering index](../crates/nadb-sql/src/query/cover.rs). The index must
 supply every column used by the query, including its filters. The primary
 key is available in the same entry. `EXPLAIN` shows `Using index`.
