@@ -1,8 +1,8 @@
 # 22. Scheduled events
 
-Status: built, new in 0.1.8; **0.1.7 has no events** and refuses them. What is said of MySQL here was tried on 9.7.4 on 2 January 2027, unless it says "not tried".
+Status: built, new in 0.1.9; **0.1.8 and older have no events** and refuse them. What is said of MySQL here was tried on 9.7.4 on 2 January 2027, unless it says "not tried".
 
-An event is a body of SQL that the server runs by itself, once at a time or again and again. Nothing has to be switched on, but every node with data has to run 0.1.8 and be up when an event is made (section 5). Two examples:
+An event is a body of SQL that the server runs by itself, once at a time or again and again. Nothing has to be switched on, but every node with data has to run 0.1.9 and be up when an event is made (section 5). Two examples:
 
 ```sql
 CREATE EVENT tidy ON SCHEDULE EVERY 1 HOUR DO DELETE FROM sessions WHERE ends < NOW();
@@ -52,6 +52,7 @@ The units are those of MySQL from `SECOND` to `YEAR`, and the compound ones such
 - `ALTER EVENT` of any kind keeps what ran: a moment at or before the last one that ran does not run again. An event that is dropped and made anew is a new one: made in the same second as a moment of its schedule, it runs that moment again, as in MySQL.
 - Months and years are counted from the start by the calendar: from 31 January each month is the last day of the shorter ones.
 - `LAST_EXECUTED` is the moment that was due, not when the body began.
+- A moment that passes while the event is `DISABLED` is not made up for after `ENABLE`.
 - A one-time event, and a repeated one after its `ENDS`, is dropped once it was claimed; with `ON COMPLETION PRESERVE` it stays as `DISABLED`.
 
 **There is no time limit.** A running event stands in `SHOW PROCESSLIST` of the node that leads, and `KILL` there ends it. `DISABLE` and `DROP EVENT` do not end one that runs.
@@ -74,8 +75,8 @@ One entry of the catalog for each event, and one for its last claimed moment. `D
 
 | Situation | What happens |
 |---|---|
-| Some data node runs 0.1.7 or older, or is down | `CREATE EVENT` is refused (1235) and names the node. Events that are there run, and can be changed and dropped |
-| All on 0.1.8, an event made, one node put back to 0.1.7 | It follows. As with [functions](21-functions.md) it cannot read the catalog, so it ends when it is elected |
+| Some data node runs 0.1.8 or older, or is down | `CREATE EVENT` is refused (1235) and names the node. Events that are there run, and can be changed and dropped |
+| All on 0.1.9, an event made, one node put back to 0.1.7 | It follows. As with [functions](21-functions.md) it cannot read the catalog, so it ends when it is elected |
 | All are to go back | Drop all events first |
 
 ## 6. Where nadb differs from MySQL on purpose

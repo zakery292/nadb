@@ -790,7 +790,7 @@ pub fn restore(members: &[Member], path: &str) {
     };
     l.send(begin, &[]).and_then(|_| l.finish()).unwrap_or_else(|e| {
         // (One of 0.1.7 that leads only closes the connection.)
-        let hint = if begin == "begin-fulltext-2" { ". The backup has a FULLTEXT index on several columns, or MATCH in a procedure or trigger: every data node must be up and run 0.1.8 or newer" } else { "" };
+        let hint = if begin == "begin-fulltext-2" { ". The backup has a FULLTEXT index on several columns, or MATCH in a procedure or trigger: every data node must be up and run 0.1.9 or newer" } else { "" };
         die(&format!("{}{}", e, hint))
     });
 

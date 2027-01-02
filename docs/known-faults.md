@@ -9,6 +9,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
+- [Fixed in 0.1.8](#fixed-in-018)
 - [Fixed in 0.1.7](#fixed-in-017)
 - [Fixed in 0.1.6](#fixed-in-016)
 - [Fixed in 0.1.5](#fixed-in-015)
@@ -244,6 +245,9 @@ know of no program that sends one, other databases differ more, and to match MyS
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
 - **Full-text search**: a `FULLTEXT` index takes `TEXT` and `VARCHAR` columns in `utf8mb4_0900_ai_ci`. `WITH QUERY EXPANSION`, and `MATCH` in `UPDATE`, `DELETE` and views, [are refused](19-fulltext.md).
+- **Full-text search, small differences.** A search in Boolean mode over one column can give a row whose score is exactly 0, which MySQL leaves out. `MATCH` in the body
+  of a trigger was refused (1235) in the two forms we tried. Found 2 January 2027.
+- **An `UPDATE` through a view takes the name of an index on a hidden column** in `USE INDEX`; MySQL refuses it. No value of the column is shown. Found 2 January 2027.
 - [Database defaults](10-mysql-protocol.md#databases) support the character sets and collations nadb can order. An encrypted table is refused. Creating or moving a table into a missing database can create it implicitly. The global SHOW DATABASES grant is unsupported.
 - **A plain `CREATE USER ... IDENTIFIED WITH caching_sha2_password` gives no warning,** though the account is made with `mysql_native_password`. Clients log in all the same.
 - **`SHOW PRIVILEGES` leaves out `EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE`,** which can be granted.
@@ -374,7 +378,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
 
-- **Drop all stored functions before you put all nodes back from 0.1.8 to an older version.** A node that cannot read them ends as soon as it should lead
+- **Drop all stored functions before you put all nodes back from 0.1.9 to an older version.** A node that cannot read them ends as soon as it should lead
   ([docs/21](21-functions.md), section 5).
 - **Drop all procedures before you put all nodes back from 0.1.6 to an older version.** A node that cannot read them ends as soon as it should lead
   ([docs/20](20-procedures.md), section 5).
@@ -383,13 +387,13 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Drop all triggers before you put a node back from 0.1.6 to an older version.** Those cannot run them, so with a trigger in the database such a
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
-## Fixed since 0.1.7, not released
+## Fixed in 0.1.8
 
 - **A write through a view could use columns that the view does not show.** An account with UPDATE or DELETE on a view
   alone could copy such a column into one it sees, ask for it in WHERE, and overwrite it. With SELECT on the view and a table
   of its own that is called as the one under the view, it could overwrite it too. Found in 0.1.7; older versions with views were not tried.
   Now refused, mostly with MySQL's 1054. Some writes that MySQL runs are refused as well (1235), if the hidden column has the name
-  of one they use: a NATURAL JOIN, and a name without its table in a subquery. Until you upgrade: do not rely on a view to keep columns from an account.
+  of one they use: a NATURAL JOIN, a name without its table in a subquery, and `b.c` where the view goes by `b` as well as another table. Until you upgrade: do not rely on a view to keep columns from an account.
 - **The block cache held less than half of what fits into its room.** All blocks were kept unpacked. Most are kept packed now ([doc 07](07-storage-engine.md)).
   A statement that finds a packed block unpacks it, which takes more CPU time than before and far less than a read from a disk that seeks.
 - **A node with hundreds of table files could take many seconds to start on a disk that seeks.** It opened them one after the other. Now eight at a time.
@@ -550,7 +554,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   mysqldump writes it (`/*!50001 CREATE*/ ... VIEW`): it answered right, but no dump with it could be loaded. It is refused now, as without the comment: write
   `CONCAT()`. One made before stays as it is: make it again.
 - **`CREATE PROCEDURE` and `CALL` were refused.** Procedures run now, and `nadb restore` makes those of a dump taken with `--routines`
-  ([docs/20](20-procedures.md)). Stored functions and events follow in 0.1.8 ([docs/21](21-functions.md), [docs/22](22-events.md)).
+  ([docs/20](20-procedures.md)). Stored functions and events follow in 0.1.9 ([docs/21](21-functions.md), [docs/22](22-events.md)).
 - **`CREATE TRIGGER` was refused.** Triggers run now, and `nadb restore` makes those of a dump
   ([docs/14](14-triggers.md)).
 

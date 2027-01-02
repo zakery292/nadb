@@ -1,8 +1,8 @@
 # 21. Stored functions
 
-Status: built, new in 0.1.8; **0.1.7 has no stored functions** and refuses them. Functions that read, not functions that write. What is said of MySQL here was tried on 9.7.4 on 2 January 2027, unless it says "not tried".
+Status: built, new in 0.1.9; **0.1.8 and older have no stored functions** and refuse them. Functions that read, not functions that write. What is said of MySQL here was tried on 9.7.4 on 2 January 2027, unless it says "not tried".
 
-**To use them** nothing has to be switched on, but every node with data has to run 0.1.8 and be up when a function is made (section 5). An example, for the `mysql` client:
+**To use them** nothing has to be switched on, but every node with data has to run 0.1.9 and be up when a function is made (section 5). An example, for the `mysql` client:
 
 ```sql
 CREATE TABLE orders (id INT PRIMARY KEY, customer INT, total DECIMAL(10,2));
@@ -99,8 +99,8 @@ One entry of the catalog for each function, next to those of the procedures: its
 
 | Situation | What happens |
 |---|---|
-| Some data node runs 0.1.7 or older, or is down | `CREATE FUNCTION` is refused (1235) and names the node (`FEATURE_FUNCTIONS_EVENTS`, asked as for triggers in [doc 14](14-triggers.md), section 5). All else as before. |
-| All on 0.1.8, a function made, one node put back to 0.1.7 | It follows. It cannot read the catalog, so it ends when it is elected, and runs no statement. Tried with a program of 0.1.7. |
+| Some data node runs 0.1.8 or older, or is down | `CREATE FUNCTION` is refused (1235) and names the node (`FEATURE_FUNCTIONS_EVENTS`, asked as for triggers in [doc 14](14-triggers.md), section 5). All else as before. |
+| All on 0.1.9, a function made, one node put back to 0.1.7 | It follows. It cannot read the catalog, so it ends when it is elected, and runs no statement. Tried with a program of 0.1.7. |
 | All are to go back | Drop all functions first. |
 
 **Dumps.** `mysqldump` leaves functions out unless it is given `--routines`. With it, it writes the functions of nadb, and a dump of MySQL's loads with the `mysql` client and with `nadb restore`. One that nadb refuses, such as one that writes, is named in the report and the exit code is 1.
