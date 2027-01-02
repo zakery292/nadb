@@ -761,6 +761,12 @@ not fit is run again from the start as in 3. A statement like it (the same but
 for its numbers and texts) is not tried for 500 times what that took, at most
 10 s: each wastes at most a 500th of a CPU, all of them together a fifth.
 
+A `SELECT ... FOR UPDATE`, `UPDATE` or `DELETE` by unique keys in a
+transaction, and there an `INSERT` of a few rows without `AUTO_INCREMENT`, is
+carried out by the connection's thread too, and the loop looks whether what it
+read is still so ([write path](02-write-path.md#a-statement-tried-by-its-connection)).
+A client sees no difference.
+
 ### What is not prepared again
 
 Most of what a small statement costs is not its rows but making it ready. Five

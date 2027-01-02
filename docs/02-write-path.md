@@ -143,6 +143,65 @@ holds up all connections.
 - **A read of a few rows** is made where they lie, without a view: a view
   takes hold of every table file and lets go of it again.
 
+### A statement tried by its connection
+
+The small statements of a transaction were most of what the main loop did.
+Their connection's thread now carries them out first (`server/ahead.rs`), and
+the loop only looks whether that still holds:
+
+1. The thread takes the last state from the shelf ([read lease](16-read-lease.md),
+   "A short SELECT on its connection's own thread") and lays the writes of
+   its transaction over it. There it runs the statement, in one of the turns
+   that short reads have too. Everything it reads is noted: each key with a
+   hash of what was there, also when nothing was, and each range with its rows.
+2. The statement goes to the loop with what came of it, the locks it wants, and
+   those notes.
+3. The loop compares. The term, the catalog, the session and the transaction's
+   own writes must be the same as in step 1. Nothing of what was read may have
+   been written since, neither in the store nor in an entry that is still on its
+   way. Then it is as if the statement had run at this moment.
+4. From here it is any other statement: the loop asks who holds the rows,
+   gives the locks or lets it wait, adds the writes to the transaction, and
+   answers with the same [proof of leadership](16-read-lease.md).
+
+If anything in step 3 is different, the loop runs the statement itself, as if
+nobody had tried. It also does so after a wait for a lock, and for every error:
+only the loop says that a key is a duplicate. So a state that is a little old
+costs a second run, and never gives a wrong answer. That is why the thread may
+take one that lay on the shelf up to 4 ms ago: each new view makes the writes
+after it dearer.
+
+What is tried:
+
+- `SELECT ... FOR UPDATE` and `FOR SHARE`, `UPDATE` and `DELETE` whose rows are
+  found by whole unique keys;
+- `INSERT` and `REPLACE` of up to 16 rows of values, also with `ON DUPLICATE KEY
+  UPDATE`, into a table without `AUTO_INCREMENT` (ids are given out on the loop)
+  and without a full-text index. Not with a subquery.
+
+Not tried, and run on the loop as before:
+
+- with triggers, row policies, temporary tables, `SKIP LOCKED`, or while a
+  table is being copied;
+- a statement outside a transaction;
+- a statement that another node sends on for its client;
+- while the loop sleeps when the statement comes: with few connections it is
+  done there as fast;
+- when no turn is free, or when it comes to more than a short read may take;
+- a statement whose kind (its text without the values) came to nothing more
+  than once in five times, as one on a row that everybody changes. It rests
+  for 50 ms. Then one statement shows whether that is still so. If it is, the
+  next rest is twice as long, up to 1.6 s.
+
+`nadb_statements_tried_ahead_total` and `nadb_statements_tried_in_vain_total`
+count them. `NADB_AHEAD=check`, for tests, tries all that may be tried, also
+while the loop sleeps and where a statement would rest, and leaves others a
+moment to change what was read.
+
+Beside a view that is held, the first write into each part of the memtable
+copies that part. With parts of 128 records that was a sixth of the loop's
+work, so they have 32.
+
 ### The first SQL statement after an election
 
 After an election the first call to `renew` could load the whole catalog

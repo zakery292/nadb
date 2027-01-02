@@ -10,10 +10,13 @@ use crate::table::{order, Rec, Version};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-const CHUNK: usize = 128;
+/// Beside a reader the first write into each chunk copies it, and takes hold of
+/// every record in it, each somewhere else in memory. With 128 of them that was a
+/// sixth of what the loop did while reads and small writes came together.
+const CHUNK: usize = 32;
 /// Chunks in a node. With one flat list of them a write beside a reader
 /// copied it all: 3 us in a small memtable, 400 us in a full one (P253).
-const NODE: usize = 64;
+const NODE: usize = 32;
 
 type Chunk = Vec<Arc<Rec>>;
 type Node = Vec<Arc<Chunk>>;

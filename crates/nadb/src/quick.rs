@@ -83,7 +83,7 @@ pub struct Line {
 
 /// A statement without its numbers and quoted texts, as a number. (What
 /// slow.rs writes to the log is made of tokens: too slow for every read.)
-fn shape(sql: &str) -> u64 {
+pub fn shape(sql: &str) -> u64 {
     use std::hash::Hasher;
     let (mut h, b, mut i) = (std::collections::hash_map::DefaultHasher::new(), sql.as_bytes(), 0);
     let mut word = false;
@@ -138,6 +138,74 @@ impl Longs {
         }
         all.insert(shape, now + (took * AGAIN).min(LONGEST));
         self.any.store(true, Relaxed);
+    }
+}
+
+/// Statements tried ahead of the loop (server/ahead.rs) that it had to run
+/// again all the same, by shape: a row that all of them change, say. One in
+/// five of them may come to nothing. With more this shape rests, and then a
+/// single one shows whether it is still so, each time after a longer rest.
+#[derive(Default)]
+pub struct Clashes {
+    any: std::sync::atomic::AtomicBool,
+    shapes: Mutex<HashMap<u64, Clash>>,
+}
+
+#[derive(Default)]
+struct Clash {
+    lost: u32,
+    /// None: it does not rest.
+    rests: Option<Instant>,
+    times: u32,
+}
+
+impl Clashes {
+    const REST: Duration = Duration::from_millis(50);
+    const LOST: u32 = 4;
+    const MOST: u32 = 6 * Self::LOST;
+
+    /// It rests: not to be tried. (Who gets a no after a rest is the one to
+    /// try; the others go on resting until it is known how that went.)
+    pub fn hot(&self, shape: u64, now: Instant) -> bool {
+        if !self.any.load(Relaxed) {
+            return false;
+        }
+        let mut all = self.shapes.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(c) = all.get_mut(&shape) else { return false };
+        let Some(until) = c.rests else { return false };
+        if now >= until {
+            c.rests = Some(now + Self::REST);
+            return false;
+        }
+        true
+    }
+
+    /// How a try went.
+    pub fn note(&self, shape: u64, in_vain: bool, now: Instant) {
+        if !in_vain && !self.any.load(Relaxed) {
+            return;
+        }
+        let mut all = self.shapes.lock().unwrap_or_else(|p| p.into_inner());
+        if in_vain {
+            if all.len() >= MOST_LONGS {
+                all.clear();
+            }
+            let c = all.entry(shape).or_default();
+            c.lost += Self::LOST;
+            if c.lost >= Self::MOST {
+                // (Two more are enough from now on.)
+                c.lost = Self::MOST - 2 * Self::LOST;
+                c.rests = Some(now + Self::REST * (1 << c.times));
+                c.times = (c.times + 1).min(5);
+            }
+        } else if let Some(c) = all.get_mut(&shape) {
+            c.rests = None;
+            c.lost -= 1;
+            if c.lost == 0 {
+                all.remove(&shape);
+            }
+        }
+        self.any.store(!all.is_empty(), Relaxed);
     }
 }
 
@@ -285,7 +353,7 @@ impl Spent {
 
 /// `work`, a try of a statement that came at `asked`. None: it did not end
 /// within the bounds, or with an error (which the run in its turn gives).
-pub fn tried(asked: Instant, due: Option<Instant>, stop: &cpu::Stop, tally: Option<&cpu::Tally>, ctx: &mut Ctx, work: impl FnOnce(&mut Ctx) -> Option<ResultSet>) -> Option<ResultSet> {
+pub fn tried<T>(asked: Instant, due: Option<Instant>, stop: &cpu::Stop, tally: Option<&cpu::Tally>, ctx: &mut Ctx, work: impl FnOnce(&mut Ctx) -> Option<T>) -> Option<T> {
     let began = Instant::now();
     let end = due.map_or(began + TIME, |d| d.min(began + TIME));
     (ctx.more.due, ctx.more.stop) = (Some(end), Some(stop.clone()));
@@ -331,6 +399,37 @@ pub fn run(sel: &nadb_sql::ast::Select, cat: &Catalog, rd: &dyn Reader, ctx: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_comes_to_nothing_again_and_again_rests() {
+        let (c, t0) = (Clashes::default(), Instant::now());
+        let at = |ms| t0 + Duration::from_millis(ms);
+        // One in six does not matter, however many there are.
+        for _ in 0..1_000 {
+            c.note(1, true, t0);
+            (0..5).for_each(|_| c.note(1, false, t0));
+            assert!(!c.hot(1, t0));
+        }
+        assert!(c.shapes.lock().unwrap().is_empty() && !c.any.load(Relaxed));
+        // All of them do; another shape is none of that.
+        (0..5).for_each(|_| c.note(1, true, t0));
+        assert!(!c.hot(1, t0));
+        c.note(1, true, t0);
+        assert!(c.hot(1, at(49)) && !c.hot(2, t0));
+        // Then one tries, not all at once. In vain: the others rest on, and
+        // after the second time longer than before.
+        assert!(!c.hot(1, at(50)) && c.hot(1, at(50)) && c.hot(1, at(99)));
+        c.note(1, true, at(60));
+        assert!(c.hot(1, at(99)) && !c.hot(1, at(100)));
+        c.note(1, true, at(100));
+        assert!(c.hot(1, at(199)) && !c.hot(1, at(200)));
+        // It went well: all try again, and in the end nothing is left of it.
+        c.note(1, false, at(200));
+        assert!(!c.hot(1, at(200)) && !c.hot(1, at(200)));
+        (0..40).for_each(|_| c.note(1, false, at(200)));
+        assert!(!c.any.load(Relaxed));
+    }
+
 
     /// One that computed long does not keep the others from being tried for long.
     #[test]
