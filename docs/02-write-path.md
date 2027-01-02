@@ -174,7 +174,10 @@ after it dearer.
 What is tried:
 
 - `SELECT ... FOR UPDATE` and `FOR SHARE`, `UPDATE` and `DELETE` whose rows are
-  found by whole unique keys.
+  found by whole unique keys;
+- `INSERT` and `REPLACE` of up to 16 rows of values, also with `ON DUPLICATE KEY
+  UPDATE`, into a table without `AUTO_INCREMENT` (ids are given out on the loop)
+  and without a full-text index. Not with a subquery.
 
 Not tried, and run on the loop as before:
 

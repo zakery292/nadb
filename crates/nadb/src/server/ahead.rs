@@ -106,6 +106,9 @@ pub(crate) enum Ahead {
     Made(Box<Made>),
 }
 
+/// An INSERT of more rows is not for a short turn.
+const ROWS: usize = 16;
+
 /// The connection's side.
 #[derive(Default)]
 pub(super) struct Trying {
@@ -131,8 +134,12 @@ impl Trying {
         if opts.temp().is_some() || opts.definer.is_some() || opts.old_port || opts.needs_functions || opts.stores_functions {
             return None;
         }
-        // (With a loop that sleeps it is done as fast there: `FewKeys`.)
-        let small = matches!(stmt, Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_)) && opts.few.as_ref().is_some_and(|f| f.few);
+        let small = match stmt {
+            Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) => opts.few.as_ref().is_some_and(|f| f.few),
+            // (With a loop that sleeps it is done as fast there: `FewKeys`.)
+            Stmt::Insert(i) => i.rows.len() <= ROWS && i.select.is_none() && !i.subqueries && (checking() || !home.keep.asleep.load(Ordering::Relaxed)),
+            _ => false,
+        };
         if !small {
             return None;
         }
