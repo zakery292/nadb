@@ -79,6 +79,7 @@ pub(crate) mod upsert;
 pub(crate) mod members;
 use members::Answer;
 pub(crate) use join::may_fail;
+pub(crate) use lateral::{Values as LateralValues, VALUE as LATERAL_VALUE};
 #[path = "policy.rs"]
 pub mod policy;
 #[path = "anyof.rs"]
@@ -222,6 +223,11 @@ impl Charge {
     /// Take over what another holds.
     fn take(&self, other: Charge) {
         self.0.fetch_add(other.0.swap(0, Ordering::AcqRel), Ordering::AcqRel);
+    }
+
+    /// The same for who stands outside the queries (jsontable.rs).
+    pub(crate) fn give_back(&self, n: usize) {
+        self.sub(n)
     }
 
     /// Give `n` bytes back: rows that were dropped again.
@@ -1420,6 +1426,8 @@ pub const NET_READ_TIMEOUT: u64 = 30;
 
 /// Whether direct MySQL clients of this node may send a local file.
 pub static LOCAL_INFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The folder whose files LOAD DATA INFILE may read, its real path; not set: none.
+pub static SECURE_FILE_PRIV: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Resolve schema defaults from the same catalog as the query.
 fn session_variable(name: &str, s: &Session, cat: &Catalog) -> Option<Value> {
@@ -1451,6 +1459,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "collation_connection" | "collation_server" | "collation_database" | "default_collation_for_utf8mb4" => t("utf8mb4_0900_ai_ci"),
         "autocommit" => i(1),
         "local_infile" => i(LOCAL_INFILE.load(std::sync::atomic::Ordering::Relaxed) as i64),
+        "secure_file_priv" => Some(SECURE_FILE_PRIV.get().map_or(Value::Null, |d| Value::Text(format!("{}/", d)))),
         "max_allowed_packet" => u(crate::packet::MAX as u64),
         "transaction_isolation" | "tx_isolation" => t(crate::session::Isolation::default().name()),
         "transaction_read_only" | "tx_read_only" | "read_only" | "super_read_only" => i(0),
@@ -1467,6 +1476,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "query_cache_size" | "query_cache_type" => i(0),
         "default_storage_engine" | "storage_engine" => t("nadb"),
         "max_connections" => u(1000),
+        "event_scheduler" => t("ON"),
         "explicit_defaults_for_timestamp" => i(1),
         "sql_auto_is_null" | "sql_safe_updates" => i(0),
         "group_concat_max_len" => Some(Value::UInt(crate::session::CONCAT_MAX)),
@@ -1507,7 +1517,13 @@ pub fn expr_text(e: &Expr) -> String {
         Expr::Func(n, args) if args.len() == 3 && matches!(n.as_str(), "date_add" | "date_sub") => {
             format!("{}({}, INTERVAL {} {})", n.to_uppercase(), expr_text(&args[0]), expr_text(&args[1]), expr_text(&args[2]).to_uppercase())
         }
+        Expr::Func(n, _) if n.starts_with('\u{1}') && crate::functions::called(e).is_some() => {
+            let (name, args) = crate::functions::called(e).expect("just asked");
+            format!("{}({})", name.rsplit('.').next().unwrap_or(name), args.iter().map(expr_text).collect::<Vec<_>>().join(","))
+        }
         Expr::Func(n, args) if n == crate::eval::INTRODUCED => args.first().map_or(String::new(), expr_text),
+        Expr::Func(n, args) if crate::fulltext::mode(n).is_some() => format!("MATCH({}) AGAINST({}{})", args[1..].iter().map(expr_text).collect::<Vec<_>>().join(","),
+            match &args[0] { Expr::Lit(Lit::Str(s)) => format!("'{s}'"), e => expr_text(e) }, if crate::fulltext::mode(n) == Some(crate::fulltext::Mode::Boolean) { " IN BOOLEAN MODE" } else { "" }),
         // (Its second argument is the parser's.)
         Expr::Func(n, args) => format!("{}({})", n.to_uppercase(), args.iter().take(if n == "rand" { 1 } else { usize::MAX }).map(expr_text).collect::<Vec<_>>().join(",")),
         Expr::Json { e, path, unquote } => format!("{}{}'{}'", expr_text(e), if *unquote { "->>" } else { "->" }, path),
@@ -1795,6 +1811,8 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
     let moment = |e: &Expr| moment(e, sources);
     let part = |e: &Expr| match e {
         Expr::Lit(Lit::Str(_)) => Some(FLOAT),
+        // The score of a full-text search.
+        e if crate::fulltext::is_match(e) => Some(FLOAT),
         e if crate::binfn::is_hex(e) => Some(INT),
         e if is_json(e, sources) => Some(FLOAT),
         Expr::Col(q, n) if !n.starts_with('@') => match locate(sources, q.as_deref(), n).map(|(s, c)| &sources[s].def.columns[c].kind) {
@@ -2076,7 +2094,7 @@ fn by_number(e: &Expr, sources: &Sources) -> Expr {
 
 /// A value assigned to a column of this kind: an ENUM goes into a number as
 /// its number, and X'41' as 65.
-fn into_kind(e: &Expr, kind: &Kind, sources: &Sources) -> Expr {
+pub(crate) fn into_kind(e: &Expr, kind: &Kind, sources: &Sources) -> Expr {
     if hex_number(e, kind) {
         return Expr::Binary("+".into(), Box::new(e.clone()), Box::new(Expr::Lit(Lit::Num("0".into()))));
     }
@@ -4645,7 +4663,7 @@ fn conditions_with<'e, 'v>(si: usize, conds: impl Iterator<Item = &'e Expr>, sou
             }
             // Only an ordering constraint. A deleted_at IS NULL slot
             // between org and created_at is constant for every hit.
-            Expr::Is { e, what: Lit::Null, not: false } if si == 0 && ctx.more.search.is_some() => {
+            Expr::Is { e, what: Lit::Null, not: false } if si == 0 && ctx.more.searches.is_some() => {
                 if let Some(col) = colof(e).filter(|&c| sources[si].def.columns[c].nullable) {
                     by_col.entry(col).or_default().push(Cond::Eq(vec![Value::Null]));
                 }
@@ -4980,7 +4998,7 @@ fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &
 }
 
 fn plan_for_cost(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
-    if let Some(p) = settled::by_id(src, si, conds, sources).filter(|_| ctx.more.search.is_none()) {
+    if let Some(p) = settled::by_id(src, si, conds, sources).filter(|_| ctx.more.searches.is_none()) {
         if crate::template::checking() {
             settled::same_plan(&p, chosen(src, &conditions(si, conds, sources, bound, ctx), rd), conds);
         }
@@ -4988,8 +5006,8 @@ fn plan_for_cost(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bou
     }
     let by_col = conditions(si, conds, sources, bound, ctx);
     let usual = chosen(src, &by_col, rd);
-    if si == 0 && ctx.more.search.is_some() {
-        search::choose(src, conds, sources, rd, ctx, usual)
+    if ctx.more.searches.is_some() {
+        search::choose(src, si, conds, sources, rd, ctx, usual)
     } else {
         usual
     }
@@ -5304,7 +5322,7 @@ fn pk_of_entry(t: &TableDef, ix: &IdxDef, k: &[u8], v: &[u8]) -> Option<Vec<u8>>
         return Some(v.to_vec());
     }
     let mut at = 6;
-    for p in &ix.parts {
+    for p in ix.stored() {
         at += key_part_len(&k[at..], &t.columns[p.col].kind, p.desc)?;
     }
     Some(k[at..].to_vec())
@@ -5373,7 +5391,7 @@ impl Test {
             e => fixed(e, &sources[si].def.columns[c].kind, sources, ctx),
         };
         let (col, op) = match c {
-            Expr::Func(n, a) if n == crate::fulltext::MATCH => (col(a.first()?)?, TestOp::Match(ctx.more.search.clone()?)),
+            Expr::Func(n, a) if crate::fulltext::mode(n).is_some() && a.len() == 2 => (col(&a[1])?, TestOp::Match(crate::fulltext::ready(n, ctx)?.clone())),
             Expr::Binary(op, a, b) => {
                 let mut pass = match op.as_str() {
                     "=" => [false, true, false],
@@ -5468,7 +5486,7 @@ impl Test {
         };
         Ok(match &self.op {
             TestOp::Match(q) => match cell {
-                Raw::Text(t) => q.matches(std::str::from_utf8(t).map_err(|_| "corrupt row")?),
+                Raw::Text(t) => q.matches(&[Some(std::str::from_utf8(t).map_err(|_| "corrupt row")?)]),
                 _ => return Err("corrupt full-text column".into()),
             },
             TestOp::Null(want) => !want,
@@ -5735,7 +5753,7 @@ impl<'a> Late<'a> {
         let comparison = comparison?;
         let mut operands = Vec::new();
         let mut side = |e: &'a Expr| match e {
-            Expr::Subquery(q) if select_exprs(q).into_iter().all(join::pure) => { operands.push(e); true }
+            Expr::Subquery(q) if select_exprs(q).into_iter().all(join::pure) || crate::functions::once(q) => { operands.push(e); true }
             Expr::Lit(_) => true,
             _ => false,
         };
@@ -6740,7 +6758,16 @@ fn lookup(sources: &Sources, row: &Row, q: Option<&str>, n: &str) -> Option<Valu
     if n.starts_with('@') {
         return Some(Value::Null); // user variables are not kept yet
     }
-    value_in(sources, row, q, n)
+    let v = value_in(sources, row, q, n);
+    #[cfg(test)]
+    COPIED.set(COPIED.get() + v.as_ref().map_or(0, value_bytes));
+    v
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes of the values that expressions asked for.
+    pub(crate) static COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // ---------- SELECT ----------
@@ -6765,6 +6792,11 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
     move |sel, near, exists, ctx| {
         if let Some((cols, rows)) = explain::evaluates() {
             return Ok(Rc::new(Answer::new(cols, rows)));
+        }
+        // (Not a subquery, but the call of a stored function.)
+        if let Some(name) = crate::functions::marker(sel) {
+            let args = (0..).map_while(|i: usize| near(None, &i.to_string())).collect();
+            return crate::functions::run(name, args, cat, rd, s, ctx).map(|v| Rc::new(Answer::new(1, vec![vec![v]])));
         }
         let place: (*const Select, bool) = (sel, exists);
         if let Some((_, hit)) = known.borrow().get(&place).filter(|k| k.0 == *sel) {
@@ -6838,7 +6870,8 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
         let expanded;
         let sel = if crate::views::named(sel, cat, s) {
             ctx.more.through_views(s);
-            expanded = crate::views::expand(sel, cat, s)?;
+            let e = crate::views::expand(sel, cat, s)?;
+            expanded = crate::functions::select(&e, cat, s)?.unwrap_or(e);
             &expanded
         } else {
             sel
@@ -6956,7 +6989,7 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
         // (What differs from call to call is asked for each row, as MySQL.
         // A derived table is made once.)
         let text = format!("{:?}", bound);
-        let varying = ["rand", "uuid", "uuid_short", "random_bytes", "sleep"].iter().any(|f| text.contains(&format!("Func(\"{}\"", f)));
+        let varying = ["rand", "uuid", "uuid_short", "random_bytes", "sleep"].iter().any(|f| text.contains(&format!("Func(\"{}\"", f))) || crate::functions::varied(&text);
         let once = !correlated && !varying;
         let key = once.then(|| format!("{}{:?}", exists, asked));
         if let Some(hit) = key.as_ref().and_then(|k| cache.borrow().get(k).cloned()) {
@@ -7053,6 +7086,40 @@ impl Alone {
 impl Drop for Alone {
     fn drop(&mut self) {
         OUTER_ROWS.with(|o| *o.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
+/// While it lives, nothing of the statement that runs on this thread is seen by
+/// what is run in its midst (the body of a stored function), and is there
+/// again after that.
+pub(crate) struct Aside {
+    _alone: Alone,
+    ctes: (usize, HashMap<u64, Rc<HeldCte>>),
+    around: HashMap<u64, OuterRows>,
+    flags: HashMap<String, Vec<(String, u16)>>,
+    compared: Option<String>,
+    _strict: crate::exec::StrictWrite,
+}
+
+impl Aside {
+    pub(crate) fn new() -> Aside {
+        Aside {
+            ctes: CTES.take(),
+            _alone: Alone(OUTER_ROWS.take()),
+            around: AROUND.take(),
+            flags: DERIVED_FLAGS.take(),
+            compared: COMPARED.take(),
+            _strict: crate::exec::StrictWrite::set(false),
+        }
+    }
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        CTES.set(std::mem::take(&mut self.ctes));
+        AROUND.set(std::mem::take(&mut self.around));
+        DERIVED_FLAGS.set(std::mem::take(&mut self.flags));
+        COMPARED.set(self.compared.take());
     }
 }
 
@@ -7207,7 +7274,7 @@ fn bind_recursive(q: &Select, own: &str, names: Option<&[String]>, cat: &Catalog
             .collect::<Option<_>>()
             .ok_or_else(|| "a recursive WITH query reading the outer row needs its columns named (not *) yet".to_string())?,
     };
-    let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new() };
+    let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new(), numbered: false, ids: Vec::new(), values: Vec::new() };
     let defs = cols.iter().map(|n| ColDef { stamp: false, shown: crate::recast::Shown::default(), name: n.clone(), kind: Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::default(), members: None, cs: crate::value::Charset::Full, fixed: false }, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
     ov.hold(own, defs, std::iter::empty::<Vec<Value>>());
     for (op, m) in &members[k..] {
@@ -7275,7 +7342,8 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
         Some(f) => resolve_sources(f, &sel.joins, cat, s)?,
         None => Sources::default(),
     };
-    let aliases: Vec<String> = sel.items.iter().filter_map(|i| if let SelItem::Expr(_, Some(a)) = i { Some(a.to_ascii_lowercase()) } else { None }).collect();
+    // (A JSON_TABLE's document names none of its columns.)
+    let aliases: Vec<String> = sel.items.iter().filter(|_| sel.table.is_none()).filter_map(|i| if let SelItem::Expr(_, Some(a)) = i { Some(a.to_ascii_lowercase()) } else { None }).collect();
     let mut correlated = false;
     let mut fix = |e: &Expr| -> Expr {
         let several = whole::any(e);
@@ -7443,7 +7511,7 @@ pub fn uses_subquery(sel: &Select) -> bool {
 fn computed_column(e: &Expr, sources: &Sources, ctx: &Ctx, title: String) -> Column {
     Column {
         nullable: maybe_null(e, sources),
-        kind: whole::moment(e, sources).or_else(|| made_kind(e, sources)),
+        kind: crate::functions::gives(e).or_else(|| whole::moment(e, sources)).or_else(|| made_kind(e, sources)),
         mode: crate::eval::expr_mode(e, ctx),
         sort: if matches!(e, Expr::Lit(Lit::Null)) { Sort::Null } else if date_kind(e, sources).is_none() && is_text(e, sources) { Sort::Text } else { shown_digits(e, sources).map_or(Sort::Unknown, Sort::Digits) },
         whole: matches!(num_kind(e, sources), Some(Kind::Int { .. })).then(|| unsigned_bits(e, sources).is_some()),
@@ -7512,6 +7580,9 @@ fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx, outer: &Sourc
     let [SelItem::Expr(item, _)] = sub.items.as_slice() else { return None };
     if !sub.union.is_empty() {
         return None;
+    }
+    if sub.table.is_some() {
+        return Some(Column { kind: Some(lateral::json_kind(sub)?), ..Column::computed(String::new()) });
     }
     let held = held_tables(sub, cat, s, ctx, outer)?;
     let (cat, sub) = held.as_ref().map_or((cat, sub), |h| (&h.0, &h.1));
@@ -7755,7 +7826,18 @@ fn select_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Se
 }
 
 fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, sink: Option<&mut dyn stream::Sink>) -> Result<ResultSet, String> {
+    if let Some(t) = &sel.table {
+        return lateral::alone(sel, t, cat, rd, ctx, s);
+    }
     let runner = subquery_runner(cat, rd, s);
+    let called;
+    let sel = match crate::functions::select(sel, cat, s)? {
+        Some(q) => {
+            called = q;
+            &called
+        }
+        None => sel,
+    };
     let marked;
     let sel = if uses_subquery(sel) {
         marked = mark_select(sel, cat, s);
@@ -7766,7 +7848,8 @@ fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     let expanded;
     let sel = if crate::views::named(sel, cat, s) {
         ctx.more.through_views(s);
-        expanded = crate::views::expand(sel, cat, s)?;
+        let e = crate::views::expand(sel, cat, s)?;
+        expanded = crate::functions::select(&e, cat, s)?.unwrap_or(e);
         &expanded
     } else {
         sel
@@ -8122,6 +8205,18 @@ struct Derived<'a> {
     base: &'a dyn Reader,
     /// The results' bytes stay charged to the node's pool while held.
     _charges: Vec<Arc<Charge>>,
+    /// Its rows get a number each: something LATERAL may ask for it.
+    numbered: bool,
+    /// The tables held here.
+    ids: Vec<u32>,
+    /// What `lateral::VALUE` looks up for them, let go with them.
+    values: Vec<(crate::funcs::Extra, u64)>,
+}
+
+impl Drop for Derived<'_> {
+    fn drop(&mut self) {
+        self.values.iter().for_each(|(at, id)| at.drop_values(*id));
+    }
 }
 
 /// The columns that `Derived::mark_explicit` named. (Of a held table: another
@@ -8135,9 +8230,16 @@ impl Derived<'_> {
     fn hold<R: std::borrow::Borrow<Vec<Value>>>(&mut self, name: &str, columns: Vec<ColDef>, rows: impl Iterator<Item = R>) {
         let id = DERIVED_BASE + DERIVED_NEXT.fetch_add(1, Ordering::Relaxed) % (DERIVED_END - DERIVED_BASE);
         let name = format!("{}.{}", DERIVED_DB, name);
+        let mut columns = columns;
+        if self.numbered {
+            columns.push(ColDef { stamp: false, shown: crate::recast::Shown::default(), name: crate::catalog::NUMBER.into(), kind: Kind::Int { bits: 64, unsigned: false }, nullable: false, default: None, generated: None, on_update_now: false, auto_increment: false });
+        }
         let def = TableDef { id, name: name.clone(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None, temporary: false, trusted: false };
         for (ri, r) in rows.enumerate() {
             let mut r = std::borrow::Cow::Borrowed(r.borrow());
+            if self.numbered {
+                r.to_mut().push(Value::Int(ri as i64));
+            }
             for (c, col) in def.columns.iter().enumerate() {
                 if matches!(col.kind, Kind::Text { .. }) && !matches!(r[c], Value::Text(_) | Value::Null) {
                     as_text(&mut r.to_mut()[c]);
@@ -8147,7 +8249,14 @@ impl Derived<'_> {
             k.extend_from_slice(&(ri as u64).to_be_bytes());
             self.rows.insert(k, row_encode(&r));
         }
+        self.ids.push(id);
         Arc::make_mut(&mut self.cat.tables).insert(name, Arc::new(def));
+    }
+
+    /// Is a key of a table held here? (Else of one that a query around this
+    /// one holds: a recursive WITH's own, beside a derived table.)
+    fn holds(&self, k: &[u8]) -> bool {
+        derived_key(k) && self.ids.iter().any(|id| k[..4] == id.to_be_bytes())
     }
 }
 
@@ -8190,21 +8299,21 @@ impl Reader for Derived<'_> {
         if derived_key(&table.to_be_bytes()) { None } else { self.base.narrow(table, need) }
     }
     fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
-        if derived_key(k) {
+        if self.holds(k) {
             self.rows.get(k).cloned()
         } else {
             self.base.get(k)
         }
     }
     fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        if derived_key(s) {
+        if self.holds(s) {
             self.rows.range(s.to_vec()..e.to_vec()).take(limit).map(|(k, v)| (k.clone(), v.clone())).collect()
         } else {
             self.base.scan(s, e, limit)
         }
     }
     fn scan_page(&self, s: &[u8], e: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
-        if derived_key(s) {
+        if self.holds(s) {
             let page = if back { self.scan_rev(s, e, limit) } else { self.scan(s, e, limit) };
             let more = page.len() == limit;
             (page, more)
@@ -8213,14 +8322,14 @@ impl Reader for Derived<'_> {
         }
     }
     fn scan_rev(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        if derived_key(s) {
+        if self.holds(s) {
             self.rows.range(s.to_vec()..e.to_vec()).rev().take(limit).map(|(k, v)| (k.clone(), v.clone())).collect()
         } else {
             self.base.scan_rev(s, e, limit)
         }
     }
     fn visit(&self, s: &[u8], e: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
-        if derived_key(s) {
+        if self.holds(s) {
             let _ = self.rows.range(s.to_vec()..e.to_vec()).all(|(k, v)| f(k, v));
         } else {
             self.base.visit(s, e, f)
@@ -8235,6 +8344,9 @@ impl Reader for Derived<'_> {
     fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
         if derived_key(s) { None } else { self.base.about(s, e) }
     }
+    fn tally(&self, s: &[u8], e: &[u8]) -> usize {
+        if derived_key(s) { self.count(s, e) } else { self.base.tally(s, e) }
+    }
     fn rough(&self, s: &[u8], e: &[u8]) -> Option<u64> {
         if derived_key(s) { None } else { self.base.rough(s, e) }
     }
@@ -8242,7 +8354,7 @@ impl Reader for Derived<'_> {
         if derived_key(s) { None } else { self.base.inside(s, e) }
     }
     fn visit_where(&self, s: &[u8], e: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
-        if derived_key(s) {
+        if self.holds(s) {
             self.visit(s, e, &mut |k, v| !keep(v) || f(k, v))
         } else {
             self.base.visit_where(s, e, keep, f)
@@ -8288,15 +8400,17 @@ impl Drop for CteScope {
 /// as tables, with the reader that holds their rows. A derived table sees
 /// no columns of its neighbours, but with LATERAL (lateral.rs).
 fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Select, Derived<'a>), String> {
-    let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new() };
+    let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new(), numbered: sel.joins.iter().any(|j| j.table.lateral), ids: Vec::new(), values: Vec::new() };
     let mut out = sel.clone();
     for at in 0..out.from.iter().count() + out.joins.len() {
         let mut runs = None;
         if let Some(t) = at.checked_sub(1).map(|i| &out.joins[i].table).filter(|t| t.lateral) {
             if let Some(sub) = &t.sub {
-                runs = lateral::run(&out, at, sub, &ov, ctx, s)?;
+                let told = |e| if sub.table.is_some() { lateral::argument(e, &out, at) } else { e };
+                runs = lateral::run(&out, at, sub, &mut ov, ctx, s).map_err(told)?;
             }
         }
+        let whole = (runs.is_none() && out.from.iter().chain(out.joins.iter().map(|j| &j.table)).nth(at).is_some_and(|t| t.sub.as_ref().is_some_and(|q| q.table.is_some()))).then(|| out.clone());
         let t = if at == 0 { out.from.as_mut().expect("counted") } else { &mut out.joins[at - 1].table };
         let Some(sub) = t.sub.take() else { continue };
         if let Some(held) = t.shared.and_then(|id| CTES.with(|c| c.borrow().1.get(&crate::parser::cte_id(id)).cloned())) {
@@ -8309,9 +8423,9 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
             continue;
         }
         let saved = ctx.modes.clone();
-        let block = explain::derived(t);
+        let block = if sub.table.is_some() { None } else { explain::derived(t) };
         let names = t.cols.take();
-        let (keys, on) = runs.as_mut().map(|r| (std::mem::take(&mut r.keys), r.on.clone())).unzip();
+        let (keys, on) = runs.as_mut().map(|r| ((std::mem::take(&mut r.keys), std::mem::take(&mut r.kinds)), r.on.clone())).unzip();
         let alone = t.shared.filter(|id| id & crate::parser::CTE_CLOSED != 0).map(Alone::new);
         let rs = match (runs, recursive_self(&sub)) {
             (Some(r), _) => Ok(r.rs),
@@ -8320,7 +8434,7 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         };
         ctx.modes = saved;
         drop(alone);
-        let mut rs = rs?;
+        let mut rs = rs.map_err(|e| whole.map_or(e.clone(), |w| lateral::argument(e, &w, at)))?;
         if ctx.more.shape {
             rs.rows.truncate(1);
         }
@@ -8345,10 +8459,15 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         let flags = rs.columns.iter().zip(rs.flags.iter().chain(std::iter::repeat(&0))).map(|(c, f)| (c.name.to_ascii_lowercase(), if worked { f & (1 | 4096) } else { *f })).collect();
         DERIVED_FLAGS.with(|d| d.borrow_mut().insert(t.name.clone(), flags));
         let mut columns = held_columns(&rs.columns, &rs.rows);
-        if let Some(keys) = keys {
-            let kind = guess_kind(keys.iter(), Some(TextMode::Exact { pad: false }));
-            columns.push(ColDef { stamp: false, shown: crate::recast::Shown::default(), name: lateral::KEY.into(), kind, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
-            rs.rows.iter_mut().zip(keys).for_each(|(r, k)| r.push(k));
+        if let Some(t) = &sub.table {
+            columns.iter_mut().zip(t.defs()).for_each(|(c, d)| c.shown = d.shown.clone());
+        }
+        if let Some((keys, kinds)) = keys {
+            for (i, kind) in kinds.into_iter().enumerate() {
+                let kind = kind.unwrap_or_else(|| guess_kind(keys.iter().map(|k| &k[i]), Some(TextMode::Exact { pad: false })));
+                columns.push(ColDef { stamp: false, shown: crate::recast::Shown::default(), name: lateral::key_name(i), kind, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
+            }
+            rs.rows.iter_mut().zip(keys).for_each(|(r, k)| r.extend(k));
         }
         if let Some(id) = t.shared {
             // Named again later in the statement: kept (and charged) for it.
@@ -8363,6 +8482,9 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         ov.hold(&t.name, columns, rs.rows.into_iter());
         ov.mark_explicit(&t.name, &sub, &names);
         explain::holds(&ov.cat, &t.name, block);
+        if sub.table.is_some() {
+            explain::function(&ov.cat, &t.name);
+        }
         t.db = Some(DERIVED_DB.to_string());
         if let (Some(on), Some(j)) = (on, at.checked_sub(1).map(|i| &mut out.joins[i])) {
             j.on = Some(match j.on.take() {
@@ -8511,7 +8633,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
         if round > s.rare.depth.unwrap_or(1000) {
             return Err(format!("Recursive query aborted after {} iterations. Try increasing @@cte_max_recursion_depth to a larger value.", round));
         }
-        let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new() };
+        let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new(), numbered: members[k..].iter().any(|(_, m)| m.joins.iter().any(|j| j.table.lateral)), ids: Vec::new(), values: Vec::new() };
         ov.hold(own, defs.clone(), rows[last..].iter());
         last = rows.len();
         for (_, m) in &members[k..] {
@@ -8868,6 +8990,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         if let SelItem::Expr(e, _) = item { set(e); }
     }
     plan.filter.iter_mut().chain(&mut plan.having).for_each(set);
+    if let Some(score) = search::by_score(&plan) { plan.order_by.push((score, true)); }
     let mut sources = sources_of(&plan, cat, s)?;
     if plan.from.is_some() {
         ctx.modes = modes_for(&sources);
@@ -8989,7 +9112,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
     let test = |e: &Expr| typed(&moments::value(e, &sources, cat, s), &sources, true);
     let order = std::mem::take(&mut plan.order_by);
     let original = (&exprs, &order);
-    let exprs: Vec<Expr> = exprs.iter().map(dated).collect::<Result<_, _>>()?;
+    let mut exprs: Vec<Expr> = exprs.iter().map(dated).collect::<Result<_, _>>()?;
     plan.filter = plan.filter.as_ref().map(|e| typed(&moments::condition_ref(e, &sources, cat, s), &sources, true)).transpose()?;
     plan.having = plan.having.as_ref().map(test).transpose()?;
     plan.group_by = plan.group_by.iter().map(dated).collect::<Result<_, _>>()?;
@@ -9056,6 +9179,8 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             }
         }
     }
+    let matching = !plain && search::bind(&mut plan, &mut exprs, &mut sources, rd, ctx)?;
+    let sel = &plan;
     let expressions = select_exprs(sel);
     expressions.iter().copied().for_each(crate::tz::prepare);
     let calm_write = !expressions.into_iter().any(|e| join::may_fail(e, ctx));
@@ -9128,7 +9253,6 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
         other => std::borrow::Cow::Borrowed(other.as_slice()),
     };
     nullor::heed(&sources, &filter, ctx);
-    let matching = search::bind(&sources, &filter, ctx)?;
     // Stop early when nothing needs every row.
     let want = sel.limit.map(|l| l.saturating_add(sel.offset));
     let early = !grouped && sel.order_by.is_empty() && !sel.distinct;
@@ -10718,7 +10842,7 @@ fn with_derived<T>(table: &TableRef, joins: &[Join], cat: &Catalog, rd: &dyn Rea
     if all_tables(table, joins).all(|t| t.sub.is_none()) {
         return then(table, joins, cat, rd, ctx);
     }
-    let head = Select { distinct: false, items: Vec::new(), from: Some(table.clone()), joins: joins.to_vec(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false };
+    let head = Select { distinct: false, items: Vec::new(), from: Some(table.clone()), joins: joins.to_vec(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false, table: None };
     let (head, ov) = derive(&head, cat, rd, ctx, s)?;
     then(head.from.as_ref().unwrap(), &head.joins, &ov.cat, &ov, ctx)
 }
@@ -11197,6 +11321,8 @@ fn answers(show: &Show) -> Option<&'static str> {
         Show::Tables { .. } => "TABLES",
         Show::Triggers { .. } => "TRIGGERS",
         Show::Procedures { .. } => "PROCEDURE STATUS",
+        Show::Functions { .. } => "FUNCTION STATUS",
+        Show::Events { .. } => "EVENTS",
         Show::Columns { .. } => "COLUMNS",
         Show::Index(_) => "SHOW_STATISTICS",
         Show::Variables { global: true, .. } => "global_variables",
@@ -11303,9 +11429,13 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
             simple(&["Table", "Create Table"], vec![vec![text(tr.name.clone()), text(sql)]])
         }
         Show::Triggers { db, like } => simple(crate::triggers::COLUMNS, crate::triggers::show(db.as_deref().unwrap_or(&s.database), like, cat, s)),
-        Show::Procedures { like } => simple(crate::procs::COLUMNS, crate::procs::show(like, cat, s)),
-        Show::CreateProcedure(n) => simple(crate::procs::CREATE_COLUMNS, vec![crate::procs::show_create(n, cat, s)?]),
+        Show::Procedures { like } => simple(crate::procs::COLUMNS, crate::procs::show(like, false, cat, s)),
+        Show::Functions { like } => simple(crate::procs::COLUMNS, crate::procs::show(like, true, cat, s)),
+        Show::CreateProcedure(n) => simple(crate::procs::CREATE_COLUMNS, vec![crate::procs::show_create(n, false, cat, s)?]),
+        Show::CreateFunction(n) => simple(crate::procs::CREATE_FUNCTION_COLUMNS, vec![crate::procs::show_create(n, true, cat, s)?]),
         Show::ProcedureCode(n) => simple(crate::procs::CODE_COLUMNS, vec![crate::procs::show_code(n, cat, s)?]),
+        Show::CreateEvent(n) => simple(crate::events::CREATE_COLUMNS, vec![crate::events::show_create(n, cat, s)?]),
+        Show::Events { db, like } => simple(crate::names::nothing_of("EVENTS").unwrap_or_default(), crate::events::show(db, like, cat, s)?),
         Show::CreateTrigger(n) => simple(crate::triggers::CREATE_COLUMNS, vec![crate::triggers::show_create(n, cat, s)?]),
         Show::Index(tr) => {
             let t = table_of(tr)?;
@@ -11358,7 +11488,7 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
         Show::Variables { like, global } => {
             const NAMES: &[&str] = &[
                 "autocommit", "explain_format", "group_concat_max_len", "max_error_count", "max_execution_time", "sql_notes", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server", "innodb_lock_wait_timeout", "lock_wait_timeout",
-                "interactive_timeout", "license", "local_infile", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
+                "event_scheduler", "interactive_timeout", "license", "local_infile", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "secure_file_priv", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
             ];
             let mut names: Vec<&str> = NAMES.iter().chain(&crate::session::TLS_VARIABLES).copied().collect();
             names.sort_unstable();
@@ -11441,6 +11571,7 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
                 ["Create user", "Server Admin", "Manage accounts and roles"],
                 ["Delete", "Tables", "Delete rows"],
                 ["Drop", "Databases,Tables", "Drop tables, views and databases"],
+                ["File", "File access on server", "Read a file with LOAD DATA INFILE"],
                 ["Grant option", "Databases,Tables", "Grant privileges held by this account"],
                 ["Index", "Tables", "Create and drop indexes"],
                 ["Insert", "Tables", "Insert rows"],
@@ -15010,7 +15141,8 @@ mod tests {
             assert!(q(&db, "SHOW CREATE VIEW v")[0][1].contains("DEFINER=`root`@`%`"), "{}", sql);
         }
         // (No view: a routine whose text has the word.)
-        assert!(run(&mut db, "CREATE DEFINER=CURRENT_USER() FUNCTION f() RETURNS INT RETURN (SELECT 1 AS view)").is_err());
+        run(&mut db, "CREATE DEFINER=CURRENT_USER() FUNCTION f() RETURNS INT RETURN (SELECT 1 AS view)").unwrap();
+        assert!(q(&db, "SHOW CREATE FUNCTION f")[0][2].starts_with("CREATE DEFINER=`root`@`%` FUNCTION"));
         run(&mut db, "CREATE DEFINER=CURRENT_USER() PROCEDURE p() SELECT 1 AS view").unwrap();
         assert!(q(&db, "SHOW CREATE PROCEDURE p")[0][2].starts_with("CREATE DEFINER=`root`@`%` PROCEDURE"));
     }
@@ -15401,3 +15533,7 @@ mod tests {
 #[cfg(test)]
 #[path = "reuse_tests.rs"]
 mod reuse_tests;
+
+#[cfg(test)]
+#[path = "jsontable_tests.rs"]
+mod jsontable_tests;

@@ -293,7 +293,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
         }
         let unchanging = UNCHANGING.iter().find(|(n, _)| *n == name);
         let rare = RARE.iter().find(|(n, ..)| *n == name && (name != "wait_timeout" || scope != Scope::Global));
-        if unchanging.is_none() && rare.is_none() && !matches!(name.as_str(), "local_infile" | "collation_connection" | "character_set_connection" | "lc_time_names" | "explain_format" | "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
+        if unchanging.is_none() && rare.is_none() && !matches!(name.as_str(), "local_infile" | "event_scheduler" | "secure_file_priv" | "collation_connection" | "character_set_connection" | "lc_time_names" | "explain_format" | "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
             continue;
         }
         if p.len() < 3 || !matches!(toks[p[1]].tok, Tok::Sym("=" | ":=")) {
@@ -304,6 +304,9 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             "next_isolation" => "transaction_isolation".to_string(),
             n => n.to_string(),
         };
+        if name == "secure_file_priv" {
+            return Err((1238, "HY000", "Variable 'secure_file_priv' is a read only variable".into()));
+        }
         let bad = |v: &str| (1231, "42000", format!("Variable '{}' can't be set to the value of '{}'", shown, v));
         // The value: a word, or an expression.
         let mut text = &sql[toks[p[2]].start..toks[p[p.len() - 1]].end];
@@ -350,6 +353,16 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                     return Err((1229, "HY000", "Variable 'local_infile' is a GLOBAL variable and should be set with SET GLOBAL".into()));
                 }
                 out.push(Change::LocalInfile(!default && on()?));
+                continue;
+            }
+            // (Who sets it OFF would count on it: docs/22-events.md.)
+            "event_scheduler" => {
+                if scope != Scope::Global {
+                    return Err((1229, "HY000", "Variable 'event_scheduler' is a GLOBAL variable and should be set with SET GLOBAL".into()));
+                }
+                if !default && !on()? {
+                    return Err((1235, "42000", "SET GLOBAL event_scheduler = OFF is not supported: events always run. To stop one: ALTER EVENT name DISABLE".into()));
+                }
                 continue;
             }
             _ if counts.is_some() => {
@@ -583,6 +596,7 @@ mod tests {
         assert_eq!(set("SET sql_select_limit = -1"), Ok(vec![Change::Adjusted("sql_select_limit", "-1".into()), Change::SelectLimit(0)]));
         assert_eq!(set("SET sql_select_limit = DEFAULT"), Ok(vec![Change::SelectLimit(u64::MAX)]));
         assert_eq!(set("SET GLOBAL sql_select_limit = 5"), Err(1235));
+        assert_eq!((set("SET GLOBAL event_scheduler = ON"), set("SET GLOBAL event_scheduler = 0"), set("SET event_scheduler = ON"), set("SET GLOBAL event_scheduler = 'x'")), (Ok(vec![]), Err(1235), Err(1229), Err(1231)));
         assert_eq!(Settings { select_limit: Some(5), safe_updates: true, ..Default::default() }.frame(), " sl:5 safe");
     }
 

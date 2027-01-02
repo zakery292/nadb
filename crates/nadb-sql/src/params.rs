@@ -329,7 +329,7 @@ fn argument_at(name: &str, i: usize, a: &[Expr]) -> At {
     match (name, i) {
         // A NULL string in a computed expression can be written as IF(0,'',NULL).
         // AGAINST accepts a literal and needs the bare comparison value.
-        (crate::fulltext::MATCH, 1) => At::Compare,
+        (m, 0) if crate::fulltext::mode(m).is_some() => At::Compare,
         ("hour" | "minute" | "second" | "microsecond" | "time" | "time_format", 0) => At::Clock,
         ("extract", _) if a.iter().any(|u| matches!(u, Expr::Lit(Lit::Str(u)) if ["hour", "minute", "second", "microsecond"].iter().any(|w| u.to_ascii_lowercase().starts_with(w)))) => At::Clock,
         ("addtime" | "subtime", 0) => At::Start,
@@ -366,7 +366,7 @@ fn argument(name: &str, i: usize, n: usize) -> Ty {
         "addtime" | "subtime" | "time_to_sec" => Time,
         "json_array_append" | "json_array_insert" | "json_insert" | "json_replace" | "json_set" if i.is_multiple_of(2) => Json,
         "json_contains" | "json_contains_path" | "json_extract" | "json_keys" | "json_length" | "json_remove" | "json_search" => first(Json, Text),
-        "json_depth" | "json_merge" | "json_merge_patch" | "json_merge_preserve" | "json_pretty" | "json_storage_free" | "json_storage_size" | "json_type" | "json_valid" => Json,
+        crate::ast::JSON_COLUMN | "json_depth" | "json_merge" | "json_merge_patch" | "json_merge_preserve" | "json_pretty" | "json_storage_free" | "json_storage_size" | "json_type" | "json_valid" => Json,
         "bit_count" | "bit_and" | "bit_or" | "bit_xor" => Bytes,
         crate::funcs::CHAR_USING if i > 0 && n > 1 => Int,
         _ => Text,
@@ -528,7 +528,7 @@ impl Infer<'_> {
                 }
                 continue;
             };
-            let before = if t.lateral { Some(resolve_sources(read.from.as_ref()?, &read.joins[..at.checked_sub(1)?], &self.cat, self.s).ok()?) } else { None };
+            let before = if t.lateral && at > 0 { Some(resolve_sources(read.from.as_ref()?, &read.joins[..at.checked_sub(1)?], &self.cat, self.s).ok()?) } else { None };
             let seen: Vec<&Sources> = before.iter().chain(around.iter().copied()).collect();
             let (sub, columns) = self.select(&sub, &seen, &[], t.cols.as_deref())?;
             t.sub = Some(Box::new(sub));
@@ -590,6 +590,7 @@ impl Infer<'_> {
                     *e = self.settle(e, want.get(k).copied().flatten(), if want.is_empty() { At::Value } else { At::Column }, &of);
                     let name = alias.clone().unwrap_or_else(|| if let Expr::Col(_, n) = &*e { n.clone() } else { expr_text(e) });
                     let kind = match &*e {
+                        _ if sel.table.is_some() => sel.table.as_ref().and_then(|t| t.kinds().into_iter().nth(k)),
                         Expr::Col(q, n) if !n.starts_with('@') => locate(&of, q.as_deref(), n).map(|(s, c)| of[s].def.columns[c].kind.clone()),
                         e => computed_column(e, &of, &self.ctx, String::new()).kind.or_else(|| crate::eval::cast_kind(type_name(self.ty(e, &of)))).or(Some(ANY_TEXT)),
                     };

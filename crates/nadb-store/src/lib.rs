@@ -740,7 +740,8 @@ impl View {
             l[from..].iter().take_while(|t| t.first_key.as_slice() < end).map(|t| t.about(start, end))
         });
         let mems = self.mems.iter().map(|m| m.about(start, end));
-        levels.chain(mems).chain(self.l0.iter().map(|t| t.about(start, end))).sum()
+        let l0 = self.l0.iter().filter(|t| t.first_key.as_slice() < end && t.last_key.as_slice() >= start);
+        levels.chain(mems).chain(l0.map(|t| t.about(start, end))).sum()
     }
 
     /// `about`, without the blocks that may be in the range in part only.
@@ -911,6 +912,11 @@ impl View {
         }
         for lv in self.levels.iter() {
             sources.push(From::Disk(table::Keys::new(lv, start)));
+        }
+        for s in &mut sources {
+            if let From::Disk(keys) = s {
+                keys.skip_to(start);
+            }
         }
         // Key ascending, version descending, newest source first on ties.
         let mut heap = BinaryHeap::new();
@@ -1495,6 +1501,16 @@ mod scan_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// No helper is at work. (Tests that run beside this one have some now and
+    /// then: one that is never given back stays.)
+    fn all_given_back() {
+        let from = std::time::Instant::now();
+        while HELPERS.load(AtOrd::Acquire) != 0 {
+            assert!(from.elapsed() < std::time::Duration::from_secs(60), "{} helpers are never given back", HELPERS.load(AtOrd::Acquire));
+            std::thread::yield_now();
+        }
+    }
+
     /// Read by several threads: the same rows in the same order as one,
     /// at old versions, with deletes and unflushed writes, and stopping.
     #[test]
@@ -1635,7 +1651,7 @@ mod scan_tests {
             assert!((alone..alone * 4).contains(&one) && (alone..alone * 4).contains(&other), "{alone} blocks alone, {one} and {other} on {threads} threads");
         }
         assert!(v.get(b"a").is_none());
-        assert_eq!(HELPERS.load(AtOrd::Acquire), 0);
+        all_given_back();
         // Reads that share the CPU: right rows, never more threads at work
         // than there are slots, whatever the readers do (stop, panic, read
         // again inside a read), and nobody is left waiting.
@@ -1675,7 +1691,7 @@ mod scan_tests {
         });
         // (The first rows of a read, before it counts as long, are outside.)
         assert!(peak.load(AtOrd::SeqCst) >= 1);
-        assert_eq!(HELPERS.load(AtOrd::Acquire), 0);
+        all_given_back();
         fs::remove_dir_all(&dir).unwrap();
     }
 }

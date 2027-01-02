@@ -203,11 +203,13 @@ use the MySQL client instead.
 - Rows loaded with foreign key checks off can lack a parent. The report
   counts these and violations of unenforced checks as remarks. Enforced
   checks can refuse a row.
-- The loader installs [triggers](14-triggers.md) after the rows and then
-  [procedures](20-procedures.md). It reads them back. Rows following a
+- The loader makes [stored functions](21-functions.md) where the dump has them,
+  so that a later view can call them. It installs [triggers](14-triggers.md)
+  after the rows and then [procedures](20-procedures.md). It reads them back. Rows following a
   trigger on their own table in the file are an error. A missing definer
-  can cause error 1449 when the definition runs. Stored functions and
-  events are reported as unsupported.
+  can cause error 1449 when the definition runs. Functions that
+  nadb refuses (those that write) are named. [Events](22-events.md) are named and not made: they
+  would change the rows that are compared.
 
 ## 8. Content checksum
 

@@ -85,7 +85,9 @@ reads and two that can try waiting reads. Since 0.1.6 a local
 MySQL connection can also try eligible reads on its own thread. It needs an
 available slot and an eligible view. The normal read proof still applies.
 
-A trial is limited to 1,024 rows, 4 MiB and 200 ms. Only statements safe
+A trial is limited to 1,024 rows, 4 MiB and 200 ms. Since 0.1.9 it is 8,192
+rows on the connection's own thread, for a statement whose like did not fit
+1,024. Only statements safe
 to try again qualify. A trial that runs out of budget gives up its partial
 answer. The server can then run the statement normally. Failed trials
 reduce the rate of new attempts. The shared read queue remembers slow query

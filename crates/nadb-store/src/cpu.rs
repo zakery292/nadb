@@ -24,19 +24,43 @@ struct Gate {
     /// waiter, so slots are free only when nobody waits.
     state: Mutex<(usize, VecDeque<(Thread, Arc<AtomicBool>)>)>,
     waiting: AtomicUsize,
+    /// Slots that are given back soon: a try has them (`within`).
+    short: AtomicUsize,
 }
 
 impl Gate {
     fn new(slots: usize) -> Gate {
-        Gate { state: Mutex::new((slots, VecDeque::new())), waiting: AtomicUsize::new(0) }
+        Gate { state: Mutex::new((slots, VecDeque::new())), waiting: AtomicUsize::new(0), short: AtomicUsize::new(0) }
     }
     fn take(&self) {
+        self.take_if(|_| true);
+    }
+    /// For a try: a slot that is free, or one that another try gives back
+    /// soon. Else false. (Behind a long read its time would go by in line,
+    /// and then the statement would stand there again.)
+    fn take_soon(&self) -> bool {
+        let got = self.take_if(|waiting| waiting < self.short.load(Relaxed));
+        if got {
+            self.short.fetch_add(1, Relaxed);
+        }
+        got
+    }
+    /// Would `take_soon` have one?
+    fn soon(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        s.0 > 0 || s.1.len() < self.short.load(Relaxed)
+    }
+    /// `wait`: may it wait behind so many?
+    fn take_if(&self, wait: impl FnOnce(usize) -> bool) -> bool {
         let mine = Arc::new(AtomicBool::new(false));
         {
             let mut s = self.state.lock().unwrap();
             if s.0 > 0 {
                 s.0 -= 1;
-                return;
+                return true;
+            }
+            if !wait(s.1.len()) {
+                return false;
             }
             s.1.push_back((std::thread::current(), mine.clone()));
             self.waiting.store(s.1.len(), Relaxed);
@@ -44,6 +68,7 @@ impl Gate {
         while !mine.load(Acquire) {
             std::thread::park();
         }
+        true
     }
     fn give(&self) {
         let mut s = self.state.lock().unwrap();
@@ -80,6 +105,11 @@ fn gate() -> &'static Gate {
     G.get_or_init(|| Gate::new(slots()))
 }
 
+/// Would a try that needs a slot have one soon?
+pub fn soon() -> bool {
+    gate().soon()
+}
+
 /// Work on a large text that a client sent, with no wait in it: so many
 /// threads at once. With one for each of 128 connections on four CPUs, a
 /// short statement's thread waited up to 100 ms among them for its turn.
@@ -108,6 +138,8 @@ enum State {
 
 thread_local! {
     static STATE: Cell<State> = const { Cell::new(State::Exempt) };
+    /// Its slot is one of a try.
+    static SHORT: Cell<bool> = const { Cell::new(false) };
     /// Rows read since it joined.
     static ROWS: Cell<usize> = const { Cell::new(0) };
     /// Set by another thread: nobody waits for this one's work any more.
@@ -266,6 +298,9 @@ pub(crate) fn run() {
 pub(crate) fn pause() {
     if STATE.get() == State::Running {
         STATE.set(State::Idle);
+        if SHORT.take() {
+            gate().short.fetch_sub(1, Relaxed);
+        }
         gate().give();
     }
 }
@@ -386,6 +421,17 @@ pub(crate) fn long() {
 }
 
 fn turn() {
+    // (A try keeps its slot: it ends before others would have their turn.)
+    if LEFT.get() != usize::MAX {
+        if STATE.get() == State::Idle {
+            if !gate().take_soon() {
+                too_long();
+            }
+            SHORT.set(true);
+            STATE.set(State::Running);
+        }
+        return;
+    }
     if STATE.get() == State::Running && gate().waiting.load(Relaxed) > 0 {
         pause();
     }
@@ -479,5 +525,40 @@ mod tests {
             g.give();
         });
         assert_eq!(*order.lock().unwrap(), [0, 1, 2, 3, 4]);
+    }
+
+    /// A try does not stand in line behind a long read, and does behind
+    /// another try.
+    #[test]
+    fn a_try_has_a_slot_soon_or_not_at_all() {
+        let g = Gate::new(1);
+        g.take();
+        assert!(!g.soon() && !g.take_soon(), "a long read has it");
+        g.give();
+        assert!(g.soon() && g.take_soon());
+        assert!(g.soon(), "behind a try");
+        std::thread::scope(|s| {
+            let next = s.spawn(|| g.take_soon());
+            while g.waiting.load(SeqCst) != 1 {
+                std::thread::yield_now();
+            }
+            assert!(!g.soon() && !g.take_soon(), "one waits already");
+            g.short.fetch_sub(1, Relaxed);
+            g.give();
+            assert!(next.join().unwrap());
+        });
+        assert_eq!(g.short.load(Relaxed), 1);
+    }
+
+    /// ... and with no slot for it, it is given up before it has read much.
+    #[test]
+    fn a_try_beside_long_reads_is_given_up_at_once() {
+        (0..slots()).for_each(|_| gate().take());
+        let ended = std::panic::catch_unwind(|| {
+            let _cpu = Share::join();
+            within(8 * LONG, usize::MAX - 1, || rows(LONG));
+        });
+        (0..slots()).for_each(|_| gate().give());
+        assert_eq!(*ended.unwrap_err().downcast::<&str>().unwrap(), TOO_LONG);
     }
 }

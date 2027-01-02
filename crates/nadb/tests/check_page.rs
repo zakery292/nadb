@@ -180,7 +180,7 @@ fn source_and_html() {
     std::fs::create_dir_all(dir.join("app/node_modules")).unwrap();
     std::fs::write(dir.join("t.sql"), "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(20));\nINSERT INTO t VALUES (1,'a');\n").unwrap();
     std::fs::write(dir.join("app/node_modules/x.js"), "q('SELECT nothing FROM here')").unwrap();
-    let source = "cur.execute('DROP TABLE t')\ncur.execute('DELETE FROM t')\ncur.execute('SELECT v FROM t WHERE id = %s', (i,))\ncur.execute('SELECT v FROM t WHERE MATCH(v) AGAINST (%s)', (i,))\ncur.execute(f'SELECT {c} FROM t')\nprint('select a file from the list')\ncur.execute('SELECT v FROM t WHERE id = 1')\n";
+    let source = "cur.execute('DROP TABLE t')\ncur.execute('DELETE FROM t')\ncur.execute('SELECT v FROM t WHERE id = %s', (i,))\ncur.execute('SELECT v FROM t WHERE MATCH(v) AGAINST (%s WITH QUERY EXPANSION)', (i,))\ncur.execute(f'SELECT {c} FROM t')\nprint('select a file from the list')\ncur.execute('SELECT v FROM t WHERE id = 1')\n";
     std::fs::write(dir.join("app/m.py"), source).unwrap();
     let (code, said) = nadb(&["t.sql", "--source", "app", "--report", "r.json", "--html", "r.html"]);
     assert_eq!(code, 1, "{}", said);

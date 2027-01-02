@@ -248,7 +248,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
             }
             if let Some((kind, name)) = left(&shape) {
                 stats.statements += 1;
-                if kind == "trigger" || kind == "procedure" {
+                if matches!(kind, "trigger" | "procedure" | "function") {
                     let read = match bad {
                         Some(e) => Err(e),
                         None => one(&text),
@@ -261,7 +261,11 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
                     if kind == "trigger" {
                         triggers.keep(line, name, text, read, &reading);
                     } else {
-                        procedures.keep(line, text, name, read, &reading);
+                        procedures.keep(kind, line, text, name, read, &reading);
+                        if kind == "function" && !verify_only {
+                            drain(&mut conn, db, &mut tally, &mut other_errors, sent, &mut window);
+                            procedures.functions_now(&mut conn, db);
+                        }
                     }
                     continue;
                 }
@@ -361,10 +365,13 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
             Stmt::CreateTable(c) if c.select.is_some() || c.like.is_some() || c.temporary => Stmt::Other("CREATE TABLE ... SELECT, LIKE or TEMPORARY".into()),
             Stmt::DropTable { temporary: true, .. } => Stmt::Other("DROP TEMPORARY TABLE".into()),
             Stmt::CreateTrigger(_) | Stmt::CreateProcedure(_) => Stmt::Other("CREATE".into()), // (kept above)
-            Stmt::DropProcedure { name, .. } => {
-                procedures.drop(&name, line);
+            Stmt::DropProcedure { name, function, .. } => {
+                procedures.drop(function, &name, line);
                 Stmt::Other("DROP".into())
             }
+            // (Named as not made: docs/22-events.md section 4.)
+            Stmt::Event(_) => Stmt::Other("CREATE".into()),
+            Stmt::DropEvent { .. } => Stmt::Other("DROP".into()),
             Stmt::DropTrigger { name, .. } => {
                 triggers.drop(&name, line);
                 Stmt::Other("DROP".into())
@@ -405,7 +412,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
                 }
                 continue;
             }
-            Stmt::CreateProcedure(_) | Stmt::DropProcedure { .. } | Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::CreateDatabase { .. } | Stmt::AlterDatabase { .. } | Stmt::DropDatabase { .. } | Stmt::Sweep | Stmt::AlterStep | Stmt::Rules(_) | Stmt::Load(_) | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::EndTemporary { .. } => unreachable!("mapped to Other above"),
+            Stmt::CreateProcedure(_) | Stmt::DropProcedure { .. } | Stmt::Event(_) | Stmt::DropEvent { .. } | Stmt::EventDue(_) | Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::CreateDatabase { .. } | Stmt::AlterDatabase { .. } | Stmt::DropDatabase { .. } | Stmt::Sweep | Stmt::AlterStep | Stmt::Rules(_) | Stmt::Load(_) | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::EndTemporary { .. } => unreachable!("mapped to Other above"),
             // (No rows of its own: created, or told as an error.)
             Stmt::CreateView(v) => {
                 // (mysqldump makes a stand-in first: the last one counts.)
@@ -536,7 +543,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
     stats.triggers = right;
     let (procedures_wrong, to_know, right) = procedures.finish(&mut conn, db, verify_only);
     stats.remarks.extend(to_know);
-    stats.procedures = right;
+    [stats.procedures, stats.functions] = right;
     stats.sent = sent;
     stats.load_s = secs;
     let views_wrong: Vec<String> = stats.views.values().filter_map(|v| view_differs(&mut conn, db, v)).collect();
@@ -575,7 +582,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
     }
     // First, and each by its name: they are what an application misses.
     for (kind, names) in left_out.iter().rev() {
-        let said = format!("{} {}{} of the dump not loaded, nadb has none: {}", names.len(), kind, if names.len() == 1 { "" } else { "s" }, names.join(", "));
+        let said = format!("{} {}{} of the dump not loaded{}: {}", names.len(), kind, if names.len() == 1 { "" } else { "s" }, if *kind == "event" { ", as they would change the rows that are compared (make them afterwards: docs/22-events.md)" } else { "" }, names.join(", "));
         stats.unsupported.push(said.clone());
         other_errors.insert(0, said);
     }
@@ -1343,6 +1350,9 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
     if stats.procedures > 0 {
         println!("  {:>5} procedures         → as in the dump", stats.procedures);
     }
+    if stats.functions > 0 {
+        println!("  {:>5} stored functions   → as in the dump", stats.functions);
+    }
     if stats.triggers > 0 {
         println!("  {:>5} triggers           → as in the dump, and run on every write from now on", stats.triggers);
     }
@@ -1441,6 +1451,7 @@ struct RunStats {
     views: BTreeMap<String, nadb_sql::ast::CreateView>,
     triggers: usize,
     procedures: usize,
+    functions: usize,
     t0: Option<Instant>,
     /// Every statement read from the dump (applied, skipped or not).
     statements: u64,

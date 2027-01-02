@@ -18,6 +18,9 @@ pub const JSON_DATE: &str = "json date";
 pub const JSON_TEXT: &str = "json text";
 pub const MEMBER_OF: &str = "member of";
 
+#[path = "jsontable.rs"]
+pub(crate) mod table;
+
 const MAX_DEPTH: usize = 100;
 const TOO_DEEP: &str = "The JSON document exceeds the maximum depth.";
 
