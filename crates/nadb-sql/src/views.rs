@@ -586,6 +586,7 @@ fn expand_at(sel: &Select, cat: &Catalog, s: &Session, depth: usize) -> Result<S
         }
         // (The one that is named is told, not one below it.)
         let q = expand_at(&v.query(cat, s)?, cat, s, depth + 1).map_err(|e| if e.starts_with("View '") { v.broken() } else { e })?;
+        let q = crate::functions::select(&q, cat, s).map_err(|_| v.broken())?.unwrap_or(q);
         let binding = t.alias.clone().unwrap_or_else(|| t.name.clone());
         Ok(Some(TableRef { db: None, name: binding.clone(), alias: Some(binding), sub: Some(Box::new(q)), cols: Some(v.def.columns.iter().map(|c| c.name.clone()).collect()), shared: None, lateral: false, hints: Vec::new() }))
     })?;

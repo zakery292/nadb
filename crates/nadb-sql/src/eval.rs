@@ -1052,6 +1052,13 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
     }
     Ok(match e {
         Expr::Subquery(sel) if rows::place(sel).is_some() => rows::value_at(rows::place(sel).expect("checked"))?,
+        Expr::Func(n, args) if n.starts_with('\u{1}') && crate::functions::called(e).is_some() => {
+            // (Its marker is run as a subquery that is handed the arguments.)
+            let given = args[1..].iter().map(|a| ev(a, ctx)).collect::<Result<Vec<Value>, String>>()?;
+            let Expr::Subquery(marker) = &args[0] else { unreachable!("looked at above") };
+            let got = run_sub(marker, &|_, n| given.get(n.parse::<usize>().ok()?).cloned(), false, ctx)?;
+            got.rows.first().and_then(|r| r.first().cloned()).unwrap_or(Value::Null)
+        }
         Expr::Func(n, args) if n == rows::ROWS => boolv(rows::tested(args, ctx, &|q, ctx| run_sub(q, row, false, ctx), &ev)?),
         Expr::Subquery(sel) => {
             let got = run_sub(sel, row, false, ctx)?;

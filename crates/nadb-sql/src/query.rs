@@ -1475,6 +1475,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "query_cache_size" | "query_cache_type" => i(0),
         "default_storage_engine" | "storage_engine" => t("nadb"),
         "max_connections" => u(1000),
+        "event_scheduler" => t("ON"),
         "explicit_defaults_for_timestamp" => i(1),
         "sql_auto_is_null" | "sql_safe_updates" => i(0),
         "group_concat_max_len" => Some(Value::UInt(crate::session::CONCAT_MAX)),
@@ -1514,6 +1515,10 @@ pub fn expr_text(e: &Expr) -> String {
         },
         Expr::Func(n, args) if args.len() == 3 && matches!(n.as_str(), "date_add" | "date_sub") => {
             format!("{}({}, INTERVAL {} {})", n.to_uppercase(), expr_text(&args[0]), expr_text(&args[1]), expr_text(&args[2]).to_uppercase())
+        }
+        Expr::Func(n, _) if n.starts_with('\u{1}') && crate::functions::called(e).is_some() => {
+            let (name, args) = crate::functions::called(e).expect("just asked");
+            format!("{}({})", name.rsplit('.').next().unwrap_or(name), args.iter().map(expr_text).collect::<Vec<_>>().join(","))
         }
         Expr::Func(n, args) if n == crate::eval::INTRODUCED => args.first().map_or(String::new(), expr_text),
         Expr::Func(n, args) if crate::fulltext::mode(n).is_some() => format!("MATCH({}) AGAINST({}{})", args[1..].iter().map(expr_text).collect::<Vec<_>>().join(","),
@@ -2088,7 +2093,7 @@ fn by_number(e: &Expr, sources: &Sources) -> Expr {
 
 /// A value assigned to a column of this kind: an ENUM goes into a number as
 /// its number, and X'41' as 65.
-fn into_kind(e: &Expr, kind: &Kind, sources: &Sources) -> Expr {
+pub(crate) fn into_kind(e: &Expr, kind: &Kind, sources: &Sources) -> Expr {
     if hex_number(e, kind) {
         return Expr::Binary("+".into(), Box::new(e.clone()), Box::new(Expr::Lit(Lit::Num("0".into()))));
     }
@@ -5747,7 +5752,7 @@ impl<'a> Late<'a> {
         let comparison = comparison?;
         let mut operands = Vec::new();
         let mut side = |e: &'a Expr| match e {
-            Expr::Subquery(q) if select_exprs(q).into_iter().all(join::pure) => { operands.push(e); true }
+            Expr::Subquery(q) if select_exprs(q).into_iter().all(join::pure) || crate::functions::once(q) => { operands.push(e); true }
             Expr::Lit(_) => true,
             _ => false,
         };
@@ -6787,6 +6792,11 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
         if let Some((cols, rows)) = explain::evaluates() {
             return Ok(Rc::new(Answer::new(cols, rows)));
         }
+        // (Not a subquery, but the call of a stored function.)
+        if let Some(name) = crate::functions::marker(sel) {
+            let args = (0..).map_while(|i: usize| near(None, &i.to_string())).collect();
+            return crate::functions::run(name, args, cat, rd, s, ctx).map(|v| Rc::new(Answer::new(1, vec![vec![v]])));
+        }
         let place: (*const Select, bool) = (sel, exists);
         if let Some((_, hit)) = known.borrow().get(&place).filter(|k| k.0 == *sel) {
             return Ok(hit.clone());
@@ -6859,7 +6869,8 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
         let expanded;
         let sel = if crate::views::named(sel, cat, s) {
             ctx.more.through_views(s);
-            expanded = crate::views::expand(sel, cat, s)?;
+            let e = crate::views::expand(sel, cat, s)?;
+            expanded = crate::functions::select(&e, cat, s)?.unwrap_or(e);
             &expanded
         } else {
             sel
@@ -6977,7 +6988,7 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
         // (What differs from call to call is asked for each row, as MySQL.
         // A derived table is made once.)
         let text = format!("{:?}", bound);
-        let varying = ["rand", "uuid", "uuid_short", "random_bytes", "sleep"].iter().any(|f| text.contains(&format!("Func(\"{}\"", f)));
+        let varying = ["rand", "uuid", "uuid_short", "random_bytes", "sleep"].iter().any(|f| text.contains(&format!("Func(\"{}\"", f))) || crate::functions::varied(&text);
         let once = !correlated && !varying;
         let key = once.then(|| format!("{}{:?}", exists, asked));
         if let Some(hit) = key.as_ref().and_then(|k| cache.borrow().get(k).cloned()) {
@@ -7074,6 +7085,40 @@ impl Alone {
 impl Drop for Alone {
     fn drop(&mut self) {
         OUTER_ROWS.with(|o| *o.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
+/// While it lives, nothing of the statement that runs on this thread is seen by
+/// what is run in its midst (the body of a stored function), and is there
+/// again after that.
+pub(crate) struct Aside {
+    _alone: Alone,
+    ctes: (usize, HashMap<u64, Rc<HeldCte>>),
+    around: HashMap<u64, OuterRows>,
+    flags: HashMap<String, Vec<(String, u16)>>,
+    compared: Option<String>,
+    _strict: crate::exec::StrictWrite,
+}
+
+impl Aside {
+    pub(crate) fn new() -> Aside {
+        Aside {
+            ctes: CTES.take(),
+            _alone: Alone(OUTER_ROWS.take()),
+            around: AROUND.take(),
+            flags: DERIVED_FLAGS.take(),
+            compared: COMPARED.take(),
+            _strict: crate::exec::StrictWrite::set(false),
+        }
+    }
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        CTES.set(std::mem::take(&mut self.ctes));
+        AROUND.set(std::mem::take(&mut self.around));
+        DERIVED_FLAGS.set(std::mem::take(&mut self.flags));
+        COMPARED.set(self.compared.take());
     }
 }
 
@@ -7465,7 +7510,7 @@ pub fn uses_subquery(sel: &Select) -> bool {
 fn computed_column(e: &Expr, sources: &Sources, ctx: &Ctx, title: String) -> Column {
     Column {
         nullable: maybe_null(e, sources),
-        kind: whole::moment(e, sources).or_else(|| made_kind(e, sources)),
+        kind: crate::functions::gives(e).or_else(|| whole::moment(e, sources)).or_else(|| made_kind(e, sources)),
         mode: crate::eval::expr_mode(e, ctx),
         sort: if matches!(e, Expr::Lit(Lit::Null)) { Sort::Null } else if date_kind(e, sources).is_none() && is_text(e, sources) { Sort::Text } else { shown_digits(e, sources).map_or(Sort::Unknown, Sort::Digits) },
         whole: matches!(num_kind(e, sources), Some(Kind::Int { .. })).then(|| unsigned_bits(e, sources).is_some()),
@@ -7784,6 +7829,14 @@ fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         return lateral::alone(sel, t, cat, rd, ctx, s);
     }
     let runner = subquery_runner(cat, rd, s);
+    let called;
+    let sel = match crate::functions::select(sel, cat, s)? {
+        Some(q) => {
+            called = q;
+            &called
+        }
+        None => sel,
+    };
     let marked;
     let sel = if uses_subquery(sel) {
         marked = mark_select(sel, cat, s);
@@ -7794,7 +7847,8 @@ fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     let expanded;
     let sel = if crate::views::named(sel, cat, s) {
         ctx.more.through_views(s);
-        expanded = crate::views::expand(sel, cat, s)?;
+        let e = crate::views::expand(sel, cat, s)?;
+        expanded = crate::functions::select(&e, cat, s)?.unwrap_or(e);
         &expanded
     } else {
         sel
@@ -11258,6 +11312,8 @@ fn answers(show: &Show) -> Option<&'static str> {
         Show::Tables { .. } => "TABLES",
         Show::Triggers { .. } => "TRIGGERS",
         Show::Procedures { .. } => "PROCEDURE STATUS",
+        Show::Functions { .. } => "FUNCTION STATUS",
+        Show::Events { .. } => "EVENTS",
         Show::Columns { .. } => "COLUMNS",
         Show::Index(_) => "SHOW_STATISTICS",
         Show::Variables { global: true, .. } => "global_variables",
@@ -11364,9 +11420,13 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
             simple(&["Table", "Create Table"], vec![vec![text(tr.name.clone()), text(sql)]])
         }
         Show::Triggers { db, like } => simple(crate::triggers::COLUMNS, crate::triggers::show(db.as_deref().unwrap_or(&s.database), like, cat, s)),
-        Show::Procedures { like } => simple(crate::procs::COLUMNS, crate::procs::show(like, cat, s)),
-        Show::CreateProcedure(n) => simple(crate::procs::CREATE_COLUMNS, vec![crate::procs::show_create(n, cat, s)?]),
+        Show::Procedures { like } => simple(crate::procs::COLUMNS, crate::procs::show(like, false, cat, s)),
+        Show::Functions { like } => simple(crate::procs::COLUMNS, crate::procs::show(like, true, cat, s)),
+        Show::CreateProcedure(n) => simple(crate::procs::CREATE_COLUMNS, vec![crate::procs::show_create(n, false, cat, s)?]),
+        Show::CreateFunction(n) => simple(crate::procs::CREATE_FUNCTION_COLUMNS, vec![crate::procs::show_create(n, true, cat, s)?]),
         Show::ProcedureCode(n) => simple(crate::procs::CODE_COLUMNS, vec![crate::procs::show_code(n, cat, s)?]),
+        Show::CreateEvent(n) => simple(crate::events::CREATE_COLUMNS, vec![crate::events::show_create(n, cat, s)?]),
+        Show::Events { db, like } => simple(crate::names::nothing_of("EVENTS").unwrap_or_default(), crate::events::show(db, like, cat, s)?),
         Show::CreateTrigger(n) => simple(crate::triggers::CREATE_COLUMNS, vec![crate::triggers::show_create(n, cat, s)?]),
         Show::Index(tr) => {
             let t = table_of(tr)?;
@@ -11419,7 +11479,7 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
         Show::Variables { like, global } => {
             const NAMES: &[&str] = &[
                 "autocommit", "explain_format", "group_concat_max_len", "max_error_count", "max_execution_time", "sql_notes", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server", "innodb_lock_wait_timeout", "lock_wait_timeout",
-                "interactive_timeout", "license", "local_infile", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "secure_file_priv", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
+                "event_scheduler", "interactive_timeout", "license", "local_infile", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "secure_file_priv", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
             ];
             let mut names: Vec<&str> = NAMES.iter().chain(&crate::session::TLS_VARIABLES).copied().collect();
             names.sort_unstable();
@@ -15072,7 +15132,8 @@ mod tests {
             assert!(q(&db, "SHOW CREATE VIEW v")[0][1].contains("DEFINER=`root`@`%`"), "{}", sql);
         }
         // (No view: a routine whose text has the word.)
-        assert!(run(&mut db, "CREATE DEFINER=CURRENT_USER() FUNCTION f() RETURNS INT RETURN (SELECT 1 AS view)").is_err());
+        run(&mut db, "CREATE DEFINER=CURRENT_USER() FUNCTION f() RETURNS INT RETURN (SELECT 1 AS view)").unwrap();
+        assert!(q(&db, "SHOW CREATE FUNCTION f")[0][2].starts_with("CREATE DEFINER=`root`@`%` FUNCTION"));
         run(&mut db, "CREATE DEFINER=CURRENT_USER() PROCEDURE p() SELECT 1 AS view").unwrap();
         assert!(q(&db, "SHOW CREATE PROCEDURE p")[0][2].starts_with("CREATE DEFINER=`root`@`%` PROCEDURE"));
     }

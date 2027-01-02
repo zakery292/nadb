@@ -78,7 +78,7 @@ impl Batch {
         let cat = prefix(0, 0);
         // (Nor the state of an ALTER's copy: only its last entry, which
         // writes the new definition, changes the catalog.)
-        self.changes.range(cat.clone()..prefix_end(&cat)).any(|(k, _)| !matches!(k.get(cat.len()), Some(b'A' | b'G' | b'L')))
+        self.changes.range(cat.clone()..prefix_end(&cat)).any(|(k, _)| !matches!(k.get(cat.len()), Some(b'A' | b'G' | b'L' | b'W')))
     }
 
     /// The tables and views that it makes, changes or drops (not one
@@ -631,6 +631,10 @@ pub(crate) fn execute_made(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reade
 fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let _digits = crate::rare::Digits::of(s);
     let _using = crate::fire::Using::of(stmt, cat, s);
+    let writing = crate::functions::Writing::of(stmt, cat, s);
+    crate::functions::in_definition(stmt)?;
+    let called = crate::functions::write(stmt, cat, s)?;
+    let stmt = called.as_ref().unwrap_or(stmt);
     let ignore = matches!(stmt, Stmt::CreateTable(ast::CreateTable { duplicate: ast::Duplicate::Ignore, .. }) | Stmt::Insert(ast::Insert { ignore: true, .. }) | Stmt::Update(ast::Update { ignore: true, .. }) | Stmt::Delete(ast::Delete { ignore: true, .. }));
     let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
     crate::query::COMPARED.with(|c| c.borrow_mut().take());
@@ -654,6 +658,7 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
         crate::alter::refuse_while_copying(&batch, rd)?;
     }
     policy::follow(stmt, cat, rd, ctx, s, &mut batch)?;
+    writing.done(out.matched, out.affected)?;
     out.said_id = ctx.more.last_id();
     out.warned.append(ctx.more.warned());
     Ok((batch, out))
@@ -764,7 +769,14 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::DropView { names, if_exists } => return crate::views::drop(names, *if_exists, cat, ctx, s),
         Stmt::CreateTrigger(t) => return crate::triggers::create(t, cat, ctx, s),
         Stmt::CreateProcedure(c) => return crate::procs::create(c, cat, ctx, s),
-        Stmt::DropProcedure { name, if_exists } => return crate::procs::drop(name, *if_exists, cat, ctx, s),
+        Stmt::DropProcedure { name, if_exists, function } => return crate::procs::drop(name, *if_exists, *function, cat, ctx, s),
+        Stmt::Event(e) => {
+            // (Within the session's zone NOW() is its own time.)
+            let utc = ctx.wall.clone().unwrap_or_else(|| ctx.now.clone());
+            return crate::zone::read(cat, rd, ctx, s, |_, ctx| crate::events::make(e, &utc, cat, ctx, s));
+        }
+        Stmt::DropEvent { name, if_exists } => return crate::events::drop(name, *if_exists, cat, ctx, s),
+        Stmt::EventDue(c) => return crate::events::claim(c, cat, rd),
         Stmt::DropTrigger { name, if_exists } => return crate::triggers::drop(name, *if_exists, cat, ctx, s),
         Stmt::CreateTable(ct) if ct.select.is_some() => return create_as(ct, cat, rd, ctx, s),
         Stmt::CreateTable(ct) if ct.like.is_some() => return create_like(ct, cat, rd, ctx, s),
@@ -3837,6 +3849,7 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         for (sql, n, place) in unknown {
             assert_eq!(run(&db, sql).err(), Some(format!("Unknown column '{}' in '{}'", n, place)), "{}", sql);
         }
+        run(&db, "CREATE FUNCTION same(x INT) RETURNS INT DETERMINISTIC RETURN x").unwrap();
         // By the body of a derived table, by what a join compares, and by a
         // name that another table has as well.
         run(&db, "CREATE TABLE mine (id INT PRIMARY KEY, secret INT)").unwrap();
@@ -3870,6 +3883,10 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
             "INSERT INTO v (id, kk) VALUES (9, DEFAULT(secret))",
             "INSERT INTO v (id, kk) VALUES (9, (SELECT secret))",
             "UPDATE turned SET secret = (SELECT secret)",
+            "UPDATE v JOIN JSON_TABLE(CONCAT('[', secret, ']'), '$[*]' COLUMNS (a INT PATH '$')) q SET kk = a",
+            "UPDATE v JOIN JSON_TABLE(CONCAT('[', b.secret, ']'), '$[*]' COLUMNS (a INT PATH '$')) q SET kk = a",
+            "UPDATE v SET kk = (SELECT a FROM JSON_TABLE(CONCAT('[', secret, ']'), '$[*]' COLUMNS (a INT PATH '$')) q)",
+            "UPDATE v SET kk = same(secret)",
             // (Two others of the name of the view's table.)
             "UPDATE v AS b JOIN two.b SET b.secret = 5",
             "UPDATE v AS b SET kk = b.secret",
@@ -3916,6 +3933,7 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
             "UPDATE v SET kk = kk - 1 WHERE id IN (WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 1) SELECT n FROM c)",
             "UPDATE v SET kk = kk + (SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = 'nosuch') WHERE id = 1",
             "INSERT INTO v (id, kk) VALUES (7, id)",
+            "UPDATE v JOIN JSON_TABLE('[0]', '$[*]' COLUMNS (secret INT PATH '$')) q SET kk = kk + q.secret + same(kk) * 0 WHERE id = 1",
             "DELETE FROM b WHERE id = 7", // (The view does not show it.)
         ] {
             run(&db, sql).unwrap_or_else(|e| panic!("{}: {}", sql, e));

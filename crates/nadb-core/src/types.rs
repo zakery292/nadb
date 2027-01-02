@@ -163,10 +163,12 @@ pub const FEATURE_DATABASES: u64 = 1 << 59;
 /// It reads what 0.1.8 brought into the catalog. One bit for all of it, as it
 /// came in one release (few bits are left): JSON_TABLE in views, triggers and
 /// procedures and the FILE privilege; FULLTEXT indexes of several columns, and
-/// MATCH with its score, modes and operators in procedures and triggers (doc 19).
+/// MATCH with its score, modes and operators in procedures and triggers (doc 19);
+/// stored functions (doc 21) and scheduled events (doc 22), which it also runs.
 pub const FEATURE_0_1_8: u64 = 1 << 60;
 pub const FEATURE_JSON_TABLE: u64 = FEATURE_0_1_8;
 pub const FEATURE_FULLTEXT_SCORES: u64 = FEATURE_0_1_8;
+pub const FEATURE_FUNCTIONS_EVENTS: u64 = FEATURE_0_1_8;
 /// Every bit this version sends. A new one gets a line here and a number of
 /// 48..62 that no version ever had: 0.1.4 sends 49 for triggers it does not
 /// run (docs/14).
@@ -374,6 +376,7 @@ fn stored_sql_functions_have_their_own_bit() {
     assert_eq!(heartbeat_only & FEATURE_SQL_FUNCTIONS, 0);
     assert_eq!(mark(0) & FEATURE_SQL_FUNCTIONS, 1u64 << 55);
     assert_eq!(mark(0) & FEATURE_DATABASES, 1u64 << 59);
+    assert_eq!(mark(0) & FEATURE_FUNCTIONS_EVENTS, 1u64 << 62);
 }
 
 #[test]

@@ -698,7 +698,7 @@ fn subqueries(all: &[&Expr], sources: &Sources, ctx: &mut Ctx) -> Result<(), Str
     let mut wide: Vec<(&Select, String)> = Vec::new();
     for e in all {
         walk(e, &mut |x| match x {
-            Expr::Subquery(q) if rows::place(q).is_some() => {}
+            Expr::Subquery(q) if rows::place(q).is_some() || crate::functions::marker(q).is_some() || crate::functions::once(q) => {}
             Expr::Subquery(_) | Expr::Exists(_) => list.push(x),
             Expr::Func(n, a) if n == rows::ROWS => {
                 if let [_, _, Expr::Lit(Lit::Num(n)), _, Expr::Subquery(q)] = a.as_slice() {

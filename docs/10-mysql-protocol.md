@@ -41,7 +41,9 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `JSON_TABLE` | Since 0.1.8: a JSON document as the rows of a table, in every FROM: [JSON_TABLE](#json_table) |
 | Full-text search | FULLTEXT indexes, each on one or several TEXT or VARCHAR columns (0.1.6 and 0.1.7: one) under `utf8mb4_0900_ai_ci`. `MATCH(body) AGAINST(?)` anywhere in a SELECT, in natural language mode with its score, or `IN BOOLEAN MODE` with its operators (0.1.6 and 0.1.7: Boolean mode in WHERE, words and a last `*` only). `WITH QUERY EXPANSION`, and MATCH in writes and views, return 1235. Reads see this transaction’s changes. During upgrade wait for all data nodes before creating or rebuilding indexes. An index that 0.1.5 or older made from `ADD FULLTEXT` is an ordinary one and stays so until you run `ALTER TABLE messages DROP INDEX f, ADD FULLTEXT f(body)` ([doc 19](19-fulltext.md)). |
 | Triggers | `BEFORE` and `AFTER` `INSERT`, `UPDATE` and `DELETE`, for each row ([doc 14](14-triggers.md)) |
-| Stored procedures | `CREATE PROCEDURE`, `CALL` with `IN`, `OUT` and `INOUT`, several result sets ([doc 20](20-procedures.md)). Stored functions and events are refused (1235) |
+| Stored procedures | `CREATE PROCEDURE`, `CALL` with `IN`, `OUT` and `INOUT`, several result sets ([doc 20](20-procedures.md)). |
+| Stored functions | New in 0.1.8: `CREATE FUNCTION ... RETURNS`, called wherever a value may stand ([doc 21](21-functions.md)). One that writes to a table is refused (1235) |
+| Scheduled events | New in 0.1.8: `CREATE EVENT`, one-time and repeated; each moment runs at most once, on the node that leads ([doc 22](22-events.md)) |
 | Index hints | `USE`, `FORCE`, `IGNORE INDEX \| KEY [FOR JOIN \| ORDER BY \| GROUP BY]` are checked (1176, 1221) and, since 0.1.4, constrain key choice for reads, joins, UPDATE and DELETE (0.1.3 only checks them); `PRIMARY` can be named. `EXPLAIN` shows the chosen key. Known differences: `FORCE INDEX FOR ORDER BY` without LIMIT, or with WHERE on another column; `FOR GROUP BY` with `COUNT(*)`; `USE INDEX ()` beside `USE INDEX (k)` (MySQL lets the empty list win); `FOR JOIN` / `FOR GROUP BY` with MIN per group. |
 | `TABLE`, `VALUES` | `TABLE t`, `VALUES ROW(...), ...` wherever a query may stand, with `ORDER BY` and `LIMIT`. As in MySQL, a `VALUES` statement by itself ignores its `ORDER BY` |
 | `INSERT ... SET` | Also `REPLACE`, `ON DUPLICATE KEY UPDATE`, and values that name columns set before |
@@ -1471,7 +1473,7 @@ Sequelize's own tests, 1,812 of them, are on [their page](sequelize-v6-integrati
 
 The other 21: 3 the list marks `never` (spatial types, which come only when somebody asks for them; XA; being a replication source), 14 are not asked (most of them accounts), and 4 this MySQL refuses itself.
 
-Of the 5 refused "programs in the server" two are real: stored functions, and `SIGNAL` outside a procedure. The other three (loops, cursors, handlers) are a
+Of the 5 refused "programs in the server" two were real: stored functions (they run since 0.1.8), and `SIGNAL` outside a procedure. The other three (loops, cursors, handlers) are a
 fault of the list: it makes the same procedure twice. They run; [compat/procedures.js](../compat/procedures.js) compares them.
 
 The 12 that differ:

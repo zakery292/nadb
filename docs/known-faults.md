@@ -193,6 +193,11 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **An upsert that a trigger brings back to the row as it was counts 1 row, in MySQL 2.** The row is the same.
 - **A CALL is refused (1235) if the procedure runs as a definer who is under a row policy, or the session logged in with a token.** It is not settled whose
   policies count. Make the procedure with `SQL SECURITY INVOKER`, or with a definer that no policy limits. More that differs: [docs/20](20-procedures.md), section 6.
+- **An `UNSIGNED` variable, parameter or `NEW.column` in the body of a trigger or procedure counts as a signed number.** `1 - 2` of two of them is -1, in
+  MySQL error 1690. In a [stored function](21-functions.md) it is right. A column of a table in a statement of the body is right everywhere.
+- **`CAST('25:00:01' AS TIME) + INTERVAL 1 SECOND` is NULL with a warning;** MySQL says `25:00:02`. Found on 2 January 2027. `ADDTIME` is right.
+- **A subquery that gives one whole number, divided, has too many decimals:** `(SELECT 3) / 2` is `1.500000000`, in MySQL `1.5000`. The value is the same.
+- **An account under a row policy cannot call a stored function (1235).** More that is refused or differs: [docs/21](21-functions.md), sections 1 and 4.
 - **While a cluster is being upgraded, a client of a node of 0.1.5 or older gets error 1105** ("a trigger asks who writes, and that was not said")
   where a column's default or a view asks for `CONNECTION_ID()` or `USER()`, if a newer node leads. Nothing is written. Before it was 0 and `root@%`.
 - **`CURRENT_USER()` in a view is the account that reads it.** In MySQL it is the view's definer, unless the view says `SQL SECURITY INVOKER`.
@@ -369,6 +374,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
 
+- **Drop all stored functions before you put all nodes back from 0.1.8 to an older version.** A node that cannot read them ends as soon as it should lead
+  ([docs/21](21-functions.md), section 5).
 - **Drop all procedures before you put all nodes back from 0.1.6 to an older version.** A node that cannot read them ends as soon as it should lead
   ([docs/20](20-procedures.md), section 5).
 - **Before you put nodes back from 0.1.6 to an older version, drop what has `COMPRESS`, `UNCOMPRESS` or `VALIDATE_PASSWORD_STRENGTH` saved in it:** views,
@@ -385,7 +392,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   of one they use: a NATURAL JOIN, and a name without its table in a subquery. Until you upgrade: do not rely on a view to keep columns from an account.
 - **The block cache held less than half of what fits into its room.** All blocks were kept unpacked. Most are kept packed now ([doc 07](07-storage-engine.md)).
   A statement that finds a packed block unpacks it, which takes more CPU time than before and far less than a read from a disk that seeks.
-- **A node with hundreds of table files could take many seconds to start on a disk that seeks.** It opened them one after the other. Now eight at a time.- **A recursive `WITH` query gave only its first rows, without an error, when its recursive part joined a derived table**
+- **A node with hundreds of table files could take many seconds to start on a disk that seeks.** It opened them one after the other. Now eight at a time.
+- **A recursive `WITH` query gave only its first rows, without an error, when its recursive part joined a derived table**
   (`... UNION ALL SELECT n + 1 FROM x JOIN (SELECT 1 a) d WHERE n < 3`).
 - **`LATERAL` on texts or documents over 32 MiB gave each row the answer of the first,** and its time grew with the square of a
   long value.
@@ -542,7 +550,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   mysqldump writes it (`/*!50001 CREATE*/ ... VIEW`): it answered right, but no dump with it could be loaded. It is refused now, as without the comment: write
   `CONCAT()`. One made before stays as it is: make it again.
 - **`CREATE PROCEDURE` and `CALL` were refused.** Procedures run now, and `nadb restore` makes those of a dump taken with `--routines`
-  ([docs/20](20-procedures.md)). Stored functions and events are still refused.
+  ([docs/20](20-procedures.md)). Stored functions and events follow in 0.1.8 ([docs/21](21-functions.md), [docs/22](22-events.md)).
 - **`CREATE TRIGGER` was refused.** Triggers run now, and `nadb restore` makes those of a dump
   ([docs/14](14-triggers.md)).
 

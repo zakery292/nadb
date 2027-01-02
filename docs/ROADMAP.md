@@ -36,7 +36,10 @@ open. See R3 and R9 below.
 | P14 | In work | An UPDATE of whole numbers skips the steps that leave it as it is. |
 | P12 | In work | The [block cache](07-storage-engine.md) keeps most blocks packed: about twice as much fits into its room. |
 | R4 | In work | A node that starts opens its table files eight at a time. |
-| P14 | In work | Preparing a statement with many `?` looks through its text once, not once for each of them. (Still for each in a select list without `FROM`.) || M5.5 | In 0.1.8, more to do | [Full-text search](19-fulltext.md) in natural language mode with its score, the operators of the Boolean mode, and one index over several columns. Open: query expansion, other collations. |
+| P14 | In work | Preparing a statement with many `?` looks through its text once, not once for each of them. (Still for each in a select list without `FROM`.) |
+| M5.5 | In 0.1.8, more to do | [Full-text search](19-fulltext.md) in natural language mode with its score, the operators of the Boolean mode, and one index over several columns. Open: query expansion, other collations. |
+| M5.4 | In 0.1.8, more to do | [Stored functions](21-functions.md) that read, in any statement, and from a dump. Open: functions that write, and a faster loop in a body. |
+| M5.4 | In 0.1.8 | [Scheduled events](22-events.md): each moment runs at most once, whichever node leads. |
 
 ### New in 0.1.7
 
@@ -130,10 +133,15 @@ how individual features were checked.
 | M5.2 | Done in 0.1.4 | Apply index hints when choosing keys. |
 | M5.3 | Done in 0.1.0 | Temporary tables, hidden row IDs, expression indexes and `CREATE TABLE … LIKE`. |
 | M5.3 | Open | Multi-valued keys and table partitioning. |
+<<<<<<< HEAD
 | M5.4 | Open | Stored functions and scheduled events. |
 | M5.5 | In 0.1.8 | [`JSON_TABLE`](10-mysql-protocol.md#json_table). |
 | M5.5 | In 0.1.8 | [`LOAD DATA INFILE`](10-mysql-protocol.md#load-data-infile) of the server's own files, from one folder. |
 | M5.5 | Open | `LOAD XML` and spatial types. |
+=======
+| M5.4 | Open | Stored functions that write. |
+| M5.5 | Open | Server-side file loading, `JSON_TABLE` and spatial types. |
+>>>>>>> functions
 | M5.6 | Done in 0.1.0 | Named time zones and decimals up to 65 digits. |
 | M5.7 | Done in 0.1.0 | Reuse subquery results where possible, query cancellation and warnings. |
 | M5.7 | Done in 0.1.5 | Preserve constant conditions when reusing a keyed correlated subquery. |

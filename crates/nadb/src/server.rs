@@ -455,6 +455,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut overlay = Overlay::default();
     let mut looked_for_spaces = false;
     let mut looker = crate::rules::Looker::default();
+    let _ = crate::events::HOME.set((opts.cluster.clone(), me.id));
+    let mut event_timer = crate::events::Timer::default();
     // The last entry a client was told of: a read sees at least that
     // (MAX: a new Peacekeeper, which must have applied all it holds).
     let mut acked = u64::MAX;
@@ -1498,8 +1500,16 @@ pub fn serve(opts: ServeOpts) -> ! {
                         if let Some((stmt, reply)) = next {
                             sql_queue.push_back(("main".into(), String::new(), stmt, None, reply, SqlOpts { conn: u64::MAX - 2, ..Default::default() }));
                         }
+                        // (Scheduled events: only a claim of the moment is
+                        // put in line here, the body runs on a thread.)
+                        if !hand.holding() {
+                            if let Some((stmt, reply)) = event_timer.turn(catalog.as_ref().unwrap(), (wall_us() / 1_000_000) as i64) {
+                                sql_queue.push_back(("main".into(), String::new(), stmt, None, reply, SqlOpts { conn: u64::MAX - 3, ..Default::default() }));
+                            }
+                        }
                     }
                 } else {
+                    event_timer.stop();
                     looker.stop();
                 }
             }
@@ -1615,13 +1625,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Some(t) => t.reads_from(view, cat, &StoreReader { store: &store, at: store.applied() }),
                     None => (view, cat),
                 };
-                // (Its accounts and policies are those of now all the same.)
+                // (Its accounts, policies and functions are those of now all the same.)
                 let earlier = !std::sync::Arc::ptr_eq(&cat, &now_cat);
-                let (then, cat) = if earlier { let c = Catalog { acl: now_cat.acl.clone(), ..(*cat).clone() }; (Some(cat), std::sync::Arc::new(c)) } else { (None, cat) };
+                let (then, cat) = if earlier { let c = Catalog { acl: now_cat.acl.clone(), functions: now_cat.functions.clone(), ..(*cat).clone() }; (Some(cat), std::sync::Arc::new(c)) } else { (None, cat) };
                 let cat = match with_temporary(&mut temps, cat, &now_cat, &StoreReader { store: &store, at: store.applied() }, &opts, &db) {
                     Ok(c) => c,
                     Err(e) => {
-                        let _ = reply.send(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
+                        let _ = reply.send(statement_error(&e));
                         continue;
                     }
                 };
@@ -1776,7 +1786,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(sh) => nadb_sql::query::show_with_context(sh, &cat, &rd, &session, &mut ctx).map(|mut r| {
                                 // (A list that MySQL SELECTs: sql_select_limit cuts it too.)
-                                if !matches!(sh, nadb_sql::ast::Show::CreateTable(_) | nadb_sql::ast::Show::CreateView(_) | nadb_sql::ast::Show::CreateTrigger(_) | nadb_sql::ast::Show::CreateProcedure(_) | nadb_sql::ast::Show::ProcedureCode(_) | nadb_sql::ast::Show::CreateDatabase { .. }) {
+                                if !matches!(sh, nadb_sql::ast::Show::CreateTable(_) | nadb_sql::ast::Show::CreateView(_) | nadb_sql::ast::Show::CreateTrigger(_) | nadb_sql::ast::Show::CreateEvent(_) | nadb_sql::ast::Show::CreateProcedure(_) | nadb_sql::ast::Show::CreateFunction(_) | nadb_sql::ast::Show::ProcedureCode(_) | nadb_sql::ast::Show::CreateDatabase { .. }) {
                                     r.rows.truncate(session.select_limit.map_or(usize::MAX, |n| n as usize));
                                 }
                                 r
@@ -1813,7 +1823,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                     .unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"query","detail":"{}"}}"#, esc(e))),
                                 None => result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more),
                             },
-                            Err(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)),
+                            Err(e) => statement_error(&e),
                         });
                         drop(slot);
                     };
@@ -1962,7 +1972,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let mine = match own_catalog(&mut temps, &shared_catalog, &rd, &opts, &db) {
                         Ok(c) => c,
                         Err(e) => {
-                            leave(&node, now(), &mut proving, reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
+                            leave(&node, now(), &mut proving, reply, statement_error(&e));
                             continue;
                         }
                     };
@@ -2223,7 +2233,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         Ok(None) => {}
                         Ok(Some(tables)) => r.skip = Some(Arc::new(crate::skip::Skip::new(tables, txs.iter().filter(|(id, _)| Some(**id) != r.tx).map(|(_, t)| &t.locks), locks_exclusive(&r.stmt)))),
                         Err(e) => {
-                            let _ = r.reply.send(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
+                            let _ = r.reply.send(statement_error(&e));
                             sql_running = None;
                             continue;
                         }
@@ -2637,6 +2647,17 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Ok(true) if matches!(r.stmt, Stmt::CreateProcedure(_) | Stmt::Load(_)) && nadb_sql::procs::makes(&r.batch) && !node.lacking(nadb_core::FEATURE_PROCEDURES).is_empty() => {
                         let l: Vec<String> = node.lacking(nadb_core::FEATURE_PROCEDURES).iter().map(|n| n.to_string()).collect();
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"no procedure can be made now: every data node must be up and run a version with procedures, and node {} has not shown that\"}}", l.join(", ")), &mut deferred, &mut proving);
+                    }
+                    // (Nor a stored function: docs/21-functions.md section 5.)
+                    Ok(true) if matches!(r.stmt, Stmt::CreateProcedure(_) | Stmt::Load(_)) && nadb_sql::procs::makes_function(&r.batch) && !node.lacking(nadb_core::FEATURE_FUNCTIONS_EVENTS).is_empty() => {
+                        let l: Vec<String> = node.lacking(nadb_core::FEATURE_FUNCTIONS_EVENTS).iter().map(|n| n.to_string()).collect();
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"no function can be made now: every data node must be up and run a version with stored functions, and node {} has not shown that\"}}", l.join(", ")), &mut deferred, &mut proving);
+                    }
+                    // (Nor an event: docs/22-events.md section 5. One that is there
+                    // can be changed, or nobody could stop it with a node down.)
+                    Ok(true) if (matches!(&r.stmt, Stmt::Event(e) if !e.alter) || matches!(r.stmt, Stmt::Load(_))) && nadb_sql::events::makes(&r.batch) && !node.lacking(nadb_core::FEATURE_FUNCTIONS_EVENTS).is_empty() => {
+                        let l: Vec<String> = node.lacking(nadb_core::FEATURE_FUNCTIONS_EVENTS).iter().map(|n| n.to_string()).collect();
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"no event can be made now: every data node must be up and run a version with events, and node {} has not shown that\"}}", l.join(", ")), &mut deferred, &mut proving);
                     }
                     Ok(true) => {
                         // (Encoded on its thread: it touches no accounts, `encode_large`.)
@@ -5088,6 +5109,7 @@ fn kind_and_table(st: &Stmt) -> String {
         Stmt::AlterTable(a) => format!("ALTER TABLE of {}", a.name),
         Stmt::Sweep => "clearing a dropped table's rows".into(),
         Stmt::AlterStep => "a step of ALTER TABLE".into(),
+        Stmt::EventDue(c) => format!("the turn of event {}", c.name),
         st if st.is_ddl() => "a change of tables".into(),
         _ => "another statement".into(),
     }
@@ -5274,6 +5296,15 @@ fn lacking_words(node: &Node, stmt: &Stmt, batch: &Batch) -> Option<String> {
     };
     let l: Vec<String> = node.lacking(feature).iter().map(|n| n.to_string()).collect();
     (!l.is_empty()).then(|| format!("{} is not supported until every data node is up and supports it. Waiting for node {}", what, l.join(", ")))
+}
+
+/// A statement failed. (A SIGNAL brings its own number: of a stored function,
+/// in a read too.)
+pub(crate) fn statement_error(e: &str) -> String {
+    match nadb_sql::triggers::signalled(e) {
+        Some((state, code, text)) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\",\"code\":{},\"state\":\"{}\"}}", esc(&text), code, state),
+        None => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(e)),
+    }
 }
 
 fn not_leader_json(node: &Node, client_addr: &BTreeMap<NodeId, String>) -> String {
@@ -5925,7 +5956,7 @@ impl SqlOpts {
     /// A trigger, view or procedure is of the account it is made as, whatever way it
     /// came. (It was root's: its body ran with all rights.)
     fn maker(&mut self, st: &Stmt) {
-        if let (Stmt::CreateTrigger(_) | Stmt::CreateView(_) | Stmt::CreateProcedure(_), Some((u, h))) = (st, self.actor().cloned()) {
+        if let (Stmt::CreateTrigger(_) | Stmt::CreateView(_) | Stmt::CreateProcedure(_) | Stmt::Event(_), Some((u, h))) = (st, self.actor().cloned()) {
             let who = self.who.get_or_insert_default();
             (who.user, who.host) = (u, h);
         }

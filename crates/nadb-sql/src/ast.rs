@@ -408,7 +408,14 @@ pub enum Stmt {
     CreateTrigger(Box<crate::parser::trigger::CreateTrigger>),
     DropTrigger { name: String, if_exists: bool },
     CreateProcedure(Box<crate::parser::procedure::CreateProcedure>),
-    DropProcedure { name: String, if_exists: bool },
+    /// CREATE EVENT, ALTER EVENT.
+    Event(Box<crate::parser::event::EventStmt>),
+    DropEvent { name: String, if_exists: bool },
+    /// The Peacekeeper's own: this event runs now (events::claim). Never
+    /// read from a text.
+    EventDue(Box<crate::events::Claim>),
+    /// (Of a procedure, or of a stored function.)
+    DropProcedure { name: String, if_exists: bool, function: bool },
 }
 
 impl Stmt {
@@ -436,7 +443,7 @@ impl Stmt {
         if matches!(self, Stmt::CreateTable(c) if c.temporary) || matches!(self, Stmt::DropTable { temporary: true, .. }) {
             return false;
         }
-        matches!(self, Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_) | Stmt::CreateView(_) | Stmt::DropView { .. } | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::CreateProcedure(_) | Stmt::DropProcedure { .. } | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::CreateDatabase { .. } | Stmt::AlterDatabase { .. } | Stmt::DropDatabase { .. }) || matches!(self, Stmt::Load(l) if l.alone())
+        matches!(self, Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_) | Stmt::CreateView(_) | Stmt::DropView { .. } | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::CreateProcedure(_) | Stmt::DropProcedure { .. } | Stmt::Event(_) | Stmt::DropEvent { .. } | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::CreateDatabase { .. } | Stmt::AlterDatabase { .. } | Stmt::DropDatabase { .. }) || matches!(self, Stmt::Load(l) if l.alone())
     }
 }
 
@@ -789,6 +796,11 @@ pub enum Show {
     /// SHOW PROCEDURE STATUS, SHOW CREATE PROCEDURE.
     Procedures { like: Option<String> },
     CreateProcedure(String),
+    CreateEvent(String),
+    Events { db: Option<String>, like: Option<String> },
+    /// SHOW FUNCTION STATUS, SHOW CREATE FUNCTION.
+    Functions { like: Option<String> },
+    CreateFunction(String),
     /// What the MySQL port asks for to run a CALL (docs/20-procedures.md):
     /// SHOW PROCEDURE CODE, which a client is not answered.
     ProcedureCode(String),

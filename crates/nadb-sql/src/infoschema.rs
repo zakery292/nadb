@@ -326,8 +326,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
         }
     }
     data.insert("triggers", crate::triggers::rows(cat, access));
-    data.insert("routines", crate::procs::rows(cat, access));
-    data.insert("parameters", crate::procs::parameters(cat, access, &|ct, t| {
+    let of_columns = |ct: &crate::ast::CreateTable, t: &crate::catalog::TableDef| -> Vec<Vec<Value>> {
         let shown = crate::describe::declared_columns(ct, t);
         let opt = |x: Option<u64>| x.map(Value::UInt).unwrap_or(Value::Null);
         let word = |x: &Option<String>| x.as_deref().map(s).unwrap_or(Value::Null);
@@ -336,7 +335,10 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
             vec![s(&sh.short), opt(sh.chars.map(|c| c.0)), opt(sh.chars.map(|c| c.1)), opt(sh.precision), opt(scale), opt(dtp), word(&sh.charset), word(&sh.collation), s(&sh.full)]
         };
         shown.iter().zip(&t.columns).map(of).collect()
-    }));
+    };
+    data.insert("events", crate::events::rows(cat, access, base));
+    data.insert("routines", crate::procs::rows(cat, access, &of_columns));
+    data.insert("parameters", crate::procs::parameters(cat, access, &of_columns));
     for (table, row) in cat.acl.tables_of_rights(access) {
         data.entry(table).or_default().push(row.iter().map(|x| s(x)).collect());
     }
