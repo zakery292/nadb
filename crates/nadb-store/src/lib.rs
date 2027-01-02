@@ -432,8 +432,10 @@ pub struct View {
     /// The memtables (newest first), shared with the store: they may hold
     /// versions above `at`, which every read skips.
     mems: Vec<Mem>,
-    l0: Vec<Arc<Table>>,
-    levels: Vec<Vec<Arc<Table>>>,
+    /// The files, one count each however many there are: the store makes a
+    /// list of its own when it changes one that a view holds.
+    l0: Arc<Vec<Arc<Table>>>,
+    levels: Arc<Vec<Vec<Arc<Table>>>>,
     gaps: Arc<gaps::Gaps>,
     /// Of a narrow view (`narrow`): the tables whose companions it reads.
     _whole: Vec<Arc<Table>>,
@@ -485,8 +487,8 @@ impl View {
             }
             None => t.clone(),
         };
-        let l0 = l0().map(&mut of).collect();
-        let levels = levels.iter().map(|l| l.iter().map(&mut of).collect()).collect();
+        let l0 = Arc::new(l0().map(&mut of).collect());
+        let levels = Arc::new(levels.iter().map(|l| l.iter().map(&mut of).collect()).collect());
         Some(View { at: self.at, mems: self.mems.clone(), l0, levels, gaps: self.gaps.clone(), _whole: whole })
     }
 
@@ -508,12 +510,12 @@ impl View {
                 return r.val.clone();
             }
         }
-        for t in &self.l0 {
+        for t in self.l0.iter() {
             if let Some((_, v)) = t.get(key, self.at) {
                 return v;
             }
         }
-        for lv in &self.levels {
+        for lv in self.levels.iter() {
             let i = lv.partition_point(|t| t.last_key.as_slice() < key);
             if let Some((_, v)) = lv.get(i).and_then(|t| t.get(key, self.at)) {
                 return v;
@@ -664,10 +666,10 @@ impl View {
         for m in &self.mems {
             srcs.push(Box::new(m.back_visible(end, self.at).map(Arc::unwrap_or_clone)));
         }
-        for t in &self.l0 {
+        for t in self.l0.iter() {
             srcs.push(Box::new(table::back(vec![t.clone()], end)));
         }
-        for lv in &self.levels {
+        for lv in self.levels.iter() {
             srcs.push(Box::new(table::back(lv.clone(), end)));
         }
         // Greatest key first, its versions oldest first; on a tie the newest
@@ -712,14 +714,14 @@ impl View {
 
     /// `about`, without the blocks that may be in the range in part only.
     pub fn inside(&self, start: &[u8], end: &[u8]) -> u64 {
-        let files = self.levels.iter().flatten().chain(&self.l0).filter(|t| t.first_key.as_slice() < end && t.last_key.as_slice() >= start);
+        let files = self.levels.iter().flatten().chain(self.l0.iter()).filter(|t| t.first_key.as_slice() < end && t.last_key.as_slice() >= start);
         self.mems.iter().map(|m| m.about_less(start, end, 1)).chain(files.map(|t| t.about_less(start, end, 1))).sum()
     }
 
     /// So many records, old versions too, are in [start, end) at least, or
     /// about `most`. From what is in memory: of files, whole blocks.
     pub fn at_least(&self, start: &[u8], end: &[u8], most: usize) -> usize {
-        let disk = self.levels.iter().flatten().chain(&self.l0).filter(|t| t.first_key.as_slice() < end && t.last_key.as_slice() >= start);
+        let disk = self.levels.iter().flatten().chain(self.l0.iter()).filter(|t| t.first_key.as_slice() < end && t.last_key.as_slice() >= start);
         self.mems.iter().map(|m| m.at_least(start, end, most)).sum::<usize>() + disk.map(|t| t.at_least(start, end)).sum::<usize>()
     }
 
@@ -873,10 +875,10 @@ impl View {
         for m in &self.mems {
             sources.push(From::Mem(table::Visible::new(m.seek(start, Version::MAX), self.at), None));
         }
-        for t in &self.l0 {
+        for t in self.l0.iter() {
             sources.push(From::Disk(table::Keys::new(std::slice::from_ref(t), start)));
         }
-        for lv in &self.levels {
+        for lv in self.levels.iter() {
             sources.push(From::Disk(table::Keys::new(lv, start)));
         }
         // Key ascending, version descending, newest source first on ties.
@@ -1677,9 +1679,9 @@ pub struct Store {
     mem: Mem,
     imm: Option<Mem>,
     /// Level 0, newest first.
-    l0: Vec<Arc<Table>>,
+    l0: Arc<Vec<Arc<Table>>>,
     /// Levels 1.. (index 0 = level 1), each sorted by key, ranges disjoint.
-    levels: Vec<Vec<Arc<Table>>>,
+    levels: Arc<Vec<Vec<Arc<Table>>>>,
     /// Per level (index = level): where the last compaction out of it ended,
     /// so each level is compacted round the whole key space in turn.
     cursor: Vec<Vec<u8>>,
@@ -1761,8 +1763,8 @@ impl Store {
             opts,
             mem: Mem::default(),
             imm: None,
-            l0: Vec::new(),
-            levels: Vec::new(),
+            l0: Arc::default(),
+            levels: Arc::default(),
             cursor: vec![Vec::new(); MAX_LEVELS],
             checkpoint: 0,
             applied: 0,
@@ -1793,9 +1795,9 @@ impl Store {
         };
         match read_manifest(&dir.into(), s.opts.order)? {
             Some(m) => {
-                (s.checkpoint, s.horizon, s.l0) = (m.checkpoint, m.horizon, m.l0);
+                (s.checkpoint, s.horizon, s.l0) = (m.checkpoint, m.horizon, Arc::new(m.l0));
                 s.next_file.store(m.next_file, AtOrd::SeqCst);
-                s.levels = m.levels;
+                s.levels = Arc::new(m.levels);
             }
             // (New: it says at once what order its keys are in.)
             None => s.write_manifest()?,
@@ -1841,7 +1843,7 @@ impl Store {
         for v in [MANIFEST_MAGIC, u64::from(self.opts.order), self.checkpoint, self.horizon, next, 1 + self.levels.len() as u64] {
             b.extend_from_slice(&v.to_le_bytes());
         }
-        for lv in std::iter::once(&self.l0).chain(self.levels.iter()) {
+        for lv in std::iter::once(&*self.l0).chain(self.levels.iter()) {
             b.extend_from_slice(&(lv.len() as u64).to_le_bytes());
             for t in lv {
                 b.extend_from_slice(&t.id.to_le_bytes());
@@ -1882,12 +1884,12 @@ impl Store {
     /// The tables for `apart::work_out`, the lowest levels first: they are
     /// rewritten last.
     pub fn without_parts(&self) -> Vec<std::sync::Weak<Table>> {
-        self.levels.iter().rev().flatten().chain(&self.l0).filter(|t| !t.parts_known()).map(Arc::downgrade).collect()
+        self.levels.iter().rev().flatten().chain(self.l0.iter()).filter(|t| !t.parts_known()).map(Arc::downgrade).collect()
     }
 
     /// The tables for `slim::start`, the lowest levels first.
     pub fn without_slim(&self) -> Vec<std::sync::Weak<Table>> {
-        self.levels.iter().rev().flatten().chain(&self.l0).filter(|t| !t.slim_known()).map(Arc::downgrade).collect()
+        self.levels.iter().rev().flatten().chain(self.l0.iter()).filter(|t| !t.slim_known()).map(Arc::downgrade).collect()
     }
 
     pub fn dir(&self) -> &Path {
@@ -2104,14 +2106,14 @@ impl Store {
             let Some((_, from)) = best else { return };
             let target = from + 1;
             if self.levels.len() < target {
-                self.levels.push(Vec::new());
+                Arc::make_mut(&mut self.levels).push(Vec::new());
             }
             // Upper inputs: all of level 0 (its tables overlap each other, and
             // taking all keeps "level 0 is newer than level 1" true), or one
             // table of a deeper level, the next after the level's cursor.
             let upper: Vec<Arc<Table>> = if from == 0 {
                 self.flushes = 0;
-                self.l0.clone()
+                self.l0.to_vec()
             } else {
                 let lv = &self.levels[from - 1];
                 let c = &self.cursor[from];
@@ -2126,11 +2128,11 @@ impl Store {
                 // Trivial move: the file goes down a level as it is.
                 let t = upper[0].clone();
                 if from == 0 {
-                    self.l0.clear();
+                    self.l0 = Arc::default();
                 } else {
-                    self.levels[from - 1].retain(|x| x.id != t.id);
+                    Arc::make_mut(&mut self.levels)[from - 1].retain(|x| x.id != t.id);
                 }
-                let dst = &mut self.levels[target - 1];
+                let dst = &mut Arc::make_mut(&mut self.levels)[target - 1];
                 let at = dst.partition_point(|x| x.first_key < t.first_key);
                 dst.insert(at, t);
                 self.queue_manifest(Vec::new());
@@ -2173,7 +2175,7 @@ impl Store {
         self.compacting = true;
         // Not the bottom: a delete hides what is below. One table whatever
         // its size: made in pieces, they would be merged again every second.
-        self.pending.push(Job::Compact { gen: self.gen, inputs: self.l0.clone(), target: 0, horizon, bottom: false, ids: self.next_file.clone(), table_size: u64::MAX });
+        self.pending.push(Job::Compact { gen: self.gen, inputs: self.l0.to_vec(), target: 0, horizon, bottom: false, ids: self.next_file.clone(), table_size: u64::MAX });
     }
 
     /// Jobs to run in the background; hand each result to `finish`.
@@ -2200,7 +2202,7 @@ impl Store {
                     return Ok(());
                 }
                 if let Some(t) = table? {
-                    self.l0.insert(0, Arc::new(t));
+                    Arc::make_mut(&mut self.l0).insert(0, Arc::new(t));
                 }
                 // Freeing a big memtable takes a while: not on the caller's thread.
                 if let Some(old) = self.imm.take() {
@@ -2243,8 +2245,8 @@ impl Store {
                     gone.extend(out);
                     *v = keep;
                 };
-                take(&mut self.l0);
-                for lv in self.levels.iter_mut() {
+                take(Arc::make_mut(&mut self.l0));
+                for lv in Arc::make_mut(&mut self.levels) {
                     take(lv);
                 }
                 self.retired.retain(|(_, m)| m.strong_count() > 0);
@@ -2258,9 +2260,9 @@ impl Store {
                 }
                 if target == 0 {
                     // Older than what was flushed meanwhile.
-                    self.l0.extend(tables.into_iter().map(Arc::new));
+                    Arc::make_mut(&mut self.l0).extend(tables.into_iter().map(Arc::new));
                 } else {
-                    let dst = &mut self.levels[target - 1];
+                    let dst = &mut Arc::make_mut(&mut self.levels)[target - 1];
                     dst.extend(tables.into_iter().map(Arc::new));
                     dst.sort_by(|a, b| a.first_key.cmp(&b.first_key));
                     assert!(dst.windows(2).all(|t| t[0].last_key < t[1].first_key), "nadb-store: compaction left overlapping tables in level {}", target);
@@ -2464,13 +2466,12 @@ impl Store {
             }
             Ok(keep)
         };
-        let l0 = std::mem::take(&mut self.l0);
-        self.l0 = cut(&self.dir, &self.next_file, l0)?;
-        let levels = std::mem::take(&mut self.levels);
-        for lv in levels {
-            let kept = cut(&self.dir, &self.next_file, lv)?;
-            self.levels.push(kept);
+        self.l0 = Arc::new(cut(&self.dir, &self.next_file, self.l0.to_vec())?);
+        let mut levels = Vec::new();
+        for lv in self.levels.iter() {
+            levels.push(cut(&self.dir, &self.next_file, lv.clone())?);
         }
+        self.levels = Arc::new(levels);
         self.checkpoint = self.checkpoint.min(to);
         self.applied = to;
         // (Even if no table changed: the MANIFEST from before is an old one.)

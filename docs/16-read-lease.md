@@ -323,7 +323,9 @@ changes random draws and thus the failures. That run lost 0 of 2,107
 
 **A short SELECT on its connection's own thread** (`own.rs`) takes the same
 steps in the same order. The loop puts the view it has just read from on a
-shelf, with its catalog and term. A connection takes it (1), then looks at the
+shelf, with its catalog and term. While such reads come, it also puts the new
+state there as soon as it has applied a write, if it could take up a read by
+the steps above at that moment. A connection takes it (1), then looks at the
 published lease, its term and the highest term heard (2), and reads (3).
 Without a lease it goes to the loop. The loop empties the shelf before it
 applies an entry, before it confirms a write, at a rollback and when it stops

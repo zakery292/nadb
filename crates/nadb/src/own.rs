@@ -14,12 +14,15 @@
 //! catalog change. So a read that starts after an answer sees what the answer
 //! told of.
 //!
+//! While reads come, the loop puts the new state there as soon as it has
+//! applied a write, and does not wait for a read to ask for it.
+//!
 //! The read has the bounds of every try (quick.rs): rows, bytes, time. What
 //! does not fit them goes to the loop, as if it had not been tried.
 
 use crate::quick::Line;
 use nadb_sql::catalog::Catalog;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,6 +45,8 @@ pub struct Ready {
 
 pub struct Shelf {
     ready: Mutex<Option<Arc<Ready>>>,
+    /// A read came for it since the last one was put here.
+    asked: AtomicBool,
     /// The line of reads, for a place among those that run.
     pub line: Arc<Line>,
     /// All reads asked for and not answered yet.
@@ -50,15 +55,30 @@ pub struct Shelf {
 
 impl Shelf {
     pub fn new(line: Arc<Line>, querying: Arc<AtomicUsize>) -> Shelf {
-        Shelf { ready: Mutex::new(None), line, querying }
+        Shelf { ready: Mutex::new(None), asked: AtomicBool::new(false), line, querying }
     }
 
     pub fn take(&self) -> Option<Arc<Ready>> {
         self.ready.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    /// For a read: what is here, if anything is.
+    pub fn ask(&self) -> Option<Arc<Ready>> {
+        if !self.asked.load(Ordering::Relaxed) {
+            self.asked.store(true, Ordering::Relaxed);
+        }
+        self.take()
+    }
+
+    /// Nothing is here and reads come: the loop puts the state it has just
+    /// made. One that nobody asked for is the last until a read comes again.
+    pub fn wants(&self) -> bool {
+        self.asked.load(Ordering::Relaxed) && self.take().is_none()
+    }
+
     /// (Only the loop puts and clears.)
     pub fn put(&self, r: Ready) {
+        self.asked.store(false, Ordering::Relaxed);
         let old = self.ready.lock().unwrap_or_else(|p| p.into_inner()).replace(Arc::new(r));
         drop(old);
     }
@@ -75,5 +95,33 @@ impl Shelf {
     pub fn clear(&self) {
         let old = self.ready.lock().unwrap_or_else(|p| p.into_inner()).take();
         drop(old);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new state is put here for reads that come, and not for none.
+    #[test]
+    fn a_state_nobody_asked_for_is_the_last() {
+        let dir = std::env::temp_dir().join(format!("nadb-shelf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = nadb_store::Store::open(&dir, nadb_store::Options::default()).unwrap();
+        let ready = || Ready { since: Instant::now(), view: store.view(0).unwrap(), cat: Default::default(), gen: 0, tables_at: 0, term: 1, limit: 0 };
+        let shelf = Shelf::new(Arc::default(), Arc::default());
+        assert!(!shelf.wants());
+        assert!(shelf.ask().is_none() && shelf.wants());
+        shelf.put(ready());
+        assert!(!shelf.wants());
+        // Taken: the next state goes here too. Not taken: that was the last.
+        assert!(shelf.ask().is_some() && !shelf.wants());
+        shelf.clear();
+        assert!(shelf.wants());
+        shelf.put(ready());
+        shelf.clear();
+        assert!(!shelf.wants());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
