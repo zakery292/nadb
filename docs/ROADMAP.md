@@ -29,6 +29,12 @@ These priorities do not set a release date. Changing membership while a
 cluster runs and serving ordinary SQL reads locally on followers remain
 open. See R3 and R9 below.
 
+### New after 0.1.8
+
+| Id | State | What is in it |
+|---|---|---|
+| M6.1 | In work | What `nadb check` calls "runs, but not as in MySQL", such as `LOCK TABLES`, can be [refused or warned of](12-check.md#refuse-it-when-it-is-sent) on the MySQL port. Without the setting nothing changes. |
+
 ### New in 0.1.8
 
 | Id | State | What is in it |

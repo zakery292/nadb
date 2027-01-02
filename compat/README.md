@@ -48,6 +48,7 @@ do not decide a release.
 | `node access.js NADB MYSQL` | Accounts, roles and grants: who may do and see what. About ten seconds |
 | `node rows.js NADB` | Row policies and signed tokens: each way a token comes, attacks on it, pools, and every form of a query, rights that change under an open transaction, and a large table against one with only the allowed rows. `--http HOST:PORT[,HOST:PORT]`: the HTTP API of these nodes too. About a minute |
 | `NADB_PORT=PORT node --test small-commands.js` | Checks the MySQL commands on a disposable local nadb. Each test creates and drops its own database. |
+| `NADB_PORT=PORT[,PORT] node --test differences.js` | What [runs, but not as in MySQL](../docs/12-check.md#refuse-it-when-it-is-sent), refused or warned of: as text, prepared, in a packet of several, in a comment, in a procedure and in a transaction. Name both data nodes of a disposable cluster, so that one of them does not lead. |
 | `npm test` | Tests of the tools themselves; needs no server |
 
 `compare.js` accepts `NADB` and `MYSQL` as environment variables. It

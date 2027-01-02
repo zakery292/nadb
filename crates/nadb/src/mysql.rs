@@ -3734,17 +3734,46 @@ impl Conn {
         self.one_told(sql, binary, more)
     }
 
+    /// Does it run? Not if it does not act as in MySQL and that is refused
+    /// (`differences`); or it does, with a warning.
+    fn as_in_mysql(&mut self, sql: &str, ways: crate::differences::Ways) -> bool {
+        use crate::differences::{told, Way};
+        let found = told(sql, ways);
+        if let Some((d, _)) = found.iter().find(|(_, way)| *way == Way::Refuse) {
+            self.err(1235, "42000", &d.text());
+            return false;
+        }
+        for (d, _) in found {
+            self.warned.add(Level::Warning, 1235, d.text());
+        }
+        true
+    }
+
+    /// The user variables, and nadb_differences if `sql` names it.
+    fn vars_for(&self, sql: &str) -> std::borrow::Cow<'_, HashMap<String, String>> {
+        if !sql.contains("@@") || !contains_ci(sql, "nadb_differences") {
+            return std::borrow::Cow::Borrowed(&self.vars);
+        }
+        let mut vars = self.vars.clone();
+        let node = crate::differences::node();
+        for scope in ["", "session.", "local.", "global."] {
+            let ways = if scope == "global." { node } else { self.set.differences.unwrap_or(node) };
+            vars.insert(format!("@@{}nadb_differences", scope), quote(ways.to_string().as_bytes()));
+        }
+        std::borrow::Cow::Owned(vars)
+    }
+
     /// `sql` with the values of its variables. None: as it is.
     fn with_variables(&self, sql: &str) -> Result<Option<String>, (u16, &'static str, String)> {
         // Resolve this connection's EXPLAIN setting and this node's file
         // switch before sending a query to another node.
         if !(sql.contains("@@") && (contains_ci(sql, "explain_format") || contains_ci(sql, "local_infile"))) {
-            return Ok(put_named(sql, &self.vars, true));
+            return Ok(put_named(sql, &self.vars_for(sql), true));
         }
         if nadb_sql::lexer::tokenize(sql).is_ok_and(|ts| ts.iter().any(|t| matches!(&t.tok, nadb_sql::lexer::Tok::Word(w) if w.eq_ignore_ascii_case("@@session.local_infile") || w.eq_ignore_ascii_case("@@local.local_infile")))) {
             return Err((1238, "HY000", "Variable 'local_infile' is a GLOBAL variable".into()));
         }
-        let mut vars = self.vars.clone();
+        let mut vars = self.vars_for(sql).into_owned();
         let enabled = nadb_sql::query::LOCAL_INFILE.load(Ordering::Relaxed) as u8;
         for name in ["@@local_infile", "@@global.local_infile"] {
             vars.insert(name.into(), enabled.to_string());
@@ -3843,6 +3872,11 @@ impl Conn {
                     return done;
                 }
             }
+        }
+        // (Here each statement comes by once, however it was sent.)
+        let ways = self.set.differences.unwrap_or_else(crate::differences::node);
+        if ways.any() && acct.is_none() && !self.as_in_mysql(sql, ways) {
+            return false;
         }
         let with_vars = if acct.is_some() || body { Ok(None) } else { self.with_variables(sql) };
         let with_vars = match with_vars {
@@ -4034,7 +4068,7 @@ impl Conn {
                 let mut set = Vec::new();
                 let mut ctx = local_ctx();
                 for (name, text) in var_sets(sql) {
-                    let text = put_vars(&text, &self.vars).unwrap_or(text);
+                    let text = put_vars(&text, &self.vars_for(&text)).unwrap_or(text);
                     let local = match self.value_of(&text, &mut ctx) {
                         Err(e) if e.starts_with("only an expression") => match self.value_read(&text) {
                             Ok(v) => Ok(v),
@@ -4057,7 +4091,7 @@ impl Conn {
                 }
                 // Assignments read token by token (review of dee7926: a
                 // substring test let SET @note='autocommit=1' commit).
-                let changes = match crate::settings::changes(sql, &mut |t| self.value_of(&put_vars(t, &self.vars).unwrap_or_else(|| t.to_string()), &mut ctx)) {
+                let changes = match crate::settings::changes(sql, &mut |t| self.value_of(&put_vars(t, &self.vars_for(t)).unwrap_or_else(|| t.to_string()), &mut ctx)) {
                     Ok(c) => c,
                     Err((code, state, e)) => {
                         self.err(code, state, &e);
@@ -4120,6 +4154,7 @@ impl Conn {
                         Change::Rare(name, n) => crate::settings::set_rare(&mut self.set.rare, name, n),
                         Change::ExecMax(n) => self.set.exec_max = n,
                         Change::Notes(on) => self.set.no_notes = !on,
+                        Change::Differences(ways) => self.set.differences = ways,
                         Change::ErrorsKept(n) => self.set.errors_kept = Some(n),
                         Change::Adjusted(name, v) => self.warned.add(Level::Warning, 1292, format!("Truncated incorrect {} value: '{}'", name, v)),
                         Change::TimeZone(n, off) => self.set.time_zone = (n, off),

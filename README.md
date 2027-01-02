@@ -66,7 +66,7 @@ gives a score for each version of MySQL.
 over large tables find a better order by themselves, and foreign keys and `REPLACE` do as MySQL in [more cases](docs/known-faults.md#fixed-in-017).
 
 What is missing is refused with an error, mostly one that says what to do instead. Some things are taken and do less than in MySQL: `LOCK TABLES` locks nothing,
-an `ENGINE` is ignored, and in 0.1.5 `ALTER TABLE ... ADD FULLTEXT INDEX` made an ordinary index (a search with `MATCH` is refused there). Details:
+an `ENGINE` is ignored (after 0.1.8 a node can [refuse these](docs/12-check.md#refuse-it-when-it-is-sent)), and in 0.1.5 `ALTER TABLE ... ADD FULLTEXT INDEX` made an ordinary index (a search with `MATCH` is refused there). Details:
 [doc 10](docs/10-mysql-protocol.md).
 
 Triggers, procedures, full-text indexes and database defaults can be made once **every** machine with data runs 0.1.6 or newer. Before you put a machine back to 0.1.5, drop
