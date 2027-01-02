@@ -67,6 +67,20 @@ pub(super) fn sum(e: &Expr, sources: &Sources) -> bool {
     }
 }
 
+/// Is `SET column = e` a number, or a sum with one, for an integer column? It is
+/// given as it is written. (A column alone is not: its kind may be another.)
+pub(super) fn given(e: &Expr, to: &ColDef, sources: &Sources) -> bool {
+    matches!(e, Expr::Lit(_) | Expr::Binary(..)) && matches!(to.kind, Kind::Int { .. }) && sum(e, sources)
+}
+
+/// Of the check: all the passes give back what was settled without them.
+pub(super) fn same(e: &Expr, full: impl FnOnce() -> Result<Expr, String>) {
+    if crate::template::checking() {
+        let full = full();
+        assert!(full.as_ref() == Ok(e), "settled: {e:?}\n  passes: {full:?}");
+    }
+}
+
 /// Does `typed_for` give `e` back as it is?
 pub(super) fn settled(e: &Expr, sources: &Sources, whole: bool) -> bool {
     if whole {
@@ -190,6 +204,35 @@ mod tests {
         for no in ["id", "s", "id = '5'", "s = 5", "s IN ('a', 5)", "id BETWEEN 1 AND '2'", "id = 1.5", "id = 0x05", "id = 1234567890123456789", "id = NULL", "z = 5", "d = '2024-01-01'", "y = 24",
             "e = 'a'", "b = 1", "j = 1", "n = 1", "id + 0 = 5", "id = 5 AND d", "id = 5 XOR k = 1", "NOT id = 5", "id <=> 5", "nosuch = 5"] {
             assert!(!short(no), "{no}");
+        }
+    }
+
+    /// Which UPDATEs take the short way with what they give and where; each that
+    /// does is compared with all the passes as it runs, here too.
+    #[test]
+    fn an_update_of_numbers_alone_is_settled() {
+        let db = db();
+        db.ok("INSERT INTO t (id, k, x, n) VALUES (1, 5, 7, 2.5), (2, 6, 8, 3.5)");
+        let t = read(&db, "SELECT 1 FROM t WHERE id = 1").1[0].def.clone();
+        let given = |sql: &str| {
+            let Stmt::Update(u) = Db::stmt(sql) else { panic!() };
+            let (_, c, e) = &u.sets[0];
+            super::given(e, &t.columns[t.column(c).unwrap()], &one_source(&t))
+        };
+        for yes in ["k = 3", "k = k + 1", "k = id - 2 + x", "x = k", "k = t.k + 1"] {
+            assert_eq!(given(&format!("UPDATE t SET {yes}")), yes != "x = k", "{yes}");
+        }
+        for no in ["k = NULL", "k = '3'", "k = -3", "k = 1.5", "k = k * 2", "k = n + 1", "k = z + 1", "k = DEFAULT", "k = nosuch + 1", "n = 3", "s = 3", "d = 20240101", "y = 70", "e = 1", "b = 1",
+            "k = 0x41", "k = @@autocommit + 1", "k = (SELECT 1)", "k = other.k + 1"] {
+            assert!(!given(&format!("UPDATE t SET {no}")), "{no}");
+        }
+        for (sql, k) in [("UPDATE t SET k = k + 1 WHERE id = 1", "6"), ("UPDATE t SET k = 9, k = k + x WHERE t.id = 1 AND k > 2", "16"), ("UPDATE t AS a SET a.k = a.k - 1 WHERE a.id = 1", "15"), ("UPDATE t SET k = 3 WHERE k = 15 OR id = 77", "3")] {
+            db.ok(sql);
+            assert_eq!(db.q("SELECT k FROM t WHERE id = 1"), k, "{sql}");
+        }
+        assert_eq!(db.q("SELECT k FROM t WHERE id = 2"), "6");
+        for bad in ["UPDATE t AS a SET a.k = t.k + 1 WHERE a.id = 1", "UPDATE t AS a SET k = 1 WHERE t.id = 1", "UPDATE t SET x = k + 1000 WHERE id = 1"] {
+            db.err(bad);
         }
     }
 
