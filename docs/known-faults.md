@@ -531,7 +531,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   mysqldump writes it (`/*!50001 CREATE*/ ... VIEW`): it answered right, but no dump with it could be loaded. It is refused now, as without the comment: write
   `CONCAT()`. One made before stays as it is: make it again.
 - **`CREATE PROCEDURE` and `CALL` were refused.** Procedures run now, and `nadb restore` makes those of a dump taken with `--routines`
-  ([docs/20](20-procedures.md)). Stored functions and events are still refused.
+  ([docs/20](20-procedures.md)). Stored functions and events follow in 0.1.8 ([docs/21](21-functions.md), [docs/22](22-events.md)).
 - **`CREATE TRIGGER` was refused.** Triggers run now, and `nadb restore` makes those of a dump
   ([docs/14](14-triggers.md)).
 

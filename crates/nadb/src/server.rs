@@ -2643,8 +2643,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let l: Vec<String> = node.lacking(nadb_core::FEATURE_FUNCTIONS_EVENTS).iter().map(|n| n.to_string()).collect();
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"no function can be made now: every data node must be up and run a version with stored functions, and node {} has not shown that\"}}", l.join(", ")), &mut deferred, &mut proving);
                     }
-                    // (Nor an event: docs/22-events.md section 5.)
-                    Ok(true) if matches!(r.stmt, Stmt::Event(_) | Stmt::Load(_)) && nadb_sql::events::makes(&r.batch) && !node.lacking(nadb_core::FEATURE_FUNCTIONS_EVENTS).is_empty() => {
+                    // (Nor an event: docs/22-events.md section 5. One that is there
+                    // can be changed, or nobody could stop it with a node down.)
+                    Ok(true) if (matches!(&r.stmt, Stmt::Event(e) if !e.alter) || matches!(r.stmt, Stmt::Load(_))) && nadb_sql::events::makes(&r.batch) && !node.lacking(nadb_core::FEATURE_FUNCTIONS_EVENTS).is_empty() => {
                         let l: Vec<String> = node.lacking(nadb_core::FEATURE_FUNCTIONS_EVENTS).iter().map(|n| n.to_string()).collect();
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"no event can be made now: every data node must be up and run a version with events, and node {} has not shown that\"}}", l.join(", ")), &mut deferred, &mut proving);
                     }

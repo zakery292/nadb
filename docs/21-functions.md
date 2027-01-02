@@ -107,7 +107,7 @@ One entry of the catalog for each function, next to those of the procedures: its
 
 ## 6. Scheduled events
 
-Not in. `CREATE EVENT` is refused (1235).
+They have a page of their own: [doc 22](22-events.md).
 
 ## 7. Tests
 

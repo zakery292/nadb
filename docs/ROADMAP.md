@@ -34,6 +34,7 @@ open. See R3 and R9 below.
 | Id | State | What is in it |
 |---|---|---|
 | M5.4 | In 0.1.8, more to do | [Stored functions](21-functions.md) that read, in any statement, and from a dump. Open: functions that write, and a faster loop in a body. |
+| M5.4 | In 0.1.8 | [Scheduled events](22-events.md): each moment runs at most once, whichever node leads. |
 
 ### New in 0.1.7
 
@@ -127,7 +128,7 @@ how individual features were checked.
 | M5.2 | Done in 0.1.4 | Apply index hints when choosing keys. |
 | M5.3 | Done in 0.1.0 | Temporary tables, hidden row IDs, expression indexes and `CREATE TABLE … LIKE`. |
 | M5.3 | Open | Multi-valued keys and table partitioning. |
-| M5.4 | Open | Scheduled events, and stored functions that write. |
+| M5.4 | Open | Stored functions that write. |
 | M5.5 | Open | Server-side file loading, `JSON_TABLE` and spatial types. |
 | M5.6 | Done in 0.1.0 | Named time zones and decimals up to 65 digits. |
 | M5.7 | Done in 0.1.0 | Reuse subquery results where possible, query cancellation and warnings. |

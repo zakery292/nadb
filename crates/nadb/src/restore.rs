@@ -582,7 +582,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
     }
     // First, and each by its name: they are what an application misses.
     for (kind, names) in left_out.iter().rev() {
-        let said = format!("{} {}{} of the dump not loaded, nadb has none: {}", names.len(), kind, if names.len() == 1 { "" } else { "s" }, names.join(", "));
+        let said = format!("{} {}{} of the dump not loaded{}: {}", names.len(), kind, if names.len() == 1 { "" } else { "s" }, if *kind == "event" { ", as they would change the rows that are compared (make them afterwards: docs/22-events.md)" } else { "" }, names.join(", "));
         stats.unsupported.push(said.clone());
         other_errors.insert(0, said);
     }
