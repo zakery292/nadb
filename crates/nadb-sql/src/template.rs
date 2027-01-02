@@ -19,7 +19,10 @@
 //! not give the tree of the parser for the text it was learnt from is not kept.
 //!
 //! To learn costs several parses, and pays only if the shape comes again: each
-//! shard has so much to spend, and earns it with what it saves.
+//! shard has so much time to spend, and earns it with what it saves. When a
+//! shard is full, what was of use lately stays and the new one is not taken:
+//! texts that come by turns and do not all fit would else push each other out,
+//! and each be learnt every time.
 
 use crate::ast::*;
 use crate::parser::{ParseError, Parser};
@@ -28,7 +31,7 @@ use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A longer text, or one of more values, is parsed.
 const TEXT: usize = 4096;
@@ -40,10 +43,12 @@ const SHAPES: usize = 256;
 const VARIANTS: usize = 8;
 /// ... and the bytes of each shard, keys and trees.
 const BYTES: usize = 256 << 10;
-/// What a shard has to spend at first and at most, in parses, and what it is
-/// given each second whether it saves any or not.
-const PURSE: i64 = 500;
-const GIVEN: i64 = 50;
+/// What a shard has to spend at first and at most, in nanoseconds, and what it
+/// is given for each millisecond that passes: all shards together 1% of a core.
+const PURSE: i64 = 5_000_000;
+const GIVEN: i64 = 10_000 / SHARDS as i64;
+/// How often a full shard looks for what was of no use.
+const SWEEP: Duration = Duration::from_secs(1);
 
 /// Where a value stands in a text, without quotes.
 #[derive(Clone, Copy)]
@@ -60,6 +65,8 @@ struct Tree {
     minus: Vec<bool>,
     /// About what it takes in memory.
     bytes: usize,
+    /// What the parser took for its text, in nanoseconds.
+    took: i64,
 }
 
 enum Shape {
@@ -73,6 +80,8 @@ enum Shape {
         trees: Vec<(Vec<String>, Arc<Tree>)>,
         /// Values that no tree could be made for, `trees` included.
         tried: usize,
+        /// Since the last sweep.
+        used: bool,
     },
 }
 
@@ -81,6 +90,7 @@ struct Kept {
     bytes: usize,
     purse: i64,
     paid: Instant,
+    swept: Option<Instant>,
 }
 
 /// What a key takes beside its text: its place in the map.
@@ -88,25 +98,25 @@ const ENTRY: usize = 128;
 
 impl Kept {
     fn new() -> Kept {
-        Kept { shapes: HashMap::new(), bytes: 0, purse: PURSE, paid: Instant::now() }
+        Kept { shapes: HashMap::new(), bytes: 0, purse: PURSE, paid: Instant::now(), swept: None }
     }
 
-    /// Room for `more` bytes: those of no use go first, then all.
-    fn room(&mut self, more: usize) {
+    /// Is there room for `more` bytes? Those of no use since the last sweep go.
+    fn room(&mut self, more: usize) -> bool {
         let full = |k: &Kept| k.shapes.len() >= SHAPES || k.bytes + more > BYTES;
-        if full(self) {
-            self.shapes.retain(|_, s| matches!(s, Shape::Known { .. }));
+        if full(self) && self.swept.is_none_or(|t| t.elapsed() >= SWEEP) {
+            self.swept = Some(Instant::now());
+            self.shapes.retain(|_, s| if let Shape::Known { used, .. } = s { std::mem::take(used) } else { false });
             self.bytes = self.shapes.iter().map(|(k, s)| k.len() + ENTRY + if let Shape::Known { trees, .. } = s { trees.iter().map(|t| t.1.bytes).sum() } else { 0 }).sum();
-            if full(self) {
-                (self.shapes, self.bytes) = (HashMap::new(), 0);
-            }
         }
-        self.bytes += more;
+        let is = !full(self);
+        self.bytes += if is { more } else { 0 };
+        is
     }
 
     /// May something be learnt now?
     fn affords(&mut self) -> bool {
-        let given = self.paid.elapsed().as_millis() as i64 * GIVEN / 1000;
+        let given = self.paid.elapsed().as_millis() as i64 * GIVEN;
         if given > 0 {
             (self.purse, self.paid) = ((self.purse + given).min(PURSE), Instant::now());
         }
@@ -115,7 +125,12 @@ impl Kept {
 }
 
 type Shard = Mutex<Kept>;
-static SHAPES_KEPT: LazyLock<(RandomState, [Shard; SHARDS])> = LazyLock::new(|| (RandomState::new(), std::array::from_fn(|_| Mutex::new(Kept::new()))));
+type Store = (RandomState, [Shard; SHARDS]);
+static SHAPES_KEPT: LazyLock<Store> = LazyLock::new(store);
+
+fn store() -> Store {
+    (RandomState::new(), std::array::from_fn(|_| Mutex::new(Kept::new())))
+}
 
 /// 0: not asked yet, 1: on, 2: off, 3: on, and each tree is compared with the
 /// parser's (`NADB_TEMPLATES=off | check`).
@@ -145,7 +160,7 @@ pub(crate) fn checking() -> bool {
 /// `Parser::new(sql)?.in_db(db).next_stmt()` gives.
 pub fn parse(sql: &str, db: &str) -> Result<Option<Stmt>, ParseError> {
     let m = mode();
-    let Some(st) = (if m == 2 { None } else { known(sql, db) }) else { return parsed(sql, db) };
+    let Some(st) = (if m == 2 { None } else { known(&SHAPES_KEPT, sql, db) }) else { return parsed(sql, db) };
     if m == 3 {
         let real = parsed(sql, db);
         assert!(real.as_ref().is_ok_and(|r| r.as_ref() == Some(&st)), "template: {sql}\n  kept:   {st:?}\n  parser: {real:?}");
@@ -157,35 +172,39 @@ fn parsed(sql: &str, db: &str) -> Result<Option<Stmt>, ParseError> {
     Parser::new(sql).and_then(|p| p.in_db(db).next_stmt()).map(|o| o.map(|p| p.stmt))
 }
 
-fn known(sql: &str, db: &str) -> Option<Stmt> {
+fn known((hasher, shards): &Store, sql: &str, db: &str) -> Option<Stmt> {
     if sql.len() > TEXT || !matches!(sql.as_bytes().first()?.to_ascii_lowercase(), b's' | b'i' | b'u' | b'd' | b'r') {
         return None;
     }
     let (key, places) = shape(sql, db)?;
-    let (hasher, shards) = &*SHAPES_KEPT;
     let shard = &shards[hasher.hash_one(&key[..]) as usize % SHARDS];
     let of = |p: &Place| &sql[p.from..p.to];
     let tree = {
         let mut all = shard.lock().unwrap_or_else(|p| p.into_inner());
         let found = match all.shapes.get_mut(&key[..]) {
             None => {
-                all.room(key.len() + ENTRY);
-                all.shapes.insert(key.into(), Shape::Once);
+                if all.room(key.len() + ENTRY) {
+                    all.shapes.insert(key.into(), Shape::Once);
+                }
                 return None;
             }
             Some(Shape::Never) => return None,
             Some(Shape::Once) => None,
-            Some(Shape::Known { fixed, trees, tried }) => {
+            Some(Shape::Known { fixed, trees, tried, used }) => {
                 let same = |v: &[String]| places.iter().zip(&*fixed).filter(|(_, f)| **f).map(|(p, _)| of(p)).eq(v.iter().map(String::as_str));
                 match trees.iter().find(|(v, _)| same(v)) {
-                    Some((_, t)) => Some(t.clone()),
+                    Some((_, t)) => {
+                        *used = true;
+                        Some(t.clone())
+                    }
                     None if *tried >= VARIANTS => return None,
                     None => None,
                 }
             }
         };
         match &found {
-            Some(_) => all.purse = (all.purse + 1).min(PURSE),
+            // (A copy is not free: about half of it is saved.)
+            Some(t) => all.purse = (all.purse + t.took / 2).min(PURSE),
             None if !all.affords() => return None,
             None => {}
         }
@@ -195,12 +214,15 @@ fn known(sql: &str, db: &str) -> Option<Stmt> {
         return Some(t.with(&places, sql));
     }
     // (Outside the lock. Two connections may learn the same one at once.)
-    let mut parses = 0;
-    let learnt = learn(sql, db, &places, &mut parses).filter(|(_, t)| t.bytes <= BYTES / 8);
+    let from = Instant::now();
+    let learnt = learn(sql, db, &places).filter(|(_, t)| t.bytes <= BYTES / 8);
+    let took = from.elapsed().as_nanos() as i64;
     let mut all = shard.lock().unwrap_or_else(|p| p.into_inner());
-    all.purse -= parses;
+    all.purse -= took;
     // (The key is counted again: it may have gone since.)
-    all.room(key.len() + ENTRY + learnt.as_ref().map_or(0, |l| l.1.bytes));
+    if !all.room(key.len() + ENTRY + learnt.as_ref().map_or(0, |l| l.1.bytes)) {
+        return None;
+    }
     let at = all.shapes.entry(key.into()).or_insert(Shape::Once);
     match learnt {
         None => {
@@ -211,14 +233,14 @@ fn known(sql: &str, db: &str) -> Option<Stmt> {
             match at {
                 // (What belongs to a shape can depend on its values: then only
                 // those places that always did are not enough.)
-                Shape::Known { fixed: f, trees, tried } if *f == fixed => {
+                Shape::Known { fixed: f, trees, tried, .. } if *f == fixed => {
                     if !trees.iter().any(|(v, _)| *v == own) {
                         trees.push((own, Arc::new(tree)));
                     }
                     *tried += 1;
                 }
                 Shape::Known { .. } => *at = Shape::Never,
-                _ => *at = Shape::Known { fixed, trees: vec![(own, Arc::new(tree))], tried: 1 },
+                _ => *at = Shape::Known { fixed, trees: vec![(own, Arc::new(tree))], tried: 1, used: true },
             }
         }
     }
@@ -281,9 +303,18 @@ fn shape(sql: &str, db: &str) -> Option<(Vec<u8>, Vec<Place>)> {
     Some((key, places))
 }
 
+/// What each mark begins with.
+const MARK: &str = "7306512948";
+const FIRST: usize = 41_000_000;
+
 /// The mark for place `i`: 18 digits, in a text or as a number.
 fn mark(i: usize) -> String {
-    format!("7306512948{:08}", 41_000_000 + i)
+    format!("{MARK}{:08}", FIRST + i)
+}
+
+/// The place that `t` begins with the mark of.
+fn place(t: &str) -> Option<usize> {
+    t.strip_prefix(MARK)?.get(..8)?.parse::<usize>().ok()?.checked_sub(FIRST)
 }
 
 /// `sql` with the marks in the places that `put` says.
@@ -298,34 +329,36 @@ fn marked(sql: &str, places: &[Place], put: impl Fn(usize) -> bool) -> String {
     out
 }
 
-fn learn(sql: &str, db: &str, places: &[Place], parses: &mut i64) -> Option<(Vec<bool>, Tree)> {
-    let mut parsed = |sql: &str| {
-        *parses += 1;
-        parsed(sql, db).ok().flatten()
-    };
+fn learn(sql: &str, db: &str, places: &[Place]) -> Option<(Vec<bool>, Tree)> {
+    let parsed = |sql: &str| parsed(sql, db).ok().flatten();
+    let from = Instant::now();
     let real = parsed(sql)?;
+    let took = from.elapsed().as_nanos() as i64;
     if !simple(&real) {
         return None;
     }
-    let found = |st: &Stmt, i: usize| {
-        let (m, mut whole) = (mark(i), 0);
-        values(&mut st.clone(), &mut |l| whole += usize::from(stands(l, &m, places[i].text).is_some()));
-        // (Nowhere else either: in a name, a title, another text.)
-        whole == 1 && format!("{st:?}").matches(&m).count() == 1
+    // Which marks stand once as a value, whole, and nowhere else: in a name, a
+    // title, another text.
+    let found = |st: &mut Stmt| {
+        let (mut whole, mut all) = (vec![0; places.len()], vec![0; places.len()]);
+        values(st, &mut |l| if let Some((i, _)) = stands(l, places) { whole[i] += 1 });
+        let text = format!("{st:?}");
+        text.match_indices(MARK).filter_map(|(at, _)| place(&text[at..])).for_each(|i| if let Some(n) = all.get_mut(i) { *n += 1 });
+        whole.iter().zip(&all).map(|n| n == (&1, &1)).collect::<Vec<bool>>()
     };
     // All at once, which most statements allow. Else each by itself: one that
     // the parser does not take there must not hide the others.
     let fixed: Vec<bool> = match parsed(&marked(sql, places, |_| true)) {
-        Some(st) => (0..places.len()).map(|i| !found(&st, i)).collect(),
-        None => (0..places.len()).map(|i| !parsed(&marked(sql, places, |k| k == i)).is_some_and(|st| found(&st, i))).collect(),
+        Some(mut st) => found(&mut st).iter().map(|f| !f).collect(),
+        None => (0..places.len()).map(|i| !parsed(&marked(sql, places, |k| k == i)).is_some_and(|mut st| found(&mut st)[i])).collect(),
     };
     let mut stmt = parsed(&marked(sql, places, |i| !fixed[i]))?;
-    if (0..places.len()).any(|i| !fixed[i] && !found(&stmt, i)) {
+    if found(&mut stmt).iter().zip(&fixed).any(|(is, fixed)| !is && !fixed) {
         return None;
     }
     let mut minus = vec![false; places.len()];
     values(&mut stmt, &mut |l| {
-        if let Some((i, m)) = (0..places.len()).filter(|i| !fixed[*i]).find_map(|i| Some((i, stands(l, &mark(i), places[i].text)?))) {
+        if let Some((i, m)) = stands(l, places).filter(|(i, _)| !fixed[*i]) {
             (minus[i], *l) = (m, Lit::Param(i));
         }
     });
@@ -333,18 +366,19 @@ fn learn(sql: &str, db: &str, places: &[Place], parses: &mut i64) -> Option<(Vec
     let (mut nodes, names) = (0, sql.len());
     each(&mut stmt, &mut |_| nodes += 1);
     let bytes = std::mem::size_of::<Stmt>() + nodes * (std::mem::size_of::<Expr>() + 64) + 2 * names;
-    let tree = Tree { stmt, minus, bytes };
+    let tree = Tree { stmt, minus, bytes, took };
     (tree.with(places, sql) == real).then_some((fixed, tree))
 }
 
-/// Is that the mark `m`, and does a minus stand before it?
-fn stands(l: &Lit, m: &str, text: bool) -> Option<bool> {
-    match l {
-        Lit::Str(t) if text && t == m => Some(false),
-        Lit::Num(n) if !text && n == m => Some(false),
-        Lit::Num(n) if !text && n.strip_prefix('-') == Some(m) => Some(true),
-        _ => None,
-    }
+/// The place whose mark that is, of its kind, and does a minus stand before it?
+fn stands(l: &Lit, places: &[Place]) -> Option<(usize, bool)> {
+    let (t, text, minus) = match l {
+        Lit::Str(t) => (t.as_str(), true, false),
+        Lit::Num(n) => n.strip_prefix('-').map_or((n.as_str(), false, false), |n| (n, false, true)),
+        _ => return None,
+    };
+    let i = place(t).filter(|i| t.len() == MARK.len() + 8 && places.get(*i).is_some_and(|p| p.text == text))?;
+    Some((i, minus))
 }
 
 impl Tree {
@@ -481,10 +515,10 @@ mod tests {
     /// Parsed until it is known, then with other values: always the parser's.
     /// Says whether the last one came from what was kept.
     fn run(texts: &[&str]) -> bool {
-        let mut kept = false;
+        let (mut kept, own) = (false, store());
         for t in texts {
             for _ in 0..3 {
-                let k = known(t, "tpl");
+                let k = known(&own, t, "tpl");
                 kept = k.is_some();
                 if let Some(st) = k {
                     assert_eq!(Some(st), parsed(t, "tpl").unwrap(), "{t}");
@@ -550,7 +584,8 @@ mod tests {
             };
             let quoted = |v: &str| format!("'{v}'");
             let db = format!("matrix{n}");
-            let mut ask = |sql: &str| if let Some(st) = known(sql, &db) {
+            let own = store();
+            let mut ask = |sql: &str| if let Some(st) = known(&own, sql, &db) {
                 kept += 1;
                 assert_eq!(Ok(Some(st)), parsed(sql, &db).map_err(|e| format!("{e:?}")), "{sql}");
             };
@@ -603,45 +638,48 @@ mod tests {
             assert!(!run(&[t, t]), "{t}");
         }
         // Another database is another shape.
-        run(&["SELECT z FROM t WHERE z=1"]);
-        assert!(known("SELECT z FROM t WHERE z=1", "tpl2").is_none());
+        let own = store();
+        (0..3).for_each(|_| drop(known(&own, "SELECT z FROM t WHERE z=1", "tpl")));
+        assert!(known(&own, "SELECT z FROM t WHERE z=1", "tpl").is_some() && known(&own, "SELECT z FROM t WHERE z=1", "tpl2").is_none());
     }
 
     #[test]
     fn what_is_kept_is_bounded() {
+        let own = store();
         for i in 0..SHAPES * SHARDS * 3 {
             let t = format!("SELECT c{i} FROM t WHERE a=1");
-            known(&t, "many");
+            known(&own, &t, "many");
         }
-        for s in &SHAPES_KEPT.1 {
+        for s in &own.1 {
             let s = s.lock().unwrap();
             assert!(s.shapes.len() <= SHAPES && s.bytes <= BYTES);
         }
         for i in 0..50 {
             let t = format!("SELECT a FROM t WHERE q=1 LIMIT {i}");
-            (0..3).for_each(|_| drop(known(&t, "lim")));
+            (0..3).for_each(|_| drop(known(&own, &t, "lim")));
         }
         let (key, _) = shape("SELECT a FROM t WHERE q=1 LIMIT 1", "lim").unwrap();
-        let found = SHAPES_KEPT.1.iter().find_map(|s| s.lock().unwrap().shapes.get(&key[..]).map(|s| if let Shape::Known { trees, .. } = s { trees.len() } else { 0 }));
+        let found = own.1.iter().find_map(|s| s.lock().unwrap().shapes.get(&key[..]).map(|s| if let Shape::Known { trees, .. } = s { trees.len() } else { 0 }));
         assert!(found.is_none_or(|n| n <= VARIANTS), "{found:?}");
     }
 
     /// Long statements, each twice: their trees count, not their texts alone.
     #[test]
     fn trees_count_as_memory() {
+        let own = store();
         for i in 0..1500 {
             let t = format!("SELECT c FROM t WHERE 1 = a{}{}", "+a".repeat(1500), i + 1_000_000_000_000_000_000u64);
-            (0..2).for_each(|_| drop(known(&t, "long")));
+            (0..2).for_each(|_| drop(known(&own, &t, "long")));
             let t = format!("SELECT x{i} FROM t WHERE 1 = a{}", "+a".repeat(100));
-            (0..2).for_each(|_| drop(known(&t, "long")));
+            (0..2).for_each(|_| drop(known(&own, &t, "long")));
         }
-        for s in &SHAPES_KEPT.1 {
+        for s in &own.1 {
             let s = s.lock().unwrap();
             let sum: usize = s.shapes.iter().map(|(k, s)| k.len() + ENTRY + if let Shape::Known { trees, .. } = s { trees.iter().map(|t| t.1.bytes).sum::<usize>() } else { 0 }).sum();
             assert!(sum <= s.bytes && s.bytes <= BYTES, "{sum} {}", s.bytes);
         }
         let Some(st) = parsed("SELECT c FROM t WHERE 1 = a+a+a+a+a+a+a+a+a+a+a+a", "").unwrap() else { panic!() };
-        let (_, tree) = learn("SELECT c FROM t WHERE 1 = a+a+a+a+a+a+a+a+a+a+a+a", "", &[], &mut 0).unwrap();
+        let (_, tree) = learn("SELECT c FROM t WHERE 1 = a+a+a+a+a+a+a+a+a+a+a+a", "", &[]).unwrap();
         assert!(tree.stmt == st && tree.bytes > 24 * std::mem::size_of::<Expr>());
     }
 
@@ -649,17 +687,41 @@ mod tests {
     #[test]
     fn learning_has_to_pay() {
         let mut kept = Kept::new();
-        let mut learnt = 0;
+        let from = Instant::now();
+        let mut spent = 0;
         for _ in 0..10_000 {
-            if kept.affords() { learnt += 1; kept.purse -= 5; }
+            if kept.affords() {
+                spent += 100_000;
+                kept.purse -= 100_000;
+            }
         }
-        assert!((90..200).contains(&learnt), "{learnt}");
-        kept.purse += 1;
-        assert!(kept.purse <= 1 || kept.affords());
-        let mut all = 0;
-        let list = (0..50).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-        let text = format!("SELECT a FROM t WHERE id IN ({list}) ORDER BY id LIMIT 20 OFFSET 40");
-        let (_, places) = shape(&text, "").unwrap();
-        assert!(learn(&text, "", &places, &mut all).is_some() && all <= 4, "{all} parses");
+        assert!(spent <= PURSE + 100_000 + (from.elapsed().as_millis() as i64 + 1) * GIVEN, "{spent}");
+    }
+
+    /// More than fits, by turns: what is kept stays and is of use.
+    #[test]
+    fn a_full_shard_keeps_what_is_of_use() {
+        let mut kept = Kept::new();
+        let size = BYTES / 10;
+        let mut hits = 0;
+        for i in 0..400u32 {
+            let key = (i % 20).to_be_bytes();
+            if let Some(Shape::Known { used, .. }) = kept.shapes.get_mut(&key[..]) {
+                *used = true;
+                hits += 1;
+            } else if kept.room(size) {
+                let tree = Tree { stmt: parsed("SELECT 1", "").unwrap().unwrap(), minus: Vec::new(), bytes: size - ENTRY - 4, took: 0 };
+                kept.shapes.insert(key[..].into(), Shape::Known { fixed: Vec::new(), trees: vec![(Vec::new(), Arc::new(tree))], tried: 1, used: false });
+            }
+            if i == 200 {
+                kept.swept = None;
+            }
+        }
+        assert!(hits > 150, "{hits}");
+        // And what was not of use makes room.
+        kept.swept = None;
+        assert!(!kept.room(size));
+        kept.swept = None;
+        assert!(kept.room(size) && kept.shapes.is_empty());
     }
 }

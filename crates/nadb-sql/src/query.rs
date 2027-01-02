@@ -8810,7 +8810,7 @@ fn select_top_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     let owned;
     let sel = if settled::asks_settings(&sel.items) {
         let mut b = sel.clone();
-        for it in b.items.iter_mut() {
+        for it in b.items.iter_mut().filter(|i| settled::asks_setting(i)) {
             if let SelItem::Expr(e, name) = it {
                 // (Headed by what is written, not by its value.)
                 name.get_or_insert_with(|| expr_text(e));

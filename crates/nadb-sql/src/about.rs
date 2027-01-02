@@ -18,7 +18,7 @@ pub(crate) fn of_text(name: &str) -> bool {
 /// Must the collations that meet in `e` be looked at (mixes)? Not where all
 /// its columns have one, that of the connection too if there is a text of
 /// no column but a constant.
-fn meets(e: &Expr, sources: &Sources) -> bool {
+pub(super) fn meets(e: &Expr, sources: &Sources) -> bool {
     let own = (Charset::Full, crate::rare::texts());
     let (mut seen, mut look, mut other, mut wide) = (None, false, crate::rare::names().starts_with("utf8mb3"), false);
     walk(e, &mut |x| match x {

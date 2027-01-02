@@ -83,6 +83,11 @@ pub(super) fn settled(e: &Expr, sources: &Sources, whole: bool) -> bool {
 /// Is a setting (`@@x`) among what is selected? As a look for `@@` in all of it
 /// written out: where that is not clear at once it is written out.
 pub(super) fn asks_settings(items: &[SelItem]) -> bool {
+    items.iter().any(asks_setting)
+}
+
+/// (Not its title: `a AS `@@x``.)
+pub(super) fn asks_setting(item: &SelItem) -> bool {
     fn none(e: &Expr) -> bool {
         let no = |t: &str| !t.contains('@');
         match e {
@@ -94,14 +99,11 @@ pub(super) fn asks_settings(items: &[SelItem]) -> bool {
             _ => false,
         }
     }
-    let clear = items.iter().all(|i| match i {
-        SelItem::Expr(e, a) => none(e) && a.as_ref().is_none_or(|a| !a.contains('@')),
-        SelItem::Wild(q) => q.as_ref().is_none_or(|q| !q.contains('@')),
-        SelItem::Joined(_) => false,
-    });
-    let written = || format!("{:?}", items).to_ascii_lowercase().contains("@@");
+    let SelItem::Expr(e, _) = item else { return false };
+    let clear = none(e);
+    let written = || format!("{e:?}").contains("@@");
     if clear && crate::template::checking() {
-        assert!(!written(), "settings in {items:?}");
+        assert!(!written(), "settings in {e:?}");
     }
     !clear && written()
 }
@@ -260,7 +262,7 @@ mod tests {
         for yes in ["SELECT @@autocommit", "SELECT 1, IF(@@autocommit = 1, 'a', 'b')", "SELECT CAST(@@port AS CHAR)"] {
             assert!(asks(yes), "{yes}");
         }
-        for no in ["SELECT 1", "SELECT a, t.b, COUNT(*) FROM t", "SELECT 'a@b'", "SELECT CASE WHEN a THEN 1 END FROM t", "SELECT t.* FROM t"] {
+        for no in ["SELECT 1", "SELECT a, t.b, COUNT(*) FROM t", "SELECT 'a@b'", "SELECT CASE WHEN a THEN 1 END FROM t", "SELECT t.* FROM t", "SELECT a AS `@@x`, t.b FROM t"] {
             assert!(!asks(no), "{no}");
         }
     }

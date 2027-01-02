@@ -774,15 +774,16 @@ each time, by the tables as they are then.
   it is, whatever it says, is put in: a side of a comparison, or one of an
   INSERT. One in a function or in what is selected belongs to the text. At most
   4,096 texts are kept, 4 MiB in all with their parsed forms (by estimate). To
-  make them may cost only what they save, so texts that never come again are
-  soon left to the parser.
+  make them may take only the time that they save, and 1% of a core. When the
+  room is full, what was of use in the last second stays: with more texts than
+  fit, some are kept and the others go to the parser.
 - A condition that compares an INT or a text column with its like takes none
   of the passes for dates, JSON, years and so on (`settled.rs`).
 - `id = 5` on the whole primary key, and a join that primary keys narrow to one
   row, are not compared with other ways.
 - A SELECT of columns of one table, with plain comparisons or no WHERE, and no
   ORDER BY, goes straight from its parsed form to the rows (`plain.rs`). Not
-  for a view, a table with row policies, a JSON column or FOR UPDATE, say.
+  where two collations or character sets meet, for a view, a table with row policies, a JSON column or FOR UPDATE, say.
 - The answer of a join or a sum that fits one page goes to the client as typed
   rows, as that of a SELECT from one table does, not by way of JSON.
 

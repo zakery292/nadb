@@ -29,7 +29,7 @@ pub(super) fn ready(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx,
     }
     let mut sources = resolve_sources(from, &[], cat, s).ok()?;
     let src = &sources[0];
-    if src.policy.is_some() || !sel.filter.as_ref().is_none_or(|f| settled::condition(f, &sources)) {
+    if src.policy.is_some() || !sel.filter.as_ref().is_none_or(|f| settled::condition(f, &sources) && !about::meets(f, &sources)) {
         return None;
     }
     let mut need = vec![false; src.def.columns.len()];
@@ -106,6 +106,36 @@ pub(super) fn compare(sources: &Sources, cols: &[Column], exprs: &[Expr], filter
 mod tests {
     use super::*;
     use crate::testkit::{Db, NOW};
+
+    /// The review of 63644b82: where two collations or character sets meet, one
+    /// gives way or it is an error, also if no row is read.
+    #[test]
+    fn texts_of_two_kinds_go_the_long_way() {
+        let db = Db::new();
+        db.ok("CREATE TABLE c (id INT PRIMARY KEY, a VARCHAR(9), g VARCHAR(9) COLLATE utf8mb4_general_ci, l VARCHAR(9) CHARACTER SET latin1, s VARCHAR(9) CHARACTER SET ascii)");
+        struct Rows(usize);
+        impl stream::Sink for Rows {
+            fn fields(&mut self, _: &ResultSet) -> Result<(), String> { Ok(()) }
+            fn row(&mut self, _: Vec<Value>) -> Result<(), String> { self.0 += 1; Ok(()) }
+        }
+        let read = |w: &str| {
+            let Stmt::Select(sel) = Db::stmt(&format!("SELECT id FROM c WHERE {w}")) else { panic!() };
+            let short = ready(&sel, &db.cat(), &db, &mut Ctx::new(NOW, 1), &db.s).is_some();
+            let mut rows = Rows(0);
+            (short, stream::select_to(&sel, &db.cat(), &db, &mut Ctx::new(NOW, 1), &db.s, &mut rows).map(|_| rows.0))
+        };
+        let wrong = |w: &str| {
+            let (short, r) = read(w);
+            assert!(!short && r.as_ref().is_err_and(|e| e.contains("Illegal mix of collations")), "{w}: {short} {r:?}");
+        };
+        wrong("a = g");
+        db.ok("INSERT INTO c VALUES (1, 'e', 'e', 'e', 'e'), (2, 'x', 'y', 'z', 'w')");
+        ["a = g", "a BETWEEN 'a' AND g", "a IN ('q', g)", "s = 'é'", "id = 1 AND a < g"].iter().for_each(|w| wrong(w));
+        assert_eq!((read("a = l"), read("l = s")), ((false, Ok(1)), (false, Ok(1))));
+        for w in ["a = 'e'", "g = 'E'", "a = 'é'", "l = 'e'", "s > 'a' AND s < 'f'"] {
+            assert_eq!(read(w), (true, Ok(1)), "{w}");
+        }
+    }
 
     /// Which statements take it. (That it is right is asked wherever one is
     /// taken: these tests run with the check.)
