@@ -765,8 +765,9 @@ each wastes at most a 500th of a CPU, all of them together a fifth. A try with
 8,192 rows takes its turn on the CPU that long reads share, like a read on a
 query thread.
 
-Measured for 0.1.9 on a shared machine, one node pinned to 2 CPUs, other
-programs beside it on the same two. 40 connections with pauses, 490 SELECTs a
+Measured for 0.1.9 on a shared machine, one node pinned to 2 CPUs, with
+three programs on each of them that compute and sleep in turn (about 30 % of a
+CPU each). 40 connections with pauses, 490 SELECTs a
 second, half by key and half a sum over 3,000 rows; eight rounds of 8 s with
 each build, both at the same time, CPUs swapped. Per SELECT, without and with
 the larger try:
@@ -779,14 +780,15 @@ the larger try:
 | the sum, median | 2.6 ms | 1.7 ms |
 | the read by key, median | 0.30 ms | 0.31 ms |
 
-With a mix of ten kinds of statement instead (one read in ten such a sum,
+With a mix of nine kinds of statement instead (one read in ten such a sum,
 writes, transactions and a few long reads beside them; about 800 reads a
 second, eight rounds of 10 s) the sum's median went from 3.1 to 2.4 ms, and
 reads by key stayed as they were. So did 1, 16 and 64 connections that read by
 key without a pause, 16 that write, and one long read beside 16 by key: each
 within the differences between rounds. The 99th percentiles went up and down
-between rounds by more than the two builds differed. Not measured: a cluster of several nodes, reads that come
-through another node, tables that do not fit in the cache.
+between rounds by more than the two builds differed. Not measured: a cluster
+of several nodes, reads that come through another node, tables that do not fit
+in the cache.
 
 A `SELECT ... FOR UPDATE`, `UPDATE` or `DELETE` by unique keys in a
 transaction, and there an `INSERT` of a few rows without `AUTO_INCREMENT`, is
