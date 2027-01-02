@@ -29,8 +29,20 @@ struct Voters {
     file: PathBuf,
     /// How many links each has made, and during which it said it last.
     said: Mutex<BTreeMap<NodeId, (u64, Option<u64>)>>,
+    /// Who knows the numbers of indexes (ddl::number_indexes). Only while it
+    /// is linked: one that is away may come back older. Not kept: unheard is
+    /// no, and costs only time.
+    numbered: Mutex<BTreeMap<NodeId, Numbers>>,
     kept: Mutex<String>,
     asker: OnceLock<std::thread::Thread>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Numbers {
+    /// Its links now, how often one came or went, and when of these it said it.
+    links: usize,
+    turn: u64,
+    said: Option<u64>,
 }
 
 static HERE: OnceLock<Voters> = OnceLock::new();
@@ -44,7 +56,7 @@ impl Voters {
         let ids: Vec<NodeId> = kept.strip_prefix(&line).and_then(|r| r.strip_prefix('\n')?.strip_suffix('\n')).map(|r| r.split(' ').filter_map(|i| i.parse().ok()).collect()).unwrap_or_default();
         let others: Vec<Member> = members.iter().filter(|m| m.id != me && m.kind == NodeKind::Data).cloned().collect();
         let said = others.iter().map(|m| (m.id, (0, ids.contains(&m.id).then_some(0)))).collect();
-        Voters { others, set, line, file, said: Mutex::new(said), kept: Mutex::new(kept), asker: OnceLock::new() }
+        Voters { others, set, line, file, said: Mutex::new(said), numbered: Mutex::default(), kept: Mutex::new(kept), asker: OnceLock::new() }
     }
 
     fn said(&self, id: NodeId) -> (u64, Option<u64>) {
@@ -55,14 +67,36 @@ impl Voters {
         matches!(self.said(id), (n, Some(at)) if n == at)
     }
 
+    fn numbers(&self, id: NodeId) -> bool {
+        let n = self.numbered(id);
+        n.links > 0 && n.said == Some(n.turn)
+    }
+
+    fn numbered(&self, id: NodeId) -> Numbers {
+        self.numbered.lock().unwrap_or_else(|p| p.into_inner()).get(&id).copied().unwrap_or_default()
+    }
+
+    fn linked(&self, id: NodeId, up: bool) {
+        let mut l = self.numbered.lock().unwrap_or_else(|p| p.into_inner());
+        let n = l.entry(id).or_default();
+        n.turn += 1;
+        n.links = if up { n.links + 1 } else { n.links.saturating_sub(1) };
+    }
+
     /// Does it have it, by its own word now or, without one, its last one?
     fn has(&self, m: &Member) -> bool {
-        let link = self.said(m.id).0;
+        let (link, turn) = (self.said(m.id).0, self.numbered(m.id).turn);
         let up = m.client_addr().to_socket_addrs().is_ok_and(|mut a| a.any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(1)).is_ok()));
         let until = Instant::now() + Duration::from_secs(2);
         let word = if up { loop {
             match crate::request_wait(&m.client_addr(), "STATUS", Duration::from_secs(2)) {
-                Ok(s) => break Some(self.says(m.id, &s)),
+                Ok(s) => {
+                    let mut l = self.numbered.lock().unwrap_or_else(|p| p.into_inner());
+                    let yes = self.says(m.id, &s) && crate::field(&s, "indexes") == Some(&self.set);
+                    l.entry(m.id).or_default().said = yes.then_some(turn);
+                    drop(l);
+                    break Some(self.says(m.id, &s));
+                }
                 Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
                 Err(_) => break None,
             }
@@ -80,6 +114,7 @@ impl Voters {
     fn tell(&self) {
         if HERE.get().is_some_and(|h| std::ptr::eq(h, self)) {
             nadb_sql::ddl::keep_databases(self.others.iter().all(|m| self.known(m.id)));
+            nadb_sql::ddl::number_indexes(self.others.iter().all(|m| self.numbers(m.id)));
         }
     }
 
@@ -115,7 +150,7 @@ pub fn watch(me: NodeId, members: &[Member], dir: &Path) {
     if members.iter().any(|m| m.id == me && m.kind == NodeKind::Data) && !v.others.is_empty() {
         crate::server::kept("voters", crate::server::SMALL_STACK, move || loop {
             let _ = v.asker.set(std::thread::current());
-            v.others.iter().filter(|m| !v.known(m.id)).for_each(|m| _ = v.has(m));
+            v.others.iter().filter(|m| !v.known(m.id) || !v.numbers(m.id)).for_each(|m| _ = v.has(m));
             std::thread::park_timeout(Duration::from_secs(1));
         });
     }
@@ -127,6 +162,15 @@ pub fn joins(id: NodeId) {
     if let Some(s) = v.said.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&id) {
         s.0 += 1;
     }
+    v.linked(id, true);
+    v.tell();
+    v.asker.get().inspect(|t| t.unpark());
+}
+
+/// A link of `id` ended.
+pub fn leaves(id: NodeId) {
+    let Some(v) = HERE.get() else { return };
+    v.linked(id, false);
     v.tell();
     v.asker.get().inspect(|t| t.unpark());
 }
@@ -195,6 +239,21 @@ mod tests {
             assert!(!v.has(&members[1]) && !new().has(&members[1]), "gone again, and it was an old one");
             assert!(run(&v, at(), yes));
         }
+        // The numbers of indexes are a word of their own, for this link only.
+        assert!(run(&v, at(), yes) && !v.numbers(1), "0.1.7 says nothing of them");
+        let both = r#"{"node":1,"databases":"0D1D2W","indexes":"0D1D2W"}"#;
+        assert!(run(&v, at(), both) && !v.numbers(1), "no link");
+        v.linked(1, true);
+        assert!(!v.numbers(1) && run(&v, at(), both) && v.numbers(1) && !new().numbers(1));
+        v.linked(1, false);
+        assert!(!v.numbers(1), "away: it may come back as an older one");
+        v.linked(1, true);
+        assert!(!v.numbers(1) && run(&v, at(), yes) && !v.numbers(1), "and did");
+        assert!(run(&v, at(), both) && v.numbers(1));
+        // A new link before the end of the old one is noticed.
+        v.linked(1, true);
+        v.linked(1, false);
+        assert!(!v.numbers(1) && run(&v, at(), both) && v.numbers(1));
         std::fs::remove_dir_all(d).unwrap();
     }
 }

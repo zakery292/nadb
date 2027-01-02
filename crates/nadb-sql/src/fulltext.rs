@@ -89,7 +89,7 @@ pub(crate) fn copy_marker(name: &str, value: &[u8]) -> bool {
 /// Both a backup catalog and a DDL batch use the same representation.
 pub fn needs(key: &[u8], value: &[u8]) -> u8 {
     match key.strip_prefix(&[0; 6]) {
-        Some([b'T', ..]) => match value.get(4..).and_then(|s| s.strip_prefix(b"/*nadb-fulltext-")) {
+        Some([b'T', ..]) => match value.get(4..).map(|s| s.strip_prefix(crate::alter::NUMBERED.as_bytes()).unwrap_or(s)).and_then(|s| s.strip_prefix(b"/*nadb-fulltext-")) {
             Some([b'1', ..]) => 1,
             Some(_) => 2,
             None => 0,
@@ -122,9 +122,10 @@ pub fn makes(stmt: &crate::ast::Stmt, batch: &crate::exec::Batch) -> u8 {
 // The catalog and the in-progress ALTER both store CREATE text. Strip the
 // version on load so it cannot leak into SHOW CREATE or a logical dump.
 pub(crate) fn versioned(t: &TableDef, sql: String) -> String {
+    let word = if t.numbered { crate::alter::NUMBERED } else { "" };
     match version_of(t) {
-        0 => sql,
-        v => format!("/*nadb-fulltext-{v}*/ {sql}"),
+        0 => format!("{word}{sql}"),
+        v => format!("{word}/*nadb-fulltext-{v}*/ {sql}"),
     }
 }
 

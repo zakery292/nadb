@@ -1200,7 +1200,7 @@ pub(crate) fn follow(st: &Stmt, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
     let begun = crate::alter::begins(batch);
     for n in sec.keys() {
         let text = match (batch.changes.get(&catalog_table_key(n)), &begun) {
-            (Some(Some(v)), _) if v.len() > 4 => String::from_utf8_lossy(&v[4..]).into_owned(),
+            (Some(Some(v)), _) if v.len() > 4 => crate::alter::unworded(&String::from_utf8_lossy(&v[4..])).0.to_string(),
             (_, Some((name, sql))) if name == n => sql.clone(),
             _ => continue,
         };

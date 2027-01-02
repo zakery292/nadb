@@ -2130,7 +2130,11 @@ impl<'a> Parser<'a> {
         // no token (`x INT /*!99999 NO DEFAULT */` read back whole).
         let rest = &self.src[end..];
         let end = if rest.trim_start().starts_with("*/") { end + (rest.len() - rest.trim_start().len()) + 2 } else { end };
-        t.elements.push((elem, self.src[from..end].to_string()));
+        let src = self.src[from..end].to_string();
+        if let Elem::Index(i) = elem {
+            t.indexes[i].number = crate::alter::number_in(&src);
+        }
+        t.elements.push((elem, src));
         Ok(())
     }
 
@@ -2443,7 +2447,7 @@ impl<'a> Parser<'a> {
             None
         };
         if let Some(kind) = kind {
-            let mut idx = Index { kind, name: cname, parts: vec![], using: None, comment: None, invisible: false };
+            let mut idx = Index { kind, name: cname, parts: vec![], using: None, comment: None, invisible: false, number: None };
             if kind != IndexKind::Primary && !matches!(self.peek(), Tok::Sym("(")) && !self.is_kw("USING") {
                 idx.name = Some(self.ident()?);
             }

@@ -3763,6 +3763,7 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<PeerEvent>, wake:
                 if let Some(n) = self.0 {
                     n.store(false, Ordering::Release);
                 }
+                crate::voters::leaves(self.2);
                 let _ = self.1.send(PeerEvent::Link { from: self.2, link: self.3, up: false });
             }
         }
@@ -4785,7 +4786,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"version\":\"{}\",\"kind\":\"{}\",\"role\":\"{}\",\"start\":{},\"term\":{},\"databases\":\"{databases}\",\"retained_files\":{retained_files},\"retained_bytes\":{retained_bytes},\"answer_bytes\":{answer_bytes},\"select_streams\":{select_streams},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"memory\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{},\"short_rows\":\"{}\",\"steps\":{}}}",
+        "{{\"ok\":true,\"node\":{},\"version\":\"{}\",\"kind\":\"{}\",\"role\":\"{}\",\"start\":{},\"term\":{},\"databases\":\"{databases}\",\"indexes\":\"{databases}\",\"retained_files\":{retained_files},\"retained_bytes\":{retained_bytes},\"answer_bytes\":{answer_bytes},\"select_streams\":{select_streams},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"memory\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{},\"short_rows\":\"{}\",\"steps\":{}}}",
         n.id(),
         // (For the order of an upgrade; 0.1.2 and before do not say it.)
         env!("CARGO_PKG_VERSION"),

@@ -163,6 +163,9 @@ pub struct Index {
     pub using: Option<String>,
     pub comment: Option<String>,
     pub invisible: bool,
+    /// The number its entries are stored under, where the stored CREATE TABLE
+    /// says one (`alter::NUMBER`); else its place in the list.
+    pub number: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
