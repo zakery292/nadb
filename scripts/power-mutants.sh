@@ -69,7 +69,7 @@ try "log: a start does not sync its directory" nadb power_cut_log $W "        di
         disk::sync_dir(dir)?;
         let active" "        disk::sync_dir(dir)?;
         let active"
-try "log: a new log's directory is not synced" nadb power_cut_log $W "        disk::sync_dir(dir)?;
+spare "the mark file of a new log is made next, and that syncs the same directory" "log: a new log's directory is not synced" nadb power_cut_log $W "        disk::sync_dir(dir)?;
         let active" "        let active"
 try "log: segments go before the base is written" nadb power_cut_log $W "        save_base_and(&self.dir, base, number)?;
         self.number = number;" "        for s in self.segs.iter().filter(|s| s.last() <= base.0) {
@@ -104,6 +104,11 @@ try "through: the mark is raised before it" nadb power_cut_log $W "        if in
             self.write_mark()?;
         }
         if inside && self.file.can()"
+try "through: refused halfway, and taken for written" nadb power_cut_log $W "        if !self.f.write_through(&self.path, b, from)? {
+            return Ok(false);
+        }" "        self.f.write_through(&self.path, b, from)?;"
+try "through: it does not look for zeros" nadb written_through $W "        let inside = end.next" "        let inside = true || end.next"
+spare "what was refused is still held, and the flush that follows writes it all" "through: a refused one leaves the file clean" nadb power_cut_log $W "        self.clean = false; // (should it fail)" ""
 try "through: an error is ignored" nadb disk_errors_log $W "if !self.f.write_through(&self.path, b, from)? {" "if !self.f.write_through(&self.path, b, from).unwrap_or(true) {"
 # The store.
 try "store: a table is renamed before its sync" nadb-store power_cut_store $B "        crate::waits::TABLE_SYNCS.time(|| self.w.get_ref().sync_all())?;

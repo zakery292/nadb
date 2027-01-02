@@ -96,6 +96,9 @@ fn log_seed(seed: u64, dir: &Path, errors: bool) -> Result<(), String> {
     let mut before: Option<(usize, Life)> = None;
     for life in 0..6 {
         let r = Recorder::start(dir);
+        if seed % 3 == 0 {
+            r.refuse(seed + life);
+        }
         let hard = wal::load_hard_state(dir).map_err(|e| format!("life {life}: {e}"))?.unwrap_or_default();
         let (mut w, base, es) = Wal::open_with(dir, limit).map_err(|e| format!("life {life}: {e}"))?;
         if let Some(k) = &known {
