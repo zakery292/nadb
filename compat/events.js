@@ -60,6 +60,14 @@ const text = v => JSON.stringify(v, (k, x) => ['bigint', 'number'].includes(type
   for (const q of runs) await both(q);
   await new Promise(f => setTimeout(f, 6000));
   for (const q of after) await both(q);
+  // Changed just after a moment: what ran does not run again; one that is made anew does (docs/22-events.md section 2).
+  const at = new Date(Math.ceil(Date.now() / 1000) * 1000 + 2000), when = `'${at.toISOString().slice(0, 19).replace('T', ' ')}'`;
+  await both('TRUNCATE log');
+  for (const n of ['s1', 's2', 's3', 's4', 's5']) await both(`CREATE EVENT ${n} ON SCHEDULE EVERY 1 HOUR STARTS ${when} DO INSERT INTO log (what) VALUES ('${n}')`);
+  await new Promise(f => setTimeout(f, at - Date.now() + 400));
+  for (const q of ["ALTER EVENT s1 COMMENT 'x'", 'ALTER EVENT s2 RENAME TO s2b', `ALTER EVENT s3 ON SCHEDULE EVERY 2 HOUR STARTS ${when}`, 'ALTER EVENT s4 DISABLE', 'ALTER EVENT s4 ENABLE', 'DROP EVENT s5', `CREATE EVENT s5 ON SCHEDULE EVERY 1 HOUR STARTS ${when} DO INSERT INTO log (what) VALUES ('s5')`]) await both(q);
+  await new Promise(f => setTimeout(f, 2500));
+  await both('SELECT what, COUNT(*) AS n FROM log GROUP BY what ORDER BY what');
   for (const c of con) { await c.query(`DROP DATABASE ${DB}`); await c.end(); }
   console.log(`${asked} statements, ${bad} differences`);
   process.exit(bad ? 1 : 0);

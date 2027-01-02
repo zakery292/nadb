@@ -134,3 +134,59 @@ fn a_moment_is_claimed_once() {
     let (b, o) = claim(&other, &d.cat(), &d).unwrap();
     assert!(b.changes.is_empty() && o.affected == 0);
 }
+
+/// What ran stays known, whatever an ALTER changes: no moment runs again.
+#[test]
+fn an_alter_forgets_no_run() {
+    let d = Db::new();
+    let now = seconds(&d.q("SELECT UTC_TIMESTAMP")).unwrap();
+    let at = written(now);
+    let claimed = |name: &str| {
+        let cat = d.cat();
+        let e = cat.events[name].clone();
+        // (As a Peacekeeper that remembers nothing itself.)
+        match e.due(now, None) {
+            Due::Now(t, over) => {
+                let (b, o) = claim(&Claim { name: name.into(), of: e.altered.clone(), slot: Some(t), over }, &cat, &d).unwrap();
+                d.apply(&b);
+                o.affected
+            }
+            _ => 0,
+        }
+    };
+    for alter in ["COMMENT 'x'", "DO DO 2", &format!("ON SCHEDULE EVERY 2 HOUR STARTS '{at}'"), "ON SCHEDULE EVERY 1 MINUTE", &format!("ON SCHEDULE AT '{at}' ON COMPLETION PRESERVE"), "ON COMPLETION PRESERVE", "RENAME TO r", "DISABLE"] {
+        d.ok(&format!("CREATE EVENT e ON SCHEDULE EVERY 1 HOUR STARTS '{at}' DO DO 1"));
+        assert_eq!(claimed("app.e"), 1, "{alter}");
+        for _ in 0..3 {
+            d.ok(&format!("ALTER EVENT e {alter}"));
+            let name = if alter.starts_with("RENAME") { "r" } else { "e" };
+            if alter == "DISABLE" {
+                d.ok("ALTER EVENT e ENABLE");
+            }
+            assert_eq!(claimed(&format!("app.{name}")), 0, "{alter}");
+            assert_eq!(d.q("SELECT LAST_EXECUTED FROM information_schema.EVENTS"), at, "{alter}");
+            if name == "r" {
+                d.ok("ALTER EVENT r RENAME TO e");
+            }
+        }
+        d.ok("DROP EVENT e");
+    }
+    // One made anew is another one, as in MySQL.
+    d.ok(&format!("CREATE EVENT e ON SCHEDULE EVERY 1 HOUR STARTS '{at}' DO DO 1"));
+    assert_eq!([claimed("app.e"), claimed("app.e")], [1, 0]);
+    d.ok("DROP EVENT e");
+    d.ok(&format!("CREATE EVENT e ON SCHEDULE EVERY 1 HOUR STARTS '{at}' DO DO 1"));
+    assert_eq!([claimed("app.e"), claimed("app.e")], [1, 0]);
+    // A moment that is due and not claimed yet is not lost by a comment; one
+    // that passed while it was DISABLED is not made up for.
+    let e = d.cat().events["app.e"].clone();
+    let before = Event { since: now - 9, plan: Plan::Every { n: "1".into(), unit: "HOUR".into(), step: (0, 3600), starts: now - 5, ends: None }, name: e.name.clone(), comment: String::new(), created: e.created.clone(), altered: "before".into(), zone: e.zone.clone(), runs: e.runs.clone(), ..*e };
+    let mut b = Batch::default();
+    b.put(key("app.late"), Event { name: "app.late".into(), ..before }.encode());
+    d.apply(&b);
+    d.ok("ALTER EVENT late COMMENT 'x'");
+    assert!(matches!(d.cat().events["app.late"].due(now, None), Due::Now(..)));
+    d.ok("ALTER EVENT late DISABLE");
+    d.ok("ALTER EVENT late ENABLE");
+    assert!(matches!(d.cat().events["app.late"].due(now, None), Due::Wait(Some(_))));
+}
