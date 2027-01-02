@@ -85,7 +85,7 @@ fn a_dump_with_a_routine_a_trigger_and_partitions() {
         std::fs::write(&file, bytes).unwrap();
         let (ok, said) = run(&["restore", file.to_str().unwrap(), "--db", "a"]);
         assert!(!ok, "{}", said);
-        for want in ["1 procedures ", "function of the dump not loaded, nadb has none: fc", "trigger noted (AFTER UPDATE on log) of the dump not made: Explicit or implicit commit is not allowed", "1 triggers ", "NOT CREATED: partitions are not supported", "1 of 3 tables restored"] {
+        for want in ["1 procedures ", "function fc of the dump not made", "trigger noted (AFTER UPDATE on log) of the dump not made: Explicit or implicit commit is not allowed", "1 triggers ", "NOT CREATED: partitions are not supported", "1 of 3 tables restored"] {
             assert!(said.contains(want), "{}: {}", want, said);
         }
         assert!(said.lines().any(|l| l.starts_with("odd ") && l.contains(" NO ") && l.contains("1 failed statement")), "{}", said);
@@ -198,6 +198,72 @@ fn the_triggers_of_a_dump_and_what_is_told_of_them() {
     });
 }
 
+/// The functions of a dump taken with `--routines`, as mysqldump writes them:
+/// before the view that calls one, in the order of their names (one calls a
+/// later one), and the one that writes is told.
+#[test]
+fn the_functions_of_a_dump() {
+    let dump = "CREATE TABLE `t` (`id` int NOT NULL, `a` int DEFAULT NULL, PRIMARY KEY (`id`));
+INSERT INTO `t` VALUES (1,1),(2,20);
+/*!50001 CREATE VIEW `v` AS SELECT
+ 1 AS `id`,
+ 1 AS `x`*/;
+--
+-- Dumping routines for database 'a'
+--
+/*!50003 DROP FUNCTION IF EXISTS `b_twice` */;
+/*!50003 SET @saved_sql_mode       = @@sql_mode */ ;
+/*!50003 SET sql_mode              = 'NO_ENGINE_SUBSTITUTION' */ ;
+DELIMITER ;;
+CREATE DEFINER=`root`@`%` FUNCTION `b_twice`(k INT) RETURNS int
+    DETERMINISTIC
+RETURN c_plus(c_plus(k)) ;;
+DELIMITER ;
+/*!50003 SET sql_mode              = @saved_sql_mode */ ;
+/*!50003 DROP FUNCTION IF EXISTS `c_plus` */;
+DELIMITER ;;
+CREATE DEFINER=`root`@`%` FUNCTION `c_plus`(k INT) RETURNS int
+    NO SQL
+    COMMENT 'it''s; one'
+BEGIN
+  /* not the end; */
+  DECLARE r INT DEFAULT k;
+  SET r = r + 1;
+  RETURN r;
+END ;;
+CREATE DEFINER=`root`@`%` FUNCTION `d_writes`() RETURNS int
+BEGIN
+  INSERT INTO t VALUES (99,99);
+  RETURN 1;
+END ;;
+CREATE DEFINER=`root`@`%` PROCEDURE `p`()
+SELECT c_plus(1) ;;
+DELIMITER ;
+/*!50001 DROP VIEW IF EXISTS `v`*/;
+/*!50001 CREATE ALGORITHM=UNDEFINED */
+/*!50013 DEFINER=`root`@`%` SQL SECURITY DEFINER */
+/*!50001 VIEW `v` AS select `t`.`id` AS `id`,`b_twice`(`t`.`a`) AS `x` from `t` */;
+";
+    with_node("functions", |run, dir| {
+        let file = dir.join("dump.sql");
+        for (text, good) in [(dump.to_string(), false), (dump.replace("  INSERT INTO t VALUES (99,99);\n", ""), true)] {
+            std::fs::write(&file, text).unwrap();
+            run(&["sql", "DROP TABLE IF EXISTS t", "--db", "a"]);
+            let (ok, said) = run(&["restore", file.to_str().unwrap(), "--db", "a"]);
+            assert_eq!(ok, good, "{}", said);
+            assert!(said.contains("1 views ") && said.contains("1 procedures ") && said.contains(if good { "3 stored functions " } else { "2 stored functions " }), "{}", said);
+            assert_eq!(said.contains("function d_writes of the dump not made: nadb does not run INSERT"), !good, "{}", said);
+            let (_, rows) = run(&["sql", "SELECT id, x FROM v ORDER BY id", "--db", "a"]);
+            assert!(rows.contains('3') && rows.contains("22") && !rows.contains("99"), "{}", rows);
+            let (_, rows) = run(&["sql", "SHOW CREATE FUNCTION b_twice", "--db", "a"]);
+            assert!(rows.contains("NO_ENGINE_SUBSTITUTION") && !rows.contains("STRICT_TRANS_TABLES"), "{}", rows);
+            for sql in ["DROP VIEW v", "DROP FUNCTION b_twice", "DROP FUNCTION c_plus", "DROP PROCEDURE p"] {
+                run(&["sql", sql, "--db", "a"]);
+            }
+        }
+    });
+}
+
 /// Whatever a file holds: no piece of a routine is run, nothing is dropped
 /// or filled that the file does not make, and what was not read is told.
 #[test]
@@ -208,7 +274,7 @@ fn a_file_is_run_only_as_far_as_it_is_understood() {
     // (The file, does it end well, what is said, the rows of m.)
     let cases: &[(&str, String, bool, &[&str], &str)] = &[
         ("mark", format!("\u{feff}DELIMITER $$\n{}$$\nDELIMITER ;\n{}", body, made), true, &["1 procedures ", "1 of 1 tables"], "1:x"),
-        ("function", format!("\u{feff}DELIMITER $$\n{}$$\nDELIMITER ;\n{}", function, made), false, &["1 function of the dump not loaded, nadb has none: p", "1 of 1 tables"], "1:x"),
+        ("function", format!("\u{feff}DELIMITER $$\n{}$$\nDELIMITER ;\n{}", function, made), false, &["function p of the dump not made: No RETURN found in FUNCTION p", "1 of 1 tables"], "1:x"),
         ("comment", format!("DELIMITER $$ -- comment\n{}$$\nDELIMITER ;\n{}", body, made), true, &["1 procedures ", "1 of 1 tables"], "1:x"),
         ("label", format!("DELIMITER $$\nCREATE PROCEDURE lab() BEGIN l: LOOP LEAVE l; END LOOP l; END$$\nDELIMITER ;\n{}", made), true, &["1 procedures ", "1 of 1 tables"], "1:x"),
         ("semicolon", format!("{}{};\n\n", made, body), false, &["STOPPED at line 3", "Lines 3 to 9 of the file were not read", "NOT at parity (lines 3 to 9 not read"], "1:x"),

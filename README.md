@@ -7,10 +7,11 @@
 [![Same answers as MySQL on random statements](https://raw.githubusercontent.com/zakery292/nadb/results/same-answers.svg)](docs/10-mysql-protocol.md#measured-compatibility)
 
 A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
-speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.7, experimental.
+speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.8, experimental.
 
-**0.1.7 is the version you can download** ([releases](https://github.com/zakery292/nadb/releases)). This page and the documents beside it describe it. What came
-with 0.1.6 or 0.1.7 is marked. The documents of 0.1.6 are at the [tag v0.1.6](https://github.com/zakery292/nadb/tree/v0.1.6).
+**0.1.8 is the version you can download** ([releases](https://github.com/zakery292/nadb/releases)). It repairs a [security fault of views](docs/known-faults.md#fixed-in-018): please upgrade
+if you use them to keep columns from an account. This page and the documents beside it describe 0.1.8. What came with 0.1.6 or later is marked. The documents
+of 0.1.7 are at the [tag v0.1.7](https://github.com/zakery292/nadb/tree/v0.1.7), and the figures marked 0.1.7 were measured with that version.
 
 **What a confirmed write is worth:** when nadb says yes to an SQL write, it is on the disks of a majority of the machines. It survives the crash of any of them, of all
 of them, and a power cut of the whole site, as long as the disks survive. That is how it comes since 0.1.7, with nothing to set. In Jepsen's tests of 0.1.7 none of

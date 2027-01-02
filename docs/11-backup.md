@@ -74,7 +74,7 @@ It does not stop a worker, delete a file or verify a copy.
 ## 1. What a backup is
 
 One file with the cluster data at one log index, including rows,
-index entries, empty databases, database defaults, table definitions, views, triggers, procedures, AUTO_INCREMENT counters, accounts and
+index entries, empty databases, database defaults, table definitions, views, triggers, procedures, stored functions, AUTO_INCREMENT counters, accounts and
 grants, and the notes of dropped tables whose rows are not cleared yet. Not in
 it: older versions of rows (time travel starts anew), the log, the
 cluster's own settings (members, start options), and which tables were found
@@ -207,7 +207,7 @@ This is a dump of one moment, taken while others write, and MySQL and nadb
 both load it. `scripts/dump-drill.sh` proves it: same rows of every type, in
 MySQL too when it is given one.
 
-- **`--routines` is needed** for stored procedures: without it mysqldump leaves them out and says nothing. Triggers are in the dump without an option.
+- **`--routines` is needed** for stored procedures and functions: without it mysqldump leaves them out and says nothing. Triggers are in the dump without an option.
 - **`--single-transaction` is needed** while anybody writes. `LOCK TABLES`,
   mysqldump's other way, is accepted by nadb and locks nothing. The SELECTs of
   a transaction that writes nothing all read one moment, and it always commits

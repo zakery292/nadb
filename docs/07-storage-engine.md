@@ -43,7 +43,7 @@ data/store/
 - **Memtable**: an in-memory ordered map of (key, version) → value or
   tombstone. Applied log entries go here. A snapshot holds a reference to
   the sorted page directory. Writers use copy-on-write on the directory
-  and changed pages (up to 128 record references each). The records are
+  and changed pages (up to 32 record references each). The records are
   immutable. Reads still filter by snapshot version, including when
   versions of one key span several pages. A long read keeps the memtables
   it started with in memory after they are flushed. The `mem_bytes`
@@ -363,6 +363,42 @@ block, then requests twice the number just read, reuses one buffer for
 blocks that do not stay, and checks each block with a checksum of 64-bit words. The codec byte selects raw or LZ4 storage and the checksum.
 The reader still accepts codec bytes 0 and 1 with the older FNV sum.
 The writer uses 2 and 3. These codecs already exist in the 0.1.0 tag.
+
+### Where a range begins
+
+A block holds hundreds of small index entries. A range visitor used to walk
+from the start of its first block to where the range begins, in each run of
+tables that holds it. That counted as one block per run, however long the
+walk. It now searches the block, if the block is in the cache or stays
+there. A block read from a file and not kept is still walked.
+
+A plan asks how many bytes lie in each range. The memtable's answer went
+through all its nodes, so the same statement cost more the fuller the memtable
+was. The number of chunks is now kept, not counted.
+
+So nodes with the same rows can need different CPU time for the same read.
+It depends on how many runs hold the range, and on how much of the log came
+back into the memtable at the start. This is less so now, but not gone.
+
+Measured with ten tables of 100,000 rows, all in the cache, on one node with
+one connection and two CPUs. It is the server's CPU time for a statement, the
+least of ten windows, the median of six starts for each build in turn. The two
+folders hold the same rows from two loads. A is the cheapest and B one of the
+dearer of five loads.
+
+| Statement | Folder | Before | Now |
+|---|---|---|---|
+| COUNT over ten short ranges of an index | A | 371 us | 309 us |
+| | B | 423 us | 329 us |
+| One row by key | A, B | 76, 76 us | 75, 75 us |
+| 100 rows by primary key | A, B | 141, 141 us | 142, 137 us |
+| COUNT over all rows of one table with LIKE | A, B | 115, 116 ms | 115, 115 ms |
+
+Only the COUNT changed by more than the runs differ. On a third folder, 1.3
+or 6.5 MB in the memtable made 5 % difference in it before and 2 % now, with
+the same number of blocks (median of three starts each). A one-row INSERT took 144 us
+before and 143 now (the least of three windows, six starts). Not measured: a
+cluster, many connections, and data larger than the cache.
 
 ## One block for a row, not two
 

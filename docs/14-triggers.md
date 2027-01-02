@@ -132,6 +132,7 @@ today: past 512 rows read, those of the bodies counted, or where it would wait f
 - Dropping or renaming a column that a body uses is allowed. The next write that runs the body fails with 1054, as in MySQL.
 - None can be made on a table of `nadb_system` (1465, as on MySQL's system tables).
 - `SHOW TRIGGERS`, `SHOW CREATE TRIGGER` and `information_schema.TRIGGERS` show them. `SHOW TRIGGERS FROM` a database one has no right to is 1044, as in MySQL.
+- A body may call [stored functions](21-functions.md) (0.1.9). They see what the body sees.
 - MySQL asks for `SUPER` or `log_bin_trust_function_creators` to make a trigger while its binary log is on. nadb does not: its log holds rows.
 
 **Rights.** The privilege `TRIGGER`, on a table, a database or all, for creating, dropping and seeing them. `ALL` includes it.

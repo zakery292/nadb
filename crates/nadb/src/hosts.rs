@@ -94,6 +94,19 @@ pub fn fits(host: &str, ip: IpAddr) -> bool {
     }
 }
 
+/// An address that an account with this host may log in from, for what it
+/// runs here without a client (events). None: none was found.
+pub fn address_of(host: &str) -> Option<IpAddr> {
+    let here = IpAddr::from([127, 0, 0, 1]);
+    let some = match read(host)? {
+        _ if fits(host, here) => vec![here],
+        Host::Address(a) => vec![IpAddr::V4(a)],
+        Host::Net { at, .. } => [at, at + 1].map(|a| IpAddr::V4(a.into())).to_vec(),
+        Host::Text => ["1", "1.1", "1.1.1", "1:1", ":1"].iter().filter_map(|t| host.replace('%', t).replace('_', "1").parse().ok()).collect(),
+    };
+    some.into_iter().find(|ip| fits(host, *ip))
+}
+
 /// Is there no address at all that it fits? (A name: nadb looks none up.)
 pub fn never(host: &str) -> bool {
     match read(host) {

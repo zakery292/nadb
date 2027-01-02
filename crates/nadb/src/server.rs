@@ -11,6 +11,7 @@
 
 mod catchup;
 mod decisions;
+pub(crate) mod ahead;
 mod catalog;
 mod large;
 mod heartbeat;
@@ -40,6 +41,7 @@ use nadb_sql::access::Denied;
 use nadb_sql::ast::Stmt;
 use nadb_sql::catalog::{Catalog, Reader};
 use nadb_sql::eval::Ctx;
+use ahead::Ahead;
 use crate::overlay::{Overlay, OverlayReader, ReadRanges, Recent, Watched};
 use nadb_sql::session::Isolation;
 use crate::rowlocks::Locks;
@@ -81,7 +83,7 @@ pub(crate) enum Ev {
     /// catalog generation `.0` (doc 08 §4b); the loop uses them only if the
     /// catalog has not changed since.
     /// `tx`: the transaction it belongs to (`SQL <n> <db> tx:<id>`), if any.
-    Sql { db: String, text: String, stmt: Result<Option<Stmt>, String>, prep: Option<(u64, exec::Prepared)>, reply: crate::answer::Reply, tx: SqlOpts },
+    Sql { db: String, text: String, stmt: Result<Option<Stmt>, String>, prep: Option<Ahead>, reply: crate::answer::Reply, tx: SqlOpts },
     /// A peer wants our state (`SNAPSHOT` on the client port); frames go to `tx`.
     SnapshotReq { tx: SyncSender<Vec<u8>>, progress: Option<Arc<AtomicU64>> },
     /// Our fetch of a Peacekeeper's state (asked for `index`) finished.
@@ -455,6 +457,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut overlay = Overlay::default();
     let mut looked_for_spaces = false;
     let mut looker = crate::rules::Looker::default();
+    let _ = crate::events::HOME.set((opts.cluster.clone(), me.id));
+    let mut event_timer = crate::events::Timer::default();
     // The last entry a client was told of: a read sees at least that
     // (MAX: a new Peacekeeper, which must have applied all it holds).
     let mut acked = u64::MAX;
@@ -1498,8 +1502,16 @@ pub fn serve(opts: ServeOpts) -> ! {
                         if let Some((stmt, reply)) = next {
                             sql_queue.push_back(("main".into(), String::new(), stmt, None, reply, SqlOpts { conn: u64::MAX - 2, ..Default::default() }));
                         }
+                        // (Scheduled events: only a claim of the moment is
+                        // put in line here, the body runs on a thread.)
+                        if !hand.holding() {
+                            if let Some((stmt, reply)) = event_timer.turn(catalog.as_ref().unwrap(), (wall_us() / 1_000_000) as i64) {
+                                sql_queue.push_back(("main".into(), String::new(), stmt, None, reply, SqlOpts { conn: u64::MAX - 3, ..Default::default() }));
+                            }
+                        }
                     }
                 } else {
+                    event_timer.stop();
                     looker.stop();
                 }
             }
@@ -1615,13 +1627,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Some(t) => t.reads_from(view, cat, &StoreReader { store: &store, at: store.applied() }),
                     None => (view, cat),
                 };
-                // (Its accounts and policies are those of now all the same.)
+                // (Its accounts, policies and functions are those of now all the same.)
                 let earlier = !std::sync::Arc::ptr_eq(&cat, &now_cat);
-                let (then, cat) = if earlier { let c = Catalog { acl: now_cat.acl.clone(), ..(*cat).clone() }; (Some(cat), std::sync::Arc::new(c)) } else { (None, cat) };
+                let (then, cat) = if earlier { let c = Catalog { acl: now_cat.acl.clone(), functions: now_cat.functions.clone(), ..(*cat).clone() }; (Some(cat), std::sync::Arc::new(c)) } else { (None, cat) };
                 let cat = match with_temporary(&mut temps, cat, &now_cat, &StoreReader { store: &store, at: store.applied() }, &opts, &db) {
                     Ok(c) => c,
                     Err(e) => {
-                        let _ = reply.send(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
+                        let _ = reply.send(statement_error(&e));
                         continue;
                     }
                 };
@@ -1645,7 +1657,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // its own thread tries it, and no other one is woken twice.
                 let here = if ahead < queries.2 && plain && !opts.tried && reply.local() && opts.console.is_none() && matches!(stmt, Stmt::Select(_)) { queries.0.enter(&text) } else { None };
                 let to = here.is_some().then(|| reply.clone());
-                let own_thread = here.is_some();
+                let (own_thread, rows, known) = (here.is_some(), here.as_ref().map_or(crate::quick::ROWS, |h| h.rows), here.as_ref().is_some_and(|h| h.known));
                 let slot = Slot::take(&querying);
                 let wall = wall_us();
                 let seed = random_seed();
@@ -1687,7 +1699,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let work = move |only_try: bool| -> Option<crate::quick::Left> {
                     let mut lost = Duration::ZERO;
                     if only_try {
-                        let first = TryRead { stmt: &stmt, opts: &mut opts, db: &db, view: &view, cat: &cat, acl: &now_cat.acl, gen, proven, asked, due, wall, seed, stream: stream.as_ref(), reply: &reply, plan: !own_thread };
+                        let first = TryRead { stmt: &stmt, opts: &mut opts, db: &db, view: &view, cat: &cat, acl: &now_cat.acl, gen, proven, asked, due, wall, seed, stream: stream.as_ref(), reply: &reply, plan: !own_thread || rows > crate::quick::ROWS, rows };
                         match first.run() {
                             Ok(()) => return None,
                             Err(took) => lost = took,
@@ -1776,7 +1788,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(sh) => nadb_sql::query::show_with_context(sh, &cat, &rd, &session, &mut ctx).map(|mut r| {
                                 // (A list that MySQL SELECTs: sql_select_limit cuts it too.)
-                                if !matches!(sh, nadb_sql::ast::Show::CreateTable(_) | nadb_sql::ast::Show::CreateView(_) | nadb_sql::ast::Show::CreateTrigger(_) | nadb_sql::ast::Show::CreateProcedure(_) | nadb_sql::ast::Show::ProcedureCode(_) | nadb_sql::ast::Show::CreateDatabase { .. }) {
+                                if !matches!(sh, nadb_sql::ast::Show::CreateTable(_) | nadb_sql::ast::Show::CreateView(_) | nadb_sql::ast::Show::CreateTrigger(_) | nadb_sql::ast::Show::CreateEvent(_) | nadb_sql::ast::Show::CreateProcedure(_) | nadb_sql::ast::Show::CreateFunction(_) | nadb_sql::ast::Show::ProcedureCode(_) | nadb_sql::ast::Show::CreateDatabase { .. }) {
                                     r.rows.truncate(session.select_limit.map_or(usize::MAX, |n| n as usize));
                                 }
                                 r
@@ -1813,7 +1825,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                     .unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"query","detail":"{}"}}"#, esc(e))),
                                 None => result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more),
                             },
-                            Err(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)),
+                            Err(e) => statement_error(&e),
                         });
                         drop(slot);
                     };
@@ -1829,7 +1841,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let left = work(true);
                         drop(inside);
                         if let Some((whole, took)) = left {
-                            line.wasted_here(&text, took);
+                            line.wasted_here(&text, took, known);
                             line.put(whole);
                         }
                     }));
@@ -1900,7 +1912,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let at = if sql_running.is_some() {
                     None
                 } else {
-                    let mut may = |q: &(String, String, Stmt, Option<(u64, exec::Prepared)>, crate::answer::Reply, SqlOpts)| before.insert(q.5.conn) && !is_read(&q.2)
+                    let mut may = |q: &(String, String, Stmt, Option<Ahead>, crate::answer::Reply, SqlOpts)| before.insert(q.5.conn) && !is_read(&q.2)
                         && !(computing && catchup::computes(&q.2))
                         && !(catchup.pacing() && catchup.hold(now(), q.5.came, match q.2 {
                             Stmt::Commit => q.5.tx.and_then(|id| txs.get(&id)).map_or(0, |t| t.bytes),
@@ -1962,7 +1974,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let mine = match own_catalog(&mut temps, &shared_catalog, &rd, &opts, &db) {
                         Ok(c) => c,
                         Err(e) => {
-                            leave(&node, now(), &mut proving, reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
+                            leave(&node, now(), &mut proving, reply, statement_error(&e));
                             continue;
                         }
                     };
@@ -2005,7 +2017,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
                     // Prepared rows count only if the catalog is the one they were built against.
                     let current = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).0;
-                    let prep = prep.filter(|(g, _)| *g == current && tx.is_none()).map(|(_, p)| exec::Committing::new(p));
+                    let (prep, made) = match prep {
+                        Some(Ahead::Rows(g, p)) if g == current && tx.is_none() => (Some(exec::Committing::new(p)), None),
+                        Some(Ahead::Made(m)) => (None, Some(m)),
+                        _ => (None, None),
+                    };
                     match (&stmt, tx) {
                         (Stmt::Begin, Some(id)) => {
                             let began_with = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
@@ -2154,7 +2170,18 @@ pub fn serve(opts: ServeOpts) -> ! {
                             // (Asked again of what it writes, below: an ALTER
                             // may begin while a thread works at this.)
                             ctx.more.no_copies = !copying;
-                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), log: TxLog::default(), ctx, reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
+                            // Its connection has run it: is all that it read
+                            // still so? Else it runs here, as if it had not.
+                            let back = made.and_then(|m| {
+                                let back = tx.and_then(|id| txs.get(&id)).filter(|_| !copying).and_then(|t| {
+                                    m.stands(ahead::Present { own: &t.batch, term: node.term(), gen: current, session: &opts.session(&db), rd: &rd, at: overlay.last().unwrap_or(base.at) })
+                                });
+                                if back.is_none() {
+                                    ahead::in_vain(&opts);
+                                }
+                                back
+                            });
+                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), log: TxLog::default(), ctx, reply, tx, opts, away: None, back, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
                         }
                     }
                 }
@@ -2217,13 +2244,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                     },
                 }
             }
-            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none() && r.skip.is_none()) {
+            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none() && r.back.is_none() && r.skip.is_none()) {
                 if let Stmt::Select(sel) = &r.stmt {
                     match nadb_sql::query::skips(sel, catalog.as_ref().unwrap(), &r.opts.session(&r.db)) {
                         Ok(None) => {}
                         Ok(Some(tables)) => r.skip = Some(Arc::new(crate::skip::Skip::new(tables, txs.iter().filter(|(id, _)| Some(**id) != r.tx).map(|(_, t)| &t.locks), locks_exclusive(&r.stmt)))),
                         Err(e) => {
-                            let _ = r.reply.send(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
+                            let _ = r.reply.send(statement_error(&e));
                             sql_running = None;
                             continue;
                         }
@@ -2235,7 +2262,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             // so what it read still holds, and heartbeats and reads go on.
             // (INSERT ... SELECT reads like one: off this loop too.)
             let mut point = std::cell::OnceCell::new();
-            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none()) {
+            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none() && r.back.is_none()) {
                 let mine = r.own_catalog(&mut temps, &shared_catalog, &rd);
                 let cat = mine.as_deref().or(catalog.as_ref()).unwrap();
                 let session = r.opts.session(&r.db);
@@ -2335,6 +2362,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // Nor may it wait for the disk here: with all others the
                 // heartbeats would wait too, and the messages of the peers.
                 let here = r.back.is_none() && !r.opts.on_disk && matches!(r.stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_));
+                let ahead = r.back.is_some() && r.away.is_none();
                 let (mut encoded, mut wants, mut weighs) = (None, None::<Wants>, None);
                 let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_the_loop(here, r.batch.changes.len(), r.opts.tally.clone(), || nadb_store::cpu::within(most, usize::MAX, || {
                 let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &*t.batch).unwrap_or(&empty_batch);
@@ -2519,6 +2547,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         sql_queue.push_front((r.db, r.text, r.stmt, None, r.reply, SqlOpts { tries: r.opts.tries + 1, ..r.opts }));
                     }
                     Ok(true) | Err(_) if r.skip.is_none() && !want.is_empty() && !blockers(&txs, &want, r.tx).is_empty() => {
+                        if ahead {
+                            ahead::in_vain(&r.opts);
+                        }
                         let waits: Vec<(u64, &Locks)> = waiting.iter().filter_map(|w| Some((w.opts.tx?, &w.want))).collect();
                         if nowait {
                             answer(&r.reply, "{\"ok\":false,\"error\":\"statement\",\"detail\":\"Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.\"}".into(), &mut deferred, &mut proving);
@@ -2564,6 +2595,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                             sql_running = Some(r); // more slices next turn
                         }
                     }
+                    // (Before it goes into a transaction too: a GRANT is one.)
+                    Ok(true) if r.opts.keeps_new.is_some() && !r.batch.is_empty() && !node.lacking(nadb_core::FEATURE_JSON_TABLE).is_empty() => {
+                        let l: Vec<String> = node.lacking(nadb_core::FEATURE_JSON_TABLE).iter().map(|n| n.to_string()).collect();
+                        let text = format!("{} cannot be kept now: every data node must be up and run 0.1.9 or newer, and node {} has not shown that", r.opts.keeps_new.unwrap_or_default(), l.join(", "));
+                        answer(&r.reply, denied(&Denied { code: 1235, text }), &mut deferred, &mut proving);
+                    }
                     Ok(true) if r.tx.is_some() && tx_over_budget(&txs, r.tx.unwrap(), *weighs.get_or_insert_with(|| batch_bytes(&r.batch)), r.log.bytes + tx_log.borrow().bytes) => {
                         // The statement is undone; the transaction stays open.
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"Multi-statement transaction required more than {} MiB of storage (open transactions of this node together); COMMIT sooner or write less in one transaction\"}}", crate::answer::budget() >> 20), &mut deferred, &mut proving);
@@ -2604,6 +2641,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 answer(&r.reply, STALE.into(), &mut deferred, &mut proving);
                             } else {
                                 let result = tx_answer(r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), matches!(r.stmt, Stmt::Insert(_)), t.encoded);
+                                if let Some(desk) = &r.opts.desk {
+                                    desk.put(r.tx.unwrap(), t);
+                                }
                                 answer(&r.reply, result, &mut deferred, &mut proving);
                             }
                         }
@@ -2617,9 +2657,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let text = "Cannot store expressions using COMPRESS or VALIDATE_PASSWORD_STRENGTH until every data node is up and supports them";
                         answer(&r.reply, denied(&Denied { code: 1235, text: text.into() }), &mut deferred, &mut proving);
                     }
-                    Ok(true) if nadb_sql::fulltext::makes(&r.stmt, &r.batch) && !node.lacking(nadb_core::FEATURE_FULLTEXT).is_empty() => {
-                        let l: Vec<String> = node.lacking(nadb_core::FEATURE_FULLTEXT).iter().map(|n| n.to_string()).collect();
-                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"FULLTEXT creation or restore is not supported until every data node is up and supports it. Waiting for node {}\"}}", l.join(", ")), &mut deferred, &mut proving);
+                    Ok(true) if lacking_words(&node, &r.stmt, &r.batch).is_some() => {
+                        let text = lacking_words(&node, &r.stmt, &r.batch).unwrap_or_default();
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", text), &mut deferred, &mut proving);
                     }
                     // No trigger is made (or put back by a restore) before every
                     // node that may lead runs them (docs/14-triggers.md section 5).
@@ -2631,6 +2671,17 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Ok(true) if matches!(r.stmt, Stmt::CreateProcedure(_) | Stmt::Load(_)) && nadb_sql::procs::makes(&r.batch) && !node.lacking(nadb_core::FEATURE_PROCEDURES).is_empty() => {
                         let l: Vec<String> = node.lacking(nadb_core::FEATURE_PROCEDURES).iter().map(|n| n.to_string()).collect();
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"no procedure can be made now: every data node must be up and run a version with procedures, and node {} has not shown that\"}}", l.join(", ")), &mut deferred, &mut proving);
+                    }
+                    // (Nor a stored function: docs/21-functions.md section 5.)
+                    Ok(true) if matches!(r.stmt, Stmt::CreateProcedure(_) | Stmt::Load(_)) && nadb_sql::procs::makes_function(&r.batch) && !node.lacking(nadb_core::FEATURE_FUNCTIONS_EVENTS).is_empty() => {
+                        let l: Vec<String> = node.lacking(nadb_core::FEATURE_FUNCTIONS_EVENTS).iter().map(|n| n.to_string()).collect();
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"no function can be made now: every data node must be up and run a version with stored functions, and node {} has not shown that\"}}", l.join(", ")), &mut deferred, &mut proving);
+                    }
+                    // (Nor an event: docs/22-events.md section 5. One that is there
+                    // can be changed, or nobody could stop it with a node down.)
+                    Ok(true) if (matches!(&r.stmt, Stmt::Event(e) if !e.alter) || matches!(r.stmt, Stmt::Load(_))) && nadb_sql::events::makes(&r.batch) && !node.lacking(nadb_core::FEATURE_FUNCTIONS_EVENTS).is_empty() => {
+                        let l: Vec<String> = node.lacking(nadb_core::FEATURE_FUNCTIONS_EVENTS).iter().map(|n| n.to_string()).collect();
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"no event can be made now: every data node must be up and run a version with events, and node {} has not shown that\"}}", l.join(", ")), &mut deferred, &mut proving);
                     }
                     Ok(true) => {
                         // (Encoded on its thread: it touches no accounts, `encode_large`.)
@@ -3431,17 +3482,21 @@ struct TryRead<'a> {
     reply: &'a crate::answer::Reply,
     /// Look at its plan first, whether it reads too many rows.
     plan: bool,
+    /// So many it may read.
+    rows: usize,
 }
 
 impl TryRead<'_> {
     /// Ok: it is answered. Else nothing is left of it, and it took so long.
     fn run(self) -> Result<(), Duration> {
-        let TryRead { stmt, opts, db, view, cat, acl, gen, proven, asked, due, wall, seed, stream, reply, plan } = self;
+        let TryRead { stmt, opts, db, view, cat, acl, gen, proven, asked, due, wall, seed, stream, reply, plan, rows } = self;
         let Stmt::Select(sel) = stmt else { return Err(Duration::ZERO) };
         let (t0, at, stop, tally) = (Instant::now(), view.at, opts.stop.clone(), opts.tally.clone());
         let mut ctx = Ctx::new(wall, seed);
         let (mut spent, mut sent) = (plan.then(crate::quick::Spent::from_now), false);
-        let found = crate::quick::tried(asked, due, &stop, tally.as_deref(), &mut ctx, |ctx| {
+        // (One that may turn out long keeps to the CPU of the long ones.)
+        let _cpu = (rows > crate::quick::ROWS).then(nadb_store::cpu::Share::join);
+        let found = crate::quick::tried(rows, asked, due, &stop, tally.as_deref(), &mut ctx, |ctx| {
             opts.check(stmt, cat, acl, Some(gen), db).ok()?;
             let mut session = opts.session(db);
             if !nadb_sql::query::light::is_light(sel, cat, &session) {
@@ -3449,10 +3504,10 @@ impl TryRead<'_> {
             }
             session.served = nadb_sql::session::Served { proven, applied: Some(at) };
             let (vr, own, none) = (ViewReader::new(view.clone()), Batch::default(), HashMap::new());
-            let most = crate::quick::ROWS;
             // (On a connection's own thread the first rows say it: to plan
-            // each short one twice took a fifth more CPU.)
-            if plan && nadb_sql::query::light::is_long(sel, cat, &vr, &session, most, &|a, b| view.at_least(a, b, most)) {
+            // each short one twice took a fifth more CPU. For one that may
+            // read many rows that is little, and a try in vain is much.)
+            if plan && nadb_sql::query::light::is_long(sel, cat, &vr, &session, rows, &|a, b| view.at_least(a, b, rows)) {
                 return None;
             }
             let rd = TxReader { base: &vr, batch: &own, reserved: &none, log: None };
@@ -3986,6 +4041,7 @@ pub(crate) struct Asker {
     link: Option<std::net::TcpStream>,
     /// Watched for that while it holds some: false ends the watch.
     watched: Option<Arc<std::sync::atomic::AtomicBool>>,
+    trying: ahead::Trying,
 }
 
 pub(crate) enum Asked {
@@ -4050,7 +4106,7 @@ impl Asker {
     }
 
     pub(crate) fn new(home: Home) -> Asker {
-        Asker { home, conn: connection_id(), since: 0, had_tx: false, stops: Default::default(), known: None, route: Default::default(), link: None, watched: None }
+        Asker { home, conn: connection_id(), since: 0, had_tx: false, stops: Default::default(), known: None, route: Default::default(), link: None, watched: None, trying: Default::default() }
     }
 
     /// Its named locks are gone, also if this node leads again.
@@ -4074,11 +4130,16 @@ impl Asker {
     }
 
     /// Run it on this thread, if it is a short read and nothing of it needs
-    /// the loop (own.rs). Else it comes back.
+    /// the loop (own.rs). Else it comes back; a small statement of a
+    /// transaction with what came of it here (ahead.rs).
     pub(crate) fn own(&self, ev: Ev) -> Option<Ev> {
         let Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, mut tx } = ev else { return Some(ev) };
         let done = self.own_read(&db, &text, &stmt, &reply, &mut tx);
-        (!done).then(|| Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, tx })
+        if done {
+            return None;
+        }
+        let prep = self.trying.run(&self.home, &db, &text, &stmt, &mut tx).map(Ahead::Made).or(prep);
+        Some(Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, tx })
     }
 
     fn own_read(&self, db: &str, text: &str, stmt: &Stmt, reply: &crate::answer::Reply, opts: &mut SqlOpts) -> bool {
@@ -4101,12 +4162,12 @@ impl Asker {
         let due = opts.due.and_then(|d| opts.received.unwrap_or(asked).checked_add(d));
         let stream = opts.stream.then(|| crate::stream::Control::alone(self.home.keep.streams.clone(), r.term, r.limit, due, opts.stop.clone()));
         let proven = Some((self.home.me as u64, r.term));
-        let first = TryRead { stmt, opts, db, view: &r.view, cat: &r.cat, acl: &r.cat.acl, gen: r.gen, proven, asked, due, wall: wall_us(), seed: random_seed(), stream: stream.as_ref(), reply, plan: false };
+        let first = TryRead { stmt, opts, db, view: &r.view, cat: &r.cat, acl: &r.cat.acl, gen: r.gen, proven, asked, due, wall: wall_us(), seed: random_seed(), stream: stream.as_ref(), reply, plan: inside.rows > crate::quick::ROWS, rows: inside.rows };
         match first.run() {
             Ok(()) => true,
             Err(took) => {
+                shelf.line.wasted_here(text, took, inside.known);
                 drop(inside);
-                shelf.line.wasted_here(text, took);
                 opts.tried = true;
                 false
             }
@@ -4278,6 +4339,7 @@ impl Asker {
             };
             if let Ok(Some(st)) = &stmt {
                 tx.stores_functions = nadb_sql::stored_functions::stores(st);
+                tx.keeps_new = keeps_new(st);
                 tx.needs_functions = tx.stores_functions || needs_sql_functions(&text);
                 tx.maker(st);
             }
@@ -4292,13 +4354,13 @@ impl Asker {
             }
             // (A loop with nothing to do asks as fast for itself, and then
             // one thread less has the plan to read into its CPU's cache.)
-            if let (Ok(Some(st)), false) = (&stmt, self.home.keep.asleep.load(Ordering::Relaxed)) {
+            if let (Ok(Some(st)), false) = (&stmt, self.home.keep.asleep.load(Ordering::Relaxed) && !ahead::checking()) {
                 tx.few = FewKeys::ask(st, &self.home.shared, &tx, &db);
             }
             let prep = match &stmt {
                 // (Not into a temporary table: the shared catalog has none.
                 // Nor at a time that SET timestamp says.)
-                Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 && tx.temp().is_none() && tx.who.as_ref().is_none_or(|w| w.stamp == 0) => prepare_on_threads(ins, &self.home.shared, &tx.session(&db)),
+                Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 && tx.temp().is_none() && tx.who.as_ref().is_none_or(|w| w.stamp == 0) => prepare_on_threads(ins, &self.home.shared, &tx.session(&db)).map(|(g, p)| Ahead::Rows(g, p)),
                 _ => None,
             };
             // (To copy a large table takes as long as it takes.)
@@ -4453,7 +4515,7 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
                     // A piece of a backup being restored (backup.rs).
                     let Ok(load) = crate::backup::read_load(rest, &mut r) else { return };
                     let stmt = Stmt::Load(load);
-                    let tx = SqlOpts { conn: asker.conn, stores_functions: nadb_sql::stored_functions::stores(&stmt), ..SqlOpts::default() };
+                    let tx = SqlOpts { conn: asker.conn, stores_functions: nadb_sql::stored_functions::stores(&stmt), keeps_new: keeps_new(&stmt), ..SqlOpts::default() };
                     (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(stmt)), prep: None, reply: tx_reply, tx }), Wait::Limited(SQL_WAIT))
                 } else {
                     // If the writer has stopped (the client went away), the
@@ -5081,6 +5143,7 @@ fn kind_and_table(st: &Stmt) -> String {
         Stmt::AlterTable(a) => format!("ALTER TABLE of {}", a.name),
         Stmt::Sweep => "clearing a dropped table's rows".into(),
         Stmt::AlterStep => "a step of ALTER TABLE".into(),
+        Stmt::EventDue(c) => format!("the turn of event {}", c.name),
         st if st.is_ddl() => "a change of tables".into(),
         _ => "another statement".into(),
     }
@@ -5255,6 +5318,26 @@ impl Reader for StoreReader<'_> {
     }
     fn visit_until(&self, start: &[u8], end: &[u8], until: Instant, f: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> Option<Vec<u8>> {
         self.store.view(self.at).ok()?.visit_until(start, end, Some(until), f)
+    }
+}
+
+/// Why a write to the catalog waits for full-text search on other nodes.
+fn lacking_words(node: &Node, stmt: &Stmt, batch: &Batch) -> Option<String> {
+    let (feature, what) = match nadb_sql::fulltext::makes(stmt, batch) {
+        0 => return None,
+        1 => (nadb_core::FEATURE_FULLTEXT, "FULLTEXT creation or restore"),
+        _ => (nadb_core::FEATURE_FULLTEXT_SCORES, "A FULLTEXT index on several columns, or MATCH in a procedure or trigger,"),
+    };
+    let l: Vec<String> = node.lacking(feature).iter().map(|n| n.to_string()).collect();
+    (!l.is_empty()).then(|| format!("{} is not supported until every data node is up and supports it. Waiting for node {}", what, l.join(", ")))
+}
+
+/// A statement failed. (A SIGNAL brings its own number: of a stored function,
+/// in a read too.)
+pub(crate) fn statement_error(e: &str) -> String {
+    match nadb_sql::triggers::signalled(e) {
+        Some((state, code, text)) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\",\"code\":{},\"state\":\"{}\"}}", esc(&text), code, state),
+        None => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(e)),
     }
 }
 
@@ -5569,6 +5652,15 @@ fn detects_sql_functions() {
     assert!(!needs_sql_functions("SELECT 1 /* COMPRESS(x) */"));
 }
 
+/// See `SqlOpts::keeps_new`.
+fn keeps_new(st: &Stmt) -> Option<&'static str> {
+    if nadb_sql::stored_functions::stores_json_table(st) {
+        Some("A view, a trigger or a procedure with JSON_TABLE")
+    } else {
+        nadb_sql::acl::gives_file(st).then_some("The FILE privilege")
+    }
+}
+
 /// Per-statement options from the frame: `tx:<id>` (the transaction it is
 /// in) and `nofk` (SET FOREIGN_KEY_CHECKS = 0 on that connection).
 #[derive(Clone, Debug, Default)]
@@ -5577,6 +5669,8 @@ pub(crate) struct SqlOpts {
     voters: Option<(Instant, bool)>,
     needs_functions: bool,
     stores_functions: bool,
+    /// What it is to keep that a node before 0.1.9 cannot read.
+    keeps_new: Option<&'static str>,
     // Only the HTTP handler can set this. Never read it from a SQL frame.
     console: Option<Arc<crate::console_sql::Job>>,
     stream: bool,
@@ -5652,6 +5746,8 @@ pub(crate) struct SqlOpts {
     tries: u8,
     /// Its connection tried it already (own.rs).
     tried: bool,
+    /// Where its transaction's writes are left for its connection (ahead.rs).
+    desk: Option<Arc<ahead::Desk>>,
     /// A SELECT of the client's: how long it may run (max_execution_time).
     due: Option<Duration>,
 }
@@ -5896,7 +5992,7 @@ impl SqlOpts {
     /// A trigger, view or procedure is of the account it is made as, whatever way it
     /// came. (It was root's: its body ran with all rights.)
     fn maker(&mut self, st: &Stmt) {
-        if let (Stmt::CreateTrigger(_) | Stmt::CreateView(_) | Stmt::CreateProcedure(_), Some((u, h))) = (st, self.actor().cloned()) {
+        if let (Stmt::CreateTrigger(_) | Stmt::CreateView(_) | Stmt::CreateProcedure(_) | Stmt::Event(_), Some((u, h))) = (st, self.actor().cloned()) {
             let who = self.who.get_or_insert_default();
             (who.user, who.host) = (u, h);
         }
@@ -6461,6 +6557,8 @@ pub(crate) struct TxLog {
     scans: HashMap<(Vec<u8>, Vec<u8>, usize), (u64, Vec<u8>, usize, bool)>,
     /// Two reads of one key or page saw different contents: COMMIT fails.
     stale: bool,
+    /// A counter was asked for, which nothing here says.
+    counters: bool,
     /// Bytes the log holds (charged to the open-transaction budget).
     bytes: usize,
     /// Bytes of the rows read: what looking at them again would cost.
@@ -6838,6 +6936,9 @@ impl Reader for OwnBase<'_> {
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.tx().count(start, end)
     }
+    fn tally(&self, start: &[u8], end: &[u8]) -> usize {
+        self.tx().tally(start, end)
+    }
     fn rough(&self, start: &[u8], end: &[u8]) -> Option<u64> {
         self.tx().rough(start, end)
     }
@@ -6870,6 +6971,9 @@ impl Reader for TxReader<'_> {
         // transactions (review of dee7926: A got 1, B 2, then A 2 again).
         // A reset in this transaction's own writes stands.
         if is_counter(k) {
+            if let (true, Some(l)) = (self.batch.changes.contains_key(k), self.log) {
+                l.borrow_mut().counters = true;
+            }
             if let Some(mine) = self.batch.changes.get(k) {
                 let Some(mine) = mine else { return None };
                 let base = self.base.get(k).map(|x| counter_value(&x)).unwrap_or(0);
@@ -6882,6 +6986,9 @@ impl Reader for TxReader<'_> {
         }
         let v = self.base.get(k);
         if is_counter(k) {
+            if let Some(l) = self.log {
+                l.borrow_mut().counters = true;
+            }
             return match self.reserved.get(k) {
                 Some(r) => Some(counter_value(v.as_deref().unwrap_or(&[])).max(*r).to_le_bytes().to_vec()),
                 None => v,
@@ -6931,6 +7038,10 @@ impl Reader for TxReader<'_> {
             true
         });
         n
+    }
+
+    fn tally(&self, start: &[u8], end: &[u8]) -> usize {
+        TxReader { log: None, ..*self }.count(start, end)
     }
 
     fn parallel(&self, start: &[u8], end: &[u8], work: &nadb_sql::catalog::ParWork) -> bool {

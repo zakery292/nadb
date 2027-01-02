@@ -1,7 +1,7 @@
 # Known faults of nadb
 
-Everything we know to be wrong, with what to do about it. The newest release is 0.1.7; what it repairs is under [Fixed in 0.1.7](#fixed-in-017).
-**If you run 0.1.6, everything under it is still wrong there.**
+Everything we know to be wrong, with what to do about it. The newest release is 0.1.8; what it repairs is under [Fixed in 0.1.8](#fixed-in-018).
+**If you run 0.1.7, everything under it is still wrong there.**
 Faults of triggers, procedures, full-text search and `LOAD DATA LOCAL` concern 0.1.6 and newer: 0.1.5 does not have them.
 Each repair has a test. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
 
@@ -9,6 +9,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
+- [Fixed in 0.1.8](#fixed-in-018)
 - [Fixed in 0.1.7](#fixed-in-017)
 - [Fixed in 0.1.6](#fixed-in-016)
 - [Fixed in 0.1.5](#fixed-in-015)
@@ -104,6 +105,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ### Other differences
 
+- On a busy machine the line `slow statement` of a slow `UPDATE` is sometimes missing from the log: in 2 of 60 runs of `crates/nadb/tests/slow.rs`, the same with 0.1.7.
 - When a collation treats two spellings as equal, GROUP BY and MAX can return a different spelling from MySQL 9.7.4. The [range comparison](../compat/index-ranges.js) with seed 48172 shows this on 0.1.5 too.
   In runs with three differences, MAX chose another spelling at 1781 and 2271. GROUP BY at 5094 returned `Ä22` for `a22` with the same minimum and maximum IDs.
   In runs with nine differences these three were among them.
@@ -193,6 +195,11 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **An upsert that a trigger brings back to the row as it was counts 1 row, in MySQL 2.** The row is the same.
 - **A CALL is refused (1235) if the procedure runs as a definer who is under a row policy, or the session logged in with a token.** It is not settled whose
   policies count. Make the procedure with `SQL SECURITY INVOKER`, or with a definer that no policy limits. More that differs: [docs/20](20-procedures.md), section 6.
+- **An `UNSIGNED` variable, parameter or `NEW.column` in the body of a trigger or procedure counts as a signed number.** `1 - 2` of two of them is -1, in
+  MySQL error 1690. In a [stored function](21-functions.md) it is right. A column of a table in a statement of the body is right everywhere.
+- **`CAST('25:00:01' AS TIME) + INTERVAL 1 SECOND` is NULL with a warning;** MySQL says `25:00:02`. Found on 2 January 2027. `ADDTIME` is right.
+- **A subquery that gives one whole number, divided, has too many decimals:** `(SELECT 3) / 2` is `1.500000000`, in MySQL `1.5000`. The value is the same.
+- **A stored function is refused (1235) if it reads a table whose row policies hold the account it runs as.** More that is refused or differs: [docs/21](21-functions.md), sections 1 and 4.
 - **While a cluster is being upgraded, a client of a node of 0.1.5 or older gets error 1105** ("a trigger asks who writes, and that was not said")
   where a column's default or a view asks for `CONNECTION_ID()` or `USER()`, if a newer node leads. Nothing is written. Before it was 0 and `root@%`.
 - **`CURRENT_USER()` in a view is the account that reads it.** In MySQL it is the view's definer, unless the view says `SQL SECURITY INVOKER`.
@@ -222,6 +229,10 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **A subquery that compares a date with `IFNULL(date, number)` can be refused (1525), also without strict mode:**
   `(SELECT COUNT(*) FROM b WHERE b.m = IFNULL(a.d, 0.50))`. MySQL answers, and a `DELETE` with it runs there. Nothing is changed. Also in 0.1.5. Way round: give
   `IFNULL` a date as its second value.
+- **`CAST('1 2' AS TIME)` gives 26:00:00, MySQL 00:00:01** with a warning: one digit behind the day is not read as hours there. `'1 02'` is the same in both. And `'1e20'` is 00:00:01, MySQL NULL; `'10000000000.0'` is 838:59:59, MySQL 00:00:00. Found 2 January 2027.
+- **On a connection with `utf8mb4_unicode_ci` a text of a JSON_TABLE or a derived table `'b '` is not equal to `'b'`;** in MySQL it is. Found 2 January 2027.
+- **In a cluster of two versions `REVOKE INSERT ON *.*` from an account with ALL is refused** (1235): what is left has the FILE right, which the older nodes do not know. `REVOKE FILE, INSERT ON *.*` works, or upgrade all nodes first. Found 2 January 2027.
+- **Texts such as `'0.125'` and `'1.1.1'` as a date are read otherwise than by MySQL:** `CAST('0.125' AS DATE)` is NULL (an INSERT refuses it), MySQL 2000-12-05; `'1.1.1'` is the year 1, MySQL 2001. Found 2 January 2027.
 - **Some refused statements have another error number than in MySQL.** `CREATE TRIGGER` and `DROP TRIGGER` in a database that does not exist: 1435 and
   1360, MySQL 1049. `GREATEST` of a JSON value and a
   date in the `WHERE` of a write: 1292, MySQL 3156. `ALTER TABLE ... MODIFY c DOUBLE` over a text that is no number: 1265, MySQL 1366. Nothing is changed
@@ -234,7 +245,10 @@ know of no program that sends one, other databases differ more, and to match MyS
   come only when somebody asks for them, so their setup also blocks tests that follow. SERIALIZABLE
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
-- **Full-text search** is a first form: a `FULLTEXT` index has one `TEXT` or `VARCHAR` column, and a search takes [some of the Boolean mode only](19-fulltext.md).
+- **Full-text search**: a `FULLTEXT` index takes `TEXT` and `VARCHAR` columns in `utf8mb4_0900_ai_ci`. `WITH QUERY EXPANSION`, and `MATCH` in `UPDATE`, `DELETE` and views, [are refused](19-fulltext.md).
+- **Full-text search, small differences.** A search in Boolean mode over one column can give a row whose score is exactly 0, which MySQL leaves out. `MATCH` in the body
+  of a trigger was refused (1235) in the two forms we tried. Found 2 January 2027.
+- **An `UPDATE` through a view takes the name of an index on a hidden column** in `USE INDEX`; MySQL refuses it. No value of the column is shown. Found 2 January 2027.
 - [Database defaults](10-mysql-protocol.md#databases) support the character sets and collations nadb can order. An encrypted table is refused. Creating or moving a table into a missing database can create it implicitly. The global SHOW DATABASES grant is unsupported.
 - **A plain `CREATE USER ... IDENTIFIED WITH caching_sha2_password` gives no warning,** though the account is made with `mysql_native_password`. Clients log in all the same.
 - **`SHOW PRIVILEGES` leaves out `EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE`,** which can be granted.
@@ -365,6 +379,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
 
+- **Drop all stored functions before you put all nodes back from 0.1.9 to an older version.** A node that cannot read them ends as soon as it should lead
+  ([docs/21](21-functions.md), section 5).
 - **Drop all procedures before you put all nodes back from 0.1.6 to an older version.** A node that cannot read them ends as soon as it should lead
   ([docs/20](20-procedures.md), section 5).
 - **Before you put nodes back from 0.1.6 to an older version, drop what has `COMPRESS`, `UNCOMPRESS` or `VALIDATE_PASSWORD_STRENGTH` saved in it:** views,
@@ -372,7 +388,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Drop all triggers before you put a node back from 0.1.6 to an older version.** Those cannot run them, so with a trigger in the database such a
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
-## Fixed since 0.1.7, not released
+## Fixed in 0.1.8
 
 - **A write through a view could use columns that the view does not show.** An account with UPDATE or DELETE on a view
   alone could copy such a column into one it sees, ask for it in WHERE, and overwrite it. With SELECT on the view and a table
@@ -382,6 +398,10 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **The block cache held less than half of what fits into its room.** All blocks were kept unpacked. Most are kept packed now ([doc 07](07-storage-engine.md)).
   A statement that finds a packed block unpacks it, which takes more CPU time than before and far less than a read from a disk that seeks.
 - **A node with hundreds of table files could take many seconds to start on a disk that seeks.** It opened them one after the other. Now eight at a time.
+- **A recursive `WITH` query gave only its first rows, without an error, when its recursive part joined a derived table**
+  (`... UNION ALL SELECT n + 1 FROM x JOIN (SELECT 1 a) d WHERE n < 3`).
+- **`LATERAL` on texts or documents over 32 MiB gave each row the answer of the first,** and its time grew with the square of a
+  long value.
 
 ## Fixed in 0.1.7
 
@@ -535,7 +555,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   mysqldump writes it (`/*!50001 CREATE*/ ... VIEW`): it answered right, but no dump with it could be loaded. It is refused now, as without the comment: write
   `CONCAT()`. One made before stays as it is: make it again.
 - **`CREATE PROCEDURE` and `CALL` were refused.** Procedures run now, and `nadb restore` makes those of a dump taken with `--routines`
-  ([docs/20](20-procedures.md)). Stored functions and events are still refused.
+  ([docs/20](20-procedures.md)). Stored functions and events follow in 0.1.9 ([docs/21](21-functions.md), [docs/22](22-events.md)).
 - **`CREATE TRIGGER` was refused.** Triggers run now, and `nadb restore` makes those of a dump
   ([docs/14](14-triggers.md)).
 

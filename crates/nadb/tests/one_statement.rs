@@ -492,7 +492,7 @@ fn a_short_read_wakes_no_other_thread() {
     }
     // A long one now and then takes its own way and leaves the others theirs.
     assert_eq!(c.ask("CREATE TABLE l (id INT PRIMARY KEY, n INT)"), ["ok"]);
-    let rows: Vec<_> = (0..5000).map(|i| format!("({i}, 1)")).collect();
+    let rows: Vec<_> = (0..20_000).map(|i| format!("({i}, 1)")).collect();
     assert_eq!(c.ask(&format!("INSERT INTO l VALUES {}", rows.join(","))), ["ok"]);
     let before = sleeps(&node, "query");
     for i in 0..300 {
@@ -503,6 +503,14 @@ fn a_short_read_wakes_no_other_thread() {
     }
     let n = sleeps(&node, "query") - before;
     assert!(n < 200, "{n} sleeps of query threads for 30 long reads and 300 short ones");
+    // Nor does one of some thousand rows, once it is known that it needs more
+    // than a short try.
+    let before = sleeps(&node, "query");
+    for i in 0..300 {
+        assert_eq!(c.ask(&format!("SELECT SUM(n) FROM l WHERE id BETWEEN {i} AND {}", i + 5000)), ["1 rows"]);
+    }
+    let n = sleeps(&node, "query") - before;
+    assert!(n < 100, "{n} sleeps of query threads for 300 reads of 5,000 rows");
     let before = sleeps(&node, "query");
     for _ in 0..300 {
         assert_eq!(c.run_prepared("SELECT n FROM t WHERE id = ?"), ["1 rows"]);
@@ -543,4 +551,37 @@ fn a_read_on_its_own_thread_sees_what_was_confirmed() {
             assert_eq!(a.ask(q), [n], "{q}");
         }
     }
+}
+
+/// A statement whose like runs on its connection's thread ends at its time,
+/// and by KILL, as before.
+#[test]
+fn a_longer_try_ends_by_its_limit_and_by_kill() {
+    let (_node, port, mut a) = start();
+    for q in ["CREATE DATABASE d", "USE d", "CREATE TABLE l (id INT PRIMARY KEY, n INT)"] {
+        assert_eq!(a.ask(q), ["ok"], "{q}");
+    }
+    let rows: Vec<_> = (0..20_000).map(|i| format!("({i}, 1)")).collect();
+    assert_eq!(a.ask(&format!("INSERT INTO l VALUES {}", rows.join(","))), ["ok"]);
+    let q = |n: u32| format!("SELECT SUM(a.n * b.id) FROM l a JOIN l b ON b.id > a.id - {n} WHERE a.id < {n} AND b.id < {n}");
+    for _ in 0..5 {
+        assert_eq!(a.ask(&q(50)), ["1 rows"]);
+    }
+    assert_eq!(a.ask("SET max_execution_time = 100"), ["ok"]);
+    assert_eq!(a.ask(&q(20_000)), ["3024"]);
+    assert_eq!(a.ask("SET max_execution_time = 0"), ["ok"]);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(a.ask(&q(50)), ["1 rows"]);
+    // (The first id of this node: a's login may not have been its first try.)
+    let mut b = Client::login(port, 0).unwrap();
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        for id in 1..100 {
+            b.ask(&format!("KILL QUERY {id}"));
+        }
+        b
+    });
+    assert_eq!(a.ask(&q(20_000)), ["1317"]);
+    let _b = killer.join().unwrap();
+    assert_eq!(a.ask(&q(50)), ["1 rows"]);
 }

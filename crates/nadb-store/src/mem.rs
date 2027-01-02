@@ -10,10 +10,13 @@ use crate::table::{order, Rec, Version};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-const CHUNK: usize = 128;
+/// Beside a reader the first write into each chunk copies it, and takes hold of
+/// every record in it, each somewhere else in memory. With 128 of them that was a
+/// sixth of what the loop did while reads and small writes came together.
+const CHUNK: usize = 32;
 /// Chunks in a node. With one flat list of them a write beside a reader
 /// copied it all: 3 us in a small memtable, 400 us in a full one (P253).
-const NODE: usize = 64;
+const NODE: usize = 32;
 
 type Chunk = Vec<Arc<Rec>>;
 type Node = Vec<Arc<Chunk>>;
@@ -23,6 +26,9 @@ pub struct Mem {
     /// No node and no chunk is empty.
     nodes: Arc<Vec<Arc<Node>>>,
     bytes: usize,
+    /// In all nodes: to count them is a wait for memory at each node, and a
+    /// plan asks for it several times for each range.
+    chunks: usize,
     /// Node and chunk of the last insert.
     finger: Option<(usize, usize)>,
 }
@@ -84,7 +90,8 @@ impl Merge {
         if !self.node.is_empty() {
             self.nodes.push(Arc::new(self.node));
         }
-        Mem { nodes: Arc::new(self.nodes), bytes: self.bytes, finger: None }
+        let chunks = self.nodes.iter().map(|n| n.len()).sum();
+        Mem { nodes: Arc::new(self.nodes), bytes: self.bytes, chunks, finger: None }
     }
 }
 
@@ -105,7 +112,7 @@ impl Mem {
         let ((n, c), (m, d)) = (at(start), at(end));
         let chunks = self.nodes.iter().take(m).skip(n).map(|x| x.len()).sum::<usize>() + d;
         let chunks = chunks.saturating_sub(c + less);
-        let all = self.nodes.iter().map(|x| x.len()).sum::<usize>().max(1);
+        let all = self.chunks.max(1);
         (chunks as u128 * self.bytes as u128 / all as u128) as u64
     }
 
@@ -150,6 +157,7 @@ impl Mem {
                 let n = nodes.partition_point(|n| before(&n[0][0]) != Ordering::Greater).saturating_sub(1);
                 let Some(node) = nodes.get(n) else {
                     nodes.push(Arc::new(vec![Arc::new(vec![rec])]));
+                    self.chunks += 1;
                     self.finger = Some((0, 0));
                     return;
                 };
@@ -183,6 +191,7 @@ impl Mem {
             }
             Err(i) if i == CHUNK => {
                 let new = Arc::new(vec![rec]);
+                self.chunks += 1;
                 if node.len() == NODE && last {
                     nodes.push(Arc::new(vec![new]));
                     self.finger = Some((n + 1, 0));
@@ -196,6 +205,7 @@ impl Mem {
                 if chunk.len() > CHUNK {
                     let upper = chunk.split_off(CHUNK / 2);
                     node.insert(c + 1, Arc::new(upper));
+                    self.chunks += 1;
                     if i >= CHUNK / 2 {
                         to = c + 1;
                     }
@@ -304,7 +314,7 @@ pub struct MemIter {
 
 impl crate::table::Versions for MemIter {
     fn goto(&mut self, key: &[u8], ver: Version) {
-        *self = Mem { nodes: self.nodes.clone(), bytes: 0, finger: None }.seek(key, ver);
+        *self = Mem { nodes: self.nodes.clone(), bytes: 0, chunks: 0, finger: None }.seek(key, ver);
     }
 }
 
@@ -367,6 +377,7 @@ mod tests {
         let same = |m: &Mem, model: &Model| {
             assert!(m.nodes.iter().all(|n| !n.is_empty() && n.len() <= NODE && n.iter().all(|c| !c.is_empty() && c.len() <= CHUNK)));
             assert_eq!(m.bytes(), m.iter().map(|r| rec_bytes(&r)).sum::<usize>());
+            assert_eq!(m.chunks, m.nodes.iter().map(|n| n.len()).sum::<usize>());
             let got: Vec<_> = m.iter().map(|r| ((r.key.clone(), Reverse(r.ver)), r.val.clone())).collect();
             assert_eq!(got, model.clone().into_iter().collect::<Vec<_>>());
         };

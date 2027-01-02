@@ -7,7 +7,7 @@ use crate::answer::Reply;
 use nadb_core::ReadProof;
 use std::collections::VecDeque;
 
-pub(super) type Queue = VecDeque<(String, String, Stmt, Option<(u64, exec::Prepared)>, Reply, SqlOpts)>;
+pub(super) type Queue = VecDeque<(String, String, Stmt, Option<Ahead>, Reply, SqlOpts)>;
 type Deferred = VecDeque<(u64, Reply, String)>;
 
 #[derive(Default)]

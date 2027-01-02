@@ -1,6 +1,6 @@
 # nadb console
 
-The web console of a nadb cluster, as in 0.1.7. It reads, and on the Access page it changes who may do
+The web console of a nadb cluster, as in 0.1.8. It reads, and on the Access page it changes who may do
 what. It can make [backups](../docs/11-backup.md#console-backups), and cannot change rows or tables or upgrade a node. (0.1.5 has no SQL page, no backups, no list of versions, no *Check for updates*
 and no codes at the login.) It is plain HTML, CSS and JavaScript
 modules: there is no build step, and it loads nothing from the internet, so it works
