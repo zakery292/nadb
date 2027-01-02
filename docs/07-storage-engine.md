@@ -336,7 +336,9 @@ packed blocks, on four loads: 50 %, 38 %, 73 % and 30 % less time of a
 spinning disk (8 ms a seek, 150 MB a second), by the record. The store as built
 reads 71, 37, 70 and 30 % fewer blocks, for 18, 28, 40 and 13 % more CPU a statement,
 with the files in the memory of the system. If all data fits into the cache
-unpacked but not both ways, a read by key takes 9 us in place of 4.
+unpacked but not both ways, a read by key takes 9 us in place of 4, and a list of
+50 rows through an index took about half as much CPU again (112 MiB unpacked, a
+cache of 110). With a cache of 200 MiB there was no clear difference.
 
 Tried and not built, as they won in half of the loads or fewer:
 
