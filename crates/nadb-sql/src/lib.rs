@@ -62,6 +62,7 @@ pub mod value;
 pub mod procs;
 pub mod triggers;
 mod fire;
+mod unseen;
 pub mod views;
 pub mod warn;
 mod zone;
