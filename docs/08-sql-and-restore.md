@@ -35,7 +35,11 @@ a table definition and `D` followed by a database name holds its defaults.
 | Unique index with no NULL in the key | Indexed columns | Primary key |
 | Unique index with a NULL | Indexed columns, then primary key | Empty |
 
-The last case lets several rows have a NULL in a unique key.
+The last case lets several rows have a NULL in a unique key. An index's
+number is its place in the CREATE TABLE. Once one before it was dropped the
+stored text says the number (`KEY /*nadb:ix=3*/ ...`), so that no entry has to
+move; an ALTER that writes the table again numbers the indexes anew, past any
+number whose entries are still being cleared.
 [Row encoding](../crates/nadb-sql/src/value.rs) writes a version and the
 count of non-NULL values. Each carries its column number, type tag and
 value. [Full-text indexes](19-fulltext.md) have their own layout.

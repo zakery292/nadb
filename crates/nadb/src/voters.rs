@@ -29,6 +29,9 @@ struct Voters {
     file: PathBuf,
     /// How many links each has made, and during which it said it last.
     said: Mutex<BTreeMap<NodeId, (u64, Option<u64>)>>,
+    /// During which link each said that it knows the numbers of indexes
+    /// (ddl::number_indexes). Not kept: unheard is no, and costs only time.
+    numbered: Mutex<BTreeMap<NodeId, u64>>,
     kept: Mutex<String>,
     asker: OnceLock<std::thread::Thread>,
 }
@@ -44,7 +47,7 @@ impl Voters {
         let ids: Vec<NodeId> = kept.strip_prefix(&line).and_then(|r| r.strip_prefix('\n')?.strip_suffix('\n')).map(|r| r.split(' ').filter_map(|i| i.parse().ok()).collect()).unwrap_or_default();
         let others: Vec<Member> = members.iter().filter(|m| m.id != me && m.kind == NodeKind::Data).cloned().collect();
         let said = others.iter().map(|m| (m.id, (0, ids.contains(&m.id).then_some(0)))).collect();
-        Voters { others, set, line, file, said: Mutex::new(said), kept: Mutex::new(kept), asker: OnceLock::new() }
+        Voters { others, set, line, file, said: Mutex::new(said), numbered: Mutex::default(), kept: Mutex::new(kept), asker: OnceLock::new() }
     }
 
     fn said(&self, id: NodeId) -> (u64, Option<u64>) {
@@ -55,6 +58,10 @@ impl Voters {
         matches!(self.said(id), (n, Some(at)) if n == at)
     }
 
+    fn numbers(&self, id: NodeId) -> bool {
+        self.numbered.lock().unwrap_or_else(|p| p.into_inner()).get(&id) == Some(&self.said(id).0)
+    }
+
     /// Does it have it, by its own word now or, without one, its last one?
     fn has(&self, m: &Member) -> bool {
         let link = self.said(m.id).0;
@@ -62,7 +69,15 @@ impl Voters {
         let until = Instant::now() + Duration::from_secs(2);
         let word = if up { loop {
             match crate::request_wait(&m.client_addr(), "STATUS", Duration::from_secs(2)) {
-                Ok(s) => break Some(self.says(m.id, &s)),
+                Ok(s) => {
+                    let mut l = self.numbered.lock().unwrap_or_else(|p| p.into_inner());
+                    if self.says(m.id, &s) && crate::field(&s, "indexes") == Some(&self.set) {
+                        l.insert(m.id, link);
+                    } else {
+                        l.remove(&m.id);
+                    }
+                    break Some(self.says(m.id, &s));
+                }
                 Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
                 Err(_) => break None,
             }
@@ -80,6 +95,7 @@ impl Voters {
     fn tell(&self) {
         if HERE.get().is_some_and(|h| std::ptr::eq(h, self)) {
             nadb_sql::ddl::keep_databases(self.others.iter().all(|m| self.known(m.id)));
+            nadb_sql::ddl::number_indexes(self.others.iter().all(|m| self.numbers(m.id)));
         }
     }
 
@@ -115,7 +131,7 @@ pub fn watch(me: NodeId, members: &[Member], dir: &Path) {
     if members.iter().any(|m| m.id == me && m.kind == NodeKind::Data) && !v.others.is_empty() {
         crate::server::kept("voters", crate::server::SMALL_STACK, move || loop {
             let _ = v.asker.set(std::thread::current());
-            v.others.iter().filter(|m| !v.known(m.id)).for_each(|m| _ = v.has(m));
+            v.others.iter().filter(|m| !v.known(m.id) || !v.numbers(m.id)).for_each(|m| _ = v.has(m));
             std::thread::park_timeout(Duration::from_secs(1));
         });
     }
@@ -195,6 +211,14 @@ mod tests {
             assert!(!v.has(&members[1]) && !new().has(&members[1]), "gone again, and it was an old one");
             assert!(run(&v, at(), yes));
         }
+        // The numbers of indexes are a word of their own, for this link only.
+        assert!(run(&v, at(), yes) && !v.numbers(1), "0.1.7 says nothing of them");
+        let both = r#"{"node":1,"databases":"0D1D2W","indexes":"0D1D2W"}"#;
+        assert!(run(&v, at(), both) && v.numbers(1) && !new().numbers(1));
+        v.said.lock().unwrap().get_mut(&1).unwrap().0 += 1;
+        assert!(!v.numbers(1), "it joined again: perhaps as an older one");
+        assert!(run(&v, at(), both) && v.numbers(1));
+        assert!(run(&v, at(), yes) && !v.numbers(1));
         std::fs::remove_dir_all(d).unwrap();
     }
 }

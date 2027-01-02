@@ -70,12 +70,50 @@ struct Work {
 /// TABLE (a comment, so SHOW CREATE TABLE and the parser do not see it).
 const FK_MADE: &str = "/*nadb:fk*/";
 
-/// A user's CREATE TABLE as it is kept: without comments that are that mark.
+/// The mark of an index whose number is not its place in the list: others
+/// before it were dropped, and its entries stay where they are.
+const NUMBER: &str = "/*nadb:ix=";
+
+/// The number in an index's text, as `Work::sql` writes it.
+pub(crate) fn number_in(src: &str) -> Option<u16> {
+    let s = src.strip_prefix("UNIQUE ").or_else(|| src.strip_prefix("FULLTEXT ")).unwrap_or(src).strip_prefix("KEY ")?;
+    let s = s.strip_prefix(FK_MADE).map_or(s, str::trim_start);
+    s.strip_prefix(NUMBER)?.split_once("*/")?.0.parse().ok().filter(|n| (1..u16::MAX).contains(n))
+}
+
+/// The numbers of the indexes `given` in the order of the list: the one
+/// written, else the place; beside written ones, the next after them all.
+pub(crate) fn numbers(given: &[Option<u16>]) -> Result<Vec<u16>, String> {
+    let Some(mut last) = given.iter().flatten().max().copied() else { return Ok((1..=given.len() as u16).collect()) };
+    let mut out = Vec::with_capacity(given.len());
+    for g in given {
+        let n = match g {
+            Some(n) => *n,
+            None => {
+                last = last.checked_add(1).filter(|n| *n < u16::MAX).ok_or("no index number is left: ALTER TABLE ... FORCE gives new ones")?;
+                last
+            }
+        };
+        if out.contains(&n) {
+            return Err(format!("two indexes have the number {}", n));
+        }
+        out.push(n);
+    }
+    Ok(out)
+}
+
+/// ... of a CREATE TABLE: its keys, then the UNIQUE columns (catalog.rs).
+pub(crate) fn numbers_of(ct: &CreateTable) -> Result<Vec<u16>, String> {
+    let keys = ct.indexes.iter().filter(|i| i.kind != IndexKind::Primary).map(|i| i.number);
+    numbers(&keys.chain(ct.columns.iter().filter(|c| c.inline_unique).map(|_| None)).collect::<Vec<_>>())
+}
+
+/// A user's CREATE TABLE as it is kept: without comments that are those marks.
 pub(crate) fn unmarked(sql: &str) -> std::borrow::Cow<'_, str> {
-    let Some(toks) = sql.contains(FK_MADE).then(|| crate::lexer::tokenize(sql).ok()).flatten() else { return sql.into() };
+    let Some(toks) = (sql.contains(FK_MADE) || sql.contains(NUMBER)).then(|| crate::lexer::tokenize(sql).ok()).flatten() else { return sql.into() };
     let (mut out, mut at) = (String::with_capacity(sql.len()), 0);
     for t in &toks {
-        out.push_str(&sql[at..t.start].replace(FK_MADE, "/**/"));
+        out.push_str(&sql[at..t.start].replace(FK_MADE, "/**/").replace(NUMBER, "/*"));
         out.push_str(&sql[t.start..t.end]);
         at = t.end;
     }
@@ -216,7 +254,7 @@ fn set_default(src: &str, value: Option<&str>) -> Result<String, String> {
 }
 
 fn single(kind: IndexKind, col: &str) -> Index {
-    Index { kind, name: None, parts: vec![IndexPart { column: Some(col.to_string()), expr: None, src: None, prefix: None, desc: false }], using: None, comment: None, invisible: false }
+    Index { kind, name: None, parts: vec![IndexPart { column: Some(col.to_string()), expr: None, src: None, prefix: None, desc: false }], using: None, comment: None, invisible: false, number: None }
 }
 
 fn index_sql(name: Option<&str>, ix: &Index) -> String {
@@ -288,6 +326,7 @@ impl Work {
     fn from(ct: &CreateTable, old: &TableDef) -> Result<Work, String> {
         let short = old.name.split_once('.').map_or(&*old.name, |(_, t)| t).to_string();
         let mut w = Work { short: short.clone(), full: old.name.clone(), cols: vec![], primary: None, indexes: vec![], fks: vec![], checks: vec![], options: ct.options_src.clone(), made: vec![] };
+        let numbers = numbers_of(ct)?;
         let mut k = 0;
         let mut inline_unique = Vec::new();
         for (e, src) in &ct.elements {
@@ -309,8 +348,8 @@ impl Work {
                 }
                 Elem::Primary => w.primary = ct.indexes.iter().find(|i| i.kind == IndexKind::Primary).cloned(),
                 Elem::Index(i) => {
-                    let ix = ct.indexes[*i].clone();
-                    let name = old.indexes.iter().find(|d| usize::from(d.id) == k + 1).map(|d| d.name.clone()).unwrap_or_else(|| key_name(&ix, &w.indexes));
+                    let ix = Index { number: Some(numbers[k]), ..ct.indexes[*i].clone() };
+                    let name = old.indexes.iter().find(|d| d.id == numbers[k]).map(|d| d.name.clone()).unwrap_or_else(|| key_name(&ix, &w.indexes));
                     k += 1;
                     if src.starts_with(&format!("KEY {}", FK_MADE)) {
                         w.made.push(name.clone());
@@ -329,7 +368,8 @@ impl Work {
         // their column (catalog.rs).
         w.checks = crate::checks::names(ct, &short).into_iter().zip(ct.checks.iter().cloned()).collect();
         for n in inline_unique {
-            w.indexes.push((n.clone(), single(IndexKind::Unique, &n)));
+            w.indexes.push((n.clone(), Index { number: numbers.get(k).copied(), ..single(IndexKind::Unique, &n) }));
+            k += 1;
         }
         Ok(w)
     }
@@ -367,7 +407,7 @@ impl Work {
             if find(before, &n).is_some() || all(self, None).iter().any(|ix| serves(ix, &fk)) {
                 continue;
             }
-            let ix = Index { kind: IndexKind::Plain, name: None, parts: fk.columns.iter().map(|c| IndexPart { column: Some(c.clone()), expr: None, src: None, prefix: None, desc: false }).collect(), using: None, comment: None, invisible: false };
+            let ix = Index { kind: IndexKind::Plain, name: None, parts: fk.columns.iter().map(|c| IndexPart { column: Some(c.clone()), expr: None, src: None, prefix: None, desc: false }).collect(), using: None, comment: None, invisible: false, number: None };
             let name = match &fk.name {
                 Some(c) if find(&self.indexes, c).is_some() || c.eq_ignore_ascii_case("PRIMARY") => return Err(format!("Duplicate key name '{}'", c)),
                 Some(c) => c.clone(),
@@ -384,8 +424,14 @@ impl Work {
         if let Some(p) = &self.primary {
             el.push(index_sql(None, p));
         }
-        el.extend(self.indexes.iter().map(|(n, ix)| {
-            let s = index_sql(Some(n), ix);
+        // (Places need no mark: such a text is as before there were any.)
+        let given: Vec<Option<u16>> = self.indexes.iter().map(|(_, ix)| ix.number).collect();
+        let marks = numbers(&given).ok().filter(|l| l.iter().enumerate().any(|(i, n)| usize::from(*n) != i + 1));
+        el.extend(self.indexes.iter().enumerate().map(|(i, (n, ix))| {
+            let mut s = index_sql(Some(n), ix);
+            if let Some(l) = &marks {
+                s = s.replacen("KEY ", &format!("KEY {}{}*/ ", NUMBER, l[i]), 1);
+            }
             if self.made.iter().any(|m| m.eq_ignore_ascii_case(n)) { s.replacen("KEY ", &format!("KEY {} ", FK_MADE), 1) } else { s }
         }));
         el.extend(self.fks.iter().map(|(n, fk)| fk_sql(n, fk)));
@@ -836,7 +882,7 @@ impl Work {
                     self.primary = def.indexes.iter().find(|i| i.kind == IndexKind::Primary).cloned();
                 }
                 Some((Elem::Index(i), _)) => {
-                    let ix = def.indexes[*i].clone();
+                    let ix = Index { number: None, ..def.indexes[*i].clone() };
                     let name = match &ix.name {
                         Some(n) if find(&self.indexes, n).is_some() || n.eq_ignore_ascii_case("PRIMARY") => return Err(format!("Duplicate key name '{}'", n)),
                         Some(n) => n.clone(),
@@ -1084,12 +1130,18 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     }
     // Other names, and new columns at the end that are NULL in the rows there
     // are: a row says which columns it holds, so none changes.
-    if !by_copy && !a.actions.iter().any(|x| matches!(x, AlterAction::Force)) && rows_stay(&old, &new, &from) {
+    let gone: Vec<u16> = old.indexes.iter().map(|o| o.id).filter(|id| new.indexes.iter().all(|n| n.id != *id)).collect();
+    if !by_copy && (gone.is_empty() || crate::ddl::indexes_numbered()) && !a.actions.iter().any(|x| matches!(x, AlterAction::Force)) && rows_stay(&old, &new, &from) {
         let mut batch = Batch::default();
         let mut v = old.id.to_be_bytes().to_vec();
         v.extend_from_slice(sql.as_bytes());
         batch.put(catalog_table_key(&name), v);
         crate::refnames::put(&mut batch, &followed);
+        // Indexes that went: their entries go later, a few at a time.
+        for ix in gone {
+            crate::ddl::leave_index(old.id, ix, &mut batch);
+        }
+        count_on(&mut batch);
         return Ok((batch, counted()));
     }
     let new_ai = w.cols.iter().any(|c| c.auto_increment && c.origin.is_none());
@@ -1103,6 +1155,23 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let (page, more) = rd.scan_page(&prefix(old.id, 0), &prefix(old.id, 1), limit + 1, false);
     let big = more || page.len() > limit || page.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > CHUNK_BYTES;
     drop(page);
+    // Every entry is written again, so the indexes are numbered anew: but not
+    // as one whose old entries are still being cleared, which would take the
+    // new ones with them. (A copy has a table id of its own.)
+    let past = if big && chunked() { 0 } else { crate::ddl::last_left_index(old.id, rd) };
+    let (mut new, mut sql) = (new, sql);
+    if w.indexes.iter().enumerate().any(|(i, (_, ix))| ix.number.is_some_and(|n| usize::from(n) != i + 1)) || past > 0 {
+        for (i, (_, ix)) in w.indexes.iter_mut().enumerate() {
+            ix.number = Some(u16::try_from(usize::from(past) + i + 1).map_err(|_| "too many indexes were dropped at once: try again later")?);
+        }
+        sql = w.sql();
+        let Some(Stmt::CreateTable(ct)) = crate::parse_script(&sql).map_err(|e| e.to_string())?.into_iter().next().map(|p| p.stmt) else {
+            return Err("ALTER TABLE built no CREATE TABLE".into());
+        };
+        new = Arc::new(TableDef::new(&ct, old.id, &name)?);
+        sql = crate::fulltext::versioned(&new, sql);
+        Arc::make_mut(&mut cat2.tables).insert(name.clone(), new.clone());
+    }
     if big && chunked() {
         let id = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
         let c = Copying {
@@ -1183,7 +1252,8 @@ fn rows_stay(old: &TableDef, new: &TableDef, from: &[Option<usize>]) -> bool {
         None => from[i].is_none() && c.nullable && matches!(c.default, None | Some(Default::Value(Lit::Null))) && c.generated.is_none() && !c.auto_increment && c.name != HIDDEN_ROW,
     };
     let parts = |a: &[Part], b: &[Part]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.col == b.col && a.prefix == b.prefix && a.desc == b.desc);
-    let keys = old.indexes.len() == new.indexes.len() && old.indexes.iter().zip(&new.indexes).all(|(a, b)| a.id == b.id && a.unique == b.unique && a.fulltext == b.fulltext && parts(&a.parts, &b.parts));
+    // (One that is gone changes no entry of the others.)
+    let keys = new.indexes.iter().all(|b| old.indexes.iter().any(|a| a.id == b.id && a.unique == b.unique && a.fulltext == b.fulltext && parts(&a.parts, &b.parts)));
     new.columns.len() >= had
         && new.columns.iter().enumerate().all(same)
         && parts(&old.pk, &new.pk)
@@ -1956,6 +2026,7 @@ pub(crate) fn like_sql(sql: &str, def: &TableDef, short: &str) -> Result<String,
     w.short = short.to_string();
     w.fks.clear();
     w.made.clear();
+    w.indexes.iter_mut().for_each(|(_, ix)| ix.number = None);
     // (Every AUTO_INCREMENT=n of the options goes: the copy starts at 1.)
     // By token, so that a COMMENT that says so keeps its text (P230).
     let toks = crate::lexer::tokenize(&w.options).map_err(|e| format!("{:?}", e))?;
@@ -2264,5 +2335,211 @@ mod column_tests {
         assert!(d.err("ALTER TABLE t MODIFY a INT AS (id + 1) STORED").contains("Changing the STORED status"));
         d.ok("ALTER TABLE t DROP COLUMN a, ADD COLUMN a INT AS (id + 1) STORED AFTER id, ADD COLUMN z INT");
         assert_eq!((shape(&d, "app.t").as_str(), d.q("SELECT * FROM t WHERE a = 3").as_str()), ("id a z | P(a)", "2|3|NULL"));
+    }
+}
+
+#[cfg(test)]
+mod dropped_index_tests {
+    use crate::catalog::{catalog_dropped_key, catalog_table_key, prefix};
+    use crate::testkit::{Db, NOW};
+    use std::collections::BTreeMap;
+
+    type Keys = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    fn id(d: &Db) -> u32 {
+        d.cat().tables["app.t"].id
+    }
+    fn under(d: &Db, ix: u16) -> usize {
+        d.data().range(prefix(id(d), ix)..prefix(id(d), ix + 1)).count()
+    }
+    fn text(d: &Db) -> String {
+        String::from_utf8_lossy(&d.data()[&catalog_table_key("app.t")][4..]).into_owned()
+    }
+    fn clear(d: &Db) {
+        while crate::ddl::sweep(d).1.affected > 0 {
+            let (b, _) = crate::ddl::sweep(d);
+            d.apply(&b);
+        }
+        let (b, _) = crate::ddl::sweep(d);
+        d.apply(&b);
+    }
+    fn alter(d: &Db, sql: &str, pieces: bool) -> Result<(), String> {
+        if !pieces {
+            return d.run(sql).map(|_| ());
+        }
+        let small = |n| super::TEST_CHUNK_ROWS.with(|c| c.set(n));
+        small(1);
+        let r = crate::exec::execute(&Db::stmt(sql), sql, &d.cat(), d, &mut crate::eval::Ctx::new(NOW, 42), &d.s);
+        small(0);
+        d.apply(&r?.0);
+        loop {
+            small(1);
+            let step = super::step(&d.cat(), d);
+            small(0);
+            let Some(step) = step else { return Ok(()) };
+            let (b, o) = step.outcome();
+            d.apply(&b);
+            if let Some((_, Some(e))) = o.note.as_deref().and_then(super::ended) {
+                return Err(e.to_string());
+            }
+        }
+    }
+    fn table() -> Db {
+        let d = Db::new();
+        d.ok("CREATE TABLE t (id INT PRIMARY KEY, email VARCHAR(40), n INT, c INT, UNIQUE KEY uq (email), KEY kn (n), UNIQUE KEY uc (c))");
+        d.ok("INSERT INTO t VALUES (1,'a',10,7),(2,'b',20,8),(3,'c',20,9)");
+        d
+    }
+
+    /// Only the definition changes; the index's entries go later.
+    #[test]
+    fn a_dropped_index_writes_no_row() {
+        let d = table();
+        let before = d.data();
+        let sql = "ALTER TABLE t DROP KEY uq";
+        let (b, _) = crate::exec::execute(&Db::stmt(sql), sql, &d.cat(), &d, &mut crate::eval::Ctx::new(NOW, 42), &d.s).unwrap();
+        let rows = prefix(id(&d), 0)[..4].to_vec();
+        assert_eq!(b.changes.keys().filter(|k| k.starts_with(&rows)).count(), 0, "a row or an entry was written");
+        d.apply(&b);
+        assert_eq!(before.len() + 1, d.data().len());
+        d.ok("INSERT INTO t VALUES (4,'a',30,10)");
+        assert_eq!(d.q("SELECT id FROM t WHERE email = 'a' ORDER BY id"), "1, 4");
+        assert_eq!(d.q("SELECT id FROM t FORCE INDEX (kn) WHERE n = 20 ORDER BY id"), "2, 3");
+        assert_eq!(d.err("INSERT INTO t VALUES (5,'x',1,7)"), "Duplicate entry '7' for key 't.uc'");
+        assert_eq!(under(&d, 1), 3);
+        clear(&d);
+        assert_eq!((under(&d, 1), under(&d, 2), under(&d, 3)), (0, 4, 4));
+        assert!(!d.q("SHOW CREATE TABLE t").contains("nadb"), "{}", d.q("SHOW CREATE TABLE t"));
+        assert_eq!(d.show_check("t"), "status|OK");
+    }
+
+    /// A rewrite while old entries are being cleared takes other numbers.
+    #[test]
+    fn a_number_being_cleared_is_not_taken() {
+        let d = table();
+        d.ok("ALTER TABLE t DROP KEY uq");
+        let (late, _) = crate::ddl::sweep(&d); // worked out, not yet applied
+        d.ok("ALTER TABLE t ADD KEY ke (email)");
+        d.apply(&late);
+        clear(&d);
+        assert_eq!(d.show_check("t"), "status|OK");
+        assert_eq!(d.q("SELECT id FROM t FORCE INDEX (ke) WHERE email = 'b'"), "2");
+        // Nothing left to clear: places again, and the text without marks.
+        d.ok("ALTER TABLE t FORCE");
+        assert!(!text(&d).contains("nadb:ix"), "{}", text(&d));
+        assert_eq!(d.show_check("t"), "status|OK");
+    }
+
+    /// The marks are nadb's own: one in a user's text says nothing.
+    #[test]
+    fn a_users_comment_is_no_number() {
+        let d = Db::new();
+        d.ok("CREATE TABLE t (id INT PRIMARY KEY, a INT, KEY /*nadb:ix=9*/ ka (a) COMMENT '/*nadb:ix=8*/')");
+        assert_eq!(d.cat().tables["app.t"].indexes[0].id, 1);
+        d.ok("ALTER TABLE t ADD b INT, ADD KEY /*nadb:ix=1*/ kb (b)");
+        d.ok("INSERT INTO t VALUES (1,2,3)");
+        d.ok("ALTER TABLE t DROP KEY ka");
+        d.ok("CREATE TABLE u LIKE t");
+        assert_eq!(d.cat().tables["app.u"].indexes[0].id, 1);
+        assert_eq!(d.show_check("t"), "status|OK");
+    }
+
+    /// Any order of ALTERs, writes and clearing leaves each index whole and
+    /// no entry that belongs to none.
+    #[test]
+    fn any_order_of_changes() {
+        let mut dropped = 0;
+        for seed in 1..=400u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut r = move |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 20) % n
+            };
+            let d = table();
+            let (mut next, mut log, mut late) = (10, Vec::new(), None);
+            for _ in 0..25 {
+                let names: Vec<(String, bool)> = d.cat().tables["app.t"].indexes.iter().map(|i| (i.name.clone(), i.unique)).collect();
+                next += 1;
+                let col = ["email", "n", "c", "email, n", "c, n DESC"][r(5) as usize];
+                let pick = (!names.is_empty()).then(|| names[r(names.len().max(1) as u64) as usize].0.clone());
+                let sql = match (r(12), pick) {
+                    (0..=2, Some(n)) => format!("ALTER TABLE t DROP KEY `{n}`"),
+                    (3, Some(n)) => format!("ALTER TABLE t DROP KEY `{n}`, ADD KEY k{next} ({col})"),
+                    (4, Some(n)) => format!("ALTER TABLE t DROP KEY `{n}`, ADD COLUMN x{next} INT NULL"),
+                    (5, Some(n)) => format!("ALTER TABLE t RENAME INDEX `{n}` TO r{next}"),
+                    (6, _) => format!("ALTER TABLE t ADD UNIQUE KEY k{next} ({col})"),
+                    (7, _) => format!("ALTER TABLE t ADD KEY k{next} ({col})"),
+                    (8, _) => ["ALTER TABLE t FORCE", "TRUNCATE TABLE t", "RENAME TABLE t TO v, v TO t"][r(3) as usize].into(),
+                    (9, _) => format!("UPDATE t SET n = n + 1, email = 'e{}' WHERE id % 3 = {}", r(6), r(3)),
+                    (10, _) => format!("DELETE FROM t WHERE id % 5 = {}", r(5)),
+                    _ => format!("INSERT INTO t (id, email, n, c) VALUES ({next},'e{}',{},{})", r(6), r(5), r(30)),
+                };
+                let pieces = r(3) == 0 && sql.starts_with("ALTER");
+                let done = alter(&d, &sql, pieces);
+                dropped += (done.is_ok() && text(&d).contains("nadb:ix")) as u32;
+                log.push(format!("{sql} [{pieces}] {done:?}"));
+                if let Err(e) = &done {
+                    assert!(e.starts_with("Duplicate entry"), "seed {seed}: {log:#?}");
+                }
+                // A sweep worked out before this statement, applied after it.
+                if let Some(b) = late.take() {
+                    d.apply(&b);
+                }
+                match r(4) {
+                    0 => late = Some(crate::ddl::sweep(&d).0),
+                    1 => clear(&d),
+                    _ => {}
+                }
+                assert_eq!(d.show_check("t"), "status|OK", "seed {seed}: {log:#?}\n{}", text(&d));
+                for (n, _) in d.cat().tables["app.t"].indexes.iter().map(|i| (i.name.clone(), i.unique)) {
+                    let (by, all) = (d.q(&format!("SELECT COUNT(*), SUM(id) FROM t FORCE INDEX (`{n}`) WHERE n >= 0 AND c >= 0 AND email >= 'a'")), d.q("SELECT COUNT(*), SUM(id) FROM t IGNORE INDEX (PRIMARY) WHERE n + 0 >= 0 AND c + 0 >= 0 AND CONCAT(email, '') >= 'a'"));
+                    assert_eq!(by, all, "seed {seed}, {n}: {log:#?}");
+                }
+            }
+            if let Some(b) = late {
+                d.apply(&b);
+            }
+            for _ in 0..60 {
+                clear(&d);
+            }
+            let t = d.cat().tables["app.t"].clone();
+            let data: Keys = d.data();
+            let stray = data.keys().filter(|k| k[..4] != [0; 4] && (k[..4] != t.id.to_be_bytes() || (k[4..6] != [0, 0] && t.indexes.iter().all(|i| i.id.to_be_bytes() != k[4..6])))).count();
+            assert_eq!(stray, 0, "seed {seed}: {log:#?}");
+            assert!(!data.keys().any(|k| k.starts_with(&catalog_dropped_key(0)[..catalog_dropped_key(0).len() - 4])), "seed {seed}");
+        }
+        assert!(dropped > 300, "numbers were kept only {dropped} times");
+    }
+
+    /// What a version that does not know the marks makes of such a table.
+    #[test]
+    fn a_version_without_the_marks() {
+        let d = table();
+        d.ok("ALTER TABLE t DROP KEY uq");
+        let k = catalog_table_key("app.t");
+        let v = d.data()[&k].clone();
+        let t = String::from_utf8(v[4..].to_vec()).unwrap();
+        d.put(k, [v[..4].to_vec(), super::unmarked(&t).as_bytes().to_vec()].concat());
+        assert!(d.show_check("t").contains("index 'kn' lacks the entries of 3 rows"), "why `indexes_numbered` is asked");
+    }
+
+    /// ... so beside one, a drop leaves what it can read.
+    #[test]
+    fn beside_an_older_node_the_table_is_written_again() {
+        for pieces in [false, true] {
+            for key in ["uq", "kn", "uc"] {
+                let d = table();
+                crate::ddl::TEST_OLDER_NODE.with(|o| o.set(true));
+                let r = alter(&d, &format!("ALTER TABLE t DROP KEY {key}"), pieces);
+                crate::ddl::TEST_OLDER_NODE.with(|o| o.set(false));
+                r.unwrap();
+                assert!(!text(&d).contains("nadb:ix"), "{}", text(&d));
+                assert_eq!(d.cat().tables["app.t"].indexes.iter().map(|i| i.id).max(), Some(2));
+                assert_eq!(crate::ddl::last_left_index(id(&d), &d), 0, "nothing of this table is left to clear");
+                assert_eq!(d.show_check("t"), "status|OK");
+            }
+        }
     }
 }

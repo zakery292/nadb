@@ -95,6 +95,20 @@ pub(crate) fn leave_rows(id: u32, batch: &mut Batch) {
     batch.put(catalog_dropped_key(id), Vec::new());
 }
 
+/// ... and those of one index of a table that stays. `sweep` clears what
+/// begins with the key's end, so the index's number behind the table's id is
+/// enough.
+pub(crate) fn leave_index(id: u32, index: u16, batch: &mut Batch) {
+    batch.put([catalog_dropped_key(id), index.to_be_bytes().to_vec()].concat(), Vec::new());
+}
+
+/// The highest number of an index of table `id` that is not cleared yet (0: none).
+pub(crate) fn last_left_index(id: u32, rd: &dyn Reader) -> u16 {
+    let key = catalog_dropped_key(id);
+    let left = rd.scan(&key, &prefix_end(&key), usize::MAX);
+    left.iter().filter_map(|(k, _)| k[key.len()..].try_into().ok().map(u16::from_be_bytes)).max().unwrap_or(0)
+}
+
 /// How much one `sweep` clears at most: keys, bytes read, time (it runs on
 /// a thread of its own; its deletes are applied like any others).
 const SWEEP_KEYS: usize = 2_000;
@@ -336,6 +350,29 @@ pub(crate) fn kept_for(s: &Session) -> bool {
 
 pub fn keep_databases(all: bool) {
     KEPT.store(all, std::sync::atomic::Ordering::Release);
+}
+
+/// Does every data node know an index's number from its mark
+/// (`alter::NUMBER`)? One that does not takes the place for it, reads another
+/// index and lets a UNIQUE one have a value twice. Until all have said it
+/// (voters.rs), an ALTER that drops an index writes the table again.
+static NUMBERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_OLDER_NODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn indexes_numbered() -> bool {
+    #[cfg(test)]
+    if TEST_OLDER_NODE.with(|o| o.get()) {
+        return false;
+    }
+    NUMBERED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn number_indexes(all: bool) {
+    NUMBERED.store(all, std::sync::atomic::Ordering::Release);
 }
 
 /// The answer to CREATE DATABASE meanwhile.

@@ -505,6 +505,11 @@ impl TableDef {
             let any = |f: &dyn Fn(&Part) -> bool| ix.unique && ix.parts.iter().any(f);
             (!ix.unique, any(&|p| columns[p.col].nullable), any(&|p| p.prefix.is_some()), written(ix.id), ix.id)
         });
+        // (Up to here the number is the place in the list.)
+        let numbers = crate::alter::numbers_of(ct)?;
+        for ix in &mut indexes {
+            ix.id = numbers[usize::from(ix.id) - 1];
+        }
         let mut t = TableDef {
             id,
             name: full_name.to_string(),

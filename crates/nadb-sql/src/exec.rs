@@ -789,7 +789,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
                 let end = tokens.iter().rev().find(|t| !matches!(t.tok, crate::lexer::Tok::End | crate::lexer::Tok::Sym(";"))).ok_or("missing table definition")?.end;
                 stored.insert_str(end, extra);
             }
-            let normalized_ct = if ct.foreign_keys.is_empty() && inherited.is_none() {
+            let normalized_ct = if ct.foreign_keys.is_empty() && inherited.is_none() && ct.indexes.iter().all(|i| i.number.is_none()) {
                 None
             } else {
                 if !ct.foreign_keys.is_empty() {
