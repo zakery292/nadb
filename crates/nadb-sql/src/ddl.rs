@@ -95,6 +95,13 @@ pub(crate) fn leave_rows(id: u32, batch: &mut Batch) {
     batch.put(catalog_dropped_key(id), Vec::new());
 }
 
+/// ... and those of one index of a table that stays. `sweep` clears what
+/// begins with the key's end, so the index's number behind the table's id is
+/// enough.
+pub(crate) fn leave_index(id: u32, index: u16, batch: &mut Batch) {
+    batch.put([catalog_dropped_key(id), index.to_be_bytes().to_vec()].concat(), Vec::new());
+}
+
 /// How much one `sweep` clears at most: keys, bytes read, time (it runs on
 /// a thread of its own; its deletes are applied like any others).
 const SWEEP_KEYS: usize = 2_000;
@@ -309,7 +316,8 @@ pub fn rename(pairs: &[(String, String)], cat: &Catalog, s: &Session) -> Result<
         let Some(crate::ast::Stmt::CreateTable(ct)) = parsed.into_iter().next().map(|p| p.stmt) else {
             return Err("RENAME built no CREATE TABLE".into());
         };
-        let def = TableDef::new(&ct, *id, n)?;
+        let numbered = cat.tables.values().any(|t| t.id == *id && t.numbered);
+        let def = TableDef { numbered, ..TableDef::new(&ct, *id, n)? };
         let mut v = id.to_be_bytes().to_vec();
         v.extend_from_slice(crate::fulltext::versioned(&def, sql.clone()).as_bytes());
         batch.put(catalog_table_key(n), v);
@@ -336,6 +344,29 @@ pub(crate) fn kept_for(s: &Session) -> bool {
 
 pub fn keep_databases(all: bool) {
     KEPT.store(all, std::sync::atomic::Ordering::Release);
+}
+
+/// Does every data node know an index's number from its mark
+/// (`alter::NUMBER`)? One that does not takes the place for it, reads another
+/// index and lets a UNIQUE one have a value twice. Until all have said it
+/// (voters.rs), an ALTER that drops an index writes the table again.
+static NUMBERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_OLDER_NODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn indexes_numbered() -> bool {
+    #[cfg(test)]
+    if TEST_OLDER_NODE.with(|o| o.get()) {
+        return false;
+    }
+    NUMBERED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn number_indexes(all: bool) {
+    NUMBERED.store(all, std::sync::atomic::Ordering::Release);
 }
 
 /// The answer to CREATE DATABASE meanwhile.
