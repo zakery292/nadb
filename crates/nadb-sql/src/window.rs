@@ -246,7 +246,7 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
 
     let (kept, source) = (rs.columns, rs.charge);
     let mut rows: Vec<Option<Vec<Value>>> = rs.rows.into_iter().map(Some).collect();
-    let mut held = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: source.into_iter().chain([charge]).collect(), numbered: false, ids: Vec::new() };
+    let mut held = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: source.into_iter().chain([charge]).collect(), numbered: false, ids: Vec::new(), values: Vec::new() };
     // (Without an ORDER BY the rows come as the last window sorted them.)
     held.hold(TABLE, columns, order.into_iter().map(|r| {
         let mut row = rows[r].take().unwrap_or_default();

@@ -19,9 +19,69 @@ pub(super) struct Runs {
     pub on: Expr,
 }
 
+/// Which of the values that were run (`Ran`) a row before it has: a function
+/// of a number for the map, and of what tells that row apart.
+pub(crate) const VALUE: &str = "\0value";
+
+/// What `VALUE` looks up: a row's key, and the number of its value.
+pub(crate) type Values = HashMap<Vec<u8>, u32>;
+
+/// What was run: each different value once, however many rows have it.
+#[derive(Default)]
+struct Ran {
+    /// The value of each row before it, by what tells that row apart.
+    rows: Values,
+    /// The values' hashes, where a row is not told apart by its value.
+    hashes: HashMap<Vec<u8>, u32>,
+    /// The first row of each value.
+    firsts: Vec<Vec<Value>>,
+    /// The value of each row held.
+    held: Vec<u32>,
+}
+
+impl Ran {
+    /// Is it the first row with these values (None: with this key)?
+    fn is_new(&mut self, key: Vec<Value>, values: Option<&[Value]>, charge: &Charge) -> Result<bool, String> {
+        let row = row_encode(&key);
+        if self.rows.contains_key(&row) {
+            return Ok(false);
+        }
+        let next = self.firsts.len() as u32;
+        let n = values.map_or(next, |v| *self.hashes.entry(crate::hashfn::sha256(&row_encode(v))).or_insert(next));
+        charge.add(row.len() + 64)?;
+        self.rows.insert(row, n);
+        if n == next {
+            charge.add(row_bytes(&key) + 64)?;
+            self.firsts.push(key);
+        }
+        Ok(n == next)
+    }
+
+    /// `count` rows are held now.
+    fn holds(&mut self, count: usize) {
+        self.held.resize(count, self.firsts.len().saturating_sub(1) as u32);
+    }
+
+    /// Joined by the rows' own keys if no two share a value, else by its
+    /// number, which is looked up once for each row before it.
+    fn runs(self, rs: ResultSet, key: Vec<Expr>, kinds: Vec<Option<Kind>>, table: &str, ov: &mut Derived, ctx: &Ctx) -> Runs {
+        let equal = |(i, k): (usize, Expr)| Expr::Binary("=".into(), Box::new(k), Box::new(Expr::Col(Some(table.to_string()), key_name(i))));
+        let (key, kinds, keys) = if self.firsts.len() == self.rows.len() {
+            (key, kinds, self.held.iter().map(|&n| self.firsts[n as usize].clone()).collect())
+        } else {
+            let id = ctx.more.keep_values(self.rows);
+            ov.values.push((ctx.more.clone(), id));
+            let args = std::iter::once(Expr::Lit(Lit::Num(id.to_string()))).chain(key).collect();
+            (vec![Expr::Func(VALUE.into(), args)], vec![Some(Kind::Int { bits: 64, unsigned: false })], self.held.iter().map(|&n| vec![Value::Int(n.into())]).collect())
+        };
+        let on = key.into_iter().enumerate().map(equal).reduce(|a, b| Expr::Binary("and".into(), Box::new(a), Box::new(b))).expect("it reads something");
+        Runs { rs, keys, kinds, on }
+    }
+}
+
 /// Run `sub`, the table number `at` of `sel`; None if it names nothing of
 /// the tables before it (then it is as any derived table).
-pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut Ctx, s: &Session) -> Result<Option<Runs>, String> {
+pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &mut Derived, ctx: &mut Ctx, s: &Session) -> Result<Option<Runs>, String> {
     let (Some(from), Some(own)) = (&sel.from, at.checked_sub(1)) else { return Ok(None) };
     // The tables before it, without the brackets that it is in itself.
     let mut joins = sel.joins[..own].to_vec();
@@ -63,46 +123,44 @@ pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut
         ok
     });
     let filter = filter.into_iter().reduce(|a, b| Expr::Binary("and".into(), Box::new(a), Box::new(b)));
-    let held = |i: usize| Expr::Col(Some(binding(&sel.joins[own].table).to_string()), key_name(i));
-    let equal = |(i, k): (usize, &Expr)| Expr::Binary("=".into(), Box::new(k.clone()), Box::new(held(i)));
-    let on = key.iter().enumerate().map(equal).reduce(|a, b| Expr::Binary("and".into(), Box::new(a), Box::new(b))).expect("it reads something");
+    let table = binding(&sel.joins[own].table);
+    let mut ran = Ran::default();
     let outside = || reads.iter().any(|r| r.0 < first).then(|| "LATERAL in brackets that names a table outside them is not supported yet".to_string());
     if let Some(t) = &sub.table {
         if let Some(e) = outside() {
             return Err(e.replace("LATERAL", "JSON_TABLE"));
         }
         let mut rs = json_rows(t);
-        let mut keys = Vec::new();
         if !explain::on() {
             let items = document(sub).into_iter().chain(&key).enumerate().map(|(i, e)| SelItem::Expr(e.clone(), Some(format!("\0{}", i)))).collect();
             let saved = ctx.modes.clone();
-            let rows = select(&Select { items, from: Some(from.clone()), joins, filter, ..Select::nothing() }, &ov.cat, ov, ctx, s);
+            let rows = select(&Select { items, from: Some(from.clone()), joins, filter, ..Select::nothing() }, &ov.cat, &*ov, ctx, s);
             ctx.modes = saved;
             let mut rows = rows?;
             let kind = rows.columns[0].kind.clone();
             let ready = json::ready(t, s, &ctx.more)?;
-            let mut done = std::collections::HashSet::new();
+            let charge = rs.charge.clone().unwrap_or_default();
             // (Each document is let go when its rows are there.)
             for mut row in rows.rows.drain(..) {
                 let k = row.split_off(1);
-                if done.insert(row_encode(&k)) {
+                if ran.is_new(k, Some(&row), &charge)? {
                     expand(&ready, row.pop().unwrap_or(Value::Null), kind.as_ref(), &mut rs, ctx, s)?;
-                    keys.resize(rs.rows.len(), k);
+                    ran.holds(rs.rows.len());
                 }
             }
         }
-        return Ok(Some(Runs { rs, keys, kinds, on }));
+        return Ok(Some(ran.runs(rs, key, kinds, table, ov, ctx)));
     }
     let items = cols.iter().chain(&key).enumerate().map(|(i, e)| SelItem::Expr(e.clone(), Some(format!("\0{}", i)))).collect();
     let saved = ctx.modes.clone();
-    let rows = select(&Select { items, from: Some(from.clone()), joins, filter, ..Select::nothing() }, &ov.cat, ov, ctx, s);
+    let rows = select(&Select { items, from: Some(from.clone()), joins, filter, ..Select::nothing() }, &ov.cat, &*ov, ctx, s);
     ctx.modes = saved.clone();
     let mut rows = rows?;
 
     let heads = std::cell::RefCell::new(Vec::<Column>::new());
-    let runner = subquery_runner_with(&ov.cat, ov, s, Some(&heads));
+    let runner = subquery_runner_with(&ov.cat, &*ov, s, Some(&heads));
     let mut rs = ResultSet { columns: Vec::new(), rows: Vec::new(), charge: Some(Arc::new(Charge::default())), found: None, flags: Vec::new() };
-    let (mut keys, mut done) = (Vec::new(), std::collections::HashSet::new());
+    let charge = rs.charge.clone().unwrap_or_default();
     let twice = std::cell::RefCell::new(None::<String>);
     // The columns of `rs` that some run gave a value.
     let mut told: Vec<bool> = Vec::new();
@@ -143,31 +201,17 @@ pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut
         Ok(r)
     };
     let long = reads.iter().any(|&(t, c)| !short(&before[t].def.columns[c].kind));
-    let mut ran = HashMap::new();
     for row in rows.rows.iter_mut() {
         let k = row.split_off(cols.len());
-        if done.insert(row_encode(&k)) {
-            // (Rows with equal long values are told apart, yet run once.)
-            let values = long.then(|| crate::hashfn::sha256(&row_encode(row)));
-            let same: Option<std::ops::Range<usize>> = values.as_ref().and_then(|v| ran.get(v).cloned());
-            let from = rs.rows.len();
-            let rows = match same {
-                Some(at) => rs.rows[at].to_vec(),
-                None => one(row, ctx)?,
-            };
-            if let Some(v) = values {
-                ran.insert(v, from..from + rows.len());
-            }
-            for r in rows {
-                if let Some(c) = &rs.charge {
-                    c.add(row_bytes(&r))?;
-                }
+        if ran.is_new(k, long.then_some(&**row), &charge)? {
+            for r in one(row, ctx)? {
+                charge.add(row_bytes(&r))?;
                 rs.rows.push(r);
-                keys.push(k.clone());
             }
+            ran.holds(rs.rows.len());
         }
     }
-    if done.is_empty() {
+    if ran.rows.is_empty() {
         // (For its columns.)
         one(&vec![Value::Null; reads.len()], ctx)?;
         rs.rows.clear();
@@ -190,7 +234,8 @@ pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut
     if let Some(e) = outside() {
         return Err(e);
     }
-    Ok(Some(Runs { rs, keys, kinds, on }))
+    drop(runner);
+    Ok(Some(ran.runs(rs, key, kinds, table, ov, ctx)))
 }
 
 pub(super) fn key_name(i: usize) -> String {

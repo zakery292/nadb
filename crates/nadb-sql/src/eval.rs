@@ -1858,6 +1858,9 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
 }
 
 fn function(name: &str, mut a: Vec<Value>, ctx: &mut Ctx, binary: bool) -> Result<Value, String> {
+    if name == crate::query::LATERAL_VALUE {
+        return Ok(a.split_first().map_or(Value::Null, |(id, key)| ctx.more.value_of(id, key)));
+    }
     if crate::fulltext::mode(name).is_some() {
         return crate::fulltext::value(name, a.get(1..).unwrap_or(&[]), ctx);
     }

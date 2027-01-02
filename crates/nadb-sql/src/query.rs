@@ -79,6 +79,7 @@ pub(crate) mod upsert;
 pub(crate) mod members;
 use members::Answer;
 pub(crate) use join::may_fail;
+pub(crate) use lateral::{Values as LateralValues, VALUE as LATERAL_VALUE};
 #[path = "policy.rs"]
 pub mod policy;
 #[path = "anyof.rs"]
@@ -7273,7 +7274,7 @@ fn bind_recursive(q: &Select, own: &str, names: Option<&[String]>, cat: &Catalog
             .collect::<Option<_>>()
             .ok_or_else(|| "a recursive WITH query reading the outer row needs its columns named (not *) yet".to_string())?,
     };
-    let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new(), numbered: false, ids: Vec::new() };
+    let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new(), numbered: false, ids: Vec::new(), values: Vec::new() };
     let defs = cols.iter().map(|n| ColDef { stamp: false, shown: crate::recast::Shown::default(), name: n.clone(), kind: Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::default(), members: None, cs: crate::value::Charset::Full, fixed: false }, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
     ov.hold(own, defs, std::iter::empty::<Vec<Value>>());
     for (op, m) in &members[k..] {
@@ -8208,6 +8209,14 @@ struct Derived<'a> {
     numbered: bool,
     /// The tables held here.
     ids: Vec<u32>,
+    /// What `lateral::VALUE` looks up for them, let go with them.
+    values: Vec<(crate::funcs::Extra, u64)>,
+}
+
+impl Drop for Derived<'_> {
+    fn drop(&mut self) {
+        self.values.iter().for_each(|(at, id)| at.drop_values(*id));
+    }
 }
 
 /// The columns that `Derived::mark_explicit` named. (Of a held table: another
@@ -8391,14 +8400,14 @@ impl Drop for CteScope {
 /// as tables, with the reader that holds their rows. A derived table sees
 /// no columns of its neighbours, but with LATERAL (lateral.rs).
 fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Select, Derived<'a>), String> {
-    let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new(), numbered: sel.joins.iter().any(|j| j.table.lateral), ids: Vec::new() };
+    let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new(), numbered: sel.joins.iter().any(|j| j.table.lateral), ids: Vec::new(), values: Vec::new() };
     let mut out = sel.clone();
     for at in 0..out.from.iter().count() + out.joins.len() {
         let mut runs = None;
         if let Some(t) = at.checked_sub(1).map(|i| &out.joins[i].table).filter(|t| t.lateral) {
             if let Some(sub) = &t.sub {
                 let told = |e| if sub.table.is_some() { lateral::argument(e, &out, at) } else { e };
-                runs = lateral::run(&out, at, sub, &ov, ctx, s).map_err(told)?;
+                runs = lateral::run(&out, at, sub, &mut ov, ctx, s).map_err(told)?;
             }
         }
         let whole = (runs.is_none() && out.from.iter().chain(out.joins.iter().map(|j| &j.table)).nth(at).is_some_and(|t| t.sub.as_ref().is_some_and(|q| q.table.is_some()))).then(|| out.clone());
@@ -8624,7 +8633,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
         if round > s.rare.depth.unwrap_or(1000) {
             return Err(format!("Recursive query aborted after {} iterations. Try increasing @@cte_max_recursion_depth to a larger value.", round));
         }
-        let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new(), numbered: members[k..].iter().any(|(_, m)| m.joins.iter().any(|j| j.table.lateral)), ids: Vec::new() };
+        let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new(), numbered: members[k..].iter().any(|(_, m)| m.joins.iter().any(|j| j.table.lateral)), ids: Vec::new(), values: Vec::new() };
         ov.hold(own, defs.clone(), rows[last..].iter());
         last = rows.len();
         for (_, m) in &members[k..] {
