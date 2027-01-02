@@ -8,6 +8,30 @@ what decides a pass. The SQL reference is MySQL 9.7.4.
 The measurements below compare particular changes. Each row applies to
 the setup in that test. They do not give an overall speed for a release.
 
+## 0.1.8 beside 0.1.7 and MySQL 9.7.4
+
+2 January 2027, published 0.1.7, 0.1.8 (commit `5e224a61`; the release also has the [foreign-key saving](02-write-path.md#what-the-main-loop-leaves-out-of-a-small-statement), which these tables do not touch) and MySQL 9.7.4.
+Set up as for the table below; the same table files for both versions, statements as text, medians of three runs of 13 s. Other benchmarks ran on the same machine and disk, so single
+figures are uncertain: in all 24 write loads 0.1.8 had the higher median, and in none was it slower by more than the runs differ.
+
+**Writes**, each second (transactions, or single updates by key):
+
+| Load | Connections | 0.1.7 | 0.1.8 | MySQL 9.7.4 |
+|---|---:|---:|---:|---:|
+| UPDATE of a plain column | 1 | 252 | 349 | 174 |
+| UPDATE of a plain column | 16 | 1,837 | 3,299 | 1,499 |
+| UPDATE of a plain column | 64 | 7,097 | 10,868 | 3,392 |
+| UPDATE of an indexed column | 64 | 6,435 | 9,446 | 2,225 |
+| Writes only, 6 in each transaction | 16 | 458 | 818 | 591 |
+| Writes only, 6 in each transaction | 100 | 2,190 | 3,138 | 3,653 |
+| Reads and writes | 16 | 489 | 777 | 695 |
+| Reads and writes | 100 | 1,493 | 1,768 | 2,238 |
+
+MySQL needed less processor time for each statement in all of them.
+
+**Reads**, 0.1.8 beside 0.1.7 only, four runs of 10 s in turns: no difference beyond the spread of the runs. Medians at 16 connections: one row by its key as text 7 % fewer a second, prepared 5 % more;
+counts over short ranges 8 and 11 % more; read-only transactions level as text and 7 % more prepared.
+
 ## 0.1.7 beside 0.1.6 and MySQL 9.7.4
 
 2 January 2027, published 0.1.6, 0.1.7 (commit `9af2f642`) and MySQL 9.7.4. Three nodes of nadb shared four CPUs and one NVMe disk;
