@@ -89,6 +89,30 @@ pub fn parse_json(s: &str) -> Option<J> {
     Some(v)
 }
 
+/// What a write with nothing to remark answers (`outcome_json`), read where it
+/// stands: affected, matched, last_insert_id, insert_id, and its note ("" for
+/// none). None: it says more, or something else, and is read as any answer.
+fn plain_write(ans: &str) -> Option<([u64; 4], &str)> {
+    fn number<'a>(s: &'a str, name: &str) -> Option<(u64, &'a str)> {
+        let s = s.strip_prefix(name)?;
+        let (n, rest) = s.split_at(s.bytes().position(|b| !b.is_ascii_digit())?);
+        Some((n.parse().ok()?, rest))
+    }
+    let (affected, s) = number(ans, "{\"ok\":true,\"affected\":")?;
+    let (matched, s) = number(s, ",\"matched\":")?;
+    let (last, s) = number(s, ",\"last_insert_id\":")?;
+    let (own, s) = number(s, ",\"insert_id\":")?;
+    let end = match s.strip_prefix(",\"index\":null") {
+        Some(end) => end,
+        None => number(s, ",\"index\":")?.1,
+    };
+    let note = match end {
+        "}" => "",
+        _ => end.strip_prefix(",\"note\":\"")?.strip_suffix("\"}").filter(|n| !n.contains(['"', '\\']))?,
+    };
+    Some(([affected, matched, last, own], note))
+}
+
 fn ws(b: &[u8], i: &mut usize) {
     while *i < b.len() && b[*i].is_ascii_whitespace() {
         *i += 1;
@@ -4400,8 +4424,33 @@ impl Conn {
         true
     }
 
+    /// What the OK packet says of a write with this note.
+    fn info(&self, note: &str) -> String {
+        // (Other notes are nadb's own: they are not for the packet.)
+        let mut info = note.strip_suffix("Warnings: 0").map(|i| format!("{}Warnings: {}", i, self.warned.n)).unwrap_or_default();
+        // (Rows left as they are, "+n", count as duplicates with
+        // CLIENT_FOUND_ROWS only.)
+        if let Some((head, tail)) = info.split_once("Duplicates: ") {
+            let (n, rest) = tail.split_once(' ').unwrap_or((tail, ""));
+            if let Some((changed, same)) = n.split_once('+').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))) {
+                info = format!("{}Duplicates: {} {}", head, changed + if self.found_rows { same } else { 0 }, rest);
+            }
+        }
+        info
+    }
+
     /// Turn a JSON answer into packets.
     fn answer(&mut self, ans: &str, binary: bool, more: bool, delete: bool) -> bool {
+        if let Some(([affected, matched, id, own], note)) = plain_write(ans) {
+            if id > 0 {
+                self.last_insert_id = id;
+                self.insert_id_used();
+            }
+            let affected = if self.found_rows { matched.max(affected) } else { affected };
+            let info = self.info(note);
+            self.ok(affected, if delete { 0 } else if id > 0 { id } else { own }, more, &info);
+            return true;
+        }
         let Some(j) = parse_json(ans) else {
             self.err(1105, "HY000", &format!("unreadable answer from the cluster: {}", ans.chars().take(200).collect::<String>()));
             return false;
@@ -4447,17 +4496,7 @@ impl Conn {
             let packet_id = if id > 0 { id } else { said.unwrap_or_else(|| j.get("insert_id").map(|v| v.u64()).unwrap_or(0)) };
             // (A DELETE's has none, whatever its WHERE said.)
             let packet_id = if delete { 0 } else { packet_id };
-            let info = j.get("note").and_then(|n| n.str()).unwrap_or("");
-            // (Other notes are nadb's own: they are not for the packet.)
-            let mut info = info.strip_suffix("Warnings: 0").map(|i| format!("{}Warnings: {}", i, self.warned.n)).unwrap_or_default();
-            // (Rows left as they are, "+n", count as duplicates with
-            // CLIENT_FOUND_ROWS only.)
-            if let Some((head, tail)) = info.split_once("Duplicates: ") {
-                let (n, rest) = tail.split_once(' ').unwrap_or((tail, ""));
-                if let Some((changed, same)) = n.split_once('+').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))) {
-                    info = format!("{}Duplicates: {} {}", head, changed + if self.found_rows { same } else { 0 }, rest);
-                }
-            }
+            let info = self.info(j.get("note").and_then(|n| n.str()).unwrap_or(""));
             self.ok(affected, packet_id, more, &info);
             return true;
         };
@@ -4582,6 +4621,47 @@ mod places_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_writes_answer_says_the_same_read_either_way() {
+        use nadb_sql::exec::Outcome;
+        let long = |ans: &str| {
+            let j = parse_json(ans).unwrap();
+            ["affected", "matched", "last_insert_id", "insert_id"].map(|k| j.get(k).unwrap().u64())
+        };
+        let some = [0, 1, 7, u32::MAX as u64, u64::MAX];
+        for (i, affected) in some.into_iter().enumerate() {
+            for index in [None, Some(0), Some(u64::MAX)] {
+                for note in [None, Some("Rows matched: 1  Changed: 1  Warnings: 0"), Some("Größe, { } [ ]: ,")] {
+                    let o = Outcome { affected, matched: some[(i + 1) % 5], last_insert_id: some[(i + 2) % 5], insert_id: some[(i + 3) % 5], note: note.map(String::from), ..Default::default() };
+                    let ans = crate::server::outcome_json(&o, index);
+                    assert_eq!(plain_write(&ans), Some((long(&ans), note.unwrap_or(""))), "{ans}");
+                }
+            }
+        }
+        // What says more is not for the short way.
+        let mut warned = Warned::default();
+        warned.add(Level::Warning, 1265, "x");
+        for o in [
+            Outcome { said_id: Some(3), ..Default::default() },
+            Outcome { note: Some("a \"word\"".into()), ..Default::default() },
+            Outcome { note: Some("a\\b".into()), ..Default::default() },
+            Outcome { note: Some("x".into()), warned: warned.clone(), ..Default::default() },
+            Outcome { database_collation: Some("utf8mb4_bin".into()), ..Default::default() },
+            Outcome { warned, ..Default::default() },
+        ] {
+            let ans = crate::server::outcome_json(&o, Some(1));
+            assert!(parse_json(&ans).is_some() && plain_write(&ans).is_none(), "{ans}");
+        }
+        let plain = crate::server::outcome_json(&Outcome::default(), None);
+        for other in [
+            "", "{", "{\"ok\":true}", "{\"ok\":false,\"error\":\"statement\"}", &plain[..plain.len() - 1],
+            &format!("{plain} "), &plain.replace("null", ""), &plain.replace("\"matched\":0", "\"matched\":"),
+            &plain.replace("\"affected\":0", "\"affected\":18446744073709551616"), &plain.replace("null", "null,\"columns\":[]"),
+        ] {
+            assert_eq!(plain_write(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn ordinary_cells_borrow_the_frame_and_special_formats_keep_their_bytes() {
