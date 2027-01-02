@@ -9,9 +9,8 @@
 A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
 speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.8, experimental.
 
-**0.1.7 is the version you can download** ([releases](https://github.com/zakery292/nadb/releases)). This page and the documents beside it describe what comes after it, and are ahead of it:
-0.1.8, which repairs a [security fault of views](docs/known-faults.md#fixed-in-018) and is not published yet. What came with 0.1.6 or later is marked. The documents
-of 0.1.7 are at the [tag v0.1.7](https://github.com/zakery292/nadb/tree/v0.1.7), and the figures marked 0.1.7 were measured with that version.
+**0.1.8 is the version you can download** ([releases](https://github.com/zakery292/nadb/releases)). It repairs a [security fault of views](docs/known-faults.md#fixed-in-018) that 0.1.7 has. This page may be ahead of it; the documents
+of 0.1.8 are at the [tag v0.1.8](https://github.com/zakery292/nadb/tree/v0.1.8). What came with 0.1.6 or later is marked, and the figures marked 0.1.7 were measured with that version.
 
 **What a confirmed write is worth:** when nadb says yes to an SQL write, it is on the disks of a majority of the machines. It survives the crash of any of them, of all
 of them, and a power cut of the whole site, as long as the disks survive. That is how it comes since 0.1.7, with nothing to set. In Jepsen's tests of 0.1.7 none of
@@ -51,19 +50,18 @@ gives a score for each version of MySQL.
 
 ## 3. What can it do?
 
-| Since 0.1.5 | New in 0.1.6 | Not there |
-|---|---|---|
-| Transactions, savepoints, row locks, `GET_LOCK` | [Triggers](docs/14-triggers.md) | Stored functions, events |
-| Joins, subqueries, `WITH RECURSIVE`, window functions | [Stored procedures](docs/20-procedures.md), with `CALL` | Partitions |
-| JSON columns and functions | `LOAD DATA LOCAL INFILE`, [off until you switch it on](docs/10-mysql-protocol.md#load-data-local-infile) | `LOAD DATA` of a file on the server, `LOAD XML` |
-| Foreign keys, `CHECK`, generated columns, views, temporary tables | [Full-text search](docs/19-fulltext.md), a first form: one `TEXT` or `VARCHAR` column for each index, `IN BOOLEAN MODE`, words without operators | The other modes of full-text search, its scores |
-| `ALTER TABLE`, prepared statements, `EXPLAIN` | [Databases without tables](docs/10-mysql-protocol.md#databases), and their default character set | Spatial types, `JSON_TABLE` |
-| Accounts and rights, TLS, backup and restore | The server says it is `9.7.4-nadb` (0.1.5 names an older MySQL) | `XA` |
-| [Web console](ui/README.md) | In the console: versions of the nodes, a button that looks for updates, SQL that only reads, [backups](docs/11-backup.md#console-backups), [codes at the login](docs/console-security.md) | Feeding a MySQL replica (binary log) |
-| Another machine takes over when one dies | [`nadb hand-over`](docs/16-read-lease.md#handing-over-the-lead): the lead goes to another machine before a planned stop | One table spread over many machines; adding a machine while the cluster runs |
+| Since 0.1.5 | Since 0.1.6 | New in 0.1.8 | Not there |
+|---|---|---|---|
+| Transactions, savepoints, row locks, `GET_LOCK` | [Triggers](docs/14-triggers.md) | [Stored functions](docs/21-functions.md) that read | Functions that write |
+| Joins, subqueries, `WITH RECURSIVE`, window functions | [Stored procedures](docs/20-procedures.md), with `CALL` | [Scheduled events](docs/22-events.md) | Partitions |
+| JSON columns and functions | `LOAD DATA LOCAL INFILE`, [off until you switch it on](docs/10-mysql-protocol.md#load-data-local-infile) | [`LOAD DATA INFILE`](docs/10-mysql-protocol.md#load-data-infile) of a file on the server, off until you name a folder; `JSON_TABLE` | `LOAD XML` |
+| Foreign keys, `CHECK`, generated columns, views, temporary tables | [Full-text search](docs/19-fulltext.md), a first form: one column for each index, `IN BOOLEAN MODE`, words without operators | Natural language mode, scores, operators, several columns in one index | `WITH QUERY EXPANSION` |
+| `ALTER TABLE`, prepared statements, `EXPLAIN` | [Databases without tables](docs/10-mysql-protocol.md#databases), and their default character set | `DROP INDEX` without writing the table again | Spatial types |
+| Accounts and rights, TLS, backup and restore | The server says it is `9.7.4-nadb` (0.1.5 names an older MySQL) | What runs differently from MySQL can be [refused](docs/12-check.md#refuse-it-when-it-is-sent) | `XA` |
+| [Web console](ui/README.md) | In the console: versions of the nodes, a button that looks for updates, SQL that only reads, [backups](docs/11-backup.md#console-backups), [codes at the login](docs/console-security.md) | | Feeding a MySQL replica (binary log) |
+| Another machine takes over when one dies | [`nadb hand-over`](docs/16-read-lease.md#handing-over-the-lead): the lead goes to another machine before a planned stop | | One table spread over many machines; adding a machine while the cluster runs |
 
-**New in 0.1.7:** every SQL write waits for the disks of a majority. Reads and writes cost less, [joins and subqueries](docs/08-sql-and-restore.md#joins-and-grouping)
-over large tables find a better order by themselves, and foreign keys and `REPLACE` do as MySQL in [more cases](docs/known-faults.md#fixed-in-017).
+Everything new in 0.1.8, also what got faster: [the list](docs/ROADMAP.md#new-in-018).
 
 What is missing is refused with an error, mostly one that says what to do instead. Some things are taken and do less than in MySQL: `LOCK TABLES` locks nothing,
 an `ENGINE` is ignored (since 0.1.8 a node can [refuse these](docs/12-check.md#refuse-it-when-it-is-sent)), and in 0.1.5 `ALTER TABLE ... ADD FULLTEXT INDEX` made an ordinary index (a search with `MATCH` is refused there). Details:
@@ -86,6 +84,7 @@ this is not a review by the Jepsen company.**
 | 0.1.5 | [1 January 2027](https://github.com/zakery292/nadb/actions/runs/53136131270) | 56 | 603,758 | **0** | **0** |
 | 0.1.6 | [1 January 2027](https://github.com/zakery292/nadb/actions/runs/53159685968) | 56 | 590,997 | **0** | **0** |
 | 0.1.7 | [2 January 2027](https://github.com/zakery292/nadb/actions/runs/53225431899) | 56 | 605,019 | **0** | **0** |
+| 0.1.8 | [2 January 2027](https://github.com/zakery292/nadb/actions/runs/53305431027) | 56 | 563,161 | **0** | **0** |
 
 - At the isolation level `REPEATABLE READ` six runs of each version failed Jepsen's check. At that level two overlapping transactions can each act on what the other
   is changing. A program that needs protection from this uses `SERIALIZABLE` or `SELECT ... FOR UPDATE`.
@@ -112,7 +111,7 @@ The tests are in [`jepsen/`](jepsen/README.md) and run on [GitHub's machines](ht
 | Writes only, 6 in each transaction | 16 | (4,441) | 551 | 668 |
 
 Longer reads are where MySQL is still clearly ahead. In brackets: 0.1.6 confirmed writes from memory. 0.1.7 waits until they are on disk, as MySQL does, so how fast it
-writes depends on how fast the disks confirm. [All 24 loads, settings and limits](docs/STATUS.md#017-beside-016-and-mysql-974).
+writes depends on how fast the disks confirm. 0.1.8 writes faster and reads about the same: [beside 0.1.7 and MySQL](docs/STATUS.md#018-beside-017-and-mysql-974). [All 24 loads, settings and limits](docs/STATUS.md#017-beside-016-and-mysql-974).
 
 **A real application, for 48 hours: interim results with 0.1.5**, 15 hours in. Both databases get the same load at the same time: about 1,030 device messages a second and 400 people using a web application. Both kept up. **MySQL answered faster and needed about a third of the processor time.** nadb wrote to three machines, MySQL to one.
 
@@ -210,7 +209,7 @@ Please do. A fault that you can show helps more than praise.
 
 ## Install
 
-One file, no dependencies: server, commands and web console. Download `nadb-0.1.7-linux-x86_64` (or `-aarch64`) and `SHA256SUMS`
+One file, no dependencies: server, commands and web console. Download `nadb-0.1.8-linux-x86_64` (or `-aarch64`) and `SHA256SUMS`
 from the [releases page](https://github.com/zakery292/nadb/releases), then in that folder:
 
 ```bash
