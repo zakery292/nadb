@@ -29,7 +29,7 @@ Leave out `--no-data` when you can: rows that nadb would refuse are found too.
 |---|---|
 | Must change | nadb refused it. File, line, the reason and, where there is one, what to do instead |
 | Needs one of those | it names a table or routine that must change |
-| Runs, but not as in MySQL | accepted, and part of it has no effect: `LOCK TABLES`, `ENGINE=MEMORY`, a setting nadb ignores (`FLOAT(7,3)` is still named here too, though 0.1.6 rounds it as MySQL does), a write to a table whose trigger was refused |
+| Runs, but not as in MySQL | accepted, and part of it has no effect: `LOCK TABLES`, `ENGINE=MEMORY`, a setting nadb ignores ([a node can refuse these](#refuse-it-when-it-is-sent)) (`FLOAT(7,3)` is still named here too, though 0.1.6 rounds it as MySQL does), a write to a table whose trigger was refused |
 | Not known | not tried, or refused for a reason MySQL would have too (a table that is in no file, `?` without its value, accounts). Never counted as good |
 | Ran | it was not refused. That is all it means |
 
@@ -56,6 +56,61 @@ MySQL that `compat/features.js` lists.
 A table that is refused for a FULLTEXT or SPATIAL key, a spatial column or
 `PARTITION BY` is made without that on the node of the check, and the report
 says so, so that what comes after it is tried as well.
+
+## Refuse it when it is sent
+
+New after 0.1.8. What the report calls "Runs, but not as in MySQL" a node can also refuse, or warn of, when a program sends it. Without
+the setting nothing changes: all of it is accepted. In the settings file ([doc 13](13-setup.md#5-the-settings-file)) of **every** node that programs connect to:
+
+    differences = locks=refuse, engines=warn
+
+or `nadb serve --differences "locks=refuse, engines=warn"`, or `NADB_DIFFERENCES` in the environment. It takes `accept`, `warn` or `refuse` for all
+kinds, one of them for a kind, or both: `warn, locks=refuse`. A kind that is not named is accepted. With a value it cannot read the node does not start.
+
+| Kind | What it refuses |
+|---|---|
+| `locks` | `LOCK TABLES`, `LOCK INSTANCE FOR BACKUP`, `FLUSH TABLES WITH READ LOCK`. Never `UNLOCK TABLES` |
+| `engines` | `CREATE TABLE` and `ALTER TABLE` with an `ENGINE` other than InnoDB (and MariaDB's Aria) |
+| `settings` | a `SET` that has no effect here and could change an answer in MySQL (`max_join_size`, `completion_type`), a setting that nobody knows, and `SET character_set_results = latin1` |
+| `shows` | `SHOW CREATE TABLE`, `SHOW INDEX`, `SHOW STATUS` (not `LIKE 'Ssl%'`, which is right), `SHOW OPEN TABLES`, `OPTIMIZE TABLE`: their answer is another |
+
+- **refuse**: error 1235. It says what nadb does not do, what to use instead, and the kind. Nothing of the statement is done, and an open transaction stays open.
+- **warn**: it runs, and `SHOW WARNINGS` has the same text (1235).
+- Both are counted by kind: `nadb_differences_total` on the [metrics](../monitoring/README.md) page.
+
+**A session can choose for itself:** `SET nadb_differences = 'accept'` (or any value above; `DEFAULT` is the node's). `SELECT @@nadb_differences` reads it.
+Anybody who is logged in may do that: it is a guard against mistakes, not a right. To load a mysqldump file, which has a `LOCK TABLES` for each table:
+
+    mysql --init-command="SET nadb_differences = 'accept'" -h HOST -u USER -p shop < shop.sql
+
+### Which kinds a program can live with
+
+Each was run on a node with one kind refused (2 January 2027). "Connect" is what it sends by itself.
+
+| Program | At connect | Refused |
+|---|---|---|
+| `mysql` 8.0 and 9.7, `mariadb` 11.8 | no `SET` | nothing. `mysql --safe-updates` sends `SET ... MAX_JOIN_SIZE=1000000` and ends at `settings=refuse` |
+| mysql2 (Node.js) | no `SET` | nothing |
+| Sequelize 6 | `SET time_zone` | `shows`: `sync()` asks `SHOW INDEX` |
+| PyMySQL, mysqlclient, MySQL Connector/Python | `SET NAMES`, `SET autocommit` | nothing |
+| SQLAlchemy 2 | the driver's | `shows`: reading the tables (`reflect`) asks `SHOW CREATE TABLE` |
+| Django | `SET NAMES`, `SET autocommit`, `SET SESSION TRANSACTION ISOLATION LEVEL` | `migrate` runs. `shows`: `inspectdb` asks `SHOW INDEX` |
+| Connector/J 9.5 (JDBC) | `SET character_set_results = NULL`, `autocommit`, `sql_mode` | nothing |
+| `mysqldump` 8.0 from nadb | `SET` of some settings | `shows`: it asks `SHOW CREATE TABLE`. `locks`, unless with `--single-transaction` |
+
+So `locks`, `engines` and `settings` can be refused with these drivers; for `shows`, `warn` is mostly the better choice.
+Other programs were not tried: begin with `warn` and look at the metrics. So that no harmless `SET` stops a program, `settings` lets pass what only makes MySQL
+faster or slower (`join_buffer_size`, `tmp_table_size` and others: the list `PASSED` in `crates/nadb/src/differences.rs`), though the report above names it.
+
+### What it does not do
+
+- It knows the list above and nothing else. A difference in what a query answers ([doc 10](10-mysql-protocol.md)) is not refused.
+- It is for the MySQL port. `nadb sql`, `nadb restore`, the console and the HTTP API take these statements as before.
+- Not seen, here and in the report: the engine of a `CREATE TEMPORARY TABLE`, an engine's name in quotes (`ENGINE='MEMORY'`),
+  `FLUSH TABLES ... FOR EXPORT`, and `SET SESSION character_set_results = latin1` with the word `SESSION`.
+- `FLOAT(M,D)` and triggers that were refused are only in the report.
+- A prepared statement is refused when it is executed, not when it is prepared. `LOCK TABLES` cannot be prepared at all (1295, as in MySQL).
+- `SET GLOBAL nadb_differences` is refused: change the setting of the node and start it again.
 
 ## Beside a MySQL
 

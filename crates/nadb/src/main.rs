@@ -9,6 +9,7 @@
 //!   nadb serve  --id N --dir PATH --cluster SPEC | --config FILE   a node, in the foreground
 //!                                            [--mysql ADDR [--local-infile]] [--http ADDR [--ui DIR]] [--new-cluster] [--insecure-lan]
 //!                                            [--durability instant|default] [--cache-mb N] [--min-free-mb N] [--election-ms N] [--slow-ms N]
+//!                                            [--differences WAYS]
 //!                                            (--http: HTTP API and console, --ui: its files from DIR; all of them: docs/13-setup.md, 5)
 //!   nadb status [--cluster SPEC]
 //!   nadb hand-over [--cluster SPEC]          the lead to another data node, before a planned stop (every node has to know this command)
@@ -55,6 +56,9 @@
 //! --tls-cert FILE --tls-key FILE: the certificate those are shown (PEM), in place
 //! of the one the node makes for itself.
 //! --console-backup-dir DIR: allow approved backups in this private folder.
+//! --differences accept|warn|refuse, or for some kinds only, locks=refuse,engines=warn
+//! (or $NADB_DIFFERENCES): what the MySQL port does with a statement that runs, but not
+//! as in MySQL. Kinds: locks, engines, settings, shows; without it all are accepted (docs/12-check.md).
 //! --secure-file-priv DIR: LOAD DATA INFILE may read files in this folder.
 //! --http-origin URL[,URL]: other pages that may use the HTTP API.
 //! --config FILE: these from a file, one `name = value` a line (docs/13-setup.md);
@@ -66,6 +70,7 @@ mod conf;
 mod copies;
 mod copyroom;
 mod codec;
+mod differences;
 mod fetch;
 mod json;
 mod kv;
@@ -202,7 +207,7 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--local-infile", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write", "--new-cluster", "--into-existing", "--seen"];
-    const VALUED: &[&str] = &["--console-backup-dir", "--secure-file-priv", "--drop", "--at", "--beside", "--cache-mb", "--cluster", "--code", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--slow-ms", "--file", "--from", "--give-up-node", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--service", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--user-service", "--version", "--web"];
+    const VALUED: &[&str] = &["--console-backup-dir", "--secure-file-priv", "--drop", "--at", "--beside", "--cache-mb", "--cluster", "--code", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--slow-ms", "--differences", "--file", "--from", "--give-up-node", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--service", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--user-service", "--version", "--web"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -225,7 +230,7 @@ fn real_main() {
             Some("login") => &["--config", "--cluster", "--key-file", "--tls"],
             Some("account") => &["--config", "--user", "--password-stdin", "--json"],
             Some("uninstall") => &["--data", "--undo", "--yes", "--dry-run", "--json"],
-            Some("serve") => &["--console-backup-dir", "--secure-file-priv", "--new-cluster", "--config", "--cluster", "--key-file", "--insecure-lan", "--local-infile", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--slow-ms", "--http", "--ui", "--mysql"],
+            Some("serve") => &["--console-backup-dir", "--secure-file-priv", "--new-cluster", "--config", "--cluster", "--key-file", "--insecure-lan", "--local-infile", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--slow-ms", "--differences", "--http", "--ui", "--mysql"],
             _ => &[],
         };
         let mut i = 1;
@@ -318,6 +323,9 @@ fn real_main() {
                 let _ = nadb_sql::query::SECURE_FILE_PRIV.set(folder);
             }
             crate::slow::LIMIT.store(slow_us(get("--slow-ms")).unwrap_or_else(|e| die(&e)), std::sync::atomic::Ordering::Relaxed);
+            if let Some(d) = get("--differences").or_else(|| std::env::var("NADB_DIFFERENCES").ok().filter(|d| !d.is_empty())) {
+                differences::set_node(differences::read(&d).unwrap_or_else(|e| die(&format!("--differences: {}", e))));
+            }
             server::serve(server::ServeOpts { id, backup_dir: get("--console-backup-dir").map(Into::into), min_free: min_free(get("--min-free-mb")).unwrap_or_else(|e| die(&e)), dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")).unwrap_or_else(|e| die(&e)), durability: durability(get("--durability")).unwrap_or_else(|e| die(&e)), http: get("--http"), insecure_lan: flag("--insecure-lan"), new_cluster: flag("--new-cluster"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
         }
         Some("try") => {

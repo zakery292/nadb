@@ -1528,7 +1528,7 @@ fault of the list: it makes the same procedure twice. They run; [compat/procedur
 
 The 12 that differ:
 
-- `LOCK TABLES` is taken and holds nothing back. Use `SELECT ... FOR UPDATE` or `GET_LOCK`.
+- `LOCK TABLES` is taken and holds nothing back. Use `SELECT ... FOR UPDATE` or `GET_LOCK`. A node can [refuse it](12-check.md#refuse-it-when-it-is-sent), and the engines and answers below.
 - Every `ENGINE` is taken and is nadb's own: a MEMORY table is kept, and a BLACKHOLE table holds its rows (3 lines of the list).
 - `LOAD DATA LOCAL`: both end with the same error of the driver; only its text differs. [Random files](../compat/load-data-random.js) compare the loading itself.
 - `SHOW INDEX` and `SHOW KEYS` have no `Cardinality`, `SHOW OPEN TABLES` is empty, `SHOW FUNCTION STATUS` lacks the
