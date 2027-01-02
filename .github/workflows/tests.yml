@@ -1,9 +1,11 @@
-# Once a night, and by hand after a batch of changes: the whole test suite, simulated clusters and a comparison
-# with MySQL, on GitHub's own machines, for anybody to read.
+# For every pull request to main and once a night: simulated clusters, and three real nodes beside MySQL, on GitHub's own
+# machines, for anybody to read. main takes only what is green here and in check.yml, which has nadb's own tests.
 # What this does NOT run: Jepsen, kills of real nodes, planted bugs.
-name: Nightly cluster tests
+name: Cluster tests
 
 on:
+  pull_request:
+    branches: [main]
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
@@ -11,8 +13,33 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  tests:
+  # Of a pull request that changes only Markdown nothing is built.
+  look:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.look.outputs.code }}
+    steps:
+      - id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          code=true
+          if [ -n "$PR" ]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename')
+            grep -qvE '\.md$' <<< "$files" || code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+  simulator:
+    needs: look
+    if: needs.look.outputs.code == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
@@ -27,12 +54,6 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           rustc --version
 
-      - name: Test suite
-        run: cargo test --release --locked --workspace
-
-      - name: Tests that are known to fail or need something, by name
-        run: grep -rnE -A3 '#\[ignore' crates --include=*.rs || true
-
       - name: Simulated clusters, 500 new seeds for each of six set-ups
         run: |
           cargo build --release --locked -p nadb-sim
@@ -46,6 +67,8 @@ jobs:
 
   # Three nodes and the MySQL that nadb is measured by (compat/mysql-versions.json), asked the same.
   beside-mysql:
+    needs: look
+    if: needs.look.outputs.code == 'true'
     outputs:
       counts: ${{ steps.answers.outputs.counts }}
     runs-on: ubuntu-22.04

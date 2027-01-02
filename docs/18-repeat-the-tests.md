@@ -50,9 +50,9 @@ To test the published program instead of your own build, download it (below) and
 
 | What it shows | Command | Needs | About | Our results |
 |---|---|---|---|---|
-| **Unit tests**: the parts do what they are written to do; also power cuts and disk errors on recorded files | `cargo test --release --locked --workspace` | Rust, 3 GB | 11 minutes with the build | [every night](https://github.com/zakery292/nadb/actions/workflows/tests.yml) |
-| The comparison tools themselves work | `(cd compat && npm test)` | Node.js | 5 seconds | [`check`, every night](https://github.com/zakery292/nadb/actions/workflows/check.yml) |
-| **Simulator** checks for lost writes during one fault at a time | `target/release/nadb-sim --seeds 1000 --threads 2` | the build | 1 minute | [every night](https://github.com/zakery292/nadb/actions/workflows/tests.yml), 3,000 new seeds |
+| **Unit tests**: the parts do what they are written to do; also power cuts and disk errors on recorded files | `cargo test --release --locked --workspace` | Rust, 3 GB | 11 minutes with the build | [for each pull request and every night](https://github.com/zakery292/nadb/actions/workflows/tests.yml) |
+| The comparison tools themselves work | `(cd compat && npm test)` | Node.js | 5 seconds | [`check`, for each pull request and every night](https://github.com/zakery292/nadb/actions/workflows/check.yml) |
+| **Simulator** checks for lost writes during one fault at a time | `target/release/nadb-sim --seeds 1000 --threads 2` | the build | 1 minute | [for each pull request and every night](https://github.com/zakery292/nadb/actions/workflows/tests.yml), 3,000 new seeds |
 | **Simulator, chaos**: overlapping faults and counts of lost writes | `target/release/nadb-sim --mode chaos --topology 2d1w --start 100000 --seeds 2000 --threads 3` | the build | 1 minute | [README](../README.md#confirmed-writes-lost-in-simulation): compare counts at the same revision with the same options |
 | One simulated cluster again, step by step | `target/release/nadb-sim --seed 42 --verbose --mode chaos` | the build | a second | |
 | **Mutants**: do our tests notice a fault? Plants known faults in the replication, one at a time | `scripts/mutants.sh` | Rust, python3, **a clone of its own**: it changes the source while it runs | 9 minutes | [`docs/mutants`](mutants) has the sets at random places, made with `scripts/core-mutants.py` |
@@ -61,9 +61,9 @@ To test the published program instead of your own build, download it (below) and
 | **Beside MySQL**: what an ordinary application can meet | `node compat/receipts.js 127.0.0.1:7810 127.0.0.1:3306` | both servers | 2 seconds | [compat/receipts](../compat/receipts/README.md) |
 | Beside MySQL: drivers, and the features one by one | `node compat/check.js 127.0.0.1:7810 --against 127.0.0.1:3306` | both servers | 10 seconds | [roadmap](ROADMAP.md), M4.2 |
 | Beside MySQL: random statements | `node compat/compare.js 127.0.0.1:7810 127.0.0.1:3306` | both servers | 6 minutes | [compat](../compat/README.md#comparejs) |
-| Money moved by many clients at once: is any lost? | `node compat/bank.js 127.0.0.1:7810` | nadb | 40 seconds | [every night](https://github.com/zakery292/nadb/actions/workflows/tests.yml) |
+| Money moved by many clients at once: is any lost? | `node compat/bank.js 127.0.0.1:7810` | nadb | 40 seconds | [for each pull request and every night](https://github.com/zakery292/nadb/actions/workflows/tests.yml) |
 | **The public SQL suite** (`sqllogictest`), every 20th file | `SUITE_EVERY=20 scripts/public-suite.sh 7810` | nadb, 1.2 GB for the suite | 5 minutes with the download | |
-| The public SQL suite, all of it | `scripts/public-suite.sh 7810` | the same | about 30 minutes of one machine (on GitHub: eight parts of 3 to 6 minutes) | [badge and `check`, every night](https://github.com/zakery292/nadb/actions/workflows/check.yml) |
+| The public SQL suite, all of it | `scripts/public-suite.sh 7810` | the same | about 30 minutes of one machine (on GitHub: eight parts of 3 to 6 minutes) | [badge and `check`, for each pull request and every night](https://github.com/zakery292/nadb/actions/workflows/check.yml) |
 | **26,214 made-up DELETEs**: nadb, TiDB, MariaDB and PostgreSQL beside MySQL | [below](#the-comparison-of-the-deletes) | Docker, Node.js, python3 | 10 minutes | [delete-comparison](../compat/receipts/delete-comparison/README.md), with every raw answer |
 | **Statements of WordPress and OpenCart** beside MySQL | on [its page](../compat/receipts/application-comparison/README.md), "Repeat it" | Docker, Node.js, python3 | 2 minutes (as its own page says) | [application-comparison](../compat/receipts/application-comparison/README.md) |
 | **Sequelize's own MySQL tests**, unchanged, on nadb and on MySQL | `python3 scripts/sequelize-suite.py` | Docker, Node.js, systemd, 6 GB; build nadb first, as it builds without the network | 8 minutes | [the comparison](sequelize-v6-integration.md) |

@@ -1,21 +1,21 @@
 # Jepsen's tests (jepsen/README.md) on GitHub's own machines: three nodes of nadb that are killed, frozen and cut off while clients
 # write. Ten machines, one or two lists of runs each, about 40 minutes. Not a review by the Jepsen company: we run it.
-# By hand also with every run on three data nodes, or with the writes on a majority's disks (`instant`).
-# Starts for a branch jepsen/NAME, for a published release, or by hand. The program is built here from the same commit.
+# Once for each release, by hand on main before the version is tagged: release.yml wants a green one of the same program. Besides that
+# only for a pull request that changes how writes are confirmed or stored. By hand also with every run on three data nodes, or at `default`.
+# The program is built here from the same commit.
 name: Jepsen
 
 on:
-  push:
-    branches: ['jepsen/**']
-  release:
-    types: [published]
+  pull_request:
+    branches: [main]
+    paths: ['crates/nadb-core/src/**', 'crates/nadb-store/src/**']
   workflow_dispatch:
     inputs:
       with:
         description: 'More words for every run on nadb'
         type: choice
         default: ''
-        options: ['', '--durability instant', '--shape 3d', '--shape 3d --durability instant']
+        options: ['', '--durability default', '--shape 3d', '--shape 3d --durability default']
 
 permissions:
   contents: read

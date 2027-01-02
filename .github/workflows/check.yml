@@ -1,12 +1,15 @@
-# The big check, on GitHub's own machines, every night and before a release: the test suite; all of
+# The full SQL tests, on GitHub's own machines, for every pull request to main and every night: the test suite; all of
 # sqllogictest, the public SQL suite of the SQLite project (compat/public-suite.js); and, made up here and mostly a
 # report, every answer of the new version beside those of 0.1.0 and of three versions of MySQL (compat/mysql-versions.json), spread over
 # many machines. The first version is the target, the older ones are a scoreboard that fails nothing (compat/scorecard.js).
-# Starts every night on main, or by hand (a single change gets the small one, quick.yml); release.yml wants a green one for its commit.
+# A branch gets the small one first (quick.yml); main takes only what is green here; release.yml wants a green one for its commit.
+# The made-up queries run at night only.
 # Red means: one of nadb's own tests or a query of the public suite fails. The made-up queries never turn it red (doc 00).
 name: SQL and full tests
 
 on:
+  pull_request:
+    branches: [main]
   schedule:
     - cron: '17 4 * * *'
   workflow_dispatch:
@@ -24,7 +27,28 @@ env:
   OLD: e9e6f71e77de9209aefb11bad7d7856ebcd0a7ea # 0.1.0
 
 jobs:
+  # Of a pull request that changes only Markdown nothing is built.
+  look:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.look.outputs.code }}
+    steps:
+      - id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          code=true
+          if [ -n "$PR" ]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename')
+            grep -qvE '\.md$' <<< "$files" || code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   suite:
+    needs: look
+    if: needs.look.outputs.code == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
@@ -39,11 +63,13 @@ jobs:
       - run: cd compat && npm ci --ignore-scripts --no-audit --no-fund && npm test
 
   build:
+    needs: look
+    if: needs.look.outputs.code == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     strategy:
       matrix:
-        which: [old, new]
+        which: ${{ fromJSON(github.event_name == 'pull_request' && '["new"]' || '["old", "new"]') }}
     steps:
       - name: Build
         run: |
@@ -107,6 +133,7 @@ jobs:
   # ONEOF on one each.
   answers:
     needs: build
+    if: github.event_name != 'pull_request'
     continue-on-error: true
     runs-on: ubuntu-22.04
     timeout-minutes: 120
@@ -187,9 +214,10 @@ jobs:
         if: always()
         with: { name: '${{ steps.name.outputs.name }}', path: out, retention-days: 30 }
 
-  # One page for everybody: how far from MySQL, before and after.
+  # The one answer that main waits for.
   result:
-    needs: [suite, answers, public]
+    name: full-tests
+    needs: [look, suite, public]
     if: always()
     runs-on: ubuntu-22.04
     timeout-minutes: 10
@@ -197,8 +225,17 @@ jobs:
       - name: Red or green
         run: |
           echo "nadb's own tests: ${{ needs.suite.result }}, the public SQL suite: ${{ needs.public.result }}" | tee -a "$GITHUB_STEP_SUMMARY"
-          [ "${{ needs.suite.result }} ${{ needs.public.result }}" = "success success" ]
-      # From here on a report on AI-generated queries: compat/AI-GENERATED-QUERIES.md.
+          [ "${{ needs.look.result }}" = success ]
+          want=success; [ "${{ needs.look.outputs.code }}" = true ] || want=skipped # (Markdown alone.)
+          [ "${{ needs.suite.result }} ${{ needs.public.result }}" = "$want $want" ]
+
+  # One page for everybody: how far from MySQL, before and after. A report on AI-generated queries: compat/AI-GENERATED-QUERIES.md.
+  report:
+    needs: answers
+    if: always() && github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
       - *source
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true

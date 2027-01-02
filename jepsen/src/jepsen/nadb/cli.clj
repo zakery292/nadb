@@ -364,7 +364,7 @@
    [nil "--shape SHAPE" "2d1w (two data nodes, a witness) or 3d"
     :default :2d1w :parse-fn keyword :validate [#{:2d1w :3d} "2d1w or 3d"]]
    [nil "--durability LEVEL" "nadb serve --durability"
-    :default :default :parse-fn keyword :validate [#{:default :instant} "default or instant"]]
+    :default :instant :parse-fn keyword :validate [#{:default :instant} "default or instant"]]
    ["-w" "--workload NAME" "Which workload"
     :default :append :parse-fn keyword :validate [workloads (cli/one-of workloads)]]
    ["-i" "--isolation LEVEL" "read-committed, repeatable-read or serializable"

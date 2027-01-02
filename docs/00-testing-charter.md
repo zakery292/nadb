@@ -12,9 +12,14 @@ total. They do not gate a build. We do not tune individual examples.
 | Workflow | Trigger | Coverage |
 |---|---|---|
 | [Quick](../.github/workflows/quick.yml) | Push to `check/**` except Markdown-only changes, or manual | Workspace tests, a rotating eighth of the public suite and 100 seeds in each of six simulator setups |
-| [SQL and full tests](../.github/workflows/check.yml) | Daily or manual | Workspace tests, all eight parts of the public suite and comparison reports |
-| [Cluster tests](../.github/workflows/tests.yml) | Daily or manual | Workspace tests, 500 seeds per setup across six setups and comparisons with MySQL |
-| [Jepsen](../.github/workflows/jepsen.yml) | Published release, push to `jepsen/**` or manual | Real processes, crashes, pauses and network partitions |
+| [SQL and full tests](../.github/workflows/check.yml) | Pull request to `main`, daily or manual | Workspace tests and all eight parts of the public suite. Daily and by hand also comparison reports |
+| [Cluster tests](../.github/workflows/tests.yml) | Pull request to `main`, daily or manual | 500 seeds per setup across six setups, three real nodes and comparisons with MySQL |
+| [Jepsen](../.github/workflows/jepsen.yml) | By hand, once before a release. Also a pull request that changes the consensus core or the storage engine | Real processes, crashes, pauses and network partitions |
+
+A change goes this way: tried by its author, pushed as `check/NAME` (quick), reviewed
+by somebody else, then a pull request. `main` takes it once the full SQL tests and the
+cluster tests are green. Pull requests of Markdown alone build nothing. A release also
+needs Jepsen, once, on the same program.
 
 These are the jobs defined in this tree. See [how to repeat them](18-repeat-the-tests.md)
 for prerequisites and the meaning of the results.

@@ -1,7 +1,7 @@
-# The small check of one change, on GitHub's own fresh machines, before the code is reviewed and goes into main. Meant to take
+# The small check of one change, on GitHub's own fresh machines, before the code is reviewed and a pull request is made. Meant to take
 # minutes: nadb's own tests, an eighth of the public SQL suite (another eighth each time) and simulated clusters with new seeds.
-# Starts when a branch check/NAME is pushed. What is NOT in it runs every night on main and before a release: the whole public
-# suite (check.yml), more seeds and three real nodes (tests.yml), and Jepsen (jepsen.yml).
+# Starts when a branch check/NAME is pushed. What is NOT in it runs for the pull request to main: the whole public suite
+# (check.yml), more seeds and three real nodes (tests.yml); and before a release: Jepsen (jepsen.yml).
 name: Small check of a change
 
 on:

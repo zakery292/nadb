@@ -51,12 +51,21 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      # ('actions: read' for this step: the full comparison with the three versions of MySQL has to be green for this very commit.)
-      - name: The comparison with MySQL has passed for this commit
+      # ('actions: read' for these two steps.)
+      - name: The full SQL tests have passed for this commit
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |
           n=$(gh run list -R "$GITHUB_REPOSITORY" --workflow check.yml --commit "$GITHUB_SHA" --status success --json databaseId --jq length)
           [ "$n" -gt 0 ] || { echo "::error::no green run of check.yml for $GITHUB_SHA: start one by hand on main, then tag"; exit 1; }
+      # (Of the same program: the version and the documents may have changed since.)
+      - name: Jepsen's tests have passed for this program
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          for c in $(gh run list -R "$GITHUB_REPOSITORY" --workflow jepsen.yml --status success --limit 30 --json headSha --jq '.[].headSha' | sort -u); do
+            git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$c" || continue
+            if git diff --quiet "$c" "$GITHUB_SHA" -- crates; then echo "green for $c"; exit 0; fi
+          done
+          echo "::error::no green run of jepsen.yml for the program of $GITHUB_SHA: start one by hand on main, then tag"; exit 1
 
       - name: The draft
         env:

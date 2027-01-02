@@ -2,7 +2,7 @@
 
 [![SQL and full tests](https://github.com/zakery292/nadb/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/zakery292/nadb/actions/workflows/check.yml?query=branch%3Amain)
 [![Jepsen](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml/badge.svg?branch=main)](https://github.com/zakery292/nadb/actions/workflows/jepsen.yml?query=branch%3Amain)
-[![Nightly cluster tests](https://github.com/zakery292/nadb/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/zakery292/nadb/actions/workflows/tests.yml?query=branch%3Amain)
+[![Cluster tests](https://github.com/zakery292/nadb/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/zakery292/nadb/actions/workflows/tests.yml?query=branch%3Amain)
 [![Sequelize integration results](https://raw.githubusercontent.com/zakery292/nadb/results/sequelize.svg)](https://github.com/zakery292/nadb/blob/results/sequelize-report.md)
 [![Same answers as MySQL on random statements](https://raw.githubusercontent.com/zakery292/nadb/results/same-answers.svg)](docs/10-mysql-protocol.md#measured-compatibility)
 
@@ -170,14 +170,14 @@ Please do. A fault that you can show helps more than praise.
 
 | Test | Runs | Should be green |
 |---|---|---|
-| `tests` on `main` | every night, and by hand | Yes |
-| `check` on `main` | every night, and by hand | Yes |
-| `quick` on a `check/...` branch | when a change is tried before it goes into `main`: some minutes | Only then may the change go in. Red means it did not. |
+| `tests` | for every pull request to `main`, every night, and by hand | Yes: without it nothing goes into `main` |
+| `check` | for every pull request to `main`, every night, and by hand | Yes: without it nothing goes into `main` |
+| `quick` on a `check/...` branch | when a change is tried, before its review: some minutes | Only then is it reviewed |
 | `release` | when a version is tagged | Yes |
-| `jepsen` | when a version is published, and by hand | Yes |
+| `jepsen` | once before a version is published, and for a change to how writes are confirmed or stored | Yes: without it nothing is published |
 | `sequelize` on `main` | every night, and by hand | Yes: the failures we know are listed and do not turn it red |
 
-`tests` simulates clusters with new random faults each night. It can turn red from a fault that is on the
+`tests` simulates clusters with new random faults each time. It can turn red from a fault that is on the
 [known list](docs/known-faults.md); it stays red until that is repaired.
 
 ## Install
