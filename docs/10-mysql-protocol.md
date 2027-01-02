@@ -38,6 +38,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `database.table.column` | In every clause of a SELECT, INSERT, REPLACE, UPDATE, DELETE and CREATE VIEW, and `database.table.*`; the names of a database and a table match exactly (1054 otherwise). Two tables of one name in two databases can stand in one FROM: `t.c` is then the one that has the column, 1052 if both have it, and after USING or NATURAL the last one, as in MySQL. In CHECK, generated columns and defaults what stands before a column is not looked at (as MySQL). Not in `SHOW ... WHERE` (1235) |
 | `USING`, `NATURAL` | `NATURAL [LEFT \| RIGHT] JOIN`; `SELECT *` gives each shared column once, first |
 | `LATERAL` | A derived table that names columns of the tables before it. Run once for each different set of values they have, and held with them as the key: many different values mean many runs. In a `LEFT JOIN` too. `EXPLAIN` of one that names such columns is refused (1235), and one inside brackets that names a table outside them |
+| `JSON_TABLE` | Since 0.1.8: a JSON document as the rows of a table, in every FROM: [JSON_TABLE](#json_table) |
 | Full-text search | FULLTEXT indexes, each on one TEXT or VARCHAR column under `utf8mb4_0900_ai_ci`. Use `WHERE MATCH(body) AGAINST(? IN BOOLEAN MODE)` with optional words and at most one trailing prefix star. Direct WHERE conjunct only. Other modes, operators and scores return 1235. Reads see this transaction’s changes. During upgrade wait for all data nodes before creating or rebuilding indexes. An index that 0.1.5 or older made from `ADD FULLTEXT` is an ordinary one and stays so until you run `ALTER TABLE messages DROP INDEX f, ADD FULLTEXT f(body)` ([doc 19](19-fulltext.md)). |
 | Triggers | `BEFORE` and `AFTER` `INSERT`, `UPDATE` and `DELETE`, for each row ([doc 14](14-triggers.md)) |
 | Stored procedures | `CREATE PROCEDURE`, `CALL` with `IN`, `OUT` and `INOUT`, several result sets ([doc 20](20-procedures.md)). Stored functions and events are refused (1235) |
@@ -859,6 +860,49 @@ Without either option a duplicate fails the statement and leaves no table.
 A new table without a character set of its own takes the default of its
 [database](#databases).
 
+## JSON_TABLE
+
+Since 0.1.8. `JSON_TABLE(document, path COLUMNS (...)) [AS] name` makes a row
+of each value that the path finds:
+
+```sql
+SELECT o.id, l.line, l.sku, l.quantity
+FROM orders o
+JOIN JSON_TABLE(o.items, '$[*]' COLUMNS (
+  line FOR ORDINALITY,
+  sku VARCHAR(20) PATH '$.sku',
+  quantity INT PATH '$.quantity' DEFAULT '1' ON EMPTY,
+  gift INT EXISTS PATH '$.gift',
+  NESTED PATH '$.tags[*]' COLUMNS (tag VARCHAR(20) PATH '$')
+)) AS l;
+```
+
+- The document may name columns of the tables before it, in a `LEFT JOIN ... ON TRUE`
+  too, and those of an outer query. It stands in subqueries, `WITH`, views,
+  procedures, triggers, `INSERT ... SELECT` and joins of `UPDATE` and `DELETE`.
+- All of MySQL's column forms: `FOR ORDINALITY`, `PATH`, `EXISTS PATH`, `NESTED PATH`,
+  and `NULL`, `ERROR` or `DEFAULT '...'` for `ON EMPTY` and `ON ERROR`. Types,
+  cutting, NULLs, error numbers and warnings are those of MySQL 9.7.4, except for
+  the list below. A value that does not fit gives NULL unless `ERROR ON ERROR` asks.
+- Each different document (with the other columns it names) is read once for
+  each statement. The rows are held until the statement ends and count toward
+  the result pool, as those of a derived table. A document is read in its text,
+  without building a tree of it.
+- While a data node runs 0.1.7 or older, `JSON_TABLE` in a view, a trigger or a
+  procedure is refused (1235): that node could not read its catalog. Before you
+  **go back to 0.1.7**, drop what has one: a node of 0.1.7 does not start with it.
+
+Refused with 1235: inside brackets, one that names a table outside them;
+`EXISTS PATH` with a JSON, date, time, `ENUM`, `SET` or binary type; `ZEROFILL`.
+Different from MySQL:
+
+- 18446744073709551615 in a `DECIMAL` column stays that number or is out of range; MySQL reads -1.
+- A document from a derived table that does nothing but name columns works;
+  MySQL gives error 1210.
+- With `ERROR ON ERROR` nadb gives the error; MySQL gives `SHOW WARNINGS` a second line with the value.
+- A view made on a connection with another collation compares its texts as
+  the connection that reads it, unless the column has a `COLLATE`.
+
 ## LOAD DATA LOCAL INFILE
 
 A MySQL client can send a file from its own machine. Enable local files in the
@@ -1646,8 +1690,7 @@ Other than MySQL:
   the number 1; texts from JSON are case-sensitive.
   Different from MySQL: JSON next to a DATE or DATETIME column compares as
   text (MySQL: never equal); `JSON_TYPE` says DOUBLE for a DECIMAL; binary data is
-  refused; `JSON_TABLE` and
-  indexes on array members (`MULTI-VALUED`) are missing.
+  refused; indexes on array members (`MULTI-VALUED`) are missing.
 - `IF()` over a DATE and a text gives the text, but MySQL remembers which it
   was: `HOUR(IF(x, d, 'text'))` and `UNIX_TIMESTAMP(IF(...))` can differ where
   the text is no date.

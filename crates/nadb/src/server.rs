@@ -2613,6 +2613,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let text = "Cannot store expressions using COMPRESS or VALIDATE_PASSWORD_STRENGTH until every data node is up and supports them";
                         answer(&r.reply, denied(&Denied { code: 1235, text: text.into() }), &mut deferred, &mut proving);
                     }
+                    Ok(true) if r.opts.stores_json_table && !node.lacking(nadb_core::FEATURE_JSON_TABLE).is_empty() => {
+                        let l: Vec<String> = node.lacking(nadb_core::FEATURE_JSON_TABLE).iter().map(|n| n.to_string()).collect();
+                        let text = format!("no view, trigger or procedure with JSON_TABLE can be made now: every data node must be up and run a version that reads it, and node {} has not shown that", l.join(", "));
+                        answer(&r.reply, denied(&Denied { code: 1235, text }), &mut deferred, &mut proving);
+                    }
                     Ok(true) if nadb_sql::fulltext::makes(&r.stmt, &r.batch) && !node.lacking(nadb_core::FEATURE_FULLTEXT).is_empty() => {
                         let l: Vec<String> = node.lacking(nadb_core::FEATURE_FULLTEXT).iter().map(|n| n.to_string()).collect();
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"FULLTEXT creation or restore is not supported until every data node is up and supports it. Waiting for node {}\"}}", l.join(", ")), &mut deferred, &mut proving);
@@ -4274,6 +4279,7 @@ impl Asker {
             };
             if let Ok(Some(st)) = &stmt {
                 tx.stores_functions = nadb_sql::stored_functions::stores(st);
+                tx.stores_json_table = nadb_sql::stored_functions::stores_json_table(st);
                 tx.needs_functions = tx.stores_functions || needs_sql_functions(&text);
                 tx.maker(st);
             }
@@ -4449,7 +4455,7 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
                     // A piece of a backup being restored (backup.rs).
                     let Ok(load) = crate::backup::read_load(rest, &mut r) else { return };
                     let stmt = Stmt::Load(load);
-                    let tx = SqlOpts { conn: asker.conn, stores_functions: nadb_sql::stored_functions::stores(&stmt), ..SqlOpts::default() };
+                    let tx = SqlOpts { conn: asker.conn, stores_functions: nadb_sql::stored_functions::stores(&stmt), stores_json_table: nadb_sql::stored_functions::stores_json_table(&stmt), ..SqlOpts::default() };
                     (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(stmt)), prep: None, reply: tx_reply, tx }), Wait::Limited(SQL_WAIT))
                 } else {
                     // If the writer has stopped (the client went away), the
@@ -5565,6 +5571,8 @@ pub(crate) struct SqlOpts {
     voters: Option<(Instant, bool)>,
     needs_functions: bool,
     stores_functions: bool,
+    /// It is to keep a JSON_TABLE in the catalog.
+    stores_json_table: bool,
     // Only the HTTP handler can set this. Never read it from a SQL frame.
     console: Option<Arc<crate::console_sql::Job>>,
     stream: bool,

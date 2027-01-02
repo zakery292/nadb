@@ -89,7 +89,7 @@ fn names(ins: &Insert) -> Vec<(Option<String>, String)> {
 /// The columns that the subqueries of `e` name.
 pub(crate) fn inner_names(e: &Expr, out: &mut Vec<(Option<String>, String)>) {
     if has_subquery(e) {
-        let item = Select { distinct: false, items: vec![SelItem::Expr(e.clone(), None)], from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false };
+        let item = Select { distinct: false, items: vec![SelItem::Expr(e.clone(), None)], from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false, table: None };
         nested_cols(&item, out);
     }
 }
@@ -100,7 +100,7 @@ fn whole_views(mut sel: Select, cat: &Catalog, s: &Session) -> Select {
         if t.sub.is_none() && cat.views.contains_key(&format!("{}.{}", t.db.as_deref().unwrap_or(&s.database), t.name)) {
             let name = binding(t).to_string();
             let view = TableRef { alias: None, hints: Vec::new(), ..t.clone() };
-            let all = Select { distinct: false, items: vec![SelItem::Wild(None)], from: Some(view), joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: sel.lock, lock_of: Vec::new(), calc: false };
+            let all = Select { distinct: false, items: vec![SelItem::Wild(None)], from: Some(view), joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: sel.lock, lock_of: Vec::new(), calc: false, table: None };
             *t = TableRef { db: None, name, alias: None, sub: Some(Box::new(all)), cols: None, shared: None, lateral: false, hints: Vec::new() };
         }
     }

@@ -222,6 +222,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **A subquery that compares a date with `IFNULL(date, number)` can be refused (1525), also without strict mode:**
   `(SELECT COUNT(*) FROM b WHERE b.m = IFNULL(a.d, 0.50))`. MySQL answers, and a `DELETE` with it runs there. Nothing is changed. Also in 0.1.5. Way round: give
   `IFNULL` a date as its second value.
+- **`CAST('1 2' AS TIME)` gives 26:00:00, MySQL 00:00:01** with a warning: one digit behind the day is not read as hours there. `'1 02'` is the same in both. Found 2 January 2027.
 - **Some refused statements have another error number than in MySQL.** `CREATE TRIGGER` and `DROP TRIGGER` in a database that does not exist: 1435 and
   1360, MySQL 1049. `GREATEST` of a JSON value and a
   date in the `WHERE` of a write: 1292, MySQL 3156. `ALTER TABLE ... MODIFY c DOUBLE` over a text that is no number: 1265, MySQL 1366. Nothing is changed

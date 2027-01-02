@@ -178,7 +178,7 @@ pub fn prefix_end(p: &[u8]) -> Vec<u8> {
     vec![0xff; p.len() + 1]
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct ColDef {
     pub name: String,
     pub kind: Kind,

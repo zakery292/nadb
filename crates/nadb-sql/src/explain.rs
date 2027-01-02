@@ -46,6 +46,8 @@ struct Trace {
     lines: Vec<Line>,
     /// Held tables (catalog id) and the block that fills each.
     derived: Vec<(u32, u32)>,
+    /// Those that are a JSON_TABLE.
+    functions: Vec<u32>,
     /// What the block does with its rows, told on its first line.
     after: Vec<&'static str>,
     /// Table names as the block writes them.
@@ -122,6 +124,13 @@ pub(super) fn enter(sel: &Select) -> Option<Block> {
 /// The next block is this table's query. Gives its number.
 pub(super) fn derived(t: &TableRef) -> Option<u32> {
     (on() && !is_union(t)).then(|| child("DERIVED"))
+}
+
+/// The table `name` is a JSON_TABLE's.
+pub(super) fn function(cat: &Catalog, name: &str) {
+    if let Some(def) = cat.tables.get(&format!("{}.{}", DERIVED_DB, name)).filter(|_| on()) {
+        trace(|t| t.functions.push(def.id));
+    }
 }
 
 fn child(kind: &str) -> u32 {
@@ -611,7 +620,12 @@ fn where_and_more(l: &mut Line, sources: &Sources, j: usize, here: &[&Expr], pla
         let parts = p.index.map_or(&t.pk, |i| &t.indexes[i].parts);
         parts.iter().take(p.score.0).filter(|x| x.prefix.is_none()).map(|x| x.col).collect()
     });
-    let left = here.iter().any(|c| match cols.iter().position(|col| equals(c, sources, j, *col).is_some()) {
+    if trace(|x| x.functions.contains(&t.id)) {
+        l.extra.push("Table function: json_table; Using temporary".into());
+    }
+    // (By which document a row is there is no condition anybody wrote.)
+    let keyed = |c: &Expr| matches!(c, Expr::Binary(_, _, k) if matches!(&**k, Expr::Col(_, n) if n == lateral::KEY));
+    let left = here.iter().filter(|c| !keyed(c)).any(|c| match cols.iter().position(|col| equals(c, sources, j, *col).is_some()) {
         Some(i) => {
             cols.remove(i);
             false

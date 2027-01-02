@@ -224,6 +224,11 @@ impl Charge {
         self.0.fetch_add(other.0.swap(0, Ordering::AcqRel), Ordering::AcqRel);
     }
 
+    /// The same for who stands outside the queries (jsontable.rs).
+    pub(crate) fn give_back(&self, n: usize) {
+        self.sub(n)
+    }
+
     /// Give `n` bytes back: rows that were dropped again.
     fn sub(&self, n: usize) {
         self.0.fetch_sub(n, Ordering::AcqRel);
@@ -7275,7 +7280,8 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
         Some(f) => resolve_sources(f, &sel.joins, cat, s)?,
         None => Sources::default(),
     };
-    let aliases: Vec<String> = sel.items.iter().filter_map(|i| if let SelItem::Expr(_, Some(a)) = i { Some(a.to_ascii_lowercase()) } else { None }).collect();
+    // (A JSON_TABLE's document names none of its columns.)
+    let aliases: Vec<String> = sel.items.iter().filter(|_| sel.table.is_none()).filter_map(|i| if let SelItem::Expr(_, Some(a)) = i { Some(a.to_ascii_lowercase()) } else { None }).collect();
     let mut correlated = false;
     let mut fix = |e: &Expr| -> Expr {
         let several = whole::any(e);
@@ -7512,6 +7518,9 @@ fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx, outer: &Sourc
     let [SelItem::Expr(item, _)] = sub.items.as_slice() else { return None };
     if !sub.union.is_empty() {
         return None;
+    }
+    if sub.table.is_some() {
+        return Some(Column { kind: Some(lateral::json_kind(sub)?), ..Column::computed(String::new()) });
     }
     let held = held_tables(sub, cat, s, ctx, outer)?;
     let (cat, sub) = held.as_ref().map_or((cat, sub), |h| (&h.0, &h.1));
@@ -7755,6 +7764,9 @@ fn select_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Se
 }
 
 fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, sink: Option<&mut dyn stream::Sink>) -> Result<ResultSet, String> {
+    if let Some(t) = &sel.table {
+        return lateral::alone(sel, t, cat, rd, ctx, s);
+    }
     let runner = subquery_runner(cat, rd, s);
     let marked;
     let sel = if uses_subquery(sel) {
@@ -8294,9 +8306,11 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         let mut runs = None;
         if let Some(t) = at.checked_sub(1).map(|i| &out.joins[i].table).filter(|t| t.lateral) {
             if let Some(sub) = &t.sub {
-                runs = lateral::run(&out, at, sub, &ov, ctx, s)?;
+                let told = |e| if sub.table.is_some() { lateral::argument(e, &out, at) } else { e };
+                runs = lateral::run(&out, at, sub, &ov, ctx, s).map_err(told)?;
             }
         }
+        let whole = (runs.is_none() && out.from.iter().chain(out.joins.iter().map(|j| &j.table)).nth(at).is_some_and(|t| t.sub.as_ref().is_some_and(|q| q.table.is_some()))).then(|| out.clone());
         let t = if at == 0 { out.from.as_mut().expect("counted") } else { &mut out.joins[at - 1].table };
         let Some(sub) = t.sub.take() else { continue };
         if let Some(held) = t.shared.and_then(|id| CTES.with(|c| c.borrow().1.get(&crate::parser::cte_id(id)).cloned())) {
@@ -8309,7 +8323,7 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
             continue;
         }
         let saved = ctx.modes.clone();
-        let block = explain::derived(t);
+        let block = if sub.table.is_some() { None } else { explain::derived(t) };
         let names = t.cols.take();
         let (keys, on) = runs.as_mut().map(|r| (std::mem::take(&mut r.keys), r.on.clone())).unzip();
         let alone = t.shared.filter(|id| id & crate::parser::CTE_CLOSED != 0).map(Alone::new);
@@ -8320,7 +8334,7 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         };
         ctx.modes = saved;
         drop(alone);
-        let mut rs = rs?;
+        let mut rs = rs.map_err(|e| whole.map_or(e.clone(), |w| lateral::argument(e, &w, at)))?;
         if ctx.more.shape {
             rs.rows.truncate(1);
         }
@@ -8345,6 +8359,9 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         let flags = rs.columns.iter().zip(rs.flags.iter().chain(std::iter::repeat(&0))).map(|(c, f)| (c.name.to_ascii_lowercase(), if worked { f & (1 | 4096) } else { *f })).collect();
         DERIVED_FLAGS.with(|d| d.borrow_mut().insert(t.name.clone(), flags));
         let mut columns = held_columns(&rs.columns, &rs.rows);
+        if let Some(t) = &sub.table {
+            columns.iter_mut().zip(t.defs()).for_each(|(c, d)| c.shown = d.shown.clone());
+        }
         if let Some(keys) = keys {
             let kind = guess_kind(keys.iter(), Some(TextMode::Exact { pad: false }));
             columns.push(ColDef { stamp: false, shown: crate::recast::Shown::default(), name: lateral::KEY.into(), kind, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
@@ -8363,6 +8380,9 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         ov.hold(&t.name, columns, rs.rows.into_iter());
         ov.mark_explicit(&t.name, &sub, &names);
         explain::holds(&ov.cat, &t.name, block);
+        if sub.table.is_some() {
+            explain::function(&ov.cat, &t.name);
+        }
         t.db = Some(DERIVED_DB.to_string());
         if let (Some(on), Some(j)) = (on, at.checked_sub(1).map(|i| &mut out.joins[i])) {
             j.on = Some(match j.on.take() {
@@ -10701,7 +10721,7 @@ fn with_derived<T>(table: &TableRef, joins: &[Join], cat: &Catalog, rd: &dyn Rea
     if all_tables(table, joins).all(|t| t.sub.is_none()) {
         return then(table, joins, cat, rd, ctx);
     }
-    let head = Select { distinct: false, items: Vec::new(), from: Some(table.clone()), joins: joins.to_vec(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false };
+    let head = Select { distinct: false, items: Vec::new(), from: Some(table.clone()), joins: joins.to_vec(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false, table: None };
     let (head, ov) = derive(&head, cat, rd, ctx, s)?;
     then(head.from.as_ref().unwrap(), &head.joins, &ov.cat, &ov, ctx)
 }
@@ -15384,3 +15404,7 @@ mod tests {
 #[cfg(test)]
 #[path = "reuse_tests.rs"]
 mod reuse_tests;
+
+#[cfg(test)]
+#[path = "jsontable_tests.rs"]
+mod jsontable_tests;

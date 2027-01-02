@@ -13,6 +13,8 @@ pub(crate) mod rows;
 pub mod procedure;
 #[path = "trigger.rs"]
 pub mod trigger;
+#[path = "jsoncolumns.rs"]
+mod jsoncolumns;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
@@ -625,6 +627,9 @@ impl<'a> Parser<'a> {
             self.bump();
         } else if self.is_kw("LATERAL") {
             return self.err("expected a query in brackets after LATERAL");
+        }
+        if self.is_kw("JSON_TABLE") && matches!(self.peek_at(1), Tok::Sym("(")) {
+            return self.nested(Self::json_table);
         }
         if matches!(self.peek(), Tok::Sym("(")) && self.query_in_brackets() {
             self.bump();

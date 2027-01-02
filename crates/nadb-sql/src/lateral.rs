@@ -3,6 +3,7 @@
 //! those values as a key ([`KEY`]) that the join then asks for.
 
 use super::*;
+use crate::jsonfn::table as json;
 
 /// The held table's column that says for which values a row is.
 pub(super) const KEY: &str = "\0lateral";
@@ -40,11 +41,13 @@ pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut
     if reads.is_empty() {
         return Ok(None);
     }
-    if explain::on() {
+    if explain::on() && sub.table.is_none() {
         return Err("EXPLAIN of LATERAL is not supported yet".into());
     }
     let cols: Vec<Expr> = reads.iter().map(|&(t, c)| Expr::Col(Some(before[t].binding.clone()), before[t].def.columns[c].name.clone())).collect();
     let key = key_of(&reads, &cols, &before);
+    // (Every row of a document has the key: that must not be the document.)
+    let key = if sub.table.is_some() && !matches!(key, Expr::Col(..)) { Expr::Func("sha2".into(), vec![key, Expr::Lit(Lit::Num("256".into()))]) } else { key };
     // Of the rows before it, those that WHERE leaves.
     let mut filter = Vec::new();
     sel.filter.iter().for_each(|f| conjuncts(f, &mut filter));
@@ -59,6 +62,35 @@ pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut
         ok
     });
     let filter = filter.into_iter().reduce(|a, b| Expr::Binary("and".into(), Box::new(a), Box::new(b)));
+    let held = Expr::Col(Some(binding(&sel.joins[own].table).to_string()), KEY.into());
+    let outside = || reads.iter().any(|r| r.0 < first).then(|| "LATERAL in brackets that names a table outside them is not supported yet".to_string());
+    if let Some(t) = &sub.table {
+        if let Some(e) = outside() {
+            return Err(e.replace("LATERAL", "JSON_TABLE"));
+        }
+        let on = Expr::Binary("=".into(), Box::new(key.clone()), Box::new(held));
+        let mut rs = json_rows(t);
+        let mut keys = Vec::new();
+        if !explain::on() {
+            let items = [document(sub), Some(&key)].into_iter().flatten().enumerate().map(|(i, e)| SelItem::Expr(e.clone(), Some(format!("\0{}", i)))).collect();
+            let saved = ctx.modes.clone();
+            let rows = select(&Select { items, from: Some(from.clone()), joins, filter, ..Select::nothing() }, &ov.cat, ov, ctx, s);
+            ctx.modes = saved;
+            let mut rows = rows?;
+            let kind = rows.columns[0].kind.clone();
+            let ready = json::ready(t, s, &ctx.more)?;
+            let mut done = std::collections::HashSet::new();
+            // (Each document is let go when its rows are there.)
+            for mut row in rows.rows.drain(..) {
+                let k = row.pop().unwrap_or(Value::Null);
+                if done.insert(k.to_text()) {
+                    expand(&ready, row.pop().unwrap_or(Value::Null), kind.as_ref(), &mut rs, ctx, s)?;
+                    keys.resize(rs.rows.len(), k);
+                }
+            }
+        }
+        return Ok(Some(Runs { rs, keys, on }));
+    }
     let items = cols.iter().chain([&key]).enumerate().map(|(i, e)| SelItem::Expr(e.clone(), Some(format!("\0{}", i)))).collect();
     let saved = ctx.modes.clone();
     let rows = select(&Select { items, from: Some(from.clone()), joins, filter, ..Select::nothing() }, &ov.cat, ov, ctx, s);
@@ -140,10 +172,9 @@ pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut
             }
         }
     }
-    if reads.iter().any(|r| r.0 < first) {
-        return Err("LATERAL in brackets that names a table outside them is not supported yet".into());
+    if let Some(e) = outside() {
+        return Err(e);
     }
-    let held = Expr::Col(Some(binding(&sel.joins[own].table).to_string()), KEY.into());
     Ok(Some(Runs { rs, keys, on: Expr::Binary("=".into(), Box::new(key), Box::new(held)) }))
 }
 
@@ -169,8 +200,81 @@ pub(super) fn sibling(before: &[TableRef], q: Option<&str>, n: &str, cat: &Catal
     before.iter().any(|t| match q {
         Some(q) => called(binding(t), q),
         None => match &t.sub {
+            Some(q) if q.table.is_some() => q.items.iter().any(|i| matches!(i, SelItem::Expr(_, Some(a)) if a.eq_ignore_ascii_case(n))),
             Some(_) => true,
             None => cat.get(&format!("{}.{}", t.db.as_deref().unwrap_or(&s.database), t.name)).is_none_or(|d| d.column(n).is_some()),
         },
     })
+}
+
+// ---------- JSON_TABLE ----------
+
+/// What a JSON_TABLE is asked of.
+fn document(sub: &Select) -> Option<&Expr> {
+    match sub.items.first()? {
+        SelItem::Expr(Expr::Func(_, a), _) => a.get(1),
+        _ => None,
+    }
+}
+
+/// Its columns, without a row.
+fn json_rows(t: &JsonTable) -> ResultSet {
+    let columns = t.defs().into_iter().zip(t.kinds()).map(|(d, kind)| Column { kind: Some(kind), sort: digits_shown(d), ..Column::computed(d.name.clone()) }).collect();
+    ResultSet { columns, rows: Vec::new(), charge: Some(Arc::new(Charge::default())), found: None, flags: Vec::new() }
+}
+
+/// The type of the one column of it that `sub` asks for.
+pub(super) fn json_kind(sub: &Select) -> Option<Kind> {
+    let [SelItem::Expr(Expr::Func(_, a), _)] = sub.items.as_slice() else { return None };
+    let Some(Expr::Lit(Lit::Num(n))) = a.first() else { return None };
+    sub.table.as_ref()?.kinds().into_iter().nth(n.parse().ok()?)
+}
+
+fn expand(ready: &json::Ready, doc: Value, kind: Option<&Kind>, rs: &mut ResultSet, ctx: &Ctx, s: &Session) -> Result<(), String> {
+    let Some(doc) = json::document(doc, kind)? else { return Ok(()) };
+    let charge = rs.charge.clone().unwrap_or_default();
+    charge.add(doc.len())?;
+    let r = ready.run(&doc, s, &ctx.more, &charge, &mut |row| {
+        charge.add(row_bytes(&row))?;
+        if rs.rows.len() >= MAX_RESULT_ROWS {
+            return Err(format!("the result has more than {} rows; add a LIMIT", MAX_RESULT_ROWS));
+        }
+        rs.rows.push(row);
+        Ok(())
+    });
+    charge.sub(doc.len());
+    r
+}
+
+/// A JSON_TABLE that names nothing of the tables before it.
+pub(super) fn alone(sub: &Select, t: &JsonTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    let mut rs = json_rows(t);
+    if explain::on() {
+        return Ok(rs);
+    }
+    let Some(doc) = document(sub) else { return Err("JSON_TABLE without a document".into()) };
+    let ready = json::ready(t, s, &ctx.more)?;
+    let mut one = select(&Select { items: vec![SelItem::Expr(doc.clone(), None)], ..Select::nothing() }, cat, rd, ctx, s)?;
+    let kind = one.columns[0].kind.clone();
+    if let Some(v) = one.rows.pop().and_then(|mut r| r.pop()) {
+        expand(&ready, v, kind.as_ref(), &mut rs, ctx, s)?;
+    }
+    Ok(rs)
+}
+
+/// What MySQL says of a name in the document that is not there. `at`: the
+/// JSON_TABLE's place among the tables of `sel`.
+pub(super) fn argument(e: String, sel: &Select, at: usize) -> String {
+    const LIST: &str = "' in 'field list'";
+    if let Some(name) = e.strip_prefix("Unknown column '").and_then(|n| n.strip_suffix(LIST)) {
+        let after = sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).skip(at);
+        return match name.rsplit_once('.').filter(|(q, _)| after.clone().any(|t| called(binding(t), q))) {
+            Some((q, _)) => format!("Unknown table '{}' in a table function argument", q),
+            None => format!("Unknown column '{}' in 'a table function argument'", name),
+        };
+    }
+    match e.strip_suffix("in field list is ambiguous") {
+        Some(name) => format!("{}in a table function argument is ambiguous", name),
+        None => e,
+    }
 }
