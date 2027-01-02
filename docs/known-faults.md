@@ -234,7 +234,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   come only when somebody asks for them, so their setup also blocks tests that follow. SERIALIZABLE
   checks a dependent write at COMMIT, where it can refuse the transaction, rather than blocking the competing writer when
   the earlier read occurs; this is the documented design in [MySQL protocol](10-mysql-protocol.md).
-- **Full-text search**: a `FULLTEXT` index has one `TEXT` or `VARCHAR` column. `WITH QUERY EXPANSION`, and `MATCH` in `UPDATE`, `DELETE` and views, [are refused](19-fulltext.md).
+- **Full-text search**: a `FULLTEXT` index takes `TEXT` and `VARCHAR` columns in `utf8mb4_0900_ai_ci`. `WITH QUERY EXPANSION`, and `MATCH` in `UPDATE`, `DELETE` and views, [are refused](19-fulltext.md).
 - [Database defaults](10-mysql-protocol.md#databases) support the character sets and collations nadb can order. An encrypted table is refused. Creating or moving a table into a missing database can create it implicitly. The global SHOW DATABASES grant is unsupported.
 - **A plain `CREATE USER ... IDENTIFIED WITH caching_sha2_password` gives no warning,** though the account is made with `mysql_native_password`. Clients log in all the same.
 - **`SHOW PRIVILEGES` leaves out `EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE`,** which can be granted.

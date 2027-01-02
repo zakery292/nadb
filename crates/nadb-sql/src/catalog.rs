@@ -232,6 +232,12 @@ impl IdxDef {
         self.twice |= self.unique;
         self.unique = false;
     }
+    /// The parts that an entry begins with. Of a full-text index it is one, the
+    /// word, however many columns it reads.
+    pub(crate) fn stored(&self) -> &[Part] {
+        if self.fulltext { &self.parts[..self.parts.len().min(1)] } else { &self.parts }
+    }
+
     /// Are the entries of equal values in the order of the primary key? (Asked
     /// of the definition, which every copy of a table carries with it: a
     /// stand-in under row policies has another number than its table.)
@@ -434,12 +440,18 @@ impl TableDef {
                     let fulltext = ix.kind == IndexKind::Fulltext;
                     let parts = parts(ix)?;
                     if fulltext {
-                        let ok = matches!(&parts[..], [p] if p.prefix.is_none() && !p.desc
+                        if let Some(p) = parts.iter().enumerate().find(|(i, p)| parts[..*i].iter().any(|x| x.col == p.col)) {
+                            return Err(format!("Duplicate column name '{}'", columns[p.1.col].name));
+                        }
+                        if parts.len() > 16 {
+                            return Err("Too many key parts specified; max 16 parts allowed".into());
+                        }
+                        let ok = !parts.is_empty() && parts.iter().all(|p| p.prefix.is_none() && !p.desc
                             && ct.columns.get(p.col).is_some_and(|c| matches!(c.ty.base, ast::Base::Text | ast::Base::Varchar) && c.generated.is_none()
                                 && c.collate.clone().or_else(|| c.charset.as_deref().map(default_collation)).as_ref()
                                     .unwrap_or(&table_coll).eq_ignore_ascii_case("utf8mb4_0900_ai_ci")));
                         if !ok || ix.using.is_some() || ix.invisible || ct.temporary {
-                            return Err("This FULLTEXT definition is not supported yet. Use one TEXT or VARCHAR column with utf8mb4_0900_ai_ci".into());
+                            return Err("This FULLTEXT definition is not supported yet. Use TEXT or VARCHAR columns with utf8mb4_0900_ai_ci".into());
                         }
                     }
                     let id = indexes.len() as u16 + 1;

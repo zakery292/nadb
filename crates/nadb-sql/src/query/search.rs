@@ -74,17 +74,14 @@ pub(super) fn bind(plan: &mut Select, exprs: &mut [Expr], sources: &mut Sources,
     if asked.is_empty() { return Ok(false); }
     let mut names = Vec::with_capacity(asked.len());
     for (e, scored) in asked {
-        let name = fulltext::call(fulltext::mode(match &e { Expr::Func(n, _) => n, _ => "" }).unwrap_or(Mode::Natural), Some(ready(&e, scored, sources, rd, ctx)?));
-        names.push((e, name));
+        let made = ready(&e, scored, sources, rd, ctx)?;
+        names.push((e, made));
     }
     let put = |e: &mut Expr| {
         let mut any = false;
         walk(e, &mut |x| any |= fulltext::is_match(x));
         if any {
-            *e = window::replace(e, &mut |x| names.iter().find(|(m, _)| m == x).map(|(m, n)| match m {
-                Expr::Func(_, a) => Expr::Func(n.clone(), a.clone()),
-                m => m.clone(),
-            }));
+            *e = window::replace(e, &mut |x| names.iter().find(|(m, _)| m == x).map(|(_, made)| made.clone()));
         }
     };
     exprs.iter_mut().chain(&mut plan.filter).chain(&mut plan.having).chain(&mut plan.group_by).chain(plan.order_by.iter_mut().map(|(e, _)| e)).for_each(put);
@@ -98,8 +95,9 @@ fn conditions_of(src: &Source) -> impl Iterator<Item = &Expr> {
     src.on.iter().chain(&src.narrow).chain(src.groups.iter().filter_map(|g| g.on.as_ref()))
 }
 
-/// The place of one search among those of the statement.
-fn ready(e: &Expr, scored: bool, sources: &Sources, rd: &dyn Reader, ctx: &mut Ctx) -> Result<usize, String> {
+/// MATCH with the place of its search among those of the statement, and its
+/// columns in the order of the index: `@N` reads them as one text.
+fn ready(e: &Expr, scored: bool, sources: &Sources, rd: &dyn Reader, ctx: &mut Ctx) -> Result<Expr, String> {
     let Expr::Func(name, args) = e else { return Err(UNSUPPORTED.into()) };
     let mode = fulltext::mode(name).ok_or(UNSUPPORTED)?;
     let text = match args.first() {
@@ -117,18 +115,20 @@ fn ready(e: &Expr, scored: bool, sources: &Sources, rd: &dyn Reader, ctx: &mut C
     let src = &sources[at.ok_or(UNSUPPORTED)?];
     if src.db == DERIVED_DB { return Err(UNSUPPORTED.into()); }
     let named = src.hints[0].allowed.as_ref().filter(|keys| !keys.is_empty());
-    if !src.def.indexes.iter().enumerate().any(|(i, ix)| serves(ix, &columns) && named.is_none_or(|keys| keys.contains(&Some(i)))) {
-        return Err("Can't find FULLTEXT index matching the column list".into());
-    }
+    let i = src.def.indexes.iter().enumerate().position(|(i, ix)| serves(ix, &columns) && named.is_none_or(|keys| keys.contains(&Some(i))))
+        .ok_or("Can't find FULLTEXT index matching the column list")?;
+    let place = |c: usize| columns.iter().position(|x| *x == c).unwrap_or(0);
+    let order: Vec<usize> = src.def.indexes[i].parts.iter().map(|p| place(p.col)).collect();
+    let made = |n: usize| Expr::Func(fulltext::call(mode, Some(n)), std::iter::once(0).chain(order.iter().map(|o| o + 1)).map(|a| args[a].clone()).collect());
+    let columns: Vec<usize> = order.iter().map(|o| columns[*o]).collect();
     if src.policy.is_some() { return Err(UNSUPPORTED.into()); }
     // (A subquery that is asked again for each row outside it: the same.)
     let (serial, table) = (ctx.more.serial, src.def.id);
     let known = ctx.more.searches.iter().flat_map(|s| s.iter()).position(|b| serial != 0 && b.serial == serial && b.table == table && b.columns == columns
         && b.mode == mode && b.text == text && (b.search.is_scored() || !scored));
-    if let Some(i) = known { return Ok(i); }
+    if let Some(n) = known { return Ok(made(n)); }
     let mut search = text.as_deref().map_or_else(|| Ok(Search::nothing()), |t| Search::parse(t, mode))?;
     if scored {
-        let i = src.def.indexes.iter().position(|ix| serves(ix, &columns)).ok_or(UNSUPPORTED)?;
         let idle = ctx.more.shape || explain::on();
         let (from, to) = crate::catalog::count_range(&src.def, |_| true, false);
         let rows = if idle || search.leaves.is_empty() { 0 } else { rd.tally(&from, &to) as u64 };
@@ -141,7 +141,7 @@ fn ready(e: &Expr, scored: bool, sources: &Sources, rd: &dyn Reader, ctx: &mut C
     all.push(fulltext::Bound { serial, table, columns, mode, text, search: Arc::new(search) });
     let n = all.len() - 1;
     ctx.more.searches = Some(Arc::new(all));
-    Ok(n)
+    Ok(made(n))
 }
 
 /// Is it a full-text index on just these columns, in any order?

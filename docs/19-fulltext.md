@@ -1,16 +1,17 @@
 # 19. Full-text search
 
-Status: Boolean search without operators since 0.1.6. **In 0.1.8**: natural language mode, scores, and the operators of the Boolean mode. **0.1.5 has no full-text search**: it refuses `FULLTEXT` in
+Status: Boolean search without operators since 0.1.6. **In 0.1.8**: natural language mode, scores, the operators of the Boolean mode, and one index over several columns. **0.1.5 has no full-text search**: it refuses `FULLTEXT` in
 `CREATE TABLE` and `MATCH`, and its `ALTER TABLE ... ADD FULLTEXT INDEX` makes an ordinary index without saying so.
 
 ## 0. Using it
 
 ```sql
-CREATE TABLE messages (id INT PRIMARY KEY, body TEXT, FULLTEXT KEY f (body));
-INSERT INTO messages VALUES (1, 'the red fox'), (2, 'a blue foxglove'), (3, 'green');
+CREATE TABLE messages (id INT PRIMARY KEY, title VARCHAR(80), body TEXT, FULLTEXT KEY f (body), FULLTEXT KEY both_of (title, body));
+INSERT INTO messages VALUES (1, 'Seen', 'the red fox'), (2, 'Red', 'a blue foxglove'), (3, NULL, 'green');
 SELECT id FROM messages WHERE MATCH(body) AGAINST('red fox*' IN BOOLEAN MODE) ORDER BY id;   -- 1 and 2
 SELECT id, MATCH(body) AGAINST('red fox') AS score FROM messages
  WHERE MATCH(body) AGAINST('red fox') ORDER BY score DESC LIMIT 10;                           -- the best first
+SELECT id FROM messages WHERE MATCH(title, body) AGAINST('+red +blue' IN BOOLEAN MODE);      -- 2
 ```
 
 Without a mode, or with `IN NATURAL LANGUAGE MODE`, a row is found if it has **any** of the words, and its score says how well it fits. Words of fewer than 3 or more than 84 characters, and the 36 stop words of
@@ -29,10 +30,10 @@ InnoDB (`the`, `of`, ...; the list is in section 1), are not in the index and fi
 
 | | Works | Refused (1235) |
 |---|---|---|
-| The index | On one column of type `TEXT` or `VARCHAR`, as many on a table as you like, with or without `NOT NULL`, in `utf8mb4_0900_ai_ci`. In `CREATE TABLE`, `ALTER TABLE ... ADD FULLTEXT` or `CREATE FULLTEXT INDEX` | `CHAR`, `TINYTEXT`, `MEDIUMTEXT`, `LONGTEXT`, one index over several columns, other collations, `WITH PARSER` |
-| The search | `MATCH(column) AGAINST(text or ?)` anywhere in a `SELECT`: in the select list, `WHERE` (also `MATCH ... > 0.5`, under `OR` and `NOT`), `ORDER BY`, `HAVING`, `GROUP BY` and `ON`, in joins, subqueries, derived tables and `WITH` | `WITH QUERY EXPANSION`. `MATCH` in `UPDATE`, `DELETE`, `INSERT ... SELECT`, `CREATE TABLE ... SELECT`, `SELECT ... FOR UPDATE` and views, on the columns of a derived table, and on a table with a row policy |
+| The index | On one to 16 columns of type `TEXT` or `VARCHAR`, as many on a table as you like, with or without `NOT NULL`, in `utf8mb4_0900_ai_ci`. In `CREATE TABLE`, `ALTER TABLE ... ADD FULLTEXT` or `CREATE FULLTEXT INDEX` | `CHAR`, `TINYTEXT`, `MEDIUMTEXT`, `LONGTEXT`, other collations, `WITH PARSER` |
+| The search | `MATCH(columns) AGAINST(text or ?)` anywhere in a `SELECT`: in the select list, `WHERE` (also `MATCH ... > 0.5`, under `OR` and `NOT`), `ORDER BY`, `HAVING`, `GROUP BY` and `ON`, in joins, subqueries, derived tables and `WITH` | `WITH QUERY EXPANSION`. `MATCH` in `UPDATE`, `DELETE`, `INSERT ... SELECT`, `CREATE TABLE ... SELECT`, `SELECT ... FOR UPDATE` and views, on the columns of a derived table, and on a table with a row policy |
 
-`MATCH` on a column without such an index is 1191. To change or delete what a search finds, select the keys first and then use them. nadb never has the stop words in an index. MySQL 9.7.4 keeps them in a second
+`MATCH` names just the columns of one index, in any order; without such an index it is 1191. The columns are one text, but a phrase must stand within one of them, as in MySQL. To change or delete what a search finds, select the keys first and then use them. nadb never has the stop words in an index. MySQL 9.7.4 keeps them in a second
 index that is added to a table with rows, so there `the` finds rows that nadb does not find.
 
 **A search sees what its own transaction has changed**, and the score counts it; MySQL's does not before `COMMIT`.
@@ -50,8 +51,8 @@ How near the scores are to MySQL's, and what a search costs: section 4.
   is taken, also through a node of 0.1.6, and makes an ordinary index without a word.
 - Before you put a node back to 0.1.5, drop the full-text indexes: a node that cannot read them ends as soon as it should lead, and nothing is written until a node of 0.1.6 leads.
 
-**Upgrading from 0.1.6 or 0.1.7.** The indexes stay as they are. While versions are mixed a node of 0.1.7 that leads refuses the new forms of `MATCH` (1235). `CREATE PROCEDURE` and `CREATE TRIGGER` with a `MATCH` inside, and a
-restore of one, are refused until every data node has 0.1.8: 0.1.7 would end over their text. Drop them before you put a node back to 0.1.7.
+**Upgrading from 0.1.6 or 0.1.7.** The indexes stay as they are. While versions are mixed a node of 0.1.7 that leads refuses the new forms of `MATCH` (1235). An index over several columns, `CREATE PROCEDURE` and
+`CREATE TRIGGER` with a `MATCH` inside, and a restore of one of these, are refused (1235) until every data node has 0.1.8: 0.1.7 would end over them ([test](../scripts/fulltext-mixed.js)). Drop them before you put a node back to 0.1.7.
 
 What is known to be slow or wrong: [known faults](known-faults.md#open-the-cluster) (writes that make several 100,000 entries at once).
 
@@ -179,7 +180,7 @@ At 1/32 clients for 65 s, the 20-key ASCII prototype (one byte less per key) rea
 
 ## 4. Scores and operators (0.1.8)
 
-**Nothing new is stored.** The index still has one entry for each word and row. How often a word stands in a text is counted in the text when the row is read. Writes cost what they did.
+**Nothing new is stored.** The index still has one entry for each word and row, also over several columns (one entry for a word that is in two of them). How often a word stands in a text is counted in the text when the row is read. Writes cost what they did.
 
 **The counts.** A score is the sum of `TF × log10(N/DF)²` over the words (section 2). N is the number of rows of the table, DF that of the rows with the word. Both are counted for each search, by the same reader that then
 reads the rows: they belong to one state, with the transaction's own changes in it. As InnoDB, a word that is named twice has twice its DF, a prefix has the entries of all its words, and each addition is rounded to
@@ -189,10 +190,11 @@ reads the rows: they belong to one state, with the transaction's own changes in 
 ([generator](../compat/fulltext-scores.py)), with its surprises: a lone `-word` finds nothing, `foo@3` and `+-foo` are errors (1064), and natural language mode reads quotes and a `*` after a word too. At most 32 brackets
 inside each other (an error in MySQL too) and 128 words in a phrase, 1235 otherwise.
 
-**How far off.** 9,000 random queries on random tables of 5 to 30 rows, in both modes, against MySQL 9.7.4 (148,750 scores):
+**How far off.** 18,000 random queries on random tables of 5 to 30 rows, in both modes and over one and two columns, against MySQL 9.7.4 (313,500 scores):
 
 - Natural language mode: every score equal to 2 parts in 10 million, which is the last digit of a `FLOAT`. Most are the same bit for bit.
-- Boolean mode: 17 queries differ, all of them nested groups with several operators, where what InnoDB counts depends on what it has already found.
+- Boolean mode: 23 queries differ. 22 are nested groups with several operators, where what InnoDB counts depends on what it has already found. One is a fault of MySQL: after `ALTER TABLE ... ADD FULLTEXT(a,b)` it does not
+  find a phrase in `b` where `a` is an empty text.
 - **N is exact here, and an estimate in MySQL**: it takes the row count of its table statistics, which `ANALYZE TABLE` sets right. Until then its own scores are off. In the comparison each table was analysed. A rare difference in
   order can come from this: with one word all scores change together, with several they can change places.
 

@@ -183,13 +183,13 @@ fn charge(keys: usize, bytes: usize) {
 // Use the ordinary non-NULL text encoding so PK decoding and time-zone
 // conversion see the same layout as for any other nonunique index.
 pub(crate) fn postings<'a>(t: &TableDef, ix: &IdxDef, vals: &[Value], pk: &'a [u8]) -> impl Iterator<Item = Vec<u8>> + 'a {
-    let text = match &vals[ix.parts[0].col] {
-        Value::Text(s) => s.as_str(),
-        _ => "",
-    };
-    charge(0, text.len());
+    let texts = ix.parts.iter().filter_map(|p| match &vals[p.col] {
+        Value::Text(s) => Some(s.as_str()),
+        _ => None,
+    });
+    charge(0, texts.clone().map(str::len).sum());
     let start = prefix(t.id, ix.id);
-    stored(text).map(move |word| {
+    stored_of(texts).map(move |word| {
         let mut k = Vec::with_capacity(start.len() + word.len() + 3 + pk.len());
         k.extend_from_slice(&start);
         k.push(1);
@@ -203,8 +203,7 @@ pub(crate) fn postings<'a>(t: &TableDef, ix: &IdxDef, vals: &[Value], pk: &'a [u
 /// An edit need only write the symmetric difference. For a soft delete
 /// or other metadata change avoid even tokenizing the text.
 pub(crate) fn update(t: &TableDef, ix: &IdxDef, old: &[Value], old_pk: &[u8], new: &[Value], pk: &[u8], batch: &mut crate::exec::Batch) {
-    let i = ix.parts[0].col;
-    if old_pk == pk && old[i] == new[i] {
+    if old_pk == pk && ix.parts.iter().all(|p| old[p.col] == new[p.col]) {
         return;
     }
     // The escaped word preserves sort order, with a fixed PK on
@@ -247,11 +246,16 @@ pub(crate) fn counted(w: &str) -> bool {
 
 /// InnoDB collects distinct words within a document before consulting its
 /// stoplist. The first spelling wins, including for "the thé" vs "thé the".
-pub fn stored(text: &str) -> impl Iterator<Item = String> {
-    let mut words: Vec<_> = parts(text).filter(|w| counted(w)).map(|w| (Coll::Ai.form(w), !stop(w))).collect();
+/// The columns of an index are one document, in the order of the index.
+pub fn stored(text: &str) -> std::vec::IntoIter<String> {
+    stored_of([text].into_iter())
+}
+
+fn stored_of<'t>(texts: impl Iterator<Item = &'t str>) -> std::vec::IntoIter<String> {
+    let mut words: Vec<_> = texts.flat_map(parts).filter(|w| counted(w)).map(|w| (Coll::Ai.form(w), !stop(w))).collect();
     words.sort_by(|a, b| a.0.cmp(&b.0));
     words.dedup_by(|a, b| a.0 == b.0);
-    words.into_iter().filter_map(|(word, keep)| keep.then_some(word))
+    words.into_iter().filter_map(|(word, keep)| keep.then_some(word)).collect::<Vec<_>>().into_iter()
 }
 
 #[cfg(test)]
@@ -732,11 +736,57 @@ mod maintenance {
         assert_eq!(words(&d), [0, 0, 0]);
     }
 
+    /// Answers of MySQL 9.7.4, after ANALYZE TABLE.
+    #[test]
+    fn several_columns() {
+        let d = Db::new();
+        d.ok("CREATE TABLE m(id INT PRIMARY KEY, at TIMESTAMP NULL, a VARCHAR(40), b TEXT, FULLTEXT f(a,b), FULLTEXT g(b))");
+        d.ok("INSERT INTO m(id,a,b) VALUES (1,'red fox','blue red'),(2,'red','fox'),(3,NULL,'the fox red'),(4,'green',NULL),(5,'thé','the'),(6,'the','thé')");
+        for (sql, want) in [
+            ("SELECT id,MATCH(a,b) AGAINST('red fox') s FROM m ORDER BY id", "1|0.2718571722507477, 2|0.1812381148338318, 3|0.1812381148338318, 4|0, 5|0, 6|0"),
+            ("SELECT id,MATCH(b,a) AGAINST('red fox') s FROM m WHERE MATCH(b,a) AGAINST('red fox')", "1|0.2718571722507477, 2|0.1812381148338318, 3|0.1812381148338318"),
+            ("SELECT id FROM m WHERE MATCH(a,b) AGAINST('\"red fox\"' IN BOOLEAN MODE)", "1"),
+            ("SELECT id FROM m WHERE MATCH(a,b) AGAINST('\"red fox\"@2' IN BOOLEAN MODE) ORDER BY id", "1, 2, 3"),
+            ("SELECT id FROM m WHERE MATCH(b,a) AGAINST('\"fox blue\"@2' IN BOOLEAN MODE) ORDER BY id", "1"),
+            ("SELECT id FROM m WHERE MATCH(b,a) AGAINST('+red -blue' IN BOOLEAN MODE) ORDER BY id", "2, 3"),
+            ("SELECT id,MATCH(b) AGAINST('red') FROM m WHERE MATCH(a,b) AGAINST('blue green') ORDER BY id", "1|0.22764469683170319, 4|0"),
+            ("SELECT id FROM m WHERE MATCH(a,b) AGAINST('the') ORDER BY id", "5"),
+        ] {
+            assert_eq!(d.q(sql), want, "{sql}");
+        }
+        assert!(d.q("SELECT id FROM m WHERE MATCH(a) AGAINST('red')").contains("FULLTEXT index"));
+        assert_eq!(d.q("SHOW CREATE TABLE m").matches("FULLTEXT KEY `f` (`a`,`b`)").count(), 1);
+        // 'thé the' has the word and 'the thé' has not: the first spelling.
+        assert_eq!(entries(&d).len(), 3 + 2 + 2 + 1 + 1);
+        d.ok("UPDATE m SET a='grey' WHERE id=1");
+        d.ok("UPDATE m SET at='2027-01-01 00:00:00' WHERE id=2");
+        assert_eq!(d.q("SELECT id FROM m WHERE MATCH(a,b) AGAINST('+red +blue' IN BOOLEAN MODE)"), "1");
+        assert_eq!(d.q("SELECT id FROM m WHERE MATCH(a,b) AGAINST('+red +fox' IN BOOLEAN MODE) ORDER BY id"), "2, 3");
+        assert_eq!(d.show_check("m"), "status|OK");
+        // 0.1.7 cannot read it, and the table says so.
+        let k = crate::catalog::catalog_table_key("app.m");
+        let bytes = d.get(&k).unwrap();
+        assert!(bytes[4..].starts_with(b"/*nadb-fulltext-2*/"));
+        assert_eq!(needs(&k, &bytes), 2);
+        d.ok("ALTER TABLE m DROP COLUMN a");
+        assert!(d.q("SHOW CREATE TABLE m").contains("FULLTEXT KEY `f` (`b`)"));
+        assert_eq!(needs(&k, &d.get(&k).unwrap()), 1);
+        assert_eq!(d.show_check("m"), "status|OK");
+        d.ok("ALTER TABLE m ADD c VARCHAR(9), DROP INDEX f, ADD FULLTEXT f(c,b)");
+        d.ok("CREATE TABLE n LIKE m");
+        assert_eq!(needs(&crate::catalog::catalog_table_key("app.n"), &d.get(&crate::catalog::catalog_table_key("app.n")).unwrap()), 2);
+        d.ok("DELETE FROM m");
+        assert!(entries(&d).is_empty());
+        for (sql, why) in [("CREATE TABLE x(a TEXT, FULLTEXT(a,a))", "Duplicate column name 'a'"), ("CREATE TABLE x(a TEXT,b INT, FULLTEXT(a,b))", "not supported")] {
+            assert!(d.err(sql).contains(why));
+        }
+    }
+
     #[test]
     fn deferred_forms_are_refused() {
         let d = Db::new();
         for sql in ["CREATE TABLE m(b INT, FULLTEXT f(b))", "CREATE TABLE m(b TEXT COLLATE utf8mb4_bin, FULLTEXT f(b))",
-            "CREATE TABLE m(b TEXT,c TEXT,FULLTEXT f(b,c))", "CREATE TABLE m(b CHAR(9),FULLTEXT f(b))", "CREATE TABLE m(b VARCHAR(9) COLLATE utf8mb4_bin, FULLTEXT f(b))"] {
+            "CREATE TABLE m(b TEXT,c INT,FULLTEXT f(b,c))", "CREATE TABLE m(b TEXT,c TEXT COLLATE utf8mb4_bin,FULLTEXT f(b,c))", "CREATE TABLE m(b TEXT,c TEXT,FULLTEXT f(b,c)) COLLATE utf8mb4_bin", "CREATE TABLE m(b CHAR(9),FULLTEXT f(b))", "CREATE TABLE m(b VARCHAR(9) COLLATE utf8mb4_bin, FULLTEXT f(b))"] {
             assert!(d.err(sql).contains("not supported"));
         }
     }

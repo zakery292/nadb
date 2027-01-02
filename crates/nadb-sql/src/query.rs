@@ -5308,7 +5308,7 @@ fn pk_of_entry(t: &TableDef, ix: &IdxDef, k: &[u8], v: &[u8]) -> Option<Vec<u8>>
         return Some(v.to_vec());
     }
     let mut at = 6;
-    for p in &ix.parts {
+    for p in ix.stored() {
         at += key_part_len(&k[at..], &t.columns[p.col].kind, p.desc)?;
     }
     Some(k[at..].to_vec())
