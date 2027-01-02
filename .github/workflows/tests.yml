@@ -146,6 +146,20 @@ jobs:
           node compat/bank.js 127.0.0.1:21020,127.0.0.1:21021
           node compat/bank.js 127.0.0.1:3306
 
+  # The one answer that main waits for (a job that is left out would count as passed).
+  result:
+    name: cluster-tests
+    needs: [look, simulator, beside-mysql]
+    if: always()
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - run: |
+          echo "simulated clusters: ${{ needs.simulator.result }}, beside MySQL: ${{ needs.beside-mysql.result }}" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "${{ needs.look.result }}" = success ]
+          want=success; [ "${{ needs.look.outputs.code }}" = true ] || want=skipped # (Markdown alone.)
+          [ "${{ needs.simulator.result }} ${{ needs.beside-mysql.result }}" = "$want $want" ]
+
   publish-same-answers:
     needs: beside-mysql
     if: always() && github.ref == 'refs/heads/main'
