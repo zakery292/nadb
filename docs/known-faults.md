@@ -311,8 +311,9 @@ know of no program that sends one, other databases differ more, and to match MyS
 ## Upgrading
 
 - **From 0.1.7 on a node without `--durability` uses `instant`: a write is confirmed once a majority has it on disk.** Before, it was `default`.
-  A single writer had 22 % fewer writes a second in our test on one machine (3,660 and 2,870), 16 writers as many as before. A slow disk
-  costs more. To keep what you had, start **every** node with `--durability default`. During the upgrade the node that leads decides.
+  0.1.7 with both settings, three nodes on one machine with a fast disk, writes a second over one connection: 2,490 at `default` and 2,400 at
+  `instant` with three data nodes, 2,700 and 2,370 with two and a witness. With 16 connections we saw no difference beyond the spread of the runs.
+  A slow disk costs more. To keep what you had, start **every** node with `--durability default`. During the upgrade the node that leads decides.
 
 - **Going back to 0.1.5 or older** blocks accounts marked for authenticator codes or denied web access on both HTTP and MySQL. See [going back](13-setup.md#4a-upgrading-nadb-upgrade).
 
