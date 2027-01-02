@@ -573,7 +573,7 @@ impl Infer<'_> {
 
     fn hold(&mut self, name: &str, columns: Vec<ColDef>) {
         let name = format!("{}.{}", DERIVED_DB, name);
-        let def = TableDef { id: DERIVED_BASE, name: name.clone(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), temporary: false, trusted: false, checks: Vec::new(), comment: None, auto_increment_start: None };
+        let def = TableDef { id: DERIVED_BASE, name: name.clone(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), temporary: false, trusted: false, numbered: false, checks: Vec::new(), comment: None, auto_increment_start: None };
         Arc::make_mut(&mut self.cat.to_mut().tables).insert(name, Arc::new(def));
     }
 

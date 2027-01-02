@@ -3763,6 +3763,7 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<PeerEvent>, wake:
                 if let Some(n) = self.0 {
                     n.store(false, Ordering::Release);
                 }
+                crate::voters::leaves(self.2);
                 let _ = self.1.send(PeerEvent::Link { from: self.2, link: self.3, up: false });
             }
         }

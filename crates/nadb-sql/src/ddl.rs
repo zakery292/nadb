@@ -102,13 +102,6 @@ pub(crate) fn leave_index(id: u32, index: u16, batch: &mut Batch) {
     batch.put([catalog_dropped_key(id), index.to_be_bytes().to_vec()].concat(), Vec::new());
 }
 
-/// The highest number of an index of table `id` that is not cleared yet (0: none).
-pub(crate) fn last_left_index(id: u32, rd: &dyn Reader) -> u16 {
-    let key = catalog_dropped_key(id);
-    let left = rd.scan(&key, &prefix_end(&key), usize::MAX);
-    left.iter().filter_map(|(k, _)| k[key.len()..].try_into().ok().map(u16::from_be_bytes)).max().unwrap_or(0)
-}
-
 /// How much one `sweep` clears at most: keys, bytes read, time (it runs on
 /// a thread of its own; its deletes are applied like any others).
 const SWEEP_KEYS: usize = 2_000;
@@ -323,7 +316,8 @@ pub fn rename(pairs: &[(String, String)], cat: &Catalog, s: &Session) -> Result<
         let Some(crate::ast::Stmt::CreateTable(ct)) = parsed.into_iter().next().map(|p| p.stmt) else {
             return Err("RENAME built no CREATE TABLE".into());
         };
-        let def = TableDef::new(&ct, *id, n)?;
+        let numbered = cat.tables.values().any(|t| t.id == *id && t.numbered);
+        let def = TableDef { numbered, ..TableDef::new(&ct, *id, n)? };
         let mut v = id.to_be_bytes().to_vec();
         v.extend_from_slice(crate::fulltext::versioned(&def, sql.clone()).as_bytes());
         batch.put(catalog_table_key(n), v);

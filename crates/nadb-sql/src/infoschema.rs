@@ -394,6 +394,7 @@ fn hold(out: &mut InfoSchema, mut data: BTreeMap<&str, Vec<Vec<Value>>>) {
             auto_increment_start: None,
             temporary: false,
             trusted: false,
+            numbered: false,
         };
         for (ri, r) in data.remove(tname).unwrap_or_default().into_iter().enumerate() {
             let mut k = prefix(id, 0);

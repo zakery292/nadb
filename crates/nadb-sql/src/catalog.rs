@@ -289,6 +289,9 @@ pub struct TableDef {
     /// The hidden columns of its keys on expressions hold what these rules
     /// give, in every row (rules.rs): conditions may be answered from them.
     pub trusted: bool,
+    /// Its stored text has the word that keeps older versions out: an index
+    /// was dropped and no row written since (alter::NUMBERED).
+    pub numbered: bool,
 }
 
 pub fn default_collation(charset: &str) -> String {
@@ -360,10 +363,15 @@ impl TableDef {
         d.id = 0;
         d.name = d.name.to_ascii_lowercase();
         d.trusted = false;
+        d.numbered = false;
+        // (An index's place, also where its number is another by now.)
+        let mut ids: Vec<u16> = d.indexes.iter().map(|i| i.id).collect();
+        ids.sort_unstable();
+        d.indexes.iter_mut().for_each(|i| i.id = ids.partition_point(|n| *n < i.id) as u16 + 1);
         // (That one is no part of the definition, and another version of
         // nadb may compare.)
         let text = format!("{:?}", d);
-        let text = text.strip_suffix(", trusted: false }").map_or(text.clone(), |t| format!("{} }}", t));
+        let text = text.strip_suffix(", trusted: false, numbered: false }").map_or(text.clone(), |t| format!("{} }}", t));
         format!("{:016x}", crate::canon::row_hash(text.as_bytes()))
     }
 
@@ -549,6 +557,7 @@ impl TableDef {
             auto_increment_start: ct.option("AUTO_INCREMENT").and_then(|v| v.parse().ok()),
             temporary: false,
             trusted: false,
+            numbered: false,
         };
         t.checks = crate::checks::defs(ct, &t);
         Ok(t)
@@ -906,13 +915,14 @@ impl Catalog {
                 }
                 let id = u32::from_be_bytes(v[..4].try_into().unwrap());
                 let raw = String::from_utf8_lossy(&v[4..]);
+                let (raw, numbered) = crate::alter::unworded(&raw);
                 let db = name.split_once('.').map_or("", |(db, _)| db);
-                let sql = crate::ddl::qualify_refs(&crate::lexer::unguarded(&raw), db, true).map_err(|e| format!("catalog entry for {}: {}", name, e))?;
+                let sql = crate::ddl::qualify_refs(&crate::lexer::unguarded(raw), db, true).map_err(|e| format!("catalog entry for {}: {}", name, e))?;
                 let parsed = crate::parse_script(&sql).map_err(|e| format!("catalog entry for {}: {}", name, e))?;
                 let Some(Stmt::CreateTable(ct)) = parsed.into_iter().next().map(|p| p.stmt) else {
                     return Err(format!("catalog entry for {} is not a CREATE TABLE", name));
                 };
-                let def = TableDef::new(&ct, id, &name)?;
+                let def = TableDef { numbered, ..TableDef::new(&ct, id, &name)? };
                 let sql = crate::fulltext::unversioned(&def, &sql)?;
                 Arc::make_mut(&mut cat.tables).insert(name.clone(), Arc::new(def));
                 Arc::make_mut(&mut cat.create_sql).insert(name.clone(), sql.trim().to_string());

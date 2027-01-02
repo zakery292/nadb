@@ -549,13 +549,19 @@ MySQL can: a new column with a default or between others, one that goes, a
 longer VARCHAR, an index dropped and another one added in one ALTER.
 `ALGORITHM=INSTANT` is read and does not refuse a copy.
 
-**An index dropped and older versions.** Those without this (0.1.7 and before) take an index's place in the
-list for its number. After a quick drop they would read another index: rows are
-missing from answers and a UNIQUE key takes a value twice. So as long as a data
-node of such a version is in the cluster, or one has not been heard yet, a drop
-writes the table again as before. **Going back to such a version, or restoring a
-backup into one,** is not covered: run `ALTER TABLE t FORCE` on each table that
-had an index dropped first, and wait until it is done.
+**An index dropped, and going back to an older version.** From a quick drop until
+the table is next written again, versions without this (0.1.8 and before) cannot
+read its definition. While such a data node is in the cluster, is away, or has
+not been heard yet, a drop writes the table again as before, so a rolling upgrade
+needs no care. After it, one such table stops the whole older node: when it
+leads it ends with `catalog entry for app.t: ...`, and its `nadb backup verify`
+and `restore` refuse a backup with one. Nothing is damaged. The way back:
+
+1. Start the new version again.
+2. `ALTER TABLE t FORCE` for the table it named. Once that has answered, every
+   version reads the table. Do so for each table that had an index dropped; if
+   one is left, the older version names it.
+3. Go back, or take a new backup for the older version.
 
 **Foreign keys of other tables** follow a column that is renamed (`RENAME
 COLUMN`, `CHANGE`), in the same log entry, with `foreign_key_checks` on and off

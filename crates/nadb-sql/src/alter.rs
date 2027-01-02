@@ -74,6 +74,17 @@ const FK_MADE: &str = "/*nadb:fk*/";
 /// before it were dropped, and its entries stay where they are.
 const NUMBER: &str = "/*nadb:ix=";
 
+/// Before the whole stored text from a quick drop until the table is written
+/// again. It is no comment, on purpose: a version that does not know it
+/// cannot read the table, and says so, where it would take an index's place
+/// for its number, or give out one whose entries are still being cleared.
+pub(crate) const NUMBERED: &str = "NADB_NUMBERED ";
+
+/// A stored text without that word, and whether it was there.
+pub(crate) fn unworded(sql: &str) -> (&str, bool) {
+    sql.strip_prefix(NUMBERED).map_or((sql, false), |s| (s, true))
+}
+
 /// The number in an index's text, as `Work::sql` writes it.
 pub(crate) fn number_in(src: &str) -> Option<u16> {
     let s = src.strip_prefix("UNIQUE ").or_else(|| src.strip_prefix("FULLTEXT ")).unwrap_or(src).strip_prefix("KEY ")?;
@@ -1031,7 +1042,9 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     };
     charsets(&new_ct)?;
     crate::catalog::check_column_exprs(&new_ct)?;
-    let new = Arc::new(TableDef::new(&new_ct, old.id, &name)?);
+    let new = TableDef::new(&new_ct, old.id, &name)?;
+    let gone: Vec<u16> = old.indexes.iter().map(|o| o.id).filter(|id| new.indexes.iter().all(|n| n.id != *id)).collect();
+    let new = Arc::new(TableDef { numbered: old.numbered || !gone.is_empty(), ..new });
     let sql = crate::fulltext::versioned(&new, sql);
     crate::checks::validate(&new, cat)?;
     let mut cat2 = cat.clone();
@@ -1130,8 +1143,8 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     }
     // Other names, and new columns at the end that are NULL in the rows there
     // are: a row says which columns it holds, so none changes.
-    let gone: Vec<u16> = old.indexes.iter().map(|o| o.id).filter(|id| new.indexes.iter().all(|n| n.id != *id)).collect();
-    if !by_copy && (gone.is_empty() || crate::ddl::indexes_numbered()) && !a.actions.iter().any(|x| matches!(x, AlterAction::Force)) && rows_stay(&old, &new, &from) {
+    // (A temporary table's entries are not the sweep's.)
+    if !by_copy && (gone.is_empty() || crate::ddl::indexes_numbered() && !old.temporary) && !a.actions.iter().any(|x| matches!(x, AlterAction::Force)) && rows_stay(&old, &new, &from) {
         let mut batch = Batch::default();
         let mut v = old.id.to_be_bytes().to_vec();
         v.extend_from_slice(sql.as_bytes());
@@ -1155,25 +1168,25 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let (page, more) = rd.scan_page(&prefix(old.id, 0), &prefix(old.id, 1), limit + 1, false);
     let big = more || page.len() > limit || page.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > CHUNK_BYTES;
     drop(page);
-    // Every entry is written again, so the indexes are numbered anew: but not
-    // as one whose old entries are still being cleared, which would take the
-    // new ones with them. (A copy has a table id of its own.)
-    let past = if big && chunked() { 0 } else { crate::ddl::last_left_index(old.id, rd) };
+    // Every entry is written again, so the indexes are numbered anew. Not under
+    // the table's id where entries of a dropped one may still be cleared: that
+    // would take the new ones with them. So it gets an id of its own, as a copy
+    // has, and is one that every version can read.
+    let next = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
+    let moved = old.numbered && !(big && chunked());
     let (mut new, mut sql) = (new, sql);
-    if w.indexes.iter().enumerate().any(|(i, (_, ix))| ix.number.is_some_and(|n| usize::from(n) != i + 1)) || past > 0 {
-        for (i, (_, ix)) in w.indexes.iter_mut().enumerate() {
-            ix.number = Some(u16::try_from(usize::from(past) + i + 1).map_err(|_| "too many indexes were dropped at once: try again later")?);
-        }
+    if new.numbered {
+        w.indexes.iter_mut().for_each(|(_, ix)| ix.number = None);
         sql = w.sql();
         let Some(Stmt::CreateTable(ct)) = crate::parse_script(&sql).map_err(|e| e.to_string())?.into_iter().next().map(|p| p.stmt) else {
             return Err("ALTER TABLE built no CREATE TABLE".into());
         };
-        new = Arc::new(TableDef::new(&ct, old.id, &name)?);
+        new = Arc::new(TableDef::new(&ct, if moved { next } else { old.id }, &name)?);
         sql = crate::fulltext::versioned(&new, sql);
         Arc::make_mut(&mut cat2.tables).insert(name.clone(), new.clone());
     }
     if big && chunked() {
-        let id = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
+        let id = next;
         let c = Copying {
             name: name.clone(),
             old_id: old.id,
@@ -1206,8 +1219,13 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     if rows.len() > ALTER_MAX_ROWS {
         return Err(format!("ALTER TABLE rewrites the whole table in one step; {} has {} rows, over the {} nadb allows for now", name, rows.len(), ALTER_MAX_ROWS));
     }
-    for (k, _) in &keys {
-        batch.del(k.clone());
+    if moved {
+        batch.put(catalog_next_id_key(), (next + 1).to_le_bytes().to_vec());
+        crate::ddl::leave_rows(old.id, &mut batch);
+    } else {
+        for (k, _) in &keys {
+            batch.del(k.clone());
+        }
     }
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut written: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
@@ -1234,10 +1252,16 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
             }
         }
     }
-    let mut v = old.id.to_be_bytes().to_vec();
+    let mut v = new.id.to_be_bytes().to_vec();
     v.extend_from_slice(sql.as_bytes());
     batch.put(catalog_table_key(&name), v);
     count_on(&mut batch);
+    if moved {
+        if let Some(n) = batch.changes.get(&catalog_autoinc_key(old.id)).cloned().flatten().or_else(|| rd.get(&catalog_autoinc_key(old.id))) {
+            batch.put(catalog_autoinc_key(new.id), n);
+        }
+        batch.del(catalog_autoinc_key(old.id));
+    }
     crate::rules::begin(&new, rd, &mut batch);
     crate::refnames::put(&mut batch, &followed);
     Ok((batch, altered(if by_copy { written.len() as u64 } else { 0 })))
@@ -2424,8 +2448,13 @@ mod dropped_index_tests {
         clear(&d);
         assert_eq!(d.show_check("t"), "status|OK");
         assert_eq!(d.q("SELECT id FROM t FORCE INDEX (ke) WHERE email = 'b'"), "2");
-        // Nothing left to clear: places again, and the text without marks.
+        // FORCE leaves what every version reads, also with entries not yet cleared.
+        d.ok("ALTER TABLE t DROP KEY kn");
+        assert!(text(&d).starts_with(super::NUMBERED));
         d.ok("ALTER TABLE t FORCE");
+        assert!(text(&d).starts_with("CREATE"), "{}", text(&d));
+        assert_eq!(under(&d, 1), 3);
+        clear(&d);
         assert!(!text(&d).contains("nadb:ix"), "{}", text(&d));
         assert_eq!(d.show_check("t"), "status|OK");
     }
@@ -2478,7 +2507,7 @@ mod dropped_index_tests {
                 };
                 let pieces = r(3) == 0 && sql.starts_with("ALTER");
                 let done = alter(&d, &sql, pieces);
-                dropped += (done.is_ok() && text(&d).contains("nadb:ix")) as u32;
+                dropped += (done.is_ok() && text(&d).starts_with(super::NUMBERED)) as u32;
                 log.push(format!("{sql} [{pieces}] {done:?}"));
                 if let Err(e) = &done {
                     assert!(e.starts_with("Duplicate entry"), "seed {seed}: {log:#?}");
@@ -2521,8 +2550,80 @@ mod dropped_index_tests {
         let k = catalog_table_key("app.t");
         let v = d.data()[&k].clone();
         let t = String::from_utf8(v[4..].to_vec()).unwrap();
-        d.put(k, [v[..4].to_vec(), super::unmarked(&t).as_bytes().to_vec()].concat());
+        assert!(t.starts_with(super::NUMBERED));
+        assert!(!matches!(crate::parse_script(&t).ok().and_then(|mut l| l.pop()).map(|p| p.stmt), Some(crate::ast::Stmt::CreateTable(_))), "nobody reads it with the word");
+        d.put(k, [v[..4].to_vec(), super::unmarked(super::unworded(&t).0).as_bytes().to_vec()].concat());
         assert!(d.show_check("t").contains("index 'kn' lacks the entries of 3 rows"), "why `indexes_numbered` is asked");
+    }
+
+    /// The word is there after every quick drop, goes along with the table and
+    /// is never shown; the last index gone, no mark says anything.
+    #[test]
+    fn the_word_that_keeps_older_versions_out() {
+        let d = table();
+        d.ok("CREATE TABLE p (id INT PRIMARY KEY, r INT, FOREIGN KEY (r) REFERENCES t (c))");
+        let whole = d.cat().tables["app.t"].shape();
+        d.ok("ALTER TABLE t ADD KEY last (c, n)");
+        d.ok("ALTER TABLE t DROP KEY last");
+        assert!(text(&d).starts_with("NADB_NUMBERED CREATE") && !text(&d).contains("nadb:ix"), "{}", text(&d));
+        assert_eq!(d.cat().tables["app.t"].shape(), whole);
+        let (made, _) = (d.ok("ALTER TABLE t ADD KEY again (n, c)"), clear(&d));
+        drop(made);
+        assert_eq!(d.show_check("t"), "status|OK");
+        d.ok("ALTER TABLE t DROP KEY uq");
+        for sql in ["ALTER TABLE t ADD COLUMN z INT NULL", "ALTER TABLE t ALTER n SET DEFAULT 4", "ALTER TABLE t ADD CHECK (id > 0) NOT ENFORCED", "RENAME TABLE t TO v, v TO t", "ALTER TABLE t RENAME COLUMN n TO m", "ALTER TABLE t DROP KEY kn, RENAME TO v", "RENAME TABLE v TO t", "TRUNCATE TABLE p"] {
+            d.ok(sql);
+            if d.data().contains_key(&catalog_table_key("app.t")) {
+                assert!(text(&d).starts_with(super::NUMBERED), "{sql}: {}", text(&d));
+            }
+        }
+        for sql in ["SHOW CREATE TABLE t", "SELECT * FROM information_schema.tables", "SELECT * FROM information_schema.statistics"] {
+            assert!(!d.q(sql).to_lowercase().contains("nadb_numbered"), "{sql}");
+        }
+        d.ok("CREATE TABLE l LIKE t");
+        d.ok("CREATE TABLE s AS SELECT * FROM t");
+        assert!(!d.cat().tables["app.l"].numbered && !d.cat().tables["app.s"].numbered);
+        assert!(crate::parse_script("NADB_NUMBERED CREATE TABLE x (a INT)").map_or(true, |l| !matches!(l[0].stmt, crate::ast::Stmt::CreateTable(_))));
+        // Of a table it refers to: a column there gets another name.
+        d.ok("ALTER TABLE p ADD KEY o (id, r)");
+        d.ok("ALTER TABLE p DROP KEY o");
+        d.ok("ALTER TABLE t RENAME COLUMN c TO cc");
+        assert!(d.cat().tables["app.p"].numbered);
+        d.ok("ALTER TABLE t FORCE, RENAME TO w");
+        assert!(!d.cat().tables["app.w"].numbered);
+        clear(&d);
+        assert_eq!((d.show_check("w"), d.show_check("p")), ("status|OK".into(), "status|OK".into()));
+        assert_eq!(d.q("SELECT COUNT(*) FROM w"), "3");
+    }
+
+    /// The counter goes along when the table gets another id.
+    #[test]
+    fn the_next_id_stays() {
+        let d = Db::new();
+        d.ok("CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, a INT, KEY ka (a), KEY kb (a, id))");
+        d.ok("INSERT INTO t (a) VALUES (1), (2), (3)");
+        d.ok("DELETE FROM t WHERE id = 3");
+        d.ok("ALTER TABLE t DROP KEY ka");
+        d.ok("ALTER TABLE t FORCE");
+        d.ok("INSERT INTO t (a) VALUES (4)");
+        assert_eq!(d.q("SELECT MAX(id) FROM t"), "4");
+        d.ok("ALTER TABLE t DROP KEY kb");
+        d.ok("ALTER TABLE t FORCE, AUTO_INCREMENT = 50");
+        d.ok("INSERT INTO t (a) VALUES (5)");
+        assert_eq!(d.q("SELECT MAX(id) FROM t"), "50");
+    }
+
+    /// A temporary table's index goes as before: no sweep sees its entries.
+    #[test]
+    fn a_temporary_table() {
+        let d = Db::new();
+        let s = crate::exec::Session { temp: Some(7), ..d.s.clone() };
+        d.run_as("CREATE TEMPORARY TABLE t (id INT PRIMARY KEY, a INT, b INT, UNIQUE KEY ua (a), KEY kb (b))", &s).unwrap();
+        d.run_as("INSERT INTO t VALUES (1,1,5),(2,2,5)", &s).unwrap();
+        d.run_as("ALTER TABLE t DROP KEY ua", &s).unwrap();
+        d.run_as("INSERT INTO t VALUES (3,1,5)", &s).unwrap();
+        assert_eq!(d.ask("SELECT COUNT(*) FROM t FORCE INDEX (kb) WHERE b = 5", &s), "3");
+        assert!(crate::ddl::sweep(&d).0.is_empty());
     }
 
     /// ... so beside one, a drop leaves what it can read.
@@ -2537,7 +2638,7 @@ mod dropped_index_tests {
                 r.unwrap();
                 assert!(!text(&d).contains("nadb:ix"), "{}", text(&d));
                 assert_eq!(d.cat().tables["app.t"].indexes.iter().map(|i| i.id).max(), Some(2));
-                assert_eq!(crate::ddl::last_left_index(id(&d), &d), 0, "nothing of this table is left to clear");
+                assert!(!d.cat().tables["app.t"].numbered && text(&d).starts_with("CREATE"));
                 assert_eq!(d.show_check("t"), "status|OK");
             }
         }

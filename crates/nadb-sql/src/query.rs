@@ -7543,7 +7543,7 @@ fn held_tables(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx, outer: &Sour
             columns.push(ColDef { stamp: false, shown: crate::recast::Shown::default(), name, kind: col.shown_kind(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
         }
         let name = format!("{}.{}", DERIVED_DB, t.name);
-        Arc::make_mut(&mut c.tables).insert(name.clone(), Arc::new(TableDef { id: DERIVED_BASE, name, columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None, temporary: false, trusted: false }));
+        Arc::make_mut(&mut c.tables).insert(name.clone(), Arc::new(TableDef { id: DERIVED_BASE, name, columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None, temporary: false, trusted: false, numbered: false }));
         t.db = Some(DERIVED_DB.to_string());
         t.cols = None;
     }
@@ -8234,7 +8234,7 @@ impl Derived<'_> {
         if self.numbered {
             columns.push(ColDef { stamp: false, shown: crate::recast::Shown::default(), name: crate::catalog::NUMBER.into(), kind: Kind::Int { bits: 64, unsigned: false }, nullable: false, default: None, generated: None, on_update_now: false, auto_increment: false });
         }
-        let def = TableDef { id, name: name.clone(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None, temporary: false, trusted: false };
+        let def = TableDef { id, name: name.clone(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None, temporary: false, trusted: false, numbered: false };
         for (ri, r) in rows.enumerate() {
             let mut r = std::borrow::Cow::Borrowed(r.borrow());
             if self.numbered {
