@@ -424,6 +424,7 @@ bits.
 | 55 | New SQL functions in stored expressions |
 | 58 | Hand-over |
 | 59 | Explicit database catalog |
+| 62 | Stored functions and scheduled events |
 
 The sender checks support for each operation separately. In particular
 a return heartbeat proves nothing about hand-over support.

@@ -489,7 +489,7 @@ fn star(q: &Select, of: Option<&str>, cat: &Catalog, s: &Session) -> Result<Vec<
 }
 
 fn empty() -> Select {
-    Select { distinct: false, items: Vec::new(), from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false }
+    Select { distinct: false, items: Vec::new(), from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false, table: None }
 }
 
 pub(crate) fn full_name(t: &TableRef, s: &Session) -> String {
@@ -586,6 +586,7 @@ fn expand_at(sel: &Select, cat: &Catalog, s: &Session, depth: usize) -> Result<S
         }
         // (The one that is named is told, not one below it.)
         let q = expand_at(&v.query(cat, s)?, cat, s, depth + 1).map_err(|e| if e.starts_with("View '") { v.broken() } else { e })?;
+        let q = crate::functions::select(&q, cat, s).map_err(|_| v.broken())?.unwrap_or(q);
         let binding = t.alias.clone().unwrap_or_else(|| t.name.clone());
         Ok(Some(TableRef { db: None, name: binding.clone(), alias: Some(binding), sub: Some(Box::new(q)), cols: Some(v.def.columns.iter().map(|c| c.name.clone()).collect()), shared: None, lateral: false, hints: Vec::new() }))
     })?;
@@ -692,7 +693,7 @@ fn merged(sel: &Select, v: &View) -> Option<Select> {
         order_by: order_by.into_iter().chain(sel.order_by.iter().map(|(e, d)| (put(e, &selected), *d))).collect(),
         limit: sel.limit,
         offset: sel.offset,
-        union: Vec::new(), lock: None, calc: false,
+        union: Vec::new(), lock: None, calc: false, table: None,
         items,
     };
     // (What names nothing is told by the derived table's names.)

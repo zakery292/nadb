@@ -55,7 +55,7 @@ fn leap(y: i64) -> bool {
     y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
 }
 
-fn month_len(y: i64, m: i64) -> i64 {
+pub(crate) fn month_len(y: i64, m: i64) -> i64 {
     match m {
         2 => 28 + i64::from(leap(y)),
         4 | 6 | 9 | 11 => 30,
@@ -544,7 +544,7 @@ fn str_to_date(s: &str, f: &str) -> Result<Option<String>, String> {
 }
 
 /// An interval as (months, microseconds, digits of a second it brings).
-fn interval(v: &Value, unit: &str) -> Result<Option<(i64, i64, usize)>, String> {
+pub(crate) fn interval(v: &Value, unit: &str) -> Result<Option<(i64, i64, usize)>, String> {
     let sec = 1_000_000i64;
     let sizes: &[i64] = match unit {
         "microsecond" => &[1],

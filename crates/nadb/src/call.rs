@@ -218,6 +218,22 @@ impl Conn {
         ok
     }
 
+    /// The body of an event, by itself. In the zone it was made in.
+    pub(super) fn event(&mut self, p: &Arc<Procedure>) -> Result<(), (u16, String)> {
+        self.call.one = One::default();
+        // (Rows that it SELECTs go nowhere, as MySQL's.)
+        self.call.client(MULTI_RESULTS);
+        // (USER() in it.)
+        let definer = p.definer.rsplit_once('@').map_or((p.definer.clone(), "%".into()), |(u, h)| (u.into(), h.into()));
+        self.call.acting = Some((definer, "event_scheduler@localhost".into()));
+        let ok = self.call_it(p.clone(), &[], &[], false, false);
+        self.call.one = One::default();
+        if ok {
+            return Ok(());
+        }
+        Err(self.warned.list.last().map_or((self.refused, "no reason given".into()), |w| (w.code, w.text.clone())))
+    }
+
     fn call_here(&mut self, sql: &str, binary: bool, more: bool) -> bool {
         self.typed_at = None;
         // (A `?` is the client's own, not of a CALL in a body.)
@@ -230,6 +246,10 @@ impl Conn {
             }
         };
         let Some(p) = self.procedure(&c.name) else { return false };
+        self.call_it(p, &c.args, &sent, binary, more)
+    }
+
+    fn call_it(&mut self, p: Arc<Procedure>, args: &[String], sent: &[bool], binary: bool, more: bool) -> bool {
         let name = p.name.to_lowercase();
         if self.call.names.contains(&name) {
             self.err(1456, "HY000", &format!("Recursive limit 0 (as set by the max_sp_recursion_depth variable) was exceeded for routine {}", p.name.split_once('.').map_or("", |n| n.1)));
@@ -240,13 +260,13 @@ impl Conn {
             return false;
         }
         let params = &p.made.params;
-        if params.len() != c.args.len() {
-            self.err(1318, "42000", &format!("Incorrect number of arguments for PROCEDURE {}; expected {}, got {}", p.name, params.len(), c.args.len()));
+        if params.len() != args.len() {
+            self.err(1318, "42000", &format!("Incorrect number of arguments for PROCEDURE {}; expected {}, got {}", p.name, params.len(), args.len()));
             return false;
         }
         // Where each OUT goes: a variable, or with `?` a row of its own.
         let mut to = Vec::new();
-        for (i, ((mode, _), a)) in params.iter().zip(&c.args).enumerate() {
+        for (i, ((mode, _), a)) in params.iter().zip(args).enumerate() {
             let var = a.starts_with('@') && !a.starts_with("@@") && nadb_sql::lexer::tokenize(a).is_ok_and(|t| t.len() == 2);
             let mark = binary && sent.get(i) == Some(&true);
             if *mode != Mode::In && !var && !mark {
@@ -256,7 +276,7 @@ impl Conn {
             to.push(var.then(|| a.to_ascii_lowercase()));
         }
         let mut given = Vec::new();
-        for ((mode, _), a) in params.iter().zip(&c.args) {
+        for ((mode, _), a) in params.iter().zip(args) {
             given.push(match mode {
                 Mode::Out => Value::Null,
                 _ => match self.worth(a) {
@@ -514,6 +534,8 @@ impl Conn {
             return Flow::Fail;
         }
         match s {
+            // (Of a function: no procedure has one.)
+            Step::Return(_) => Flow::Next,
             Step::Block { label, body, cursors, handlers } => {
                 let me = f.blocks.len();
                 f.blocks.push(Block { handlers, cursors: cursors.iter().map(|(n, q)| (n.as_str(), (q.as_str(), None))).collect() });

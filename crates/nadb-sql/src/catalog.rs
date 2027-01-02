@@ -71,6 +71,10 @@ pub fn catalog_altering_prefix() -> Vec<u8> {
 /// The name of the hidden row id of a table without a primary key: no
 /// statement can name it.
 pub const HIDDEN_ROW: &str = "\u{0}row";
+/// The number of a row of a table held for a statement (query.rs).
+pub const NUMBER: &str = "\u{0}number";
+/// The name by which the query itself asks for either of the two.
+pub const WHICH: &str = "\u{0}which";
 
 /// The start of the name of a hidden column a key on an expression reads
 /// (then the expression, see expr_col).
@@ -178,7 +182,7 @@ pub fn prefix_end(p: &[u8]) -> Vec<u8> {
     vec![0xff; p.len() + 1]
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct ColDef {
     pub name: String,
     pub kind: Kind,
@@ -232,6 +236,12 @@ impl IdxDef {
         self.twice |= self.unique;
         self.unique = false;
     }
+    /// The parts that an entry begins with. Of a full-text index it is one, the
+    /// word, however many columns it reads.
+    pub(crate) fn stored(&self) -> &[Part] {
+        if self.fulltext { &self.parts[..self.parts.len().min(1)] } else { &self.parts }
+    }
+
     /// Are the entries of equal values in the order of the primary key? (Asked
     /// of the definition, which every copy of a table carries with it: a
     /// stand-in under row policies has another number than its table.)
@@ -247,7 +257,7 @@ impl std::fmt::Debug for IdxDef {
         d.field("id", &self.id).field("name", &self.name).field("unique", &self.unique)
             .field("parts", &self.parts).field("invisible", &self.invisible).field("comment", &self.comment);
         if self.fulltext {
-            d.field("fulltext", &crate::fulltext::VERSION);
+            d.field("fulltext", &crate::fulltext::version(self));
         }
         d.finish()
     }
@@ -312,7 +322,9 @@ pub fn check_column_exprs(ct: &CreateTable) -> Result<(), String> {
     let mut why = None;
     own.chain(ct.checks.iter().map(|c| &c.expr)).for_each(|e| {
         crate::query::walk(e, &mut |x| {
-            if let Expr::Func(n, _) = x {
+            if let Some(n) = crate::functions::first(x) {
+                why = why.take().or(Some(format!("FUNCTION {} does not exist", n)));
+            } else if let Expr::Func(n, _) = x {
                 why = why.take().or_else(|| crate::funcs::unknown(n));
             }
         })
@@ -434,12 +446,18 @@ impl TableDef {
                     let fulltext = ix.kind == IndexKind::Fulltext;
                     let parts = parts(ix)?;
                     if fulltext {
-                        let ok = matches!(&parts[..], [p] if p.prefix.is_none() && !p.desc
+                        if let Some(p) = parts.iter().enumerate().find(|(i, p)| parts[..*i].iter().any(|x| x.col == p.col)) {
+                            return Err(format!("Duplicate column name '{}'", columns[p.1.col].name));
+                        }
+                        if parts.len() > 16 {
+                            return Err("Too many key parts specified; max 16 parts allowed".into());
+                        }
+                        let ok = !parts.is_empty() && parts.iter().all(|p| p.prefix.is_none() && !p.desc
                             && ct.columns.get(p.col).is_some_and(|c| matches!(c.ty.base, ast::Base::Text | ast::Base::Varchar) && c.generated.is_none()
                                 && c.collate.clone().or_else(|| c.charset.as_deref().map(default_collation)).as_ref()
                                     .unwrap_or(&table_coll).eq_ignore_ascii_case("utf8mb4_0900_ai_ci")));
                         if !ok || ix.using.is_some() || ix.invisible || ct.temporary {
-                            return Err("This FULLTEXT definition is not supported yet. Use one TEXT or VARCHAR column with utf8mb4_0900_ai_ci".into());
+                            return Err("This FULLTEXT definition is not supported yet. Use TEXT or VARCHAR columns with utf8mb4_0900_ai_ci".into());
                         }
                     }
                     let id = indexes.len() as u16 + 1;
@@ -537,6 +555,9 @@ impl TableDef {
         // (LATERAL's key is of a table made for the query, and is looked up.)
         if name == HIDDEN_ROW || name.starts_with(HIDDEN_EXPR) {
             return None;
+        }
+        if name == WHICH {
+            return self.columns.iter().position(|c| c.name == HIDDEN_ROW || c.name == NUMBER);
         }
         self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))
     }
@@ -699,6 +720,11 @@ pub trait Reader {
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         count_by_scan(self, start, end)
     }
+    /// `count` for a figure about the rows, as a score needs: it sees the same
+    /// rows, but a transaction does not note them as read.
+    fn tally(&self, start: &[u8], end: &[u8]) -> usize {
+        self.count(start, end)
+    }
 }
 
 /// Where the rows of one table are read, by one who wants some columns.
@@ -833,6 +859,9 @@ pub struct Catalog {
     pub views: Arc<BTreeMap<String, Arc<crate::views::View>>>,
     pub triggers: Arc<crate::triggers::Triggers>,
     pub procedures: Arc<crate::procs::Procedures>,
+    pub events: Arc<crate::events::Events>,
+    /// The stored functions.
+    pub functions: Arc<crate::procs::Procedures>,
     /// The connection's temporary tables (temporary::catalog): they hide
     /// those of their names; SHOW TABLES and information_schema read
     /// `tables` only, as MySQL.
@@ -893,7 +922,9 @@ impl Catalog {
         }
         cat.views = Arc::new(crate::views::load(rd)?);
         cat.triggers = Arc::new(crate::triggers::load(rd)?);
-        cat.procedures = Arc::new(crate::procs::load(rd)?);
+        let (procedures, functions) = crate::procs::load(rd)?;
+        cat.events = Arc::new(crate::events::load(rd)?);
+        (cat.procedures, cat.functions) = (Arc::new(procedures), Arc::new(functions));
         let dbs = Arc::make_mut(&mut cat.databases);
         let start = database_key("");
         let mut corrupt = None;
@@ -909,7 +940,7 @@ impl Catalog {
         if let Some(e) = corrupt {
             return Err(e);
         }
-        for name in cat.tables.keys().chain(cat.views.keys()).chain(cat.procedures.values().map(|p| &p.name)) {
+        for name in cat.tables.keys().chain(cat.views.keys()).chain(cat.procedures.values().chain(cat.functions.values()).map(|p| &p.name)).chain(cat.events.values().map(|e| &e.name)) {
             if let Some((db, _)) = name.split_once('.') {
                 dbs.entry(db.to_string()).or_default();
             }

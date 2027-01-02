@@ -606,6 +606,8 @@ pub(super) struct Buffer {
     next: Vec<u32>,
     /// Which of the table's checks its rows have passed already.
     done: Vec<bool>,
+    /// Which are surely met by a row that was found by its key.
+    keyed: Vec<bool>,
     _charge: Charge,
 }
 
@@ -976,7 +978,7 @@ impl Buffer {
             return None;
         }
         let plan = plan.filter(|p| !super::too_wide(&sources[j].def, p, rd));
-        let (mut probe, mut mine, mut modes) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut probe, mut mine, mut modes, mut sure) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for c in conds {
             let Expr::Binary(op, a, b) = c else { continue };
             if op != "=" {
@@ -990,6 +992,9 @@ impl Buffer {
                 (false, true) if is_before(&ra) => (b, a),
                 _ => continue,
             };
+            if matches!(&**p, Expr::Func(f, _) if f == super::LATERAL_VALUE) {
+                sure.push(c);
+            }
             modes.push(crate::eval::mode_of(a, b, "=", ctx).ok()?);
             mine.push(((**m).clone(), cell_of(m, sources)));
             probe.push(((**p).clone(), cell_of(p, sources)));
@@ -998,8 +1003,11 @@ impl Buffer {
         let charge = Charge::default();
         let by_key = if mine.len() == 1 { Index::One(HashMap::with_hasher(Seeded::new())) } else { Index::Many(HashMap::with_hasher(Seeded::new())) };
         let done = step.here.iter().map(|h| own.contains(h)).collect();
+        // (A whole number, and it is part of the key: nothing else is found.
+        // In another order of the tables it may be asked where it is not.)
+        let keyed = step.here.iter().map(|h| sure.contains(&h)).collect();
         let rows = Held::new(sources[j].def.columns.len(), sources[j].need.as_deref());
-        let mut b = Buffer { rows, like: vec![KeyKind::default(); mine.len()], probe, modes, by_key, next: Vec::new(), done, _charge: charge };
+        let mut b = Buffer { rows, like: vec![KeyKind::default(); mine.len()], probe, modes, by_key, next: Vec::new(), done, keyed, _charge: charge };
         if explain::on() {
             explain::held(plan);
             return Some(b);
@@ -1381,8 +1389,8 @@ impl<'b> Joins<'b> {
             b.rows.show(i as usize, &mut row[j]);
             let this = i;
             i = if all { i + 1 } else { b.next[i as usize] };
-            for (c, done) in self.steps[j].checks.iter().zip(&b.done) {
-                if !done && !c.passes(self.sources, row, ctx)? {
+            for ((c, done), keyed) in self.steps[j].checks.iter().zip(&b.done).zip(&b.keyed) {
+                if !done && !(*keyed && !all) && !c.passes(self.sources, row, ctx)? {
                     continue 'rows;
                 }
             }
@@ -1616,7 +1624,7 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
             _ => return false,
         }
     };
-    if ctx.more.search.is_some() && super::search::prefer_sort(&s, &f, rd, ctx, *want) {
+    if ctx.more.searches.is_some() && super::search::prefer_sort(&s, &f, rd, ctx, *want) {
         return false;
     }
     let mine = own(0, &f, &s);

@@ -14,25 +14,29 @@ pub struct Missing {
     pub instead: &'static str,
 }
 
-const ROUTINES: &str = "nadb runs procedures, but no stored functions yet, and a procedure stays as it was made: drop it and make it again. Send the statements from the application, in one transaction.";
+const ROUTINES: &str = "nadb runs procedures and stored functions, but one stays as it was made: drop it and make it again. Anything else of these send from the application, in one transaction.";
 const PROCEDURES: &str = "nadb runs procedures, but not all that MySQL's may hold (docs/20-procedures.md). Write the body without it, or do it in the application.";
 const PARTITIONS: &str = "Leave out PARTITION BY: the table is then one, and answers the same. DROP PARTITION becomes a DELETE by the same column, which wants an index.";
-const SEARCH: &str = "Use a FULLTEXT index on one TEXT or VARCHAR column and a Boolean MATCH predicate in WHERE (doc 19).";
+const SEARCH: &str = "Put MATCH (columns) AGAINST (text) in a SELECT on a table with a FULLTEXT index on those columns. Leave out WITH QUERY EXPANSION. For UPDATE and DELETE select the keys first (doc 19).";
 const REPLICAS: &str = "nadb copies every write to its other nodes itself: leave it out. To read all changes elsewhere, ask the application's own events.";
 const FILES: &str = "Leave it out: nadb lays out its own files.";
 const SERVERS: &str = "Leave it out: it is about how a MySQL server is run, and nadb is run in its own way (docs).";
 const ACCOUNTS: &str = "Give each account its rights by GRANT, by hand.";
 
+const EVENTS: &str = "nadb runs events, but not all that MySQL's may hold (docs/22-events.md). Write the body without it, or run it from the application's own scheduler, from one place at a time.";
 const LIST: &[(&str, &str, &str)] = &[
     ("=CREATE TRIGGER", "CREATE TRIGGER", "nadb runs triggers, but not all that MySQL's may hold (docs/14-triggers.md). Write the body without it, or do it in the application, in the same transaction as the write; for a value worked out from the row use a generated column or a DEFAULT, to refuse a row a CHECK."),
     ("=DROP TRIGGER", "DROP TRIGGER", "There is none of this name: leave it out, or write DROP TRIGGER IF EXISTS."),
     ("=CREATE PROCEDURE", "CREATE PROCEDURE", PROCEDURES),
-    ("=CREATE FUNCTION|=ALTER PROCEDURE|=ALTER FUNCTION|=SIGNAL|=RESIGNAL", "a stored routine", ROUTINES),
-    ("=DROP FUNCTION|=DROP EVENT", "a stored function or event", "There are none: leave it out, or write IF EXISTS."),
-    ("=CREATE EVENT|=ALTER EVENT", "an event", "nadb has no event scheduler. Run it from cron or the application's own scheduler, from one place at a time."),
+    ("=CREATE FUNCTION", "CREATE FUNCTION", "nadb runs stored functions that read, but not all that MySQL's may hold (docs/21-functions.md). Write the body without it, or do it in the application."),
+    ("=ALTER PROCEDURE|=ALTER FUNCTION|=SIGNAL|=RESIGNAL", "a stored routine", ROUTINES),
+    ("=DROP EVENT", "DROP EVENT", "There is none of this name: leave it out, or write DROP EVENT IF EXISTS."),
+    ("=CREATE EVENT", "CREATE EVENT", EVENTS),
+    ("=ALTER EVENT", "ALTER EVENT", EVENTS),
     ("=LOAD: LOAD INDEX", "LOAD INDEX INTO CACHE", "Leave it out: it only warms MyISAM's cache."),
     ("=LOAD: LOAD DATA .. LOCAL INFILE", "LOAD DATA LOCAL INFILE in this context", "Send it alone as text on the MySQL port and enable local files on both sides."),
-    ("=LOAD", "Server-side LOAD DATA and LOAD XML", "Use LOAD DATA LOCAL INFILE on the MySQL port or send the rows as INSERT ... VALUES (...), (...)."),
+    ("=LOAD: LOAD DATA .. INFILE", "LOAD DATA INFILE in this context", "Send it alone as text on the MySQL port, to a node that was started with --secure-file-priv."),
+    ("=LOAD", "LOAD XML", "Use LOAD DATA LOCAL INFILE on the MySQL port or send the rows as INSERT ... VALUES (...), (...)."),
     ("=IMPORT", "IMPORT TABLE", "Load the table's dump (CREATE TABLE and INSERT) with nadb restore."),
     ("INTO OUTFILE|INTO DUMPFILE", "SELECT ... INTO OUTFILE", "Read the rows with a client and write the file there."),
     ("LOAD_FILE (", "LOAD_FILE()", "Read the file in the application and send its bytes."),
@@ -48,13 +52,12 @@ const LIST: &[(&str, &str, &str)] = &[
     ("=INSTALL|=UNINSTALL", "plugins and components", "Leave it out: nadb loads no plugins."),
     ("=RESET", "RESET PERSIST", "Leave it out: nadb keeps no settings of SET PERSIST."),
     ("SHOW PROFILE|SHOW EXTENDED|SHOW PARSE_TREE|SHOW CODE", "this SHOW statement", "nadb has its own page of numbers: open its console, or ask GET /api/status."),
-    ("SHOW CREATE FUNCTION|SHOW CREATE EVENT|SHOW FUNCTION CODE", "a stored function or event", "There are none of these on nadb: leave it out."),
+    ("SHOW FUNCTION CODE", "the code of a function", "nadb does not show it: leave it out."),
     ("ANALYZE TABLE .. HISTOGRAM", "a histogram", "Leave it out: it changes no answer."),
     ("=HELP", "HELP", "Read the manual of MySQL 9.7: nadb takes the same SQL."),
     ("=EXPLAIN|=DESCRIBE|=DESC", "this form of EXPLAIN", "Use EXPLAIN SELECT ... with FORMAT=TREE, JSON or TRADITIONAL."),
     ("=CREATE TABLE: PARTITION BY|=ALTER TABLE: PARTITION|=ALTER TABLE: PARTITIONING|PARTITION (|=ALTER TABLE: PARTITIONS", "partitions", PARTITIONS),
     ("FULLTEXT KEY|FULLTEXT INDEX|FULLTEXT (|ADD FULLTEXT|=CREATE TABLE: FULLTEXT|MATCH ( .. AGAINST (|MATCH .. AGAINST (", "full-text search", SEARCH),
-    ("JSON_TABLE (", "JSON_TABLE()", "Take the values out in the application, or keep them as rows of a table of their own."),
     ("=ALTER TABLE: ALTER INDEX|=ALTER TABLE: INVISIBLE|=ALTER TABLE: VISIBLE|=CREATE TABLE: INVISIBLE", "an invisible column", "Leave INVISIBLE out, and name the columns that a SELECT and an INSERT want."),
     ("=ALTER TABLE: ORDER BY", "ALTER TABLE ... ORDER BY", "Leave it out: rows are kept by their primary key, as InnoDB keeps them."),
     ("=ALTER TABLE: SECONDARY_LOAD|=ALTER TABLE: SECONDARY_UNLOAD|=ALTER TABLE: SECONDARY_ENGINE", "a secondary engine", "Leave it out."),
@@ -144,9 +147,9 @@ pub fn unread(sql: &str, error: &str) -> Option<String> {
     // (Of a trigger all but the syntax is told by what is wrong with it, with
     // MySQL's number where it is MySQL's error.)
     let syntax = error.starts_with("at byte ");
-    told(sql).filter(|t| (syntax || !["CREATE TRIGGER is", "CREATE PROCEDURE is"].iter().any(|s| t.starts_with(s))) && !t.starts_with("EXPLAIN is") && !t.starts_with("DESC") && !t.starts_with("SHOW is"))
+    told(sql).filter(|t| (syntax || !["CREATE TRIGGER is", "CREATE PROCEDURE is", "CREATE FUNCTION is", "CREATE EVENT is", "ALTER EVENT is"].iter().any(|s| t.starts_with(s))) && !t.starts_with("EXPLAIN is") && !t.starts_with("DESC") && !t.starts_with("SHOW is"))
         // (A body is long: where it stopped.)
-        .map(|t| if t.starts_with("CREATE PROCEDURE is") { format!("{} ({})", t, error) } else { t })
+        .map(|t| if t.starts_with("CREATE PROCEDURE is") || t.starts_with("CREATE FUNCTION is") || t.contains(" EVENT is") { format!("{} ({})", t, error) } else { t })
 }
 
 /// What the port says of a statement of MySQL's that nadb does not run.
@@ -186,7 +189,6 @@ mod tests {
             ("ALTER TABLE t DROP PARTITION p0", "partitions"),
             ("CREATE TABLE t (p POINT)", "spatial types and functions"),
             ("SELECT ST_AsText(p) FROM t", "spatial types and functions"),
-            ("SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (a INT PATH '$')) j", "JSON_TABLE()"),
             ("SELECT * FROM t WHERE MATCH (a, b) AGAINST ('x')", "full-text search"),
             ("SELECT 1 INTO OUTFILE '/tmp/x'", "SELECT ... INTO OUTFILE"),
             ("CREATE DEFINER=`a`@`%` TRIGGER x BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1", "CREATE TRIGGER"),

@@ -498,7 +498,7 @@ impl Stamps {
         match (ix, t.indexes.iter().find(|x| x.id == ix)) {
             (0, _) => shift_parts(t, t.pk.iter(), k, 6, minutes),
             // (Entries that need not be unique end with the primary key.)
-            (_, Some(x)) => shift_parts(t, x.parts.iter().chain(&t.pk), k, 6, minutes),
+            (_, Some(x)) => shift_parts(t, x.stored().iter().chain(&t.pk), k, 6, minutes),
             _ => {}
         }
     }
@@ -666,6 +666,9 @@ impl Reader for Local<'_> {
             None => self.rd.rd().inside(start, end),
             Some(_) => self.rd.rd().inside(&self.of.bound(start), &self.of.bound(end)),
         }
+    }
+    fn tally(&self, start: &[u8], end: &[u8]) -> usize {
+        self.rd.rd().tally(&self.of.bound(start), &self.of.bound(end))
     }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.rd.rd().count(&self.of.bound(start), &self.of.bound(end))

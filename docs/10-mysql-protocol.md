@@ -38,9 +38,12 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `database.table.column` | In every clause of a SELECT, INSERT, REPLACE, UPDATE, DELETE and CREATE VIEW, and `database.table.*`; the names of a database and a table match exactly (1054 otherwise). Two tables of one name in two databases can stand in one FROM: `t.c` is then the one that has the column, 1052 if both have it, and after USING or NATURAL the last one, as in MySQL. In CHECK, generated columns and defaults what stands before a column is not looked at (as MySQL). Not in `SHOW ... WHERE` (1235) |
 | `USING`, `NATURAL` | `NATURAL [LEFT \| RIGHT] JOIN`; `SELECT *` gives each shared column once, first |
 | `LATERAL` | A derived table that names columns of the tables before it. Run once for each different set of values they have, and held with them as the key: many different values mean many runs. In a `LEFT JOIN` too. `EXPLAIN` of one that names such columns is refused (1235), and one inside brackets that names a table outside them |
-| Full-text search | FULLTEXT indexes, each on one TEXT or VARCHAR column under `utf8mb4_0900_ai_ci`. Use `WHERE MATCH(body) AGAINST(? IN BOOLEAN MODE)` with optional words and at most one trailing prefix star. Direct WHERE conjunct only. Other modes, operators and scores return 1235. Reads see this transaction’s changes. During upgrade wait for all data nodes before creating or rebuilding indexes. An index that 0.1.5 or older made from `ADD FULLTEXT` is an ordinary one and stays so until you run `ALTER TABLE messages DROP INDEX f, ADD FULLTEXT f(body)` ([doc 19](19-fulltext.md)). |
+| `JSON_TABLE` | Since 0.1.9: a JSON document as the rows of a table, in every FROM: [JSON_TABLE](#json_table) |
+| Full-text search | FULLTEXT indexes, each on one or several TEXT or VARCHAR columns (0.1.6 and 0.1.7: one) under `utf8mb4_0900_ai_ci`. `MATCH(body) AGAINST(?)` anywhere in a SELECT, in natural language mode with its score, or `IN BOOLEAN MODE` with its operators (0.1.6 and 0.1.7: Boolean mode in WHERE, words and a last `*` only). `WITH QUERY EXPANSION`, and MATCH in writes and views, return 1235. Reads see this transaction’s changes. During upgrade wait for all data nodes before creating or rebuilding indexes. An index that 0.1.5 or older made from `ADD FULLTEXT` is an ordinary one and stays so until you run `ALTER TABLE messages DROP INDEX f, ADD FULLTEXT f(body)` ([doc 19](19-fulltext.md)). |
 | Triggers | `BEFORE` and `AFTER` `INSERT`, `UPDATE` and `DELETE`, for each row ([doc 14](14-triggers.md)) |
-| Stored procedures | `CREATE PROCEDURE`, `CALL` with `IN`, `OUT` and `INOUT`, several result sets ([doc 20](20-procedures.md)). Stored functions and events are refused (1235) |
+| Stored procedures | `CREATE PROCEDURE`, `CALL` with `IN`, `OUT` and `INOUT`, several result sets ([doc 20](20-procedures.md)). |
+| Stored functions | New in 0.1.9: `CREATE FUNCTION ... RETURNS`, called wherever a value may stand ([doc 21](21-functions.md)). One that writes to a table is refused (1235) |
+| Scheduled events | New in 0.1.9: `CREATE EVENT`, one-time and repeated; each moment runs at most once, on the node that leads ([doc 22](22-events.md)) |
 | Index hints | `USE`, `FORCE`, `IGNORE INDEX \| KEY [FOR JOIN \| ORDER BY \| GROUP BY]` are checked (1176, 1221) and, since 0.1.4, constrain key choice for reads, joins, UPDATE and DELETE (0.1.3 only checks them); `PRIMARY` can be named. `EXPLAIN` shows the chosen key. Known differences: `FORCE INDEX FOR ORDER BY` without LIMIT, or with WHERE on another column; `FOR GROUP BY` with `COUNT(*)`; `USE INDEX ()` beside `USE INDEX (k)` (MySQL lets the empty list win); `FOR JOIN` / `FOR GROUP BY` with MIN per group. |
 | `TABLE`, `VALUES` | `TABLE t`, `VALUES ROW(...), ...` wherever a query may stand, with `ORDER BY` and `LIMIT`. As in MySQL, a `VALUES` statement by itself ignores its `ORDER BY` |
 | `INSERT ... SET` | Also `REPLACE`, `ON DUPLICATE KEY UPDATE`, and values that name columns set before |
@@ -352,7 +355,7 @@ a login is for, and when a connection ends with it: docs/06, 2.1.
 `REVOKE ALL PRIVILEGES, GRANT OPTION FROM acct`, `SHOW GRANTS [FOR acct [USING
 role, ...]]`. Privileges checked: SELECT, INSERT, UPDATE, DELETE, CREATE, DROP,
 ALTER, INDEX, REFERENCES, TRIGGER (since 0.1.4, doc 14), EXECUTE, CREATE ROUTINE and ALTER ROUTINE (on `*.*` or `db.*`, since
-0.1.6, doc 20; `SHOW PRIVILEGES` does not list these three yet), CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
+0.1.6, doc 20; `SHOW PRIVILEGES` does not list these three yet), FILE (only on `*.*`, since 0.1.9), CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
 `ALL [PRIVILEGES]` is all but GRANT OPTION. SELECT, INSERT, UPDATE and REFERENCES can be given on
 columns. Rows of `nadb_system.grants` (db and tbl `*` = every) and
 `column_grants`.
@@ -865,6 +868,57 @@ Without either option a duplicate fails the statement and leaves no table.
 A new table without a character set of its own takes the default of its
 [database](#databases).
 
+## JSON_TABLE
+
+Since 0.1.9. `JSON_TABLE(document, path COLUMNS (...)) [AS] name` makes a row
+of each value that the path finds:
+
+```sql
+SELECT o.id, l.line, l.sku, l.quantity
+FROM orders o
+JOIN JSON_TABLE(o.items, '$[*]' COLUMNS (
+  line FOR ORDINALITY,
+  sku VARCHAR(20) PATH '$.sku',
+  quantity INT PATH '$.quantity' DEFAULT '1' ON EMPTY,
+  gift INT EXISTS PATH '$.gift',
+  NESTED PATH '$.tags[*]' COLUMNS (tag VARCHAR(20) PATH '$')
+)) AS l;
+```
+
+- The document may name columns of the tables before it, in a `LEFT JOIN ... ON TRUE`
+  too, and those of an outer query. It stands in subqueries, `WITH`, views,
+  procedures, triggers, `INSERT ... SELECT` and joins of `UPDATE` and `DELETE`.
+- All of MySQL's column forms: `FOR ORDINALITY`, `PATH`, `EXISTS PATH`, `NESTED PATH`,
+  and `NULL`, `ERROR` or `DEFAULT '...'` for `ON EMPTY` and `ON ERROR`. Types,
+  cutting, NULLs, error numbers and warnings are those of MySQL 9.7.4, except for
+  the list below. A value that does not fit gives NULL unless `ERROR ON ERROR` asks.
+- Each different document is read once, and its rows are held once, however many
+  rows have it. (Before that the documents of all joined rows are held for a moment, equal ones
+  too: 900 times one of 600 KB is refused for its size.) The rows are held until the statement ends and count toward
+  the result pool, as those of a derived table. A document is read in its text,
+  without building a tree of it. All documents of the rows that `WHERE` leaves are read
+  before the first row is answered, also with a `LIMIT`: over a very large table
+  narrow it down by other columns, or the statement is refused for its size
+  where MySQL would go on.
+- While a data node runs 0.1.8 or older, `JSON_TABLE` in a view, a trigger or a
+  procedure is refused (1235): that node could not read its catalog. Before you
+  **go back to 0.1.8 or older**, drop what has one: such a node does not start with it. Take back the
+  [FILE right](#load-data-infile) first too (`REVOKE FILE ON *.* FROM ...`).
+
+Refused with 1235: inside brackets, one that names a table outside them;
+`EXISTS PATH` with a JSON, date, time, `ENUM`, `SET` or binary type; `ZEROFILL`.
+Different from MySQL:
+
+- 18446744073709551615 in a `DECIMAL` column stays that number or is out of range; MySQL reads -1.
+- A document from a derived table that does nothing but name columns works;
+  MySQL gives error 1210.
+- The `DEFAULT` of an `ENUM` column, and with `ERROR ON ERROR` its value, must be one of the
+  members (3669). MySQL refuses most others too, and takes a few, such as `0` or
+  `"2020-01-01"`, as an empty text.
+- With `ERROR ON ERROR` nadb gives the error; MySQL gives `SHOW WARNINGS` a second line with the value.
+- A view made on a connection with another collation compares its texts as
+  the connection that reads it, unless the column has a `COLLATE`.
+
 ## LOAD DATA LOCAL INFILE
 
 A MySQL client can send a file from its own machine. Enable local files in the
@@ -893,7 +947,7 @@ LOAD DATA LOCAL INFILE 'customers.csv' INTO TABLE customers
 Send the statement by itself as text. The server checks the table and rights,
 then asks once for the literal filename in that statement. It never opens that
 path. Prepared statements, procedures, triggers and a group of statements
-cannot request a file. The form without `LOCAL` is refused.
+cannot request a file. The form without `LOCAL` is [below](#load-data-infile).
 
 The defaults are tabs between fields, a newline between records and a backslash
 for escapes. `\N` means NULL. You can change the separators, add a line prefix
@@ -971,6 +1025,44 @@ followed by a failed COMMIT. The shared memory budget still applies.
 [interrupted and large transfers](../scripts/load-data-test.py),
 [loss of a majority and concurrent uploads](../scripts/load-data-cluster-test.py) and
 [grants and policies](../scripts/load-data-policy-test.js).
+
+## LOAD DATA INFILE
+
+Since 0.1.9 a node can read a file of its own machine, without `LOCAL`. **It is
+off unless the operator names one folder when the node starts:** `nadb serve
+--secure-file-priv /srv/import`, or `secure-file-priv = /srv/import` in the
+settings file. `SELECT @@secure_file_priv` shows it (NULL: off). It cannot be
+changed while the node runs (1238).
+
+```sql
+GRANT FILE ON *.* TO 'importer'@'%';
+LOAD DATA INFILE '/srv/import/customers.csv' INTO TABLE customers
+  FIELDS TERMINATED BY ',' IGNORE 1 LINES;
+```
+
+- **The file is read on the node your connection is on,** in the folder that
+  node was given. Behind a proxy that can be any of them: put the file on
+  each, or connect to the node that has it. The folder can differ from node to node.
+- **Only files in that folder.** The whole path is needed. `..` or a symbolic link that leads
+  out of it gives 1290, whatever is there. nadb looks at the file it has
+  opened, so a link put there at that moment does not help either. A folder
+  or a pipe gives 1085, a file that is not there 13. A hard link is the file
+  itself: let only those you trust write in the folder.
+- The folder must be there when the node starts, apart from the data folder and without the cluster key or the TLS key in it, and readable for
+  the user the node runs as. The service of `nadb install` sees nothing in
+  `/home`, `/root`, `/tmp` and `/var/tmp`.
+- **The account needs the FILE right,** which is given only `ON *.*`, and INSERT
+  on the table (DELETE too for `REPLACE`); else 1045. Accounts with all rights
+  `ON *.*` have it, also those from before 0.1.9. While a data node runs 0.1.8 or older FILE can be given
+  only as part of `ALL` (1235 otherwise).
+- Separators, columns, `SET` and sizes are those of [LOAD DATA LOCAL
+  INFILE](#load-data-local-infile). Without `IGNORE` or `REPLACE` the first row
+  that does not fit ends the statement, and nothing of the file stays: 1062 for a
+  duplicate key, and with a strict `sql_mode` 1261, 1262, 1263, 1265, 1366 or 1406 for the
+  values. `IGNORE` does as `LOCAL`.
+
+`LOAD XML` is not there. `SELECT ... INTO OUTFILE` writes no files.
+[The test](../scripts/load-data-file-test.js) runs a cluster of its own.
 
 ## IGNORE
 
@@ -1388,7 +1480,7 @@ Sequelize's own tests, 1,812 of them, are on [their page](sequelize-v6-integrati
 
 The other 21: 3 the list marks `never` (spatial types, which come only when somebody asks for them; XA; being a replication source), 14 are not asked (most of them accounts), and 4 this MySQL refuses itself.
 
-Of the 5 refused "programs in the server" two are real: stored functions, and `SIGNAL` outside a procedure. The other three (loops, cursors, handlers) are a
+Of the 5 refused "programs in the server" two were real: stored functions (they run since 0.1.9), and `SIGNAL` outside a procedure. The other three (loops, cursors, handlers) are a
 fault of the list: it makes the same procedure twice. They run; [compat/procedures.js](../compat/procedures.js) compares them.
 
 The 12 that differ:
@@ -1652,8 +1744,7 @@ Other than MySQL:
   the number 1; texts from JSON are case-sensitive.
   Different from MySQL: JSON next to a DATE or DATETIME column compares as
   text (MySQL: never equal); `JSON_TYPE` says DOUBLE for a DECIMAL; binary data is
-  refused; `JSON_TABLE` and
-  indexes on array members (`MULTI-VALUED`) are missing.
+  refused; indexes on array members (`MULTI-VALUED`) are missing.
 - `IF()` over a DATE and a text gives the text, but MySQL remembers which it
   was: `HOUR(IF(x, d, 'text'))` and `UNIX_TIMESTAMP(IF(...))` can differ where
   the text is no date.

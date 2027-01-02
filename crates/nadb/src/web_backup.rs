@@ -114,7 +114,8 @@ fn finish(members: &[Member], id: &str) {
 }
 
 fn permitted(a: &Access) -> bool {
-    PRIVS.iter().filter(|p| **p != "GRANT OPTION").all(|p| a.allows(p, "*", None))
+    // (FILE says nothing about what is in a backup.)
+    PRIVS.iter().filter(|p| !["GRANT OPTION", nadb_sql::acl::FILE].contains(p)).all(|p| a.allows(p, "*", None))
 }
 
 // File identity is cached only for files that passed the same full read
@@ -399,6 +400,8 @@ mod tests {
         a.grants.push(("one".into(), "*".into(), privileges));
         assert!(!permitted(&a));
         a.grants[0].0 = "*".into();
+        assert!(permitted(&a));
+        a.grants[0].2.retain(|p| p != nadb_sql::acl::FILE);
         assert!(permitted(&a));
         a.grants[0].2.retain(|p| p != "SELECT");
         assert!(!permitted(&a));

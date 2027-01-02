@@ -11,8 +11,12 @@ pub mod infile;
 pub(crate) mod rows;
 #[path = "procedure.rs"]
 pub mod procedure;
+#[path = "event.rs"]
+pub mod event;
 #[path = "trigger.rs"]
 pub mod trigger;
+#[path = "jsoncolumns.rs"]
+mod jsoncolumns;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
@@ -625,6 +629,9 @@ impl<'a> Parser<'a> {
             self.bump();
         } else if self.is_kw("LATERAL") {
             return self.err("expected a query in brackets after LATERAL");
+        }
+        if self.is_kw("JSON_TABLE") && matches!(self.peek_at(1), Tok::Sym("(")) {
+            return self.nested(Self::json_table);
         }
         if matches!(self.peek(), Tok::Sym("(")) && self.query_in_brackets() {
             self.bump();
@@ -1425,10 +1432,25 @@ impl<'a> Parser<'a> {
             self.bump();
             return Ok(Show::CreateProcedure(self.table_name()?));
         }
-        if self.is_kw("PROCEDURE") && self.is_kw_at(1, "STATUS") {
+        if self.is_kw("CREATE") && self.is_kw_at(1, "FUNCTION") {
             self.bump();
             self.bump();
-            return Ok(Show::Procedures { like: like(self)? });
+            return Ok(Show::CreateFunction(self.table_name()?));
+        }
+        if self.is_kw("CREATE") && self.is_kw_at(1, "EVENT") {
+            self.bump();
+            self.bump();
+            return Ok(Show::CreateEvent(self.table_name()?));
+        }
+        if self.eat_kw("EVENTS") {
+            let db = if self.eat_kw("FROM") || self.eat_kw("IN") { Some(self.ident()?) } else { None };
+            return Ok(Show::Events { db, like: like(self)? });
+        }
+        if (self.is_kw("PROCEDURE") || self.is_kw("FUNCTION")) && self.is_kw_at(1, "STATUS") {
+            let function = self.eat_kw("FUNCTION") || !self.eat_kw("PROCEDURE");
+            self.bump();
+            let like = like(self)?;
+            return Ok(if function { Show::Functions { like } } else { Show::Procedures { like } });
         }
         if self.is_kw("PROCEDURE") && self.is_kw_at(1, "CODE") {
             self.bump();
@@ -1514,13 +1536,28 @@ impl<'a> Parser<'a> {
             }
             let _ = self.eat_kw("RESTRICT") || self.eat_kw("CASCADE");
             Stmt::DropTable { names, if_exists, temporary }
-        } else if self.trigger_next() == Some(trigger::Head::Procedure) {
+        } else if matches!(self.trigger_next(), Some(trigger::Head::Procedure | trigger::Head::Function)) {
             let c = self.create_procedure()?;
             (self.rows, self.three, self.told_db) = (0, false, false);
             if !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
                 return self.err("expected the end of the statement");
             }
             Stmt::CreateProcedure(Box::new(c))
+        } else if self.trigger_next() == Some(trigger::Head::Event) {
+            let e = self.event()?;
+            (self.rows, self.three, self.told_db) = (0, false, false);
+            if !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
+                return self.err("expected the end of the statement");
+            }
+            Stmt::Event(Box::new(e))
+        } else if self.is_kw("DROP") && self.is_kw_at(1, "EVENT") {
+            self.bump();
+            self.bump();
+            let if_exists = self.eat_kw("IF");
+            if if_exists {
+                self.expect_kw("EXISTS")?;
+            }
+            Stmt::DropEvent { name: self.table_name()?, if_exists }
         } else if self.trigger_next().is_some() {
             let t = self.create_trigger()?;
             (self.rows, self.three, self.told_db) = (0, false, false);
@@ -1538,14 +1575,14 @@ impl<'a> Parser<'a> {
                 self.expect_kw("EXISTS")?;
             }
             Stmt::DropTrigger { name: self.table_name()?, if_exists }
-        } else if self.is_kw("DROP") && self.is_kw_at(1, "PROCEDURE") {
+        } else if self.is_kw("DROP") && (self.is_kw_at(1, "PROCEDURE") || self.is_kw_at(1, "FUNCTION")) {
             self.bump();
-            self.bump();
+            let function = self.eat_kw("FUNCTION") || !self.eat_kw("PROCEDURE");
             let if_exists = self.eat_kw("IF");
             if if_exists {
                 self.expect_kw("EXISTS")?;
             }
-            Stmt::DropProcedure { name: self.table_name()?, if_exists }
+            Stmt::DropProcedure { name: self.table_name()?, if_exists, function }
         } else if self.is_kw("DROP") && self.is_kw_at(1, "VIEW") {
             self.bump();
             self.bump();
@@ -1708,17 +1745,48 @@ impl<'a> Parser<'a> {
         if !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
             return self.err("expected ';' after the statement");
         }
-        // A score must never escape as a Boolean, even inside another
-        // expression. EXPLAIN has already parsed its inner statement.
+        // Only a SELECT makes a search ready (query/search.rs). EXPLAIN has
+        // already parsed its inner statement.
         if self.fulltext != 0 {
-            if self.fulltext != 1 || !matches!(&stmt, Stmt::Select(s) if s.union.is_empty()
-                && s.lock.is_none() && s.filter.as_ref().is_some_and(crate::fulltext::predicate)) {
+            if !matches!(&stmt, Stmt::Select(s) if s.lock.is_none()) {
                 return self.err(crate::fulltext::UNSUPPORTED);
             }
             self.fulltext = 0;
         }
         self.settle(&mut stmt)?;
         Ok(Some(Parsed { stmt, start, end }))
+    }
+
+    /// MATCH (column, ...) AGAINST (text mode), after its first bracket.
+    fn against(&mut self, bracket: bool) -> R<Expr> {
+        let mut cols = Vec::new();
+        loop {
+            let col = self.nested(Self::primary)?;
+            if !matches!(col, Expr::Col(..)) { return self.err(crate::fulltext::UNSUPPORTED); }
+            cols.push(col);
+            if !self.eat_sym(",") { break; }
+        }
+        if bracket { self.expect_sym(")")?; }
+        if !self.eat_kw("AGAINST") { return self.err("expected AGAINST"); }
+        self.expect_sym("(")?;
+        // Take only a primary expression. IN belongs to the mode. The port
+        // reads PREPARE with a number in every slot.
+        let text = self.nested(Self::primary)?;
+        if !matches!(text, Expr::Lit(Lit::Str(_) | Lit::Num(_) | Lit::Null)) { return self.err(crate::fulltext::UNSUPPORTED); }
+        let mut mode = crate::fulltext::Mode::Natural;
+        if self.eat_kw("IN") {
+            if self.eat_kw("BOOLEAN") { mode = crate::fulltext::Mode::Boolean; } else { self.expect_kw("NATURAL")?; self.expect_kw("LANGUAGE")?; }
+            self.expect_kw("MODE")?;
+        }
+        if mode == crate::fulltext::Mode::Natural && self.eat_kw("WITH") {
+            self.expect_kw("QUERY")?;
+            self.expect_kw("EXPANSION")?;
+            return self.err(format!("{}: WITH QUERY EXPANSION", crate::fulltext::UNSUPPORTED));
+        }
+        self.expect_sym(")")?;
+        self.fulltext += 1;
+        cols.insert(0, text);
+        Ok(Expr::Func(crate::fulltext::call(mode, None), cols))
     }
 
     /// A statement was read to its end: no row is left over, and its names of
@@ -3407,27 +3475,18 @@ impl<'a> Parser<'a> {
                     }
                     _ => {}
                 }
+                // (MySQL takes the columns without brackets too.)
+                if w.eq_ignore_ascii_case("MATCH") && matches!(self.peek_at(1), Tok::Word(_) | Tok::Quoted(_)) {
+                    self.bump();
+                    return self.against(false);
+                }
                 if matches!(self.peek_at(1), Tok::Sym("(")) {
                     self.bump();
                     self.bump();
                     let name = w.to_ascii_lowercase();
                     let mut args = Vec::new();
                     if name == "match" {
-                        // Take only a primary expression. IN belongs to the mode.
-                        let col = self.nested(Self::primary)?;
-                        if !matches!(col, Expr::Col(..)) || !self.eat_sym(")") || !self.eat_kw("AGAINST") {
-                            return self.err(crate::fulltext::UNSUPPORTED);
-                        }
-                        self.expect_sym("(")?;
-                        let query = self.nested(Self::primary)?;
-                        // The port reads PREPARE with a number in every slot.
-                        // Execution accepts only text and NULL (search::bind).
-                        if !matches!(query, Expr::Lit(_))
-                            || !self.eat_kw("IN") || !self.eat_kw("BOOLEAN") || !self.eat_kw("MODE") || !self.eat_sym(")") {
-                            return self.err(crate::fulltext::UNSUPPORTED);
-                        }
-                        self.fulltext += 1;
-                        return Ok(Expr::Func(crate::fulltext::MATCH.into(), vec![col, query]));
+                        return self.against(true);
                     }
                     // TRIM([BOTH | LEADING | TRAILING] [remove] FROM s) -> trim(side, remove, s).
                     if name == "trim" {
@@ -3550,6 +3609,12 @@ impl<'a> Parser<'a> {
                             args.pop();
                             args.extend(iv);
                         }
+                    }
+                    if crate::funcs::unknown(&name).is_some_and(|e| e.starts_with("FUNCTION ")) {
+                        if matches!(args.first(), Some(Expr::Keyword(k, _)) if k == "DISTINCT") || matches!(args.first(), Some(Expr::Star)) {
+                            return self.err("DISTINCT and * go to the functions of groups");
+                        }
+                        return Ok(self.stored_call(None, &w, args));
                     }
                     self.native(&name, &mut args)?;
                     // (After LAST_INSERT_ID(n) it gives that n.)
@@ -3714,8 +3779,35 @@ impl<'a> Parser<'a> {
         }
         self.err("not a type of CAST")
     }
+    /// The call of a stored function (functions.rs).
+    fn stored_call(&self, db: Option<&str>, name: &str, args: Vec<Expr>) -> Expr {
+        match db.or(self.db.as_deref()).filter(|d| !d.is_empty()) {
+            Some(d) => crate::functions::call(&format!("{}.{}", d, name), args),
+            None => crate::functions::call(name, args),
+        }
+    }
+
+    /// What stands in the brackets after its name.
+    fn call_arguments(&mut self) -> R<Vec<Expr>> {
+        self.expect_sym("(")?;
+        let mut args = Vec::new();
+        while !matches!(self.peek(), Tok::Sym(")")) {
+            if !args.is_empty() {
+                self.expect_sym(",")?;
+            }
+            args.push(self.expr()?);
+        }
+        self.expect_sym(")")?;
+        Ok(args)
+    }
+
     fn column_ref(&mut self) -> R<Expr> {
+        let quoted = matches!(self.peek(), Tok::Quoted(_));
         let a = self.ident()?;
+        if quoted && matches!(self.peek(), Tok::Sym("(")) && crate::funcs::unknown(&a.to_ascii_lowercase()).is_some_and(|e| e.starts_with("FUNCTION ")) {
+            let args = self.call_arguments()?;
+            return Ok(self.stored_call(None, &a, args));
+        }
         if self.eat_sym(".") {
             if self.eat_sym("*") {
                 return Ok(Expr::Col(Some(a), "*".into()));
@@ -3728,6 +3820,10 @@ impl<'a> Parser<'a> {
                 }
                 self.three = true;
                 return Ok(Expr::Col(Some(fullname::full(&a, &b)), c));
+            }
+            if matches!(self.peek(), Tok::Sym("(")) {
+                let args = self.call_arguments()?;
+                return Ok(self.stored_call(Some(&a), &b, args));
             }
             return Ok(Expr::Col(Some(a), b));
         }

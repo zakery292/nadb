@@ -33,6 +33,9 @@ open. See R3 and R9 below.
 
 | Id | State | What is in it |
 |---|---|---|
+| M5.5 | In 0.1.9, more to do | [Full-text search](19-fulltext.md) in natural language mode with its score, the operators of the Boolean mode, and one index over several columns. Open: query expansion, other collations. |
+| M5.4 | In 0.1.9, more to do | [Stored functions](21-functions.md) that read, in any statement, and from a dump. Open: functions that write, and a faster loop in a body. |
+| M5.4 | In 0.1.9 | [Scheduled events](22-events.md): each moment runs at most once, whichever node leads. |
 | P14 | In work | In a transaction, a [locking read, UPDATE or DELETE by key, or a small INSERT](02-write-path.md#a-statement-tried-by-its-connection) is worked out by its connection's thread. |
 
 ### New in 0.1.8
@@ -137,7 +140,12 @@ how individual features were checked.
 | M5.3 | Done in 0.1.0 | Temporary tables, hidden row IDs, expression indexes and `CREATE TABLE … LIKE`. |
 | M5.3 | Open | Multi-valued keys and table partitioning. |
 | M5.4 | Open | Stored functions and scheduled events. |
+| M5.5 | In 0.1.9 | [`JSON_TABLE`](10-mysql-protocol.md#json_table). |
+| M5.5 | In 0.1.9 | [`LOAD DATA INFILE`](10-mysql-protocol.md#load-data-infile) of the server's own files, from one folder. |
+| M5.5 | Open | `LOAD XML` and spatial types. |
+| M5.4 | Open | Stored functions that write. |
 | M5.5 | Open | Server-side file loading, `JSON_TABLE` and spatial types. |
+>>>>>>> functions
 | M5.6 | Done in 0.1.0 | Named time zones and decimals up to 65 digits. |
 | M5.7 | Done in 0.1.0 | Reuse subquery results where possible, query cancellation and warnings. |
 | M5.7 | Done in 0.1.5 | Preserve constant conditions when reusing a keyed correlated subquery. |

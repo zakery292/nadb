@@ -19,11 +19,17 @@ pub(super) struct Input {
     line_done: bool,
     /// No further line begins.
     over: bool,
+    /// The server's own file, in place of what the client sends.
+    file: Option<std::io::BufReader<std::fs::File>>,
 }
 
 impl Input {
     pub(super) fn new(stop: nadb_store::cpu::Stop) -> Self {
         Self { stop, ..Self::default() }
+    }
+
+    pub(super) fn of_file(stop: nadb_store::cpu::Stop, file: std::fs::File) -> Self {
+        Self { stop, file: Some(std::io::BufReader::with_capacity(64 * 1024, file)), ..Self::default() }
     }
 
     // Before waiting for another packet, count any page and variables
@@ -43,6 +49,14 @@ impl Input {
 
     fn fill(&mut self, io: &mut Io, need: usize) -> Result<()> {
         while self.bytes.len() < need && !self.end {
+            if let Some(f) = &mut self.file {
+                let data = f.fill_buf().map_err(|e| Error::Sql(1024, "HY000", format!("Error reading the file of LOAD DATA ({})", e)))?;
+                let n = data.len();
+                self.bytes.extend(data);
+                f.consume(n);
+                self.end = n == 0;
+                continue;
+            }
             if self.left == 0 {
                 let mut h = [0; 4];
                 io.r.read_exact(&mut h)?;
@@ -70,7 +84,7 @@ impl Input {
     }
 
     pub(super) fn drain(&mut self, io: &mut Io) -> Result<()> {
-        while !self.end {
+        while !self.end && self.file.is_none() {
             self.bytes.clear();
             self.fill(io, 1)?;
         }
