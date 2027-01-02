@@ -2603,7 +2603,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     // (Before it goes into a transaction too: a GRANT is one.)
                     Ok(true) if r.opts.keeps_new.is_some() && !r.batch.is_empty() && !node.lacking(nadb_core::FEATURE_JSON_TABLE).is_empty() => {
                         let l: Vec<String> = node.lacking(nadb_core::FEATURE_JSON_TABLE).iter().map(|n| n.to_string()).collect();
-                        let text = format!("{} cannot be kept now: every data node must be up and run 0.1.9 or newer, and node {} has not shown that", r.opts.keeps_new.unwrap_or_default(), l.join(", "));
+                        let text = format!("{} cannot be kept now: every data node must be up and run 0.1.8 or newer, and node {} has not shown that", r.opts.keeps_new.unwrap_or_default(), l.join(", "));
                         answer(&r.reply, denied(&Denied { code: 1235, text }), &mut deferred, &mut proving);
                     }
                     Ok(true) if r.tx.is_some() && tx_over_budget(&txs, r.tx.unwrap(), *weighs.get_or_insert_with(|| batch_bytes(&r.batch)), r.log.bytes + tx_log.borrow().bytes) => {
@@ -5675,7 +5675,7 @@ pub(crate) struct SqlOpts {
     voters: Option<(Instant, bool)>,
     needs_functions: bool,
     stores_functions: bool,
-    /// What it is to keep that a node before 0.1.9 cannot read.
+    /// What it is to keep that a node before 0.1.8 cannot read.
     keeps_new: Option<&'static str>,
     // Only the HTTP handler can set this. Never read it from a SQL frame.
     console: Option<Arc<crate::console_sql::Job>>,

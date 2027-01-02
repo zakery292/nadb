@@ -46,7 +46,7 @@ pub const PRIVS: &[&str] = &["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "
 pub const ROUTINE: [&str; 3] = ["EXECUTE", "CREATE ROUTINE", "ALTER ROUTINE"];
 const NO_ROUTINE: [&str; 3] = ["NO EXECUTE", "NO CREATE ROUTINE", "NO ALTER ROUTINE"];
 /// To read a file of the node's machine (LOAD DATA INFILE): only ON *.*. It
-/// came with 0.1.9, in the way of ROUTINE.
+/// came with 0.1.8, in the way of ROUTINE.
 pub const FILE: &str = "FILE";
 const NO_FILE: &str = "NO FILE";
 /// To make, drop and see triggers. It came with 0.1.4: `with_trigger`.
@@ -242,7 +242,7 @@ pub fn kept(d: &str, t: &str, privs: &[String]) -> String {
 }
 
 /// Does `st` write FILE for an account that has not all the others too? A
-/// node before 0.1.9 takes a right it does not know for one on every table,
+/// node before 0.1.8 takes a right it does not know for one on every table,
 /// and shows their names.
 pub fn gives_file(st: &crate::ast::Stmt) -> bool {
     use crate::ast::{Expr, Lit, Stmt};

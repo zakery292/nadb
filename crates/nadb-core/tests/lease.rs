@@ -213,8 +213,8 @@ fn a_feature_counts_only_when_every_data_node_shows_it() {
     says(&mut n, 1, true, mark(ET) & !words);
     assert_eq!(n.lacking(words), [1]);
     says(&mut n, 1, true, mark(ET));
-    // (0.1.7 has full-text indexes and procedures, and nothing of 0.1.9.)
-    let new = nadb_core::FEATURE_0_1_9;
+    // (0.1.7 has full-text indexes and procedures, and nothing of 0.1.8.)
+    let new = nadb_core::FEATURE_0_1_8;
     assert!(n.lacking(new).is_empty());
     says(&mut n, 1, true, mark(ET) & !new);
     assert!(n.lacking(words).is_empty());

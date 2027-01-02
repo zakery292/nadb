@@ -18,7 +18,7 @@ cost and waiting time. Check short and long statements together and alone.
 | Priority | State | Work |
 |---|---|---|
 | 1 | In work | Find which reads miss the [block cache](07-storage-engine.md) under a heavy mixed load, and keep what is used in it. Since 0.1.8 it holds about twice as much. |
-| 1 | In work | Reduce the work every statement pays for, including dispatch and preparing its answer. The main loop [no longer does some of it](02-write-path.md#what-the-main-loop-leaves-out-of-a-small-statement). In 0.1.9 a [locking read, UPDATE or DELETE by key, or a small INSERT](02-write-path.md#a-statement-tried-by-its-connection) in a transaction runs on its connection's thread. |
+| 1 | In work | Reduce the work every statement pays for, including dispatch and preparing its answer. The main loop [no longer does some of it](02-write-path.md#what-the-main-loop-leaves-out-of-a-small-statement). Since 0.1.8 a [locking read, UPDATE or DELETE by key, or a small INSERT](02-write-path.md#a-statement-tried-by-its-connection) in a transaction runs on its connection's thread. |
 | 2 | Open | Size the [memtable](07-storage-engine.md) according to the node's memory budget. |
 | 3 | Open | Choose how many reads run at once from the CPUs available. Leave time for the main loop and for writes. |
 | 4 | Open | Choose a join plan for `ORDER BY … LIMIT` by the bytes it will read as well as the number of rows. |
@@ -29,22 +29,20 @@ These priorities do not set a release date. Changing membership while a
 cluster runs and serving ordinary SQL reads locally on followers remain
 open. See R3 and R9 below.
 
-### New in 0.1.9, not released
-
-| Id | State | What is in it |
-|---|---|---|
-| M5.5 | In 0.1.9, more to do | [Full-text search](19-fulltext.md) in natural language mode with its score, the operators of the Boolean mode, and one index over several columns. Open: query expansion, other collations. |
-| M5.4 | In 0.1.9, more to do | [Stored functions](21-functions.md) that read, in any statement, and from a dump. Open: functions that write, and a faster loop in a body. |
-| M5.4 | In 0.1.9 | [Scheduled events](22-events.md): each moment runs at most once, whichever node leads. |
-| P14 | In work | In a transaction, a [locking read, UPDATE or DELETE by key, or a small INSERT](02-write-path.md#a-statement-tried-by-its-connection) is worked out by its connection's thread. |
-| P14 | In work | A SELECT of [up to 8,192 rows](10-mysql-protocol.md#who-runs-a-select) runs on its connection's thread, once one like it did not fit 1,024. |
-| P14 | In work | A short range of an index [searches its first block](07-storage-engine.md#where-a-range-begins) and no longer walks it. A COUNT over ten such ranges took 17 to 22 % less CPU on one node with one connection. |
-| M6.1 | In work | What `nadb check` calls "runs, but not as in MySQL", such as `LOCK TABLES`, can be [refused or warned of](12-check.md#refuse-it-when-it-is-sent) on the MySQL port. Without the setting nothing changes. |
-
 ### New in 0.1.8
 
 | Id | State | What is in it |
 |---|---|---|
+| M5.5 | In 0.1.8, more to do | [Full-text search](19-fulltext.md) in natural language mode with its score, the operators of the Boolean mode, and one index over several columns. Open: query expansion, other collations. |
+| M5.4 | In 0.1.8, more to do | [Stored functions](21-functions.md) that read, in any statement, and from a dump. Open: functions that write, and a faster loop in a body. |
+| M5.4 | In 0.1.8 | [Scheduled events](22-events.md): each moment runs at most once, whichever node leads. |
+| P14 | In 0.1.8 | In a transaction, a [locking read, UPDATE or DELETE by key, or a small INSERT](02-write-path.md#a-statement-tried-by-its-connection) is worked out by its connection's thread. |
+| P14 | In 0.1.8 | A SELECT of [up to 8,192 rows](10-mysql-protocol.md#who-runs-a-select) runs on its connection's thread, once one like it did not fit 1,024. |
+| P14 | In 0.1.8 | A short range of an index [searches its first block](07-storage-engine.md#where-a-range-begins) and no longer walks it. A COUNT over ten such ranges took 17 to 22 % less CPU on one node with one connection. |
+| M6.1 | In 0.1.8 | What `nadb check` calls "runs, but not as in MySQL", such as `LOCK TABLES`, can be [refused or warned of](12-check.md#refuse-it-when-it-is-sent) on the MySQL port. Without the setting nothing changes. |
+| P14 | In 0.1.8 | [Dropping an index](10-mysql-protocol.md) writes no row of the table. |
+| P14 | In 0.1.8 | A short read costs less CPU: what was made again for every statement or column of an answer is made once. |
+| P14 | In 0.1.8 | A small batch of the log [goes to the disk without a flush](02-write-path.md). |
 | P14 | In 0.1.8 | An UPDATE of whole numbers skips the steps that leave it as it is. |
 | P12 | In 0.1.8 | The [block cache](07-storage-engine.md) keeps most blocks packed: about twice as much fits into its room. |
 | R4 | In 0.1.8 | A node that starts opens its table files eight at a time. |
@@ -142,8 +140,8 @@ how individual features were checked.
 | M5.2 | Done in 0.1.4 | Apply index hints when choosing keys. |
 | M5.3 | Done in 0.1.0 | Temporary tables, hidden row IDs, expression indexes and `CREATE TABLE … LIKE`. |
 | M5.3 | Open | Multi-valued keys and table partitioning. |
-| M5.5 | In 0.1.9 | [`JSON_TABLE`](10-mysql-protocol.md#json_table). |
-| M5.5 | In 0.1.9 | [`LOAD DATA INFILE`](10-mysql-protocol.md#load-data-infile) of the server's own files, from one folder. |
+| M5.5 | In 0.1.8 | [`JSON_TABLE`](10-mysql-protocol.md#json_table). |
+| M5.5 | In 0.1.8 | [`LOAD DATA INFILE`](10-mysql-protocol.md#load-data-infile) of the server's own files, from one folder. |
 | M5.5 | Open | `LOAD XML` and spatial types. |
 | M5.4 | Open | Stored functions that write. |
 | M5.6 | Done in 0.1.0 | Named time zones and decimals up to 65 digits. |

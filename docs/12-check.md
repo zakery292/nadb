@@ -59,7 +59,7 @@ says so, so that what comes after it is tried as well.
 
 ## Refuse it when it is sent
 
-New after 0.1.8. What the report calls "Runs, but not as in MySQL" a node can also refuse, or warn of, when a program sends it. Without
+New in 0.1.8. What the report calls "Runs, but not as in MySQL" a node can also refuse, or warn of, when a program sends it. Without
 the setting nothing changes: all of it is accepted. In the settings file ([doc 13](13-setup.md#5-the-settings-file)) of **every** node that programs connect to:
 
     differences = locks=refuse, engines=warn
