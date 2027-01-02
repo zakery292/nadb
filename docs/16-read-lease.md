@@ -334,6 +334,12 @@ write in it that a client has been told of, and two reads one after the other
 never go back in time. A view lies there for one second at most, so an idle node
 keeps no old files.
 
+Small statements of a transaction begin with the last view that lay there,
+also after the loop has emptied the shelf, for one second at most. No client
+is answered from it alone: the loop first compares all that was read with the
+state as it is then ([write path](02-write-path.md#a-statement-tried-by-its-connection)),
+and the answer needs the proof below.
+
 The same proof is needed for shared data read on the Peacekeeper, including reads sent on by a
 follower's MySQL port or client port, a follower's console, the direct point
 read, SHOW and information_schema, reads in a transaction, locking reads. A

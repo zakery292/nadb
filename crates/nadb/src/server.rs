@@ -11,6 +11,7 @@
 
 mod catchup;
 mod decisions;
+pub(crate) mod ahead;
 mod catalog;
 mod large;
 mod heartbeat;
@@ -40,6 +41,7 @@ use nadb_sql::access::Denied;
 use nadb_sql::ast::Stmt;
 use nadb_sql::catalog::{Catalog, Reader};
 use nadb_sql::eval::Ctx;
+use ahead::Ahead;
 use crate::overlay::{Overlay, OverlayReader, ReadRanges, Recent, Watched};
 use nadb_sql::session::Isolation;
 use crate::rowlocks::Locks;
@@ -81,7 +83,7 @@ pub(crate) enum Ev {
     /// catalog generation `.0` (doc 08 §4b); the loop uses them only if the
     /// catalog has not changed since.
     /// `tx`: the transaction it belongs to (`SQL <n> <db> tx:<id>`), if any.
-    Sql { db: String, text: String, stmt: Result<Option<Stmt>, String>, prep: Option<(u64, exec::Prepared)>, reply: crate::answer::Reply, tx: SqlOpts },
+    Sql { db: String, text: String, stmt: Result<Option<Stmt>, String>, prep: Option<Ahead>, reply: crate::answer::Reply, tx: SqlOpts },
     /// A peer wants our state (`SNAPSHOT` on the client port); frames go to `tx`.
     SnapshotReq { tx: SyncSender<Vec<u8>>, progress: Option<Arc<AtomicU64>> },
     /// Our fetch of a Peacekeeper's state (asked for `index`) finished.
@@ -1896,7 +1898,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let at = if sql_running.is_some() {
                     None
                 } else {
-                    let mut may = |q: &(String, String, Stmt, Option<(u64, exec::Prepared)>, crate::answer::Reply, SqlOpts)| before.insert(q.5.conn) && !is_read(&q.2)
+                    let mut may = |q: &(String, String, Stmt, Option<Ahead>, crate::answer::Reply, SqlOpts)| before.insert(q.5.conn) && !is_read(&q.2)
                         && !(computing && catchup::computes(&q.2))
                         && !(catchup.pacing() && catchup.hold(now(), q.5.came, match q.2 {
                             Stmt::Commit => q.5.tx.and_then(|id| txs.get(&id)).map_or(0, |t| t.bytes),
@@ -2001,7 +2003,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
                     // Prepared rows count only if the catalog is the one they were built against.
                     let current = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).0;
-                    let prep = prep.filter(|(g, _)| *g == current && tx.is_none()).map(|(_, p)| exec::Committing::new(p));
+                    let (prep, made) = match prep {
+                        Some(Ahead::Rows(g, p)) if g == current && tx.is_none() => (Some(exec::Committing::new(p)), None),
+                        Some(Ahead::Made(m)) => (None, Some(m)),
+                        _ => (None, None),
+                    };
                     match (&stmt, tx) {
                         (Stmt::Begin, Some(id)) => {
                             let began_with = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
@@ -2150,7 +2156,18 @@ pub fn serve(opts: ServeOpts) -> ! {
                             // (Asked again of what it writes, below: an ALTER
                             // may begin while a thread works at this.)
                             ctx.more.no_copies = !copying;
-                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), log: TxLog::default(), ctx, reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
+                            // Its connection has run it: is all that it read
+                            // still so? Else it runs here, as if it had not.
+                            let back = made.and_then(|m| {
+                                let back = tx.and_then(|id| txs.get(&id)).filter(|_| !copying).and_then(|t| {
+                                    m.stands(ahead::Present { own: &t.batch, term: node.term(), gen: current, session: &opts.session(&db), rd: &rd, at: overlay.last().unwrap_or(base.at) })
+                                });
+                                if back.is_none() {
+                                    ahead::in_vain(&opts);
+                                }
+                                back
+                            });
+                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), log: TxLog::default(), ctx, reply, tx, opts, away: None, back, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
                         }
                     }
                 }
@@ -2213,7 +2230,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     },
                 }
             }
-            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none() && r.skip.is_none()) {
+            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none() && r.back.is_none() && r.skip.is_none()) {
                 if let Stmt::Select(sel) = &r.stmt {
                     match nadb_sql::query::skips(sel, catalog.as_ref().unwrap(), &r.opts.session(&r.db)) {
                         Ok(None) => {}
@@ -2231,7 +2248,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             // so what it read still holds, and heartbeats and reads go on.
             // (INSERT ... SELECT reads like one: off this loop too.)
             let mut point = std::cell::OnceCell::new();
-            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none()) {
+            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none() && r.back.is_none()) {
                 let mine = r.own_catalog(&mut temps, &shared_catalog, &rd);
                 let cat = mine.as_deref().or(catalog.as_ref()).unwrap();
                 let session = r.opts.session(&r.db);
@@ -2331,6 +2348,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // Nor may it wait for the disk here: with all others the
                 // heartbeats would wait too, and the messages of the peers.
                 let here = r.back.is_none() && !r.opts.on_disk && matches!(r.stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_));
+                let ahead = r.back.is_some() && r.away.is_none();
                 let (mut encoded, mut wants, mut weighs) = (None, None::<Wants>, None);
                 let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_the_loop(here, r.batch.changes.len(), r.opts.tally.clone(), || nadb_store::cpu::within(most, usize::MAX, || {
                 let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &*t.batch).unwrap_or(&empty_batch);
@@ -2515,6 +2533,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         sql_queue.push_front((r.db, r.text, r.stmt, None, r.reply, SqlOpts { tries: r.opts.tries + 1, ..r.opts }));
                     }
                     Ok(true) | Err(_) if r.skip.is_none() && !want.is_empty() && !blockers(&txs, &want, r.tx).is_empty() => {
+                        if ahead {
+                            ahead::in_vain(&r.opts);
+                        }
                         let waits: Vec<(u64, &Locks)> = waiting.iter().filter_map(|w| Some((w.opts.tx?, &w.want))).collect();
                         if nowait {
                             answer(&r.reply, "{\"ok\":false,\"error\":\"statement\",\"detail\":\"Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.\"}".into(), &mut deferred, &mut proving);
@@ -2600,6 +2621,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 answer(&r.reply, STALE.into(), &mut deferred, &mut proving);
                             } else {
                                 let result = tx_answer(r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), matches!(r.stmt, Stmt::Insert(_)), t.encoded);
+                                if let Some(desk) = &r.opts.desk {
+                                    desk.put(r.tx.unwrap(), t);
+                                }
                                 answer(&r.reply, result, &mut deferred, &mut proving);
                             }
                         }
@@ -3982,6 +4006,7 @@ pub(crate) struct Asker {
     link: Option<std::net::TcpStream>,
     /// Watched for that while it holds some: false ends the watch.
     watched: Option<Arc<std::sync::atomic::AtomicBool>>,
+    trying: ahead::Trying,
 }
 
 pub(crate) enum Asked {
@@ -4046,7 +4071,7 @@ impl Asker {
     }
 
     pub(crate) fn new(home: Home) -> Asker {
-        Asker { home, conn: connection_id(), since: 0, had_tx: false, stops: Default::default(), known: None, route: Default::default(), link: None, watched: None }
+        Asker { home, conn: connection_id(), since: 0, had_tx: false, stops: Default::default(), known: None, route: Default::default(), link: None, watched: None, trying: Default::default() }
     }
 
     /// Its named locks are gone, also if this node leads again.
@@ -4070,11 +4095,16 @@ impl Asker {
     }
 
     /// Run it on this thread, if it is a short read and nothing of it needs
-    /// the loop (own.rs). Else it comes back.
+    /// the loop (own.rs). Else it comes back; a small statement of a
+    /// transaction with what came of it here (ahead.rs).
     pub(crate) fn own(&self, ev: Ev) -> Option<Ev> {
         let Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, mut tx } = ev else { return Some(ev) };
         let done = self.own_read(&db, &text, &stmt, &reply, &mut tx);
-        (!done).then(|| Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, tx })
+        if done {
+            return None;
+        }
+        let prep = self.trying.run(&self.home, &db, &text, &stmt, &mut tx).map(Ahead::Made).or(prep);
+        Some(Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, tx })
     }
 
     fn own_read(&self, db: &str, text: &str, stmt: &Stmt, reply: &crate::answer::Reply, opts: &mut SqlOpts) -> bool {
@@ -4288,13 +4318,13 @@ impl Asker {
             }
             // (A loop with nothing to do asks as fast for itself, and then
             // one thread less has the plan to read into its CPU's cache.)
-            if let (Ok(Some(st)), false) = (&stmt, self.home.keep.asleep.load(Ordering::Relaxed)) {
+            if let (Ok(Some(st)), false) = (&stmt, self.home.keep.asleep.load(Ordering::Relaxed) && !ahead::checking()) {
                 tx.few = FewKeys::ask(st, &self.home.shared, &tx, &db);
             }
             let prep = match &stmt {
                 // (Not into a temporary table: the shared catalog has none.
                 // Nor at a time that SET timestamp says.)
-                Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 && tx.temp().is_none() && tx.who.as_ref().is_none_or(|w| w.stamp == 0) => prepare_on_threads(ins, &self.home.shared, &tx.session(&db)),
+                Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 && tx.temp().is_none() && tx.who.as_ref().is_none_or(|w| w.stamp == 0) => prepare_on_threads(ins, &self.home.shared, &tx.session(&db)).map(|(g, p)| Ahead::Rows(g, p)),
                 _ => None,
             };
             // (To copy a large table takes as long as it takes.)
@@ -5640,6 +5670,8 @@ pub(crate) struct SqlOpts {
     tries: u8,
     /// Its connection tried it already (own.rs).
     tried: bool,
+    /// Where its transaction's writes are left for its connection (ahead.rs).
+    desk: Option<Arc<ahead::Desk>>,
     /// A SELECT of the client's: how long it may run (max_execution_time).
     due: Option<Duration>,
 }
@@ -6449,6 +6481,8 @@ pub(crate) struct TxLog {
     scans: HashMap<(Vec<u8>, Vec<u8>, usize), (u64, Vec<u8>, usize, bool)>,
     /// Two reads of one key or page saw different contents: COMMIT fails.
     stale: bool,
+    /// A counter was asked for, which nothing here says.
+    counters: bool,
     /// Bytes the log holds (charged to the open-transaction budget).
     bytes: usize,
     /// Bytes of the rows read: what looking at them again would cost.
@@ -6858,6 +6892,9 @@ impl Reader for TxReader<'_> {
         // transactions (review of dee7926: A got 1, B 2, then A 2 again).
         // A reset in this transaction's own writes stands.
         if is_counter(k) {
+            if let (true, Some(l)) = (self.batch.changes.contains_key(k), self.log) {
+                l.borrow_mut().counters = true;
+            }
             if let Some(mine) = self.batch.changes.get(k) {
                 let Some(mine) = mine else { return None };
                 let base = self.base.get(k).map(|x| counter_value(&x)).unwrap_or(0);
@@ -6870,6 +6907,9 @@ impl Reader for TxReader<'_> {
         }
         let v = self.base.get(k);
         if is_counter(k) {
+            if let Some(l) = self.log {
+                l.borrow_mut().counters = true;
+            }
             return match self.reserved.get(k) {
                 Some(r) => Some(counter_value(v.as_deref().unwrap_or(&[])).max(*r).to_le_bytes().to_vec()),
                 None => v,

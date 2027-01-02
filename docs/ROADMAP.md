@@ -18,7 +18,7 @@ cost and waiting time. Check short and long statements together and alone.
 | Priority | State | Work |
 |---|---|---|
 | 1 | Open | Find which reads miss the [block cache](07-storage-engine.md) under a heavy mixed load, and keep what is used in it. |
-| 1 | In work | Reduce the work every statement pays for, including dispatch and preparing its answer. The main loop [no longer does some of it](02-write-path.md#what-the-main-loop-leaves-out-of-a-small-statement). |
+| 1 | In work | Reduce the work every statement pays for, including dispatch and preparing its answer. The main loop [no longer does some of it](02-write-path.md#what-the-main-loop-leaves-out-of-a-small-statement). In 0.1.8 a [locking read by key](02-write-path.md#a-statement-tried-by-its-connection) in a transaction runs on its connection's thread. |
 | 2 | Open | Size the [memtable](07-storage-engine.md) according to the node's memory budget. |
 | 3 | Open | Choose how many reads run at once from the CPUs available. Leave time for the main loop and for writes. |
 | 4 | Open | Choose a join plan for `ORDER BY … LIMIT` by the bytes it will read as well as the number of rows. |

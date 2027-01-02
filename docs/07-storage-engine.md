@@ -43,7 +43,7 @@ data/store/
 - **Memtable**: an in-memory ordered map of (key, version) → value or
   tombstone. Applied log entries go here. A snapshot holds a reference to
   the sorted page directory. Writers use copy-on-write on the directory
-  and changed pages (up to 128 record references each). The records are
+  and changed pages (up to 32 record references each). The records are
   immutable. Reads still filter by snapshot version, including when
   versions of one key span several pages. A long read keeps the memtables
   it started with in memory after they are flushed. The `mem_bytes`

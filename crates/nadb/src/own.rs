@@ -29,6 +29,9 @@ use std::time::{Duration, Instant};
 /// How long a view lies on the shelf at most.
 const KEPT: Duration = Duration::from_secs(1);
 
+/// So old may be one whose reads the loop looks at again.
+const NEAR: Duration = Duration::from_millis(4);
+
 pub struct Ready {
     pub since: Instant,
     pub view: nadb_store::View,
@@ -45,6 +48,10 @@ pub struct Ready {
 
 pub struct Shelf {
     ready: Mutex<Option<Arc<Ready>>>,
+    /// The last one that lay here, for who has what it read checked by the
+    /// loop (server/ahead.rs): it need not be the newest.
+    last: Mutex<Option<Arc<Ready>>>,
+    pub clashes: crate::quick::Clashes,
     /// A read came for it since the last one was put here.
     asked: AtomicBool,
     /// The line of reads, for a place among those that run.
@@ -55,7 +62,7 @@ pub struct Shelf {
 
 impl Shelf {
     pub fn new(line: Arc<Line>, querying: Arc<AtomicUsize>) -> Shelf {
-        Shelf { ready: Mutex::new(None), asked: AtomicBool::new(false), line, querying }
+        Shelf { ready: Mutex::new(None), last: Mutex::new(None), clashes: Default::default(), asked: AtomicBool::new(false), line, querying }
     }
 
     pub fn take(&self) -> Option<Arc<Ready>> {
@@ -70,6 +77,19 @@ impl Shelf {
         self.take()
     }
 
+    /// ... or what was here last. Never to answer from it as it is.
+    ///
+    /// A new one is asked for only when this one is not so new any more: what
+    /// is written while a view is held is written beside it, and with a view
+    /// for each write that was a sixth of the loop's work.
+    pub fn near(&self) -> Option<Arc<Ready>> {
+        let last = self.last.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        match &last {
+            Some(r) if r.since.elapsed() < NEAR => last,
+            _ => self.ask().or(last),
+        }
+    }
+
     /// Nothing is here and reads come: the loop puts the state it has just
     /// made. One that nobody asked for is the last until a read comes again.
     pub fn wants(&self) -> bool {
@@ -79,8 +99,10 @@ impl Shelf {
     /// (Only the loop puts and clears.)
     pub fn put(&self, r: Ready) {
         self.asked.store(false, Ordering::Relaxed);
-        let old = self.ready.lock().unwrap_or_else(|p| p.into_inner()).replace(Arc::new(r));
-        drop(old);
+        let r = Arc::new(r);
+        let old = self.ready.lock().unwrap_or_else(|p| p.into_inner()).replace(r.clone());
+        let last = self.last.lock().unwrap_or_else(|p| p.into_inner()).replace(r);
+        drop((old, last));
     }
 
     /// A node where nothing is written does not keep the files and memory of
@@ -89,6 +111,8 @@ impl Shelf {
         if self.take().is_some_and(|r| r.since.elapsed() >= KEPT) {
             self.clear();
         }
+        let last = self.last.lock().unwrap_or_else(|p| p.into_inner()).take_if(|r| r.since.elapsed() >= KEPT);
+        drop(last);
     }
 
     /// The state goes on: nobody takes the old one from now on.
