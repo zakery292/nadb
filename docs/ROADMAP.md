@@ -29,6 +29,13 @@ These priorities do not set a release date. Changing membership while a
 cluster runs and serving ordinary SQL reads locally on followers remain
 open. See R3 and R9 below.
 
+### New in 0.1.8, not released
+
+| Id | State | What is in it |
+|---|---|---|
+| P12 | In work | The [block cache](07-storage-engine.md) keeps most blocks packed: about twice as much fits into its room. |
+| R4 | In work | A node that starts opens its table files eight at a time. |
+
 ### New in 0.1.7
 
 | Id | State | What is in it |

@@ -32,6 +32,9 @@ mod table;
 pub mod threads;
 pub mod waits;
 
+#[cfg(test)]
+mod open_tests;
+
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fs;
