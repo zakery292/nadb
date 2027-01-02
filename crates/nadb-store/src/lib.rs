@@ -33,7 +33,7 @@ pub mod threads;
 pub mod waits;
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -137,6 +137,37 @@ struct Manifest {
     levels: Vec<Vec<Arc<Table>>>,
 }
 
+/// The tables `ids`, in this order; the error is that of the first that cannot
+/// be opened. Of each the index and the filter are read: one file after the
+/// other a node with hundreds of them waited seconds for a disk that has to
+/// seek. Asked for together, the disk takes them in the order that suits it.
+fn open_tables(dir: &Still, ids: &[u64]) -> io::Result<Vec<Arc<Table>>> {
+    const TOGETHER: usize = 8;
+    let (next, open) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+    let work = || {
+        while let Some(&id) = ids.get(next.fetch_add(1, AtOrd::Relaxed)) {
+            let t = open_table(dir, id);
+            let failed = t.is_err();
+            open.lock().unwrap_or_else(|p| p.into_inner()).push((id, t));
+            if failed {
+                break;
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..TOGETHER.min(ids.len()) {
+            // (No thread to be had: fewer do it, in the end this one alone.)
+            if threads::helper(s, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    let mut open: HashMap<u64, io::Result<Table>> = open.into_inner().unwrap_or_else(|p| p.into_inner()).into_iter().collect();
+    // (One that is not there: another failed before its turn, or its thread died.)
+    ids.iter().map(|id| open.remove(id).unwrap_or_else(|| open_table(dir, *id)).map(Arc::new)).collect()
+}
+
 /// None: there is no MANIFEST. Reads only.
 fn read_manifest(dir: &Still, order: u32) -> io::Result<Option<Manifest>> {
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "MANIFEST is corrupt");
@@ -165,10 +196,7 @@ fn read_manifest(dir: &Still, order: u32) -> io::Result<Option<Manifest>> {
         let n = *w.get(p).ok_or_else(bad)? as usize;
         let ids = w.get(p + 1..p + 1 + n).ok_or_else(bad)?;
         p += 1 + n;
-        let mut tables = Vec::with_capacity(n);
-        for &id in ids {
-            tables.push(Arc::new(open_table(dir, id)?));
-        }
+        let tables = open_tables(dir, ids)?;
         if lv == 0 {
             m.l0 = tables;
         } else {

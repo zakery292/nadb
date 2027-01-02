@@ -1817,7 +1817,7 @@ mod tests {
         let (one, mut key) = ([t.clone()], Vec::new());
         let mut keys = Keys::new(&one, &[]);
         for r in &all {
-            assert_eq!(keys.next(&mut key), Some((1, true)));
+            assert_eq!(keys.next(&mut key), Some((1, Some(true))));
             assert_eq!((&key, keys.val()), (&r.key, r.val.as_deref().unwrap()));
         }
         assert_eq!(packed(), t.blocks());
