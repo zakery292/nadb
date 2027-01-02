@@ -636,19 +636,9 @@ impl Value {
     pub fn to_text(&self) -> Option<String> {
         Some(match self {
             Value::Null => return None,
-            Value::Int(v) => v.to_string(),
-            Value::UInt(v) => v.to_string(),
-            Value::Dec(v, s) => {
-                if *s == 0 {
-                    v.to_string()
-                } else {
-                    let neg = *v < 0;
-                    let a = v.unsigned_abs().to_string();
-                    let a = format!("{:0>w$}", a, w = *s as usize + 1);
-                    let (i, f) = a.split_at(a.len() - *s as usize);
-                    format!("{}{}.{}", if neg { "-" } else { "" }, i, f)
-                }
-            }
+            Value::Int(v) => number(i128::from(*v), 0),
+            Value::UInt(v) => number(i128::from(*v), 0),
+            Value::Dec(v, s) => number(*v, *s),
             Value::Big(n) => n.text(),
             Value::Float(v) => {
                 if v.fract() == 0.0 && v.abs() < 1e15 {
@@ -1077,10 +1067,23 @@ pub fn type_name(kind: &Kind) -> String {
 
 /// Row bytes: version, column count, then (column number, tag, payload) per non-null column.
 pub fn row_encode(vals: &[Value]) -> Vec<u8> {
-    let mut o = vec![WHOLE];
-    let present: Vec<(usize, &Value)> = vals.iter().enumerate().filter(|(_, v)| !v.is_null()).collect();
-    o.extend_from_slice(&(present.len() as u16).to_le_bytes());
-    for (i, v) in present {
+    // (Its room at once: it grew five times for a row of ten numbers.)
+    let (mut n, mut room) = (0u16, 3);
+    for v in vals {
+        n = n.wrapping_add(u16::from(!v.is_null()));
+        room += match v {
+            Value::Null => 0,
+            Value::Int(_) | Value::UInt(_) | Value::Float(_) => 11,
+            Value::Dec(..) => 20,
+            Value::Big(_) => 64,
+            Value::Text(t) | Value::Json(t) => 7 + t.len(),
+            Value::Bytes(b) => 7 + b.len(),
+        };
+    }
+    let mut o = Vec::with_capacity(room);
+    o.push(WHOLE);
+    o.extend_from_slice(&n.to_le_bytes());
+    for (i, v) in vals.iter().enumerate().filter(|(_, v)| !v.is_null()) {
         o.extend_from_slice(&(i as u16).to_le_bytes());
         match v {
             Value::Int(x) => {
@@ -1118,6 +1121,48 @@ pub fn row_encode(vals: &[Value]) -> Vec<u8> {
         }
     }
     o
+}
+
+/// `n` with a point before its last `s` digits, as text.
+fn number(n: i128, s: u8) -> String {
+    let mut out = Vec::new();
+    push_number(&mut out, n, s);
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// ... at the end of `out`. (Most of what an answer is made of: by `format!`
+/// a DECIMAL took four strings.)
+pub fn push_number(out: &mut Vec<u8>, n: i128, s: u8) {
+    let (s, neg) = (usize::from(s), n < 0);
+    // (39 digits, or as many as are behind the point and one; point, sign.)
+    let mut buf = [b'0'; 260];
+    let (mut at, mut left) = (buf.len(), n.unsigned_abs());
+    let mut put = |d: u8| {
+        if s > 0 && 260 - at == s {
+            at -= 1;
+            buf[at] = b'.';
+        }
+        at -= 1;
+        buf[at] = b'0' + d;
+    };
+    let mut digits = 0;
+    while left > u128::from(u64::MAX) {
+        put((left % 10) as u8);
+        left /= 10;
+        digits += 1;
+    }
+    // (Much faster than in 128 bits.)
+    let mut left = left as u64;
+    while left > 0 || digits <= s {
+        put((left % 10) as u8);
+        left /= 10;
+        digits += 1;
+    }
+    if neg {
+        at -= 1;
+        buf[at] = b'-';
+    }
+    out.extend_from_slice(&buf[at..]);
 }
 
 /// A stored value where it lies in its row.
@@ -1487,6 +1532,28 @@ mod float_tests {
     }
 
     /// Keys of decimals past an i128 stand round the ones there always were.
+    #[test]
+    fn a_number_is_written_as_format_writes_it() {
+        let plain = |v: i128, s: u8| {
+            if s == 0 {
+                return v.to_string();
+            }
+            let a = format!("{:0>w$}", v.unsigned_abs().to_string(), w = s as usize + 1);
+            let (i, f) = a.split_at(a.len() - s as usize);
+            format!("{}{}.{}", if v < 0 { "-" } else { "" }, i, f)
+        };
+        let mut x = 7u128;
+        let some = (0..20_000).map(|i| {
+            x = x.wrapping_mul(0x2360_ED05_1FC6_5DA4_4385_DF64_9FCC_F645).wrapping_add(11);
+            (x >> (i % 128)) as i128
+        });
+        for v in [0, 1, -1, 9, 10, -10, 99, 100, i128::MAX, i128::MIN, u64::MAX as i128, u64::MAX as i128 + 1, i64::MIN as i128].into_iter().chain(some) {
+            for s in [0, 1, 2, 6, 30, 38, 39, 255] {
+                assert_eq!(number(v, s), plain(v, s), "{v} {s}");
+            }
+        }
+    }
+
     #[test]
     fn keys_of_large_decimals() {
         let k = Kind::Dec { precision: 65, scale: 2, unsigned: false };

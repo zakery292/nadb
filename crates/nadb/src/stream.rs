@@ -173,6 +173,11 @@ pub static STARTED: AtomicU64 = AtomicU64::new(0);
 const MORE: &str = "more than one page";
 pub const TAG: &str = "NADB-ROWS-1";
 pub const BATCH: usize = 64 << 10;
+/// What the columns of an answer may take, as `begin` counts them, to go with
+/// its first page. (It counts them as JSON at its worst: half a batch was the
+/// end at some forty columns, and a try that had read its row began anew on
+/// another thread.)
+const FIELDS: usize = 8 * BATCH;
 pub const POLL: Duration = Duration::from_millis(100);
 
 /// The row payload has one length per cell, or u32::MAX for NULL.
@@ -181,17 +186,20 @@ pub const POLL: Duration = Duration::from_millis(100);
 pub struct Frame {
     pub kind: u8,
     pub bytes: Vec<u8>,
+    /// The columns of an answer (b'F') as they are, and `bytes` empty: for the
+    /// connection of this process, which wrote them as JSON and read that.
+    pub columns: Option<Box<ResultSet>>,
     _memory: Reservation,
 }
 
 impl Frame {
     pub fn new(kind: u8, n: usize) -> Result<Self, String> {
         let memory = Reservation::take(n)?;
-        Ok(Self { kind, bytes: Vec::with_capacity(n), _memory: memory })
+        Ok(Self { kind, bytes: Vec::with_capacity(n), columns: None, _memory: memory })
     }
     fn text(kind: u8, s: String) -> Result<Self, String> {
         let memory = Reservation::take(s.capacity())?;
-        Ok(Self { kind, bytes: s.into_bytes(), _memory: memory })
+        Ok(Self { kind, bytes: s.into_bytes(), columns: None, _memory: memory })
     }
 }
 
@@ -310,17 +318,24 @@ impl Output {
         let metadata = Reservation::take(estimate)?;
         self.kinds = rs.columns.iter().map(|c| c.kind.clone()).collect();
         // Enum and set definitions can contain large lists of names.
-        let bounded = local && estimate <= BATCH / 2 && (self.page || names == 0);
+        let bounded = local && estimate <= FIELDS && (self.page || names == 0);
         if bounded {
             self.header = Some((rs.clone(), metadata, estimate));
             Ok(())
         } else if self.page {
             Err(MORE.into())
         } else {
-            let header = Frame::text(b'F', crate::server::result_json(rs, self.at, 0, &Default::default()))?;
+            let header = self.columns(ResultSet { columns: rs.columns.clone(), flags: rs.flags.clone(), ..Default::default() }, metadata)?;
             self.open()?;
             self.put(header)
         }
+    }
+
+    fn columns(&self, rs: ResultSet, memory: Reservation) -> Result<Frame, String> {
+        if self.reply.local() {
+            return Ok(Frame { kind: b'F', bytes: Vec::new(), columns: Some(Box::new(rs)), _memory: memory });
+        }
+        Frame::text(b'F', crate::server::result_json(&rs, self.at, 0, &Default::default()))
     }
 
     fn open(&mut self) -> Result<(), String> {
@@ -423,9 +438,9 @@ impl Sink for Output {
     fn more(&mut self) -> Result<(), String> {
         // (Called between ranges too: all of them may fit.)
         if self.page { return Ok(()); }
-        if let Some((fields, _memory, _)) = self.header.take() {
+        if let Some((fields, memory, _)) = self.header.take() {
             self.open()?;
-            self.put(Frame::text(b'F', crate::server::result_json(&fields, self.at, 0, &Default::default()))?)?;
+            self.put(self.columns(fields, memory)?)?;
             self.flush()?;
         }
         Ok(())
@@ -457,21 +472,20 @@ impl Sink for Output {
             if self.pending.is_none() { self.pending = Some(Frame::new(b'R', BATCH.max(width))?); }
         }
         let out = &mut self.pending.as_mut().unwrap().bytes;
-        // Render integers straight into the row. The length precedes
+        // Render numbers straight into the row. The length precedes
         // the digits, so fill it in once the last digit has been written.
-        fn number(out: &mut Vec<u8>, n: impl std::fmt::Display) {
-            use std::io::Write;
+        fn number(out: &mut Vec<u8>, n: i128, s: u8) {
             let start = out.len();
             out.extend_from_slice(&[0; 4]);
-            write!(out, "{}", n).unwrap();
+            nadb_sql::value::push_number(out, n, s);
             let len = (out.len() - start - 4) as u32;
             out[start..start + 4].copy_from_slice(&len.to_le_bytes());
         }
         for (v, kind) in cells.into_iter().zip(&self.kinds) {
             let bytes = match v {
-                Value::Int(n) => { number(out, n); continue; }
-                Value::UInt(n) => { number(out, n); continue; }
-                Value::Dec(n, 0) => { number(out, n); continue; }
+                Value::Int(n) => { number(out, n.into(), 0); continue; }
+                Value::UInt(n) => { number(out, n.into(), 0); continue; }
+                Value::Dec(n, s) => { number(out, n, s); continue; }
                 Value::Null => None,
                 Value::Text(s) | Value::Json(s) => Some(s.into_bytes()),
                 Value::Bytes(b) => Some(b),

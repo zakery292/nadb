@@ -66,7 +66,7 @@ pub(super) fn walk(sink: &mut dyn Sink, sel: &Select, cat: &Catalog, rd: &dyn Re
         },
     };
     let (pick, tested) = Pick::new(0, filter.iter(), sources, ctx);
-    let flags = columns.iter().map(|c| field_flags(c, cat)).collect();
+    let flags = fields_flags(&columns, cat);
     let meta = ResultSet { columns, flags, ..ResultSet::default() };
     let at: Vec<_> = exprs.iter().map(|e| cell_of(e, sources)).collect();
     let single = ranges.len() == 1 && any.is_none()

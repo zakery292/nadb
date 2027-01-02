@@ -183,7 +183,7 @@ fn without_old(sql: &str) -> (Vec<u8>, Vec<(bool, usize, usize)>, bool) {
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity((src.len() / 6 + 4).min(1024));
     // Trigger bodies keep their guards for SHOW CREATE. Other stored
     // definitions had guards resolved on input or predate version checks
     // and ran every comment. Do not reinterpret them on a catalog reload.
@@ -238,6 +238,15 @@ fn lex_text(src: &str, most: usize, out: &mut Vec<Token>, guards: bool) -> Resul
         }
         let start = i;
         if c == b'`' {
+            // (Most are a slice of the text: no doubled one, no NUL to 3.)
+            if let Some(n) = b[i + 1..].iter().position(|&x| x == b'`' || x <= 3) {
+                let end = i + 1 + n;
+                if b[end] == b'`' && b.get(end + 1) != Some(&b'`') {
+                    i = end + 1;
+                    out.push(Token { tok: Tok::Quoted(src[start + 1..end].to_string()), start, end: i });
+                    continue;
+                }
+            }
             let mut s = Vec::new();
             i += 1;
             loop {

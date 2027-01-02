@@ -7646,7 +7646,28 @@ pub(crate) fn maybe_null(e: &Expr, sources: &Sources) -> bool {
 /// ZEROFILL of YEAR); of a computed one its type's only (BINARY for numbers,
 /// dates and bytes). NOT_NULL as the result has it (the columns of a LEFT
 /// JOIN's other side can be NULL). Never NUM_FLAG: MySQL does not send it.
-pub fn field_flags(c: &Column, cat: &Catalog) -> u16 {
+pub fn fields_flags(columns: &[Column], cat: &Catalog) -> Vec<u16> {
+    // (The next one is mostly of the same table, and its next column.)
+    let mut before: Option<(&Column, Option<&TableDef>, usize)> = None;
+    columns
+        .iter()
+        .map(|c| {
+            let (def, guess) = match before {
+                Some((b, def, i)) if b.org_table == c.org_table && b.db == c.db => (def, i + 1),
+                _ => ((!c.org_table.is_empty()).then(|| cat.get(&format!("{}.{}", c.db, c.org_table))).flatten().map(|t| &**t), 0),
+            };
+            let at = def.filter(|_| !c.org_name.is_empty()).and_then(|t| match t.columns.get(guess) {
+                Some(d) if d.name == c.org_name => Some((t, guess)).filter(|_| !hidden(&c.org_name)),
+                _ => t.column(&c.org_name).map(|i| (t, i)),
+            });
+            before = Some((c, def, at.map_or(guess, |a| a.1)));
+            field_flags(c, at)
+        })
+        .collect()
+}
+
+/// `at`: the table and the column there that it comes from.
+fn field_flags(c: &Column, at: Option<(&TableDef, usize)>) -> u16 {
     use crate::ast::Default as D;
     const NOT_NULL: u16 = 1;
     const PRI_KEY: u16 = 2;
@@ -7669,8 +7690,7 @@ pub fn field_flags(c: &Column, cat: &Catalog) -> u16 {
             return held & !NOT_NULL | f;
         }
     }
-    let def = (!c.org_table.is_empty() && !c.org_name.is_empty()).then(|| cat.get(&format!("{}.{}", c.db, c.org_table))).flatten();
-    let Some((t, i)) = def.and_then(|t| t.column(&c.org_name).map(|i| (t, i))) else {
+    let Some((t, i)) = at else {
         // Computed.
         return f | match c.kind.as_ref() {
             Some(Kind::Text { .. }) => 0,
@@ -7792,7 +7812,7 @@ fn select_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Se
         Ok(r)
     }))?;
     // (A UNION's columns are NOT NULL or nothing, as MySQL's.)
-    r.flags = if sel.union.is_empty() { r.columns.iter().map(|c| field_flags(c, cat)).collect() } else { r.columns.iter().map(|c| u16::from(!c.nullable)).collect() };
+    r.flags = if sel.union.is_empty() { fields_flags(&r.columns, cat) } else { r.columns.iter().map(|c| u16::from(!c.nullable)).collect() };
     // A window function's query goes through MySQL's temporary table: a
     // table's column keeps NOT_NULL and NO_DEFAULT_VALUE, anything else
     // read from a row NOT_NULL; a constant keeps its own.

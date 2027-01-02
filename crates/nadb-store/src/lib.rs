@@ -475,7 +475,7 @@ pub struct View {
 type Marker = std::sync::Weak<std::sync::atomic::AtomicBool>;
 
 /// A view can be monitored without keeping any file open on its behalf.
-pub struct Pins(Vec<Marker>);
+pub struct Pins(Arc<[Marker]>);
 
 fn unlinked(marker: &Marker) -> bool {
     marker.upgrade().is_some_and(|m| m.load(AtOrd::Acquire))
@@ -483,7 +483,7 @@ fn unlinked(marker: &Marker) -> bool {
 
 impl Pins {
     pub fn none() -> Pins {
-        Pins(Vec::new())
+        Pins(Arc::new([]))
     }
 
     pub fn retains(&self) -> bool {
@@ -524,7 +524,20 @@ impl View {
     }
 
     pub fn pins(&self) -> Pins {
-        Pins(self.l0.iter().chain(self.levels.iter().flatten()).map(|t| Arc::downgrade(&t.unlinked)).collect())
+        // (The files are mostly those of the query before. That list is known
+        // by where it is, which nothing else takes while it is held weakly.)
+        type Files = (std::sync::Weak<Vec<Arc<Table>>>, std::sync::Weak<Vec<Vec<Arc<Table>>>>);
+        thread_local!(static LAST: std::cell::RefCell<Option<(Files, Pins)>> = const { std::cell::RefCell::new(None) });
+        LAST.with_borrow_mut(|last| {
+            if let Some(((l0, levels), pins)) = last {
+                if std::ptr::eq(l0.as_ptr(), Arc::as_ptr(&self.l0)) && std::ptr::eq(levels.as_ptr(), Arc::as_ptr(&self.levels)) {
+                    return Pins(pins.0.clone());
+                }
+            }
+            let pins: Arc<[Marker]> = self.l0.iter().chain(self.levels.iter().flatten()).map(|t| Arc::downgrade(&t.unlinked)).collect();
+            *last = Some(((Arc::downgrade(&self.l0), Arc::downgrade(&self.levels)), Pins(pins.clone())));
+            Pins(pins)
+        })
     }
 
     /// Every live key at the view's version with its value, in key order:
@@ -777,8 +790,24 @@ impl View {
     /// Where to cut [start, end) into stretches of about `blocks` blocks
     /// each: at block starts of the run with the most blocks in the range.
     fn cuts<'a>(&'a self, start: &'a [u8], end: &'a [u8], blocks: usize) -> Vec<&'a [u8]> {
+        // (Counted first, by their places: to look at the key of each block of
+        // a long range was 2 % of the CPU of a day of monitoring.)
+        let blocks = blocks.max(1);
         let runs = self.l0.iter().map(std::slice::from_ref).chain(self.levels.iter().map(|l| &l[..]));
-        runs.map(|r| r.iter().flat_map(|t| t.block_keys(start, end)).step_by(blocks).skip(1).map(|(k, _)| k).collect::<Vec<_>>()).max_by_key(|c| c.len()).unwrap_or_default()
+        let within = runs.map(|r| {
+            let (from, to) = (r.partition_point(|t| t.last_key.as_slice() <= start), r.partition_point(|t| t.first_key.as_slice() < end));
+            r.get(from..to).unwrap_or(&[])
+        });
+        let counted = within.map(|r| (r.iter().map(|t| t.blocks_in(start, end).len()).sum::<usize>(), r));
+        let Some((n, run)) = counted.max_by_key(|(n, _)| n.div_ceil(blocks)).filter(|(n, _)| *n > blocks) else { return Vec::new() };
+        let (mut cuts, mut before) = (Vec::with_capacity(n / blocks), 0usize);
+        for t in run {
+            let of = t.blocks_in(start, end);
+            let first = if before == 0 { blocks } else { before.next_multiple_of(blocks) };
+            cuts.extend((first..before + of.len()).step_by(blocks).map(|i| t.first_of(of.start + i - before)));
+            before += of.len();
+        }
+        cuts
     }
 
     /// Read a long range on several threads, for work whose parts can be put
@@ -1339,6 +1368,50 @@ enum Part {
 #[cfg(test)]
 mod scan_tests {
     use super::*;
+
+    /// Where a long range is cut, as the walk over the keys of all its blocks
+    /// says it; and the files of a view are told apart from those of the next.
+    #[test]
+    fn cuts_are_where_a_walk_over_the_blocks_puts_them() {
+        let dir = std::env::temp_dir().join(format!("nadb-cuts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = Store::open(&dir, Options { mem_limit: 64 << 10, table_size: 48 << 10, ..Default::default() }).unwrap();
+        let mut x = 7u64;
+        let mut roll = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        let (mut long, mut before) = (0, s.view(0).unwrap().pins());
+        for ver in 1..=60u64 {
+            for _ in 0..120 {
+                let k = roll(4000);
+                s.write(format!("k{k:04}").into_bytes(), ver, Some((0..300).map(|_| roll(256) as u8).collect()));
+            }
+            s.set_applied(ver);
+            let same = Arc::as_ptr(&s.view(ver).unwrap().l0) as usize;
+            s.schedule();
+            s.run_jobs_now().unwrap();
+            let v = s.view(ver).unwrap();
+            let pins = v.pins();
+            let all: Vec<_> = v.l0.iter().chain(v.levels.iter().flatten()).collect();
+            assert!(pins.0.len() == all.len() && pins.0.iter().zip(&all).all(|(p, t)| std::ptr::eq(p.as_ptr(), Arc::as_ptr(&t.unlinked))), "{ver}");
+            assert!(Arc::ptr_eq(&pins.0, &v.pins().0));
+            assert!(same == Arc::as_ptr(&v.l0) as usize || !Arc::ptr_eq(&pins.0, &before.0));
+            before = pins;
+            for _ in 0..60 {
+                let (from, n, blocks) = (roll(4100), [1, 30, 900, 5000][roll(4) as usize], [1, 2, 3, 7, 40][roll(5) as usize]);
+                let (lo, hi) = (format!("k{from:04}").into_bytes(), format!("k{:04}", (from + roll(n)).min(9999)).into_bytes());
+                let runs = v.l0.iter().map(std::slice::from_ref).chain(v.levels.iter().map(|l| &l[..]));
+                let walk = |r: &[Arc<Table>]| r.iter().flat_map(|t| (0..).map_while(move |i| t.blocks_in(b"", b"~").contains(&i).then(|| t.first_of(i).to_vec()))).filter(|k| *k > lo && *k < hi).step_by(blocks).skip(1).collect::<Vec<_>>();
+                let want = runs.map(walk).max_by_key(|c| c.len()).unwrap_or_default();
+                assert_eq!(v.cuts(&lo, &hi, blocks), want, "{from} {blocks} at {ver}");
+                long += usize::from(want.len() > 3);
+            }
+        }
+        assert!(long > 100 && s.stats().tables > 20, "{long} {:?}", s.stats());
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// A read with a bound in bytes (cpu::within) ends before it unpacks or
     /// copies a value too large for that, wherever it lies.

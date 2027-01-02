@@ -559,7 +559,11 @@ impl TableDef {
         if name == WHICH {
             return self.columns.iter().position(|c| c.name == HIDDEN_ROW || c.name == NUMBER);
         }
-        self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))
+        // (Their last letters first: a wide table's names are often as long as
+        // each other and begin alike, and each is looked up in a statement.)
+        let end = |n: &str| n.as_bytes().last().map(|b| b | 0x20);
+        let last = end(name);
+        self.columns.iter().position(|c| c.name.len() == name.len() && end(&c.name) == last && c.name.eq_ignore_ascii_case(name))
     }
     /// Has the table no primary key of its own (its last column is the
     /// hidden row id)?

@@ -943,10 +943,15 @@ impl<'a> Keys<'a> {
 }
 
 impl Table {
-    /// The first key of each block in (start, end), with its size on disk.
-    pub(super) fn block_keys<'a>(&'a self, start: &'a [u8], end: &'a [u8]) -> impl Iterator<Item = (&'a [u8], usize)> {
+    /// Which blocks have their first key in (start, end).
+    pub(super) fn blocks_in(&self, start: &[u8], end: &[u8]) -> std::ops::Range<usize> {
         let from = self.index.partition_point(|e| e.key.as_slice() <= start);
-        self.index[from..].iter().map(|e| (e.key.as_slice(), e.len as usize)).take_while(move |(k, _)| *k < end)
+        from..from + first_not(&self.index[from..], |e| e.key.as_slice() < end)
+    }
+
+    /// The first key of block `i`.
+    pub(super) fn first_of(&self, i: usize) -> &[u8] {
+        &self.index[i].key
     }
 
     /// About how many bytes of the file are in [start, end): whole blocks.
