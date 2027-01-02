@@ -549,7 +549,7 @@ MySQL can: a new column with a default or between others, one that goes, a
 longer VARCHAR, an index dropped and another one added in one ALTER.
 `ALGORITHM=INSTANT` is read and does not refuse a copy.
 
-**An index dropped and versions up to 0.1.7.** Those take an index's place in the
+**An index dropped and older versions.** Those without this (0.1.7 and before) take an index's place in the
 list for its number. After a quick drop they would read another index: rows are
 missing from answers and a UNIQUE key takes a value twice. So as long as a data
 node of such a version is in the cluster, or one has not been heard yet, a drop
