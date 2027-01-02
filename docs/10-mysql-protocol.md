@@ -353,7 +353,7 @@ a login is for, and when a connection ends with it: docs/06, 2.1.
 `REVOKE ALL PRIVILEGES, GRANT OPTION FROM acct`, `SHOW GRANTS [FOR acct [USING
 role, ...]]`. Privileges checked: SELECT, INSERT, UPDATE, DELETE, CREATE, DROP,
 ALTER, INDEX, REFERENCES, TRIGGER (since 0.1.4, doc 14), EXECUTE, CREATE ROUTINE and ALTER ROUTINE (on `*.*` or `db.*`, since
-0.1.6, doc 20; `SHOW PRIVILEGES` does not list these three yet), CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
+0.1.6, doc 20; `SHOW PRIVILEGES` does not list these three yet), FILE (only on `*.*`, since 0.1.8), CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
 `ALL [PRIVILEGES]` is all but GRANT OPTION. SELECT, INSERT, UPDATE and REFERENCES can be given on
 columns. Rows of `nadb_system.grants` (db and tbl `*` = every) and
 `column_grants`.
@@ -931,7 +931,7 @@ LOAD DATA LOCAL INFILE 'customers.csv' INTO TABLE customers
 Send the statement by itself as text. The server checks the table and rights,
 then asks once for the literal filename in that statement. It never opens that
 path. Prepared statements, procedures, triggers and a group of statements
-cannot request a file. The form without `LOCAL` is refused.
+cannot request a file. The form without `LOCAL` is [below](#load-data-infile).
 
 The defaults are tabs between fields, a newline between records and a backslash
 for escapes. `\N` means NULL. You can change the separators, add a line prefix
@@ -1009,6 +1009,44 @@ followed by a failed COMMIT. The shared memory budget still applies.
 [interrupted and large transfers](../scripts/load-data-test.py),
 [loss of a majority and concurrent uploads](../scripts/load-data-cluster-test.py) and
 [grants and policies](../scripts/load-data-policy-test.js).
+
+## LOAD DATA INFILE
+
+Since 0.1.8 a node can read a file of its own machine, without `LOCAL`. **It is
+off unless the operator names one folder when the node starts:** `nadb serve
+--secure-file-priv /srv/import`, or `secure-file-priv = /srv/import` in the
+settings file. `SELECT @@secure_file_priv` shows it (NULL: off). It cannot be
+changed while the node runs (1238).
+
+```sql
+GRANT FILE ON *.* TO 'importer'@'%';
+LOAD DATA INFILE '/srv/import/customers.csv' INTO TABLE customers
+  FIELDS TERMINATED BY ',' IGNORE 1 LINES;
+```
+
+- **The file is read on the node your connection is on,** in the folder that
+  node was given. Behind a proxy that can be any of them: put the file on
+  each, or connect to the node that has it. The folder can differ from node to node.
+- **Only files in that folder.** The whole path is needed. `..` or a symbolic link that leads
+  out of it gives 1290, whatever is there. nadb looks at the file it has
+  opened, so a link put there at that moment does not help either. A folder
+  or a pipe gives 1085, a file that is not there 13. A hard link is the file
+  itself: let only those you trust write in the folder.
+- The folder must be there when the node starts, apart from the data folder, and readable for
+  the user the node runs as. The service of `nadb install` sees nothing in
+  `/home`, `/root`, `/tmp` and `/var/tmp`.
+- **The account needs the FILE right,** which is given only `ON *.*`, and INSERT
+  on the table (DELETE too for `REPLACE`); else 1045. Accounts with all rights
+  `ON *.*` have it, also those from before 0.1.8. While a data node runs 0.1.7 or older FILE can be given
+  only as part of `ALL` (1235 otherwise).
+- Separators, columns, `SET` and sizes are those of [LOAD DATA LOCAL
+  INFILE](#load-data-local-infile). Without `IGNORE` or `REPLACE` the first row
+  that does not fit ends the statement, and nothing of the file stays: 1062 for a
+  duplicate key, and with a strict `sql_mode` 1261, 1262, 1263, 1265, 1366 or 1406 for the
+  values. `IGNORE` does as `LOCAL`.
+
+`LOAD XML` is not there. `SELECT ... INTO OUTFILE` writes no files.
+[The test](../scripts/load-data-file-test.js) runs a cluster of its own.
 
 ## IGNORE
 

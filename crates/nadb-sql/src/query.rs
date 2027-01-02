@@ -1425,6 +1425,8 @@ pub const NET_READ_TIMEOUT: u64 = 30;
 
 /// Whether direct MySQL clients of this node may send a local file.
 pub static LOCAL_INFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The folder whose files LOAD DATA INFILE may read, its real path; not set: none.
+pub static SECURE_FILE_PRIV: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Resolve schema defaults from the same catalog as the query.
 fn session_variable(name: &str, s: &Session, cat: &Catalog) -> Option<Value> {
@@ -1456,6 +1458,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "collation_connection" | "collation_server" | "collation_database" | "default_collation_for_utf8mb4" => t("utf8mb4_0900_ai_ci"),
         "autocommit" => i(1),
         "local_infile" => i(LOCAL_INFILE.load(std::sync::atomic::Ordering::Relaxed) as i64),
+        "secure_file_priv" => Some(SECURE_FILE_PRIV.get().map_or(Value::Null, |d| Value::Text(format!("{}/", d)))),
         "max_allowed_packet" => u(crate::packet::MAX as u64),
         "transaction_isolation" | "tx_isolation" => t(crate::session::Isolation::default().name()),
         "transaction_read_only" | "tx_read_only" | "read_only" | "super_read_only" => i(0),
@@ -11361,7 +11364,7 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
         Show::Variables { like, global } => {
             const NAMES: &[&str] = &[
                 "autocommit", "explain_format", "group_concat_max_len", "max_error_count", "max_execution_time", "sql_notes", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server", "innodb_lock_wait_timeout", "lock_wait_timeout",
-                "interactive_timeout", "license", "local_infile", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
+                "interactive_timeout", "license", "local_infile", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "secure_file_priv", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
             ];
             let mut names: Vec<&str> = NAMES.iter().chain(&crate::session::TLS_VARIABLES).copied().collect();
             names.sort_unstable();
@@ -11444,6 +11447,7 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
                 ["Create user", "Server Admin", "Manage accounts and roles"],
                 ["Delete", "Tables", "Delete rows"],
                 ["Drop", "Databases,Tables", "Drop tables, views and databases"],
+                ["File", "File access on server", "Read a file with LOAD DATA INFILE"],
                 ["Grant option", "Databases,Tables", "Grant privileges held by this account"],
                 ["Index", "Tables", "Create and drop indexes"],
                 ["Insert", "Tables", "Insert rows"],

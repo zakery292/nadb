@@ -142,7 +142,7 @@ impl Plan<'_> {
     /// TRIGGER, and EXECUTE and the like, still can: without what of them
     /// they do not have.
     fn own(&self, all: bool, privs: &[String], db: &str, tbl: Option<&str>) -> Vec<String> {
-        let later = |p: &str| p == acl::TRIGGER || acl::ROUTINE.contains(&p);
+        let later = |p: &str| p == acl::TRIGGER || p == acl::FILE || acl::ROUTINE.contains(&p);
         privs.iter().filter(|p| !(all && later(p) && !self.me.allows(p, db, tbl))).cloned().collect()
     }
 
@@ -686,7 +686,8 @@ pub fn change(sql: &mut crate::SqlConn, conn: u32, db: &str, st: &UserStmt, who:
                 let _ = run(sql, crate::auth::ADD_ID);
                 last = d;
             }
-            Err((_, d)) => return Err((1105, d)),
+            // (A right that a node of an older version does not know.)
+            Err((_, d)) => return Err((if d.contains("cannot be kept now: every data node") { 1235 } else { 1105 }, d)),
         }
         // (Not in step with the other node.)
         std::thread::sleep(std::time::Duration::from_millis(5 + crate::mysql::new_tx_id(conn) % (10 * (i + 1))));

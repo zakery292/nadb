@@ -367,6 +367,7 @@ a value may stand in `"..."`. The names are those of the options of `nadb serve`
 | `durability`, `cache-mb`, `min-free-mb`, `election-ms` | doc 02 §2, doc 09 §4a |
 | `slow-ms` | a statement that takes longer is written to the log, without its values: default 1000, 0: none (monitoring/README.md) |
 | `local-infile` | `true` enables [LOAD DATA LOCAL INFILE](10-mysql-protocol.md#load-data-local-infile) on this node at startup. Default `false`. Set it on every node the proxy can choose for imports. |
+| `secure-file-priv` | A folder whose files accounts with the FILE right may read with [LOAD DATA INFILE](10-mysql-protocol.md#load-data-infile). Off if omitted. Only for 0.1.8 and newer. |
 | `console-backup-dir` | Private folder for [console backups](11-backup.md#console-backups). Off if omitted. |
 | `insecure-lan` | `true` or `false`, doc 06 §6.2 |
 

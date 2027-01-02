@@ -160,7 +160,8 @@ pub const FEATURE_SQL_FUNCTIONS: u64 = 1 << 55;
 pub const FEATURE_HAND_OVER: u64 = 1 << 58;
 /// Explicit databases, including their defaults and empty names.
 pub const FEATURE_DATABASES: u64 = 1 << 59;
-/// Reads JSON_TABLE in the views, triggers and procedures of the catalog.
+/// Reads JSON_TABLE in the views, triggers and procedures of the catalog, and
+/// knows the FILE privilege.
 pub const FEATURE_JSON_TABLE: u64 = 1 << 60;
 /// Every bit this version sends. A new one gets a line here and a number of
 /// 48..62 that no version ever had: 0.1.4 sends 49 for triggers it does not

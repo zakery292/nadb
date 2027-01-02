@@ -1,6 +1,6 @@
 // node scripts/json-table-upgrade-test.js NEW_BINARY PUBLISHED_0.1.7 [FIRST_PORT]
-// JSON_TABLE in the catalog of a mixed cluster: refused until every data node
-// reads it, then made, and read by both. A local, disposable cluster of two
+// JSON_TABLE in the catalog of a mixed cluster, and the FILE privilege: refused
+// until every data node knows them, then made, and read by both. A local, disposable cluster of two
 // data nodes and a witness. Needs compat/node_modules (mysql2).
 'use strict';
 const assert = require('node:assert/strict');
@@ -47,7 +47,7 @@ async function settled() {
 }
 
 async function sql(i, run) {
-  const c = await mysql.createConnection({ host, port: base + 6 + i, user: 'root', database: 'app', rowsAsArray: true, connectTimeout: 5000 });
+  const c = await mysql.createConnection({ host, port: base + 6 + i, user: 'root', password: 'local-root', database: 'app', rowsAsArray: true, connectTimeout: 5000 });
   try { await run(async query => (await c.query({ sql: query, timeout: 10000 }))[0]); }
   finally { c.destroy(); }
 }
@@ -61,7 +61,7 @@ const kept = [`CREATE VIEW v AS ${rows}`, `CREATE PROCEDURE p() ${rows} ORDER BY
     ids.forEach(i => start(i, old, true));
     let leader = await settled();
     const c = await mysql.createConnection({ host, port: base + 6 + leader, user: 'root' });
-    await c.query('CREATE DATABASE app'); c.destroy();
+    await c.query('CREATE DATABASE app'); await c.query("CREATE USER root IDENTIFIED BY 'local-root'"); c.destroy();
     await sql(leader, async q => {
       await q('CREATE TABLE t (id INT PRIMARY KEY, doc JSON, n INT)');
       await q("INSERT INTO t VALUES (1, '[1,2]', 3)");
@@ -77,6 +77,12 @@ const kept = [`CREATE VIEW v AS ${rows}`, `CREATE PROCEDURE p() ${rows} ORDER BY
     await sql(leader, async q => {
       for (const make of kept) await assert.rejects(q(make), e => e.errno === 1235 && e.message.includes(`node ${last} has not shown`), make);
       assert.deepEqual(await q(rows + ' ORDER BY 1, 2'), [[1, 1], [1, 2]]);
+      await q("CREATE USER loader IDENTIFIED BY 'x'");
+      await q("CREATE USER second IDENTIFIED BY 'x'");
+      await q('GRANT SELECT ON app.* TO loader');
+      await assert.rejects(q('GRANT FILE ON *.* TO loader'), e => e.errno === 1235 && e.message.includes('FILE'));
+      // (With all the others it goes: the old node knows what ALL is.)
+      await q('GRANT ALL ON *.* TO second');
       await q(`INSERT INTO t SELECT v + 10, '[5]', 5 FROM JSON_TABLE('[1]', '$[*]' COLUMNS (v INT PATH '$')) j`);
     });
     await sql(last, async q => {
@@ -88,6 +94,7 @@ const kept = [`CREATE VIEW v AS ${rows}`, `CREATE PROCEDURE p() ${rows} ORDER BY
     leader = await settled();
     await sql(leader, async q => {
       for (const make of kept) await q(make);
+      await q('GRANT FILE ON *.* TO loader');
       await q("INSERT INTO t (id, doc) VALUES (20, '[7,8]')");
     });
     await settled();
@@ -97,9 +104,11 @@ const kept = [`CREATE VIEW v AS ${rows}`, `CREATE PROCEDURE p() ${rows} ORDER BY
         assert.deepEqual(await q('SELECT * FROM v ORDER BY 1, 2'), want);
         assert.deepEqual((await q('CALL p()'))[0], want);
         assert.deepEqual(await q('SELECT n FROM t WHERE id = 20'), [[15]]);
+        assert.deepEqual((await q('SHOW GRANTS FOR loader')).flat(), ['GRANT FILE ON *.* TO `loader`@`%`', 'GRANT SELECT ON `app`.* TO `loader`@`%`']);
+        for (const all of ['root', 'second']) assert.match((await q('SHOW GRANTS FOR ' + all))[0][0], /^GRANT ALL PRIVILEGES ON \*\.\* TO/);
       });
     }
-    console.log('upgraded: view, procedure and trigger made and read on both nodes');
+    console.log('upgraded: view, procedure, trigger and FILE made and read on both nodes');
   } finally {
     await Promise.all(ids.map(stop));
     fs.rmSync(dir, { recursive: true });

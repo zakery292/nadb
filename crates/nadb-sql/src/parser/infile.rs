@@ -4,7 +4,10 @@ use super::{Parser, R, Tok};
 
 #[derive(Debug)]
 pub struct Infile {
+    /// LOCAL: of the client's machine.
+    pub local: bool,
     pub path: String,
+    pub ignore: bool,
     pub replace: bool,
     pub table: String,
     pub charset: String,
@@ -27,25 +30,21 @@ impl Parser<'_> {
         }
     }
 
-    /// None is the server-side form. It must never open a file here.
-    pub fn infile(mut self) -> R<Option<Infile>> {
+    /// It only reads the statement: no file is opened here.
+    pub fn infile(mut self) -> R<Infile> {
         self.expect_kw("LOAD")?;
         self.expect_kw("DATA")?;
         if !self.eat_kw("LOW_PRIORITY") {
             self.eat_kw("CONCURRENT");
         }
-        if !self.eat_kw("LOCAL") {
-            return Ok(None);
-        }
+        let local = self.eat_kw("LOCAL");
         self.expect_kw("INFILE")?;
         let path = self.string()?;
-        if path.is_empty() || path.contains('\0') {
+        if path.is_empty() && local || path.contains('\0') {
             return self.err("expected a file name without a zero byte");
         }
         let replace = self.eat_kw("REPLACE");
-        if !replace {
-            self.eat_kw("IGNORE");
-        }
+        let ignore = !replace && self.eat_kw("IGNORE");
         self.expect_kw("INTO")?;
         self.expect_kw("TABLE")?;
         let table = self.table_name()?;
@@ -57,7 +56,7 @@ impl Parser<'_> {
             "utf8mb4".into()
         };
         let mut f = Infile {
-            path, replace, table, charset,
+            local, path, ignore, replace, table, charset,
             field: vec![b'\t'], enclosure: None, escape: Some(b'\\'),
             prefix: Vec::new(), line: vec![b'\n'], skip: 0,
             columns: Vec::new(), set: Vec::new(),
@@ -138,7 +137,7 @@ impl Parser<'_> {
         if !matches!(self.peek(), Tok::End) {
             return self.err("unexpected text after LOAD DATA");
         }
-        Ok(Some(f))
+        Ok(f)
     }
 }
 
@@ -149,7 +148,9 @@ mod tests {
     #[test]
     fn infile_requires_one_local_statement_and_a_literal_name() {
         let read = |sql: &str| Parser::new(sql)?.infile();
-        assert!(read("LOAD DATA INFILE 'server' INTO TABLE t").unwrap().is_none());
+        let f = read("LOAD DATA INFILE 'server' INTO TABLE t").unwrap();
+        assert!(!f.local && !f.ignore && !f.replace);
+        assert!(read("LOAD DATA INFILE 'server' IGNORE INTO TABLE t").unwrap().ignore);
         for sql in [
             "LOAD DATA LOCAL INFILE @path INTO TABLE t",
             "LOAD DATA LOCAL INFILE CONCAT('f', 'ile') INTO TABLE t",
@@ -160,7 +161,7 @@ mod tests {
         ] {
             assert!(read(sql).is_err(), "{}", sql);
         }
-        let f = read("/* client */ LOAD DATA LOCAL INFILE 'a''b' IGNORE INTO TABLE db.t COLUMNS TERMINATED BY '||' IGNORE 3 ROWS (a,@b) SET c=UPPER(@b)").unwrap().unwrap();
+        let f = read("/* client */ LOAD DATA LOCAL INFILE 'a''b' IGNORE INTO TABLE db.t COLUMNS TERMINATED BY '||' IGNORE 3 ROWS (a,@b) SET c=UPPER(@b)").unwrap();
         assert_eq!(f.path, "a'b");
         assert_eq!(f.table, "db.t");
         assert_eq!(f.field, b"||");

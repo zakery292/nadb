@@ -39,12 +39,16 @@ pub const BYPASS: &str = "bypass_row_security";
 pub const NEEDS_TOKEN: &str = "require_token";
 
 /// The privileges nadb checks. ALL [PRIVILEGES] = every one but GRANT OPTION.
-pub const PRIVS: &[&str] = &["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "REFERENCES", CREATE_TEMPORARY, "CREATE USER", TRIGGER, "EXECUTE", "CREATE ROUTINE", "ALTER ROUTINE", "GRANT OPTION"];
+pub const PRIVS: &[&str] = &["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "REFERENCES", CREATE_TEMPORARY, "CREATE USER", TRIGGER, "EXECUTE", "CREATE ROUTINE", "ALTER ROUTINE", FILE, "GRANT OPTION"];
 /// Of procedures (docs/20-procedures.md): of a database or of all, never of a
 /// table. They came with 0.1.6, as TRIGGER with 0.1.4; beside all the others
 /// each that is not given is written with NO before it.
 pub const ROUTINE: [&str; 3] = ["EXECUTE", "CREATE ROUTINE", "ALTER ROUTINE"];
 const NO_ROUTINE: [&str; 3] = ["NO EXECUTE", "NO CREATE ROUTINE", "NO ALTER ROUTINE"];
+/// To read a file of the node's machine (LOAD DATA INFILE): only ON *.*. It
+/// came with 0.1.8, in the way of ROUTINE.
+pub const FILE: &str = "FILE";
+const NO_FILE: &str = "NO FILE";
 /// To make, drop and see triggers. It came with 0.1.4: `with_trigger`.
 pub const TRIGGER: &str = "TRIGGER";
 /// Written beside all the others where TRIGGER is not given.
@@ -206,7 +210,7 @@ pub fn read_list(text: &str) -> Option<Vec<Who>> {
 /// Are these all that can be given on d.t (`*`: any), TRIGGER and those of
 /// procedures aside?
 fn all_but_trigger(d: &str, t: &str, p: &[String]) -> bool {
-    PRIVS.iter().filter(|x| !["GRANT OPTION", TRIGGER].contains(x) && !ROUTINE.contains(x) && (**x != "CREATE USER" || d == "*") && (**x != CREATE_TEMPORARY || t == "*")).all(|x| has(p, x))
+    PRIVS.iter().filter(|x| !["GRANT OPTION", TRIGGER, FILE].contains(x) && !ROUTINE.contains(x) && (**x != "CREATE USER" || d == "*") && (**x != CREATE_TEMPORARY || t == "*")).all(|x| has(p, x))
 }
 
 /// Who had ALL at a level before there was TRIGGER has it too, and nobody
@@ -219,10 +223,10 @@ fn with_trigger(d: &str, t: &str, p: &mut Vec<String>) {
         p.push(TRIGGER.into());
     }
     let all = t == "*" && all_but_trigger(d, t, p);
-    for (x, no) in ROUTINE.into_iter().zip(NO_ROUTINE) {
+    for (x, no) in ROUTINE.into_iter().zip(NO_ROUTINE).chain([(FILE, NO_FILE)]) {
         let not = has(p, no);
         p.retain(|x| x != no);
-        if all && !not && !has(p, x) {
+        if all && (x != FILE || d == "*") && !not && !has(p, x) {
             p.push(x.into());
         }
     }
@@ -233,7 +237,22 @@ pub fn kept(d: &str, t: &str, privs: &[String]) -> String {
     let all = all_but_trigger(d, t, privs);
     let not = all && !has(privs, TRIGGER);
     let routine = ROUTINE.into_iter().zip(NO_ROUTINE).filter(|(x, _)| all && t == "*" && !has(privs, x)).map(|(_, no)| no);
-    PRIVS.iter().copied().filter(|p| has(privs, p)).chain(not.then_some(NO_TRIGGER)).chain(routine).collect::<Vec<_>>().join(",")
+    let file = (all && d == "*" && t == "*" && !has(privs, FILE)).then_some(NO_FILE);
+    PRIVS.iter().copied().filter(|p| has(privs, p)).chain(not.then_some(NO_TRIGGER)).chain(routine).chain(file).collect::<Vec<_>>().join(",")
+}
+
+/// Does `st` write FILE for an account that has not all the others too? A
+/// node before 0.1.8 takes a right it does not know for one on every table,
+/// and shows their names.
+pub fn gives_file(st: &crate::ast::Stmt) -> bool {
+    use crate::ast::{Expr, Lit, Stmt};
+    let Stmt::Insert(i) = st else { return false };
+    let name = i.table.rsplit('.').next().unwrap_or("");
+    name.eq_ignore_ascii_case(GRANTS) && i.rows.iter().flatten().any(|e| {
+        let Expr::Lit(Lit::Str(s)) = e else { return false };
+        let p: Vec<String> = s.split(',').map(String::from).collect();
+        has(&p, FILE) && !all_but_trigger("*", "*", &p)
+    })
 }
 
 fn has(on: &[String], privilege: &str) -> bool {
@@ -515,9 +534,9 @@ impl Acl {
     }
 }
 
-/// GRANT OPTION and CREATE USER say nothing about a table.
+/// GRANT OPTION, CREATE USER and FILE say nothing about a table.
 fn of_data(p: &str) -> bool {
-    p != "GRANT OPTION" && p != "CREATE USER"
+    p != "GRANT OPTION" && p != "CREATE USER" && p != FILE
 }
 
 impl Access {
@@ -632,7 +651,7 @@ impl Access {
         at.sort_by_key(level);
         for (d, t) in at {
             let p = self.grants.iter().find(|g| g.0 == d && g.1 == t).map_or(&none, |g| &g.2);
-            let all = has(p, TRIGGER) && all_but_trigger(d, t, p) && (t != "*" || ROUTINE.iter().all(|x| has(p, x)));
+            let all = has(p, TRIGGER) && all_but_trigger(d, t, p) && (t != "*" || ROUTINE.iter().all(|x| has(p, x))) && (d != "*" || has(p, FILE));
             let list: Vec<String> = PRIVS
                 .iter()
                 .filter(|x| **x != "GRANT OPTION")
@@ -751,10 +770,10 @@ mod tests {
         let every = format!("{},CREATE USER", ALL);
         for (db, t, p) in [("app", "*", ALL), ("*", "*", &every), ("app", "t", ALL.strip_suffix(",CREATE TEMPORARY TABLES").unwrap())] {
             // (Those of procedures came after it: they go the same way, but not to a table.)
-            let routine = if t == "*" { ",EXECUTE,CREATE ROUTINE,ALTER ROUTINE" } else { "" };
+            let routine = match (db, t) { ("*", _) => ",EXECUTE,CREATE ROUTINE,ALTER ROUTINE,FILE", (_, "*") => ",EXECUTE,CREATE ROUTINE,ALTER ROUTINE", _ => "" };
             assert_eq!(of(db, t, p), (true, all.clone(), format!("{},TRIGGER{}", p, routine)));
             if t == "*" {
-                let row = format!("{},TRIGGER,CREATE ROUTINE,NO EXECUTE,NO ALTER ROUTINE", p);
+                let row = format!("{},TRIGGER,CREATE ROUTINE,NO EXECUTE,NO ALTER ROUTINE{}", p, if db == "*" { ",NO FILE" } else { "" });
                 let some = of(db, t, &row);
                 assert!(some.1.ends_with("TRIGGER, CREATE ROUTINE") && some.2 == row, "{:?}", some);
             }
@@ -766,6 +785,22 @@ mod tests {
         assert_eq!(of("*", "*", ALL), (false, format!("GRANT {}", ALL.replace(',', ", ")), ALL.into()));
         assert_eq!(of("app", "*", "SELECT,CREATE"), (false, "GRANT SELECT, CREATE".into(), "SELECT,CREATE".into()));
         assert_eq!(of("app", "*", "SELECT,TRIGGER"), (true, "GRANT SELECT, TRIGGER".into(), "SELECT,TRIGGER".into()));
+    }
+
+    /// FILE is of all or of nobody, and says nothing about a table.
+    #[test]
+    fn file_is_a_right_by_itself() {
+        let a = acl(&[(USERS, &[&["a", "%"], &["b", "%"]]), (GRANTS, &[&["a", "%", "*", "*", "FILE"], &["b", "%", "app", "*", "SELECT,INSERT"]]), (COLUMN_GRANTS, &[])]);
+        let (x, y) = (a.access(&w("a"), None), a.access(&w("b"), None));
+        assert!(x.allows(FILE, "*", None) && !x.sees("app", "t") && !x.sees_db("app") && !x.on_table("app", "t"));
+        assert_eq!(x.show(), ["GRANT FILE ON *.* TO `a`@`%`"]);
+        assert!(!y.allows(FILE, "*", None));
+        let gives = |sql: &str| gives_file(&crate::parse_in(sql, SYSTEM_DB).unwrap().remove(0).stmt);
+        let every = PRIVS.join(",");
+        for (privs, want) in [("FILE", true), ("SELECT,FILE", true), (every.as_str(), false), ("SELECT", false)] {
+            assert_eq!(gives(&format!("INSERT INTO grants (user, host, db, tbl, privs) VALUES ('x', '%', '*', '*', '{}') ON DUPLICATE KEY UPDATE privs = VALUES(privs)", privs)), want, "{}", privs);
+        }
+        assert!(!gives("INSERT INTO t VALUES ('FILE')"));
     }
 
     #[test]

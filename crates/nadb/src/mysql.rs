@@ -31,6 +31,7 @@ use crate::tls::{self, Stream};
 #[path = "typed.rs"]
 pub(crate) mod typed;
 mod infile;
+pub use infile::good_folder;
 mod rows;
 mod columns;
 mod cursor;
@@ -3697,7 +3698,7 @@ impl Conn {
     fn with_variables(&self, sql: &str) -> Result<Option<String>, (u16, &'static str, String)> {
         // Resolve this connection's EXPLAIN setting and this node's file
         // switch before sending a query to another node.
-        if !(sql.contains("@@") && (contains_ci(sql, "explain_format") || contains_ci(sql, "local_infile"))) {
+        if !(sql.contains("@@") && (contains_ci(sql, "explain_format") || contains_ci(sql, "local_infile") || contains_ci(sql, "secure_file_priv"))) {
             return Ok(put_named(sql, &self.vars, true));
         }
         if nadb_sql::lexer::tokenize(sql).is_ok_and(|ts| ts.iter().any(|t| matches!(&t.tok, nadb_sql::lexer::Tok::Word(w) if w.eq_ignore_ascii_case("@@session.local_infile") || w.eq_ignore_ascii_case("@@local.local_infile")))) {
@@ -3707,6 +3708,9 @@ impl Conn {
         let enabled = nadb_sql::query::LOCAL_INFILE.load(Ordering::Relaxed) as u8;
         for name in ["@@local_infile", "@@global.local_infile"] {
             vars.insert(name.into(), enabled.to_string());
+        }
+        for name in ["@@secure_file_priv", "@@global.secure_file_priv"] {
+            vars.insert(name.into(), nadb_sql::query::SECURE_FILE_PRIV.get().map_or("NULL".into(), |d| quote(format!("{}/", d).as_bytes())));
         }
         for scope in ["", "session.", "local.", "global."] {
             let name = if scope == "global." { "TREE" } else { self.set.explain.name() };
