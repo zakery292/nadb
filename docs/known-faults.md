@@ -1,7 +1,7 @@
 # Known faults of nadb
 
-Everything we know to be wrong, with what to do about it. The newest release is 0.1.7; what it repairs is under [Fixed in 0.1.7](#fixed-in-017).
-**If you run 0.1.6, everything under it is still wrong there.**
+Everything we know to be wrong, with what to do about it. The newest release is 0.1.8; what it repairs is under [Fixed in 0.1.8](#fixed-in-018).
+**If you run 0.1.7, everything under it is still wrong there.**
 Faults of triggers, procedures, full-text search and `LOAD DATA LOCAL` concern 0.1.6 and newer: 0.1.5 does not have them.
 Each repair has a test. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
 
