@@ -42,6 +42,8 @@ The folder has to be committed, for the manifests name a commit of it.
 `.github/workflows/jepsen.yml` runs the ten lists side by side on ten machines. `bin/judge.py` gives one answer for all of them:
 red if a confirmed write is gone, a read was old, a run is missing, a lying client was not caught, or a check failed with anything but nadb's known
 limits at `REPEATABLE READ` (`KNOWN` in `bin/judge.py`, by check): those are printed with every result and do not count.
+Elle says `:unknown` when it runs out of time in its search for an example. At `READ COMMITTED` that counts as good if it was after a kind that this level
+allows: that nothing forbidden is there it has checked completely before (`src/jepsen/nadb/settled.clj`; the summary still shows `:cycle-search-timeout`).
 It runs once for each release, by hand on `main` before the version is tagged, and for a pull request that changes the consensus core
 or the storage engine. Writes are confirmed at `instant` unless a run says `--durability default`.
 
