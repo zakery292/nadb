@@ -33,7 +33,11 @@ pub fn check(st: &Stmt, cat: &Catalog, acl: &Acl, s: &Session, a: &Access) -> R 
     if a.all {
         return Ok(());
     }
-    Check { cat, acl, db: &s.database, a, depth: 0, asked: &[], exists: None }.stmt(st)
+    let c = Check { cat, acl, db: &s.database, a, depth: 0, asked: &[], exists: None };
+    c.stmt(st)?;
+    let mut res = Ok(());
+    crate::functions::each_call(st, &mut |n| if res.is_ok() { res = c.call(n) });
+    res
 }
 
 /// A SELECT that reads the moment its transaction began with (`then`) has
@@ -105,6 +109,14 @@ struct Check<'c> {
     asked: &'static [&'static str],
     /// The SELECT of the EXISTS looked at (its * reads nothing).
     exists: Option<&'c Select>,
+}
+
+impl Denied {
+    /// As a body's statement fails of it: with its number, where the text
+    /// alone does not say it.
+    pub(crate) fn told(self) -> String {
+        if self.code == 1370 { crate::triggers::signal("42000", 1370, &self.text) } else { self.text }
+    }
 }
 
 impl<'c> Check<'c> {
@@ -188,7 +200,12 @@ impl<'c> Check<'c> {
 
     /// What reading db.tbl takes, if it is a view.
     fn view(&self, db: &str, tbl: &str) -> R {
-        self.within(db, tbl, &|inner, v| inner.select(v.query_text()))
+        self.within(db, tbl, &|inner, v| {
+            inner.select(v.query_text())?;
+            let mut res = Ok(());
+            crate::functions::each_of(v.query_text(), &mut |n| if res.is_ok() { res = inner.call(n) });
+            res
+        })
     }
 
     /// Ask `f` for whom the view db.tbl is run, if it is one: its definer, or
@@ -446,18 +463,6 @@ impl<'c> Check<'c> {
                 Expr::Col(q, n) => self.read(q.as_deref(), n, scopes),
                 Expr::Exists(q) => Check { exists: Some(q), ..*self }.names(q, scopes),
                 Expr::Subquery(q) => self.names(q, scopes),
-                Expr::Func(..) => match crate::functions::called(x) {
-                    // (One that is not there is told when it runs.)
-                    Some((n, _)) => {
-                        let (db, n) = self.split(n);
-                        let full = format!("{}.{}", db, n);
-                        match crate::procs::there(&full, self.cat) {
-                            true => self.routine("EXECUTE", db, &full, true, true),
-                            false => Ok(()),
-                        }
-                    }
-                    None => Ok(()),
-                },
                 _ => Ok(()),
             };
         });
@@ -683,6 +688,14 @@ impl<'c> Check<'c> {
             Stmt::Show(sh) => self.show(sh),
             _ => Ok(()),
         }
+    }
+
+    /// May it run the function of this name? (One that is not there is told
+    /// when it runs.)
+    fn call(&self, name: &str) -> R {
+        let (db, n) = name.split_once('.').unwrap_or((self.db, name));
+        let full = format!("{}.{}", db, n);
+        if crate::procs::there(&full, self.cat) { self.routine("EXECUTE", db, &full, true, true) } else { Ok(()) }
     }
 
     /// May it make (`there` false), run or drop this procedure, or function?
@@ -981,6 +994,33 @@ mod tests {
         let cat = db.cat();
         let a = cat.acl.access(&("ann".into(), "%".into()), None);
         check(&Db::stmt(sql), &cat, &cat.acl, &db.s, &a).err().map_or(0, |d| d.code)
+    }
+
+    /// EXECUTE, wherever a stored function stands in a statement: also where
+    /// the rights on the tables are had as a whole, or no table is read.
+    #[test]
+    fn stored_functions() {
+        let all = ("ann", "app", "*", "SELECT,INSERT,UPDATE,DELETE");
+        let statements = ["SELECT f()", "SELECT app.F()", "SELECT a FROM t ORDER BY f()", "SELECT a FROM t GROUP BY a HAVING f() = 1", "SELECT 1 FROM t JOIN u ON u.id = f()", "SELECT SUM(a) OVER (ORDER BY f()) FROM t",
+            "SELECT 1 FROM t WHERE EXISTS (SELECT f())", "SELECT * FROM (SELECT f() x) q", "WITH q AS (SELECT f() x) SELECT 1 FROM q", "SELECT 1 UNION SELECT f()", "SELECT IF(1, 2, f())", "INSERT INTO t (a) VALUES (f())",
+            "INSERT INTO t (a) SELECT f()", "INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE a = f()", "UPDATE t SET a = f()", "UPDATE t SET a = 1 WHERE f() = 1", "DELETE FROM t WHERE f() = 1", "EXPLAIN SELECT f()"];
+        for (grants, want) in [(vec![all], 1370), (vec![("ann", "app", "*", "SELECT,INSERT,UPDATE,DELETE,EXECUTE")], 0), (vec![all, ("ann", "other", "*", "EXECUTE")], 1370)] {
+            let db = setup(&grants, &[]);
+            db.ok("CREATE FUNCTION f() RETURNS INT NO SQL RETURN 1");
+            for sql in statements {
+                assert_eq!(code(&db, sql), want, "{sql} {grants:?}");
+            }
+            assert_eq!(code(&db, "CREATE FUNCTION g() RETURNS INT NO SQL RETURN 1"), 1044);
+            assert_eq!(code(&db, "DROP FUNCTION f"), 1370);
+            assert_eq!(code(&db, "SELECT nope()"), 0, "told when it runs");
+        }
+        // A view asks it of whom it runs for.
+        for (owner, security, want) in [("SELECT,EXECUTE", "DEFINER", 0), ("SELECT", "DEFINER", 1356), ("SELECT,EXECUTE", "INVOKER", 1356)] {
+            let db = setup(&[all, ("own", "app", "*", owner)], &[]);
+            db.ok("CREATE FUNCTION f() RETURNS INT NO SQL RETURN 1");
+            db.ok(&format!("CREATE DEFINER=own@`%` SQL SECURITY {security} VIEW w AS SELECT a, f() x FROM t"));
+            assert_eq!(code(&db, "SELECT a FROM w"), want, "{owner} {security}");
+        }
     }
 
     #[test]

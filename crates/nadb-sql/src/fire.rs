@@ -565,7 +565,7 @@ impl Frame<'_, '_> {
     /// May the definer? (Not under row policies yet: refused, never passed over.)
     fn may(&self, st: &Stmt) -> Result<(), String> {
         let (cat, Some(a)) = (&self.on.cat, &self.s.access) else { return Ok(()) };
-        crate::access::check(st, cat, &cat.acl, &self.s, a).map_err(|d| d.text)?;
+        crate::access::check(st, cat, &cat.acl, &self.s, a).map_err(|d| d.told())?;
         if !cat.acl.security.is_empty() && !a.bypass {
             if let Some(n) = under(crate::query::params::names_of(st, &self.s.database), cat).iter().find(|n| cat.get(n).is_some_and(|t| crate::query::policy::held(t, cat, &self.s))) {
                 return Err(format!("nadb does not run a trigger yet whose definer is under a row policy (table '{}')", n.rsplit('.').next().unwrap_or(n)));

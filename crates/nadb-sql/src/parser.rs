@@ -3557,7 +3557,10 @@ impl<'a> Parser<'a> {
                             args.extend(iv);
                         }
                     }
-                    if !matches!(args.first(), Some(Expr::Keyword(..) | Expr::Star)) && crate::funcs::unknown(&name).is_some_and(|e| e.starts_with("FUNCTION ")) {
+                    if crate::funcs::unknown(&name).is_some_and(|e| e.starts_with("FUNCTION ")) {
+                        if matches!(args.first(), Some(Expr::Keyword(k, _)) if k == "DISTINCT") || matches!(args.first(), Some(Expr::Star)) {
+                            return self.err("DISTINCT and * go to the functions of groups");
+                        }
                         return Ok(self.stored_call(None, &w, args));
                     }
                     self.native(&name, &mut args)?;

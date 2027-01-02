@@ -1611,13 +1611,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Some(t) => t.reads_from(view, cat, &StoreReader { store: &store, at: store.applied() }),
                     None => (view, cat),
                 };
-                // (Its accounts and policies are those of now all the same.)
+                // (Its accounts, policies and functions are those of now all the same.)
                 let earlier = !std::sync::Arc::ptr_eq(&cat, &now_cat);
-                let (then, cat) = if earlier { let c = Catalog { acl: now_cat.acl.clone(), ..(*cat).clone() }; (Some(cat), std::sync::Arc::new(c)) } else { (None, cat) };
+                let (then, cat) = if earlier { let c = Catalog { acl: now_cat.acl.clone(), functions: now_cat.functions.clone(), ..(*cat).clone() }; (Some(cat), std::sync::Arc::new(c)) } else { (None, cat) };
                 let cat = match with_temporary(&mut temps, cat, &now_cat, &StoreReader { store: &store, at: store.applied() }, &opts, &db) {
                     Ok(c) => c,
                     Err(e) => {
-                        let _ = reply.send(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
+                        let _ = reply.send(statement_error(&e));
                         continue;
                     }
                 };
@@ -1809,7 +1809,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                     .unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"query","detail":"{}"}}"#, esc(e))),
                                 None => result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more),
                             },
-                            Err(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)),
+                            Err(e) => statement_error(&e),
                         });
                         drop(slot);
                     };
@@ -1958,7 +1958,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let mine = match own_catalog(&mut temps, &shared_catalog, &rd, &opts, &db) {
                         Ok(c) => c,
                         Err(e) => {
-                            leave(&node, now(), &mut proving, reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
+                            leave(&node, now(), &mut proving, reply, statement_error(&e));
                             continue;
                         }
                     };
@@ -2219,7 +2219,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         Ok(None) => {}
                         Ok(Some(tables)) => r.skip = Some(Arc::new(crate::skip::Skip::new(tables, txs.iter().filter(|(id, _)| Some(**id) != r.tx).map(|(_, t)| &t.locks), locks_exclusive(&r.stmt)))),
                         Err(e) => {
-                            let _ = r.reply.send(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
+                            let _ = r.reply.send(statement_error(&e));
                             sql_running = None;
                             continue;
                         }
@@ -5256,6 +5256,15 @@ impl Reader for StoreReader<'_> {
     }
     fn visit_until(&self, start: &[u8], end: &[u8], until: Instant, f: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> Option<Vec<u8>> {
         self.store.view(self.at).ok()?.visit_until(start, end, Some(until), f)
+    }
+}
+
+/// A statement failed. (A SIGNAL brings its own number: of a stored function,
+/// in a read too.)
+pub(crate) fn statement_error(e: &str) -> String {
+    match nadb_sql::triggers::signalled(e) {
+        Some((state, code, text)) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\",\"code\":{},\"state\":\"{}\"}}", esc(&text), code, state),
+        None => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(e)),
     }
 }
 

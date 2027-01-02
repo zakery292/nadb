@@ -632,7 +632,7 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
     let _digits = crate::rare::Digits::of(s);
     let _using = crate::fire::Using::of(stmt, cat, s);
     let writing = crate::functions::Writing::of(stmt, cat, s);
-    crate::functions::in_definition(stmt, cat, s)?;
+    crate::functions::in_definition(stmt)?;
     let called = crate::functions::write(stmt, cat, s)?;
     let stmt = called.as_ref().unwrap_or(stmt);
     let ignore = matches!(stmt, Stmt::CreateTable(ast::CreateTable { duplicate: ast::Duplicate::Ignore, .. }) | Stmt::Insert(ast::Insert { ignore: true, .. }) | Stmt::Update(ast::Update { ignore: true, .. }) | Stmt::Delete(ast::Delete { ignore: true, .. }));

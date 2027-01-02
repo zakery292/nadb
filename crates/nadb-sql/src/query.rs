@@ -7487,7 +7487,7 @@ pub fn uses_subquery(sel: &Select) -> bool {
 fn computed_column(e: &Expr, sources: &Sources, ctx: &Ctx, title: String) -> Column {
     Column {
         nullable: maybe_null(e, sources),
-        kind: whole::moment(e, sources).or_else(|| made_kind(e, sources)),
+        kind: crate::functions::gives(e).or_else(|| whole::moment(e, sources)).or_else(|| made_kind(e, sources)),
         mode: crate::eval::expr_mode(e, ctx),
         sort: if matches!(e, Expr::Lit(Lit::Null)) { Sort::Null } else if date_kind(e, sources).is_none() && is_text(e, sources) { Sort::Text } else { shown_digits(e, sources).map_or(Sort::Unknown, Sort::Digits) },
         whole: matches!(num_kind(e, sources), Some(Kind::Int { .. })).then(|| unsigned_bits(e, sources).is_some()),
@@ -15049,7 +15049,8 @@ mod tests {
             assert!(q(&db, "SHOW CREATE VIEW v")[0][1].contains("DEFINER=`root`@`%`"), "{}", sql);
         }
         // (No view: a routine whose text has the word.)
-        assert!(run(&mut db, "CREATE DEFINER=CURRENT_USER() FUNCTION f() RETURNS INT RETURN (SELECT 1 AS view)").is_err());
+        run(&mut db, "CREATE DEFINER=CURRENT_USER() FUNCTION f() RETURNS INT RETURN (SELECT 1 AS view)").unwrap();
+        assert!(q(&db, "SHOW CREATE FUNCTION f")[0][2].starts_with("CREATE DEFINER=`root`@`%` FUNCTION"));
         run(&mut db, "CREATE DEFINER=CURRENT_USER() PROCEDURE p() SELECT 1 AS view").unwrap();
         assert!(q(&db, "SHOW CREATE PROCEDURE p")[0][2].starts_with("CREATE DEFINER=`root`@`%` PROCEDURE"));
     }

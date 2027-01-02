@@ -271,6 +271,9 @@ pub fn create(c: &CreateProcedure, cat: &Catalog, ctx: &Ctx, s: &Session) -> Res
     if cat.acl.limited && cat.acl.account(&who).is_none() {
         ctx.more.note(1449, format!("The user specified as a definer ('{}'@'{}') does not exist", who.0, who.1));
     }
+    if function && crate::funcs::unknown(&name.to_lowercase()).is_none() {
+        ctx.more.note(1585, format!("This function '{}' has the same name as a native function", name));
+    }
     let raw = Procedure::encode(c, name, &definer, s.sql_mode.as_deref().unwrap_or(crate::session::DEFAULT_SQL_MODE), ctx.wall.as_ref().unwrap_or(&ctx.now));
     // Read back as it will load, before anything is written.
     if !Procedure::decode(db, &raw)?.made.same(c) {
@@ -411,6 +414,14 @@ pub(crate) fn parameters(cat: &Catalog, a: Option<&Access>, of: Told) -> Vec<Vec
         }
     }
     out
+}
+
+/// The type that these words name.
+pub(crate) fn kind_of(ty: &str) -> Option<Kind> {
+    match crate::parse_script(&format!("CREATE TABLE routine (a {})", ty)).ok()?.pop()?.stmt {
+        Stmt::CreateTable(ct) => TableDef::new(&ct, 0, "routine").ok().and_then(|t| t.columns.into_iter().find(|c| c.name == "a")).map(|c| c.kind),
+        _ => None,
+    }
 }
 
 /// A table whose columns are its parameters, the first what a function gives.

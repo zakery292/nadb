@@ -67,10 +67,49 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Func(CALL.into(), std::iter::once(Expr::Subquery(Box::new(marker))).chain(args).collect())
 }
 
+/// The type that a call gives, told with it once that is known (`resolved`).
+fn told(marker: &Expr, returns: &Var) -> Expr {
+    match marker {
+        Expr::Subquery(q) => {
+            let mut q = q.clone();
+            q.items.truncate(1);
+            q.items.push(SelItem::Expr(Expr::Lit(Lit::Str(returns.ty.clone())), None));
+            Expr::Subquery(q)
+        }
+        e => e.clone(),
+    }
+}
+
+/// The type of an expression that is a call and nothing more, as the function
+/// was made with it (INT, and not the BIGINT it is worked out as).
+pub(crate) fn gives(e: &Expr) -> Option<Kind> {
+    thread_local!(static KINDS: RefCell<HashMap<String, Option<Kind>>> = RefCell::new(HashMap::new()));
+    match e {
+        Expr::Cast { e, .. } => gives(e),
+        Expr::Func(n, a) if n == crate::eval::AS_COLUMN || n == crate::eval::OF_COLLATION => gives(a.first()?),
+        Expr::Subquery(q) if once(q) => match q.items.as_slice() {
+            [SelItem::Expr(e, _)] => gives(e),
+            _ => None,
+        },
+        Expr::Func(n, a) if n == KNOWN || n == ONCE => {
+            let Some(Expr::Subquery(q)) = a.first() else { return None };
+            let Some(SelItem::Expr(Expr::Lit(Lit::Str(ty)), _)) = q.items.get(1) else { return None };
+            KINDS.with(|k| {
+                let mut k = k.borrow_mut();
+                if k.len() > 256 {
+                    k.clear();
+                }
+                k.entry(ty.clone()).or_insert_with(|| crate::procs::kind_of(ty)).clone()
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The name in a marker; None: it is a subquery like any other.
 pub(crate) fn marker(q: &Select) -> Option<&str> {
     match q.items.as_slice() {
-        [SelItem::Expr(Expr::Lit(Lit::Str(n)), None)] if q.from.is_none() => n.strip_prefix(MARKER),
+        [SelItem::Expr(Expr::Lit(Lit::Str(n)), None), ..] if q.from.is_none() => n.strip_prefix(MARKER),
         _ => None,
     }
 }
@@ -125,7 +164,11 @@ fn each_in(e: &Expr, f: &mut dyn FnMut(&str)) {
     });
 }
 
-fn each_of(q: &Select, f: &mut dyn FnMut(&str)) {
+/// The same of a query.
+pub(crate) fn each_of(q: &Select, f: &mut dyn FnMut(&str)) {
+    if !ANY.load(Ordering::Relaxed) {
+        return;
+    }
     crate::query::select_exprs(q).into_iter().for_each(|e| each_in(e, f));
     q.from.iter().chain(q.joins.iter().map(|j| &j.table)).filter_map(|t| t.sub.as_ref()).for_each(|s| each_of(s, f));
     q.union.iter().for_each(|(_, m)| each_of(m, f));
@@ -217,7 +260,7 @@ pub(crate) fn resolved(e: &Expr, cat: &Catalog, s: &Session) -> Result<Expr, Str
             // column of the row.)
             let once = f.made.deterministic && args.iter().all(|a| matches!(a, Expr::Lit(l) if !matches!(l, Lit::Param(_))) || matches!(a, Expr::Unary("-", x) if matches!(**x, Expr::Lit(_))));
             let alone = |e: Expr| Expr::Subquery(Box::new(Select { items: vec![SelItem::Expr(e, None)], ..Select::nothing() }));
-            let call = |n: &str| Expr::Func(n.into(), a.clone());
+            let call = |n: &str| Expr::Func(n.into(), std::iter::once(told(&a[0], returns)).chain(a[1..].iter().cloned()).collect());
             Some(match &returns.col.kind {
                 _ if !once => of_type(call(KNOWN), &returns.col),
                 _ => of_type(alone(call(ONCE)), &returns.col),
@@ -313,11 +356,9 @@ pub(crate) fn write(st: &Stmt, cat: &Catalog, s: &Session) -> Result<Option<Stmt
 }
 
 /// A definition of a table that calls a stored function, which none may.
-pub(crate) fn in_definition(st: &Stmt, cat: &Catalog, s: &Session) -> Result<(), String> {
-    if cat.functions.is_empty() {
-        return Ok(());
-    }
-    let there = |e: &Expr| first(e).filter(|n| find(n, cat, s).is_ok());
+pub(crate) fn in_definition(st: &Stmt) -> Result<(), String> {
+    // (One that is not there too.)
+    let there = first;
     let of = |ct: &CreateTable| -> Result<(), String> {
         for c in &ct.columns {
             if let Some(f) = c.generated.as_ref().and_then(|g| there(&g.0)) {
@@ -327,8 +368,9 @@ pub(crate) fn in_definition(st: &Stmt, cat: &Catalog, s: &Session) -> Result<(),
                 return Err(format!("Default value expression of column '{}' contains a disallowed function: `{}`.", c.name, f));
             }
         }
-        if let Some((c, f)) = ct.checks.iter().find_map(|c| Some((c, there(&c.expr)?))) {
-            return Err(format!("An expression of a check constraint '{}' contains disallowed function: `{}`.", c.name.as_deref().unwrap_or(""), f));
+        let short = ct.name.rsplit('.').next().unwrap_or(&ct.name);
+        if let Some((n, f)) = ct.checks.iter().zip(crate::checks::names(ct, short)).find_map(|(c, n)| Some((n, there(&c.expr)?))) {
+            return Err(format!("An expression of a check constraint '{}' contains disallowed function: `{}`.", n, f));
         }
         match ct.indexes.iter().find(|i| i.parts.iter().any(|p| p.expr.as_ref().and_then(there).is_some())) {
             Some(i) => Err(format!("Expression of functional index '{}' contains a disallowed function.", i.name.as_deref().unwrap_or("functional_index"))),
@@ -898,7 +940,7 @@ impl<'a> Frame<'a> {
     fn may(&self, q: &Select) -> Result<(), String> {
         let st = Stmt::Select(q.clone());
         if let Some(a) = &self.s.access {
-            crate::access::check(&st, self.cat, &self.cat.acl, &self.s, a).map_err(|d| d.text)?;
+            crate::access::check(&st, self.cat, &self.cat.acl, &self.s, a).map_err(|d| d.told())?;
         }
         let tables = crate::fire::under(crate::query::params::names_of(&st, &self.s.database), self.cat);
         if let (Some(a), false) = (&self.s.access, self.cat.acl.security.is_empty()) {
@@ -1043,7 +1085,9 @@ impl<'a> Frame<'a> {
             Code::Iterate(l) => Flow::Iterate(l.clone()),
             Code::Return(a) => {
                 let col = self.returns;
-                Flow::Return(or_raise!(self, ctx, self.given(a, col, ctx)))
+                // (MySQL has other words for it than for a variable.)
+                let long = |e: String| e.replace("Data too long for column '", "Data truncated for column '");
+                Flow::Return(or_raise!(self, ctx, self.given(a, col, ctx).map_err(long)))
             }
             Code::Into(a, names) => {
                 let mut r = or_raise!(self, ctx, self.rows(a, None, ctx));

@@ -3836,7 +3836,7 @@ impl Conn {
             };
             let ans = match local {
                 Some(Ok(ans)) => ans,
-                Some(Err(e)) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", crate::server::esc(&e)),
+                Some(Err(e)) => crate::server::statement_error(&e),
                 None => self.run_checked(&db, &text, None),
             };
             if crate::field(&ans, "ok") == Some("true") {

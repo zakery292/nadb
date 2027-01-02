@@ -1222,12 +1222,13 @@ mod tests {
         }
         for (sql, why) in [
             ("SELECT SIN()", "Incorrect parameter count in the call to native function 'SIN'"),
-            ("SELECT FOO(1)", "FUNCTION foo does not exist"),
             ("SELECT ST_X(1)", "function ST_X() is not supported yet"),
             ("SELECT LEFT('a')", "You have an error in your SQL syntax"),
         ] {
             assert!(crate::parse_script(sql).unwrap_err().to_string().starts_with(why), "{}", sql);
         }
+        // (It may be a stored function: told when it runs.)
+        assert_eq!(d.q("SELECT FOO(1)"), "ERR FUNCTION app.FOO does not exist");
     }
 
     #[test]
@@ -1280,7 +1281,7 @@ mod tests {
             assert_eq!(d.q(sql), want, "{}", sql);
         }
         assert!(d.err("INSERT INTO f (id, a) VALUES (9, SLEEP(1))").contains("not supported yet"));
-        assert!(d.err("CREATE TABLE w (a INT, b INT AS (FOO(a)))").contains("FUNCTION foo does not exist"));
+        assert_eq!(d.err("CREATE TABLE w (a INT, b INT AS (FOO(a)))"), "Expression of generated column 'b' contains a disallowed function: `FOO`.");
         // LAST_INSERT_ID(n): the session's id from now on, unless one is generated.
         assert_eq!(d.ok("UPDATE f SET a = LAST_INSERT_ID(a + 1) WHERE id = 1").said_id, Some(6));
         assert_eq!(d.ok("UPDATE f SET a = LAST_INSERT_ID(a + 1) WHERE id = 99").said_id, None);

@@ -389,7 +389,9 @@ impl Parser<'_> {
         let first = self.p;
         let body = self.routine_step(&mut known)?;
         if function && !known.returned {
-            return told(format!("No RETURN found in FUNCTION {}", name.trim_start_matches('\u{2}')));
+            let short = name.trim_start_matches('\u{2}');
+            let full = if short.contains('.') && short == name { short.to_string() } else { self.db.as_deref().filter(|d| !d.is_empty()).map_or(short.to_string(), |d| format!("{}.{}", d, short)) };
+            return told(format!("No RETURN found in FUNCTION {}", full));
         }
         let code = match &returns {
             None => None,
