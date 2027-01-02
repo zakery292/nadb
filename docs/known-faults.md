@@ -105,6 +105,7 @@ know of no program that sends one, other databases differ more, and to match MyS
 
 ### Other differences
 
+- On a busy machine the line `slow statement` of a slow `UPDATE` is sometimes missing from the log: in 2 of 60 runs of `crates/nadb/tests/slow.rs`, the same with 0.1.7.
 - When a collation treats two spellings as equal, GROUP BY and MAX can return a different spelling from MySQL 9.7.4. The [range comparison](../compat/index-ranges.js) with seed 48172 shows this on 0.1.5 too.
   In runs with three differences, MAX chose another spelling at 1781 and 2271. GROUP BY at 5094 returned `Ä22` for `a22` with the same minimum and maximum IDs.
   In runs with nine differences these three were among them.

@@ -18,7 +18,7 @@ cost and waiting time. Check short and long statements together and alone.
 | Priority | State | Work |
 |---|---|---|
 | 1 | In work | Find which reads miss the [block cache](07-storage-engine.md) under a heavy mixed load, and keep what is used in it. Since 0.1.8 it holds about twice as much. |
-| 1 | In work | Reduce the work every statement pays for, including dispatch and preparing its answer. The main loop [no longer does some of it](02-write-path.md#what-the-main-loop-leaves-out-of-a-small-statement). |
+| 1 | In work | Reduce the work every statement pays for, including dispatch and preparing its answer. The main loop [no longer does some of it](02-write-path.md#what-the-main-loop-leaves-out-of-a-small-statement). In 0.1.9 a [locking read, UPDATE or DELETE by key, or a small INSERT](02-write-path.md#a-statement-tried-by-its-connection) in a transaction runs on its connection's thread. |
 | 2 | Open | Size the [memtable](07-storage-engine.md) according to the node's memory budget. |
 | 3 | Open | Choose how many reads run at once from the CPUs available. Leave time for the main loop and for writes. |
 | 4 | Open | Choose a join plan for `ORDER BY … LIMIT` by the bytes it will read as well as the number of rows. |
@@ -36,6 +36,7 @@ open. See R3 and R9 below.
 | M5.5 | In 0.1.9, more to do | [Full-text search](19-fulltext.md) in natural language mode with its score, the operators of the Boolean mode, and one index over several columns. Open: query expansion, other collations. |
 | M5.4 | In 0.1.9, more to do | [Stored functions](21-functions.md) that read, in any statement, and from a dump. Open: functions that write, and a faster loop in a body. |
 | M5.4 | In 0.1.9 | [Scheduled events](22-events.md): each moment runs at most once, whichever node leads. |
+| P14 | In work | In a transaction, a [locking read, UPDATE or DELETE by key, or a small INSERT](02-write-path.md#a-statement-tried-by-its-connection) is worked out by its connection's thread. |
 
 ### New in 0.1.8
 
@@ -138,12 +139,10 @@ how individual features were checked.
 | M5.2 | Done in 0.1.4 | Apply index hints when choosing keys. |
 | M5.3 | Done in 0.1.0 | Temporary tables, hidden row IDs, expression indexes and `CREATE TABLE … LIKE`. |
 | M5.3 | Open | Multi-valued keys and table partitioning. |
-<<<<<<< HEAD
 | M5.4 | Open | Stored functions and scheduled events. |
 | M5.5 | In 0.1.9 | [`JSON_TABLE`](10-mysql-protocol.md#json_table). |
 | M5.5 | In 0.1.9 | [`LOAD DATA INFILE`](10-mysql-protocol.md#load-data-infile) of the server's own files, from one folder. |
 | M5.5 | Open | `LOAD XML` and spatial types. |
-=======
 | M5.4 | Open | Stored functions that write. |
 | M5.5 | Open | Server-side file loading, `JSON_TABLE` and spatial types. |
 >>>>>>> functions
@@ -238,7 +237,7 @@ See [access control](06-access-control.md) and [network roles](09-network-and-ro
 | P4 | Done in 0.1.0 | Parallel joins and choosing the starting table. |
 | P5 | Done in 0.1.0 | Seek to group boundaries for eligible minima and maxima. |
 | P6 | Open | Parallel reads within transactions. |
-| P7 | In work | Lower the CPU cost of a small statement. [Less is prepared again](10-mysql-protocol.md#what-is-not-prepared-again) for each one. Next: index choice, UPDATE on the main loop and rows listed by a secondary index. |
+| P7 | In work | Lower the CPU cost of a small statement. [Less is prepared again](10-mysql-protocol.md#what-is-not-prepared-again) for each one. In a transaction an `UPDATE` by key [runs on its connection's thread](02-write-path.md#a-statement-tried-by-its-connection). Next: index choice, the same outside a transaction, and rows listed by a secondary index. |
 | P8 | Open | Reduce the longest waits for heavily contested rows. |
 | P9 | Open | Attribute stalls to checkpoints, compaction and log cleaning in metrics. |
 | P10 | Open | Allow writes throughout a table rewrite. Today a copying ALTER holds back writes to that table. |

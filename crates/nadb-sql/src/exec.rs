@@ -1009,9 +1009,10 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
     };
     let ai_col = t.auto_inc_column();
     let ai_key = catalog_autoinc_key(t.id);
-    let mut counter = {
-        let l = Layered { base: rd, batch };
-        l.get(&ai_key).map(|v| u64::from_le_bytes(v[..8].try_into().unwrap())).unwrap_or(0)
+    // (Of a table that gives out no ids nobody asks for one.)
+    let mut counter = match ai_col {
+        Some(_) => Layered { base: rd, batch }.get(&ai_key).map_or(0, |v| u64::from_le_bytes(v[..8].try_into().unwrap())),
+        None => 0,
     };
     let mut ids = ctx.more.ids();
     // (Of the whole statement, of which these rows may be a part.)
