@@ -27,6 +27,7 @@
                          [linear :as linear]
                          [manifest :as manifest]
                          [remote :as remote]
+                         [settled :as settled]
                          [workloads :as w]]))
 
 (def workloads
@@ -354,7 +355,9 @@
                           :workload   (let [c (:checker workload)]
                                         (reify checker/Checker
                                           (check [_ test history o]
-                                            (checker/check c test (h/remove #(= :final (:f %)) history) o))))}))})))
+                                            (settled/settle
+                                              (when (#{:append :wr} (:workload opts)) (:expected-consistency-model opts))
+                                              (checker/check c test (h/remove #(= :final (:f %)) history) o)))))}))})))
 
 (defn faults [s] (if (= s "none") [] (mapv keyword (str/split s #","))))
 

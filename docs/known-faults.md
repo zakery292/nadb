@@ -329,6 +329,12 @@ know of no program that sends one, other databases differ more, and to match MyS
   and 4,441 with 0.1.6, which confirmed them from memory; MySQL 9.7.4, which also waits for its disk, did 668 ([all figures](STATUS.md#017-beside-016-and-mysql-974)).
   Give each node a disk of its own, best one with protection against power loss, which confirms a flush at once. To keep what you had, start **every** node with `--durability default`. During the upgrade the node that leads decides.
 
+- **Before you go back from 0.1.8 to 0.1.7 or older,** undo what the older version cannot read; otherwise that node ends as soon as it should lead, or does not start. Nothing is damaged: start 0.1.8 again, do this, then go back.
+  - Drop all [stored functions](21-functions.md#5-where-it-is-kept-upgrade-and-going-back) and [events](22-events.md#5-where-it-is-kept-upgrade-and-going-back).
+  - Drop [FULLTEXT indexes over several columns](19-fulltext.md), and procedures and triggers with a `MATCH` inside.
+  - Drop views, triggers and procedures with `JSON_TABLE`, and take back the FILE right: `REVOKE FILE ON *.* FROM ...`.
+  - `ALTER TABLE t FORCE` for every table that [lost an index](10-mysql-protocol.md) since the upgrade; the older node names such a table in its log.
+
 - **Going back to 0.1.5 or older** blocks accounts marked for authenticator codes or denied web access on both HTTP and MySQL. See [going back](13-setup.md#4a-upgrading-nadb-upgrade).
 
 - In the upgrade test on the minimal Ubuntu image, `dpkg --verify nadb` reported a missing `/usr/share/doc/nadb/NOTICE` but exited successfully. The package includes the file.
