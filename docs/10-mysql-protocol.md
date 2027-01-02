@@ -884,8 +884,9 @@ JOIN JSON_TABLE(o.items, '$[*]' COLUMNS (
   and `NULL`, `ERROR` or `DEFAULT '...'` for `ON EMPTY` and `ON ERROR`. Types,
   cutting, NULLs, error numbers and warnings are those of MySQL 9.7.4, except for
   the list below. A value that does not fit gives NULL unless `ERROR ON ERROR` asks.
-- A document is read once for each row of the tables it names columns of, however many
-  rows come of it. The rows are held until the statement ends and count toward
+- Each different document is read once, and its rows are held once, however many
+  rows have it. (Before that the documents of all joined rows are held for a moment, equal ones
+  too: 900 times one of 600 KB is refused for its size.) The rows are held until the statement ends and count toward
   the result pool, as those of a derived table. A document is read in its text,
   without building a tree of it. All documents of the rows that `WHERE` leaves are read
   before the first row is answered, also with a `LIMIT`: over a very large table

@@ -1851,6 +1851,9 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
 }
 
 fn function(name: &str, mut a: Vec<Value>, ctx: &mut Ctx, binary: bool) -> Result<Value, String> {
+    if name == crate::query::LATERAL_VALUE {
+        return Ok(a.split_first().map_or(Value::Null, |(id, key)| ctx.more.value_of(id, key)));
+    }
     if name == crate::fulltext::MATCH {
         let q = ctx.more.search.as_ref().ok_or(crate::fulltext::UNSUPPORTED)?;
         return Ok(Value::Int(matches!(a.first(), Some(Value::Text(t)) if q.matches(t)) as i64));

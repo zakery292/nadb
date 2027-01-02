@@ -45,6 +45,8 @@ pub struct Extra {
     pub no_copies: bool,
     pub(crate) search: Option<Arc<crate::fulltext::Search>>,
     kept: Arc<Mutex<Kept>>,
+    /// Of the LATERAL tables held now (lateral.rs).
+    values: Arc<std::sync::RwLock<(u64, HashMap<u64, crate::query::LateralValues>)>>,
 }
 
 #[derive(Default)]
@@ -92,6 +94,22 @@ impl std::fmt::Debug for Extra {
 }
 
 impl Extra {
+    pub(crate) fn keep_values(&self, v: crate::query::LateralValues) -> u64 {
+        let mut all = self.values.write().unwrap_or_else(|e| e.into_inner());
+        all.0 += 1;
+        let id = all.0;
+        all.1.insert(id, v);
+        id
+    }
+    pub(crate) fn drop_values(&self, id: u64) {
+        self.values.write().unwrap_or_else(|e| e.into_inner()).1.remove(&id);
+    }
+    /// Which value the row with this key has; NULL: none that was run.
+    pub(crate) fn value_of(&self, id: &Value, key: &[Value]) -> Value {
+        let all = self.values.read().unwrap_or_else(|e| e.into_inner());
+        let of = id.as_i128().and_then(|id| all.1.get(&(id as u64)));
+        of.and_then(|v| v.get(&crate::value::row_encode(key))).map_or(Value::Null, |&n| Value::Int(n.into()))
+    }
     /// What LAST_INSERT_ID(n) said in this statement: the session's from now on.
     pub fn last_id(&self) -> Option<u64> {
         self.kept().last_id

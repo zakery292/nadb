@@ -255,6 +255,13 @@ fn rows_are_told_apart() {
         assert_eq!(d.q(&format!("SELECT j.v FROM (SELECT 1 a) o LEFT JOIN x ON TRUE LEFT JOIN {} ON TRUE ORDER BY v", j)), want, "{}", columns);
         assert_eq!(d.q(&format!("SELECT j.v FROM (SELECT * FROM x) x JOIN {} ORDER BY v", j)), want, "{}", columns);
         assert_eq!(d.q(&format!("SELECT l.v FROM x, LATERAL (SELECT SUM(v) v FROM {}) l ORDER BY 1", j)), want, "{}", columns);
+        // The same with one document for all: they share what comes of it.
+        d.ok("UPDATE x SET doc = '[7,8]'");
+        let n = want.split(", ").count() * 2;
+        for from in ["x JOIN", "(SELECT * FROM x) x JOIN", "(SELECT 1 a) o LEFT JOIN x ON TRUE JOIN"] {
+            assert_eq!(d.q(&format!("SELECT COUNT(*), SUM(v = 7) FROM {} {}", from, j)), format!("{}|{}", n, n / 2), "{} {}", columns, from);
+            assert_eq!(d.q(&format!("SELECT COUNT(*), SUM(v = 7) FROM {} LATERAL (SELECT v FROM {}) l", from, j)), format!("{}|{}", n, n / 2), "{} {}", columns, from);
+        }
         d.ok("DROP TABLE x");
     }
     // No row at all on the LEFT JOIN's right, yet a document.
@@ -297,6 +304,49 @@ fn a_recursive_query_goes_on_beside_a_held_table() {
     }
     let tree = r#"{"id":1,"kids":[{"id":2,"kids":[{"id":3}]},{"id":4}]}"#;
     assert_eq!(d.q(&format!("WITH RECURSIVE x AS (SELECT CAST('{}' AS JSON) node, 1 depth UNION ALL SELECT j.node, depth + 1 FROM x JOIN JSON_TABLE(x.node, '$.kids[*]' COLUMNS (node JSON PATH '$')) j) SELECT node->'$.id' id, depth FROM x ORDER BY id", tree)), "1|1, 2|2, 3|3, 4|2");
+}
+
+/// What is held is for each different value, not for each row that has it:
+/// with a connection's ceiling that the rows of each would not fit in.
+#[test]
+fn equal_values_are_held_once() {
+    struct Ceiling(usize);
+    impl Drop for Ceiling {
+        fn drop(&mut self) {
+            crate::query::console::BUFFER_LIMIT.set(self.0);
+        }
+    }
+    let d = Db::new();
+    d.ok("CREATE TABLE b (id INT PRIMARY KEY, s TEXT, v INT)");
+    d.ok("CREATE TABLE a (id INT PRIMARY KEY, s TEXT, w VARCHAR(20), doc JSON)");
+    let doc = format!("[{}]", (0..100).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+    d.ok(&format!("INSERT INTO b VALUES {}", (0..300).map(|i| format!("({i}, 's{}', {i})", i % 3)).collect::<Vec<_>>().join(",")));
+    d.ok(&format!("INSERT INTO a VALUES {}", (0..600).map(|i| format!("({i}, 's{}', 'S{}', '{doc}')", i % 3, i % 3)).collect::<Vec<_>>().join(",")));
+    let _back = Ceiling(crate::query::console::BUFFER_LIMIT.replace(1_500_000));
+    // (Each row's own would be 60,000 rows held.)
+    assert!(d.q("SELECT COUNT(*) FROM (SELECT a.id, b.v FROM a JOIN b ON b.s = a.s LIMIT 60000) x").starts_with("ERR Too much data to hold"));
+    for (q, want) in [
+        ("SELECT COUNT(*), SUM(l.v = a.id) FROM a, LATERAL (SELECT b.v FROM b WHERE b.s = a.s) l", "60000|300"),
+        ("SELECT COUNT(*) FROM (SELECT id, s FROM a LIMIT 20000) a, LATERAL (SELECT b.v FROM b WHERE b.s = a.s) l WHERE l.v = a.id", "300"),
+        ("SELECT a.s, SUM(l.v) FROM a, LATERAL (SELECT b.v FROM b WHERE b.s = a.s) l GROUP BY a.s ORDER BY 1", "s0|2970000, s1|2990000, s2|3010000"),
+        ("SELECT COUNT(*) FROM (SELECT LOWER(w) s FROM a) a LEFT JOIN LATERAL (SELECT b.v FROM b WHERE b.s = a.s) l ON TRUE", "60000"),
+        ("SELECT COUNT(*), SUM(j.v) FROM a JOIN JSON_TABLE(a.doc, '$[*]' COLUMNS (v INT PATH '$')) j", "60000|2970000"),
+    ] {
+        assert_eq!(d.q(q), want, "{}", q);
+    }
+}
+
+/// The number of a value is asked wherever the order of the tables puts it.
+#[test]
+fn equal_values_in_another_order_of_the_tables() {
+    let d = Db::new();
+    d.ok("CREATE TABLE a (k CHAR(36) PRIMARY KEY, n INT, v VARCHAR(20))");
+    d.ok("INSERT INTO a VALUES ('k1', 1, 'x'), ('k2', 2, 'y'), ('k3', 2, NULL), ('k4', NULL, 'z'), ('k5', 3, 'x')");
+    d.ok("CREATE TABLE b (n INT, l INT, v VARCHAR(20), PRIMARY KEY (n, l))");
+    d.ok("INSERT INTO b VALUES (1, 1, 'x'), (1, 2, 'y'), (2, 1, 'z'), (2, 2, NULL), (3, 1, 'x')");
+    d.ok("CREATE TABLE c (n INT, v VARCHAR(2000))");
+    d.ok("INSERT INTO c VALUES (1, 'x'), (1, 'x'), (NULL, NULL), (2, 'y'), (3, 'z')");
+    assert_eq!(d.q("SELECT p.n, q.n, l.m, l.w FROM a p JOIN c q ON p.n = q.n JOIN LATERAL (SELECT z.n m, z.v w FROM b z WHERE z.v = q.v OR z.v = p.v) l ON l.m = p.n WHERE p.n < 3"), "1|1|1|x, 1|1|1|x");
 }
 
 /// Rows with the same long value have one run of a LATERAL between them.
