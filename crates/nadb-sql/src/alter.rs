@@ -2596,6 +2596,24 @@ mod dropped_index_tests {
         assert_eq!(d.q("SELECT COUNT(*) FROM w"), "3");
     }
 
+    /// RENAME TO beside other changes: the version of a full-text index stands
+    /// in the stored text once, and not in what is shown.
+    #[test]
+    fn a_full_text_index_and_another_name_in_one_alter() {
+        for sql in ["ALTER TABLE t ADD COLUMN x INT NULL, RENAME TO v", "ALTER TABLE t DROP KEY kn, RENAME TO v", "ALTER TABLE t FORCE, RENAME TO v", "ALTER TABLE t ADD FULLTEXT KEY f2 (b), RENAME TO v", "ALTER TABLE t DROP KEY f, RENAME TO v"] {
+            let d = Db::new();
+            d.ok("CREATE TABLE t (id INT PRIMARY KEY, n INT, a TEXT, b TEXT, KEY kn (n), FULLTEXT KEY f (a))");
+            d.ok("INSERT INTO t VALUES (1, 2, 'some words', 'other words')");
+            d.ok(sql);
+            let left = d.cat().tables["app.v"].indexes.iter().any(|i| i.fulltext) as usize;
+            let v = d.data()[&catalog_table_key("app.v")].clone();
+            let kept = String::from_utf8_lossy(&v[4..]).into_owned();
+            assert_eq!(kept.matches("nadb-fulltext-").count(), left, "{sql}: {kept}");
+            assert!(!d.cat().create_sql["app.v"].contains("nadb-fulltext-"), "{sql}");
+            assert_eq!(d.show_check("v"), "status|OK", "{sql}");
+        }
+    }
+
     /// The counter goes along when the table gets another id.
     #[test]
     fn the_next_id_stays() {

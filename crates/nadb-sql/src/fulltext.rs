@@ -136,6 +136,11 @@ pub(crate) fn unversioned<'a>(t: &TableDef, sql: &'a str) -> Result<&'a str, Str
     }
 }
 
+/// ... without asking which version it is: of a text just made here.
+pub(crate) fn bare(sql: &str) -> &str {
+    sql.strip_prefix("/*nadb-fulltext-").and_then(|s| s.split_once("*/ ")).map_or(sql, |(_, s)| s)
+}
+
 // A single TEXT can have over 13,000 keys. As with a long scan, abandon
 // the trial and redo the entire statement on a write thread. Count inside
 // the row, and charge the input before splitting a very large text.

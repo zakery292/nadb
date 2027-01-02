@@ -5,7 +5,8 @@
 #   - OLD refuses the files and a backup, and names the table, also where the
 #     last index went and its entries are not cleared yet;
 #   - NEW goes on with them; after ALTER TABLE ... FORCE OLD reads them;
-#   - a node that was away for the drop comes back as OLD, leads, and is right.
+#   - a node that was away for the drop comes back as OLD, leads, and is right;
+#   - with both data nodes NEW and there, the drop takes the quick way.
 # Exit code 1 if any of it is not so.
 set -u
 NEW=$(realpath "$1"); OLD=$(realpath "$2"); P=${3:-28900}
@@ -30,6 +31,10 @@ right() { # what
   has "$(q "SELECT COUNT(*) FROM t FORCE INDEX (kn) WHERE n = 20")" '[[2]]' "$1: rows by an index"
   has "$(q "INSERT INTO t VALUES (9,'z',1,7)")" "Duplicate entry" "$1: a duplicate is refused"
 }
+
+reads() { # does OLD take a backup of the cluster as it is?
+  rm -f "$D/now.nadb"; "$NEW" backup --to "$D/now.nadb" >/dev/null 2>&1 && [ -s "$D/now.nadb" ] || { say 1 "a backup to ask OLD with"; return 2; }
+  out=$("$OLD" backup verify "$D/now.nadb" 2>&1); }
 
 for key in uq kl; do
   echo "== one node, DROP KEY $key, then OLD"
@@ -57,9 +62,11 @@ cluster three 3; for i in 0 1 2; do start $i "$NEW" --new-cluster; done
 "$NEW" wait --secs 30 >/dev/null; table; sleep 3
 halt 1; lead 0
 has "$(q "ALTER TABLE t DROP KEY uq")" '"ok":true' "dropped while it is away"
+reads; say $? "... the table was written again: OLD reads it" "${out:-}"
 start 1 "$OLD"; sleep 6; halt 0
 lead 1; say $? "OLD leads"; right "OLD leads"
 start 0 "$NEW"; sleep 5; halt 1; start 1 "$NEW"; lead 0; sleep 5
 has "$(q "ALTER TABLE t DROP KEY kn, ADD COLUMN x INT NULL")" '"ok":true' "both NEW: dropped"
 has "$(q "CHECK TABLE t")" '"status","OK"' "... and right"
+reads; [ $? = 1 ] && [[ "$out" == *"catalog entry for app.t"* ]]; say $? "... the quick way: OLD refuses it" "${out:-}"
 exit $BAD
