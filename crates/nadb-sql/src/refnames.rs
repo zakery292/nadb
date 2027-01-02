@@ -193,7 +193,7 @@ pub(crate) fn alter_and_rename(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, c
             let id = u32::from_be_bytes(v[..4].try_into().unwrap());
             let text = std::str::from_utf8(&v[4..]).map_err(|e| e.to_string())?;
             let (sql, numbered) = crate::alter::unworded(text);
-            Arc::make_mut(&mut then.create_sql).insert(n.clone(), sql.to_string());
+            Arc::make_mut(&mut then.create_sql).insert(n.clone(), crate::fulltext::bare(sql).to_string());
             Arc::make_mut(&mut then.tables).insert(n.clone(), Arc::new(TableDef { id, numbered, ..(**t).clone() }));
         }
     }

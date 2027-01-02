@@ -45,7 +45,7 @@ pub fn stores(st: &Stmt) -> bool {
     }
 }
 
-/// The same of JSON_TABLE, which a node before 0.1.9 cannot read: it would
+/// The same of JSON_TABLE, which a node before 0.1.8 cannot read: it would
 /// load no catalog with it. Only what is kept as SQL can have one.
 pub fn stores_json_table(st: &Stmt) -> bool {
     match st {

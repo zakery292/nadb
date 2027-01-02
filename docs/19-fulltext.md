@@ -1,6 +1,6 @@
 # 19. Full-text search
 
-Status: Boolean search without operators since 0.1.6. **In 0.1.9**: natural language mode, scores, the operators of the Boolean mode, and one index over several columns. **0.1.5 has no full-text search**: it refuses `FULLTEXT` in
+Status: Boolean search without operators since 0.1.6. **In 0.1.8**: natural language mode, scores, the operators of the Boolean mode, and one index over several columns. **0.1.5 has no full-text search**: it refuses `FULLTEXT` in
 `CREATE TABLE` and `MATCH`, and its `ALTER TABLE ... ADD FULLTEXT INDEX` makes an ordinary index without saying so.
 
 ## 0. Using it
@@ -51,8 +51,8 @@ How near the scores are to MySQL's, and what a search costs: section 4.
   is taken, also through a node of 0.1.6, and makes an ordinary index without a word.
 - Before you put a node back to 0.1.5, drop the full-text indexes: a node that cannot read them ends as soon as it should lead, and nothing is written until a node of 0.1.6 leads.
 
-**Upgrading from 0.1.6 or 0.1.7.** The indexes stay as they are. While versions are mixed a node of 0.1.8 or older that leads refuses the new forms of `MATCH` (1235). An index over several columns, `CREATE PROCEDURE` and
-`CREATE TRIGGER` with a `MATCH` inside, and a restore of one of these, are refused (1235) until every data node has 0.1.9: older ones would end over them ([test](../scripts/fulltext-mixed.js)). Drop them before you put a node back to an older version.
+**Upgrading from 0.1.6 or 0.1.7.** The indexes stay as they are. While versions are mixed a node of 0.1.7 or older that leads refuses the new forms of `MATCH` (1235). An index over several columns, `CREATE PROCEDURE` and
+`CREATE TRIGGER` with a `MATCH` inside, and a restore of one of these, are refused (1235) until every data node has 0.1.8: older ones would end over them ([test](../scripts/fulltext-mixed.js)). Drop them before you put a node back to an older version.
 
 What is known to be slow or wrong: [known faults](known-faults.md#open-the-cluster) (writes that make several 100,000 entries at once).
 
@@ -178,7 +178,7 @@ At 1/32 clients for 65 s, the 20-key ASCII prototype (one byte less per key) rea
 
 **Later.** Query expansion, other collations and frozen stoplists. Plugin parsers and MATCH in writes stay at 1235.
 
-## 4. Scores and operators (0.1.9)
+## 4. Scores and operators (0.1.8)
 
 **Nothing new is stored.** The index still has one entry for each word and row, also over several columns (one entry for a word that is in two of them). How often a word stands in a text is counted in the text when the row is read. Writes cost what they did.
 

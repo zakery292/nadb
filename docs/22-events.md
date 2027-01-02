@@ -1,8 +1,8 @@
 # 22. Scheduled events
 
-Status: built, new in 0.1.9; **0.1.8 and older have no events** and refuse them. What is said of MySQL here was tried on 9.7.4 on 2 January 2027, unless it says "not tried".
+Status: built, new in 0.1.8; **0.1.7 and older have no events** and refuse them. What is said of MySQL here was tried on 9.7.4 on 2 January 2027, unless it says "not tried".
 
-An event is a body of SQL that the server runs by itself, once at a time or again and again. Nothing has to be switched on, but every node with data has to run 0.1.9 and be up when an event is made (section 5). Two examples:
+An event is a body of SQL that the server runs by itself, once at a time or again and again. Nothing has to be switched on, but every node with data has to run 0.1.8 and be up when an event is made (section 5). Two examples:
 
 ```sql
 CREATE EVENT tidy ON SCHEDULE EVERY 1 HOUR DO DELETE FROM sessions WHERE ends < NOW();
@@ -75,8 +75,8 @@ One entry of the catalog for each event, and one for its last claimed moment. `D
 
 | Situation | What happens |
 |---|---|
-| Some data node runs 0.1.8 or older, or is down | `CREATE EVENT` is refused (1235) and names the node. Events that are there run, and can be changed and dropped |
-| All on 0.1.9, an event made, one node put back to 0.1.7 | It follows. As with [functions](21-functions.md) it cannot read the catalog, so it ends when it is elected |
+| Some data node runs 0.1.7 or older, or is down | `CREATE EVENT` is refused (1235) and names the node. Events that are there run, and can be changed and dropped |
+| All on 0.1.8, an event made, one node put back to 0.1.7 | It follows. As with [functions](21-functions.md) it cannot read the catalog, so it ends when it is elected |
 | All are to go back | Drop all events first |
 
 ## 6. Where nadb differs from MySQL on purpose
