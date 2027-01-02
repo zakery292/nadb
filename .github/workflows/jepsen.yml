@@ -1,5 +1,6 @@
 # Jepsen's tests (jepsen/README.md) on GitHub's own machines: three nodes of nadb that are killed, frozen and cut off while clients
 # write. Ten machines, one or two lists of runs each, about 40 minutes. Not a review by the Jepsen company: we run it.
+# By hand also with every run on three data nodes, or with the writes on a majority's disks (`instant`).
 # Starts for a branch jepsen/NAME, for a published release, or by hand. The program is built here from the same commit.
 name: Jepsen
 
@@ -9,12 +10,18 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      with:
+        description: 'More words for every run on nadb'
+        type: choice
+        default: ''
+        options: ['', '--durability instant', '--shape 3d', '--shape 3d --durability instant']
 
 permissions:
   contents: read
 
 concurrency:
-  group: jepsen-${{ github.ref }}
+  group: jepsen-${{ github.ref }}-${{ inputs.with }}
   cancel-in-progress: true
 
 jobs:
@@ -55,7 +62,11 @@ jobs:
           bin/setup.sh && bin/use.sh bin/nadb.ci && bin/up.sh
       - name: Runs
         working-directory: jepsen
+        env:
+          WITH: ${{ inputs.with }}
         run: |
+          [ -z "$WITH" ] || sed -i -E "/^#|^ *\$|--db mysql/! s/\$/ $WITH/" tests/${{ matrix.list }}.txt
+          cat tests/${{ matrix.list }}.txt
           bin/matrix.sh tests/${{ matrix.list }}.txt
           cut -c1-400 store/summary.tsv
       - name: Keep the records
