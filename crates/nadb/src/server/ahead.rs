@@ -23,6 +23,44 @@ pub(crate) struct Desk {
     again: std::sync::atomic::AtomicBool,
 }
 
+/// How busy the loop is. A statement tried ahead is run on another thread and
+/// then looked through by the loop: more CPU in all, and less on the loop. That
+/// is worth it only where the loop is what the others wait for.
+#[derive(Default)]
+pub(super) struct Load {
+    since_ms: u64,
+    us: u64,
+}
+
+impl Load {
+    /// So long is looked at, ...
+    const WINDOW_MS: u64 = 20;
+    /// ... and it is busy from so many percent of it until it is below so many.
+    /// (Far apart: what is tried ahead leaves the loop with less.)
+    const FROM: u64 = 70;
+    const UNTIL: u64 = 30;
+
+    /// A turn took `us`, and the next begins at `at` ms. Some: how busy it was.
+    pub(super) fn turn(&mut self, us: u64, at: u64) -> Option<u64> {
+        self.us += us;
+        let ms = at.saturating_sub(self.since_ms);
+        if ms < Self::WINDOW_MS {
+            return None;
+        }
+        let share = self.us / 10 / ms;
+        *self = Load { since_ms: at, us: 0 };
+        Some(share)
+    }
+
+    pub(super) fn tell(loaded: &std::sync::atomic::AtomicBool, share: u64) {
+        let was = loaded.load(Ordering::Relaxed);
+        let is = checking() || share >= if was { Self::UNTIL } else { Self::FROM };
+        if is != was {
+            loaded.store(is, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Writes past this are not left here: a connection that says nothing more
 /// would hold them after the transaction is gone.
 const LEFT: usize = 1 << 20;
@@ -129,6 +167,9 @@ impl Trying {
             return None; // (It changes nothing of them.)
         }
         let own = self.desk.take(id, opts.begin.is_some());
+        if !shelf.loaded.load(Ordering::Relaxed) {
+            return None; // (Nor are the later ones of this transaction.)
+        }
         opts.desk = Some(self.desk.clone());
         let own = own?;
         if opts.temp().is_some() || opts.definer.is_some() || opts.old_port || opts.needs_functions || opts.stores_functions {
@@ -211,7 +252,7 @@ fn plain(stmt: &Stmt, cat: &Catalog, session: &Session) -> bool {
 /// `NADB_AHEAD=check`, for tests: everything that may be tried is, also while
 /// the loop sleeps and whatever it came to before, and others have a moment
 /// to change what it read before the loop looks.
-pub(super) fn checking() -> bool {
+pub(crate) fn checking() -> bool {
     static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| std::env::var("NADB_AHEAD").is_ok_and(|v| v == "check"))
 }

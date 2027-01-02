@@ -293,6 +293,11 @@ fn the_desk_gives_the_writes_once() {
 fn the_shelf_keeps_the_last_state_for_a_try_only() {
     let w = World::new("shelf");
     let shelf = crate::own::Shelf::new(Arc::default(), Arc::default());
+    shelf.put(w.ready());
+    assert!(shelf.take().is_some(), "for reads");
+    shelf.clear();
+    assert!(shelf.near().is_none(), "not for tries: the loop is not busy");
+    shelf.loaded.store(true, Ordering::Relaxed);
     assert!(shelf.near().is_none() && shelf.wants());
     // (From a while ahead: how long this thread rests does not matter.)
     shelf.put(Ready { since: Instant::now() + Duration::from_secs(60), ..w.ready() });
@@ -313,4 +318,25 @@ fn the_shelf_keeps_the_last_state_for_a_try_only() {
     shelf.put(of(2_000));
     shelf.expire();
     assert!(shelf.near().is_none());
+}
+
+/// Busy from 70 % on, until it is below 30 %: what is tried leaves the loop
+/// with less to do, and that must not end it.
+#[test]
+fn only_a_busy_loop_has_statements_tried() {
+    let (mut load, loaded, mut at) = (Load::default(), std::sync::atomic::AtomicBool::new(false), 1_000);
+    load.turn(0, at);
+    for (percent, is) in [(10, false), (69, false), (70, true), (40, true), (30, true), (29, false), (60, false), (100, true), (0, false)] {
+        for _ in 0..100 {
+            at += 1;
+            if let Some(share) = load.turn(percent * 10, at) {
+                assert_eq!(share, percent);
+                Load::tell(&loaded, share);
+            }
+        }
+        assert_eq!(loaded.load(Ordering::Relaxed), is, "{percent} %");
+    }
+    // One long turn is not more than all of its time.
+    at += 500;
+    assert_eq!(load.turn(500_000, at), Some(100));
 }

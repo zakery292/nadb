@@ -55,6 +55,8 @@ pub struct Shelf {
     /// The last one that lay here, for who has what it read checked by the
     /// loop (server/ahead.rs): it need not be the newest.
     last: Mutex<Option<Arc<Ready>>>,
+    /// The loop is busy enough for that (`ahead::Load`).
+    pub loaded: AtomicBool,
     pub clashes: crate::quick::Clashes,
     /// A read came for it since the last one was put here.
     asked: AtomicBool,
@@ -66,7 +68,7 @@ pub struct Shelf {
 
 impl Shelf {
     pub fn new(line: Arc<Line>, querying: Arc<AtomicUsize>) -> Shelf {
-        Shelf { ready: Mutex::new(None), last: Mutex::new(None), clashes: Default::default(), asked: AtomicBool::new(false), line, querying }
+        Shelf { ready: Mutex::new(None), last: Mutex::new(None), loaded: AtomicBool::new(crate::server::ahead::checking()), clashes: Default::default(), asked: AtomicBool::new(false), line, querying }
     }
 
     pub fn take(&self) -> Option<Arc<Ready>> {
@@ -104,8 +106,9 @@ impl Shelf {
     pub fn put(&self, r: Ready) {
         self.asked.store(false, Ordering::Relaxed);
         let r = Arc::new(r);
-        let old = self.ready.lock().unwrap_or_else(|p| p.into_inner()).replace(r.clone());
-        let last = self.last.lock().unwrap_or_else(|p| p.into_inner()).replace(r);
+        let kept = self.loaded.load(Ordering::Relaxed).then(|| r.clone());
+        let old = self.ready.lock().unwrap_or_else(|p| p.into_inner()).replace(r);
+        let last = std::mem::replace(&mut *self.last.lock().unwrap_or_else(|p| p.into_inner()), kept);
         drop((old, last));
     }
 
