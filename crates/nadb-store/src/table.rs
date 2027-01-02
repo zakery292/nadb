@@ -1689,8 +1689,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Of a range only the first block was kept: the next statement over the
-    /// same read all others again.
     /// A visit of a few keys does not read all that lies before them in
     /// their block, and begins at the right one wherever that is: between
     /// two keys, past the last of a block, at old versions and deletes.
@@ -1736,6 +1734,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Of a range only the first block was kept: the next statement over the
+    /// same read all others again.
     #[test]
     fn a_range_read_twice_is_read_from_the_file_once_but_not_a_very_long_one() {
         use crate::cpu::{tally_by, Tally};
