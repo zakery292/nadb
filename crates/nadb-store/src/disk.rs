@@ -8,7 +8,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
@@ -22,6 +22,8 @@ pub enum Change<'a> {
     Write { file: u64, at: u64, data: &'a [u8] },
     SetLen { file: u64, len: u64 },
     Sync { file: u64 },
+    /// These bytes of it, and nothing else.
+    SyncPart { file: u64, at: u64, len: u64 },
     MakeDir { path: &'a Path },
     SyncDir { path: &'a Path },
     Rename { from: &'a Path, to: &'a Path },
@@ -67,11 +69,26 @@ fn change(path: &Path, what: Change, mut act: impl FnMut() -> io::Result<()>) ->
     }
 }
 
+/// What `write_through` writes starts at a multiple of this, in the file and
+/// in memory, and is as long as one.
+pub const BLOCK: usize = 4096;
+
+/// O_DIRECT | O_DSYNC; None: not known here, or not there.
+const THROUGH: Option<i32> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    Some(0o40000 | 0o10000)
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    Some(0o200000 | 0o10000)
+} else {
+    None
+};
+
 /// A file open for writing.
 pub struct File {
     f: fs::File,
     id: u64,
     watch: Option<Arc<dyn Watch>>,
+    /// Once more, for `write_through`. Some(None): that does not work here.
+    direct: Option<Option<fs::File>>,
 }
 
 impl File {
@@ -79,7 +96,7 @@ impl File {
         let mut o = OpenOptions::new();
         o.read(true).write(true).create(create).truncate(truncate);
         let Some(w) = watcher(path) else {
-            return Ok(File { f: o.open(path)?, id: 0, watch: None });
+            return Ok(File { f: o.open(path)?, id: 0, watch: None, direct: None });
         };
         // (The process id: two runs over one directory must not share names.)
         let id = (std::process::id() as u64) << 32 | NEXT.fetch_add(1, Relaxed);
@@ -88,7 +105,7 @@ impl File {
             f = Some(o.open(path)?);
             Ok(())
         })?;
-        Ok(File { f: f.expect("the watcher let the open pass"), id, watch: Some(w) })
+        Ok(File { f: f.expect("the watcher let the open pass"), id, watch: Some(w), direct: None })
     }
 
     /// A new, empty file, in place of any there is.
@@ -135,7 +152,36 @@ impl File {
         Ok(())
     }
 
-    /// The same inside one sector: the kernel takes it whole, and a power cut
+    /// Is `write_through` worth a try?
+    pub fn may_through(&self) -> bool {
+        THROUGH.is_some() && !matches!(self.direct, Some(None))
+    }
+
+    /// `data` is on the disk after this, and nothing else that was written:
+    /// it goes past the kernel's memory and through the disk's own, so it
+    /// neither takes other files' data along nor waits for their flushes.
+    /// `path` is this file's. False: not possible here, and nothing is
+    /// certain; write and sync it.
+    pub fn write_through(&mut self, path: &Path, data: &[u8], at: u64) -> io::Result<bool> {
+        assert!(at % BLOCK as u64 == 0 && data.len() % BLOCK == 0 && data.as_ptr() as usize % BLOCK == 0);
+        if self.watch.is_some() {
+            self.write_all_at(data, at)?;
+            self.change(Change::SyncPart { file: self.id, at, len: data.len() as u64 }, || self.f.sync_data())?;
+            return Ok(true);
+        }
+        let open = || fs::OpenOptions::new().write(true).custom_flags(THROUGH?).open(path).ok();
+        let Some(f) = self.direct.get_or_insert_with(open) else { return Ok(false) };
+        match f.write_all_at(data, at) {
+            // (A disk with larger blocks, or a file system that says so late.)
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                self.direct = Some(None);
+                Ok(false)
+            }
+            done => done.map(|_| true),
+        }
+    }
+
+    /// The same as `write_all_at` inside one sector: the kernel takes it whole, and a power cut
     /// leaves the old sector or the new one.
     pub fn write_sector_at(&self, data: &[u8], at: u64) -> io::Result<()> {
         assert!(at % 512 + data.len() as u64 <= 512);
@@ -205,4 +251,39 @@ pub fn remove_dir_all(dir: &Path) -> io::Result<()> {
         return Err(io::ErrorKind::NotFound.into());
     }
     change(dir, Change::RemoveDir { path: dir }, || fs::remove_dir_all(dir))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[repr(align(4096))]
+    struct Blocks([u8; 2 * BLOCK]);
+
+    /// The file opened for it says what the kernel was asked for, and both
+    /// ways of writing see what the other wrote.
+    #[test]
+    fn what_is_written_through_is_in_the_file() {
+        let dir = std::env::temp_dir().join(format!("nadb-through-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f");
+        let mut f = File::create(&path).unwrap();
+        f.write_all_at(&[1; 3 * BLOCK], 0).unwrap();
+        let b = Box::new(Blocks([2; 2 * BLOCK]));
+        if f.write_through(&path, &b.0, BLOCK as u64).unwrap() {
+            let fd = f.direct.as_ref().unwrap().as_ref().unwrap().as_raw_fd();
+            let info = fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+            let flags = info.lines().find_map(|l| l.strip_prefix("flags:")).unwrap().trim();
+            let flags = i32::from_str_radix(flags, 8).unwrap();
+            assert_eq!(flags & THROUGH.unwrap(), THROUGH.unwrap(), "{flags:o}");
+            f.write_all_at(&[3; 10], 2 * BLOCK as u64).unwrap();
+            let now = [&[1; BLOCK][..], &[2; BLOCK], &[3; 10], &[2; BLOCK - 10]].concat();
+            assert!(fs::read(&path).unwrap() == now);
+        }
+        // Where the file system has no such thing it is said, and no error.
+        f.direct = Some(None);
+        assert!(!f.may_through() && !f.write_through(&path, &b.0, 0).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

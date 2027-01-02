@@ -57,7 +57,7 @@ impl Watch for Tracer {
                 if !f.stays {
                     *fault = None;
                 }
-                if let Op::Sync { file: id } = op {
+                if let Op::Sync { file: id } | Op::SyncPart { file: id, .. } = op {
                     file.write_all(&encode(&Op::SyncFailed { file: id }))?;
                 }
                 return Err(e);
@@ -65,7 +65,7 @@ impl Watch for Tracer {
             f.nth -= 1;
         }
         match op {
-            Op::Sync { .. } | Op::SyncDir { .. } => {}
+            _ if crate::is_sync(&op) => {}
             _ => act()?,
         }
         file.write_all(&encode(&op))
@@ -88,6 +88,7 @@ fn encode(op: &Op) -> Vec<u8> {
         Op::Rename { from, to } => (7, 0, 0, false, false, p(from), p(to)),
         Op::Remove { path } => (8, 0, 0, false, false, p(path), none()),
         Op::RemoveDir { path } => (9, 0, 0, false, false, p(path), none()),
+        Op::SyncPart { file, at, len } => (10, *file, *at, false, false, len.to_le_bytes().to_vec(), none()),
     };
     let mut o = vec![0; 4];
     o.push(tag);
@@ -128,6 +129,7 @@ pub fn read(trace: &Path) -> io::Result<Vec<Op>> {
             7 => Op::Rename { from: p(one), to: p(two) },
             8 => Op::Remove { path: p(one) },
             9 => Op::RemoveDir { path: p(one) },
+            10 => Op::SyncPart { file, at, len: u64::from_le_bytes(one.try_into().unwrap()) },
             t => return Err(io::Error::other(format!("trace has a change of kind {t}"))),
         });
     }
@@ -148,6 +150,7 @@ mod tests {
             Op::SetLen { file: 1, len: 9 },
             Op::Sync { file: 1 },
             Op::SyncFailed { file: 1 },
+            Op::SyncPart { file: 1, at: 1 << 33, len: 4096 },
             Op::MakeDir { path: p("a") },
             Op::SyncDir { path: p("") },
             Op::Rename { from: p("a/b"), to: p("c") },

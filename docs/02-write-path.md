@@ -17,6 +17,22 @@ keeps its place. The thread reports the original flush number only after the
 append and sync both succeed. A disk error stops the node. The Peacekeeper
 still counts flushed positions separately from received positions.
 
+**A small batch needs no flush.** A flush (`fdatasync`) empties the whole cache
+of the disk, so it waits for what other programs, or other nodes, have written
+there. The log file is filled with zeros ahead of its records. A batch of up to
+128 KiB that fits in them is written in blocks of 4 KiB with `O_DIRECT` and
+`O_DSYNC`: on the disk when the write returns, and nothing else with it. A disk
+that has no such write (FUA) gets a flush from the kernel, as before. A larger
+batch, a new segment, a cut, and the first batch after a start are written and
+flushed. So is everything where the file system refuses `O_DIRECT`, and on
+systems other than Linux on x86-64 and ARM64. In `crates/nadb/src/wal.rs` see
+`Out::through`.
+
+Measured on one NVMe disk, writes a second beside the same build with flushes:
+three nodes on the disk 59 to 82 % more. One node beside a program that flushes
+all the time: 35 to 65 % more with 4 to 64 writers, 2 to 26 % with one. One node with
+the disk to itself: no difference with up to 4 writers, 5 to 6 % more with 64.
+
 ## 2. Durability levels
 
 | Level | When the leader can confirm a write |
