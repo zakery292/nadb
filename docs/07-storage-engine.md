@@ -286,8 +286,14 @@ for planned work on memtable size and large changes.
 
 ## The block cache
 
-Blocks are kept unpacked, in 16 parts with a lock each. In each part (this is
-S3-FIFO):
+The cache has 16 shares with a lock each. Each keeps blocks in two forms: as
+they are in the file (without the checksum, which was looked at), and unpacked,
+ready for use. While there is room a block is there in both. When room is needed,
+unpacked ones go first, down to a fifth of it, then packed ones. To unpack a
+block costs about 10 us, to read one from a spinning disk about 8 ms. A block
+that packs to more than three quarters is kept unpacked only, among the packed.
+
+Each of the two works like this (S3-FIFO):
 
 - A block read for a statement begins in the small part, a tenth of the room.
 - When room is needed and the small part is full, its oldest block goes. If it
@@ -313,6 +319,37 @@ file does not come to be, its blocks are forgotten.
 For comparisons, measure the number of blocks and bytes read per
 statement. Different engines count index pages and read-ahead differently.
 A cache hit percentage alone does not tell how much work a read required.
+
+InnoDB counts more than this cache: each page on the way from the root of the
+index, and pages it read ahead are not counted as read for the statement. Measured on
+9.7.4, 300,000 rows: 3.4 pages asked for by a read by key and 247 by a list of
+50 rows through an index, where nadb asks for about one block for each row. So
+90 % found here are about 97 % there. To compare the two, take blocks or bytes
+read per statement.
+
+What was tried on recorded accesses, data three times the cache (found in
+memory, a load of readings / a shop): CLOCK without ranges 96.2 / 55.5 %, LRU
+with a midpoint 97.0 / 69.3 with ranges, 2Q 96.6 / 68.3, S3-FIFO 97.0 / 70.1, W-TinyLFU
+97.1 / 70.9. Blocks kept over a compaction add 0.6 and 0.8 to S3-FIFO. Who goes
+matters little, then. What matters is how much is in the room. Four fifths of it for
+packed blocks, on four loads: 50 %, 38 %, 73 % and 30 % less time of a
+spinning disk (8 ms a seek, 150 MB a second), by the record. The store as built
+reads 71, 37, 70 and 30 % fewer blocks, for 18, 28, 40 and 13 % more CPU a statement,
+with the files in the memory of the system. If all data fits into the cache
+unpacked but not both ways, a read by key takes 9 us in place of 4, and a list of
+50 rows through an index took about half as much CPU again (112 MiB unpacked, a
+cache of 110). With a cache of 200 MiB there was no clear difference.
+
+Tried and not built, as they won in half of the loads or fewer:
+
+- **Blocks of 8 or 4 KiB** (now 16). Of a cached block 12 to 58 % is ever asked
+  for, with 4 KiB 23 to 76 %. But a range needs more of them: seeks by load
+  +49, +15, -6, +13 % with 8 KiB, and more of them with 4 except where only single
+  rows are read. 4 KiB for indexes and companions alone: no gain. The block
+  index in memory grows from 1 to 3.5 MiB for each 100 MiB of files.
+- **Single rows beside the blocks** (20 % of the room): disk time +5, -14, -2, +7 %.
+- **Who goes by size and cost** (GDSF): 0, -6, -3, +1 %.
+- **A small part that grows and shrinks**: worse in all four. A smaller one (1/20) is as good as a tenth.
 
 ## Reading long ranges cheaply
 

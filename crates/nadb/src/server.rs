@@ -226,9 +226,13 @@ pub fn serve(opts: ServeOpts) -> ! {
         die(why)
     };
     let look = || {
+        let began = Instant::now();
         let seen = crate::start::look(&(&opts.dir).into(), me.id, me.kind).unwrap_or_else(|e| refuse(&e.to_string()));
         if seen.is_none() {
             crate::start::may_be_empty(&(&opts.dir).into(), opts.cluster.len() - 1, opts.new_cluster).unwrap_or_else(|e| refuse(&e));
+        }
+        if began.elapsed() >= Duration::from_secs(1) {
+            eprintln!("nadb: looked through the log and the table files in {:.1} s", began.elapsed().as_secs_f64());
         }
         seen
     };
