@@ -1689,7 +1689,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let work = move |only_try: bool| -> Option<crate::quick::Left> {
                     let mut lost = Duration::ZERO;
                     if only_try {
-                        let first = TryRead { stmt: &stmt, opts: &mut opts, db: &db, view: &view, cat: &cat, acl: &now_cat.acl, gen, proven, asked, due, wall, seed, stream: stream.as_ref(), reply: &reply, plan: !own_thread, rows };
+                        let first = TryRead { stmt: &stmt, opts: &mut opts, db: &db, view: &view, cat: &cat, acl: &now_cat.acl, gen, proven, asked, due, wall, seed, stream: stream.as_ref(), reply: &reply, plan: !own_thread || rows > crate::quick::ROWS, rows };
                         match first.run() {
                             Ok(()) => return None,
                             Err(took) => lost = took,
@@ -3478,7 +3478,8 @@ impl TryRead<'_> {
             session.served = nadb_sql::session::Served { proven, applied: Some(at) };
             let (vr, own, none) = (ViewReader::new(view.clone()), Batch::default(), HashMap::new());
             // (On a connection's own thread the first rows say it: to plan
-            // each short one twice took a fifth more CPU.)
+            // each short one twice took a fifth more CPU. For one that may
+            // read many rows that is little, and a try in vain is much.)
             if plan && nadb_sql::query::light::is_long(sel, cat, &vr, &session, rows, &|a, b| view.at_least(a, b, rows)) {
                 return None;
             }
@@ -4134,7 +4135,7 @@ impl Asker {
         let due = opts.due.and_then(|d| opts.received.unwrap_or(asked).checked_add(d));
         let stream = opts.stream.then(|| crate::stream::Control::alone(self.home.keep.streams.clone(), r.term, r.limit, due, opts.stop.clone()));
         let proven = Some((self.home.me as u64, r.term));
-        let first = TryRead { stmt, opts, db, view: &r.view, cat: &r.cat, acl: &r.cat.acl, gen: r.gen, proven, asked, due, wall: wall_us(), seed: random_seed(), stream: stream.as_ref(), reply, plan: false, rows: inside.rows };
+        let first = TryRead { stmt, opts, db, view: &r.view, cat: &r.cat, acl: &r.cat.acl, gen: r.gen, proven, asked, due, wall: wall_us(), seed: random_seed(), stream: stream.as_ref(), reply, plan: inside.rows > crate::quick::ROWS, rows: inside.rows };
         match first.run() {
             Ok(()) => true,
             Err(took) => {

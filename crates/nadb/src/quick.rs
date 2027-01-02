@@ -248,6 +248,10 @@ impl Line {
     /// one that waits, nor beside as many as may run.
     pub fn enter(self: &Arc<Self>, sql: &str) -> Option<Inside> {
         let rows = self.longs.rows(sql)?;
+        // (Beside a long read it would be given up for want of a slot.)
+        if rows > ROWS && !cpu::soon() {
+            return None;
+        }
         let mut w = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
         if w.running >= self.most || !w.whole.is_empty() || !w.fresh.is_empty() || w.here.is_some_and(|t| t > Instant::now()) {
             return None;

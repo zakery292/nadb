@@ -761,34 +761,38 @@ At most 16 reads run at once, on whatever threads, as before. A try that did
 not fit is run again from the start as in 3. The next statement like it (the
 same but for its numbers and texts) is tried with 8,192 rows. If one does not
 fit those, none like it is tried for 500 times what that took, at most 10 s:
-each wastes at most a 500th of a CPU, all of them together a fifth. A try with
-8,192 rows takes its turn on the CPU that long reads share, like a read on a
-query thread.
+each wastes at most a 500th of a CPU, all of them together a fifth.
 
-Measured for 0.1.9 on a shared machine, one node pinned to 2 CPUs, with
-three programs on each of them that compute and sleep in turn (about 30 % of a
-CPU each). 40 connections with pauses, 490 SELECTs a
-second, half by key and half a sum over 3,000 rows; eight rounds of 8 s with
-each build, both at the same time, CPUs swapped. Per SELECT, without and with
-the larger try:
+A try with 8,192 rows needs a place on the CPU that long reads share. It waits
+for one only behind another such try. Beside a long read it is not made, and
+the statement goes to a query thread as in 3. Nor is it made if the plan shows
+that more rows are in the range.
+
+Measured for 0.1.9 on a shared machine, without and with the larger try: one
+node of each, on copies of one data folder, pinned to 2 CPUs from their start,
+both at the same time, CPUs swapped after each round. Three programs on each
+CPU computed and slept in turn (about 30 % of it each). 40 connections with
+pauses, 490 SELECTs a second, half by key and half a sum over 3,000 rows;
+eight rounds of 8 s. Per SELECT:
 
 | | without | with |
 |---|---|---|
-| wake-ups of connection and query threads | 2.06 | 1.00 |
-| CPU used by these threads | 0.72 ms | 0.74 ms |
-| time they waited for a CPU | 1.32 ms | 0.87 ms |
-| the sum, median | 2.6 ms | 1.7 ms |
-| the read by key, median | 0.30 ms | 0.31 ms |
+| wake-ups of connection and query threads | 2.19 | 1.50 |
+| CPU used by these threads | 0.73 ms | 0.73 ms |
+| time they waited for a CPU | 0.96 ms | 0.74 ms |
+| the sum, median | 2.5 ms | 2.0 ms |
+| the read by key, median | 0.27 ms | 0.26 ms |
 
-With a mix of nine kinds of statement instead (one read in ten such a sum,
-writes, transactions and a few long reads beside them; about 800 reads a
-second, eight rounds of 10 s) the sum's median went from 3.1 to 2.4 ms, and
-reads by key stayed as they were. So did 1, 16 and 64 connections that read by
-key without a pause, 16 that write, and one long read beside 16 by key: each
-within the differences between rounds. The 99th percentiles went up and down
-between rounds by more than the two builds differed. Not measured: a cluster
-of several nodes, reads that come through another node, tables that do not fit
-in the cache.
+The sum's median was lower in each of the eight rounds; the 95th percentiles
+did not differ clearly. **Without other programs on the CPUs there is no gain
+in time:** one connection that only sums had 2.98 wake-ups for each without
+and 1.00 with, and the same median (1.2 ms). Four connections that sum without
+a pause had neither: with 2 CPUs the long reads have one place, and most of
+the tries found it taken. Level within the differences between rounds: 1 and 16
+connections that read by key without a pause, 16 that write, and sums beside a
+join that keeps that place for half a second. Not measured: a cluster of
+several nodes, reads that come through another node, tables that do not fit in
+the cache.
 
 A `SELECT ... FOR UPDATE`, `UPDATE` or `DELETE` by unique keys in a
 transaction, and there an `INSERT` of a few rows without `AUTO_INCREMENT`, is
