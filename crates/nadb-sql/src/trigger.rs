@@ -97,16 +97,17 @@ pub(super) enum Head {
     Trigger,
     Procedure,
     Function,
+    Event,
 }
 
 /// Do these tokens begin a CREATE [DEFINER = account] TRIGGER, PROCEDURE or FUNCTION?
 /// By the words at their places: a view of the same definer may be called or
 /// read a `trigger`. The parser and the splitter (`begins`) both ask this.
-fn head(toks: &[Token]) -> Option<Head> {
+fn head_of(toks: &[Token]) -> Option<Head> {
     let word = |i: usize, w: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Word(x)) if x.eq_ignore_ascii_case(w));
     let sym = |i: usize, s: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Sym(x)) if *x == s);
-    let what = |i: usize| [("TRIGGER", Head::Trigger), ("PROCEDURE", Head::Procedure), ("FUNCTION", Head::Function)].into_iter().find(|(w, _)| word(i, w)).map(|(_, h)| h);
-    if !word(0, "CREATE") {
+    let what = |i: usize| [("TRIGGER", Head::Trigger), ("PROCEDURE", Head::Procedure), ("FUNCTION", Head::Function), ("EVENT", Head::Event)].into_iter().find(|(w, _)| word(i, w)).map(|(_, h)| h);
+    if !word(0, "CREATE") && !word(0, "ALTER") {
         return None;
     }
     if !word(1, "DEFINER") {
@@ -127,19 +128,25 @@ fn head(toks: &[Token]) -> Option<Head> {
     }
     what(i).filter(|_| sym(2, "="))
 }
+
+/// (Of what a body makes, only an event can be altered.)
+fn head(toks: &[Token]) -> Option<Head> {
+    let alter = matches!(toks.first().map(|t| &t.tok), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("ALTER"));
+    head_of(toks).filter(|h| !alter || *h == Head::Event)
+}
 /// So many tokens tell.
 const HEAD: usize = 7;
 
 /// Is this statement a CREATE TRIGGER or PROCEDURE? Reads its first words only.
 pub fn begins(sql: &str) -> bool {
     // (Most of a long text are none, and end here.)
-    if !matches!(sql.trim_ascii_start().as_bytes(), [b'c' | b'C' | b'/' | b'#' | b'-', ..]) {
+    if !matches!(sql.trim_ascii_start().as_bytes(), [b'c' | b'C' | b'a' | b'A' | b'/' | b'#' | b'-', ..]) {
         return false;
     }
     let mut toks = Vec::new();
     // (An error behind them is told when it is read as a whole.)
     let _ = lex(sql, 1, &mut toks);
-    if !matches!(toks.first().map(|t| &t.tok), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("CREATE")) {
+    if !matches!(toks.first().map(|t| &t.tok), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("CREATE") || w.eq_ignore_ascii_case("ALTER")) {
         return false;
     }
     toks.clear();
@@ -165,6 +172,7 @@ pub(crate) fn length(sql: &str) -> usize {
         // (The `*/` of a dump's /*!50003 ... */ belongs to it.)
         let read = match head(&p.toks) {
             Some(Head::Procedure | Head::Function) => p.create_procedure().is_ok(),
+            Some(Head::Event) => p.event().is_ok(),
             _ => p.create_trigger().is_ok(),
         };
         if read && matches!(p.peek(), Tok::Sym(";")) {

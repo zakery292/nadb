@@ -116,6 +116,7 @@ mod order;
 mod own;
 mod parts;
 mod equal_rows;
+mod events;
 mod overlay;
 mod rowlocks;
 mod prio;

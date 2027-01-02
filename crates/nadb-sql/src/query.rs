@@ -1467,6 +1467,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "query_cache_size" | "query_cache_type" => i(0),
         "default_storage_engine" | "storage_engine" => t("nadb"),
         "max_connections" => u(1000),
+        "event_scheduler" => t("ON"),
         "explicit_defaults_for_timestamp" => i(1),
         "sql_auto_is_null" | "sql_safe_updates" => i(0),
         "group_concat_max_len" => Some(Value::UInt(crate::session::CONCAT_MAX)),
@@ -11234,6 +11235,7 @@ fn answers(show: &Show) -> Option<&'static str> {
         Show::Triggers { .. } => "TRIGGERS",
         Show::Procedures { .. } => "PROCEDURE STATUS",
         Show::Functions { .. } => "FUNCTION STATUS",
+        Show::Events { .. } => "EVENTS",
         Show::Columns { .. } => "COLUMNS",
         Show::Index(_) => "SHOW_STATISTICS",
         Show::Variables { global: true, .. } => "global_variables",
@@ -11345,6 +11347,8 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
         Show::CreateProcedure(n) => simple(crate::procs::CREATE_COLUMNS, vec![crate::procs::show_create(n, false, cat, s)?]),
         Show::CreateFunction(n) => simple(crate::procs::CREATE_FUNCTION_COLUMNS, vec![crate::procs::show_create(n, true, cat, s)?]),
         Show::ProcedureCode(n) => simple(crate::procs::CODE_COLUMNS, vec![crate::procs::show_code(n, cat, s)?]),
+        Show::CreateEvent(n) => simple(crate::events::CREATE_COLUMNS, vec![crate::events::show_create(n, cat, s)?]),
+        Show::Events { db, like } => simple(crate::names::nothing_of("EVENTS").unwrap_or_default(), crate::events::show(db, like, cat, s)?),
         Show::CreateTrigger(n) => simple(crate::triggers::CREATE_COLUMNS, vec![crate::triggers::show_create(n, cat, s)?]),
         Show::Index(tr) => {
             let t = table_of(tr)?;
@@ -11397,7 +11401,7 @@ pub fn show_with_context(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session,
         Show::Variables { like, global } => {
             const NAMES: &[&str] = &[
                 "autocommit", "explain_format", "group_concat_max_len", "max_error_count", "max_execution_time", "sql_notes", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server", "innodb_lock_wait_timeout", "lock_wait_timeout",
-                "interactive_timeout", "license", "local_infile", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
+                "event_scheduler", "interactive_timeout", "license", "local_infile", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
             ];
             let mut names: Vec<&str> = NAMES.iter().chain(&crate::session::TLS_VARIABLES).copied().collect();
             names.sort_unstable();

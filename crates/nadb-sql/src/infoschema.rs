@@ -333,6 +333,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
         };
         shown.iter().zip(&t.columns).map(of).collect()
     };
+    data.insert("events", crate::events::rows(cat, access, base));
     data.insert("routines", crate::procs::rows(cat, access, &of_columns));
     data.insert("parameters", crate::procs::parameters(cat, access, &of_columns));
     for (table, row) in cat.acl.tables_of_rights(access) {

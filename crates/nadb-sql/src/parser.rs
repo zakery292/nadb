@@ -11,6 +11,8 @@ pub mod infile;
 pub(crate) mod rows;
 #[path = "procedure.rs"]
 pub mod procedure;
+#[path = "event.rs"]
+pub mod event;
 #[path = "trigger.rs"]
 pub mod trigger;
 
@@ -1430,6 +1432,15 @@ impl<'a> Parser<'a> {
             self.bump();
             return Ok(Show::CreateFunction(self.table_name()?));
         }
+        if self.is_kw("CREATE") && self.is_kw_at(1, "EVENT") {
+            self.bump();
+            self.bump();
+            return Ok(Show::CreateEvent(self.table_name()?));
+        }
+        if self.eat_kw("EVENTS") {
+            let db = if self.eat_kw("FROM") || self.eat_kw("IN") { Some(self.ident()?) } else { None };
+            return Ok(Show::Events { db, like: like(self)? });
+        }
         if (self.is_kw("PROCEDURE") || self.is_kw("FUNCTION")) && self.is_kw_at(1, "STATUS") {
             let function = self.eat_kw("FUNCTION") || !self.eat_kw("PROCEDURE");
             self.bump();
@@ -1527,6 +1538,21 @@ impl<'a> Parser<'a> {
                 return self.err("expected the end of the statement");
             }
             Stmt::CreateProcedure(Box::new(c))
+        } else if self.trigger_next() == Some(trigger::Head::Event) {
+            let e = self.event()?;
+            (self.rows, self.three, self.told_db) = (0, false, false);
+            if !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
+                return self.err("expected the end of the statement");
+            }
+            Stmt::Event(Box::new(e))
+        } else if self.is_kw("DROP") && self.is_kw_at(1, "EVENT") {
+            self.bump();
+            self.bump();
+            let if_exists = self.eat_kw("IF");
+            if if_exists {
+                self.expect_kw("EXISTS")?;
+            }
+            Stmt::DropEvent { name: self.table_name()?, if_exists }
         } else if self.trigger_next().is_some() {
             let t = self.create_trigger()?;
             (self.rows, self.three, self.told_db) = (0, false, false);

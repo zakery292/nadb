@@ -609,6 +609,7 @@ impl Access {
             triggers: cat.triggers.clone(),
             procedures: cat.procedures.clone(),
             functions: cat.functions.clone(),
+            events: cat.events.clone(),
             unfinished: cat.unfinished.clone(),
             acl: cat.acl.clone(),
             rows: cat.rows.clone(),

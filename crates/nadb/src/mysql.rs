@@ -221,6 +221,8 @@ struct Io {
     out: Vec<u8>,
     /// Here instead of to the client: a cursor is asked for.
     held: Option<cursor::Held>,
+    /// Nobody reads it: an event runs here.
+    mute: bool,
 }
 
 /// One packet, and the number the next one has.
@@ -290,6 +292,10 @@ impl Io {
         if let Some(held) = &mut self.held {
             // (It remembers what it could not keep.)
             let _ = held.add(&self.out);
+            self.out.clear();
+            return Ok(());
+        }
+        if self.mute {
             self.out.clear();
             return Ok(());
         }
@@ -1126,6 +1132,9 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     if (d.starts_with("procedure ") || d.starts_with("function ")) && d.ends_with(" does not exist") {
         return (1305, "42000");
     }
+    if d.starts_with("event '") && d.ends_with("' already exists") {
+        return (1537, "HY000");
+    }
     if (d.starts_with("procedure ") || d.starts_with("function ")) && d.ends_with(" already exists") {
         return (1304, "42000");
     }
@@ -1190,6 +1199,18 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("trigger does not exist", 1360, "HY000"),
         ("the 'if not exists' clause is only supported for triggers", 4100, "HY000"),
         ("no trigger can be made now", 1235, "42000"),
+        ("no event can be made now", 1235, "42000"),
+        ("nadb does not run events in the time zone", 1235, "42000"),
+        ("doesn't yet support 'microsecond'", 1235, "42000"),
+        ("unknown event '", 1539, "HY000"),
+        ("interval is either not positive or too big", 1542, "HY000"),
+        ("ends is either invalid or before starts", 1543, "HY000"),
+        ("incorrect interval value: '", 1525, "HY000"),
+        ("incorrect at value: '", 1525, "HY000"),
+        ("incorrect starts value: '", 1525, "HY000"),
+        ("incorrect ends value: '", 1525, "HY000"),
+        ("recursion of event ddl statements is forbidden", 1576, "HY000"),
+        ("event execution time is in the past and on completion not preserve is set. the event was not changed", 1589, "HY000"),
         ("and nadb does not run them yet", 1235, "42000"),
         ("undeclared variable: ", 1327, "42000"),
         ("duplicate variable: ", 1331, "42000"),
@@ -1845,73 +1866,18 @@ pub fn listen(l: &TcpListener, members: &[Member], me: nadb_core::NodeId) {
                 let process = crate::processes::Entry::new(id, s.peer_addr().map(|a| a.to_string()).unwrap_or_default(), reach);
                 let s = Stream::Plain(s);
                 let client = Some(s.clone());
-                let mut c = Conn {
-                    io: Io { r: BufReader::with_capacity(1 << 16, s.clone()), w: s, seq: 0, out: Vec::new(), held: None },
-                    temps: Default::default(),
-                    sql: {
-                        let mut sql = SqlConn::of_node(members, me);
-                        (sql.client, sql.key) = (client, key);
-                        sql
-                    },
-                    db: String::new(),
-                    database_collation: None,
-                    dropped_database: false,
-                    user: String::new(),
-                    host: "%".into(),
-                    from: String::new(),
-                    ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
-                    open_login: false,
-                    looked: None,
-                    born: String::new(),
-                    wrote_accounts: false,
-                    closing: false,
-                    assigns: None,
-                    roles: "NONE".into(),
-                    into: None,
-                    id,
-                    last_insert_id: 0,
-                    row_count: 0,
-                    rows_found: 0,
-                    in_tx: false,
-                    autocommit: true,
-                    set: Default::default(),
-                    warned: Default::default(),
-                    error_state: None,
-                    warned_before: (0, 0),
-                    tx_read_only: false,
-                    vars: HashMap::new(),
-                    vars_held: Default::default(),
-                    lock_watch: None,
-                    local_files: false,
-                    found_rows: false,
-                    no_eof: false,
-                    several: false,
-                    stmts: HashMap::new(),
-                    next_stmt: 1,
-                    named: HashMap::new(),
-                    aside: None,
-                    typed_at: None,
-                    tells: (false, false),
-                    moved: None,
-                    moves: 0,
-                    refused: 0,
-                    process,
-                    token_here: None,
-                    token_tx: None,
-                    token: None,
-                    call: Default::default(),
-                };
+                let mut c = Conn::new(s, id, process, {
+                    let mut sql = SqlConn::of_node(members, me);
+                    (sql.client, sql.key) = (client, key);
+                    sql
+                });
                 let place = c.handshake(&gate, pass);
                 if place.is_ok() {
                     let _ = c.serve();
                 }
                 // A client that leaves mid-transaction: roll it back now
                 // rather than leaving it open until it expires.
-                if c.sql.tx.is_some() {
-                    let db = if c.db.is_empty() { "main".to_string() } else { c.db.clone() };
-                    let _ = c.sql.run(&db, "ROLLBACK");
-                }
-                c.drop_temporary();
+                c.leaves();
             });
         if let Err(e) = spawned {
             crate::server::no_thread("mysql-conn", &e);
@@ -1920,7 +1886,112 @@ pub fn listen(l: &TcpListener, members: &[Member], me: nadb_core::NodeId) {
     }
 }
 
+/// Run the body of an event once, as a connection of its definer would: with
+/// the rights that account has now, and its roles. What it SELECTs goes
+/// nowhere. Err: the error it ended with.
+pub fn run_event(event: &nadb_sql::events::Event, members: Vec<Member>, me: nadb_core::NodeId) -> Result<(), (u16, String)> {
+    let io = |e: std::io::Error| (1105, format!("no connection for it: {}", e));
+    // (Both ends are this thread's: a connection looks whether its client is
+    // still there.)
+    let l = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(io)?;
+    let _client = TcpStream::connect(l.local_addr().map_err(io)?).map_err(io)?;
+    let s = Arc::new(l.accept().map_err(io)?.0);
+    drop(l);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let reach = crate::processes::Reach { stop: Default::default(), key: new_tx_id(id), client: Some(s.clone()) };
+    let key = Some((reach.key, reach.stop.clone()));
+    let process = crate::processes::Entry::new(id, "localhost".into(), reach);
+    let s = Stream::Plain(s);
+    let mut sql = SqlConn::of_node(members, me);
+    (sql.client, sql.key) = (Some(s.clone()), key);
+    let mut c = Conn::new(s, id, process, sql);
+    c.io.mute = true;
+    c.set.time_zone = (if event.zone == "SYSTEM" { String::new() } else { event.zone.clone() }, event.offset);
+    let (user, host) = event.runs.definer.rsplit_once('@').unwrap_or((&event.runs.definer, "%"));
+    (c.user, c.host, c.from) = (user.into(), host.into(), "localhost".into());
+    match c.accounts(true)? {
+        None => c.open_login = true,
+        Some(all) => {
+            let none = || (1449, format!("The user specified as a definer ('{}'@'{}') does not exist", user, host));
+            let mine = all.iter().find(|a| a.user == user && a.host == host).ok_or_else(none)?;
+            // (Its statements are checked as a login's: from an address that
+            // is this account's.)
+            c.ip = crate::hosts::address_of(host).filter(|ip| crate::hosts::choose(&all, |a| (&a.user, &a.host), user, *ip).is_some_and(|a| a.host == host)).ok_or_else(|| (1105, format!("no address was found that the account '{}'@'{}' logs in from", user, host)))?;
+            c.born = mine.born.clone();
+        }
+    }
+    c.start_roles()?;
+    c.process.login(&c.user, &c.host);
+    c.process.runs("Query", event.name.split_once('.').map_or("", |n| n.0), &format!("event {}", event.name));
+    let ran = c.event(&event.runs);
+    c.leaves();
+    ran
+}
+
 impl Conn {
+    fn new(s: Stream, id: u32, process: crate::processes::Entry, sql: SqlConn) -> Conn {
+        Conn {
+            io: Io { r: BufReader::with_capacity(1 << 16, s.clone()), w: s, seq: 0, out: Vec::new(), held: None, mute: false },
+            temps: Default::default(),
+            sql,
+            db: String::new(),
+            database_collation: None,
+            dropped_database: false,
+            user: String::new(),
+            host: "%".into(),
+            from: String::new(),
+            ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
+            open_login: false,
+            looked: None,
+            born: String::new(),
+            wrote_accounts: false,
+            closing: false,
+            assigns: None,
+            roles: "NONE".into(),
+            into: None,
+            id,
+            last_insert_id: 0,
+            row_count: 0,
+            rows_found: 0,
+            in_tx: false,
+            autocommit: true,
+            set: Default::default(),
+            warned: Default::default(),
+            error_state: None,
+            warned_before: (0, 0),
+            tx_read_only: false,
+            vars: HashMap::new(),
+            vars_held: Default::default(),
+            lock_watch: None,
+            local_files: false,
+            found_rows: false,
+            no_eof: false,
+            several: false,
+            stmts: HashMap::new(),
+            next_stmt: 1,
+            named: HashMap::new(),
+            aside: None,
+            typed_at: None,
+            tells: (false, false),
+            moved: None,
+            moves: 0,
+            refused: 0,
+            process,
+            token_here: None,
+            token_tx: None,
+            token: None,
+            call: Default::default(),
+        }
+    }
+
+    fn leaves(&mut self) {
+        if self.sql.tx.is_some() {
+            let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
+            let _ = self.sql.run(&db, "ROLLBACK");
+        }
+        self.drop_temporary();
+    }
+
     /// The connection ends, or is reset: its temporary tables go.
     fn drop_temporary(&mut self) {
         self.temps.clear();
@@ -2472,7 +2543,7 @@ impl Conn {
     /// nothing, unless it asks (LAST_INSERT_ID(), USER(), @@autocommit).
     fn asks(&self, sql: &str) -> String {
         // (A view, a trigger and a procedure are their creator's.)
-        const OF: [&str; 11] = ["variables", "view", "trigger", "procedure", "last_insert_id", "row_count", "found_rows", "connection_id", "user", "@@", "schema"];
+        const OF: [&str; 12] = ["variables", "view", "trigger", "event", "procedure", "last_insert_id", "row_count", "found_rows", "connection_id", "user", "@@", "schema"];
         let low = sql.as_bytes();
         let has = |w: &str| low.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes()));
         // (All of them in one pass: a bulk INSERT is long.)

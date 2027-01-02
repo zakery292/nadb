@@ -26,11 +26,13 @@ pub(crate) const PLACE: &str = "\u{2}p";
 const TAG: [u8; 2] = [b'P', 1];
 /// ... and a function's.
 pub(crate) const FUNCTION_PLACE: &str = "\u{2}f";
+/// ... and an event's (events.rs).
+pub(crate) const EVENT_PLACE: &str = "\u{2}e";
 const FUNCTION_TAG: [u8; 2] = [b'F', 1];
 
 /// Where an entry stands for a table in a key: is it that of one of these?
 pub(crate) fn is_place(table: impl AsRef<str>) -> bool {
-    [PLACE, FUNCTION_PLACE].iter().any(|p| table.as_ref().ends_with(p))
+    [PLACE, FUNCTION_PLACE, EVENT_PLACE].iter().any(|p| table.as_ref().ends_with(p))
 }
 
 #[derive(Debug)]
@@ -92,15 +94,15 @@ impl CreateProcedure {
 /// By `db.name in lower case`.
 pub type Procedures = BTreeMap<String, Arc<Procedure>>;
 
-fn cut(full: &str) -> (&str, &str) {
+pub(crate) fn cut(full: &str) -> (&str, &str) {
     full.split_once('.').unwrap_or(("", full))
 }
 
-fn q(n: &str) -> String {
+pub(crate) fn q(n: &str) -> String {
     format!("`{}`", n.replace('`', "``"))
 }
 
-fn low(full: &str) -> String {
+pub(crate) fn low(full: &str) -> String {
     let (db, name) = cut(full);
     format!("{}.{}", db, name.to_lowercase())
 }
@@ -121,7 +123,7 @@ pub fn makes_function(batch: &Batch) -> bool {
     puts(batch, FUNCTION_PLACE)
 }
 
-fn puts(batch: &Batch, place: &str) -> bool {
+pub(crate) fn puts(batch: &Batch, place: &str) -> bool {
     let k = view_key("");
     batch.changes.range(k.clone()..prefix_end(&k)).any(|(x, v)| v.is_some() && String::from_utf8_lossy(&x[k.len()..]).contains(&format!(".\u{1}{}\u{1}", place)))
 }
@@ -185,6 +187,14 @@ impl Procedure {
         let sql = if function { format!("CREATE FUNCTION {}({}) RETURNS {}\n{}{}", q(&name), params, returns, about, text) } else { format!("CREATE PROCEDURE {}({})\n{}{}", q(&name), params, about, text) };
         let made = read(&crate::ansi::read(&sql, Some(&mode)).unwrap_or(sql.as_str().into()), db).map_err(|e| bad(&format!("{}: {}", name, e)))?;
         Ok(Procedure { name: format!("{}.{}", db, name), definer, mode, created, made, raw: raw.into() })
+    }
+
+    /// The body of an event, as one without parameters. Its text is read as
+    /// it was written: in the mode it was made in.
+    pub(crate) fn of_event(db: &str, name: &str, definer: String, mode: String, created: String, text: &str) -> Result<Procedure, String> {
+        let sql = format!("CREATE PROCEDURE {}()\n{}", q(name), text);
+        let made = read(&crate::ansi::read(&sql, Some(&mode)).unwrap_or(sql.as_str().into()), db).map_err(|e| e.to_string())?;
+        Ok(Procedure { name: format!("{}.{}", db, name), definer, mode, created, made, raw: Vec::new() })
     }
 
     /// Is this account its definer?
@@ -297,6 +307,7 @@ pub fn drop(name: &str, if_exists: bool, function: bool, cat: &Catalog, ctx: &Ct
 
 /// They go with their database.
 pub(crate) fn drop_of(db: &str, cat: &Catalog, batch: &mut Batch) {
+    crate::events::drop_of(db, cat, batch);
     cat.procedures.values().chain(cat.functions.values()).filter(|p| cut(&p.name).0 == db).for_each(|p| batch.del(key(&p.name, p.function())));
 }
 
@@ -330,7 +341,7 @@ pub(crate) const COLUMNS: &[&str] = &["Db", "Name", "Type", "Language", "Definer
 pub(crate) const CREATE_COLUMNS: &[&str] = &["Procedure", "sql_mode", "Create Procedure", "character_set_client", "collation_connection", "Database Collation"];
 pub(crate) const CREATE_FUNCTION_COLUMNS: &[&str] = &["Function", "sql_mode", "Create Function", "character_set_client", "collation_connection", "Database Collation"];
 pub(crate) const CODE_COLUMNS: &[&str] = &["Db", "Name", "Definer", "sql_mode", "Code"];
-const CHARSET: [&str; 3] = ["utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci"];
+pub(crate) const CHARSET: [&str; 3] = ["utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci"];
 
 fn text(t: &str) -> Value {
     Value::Text(t.into())

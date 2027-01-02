@@ -646,6 +646,19 @@ impl<'c> Check<'c> {
                 let (db, n) = self.split(name);
                 self.routine("ALTER ROUTINE", db, &format!("{}.{}", db, n), *function, true)
             }
+            Stmt::Event(e) => {
+                let of = |n: &str| if crate::events::may(self.a, self.split(n).0) { Ok(()) } else { Err(self.on_db(self.split(n).0)) };
+                of(&e.name)?;
+                e.rename.as_deref().map_or(Ok(()), of)?;
+                // (It runs with the rights of its definer.)
+                if e.definer.as_ref().and_then(|d| d.as_ref()).is_some_and(|d| *d != format!("{}@{}", self.a.who.0, self.a.who.1)) && !self.a.allows("CREATE USER", "*", None) {
+                    return Err(global("CREATE USER"));
+                }
+                Ok(())
+            }
+            Stmt::DropEvent { name, .. } => if crate::events::may(self.a, self.split(name).0) { Ok(()) } else { Err(self.on_db(self.split(name).0)) },
+            // (No client can send it: it is read from no text.)
+            Stmt::EventDue(_) => Ok(()),
             // (One that is not there is told when it runs, as MySQL.)
             Stmt::DropTrigger { name, .. } => match self.trigger(name) {
                 Some(t) => self.need_there("TRIGGER", t).and_then(|()| self.whole_table("TRIGGER", t)),

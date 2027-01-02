@@ -369,6 +369,9 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
                 procedures.drop(function, &name, line);
                 Stmt::Other("DROP".into())
             }
+            // (Named as not made: docs/22-events.md section 4.)
+            Stmt::Event(_) => Stmt::Other("CREATE".into()),
+            Stmt::DropEvent { .. } => Stmt::Other("DROP".into()),
             Stmt::DropTrigger { name, .. } => {
                 triggers.drop(&name, line);
                 Stmt::Other("DROP".into())
@@ -409,7 +412,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_e
                 }
                 continue;
             }
-            Stmt::CreateProcedure(_) | Stmt::DropProcedure { .. } | Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::CreateDatabase { .. } | Stmt::AlterDatabase { .. } | Stmt::DropDatabase { .. } | Stmt::Sweep | Stmt::AlterStep | Stmt::Rules(_) | Stmt::Load(_) | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::EndTemporary { .. } => unreachable!("mapped to Other above"),
+            Stmt::CreateProcedure(_) | Stmt::DropProcedure { .. } | Stmt::Event(_) | Stmt::DropEvent { .. } | Stmt::EventDue(_) | Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::CreateDatabase { .. } | Stmt::AlterDatabase { .. } | Stmt::DropDatabase { .. } | Stmt::Sweep | Stmt::AlterStep | Stmt::Rules(_) | Stmt::Load(_) | Stmt::CreateTrigger(_) | Stmt::DropTrigger { .. } | Stmt::EndTemporary { .. } => unreachable!("mapped to Other above"),
             // (No rows of its own: created, or told as an error.)
             Stmt::CreateView(v) => {
                 // (mysqldump makes a stand-in first: the last one counts.)

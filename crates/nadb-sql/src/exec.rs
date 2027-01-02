@@ -78,7 +78,7 @@ impl Batch {
         let cat = prefix(0, 0);
         // (Nor the state of an ALTER's copy: only its last entry, which
         // writes the new definition, changes the catalog.)
-        self.changes.range(cat.clone()..prefix_end(&cat)).any(|(k, _)| !matches!(k.get(cat.len()), Some(b'A' | b'G' | b'L')))
+        self.changes.range(cat.clone()..prefix_end(&cat)).any(|(k, _)| !matches!(k.get(cat.len()), Some(b'A' | b'G' | b'L' | b'W')))
     }
 
     /// The tables and views that it makes, changes or drops (not one
@@ -770,6 +770,13 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::CreateTrigger(t) => return crate::triggers::create(t, cat, ctx, s),
         Stmt::CreateProcedure(c) => return crate::procs::create(c, cat, ctx, s),
         Stmt::DropProcedure { name, if_exists, function } => return crate::procs::drop(name, *if_exists, *function, cat, ctx, s),
+        Stmt::Event(e) => {
+            // (Within the session's zone NOW() is its own time.)
+            let utc = ctx.wall.clone().unwrap_or_else(|| ctx.now.clone());
+            return crate::zone::read(cat, rd, ctx, s, |_, ctx| crate::events::make(e, &utc, cat, ctx, s));
+        }
+        Stmt::DropEvent { name, if_exists } => return crate::events::drop(name, *if_exists, cat, ctx, s),
+        Stmt::EventDue(c) => return crate::events::claim(c, cat, rd),
         Stmt::DropTrigger { name, if_exists } => return crate::triggers::drop(name, *if_exists, cat, ctx, s),
         Stmt::CreateTable(ct) if ct.select.is_some() => return create_as(ct, cat, rd, ctx, s),
         Stmt::CreateTable(ct) if ct.like.is_some() => return create_like(ct, cat, rd, ctx, s),

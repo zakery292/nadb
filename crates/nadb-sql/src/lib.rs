@@ -61,6 +61,7 @@ mod testkit;
 pub mod upkeep;
 pub mod value;
 pub mod procs;
+pub mod events;
 pub mod triggers;
 mod fire;
 pub mod views;

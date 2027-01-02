@@ -835,6 +835,7 @@ pub struct Catalog {
     pub views: Arc<BTreeMap<String, Arc<crate::views::View>>>,
     pub triggers: Arc<crate::triggers::Triggers>,
     pub procedures: Arc<crate::procs::Procedures>,
+    pub events: Arc<crate::events::Events>,
     /// The stored functions.
     pub functions: Arc<crate::procs::Procedures>,
     /// The connection's temporary tables (temporary::catalog): they hide
@@ -898,6 +899,7 @@ impl Catalog {
         cat.views = Arc::new(crate::views::load(rd)?);
         cat.triggers = Arc::new(crate::triggers::load(rd)?);
         let (procedures, functions) = crate::procs::load(rd)?;
+        cat.events = Arc::new(crate::events::load(rd)?);
         (cat.procedures, cat.functions) = (Arc::new(procedures), Arc::new(functions));
         let dbs = Arc::make_mut(&mut cat.databases);
         let start = database_key("");
@@ -914,7 +916,7 @@ impl Catalog {
         if let Some(e) = corrupt {
             return Err(e);
         }
-        for name in cat.tables.keys().chain(cat.views.keys()).chain(cat.procedures.values().chain(cat.functions.values()).map(|p| &p.name)) {
+        for name in cat.tables.keys().chain(cat.views.keys()).chain(cat.procedures.values().chain(cat.functions.values()).map(|p| &p.name)).chain(cat.events.values().map(|e| &e.name)) {
             if let Some((db, _)) = name.split_once('.') {
                 dbs.entry(db.to_string()).or_default();
             }

@@ -404,6 +404,14 @@ impl Parser<'_> {
         Ok(CreateProcedure { name, if_not_exists, definer, params, params_text, comment, deterministic, access, invoker, text, body, returns, code })
     }
 
+    /// The body of an event, as a procedure without parameters.
+    pub(super) fn routine_body(&mut self, name: &str) -> R<CreateProcedure> {
+        let first = self.p;
+        let body = self.routine_step(&mut Known::default()).map_err(|e| ParseError { msg: e.msg.replace("in a procedure yet", "in an event yet"), ..e })?;
+        let text = self.as_sent(first);
+        Ok(CreateProcedure { name: name.into(), if_not_exists: false, definer: None, params: Vec::new(), params_text: String::new(), comment: String::new(), deterministic: false, access: "CONTAINS SQL", invoker: false, text, body, returns: None, code: None })
+    }
+
     /// RETURNS type [CHARACTER SET ...] [COLLATE ...], of a function.
     fn returned(&mut self, name: &str) -> R<Var> {
         self.expect_kw("RETURNS")?;
@@ -1052,7 +1060,8 @@ impl Parser<'_> {
             const ROUTINES: [&str; 4] = ["PROCEDURE", "FUNCTION", "TRIGGER", "EVENT"];
             // (DEFINER = a CREATE names stands before what it makes.)
             let kind = ROUTINES.into_iter().find(|k| w(1) == *k).or_else(|| (self.trigger_next() == Some(Head::Trigger)).then_some("TRIGGER")).or_else(|| (self.trigger_next() == Some(Head::Procedure)).then_some("PROCEDURE")).or_else(|| (self.trigger_next() == Some(Head::Function)).then_some("FUNCTION"));
-            match kind {
+            match kind.or_else(|| (self.trigger_next() == Some(Head::Event)).then_some("EVENT")) {
+                Some("EVENT") if w(0) != "DROP" => return told("Recursion of EVENT DDL statements is forbidden when body is present"),
                 Some(k) if w(0) == "CREATE" => return told(format!("Can't create a {} from within another stored routine", k)),
                 Some(k @ ("PROCEDURE" | "FUNCTION")) => return told(format!("Can't drop or alter a {} from within another stored routine", k)),
                 _ => {}
