@@ -816,28 +816,65 @@ pub enum Place {
     Kept,
 }
 
-/// Is token `i` the number of rows of NTILE, LAG, LEAD or NTH_VALUE?
-fn counts_rows(toks: &[nadb_sql::lexer::Token], i: usize) -> bool {
+/// What stands before a token, for all tokens in one pass: each `?` that looked
+/// back for itself made a statement with thousands of them slow.
+#[derive(Clone, Copy)]
+struct Before {
+    /// The bracket it is within, and the commas of that bracket before it.
+    open: Option<usize>,
+    commas: usize,
+    /// What the last word of its bracket that says so makes of an item.
+    item: Place,
+    /// Brackets opened less those closed.
+    sum: i32,
+}
+
+fn before(toks: &[nadb_sql::lexer::Token]) -> Vec<Before> {
     use nadb_sql::lexer::Tok;
-    let (mut depth, mut commas) = (0, 0);
-    for k in (1..i).rev() {
-        match &toks[k].tok {
-            Tok::Sym(")") => depth += 1,
-            Tok::Sym("(") if depth > 0 => depth -= 1,
+    let mut now = Before { open: None, commas: 0, item: Place::Plain, sum: 0 };
+    let (mut around, mut all) = (Vec::new(), Vec::with_capacity(toks.len() + 1));
+    for (i, t) in toks.iter().enumerate() {
+        all.push(now);
+        match &t.tok {
             Tok::Sym("(") => {
-                let is = |w: &str| matches!(&toks[k - 1].tok, Tok::Word(x) if x.eq_ignore_ascii_case(w));
-                return commas == 0 && is("NTILE") || commas == 1 && (is("LAG") || is("LEAD") || is("NTH_VALUE"));
+                around.push(now);
+                now = Before { open: Some(i), commas: 0, item: Place::Plain, sum: now.sum + 1 };
             }
-            Tok::Sym(",") if depth == 0 => commas += 1,
+            Tok::Sym(")") => {
+                // (One too many: nothing before it counts.)
+                let out = around.pop().unwrap_or(Before { open: None, commas: 0, item: Place::Plain, sum: 0 });
+                now = Before { sum: now.sum - 1, ..out };
+            }
+            Tok::Sym(",") => now.commas += 1,
+            Tok::Word(w) => {
+                let is = |of: &[&str]| of.iter().any(|x| w.eq_ignore_ascii_case(x));
+                if is(&["BY"]) {
+                    now.item = Place::Item;
+                } else if is(&["LIMIT", "OFFSET"]) {
+                    now.item = Place::Limit;
+                } else if is(&["SELECT", "FROM", "WHERE", "SET", "VALUES", "HAVING", "ON"]) {
+                    now.item = Place::Plain;
+                }
+            }
             _ => {}
         }
     }
-    false
+    all.push(now);
+    all
+}
+
+/// Is a token with this before it the number of rows of NTILE, LAG, LEAD or
+/// NTH_VALUE?
+fn counts_rows(toks: &[nadb_sql::lexer::Token], b: &Before) -> bool {
+    use nadb_sql::lexer::Tok;
+    let Some(k) = b.open.filter(|k| *k > 0) else { return false };
+    let is = |w: &str| matches!(&toks[k - 1].tok, Tok::Word(x) if x.eq_ignore_ascii_case(w));
+    b.commas == 0 && is("NTILE") || b.commas == 1 && (is("LAG") || is("LEAD") || is("NTH_VALUE"))
 }
 
 /// Is token `i` all that a user variable is set to: SET @v = ?, SELECT ? INTO
 /// @v, also within brackets, (SELECT ?) and COALESCE(?, ...)?
-fn sets_variable(toks: &[nadb_sql::lexer::Token], i: usize) -> bool {
+fn sets_variable(toks: &[nadb_sql::lexer::Token], before: &[Before], i: usize) -> bool {
     use nadb_sql::lexer::Tok;
     let sym = |i: usize, x: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Sym(s)) if *s == x);
     let word = |i: usize, of: &[&str]| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Word(w)) if of.iter().any(|x| w.eq_ignore_ascii_case(x)));
@@ -862,7 +899,7 @@ fn sets_variable(toks: &[nadb_sql::lexer::Token], i: usize) -> bool {
             break;
         }
     }
-    if a == 0 || toks[..a].iter().fold(0, |d, t| d + i32::from(t.tok == Tok::Sym("(")) - i32::from(t.tok == Tok::Sym(")"))) != 0 {
+    if a == 0 || before[a].sum != 0 {
         return false;
     }
     let ends = b >= toks.len() || matches!(toks[b].tok, Tok::End | Tok::Sym("," | ";"));
@@ -898,7 +935,7 @@ fn as_sent(lit: &str) -> String {
 }
 
 /// The place of the token `i`.
-fn place(toks: &[nadb_sql::lexer::Token], i: usize) -> Place {
+fn place(toks: &[nadb_sql::lexer::Token], before: &[Before], i: usize) -> Place {
     use nadb_sql::lexer::Tok;
     let word = |t: &Tok, of: &[&str]| matches!(t, Tok::Word(w) if of.iter().any(|x| w.eq_ignore_ascii_case(x)));
     let (mut a, mut b) = (i, i + 1);
@@ -906,29 +943,17 @@ fn place(toks: &[nadb_sql::lexer::Token], i: usize) -> Place {
         (a, b) = (a - 1, b + 1);
     }
     // ROWS ? PRECEDING, NTILE(?), LAG(x, ?): a number too.
-    if toks.get(i + 1).is_some_and(|t| word(&t.tok, &["PRECEDING", "FOLLOWING"])) || counts_rows(toks, i) {
+    if toks.get(i + 1).is_some_and(|t| word(&t.tok, &["PRECEDING", "FOLLOWING"])) || counts_rows(toks, &before[i]) {
         return Place::Limit;
     }
-    if sets_variable(toks, i) {
+    if sets_variable(toks, before, i) {
         return Place::Kept;
     }
     let ends = toks.get(b).is_none_or(|t| matches!(t.tok, Tok::End | Tok::Sym("," | ")" | ";")) || word(&t.tok, &["ASC", "DESC", "LIMIT", "HAVING", "WITH", "ORDER", "SEPARATOR", "FOR", "OFFSET", "UNION"]));
     if a == 0 || !ends || !(toks[a - 1].tok == Tok::Sym(",") || word(&toks[a - 1].tok, &["BY", "LIMIT", "OFFSET"])) {
         return Place::Plain;
     }
-    let mut depth = 0;
-    for t in toks[..a].iter().rev() {
-        match &t.tok {
-            Tok::Sym(")") => depth += 1,
-            Tok::Sym("(") if depth == 0 => return Place::Plain,
-            Tok::Sym("(") => depth -= 1,
-            t if depth == 0 && word(t, &["BY"]) => return Place::Item,
-            t if depth == 0 && word(t, &["LIMIT", "OFFSET"]) => return Place::Limit,
-            t if depth == 0 && word(t, &["SELECT", "FROM", "WHERE", "SET", "VALUES", "HAVING", "ON"]) => return Place::Plain,
-            _ => {}
-        }
-    }
-    Place::Plain
+    before[a].item
 }
 
 /// The places of the `?` at the byte offsets `at`.
@@ -936,7 +961,8 @@ pub fn places(sql: &str, at: &[usize]) -> Vec<Place> {
     let mut b = sql.as_bytes().to_vec();
     at.iter().for_each(|&i| b[i] = b'0');
     let toks = String::from_utf8(b).ok().and_then(|s| nadb_sql::lexer::tokenize(&s).ok()).unwrap_or_default();
-    at.iter().map(|&p| toks.iter().position(|t| t.start == p).map_or(Place::Plain, |i| place(&toks, i))).collect()
+    let before = before(&toks);
+    at.iter().map(|&p| toks.binary_search_by_key(&p, |t| t.start).map_or(Place::Plain, |i| place(&toks, &before, i))).collect()
 }
 
 /// `lit` as it is written at `place`.
@@ -4551,6 +4577,9 @@ impl nadb_sql::catalog::Reader for Empty {
 }
 
 #[cfg(test)]
+mod places_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4946,6 +4975,7 @@ fn put_named(sql: &str, vars: &HashMap<String, String>, titles: bool) -> Option<
         return None;
     }
     let write = matches!(&toks[0].tok, Tok::Word(w) if ["UPDATE", "DELETE", "WITH"].iter().any(|op| w.eq_ignore_ascii_case(op)));
+    let before = before(&toks);
     let (mut puts, mut names, mut lists) = (Vec::new(), Vec::new(), Vec::new());
     for (i, t) in toks.iter().enumerate() {
         match &t.tok {
@@ -4962,7 +4992,7 @@ fn put_named(sql: &str, vars: &HashMap<String, String>, titles: bool) -> Option<
                 // (Not a LIMIT: MySQL takes no variable there.)
                 let comparison = |t: &nadb_sql::lexer::Token| matches!(t.tok, Tok::Sym("=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" | "<=>"));
                 let own = w.starts_with(nadb_sql::parser::procedure::VAR);
-                let value = match place(&toks, i) {
+                let value = match place(&toks, &before, i) {
                     Place::Item => "NULL".into(),
                     // (A procedure's has a type, and may be a LIMIT.)
                     Place::Limit if own => v.trim_matches(['(', ')']).to_string(),
