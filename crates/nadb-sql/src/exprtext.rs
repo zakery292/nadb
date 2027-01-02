@@ -64,6 +64,10 @@ pub(crate) fn text(e: &Expr) -> String {
             [x, Expr::Lit(Lit::Str(c))] => text(x).replacen("utf8mb4", c.split('_').next().unwrap_or(c), 1),
             a => list(a),
         },
+        Expr::Func(..) if crate::functions::called(e).is_some() => {
+            let (n, a) = crate::functions::called(e).expect("just asked");
+            format!("`{}`({})", n.rsplit('.').next().unwrap_or(n), list(a))
+        }
         Expr::Func(n, a) => call(n, a),
         Expr::Keyword(k, p) => format!("{}({})", if k.eq_ignore_ascii_case("CURRENT_TIMESTAMP") { "now".into() } else { k.to_lowercase() }, p.map_or(String::new(), |p| p.to_string())),
         // (No generated column has them.)

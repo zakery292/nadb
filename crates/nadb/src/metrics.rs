@@ -64,6 +64,10 @@ const PART_MS: u64 = 15_000;
 static NOW_MS: AtomicU64 = AtomicU64::new(0);
 /// Statements that began on the main loop and needed a block that was not in memory.
 pub static LEFT_LOOP: AtomicU64 = AtomicU64::new(0);
+/// Statements of transactions that their connections carried out first, and
+/// those of them that the loop had to run all the same.
+pub static TRIED_AHEAD: AtomicU64 = AtomicU64::new(0);
+pub static TRIED_IN_VAIN: AtomicU64 = AtomicU64::new(0);
 // What only the loop knows, as of the STATUS that a page begins with.
 /// Sent to a write thread and not begun there.
 pub static SENT_OFF_WAITING: AtomicU64 = AtomicU64::new(0);
@@ -254,6 +258,8 @@ pub fn page(status: &J, (open, busy): (usize, usize)) -> String {
     p.waits("nadb_table_sync", "Making parts of table files durable", &waits::TABLE_SYNCS);
     for (name, kind, help, v) in [
         ("nadb_statements_left_loop_total", "counter", "Statements that began on the main loop, needed a block that was not in memory, and went to a write thread.", &LEFT_LOOP),
+        ("nadb_statements_tried_ahead_total", "counter", "Statements of transactions that the thread of their connection carried out before the main loop had them.", &TRIED_AHEAD),
+        ("nadb_statements_tried_in_vain_total", "counter", "Those of them that had to be run again: a row was changed meanwhile, say.", &TRIED_IN_VAIN),
         ("nadb_statements_waiting_for_thread", "gauge", "Statements sent from the main loop to a write thread that have not begun there.", &SENT_OFF_WAITING),
         ("nadb_statements_on_write_threads", "gauge", "Statements on write threads.", &ON_THREADS),
         ("nadb_elections_stood_total", "counter", "Elections this node stood in.", &ELECTIONS[0]),

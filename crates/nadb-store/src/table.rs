@@ -786,6 +786,21 @@ impl<'a> Keys<'a> {
         Self { tables, block, cached: None, data: Vec::new(), pos: 0, ahead: Vec::new(), ahead_pos: 0, ahead_end: block, more: 1, val: 0..0, due: false }
     }
 
+    /// Before the first `next`: step over what is below `start` in the first
+    /// block. Searched, not walked: a block holds hundreds of index entries,
+    /// and a short range walked over half of them in each run.
+    pub fn skip_to(&mut self, start: &[u8]) {
+        let Some(t) = self.tables.first() else { return };
+        if self.block >= t.index.len() || t.on_disk(self.block) > WIDE {
+            return; // (`next` says what comes, without reading it.)
+        }
+        self.turn(t);
+        // (Not kept, so without the places of its records: `next` walks.)
+        if let Some(b) = &self.cached {
+            self.pos = b.at.get(b.partition(|k, _| k < start)).map_or(b.data.len(), |&p| p as usize);
+        }
+    }
+
     /// Go on in the block that holds (key, version), if that is not this one:
     /// a key written 100,000 times fills many (P262).
     pub fn goto(&mut self, key: &[u8], ver: Version) {
@@ -839,6 +854,8 @@ impl<'a> Keys<'a> {
             }
             self.turn(t);
         }
+        #[cfg(test)]
+        tests::WALKED.set(tests::WALKED.get() + 1);
         let mut pos = self.pos;
         let (k, ver, _) = self.record(&mut pos);
         key.clear();
@@ -940,8 +957,9 @@ impl Table {
 
     /// `about`, less so many blocks.
     pub(super) fn about_less(&self, start: &[u8], end: &[u8], less: usize) -> u64 {
-        let at = |key: &[u8]| self.index.partition_point(|e| e.key.as_slice() < key);
-        let blocks = at(end).saturating_sub(at(start) + less) as u64;
+        let from = self.index.partition_point(|e| e.key.as_slice() < start);
+        // (Most ranges end near where they start.)
+        let blocks = first_not(&self.index[from..], |e| e.key.as_slice() < end).saturating_sub(less) as u64;
         (blocks as u128 * self.size as u128 / self.index.len().max(1) as u128) as u64
     }
 
@@ -1616,6 +1634,8 @@ mod tests {
     thread_local! {
         /// As if the system had nothing in memory.
         pub static NOT_IN_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Records that `Keys::next` gave.
+        pub static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     // Older tables may have many little records before a large last
@@ -1666,6 +1686,51 @@ mod tests {
         cpu::rows(600);
         assert!(cpu::has_slot(), "much to compute: in line again");
         drop(_share);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A visit of a few keys does not read all that lies before them in
+    /// their block, and begins at the right one wherever that is: between
+    /// two keys, past the last of a block, at old versions and deletes.
+    #[test]
+    fn a_short_visit_searches_its_first_block() {
+        use crate::{Options, Store};
+        use std::collections::BTreeMap;
+        let dir = std::env::temp_dir().join(format!("nadb-first-block-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Store::open(&dir, Options { mem_limit: 1, history: 1000, ..Default::default() }).unwrap();
+        let mut model = BTreeMap::<Vec<u8>, BTreeMap<Version, bool>>::new();
+        // Three tables over one another.
+        for ver in 1..=3u64 {
+            let step = [1, 7, 50][ver as usize - 1];
+            for i in (0..3000u32).step_by(step) {
+                let (key, live) = ((i * 2).to_be_bytes().to_vec(), ver == 1 || i % 3 > 0);
+                model.entry(key.clone()).or_default().insert(ver, live);
+                s.write(key, ver, live.then(Vec::new));
+            }
+            s.set_applied(ver);
+            s.run_jobs_now().unwrap();
+        }
+        assert_eq!(s.stats().level_tables[0], 3);
+        for at in 1..=3 {
+            let v = s.view(at).unwrap();
+            let mut most = 0;
+            for from in 0..6010u32 {
+                let (a, b) = (from.to_be_bytes(), (from + 8).to_be_bytes());
+                let want: Vec<_> = model.range(a.to_vec()..b.to_vec()).filter(|(_, v)| v.range(..=at).next_back().is_some_and(|v| *v.1)).map(|(k, _)| k.clone()).collect();
+                let mut got = Vec::new();
+                // (A statement each: what it reads stays in the cache.)
+                let _by = crate::cpu::tally_by(Some(Arc::default()));
+                WALKED.set(0);
+                v.visit(&a, &b, |k, _| { got.push(k.to_vec()); true });
+                assert_eq!(got, want, "from {from} at {at}");
+                most = most.max(WALKED.get());
+                let all: u64 = s.all_tables().map(|t| t.index.partition_point(|e| e.key.as_slice() < &b[..]).saturating_sub(t.index.partition_point(|e| e.key.as_slice() < &a[..])) as u64 * t.size / t.index.len() as u64).sum();
+                assert_eq!(v.about(&a, &b), all);
+            }
+            assert!(most < 30, "{most} records read for four keys");
+        }
+        drop(s);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

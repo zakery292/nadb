@@ -43,8 +43,11 @@ pub struct Extra {
     /// before it takes what this statement writes: `exec::execute` need not
     /// read the store for it.
     pub no_copies: bool,
-    pub(crate) search: Option<Arc<crate::fulltext::Search>>,
+    /// Each MATCH that was made ready (query/search.rs).
+    pub(crate) searches: Option<Arc<Vec<crate::fulltext::Bound>>>,
     kept: Arc<Mutex<Kept>>,
+    /// Of the LATERAL tables held now (lateral.rs).
+    values: Arc<std::sync::RwLock<(u64, HashMap<u64, crate::query::LateralValues>)>>,
 }
 
 #[derive(Default)]
@@ -92,6 +95,22 @@ impl std::fmt::Debug for Extra {
 }
 
 impl Extra {
+    pub(crate) fn keep_values(&self, v: crate::query::LateralValues) -> u64 {
+        let mut all = self.values.write().unwrap_or_else(|e| e.into_inner());
+        all.0 += 1;
+        let id = all.0;
+        all.1.insert(id, v);
+        id
+    }
+    pub(crate) fn drop_values(&self, id: u64) {
+        self.values.write().unwrap_or_else(|e| e.into_inner()).1.remove(&id);
+    }
+    /// Which value the row with this key has; NULL: none that was run.
+    pub(crate) fn value_of(&self, id: &Value, key: &[Value]) -> Value {
+        let all = self.values.read().unwrap_or_else(|e| e.into_inner());
+        let of = id.as_i128().and_then(|id| all.1.get(&(id as u64)));
+        of.and_then(|v| v.get(&crate::value::row_encode(key))).map_or(Value::Null, |&n| Value::Int(n.into()))
+    }
     /// What LAST_INSERT_ID(n) said in this statement: the session's from now on.
     pub fn last_id(&self) -> Option<u64> {
         self.kept().last_id
@@ -287,7 +306,7 @@ pub const ERROR: &str = "\u{1}error";
 /// Do two calls with the same arguments differ? Then it is called once for
 /// each row, in order, by one thread.
 pub fn varies(name: &str) -> bool {
-    matches!(name, "rand" | "uuid" | "uuid_short" | "random_bytes" | "sleep" | "last_insert_id" | SAME_ID)
+    matches!(name, "rand" | "uuid" | "uuid_short" | "random_bytes" | "sleep" | "last_insert_id" | SAME_ID) || crate::functions::varies(name)
 }
 
 const ANY: u8 = u8::MAX;
@@ -1222,12 +1241,13 @@ mod tests {
         }
         for (sql, why) in [
             ("SELECT SIN()", "Incorrect parameter count in the call to native function 'SIN'"),
-            ("SELECT FOO(1)", "FUNCTION foo does not exist"),
             ("SELECT ST_X(1)", "function ST_X() is not supported yet"),
             ("SELECT LEFT('a')", "You have an error in your SQL syntax"),
         ] {
             assert!(crate::parse_script(sql).unwrap_err().to_string().starts_with(why), "{}", sql);
         }
+        // (It may be a stored function: told when it runs.)
+        assert_eq!(d.q("SELECT FOO(1)"), "ERR FUNCTION app.FOO does not exist");
     }
 
     #[test]
@@ -1280,7 +1300,7 @@ mod tests {
             assert_eq!(d.q(sql), want, "{}", sql);
         }
         assert!(d.err("INSERT INTO f (id, a) VALUES (9, SLEEP(1))").contains("not supported yet"));
-        assert!(d.err("CREATE TABLE w (a INT, b INT AS (FOO(a)))").contains("FUNCTION foo does not exist"));
+        assert_eq!(d.err("CREATE TABLE w (a INT, b INT AS (FOO(a)))"), "Expression of generated column 'b' contains a disallowed function: `FOO`.");
         // LAST_INSERT_ID(n): the session's id from now on, unless one is generated.
         assert_eq!(d.ok("UPDATE f SET a = LAST_INSERT_ID(a + 1) WHERE id = 1").said_id, Some(6));
         assert_eq!(d.ok("UPDATE f SET a = LAST_INSERT_ID(a + 1) WHERE id = 99").said_id, None);

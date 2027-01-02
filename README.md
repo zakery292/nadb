@@ -9,8 +9,8 @@
 A small SQL database that keeps running when a machine dies. It keeps copies on several machines, switches over by itself, and
 speaks MySQL's language, so MySQL programs can connect to it. Version 0.1.8, experimental.
 
-**0.1.8 is the version you can download** ([releases](https://github.com/zakery292/nadb/releases)). It repairs a [security fault of views](docs/known-faults.md#fixed-in-018): please upgrade
-if you use them to keep columns from an account. This page and the documents beside it describe 0.1.8. What came with 0.1.6 or later is marked. The documents
+**0.1.7 is the version you can download** ([releases](https://github.com/zakery292/nadb/releases)). This page and the documents beside it describe what comes after it, and are ahead of it:
+0.1.8, which repairs a [security fault of views](docs/known-faults.md#fixed-in-018) and is not published yet, and parts of 0.1.9. What came with 0.1.6 or later is marked. The documents
 of 0.1.7 are at the [tag v0.1.7](https://github.com/zakery292/nadb/tree/v0.1.7), and the figures marked 0.1.7 were measured with that version.
 
 **What a confirmed write is worth:** when nadb says yes to an SQL write, it is on the disks of a majority of the machines. It survives the crash of any of them, of all

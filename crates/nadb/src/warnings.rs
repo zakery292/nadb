@@ -104,6 +104,7 @@ pub fn may_warn(sql: &str) -> bool {
         b'b' | b'B' => starts(i, "binary"),
         b'f' | b'F' => starts(i, "found_rows"),
         b'd' | b'D' => starts(i, "duplicate"),
+        b'j' | b'J' => starts(i, "json_table"),
         _ => false,
     })
 }

@@ -1052,6 +1052,13 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
     }
     Ok(match e {
         Expr::Subquery(sel) if rows::place(sel).is_some() => rows::value_at(rows::place(sel).expect("checked"))?,
+        Expr::Func(n, args) if n.starts_with('\u{1}') && crate::functions::called(e).is_some() => {
+            // (Its marker is run as a subquery that is handed the arguments.)
+            let given = args[1..].iter().map(|a| ev(a, ctx)).collect::<Result<Vec<Value>, String>>()?;
+            let Expr::Subquery(marker) = &args[0] else { unreachable!("looked at above") };
+            let got = run_sub(marker, &|_, n| given.get(n.parse::<usize>().ok()?).cloned(), false, ctx)?;
+            got.rows.first().and_then(|r| r.first().cloned()).unwrap_or(Value::Null)
+        }
         Expr::Func(n, args) if n == rows::ROWS => boolv(rows::tested(args, ctx, &|q, ctx| run_sub(q, row, false, ctx), &ev)?),
         Expr::Subquery(sel) => {
             let got = run_sub(sel, row, false, ctx)?;
@@ -1851,9 +1858,11 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
 }
 
 fn function(name: &str, mut a: Vec<Value>, ctx: &mut Ctx, binary: bool) -> Result<Value, String> {
-    if name == crate::fulltext::MATCH {
-        let q = ctx.more.search.as_ref().ok_or(crate::fulltext::UNSUPPORTED)?;
-        return Ok(Value::Int(matches!(a.first(), Some(Value::Text(t)) if q.matches(t)) as i64));
+    if name == crate::query::LATERAL_VALUE {
+        return Ok(a.split_first().map_or(Value::Null, |(id, key)| ctx.more.value_of(id, key)));
+    }
+    if crate::fulltext::mode(name).is_some() {
+        return crate::fulltext::value(name, a.get(1..).unwrap_or(&[]), ctx);
     }
     // (LEFT(s, '2x'): 2, as MySQL reads an integer from a text.)
     for (_, v) in a.iter_mut().enumerate().filter(|(i, v)| matches!(v, Value::Text(_)) && crate::funcs::is_count(name, *i)) {

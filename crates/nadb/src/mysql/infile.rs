@@ -1,8 +1,11 @@
-//! LOAD DATA LOCAL lives on the connection. The cluster sees only ordinary
-//! inserts in one transaction. The name and file packets never leave here.
+//! LOAD DATA lives on the connection. The cluster sees only ordinary
+//! inserts in one transaction. The name and the bytes of the file, which the
+//! client sends (LOCAL) or this node reads, never leave here.
 use super::*;
 use nadb_sql::lexer::Tok;
 use nadb_sql::parser::infile::Infile;
+use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+use std::path::Path;
 
 mod input;
 pub(super) const LOCAL_FILES: u32 = 0x80;
@@ -51,6 +54,72 @@ impl From<nadb_sql::ParseError> for Error {
     }
 }
 
+/// The folder of --secure-file-priv, as its real path. What the node itself
+/// keeps (the log, its keys) is never in it.
+pub fn good_folder(folder: &Path, data: &Path, keys: &[String]) -> std::result::Result<String, String> {
+    let no = |why: &str| format!("--secure-file-priv {}: {}", folder.display(), why);
+    let real = folder.canonicalize().map_err(|e| no(&e.to_string()))?;
+    let data = data.canonicalize().unwrap_or_else(|_| std::path::absolute(data).unwrap_or(data.into()));
+    if !folder.is_absolute() || !real.is_dir() || real.parent().is_none() {
+        return Err(no("give the whole path of a folder, not /"));
+    }
+    if data.starts_with(&real) || real.starts_with(&data) {
+        return Err(no("it must be apart from the data folder"));
+    }
+    // (Where the name is, and where a link of that name leads.)
+    let inside = |k: &String| {
+        let k = Path::new(k);
+        let named = std::path::absolute(k).ok().and_then(|k| Some(k.parent()?.canonicalize().ok()?.join(k.file_name()?)));
+        [named, k.canonicalize().ok()].into_iter().flatten().any(|k| k.starts_with(&real))
+    };
+    if let Some(k) = keys.iter().find(|k| inside(k)) {
+        return Err(no(&format!("the key file {} is in it: keep keys elsewhere", k)));
+    }
+    real.to_str().map(String::from).ok_or_else(|| no("its name is not UTF-8"))
+}
+
+/// Opens a file in `folder`, and looks where it is AFTER that: so neither
+/// `..` nor a symbolic link leads out of it, one put there meanwhile neither.
+fn open_below(folder: &str, path: &str) -> Result<std::fs::File> {
+    let outside = || Error::Sql(1290, "HY000", "The MySQL server is running with the --secure-file-priv option so it cannot execute this statement".into());
+    let asked = Path::new(path);
+    if !asked.is_absolute() {
+        return Err(outside());
+    }
+    // (Nothing outside is opened or told of, not even that it is not there.)
+    let real = match asked.canonicalize() {
+        Ok(real) => real,
+        Err(e) => {
+            let near = asked.parent().and_then(|p| p.canonicalize().ok());
+            let plain = asked.symlink_metadata().is_err();
+            return Err(if plain && near.is_some_and(|p| p.starts_with(folder)) {
+                Error::Sql(13, "HY000", format!("Can't get stat of '{}' (OS errno {} - {})", path, e.raw_os_error().unwrap_or(0), if e.kind() == std::io::ErrorKind::NotFound { "No such file or directory".into() } else { e.to_string() }))
+            } else {
+                outside()
+            });
+        }
+    };
+    if !real.starts_with(folder) {
+        return Err(outside());
+    }
+    let unfit = || Error::Sql(1085, "HY000", format!("The file '{}' must be in the database directory or be readable by all", path));
+    if !real.is_file() {
+        return Err(unfit());
+    }
+    // (A pipe put in its place would wait for a writer for ever.)
+    const NONBLOCK: i32 = 0o4000;
+    let file = std::fs::File::options().read(true).custom_flags(NONBLOCK).open(&real)
+        .map_err(|e| Error::Sql(29, "HY000", format!("File '{}' not found (OS errno {} - {})", path, e.raw_os_error().unwrap_or(0), e)))?;
+    let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(|_| outside())?;
+    if !opened.starts_with(folder) {
+        return Err(outside());
+    }
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(unfit());
+    }
+    Ok(file)
+}
+
 /// What a column makes of bytes.
 #[derive(Clone, Copy, PartialEq)]
 enum Takes {
@@ -85,6 +154,10 @@ fn ident(name: &str) -> String {
 
 struct Plan {
     file: Infile,
+    /// The server's own file.
+    from: Option<std::fs::File>,
+    /// What does not fit is an error.
+    strict: bool,
     at: u64,
     db: String,
     insert: String,
@@ -341,10 +414,12 @@ struct Page {
 
 impl Conn {
     fn plan_file(&mut self, sql: &str) -> Result<Plan> {
-        let Some(mut file) = nadb_sql::Parser::new(sql)?.in_db(&self.db).infile()? else {
-            return Err(Error::Sql(1235, "42000", "Server-side LOAD DATA INFILE is not supported; use LOAD DATA LOCAL INFILE".into()));
-        };
-        if !self.local_files || !nadb_sql::query::LOCAL_INFILE.load(Ordering::Relaxed) {
+        let mut file = nadb_sql::Parser::new(sql)?.in_db(&self.db).infile()?;
+        let folder = nadb_sql::query::SECURE_FILE_PRIV.get();
+        if !file.local && folder.is_none() {
+            return Err(Error::Sql(1290, "HY000", "The MySQL server is running with the --secure-file-priv option so it cannot execute this statement: nadb reads no files of this node unless it is started with --secure-file-priv FOLDER. LOAD DATA LOCAL INFILE sends one of the client".into()));
+        }
+        if file.local && !self.local_files || file.local && !nadb_sql::query::LOCAL_INFILE.load(Ordering::Relaxed) {
             return Err(Error::Sql(3948, "42000", "Loading local data is disabled; this must be enabled on both the client and server sides".into()));
         }
         if self.sql.lost_locks() {
@@ -411,7 +486,10 @@ impl Conn {
             values.push(assignment(&file, name, expr, &self.vars)?);
             dry.push(expr.as_str());
         }
-        let op = if file.replace { "REPLACE" } else { "INSERT IGNORE" };
+        // (As MySQL: a client that sends a file cannot stop halfway, so LOCAL
+        // says IGNORE by itself.)
+        let op = if file.replace { "REPLACE" } else if file.local || file.ignore { "INSERT IGNORE" } else { "INSERT" };
+        let strict = !self.set.lax() && op != "INSERT IGNORE";
         let cols = names.iter().map(|n| ident(n)).collect::<Vec<_>>().join(",");
         let insert = format!("{} INTO {}.{} ({}) VALUES ", op, ident(schema), ident(table), cols);
         let dry = dry.join(",");
@@ -424,6 +502,10 @@ impl Conn {
         if !self.open_login {
             let acl = self.read_accounts(&mut Vec::new()).map_err(|e| Error::Sql(1105, "HY000", e))?;
             self.still(&acl).map_err(|(c, m)| Error::Sql(c, "28000", m))?;
+            let me = self.my_access(&acl);
+            if !file.local && !me.allows(nadb_sql::acl::FILE, "*", None) {
+                return Err(Error::Sql(1045, "28000", format!("Access denied for user '{}'@'{}' (using password: YES)", me.who.0, me.who.1)));
+            }
             nadb_sql::access::check(&parsed[0].stmt, &cat, &acl, &self.session(), &self.my_access(&acl))
                 .map_err(|e| Error::Sql(e.code, "42000", e.text))?;
         }
@@ -472,7 +554,12 @@ impl Conn {
         let columns = base.as_ref().map_or(t.columns.len(), |b| b.0.columns.len()) + 2;
         let rows = if checked { (nadb_sql::warn::SHOWN / 2 / columns).clamp(1, 512) as u64 } else { 512 };
         let set = file.set.iter().filter_map(|(n, _)| under(n)).map(|c| c.name.clone()).collect();
-        Ok(Plan { file, at, db, insert, values, targets, set, rows, widths })
+        // (Last: only who may do all the rest hears of a file.)
+        let from = match folder {
+            Some(folder) if !file.local => Some(open_below(folder, &file.path)?),
+            _ => None,
+        };
+        Ok(Plan { file, from, strict, at, db, insert, values, targets, set, rows, widths })
     }
 
     /// Write a page of rows, after `before` others of the file: what the
@@ -635,10 +722,12 @@ impl Conn {
 
     fn read_file(&mut self, plan: &Plan, input: &mut input::Input) -> Result<Counts> {
         let f = &plan.file;
-        self.io.put(&[&[0xfb], f.path.as_bytes()].concat());
-        self.io.flush()?;
+        if f.local {
+            self.io.put(&[&[0xfb], f.path.as_bytes()].concat());
+            self.io.flush()?;
+        }
         input.skip(&mut self.io, f)?;
-        let strict = f.replace && !self.set.lax();
+        let strict = plan.strict;
         let mut counts = Counts::default();
         let mut page = Page { sql: plan.insert.clone(), ..Page::default() };
         let mut vars = HashMap::new();
@@ -801,7 +890,7 @@ impl Conn {
     }
 
     fn import_file(&mut self, sql: &str) -> Result<()> {
-        let plan = self.plan_file(sql)?;
+        let mut plan = self.plan_file(sql)?;
         let own = self.autocommit && self.sql.tx.is_none();
         if self.sql.tx.is_none() {
             self.begin_tx(false, false, false);
@@ -810,7 +899,10 @@ impl Conn {
         if !own {
             self.file_control(&plan.db, &format!("SAVEPOINT {}", mark))?;
         }
-        let mut input = input::Input::new(self.process.stopper());
+        let mut input = match plan.from.take() {
+            Some(file) => input::Input::of_file(self.process.stopper(), file),
+            None => input::Input::new(self.process.stopper()),
+        };
         // One statement has one time, however long the file takes.
         let stamp = self.set.stamp;
         if stamp == 0 {
@@ -903,5 +995,51 @@ impl Conn {
                 self.answer(&ans, false, false, false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_files_below_the_folder_are_opened() {
+        let top = std::env::temp_dir().join(format!("nadb-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let (folder, data, other) = (top.join("in"), top.join("data"), top.join("in-other"));
+        for d in [&folder.join("sub"), &data, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let link = |to: &Path, at: &str| std::os::unix::fs::symlink(to, folder.join(at)).unwrap();
+        std::fs::write(folder.join("ok"), "1").unwrap();
+        std::fs::write(folder.join("sub/ok"), "1").unwrap();
+        std::fs::write(other.join("secret"), "1").unwrap();
+        link(&other.join("secret"), "out");
+        link(&other, "away");
+        link(&other.join("none"), "dangling");
+        link(&folder.join("sub/ok"), "within");
+        let real = good_folder(&folder, &data, &[]).unwrap();
+        let code = |p: &Path| match open_below(&real, p.to_str().unwrap()) {
+            Ok(_) => 0,
+            Err(Error::Sql(code, ..)) => code,
+            Err(_) => 1,
+        };
+        for (p, want) in [("ok", 0), ("sub/ok", 0), ("sub/../ok", 0), ("within", 0), ("none", 13), ("sub", 1085), ("", 1085), ("out", 1290), ("away/secret", 1290), ("away/none", 1290), ("dangling", 1290), ("../in-other/secret", 1290), ("../in-other/none", 1290), ("none/../../in-other/secret", 1290), ("../data", 1290)] {
+            assert_eq!(code(&folder.join(p)), want, "{}", p);
+        }
+        for p in ["ok", "", "/etc/passwd", "/proc/self/environ", "/dev/stdin"] {
+            assert_eq!(code(Path::new(p)), 1290, "{}", p);
+        }
+        // Not the folder of the node's data, none around it and none in it.
+        for bad in [&top, &data, Path::new("/"), &folder.join("none"), &folder.join("ok"), Path::new("."), &data.join("x")] {
+            assert!(good_folder(bad, &data, &[]).is_err(), "{}", bad.display());
+        }
+        // Nor one with a key in it, by any name.
+        let key = |p: &str| [folder.join(p).to_str().unwrap().to_string()];
+        for k in ["ok", "sub/../ok", "sub/ok", "within", "away/../in/ok"] {
+            assert!(good_folder(&folder, &data, &key(k)).is_err(), "{}", k);
+        }
+        assert!(good_folder(&folder, &data, &key("../in-other/secret")).is_ok());
+        std::fs::remove_dir_all(&top).unwrap();
     }
 }

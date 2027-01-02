@@ -21,7 +21,7 @@ pub(super) struct Ready {
 pub(super) fn ready(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Option<Ready> {
     let from = sel.from.as_ref()?;
     if from.sub.is_some() || !sel.joins.is_empty() || !sel.group_by.is_empty() || sel.having.is_some() || !sel.order_by.is_empty() || !sel.union.is_empty()
-        || sel.distinct || sel.calc || sel.lock.is_some() || sel.limit == Some(0) || ctx.more.shape || ctx.more.search.is_some()
+        || sel.distinct || sel.calc || sel.lock.is_some() || sel.limit == Some(0) || ctx.more.shape || ctx.more.searches.is_some()
         || explain::on() || STRICT_WRITE.get() || crate::zone::named() || crate::infoschema::is_info_schema(from.db.as_deref().unwrap_or(&s.database))
         || !sel.items.iter().all(|i| matches!(i, SelItem::Wild(None) | SelItem::Expr(Expr::Col(..), _)))
     {

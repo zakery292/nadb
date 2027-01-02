@@ -3,15 +3,22 @@
 // their order and the errors are to be the same.
 //   node compat/load-data-random.js MYSQL_PORT NADB_PORT [--seed N] [--files N] [--only KIND] [-v]
 // Both on this machine, root without a password, local_infile ON. Makes the
-// database w_load_random and drops it. A seed gives the same files again.
+// database w_load_random (--db NAME) and drops it. A seed gives the same files
+// again.
+//   ... --server MYSQL_FOLDER NADB_FOLDER [--copy COMMAND]
+// LOAD DATA INFILE of the servers' own files: both with --secure-file-priv at
+// that folder. The files are written to NADB_FOLDER; COMMAND brings them to
+// MySQL if that is not the same one. It removes those of NADB_FOLDER.
 'use strict';
 const { Readable } = require('node:stream');
+const fs = require('node:fs');
 const mysql = require('mysql2/promise');
 
 const arg = (n, d) => { const i = process.argv.indexOf(n); return i < 0 ? d : process.argv[i + 1]; };
 const [MY, NADB] = process.argv.slice(2, 4).map(Number);
 const SEED = Number(arg('--seed', 1)), FILES = Number(arg('--files', 400)), ONLY = arg('--only');
-const DB = 'w_load_random', ALL = process.argv.includes('-v');
+const DB = arg('--db', 'w_load_random'), ALL = process.argv.includes('-v');
+const SERVER = process.argv.includes('--server') && process.argv.slice(process.argv.indexOf('--server') + 1).slice(0, 2);
 if (!MY || !NADB) throw Error('expected MYSQL_PORT NADB_PORT');
 
 let state = SEED >>> 0 || 1;
@@ -93,7 +100,7 @@ const kind = (x, text) => TABLES[x.base][0].split(', ').find((c) => c.startsWith
 const sameBut = (want, got, but) => JSON.stringify(want.warnings.flatMap(but)) === JSON.stringify(got.warnings.flatMap(but));
 const isEnum = (x, w) => w?.[w.length - 2] === 1265 && /^ENUM/.test(kind(x, w[w.length - 1]));
 const isText = (x, w) => /CHAR|TEXT/.test(kind(x, w[w.length - 1]));
-const strictReplace = (x) => x.mode && x.sql.includes(' REPLACE ');
+const strictReplace = (x) => x.mode && (x.sql.includes(' REPLACE ') || SERVER && !x.sql.includes(' IGNORE INTO '));
 
 // (A zero date, or one of a year below 1000.)
 const shortYear = (r) => JSON.stringify(r.rows.map((v) => v.replace(/"0\d{3}-\d\d-\d\d"/, '"0000-00-00"')).sort());
@@ -113,26 +120,26 @@ const KNOWN = [
 // byte in binary, nadb shows it.)
 const plain = (t) => t.replace(/^(Incorrect \w+ value: ')([^]*)(' for column)/, (_, a, v, b) => a + v.split(/\\x[0-9A-F]{2}|[^ ->@-~]/)[0].replace(/\.\.\.$/, '') + b);
 
-async function open(port) {
+async function open(port, folder) {
   const at = {};
   const c = await mysql.createConnection({ host: '127.0.0.1', port, user: 'root', rowsAsArray: true, dateStrings: true, infileStreamFactory: () => Readable.from(at.data.length ? [at.data] : []) });
-  if (!Number((await c.query('SELECT @@global.local_infile'))[0][0][0])) throw Error(`local_infile is OFF on port ${port}`);
+  if (!SERVER && !Number((await c.query('SELECT @@global.local_infile'))[0][0][0])) throw Error(`local_infile is OFF on port ${port}`);
   await c.query(`DROP DATABASE IF EXISTS ${DB}`);
   await c.query(`CREATE DATABASE ${DB}`);
   await c.query(`USE ${DB}`);
   for (const [n, [cols]] of Object.entries(TABLES)) await c.query(`CREATE TABLE ${n} (${cols})`);
   for (const [n, [, as]] of Object.entries(VIEWS)) await c.query(`CREATE VIEW ${n} AS ${as}`);
-  return { c, at };
+  return { c, at, folder };
 }
 
-async function load({ c, at }, x) {
+async function load({ c, at, folder }, x) {
   const r = {};
   await c.query(`SET sql_mode='${x.mode}'`);
   await c.query('SET @v=NULL');
   await c.query('BEGIN');
   at.data = x.data;
   try {
-    const [ok] = await c.query(x.sql);
+    const [ok] = await c.query(SERVER ? x.sql.replace("LOCAL INFILE 'rows'", `INFILE '${folder}/${x.file}'`) : x.sql);
     r.ok = [ok.affectedRows, ok.info, ok.warningStatus];
   } catch (e) {
     if (!e.errno || e.fatal) throw e;
@@ -149,12 +156,15 @@ async function load({ c, at }, x) {
 }
 
 (async () => {
-  const both = [await open(MY), await open(NADB)];
+  const both = [await open(MY, SERVER && SERVER[0]), await open(NADB, SERVER && SERVER[1])];
   const version = (await both[0].c.query('SELECT VERSION()'))[0][0][0];
   if (version !== '9.7.4') throw Error('the reference is MySQL 9.7.4, not ' + version);
-  const found = new Map(), known = {};
-  for (let i = 0; i < FILES; i++) {
-    const x = make();
+  const found = new Map(), known = {}, all = times(FILES, (_, i) => ({ ...make(), file: `${DB}_${i}` }));
+  if (SERVER) {
+    for (const x of all) fs.writeFileSync(`${SERVER[1]}/${x.file}`, x.data);
+    if (arg('--copy')) require('node:child_process').execSync(arg('--copy'), { stdio: 'inherit' });
+  }
+  for (const x of all) {
     const [want, got] = [await load(both[0], x), await load(both[1], x)];
     const what = ['ok', 'error', 'warnings', 'rows', 'v'].filter((k) => JSON.stringify(want[k]) !== JSON.stringify(got[k]));
     if (!what.length) continue;
@@ -170,6 +180,7 @@ async function load({ c, at }, x) {
     console.log(`DIFFERENT ${e.n}x ${key}\n  mode '${e.x.mode}' ${e.x.sql}\n  file ${JSON.stringify(e.x.data.toString('latin1'))}`);
     for (const k of e.what) console.log(`  ${k}\n    MySQL ${JSON.stringify(e.want[k])}\n    nadb  ${JSON.stringify(e.got[k])}`);
   }
+  if (SERVER) for (const x of all) fs.rmSync(`${SERVER[1]}/${x.file}`);
   for (const { c } of both) { await c.query(`DROP DATABASE ${DB}`); await c.end(); }
   const n = [...found.values()].reduce((a, e) => a + e.n, 0);
   console.log(`${n ? 'FAILED' : 'ok'} ${FILES} files, seed ${SEED}: ${n} different, known differences ${JSON.stringify(known)}`);

@@ -292,6 +292,50 @@ fn below_zero(v: &Value) -> bool {
     v.as_f64().is_some_and(|f| f < 0.0)
 }
 
+/// How much of a text [`in_json_table`] took.
+pub(crate) enum Took {
+    All,
+    /// Of a SET only some members.
+    Cut,
+    /// The date of a date and time, or its clock: what it was taken for.
+    Part(&'static str, String),
+}
+
+/// A text as JSON_TABLE puts it into a column that holds no number; None: it
+/// will not do. MySQL is less strict there than with an INSERT: a time may
+/// have something behind it, and of a SET the members that there are will do.
+/// `strict`: ERROR ON ERROR.
+pub(crate) fn in_json_table(t: String, c: &ColDef, strict: bool, s: &Session) -> Option<(Value, Took)> {
+    match &c.kind {
+        Kind::Text { members: Some(m), .. } => {
+            let (v, told) = nearest(Value::Text(t.clone()), c, s).ok()?;
+            let none = matches!(&v, Value::Text(x) if x.is_empty());
+            // (Of an ENUM none of its members is the empty one, no error
+            // unless it is asked for.)
+            let lost = told.is_some() && !t.is_empty() && (m.set || strict);
+            if none && (lost || strict && !m.set && !m.names.iter().any(|n| n.is_empty())) {
+                return None;
+            }
+            Some((v, if told.is_some() && m.set { Took::Cut } else { Took::All }))
+        }
+        Kind::Date | Kind::DateTime { .. } | Kind::Time { .. } => {
+            let (v, told) = nearest(Value::Text(t.clone()), c, s).ok()?;
+            let Value::Text(d) = &v else { return None };
+            let nothing = !d.contains(|c: char| ('1'..='9').contains(&c));
+            let digit = t.trim_start().starts_with(|c: char| c.is_ascii_digit());
+            let what = if matches!(c.kind, Kind::Time { .. }) { "time" } else { "date" };
+            match told {
+                None if nothing && (what == "date" || t.trim().is_empty()) => None,
+                None => Some((v, Took::All)),
+                Some(Told::Lost(Lost::Part)) => Some((v, Took::Part(what, t))),
+                Some(Told::Lost(Lost::Text)) if !nothing || what == "time" && digit => Some((v, Took::All)),
+                _ => None,
+            }
+        }
+        kind => Value::Text(t).coerce(kind).ok().map(|v| (v, Took::All)),
+    }
+}
+
 fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), String> {
     use Lost::{Part, Range, Text};
     let v = narrowed(&v, &c.kind).unwrap_or(v);

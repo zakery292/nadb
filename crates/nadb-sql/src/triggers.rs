@@ -99,7 +99,7 @@ pub(crate) fn table_of(name: String) -> String {
 /// Does it put a trigger's entry?
 pub fn makes(batch: &Batch) -> bool {
     let k = view_key("");
-    batch.changes.range(k.clone()..prefix_end(&k)).any(|(x, v)| v.is_some() && of_key(&String::from_utf8_lossy(&x[k.len()..])).is_some_and(|(t, _)| !t.ends_with(crate::procs::PLACE)))
+    batch.changes.range(k.clone()..prefix_end(&k)).any(|(x, v)| v.is_some() && of_key(&String::from_utf8_lossy(&x[k.len()..])).is_some_and(|(t, _)| !crate::procs::is_place(t)))
 }
 
 impl Trigger {
@@ -188,7 +188,7 @@ pub fn load(rd: &dyn Reader) -> Result<Triggers, String> {
         for (k, v) in &page {
             let at = String::from_utf8_lossy(&k[start.len()..]);
             // (A procedure's: procs.rs.)
-            if let Some((table, name)) = of_key(&at).filter(|(t, _)| !t.ends_with(crate::procs::PLACE)) {
+            if let Some((table, name)) = of_key(&at).filter(|(t, _)| !crate::procs::is_place(t)) {
                 let t = Trigger::decode(&table, name, v)?;
                 out.entry(table).or_default().push(Arc::new(t));
             }
