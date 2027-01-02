@@ -1647,7 +1647,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // its own thread tries it, and no other one is woken twice.
                 let here = if ahead < queries.2 && plain && !opts.tried && reply.local() && opts.console.is_none() && matches!(stmt, Stmt::Select(_)) { queries.0.enter(&text) } else { None };
                 let to = here.is_some().then(|| reply.clone());
-                let own_thread = here.is_some();
+                let (own_thread, rows) = (here.is_some(), here.as_ref().map_or(crate::quick::ROWS, |h| h.rows));
                 let slot = Slot::take(&querying);
                 let wall = wall_us();
                 let seed = random_seed();
@@ -1689,7 +1689,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let work = move |only_try: bool| -> Option<crate::quick::Left> {
                     let mut lost = Duration::ZERO;
                     if only_try {
-                        let first = TryRead { stmt: &stmt, opts: &mut opts, db: &db, view: &view, cat: &cat, acl: &now_cat.acl, gen, proven, asked, due, wall, seed, stream: stream.as_ref(), reply: &reply, plan: !own_thread };
+                        let first = TryRead { stmt: &stmt, opts: &mut opts, db: &db, view: &view, cat: &cat, acl: &now_cat.acl, gen, proven, asked, due, wall, seed, stream: stream.as_ref(), reply: &reply, plan: !own_thread, rows };
                         match first.run() {
                             Ok(()) => return None,
                             Err(took) => lost = took,
@@ -1831,7 +1831,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let left = work(true);
                         drop(inside);
                         if let Some((whole, took)) = left {
-                            line.wasted_here(&text, took);
+                            line.wasted_here(&text, took, rows);
                             line.put(whole);
                         }
                     }));
@@ -3455,17 +3455,21 @@ struct TryRead<'a> {
     reply: &'a crate::answer::Reply,
     /// Look at its plan first, whether it reads too many rows.
     plan: bool,
+    /// So many it may read.
+    rows: usize,
 }
 
 impl TryRead<'_> {
     /// Ok: it is answered. Else nothing is left of it, and it took so long.
     fn run(self) -> Result<(), Duration> {
-        let TryRead { stmt, opts, db, view, cat, acl, gen, proven, asked, due, wall, seed, stream, reply, plan } = self;
+        let TryRead { stmt, opts, db, view, cat, acl, gen, proven, asked, due, wall, seed, stream, reply, plan, rows } = self;
         let Stmt::Select(sel) = stmt else { return Err(Duration::ZERO) };
         let (t0, at, stop, tally) = (Instant::now(), view.at, opts.stop.clone(), opts.tally.clone());
         let mut ctx = Ctx::new(wall, seed);
         let (mut spent, mut sent) = (plan.then(crate::quick::Spent::from_now), false);
-        let found = crate::quick::tried(asked, due, &stop, tally.as_deref(), &mut ctx, |ctx| {
+        // (One that may turn out long keeps to the CPU of the long ones.)
+        let _cpu = (rows > crate::quick::ROWS).then(nadb_store::cpu::Share::join);
+        let found = crate::quick::tried(rows, asked, due, &stop, tally.as_deref(), &mut ctx, |ctx| {
             opts.check(stmt, cat, acl, Some(gen), db).ok()?;
             let mut session = opts.session(db);
             if !nadb_sql::query::light::is_light(sel, cat, &session) {
@@ -3473,10 +3477,9 @@ impl TryRead<'_> {
             }
             session.served = nadb_sql::session::Served { proven, applied: Some(at) };
             let (vr, own, none) = (ViewReader::new(view.clone()), Batch::default(), HashMap::new());
-            let most = crate::quick::ROWS;
             // (On a connection's own thread the first rows say it: to plan
             // each short one twice took a fifth more CPU.)
-            if plan && nadb_sql::query::light::is_long(sel, cat, &vr, &session, most, &|a, b| view.at_least(a, b, most)) {
+            if plan && nadb_sql::query::light::is_long(sel, cat, &vr, &session, rows, &|a, b| view.at_least(a, b, rows)) {
                 return None;
             }
             let rd = TxReader { base: &vr, batch: &own, reserved: &none, log: None };
@@ -4131,12 +4134,12 @@ impl Asker {
         let due = opts.due.and_then(|d| opts.received.unwrap_or(asked).checked_add(d));
         let stream = opts.stream.then(|| crate::stream::Control::alone(self.home.keep.streams.clone(), r.term, r.limit, due, opts.stop.clone()));
         let proven = Some((self.home.me as u64, r.term));
-        let first = TryRead { stmt, opts, db, view: &r.view, cat: &r.cat, acl: &r.cat.acl, gen: r.gen, proven, asked, due, wall: wall_us(), seed: random_seed(), stream: stream.as_ref(), reply, plan: false };
+        let first = TryRead { stmt, opts, db, view: &r.view, cat: &r.cat, acl: &r.cat.acl, gen: r.gen, proven, asked, due, wall: wall_us(), seed: random_seed(), stream: stream.as_ref(), reply, plan: false, rows: inside.rows };
         match first.run() {
             Ok(()) => true,
             Err(took) => {
+                shelf.line.wasted_here(text, took, inside.rows);
                 drop(inside);
-                shelf.line.wasted_here(text, took);
                 opts.tried = true;
                 false
             }

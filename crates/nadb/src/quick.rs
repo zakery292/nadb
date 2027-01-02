@@ -20,6 +20,10 @@ use std::time::{Duration, Instant};
 /// One page of a table (1,000 rows): some reads take a whole one also for
 /// `LIMIT 5`.
 pub const ROWS: usize = 1024;
+/// The same for a statement that is known to need more than that: some
+/// milliseconds of CPU. To wake the loop, a query thread and the connection
+/// again for it was a wait for a CPU each time.
+pub const MORE: usize = 8 * ROWS;
 /// A few such reads fit into any node's memory.
 const BYTES: usize = 4 << 20;
 /// Longer than any CPU it needs for so many rows: with a slow disk it may
@@ -110,33 +114,39 @@ pub fn shape(sql: &str) -> u64 {
     h.finish()
 }
 
-/// Shapes of statements that did not fit a try, and until when they are not
-/// tried on their connections' threads.
+/// Shapes of statements that did not fit a try on their connections' threads.
+/// From then on one is tried there with `MORE` rows; if it does not fit those
+/// either, not before the moment that stands here.
 #[derive(Default)]
 struct Longs {
     any: std::sync::atomic::AtomicBool,
-    until: Mutex<HashMap<u64, Instant>>,
+    until: Mutex<HashMap<u64, Option<Instant>>>,
 }
 
 impl Longs {
-    fn has(&self, sql: &str) -> bool {
+    /// How many rows a try of it may read. None: it is not to be tried now.
+    fn rows(&self, sql: &str) -> Option<usize> {
         if !self.any.load(Relaxed) {
-            return false;
+            return Some(ROWS);
         }
         let (shape, now) = (shape(sql), Instant::now());
-        self.until.lock().unwrap_or_else(|p| p.into_inner()).get(&shape).is_some_and(|t| *t > now)
+        match self.until.lock().unwrap_or_else(|p| p.into_inner()).get(&shape) {
+            None => Some(ROWS),
+            Some(until) => until.is_none_or(|t| t <= now).then_some(MORE),
+        }
     }
 
-    fn add(&self, sql: &str, took: Duration) {
+    /// It did not fit in `rows`.
+    fn add(&self, sql: &str, took: Duration, rows: usize) {
         let (shape, now) = (shape(sql), Instant::now());
         let mut all = self.until.lock().unwrap_or_else(|p| p.into_inner());
         if all.len() >= MOST_LONGS {
-            all.retain(|_, t| *t > now);
+            all.retain(|_, t| t.is_some_and(|t| t > now));
             if all.len() >= MOST_LONGS {
                 all.clear();
             }
         }
-        all.insert(shape, now + (took * AGAIN).min(LONGEST));
+        all.insert(shape, (rows >= MORE).then(|| now + (took * AGAIN).min(LONGEST)));
         self.any.store(true, Relaxed);
     }
 }
@@ -210,17 +220,21 @@ impl Clashes {
 }
 
 /// One of those that run: over when this is dropped.
-pub struct Inside(Arc<Line>);
+pub struct Inside {
+    line: Arc<Line>,
+    /// So many rows may it read.
+    pub rows: usize,
+}
 
 impl Drop for Inside {
     fn drop(&mut self) {
         let waits = {
-            let mut w = self.0.waiting.lock().unwrap_or_else(|p| p.into_inner());
+            let mut w = self.line.waiting.lock().unwrap_or_else(|p| p.into_inner());
             w.running -= 1;
             !w.whole.is_empty() || !w.fresh.is_empty()
         };
         if waits {
-            self.0.any.notify_one();
+            self.line.any.notify_one();
         }
     }
 }
@@ -233,20 +247,18 @@ impl Line {
     /// May a read run now on a thread that is none of the line's? Not before
     /// one that waits, nor beside as many as may run.
     pub fn enter(self: &Arc<Self>, sql: &str) -> Option<Inside> {
-        if self.longs.has(sql) {
-            return None;
-        }
+        let rows = self.longs.rows(sql)?;
         let mut w = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
         if w.running >= self.most || !w.whole.is_empty() || !w.fresh.is_empty() || w.here.is_some_and(|t| t > Instant::now()) {
             return None;
         }
         w.running += 1;
-        Some(Inside(self.clone()))
+        Some(Inside { line: self.clone(), rows })
     }
 
-    /// A connection's own try of `sql` came to nothing after `took`.
-    pub fn wasted_here(&self, sql: &str, took: Duration) {
-        self.longs.add(sql, took);
+    /// A connection's own try of `sql` came to nothing after `took`, with `rows`.
+    pub fn wasted_here(&self, sql: &str, took: Duration, rows: usize) {
+        self.longs.add(sql, took, rows);
         let mut w = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
         w.here = w.here.max(Some(Instant::now() + (took * WASTE_HERE).min(PAUSE)));
     }
@@ -351,9 +363,9 @@ impl Spent {
     }
 }
 
-/// `work`, a try of a statement that came at `asked`. None: it did not end
+/// `work`, a try of a statement that came at `asked`, with so many rows. None: it did not end
 /// within the bounds, or with an error (which the run in its turn gives).
-pub fn tried<T>(asked: Instant, due: Option<Instant>, stop: &cpu::Stop, tally: Option<&cpu::Tally>, ctx: &mut Ctx, work: impl FnOnce(&mut Ctx) -> Option<T>) -> Option<T> {
+pub fn tried<T>(rows: usize, asked: Instant, due: Option<Instant>, stop: &cpu::Stop, tally: Option<&cpu::Tally>, ctx: &mut Ctx, work: impl FnOnce(&mut Ctx) -> Option<T>) -> Option<T> {
     let began = Instant::now();
     let end = due.map_or(began + TIME, |d| d.min(began + TIME));
     (ctx.more.due, ctx.more.stop) = (Some(end), Some(stop.clone()));
@@ -362,7 +374,7 @@ pub fn tried<T>(asked: Instant, due: Option<Instant>, stop: &cpu::Stop, tally: O
         let _stop = cpu::stop_by(Some(stop.clone()));
         let _tally = cpu::tally_by(Some(own.clone()));
         let _due = cpu::due_by(Some(end));
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cpu::within(ROWS, BYTES, || work(ctx)))).ok()??
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cpu::within(rows, BYTES, || work(ctx)))).ok()??
     };
     if let Some(t) = tally {
         own.line_us.fetch_add((began - asked).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -482,8 +494,8 @@ mod tests {
         shape("SELECT 'a\\");
         // However many there are.
         let l = Longs::default();
-        (0..1000).for_each(|i| l.add(&format!("SELECT a{i}"), Duration::from_secs(1)));
-        assert!(l.has("SELECT a999") && l.until.lock().unwrap().len() <= MOST_LONGS);
+        (0..1000).for_each(|i| l.add(&format!("SELECT a{i}"), Duration::from_secs(1), MORE));
+        assert!(l.rows("SELECT a999").is_none() && l.until.lock().unwrap().len() <= MOST_LONGS);
     }
 
     /// Reads on their connections' threads and on those of the line are
@@ -514,12 +526,28 @@ mod tests {
         drop(c);
         go.send(()).unwrap();
         // A try that came to nothing: none for a while.
-        line.wasted_here("SELECT a FROM t WHERE b = 1", Duration::from_millis(1));
+        line.wasted_here("SELECT a FROM t WHERE b = 1", Duration::from_millis(1), MORE);
         std::thread::sleep(Duration::from_millis(5));
         assert!(line.enter("SELECT a FROM t WHERE b = 22").is_none(), "the same but for its number");
         assert!(line.enter("SELECT a FROM t2 WHERE b = 1").is_some(), "another one goes on");
-        line.wasted_here("SELECT b", Duration::from_secs(1));
+        line.wasted_here("SELECT b", Duration::from_secs(1), ROWS);
         assert!(line.enter("SELECT a FROM t2 WHERE b = 1").is_none(), "what came to nothing took too much of the time");
+    }
+
+    /// What did not fit a short try gets one with more rows, and only what
+    /// did not fit that either rests.
+    #[test]
+    fn a_try_that_was_too_short_is_followed_by_a_longer_one() {
+        let (l, sql) = (Longs::default(), |n: u32| format!("SELECT SUM(a) FROM t WHERE b < {n}"));
+        assert_eq!(l.rows(&sql(1)), Some(ROWS));
+        l.add(&sql(1), Duration::from_secs(1), ROWS);
+        assert_eq!(l.rows(&sql(2)), Some(MORE));
+        assert_eq!(l.rows("SELECT SUM(a) FROM t2 WHERE b < 2"), Some(ROWS), "another one");
+        l.add(&sql(2), Duration::from_micros(40), MORE);
+        assert_eq!(l.rows(&sql(3)), None);
+        // (500 times 40 µs later.)
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(l.rows(&sql(3)), Some(MORE));
     }
 
     #[test]

@@ -34,6 +34,7 @@ open. See R3 and R9 below.
 | Id | State | What is in it |
 |---|---|---|
 | P14 | In work | In a transaction, a [locking read, UPDATE or DELETE by key, or a small INSERT](02-write-path.md#a-statement-tried-by-its-connection) is worked out by its connection's thread. |
+| P14 | In work | A SELECT of [up to 8,192 rows](10-mysql-protocol.md#who-runs-a-select) runs on its connection's thread, once one like it did not fit 1,024. |
 
 ### New in 0.1.8
 
