@@ -244,18 +244,23 @@ fn is(n: &str, all: &[String]) -> bool {
 /// each query around `q` reads. `unknown`: does a table whose columns are not
 /// known here have any name?
 fn lost(q: &Select, scopes: &mut Vec<Scope>, unknown: bool, cat: &Catalog, s: &Session) -> bool {
+    lost_name(q, scopes, unknown, cat, s).is_some()
+}
+
+/// The first such name, with what stands before it.
+fn lost_name(q: &Select, scopes: &mut Vec<Scope>, unknown: bool, cat: &Catalog, s: &Session) -> Option<(Option<String>, String)> {
     let mut mine = Scope::new();
     for t in q.from.iter().chain(q.joins.iter().map(|j| &j.table)) {
         if let Some(sub) = &t.sub {
             let around = scopes.len();
             scopes.extend(t.lateral.then(|| mine.clone()));
-            let bad = lost(sub, scopes, unknown, cat, s);
+            let bad = lost_name(sub, scopes, unknown, cat, s);
             scopes.truncate(around);
-            if bad {
-                return true;
+            if bad.is_some() {
+                return bad;
             }
         }
-        mine.push((binding(t), columns_of(t, cat, s)));
+        mine.push((binding(t), columns_of(t, cat, s).or_else(|| (!unknown).then(|| star_columns(t, cat, s)).flatten())));
     }
     scopes.push(mine);
     let titles: Vec<String> = q.items.iter().map(title).collect();
@@ -263,22 +268,41 @@ fn lost(q: &Select, scopes: &mut Vec<Scope>, unknown: bool, cat: &Catalog, s: &S
     let read = items.chain(q.joins.iter().flat_map(|j| j.ons())).chain(&q.filter).map(|e| (e, false));
     // (There an item's name does as well.)
     let after = q.group_by.iter().chain(&q.having).chain(q.order_by.iter().map(|o| &o.0)).map(|e| (e, true));
-    let bad = read.chain(after).any(|(e, named)| {
+    let bad = read.chain(after).find_map(|(e, named)| {
         let (mut names, mut subs) = (Vec::new(), Vec::new());
         walk(e, &mut |x| match x {
             Expr::Col(t, n) if !n.starts_with('@') => names.push((t, n)),
             Expr::Subquery(q) | Expr::Exists(q) => subs.push(q),
             _ => {}
         });
-        names.iter().any(|(t, n)| {
+        let gone = names.iter().find(|(t, n)| {
             // (What USING compares stands for one of several tables.)
             let of = t.as_ref().filter(|t| !t.starts_with(crate::parser::USING_LEFT));
             !(named && t.is_none() && is(n, &titles))
                 && !scopes.iter().flatten().any(|(b, all)| of.is_none_or(|t| crate::fullname::called(b, t)) && all.as_ref().map_or(unknown, |all| is(n, all)))
-        }) || subs.iter().any(|q| lost(q, scopes, unknown, cat, s))
+        });
+        gone.map(|(t, n)| ((*t).clone(), (*n).clone())).or_else(|| subs.iter().find_map(|q| lost_name(q, scopes, unknown, cat, s)))
     });
     scopes.pop();
-    bad || q.union.iter().any(|(_, m)| lost(m, scopes, unknown, cat, s))
+    bad.or_else(|| q.union.iter().find_map(|(_, m)| lost_name(m, scopes, unknown, cat, s)))
+}
+
+/// The columns of a derived table with a `*` in its list, in no order.
+fn star_columns(t: &TableRef, cat: &Catalog, s: &Session) -> Option<Vec<String>> {
+    let sub = t.sub.as_deref()?;
+    let mut out = Vec::new();
+    for i in &sub.items {
+        match i {
+            SelItem::Expr(..) => out.push(title(i)),
+            SelItem::Wild(_) | SelItem::Joined(_) => {
+                let of = if let SelItem::Wild(Some(q)) = i { Some(q) } else { None };
+                for t in sub.from.iter().chain(sub.joins.iter().map(|j| &j.table)).filter(|t| of.is_none_or(|q| crate::fullname::called(&binding(t), q))) {
+                    out.extend(columns_of(t, cat, s).or_else(|| star_columns(t, cat, s))?);
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 /// May `q` name something of a row around it? `unknown` as in `lost`.
@@ -1190,6 +1214,38 @@ fn clash(bb: &str, ua: &str, all: &[String]) -> bool {
     !bb.eq_ignore_ascii_case(ua) && all.iter().any(|b| b.eq_ignore_ascii_case(bb))
 }
 
+/// Every column that a write through views names is one that its tables and
+/// views show. (Their names are put to the tables under them, and such a
+/// table has columns that the view hides: `SET shown = hidden` read them,
+/// `WHERE hidden = 5` asked for them, and `SET hidden = 5` wrote them.)
+/// `exprs`: each with the place it stands in.
+fn all_shown(all: &[&TableRef], targets: &[(String, Through)], exprs: &[(&Expr, &str)], cat: &Catalog, s: &Session) -> Result<(), String> {
+    let scope: Scope = all.iter().map(|t| (binding(t), columns_of(t, cat, s).or_else(|| star_columns(t, cat, s)))).collect();
+    // A subquery's names are not put: what it calls a column of the view
+    // must be the column of the table with that name.
+    let same: Scope = scope
+        .iter()
+        .map(|(b, cols)| match targets.iter().find(|(ua, _)| ua == b) {
+            Some((_, t)) => (b.clone(), Some(t.cols.iter().filter(|(n, e)| matches!(e, Expr::Col(_, c) if c.eq_ignore_ascii_case(n))).map(|(n, _)| n.clone()).collect())),
+            None => (b.clone(), cols.clone()),
+        })
+        .collect();
+    for (e, clause) in exprs {
+        let one = Select { items: vec![SelItem::Expr((*e).clone(), None)], ..empty() };
+        if let Some((q, n)) = lost_name(&one, &mut vec![scope.clone()], false, cat, s) {
+            return Err(crate::query::unknown_column(q.as_deref(), &n, clause));
+        }
+        let mut other = None;
+        walk(e, &mut |x| if let Expr::Subquery(q) | Expr::Exists(q) = x {
+            other = other.take().or_else(|| lost_name(q, &mut vec![same.clone()], false, cat, s));
+        });
+        if let Some((_, n)) = other {
+            return Err(format!("a subquery with the view's column '{}', which has another name in its table, in a write through the view is not supported yet", n));
+        }
+    }
+    Ok(())
+}
+
 /// UPDATE through views: the same UPDATE of their tables, and the checks
 /// its rows must meet; None: it names no view.
 pub(crate) fn update_through(u: &Update, cat: &Catalog, s: &Session) -> Result<Option<(Update, Vec<ViewCheck>)>, String> {
@@ -1208,6 +1264,13 @@ pub(crate) fn update_through(u: &Update, cat: &Catalog, s: &Session) -> Result<O
     if targets.is_empty() {
         return Ok(None);
     }
+    let set: Vec<Expr> = u.sets.iter().map(|(q, c, _)| Expr::Col(q.clone(), c.clone())).collect();
+    let values = u.sets.iter().map(|(_, _, e)| e).filter(|e| !matches!(e, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")));
+    let mut named: Vec<(&Expr, &str)> = set.iter().chain(values).map(|e| (e, "field list")).collect();
+    named.extend(u.joins.iter().flat_map(|j| j.ons()).map(|e| (e, "on clause")));
+    named.extend(u.filter.iter().map(|e| (e, "where clause")));
+    named.extend(u.order_by.iter().map(|(e, _)| (e, "order clause")));
+    all_shown(&all, &targets, &named, cat, s)?;
     let bindings: Vec<String> = all.iter().map(|t| binding(t)).collect();
     for (ua, t) in targets.iter_mut() {
         if !t.joins.is_empty() && all.len() > 1 {
@@ -1274,6 +1337,11 @@ pub(crate) fn delete_through(d: &Delete, cat: &Catalog, s: &Session) -> Result<O
     if targets.is_empty() {
         return Ok(None);
     }
+    let mut named: Vec<(&Expr, &str)> = Vec::new();
+    named.extend(d.joins.iter().flat_map(|j| j.ons()).map(|e| (e, "on clause")));
+    named.extend(d.filter.iter().map(|e| (e, "where clause")));
+    named.extend(d.order_by.iter().map(|(e, _)| (e, "order clause")));
+    all_shown(&all, &targets, &named, cat, s)?;
     let bindings: Vec<String> = all.iter().map(|t| binding(t)).collect();
     for (ua, t) in targets.iter_mut() {
         if clash(&binding(&t.from), ua, &bindings) {

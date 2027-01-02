@@ -33,6 +33,7 @@ open. See R3 and R9 below.
 
 | Id | State | What is in it |
 |---|---|---|
+| P14 | In work | An UPDATE of whole numbers skips the steps that leave it as it is. |
 | P14 | In work | Preparing a statement with many `?` looks through its text once, not once for each of them. (Still for each in a select list without `FROM`.) |
 
 ### New in 0.1.7

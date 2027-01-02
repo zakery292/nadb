@@ -3787,6 +3787,78 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(needs, ["app.w2 app.w1 UPDATE", "app.w1 app.b UPDATE"]);
     }
 
+    /// A write through a view reads, asks for and writes only what the view
+    /// shows, as MySQL: with rights on the view alone, `SET shown = hidden`
+    /// gave away a column of the table under it.
+    #[test]
+    fn a_write_through_a_view_names_only_what_it_shows() {
+        let db = Mem::default();
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        for sql in [
+            "CREATE TABLE b (id INT PRIMARY KEY, k INT, secret INT, `default` INT)",
+            "INSERT INTO b VALUES (1, 10, 777, 7), (2, 20, 888, 8)",
+            "CREATE TABLE o (id INT PRIMARY KEY, x INT)",
+            "INSERT INTO o VALUES (1, 5), (2, 6)",
+            "CREATE VIEW v AS SELECT id, k AS kk FROM b WHERE secret > 0",
+            "CREATE VIEW vv AS SELECT id, kk AS kkk FROM v",
+            "CREATE VIEW turned AS SELECT id, k AS secret FROM b",
+            "CREATE VIEW j AS SELECT b.id, b.k, o.x FROM b JOIN o ON o.id = b.id",
+        ] {
+            run(&db, sql).unwrap();
+        }
+        let unknown = [
+            ("UPDATE v SET kk = secret", "secret", "field list"),
+            ("UPDATE v SET kk = v.secret", "v.secret", "field list"),
+            ("UPDATE v SET kk = b.secret", "b.secret", "field list"),
+            ("UPDATE v SET kk = app.b.secret", "app.b.secret", "field list"),
+            ("UPDATE v SET kk = k", "k", "field list"),
+            ("UPDATE v SET kk = 1 + IF(secret > 5, 1, 0)", "secret", "field list"),
+            ("UPDATE v SET secret = 1", "secret", "field list"),
+            ("UPDATE v SET b.secret = 1", "b.secret", "field list"),
+            ("UPDATE v SET kk = 5 WHERE secret = 888", "secret", "where clause"),
+            ("UPDATE v SET kk = 5 WHERE `default` = 8", "default", "where clause"),
+            ("UPDATE v SET kk = 5 ORDER BY secret LIMIT 1", "secret", "order clause"),
+            ("UPDATE v SET kk = (SELECT MAX(secret) FROM (SELECT 1 a) d)", "secret", "field list"),
+            ("UPDATE v SET kk = (SELECT secret)", "secret", "field list"),
+            ("UPDATE v SET kk = 5 WHERE EXISTS (SELECT 1 FROM o WHERE o.x = secret)", "secret", "where clause"),
+            ("UPDATE v SET kk = 5 WHERE id IN (SELECT id FROM o WHERE x < (SELECT b.secret))", "b.secret", "where clause"),
+            ("UPDATE v JOIN (SELECT 1 a) d SET kk = secret", "secret", "field list"),
+            ("UPDATE v JOIN (SELECT * FROM o) d ON d.id = v.id SET kk = secret", "secret", "field list"),
+            ("UPDATE v JOIN o ON o.x < secret SET kk = 1", "secret", "on clause"),
+            ("UPDATE o JOIN v ON v.id = o.id SET o.x = secret", "secret", "field list"),
+            ("UPDATE vv SET kkk = secret", "secret", "field list"),
+            ("UPDATE vv SET kkk = kk", "kk", "field list"),
+            ("UPDATE j SET k = secret", "secret", "field list"),
+            ("UPDATE j SET x = 1 WHERE secret = 777", "secret", "where clause"),
+            ("DELETE FROM v WHERE secret = 888", "secret", "where clause"),
+            ("DELETE FROM v ORDER BY secret LIMIT 1", "secret", "order clause"),
+            ("DELETE v FROM v JOIN o ON o.id = v.id WHERE secret = 888", "secret", "where clause"),
+        ];
+        for (sql, n, place) in unknown {
+            assert_eq!(run(&db, sql).err(), Some(format!("Unknown column '{}' in '{}'", n, place)), "{}", sql);
+        }
+        for sql in ["UPDATE turned SET secret = (SELECT secret)", "UPDATE v SET kk = (SELECT kk + 1)"] {
+            assert!(run(&db, sql).unwrap_err().contains("which has another name in its table"), "{}", sql);
+        }
+        assert_eq!(r("SELECT * FROM b"), ["1,10,777,7", "2,20,888,8"]);
+        assert_eq!(r("SELECT * FROM o"), ["1,5", "2,6"]);
+        // What the view shows works as before.
+        for sql in [
+            "UPDATE v SET kk = kk + id WHERE v.id = 1 ORDER BY kk LIMIT 1",
+            "UPDATE turned SET secret = secret + 1 WHERE secret = 20",
+            "UPDATE v JOIN (SELECT * FROM o) d ON d.id = v.id SET kk = kk + d.x WHERE x = 5",
+            "UPDATE v SET kk = kk + (SELECT SUM(x) FROM o WHERE o.id = v2.id) WHERE id = 9".replace("v2.id", "1").as_str(),
+            "UPDATE v SET kk = kk + 1 WHERE EXISTS (SELECT x AS secret FROM o WHERE o.id = 2 HAVING secret = 6) AND id = 2",
+            "UPDATE o JOIN v ON v.id = o.id SET x = kk WHERE v.id = 2",
+            "UPDATE j SET x = x + k WHERE id = 1",
+            "UPDATE vv SET kkk = DEFAULT WHERE id = 2",
+        ] {
+            run(&db, sql).unwrap_or_else(|e| panic!("{}: {}", sql, e));
+        }
+        assert_eq!(r("SELECT id, k, secret FROM b"), ["1,16,777", "2,NULL,888"]);
+        assert_eq!(r("SELECT * FROM o"), ["1,21", "2,22"]);
+    }
+
     /// P244: CONVERT TO binary writes a utf16 / ucs2 / utf32 text in its own
     /// bytes, as MySQL (é: 00E9, 000000E9), not UTF-8's.
     #[test]
