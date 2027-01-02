@@ -31,7 +31,7 @@ InnoDB (`the`, `of`, ...; the list is in section 1), are not in the index and fi
 | | Works | Refused (1235) |
 |---|---|---|
 | The index | On one to 16 columns of type `TEXT` or `VARCHAR`, as many on a table as you like, with or without `NOT NULL`, in `utf8mb4_0900_ai_ci`. In `CREATE TABLE`, `ALTER TABLE ... ADD FULLTEXT` or `CREATE FULLTEXT INDEX` | `CHAR`, `TINYTEXT`, `MEDIUMTEXT`, `LONGTEXT`, other collations, `WITH PARSER` |
-| The search | `MATCH(columns) AGAINST(text or ?)` anywhere in a `SELECT`: in the select list, `WHERE` (also `MATCH ... > 0.5`, under `OR` and `NOT`), `ORDER BY`, `HAVING`, `GROUP BY` and `ON`, in joins, subqueries, derived tables and `WITH` | `WITH QUERY EXPANSION`. `MATCH` in `UPDATE`, `DELETE`, `INSERT ... SELECT`, `CREATE TABLE ... SELECT`, `SELECT ... FOR UPDATE` and views, on the columns of a derived table, and on a table with a row policy |
+| The search | `MATCH(columns) AGAINST(text or ?)` anywhere in a `SELECT`: in the select list, `WHERE` (also `MATCH ... > 0.5`, under `OR` and `NOT`), `ORDER BY`, `HAVING`, `GROUP BY` and `ON`, in joins, subqueries, derived tables and `WITH` | `WITH QUERY EXPANSION`. `MATCH` in `UPDATE`, `DELETE`, `INSERT ... SELECT`, `CREATE TABLE ... SELECT`, `SELECT ... FOR UPDATE` (also in a subquery of these) and views, on the columns of a derived table, and on a table with a row policy |
 
 `MATCH` names just the columns of one index, in any order; without such an index it is 1191. The columns are one text, but a phrase must stand within one of them, as in MySQL. To change or delete what a search finds, select the keys first and then use them. nadb never has the stop words in an index. MySQL 9.7.4 keeps them in a second
 index that is added to a table with rows, so there `the` finds rows that nadb does not find.
@@ -212,7 +212,11 @@ inside each other (an error in MySQL too) and 128 words in a phrase, 1235 otherw
 | Every row of the common word, Boolean, no `LIMIT` | 190 (0.1.7: 105, unsorted) | 100 |
 | The score of every row, best 10, no `WHERE` | 316 | 24 |
 
-nadb reads every row it finds, to count the words in it. MySQL has the counts in its index. And each scored search counts the rows of the table: 7 to 8 ms for 100,000, more with more rows. Where only the presence of a word matters,
+With 1,000,000 rows and the common word in 276,271 of them: best 10 by score 1,060 to 1,580 (MySQL 324), with two more words 1,170 (MySQL 2,001), `COUNT(*)` 748 (MySQL 239), first 20 by key in Boolean mode 0.7
+(MySQL 1,800).
+
+nadb reads every row it finds, to count the words in it. MySQL has the counts in its index. And each scored search that finds a word counts the rows of the table: 7 to 8 ms for 100,000, about 47 ms for 1,000,000 (108 ms
+inside a transaction). Where only the presence of a word matters,
 Boolean mode with an `ORDER BY` of your own and a `LIMIT` asks for no score and counts nothing.
 
 An `INSERT` of one such row took 0.46 ms with the index and 0.40 without, as in 0.1.7 (MySQL: 0.38 and 0.33).

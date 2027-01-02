@@ -131,11 +131,10 @@ fn ready(e: &Expr, scored: bool, sources: &Sources, rd: &dyn Reader, ctx: &mut C
     if scored {
         let idle = ctx.more.shape || explain::on();
         let (from, to) = crate::catalog::count_range(&src.def, |_| true, false);
-        let rows = if idle || search.leaves.is_empty() { 0 } else { rd.tally(&from, &to) as u64 };
-        search.score_by(rows, &mut |l| if idle { 0 } else {
+        search.score_by(&mut |l| if idle { 0 } else {
             let (from, to) = range(&src.def, i, l);
             rd.tally(&from, &to) as u64
-        });
+        }, &|| rd.tally(&from, &to) as u64);
     }
     let mut all = ctx.more.searches.take().map_or_else(Vec::new, |s| Arc::try_unwrap(s).unwrap_or_else(|s| s.to_vec()));
     all.push(fulltext::Bound { serial, table, columns, mode, text, search: Arc::new(search) });

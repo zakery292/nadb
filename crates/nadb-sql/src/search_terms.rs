@@ -404,9 +404,11 @@ impl Search {
         self.scored
     }
 
-    /// Take in how many rows there are, and how many have each leaf.
-    pub fn score_by(&mut self, rows: u64, with: &mut dyn FnMut(&Leaf) -> u64) {
+    /// Take in how many rows have each leaf, and how many there are: a count of
+    /// the whole table, so not asked for where no word is in any row.
+    pub fn score_by(&mut self, with: &mut dyn FnMut(&Leaf) -> u64, rows: &dyn Fn() -> u64) {
         let counts: Vec<u64> = self.leaves.iter().map(with).collect();
+        let rows = if counts.iter().any(|n| *n > 0) { rows() } else { 0 };
         let mut asked = vec![0u64; self.keys.len()];
         self.asked(&self.steps, &counts, &mut asked);
         for (key, n) in self.keys.iter_mut().zip(asked) {

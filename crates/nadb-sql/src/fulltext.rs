@@ -350,7 +350,7 @@ mod tests {
                     let q = text(f[1]).unwrap();
                     let got = Search::parse(&q, mode).map(|mut s| {
                         let words: Vec<Vec<String>> = docs.iter().map(|d| stored(&d.iter().flatten().cloned().collect::<Vec<_>>().join(" ")).collect()).collect();
-                        s.score_by(docs.len() as u64, &mut |l| words.iter().flatten().filter(|w| if l.prefix { w.starts_with(&l.word) } else { **w == l.word }).count() as u64);
+                        s.score_by(&mut |l| words.iter().flatten().filter(|w| if l.prefix { w.starts_with(&l.word) } else { **w == l.word }).count() as u64, &|| docs.len() as u64);
                         docs.iter().map(|d| s.score(&d.iter().map(|x| x.as_deref()).collect::<Vec<_>>()).map_or(0.0, f64::from)).collect::<Vec<f64>>()
                     });
                     let want: Result<Vec<f64>, &str> = if f[2] == "ERR" { Err(f[3]) } else { Ok(f[2..].iter().map(|x| x.parse().unwrap()).collect()) };
