@@ -624,7 +624,7 @@ fn where_and_more(l: &mut Line, sources: &Sources, j: usize, here: &[&Expr], pla
         l.extra.push("Table function: json_table; Using temporary".into());
     }
     // (By which document a row is there is no condition anybody wrote.)
-    let keyed = |c: &Expr| matches!(c, Expr::Binary(_, _, k) if matches!(&**k, Expr::Col(_, n) if n == lateral::KEY));
+    let keyed = |c: &Expr| matches!(c, Expr::Binary(_, _, k) if matches!(&**k, Expr::Col(_, n) if n.starts_with(lateral::KEY)));
     let left = here.iter().filter(|c| !keyed(c)).any(|c| match cols.iter().position(|col| equals(c, sources, j, *col).is_some()) {
         Some(i) => {
             cols.remove(i);

@@ -269,12 +269,15 @@ fn real_main() {
         }
         out
     };
+    let key_files = || -> Vec<String> {
+        let given: Vec<String> = args.iter().enumerate().filter(|(_, a)| *a == "--key-file").filter_map(|(i, _)| args.get(i + 1).cloned()).collect();
+        if given.is_empty() { std::env::var("NADB_KEY_FILE").unwrap_or_default().split(',').map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect() } else { given }
+    };
     let cluster = || -> Vec<Member> {
         let spec = get("--cluster").or_else(|| std::env::var("NADB_CLUSTER").ok()).unwrap_or_else(|| die("which cluster? Give --config FILE, --cluster SPEC or $NADB_CLUSTER"));
         let members = cluster::parse(&spec).unwrap_or_else(|e| die(&format!("--cluster: {}", e)));
         // Whoever talks to the cluster has its key.
-        let given: Vec<String> = args.iter().enumerate().filter(|(_, a)| *a == "--key-file").filter_map(|(i, _)| args.get(i + 1).cloned()).collect();
-        let files = if given.is_empty() { std::env::var("NADB_KEY_FILE").unwrap_or_default().split(',').map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect() } else { given };
+        let files = key_files();
         if files.len() > 2 {
             die("two cluster keys at most: the new one and the one it replaces");
         }
@@ -309,7 +312,7 @@ fn real_main() {
             }
             nadb_sql::query::LOCAL_INFILE.store(flag("--local-infile"), std::sync::atomic::Ordering::Relaxed);
             if let Some(folder) = get("--secure-file-priv") {
-                let folder = mysql::good_folder(folder.as_ref(), dir.as_ref()).unwrap_or_else(|e| die(&e));
+                let folder = mysql::good_folder(folder.as_ref(), dir.as_ref(), &key_files().into_iter().chain(get("--tls-key")).collect::<Vec<_>>()).unwrap_or_else(|e| die(&e));
                 let _ = nadb_sql::query::SECURE_FILE_PRIV.set(folder);
             }
             crate::slow::LIMIT.store(slow_us(get("--slow-ms")).unwrap_or_else(|e| die(&e)), std::sync::atomic::Ordering::Relaxed);

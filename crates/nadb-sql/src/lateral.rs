@@ -5,13 +5,16 @@
 use super::*;
 use crate::jsonfn::table as json;
 
-/// The held table's column that says for which values a row is.
+/// The held table's columns that say for which rows before it a row is: this,
+/// and with a number behind it.
 pub(super) const KEY: &str = "\0lateral";
 
 pub(super) struct Runs {
     pub rs: ResultSet,
     /// Each row's key.
-    pub keys: Vec<Value>,
+    pub keys: Vec<Vec<Value>>,
+    /// Of what type its parts are, where a column has them.
+    pub kinds: Vec<Option<Kind>>,
     /// What the join asks: the key of the tables before it is the row's.
     pub on: Expr,
 }
@@ -45,17 +48,7 @@ pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut
         return Err("EXPLAIN of LATERAL is not supported yet".into());
     }
     let cols: Vec<Expr> = reads.iter().map(|&(t, c)| Expr::Col(Some(before[t].binding.clone()), before[t].def.columns[c].name.clone())).collect();
-    let key = key_of(&reads, &cols, &before);
-    // (Every row of a document has the key: that must not be the document.)
-    let key = if sub.table.is_none() {
-        key
-    } else if let Some(row) = row_key(&reads, &before) {
-        row
-    } else if !matches!(key, Expr::Col(..)) {
-        Expr::Func("sha2".into(), vec![key, Expr::Lit(Lit::Num("256".into()))])
-    } else {
-        key
-    };
+    let (key, kinds): (Vec<Expr>, Vec<Option<Kind>>) = keys_of(&reads, sub.table.is_some(), &before).into_iter().unzip();
     // Of the rows before it, those that WHERE leaves.
     let mut filter = Vec::new();
     sel.filter.iter().for_each(|f| conjuncts(f, &mut filter));
@@ -70,17 +63,18 @@ pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut
         ok
     });
     let filter = filter.into_iter().reduce(|a, b| Expr::Binary("and".into(), Box::new(a), Box::new(b)));
-    let held = Expr::Col(Some(binding(&sel.joins[own].table).to_string()), KEY.into());
+    let held = |i: usize| Expr::Col(Some(binding(&sel.joins[own].table).to_string()), key_name(i));
+    let equal = |(i, k): (usize, &Expr)| Expr::Binary("=".into(), Box::new(k.clone()), Box::new(held(i)));
+    let on = key.iter().enumerate().map(equal).reduce(|a, b| Expr::Binary("and".into(), Box::new(a), Box::new(b))).expect("it reads something");
     let outside = || reads.iter().any(|r| r.0 < first).then(|| "LATERAL in brackets that names a table outside them is not supported yet".to_string());
     if let Some(t) = &sub.table {
         if let Some(e) = outside() {
             return Err(e.replace("LATERAL", "JSON_TABLE"));
         }
-        let on = Expr::Binary("=".into(), Box::new(key.clone()), Box::new(held));
         let mut rs = json_rows(t);
         let mut keys = Vec::new();
         if !explain::on() {
-            let items = [document(sub), Some(&key)].into_iter().flatten().enumerate().map(|(i, e)| SelItem::Expr(e.clone(), Some(format!("\0{}", i)))).collect();
+            let items = document(sub).into_iter().chain(&key).enumerate().map(|(i, e)| SelItem::Expr(e.clone(), Some(format!("\0{}", i)))).collect();
             let saved = ctx.modes.clone();
             let rows = select(&Select { items, from: Some(from.clone()), joins, filter, ..Select::nothing() }, &ov.cat, ov, ctx, s);
             ctx.modes = saved;
@@ -90,16 +84,16 @@ pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut
             let mut done = std::collections::HashSet::new();
             // (Each document is let go when its rows are there.)
             for mut row in rows.rows.drain(..) {
-                let k = row.pop().unwrap_or(Value::Null);
-                if done.insert(k.to_text()) {
+                let k = row.split_off(1);
+                if done.insert(row_encode(&k)) {
                     expand(&ready, row.pop().unwrap_or(Value::Null), kind.as_ref(), &mut rs, ctx, s)?;
                     keys.resize(rs.rows.len(), k);
                 }
             }
         }
-        return Ok(Some(Runs { rs, keys, on }));
+        return Ok(Some(Runs { rs, keys, kinds, on }));
     }
-    let items = cols.iter().chain([&key]).enumerate().map(|(i, e)| SelItem::Expr(e.clone(), Some(format!("\0{}", i)))).collect();
+    let items = cols.iter().chain(&key).enumerate().map(|(i, e)| SelItem::Expr(e.clone(), Some(format!("\0{}", i)))).collect();
     let saved = ctx.modes.clone();
     let rows = select(&Select { items, from: Some(from.clone()), joins, filter, ..Select::nothing() }, &ov.cat, ov, ctx, s);
     ctx.modes = saved.clone();
@@ -148,10 +142,23 @@ pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut
         }
         Ok(r)
     };
+    let long = reads.iter().any(|&(t, c)| !short(&before[t].def.columns[c].kind));
+    let mut ran = HashMap::new();
     for row in rows.rows.iter_mut() {
-        let k = row.pop().unwrap_or(Value::Null);
-        if done.insert(k.to_text().map(|t| t.to_string())) {
-            for r in one(row, ctx)? {
+        let k = row.split_off(cols.len());
+        if done.insert(row_encode(&k)) {
+            // (Rows with equal long values are told apart, yet run once.)
+            let values = long.then(|| crate::hashfn::sha256(&row_encode(row)));
+            let same: Option<std::ops::Range<usize>> = values.as_ref().and_then(|v| ran.get(v).cloned());
+            let from = rs.rows.len();
+            let rows = match same {
+                Some(at) => rs.rows[at].to_vec(),
+                None => one(row, ctx)?,
+            };
+            if let Some(v) = values {
+                ran.insert(v, from..from + rows.len());
+            }
+            for r in rows {
                 if let Some(c) = &rs.charge {
                     c.add(row_bytes(&r))?;
                 }
@@ -183,33 +190,85 @@ pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut
     if let Some(e) = outside() {
         return Err(e);
     }
-    Ok(Some(Runs { rs, keys, on: Expr::Binary("=".into(), Box::new(key), Box::new(held)) }))
+    Ok(Some(Runs { rs, keys, kinds, on }))
 }
 
-/// One value for all of them: an integer as it is, others as their bytes
-/// (no two that differ may be one, whatever their collation).
-fn key_of(reads: &[(usize, usize)], cols: &[Expr], before: &Sources) -> Expr {
-    let str = |t: &str| Expr::Lit(Lit::Str(t.into()));
-    if let [(t, c)] = reads {
-        let def = &before[*t].def.columns[*c];
-        if matches!(def.kind, Kind::Int { .. }) && !def.nullable && !before[*t].outer {
-            return cols[0].clone();
+pub(super) fn key_name(i: usize) -> String {
+    if i == 0 { KEY.into() } else { format!("{}{}", KEY, i) }
+}
+
+/// What tells apart the rows before it, and the types of it. The join asks it
+/// of every row, so it is never long and never made of something long: of a
+/// table whose columns are short it is their values (equal ones are run once),
+/// else, and for a JSON_TABLE, which row it is.
+fn keys_of(reads: &[(usize, usize)], document: bool, before: &Sources) -> Vec<(Expr, Option<Kind>)> {
+    let mut out = Vec::new();
+    for of in reads.chunk_by(|a, b| a.0 == b.0) {
+        let t = of[0].0;
+        let (at, def) = (&before[t], &before[t].def);
+        let col = |n: &str| Expr::Col(Some(at.binding.clone()), n.to_string());
+        let short = of.iter().all(|&(_, c)| short(&def.columns[c].kind));
+        let row = if short && !document { None } else { row_of(def) };
+        if let Some(names) = row {
+            // (Of a LEFT JOINed one there may be no row.)
+            out.extend(names.into_iter().map(|(n, kind)| match kind {
+                Some(kind) if !at.outer => (col(&n), Some(kind)),
+                _ => (bytes_of(col(&n)), None),
+            }));
+            continue;
+        }
+        for &(_, c) in of {
+            let c = &def.columns[c];
+            out.push(match &c.kind {
+                Kind::Int { .. } if !c.nullable && !at.outer => (col(&c.name), Some(c.kind.clone())),
+                // (HEX() of more than 32 MiB is NULL: all would be one.)
+                k if !self::short(k) => (or_none(Expr::Func("sha2".into(), vec![col(&c.name), Expr::Lit(Lit::Num("256".into()))])), None),
+                _ => (bytes_of(col(&c.name)), None),
+            });
         }
     }
-    let f = |n: &str, a: Vec<Expr>| Expr::Func(n.into(), a);
-    let parts = cols.iter().map(|c| f("ifnull", vec![f("hex", vec![f("concat", vec![c.clone()])]), str("N")]));
-    f("concat_ws", std::iter::once(str("-")).chain(parts).collect())
+    out
 }
 
-/// The whole number that is the primary key of the one table that is read:
-/// it says which row, without a look at the document in it.
-fn row_key(reads: &[(usize, usize)], before: &Sources) -> Option<Expr> {
-    let t = reads.first().filter(|(t, _)| reads.iter().all(|r| r.0 == *t))?.0;
-    let (at, def) = (&before[t], &before[t].def);
-    let [part] = def.pk.as_slice() else { return None };
-    let c = &def.columns[part.col];
-    let plain = part.prefix.is_none() && matches!(c.kind, Kind::Int { .. }) && !c.nullable && !def.hidden_key();
-    (plain && !at.outer && at.db != DERIVED_DB).then(|| Expr::Col(Some(at.binding.clone()), c.name.clone()))
+/// Which row of a table it is: its primary key, or the hidden column that
+/// numbers it. None: not known (information_schema). A column without a type
+/// can be NULL.
+fn row_of(def: &TableDef) -> Option<Vec<(String, Option<Kind>)>> {
+    let number = || def.column(crate::catalog::WHICH).map(|c| vec![(crate::catalog::WHICH.to_string(), Some(def.columns[c].kind.clone()))]);
+    if def.pk.iter().all(|p| hidden(&def.columns[p.col].name)) {
+        return number();
+    }
+    let mut out = Vec::new();
+    for c in def.pk.iter().map(|p| &def.columns[p.col]) {
+        out.push((c.name.clone(), Some(c.kind.clone())));
+        // (Two TIMESTAMPs may be one time of the clock.)
+        let second = crate::zone::second_of(&c.name);
+        if c.stamp && def.column(&second).is_some() {
+            out.push((second, None));
+        }
+    }
+    Some(out)
+}
+
+/// At most some hundred bytes.
+fn short(k: &Kind) -> bool {
+    match k {
+        Kind::Json => false,
+        Kind::Text { members: Some(_), .. } => true,
+        Kind::Text { max_chars, max_bytes, .. } => max_chars.map(u64::from).or(*max_bytes).is_some_and(|n| n <= 1024),
+        Kind::Bytes { max, .. } => max.is_some_and(|n| n <= 1024),
+        _ => true,
+    }
+}
+
+/// A value as its bytes: no two that differ may be one, whatever their
+/// collation.
+fn bytes_of(c: Expr) -> Expr {
+    or_none(Expr::Func("hex".into(), vec![Expr::Func("concat".into(), vec![c])]))
+}
+
+fn or_none(e: Expr) -> Expr {
+    Expr::Func("ifnull".into(), vec![e, Expr::Lit(Lit::Str("N".into()))])
 }
 
 /// Does `name` belong to a table before the LATERAL one? (Then it is not

@@ -53,6 +53,12 @@ async function as(i, user, run) {
       fs.mkdirSync(`${top}/0`, { recursive: true });
       assert.throws(() => execFileSync(bin, ['serve', '--id', '0', '--dir', `${top}/0`, '--new-cluster', '--secure-file-priv', wrong], { env, stdio: 'pipe', timeout: 5000 }), e => String(e.stderr).includes('--secure-file-priv'), wrong);
     }
+    // One with the cluster's key in it too, given either way.
+    fs.writeFileSync(`${folder(0)}/key`, 'ab'.repeat(32) + '\n', { mode: 0o600 });
+    for (const [more, by] of [[['--key-file', `${folder(0)}/key`], env], [[], { ...env, NADB_KEY_FILE: `${folder(0)}/key` }]]) {
+      assert.throws(() => execFileSync(bin, ['serve', '--id', '0', '--dir', `${top}/0`, '--new-cluster', '--secure-file-priv', folder(0), ...more], { env: by, stdio: 'pipe', timeout: 5000 }), e => String(e.stderr).includes('the key file'), more[0]);
+    }
+    fs.rmSync(`${folder(0)}/key`);
     ids.forEach(i => start(i, [], true));
     let leader = await settled();
     const c = await mysql.createConnection({ host, port: base + 6 + leader, user: 'root' });

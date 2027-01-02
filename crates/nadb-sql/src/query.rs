@@ -6748,7 +6748,16 @@ fn lookup(sources: &Sources, row: &Row, q: Option<&str>, n: &str) -> Option<Valu
     if n.starts_with('@') {
         return Some(Value::Null); // user variables are not kept yet
     }
-    value_in(sources, row, q, n)
+    let v = value_in(sources, row, q, n);
+    #[cfg(test)]
+    COPIED.set(COPIED.get() + v.as_ref().map_or(0, value_bytes));
+    v
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes of the values that expressions asked for.
+    pub(crate) static COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // ---------- SELECT ----------
@@ -7215,7 +7224,7 @@ fn bind_recursive(q: &Select, own: &str, names: Option<&[String]>, cat: &Catalog
             .collect::<Option<_>>()
             .ok_or_else(|| "a recursive WITH query reading the outer row needs its columns named (not *) yet".to_string())?,
     };
-    let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new() };
+    let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new(), numbered: false, ids: Vec::new() };
     let defs = cols.iter().map(|n| ColDef { stamp: false, shown: crate::recast::Shown::default(), name: n.clone(), kind: Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::default(), members: None, cs: crate::value::Charset::Full, fixed: false }, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
     ov.hold(own, defs, std::iter::empty::<Vec<Value>>());
     for (op, m) in &members[k..] {
@@ -8137,6 +8146,10 @@ struct Derived<'a> {
     base: &'a dyn Reader,
     /// The results' bytes stay charged to the node's pool while held.
     _charges: Vec<Arc<Charge>>,
+    /// Its rows get a number each: something LATERAL may ask for it.
+    numbered: bool,
+    /// The tables held here.
+    ids: Vec<u32>,
 }
 
 /// The columns that `Derived::mark_explicit` named. (Of a held table: another
@@ -8150,9 +8163,16 @@ impl Derived<'_> {
     fn hold<R: std::borrow::Borrow<Vec<Value>>>(&mut self, name: &str, columns: Vec<ColDef>, rows: impl Iterator<Item = R>) {
         let id = DERIVED_BASE + DERIVED_NEXT.fetch_add(1, Ordering::Relaxed) % (DERIVED_END - DERIVED_BASE);
         let name = format!("{}.{}", DERIVED_DB, name);
+        let mut columns = columns;
+        if self.numbered {
+            columns.push(ColDef { stamp: false, shown: crate::recast::Shown::default(), name: crate::catalog::NUMBER.into(), kind: Kind::Int { bits: 64, unsigned: false }, nullable: false, default: None, generated: None, on_update_now: false, auto_increment: false });
+        }
         let def = TableDef { id, name: name.clone(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None, temporary: false, trusted: false };
         for (ri, r) in rows.enumerate() {
             let mut r = std::borrow::Cow::Borrowed(r.borrow());
+            if self.numbered {
+                r.to_mut().push(Value::Int(ri as i64));
+            }
             for (c, col) in def.columns.iter().enumerate() {
                 if matches!(col.kind, Kind::Text { .. }) && !matches!(r[c], Value::Text(_) | Value::Null) {
                     as_text(&mut r.to_mut()[c]);
@@ -8162,7 +8182,14 @@ impl Derived<'_> {
             k.extend_from_slice(&(ri as u64).to_be_bytes());
             self.rows.insert(k, row_encode(&r));
         }
+        self.ids.push(id);
         Arc::make_mut(&mut self.cat.tables).insert(name, Arc::new(def));
+    }
+
+    /// Is a key of a table held here? (Else of one that a query around this
+    /// one holds: a recursive WITH's own, beside a derived table.)
+    fn holds(&self, k: &[u8]) -> bool {
+        derived_key(k) && self.ids.iter().any(|id| k[..4] == id.to_be_bytes())
     }
 }
 
@@ -8205,21 +8232,21 @@ impl Reader for Derived<'_> {
         if derived_key(&table.to_be_bytes()) { None } else { self.base.narrow(table, need) }
     }
     fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
-        if derived_key(k) {
+        if self.holds(k) {
             self.rows.get(k).cloned()
         } else {
             self.base.get(k)
         }
     }
     fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        if derived_key(s) {
+        if self.holds(s) {
             self.rows.range(s.to_vec()..e.to_vec()).take(limit).map(|(k, v)| (k.clone(), v.clone())).collect()
         } else {
             self.base.scan(s, e, limit)
         }
     }
     fn scan_page(&self, s: &[u8], e: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
-        if derived_key(s) {
+        if self.holds(s) {
             let page = if back { self.scan_rev(s, e, limit) } else { self.scan(s, e, limit) };
             let more = page.len() == limit;
             (page, more)
@@ -8228,14 +8255,14 @@ impl Reader for Derived<'_> {
         }
     }
     fn scan_rev(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        if derived_key(s) {
+        if self.holds(s) {
             self.rows.range(s.to_vec()..e.to_vec()).rev().take(limit).map(|(k, v)| (k.clone(), v.clone())).collect()
         } else {
             self.base.scan_rev(s, e, limit)
         }
     }
     fn visit(&self, s: &[u8], e: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
-        if derived_key(s) {
+        if self.holds(s) {
             let _ = self.rows.range(s.to_vec()..e.to_vec()).all(|(k, v)| f(k, v));
         } else {
             self.base.visit(s, e, f)
@@ -8257,7 +8284,7 @@ impl Reader for Derived<'_> {
         if derived_key(s) { None } else { self.base.inside(s, e) }
     }
     fn visit_where(&self, s: &[u8], e: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
-        if derived_key(s) {
+        if self.holds(s) {
             self.visit(s, e, &mut |k, v| !keep(v) || f(k, v))
         } else {
             self.base.visit_where(s, e, keep, f)
@@ -8303,7 +8330,7 @@ impl Drop for CteScope {
 /// as tables, with the reader that holds their rows. A derived table sees
 /// no columns of its neighbours, but with LATERAL (lateral.rs).
 fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Select, Derived<'a>), String> {
-    let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new() };
+    let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new(), numbered: sel.joins.iter().any(|j| j.table.lateral), ids: Vec::new() };
     let mut out = sel.clone();
     for at in 0..out.from.iter().count() + out.joins.len() {
         let mut runs = None;
@@ -8328,7 +8355,7 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         let saved = ctx.modes.clone();
         let block = if sub.table.is_some() { None } else { explain::derived(t) };
         let names = t.cols.take();
-        let (keys, on) = runs.as_mut().map(|r| (std::mem::take(&mut r.keys), r.on.clone())).unzip();
+        let (keys, on) = runs.as_mut().map(|r| ((std::mem::take(&mut r.keys), std::mem::take(&mut r.kinds)), r.on.clone())).unzip();
         let alone = t.shared.filter(|id| id & crate::parser::CTE_CLOSED != 0).map(Alone::new);
         let rs = match (runs, recursive_self(&sub)) {
             (Some(r), _) => Ok(r.rs),
@@ -8365,10 +8392,12 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         if let Some(t) = &sub.table {
             columns.iter_mut().zip(t.defs()).for_each(|(c, d)| c.shown = d.shown.clone());
         }
-        if let Some(keys) = keys {
-            let kind = guess_kind(keys.iter(), Some(TextMode::Exact { pad: false }));
-            columns.push(ColDef { stamp: false, shown: crate::recast::Shown::default(), name: lateral::KEY.into(), kind, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
-            rs.rows.iter_mut().zip(keys).for_each(|(r, k)| r.push(k));
+        if let Some((keys, kinds)) = keys {
+            for (i, kind) in kinds.into_iter().enumerate() {
+                let kind = kind.unwrap_or_else(|| guess_kind(keys.iter().map(|k| &k[i]), Some(TextMode::Exact { pad: false })));
+                columns.push(ColDef { stamp: false, shown: crate::recast::Shown::default(), name: lateral::key_name(i), kind, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
+            }
+            rs.rows.iter_mut().zip(keys).for_each(|(r, k)| r.extend(k));
         }
         if let Some(id) = t.shared {
             // Named again later in the statement: kept (and charged) for it.
@@ -8534,7 +8563,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
         if round > s.rare.depth.unwrap_or(1000) {
             return Err(format!("Recursive query aborted after {} iterations. Try increasing @@cte_max_recursion_depth to a larger value.", round));
         }
-        let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new() };
+        let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new(), numbered: members[k..].iter().any(|(_, m)| m.joins.iter().any(|j| j.table.lateral)), ids: Vec::new() };
         ov.hold(own, defs.clone(), rows[last..].iter());
         last = rows.len();
         for (_, m) in &members[k..] {

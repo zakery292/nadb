@@ -56,7 +56,7 @@ impl From<nadb_sql::ParseError> for Error {
 
 /// The folder of --secure-file-priv, as its real path. What the node itself
 /// keeps (the log, its keys) is never in it.
-pub fn good_folder(folder: &Path, data: &Path) -> std::result::Result<String, String> {
+pub fn good_folder(folder: &Path, data: &Path, keys: &[String]) -> std::result::Result<String, String> {
     let no = |why: &str| format!("--secure-file-priv {}: {}", folder.display(), why);
     let real = folder.canonicalize().map_err(|e| no(&e.to_string()))?;
     let data = data.canonicalize().unwrap_or_else(|_| std::path::absolute(data).unwrap_or(data.into()));
@@ -65,6 +65,15 @@ pub fn good_folder(folder: &Path, data: &Path) -> std::result::Result<String, St
     }
     if data.starts_with(&real) || real.starts_with(&data) {
         return Err(no("it must be apart from the data folder"));
+    }
+    // (Where the name is, and where a link of that name leads.)
+    let inside = |k: &String| {
+        let k = Path::new(k);
+        let named = std::path::absolute(k).ok().and_then(|k| Some(k.parent()?.canonicalize().ok()?.join(k.file_name()?)));
+        [named, k.canonicalize().ok()].into_iter().flatten().any(|k| k.starts_with(&real))
+    };
+    if let Some(k) = keys.iter().find(|k| inside(k)) {
+        return Err(no(&format!("the key file {} is in it: keep keys elsewhere", k)));
     }
     real.to_str().map(String::from).ok_or_else(|| no("its name is not UTF-8"))
 }
@@ -1009,7 +1018,7 @@ mod tests {
         link(&other, "away");
         link(&other.join("none"), "dangling");
         link(&folder.join("sub/ok"), "within");
-        let real = good_folder(&folder, &data).unwrap();
+        let real = good_folder(&folder, &data, &[]).unwrap();
         let code = |p: &Path| match open_below(&real, p.to_str().unwrap()) {
             Ok(_) => 0,
             Err(Error::Sql(code, ..)) => code,
@@ -1023,8 +1032,14 @@ mod tests {
         }
         // Not the folder of the node's data, none around it and none in it.
         for bad in [&top, &data, Path::new("/"), &folder.join("none"), &folder.join("ok"), Path::new("."), &data.join("x")] {
-            assert!(good_folder(bad, &data).is_err(), "{}", bad.display());
+            assert!(good_folder(bad, &data, &[]).is_err(), "{}", bad.display());
         }
+        // Nor one with a key in it, by any name.
+        let key = |p: &str| [folder.join(p).to_str().unwrap().to_string()];
+        for k in ["ok", "sub/../ok", "sub/ok", "within", "away/../in/ok"] {
+            assert!(good_folder(&folder, &data, &key(k)).is_err(), "{}", k);
+        }
+        assert!(good_folder(&folder, &data, &key("../in-other/secret")).is_ok());
         std::fs::remove_dir_all(&top).unwrap();
     }
 }

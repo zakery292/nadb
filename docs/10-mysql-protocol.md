@@ -884,8 +884,8 @@ JOIN JSON_TABLE(o.items, '$[*]' COLUMNS (
   and `NULL`, `ERROR` or `DEFAULT '...'` for `ON EMPTY` and `ON ERROR`. Types,
   cutting, NULLs, error numbers and warnings are those of MySQL 9.7.4, except for
   the list below. A value that does not fit gives NULL unless `ERROR ON ERROR` asks.
-- Each document is read once for each statement: once for each row of a table
-  whose primary key is one whole number, else once for each different document. The rows are held until the statement ends and count toward
+- A document is read once for each row of the tables it names columns of, however many
+  rows come of it. The rows are held until the statement ends and count toward
   the result pool, as those of a derived table. A document is read in its text,
   without building a tree of it. All documents of the rows that `WHERE` leaves are read
   before the first row is answered, also with a `LIMIT`: over a very large table
@@ -893,7 +893,8 @@ JOIN JSON_TABLE(o.items, '$[*]' COLUMNS (
   where MySQL would go on.
 - While a data node runs 0.1.7 or older, `JSON_TABLE` in a view, a trigger or a
   procedure is refused (1235): that node could not read its catalog. Before you
-  **go back to 0.1.7**, drop what has one: a node of 0.1.7 does not start with it.
+  **go back to 0.1.7**, drop what has one: a node of 0.1.7 does not start with it. Take back the
+  [FILE right](#load-data-infile) first too (`REVOKE FILE ON *.* FROM ...`).
 
 Refused with 1235: inside brackets, one that names a table outside them;
 `EXISTS PATH` with a JSON, date, time, `ENUM`, `SET` or binary type; `ZEROFILL`.
@@ -1038,7 +1039,7 @@ LOAD DATA INFILE '/srv/import/customers.csv' INTO TABLE customers
   opened, so a link put there at that moment does not help either. A folder
   or a pipe gives 1085, a file that is not there 13. A hard link is the file
   itself: let only those you trust write in the folder.
-- The folder must be there when the node starts, apart from the data folder, and readable for
+- The folder must be there when the node starts, apart from the data folder and without the cluster key or the TLS key in it, and readable for
   the user the node runs as. The service of `nadb install` sees nothing in
   `/home`, `/root`, `/tmp` and `/var/tmp`.
 - **The account needs the FILE right,** which is given only `ON *.*`, and INSERT

@@ -223,6 +223,8 @@ know of no program that sends one, other databases differ more, and to match MyS
   `(SELECT COUNT(*) FROM b WHERE b.m = IFNULL(a.d, 0.50))`. MySQL answers, and a `DELETE` with it runs there. Nothing is changed. Also in 0.1.5. Way round: give
   `IFNULL` a date as its second value.
 - **`CAST('1 2' AS TIME)` gives 26:00:00, MySQL 00:00:01** with a warning: one digit behind the day is not read as hours there. `'1 02'` is the same in both. And `'1e20'` is 00:00:01, MySQL NULL; `'10000000000.0'` is 838:59:59, MySQL 00:00:00. Found 2 January 2027.
+- **On a connection with `utf8mb4_unicode_ci` a text of a JSON_TABLE or a derived table `'b '` is not equal to `'b'`;** in MySQL it is. Found 2 January 2027.
+- **In a cluster of two versions `REVOKE INSERT ON *.*` from an account with ALL is refused** (1235): what is left has the FILE right, which the older nodes do not know. `REVOKE FILE, INSERT ON *.*` works, or upgrade all nodes first. Found 2 January 2027.
 - **Texts such as `'0.125'` and `'1.1.1'` as a date are read otherwise than by MySQL:** `CAST('0.125' AS DATE)` is NULL (an INSERT refuses it), MySQL 2000-12-05; `'1.1.1'` is the year 1, MySQL 2001. Found 2 January 2027.
 - **Some refused statements have another error number than in MySQL.** `CREATE TRIGGER` and `DROP TRIGGER` in a database that does not exist: 1435 and
   1360, MySQL 1049. `GREATEST` of a JSON value and a
@@ -373,6 +375,13 @@ know of no program that sends one, other databases differ more, and to match MyS
   defaults, generated columns, CHECKs and keys. A node that cannot read such a definition ends as soon as it should lead.
 - **Drop all triggers before you put a node back from 0.1.6 to an older version.** Those cannot run them, so with a trigger in the database such a
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
+
+## Fixed in 0.1.8
+
+- **A recursive `WITH` query gave only its first rows, without an error, when its recursive part joined a derived table**
+  (`... UNION ALL SELECT n + 1 FROM x JOIN (SELECT 1 a) d WHERE n < 3`).
+- **`LATERAL` on texts or documents over 32 MiB gave each row the answer of the first,** and its time grew with the square of a
+  long value.
 
 ## Fixed in 0.1.7
 

@@ -194,3 +194,121 @@ fn what_it_holds_is_counted_and_given_back() {
     }
     assert_eq!(d.q("SELECT COUNT(*) FROM JSON_TABLE('[1,2]', '$[*]' COLUMNS (v INT PATH '$')) j"), "2");
 }
+
+/// The document is asked for some times for each row before it, never for each
+/// row that comes of it: whatever key that row has, or none.
+#[test]
+fn work_grows_with_the_document_not_its_square() {
+    const ITEMS: usize = 1000;
+    let d = Db::new();
+    let doc = format!("[{}]", vec![r#"{"sku":"abc","q":1}"#; ITEMS].join(","));
+    let keys = [
+        ("i", "k INT PRIMARY KEY, doc JSON", "1"),
+        ("u", "k CHAR(36) PRIMARY KEY, doc JSON", "'a'"),
+        ("two", "k CHAR(36), i INT DEFAULT 7, doc JSON, PRIMARY KEY (k, i)", "'a'"),
+        ("none", "k INT, doc LONGTEXT", "1"),
+        ("stamp", "k TIMESTAMP(3) PRIMARY KEY, doc MEDIUMTEXT", "'2024-01-02 03:04:05.678'"),
+    ];
+    let j = "JSON_TABLE(x.doc, '$[*]' COLUMNS (q INT PATH '$.q')) j";
+    let asked = |q: &str, want: &str| {
+        crate::query::COPIED.set(0);
+        assert_eq!(d.q(q), want, "{}", q);
+        let (copied, most) = (crate::query::COPIED.get(), 12 * doc.len());
+        assert!(copied < most, "{} bytes, at most {}: {}", copied, most, q);
+    };
+    for (t, columns, k) in keys {
+        d.ok(&format!("CREATE TABLE {} ({})", t, columns));
+        d.ok(&format!("INSERT INTO {} (k, doc) VALUES ({}, '{}')", t, k, doc));
+        asked(&format!("SELECT COUNT(*), SUM(j.q) FROM {} x JOIN {}", t, j), "1000|1000");
+        asked(&format!("SELECT COUNT(*), SUM(j.q) FROM {} x LEFT JOIN {} ON TRUE", t, j), "1000|1000");
+        asked(&format!("SELECT COUNT(*), SUM(j.q) FROM (SELECT 1 a) o LEFT JOIN {} x ON TRUE JOIN {}", t, j), "1000|1000");
+        asked(&format!("WITH x AS (SELECT * FROM {}) SELECT COUNT(*), SUM(j.q) FROM x JOIN {}", t, j), "1000|1000");
+        asked(&format!("SELECT COUNT(*), SUM(l.q) FROM {} x JOIN LATERAL (SELECT j.q FROM {}) l", t, j), "1000|1000");
+    }
+    asked(&format!("WITH RECURSIVE x AS (SELECT 1 n, doc FROM u UNION ALL SELECT n + 1, '[]' FROM x JOIN {} WHERE n < 2) SELECT COUNT(*) FROM x", j), "1001");
+    d.ok("CREATE TABLE sums (k CHAR(36) PRIMARY KEY, n INT)");
+    d.ok("INSERT INTO sums VALUES ('a', 0)");
+    d.ok(&format!("UPDATE sums JOIN (SELECT x.k, SUM(j.q) n FROM u x JOIN {} GROUP BY x.k) y ON y.k = sums.k SET sums.n = y.n", j));
+    assert_eq!(d.q("SELECT n FROM sums"), "1000");
+}
+
+/// Which row it is, whatever its key is made of.
+#[test]
+fn rows_are_told_apart() {
+    let mut d = Db::new();
+    let j = "JSON_TABLE(x.doc, '$[*]' COLUMNS (v INT PATH '$')) j";
+    for (columns, rows, want) in [
+        ("k VARCHAR(9) COLLATE utf8mb4_bin PRIMARY KEY, doc JSON", "('a', '[1]'), ('A', '[2]')", "1, 2"),
+        ("k VARCHAR(9) COLLATE latin1_swedish_ci PRIMARY KEY, doc JSON", "('a', '[1]'), ('B', '[2]')", "1, 2"),
+        ("k VARBINARY(4) PRIMARY KEY, doc JSON", "(x'FF', '[1]'), (x'FE', '[2]'), (x'EFBFBD', '[3]')", "1, 2, 3"),
+        ("k INT, doc JSON", "(1, '[1]'), (1, '[1]'), (NULL, '[2]')", "1, 1, 2"),
+        ("k DECIMAL(4,2) PRIMARY KEY, doc JSON", "(1.5, '[1]'), (1.25, '[2]')", "1, 2"),
+        ("k DOUBLE PRIMARY KEY, doc JSON", "(0.1, '[1]'), (1e300, '[2]')", "1, 2"),
+        ("k ENUM('x','y') PRIMARY KEY, doc JSON", "('x', '[1]'), ('y', '[2]')", "1, 2"),
+        ("k BIT(9) PRIMARY KEY, doc JSON", "(b'1', '[1]'), (b'100000001', '[2]')", "1, 2"),
+        ("k INT(4) ZEROFILL PRIMARY KEY, doc JSON", "(1, '[1]'), (2, '[2]')", "1, 2"),
+        ("k DATE, l TIME(2), doc JSON, PRIMARY KEY (k, l)", "('2024-01-01', '10:00:00.5', '[1]'), ('2024-01-01', '10:00:00.51', '[2]')", "1, 2"),
+    ] {
+        d.ok(&format!("CREATE TABLE x ({})", columns));
+        d.ok(&format!("INSERT INTO x VALUES {}", rows));
+        assert_eq!(d.q(&format!("SELECT v FROM x JOIN {} ORDER BY v", j)), want, "{}", columns);
+        assert_eq!(d.q(&format!("SELECT j.v FROM (SELECT 1 a) o LEFT JOIN x ON TRUE LEFT JOIN {} ON TRUE ORDER BY v", j)), want, "{}", columns);
+        assert_eq!(d.q(&format!("SELECT j.v FROM (SELECT * FROM x) x JOIN {} ORDER BY v", j)), want, "{}", columns);
+        assert_eq!(d.q(&format!("SELECT l.v FROM x, LATERAL (SELECT SUM(v) v FROM {}) l ORDER BY 1", j)), want, "{}", columns);
+        d.ok("DROP TABLE x");
+    }
+    // No row at all on the LEFT JOIN's right, yet a document.
+    d.ok("CREATE TABLE x (k VARCHAR(9) PRIMARY KEY, doc JSON)");
+    assert_eq!(d.q("SELECT o.a, j.v FROM (SELECT 1 a UNION SELECT 2) o LEFT JOIN x ON TRUE JOIN JSON_TABLE(COALESCE(x.doc, '[8,9]'), '$[*]' COLUMNS (v INT PATH '$')) j ORDER BY 1, 2"), "1|8, 1|9, 2|8, 2|9");
+    // The columns that number the rows are nobody's.
+    assert_eq!(d.q("SELECT * FROM (SELECT 1 a) o NATURAL JOIN (SELECT 1 a UNION ALL SELECT 1) p JOIN JSON_TABLE(JSON_ARRAY(o.a, p.a), '$[*]' COLUMNS (v INT PATH '$')) j"), "1|1, 1|1, 1|1, 1|1");
+    // Two hours of one time of the clock.
+    crate::tz::tests::zones(&mut d);
+    for (t, key) in [("y", "PRIMARY KEY"), ("z", "")] {
+        d.ok(&format!("CREATE TABLE {} (k TIMESTAMP {}, doc JSON)", t, key));
+        d.ok(&format!("INSERT INTO {} VALUES ('2026-10-25 00:30:00', '[1]'), ('2026-10-25 01:30:00', '[2]')", t));
+    }
+    crate::tz::tests::at(&mut d, "Europe/London");
+    for t in ["y", "z"] {
+        assert_eq!(d.q(&format!("SELECT x.k, v FROM {} x JOIN {} ORDER BY v", t, j)), "2026-10-25 01:30:00|1, 2026-10-25 01:30:00|2");
+        assert_eq!(d.q(&format!("SELECT v FROM (SELECT 1 a) o LEFT JOIN {} x ON TRUE JOIN {} ORDER BY v", t, j)), "1, 2");
+    }
+}
+
+/// (A document over 32 MiB had no key, so all of them had one.)
+#[test]
+fn very_long_documents_are_told_apart() {
+    let d = Db::new();
+    d.ok("CREATE TABLE e (k CHAR(36) PRIMARY KEY, a LONGTEXT)");
+    for (k, c, n) in [("a", "x", 1), ("b", "y", 2)] {
+        d.ok(&format!("INSERT INTO e VALUES ('{}', CONCAT('[\"', REPEAT('{}', 34000000), '\",{}]'))", k, c, n));
+    }
+    assert_eq!(d.q("SELECT e.k, j.v FROM e JOIN JSON_TABLE(e.a, '$[1]' COLUMNS (v INT PATH '$')) j ORDER BY 1"), "a|1, b|2");
+    assert_eq!(d.q("SELECT e.k, l.v FROM e, LATERAL (SELECT RIGHT(e.a, 2) v) l ORDER BY 1"), "a|1], b|2]");
+}
+
+/// (A table held for the recursive part hid the rows of the round before:
+/// with any derived table beside it only the first rows came.)
+#[test]
+fn a_recursive_query_goes_on_beside_a_held_table() {
+    let d = db();
+    for with in ["x JOIN (SELECT 1 a) d", "(SELECT 1 a) d JOIN x", "x JOIN LATERAL (SELECT x.n a) d", "x JOIN JSON_TABLE('[1]', '$[*]' COLUMNS (q INT PATH '$')) d"] {
+        assert_eq!(d.q(&format!("WITH RECURSIVE x AS (SELECT 1 n UNION ALL SELECT n + 1 FROM {} WHERE n < 3) SELECT n FROM x", with)), "1, 2, 3", "{}", with);
+    }
+    let tree = r#"{"id":1,"kids":[{"id":2,"kids":[{"id":3}]},{"id":4}]}"#;
+    assert_eq!(d.q(&format!("WITH RECURSIVE x AS (SELECT CAST('{}' AS JSON) node, 1 depth UNION ALL SELECT j.node, depth + 1 FROM x JOIN JSON_TABLE(x.node, '$.kids[*]' COLUMNS (node JSON PATH '$')) j) SELECT node->'$.id' id, depth FROM x ORDER BY id", tree)), "1|1, 2|2, 3|3, 4|2");
+}
+
+/// Rows with the same long value have one run of a LATERAL between them.
+#[test]
+fn equal_long_values_are_run_once() {
+    let d = Db::new();
+    d.ok("CREATE TABLE b (n INT, t VARCHAR(9))");
+    d.ok("INSERT INTO b VALUES (1, 'a'), (2, 'a'), (3, 'b')");
+    d.ok("CREATE TABLE a (id INT PRIMARY KEY, t LONGTEXT)");
+    d.ok("INSERT INTO a VALUES (1, 'a'), (2, 'b'), (3, 'a'), (4, NULL), (5, 'z'), (6, 'z'), (7, NULL)");
+    assert_eq!(d.q("SELECT a.id, l.n FROM a, LATERAL (SELECT b.n FROM b WHERE b.t = a.t) l ORDER BY 1, 2"), "1|1, 1|2, 2|3, 3|1, 3|2");
+    assert_eq!(d.q("SELECT a.id, l.n FROM a LEFT JOIN LATERAL (SELECT SUM(b.n) n FROM b WHERE b.t = a.t) l ON TRUE ORDER BY 1"), "1|3, 2|3, 3|3, 4|NULL, 5|NULL, 6|NULL, 7|NULL");
+    // (By a value that differs in each run.)
+    assert_eq!(d.q("SELECT COUNT(DISTINCT l.u) FROM a, LATERAL (SELECT CONCAT(a.t, UUID()) u) l"), "3");
+}
