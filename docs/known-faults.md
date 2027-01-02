@@ -372,6 +372,12 @@ know of no program that sends one, other databases differ more, and to match MyS
 - **Drop all triggers before you put a node back from 0.1.6 to an older version.** Those cannot run them, so with a trigger in the database such a
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
 
+## Fixed since 0.1.7, not released
+
+- **The block cache held less than half of what fits into its room.** All blocks were kept unpacked. Most are kept packed now ([doc 07](07-storage-engine.md)).
+  A statement that finds a packed block unpacks it, which takes more CPU time than before and far less than a read from a disk that seeks.
+- **A node with hundreds of table files could take many seconds to start on a disk that seeks.** It opened them one after the other. Now eight at a time.
+
 ## Fixed in 0.1.7
 
 - **With one of three data nodes down, the crash of a second could lose confirmed `default` writes,** if the one that led was then cut off. Such a write was held in
