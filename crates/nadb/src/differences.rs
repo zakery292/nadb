@@ -206,8 +206,9 @@ pub(crate) fn of(s: &Shape, toks: &[Token], dump: bool) -> Vec<Differs> {
         "SHOW" if at("INDEX").or(at("INDEXES")).or(at("KEYS")).is_some() => add(shows(at("INDEX").or(at("INDEXES")).or(at("KEYS"))), "SHOW INDEX gives no Cardinality (NULL): nadb keeps no such numbers.", "COUNT(DISTINCT column) says it."),
         "SHOW" if at("OPEN").is_some() && at("TABLES").is_some() => add(shows(at("OPEN")), "SHOW OPEN TABLES gives no row: nadb has no table cache.", ""),
         "OPTIMIZE TABLE" | "OPTIMIZE" => add(Some(Shows), "OPTIMIZE TABLE does nothing, and its answer says so in another note than MySQL's: nadb gives space back by itself.", "Leave it out."),
-        "SHOW" if at("STATUS").is_some() && at("ENGINE").is_none() && at("TABLE").is_none() && at("FUNCTION").is_none() && at("PROCEDURE").is_none() => add(shows(at("STATUS")).filter(|_| !ssl), "SHOW STATUS gives no row: MySQL's counters are not nadb's.", "nadb has its own page of numbers: open its console, or ask GET /api/status."),
+        "SHOW" if at("STATUS").is_some() && !["MASTER", "REPLICA", "SLAVE", "BINARY"].iter().any(|w| at(w) == Some(1)) && at("ENGINE").is_none() && at("TABLE").is_none() && at("FUNCTION").is_none() && at("PROCEDURE").is_none() => add(shows(at("STATUS")).filter(|_| !ssl), "SHOW STATUS gives no row: MySQL's counters are not nadb's.", "nadb has its own page of numbers: open its console, or ask GET /api/status."),
         // (A dump locks each table around its rows: nothing is lost there.)
+        "LOCK" if !dump && at("INSTANCE") == Some(1) => add(Some(Locks), "LOCK INSTANCE FOR BACKUP is accepted and locks nothing.", "A backup of one moment is `nadb backup`, or START TRANSACTION WITH CONSISTENT SNAPSHOT."),
         "LOCK" if !dump => add(Some(Locks), "LOCK TABLES is accepted and locks nothing.", "Use a transaction with SELECT ... FOR UPDATE, or GET_LOCK()."),
         "FLUSH" if !dump && at("LOCK").is_some() => add(Some(Locks), "FLUSH TABLES WITH READ LOCK is accepted and locks nothing.", "A backup of one moment is `nadb backup`, or START TRANSACTION WITH CONSISTENT SNAPSHOT."),
         "SET" => {
@@ -281,7 +282,7 @@ mod tests {
     #[test]
     fn each_kind() {
         for (kind, list) in [
-            ("locks", &["LOCK TABLES t WRITE", "lock table t read", "/*!40000 LOCK TABLES t WRITE */", "/* a */ -- b\n LOCK TABLES t READ", "FLUSH TABLES WITH READ LOCK", "FLUSH LOCAL TABLES t WITH READ LOCK"][..]),
+            ("locks", &["LOCK TABLES t WRITE", "lock table t read", "/*!40000 LOCK TABLES t WRITE */", "/* a */ -- b\n LOCK TABLES t READ", "FLUSH TABLES WITH READ LOCK", "FLUSH LOCAL TABLES t WITH READ LOCK", "LOCK INSTANCE FOR BACKUP"][..]),
             ("engines", &["CREATE TABLE t (id INT) ENGINE=MEMORY", "CREATE TABLE t (id INT) /*!40100 ENGINE=MyISAM */", "ALTER TABLE t ENGINE MyISAM", "CREATE TABLE t (engine INT) engine = Whatever", "CREATE TABLE IF NOT EXISTS t (id INT) COMMENT 'x' ENGINE=ARCHIVE SELECT 1"]),
             ("settings", &["SET max_join_size = 5", "SET SESSION completion_type = 1", "SET @a = 1, sql_mode = '', no_such = 2", "SET @@session.no_such = 1", "SET GLOBAL max_connections = 5", "SET character_set_results = latin1", "SET join_buffer_size = 9, no_such = 1"]),
             ("shows", &["SHOW STATUS", "SHOW GLOBAL STATUS LIKE 'a'", "SHOW CREATE TABLE t", "SHOW INDEX FROM t", "SHOW KEYS IN t", "SHOW EXTENDED INDEXES FROM t", "SHOW OPEN TABLES", "OPTIMIZE TABLE t", "OPTIMIZE LOCAL TABLE t"]),
@@ -297,7 +298,7 @@ mod tests {
         for sql in [
             "UNLOCK TABLES", "FLUSH TABLES", "FLUSH STATUS", "ALTER TABLE t DISABLE KEYS", "/*!40000 ALTER TABLE `t` ENABLE KEYS */", "SELECT * FROM t FOR UPDATE", "INSERT INTO t VALUES ('LOCK TABLES t')",
             "CREATE TABLE t (id INT, f FLOAT(5,2)) ENGINE=InnoDB", "CREATE TABLE t (engine INT)", "ALTER TABLE t CHANGE a engine INT", "CREATE TABLE t AS SELECT engine FROM u", "CREATE TABLE t AS SELECT 1 FROM u WHERE engine = 'MEMORY'",
-            "SHOW COLUMNS FROM status", "SHOW SESSION STATUS LIKE 'Ssl_cipher'", "SHOW TABLE STATUS", "SHOW TABLES", "SHOW WARNINGS", "SHOW CREATE VIEW v", "SHOW VARIABLES LIKE 'x'", "SHOW COLUMNS FROM indexes",
+            "SHOW COLUMNS FROM status", "SHOW SESSION STATUS LIKE 'Ssl_cipher'", "SHOW TABLE STATUS", "SHOW MASTER STATUS", "SHOW REPLICA STATUS", "SHOW TABLES", "SHOW WARNINGS", "SHOW CREATE VIEW v", "SHOW VARIABLES LIKE 'x'", "SHOW COLUMNS FROM indexes",
             "SET nadb_differences = 'accept'", "SET SQL_SAFE_UPDATES=1,SQL_SELECT_LIMIT=1000", "SET innodb_lock_wait_timeout = 3", "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY", "SET TRANSACTION READ ONLY, ISOLATION LEVEL SERIALIZABLE",
             // What clients and drivers send when they connect, and mysqldump (docs/12-check.md).
             "SET NAMES utf8mb4", "SET NAMES 'utf8mb4' COLLATE 'utf8mb4_0900_ai_ci'", "SET character_set_results = NULL", "SET autocommit=0", "SET SQL_AUTO_IS_NULL = 0", "SET time_zone = '+00:00'", "SET sql_mode='STRICT_TRANS_TABLES'", "SET sql_select_limit=DEFAULT",

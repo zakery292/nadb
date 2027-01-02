@@ -3900,7 +3900,7 @@ impl Conn {
         };
         let sql = with_locks.as_deref().unwrap_or(sql);
         // DO: a SELECT whose answer is not sent.
-        if let Some(rest) = sql.trim_start().get(..3).filter(|w| w[..2].eq_ignore_ascii_case("DO") && w.ends_with(char::is_whitespace)).map(|_| &sql.trim_start()[3..]) {
+        if let Some(rest) = sql.trim_start().get(..3).filter(|w| w.get(..2).is_some_and(|d| d.eq_ignore_ascii_case("DO")) && w.ends_with(char::is_whitespace)).map(|_| &sql.trim_start()[3..]) {
             let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
             let text = format!("SELECT {}", rest);
             // (With a token it is the Peacekeeper that knows what it says.)

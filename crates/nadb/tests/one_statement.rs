@@ -168,6 +168,17 @@ fn a_session_begins_with_the_differences_of_its_node() {
     assert_eq!(one.ask("UNLOCK TABLES"), ["ok"]);
 }
 
+/// A letter of several bytes where DO could stand: an error, and the
+/// connection goes on.
+#[test]
+fn a_statement_may_begin_with_any_letter() {
+    let (_node, _, mut c) = start();
+    for sql in ["\u{feff}LOCK TABLES t WRITE", "\u{feff}", "\u{4e00} 1", "d\u{e9} 1"] {
+        assert_eq!(c.ask(sql), ["1064"], "{sql:?}");
+    }
+    assert_eq!(c.ask("DO 1"), ["ok"]);
+}
+
 /// From the command line, the environment and the file.
 #[test]
 fn a_node_does_not_start_with_differences_that_cannot_be_read() {

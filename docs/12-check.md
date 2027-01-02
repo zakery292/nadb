@@ -69,8 +69,8 @@ kinds, one of them for a kind, or both: `warn, locks=refuse`. A kind that is not
 
 | Kind | What it refuses |
 |---|---|
-| `locks` | `LOCK TABLES`, `FLUSH TABLES WITH READ LOCK`. Never `UNLOCK TABLES` |
-| `engines` | `CREATE TABLE` and `ALTER TABLE` with an `ENGINE` other than InnoDB |
+| `locks` | `LOCK TABLES`, `LOCK INSTANCE FOR BACKUP`, `FLUSH TABLES WITH READ LOCK`. Never `UNLOCK TABLES` |
+| `engines` | `CREATE TABLE` and `ALTER TABLE` with an `ENGINE` other than InnoDB (and MariaDB's Aria) |
 | `settings` | a `SET` that has no effect here and could change an answer in MySQL (`max_join_size`, `completion_type`), a setting that nobody knows, and `SET character_set_results = latin1` |
 | `shows` | `SHOW CREATE TABLE`, `SHOW INDEX`, `SHOW STATUS` (not `LIKE 'Ssl%'`, which is right), `SHOW OPEN TABLES`, `OPTIMIZE TABLE`: their answer is another |
 
