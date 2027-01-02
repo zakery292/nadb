@@ -46,8 +46,15 @@ exceeds the one failure that `default` is for; `instant` covers it.
 
 If a majority cannot be reached, nadb keeps the requested durability
 level. A client may get an error or lose the reply. A lost reply can
-leave the outcome unknown. For SQL set `nadb serve --durability default`
-or `--durability instant` consistently on each node.
+leave the outcome unknown.
+
+SQL writes are confirmed at `instant` unless `nadb serve --durability default`
+says otherwise (until January 2027 it was `default`). Set it the same on each
+node. Three nodes on one machine, whose disk takes 0.1 ms to flush: one writer
+waits some 60 microseconds longer for each write at `instant`, and with 16 or 64
+writers, who share a flush, no difference could be measured. A slower disk costs
+a single writer as much more as it is slower. (`nadb put` and the key-value
+commands keep `default` as theirs.)
 
 ### One remaining copy
 
