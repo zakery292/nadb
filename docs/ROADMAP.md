@@ -36,7 +36,7 @@ open. See R3 and R9 below.
 | P14 | In work | An UPDATE of whole numbers skips the steps that leave it as it is. |
 | P12 | In work | The [block cache](07-storage-engine.md) keeps most blocks packed: about twice as much fits into its room. |
 | R4 | In work | A node that starts opens its table files eight at a time. |
-| P14 | In work | Preparing a statement with many `?` looks through its text once, not once for each of them. (Still for each in a select list without `FROM`.) |
+| P14 | In work | Preparing a statement with many `?` looks through its text once, not once for each of them. (Still for each in a select list without `FROM`.) || M5.5 | In 0.1.8, more to do | [Full-text search](19-fulltext.md) in natural language mode with its score, the operators of the Boolean mode, and one index over several columns. Open: query expansion, other collations. |
 
 ### New in 0.1.7
 

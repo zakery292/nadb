@@ -329,7 +329,7 @@ fn argument_at(name: &str, i: usize, a: &[Expr]) -> At {
     match (name, i) {
         // A NULL string in a computed expression can be written as IF(0,'',NULL).
         // AGAINST accepts a literal and needs the bare comparison value.
-        (crate::fulltext::MATCH, 1) => At::Compare,
+        (m, 0) if crate::fulltext::mode(m).is_some() => At::Compare,
         ("hour" | "minute" | "second" | "microsecond" | "time" | "time_format", 0) => At::Clock,
         ("extract", _) if a.iter().any(|u| matches!(u, Expr::Lit(Lit::Str(u)) if ["hour", "minute", "second", "microsecond"].iter().any(|w| u.to_ascii_lowercase().starts_with(w)))) => At::Clock,
         ("addtime" | "subtime", 0) => At::Start,

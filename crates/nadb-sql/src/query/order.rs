@@ -260,7 +260,7 @@ pub(super) fn join(sources: &Sources, filter: &[Expr], limit: bool, steady: bool
 /// `stable`: the rows are to come as the written order gives them.
 fn better(sources: &Sources, filter: &[Expr], stable: bool, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Better> {
     let m = movable(sources);
-    if m < 2 || rd.recorded() || rd.takes() || ctx.more.search.is_some() {
+    if m < 2 || rd.recorded() || rd.takes() || ctx.more.searches.is_some() {
         return None;
     }
     if !sources.iter().all(|s| s.on.iter().chain(&s.narrow).chain(s.groups.iter().filter_map(|g| g.on.as_ref())).all(pure)) {

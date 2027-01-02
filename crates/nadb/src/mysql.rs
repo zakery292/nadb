@@ -1299,6 +1299,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("groups is not supported yet", 1235, "42000"),
         ("can't group on '", 1056, "42000"),
         ("incorrect arguments to ", 1210, "HY000"),
+        ("too many key parts specified", 1070, "42000"),
         ("operand should contain ", 1241, "21000"),
         ("' in 'order clause'", 1054, "42S22"),
         ("doesn't yet support 'limit & in/all/any/some subquery'", 1235, "42000"),

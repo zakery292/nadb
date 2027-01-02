@@ -146,6 +146,9 @@ impl Reader for InfoSchema<'_> {
     fn index_only(&self, table: u32) -> bool {
         !virtual_key(&table.to_be_bytes()) && self.base.index_only(table)
     }
+    fn tally(&self, s: &[u8], e: &[u8]) -> usize {
+        if virtual_key(s) { self.count(s, e) } else { self.base.tally(s, e) }
+    }
     fn recorded(&self) -> bool {
         self.base.recorded()
     }

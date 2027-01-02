@@ -1124,7 +1124,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         let mut batch = Batch::default();
         batch.put(catalog_next_id_key(), (id + 1).to_le_bytes().to_vec());
         if new.indexes.iter().any(|i| i.fulltext) {
-            batch.put(crate::fulltext::copy_key(old.id), vec![0, crate::fulltext::VERSION]);
+            batch.put(crate::fulltext::copy_key(old.id), vec![0, crate::fulltext::version_of(&new)]);
         }
         batch.put(catalog_altering_key(old.id), c.encode());
         // (If the copy fails the ids go on from there: a gap, no more.)
