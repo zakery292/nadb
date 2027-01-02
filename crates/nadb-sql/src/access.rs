@@ -1036,6 +1036,22 @@ mod tests {
         }
     }
 
+    /// Both rights to routines stand for EVENT; another account as definer
+    /// is for who may make accounts.
+    #[test]
+    fn events() {
+        const NEW: &str = "ON SCHEDULE EVERY 1 DAY DISABLE DO DO 1";
+        for (grants, want) in [(vec![("ann", "app", "*", "SELECT,CREATE ROUTINE")], 1044), (vec![("ann", "app", "*", "CREATE ROUTINE,ALTER ROUTINE")], 0), (vec![("ann", "other", "*", "CREATE ROUTINE,ALTER ROUTINE")], 1044)] {
+            let db = setup(&grants, &[]);
+            db.ok(&format!("CREATE EVENT e {NEW}"));
+            for sql in [&format!("CREATE EVENT n {NEW}"), "ALTER EVENT e ENABLE", "DROP EVENT e"] {
+                assert_eq!(code(&db, sql), want, "{sql} {grants:?}");
+            }
+            assert_ne!(code(&db, "ALTER EVENT e RENAME TO other.e"), 0, "a right to both is needed");
+            assert_eq!(code(&db, &format!("CREATE DEFINER=root@`%` EVENT n {NEW}")), if want == 0 { 1227 } else { 1044 });
+        }
+    }
+
     #[test]
     fn tables_and_databases() {
         let db = setup(&[("ann", "app", "t", "SELECT,INSERT"), ("ann", "other", "*", "SELECT")], &[]);

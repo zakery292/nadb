@@ -1210,6 +1210,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("incorrect starts value: '", 1525, "HY000"),
         ("incorrect ends value: '", 1525, "HY000"),
         ("recursion of event ddl statements is forbidden", 1576, "HY000"),
+        ("same old and new event name", 1551, "HY000"),
         ("event execution time is in the past and on completion not preserve is set. the event was not changed", 1589, "HY000"),
         ("and nadb does not run them yet", 1235, "42000"),
         ("undeclared variable: ", 1327, "42000"),
@@ -1924,7 +1925,16 @@ pub fn run_event(event: &nadb_sql::events::Event, members: Vec<Member>, me: nadb
     c.process.login(&c.user, &c.host);
     c.process.runs("Query", event.name.split_once('.').map_or("", |n| n.0), &format!("event {}", event.name));
     let ran = c.event(&event.runs);
+    // (What it leaves open is committed, as in MySQL: also after an error.)
+    let open = if c.sql.tx.is_some() { c.sql.run("main", "COMMIT") } else { String::new() };
     c.leaves();
+    if open.contains("\"ok\":false") {
+        let (code, why) = parse_json(&open).map_or((1105, String::new()), |j| {
+            let t = |k: &str| j.get(k).and_then(|d| d.str()).unwrap_or("").to_string();
+            (error_code(&t("error"), &t("detail").to_ascii_lowercase()).0, t("detail"))
+        });
+        return ran.and(Err((code, format!("its transaction was not committed: {}", why))));
+    }
     ran
 }
 
@@ -2543,13 +2553,15 @@ impl Conn {
     /// nothing, unless it asks (LAST_INSERT_ID(), USER(), @@autocommit).
     fn asks(&self, sql: &str) -> String {
         // (A view, a trigger and a procedure are their creator's.)
-        const OF: [&str; 12] = ["variables", "view", "trigger", "event", "procedure", "last_insert_id", "row_count", "found_rows", "connection_id", "user", "@@", "schema"];
+        const OF: [&str; 11] = ["variables", "view", "trigger", "procedure", "last_insert_id", "row_count", "found_rows", "connection_id", "user", "@@", "schema"];
         let low = sql.as_bytes();
         let has = |w: &str| low.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes()));
         // (All of them in one pass: a bulk INSERT is long.)
         let named = || low.iter().enumerate().any(|(i, b)| matches!(b.to_ascii_lowercase(), b'v' | b't' | b'p' | b'l' | b'r' | b'f' | b'c' | b'u' | b'@' | b's') && OF.iter().any(|w| low.get(i..i + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w.as_bytes()))));
         let show = sql.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("show"));
-        if !(show || named()) {
+        // (Not by its letter above: every text is full of them.)
+        let event = || matches!(low.trim_ascii_start(), [b'c' | b'C' | b'a' | b'A' | b'/', ..]) && has("event");
+        if !(show || named() || event()) {
             return String::new();
         }
         self.of_me(show || has("ssl") || has("tls") || has("secure_transport"))

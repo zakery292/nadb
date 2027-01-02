@@ -23,6 +23,7 @@ const FILES: &str = "Leave it out: nadb lays out its own files.";
 const SERVERS: &str = "Leave it out: it is about how a MySQL server is run, and nadb is run in its own way (docs).";
 const ACCOUNTS: &str = "Give each account its rights by GRANT, by hand.";
 
+const EVENTS: &str = "nadb runs events, but not all that MySQL's may hold (docs/22-events.md). Write the body without it, or run it from the application's own scheduler, from one place at a time.";
 const LIST: &[(&str, &str, &str)] = &[
     ("=CREATE TRIGGER", "CREATE TRIGGER", "nadb runs triggers, but not all that MySQL's may hold (docs/14-triggers.md). Write the body without it, or do it in the application, in the same transaction as the write; for a value worked out from the row use a generated column or a DEFAULT, to refuse a row a CHECK."),
     ("=DROP TRIGGER", "DROP TRIGGER", "There is none of this name: leave it out, or write DROP TRIGGER IF EXISTS."),
@@ -30,7 +31,8 @@ const LIST: &[(&str, &str, &str)] = &[
     ("=CREATE FUNCTION", "CREATE FUNCTION", "nadb runs stored functions that read, but not all that MySQL's may hold (docs/21-functions.md). Write the body without it, or do it in the application."),
     ("=ALTER PROCEDURE|=ALTER FUNCTION|=SIGNAL|=RESIGNAL", "a stored routine", ROUTINES),
     ("=DROP EVENT", "DROP EVENT", "There is none of this name: leave it out, or write DROP EVENT IF EXISTS."),
-    ("=CREATE EVENT|=ALTER EVENT", "an event", "nadb runs events, but not all that MySQL's may hold (docs/22-events.md). Write the body without it, or run it from the application's own scheduler, from one place at a time."),
+    ("=CREATE EVENT", "CREATE EVENT", EVENTS),
+    ("=ALTER EVENT", "ALTER EVENT", EVENTS),
     ("=LOAD: LOAD INDEX", "LOAD INDEX INTO CACHE", "Leave it out: it only warms MyISAM's cache."),
     ("=LOAD: LOAD DATA .. LOCAL INFILE", "LOAD DATA LOCAL INFILE in this context", "Send it alone as text on the MySQL port and enable local files on both sides."),
     ("=LOAD", "Server-side LOAD DATA and LOAD XML", "Use LOAD DATA LOCAL INFILE on the MySQL port or send the rows as INSERT ... VALUES (...), (...)."),
@@ -145,9 +147,9 @@ pub fn unread(sql: &str, error: &str) -> Option<String> {
     // (Of a trigger all but the syntax is told by what is wrong with it, with
     // MySQL's number where it is MySQL's error.)
     let syntax = error.starts_with("at byte ");
-    told(sql).filter(|t| (syntax || !["CREATE TRIGGER is", "CREATE PROCEDURE is", "CREATE FUNCTION is"].iter().any(|s| t.starts_with(s))) && !t.starts_with("EXPLAIN is") && !t.starts_with("DESC") && !t.starts_with("SHOW is"))
+    told(sql).filter(|t| (syntax || !["CREATE TRIGGER is", "CREATE PROCEDURE is", "CREATE FUNCTION is", "CREATE EVENT is", "ALTER EVENT is"].iter().any(|s| t.starts_with(s))) && !t.starts_with("EXPLAIN is") && !t.starts_with("DESC") && !t.starts_with("SHOW is"))
         // (A body is long: where it stopped.)
-        .map(|t| if t.starts_with("CREATE PROCEDURE is") || t.starts_with("CREATE FUNCTION is") { format!("{} ({})", t, error) } else { t })
+        .map(|t| if t.starts_with("CREATE PROCEDURE is") || t.starts_with("CREATE FUNCTION is") || t.contains(" EVENT is") { format!("{} ({})", t, error) } else { t })
 }
 
 /// What the port says of a statement of MySQL's that nadb does not run.

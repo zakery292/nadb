@@ -223,7 +223,6 @@ impl Event {
     /// SHOW CREATE EVENT.
     pub fn create_sql(&self) -> String {
         let (user, host) = self.runs.definer.rsplit_once('@').unwrap_or((&self.runs.definer, "%"));
-        let q = |n: &str| if self.runs.mode.split(',').any(|m| m == "ANSI_QUOTES") { format!("\"{}\"", n.replace('"', "\"\"")) } else { q(n) };
         let mut o = format!("CREATE DEFINER={}@{} EVENT {} ON SCHEDULE ", q(user), q(host), q(cut(&self.name).1));
         match &self.plan {
             Plan::At(t) => o += &format!("AT '{}'", self.time(*t)),
@@ -339,6 +338,15 @@ fn plan(w: &When, ctx: &mut Ctx, now: i64, east: i64) -> Result<Plan, String> {
     }
 }
 
+/// (Of an offset the Peacekeeper may know the minutes alone.)
+fn zone_name(name: &str, east: i32) -> String {
+    match (name, east) {
+        ("", 0) => "SYSTEM".into(),
+        ("", e) => format!("{}{:02}:{:02}", if e < 0 { '-' } else { '+' }, e.abs() / 60, e.abs() % 60),
+        (n, _) => n.into(),
+    }
+}
+
 fn unknown(name: &str) -> String {
     format!("Unknown event '{}'", name)
 }
@@ -356,7 +364,10 @@ pub fn make(e: &EventStmt, utc: &str, cat: &Catalog, ctx: &mut Ctx, s: &Session)
     }
     let to = e.rename.as_ref().map(|n| qualify(s, n)).unwrap_or_else(|| full.clone());
     let (to_db, to_name) = cut(&to);
-    if to_db != db && !cat.databases.contains_key(to_db) || to_db == crate::acl::SYSTEM_DB || crate::infoschema::is_info_schema(to_db) {
+    if e.alter && e.rename.is_some() && low(&full) == low(&to) {
+        return Err("Same old and new event name".into());
+    }
+    if to_db != s.database && !cat.databases.contains_key(to_db) || to_db == crate::acl::SYSTEM_DB || crate::infoschema::is_info_schema(to_db) {
         return Err(format!("Unknown database '{}'", to_db));
     }
     if (!e.alter || e.rename.is_some()) && cat.events.contains_key(&low(&to)) {
@@ -373,7 +384,7 @@ pub fn make(e: &EventStmt, utc: &str, cat: &Catalog, ctx: &mut Ctx, s: &Session)
     // (A body that only changes names keeps the zone it was made in.)
     let (zone, offset) = match old.filter(|_| e.when.is_none()) {
         Some(o) => (o.zone.clone(), o.offset),
-        None => (if s.time_zone.is_empty() { "SYSTEM".to_string() } else { s.time_zone.clone() }, crate::zone::offset()),
+        None => (zone_name(&s.time_zone, crate::zone::offset()), crate::zone::offset()),
     };
     let plan = match (&e.when, old) {
         (Some(w), _) => plan(w, ctx, now, i64::from(offset) * 60)?,
@@ -411,7 +422,7 @@ pub fn make(e: &EventStmt, utc: &str, cat: &Catalog, ctx: &mut Ctx, s: &Session)
         Plan::At(t) => *t < now,
         Plan::Every { ends, .. } => ends.is_some_and(|e| e < now),
     };
-    if past && made.status == Status::Enabled && (e.when.is_some() || e.status.is_some()) {
+    if past && (e.when.is_some() || made.status == Status::Enabled && e.status.is_some()) {
         if made.preserve {
             made.status = Status::Disabled;
             ctx.more.note(1544, "Event execution time is in the past. Event has been disabled");

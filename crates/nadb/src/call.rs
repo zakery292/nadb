@@ -223,6 +223,9 @@ impl Conn {
         self.call.one = One::default();
         // (Rows that it SELECTs go nowhere, as MySQL's.)
         self.call.client(MULTI_RESULTS);
+        // (USER() in it.)
+        let definer = p.definer.rsplit_once('@').map_or((p.definer.clone(), "%".into()), |(u, h)| (u.into(), h.into()));
+        self.call.acting = Some((definer, "event_scheduler@localhost".into()));
         let ok = self.call_it(p.clone(), &[], &[], false, false);
         self.call.one = One::default();
         if ok {
