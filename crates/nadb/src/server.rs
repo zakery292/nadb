@@ -15,6 +15,7 @@ mod catalog;
 mod large;
 mod heartbeat;
 mod handover;
+mod way;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -319,13 +320,14 @@ pub fn serve(opts: ServeOpts) -> ! {
         ..Keepalive::default()
     });
     crate::links::watch(me.id, { let k = keep.clone(); move || k.since.elapsed().as_millis() as u64 }, { let k = keep.clone(); move || k.heard.iter().map(|(id, at)| (*id, at.load(Ordering::Relaxed))).collect() });
-    let mut peers: BTreeMap<NodeId, SyncSender<Outgoing>> = BTreeMap::new();
+    let mut peers: BTreeMap<NodeId, way::Peer> = BTreeMap::new();
     for m in opts.cluster.iter().filter(|m| m.id != me.id) {
         let (tx, rx) = mpsc::sync_channel::<Outgoing>(8_192);
         let (addr, my_id, to, keep) = (m.peer_addr(), me.id, m.id, keep.clone());
         let (deliver, wake) = (peer_tx.clone(), ev_tx.clone());
-        needed(format!("out-{}", to), SMALL_STACK, move || outbound(addr, my_id, to, rx, keep, deliver, wake));
-        peers.insert(m.id, tx);
+        let way = Arc::new(way::Way::default());
+        needed(format!("out-{}", to), SMALL_STACK, { let way = way.clone(); move || outbound(addr, my_id, to, rx, &way, keep, deliver, wake) });
+        peers.insert(m.id, way::Peer { tx, way });
     }
 
     // Listeners.
@@ -619,9 +621,9 @@ pub fn serve(opts: ServeOpts) -> ! {
             let mut invited = None;
             for out in node.resign(now()) {
                 if let Output::Send { to, msg } = out {
-                    if let (Some(tx), true) = (peers.get(&to), keep.proven_new.get(&to).is_some_and(|n| n.load(Ordering::Acquire))) {
+                    if let (Some(peer), true) = (peers.get(&to), keep.proven_new.get(&to).is_some_and(|n| n.load(Ordering::Acquire))) {
                         let offer = matches!(msg, Message::HandOver { .. });
-                        if tx.try_send((Instant::now(), Frame::new(msg), 0)).is_ok() && offer {
+                        if peer.send(Frame::new(msg), 0, false) && offer {
                             invited = Some(to);
                         }
                     }
@@ -2801,6 +2803,8 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         keep.leader_term.store(if node.is_leader() { node.term() } else { 0 }, Ordering::Release);
         confirming.release(store.applied(), node.is_leader(), &mut outs);
+        // (A follower has none in flight, and one answer for all it got.)
+        let alone = sql_inflight.len() <= 1 && sql_queue.is_empty();
         let mut outs = outs.into_iter().peekable();
         while let Some(out) = outs.next() {
             match out {
@@ -2817,7 +2821,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                 }
                 Output::Send { to, msg } => {
-                    if let Some(tx) = peers.get(&to) {
+                    if let Some(peer) = peers.get(&to) {
                         // An empty Append is a heartbeat: the send thread may repeat it.
                         let hb = match &msg {
                             Message::Append { term, entries, .. } if entries.is_empty() => *term,
@@ -2834,7 +2838,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                     keep.routes[&to].begin(*term, entries.last().unwrap().index);
                                 }
                             }
-                            let _ = tx.try_send((Instant::now(), Frame::new(msg), hb)); // full or down: drop, the protocol retries
+                            peer.send(Frame::new(msg), hb, alone); // full or down: drop, the protocol retries
                         }
                     }
                 }
@@ -3294,7 +3298,8 @@ const KEEPALIVE_EVERY: Duration = Duration::from_millis(30);
 const KEEPALIVE_FOR: u64 = 1_000;
 const KEEPALIVE_QUORUM: u64 = 300;
 
-fn outbound(addr: String, my_id: NodeId, to: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepalive>, ev: SyncSender<PeerEvent>, wake: SyncSender<Ev>) {
+#[allow(clippy::too_many_arguments)]
+fn outbound(addr: String, my_id: NodeId, to: NodeId, rx: Receiver<Outgoing>, way: &way::Way, keep: Arc<Keepalive>, ev: SyncSender<PeerEvent>, wake: SyncSender<Ev>) {
     let mut last_hb: Option<(u64, Vec<u8>)> = None;
     // How long a message sat in this queue before it went out (logged at
     // most once a second, over 100 ms): heartbeats behind log entries.
@@ -3314,7 +3319,10 @@ fn outbound(addr: String, my_id: NodeId, to: NodeId, rx: Receiver<Outgoing>, kee
                 if wrong || e.kind() == std::io::ErrorKind::UnexpectedEof {
                     crate::link::say(&addr, &format!("cannot talk to the node at {}: {}", addr_label(&addr), e));
                 }
-                while rx.try_recv().is_ok() {} // drop what queued while the peer was away
+                // Drop what queued while the peer was away.
+                while rx.try_recv().is_ok() {
+                    way.queued.fetch_sub(1, Ordering::AcqRel);
+                }
                 thread::sleep(Duration::from_millis(if wrong { 1000 } else { 100 }));
                 continue;
             }
@@ -3322,10 +3330,14 @@ fn outbound(addr: String, my_id: NodeId, to: NodeId, rx: Receiver<Outgoing>, kee
         let _ = stream.sock().set_write_timeout(Some(Duration::from_secs(2)));
         crate::locks::give_up_after(stream.sock(), PEER_GONE);
         let _return_reader = heartbeat::outgoing(&stream, to, &keep, &ev, &wake);
+        let direct = Some(stream.clone()).filter(|s| matches!(s, Stream::Plain(_)));
         let mut w = BufWriter::with_capacity(256 * 1024, Counted(stream, &SENT_PEERS));
-        if write_frame(&mut w, &crate::order::greeting(my_id)).is_err() {
+        if write_frame(&mut w, &crate::order::greeting(my_id)).is_err() || w.flush().is_err() {
             continue;
         }
+        *way.hold() = way::Open { sock: direct, rest: Vec::new() };
+        // (Whatever ends this link ends the loop's way to it.)
+        let _closed = way::Closed(way);
         let mut wrote = Instant::now();
         'conn: loop {
             let (q, first, hb) = match rx.recv_timeout(KEEPALIVE_EVERY) {
@@ -3341,7 +3353,8 @@ fn outbound(addr: String, my_id: NodeId, to: NodeId, rx: Receiver<Outgoing>, kee
                                 && keep.majority_heard()
                                 && loop_age < KEEPALIVE_FOR =>
                         {
-                            if write_frame(&mut w, frame).is_err() || w.flush().is_err() {
+                            let mut open = way.hold();
+                            if !open.rest.is_empty() && w.write_all(&std::mem::take(&mut open.rest)).is_err() || write_frame(&mut w, frame).is_err() || w.flush().is_err() {
                                 break 'conn;
                             }
                             wrote = Instant::now();
@@ -3351,37 +3364,36 @@ fn outbound(addr: String, my_id: NodeId, to: NodeId, rx: Receiver<Outgoing>, kee
                     continue;
                 }
             };
-            if hb != 0 {
-                last_hb = Some((hb, first.heartbeat().to_vec()));
-            }
-            note(q, 0, first.len());
-            if oversize(first.len()) {
-                continue;
-            }
-            if first.write(&mut w).is_err() {
+            let mut open = way.hold();
+            let mut done = way::Done(way, 1);
+            if !open.rest.is_empty() && w.write_all(&std::mem::take(&mut open.rest)).is_err() {
                 break 'conn;
             }
+            let mut next = Some((q, first, hb));
             loop {
-                match rx.try_recv() {
-                    Ok((q, m, hb)) => {
-                        if hb != 0 {
-                            last_hb = Some((hb, m.heartbeat().to_vec()));
-                        }
-                        note(q, 0, m.len());
-                        if oversize(m.len()) {
-                            continue;
-                        }
-                        if m.write(&mut w).is_err() {
-                            break 'conn;
-                        }
-                    }
+                let (q, m, hb) = match next.take().map_or_else(|| rx.try_recv().inspect(|_| done.1 += 1), Ok) {
+                    Ok(m) => m,
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => return,
+                };
+                if hb == way::REST {
+                    continue;
+                }
+                if hb != 0 {
+                    last_hb = Some((hb, m.heartbeat().to_vec()));
+                }
+                note(q, 0, m.len());
+                if oversize(m.len()) {
+                    continue;
+                }
+                if m.write(&mut w).is_err() {
+                    break 'conn;
                 }
             }
             if w.flush().is_err() {
                 break 'conn;
             }
+            drop(done);
             wrote = Instant::now();
         }
     }

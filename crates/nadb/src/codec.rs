@@ -238,6 +238,11 @@ impl Frame {
         Frame { head: encode_message(&m), rest: None }
     }
 
+    /// No message.
+    pub fn none() -> Self {
+        Frame { head: Vec::new(), rest: None }
+    }
+
     /// Only empty Append messages can be repeated as heartbeats.
     pub fn heartbeat(&self) -> &[u8] {
         debug_assert!(self.rest.is_none());
