@@ -271,7 +271,7 @@ impl TableWriter {
         self.w.write_all(&sum64(&disk).to_le_bytes())?;
         let (key, ver) = self.first.take().expect("block without a first record");
         if let Some(e) = &mut self.early {
-            e.block(self.index.len(), &self.block);
+            e.block(self.index.len(), &self.block, &disk);
         }
         apart::note(&mut self.apart, self.index.len(), self.parts);
         self.index.push(IdxEntry { key, ver, off: self.off, len: disk.len() as u32 });
@@ -548,6 +548,12 @@ pub(crate) fn unpack(block: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     }
     let raw_len = u32::from_le_bytes(disk[1..5].try_into().unwrap()) as usize;
     crate::cpu::bytes(raw_len.saturating_sub(block.len()));
+    open(disk, out)
+}
+
+/// Unpack a block whose checksum is known to be right.
+fn open(disk: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    let raw_len = u32::from_le_bytes(disk[1..5].try_into().unwrap()) as usize;
     let len = match disk[0] {
         RAW | RAW_FNV => {
             out.clear();
@@ -876,7 +882,7 @@ impl<'a> Keys<'a> {
         let (keep, key) = (cache.keeps(crate::cpu::looked()), self.block as u32);
         let mut read = Ok(());
         if self.block == self.ahead_end {
-            if let Some(b) = if keep { cache.used(t.uid, key) } else { cache.for_scan(t.uid, key) } {
+            if let Some(b) = t.cached(self.block, Some(keep)) {
                 // The same per-block budget as read_blocks plus unpack.
                 crate::cpu::bytes(b.data.len().max(t.on_disk(self.block)));
                 self.cached = Some(b);
@@ -887,7 +893,7 @@ impl<'a> Keys<'a> {
             }
             self.ahead_pos = 0;
             read = t.read_blocks(self.block, self.more, &mut self.ahead).map(|n| {
-                cache.misses.fetch_add(n as u64, AtOrd::Relaxed);
+                cache.missed(n);
                 self.ahead_end = self.block + n;
                 self.more = (n * 2).max(1);
             });
@@ -900,11 +906,12 @@ impl<'a> Keys<'a> {
         }
         match read.and_then(|()| unpack(&self.ahead[self.ahead_pos..self.ahead_pos + len], &mut self.data)) {
             Ok(()) => {
+                let packed = self.ahead_pos..self.ahead_pos + len - 8;
                 self.ahead_pos += len;
                 if keep {
                     let b = Page::new(std::mem::take(&mut self.data)).unwrap_or_else(|e| broken(t.id, self.block, &e));
                     let b = Arc::new(b);
-                    cache.insert(t.uid, key, b.clone());
+                    cache.keep(t.uid, key, &b, &self.ahead[packed]);
                     self.cached = Some(b);
                 }
             }
@@ -963,7 +970,7 @@ impl Table {
     pub(super) fn check(&self) -> io::Result<()> {
         let mut n = 0;
         for i in 0..self.index.len() {
-            n += Page::new(self.block_data(i)?)?.len() as u64;
+            n += Page::new(self.block_data(i)?.1)?.len() as u64;
         }
         if n != self.count {
             return Err(corrupt("table has another number of records than its footer says"));
@@ -1034,18 +1041,37 @@ impl Table {
         }
     }
 
-    fn block_data(&self, i: usize) -> io::Result<Vec<u8>> {
+    /// Block `i` as it is on disk, checked and unpacked.
+    fn block_data(&self, i: usize) -> io::Result<(Vec<u8>, Vec<u8>)> {
         let mut buf = Vec::new();
         self.read_blocks(i, 1, &mut buf)?;
         // Only a hint for a bounded allocation. unpack checks the block.
         let size = buf.get(1..5).ok_or_else(|| corrupt("block header truncated"))?;
         let mut data = buffer(u32::from_le_bytes(size.try_into().unwrap()) as usize);
         unpack(&buf, &mut data)?;
-        Ok(data)
+        Ok((buf, data))
     }
 
-    fn read_block(&self, i: usize) -> io::Result<Page> {
-        Page::new(self.block_data(i)?)
+    /// Block `i` from the cache. `count`: as for `Cache::open`; that it is not
+    /// there is for the caller to count.
+    fn cached(&self, i: usize, count: Option<bool>) -> Option<crate::cache::Block> {
+        let (cache, i) = (crate::cache::global(), i as u32);
+        if let Some(b) = cache.open(self.uid, i, count) {
+            return Some(b);
+        }
+        let packed = match cache.large(self.uid, i, count)? {
+            crate::cache::Kept::Open(b) => return Some(b),
+            crate::cache::Kept::Packed(b) => b,
+        };
+        let size = u32::from_le_bytes(packed[1..5].try_into().unwrap()) as usize;
+        crate::cpu::bytes(size);
+        let mut data = buffer(size);
+        open(&packed, &mut data).unwrap_or_else(|e| broken(self.id, i as usize, &e));
+        let b = Arc::new(Page::new(data).unwrap_or_else(|e| broken(self.id, i as usize, &e)));
+        if count == Some(true) {
+            cache.insert(self.uid, i, b.clone());
+        }
+        Some(b)
     }
 
     /// The block to begin in for the first record at or after (key, version).
@@ -1275,24 +1301,29 @@ impl Table {
         crate::cpu::visited();
         let cache = crate::cache::global();
         let keep = fill == Fill::Yes || fill == Fill::Range && cache.keeps(crate::cpu::looked());
-        let b = match fill {
-            _ if keep => cache.get(self.uid, i as u32),
-            Fill::No => cache.peek(self.uid, i as u32),
-            _ => {
-                let b = cache.for_scan(self.uid, i as u32);
-                cache.misses.fetch_add(b.is_none() as u64, AtOrd::Relaxed);
-                b
-            }
-        };
-        if let Some(b) = b {
+        let count = (fill != Fill::No).then_some(keep);
+        if let Some(b) = self.cached(i, count) {
             // (One of rows costs nothing here; a large value will be copied.)
             crate::cpu::bytes(b.bytes().saturating_sub(4 * BLOCK));
             return b;
         }
-        let b = Arc::new(self.read_block(i).unwrap_or_else(|e| Page::new(self.mended(i, &e)).unwrap_or_else(|e| broken(self.id, i, &e))));
-        if keep {
-            cache.insert(self.uid, i as u32, b.clone());
-        }
+        cache.missed(count.is_some() as usize);
+        let read = self.block_data(i).and_then(|(packed, data)| Ok((packed, Arc::new(Page::new(data)?))));
+        let b = match read {
+            Ok((packed, b)) => {
+                if keep {
+                    cache.keep(self.uid, i as u32, &b, &packed[..packed.len() - 8]);
+                }
+                b
+            }
+            Err(e) => {
+                let b = Arc::new(Page::new(self.mended(i, &e)).unwrap_or_else(|e| broken(self.id, i, &e)));
+                if keep {
+                    cache.insert(self.uid, i as u32, b.clone());
+                }
+                b
+            }
+        };
         b
     }
 }
@@ -1725,7 +1756,7 @@ mod tests {
         assert_eq!(keys.next(&mut key), None);
         for (i, t) in tables.iter().enumerate() {
             for b in 0..16 {
-                assert_eq!(crate::cache::global().get(t.uid, b).is_some(), warm.contains(&(16 * i as u8 + b as u8)));
+                assert_eq!(crate::cache::global().contains(t.uid, b), warm.contains(&(16 * i as u8 + b as u8)));
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1760,6 +1791,45 @@ mod tests {
         NOT_IN_MEMORY.set(false);
         assert_eq!(keys.next(&mut key), Some((4, Some(true))));
         assert_eq!(keys.val(), vec![4; BLOCK]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Unpacked a block takes more than twice its room in the cache.
+    #[test]
+    fn a_block_that_is_there_only_packed_is_not_read_again() {
+        let dir = std::env::temp_dir().join(format!("nadb-packed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |i: u32| Rec { key: i.to_be_bytes().to_vec(), ver: 1, val: Some(vec![i as u8; 300]) };
+        let t = Arc::new(write_table(&dir, 1, (0..3000).map(row)).unwrap().unwrap());
+        let cache = crate::cache::global();
+        for i in 0..t.blocks() {
+            let (packed, data) = t.block_data(i).unwrap();
+            cache.keep(t.uid, i as u32, &Arc::new(Page::new(data).unwrap()), &packed[..packed.len() - 8]);
+            cache.close(t.uid, i as u32);
+        }
+        let tally = Arc::new(crate::cpu::Tally::default());
+        let _by = crate::cpu::tally_by(Some(tally.clone()));
+        let packed = || (0..t.blocks()).filter(|i| cache.open(t.uid, *i as u32, None).is_none()).count();
+        let all: Vec<Rec> = (0..3000).map(row).collect();
+        // (A compaction and a long range borrow: nothing stays unpacked.)
+        assert!(t.merging().eq(all.iter().cloned()));
+        tally.visited.store(1 << 40, AtOrd::Relaxed);
+        let (one, mut key) = ([t.clone()], Vec::new());
+        let mut keys = Keys::new(&one, &[]);
+        for r in &all {
+            assert_eq!(keys.next(&mut key), Some((1, true)));
+            assert_eq!((&key, keys.val()), (&r.key, r.val.as_deref().unwrap()));
+        }
+        assert_eq!(packed(), t.blocks());
+        for r in &all {
+            assert_eq!(t.get(&r.key, 1).unwrap().1, r.val);
+        }
+        assert_eq!((packed(), tally.read.load(AtOrd::Relaxed)), (0, 0));
+        let uid = t.uid;
+        let blocks = t.blocks() as u32;
+        drop(keys);
+        drop((one, t));
+        assert!((0..blocks).all(|b| !cache.contains(uid, b)), "a table that is gone");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
