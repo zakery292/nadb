@@ -32,6 +32,10 @@ const KEPT: Duration = Duration::from_secs(1);
 /// So old may be one whose reads the loop looks at again.
 const NEAR: Duration = Duration::from_millis(4);
 
+/// ... and for so long it is kept for the next one. With few connections it
+/// would only make their writes dearer.
+const LEFT: Duration = Duration::from_millis(8);
+
 pub struct Ready {
     pub since: Instant,
     pub view: nadb_store::View,
@@ -111,14 +115,14 @@ impl Shelf {
         if self.take().is_some_and(|r| r.since.elapsed() >= KEPT) {
             self.clear();
         }
-        let last = self.last.lock().unwrap_or_else(|p| p.into_inner()).take_if(|r| r.since.elapsed() >= KEPT);
-        drop(last);
+        drop(self.last.lock().unwrap_or_else(|p| p.into_inner()).take_if(|r| r.since.elapsed() >= KEPT));
     }
 
     /// The state goes on: nobody takes the old one from now on.
     pub fn clear(&self) {
         let old = self.ready.lock().unwrap_or_else(|p| p.into_inner()).take();
-        drop(old);
+        let last = self.last.lock().unwrap_or_else(|p| p.into_inner()).take_if(|r| r.since.elapsed() >= LEFT);
+        drop((old, last));
     }
 }
 

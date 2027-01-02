@@ -294,15 +294,23 @@ fn the_shelf_keeps_the_last_state_for_a_try_only() {
     let w = World::new("shelf");
     let shelf = crate::own::Shelf::new(Arc::default(), Arc::default());
     assert!(shelf.near().is_none() && shelf.wants());
-    shelf.put(w.ready());
+    // (From a while ahead: how long this thread rests does not matter.)
+    shelf.put(Ready { since: Instant::now() + Duration::from_secs(60), ..w.ready() });
     let first = shelf.near().unwrap();
-    // (New enough: no newer one is asked for.)
-    assert!(!shelf.wants());
     shelf.clear();
     assert!(shelf.take().is_none() && Arc::ptr_eq(&first, &shelf.near().unwrap()));
-    std::thread::sleep(Duration::from_millis(5));
-    assert!(Arc::ptr_eq(&first, &shelf.near().unwrap()) && shelf.wants());
-    shelf.put(Ready { since: Instant::now() - Duration::from_secs(2), ..w.ready() });
+    // (So new that no newer one is asked for.)
+    assert!(!shelf.wants());
+    // While others are written it goes soon; without them in the end too.
+    let of = |ms| Ready { since: Instant::now() - Duration::from_millis(ms), ..w.ready() };
+    shelf.put(of(10));
+    assert!(shelf.near().is_some() && !shelf.wants());
+    shelf.clear();
+    assert!(shelf.wants() && shelf.near().is_none());
+    shelf.put(of(10));
+    shelf.expire();
+    assert!(shelf.near().is_some());
+    shelf.put(of(2_000));
     shelf.expire();
     assert!(shelf.near().is_none());
 }
