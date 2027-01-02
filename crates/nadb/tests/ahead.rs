@@ -388,18 +388,23 @@ fn single_writes_are_as_if_one_came_after_the_other() {
 fn a_table_changes_in_between() {
     let (_node, p) = start();
     let mut one = Client::login(p.mysql).unwrap();
-    all(&mut one, &["CREATE DATABASE d", "USE d", "CREATE TABLE t (id INT PRIMARY KEY, n INT, z INT NOT NULL DEFAULT 7)", "INSERT INTO t (id, n) VALUES (1, 0), (2, 0), (3, 0), (4, 0)"]);
+    all(&mut one, &["CREATE DATABASE d", "USE d", "CREATE TABLE t (id INT PRIMARY KEY, n INT, z INT NOT NULL DEFAULT 7)", "INSERT INTO t (id, n) VALUES (1, 0), (2, 0), (3, 0), (4, 0)", "CREATE TABLE alone LIKE t", "INSERT INTO alone SELECT * FROM t"]);
     let end = std::sync::atomic::AtomicBool::new(false);
-    let did = std::thread::scope(|s| {
+    let (did, alone) = std::thread::scope(|s| {
         let all_of: Vec<_> = (0..4u64)
             .map(|t| {
                 let end = &end;
                 s.spawn(move || {
                     let mut c = Client::login(p.mysql).unwrap();
                     all(&mut c, &["USE d"]);
-                    let (mut did, mut at) = (0u64, 0);
+                    let (mut did, mut alone, mut at) = (0u64, 0u64, 0);
                     while !end.load(std::sync::atomic::Ordering::Relaxed) {
                         at += 1;
+                        // A single write, and one in a transaction.
+                        match c.rows(&format!("UPDATE alone SET n = n + 1 WHERE id = {}", t + 1)) {
+                            Ok(_) => alone += 1,
+                            Err(e) => assert!(["1205", "1412"].contains(&&*e), "{e}"),
+                        }
                         let r = c.rows("BEGIN").and_then(|_| {
                             c.rows(&format!("UPDATE t SET n = n + 1 WHERE id = {}", t + 1))?;
                             c.rows(&format!("INSERT INTO t (id, n) VALUES ({}, 1)", 1_000_000 * (t + 1) + at))?;
@@ -414,19 +419,22 @@ fn a_table_changes_in_between() {
                             }
                         }
                     }
-                    did
+                    (did, alone)
                 })
             })
             .collect();
         for i in 0..12 {
             std::thread::sleep(Duration::from_millis(120));
             one.rows(&format!("ALTER TABLE t ADD COLUMN x{i} INT NOT NULL DEFAULT {i}")).unwrap();
+            one.rows(&format!("ALTER TABLE alone ADD COLUMN x{i} INT NOT NULL DEFAULT {i}")).unwrap();
         }
         end.store(true, std::sync::atomic::Ordering::Relaxed);
-        all_of.into_iter().map(|h| h.join().unwrap()).sum::<u64>()
+        all_of.into_iter().map(|h| h.join().unwrap()).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
     });
     let n = |c: &mut Client, sql: &str| c.rows(sql).unwrap()[0][0].clone();
-    assert!(did > 50, "{did}");
+    assert!(did > 50 && alone > 50, "{did} {alone}");
+    assert_eq!(n(&mut one, "SELECT SUM(n) FROM alone"), alone.to_string());
+    assert_eq!(n(&mut one, "SELECT COUNT(*) FROM alone WHERE z <> 7 OR x0 <> 0 OR x5 <> 5 OR x11 <> 11"), "0");
     assert_eq!(n(&mut one, "SELECT SUM(n) FROM t WHERE id < 5"), did.to_string());
     assert_eq!(n(&mut one, "SELECT COUNT(*) FROM t WHERE id > 5"), did.to_string());
     assert_eq!(n(&mut one, "SELECT COUNT(*) FROM t WHERE z <> 7 OR x0 <> 0 OR x5 <> 5 OR x11 <> 11"), "0");

@@ -290,6 +290,21 @@ fn what_the_loop_alone_can_say_is_left_to_it() {
     assert!(w.tried("INSERT INTO t VALUES (1, 7, 7, 1)", &none).is_none());
 }
 
+/// A long one is carried out ahead, and only its entry is left to the loop.
+#[test]
+fn a_long_write_is_not_held_twice() {
+    let mut w = World::new("long");
+    w.write("CREATE TABLE l (id INT PRIMARY KEY, s LONGTEXT)").unwrap();
+    w.write("INSERT INTO l VALUES (1, '')").unwrap();
+    w.apply();
+    let none = Arc::new(Batch::default());
+    for (n, entry) in [(ENTRY / 2, true), (ENTRY, false)] {
+        let sql = format!("UPDATE l SET s = '{}' WHERE id = 1", "x".repeat(n));
+        let (done, _, _, encoded, _) = w.stands(w.carried(&sql, &none, true).unwrap(), &none).unwrap();
+        assert!(done.unwrap().0.encoded_len() > n && encoded.is_some() == entry, "{n}");
+    }
+}
+
 /// The writes of a transaction lie on the desk once, for that one only.
 #[test]
 fn the_desk_gives_the_writes_once() {

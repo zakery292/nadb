@@ -150,6 +150,10 @@ pub(crate) enum Ahead {
 /// An INSERT of more rows is not for a short turn.
 const ROWS: usize = 16;
 
+/// A longer entry is made on the loop: until its turn comes, a write would be
+/// held twice.
+const ENTRY: usize = 64 << 10;
+
 /// The connection's side.
 #[derive(Default)]
 pub(super) struct Trying {
@@ -248,7 +252,7 @@ fn carry(stmt: &Stmt, text: &str, r: &crate::own::Ready, (own, single): (Arc<Bat
     // (Ids are given out on the loop, and the catalog is its own.)
     let shared = done.0.changes.first_key_value().is_some_and(|(k, _)| k.starts_with(&[0; 4]));
     (!shared && !log.counters && !log.long()).then(|| {
-        let encoded = (single && !done.0.is_empty()).then(|| done.0.encode());
+        let encoded = (single && !done.0.is_empty() && done.0.encoded_len() <= ENTRY).then(|| done.0.encode());
         Made { term: r.term, gen: r.gen, session, own, done, encoded, log, wants }
     })
 }

@@ -1,8 +1,10 @@
-// node scripts/hand-over-test.js BIN [PORT] [check|command|command-all|command-busy|stop|plain|mixed|mixed-data|three] [ROUNDS|OLD_BIN]
+// node scripts/hand-over-test.js BIN [PORT] [check|command|command-all|command-busy|command-write|stop|plain|mixed|mixed-data|three] [ROUNDS|OLD_BIN]
 // Two data nodes and a witness. 50 MySQL connections stay on the witness,
 // which forwards them. Each does one insert and one read every 125 ms.
 // With 'command-all' they are on all three nodes. With 'command-busy' 15 more
 // connections, 5 on each node, read one row after the other without a pause.
+// With 'command-write' those 15 raise counters by key, each in 100 rows of its own
+// (NADB_AHEAD=check: each is worked out by its connection first).
 // 'plain' measures SIGTERM on a binary from before hand-over.
 const { spawn, execFile } = require('child_process');
 const assert = require('node:assert/strict');
@@ -157,7 +159,7 @@ async function check(head) {
 }
 
 async function measure() {
-  const users = await Promise.all(Array.from({length: 50}, (_, k) => connect(mode === 'command-all' || mode === 'command-busy' ? k % 3 : 2)));
+  const users = await Promise.all(Array.from({length: 50}, (_, k) => connect(['command-all', 'command-busy', 'command-write'].includes(mode) ? k % 3 : 2)));
   const written = new Set(), errors = new Map();
   let end = false, reads = 0, id = 0, changes = 0;
   const t = now();
@@ -187,7 +189,7 @@ async function measure() {
       }
     }
   }
-  const busy = mode === 'command-busy' ? await Promise.all(Array.from({length: 15}, (_, k) => connect(k % 3))) : [];
+  const busy = mode === 'command-busy' || mode === 'command-write' ? await Promise.all(Array.from({length: 15}, (_, k) => connect(k % 3))) : [];
   async function readOn(c) {
     while (!end) {
       try {
@@ -200,7 +202,24 @@ async function measure() {
       }
     }
   }
-  const load = Promise.all([...users.map(work), ...busy.map(readOn)]);
+  const raised = Array(busy.length * 100).fill(0);
+  async function writeOn(c, k) {
+    for (let n = 0; !end; n++) {
+      const row = k * 100 + n % 100;
+      try {
+        const [r] = await c.query('UPDATE f.t SET v=v+1 WHERE id=?', [-1 - row]);
+        assert.equal(r.affectedRows, 1);
+        raised[row]++;
+      } catch (e) {
+        if (e.code === 'ERR_ASSERTION') throw e;
+        const reason = 'busy write ' + (e.errno || e.code || e.message);
+        if (!errors.has(reason)) console.log('first error', reason, e.message);
+        errors.set(reason, (errors.get(reason) || 0) + 1);
+      }
+    }
+  }
+  if (mode === 'command-write') await users[0].query('INSERT INTO f.t VALUES ' + raised.map((_, k) => `(${-1 - k},0)`).join());
+  const load = Promise.all([...users.map(work), ...busy.map(mode === 'command-write' ? writeOn : readOn)]);
   try {
     for (let j = 0; j < rounds; j++) {
       await wait(1000);
@@ -232,6 +251,10 @@ async function measure() {
   console.log(JSON.stringify({ mode, changes, transfers, seconds, attempted: id, writes: written.size,
     reads, writeGap, readGap, errors: Object.fromEntries(errors), rows: data.length }));
   for (const key of written) assert.equal(seen.get(key), key, 'missing confirmed row ' + key);
+  if (mode === 'command-write') {
+    console.log('raised', raised.reduce((a, b) => a + b));
+    raised.forEach((n, k) => assert.equal(seen.get(-1 - k), n, 'counter ' + k));
+  }
   assert.equal(changes, rounds);
   if (mode !== 'plain') {
     assert.equal(transfers, rounds);
@@ -241,7 +264,7 @@ async function measure() {
 
 (async () => {
   try {
-    assert(['check', 'mixed', 'mixed-data', 'three', 'command', 'command-all', 'command-busy', 'plain', 'stop'].includes(mode));
+    assert(['check', 'mixed', 'mixed-data', 'three', 'command', 'command-all', 'command-busy', 'command-write', 'plain', 'stop'].includes(mode));
     if (mode.startsWith('mixed')) assert(old, 'supply an older binary');
     ids.forEach(start);
     let head = await settled();
