@@ -39,6 +39,11 @@ pub trait Watch: Send + Sync {
     fn takes(&self, n: usize) -> usize {
         n
     }
+    /// How many of `n` blocks `write_through` writes before the file system
+    /// says that it cannot; all of them: it can.
+    fn through(&self, n: usize) -> usize {
+        n
+    }
 }
 
 static WATCHED: AtomicBool = AtomicBool::new(false);
@@ -164,11 +169,19 @@ impl File {
     /// `path` is this file's. False: not possible here, and nothing is
     /// certain; write and sync it.
     pub fn write_through(&mut self, path: &Path, data: &[u8], at: u64) -> io::Result<bool> {
-        assert!(at % BLOCK as u64 == 0 && data.len() % BLOCK == 0 && data.as_ptr() as usize % BLOCK == 0);
-        if self.watch.is_some() {
-            self.write_all_at(data, at)?;
-            self.change(Change::SyncPart { file: self.id, at, len: data.len() as u64 }, || self.f.sync_data())?;
-            return Ok(true);
+        let len = data.len();
+        assert!(at % BLOCK as u64 == 0 && len % BLOCK == 0 && data.as_ptr() as usize % BLOCK == 0);
+        if let Some(w) = &self.watch {
+            let data = &data[..w.through(data.len() / BLOCK) * BLOCK];
+            let all = data.len() == len;
+            if !data.is_empty() {
+                self.write_all_at(data, at)?;
+                self.change(Change::SyncPart { file: self.id, at, len: data.len() as u64 }, || self.f.sync_data())?;
+            }
+            if !all {
+                self.direct = Some(None);
+            }
+            return Ok(all);
         }
         let open = || fs::OpenOptions::new().write(true).custom_flags(THROUGH?).open(path).ok();
         let Some(f) = self.direct.get_or_insert_with(open) else { return Ok(false) };

@@ -480,6 +480,7 @@ struct Seen {
     fault: Option<Fault>,
     failed: Option<Op>,
     short: Option<SmallRng>,
+    refuse: Option<SmallRng>,
 }
 
 /// Watches a directory and keeps every change.
@@ -510,6 +511,12 @@ impl Recorder {
     pub fn inject(&self, fault: Option<Fault>, short: Option<u64>) {
         let mut s = self.seen();
         (s.fault, s.short) = (fault, short.map(SmallRng::new));
+    }
+
+    /// Be a file system that now and then finds out late that it has no
+    /// `write_through`.
+    pub fn refuse(&self, seed: u64) {
+        self.seen().refuse = Some(SmallRng::new(seed));
     }
 
     /// What the planned error was given to.
@@ -560,6 +567,12 @@ impl Watch for Recorder {
         }
         s.ops.push(op);
         Ok(())
+    }
+
+    fn through(&self, n: usize) -> usize {
+        let mut s = self.seen();
+        let Some(r) = &mut s.refuse else { return n };
+        if r.below(4) == 0 { r.below(n as u64) as usize } else { n }
     }
 
     fn takes(&self, n: usize) -> usize {
