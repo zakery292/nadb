@@ -1,6 +1,6 @@
 # 13. Setup: from the download to a cluster
 
-This page describes 0.1.7. New in 0.1.6: `nadb hand-over`, `nadb login`, the setting `local-infile` and
+This page describes 0.1.8. New in 0.1.6: `nadb hand-over`, `nadb login`, the setting `local-infile` and
 *Check for updates* in the console.
 
 Status: built: `nadb try`, `nadb setup` in the terminal and in a browser, the settings file,

@@ -9,6 +9,7 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
+- [Fixed in 0.1.8](#fixed-in-018)
 - [Fixed in 0.1.7](#fixed-in-017)
 - [Fixed in 0.1.6](#fixed-in-016)
 - [Fixed in 0.1.5](#fixed-in-015)
@@ -372,6 +373,17 @@ know of no program that sends one, other databases differ more, and to match MyS
   defaults, generated columns, CHECKs and keys. A node that cannot read such a definition ends as soon as it should lead.
 - **Drop all triggers before you put a node back from 0.1.6 to an older version.** Those cannot run them, so with a trigger in the database such a
   node ends as soon as it should lead, and writes stop until a node of 0.1.6 leads. Nothing is written without its trigger ([docs/14](14-triggers.md), section 5).
+
+## Fixed in 0.1.8
+
+- **A write through a view could use columns that the view does not show.** An account with UPDATE or DELETE on a view
+  alone could copy such a column into one it sees, ask for it in WHERE, and overwrite it. With SELECT on the view and a table
+  of its own that is called as the one under the view, it could overwrite it too. Found in 0.1.7; older versions with views were not tried.
+  Now refused, mostly with MySQL's 1054. Some writes that MySQL runs are refused as well (1235), if the hidden column has the name
+  of one they use: a NATURAL JOIN, a name without its table in a subquery, and `b.c` where the view goes by `b` as well as another table. Until you upgrade: do not rely on a view to keep columns from an account.
+- **The block cache held less than half of what fits into its room.** All blocks were kept unpacked. Most are kept packed now ([doc 07](07-storage-engine.md)).
+  A statement that finds a packed block unpacks it, which takes more CPU time than before and far less than a read from a disk that seeks.
+- **A node with hundreds of table files could take many seconds to start on a disk that seeks.** It opened them one after the other. Now eight at a time.
 
 ## Fixed in 0.1.7
 

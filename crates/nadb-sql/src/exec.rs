@@ -3788,6 +3788,144 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(needs, ["app.w2 app.w1 UPDATE", "app.w1 app.b UPDATE"]);
     }
 
+    /// A write through a view reads, asks for and writes only what the view
+    /// shows, as MySQL: with rights on the view alone, `SET shown = hidden`
+    /// gave away a column of the table under it.
+    #[test]
+    fn a_write_through_a_view_names_only_what_it_shows() {
+        let db = Mem::default();
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        for sql in [
+            "CREATE TABLE b (id INT PRIMARY KEY, k INT, secret INT, `default` INT)",
+            "INSERT INTO b VALUES (1, 10, 777, 7), (2, 20, 888, 8)",
+            "CREATE TABLE o (id INT PRIMARY KEY, x INT)",
+            "INSERT INTO o VALUES (1, 5), (2, 6)",
+            "CREATE VIEW v AS SELECT id, k AS kk FROM b WHERE secret > 0",
+            "CREATE VIEW vv AS SELECT id, kk AS kkk FROM v",
+            "CREATE VIEW turned AS SELECT id, k AS secret FROM b",
+            "CREATE VIEW j AS SELECT b.id, b.k, o.x FROM b JOIN o ON o.id = b.id",
+        ] {
+            run(&db, sql).unwrap();
+        }
+        let unknown = [
+            ("UPDATE v SET kk = secret", "secret", "field list"),
+            ("UPDATE v SET kk = v.secret", "v.secret", "field list"),
+            ("UPDATE v SET kk = b.secret", "b.secret", "field list"),
+            ("UPDATE v SET kk = app.b.secret", "app.b.secret", "field list"),
+            ("UPDATE v SET kk = k", "k", "field list"),
+            ("UPDATE v SET kk = 1 + IF(secret > 5, 1, 0)", "secret", "field list"),
+            ("UPDATE v SET secret = 1", "secret", "field list"),
+            ("UPDATE v SET b.secret = 1", "b.secret", "field list"),
+            ("UPDATE v SET kk = 5 WHERE secret = 888", "secret", "where clause"),
+            ("UPDATE v SET kk = 5 WHERE `default` = 8", "default", "where clause"),
+            ("UPDATE v SET kk = 5 ORDER BY secret LIMIT 1", "secret", "order clause"),
+            ("UPDATE v SET kk = (SELECT MAX(secret) FROM (SELECT 1 a) d)", "secret", "field list"),
+            ("UPDATE v SET kk = (SELECT secret)", "secret", "field list"),
+            ("UPDATE v SET kk = 5 WHERE EXISTS (SELECT 1 FROM o WHERE o.x = secret)", "secret", "where clause"),
+            ("UPDATE v SET kk = 5 WHERE id IN (SELECT id FROM o WHERE x < (SELECT b.secret))", "b.secret", "where clause"),
+            ("UPDATE v JOIN (SELECT 1 a) d SET kk = secret", "secret", "field list"),
+            ("UPDATE v JOIN (SELECT * FROM o) d ON d.id = v.id SET kk = secret", "secret", "field list"),
+            ("UPDATE v JOIN o ON o.x < secret SET kk = 1", "secret", "on clause"),
+            ("UPDATE o JOIN v ON v.id = o.id SET o.x = secret", "secret", "field list"),
+            ("UPDATE vv SET kkk = secret", "secret", "field list"),
+            ("UPDATE vv SET kkk = kk", "kk", "field list"),
+            ("UPDATE j SET k = secret", "secret", "field list"),
+            ("UPDATE j SET x = 1 WHERE secret = 777", "secret", "where clause"),
+            ("DELETE FROM v WHERE secret = 888", "secret", "where clause"),
+            ("DELETE FROM v ORDER BY secret LIMIT 1", "secret", "order clause"),
+            ("DELETE v FROM v JOIN o ON o.id = v.id WHERE secret = 888", "secret", "where clause"),
+        ];
+        for (sql, n, place) in unknown {
+            assert_eq!(run(&db, sql).err(), Some(format!("Unknown column '{}' in '{}'", n, place)), "{}", sql);
+        }
+        // By the body of a derived table, by what a join compares, and by a
+        // name that another table has as well.
+        run(&db, "CREATE TABLE mine (id INT PRIMARY KEY, secret INT)").unwrap();
+        run(&db, "INSERT INTO mine VALUES (1, 1), (2, 888)").unwrap();
+        for sql in [
+            "UPDATE v JOIN LATERAL (SELECT secret AS a) q SET kk = a",
+            "UPDATE v JOIN LATERAL (SELECT b.secret AS a) q SET kk = a",
+            "UPDATE v JOIN LATERAL (SELECT 1 AS a WHERE secret = 777) q SET kk = a",
+            "UPDATE v JOIN LATERAL (SELECT k AS a) q SET kk = a",
+            "UPDATE v JOIN LATERAL (SELECT * FROM (SELECT 1 x) y JOIN LATERAL (SELECT secret) z) q SET kk = 1",
+            "DELETE v FROM v JOIN LATERAL (SELECT secret AS a) q WHERE a = 777",
+            "UPDATE v LEFT JOIN (SELECT 888 AS secret) d USING (secret) SET secret = v.id + 5",
+            "UPDATE v LEFT JOIN mine USING (secret) SET kk = secret",
+            "UPDATE v JOIN (SELECT 888 AS secret) d USING (secret) SET kk = 1",
+            "DELETE v FROM v JOIN (SELECT 888 AS secret) d USING (secret)",
+            "UPDATE v NATURAL JOIN mine SET secret = 999",
+            "UPDATE v NATURAL JOIN (SELECT 888 AS secret) d SET kk = 1",
+            "DELETE v FROM v NATURAL JOIN (SELECT 888 AS secret) d",
+            "UPDATE v JOIN (SELECT 1 AS secret) d SET kk = (SELECT secret)",
+            "DELETE v FROM v JOIN mine ON mine.id = v.id WHERE (SELECT secret) = 777",
+            "UPDATE v SET kk = (SELECT MAX(x) FROM o GROUP BY secret LIMIT 1)",
+            "UPDATE v SET kk = (SELECT x FROM o ORDER BY secret + x LIMIT 1)",
+            "UPDATE v SET kk = (SELECT 1 AS secret FROM o ORDER BY secret + 1 LIMIT 1)",
+            "UPDATE v SET kk = (SELECT MAX(x) AS secret FROM o HAVING MAX(secret) > 5)",
+            "UPDATE v SET kk = (SELECT COUNT(*) FROM o JOIN o o2 ON secret = 777 JOIN (SELECT 1 AS secret) z)",
+            "UPDATE v SET kk = (SELECT COUNT(*) FROM o JOIN LATERAL (SELECT secret AS a) y JOIN (SELECT 1 AS secret) z)",
+            "UPDATE v SET kk = (SELECT 1 UNION SELECT secret LIMIT 1)",
+            "UPDATE v SET kk = (WITH c AS (SELECT secret) SELECT * FROM c)",
+            "UPDATE v SET kk = (SELECT secret FROM information_schema.schemata LIMIT 1)",
+            "INSERT INTO v (id, kk) VALUES (9, secret)",
+            "INSERT INTO v (id, kk) VALUES (9, DEFAULT(secret))",
+            "INSERT INTO v (id, kk) VALUES (9, (SELECT secret))",
+            "UPDATE turned SET secret = (SELECT secret)",
+            // (Two others of the name of the view's table.)
+            "UPDATE v AS b JOIN two.b SET b.secret = 5",
+            "UPDATE v AS b SET kk = b.secret",
+        ] {
+            let e = run(&db, sql).err().unwrap_or_else(|| panic!("{} was done", sql));
+            assert!(e.starts_with("Unknown column '") || e.ends_with("is not supported yet") || e.contains("is not supported yet: the view's table has another one"), "{}: {}", sql, e);
+        }
+        assert_eq!(r("SELECT * FROM b"), ["1,10,777,7", "2,20,888,8"]);
+        assert_eq!(r("SELECT * FROM o"), ["1,5", "2,6"]);
+        // Two other tables of the name of the view's table: b.secret is
+        // two.b's, and was written in the one under the view.
+        for sql in ["CREATE TABLE two.b (secret INT)", "INSERT INTO two.b VALUES (3)", "CREATE TABLE three.b (z INT)", "INSERT INTO three.b VALUES (1)"] {
+            run(&db, sql).unwrap();
+        }
+        for sql in [
+            "UPDATE v JOIN two.b JOIN (SELECT 4 AS z) b SET b.secret = v.id + 5",
+            "UPDATE v JOIN two.b JOIN (SELECT 4 AS z) b SET v.kk = b.secret",
+            "UPDATE v JOIN two.b JOIN (SELECT 4 AS z) b SET v.kk = (SELECT b.secret)",
+            "UPDATE v JOIN two.b JOIN three.b ON b.secret = 777 SET v.kk = 1",
+            "UPDATE vv JOIN two.b JOIN three.b SET vv.kkk = b.secret",
+            "DELETE v FROM v JOIN two.b JOIN three.b WHERE b.secret = 777",
+            "UPDATE v AS b JOIN two.b SET b.kk = two.b.secret",
+        ] {
+            let _ = run(&db, sql);
+            assert_eq!(r("SELECT id, secret FROM b"), ["1,777", "2,888"], "{}", sql);
+            assert!(r("SELECT k FROM b").iter().all(|k| !["777", "888", "1"].contains(&k.as_str())), "{}", sql);
+        }
+        run(&db, "UPDATE b SET k = id * 10").unwrap();
+        // What the view shows works as before.
+        for sql in [
+            "UPDATE v SET kk = kk + id WHERE v.id = 1 ORDER BY kk LIMIT 1",
+            "UPDATE turned SET secret = secret + 1 WHERE secret = 20",
+            "UPDATE v JOIN (SELECT * FROM o) d ON d.id = v.id SET kk = kk + d.x WHERE x = 5",
+            "UPDATE v SET kk = kk + (SELECT SUM(x) FROM o WHERE o.id = v2.id) WHERE id = 9".replace("v2.id", "1").as_str(),
+            "UPDATE v SET kk = kk + 1 WHERE EXISTS (SELECT x AS secret FROM o WHERE o.id = 2 HAVING secret = 6) AND id = 2",
+            "UPDATE o JOIN v ON v.id = o.id SET x = kk WHERE v.id = 2",
+            "UPDATE j SET x = x + k WHERE id = 1",
+            "UPDATE vv SET kkk = DEFAULT WHERE id = 2",
+            // (Names that are another table's, also if the view's has one.)
+            "UPDATE v JOIN mine ON mine.id = v.id SET kk = kk + secret, mine.secret = 3 WHERE v.id = 1",
+            "UPDATE v JOIN mine ON mine.id = v.id SET secret = secret + 1 WHERE v.id = 1",
+            "UPDATE v SET kk = kk + (SELECT COUNT(secret) FROM mine WHERE secret < 5) WHERE id = 1",
+            "UPDATE v JOIN o USING (id) SET kk = kk + 1 WHERE id = 1",
+            "UPDATE v SET kk = kk - 1 WHERE id IN (WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 1) SELECT n FROM c)",
+            "UPDATE v SET kk = kk + (SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = 'nosuch') WHERE id = 1",
+            "INSERT INTO v (id, kk) VALUES (7, id)",
+            "DELETE FROM b WHERE id = 7", // (The view does not show it.)
+        ] {
+            run(&db, sql).unwrap_or_else(|e| panic!("{}: {}", sql, e));
+        }
+        assert_eq!(r("SELECT id, k, secret FROM b"), ["1,18,777", "2,NULL,888"]);
+        assert_eq!(r("SELECT * FROM mine"), ["1,4", "2,888"]);
+        assert_eq!(r("SELECT * FROM o"), ["1,21", "2,22"]);
+    }
+
     /// P244: CONVERT TO binary writes a utf16 / ucs2 / utf32 text in its own
     /// bytes, as MySQL (é: 00E9, 000000E9), not UTF-8's.
     #[test]

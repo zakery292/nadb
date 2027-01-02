@@ -67,9 +67,10 @@ if fails: sys.exit(1)
 time.sleep(1)
 ok("it is read before the damage", sql(at, "SELECT LENGTH(v) FROM t.big")[1] == "9437184")
 
+# (In the middle, where the large row is: the first block has other rows, which this query does not read.)
 for f in large(at):
     with open(f, "r+b") as h:
-        h.seek(20); b = h.read(1); h.seek(20); h.write(bytes([b[0] ^ 0x40]))
+        m = os.path.getsize(f) // 2; h.seek(m); b = h.read(1); h.seek(m); h.write(bytes([b[0] ^ 0x40]))
 good, said = sql(at, "SELECT LENGTH(v) FROM t.big")
 ok("the damaged row is not answered", not good, said[:90])
 t = time.time()

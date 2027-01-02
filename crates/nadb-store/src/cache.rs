@@ -3,10 +3,13 @@
 //!
 //! - Blocks are immutable (table files never change), so entries never go
 //!   stale; a deleted table's blocks just stop being used and age out.
-//! - Every block begins in a small part, a tenth of the room, and goes from
-//!   there to the main part only if it was used again, so what is read once
-//!   passes by what is used often (S3-FIFO). One that went from the small
-//!   part and is soon read again begins in the main part.
+//! - There are two parts: blocks as they are in the file, which take about half
+//!   the room, and unpacked ones. When room is needed unpacked ones go first,
+//!   down to a fifth of it: to unpack a block costs far less than to read it.
+//! - In each part (S3-FIFO) a block begins in a small one, a tenth, and goes
+//!   on to the main one only if it was used again, so what is read once
+//!   passes by what is used often. One that went from the small one and is
+//!   soon read again begins in the main one.
 //! - Of a long range only the first blocks stay (`keeps`).
 //! - A compaction only looks in it, and that is not counted and is no use.
 
@@ -20,8 +23,26 @@ pub type Block = Arc<Page>;
 
 const SHARDS: usize = 16;
 
-struct Entry {
-    block: Block,
+/// A block as it is kept in the large part.
+#[derive(Clone)]
+pub(crate) enum Kept {
+    /// As in the file, without its checksum (that was looked at).
+    Packed(Arc<[u8]>),
+    /// Packing it saves little: it is kept ready.
+    Open(Block),
+}
+
+impl Kept {
+    fn bytes(&self) -> u64 {
+        match self {
+            Kept::Packed(b) => b.len() as u64 + OVERHEAD,
+            Kept::Open(b) => block_bytes(b),
+        }
+    }
+}
+
+struct Entry<T> {
+    what: T,
     bytes: u64,
     /// How often it was used since it was last looked at, at most `OFTEN`.
     used: u8,
@@ -34,12 +55,17 @@ const SMALL: u64 = 10;
 /// So many blocks are let stay for one that goes; then one goes that was
 /// used too, and nobody waits long for the lock.
 const LOOKS: usize = 1000;
+/// Unpacked blocks keep one of so many parts of the room, whatever else
+/// wants it. While there is room for both they have all they want.
+const OPEN: u64 = 5;
+/// What an entry takes beside the block.
+const OVERHEAD: u64 = 256;
 
 type Key = (u64, u32);
 
-#[derive(Default)]
-struct Shard {
-    map: HashMap<Key, Entry>,
+/// S3-FIFO.
+struct Part<T> {
+    map: HashMap<Key, Entry<T>>,
     /// Both in the order they came; the next to be looked at is in front.
     small: VecDeque<Key>,
     main: VecDeque<Key>,
@@ -51,13 +77,19 @@ struct Shard {
     went_order: VecDeque<Key>,
 }
 
-impl Shard {
-    /// Take blocks out until no more than `most` bytes are left; gives how many.
-    fn make_room(&mut self, most: u64, cap: u64) -> u64 {
-        let (mut out, mut looks) = (0, 0);
-        while self.bytes > most {
-            let small = self.in_small > cap / SMALL || self.main.is_empty();
-            let Some(k) = (if small { self.small.pop_front() } else { self.main.pop_front() }) else { break };
+impl<T> Default for Part<T> {
+    fn default() -> Self {
+        Part { map: HashMap::new(), small: VecDeque::new(), main: VecDeque::new(), bytes: 0, in_small: 0, went: HashSet::new(), went_order: VecDeque::new() }
+    }
+}
+
+impl<T: Clone> Part<T> {
+    /// Take one block out, if there is any.
+    fn one_goes(&mut self) -> bool {
+        let mut looks = 0;
+        loop {
+            let small = self.in_small > self.bytes / SMALL || self.main.is_empty();
+            let Some(k) = (if small { self.small.pop_front() } else { self.main.pop_front() }) else { return false };
             // (None: its table is gone.)
             let Some(e) = self.map.get_mut(&k) else { continue };
             looks += 1;
@@ -72,15 +104,14 @@ impl Shard {
                 continue;
             }
             self.remove(&k);
-            (out, looks) = (out + 1, 0);
             if small && self.went.insert(k) {
                 self.went_order.push_back(k);
             }
+            while self.went_order.len() > self.map.len() {
+                self.went_order.pop_front().map(|k| self.went.remove(&k));
+            }
+            return true;
         }
-        while self.went_order.len() > self.map.len() {
-            self.went_order.pop_front().map(|k| self.went.remove(&k));
-        }
-        out
     }
 
     fn remove(&mut self, k: &Key) -> bool {
@@ -91,6 +122,68 @@ impl Shard {
         }
         true
     }
+
+    /// `of_use`: and that is a use of it.
+    fn find(&mut self, k: &Key, of_use: bool) -> Option<T> {
+        let e = self.map.get_mut(k)?;
+        e.used = (e.used + of_use as u8).min(OFTEN);
+        Some(e.what.clone())
+    }
+
+    fn put(&mut self, k: Key, what: T, bytes: u64, often: bool) {
+        let main = often || self.went.contains(&k);
+        self.bytes += bytes;
+        if main {
+            self.main.push_back(k);
+        } else {
+            self.in_small += bytes;
+            self.small.push_back(k);
+        }
+        self.map.insert(k, Entry { what, bytes, used: 0, main });
+    }
+
+    /// Its table is gone.
+    fn forget(&mut self, k: &Key) {
+        // (Their places in the order go when half of it is such places.)
+        if self.remove(k) && self.small.len() + self.main.len() > 2 * self.map.len() + 16 {
+            let Part { map, small, main, .. } = self;
+            for order in [small, main] {
+                order.retain(|k| map.contains_key(k));
+                order.shrink_to(2 * map.len() + 16);
+            }
+        }
+    }
+
+    /// Is it there, and was it used since it came?
+    fn warmth(&self, k: &Key) -> Option<bool> {
+        self.map.get(k).map(|e| e.main || e.used > 0)
+    }
+}
+
+#[derive(Default)]
+struct Shard {
+    open: Part<Block>,
+    large: Part<Kept>,
+}
+
+impl Shard {
+    fn bytes(&self) -> u64 {
+        self.open.bytes + self.large.bytes
+    }
+
+    /// Take blocks out until no more than `most` bytes are left; gives how
+    /// many.
+    fn make_room(&mut self, most: u64, cap: u64) -> u64 {
+        let mut out = 0;
+        while self.bytes() > most {
+            let open = self.open.bytes > cap / OPEN || self.large.map.is_empty();
+            if !(open && self.open.one_goes() || self.large.one_goes()) {
+                break;
+            }
+            out += 1;
+        }
+        out
+    }
 }
 
 pub struct Cache {
@@ -100,6 +193,8 @@ pub struct Cache {
     pub misses: AtomicU64,
     pub inserts: AtomicU64,
     pub evictions: AtomicU64,
+    /// Of the hits, those that had to be unpacked.
+    pub unpacked: AtomicU64,
 }
 
 /// Default size: a quarter of the machine's memory, at most 4 GiB (64 MiB
@@ -149,13 +244,14 @@ pub fn global() -> &'static Cache {
         misses: AtomicU64::new(0),
         inserts: AtomicU64::new(0),
         evictions: AtomicU64::new(0),
+        unpacked: AtomicU64::new(0),
     })
 }
 
 /// Memory a decoded block takes: its records, where they begin, and its
 /// places in the cache.
 pub fn block_bytes(b: &Page) -> u64 {
-    b.bytes() as u64 + 256
+    b.bytes() as u64 + OVERHEAD
 }
 
 impl Cache {
@@ -164,47 +260,49 @@ impl Cache {
         &self.shards[(h >> 32) as usize % SHARDS]
     }
 
+    /// A block that is ready. (None: it may be there packed, see `large`.)
+    #[cfg(test)]
     pub fn get(&self, table: u64, block: u32) -> Option<Block> {
-        let b = self.used(table, block);
-        self.misses.fetch_add(b.is_none() as u64, Ordering::Relaxed);
-        b
+        self.open(table, block, Some(true))
     }
 
-    /// `get`, but a block that is not there is not counted.
-    pub(crate) fn used(&self, table: u64, block: u32) -> Option<Block> {
-        let mut s = self.shard((table, block)).lock().unwrap();
-        let e = s.map.get_mut(&(table, block))?;
-        e.used = (e.used + 1).min(OFTEN);
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(e.block.clone())
+    /// A block that is ready. `count`: it is for a statement, and Some(true):
+    /// that is a use of it. (A long range and a compaction only borrow.)
+    pub(crate) fn open(&self, table: u64, block: u32, count: Option<bool>) -> Option<Block> {
+        let k = (table, block);
+        let b = self.shard(k).lock().unwrap().open.find(&k, count == Some(true))?;
+        self.hits.fetch_add(count.is_some() as u64, Ordering::Relaxed);
+        Some(b)
     }
 
-    /// A long range may borrow a block, but that is no use of it (`keeps`).
-    pub(crate) fn for_scan(&self, table: u64, block: u32) -> Option<Block> {
-        let key = (table, block);
-        let s = self.shard(key).lock().unwrap();
-        let page = s.map.get(&key)?.block.clone();
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(page)
+    /// The same of the large part. A statement that does not find it there is
+    /// told of by `missed`.
+    pub(crate) fn large(&self, table: u64, block: u32, count: Option<bool>) -> Option<Kept> {
+        let k = (table, block);
+        let b = self.shard(k).lock().unwrap().large.find(&k, count == Some(true))?;
+        if count.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            self.unpacked.fetch_add(matches!(b, Kept::Packed(_)) as u64, Ordering::Relaxed);
+        }
+        Some(b)
+    }
+
+    /// As if there had been no room for it unpacked.
+    #[cfg(test)]
+    pub(crate) fn close(&self, table: u64, block: u32) {
+        self.shard((table, block)).lock().unwrap().open.forget(&(table, block));
+    }
+
+    pub(crate) fn missed(&self, blocks: usize) {
+        self.misses.fetch_add(blocks as u64, Ordering::Relaxed);
     }
 
     /// A hint for where to stop reading ahead. Do not hold the page or
     /// count a hit until the scan actually reaches it.
     pub(crate) fn contains(&self, table: u64, block: u32) -> bool {
-        let key = (table, block);
-        self.shard(key).lock().unwrap().map.contains_key(&key)
-    }
-
-    /// Is it there, and was it used since it came? Not counted, and no use of it.
-    fn warmth(&self, table: u64, block: u32) -> (u32, u32) {
-        let key = (table, block);
-        self.shard(key).lock().unwrap().map.get(&key).map_or((0, 0), |e| (1, (e.main || e.used > 0) as u32))
-    }
-
-    /// Is it there? Not counted, and no use of it.
-    pub(crate) fn peek(&self, table: u64, block: u32) -> Option<Block> {
-        let key = (table, block);
-        self.shard(key).lock().unwrap().map.get(&key).map(|e| e.block.clone())
+        let k = (table, block);
+        let s = self.shard(k).lock().unwrap();
+        s.open.map.contains_key(&k) || s.large.map.contains_key(&k)
     }
 
     /// Does a range use the cache as a read by key does, when its statement
@@ -215,35 +313,49 @@ impl Cache {
         looked.is_some_and(|n| n.saturating_mul(16 << 10) <= self.capacity.load(Ordering::Relaxed) / SMALL / 2)
     }
 
-    pub fn insert(&self, table: u64, block: u32, b: Block) {
-        self.put(table, block, b, false)
+    /// Keep a block read from a file: ready for use, and as it is there.
+    pub(crate) fn keep(&self, table: u64, block: u32, b: &Block, packed: &[u8]) {
+        let kept = Self::kept(b, packed);
+        let open = matches!(kept, Kept::Packed(_)).then(|| b.clone());
+        self.put((table, block), open.map(|b| (b, false)), Some((kept, false)));
     }
 
-    /// `often`: it begins in the main part.
-    fn put(&self, table: u64, block: u32, b: Block, often: bool) {
-        let bytes = block_bytes(&b);
-        let mut s = self.shard((table, block)).lock().unwrap();
+    fn kept(b: &Block, packed: &[u8]) -> Kept {
+        if packed.len() * 4 > b.bytes() * 3 { Kept::Open(b.clone()) } else { Kept::Packed(packed.into()) }
+    }
+
+    /// Keep a block that was in the large part ready for use.
+    pub(crate) fn insert(&self, table: u64, block: u32, b: Block) {
+        self.put((table, block), Some((b, false)), None);
+    }
+
+    /// With each: does it begin in the main part?
+    fn put(&self, k: Key, open: Option<(Block, bool)>, large: Option<(Kept, bool)>) {
+        let mut s = self.shard(k).lock().unwrap();
         // Read the size under the shard lock: a concurrent shrink takes every
         // shard lock after storing the new size, so it cannot be missed here.
         let cap = self.capacity.load(Ordering::SeqCst) / SHARDS as u64;
-        if bytes > cap {
-            return;
+        let fits = |bytes: u64, s: &mut Shard| {
+            let fits = bytes <= cap;
+            if fits {
+                let out = s.make_room(cap - bytes, cap);
+                self.evictions.fetch_add(out, Ordering::Relaxed);
+                self.inserts.fetch_add(1, Ordering::Relaxed);
+            }
+            fits
+        };
+        if let Some((b, often)) = large {
+            let bytes = b.bytes();
+            if !s.large.map.contains_key(&k) && fits(bytes, &mut s) {
+                s.large.put(k, b, bytes, often);
+            }
         }
-        if s.map.contains_key(&(table, block)) {
-            return;
+        if let Some((b, often)) = open {
+            let bytes = block_bytes(&b);
+            if !s.open.map.contains_key(&k) && fits(bytes, &mut s) {
+                s.open.put(k, b, bytes, often);
+            }
         }
-        let out = s.make_room(cap - bytes, cap);
-        self.evictions.fetch_add(out, Ordering::Relaxed);
-        let main = often || s.went.contains(&(table, block));
-        s.bytes += bytes;
-        if main {
-            s.main.push_back((table, block));
-        } else {
-            s.in_small += bytes;
-            s.small.push_back((table, block));
-        }
-        s.map.insert((table, block), Entry { block: b, bytes, used: 0, main });
-        self.inserts.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The blocks `0..blocks` of a table that is gone: nobody asks for them
@@ -252,17 +364,8 @@ impl Cache {
     pub fn forget(&self, table: u64, blocks: u32) {
         for b in 0..blocks {
             let mut s = self.shard((table, b)).lock().unwrap();
-            if !s.remove(&(table, b)) {
-                continue;
-            }
-            // (Their places in the order go when half of it is such places.)
-            if s.small.len() + s.main.len() > 2 * s.map.len() + 16 {
-                let Shard { map, small, main, .. } = &mut *s;
-                for order in [small, main] {
-                    order.retain(|k| map.contains_key(k));
-                    order.shrink_to(2 * map.len() + 16);
-                }
-            }
+            s.open.forget(&(table, b));
+            s.large.forget(&(table, b));
         }
     }
 
@@ -282,29 +385,35 @@ impl Cache {
     }
 
     pub fn bytes(&self) -> u64 {
-        self.shards.iter().map(|s| s.lock().unwrap().bytes).sum()
+        self.shards.iter().map(|s| s.lock().unwrap().bytes()).sum()
     }
 }
 
 thread_local! {
     /// Records a compaction on this thread has read since it wrote its last
-    /// block: all, those from blocks in the cache, those from used ones.
-    static MERGED: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+    /// block: all, and of what blocks in the cache they were (`Warmth`).
+    static MERGED: std::cell::Cell<[u32; 5]> = const { std::cell::Cell::new([0; 5]) };
 }
 
-/// Where a compaction reads now.
+/// The block a compaction reads now: is it in the cache, and was it used
+/// there; is it ready for use, and was it used so.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Warmth(u32, u32);
+pub(crate) struct Warmth([u32; 4]);
 
 impl Warmth {
     pub fn of(table: u64, block: u32) -> Warmth {
-        let (there, used) = global().warmth(table, block);
-        Warmth(there, used)
+        let k = (table, block);
+        let s = global().shard(k).lock().unwrap();
+        let (open, large) = (s.open.warmth(&k), s.large.warmth(&k));
+        let used = |w: Option<bool>| (w == Some(true)) as u32;
+        Warmth([open.or(large).is_some() as u32, used(open) | used(large), open.is_some() as u32, used(open)])
     }
     /// It has read a record.
     pub fn record(self) {
-        let [all, there, used] = MERGED.get();
-        MERGED.set([all + 1, there + self.0, used + self.1]);
+        let mut m = MERGED.get();
+        m[0] += 1;
+        m[1..].iter_mut().zip(self.0).for_each(|(m, w)| *m += w);
+        MERGED.set(m);
     }
 }
 
@@ -319,20 +428,23 @@ pub(crate) struct Early {
 
 impl Early {
     pub fn new() -> Early {
-        MERGED.set([0; 3]);
+        MERGED.set([0; 5]);
         Early { table: next_table_uid(), blocks: 0 }
     }
-    /// Block `i` is made of what was merged since the last one.
-    pub fn block(&mut self, i: usize, data: &[u8]) {
-        let [all, there, used] = MERGED.replace([0; 3]);
+    /// Block `i` is made of what was merged since the last one; `packed`: as
+    /// it goes to the file, without the checksum.
+    pub fn block(&mut self, i: usize, data: &[u8], packed: &[u8]) {
+        let [all, there, used, open, open_used] = MERGED.replace([0; 5]);
+        let most = |n: u32| n * 2 >= all;
         // (All 0: a flush.)
-        if there == 0 || there * 2 < all {
+        if there == 0 || !most(there) {
             return;
         }
-        if let Some(b) = Page::copied(data) {
-            global().put(self.table, i as u32, Arc::new(b), used * 2 >= all);
-            self.blocks = i as u32 + 1;
-        }
+        let Some(b) = Page::copied(data).map(Arc::new) else { return };
+        let kept = Cache::kept(&b, packed);
+        let open = (most(open) && matches!(kept, Kept::Packed(_))).then(|| (b, most(open_used)));
+        global().put((self.table, i as u32), open, Some((kept, most(used))));
+        self.blocks = i as u32 + 1;
     }
     /// The table is there, and forgets them itself when it goes.
     pub fn keep(mut self) -> u64 {
@@ -372,13 +484,14 @@ mod tests {
             misses: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+        unpacked: AtomicU64::new(0),
         };
         let mut same = (1..).filter(|i| std::ptr::eq(c.shard((1, *i)), c.shard((1, 0))));
         let (cold, next) = (same.next().unwrap(), same.next().unwrap());
         c.insert(1, 0, b.clone());
         c.insert(1, cold, b.clone());
         assert!(c.get(1, 0).is_some());
-        assert!(c.for_scan(1, cold).is_some());
+        assert!(c.open(1, cold, Some(false)).is_some());
         c.insert(1, next, b);
         assert!(c.contains(1, 0));
         assert!(!c.contains(1, cold));
@@ -394,6 +507,7 @@ mod tests {
             misses: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+        unpacked: AtomicU64::new(0),
         };
         // ~1 KB per block: about 19 fit per shard.
         for b in 0..4u32 {
@@ -422,21 +536,26 @@ mod tests {
             misses: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+        unpacked: AtomicU64::new(0),
         }
     }
 
     fn held(c: &Cache, table: u64, blocks: u32) -> usize {
-        (0..blocks).filter(|b| c.peek(table, *b).is_some()).count()
+        (0..blocks).filter(|b| c.open(table, *b, None).is_some()).count()
     }
 
     /// What is counted is what is there.
     fn adds_up(c: &Cache) {
+        fn part<T: Clone>(p: &Part<T>) {
+            let sum = |small: bool| p.map.values().filter(|e| !e.main || !small).map(|e| e.bytes).sum::<u64>();
+            assert_eq!((sum(false), sum(true)), (p.bytes, p.in_small));
+            assert!(p.went.len() <= p.went_order.len());
+            assert!(p.map.keys().all(|k| p.small.contains(k) != p.main.contains(k)));
+        }
         for s in &c.shards {
             let s = s.lock().unwrap();
-            let sum = |small: bool| s.map.values().filter(|e| !e.main || !small).map(|e| e.bytes).sum::<u64>();
-            assert_eq!((sum(false), sum(true)), (s.bytes, s.in_small));
-            assert!(s.went.len() <= s.went_order.len());
-            assert!(s.map.keys().all(|k| s.small.contains(k) != s.main.contains(k)));
+            part(&s.open);
+            part(&s.large);
         }
         assert!(c.bytes() <= c.capacity());
     }
@@ -468,11 +587,11 @@ mod tests {
         let c = of_size(400 * block_bytes(&blk(1)));
         (0..390).for_each(|b| c.insert(1, b, blk(1)));
         (0..100).for_each(|b| c.insert(2, b, blk(1)));
-        let went: Vec<u32> = (0..390).filter(|b| c.peek(1, *b).is_none()).collect();
+        let went: Vec<u32> = (0..390).filter(|b| c.open(1, *b, None).is_none()).collect();
         assert!(went.len() > 50);
         went.iter().for_each(|b| c.insert(1, *b, blk(1)));
         (100..2000).for_each(|b| c.insert(2, b, blk(1)));
-        assert!(went.iter().filter(|b| c.peek(1, **b).is_some()).count() > went.len() * 9 / 10);
+        assert!(went.iter().filter(|b| c.open(1, **b, None).is_some()).count() > went.len() * 9 / 10);
         adds_up(&c);
     }
 
@@ -481,12 +600,42 @@ mod tests {
         let c = of_size(SHARDS as u64 * 3 * block_bytes(&blk(1)));
         let mut same = (1..).filter(|i| std::ptr::eq(c.shard((1, *i)), c.shard((1, 0))));
         c.insert(1, 0, blk(1));
-        assert!(c.peek(1, 0).is_some() && c.peek(2, 1).is_none());
+        assert!(c.open(1, 0, None).is_some() && c.open(2, 1, None).is_none());
         for _ in 0..3 {
             c.insert(1, same.next().unwrap(), blk(1));
         }
-        assert!(c.peek(1, 0).is_none(), "the first to go");
+        assert!(c.open(1, 0, None).is_none(), "the first to go");
         assert_eq!((c.hits.load(Ordering::Relaxed), c.misses.load(Ordering::Relaxed)), (0, 0));
+    }
+
+    /// Half of these pack well.
+    #[test]
+    fn unpacked_blocks_go_first_and_what_packs_badly_is_kept_ready() {
+        let packed = [1u8; 300];
+        let b = blk(8);
+        let c = of_size(SHARDS as u64 * 20 * block_bytes(&b));
+        let n = 20 * SHARDS as u32;
+        (0..n).for_each(|i| c.keep(1, i, &b, if i % 2 == 0 { &packed } else { &[1; 7000] }));
+        adds_up(&c);
+        let large = |t: u64, n: u32| (0..n).filter_map(|i| c.large(t, i, None)).collect::<Vec<_>>();
+        let all = large(1, n);
+        assert!(all.len() as u32 > n * 9 / 10, "{} of {n}", all.len());
+        let open = all.iter().filter(|k| matches!(k, Kept::Open(_))).count();
+        assert!(open > 100 && all.len() - open > 100, "{open} of {}", all.len());
+        // Those are not there twice, and the others take what is left.
+        assert!((0..n).all(|i| i % 2 == 0 || c.open(1, i, None).is_none()));
+        assert!((0..n).any(|i| c.open(1, i, None).is_some()));
+        // Much more than fits: a fifth stays for unpacked ones.
+        (0..40 * n).for_each(|i| c.keep(2, i, &b, &packed));
+        adds_up(&c);
+        for s in &c.shards {
+            let s = s.lock().unwrap();
+            let (least, cap) = (c.capacity() / SHARDS as u64 / OPEN, c.capacity() / SHARDS as u64);
+            assert!(s.open.bytes + 2 * block_bytes(&b) > least && s.open.bytes < least + 2 * block_bytes(&b), "{} of {cap}", s.open.bytes);
+        }
+        c.forget(2, 40 * n);
+        c.forget(1, n);
+        assert_eq!((c.bytes(), large(1, n).len(), large(2, 40 * n).len()), (0, 0, 0));
     }
 
     #[test]
@@ -498,6 +647,7 @@ mod tests {
             misses: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+        unpacked: AtomicU64::new(0),
         };
         for b in 0..50 {
             c.insert(0, b, blk(1));
@@ -512,7 +662,7 @@ mod tests {
         assert_eq!(c.bytes(), stays);
         let places: usize = c.shards.iter().map(|s| {
             let s = s.lock().unwrap();
-            s.small.len() + s.main.len()
+            s.open.small.len() + s.open.main.len()
         }).sum();
         assert!(places <= 2 * 50 + 17 * SHARDS, "{} places for 50 blocks", places);
         assert!((0..50).all(|b| c.get(0, b).is_some()));

@@ -10273,12 +10273,19 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
     ctx.modes = modes_for(&sources);
     let mut conds = Vec::new();
     if let Some(f) = filter {
-        let f = about::answered(&with_session(f, s), &sources, cat, ctx, s)?;
-        check_names(&f, &sources, "where clause")?;
-        let f = valid::condition(f, &sources)?;
-        let f = strict::temporal_texts(moments::condition(&f, &sources, cat, s), &sources, ctx);
-        let filter = typed_for(&f, &sources, true, DateUse::WriteFilter)?;
-        conjuncts(&filter, &mut conds);
+        let full = |ctx: &mut Ctx| -> Result<Expr, String> {
+            let f = about::answered(&with_session(f, s), &sources, cat, ctx, s)?;
+            check_names(&f, &sources, "where clause")?;
+            let f = valid::condition(f, &sources)?;
+            let f = strict::temporal_texts(moments::condition(&f, &sources, cat, s), &sources, ctx);
+            typed_for(&f, &sources, true, DateUse::WriteFilter)
+        };
+        if settled::whole_numbers(f, &sources) {
+            settled::same(f, || full(ctx));
+            conjuncts(f, &mut conds);
+        } else {
+            conjuncts(&full(ctx)?, &mut conds);
+        }
     }
     nullor::heed(&sources, &conds, ctx);
     order_by.iter().try_for_each(|(e, _)| check_names(e, &sources, "order clause"))?;
@@ -10384,8 +10391,18 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     let t = crate::zone::without_seconds(&policy::whole(cat, &t));
     let named = |q: &str| q.eq_ignore_ascii_case(binding(&u.table));
     let mut targets: Vec<(usize, Expr, Option<Origin>)> = Vec::new();
+    let alone = one_source(&t);
     for (q, c, e) in &u.sets {
         let i = t.column(c).filter(|_| q.as_deref().is_none_or(named)).ok_or_else(|| unknown_column(q.as_deref(), c, "field list"))?;
+        if u.table.alias.is_none() && settled::given(e, &t.columns[i], &alone) {
+            settled::same(e, || {
+                check_names(e, &alone, "field list")?;
+                let e = subkinds::marked(&about::answered(&with_session(e, s), &alone, cat, ctx, s)?, &alone, cat, s);
+                for_table(&into_kind(&e, &t.columns[i].kind, &alone), &t)
+            });
+            targets.push((i, e.clone(), None));
+            continue;
+        }
         if !matches!(e, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) {
             let mut own = one_source(&t);
             own.list[0].binding = binding(&u.table).to_ascii_lowercase();
