@@ -740,7 +740,8 @@ impl View {
             l[from..].iter().take_while(|t| t.first_key.as_slice() < end).map(|t| t.about(start, end))
         });
         let mems = self.mems.iter().map(|m| m.about(start, end));
-        levels.chain(mems).chain(self.l0.iter().map(|t| t.about(start, end))).sum()
+        let l0 = self.l0.iter().filter(|t| t.first_key.as_slice() < end && t.last_key.as_slice() >= start);
+        levels.chain(mems).chain(l0.map(|t| t.about(start, end))).sum()
     }
 
     /// `about`, without the blocks that may be in the range in part only.
@@ -911,6 +912,11 @@ impl View {
         }
         for lv in self.levels.iter() {
             sources.push(From::Disk(table::Keys::new(lv, start)));
+        }
+        for s in &mut sources {
+            if let From::Disk(keys) = s {
+                keys.skip_to(start);
+            }
         }
         // Key ascending, version descending, newest source first on ties.
         let mut heap = BinaryHeap::new();

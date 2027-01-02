@@ -35,6 +35,7 @@ open. See R3 and R9 below.
 |---|---|---|
 | P14 | In work | In a transaction, a [locking read, UPDATE or DELETE by key, or a small INSERT](02-write-path.md#a-statement-tried-by-its-connection) is worked out by its connection's thread. |
 | P14 | In work | A SELECT of [up to 8,192 rows](10-mysql-protocol.md#who-runs-a-select) runs on its connection's thread, once one like it did not fit 1,024. |
+| P14 | In work | A short range of an index [searches its first block](07-storage-engine.md#where-a-range-begins) and no longer walks it. A COUNT over ten such ranges took 17 to 22 % less CPU on one node with one connection. |
 
 ### New in 0.1.8
 
