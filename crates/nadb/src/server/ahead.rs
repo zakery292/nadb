@@ -1,5 +1,5 @@
 //! A small statement of a transaction, carried out by its own connection
-//! before the loop has it (docs/02-write-path.md, "A statement tried by its
+//! before the loop has it, while the loop is busy (docs/02-write-path.md, "A statement tried by its
 //! connection").
 //!
 //! Every write and every locking read ran on the loop, and that was most of

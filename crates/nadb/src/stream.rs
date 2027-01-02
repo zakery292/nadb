@@ -309,12 +309,12 @@ impl Output {
         let estimate = rs.columns.iter().try_fold(512usize, |n, c|
             n.checked_add(512 + (c.name.len() + c.table.len()).saturating_mul(12)
                 + c.db.len() + c.org_name.len() + c.org_table.len())).ok_or(LARGE)?;
-        // (A try has no other way for these: their names count.)
+        // (The header holds them as they are: their names count.)
         let names = rs.columns.iter().map(|c| match &c.kind {
             Some(Kind::Text { members: Some(m), .. }) => m.names.iter().map(|n| n.len() + 64).sum(),
             _ => 0usize,
         }).sum::<usize>();
-        let estimate = if self.page { estimate.checked_add(names).ok_or(LARGE)? } else { estimate };
+        let estimate = estimate.checked_add(names).ok_or(LARGE)?;
         let metadata = Reservation::take(estimate)?;
         self.kinds = rs.columns.iter().map(|c| c.kind.clone()).collect();
         // Enum and set definitions can contain large lists of names.

@@ -799,7 +799,7 @@ the cache.
 
 A `SELECT ... FOR UPDATE`, `UPDATE` or `DELETE` by unique keys in a
 transaction, and there an `INSERT` of a few rows without `AUTO_INCREMENT`, is
-carried out by the connection's thread too, and the loop looks whether what it
+carried out by the connection's thread too while the loop is busy, and the loop looks whether what it
 read is still so ([write path](02-write-path.md#a-statement-tried-by-its-connection)).
 A client sees no difference.
 
@@ -815,7 +815,7 @@ each time, by the tables as they are then.
   `LIKE ... ESCAPE`, say, goes to the parser. Only a value the parser takes as
   it is, whatever it says, is put in: a side of a comparison, or one of an
   INSERT. One in a function or in what is selected belongs to the text. At most
-  4,096 texts are kept, 4 MiB in all with their parsed forms (by estimate). To
+  4,096 texts are kept, 16 MiB in all with their parsed forms (by estimate). To
   make them may take only the time that they save, and 1% of a core. When the
   room is full, what was of use in the last second stays: with more texts than
   fit, some are kept and the others go to the parser.

@@ -1531,7 +1531,6 @@ mod float_tests {
         }
     }
 
-    /// Keys of decimals past an i128 stand round the ones there always were.
     #[test]
     fn a_number_is_written_as_format_writes_it() {
         let plain = |v: i128, s: u8| {
@@ -1554,6 +1553,7 @@ mod float_tests {
         }
     }
 
+    /// Keys of decimals past an i128 stand round the ones there always were.
     #[test]
     fn keys_of_large_decimals() {
         let k = Kind::Dec { precision: 65, scale: 2, unsigned: false };
