@@ -23,7 +23,9 @@ pub enum Durability {
     /// Acked once the Peacekeeper has it in memory. May be lost.
     Fast,
     /// Acked once a majority of voters have it in memory (and two data nodes,
-    /// or one data node on disk in degraded mode). Survives one node failure.
+    /// or one data node on disk in degraded mode). In a group of three data
+    /// nodes: all three in memory, or a majority on disk. Survives one node
+    /// failure.
     Default,
     /// Acked once a majority of voters have it on disk (including a data node).
     Instant,

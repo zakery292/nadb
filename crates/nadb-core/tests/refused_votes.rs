@@ -60,8 +60,8 @@ fn flush(n: &mut Node, out: &[Output], now: u64) -> Vec<Output> {
     all
 }
 
-#[test]
-fn instant_write_waits_for_a_second_disk() {
+/// Node 0 leads the group with the vote of node 1.
+fn leads() -> (Node, u64) {
     let mut n = Node::new(0, members(), Config::default(), 0, 7);
     let mut now = 0;
     let pre = loop {
@@ -77,13 +77,58 @@ fn instant_write_waits_for_a_second_disk() {
     let out = n.step(now, Input::Receive { from: 1, msg: Message::Vote { term, granted: true } });
     assert!(n.is_leader());
     flush(&mut n, &out, now);
-    let out = n.step(now, Input::Write { req: 7, payload: vec![9], level: Durability::Instant });
+    (n, now)
+}
+
+fn write(n: &mut Node, now: u64, level: Durability) -> Vec<Output> {
+    n.step(now, Input::Write { req: 7, payload: vec![9], level })
+}
+
+/// `from` has all of the log in memory, and up to `flushed` on disk.
+fn has_it(n: &mut Node, now: u64, from: u32, flushed: u64) -> Vec<Output> {
+    let (term, received) = (n.term(), n.last_index());
+    n.step(now, Input::Receive { from, msg: Message::AppendResp { term, success: true, received, flushed, rejected: 0, echo: None } })
+}
+
+fn told(out: &[Output]) -> bool {
+    out.iter().any(|o| matches!(o, Output::Ack { req: 7, .. }))
+}
+
+#[test]
+fn instant_write_waits_for_a_second_disk() {
+    let (mut n, now) = leads();
+    let out = write(&mut n, now, Durability::Instant);
     let mut seen = flush(&mut n, &out, now);
     seen.extend(out);
+    seen.extend(has_it(&mut n, now, 1, 0));
+    seen.extend(has_it(&mut n, now, 2, 0));
+    assert_eq!(n.commit_index(), n.last_index(), "the write was not received by all");
+    assert!(!told(&seen), "Instant write was acknowledged with only one flushed disk");
     let last = n.last_index();
-    let term = n.term();
-    let out = n.step(now, Input::Receive { from: 1, msg: Message::AppendResp { term, success: true, received: last, flushed: 0, rejected: 0, echo: None } });
+    assert!(told(&has_it(&mut n, now, 1, last)));
+}
+
+/// Node 2 is down. Node 1 has the write in memory only: if it crashes now, it
+/// and node 2 could go on without the write. (Simulator seeds 50157023 and
+/// 1243: confirmed writes were lost.)
+#[test]
+fn with_one_node_missing_a_default_write_waits_for_the_disks() {
+    let (mut n, now) = leads();
+    let out = write(&mut n, now, Durability::Default);
+    let mut seen = flush(&mut n, &out, now);
     seen.extend(out);
-    assert_eq!(n.commit_index(), last, "the write was not received by a majority");
-    assert!(!seen.iter().any(|o| matches!(o, Output::Ack { req: 7, .. })), "Instant write was acknowledged with only one flushed disk");
+    seen.extend(has_it(&mut n, now, 1, 0));
+    assert!(!told(&seen), "confirmed from two memories while the third node is missing");
+    let last = n.last_index();
+    assert!(told(&has_it(&mut n, now, 1, last)), "two disks are enough");
+}
+
+/// All three have it in memory: nobody waits for a disk, not the leader's own.
+#[test]
+fn with_all_three_up_a_default_write_waits_for_no_disk() {
+    let (mut n, now) = leads();
+    let mut seen = write(&mut n, now, Durability::Default);
+    seen.extend(has_it(&mut n, now, 1, 0));
+    assert!(!told(&seen));
+    assert!(told(&has_it(&mut n, now, 2, 0)));
 }

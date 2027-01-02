@@ -1346,12 +1346,19 @@ impl Node {
         let count = |v: &[(Index, NodeKind)], i: Index, data_only: bool| {
             v.iter().filter(|(x, k)| *x >= i && (!data_only || *k == NodeKind::Data)).count()
         };
-        let default_ok = |i: Index| {
-            count(&received, i, false) >= maj
-                && (count(&received, i, true) >= need_data || count(&flushed, i, true) >= 1)
-        };
         let instant_ok =
             |i: Index| count(&flushed, i, false) >= maj && count(&flushed, i, true) >= 1;
+        // A copy in memory goes with its node. To lose a write, as many nodes
+        // have to fail as have it: two would do in a group of three data
+        // nodes, so all three must have it. If one is down, cut off or behind,
+        // a majority needs it on disk. (So no time has to pass before a node
+        // counts as missing, and nothing has to be told when it is back.)
+        let copies = maj.max(self.n_data().min(3));
+        let default_ok = |i: Index| {
+            count(&received, i, false) >= copies
+                && (count(&received, i, true) >= need_data || count(&flushed, i, true) >= 1)
+                || instant_ok(i)
+        };
 
         let mut i = self.last_index();
         while i > self.commit {

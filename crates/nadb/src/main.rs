@@ -8,7 +8,7 @@
 //!   nadb uninstall [--data] [--yes] [--dry-run] [--undo NAME]   the service away again; with --data its data, settings and key too
 //!   nadb serve  --id N --dir PATH --cluster SPEC | --config FILE   a node, in the foreground
 //!                                            [--mysql ADDR [--local-infile]] [--http ADDR [--ui DIR]] [--new-cluster] [--insecure-lan]
-//!                                            [--durability default|instant] [--cache-mb N] [--min-free-mb N] [--election-ms N] [--slow-ms N]
+//!                                            [--durability instant|default] [--cache-mb N] [--min-free-mb N] [--election-ms N] [--slow-ms N]
 //!                                            (--http: HTTP API and console, --ui: its files from DIR; all of them: docs/13-setup.md, 5)
 //!   nadb status [--cluster SPEC]
 //!   nadb hand-over [--cluster SPEC]          the lead to another data node, before a planned stop (every node has to know this command)
@@ -560,9 +560,9 @@ fn say(done: Result<install::Said, String>, json: bool) {
 /// When an SQL write is confirmed (`--durability`, doc 02 §2).
 fn durability(given: Option<String>) -> Result<nadb_core::Durability, String> {
     match given.as_deref() {
-        None | Some("default") => Ok(nadb_core::Durability::Default),
-        Some("instant") => Ok(nadb_core::Durability::Instant),
-        Some(_) => Err("--durability takes default (two data nodes have the write in memory) or instant (a majority has it on disk)".into()),
+        Some("default") => Ok(nadb_core::Durability::Default),
+        None | Some("instant") => Ok(nadb_core::Durability::Instant),
+        Some(_) => Err("--durability takes instant (a majority has the write on disk; this is so without it) or default (the data nodes have it in memory)".into()),
     }
 }
 

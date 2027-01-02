@@ -147,12 +147,12 @@ fn a_spent_vote_with_five_members() {
 
 /// One node is back from a crash, another one without its files, the
 /// Peacekeeper of before was up all the time: it gets the vote of the first
-/// (until 29 December 2026 the group stood still: seed 33, and 15 of 500 of
-/// this scenario). Not if somebody led after it, and never does it lack
+/// (until 29 December 2026 the group stood still: 15 of 500 of this
+/// scenario; without that vote seed 285 does). Not if somebody led after it, and never does it lack
 /// what was confirmed. Mixed with the version before: as before.
 #[test]
 fn the_vote_of_a_node_that_recovers() {
-    let r = run_seed(SimConfig { copies: true, late: true, wipes: true, ..SimConfig::new(33, Mode::Chaos, parse_topology("3d").unwrap()) });
+    let r = run_seed(SimConfig { copies: true, late: true, wipes: true, ..SimConfig::new(285, Mode::Chaos, parse_topology("3d").unwrap()) });
     assert!(r.ok(), "{:?}", r.violations);
     let mut failed = Vec::new();
     for (topo, mixed_versions) in [("3d", false), ("2d1w", false), ("3d", true), ("5d", false)] {
@@ -207,7 +207,7 @@ fn lost_or_only_not_readable() {
     let three = |s| SimConfig::new(s, Mode::Chaos, parse_topology("3d").unwrap());
     // 78 and 97: at the end all three have lost their files, so it is right
     // that nobody goes on. (In versions before, one node still had some.)
-    for (seed, said, down) in [(199, (0, 40, 0, 0), None), (78, (232, 0, 723, 0), Some(3)), (97, (273, 0, 904, 0), Some(3))] {
+    for (seed, said, down) in [(257, (0, 119, 0, 0), None), (78, (201, 0, 558, 0), Some(3)), (97, (110, 0, 323, 0), Some(3))] {
         let cfg = || SimConfig { copies: true, late: true, wipes: true, ..three(seed) };
         assert_eq!(words(cfg()), said, "seed {seed}");
         let v = run_seed(cfg()).violations;

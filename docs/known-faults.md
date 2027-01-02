@@ -45,13 +45,11 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
   successor without waiting for readers or probes. If a write is still pending it can fall back to an ordinary
   election. Even through a surviving node the client may lose the answer to a write that did reach the table.
   For planned stops use [`nadb hand-over`](16-read-lease.md#handing-over-the-lead) first and check `nadb status`.
-- **When two of three nodes crash within moments of each other, the last confirmed `default` writes can be lost.**
-  The client can even hear success after both crashes. One node was already down. The second received the write in
-  memory and sent a reply, then crashed before flushing it. The reply reached the Peacekeeper after the crash.
-  If the two restart and elect a leader without the write, the third can drop its copy, even one on disk.
-  An earlier set of 2,000 simulations saw one loss with the third node cut off. All `instant` writes survived.
-  The simulator also reproduced a confirmation after both crashes. The `default` guarantee covers one failure.
-  Use `instant` to wait for a majority to flush the write to disk. See [the write path](02-write-path.md).
+- **Two failures within a few milliseconds can still lose the last confirmed `default` writes.** With three data
+  nodes: two crash after the confirmation and before their flush, and the third cannot be reached when they are
+  back (simulator: 33 writes of 11.3 million in 5,000 runs of crashes and cuts, 193 of 12.6 million before January 2027). With two data nodes
+  and a witness: one crashes in that moment and the Peacekeeper is cut off. If a node was down beforehand nothing
+  is lost: the write then waits for the disks. All `instant` writes survived. See [the write path](02-write-path.md).
 - **Several failures at once can leave the database standing still, although one node has all the data.** With three data nodes:
   one has lost its files, one has crashed and is back, one is healthy. The healthy one needs the vote of the second, the second
   waits for two healthy nodes, and the first waits for a Peacekeeper to copy from. Nothing is lost and no wrong answer is given,
@@ -270,7 +268,7 @@ know of no program that sends one, other databases differ more, and to match MyS
   in the directory shows it. Two leaders in one term or lost writes can follow. Start the node with an
   empty directory instead; it gets a copy from the others. One file put back is noticed, except an older
   `hardstate` that lacks only votes from the last 100 ms before a power cut (docs/02, part 5).
-- **At `--durability instant` a `SELECT` can show a write that a power cut then takes back.** It sees a write as soon
+- **A `SELECT` can show a write that a power cut then takes back,** also at `--durability instant`, the usual one. It sees a write as soon
   as two data nodes have it in memory, some milliseconds before it is on their disks and its writer is told. If all
   nodes lose power in that moment, the row can be gone although somebody has read it. Writes that were confirmed are
   not lost by this. MySQL does the same without its binary log, and not with it, which is its default. Found on 29 December 2026.
