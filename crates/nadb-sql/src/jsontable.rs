@@ -116,7 +116,10 @@ fn default(t: &str, def: &ColDef, s: &Session, more: &Extra) -> R<Value> {
             k => Err(number_type(k).map_or(Bad::Range, Bad::Cast).told(&def.name)),
         };
     }
-    one(&j, def, false, s, more).map_err(|b| b.told(&def.name))
+    // (A DEFAULT is a member of its ENUM, whatever is said of errors. MySQL
+    // lets some others through as ''.)
+    let member = matches!(&def.kind, Kind::Text { members: Some(m), .. } if !m.set);
+    one(&j, def, member, s, more).map_err(|b| b.told(&def.name))
 }
 
 /// The document's text, normalized. None: NULL. `kind`: of what it is given by.

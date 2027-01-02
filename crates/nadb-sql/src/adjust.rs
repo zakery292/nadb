@@ -310,8 +310,10 @@ pub(crate) fn in_json_table(t: String, c: &ColDef, strict: bool, s: &Session) ->
         Kind::Text { members: Some(m), .. } => {
             let (v, told) = nearest(Value::Text(t.clone()), c, s).ok()?;
             let none = matches!(&v, Value::Text(x) if x.is_empty());
-            // (Of an ENUM none of its members is the empty one, no error.)
-            if told.is_some() && none && !t.is_empty() && (m.set || strict) {
+            // (Of an ENUM none of its members is the empty one, no error
+            // unless it is asked for.)
+            let lost = told.is_some() && !t.is_empty() && (m.set || strict);
+            if none && (lost || strict && !m.set && !m.names.iter().any(|n| n.is_empty())) {
                 return None;
             }
             Some((v, if told.is_some() && m.set { Took::Cut } else { Took::All }))

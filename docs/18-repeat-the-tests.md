@@ -61,6 +61,7 @@ To test the published program instead of your own build, download it (below) and
 | **Beside MySQL**: what an ordinary application can meet | `node compat/receipts.js 127.0.0.1:7810 127.0.0.1:3306` | both servers | 2 seconds | [compat/receipts](../compat/receipts/README.md) |
 | Beside MySQL: drivers, and the features one by one | `node compat/check.js 127.0.0.1:7810 --against 127.0.0.1:3306` | both servers | 10 seconds | [roadmap](ROADMAP.md), M4.2 |
 | Beside MySQL: random statements | `node compat/compare.js 127.0.0.1:7810 127.0.0.1:3306` | both servers | 6 minutes | [compat](../compat/README.md#comparejs) |
+| Beside MySQL: random `JSON_TABLE`, and random files of `LOAD DATA INFILE` | `node compat/json-table-random.js 3306 7810`, [`compat/load-data-random.js`](../compat/load-data-random.js) | both servers | 20 seconds each | none kept |
 | Money moved by many clients at once: is any lost? | `node compat/bank.js 127.0.0.1:7810` | nadb | 40 seconds | [for each pull request and every night](https://github.com/zakery292/nadb/actions/workflows/tests.yml) |
 | **The public SQL suite** (`sqllogictest`), every 20th file | `SUITE_EVERY=20 scripts/public-suite.sh 7810` | nadb, 1.2 GB for the suite | 5 minutes with the download | |
 | The public SQL suite, all of it | `scripts/public-suite.sh 7810` | the same | about 30 minutes of one machine (on GitHub: eight parts of 3 to 6 minutes) | [badge and `check`, for each pull request and every night](https://github.com/zakery292/nadb/actions/workflows/check.yml) |

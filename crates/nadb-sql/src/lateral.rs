@@ -47,7 +47,15 @@ pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut
     let cols: Vec<Expr> = reads.iter().map(|&(t, c)| Expr::Col(Some(before[t].binding.clone()), before[t].def.columns[c].name.clone())).collect();
     let key = key_of(&reads, &cols, &before);
     // (Every row of a document has the key: that must not be the document.)
-    let key = if sub.table.is_some() && !matches!(key, Expr::Col(..)) { Expr::Func("sha2".into(), vec![key, Expr::Lit(Lit::Num("256".into()))]) } else { key };
+    let key = if sub.table.is_none() {
+        key
+    } else if let Some(row) = row_key(&reads, &before) {
+        row
+    } else if !matches!(key, Expr::Col(..)) {
+        Expr::Func("sha2".into(), vec![key, Expr::Lit(Lit::Num("256".into()))])
+    } else {
+        key
+    };
     // Of the rows before it, those that WHERE leaves.
     let mut filter = Vec::new();
     sel.filter.iter().for_each(|f| conjuncts(f, &mut filter));
@@ -191,6 +199,17 @@ fn key_of(reads: &[(usize, usize)], cols: &[Expr], before: &Sources) -> Expr {
     let f = |n: &str, a: Vec<Expr>| Expr::Func(n.into(), a);
     let parts = cols.iter().map(|c| f("ifnull", vec![f("hex", vec![f("concat", vec![c.clone()])]), str("N")]));
     f("concat_ws", std::iter::once(str("-")).chain(parts).collect())
+}
+
+/// The whole number that is the primary key of the one table that is read:
+/// it says which row, without a look at the document in it.
+fn row_key(reads: &[(usize, usize)], before: &Sources) -> Option<Expr> {
+    let t = reads.first().filter(|(t, _)| reads.iter().all(|r| r.0 == *t))?.0;
+    let (at, def) = (&before[t], &before[t].def);
+    let [part] = def.pk.as_slice() else { return None };
+    let c = &def.columns[part.col];
+    let plain = part.prefix.is_none() && matches!(c.kind, Kind::Int { .. }) && !c.nullable && !def.hidden_key();
+    (plain && !at.outer && at.db != DERIVED_DB).then(|| Expr::Col(Some(at.binding.clone()), c.name.clone()))
 }
 
 /// Does `name` belong to a table before the LATERAL one? (Then it is not

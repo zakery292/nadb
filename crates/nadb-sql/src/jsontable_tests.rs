@@ -66,6 +66,11 @@ fn a_value_as_a_column() {
         ("INT PATH '$' ERROR ON ERROR", "[[1]]", "ERR Can't store an array or an object in the scalar JSON_TABLE column 'a'"),
         ("INT PATH '$.a' ERROR ON EMPTY", "[1]", "ERR Missing value for JSON_TABLE column 'a'"),
         ("INT PATH '$' DEFAULT '[1]' ON ERROR", "[1]", "ERR Invalid default value for 'a'"),
+        ("ENUM('a','b') PATH '$'", r#"["c", ""]"#, ", "),
+        ("ENUM('a','b') PATH '$' ERROR ON ERROR", r#"["c"]"#, "ERR Value is out of range for JSON_TABLE's column 'a'"),
+        ("ENUM('a','b') PATH '$' ERROR ON ERROR", r#"[""]"#, "ERR Value is out of range for JSON_TABLE's column 'a'"),
+        ("ENUM('a','','b') PATH '$' ERROR ON ERROR", r#"["", "b"]"#, ", b"),
+        ("ENUM('a','b') PATH '$' DEFAULT '5' ON ERROR", "[]", "ERR Value is out of range for JSON_TABLE's column 'a'"),
         ("VARCHAR(9) PATH '$.a' DEFAULT 'null' ON EMPTY", "[1]", "null"),
     ] {
         assert_eq!(col(&d, ty, doc), want, "{} of {}", ty, doc);
@@ -85,6 +90,9 @@ fn joined_to_what_stands_before_it() {
         ("SELECT o.id, a.sku, b.tag FROM o, JSON_TABLE(o.items, '$[*]' COLUMNS (sku VARCHAR(10) PATH '$.sku', tags JSON PATH '$.tags')) a, JSON_TABLE(a.tags, '$[*]' COLUMNS (tag VARCHAR(10) PATH '$')) b ORDER BY 1, 2, 3", "1|a|x, 1|a|y"),
         ("SELECT o.id, j.v FROM JSON_TABLE('[1,3,9]', '$[*]' COLUMNS (v INT PATH '$')) j LEFT JOIN o ON o.id = j.v ORDER BY v", "1|1, 3|3, NULL|9"),
         ("SELECT o.id, k.name FROM o, JSON_TABLE(JSON_KEYS(o.items), '$[*]' COLUMNS (name VARCHAR(10) PATH '$')) k ORDER BY 1, 2", "5|q, 5|sku"),
+        // Once for each row, by its number, also where two have the same document.
+        ("SELECT a.id, b.id, j.v FROM o a JOIN o b ON b.id = a.id + 1, JSON_TABLE(JSON_ARRAY(a.id, a.shop), '$[0]' COLUMNS (v INT PATH '$')) j WHERE a.id < 4 ORDER BY 1", "1|2|1, 2|3|2, 3|4|3"),
+        ("SELECT a.id, b.id, j.v FROM o a JOIN o b ON b.id = a.id + 1, JSON_TABLE(JSON_ARRAY(a.id, b.id), '$[1]' COLUMNS (v INT PATH '$')) j WHERE a.id < 4 ORDER BY 1", "1|2|2, 2|3|3, 3|4|4"),
         // An index has only the keys, the document is not in it.
         ("SELECT o.shop, j.sku FROM o USE INDEX (shop), LINES WHERE o.shop = 1 ORDER BY 2", "1|a, 1|a, 1|b"),
     ]);

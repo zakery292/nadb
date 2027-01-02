@@ -884,10 +884,13 @@ JOIN JSON_TABLE(o.items, '$[*]' COLUMNS (
   and `NULL`, `ERROR` or `DEFAULT '...'` for `ON EMPTY` and `ON ERROR`. Types,
   cutting, NULLs, error numbers and warnings are those of MySQL 9.7.4, except for
   the list below. A value that does not fit gives NULL unless `ERROR ON ERROR` asks.
-- Each different document (with the other columns it names) is read once for
-  each statement. The rows are held until the statement ends and count toward
+- Each document is read once for each statement: once for each row of a table
+  whose primary key is one whole number, else once for each different document. The rows are held until the statement ends and count toward
   the result pool, as those of a derived table. A document is read in its text,
-  without building a tree of it.
+  without building a tree of it. All documents of the rows that `WHERE` leaves are read
+  before the first row is answered, also with a `LIMIT`: over a very large table
+  narrow it down by other columns, or the statement is refused for its size
+  where MySQL would go on.
 - While a data node runs 0.1.7 or older, `JSON_TABLE` in a view, a trigger or a
   procedure is refused (1235): that node could not read its catalog. Before you
   **go back to 0.1.7**, drop what has one: a node of 0.1.7 does not start with it.
@@ -899,6 +902,9 @@ Different from MySQL:
 - 18446744073709551615 in a `DECIMAL` column stays that number or is out of range; MySQL reads -1.
 - A document from a derived table that does nothing but name columns works;
   MySQL gives error 1210.
+- The `DEFAULT` of an `ENUM` column, and with `ERROR ON ERROR` its value, must be one of the
+  members (3669). MySQL refuses most others too, and takes a few, such as `0` or
+  `"2020-01-01"`, as an empty text.
 - With `ERROR ON ERROR` nadb gives the error; MySQL gives `SHOW WARNINGS` a second line with the value.
 - A view made on a connection with another collation compares its texts as
   the connection that reads it, unless the column has a `COLLATE`.
